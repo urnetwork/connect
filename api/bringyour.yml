@@ -1416,13 +1416,17 @@ paths:
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
         enforced, whether or not the deployment enforces concurrent clients:
-        - The active proxy cap: a free network may hold 5 active hosted
-          proxies and a Pro network 1000. Over it the call answers with
+        - The active proxy cap: a free network may hold 1 active hosted
+          proxy and a Pro network 20. A network on Pro (Founder), Pro since
+          before the cap went from 1000 to 20 (`plan_label` and `founder` on
+          `/subscription/balance`), keeps 1000. Over it the call answers with
           `error.client_limit_exceeded` and the message "Your plan's limit
-          of 5 active proxies is reached. Remove a proxy you no longer use
-          at https://ur.io/app/proxies to create another, or upgrade to UR
-          Pro for more." A Pro network's message stops after "create
-          another".
+          of 1 active proxy is reached. Remove proxies you no longer use at
+          https://ur.io/app/proxies to create another, or upgrade to UR Pro
+          for more." A Pro network's message names its cap and stops after
+          "create another". A lower cap removes nothing: proxies a network
+          holds over it keep working, and it creates again once it holds
+          fewer than its cap.
         - The create rate: a free network may create 5 hosted proxies a
           minute and a Pro network 20. A create these limits refuse still
           counts toward its minute. Over the rate the call answers with
@@ -16676,6 +16680,19 @@ components:
         open_transfer_byte_count:
           type: integer
           description: Data tied up in pending contracts.
+        plan_label:
+          type: string
+          description: |
+            The plan's name now: `Free`, `Pro`, or `Pro (Founder)` for a Pro
+            network that keeps the hosted proxy cap of the Founder cutoff
+            (1000 active hosted proxies where new Pro holds 20). The wire
+            plan value stays `supporter`. Absent from an older server.
+        founder:
+          type: boolean
+          description: |
+            The network holds Pro (Founder) now. A client that names the plan
+            in its own language reads this rather than `plan_label`. Absent
+            when false.
         current_subscription:
           description: |
             ONE of the active subscriptions, or absent. Shipped clients read
@@ -16822,6 +16839,15 @@ components:
           type: string
         plan:
           type: string
+        plan_label:
+          type: string
+          description: |
+            The plan's name: `Pro`, or `Pro (Founder)` while the network
+            keeps the hosted proxy cap of the Founder cutoff. Absent from an
+            older server, which a client reads as `Pro`.
+        founder:
+          type: boolean
+          description: The network holds Pro (Founder). Absent when false.
 
     PriceTier:
       type: object
