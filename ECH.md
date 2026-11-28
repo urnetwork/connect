@@ -302,7 +302,9 @@ block; then the DNS records; the client releases are already inert on main.
   edge's word, clears its list and dials as before. Remove the DNS records.
 - Reverting connect to a release without ECH also works, more slowly: such a
   front answers the public name with the default certificate, which clients
-  fail to verify, and each judges ECH blocked after three failures.
+  fail to verify, and each judges ECH blocked after three failures. The same
+  holds for an interface moved back to nginx (`lb_alt: false`), whose
+  OpenSSL has no ECH.
 - There is no client switch: the edge's word is the switch (no hidden
   settings).
 
