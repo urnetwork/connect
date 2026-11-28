@@ -357,8 +357,14 @@ vault checkout; run echctl from a server checkout that has
 
    Renew it every 30 days with the other certificates (EchCertificateExpiring
    warns at 21 days left).
-2. **ww.dev DNS (Cloudflare), optional**: `CAA 0 issue "letsencrypt.org"` at
-   the apex. No A, AAAA or HTTPS record for PUBLIC_NAME, and nothing proxied.
+2. **ww.dev at the registrar and Cloudflare.** The registration (Squarespace)
+   runs to 2027-02-17: confirm it renews automatically, since the public
+   name's certificate can't be renewed once it lapses. At Cloudflare: no A,
+   AAAA or HTTPS record for PUBLIC_NAME and nothing proxied under it (clients
+   reach the edge by the edge names' addresses); optionally
+   `CAA 0 issue "letsencrypt.org"` at the apex. The zone is signed at
+   Cloudflare but the registry holds no DS record; adding one is optional and
+   not needed for ECH.
 3. **Keys**: `go run ./echctl generate --file=VAULT/main/ech/ech.yml
    --public-name=PUBLIC_NAME`; commit the vault (git-crypt).
 4. **Deliver and deploy, accepted only**: deliver `VAULT/main/ech/` to
