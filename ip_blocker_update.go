@@ -47,10 +47,10 @@ import (
 	"time"
 )
 
-// The public half of the production signing key:
-// the 32 byte Ed25519 public key as 64 hex characters. Empty until the owner
-// makes the key pair (blocker/README.md, "Signing key"). The value is public;
-// the private half never leaves the build host.
+// The public half of the production signing key: the 32 byte Ed25519 public
+// key as 64 hex characters. Empty until the owner makes the key pair
+// (blocker/README.md, "Signing key"). The value is public; the private half
+// never leaves the build host.
 const blockerUpdatePublicKeyHex = ""
 
 const blockerUpdateMagic = "URBLKUP1"
@@ -70,9 +70,9 @@ var (
 	errBlockerUpdateSignature = errors.New("blocker update signature does not verify under a trusted key")
 )
 
-// The keys a blocker update must verify under:
-// the production key compiled into connect, or none until it is set. A
-// malformed constant trusts nothing (TestBlockerUpdatePublicKeyHex fails it).
+// The keys a blocker update must verify under: the production key compiled
+// into connect, or none until it is set. A malformed constant trusts nothing
+// (TestBlockerUpdatePublicKeyHex fails it).
 func BlockerUpdatePublicKeys() []ed25519.PublicKey {
 	return parseBlockerUpdatePublicKeys(blockerUpdatePublicKeyHex)
 }
@@ -88,8 +88,8 @@ func parseBlockerUpdatePublicKeys(publicKeyHex string) []ed25519.PublicKey {
 	return []ed25519.PublicKey{ed25519.PublicKey(raw)}
 }
 
-// One generated data set in its packed form, as the
-// generator (blocker/main.go) writes it into ip_blocker_block.go.
+// One generated data set in its packed form, as the generator
+// (blocker/main.go) writes it into ip_blocker_block.go.
 type BlockerUpdateTables struct {
 	// the generation time, unix seconds
 	Version     int64
@@ -137,8 +137,8 @@ func EncodeBlockerUpdatePayload(tables *BlockerUpdateTables) ([]byte, error) {
 	return payload, nil
 }
 
-// The signed update file: the payload followed by
-// its Ed25519 signature. A payload that does not decode is never signed.
+// The signed update file: the payload followed by its Ed25519 signature. A
+// payload that does not decode is never signed.
 func SignBlockerUpdate(payload []byte, privateKey ed25519.PrivateKey) ([]byte, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, errors.New("blocker update signing key is not an Ed25519 private key")
@@ -160,11 +160,11 @@ func (self *BlockerUpdate) Version() int64 {
 	return self.tables.version
 }
 
-// Verifies a signed update file and decodes its data set.
-// It refuses a file over maxBytes before reading it, a signature that
-// verifies under none of the keys, and any structural fault: the counts must
-// account for every byte, the bucket index must be valid, and records must be
-// in the order the lookups search them.
+// Verifies a signed update file and decodes its data set. It refuses a file
+// over maxBytes before reading it, a signature that verifies under none of the
+// keys, and any structural fault: the counts must account for every byte, the
+// bucket index must be valid, and records must be in the order the lookups
+// search them.
 func ParseBlockerUpdate(data []byte, publicKeys []ed25519.PublicKey, maxBytes int) (*BlockerUpdate, error) {
 	if maxBytes < len(data) {
 		return nil, errBlockerUpdateTooLarge
@@ -194,8 +194,8 @@ func ParseBlockerUpdate(data []byte, publicKeys []ed25519.PublicKey, maxBytes in
 	return &BlockerUpdate{tables: tables}, nil
 }
 
-// Decodes the data set of an unsigned payload into
-// one string copy that the tables slice.
+// Decodes the data set of an unsigned payload into one string copy that the
+// tables slice.
 func decodeBlockerUpdatePayload(payload []byte) (*blockerTables, error) {
 	if len(payload) < blockerUpdateHeaderLen+blockerHostBucketBytes {
 		return nil, fmt.Errorf("%w: %d bytes is too short", errBlockerUpdateMalformed, len(payload))
@@ -243,10 +243,10 @@ func decodeBlockerUpdatePayload(payload []byte) (*blockerTables, error) {
 	return tables, nil
 }
 
-// Fetches the published update file. currentVersion
-// is the version the blocker holds, so the server can answer 304 when it has
-// nothing newer. An `HttpStatusError` of 404 (nothing published) or 304 is a
-// completed check, not a failure.
+// Fetches the published update file. currentVersion is the version the blocker
+// holds, so the server can answer 304 when it has nothing newer. An
+// `HttpStatusError` of 404 (nothing published) or 304 is a completed check,
+// not a failure.
 type BlockerUpdateFetchFunction func(ctx context.Context, currentVersion int64) ([]byte, error)
 
 type BlockerUpdateSettings struct {
@@ -338,11 +338,11 @@ type BlockerUpdater struct {
 	failures      int
 }
 
-// Starts updating the blocker from the network while it is
-// enabled. It returns nil, and nothing runs, when updates cannot: the
-// settings trust no key (the production key is not committed yet), checks are
-// disabled, there is no storage directory, or the blocker is not one of
-// `NewBlockerWithDefaults`. The updater stops when ctx ends or on Close.
+// Starts updating the blocker from the network while it is enabled. It returns
+// nil, and nothing runs, when updates cannot: the settings trust no key (the
+// production key is not committed yet), checks are disabled, there is no
+// storage directory, or the blocker is not one of `NewBlockerWithDefaults`.
+// The updater stops when ctx ends or on Close.
 func NewBlockerUpdater(
 	ctx context.Context,
 	blocker Blocker,
@@ -454,8 +454,8 @@ func (self *BlockerUpdater) run() {
 	}
 }
 
-// Drops an applied update when the blocker is disabled, so a disabled
-// blocker holds no downloaded data. The cache stays for the next enable.
+// Drops an applied update when the blocker is disabled, so a disabled blocker
+// holds no downloaded data. The cache stays for the next enable.
 func (self *BlockerUpdater) release() {
 	if self.applied {
 		self.blocker.tables.Store(self.baseTables)
@@ -464,14 +464,13 @@ func (self *BlockerUpdater) release() {
 	self.loaded = false
 }
 
-// The newest version the blocker holds or embeds. An update
-// must be newer.
+// The newest version the blocker holds or embeds. An update must be newer.
 func (self *BlockerUpdater) floorVersion() int64 {
 	return max(self.baseTables.version, self.blocker.version())
 }
 
-// Refuses an update that is not newer than the floor (rollback)
-// or that is stamped too far past this device's clock.
+// Refuses an update that is not newer than the floor (rollback) or that is
+// stamped too far past this device's clock.
 func (self *BlockerUpdater) acceptable(update *BlockerUpdate, floor int64) error {
 	if update.Version() <= floor {
 		return fmt.Errorf("blocker update version %d is not newer than %d", update.Version(), floor)
@@ -482,10 +481,10 @@ func (self *BlockerUpdater) acceptable(update *BlockerUpdate, floor int64) error
 	return nil
 }
 
-// Applies the cached file when it verifies and is newer than the
-// data set the blocker holds. A cached file that does not verify, is over the
-// size limit, or is not newer than the embedded data set (an app update
-// brought newer data) is removed, and the embedded data set stays.
+// Applies the cached file when it verifies and is newer than the data set the
+// blocker holds. A cached file that does not verify, is over the size limit,
+// or is not newer than the embedded data set (an app update brought newer
+// data) is removed, and the embedded data set stays.
 func (self *BlockerUpdater) loadCache() {
 	path := filepath.Join(self.storageDir, blockerUpdateCacheFileName)
 	var update *BlockerUpdate
@@ -525,8 +524,8 @@ func (self *BlockerUpdater) loadCache() {
 	}
 }
 
-// Fetches, verifies, caches and then swaps in one update. A nil error
-// is a completed check, with or without a newer data set.
+// Fetches, verifies, caches and then swaps in one update. A nil error is a
+// completed check, with or without a newer data set.
 func (self *BlockerUpdater) check() error {
 	floor := self.floorVersion()
 	fetchCtx, fetchCancel := context.WithTimeout(self.ctx, self.settings.FetchTimeout)
@@ -572,9 +571,9 @@ func (self *BlockerUpdater) check() error {
 	return nil
 }
 
-// Reads the scheduled check. With none scheduled, or one
-// overdue, the check comes after the start jitter. A time past the furthest
-// schedule (the clock was set back) is brought in to it.
+// Reads the scheduled check. With none scheduled, or one overdue, the check
+// comes after the start jitter. A time past the furthest schedule (the clock
+// was set back) is brought in to it.
 func (self *BlockerUpdater) loadNextCheckTime() time.Time {
 	now := self.now()
 	startTime := now.Add(self.randDuration(self.settings.StartJitter))
@@ -596,9 +595,8 @@ func (self *BlockerUpdater) loadNextCheckTime() time.Time {
 	return nextCheckTime
 }
 
-// Schedules and keeps the next check: a completed check
-// waits the interval plus jitter, and a failed one backs off from the retry
-// timeout.
+// Schedules and keeps the next check: a completed check waits the interval
+// plus jitter, and a failed one backs off from the retry timeout.
 func (self *BlockerUpdater) scheduleNextCheck(err error) {
 	now := self.now()
 	if err == nil {
@@ -625,8 +623,8 @@ func (self *BlockerUpdater) scheduleNextCheck(err error) {
 	}
 }
 
-// Reads at most limit bytes, failing for a larger file
-// without reading past the limit.
+// Reads at most limit bytes, failing for a larger file without reading past
+// the limit.
 func readFileWithLimit(path string, limit int) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -643,8 +641,8 @@ func readFileWithLimit(path string, limit int) ([]byte, error) {
 	return data, nil
 }
 
-// Replaces dir/name with data through a synced temporary file
-// in the same directory, so a reader sees the old file or the new one whole.
+// Replaces dir/name with data through a synced temporary file in the same
+// directory, so a reader sees the old file or the new one whole.
 func writeFileAtomic(dir string, name string, data []byte) (returnErr error) {
 	file, err := os.CreateTemp(dir, name+".*")
 	if err != nil {

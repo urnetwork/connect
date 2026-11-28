@@ -40,8 +40,7 @@ func updatePayloadTestInputs(t *testing.T) (string, []uint64, []iprange, []ip6ra
 	return pepper, keys, ranges, ranges6
 }
 
-// Type-checks emitted source and returns one integer
-// constant.
+// Type-checks emitted source and returns one integer constant.
 func generatedIntConstant(t *testing.T, source []byte, name string) int64 {
 	t.Helper()
 	fset := token.NewFileSet()

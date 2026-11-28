@@ -52,16 +52,15 @@ const blockerHostRecordLen = 6
 const blockerHostTailLen = blockerHostRecordLen - 1
 const blockerHostBucketBytes = 257 * 4
 
-// The version of the embedded data set: its
-// generation time, unix seconds. The generated ip_blocker_block.go sets it
-// from its init. A data file generated before versions existed leaves it 0,
-// which orders below every update.
+// The version of the embedded data set: its generation time, unix seconds. The
+// generated ip_blocker_block.go sets it from its init. A data file generated
+// before versions existed leaves it 0, which orders below every update.
 var blockerEmbeddedVersion int64
 
-// One immutable data set: the generated tables of
-// ip_blocker_block.go, or a verified network update of them
-// (ip_blocker_update.go). Strings slice one read-only backing, so a data set
-// is replaced whole and never changed in place.
+// One immutable data set: the generated tables of ip_blocker_block.go, or a
+// verified network update of them (ip_blocker_update.go). Strings slice one
+// read-only backing, so a data set is replaced whole and never changed in
+// place.
 type blockerTables struct {
 	// the generation time, unix seconds. 0 is unknown and orders below every
 	// update
@@ -138,9 +137,9 @@ func newBlockerWithTables(tables *blockerTables) *dataBlocker {
 	return blocker
 }
 
-// Checks the packed lengths and the bucket index, which every
-// lookup relies on to stay in bounds. Record order is checked only for
-// network data (checkBlockerTablesOrder); the embedded tables are pinned by
+// Checks the packed lengths and the bucket index, which every lookup relies on
+// to stay in bounds. Record order is checked only for network data
+// (checkBlockerTablesOrder); the embedded tables are pinned by
 // TestBlockerGeneratedTables.
 func newBlockerTables(
 	version int64,
@@ -186,9 +185,9 @@ func newBlockerTables(
 	}, nil
 }
 
-// Checks what the binary searches assume: host tails
-// strictly increase within each bucket, and ip ranges are ordered, with
-// lo <= hi, and pairwise disjoint.
+// Checks what the binary searches assume: host tails strictly increase within
+// each bucket, and ip ranges are ordered, with lo <= hi, and pairwise
+// disjoint.
 func checkBlockerTablesOrder(tables *blockerTables) error {
 	for bucket := 0; bucket < 256; bucket++ {
 		start := int(beN(tables.hostBuckets, bucket*4, 4))

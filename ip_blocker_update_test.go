@@ -60,8 +60,8 @@ func blockerUpdateTestFile(t *testing.T, privateKey ed25519.PrivateKey, version 
 	return signed
 }
 
-// An enabled blocker whose data set, the one it
-// was built with, stands in for the embedded data set.
+// An enabled blocker whose data set, the one it was built with, stands in for
+// the embedded data set.
 func blockerUpdateTestBlocker(t *testing.T, version int64, names []string, r4 [][2]uint32) *dataBlocker {
 	t.Helper()
 	hostData, hostCount, hostBuckets := blockerTestHostTable(blockerTestPepper, names)
@@ -102,8 +102,8 @@ func (self *blockerUpdateTestLogger) snapshot() []string {
 	return slices.Clone(self.messages)
 }
 
-// An updater that is not running, on a fixed
-// clock with no jitter, trusting publicKey.
+// An updater that is not running, on a fixed clock with no jitter, trusting
+// publicKey.
 func blockerUpdateTestUpdater(t *testing.T, blocker *dataBlocker, publicKey ed25519.PublicKey, fetch BlockerUpdateFetchFunction) (*BlockerUpdater, *blockerUpdateTestLogger) {
 	t.Helper()
 	log := &blockerUpdateTestLogger{Logger: NewNoopLogger()}
