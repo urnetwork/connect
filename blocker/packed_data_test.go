@@ -57,7 +57,7 @@ func TestEmitPackedDataUsesSingleStringLiterals(t *testing.T) {
 				pepper, ranges, ranges6 = nil, nil, nil
 				want4, want6 = "", ""
 			}
-			source := emit("standard", string(pepper), keys, ranges, ranges6, nil)
+			source := emit("standard", 1764300000, string(pepper), keys, ranges, ranges6, nil)
 			checkPackedStringConstants(t, source, map[string]string{
 				"blockerPepper":             string(pepper),
 				"blockerBlockedHostData":    string(wantHosts),
@@ -143,8 +143,14 @@ func checkPackedStringConstants(t *testing.T, source []byte, want map[string]str
 	if t.Failed() {
 		return
 	}
+	// the generated init assigns the version variable that connect's
+	// ip_blocker.go declares
+	stub, err := parser.ParseFile(fset, "ip_blocker_stub.go", "package connect\n\nvar blockerEmbeddedVersion int64\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	config := types.Config{}
-	pkg, err := config.Check("fixture", fset, []*ast.File{file}, nil)
+	pkg, err := config.Check("fixture", fset, []*ast.File{file, stub}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

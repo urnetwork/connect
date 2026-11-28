@@ -41,3 +41,123 @@ This retains every fingerprint bit, all feeds and the original size limit.
 For that aggregate it uses 918,210 embedded bytes including the pepper.
 Lookup searches only within the selected bucket and allocates no heap memory
 on the ASCII path.
+
+# Network updates
+
+The owner decided on 2026-11-28 that the blocker's lists update from the
+network as signed files (connect issue 80, "update new lists from the
+network"). Each nightly publishes the list it generated, signed. Apps with
+the blocker on check about once a day, verify the file against a key built
+into connect, and swap it in. The built-in list stays the fallback.
+
+## The file
+
+`ip_blocker_update.go` defines format v1:
+
+- the magic `URBLKUP1`;
+- the version, which is the generation time in unix seconds;
+- the 32-byte pepper;
+- the three record counts;
+- the packed tables, byte for byte as in `ip_blocker_block.go`;
+- an Ed25519 signature over every byte before it.
+
+The generator writes both outputs from one data set: `ip_blocker_block.go`
+and, with `-update-out`, the unsigned payload. For the same inputs, pepper
+and version (`-pepper-hex`, `-version-unix`), both outputs are byte for byte
+the same. The generated file sets `blockerEmbeddedVersion` from its `init`.
+A data file from before versions leaves it at 0, which orders below every
+update.
+
+## Publishing
+
+The nightly regenerates the lists and writes the payload in the same step
+(`CONNECT_IP_UPDATE`). `build/all/blocker-update-sign.zsh` then signs it
+with `go run ./blocker/sign`. The run attaches the signed file to the
+nightly's GitHub release as `urnetwork-blocker-update.bin`.
+
+Apps never fetch from GitHub. The api serves the file at
+`GET /blocker/update`. Each api process downloads the latest release's copy
+on a timer and keeps the newest copy that verifies under the compiled key.
+It serves that copy with a `304` for a caller that already holds that
+version or a newer one.
+
+The channel is the api because apps already reach it through the same
+transport as every api call. That transport includes the fallbacks that keep
+it reachable in censored networks: DoH, extenders and the other client
+strategy routes. An extender forwards only to the platform's own hosts, so a
+GitHub URL would get none of those routes. GitHub is also blocked or
+throttled in some of the countries that need them, and fetching from it
+would show each user's address to a third party. GitHub stays the build's
+origin, which the servers read. The nightly needs no new credential or write
+access to production.
+
+## Missing key
+
+Without a private key file on the build host, the sign step prints one line
+saying so and exits 0. The release goes on without the asset. Publishing is
+best effort throughout: a missing payload, a failed signature or a failed
+upload is a warning and never fails the release. Apps keep the list they
+have.
+
+## The client
+
+The logic is in connect (`BlockerUpdater`), and the sdk wires it into each
+app device (`DeviceLocal`). The app UI does not change.
+
+- The updater follows the blocker's own enabled state. While the blocker is
+  off it fetches and reads nothing, and the blocker holds only its built-in
+  list. Each flavor keeps its current blocker behaviour.
+- While the blocker is on, it checks about once a day: every 24 h plus up to
+  4 h of jitter. The next check time is kept in the app's storage directory,
+  so a restart adds no check. A device with no check scheduled checks within
+  15 minutes. A failed check retries after 1 h, doubling to a day.
+- It fetches through the device's api transport with no credential.
+- It refuses a file over 2 MiB. It verifies the signature against the
+  compiled key and refuses any version not newer than the one it holds or
+  embeds, so there is no rollback. It also refuses a version more than 48 h
+  past the device clock.
+- It writes the verified file to the storage directory (`blocker_update.bin`)
+  through a temporary file and a rename. Only then does it swap the data set
+  in, atomically for every lookup.
+- On any error it keeps the current data set. A `404` (nothing published) or
+  a `304` (nothing newer) is a quiet, completed check.
+- At the next enable it applies the cached file if that verifies and is
+  newer than the built-in list. A cached file that does not verify, is over
+  the size cap, or is older than the built-in list is removed, and the
+  built-in list stays.
+- Hosted devices, which embed many devices in one process, get no updater.
+  They keep the built-in list of their release.
+
+## Signing key
+
+The production key does not exist yet, so `blockerUpdatePublicKeyHex` is
+empty. With no key, `DefaultBlockerUpdateSettings` trusts nothing and
+`NewBlockerUpdater` returns nil. No app fetches or reads anything, and the
+api route answers `404`. The code stays inert until the key is committed.
+Tests use keys made from fixed test seeds or in temporary directories.
+
+The owner makes the key pair once, on the build host, from its connect
+checkout:
+
+    go run ./blocker/sign -generate-key ~/.blocker-update-signing-key.pem
+
+This writes the private key with mode 600 and never replaces an existing
+key. It prints only the public key line.
+
+`openssl genpkey -algorithm ed25519` from OpenSSL 3 makes the same PKCS#8
+key. The macOS system `openssl` is LibreSSL, which cannot. Then
+`go run ./blocker/sign -public-key -key <file>` prints the line.
+
+The private key stays in that file, which the sign step reads; set
+`BLOCKER_UPDATE_SIGNING_KEY_FILE` to use another path. It never goes in the
+vault, which ships to services, and it is never printed or committed. The
+public half is safe to publish. Commit it as the one line
+`const blockerUpdatePublicKeyHex = "<64 hex characters>"` in
+`ip_blocker_update.go`. With a key compiled in, the sign step refuses any
+other signing key.
+
+## Privacy
+
+Every device downloads the same whole file. A check names no host and no
+account, so the server learns nothing about what a device looks up. Lookups
+stay on the device, against the local tables.

@@ -321,8 +321,8 @@ func TestEmitDeterministicAndOpaque(t *testing.T) {
 	ranges6 := []ip6range{{netip.MustParseAddr("2001:db8::"), netip.MustParseAddr("2001:db8::ff")}}
 	results := []parsed{{f: feeds[0]}, {f: feeds[1]}}
 
-	out1 := emit("standard", pepper, keys, ranges, ranges6, results)
-	out2 := emit("standard", pepper, keys, ranges, ranges6, results)
+	out1 := emit("standard", 1764300000, pepper, keys, ranges, ranges6, results)
+	out2 := emit("standard", 1764300000, pepper, keys, ranges, ranges6, results)
 	if string(out1) != string(out2) {
 		t.Fatalf("emit is not deterministic")
 	}
@@ -370,12 +370,12 @@ func TestEmitInputProvenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	unavailable := feed{name: "a-unavailable", url: "https://feeds.example/a", credit: "unavailable credit"}
-	out1 := string(emit("standard", pepper, nil, nil, nil, []parsed{
+	out1 := string(emit("standard", 1764300000, pepper, nil, nil, nil, []parsed{
 		success,
 		skipped,
 		{f: unavailable, err: fmt.Errorf("volatile failure one")},
 	}))
-	out2 := string(emit("standard", pepper, nil, nil, nil, []parsed{
+	out2 := string(emit("standard", 1764300000, pepper, nil, nil, nil, []parsed{
 		success,
 		skipped,
 		{f: unavailable, err: fmt.Errorf("different volatile failure")},
@@ -456,7 +456,7 @@ func TestGeneratedHeaderMatchesHostRecordWidth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	emitted := string(emit("standard", pepper, []uint64{0x010203040506}, nil, nil, []parsed{{f: feeds[0], disposition: feedDispositionAcceptedBlock}}))
+	emitted := string(emit("standard", 1764300000, pepper, []uint64{0x010203040506}, nil, nil, []parsed{{f: feeds[0], disposition: feedDispositionAcceptedBlock}}))
 	generatedBytes, err := os.ReadFile(filepath.Join("..", "ip_blocker_block.go"))
 	if err != nil {
 		t.Fatal(err)
