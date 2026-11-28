@@ -152,6 +152,8 @@ tags:
       - discovery and status: `/hello`, `/status`, `/clock`, `/my-ip-info`,
         `/robots.txt` and the policy redirects (`/privacy.txt`, `/terms.txt`,
         `/vdp.txt`)
+      - the ad and tracker blocker's signed list (`/blocker/update`), which
+        an app with the blocker on downloads whole about once a day
       - lag.dev (`/lag`): a guest session, the extenders it can measure and
         the tickets of a track
       - client public keys (`/key`) and client log upload (`/log`)
@@ -334,6 +336,64 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkHealthResult"
+
+  /blocker/update:
+    get:
+      x-status: planned
+      tags: [Other]
+      summary: The blocker's signed list
+      description: |
+        The newest data set of the ad and tracker blocker, as one signed
+        file (connect `ip_blocker_update.go`, format v1): the packed tables
+        of the built-in list, their pepper, a version (the generation time,
+        unix seconds) and an Ed25519 signature over all of it. Each nightly
+        release publishes the list it generated; every API process keeps
+        the newest copy that verifies under the key compiled into connect
+        and serves it as is.
+
+        An app checks about once a day, and only while its blocker is on.
+        It verifies the file against the same compiled key, refuses any
+        version not newer than the one it holds, and otherwise keeps its
+        current list. Every device downloads the same whole file, so a check
+        names no host and nothing about what the device looks up.
+
+        No auth. `version` is the version the caller holds: a copy that is
+        not newer answers `304`. `404` while no signed list is published,
+        which is the state until the production signing key exists. The
+        answer is cacheable for five minutes, and its strong `ETag` is the
+        quoted hex sha256 of the body.
+      operationId: blockerUpdate
+      security: []
+      parameters:
+        - name: version
+          in: query
+          required: false
+          description: The version of the list the caller holds, unix seconds.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+      responses:
+        "200":
+          description: The signed list
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: |
+            The copy is not newer than `version`, or the one named by
+            `If-None-Match` is still current
+        "404":
+          description: No signed list is published
 
   /stats/last-90:
     get:
