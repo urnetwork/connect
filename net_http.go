@@ -348,6 +348,15 @@ type ClientStrategySettings struct {
 	// environments, e.g. presenting a forwarded-for address to a local server.
 	ExtraHeaders http.Header
 
+	// EchConfigStore, when set, is the space's ECH state (net_ech.go, ECH.md):
+	// the normal and resilient dialers dial its edge names with ECH while it
+	// holds a config list and ECH does not count as blocked on the network,
+	// and never present those names in the clear then. Verified responses from
+	// its edge names update its list. Nil, the default, and a store holding no
+	// list dial exactly as without it. The store is the owner's, shared by
+	// every strategy built from these settings.
+	EchConfigStore *EchConfigStore
+
 	ConnectSettings
 }
 
@@ -447,6 +456,8 @@ func newNormalDialTlsContext(
 	tlsConfig := newClientTlsConfig(settings.TlsConfig, nextProtos)
 	// the Chrome hello, or Go's (net_tls_hello.go)
 	tlsHandshaker := newClientTlsHandshaker(settings.TlsClientHelloFingerprint, tlsConfig)
+	// an edge name is dialed with ECH while the store plans it (net_ech.go)
+	echConfigStore := settings.EchConfigStore
 	// Every dial takes the explicit path below, including the mobile shape
 	// (no proxy, no injected dial context) that used to shortcut to a raw
 	// tls.Dialer here. That shortcut bypassed ConnectSettings.DialContext, so
@@ -461,44 +472,58 @@ func newNormalDialTlsContext(
 	// ones.
 
 	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
-		// the handshake half of the dial. It does NOT close the connection it
-		// was handed on its own error paths -- dialControlTlsWithFamilyFallback
-		// owns that connection, because it has to read the family off it before
-		// it goes away.
-		handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
-			netDialer := settings.NetDialer()
-			if netDialer.Timeout != 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, netDialer.Timeout)
-				defer cancel()
-			}
-			if !netDialer.Deadline.IsZero() {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithDeadline(ctx, netDialer.Deadline)
-				defer cancel()
-			}
+		// one dial, offering echConfigList when it is set
+		dial := func(ctx context.Context, echConfigList []byte, handshakeStarted *atomic.Bool) (net.Conn, error) {
+			// the handshake half of the dial. It does NOT close the connection
+			// it was handed on its own error paths --
+			// dialControlTlsWithFamilyFallback owns that connection, because it
+			// has to read the family off it before it goes away.
+			handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+				netDialer := settings.NetDialer()
+				if netDialer.Timeout != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, netDialer.Timeout)
+					defer cancel()
+				}
+				if !netDialer.Deadline.IsZero() {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, netDialer.Deadline)
+					defer cancel()
+				}
 
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
+				host, _, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
 
-			config := tlsConfig.Clone()
-			if config.ServerName == "" {
-				config.ServerName = host
+				config := tlsConfig.Clone()
+				if config.ServerName == "" {
+					config.ServerName = host
+				}
+				ownedConn, err := ownClientHttpPoolConn(ctx, conn)
+				if err != nil {
+					return nil, err
+				}
+				tlsCtx, tlsCancel := context.WithTimeout(ctx, settings.TlsTimeout)
+				defer tlsCancel()
+				if echConfigList != nil {
+					handshakeStarted.Store(true)
+					return echClientHandshake(tlsCtx, ownedConn, config, echConfigList)
+				}
+				return tlsHandshaker.handshake(tlsCtx, ownedConn, config)
 			}
-			ownedConn, err := ownClientHttpPoolConn(ctx, conn)
-			if err != nil {
-				return nil, err
-			}
-			tlsCtx, tlsCancel := context.WithTimeout(ctx, settings.TlsTimeout)
-			defer tlsCancel()
-			return tlsHandshaker.handshake(tlsCtx, ownedConn, config)
+			// DialContext preserves injected userspace networks in tests and
+			// proxy routing in production before wrapping the resulting
+			// connection in TLS.
+			return dialControlTlsWithFamilyFallback(
+				ctx, &settings.ConnectSettings, network, addr, settings.DialContext, handshake)
 		}
-		// DialContext preserves injected userspace networks in tests and proxy
-		// routing in production before wrapping the resulting connection in TLS.
-		return dialControlTlsWithFamilyFallback(
-			ctx, &settings.ConnectSettings, network, addr, settings.DialContext, handshake)
+		serverName := tlsConfig.ServerName
+		if serverName == "" {
+			// an unsplittable address fails in the handshake, as before
+			serverName, _, _ = net.SplitHostPort(addr)
+		}
+		return echConfigStore.dialTls(ctx, serverName, dial)
 	}
 }
 
@@ -550,8 +575,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				createTime:         time.Now(),
 				minimumWeight:      0.25,
 				priority:           50,
-				dialTlsContext:     newResilientDialTlsContext(&settings.ConnectSettings, true, true, false, clientWebSocketNextProtos),
-				httpDialTlsContext: newResilientDialTlsContext(&settings.ConnectSettings, true, true, false, clientHttpNextProtos),
+				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, true, false, clientWebSocketNextProtos),
+				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, true, false, clientHttpNextProtos),
 				settings:           settings,
 			}
 			// fragment
@@ -561,8 +586,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				createTime:         time.Now(),
 				minimumWeight:      0.25,
 				priority:           0,
-				dialTlsContext:     newResilientDialTlsContext(&settings.ConnectSettings, true, false, false, clientWebSocketNextProtos),
-				httpDialTlsContext: newResilientDialTlsContext(&settings.ConnectSettings, true, false, false, clientHttpNextProtos),
+				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, false, clientWebSocketNextProtos),
+				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, false, clientHttpNextProtos),
 				settings:           settings,
 			}
 			// reorder
@@ -571,8 +596,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				createTime:         time.Now(),
 				minimumWeight:      0.25,
 				priority:           50,
-				dialTlsContext:     newResilientDialTlsContext(&settings.ConnectSettings, false, true, false, clientWebSocketNextProtos),
-				httpDialTlsContext: newResilientDialTlsContext(&settings.ConnectSettings, false, true, false, clientHttpNextProtos),
+				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, false, true, false, clientWebSocketNextProtos),
+				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, false, true, false, clientHttpNextProtos),
 				settings:           settings,
 			}
 			// fragment+segment: the combined mode (tls-record AND tcp-segment
@@ -588,8 +613,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				createTime:         time.Now(),
 				minimumWeight:      0.25,
 				priority:           50,
-				dialTlsContext:     newResilientDialTlsContext(&settings.ConnectSettings, true, false, true, clientWebSocketNextProtos),
-				httpDialTlsContext: newResilientDialTlsContext(&settings.ConnectSettings, true, false, true, clientHttpNextProtos),
+				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, true, clientWebSocketNextProtos),
+				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, true, clientHttpNextProtos),
 				settings:           settings,
 			}
 
@@ -2417,6 +2442,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
+		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
@@ -2610,6 +2636,7 @@ func (self *ClientStrategy) httpSerial(
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		contractDial.disarm()
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
+		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		authProgress.responseHeaders(response, err)
 		if self.log.V(2).Enabled() {
@@ -2648,6 +2675,7 @@ func (self *ClientStrategy) httpSerial(
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		contractDial.disarm()
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
+		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
