@@ -3820,6 +3820,14 @@ func (self *PlatformTransport) runH3(
 				return nil, err
 			}
 			tlsConfig.ServerName = serverName
+			// the platform name travels encrypted while the strategy's ECH
+			// store plans it (net_ech.go); the dial's outcome keeps the edge's
+			// retry configs
+			var echConfigStore *EchConfigStore
+			if self.clientStrategy != nil {
+				echConfigStore = self.clientStrategy.EchConfigStore()
+			}
+			tlsConfig, observeEch := echConfigStore.quicTlsConfig(tlsConfig)
 
 			// the candidate addresses in dial order, and how each socket is
 			// wrapped for the mode. A pending family requires a confirmed
@@ -3852,6 +3860,7 @@ func (self *PlatformTransport) runH3(
 					return self.dialH3(dialCtx, ptMode, serverName, udpAddr, wrapPacketConn, tlsConfig, quicConfig, slowMultiple, true)
 				})
 			}
+			observeEch(err)
 			if err != nil {
 				return nil, err
 			}
