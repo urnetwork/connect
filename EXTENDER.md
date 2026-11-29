@@ -1244,11 +1244,24 @@ deliver alike the choice follows the owner's ratio exactly. The weights of one
 selection are normalized to the largest among the extender dialers weighed,
 so the best placed extender keeps its weight against the direct, resilient,
 alt and VLESS dialers of the same selection and no extender gains on them;
-the path weight decides between extenders. The directory's
-draw of new candidates (E2, DESIGNNOTES4.md §4) is unchanged and stays
-deterministic: the hinted continent, then measured latency. A dialer drawn this
-round is dialed in that order, and the path weight orders it from the next
-round on, with every other extender dialer the strategy holds.
+the path weight decides between extenders.
+
+The draw (owner, 2026-11-29: "Within each class"). The directory's draw of new
+candidates (E2, DESIGNNOTES4.md §4) orders each class by the path weight in
+the hinted continent's place. The classes still lead as they did: the tiers
+(current, then the retained expired identities, then the limited of each),
+the gated preference's classes, and verified before unverified, with an
+expired identity's recency first in its tier. Inside a class the greater path
+weight comes first, and the extenders it places alike -- those of one country,
+at that country's point -- are ordered as the continent's tier ordered them:
+measured before unmeasured, then by latency, then by fewest failures and the
+latest success. The order stays deterministic, so a dialer drawn this round is
+dialed in the draw's order, and from the next round on the strategy's weighted
+selection orders it with every other extender dialer it holds. While the path
+weight carries no direction -- no point for the client or the platform, or the
+client at the platform -- the draw is the hinted continent's, as before. The
+probe pass's order (what to measure first) and the active records' preference
+for the hinted continent (E6) are not the draw and are unchanged.
 
 The points. The platform's is the operator's hint (`GET
 /network/extender-hint`, `platform_coordinates`): the location of the api host
