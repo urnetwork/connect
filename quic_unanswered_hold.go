@@ -300,6 +300,25 @@ func (self *quicUnansweredHold) waitState(paths []quicPath) (admissible bool, un
 	return false, untilProbe, changed
 }
 
+// Whether no carrier can start on any of `paths` and none is out: each is held,
+// with no probe out and none due; with the channel that closes on the hold's
+// next change, taken with the read. No paths are never idle.
+func (self *quicUnansweredHold) idleState(paths []quicPath) (idle bool, changed chan struct{}) {
+	if self == nil || len(paths) == 0 {
+		return false, nil
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	changed = self.monitor.NotifyChannel()
+	for _, path := range paths {
+		state := self.paths[path]
+		if state == nil || !state.held || state.probing || self.probeDueWithLock(state) {
+			return false, changed
+		}
+	}
+	return true, changed
+}
+
 // For a dial whose every candidate the hold refused: whether to dial again at
 // once, because the hold changed since the first refusal or a refused path's
 // probe is due, and otherwise how long until a refused path's probe (zero when
@@ -575,9 +594,11 @@ func (self *PlatformTransport) waitQuicHoldModes(ctx context.Context, modes []Tr
 }
 
 // For an Auto h3 mode group that holds its optional lease: a channel that
-// closes once the strategy's QUIC hold refuses every path of every mode, when
-// the group stops as for a hold and yields its lease. It is watched from a
-// goroutine that ends with ctx. Nil when the hold does not apply.
+// closes once the strategy's QUIC hold leaves the group idle, every path of
+// every mode held with no probe out and none due, when the group stops as for
+// a hold and yields its lease. A probe out keeps the lease until it reports,
+// which is a change. It is watched from a goroutine that ends with ctx. Nil
+// when the hold does not apply.
 func (self *PlatformTransport) quicHeldModes(ctx context.Context, modes []TransportMode) <-chan struct{} {
 	hold := self.clientStrategy.quicHold()
 	if hold == nil {
@@ -590,10 +611,8 @@ func (self *PlatformTransport) quicHeldModes(ctx context.Context, modes []Transp
 	held := make(chan struct{})
 	go HandleError(func() {
 		for {
-			// a probe out keeps the lease: its path is held only once it
-			// reports, which is a change
-			admissible, _, changed := hold.waitState(paths)
-			if !admissible {
+			idle, changed := hold.idleState(paths)
+			if idle {
 				close(held)
 				return
 			}

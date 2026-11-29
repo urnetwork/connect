@@ -329,6 +329,53 @@ func TestQuicUnansweredHoldRefusalWaitMissesNoChange(t *testing.T) {
 	}
 }
 
+// A group of paths is idle, and an Auto h3 group gives its lease back, only
+// while every path is held with no probe out and none due: a probe out on one
+// path keeps the lease while another path's probe reports.
+func TestQuicUnansweredHoldIdleOnlyWithNoCarrierToStartOrOut(t *testing.T) {
+	hold, clock, _ := newTestingQuicUnansweredHold(1, time.Minute, time.Hour)
+	dns53 := quicPath{ipFamily: 4, port: 53, dns: true}
+	dns4053 := quicPath{ipFamily: 4, port: 4053, dns: true}
+	paths := []quicPath{dns53, dns4053}
+	admitAndReport(t, hold, dns53, quicHandshakeUnanswered)
+	if idle, _ := hold.idleState(paths); idle {
+		t.Fatal("idle with a path not held")
+	}
+	admitAndReport(t, hold, dns4053, quicHandshakeUnanswered)
+	if idle, _ := hold.idleState(paths); !idle {
+		t.Fatal("not idle with every path held")
+	}
+
+	// both probes due: not idle; both out: not idle; one reports, the other
+	// still out: not idle
+	clock.Advance(time.Minute)
+	if idle, _ := hold.idleState(paths); idle {
+		t.Fatal("idle with probes due")
+	}
+	probe53, _ := hold.admit(dns53, nil)
+	probe4053, _ := hold.admit(dns4053, nil)
+	if idle, _ := hold.idleState(paths); idle {
+		t.Fatal("idle with probes out")
+	}
+	_, changed := hold.idleState(paths)
+	probe53.report(quicHandshakeUnanswered)
+	select {
+	case <-changed:
+	default:
+		t.Fatal("a probe's report was no change")
+	}
+	if idle, _ := hold.idleState(paths); idle {
+		t.Fatal("idle with a probe still out")
+	}
+	probe4053.report(quicHandshakeUnanswered)
+	if idle, _ := hold.idleState(paths); !idle {
+		t.Fatal("not idle once every probe reported unanswered")
+	}
+	if idle, changed := hold.idleState(nil); idle || changed != nil {
+		t.Fatal("no paths were idle")
+	}
+}
+
 // Unanswered is packets sent, a probe timeout passed and nothing heard;
 // anything heard is an answer; a send the routing refused, which fails before
 // any probe timeout, or an attempt with no packet stats, says nothing.
