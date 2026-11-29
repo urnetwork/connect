@@ -1222,6 +1222,70 @@ identity key it had, which stays registered to the network that first activated
 it: under another network's account its activations are refused until the key
 is replaced (C2c).
 
+E8. Path weight (owner, 2026-11-29: "bias towards extenders that are on a
+linear path from the user to the platform ... the extender hop should ideally
+be on the path the user would already take to the network operator"). Each
+extender gets
+
+    weight = d(client, platform) / (d(client, extender) + d(extender, platform))
+
+with d the great-circle distance (`net_extender_path_weight.go`). It is 1 for
+an extender on the path -- beside the client, at the platform, or between
+them -- and falls toward 0 for a detour; by the triangle inequality it never
+exceeds 1. It is a weight in the strategy's weighted selection of its dialers,
+the one already in force: `parallelEval` orders every dialer with
+`WeightedShuffle` over `dialerWeightsSnapshot`, whose weight is what the dialer
+has delivered on this network (the minimum weight times the delivery score,
+or the success ratio without scores). The path weight multiplies that weight
+rather than replacing it. The two are independent reasons -- where an extender
+lies, and whether it works here -- so a working extender on the path leads, a
+failing one stays near its floor wherever it lies, and between extenders that
+deliver alike the choice follows the owner's ratio exactly. The weights of one
+selection are normalized to the largest among the extender dialers weighed,
+so the best placed extender keeps its weight against the direct, resilient,
+alt and VLESS dialers of the same selection and no extender gains on them;
+the path weight decides between extenders. The directory's
+draw of new candidates (E2, DESIGNNOTES4.md §4) is unchanged and stays
+deterministic: the hinted continent, then measured latency. A dialer drawn this
+round is dialed in that order, and the path weight orders it from the next
+round on, with every other extender dialer the strategy holds.
+
+The points. The platform's is the operator's hint (`GET
+/network/extender-hint`, `platform_coordinates`): the location of the api host
+that answers, which is where the platform is. The directory stores it, in an
+envelope section of its own (`platform_hint`), since it is the operator's
+location and not the client's. The client's is the operator's hint as well
+(`coordinates`, where GeoLite2 places the caller's own address; the hint is
+read directly, never through an extender), placed with the precedence of the
+spoof country (A10): the hint while it is current, else the network country
+the host reports, else the hint's last answer within `CountryHintMaxAge`. The
+hint's coordinates pair with its country and are kept in memory only, since
+the store keeps the country and nothing finer (E1); a restart, a hint without
+coordinates and a country the host reports place the client at its country's
+point. An extender's is its signed record's country, at that country's point
+(`extenderCountryPoints`: the capital, Tel Aviv for Israel and Ramallah for
+Palestine), because the record places it no finer. An extender in the client's
+own country is placed with the client: at the resolution of a country it is on
+the path, which leaves that country first.
+
+The fallbacks. No point for the client or the platform -- no hint yet, an
+operator that predates the fields, a reset -- is no bias: every weight is 1.
+An extender with no point -- an unverified address, a record without a country,
+a country with no point (Antarctica and the uninhabited territories) -- weighs
+the mean of the known weights it is weighed with, the neutral value: it keeps
+the pool's expected weight as it was, where 1 would prefer the unknown
+extender over every known detour and 0 would bury it behind them all; with no
+known extender every weight is 1. A two-hop distance of zero puts the client,
+the extender and the platform at one place, which is on the path, 1. Every
+known weight zero -- the client at the platform, every extender away from it --
+leaves no direction to prefer, and every weight is 1.
+
+There is no setting: the weight is on by default, and inert, every weight 1,
+until the operator's hint carries the platform. A record that carries the
+extender's own coordinates would place an extender finer than its country, at
+a few bytes in every record, which the dns sets of a country with tight answer
+limits pay for (C5, China's set): not done.
+
 ### F. SDK surface and network space
 
 F1. Network space values gain `ExtenderDnsName` (default `extender.<host>`
