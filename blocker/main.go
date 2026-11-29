@@ -23,7 +23,7 @@
 // Each data set carries a version, its generation time in unix seconds, which
 // orders it against network updates (ip_blocker_update.go). With -update-out
 // the run also writes the same data set as the unsigned payload of a network
-// update file; the nightly's publish step signs and publishes it (README.md,
+// update file; the block-list release signs and publishes it (README.md,
 // "Network updates"). For the same inputs, pepper and version, both outputs
 // are byte for byte the same.
 //
