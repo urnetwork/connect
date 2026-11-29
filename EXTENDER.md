@@ -1260,9 +1260,10 @@ read directly, never through an extender), placed with the precedence of the
 spoof country (A10): the hint while it is current, else the network country
 the host reports, else the hint's last answer within `CountryHintMaxAge`. The
 hint's coordinates pair with its country and are kept in memory only, since
-the store keeps the country and nothing finer (E1); a restart, a hint without
-coordinates and a country the host reports place the client at its country's
-point. An extender's is its signed record's country, at that country's point
+the store keeps the country and nothing finer (E1). A host's country that is
+the hint's takes the hint's coordinates while they last; a restart, a hint
+without coordinates and a host's country of its own place the client at its
+country's point. An extender's is its signed record's country, at that country's point
 (`extenderCountryPoints`: the capital, Tel Aviv for Israel and Ramallah for
 Palestine), because the record places it no finer. An extender in the client's
 own country is placed with the client: at the resolution of a country it is on

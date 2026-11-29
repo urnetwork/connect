@@ -28,9 +28,10 @@ import (
 //     it is current, else the network country the host reports, else the
 //     hint's last answer within CountryHintMaxAge. The hint's coordinates pair
 //     with its country and live in memory only, as the store keeps the country
-//     and nothing finer; where there are none -- a restart, an operator that
-//     predates them, a country the host reports -- the country stands in at its
-//     point (extenderCountryPoints).
+//     and nothing finer; a host's country that is the hint's takes them while
+//     they last. Where there are none -- a restart, an operator that predates
+//     them, a host's country of its own -- the country stands in at its point
+//     (extenderCountryPoints).
 //   - An extender: its signed record's country, at that country's point, since
 //     the record places it no finer. An extender in this client's own country
 //     is placed with the client: the client's own path leaves that country
