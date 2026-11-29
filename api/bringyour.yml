@@ -2301,7 +2301,10 @@ paths:
         records use -- so a client can order the records it holds by "on my
         continent" before it has measured anything -- and the country of
         that address, whose spoof list the client fronts its extender dials
-        with when the country has one (connect/EXTENDER.md A10).
+        with when the country has one (connect/EXTENDER.md A10). With them,
+        the two points of the extender path weight (connect/EXTENDER.md E8):
+        where the operator places that address, and where the operator's
+        platform is.
 
         No credential. The answer is derived from the address this request
         arrived from, which the operator sees on every request anyway, and a
@@ -26220,6 +26223,19 @@ components:
             alpha-2 code like every location the api returns. Empty when the
             operator cannot place the caller.
           type: string
+        coordinates:
+          description: |
+            Where GeoLite2 places the caller's address, to 0.01 degree; the
+            point the extender path weight measures from (connect/EXTENDER.md
+            E8). Omitted when the operator places the address at no point.
+          $ref: "#/components/schemas/LocationCoordinates"
+        platform_coordinates:
+          description: |
+            Where the operator's platform is: the configured location of the
+            api host answering, to 0.01 degree; the point the extender path
+            weight measures to (connect/EXTENDER.md E8). Omitted when the host
+            has none.
+          $ref: "#/components/schemas/LocationCoordinates"
 
     ExtenderLatencyAttestation:
       type: object

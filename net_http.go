@@ -1323,9 +1323,11 @@ func (self *ClientStrategy) dialerWeightsUnlimited(webSocketOnly bool) (map[*cli
 }
 
 // Captures membership and generation in one locked scope. The directory's
-// temporary limits are still read outside the strategy lock.
+// temporary limits and path weights are still read outside the strategy lock.
 func (self *ClientStrategy) dialerWeightsSnapshot(webSocketOnly bool) (map[*clientDialer]float32, time.Time, uint64) {
 	var networkId string
+	// the address of each extender dialer weighed, which reads its path weight
+	extenderDialerIps := map[*clientDialer]netip.Addr{}
 	weights, generation := func() (map[*clientDialer]float32, uint64) {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -1347,11 +1349,15 @@ func (self *ClientStrategy) dialerWeightsSnapshot(webSocketOnly bool) (map[*clie
 					w = dialer.Weight()
 				}
 				weights[dialer] = w
+				if dialer.extenderConfig != nil {
+					extenderDialerIps[dialer] = dialer.extenderConfig.Ip
+				}
 			}
 		} else {
 			for dialer, _ := range self.dialers {
 				if dialer.IsExtender() {
 					weights[dialer] = 1.0
+					extenderDialerIps[dialer] = dialer.extenderConfig.Ip
 				}
 			}
 		}
@@ -1381,6 +1387,36 @@ func (self *ClientStrategy) dialerWeightsSnapshot(webSocketOnly bool) (map[*clie
 			delete(weights, dialer)
 			if limitedUntil.IsZero() || dialerLimitedUntil.Before(limitedUntil) {
 				limitedUntil = dialerLimitedUntil
+			}
+		}
+	}
+
+	// The path weight (EXTENDER.md E8): each extender dialer's weight times
+	// how close its extender lies to this client's own path to the platform.
+	// It multiplies rather than replaces, because the weight above is what the
+	// dialer has delivered here and the path weight is where it lies, two
+	// independent reasons: a dialer that delivers and lies on the path leads,
+	// one that fails stays near its floor wherever it lies, and between
+	// dialers that deliver alike the choice follows the owner's ratio. The
+	// directory normalizes over the extenders weighed here, so the best placed
+	// keeps its weight against the other dialers and no extender gains on
+	// them; with no point for this client or the platform every factor is 1.
+	// The directory is an external object, read with no lock held.
+	if directory := self.settings.ExtenderDirectory; directory != nil {
+		ips := []netip.Addr{}
+		for dialer, ip := range extenderDialerIps {
+			if _, ok := weights[dialer]; ok {
+				ips = append(ips, ip)
+			}
+		}
+		if 0 < len(ips) {
+			pathWeights := directory.PathWeights(ips)
+			for dialer, ip := range extenderDialerIps {
+				if _, ok := weights[dialer]; ok {
+					if pathWeight, ok := pathWeights[ip.Unmap()]; ok {
+						weights[dialer] *= pathWeight
+					}
+				}
 			}
 		}
 	}
