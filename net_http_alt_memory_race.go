@@ -49,6 +49,17 @@ func raceAltQuicDialProgressive(
 	attempts := &quicDialRaceAttempts{schedule: schedule}
 	launched, pending := 0, 0
 	launch := func() error {
+		if schedule.quicRefuses(candidates[launched]) {
+			// the QUIC hold refuses its path: the candidate fails at once,
+			// with no claim, and ends no attempt out
+			_, index := attempts.launch(ctx)
+			launched++
+			pending++
+			go func() {
+				results <- result{index: index, err: errQuicHeld}
+			}()
+			return nil
+		}
 		claim, err := policy.acquire(ctx)
 		if err != nil {
 			return err
@@ -118,7 +129,7 @@ func raceAltQuicDialProgressive(
 			}
 			completed.attempt.close()
 			completed.claim.Release()
-			if firstErr == nil && !errors.Is(completed.err, context.Canceled) {
+			if !errors.Is(completed.err, context.Canceled) && quicRaceErrorReplaces(firstErr, completed.err) {
 				firstErr = completed.err
 			}
 			if launched < len(candidates) {
