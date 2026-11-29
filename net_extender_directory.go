@@ -93,6 +93,10 @@ const ExtenderDirectoryStoreVersion = 1
 // version is skipped alone: the records and addresses beside it still load.
 const extenderDirectoryStoreCountryHintVersion = 1
 
+// Version of the operator's stored platform location, a section of its own
+// in the same way (extenderDirectoryStorePlatformHint).
+const extenderDirectoryStorePlatformHintVersion = 1
+
 // The bounded buffer of one Subscribe consumer (D4). A consumer that falls
 // this far behind is cut off rather than waited on.
 const ExtenderDirectorySubscribeBufferCount = 64
@@ -524,6 +528,14 @@ type ExtenderDirectory struct {
 	countryHint        string
 	countryHintTime    time.Time
 	countryHintCurrent bool
+	// where that answer placed this client's address, nil when it placed it at
+	// no point: it pairs with countryHint and goes stale with it, and it is
+	// never stored, so a start places this client at the stored country's
+	// point until the operator answers again (EXTENDER.md E8)
+	countryHintCoordinates *LocationCoordinates
+	// where the operator's platform is, from its hint, nil until an operator
+	// that says has answered; stored (E8)
+	platformCoordinates *LocationCoordinates
 	// verified identities by hex public key
 	keyHexRecords map[string]*extenderDirectoryRecord
 	// every known address
@@ -1526,26 +1538,58 @@ func (self *ExtenderDirectory) ContinentHint() string {
 // start has it (CountryHintMaxAge). An empty answer is an operator that could
 // not place the client, or one that predates the country: it leaves the last
 // country in place, stale, and does not renew it. Reports whether the country
-// changed.
+// changed. It is SetLocationHint with no coordinates.
 func (self *ExtenderDirectory) SetCountryHint(countryCode string) (changed bool) {
+	return self.SetLocationHint(countryCode, nil, nil)
+}
+
+// Records the operator's whole hint (GetExtenderHint): its country as
+// SetCountryHint describes, the coordinates it placed this client's address
+// at, and where its platform is, which the path weight measures by
+// (EXTENDER.md E8). The coordinates pair with the country: an answer with a
+// country sets them, nil when it has none, so a country never keeps another
+// answer's point; an empty country leaves both as they were. They are never
+// stored. The platform is set whenever the answer has one, with a country or
+// without, and is stored. An invalid point is none. Reports whether the
+// country changed.
+func (self *ExtenderDirectory) SetLocationHint(
+	countryCode string,
+	coordinates *LocationCoordinates,
+	platformCoordinates *LocationCoordinates,
+) (changed bool) {
 	countryCode = NormalizeSpoofCountryCode(countryCode)
+	coordinates = extenderValidCoordinates(coordinates)
+	platformCoordinates = extenderValidCoordinates(platformCoordinates)
 	// the wall clock alone, as the store keeps it: the monotonic clock stops
 	// while the host sleeps, and a journey slept through must count
 	now := self.settings.Now().Round(0)
 
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
+	platformChanged := false
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
 
-	if countryCode == "" {
-		self.countryHintCurrent = false
-		return false
+		if platformCoordinates != nil &&
+			(self.platformCoordinates == nil || *self.platformCoordinates != *platformCoordinates) {
+			self.platformCoordinates = platformCoordinates
+			platformChanged = true
+			self.changedWithLock()
+		}
+		if countryCode == "" {
+			self.countryHintCurrent = false
+			return
+		}
+		changed = self.countryHint != countryCode
+		self.countryHint = countryCode
+		self.countryHintCoordinates = coordinates
+		self.countryHintTime = now
+		self.countryHintCurrent = true
+		// the renewed time is saved whether or not the country changed
+		self.changedWithLock()
+	}()
+	if platformChanged {
+		self.log.Infof("[extender]platform location (operator)\n")
 	}
-	changed = self.countryHint != countryCode
-	self.countryHint = countryCode
-	self.countryHintTime = now
-	self.countryHintCurrent = true
-	// the renewed time is saved whether or not the country changed
-	self.changedWithLock()
 	return changed
 }
 
@@ -3017,7 +3061,8 @@ func (self *ExtenderDirectory) changedWithLock() {
 // and revocations from the feed, the mesh, the dns bootstrap, an activation's
 // sample and a share, every address with its local evidence -- successes,
 // failures, holds, limits, latency samples -- the manual addresses, the
-// continent hint and the operator's last country. `rootKeySet` replaces the
+// continent hint, the operator's last country with its coordinates, and the
+// platform location of its hint (E8). `rootKeySet` replaces the
 // root keys in force, which drops whatever a hello installed; nil or empty is
 // the unconfigured state, which waits for the first hello. The store is
 // written before this returns, so a process that ends right after it starts
@@ -3096,6 +3141,8 @@ func (self *ExtenderDirectory) Reset(rootKeySet *ExtenderRootKeySet) {
 		self.countryHint = ""
 		self.countryHintTime = time.Time{}
 		self.countryHintCurrent = false
+		self.countryHintCoordinates = nil
+		self.platformCoordinates = nil
 		clear(self.eventTimes)
 		self.eventTimes = self.eventTimes[:0]
 		self.eventHead = 0
@@ -3152,6 +3199,18 @@ type extenderDirectoryStoreState struct {
 	// client. Kept raw and decoded on its own, so a section this build cannot
 	// read is dropped alone (extenderDirectoryStoreCountryHint).
 	CountryHint json.RawMessage `json:"country_hint,omitempty"`
+	// Where the operator's platform is, absent until an operator that says
+	// has answered; raw for the same reason (extenderDirectoryStorePlatformHint).
+	PlatformHint json.RawMessage `json:"platform_hint,omitempty"`
+}
+
+// The operator's platform location as the store keeps it (EXTENDER.md E8): the
+// point and nothing else. It is the operator's, not this client's, so it is
+// kept whatever the client's country does, and it has a version of its own for
+// the reason the country's section has one.
+type extenderDirectoryStorePlatformHint struct {
+	Version     int                  `json:"version"`
+	Coordinates *LocationCoordinates `json:"coordinates"`
 }
 
 // The operator's last country as the store keeps it (SpoofCountryCode): the
@@ -3278,6 +3337,16 @@ func (self *ExtenderDirectory) save() {
 				return err
 			}
 			state.CountryHint = countryHintBytes
+		}
+		if self.platformCoordinates != nil {
+			platformHintBytes, err := json.Marshal(&extenderDirectoryStorePlatformHint{
+				Version:     extenderDirectoryStorePlatformHintVersion,
+				Coordinates: self.platformCoordinates,
+			})
+			if err != nil {
+				return err
+			}
+			state.PlatformHint = platformHintBytes
 		}
 		var err error
 		stateBytes, err = json.Marshal(state)
@@ -3448,6 +3517,23 @@ func (self *ExtenderDirectory) load() {
 			countryCode,
 			now.Sub(countryHintTime).Round(time.Minute),
 		)
+	}()
+	// The operator's platform location, a section of its own: one that is
+	// absent, of another version, does not decode or holds no valid point
+	// leaves none, and the rest of the store loads as it would.
+	func() {
+		if len(state.PlatformHint) == 0 {
+			return
+		}
+		storePlatformHint := &extenderDirectoryStorePlatformHint{}
+		if err := json.Unmarshal(state.PlatformHint, storePlatformHint); err != nil {
+			self.log.Infof("[extender]directory platform load err = %s\n", err)
+			return
+		}
+		if storePlatformHint.Version != extenderDirectoryStorePlatformHintVersion {
+			return
+		}
+		self.platformCoordinates = extenderValidCoordinates(storePlatformHint.Coordinates)
 	}()
 	self.pruneKeyRecordsWithLock()
 	// a load is the state the store already holds, so it is not a change to
