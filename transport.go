@@ -2259,10 +2259,25 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 		if !auto {
 			fallback = self.h3BudgetFallback
 		}
+		// on a network whose QUIC handshakes of every mode's every path go
+		// unanswered, an Auto group holds no optional lease either: it waits
+		// for a probe to come due, an answer or a network change, and the lease
+		// stays with the budget, which the tcp and extender carriers dial with
+		// (quic_unanswered_hold.go)
+		quicYields := auto && reservation != nil
 		for self.ctx.Err() == nil {
 			// a held transport neither dials nor holds an optional lease
 			if !self.waitDialAdmission(self.ctx) {
 				return
+			}
+			if quicYields {
+				switch self.waitQuicHoldModes(self.ctx, modes) {
+				case dialWaitClosed:
+					return
+				case dialWaitHeld, dialWaitKicked:
+					// admission runs again
+					continue
+				}
 			}
 			if reservation != nil && fallback != nil {
 				admitted, parked := fallback.acquire(self.ctx, reservation)
@@ -2319,6 +2334,12 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 				close(closed)
 				holdNotify = closed
 			}
+			// the QUIC hold coming to refuse every path of every mode stops the
+			// runners and yields the lease as a hold does
+			var quicHeld <-chan struct{}
+			if quicYields {
+				quicHeld = self.quicHeldModes(groupCtx, modes)
+			}
 			preempted := false
 			heldNow := false
 			select {
@@ -2327,6 +2348,8 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 			case <-preempt:
 				preempted = true
 			case <-holdNotify:
+				heldNow = true
+			case <-quicHeld:
 				heldNow = true
 			}
 			cancelGroup()

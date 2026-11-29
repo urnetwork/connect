@@ -39,7 +39,7 @@ func TestPlatformTransportProbesAHeldQuicPathAndResumesOnANetworkChange(t *testi
 
 	var carrierCount atomic.Int64
 	waits := make(chan quicHoldTestWait, 4)
-	newQuicHoldTestTransport(t, ctx, strategy, &carrierCount, make(chan int64), waits)
+	newQuicHoldTestTransport(t, ctx, strategy, TransportModeH3, &carrierCount, make(chan int64), waits, nil)
 
 	nextWait := func() quicHoldTestWait {
 		t.Helper()

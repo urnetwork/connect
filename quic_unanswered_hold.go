@@ -41,6 +41,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -274,8 +275,9 @@ func (self *quicUnansweredHold) probeDueWithLock(state *quicPathState) bool {
 
 // Whether an attempt on one of `paths` would be admitted now, and while none
 // would, how long until the soonest of them lets a probe through (zero when a
-// probe that is out has to report first) and the channel that closes on the
-// hold's next change. No paths are always admissible.
+// probe that is out has to report first); with the channel that closes on the
+// hold's next change, taken with the read. No paths are always admissible, and
+// have no channel.
 func (self *quicUnansweredHold) waitState(paths []quicPath) (admissible bool, untilProbe time.Duration, changed chan struct{}) {
 	if self == nil || len(paths) == 0 {
 		return true, 0, nil
@@ -287,7 +289,7 @@ func (self *quicUnansweredHold) waitState(paths []quicPath) (admissible bool, un
 	for _, path := range paths {
 		state := self.paths[path]
 		if state == nil || !state.held || self.probeDueWithLock(state) {
-			return true, 0, nil
+			return true, 0, changed
 		}
 		if !state.probing {
 			if until := state.probeTime.Sub(now); untilProbe <= 0 || until < untilProbe {
@@ -543,6 +545,77 @@ func (self *PlatformTransport) waitQuicHold(
 	if !refused {
 		paths = self.quicDialPaths(ptMode, serverName)
 	}
+	return self.waitQuicHoldPaths(ctx, hold, paths, refusals, kickGeneration)
+}
+
+// The paths of one dial of each mode of an h3 mode group.
+func (self *PlatformTransport) quicGroupPaths(modes []TransportMode) []quicPath {
+	serverName, _ := connectHost(self.platformUrl)
+	paths := []quicPath{}
+	for _, mode := range modes {
+		for _, path := range self.quicDialPaths(mode, serverName) {
+			if !slices.Contains(paths, path) {
+				paths = append(paths, path)
+			}
+		}
+	}
+	return paths
+}
+
+// For an Auto h3 mode group about to take its optional lease: waits while the
+// strategy's QUIC hold refuses every path of every mode, as waitQuicHold waits
+// for one mode, so the lease stays with the budget, which the tcp and extender
+// carriers dial with, until one of the group's carriers may start.
+func (self *PlatformTransport) waitQuicHoldModes(ctx context.Context, modes []TransportMode) dialWait {
+	hold := self.clientStrategy.quicHold()
+	if hold == nil || !hold.holding() {
+		return dialWaitElapsed
+	}
+	return self.waitQuicHoldPaths(ctx, hold, self.quicGroupPaths(modes), nil, self.kickGeneration.Load())
+}
+
+// For an Auto h3 mode group that holds its optional lease: a channel that
+// closes once the strategy's QUIC hold refuses every path of every mode, when
+// the group stops as for a hold and yields its lease. It is watched from a
+// goroutine that ends with ctx. Nil when the hold does not apply.
+func (self *PlatformTransport) quicHeldModes(ctx context.Context, modes []TransportMode) <-chan struct{} {
+	hold := self.clientStrategy.quicHold()
+	if hold == nil {
+		return nil
+	}
+	paths := self.quicGroupPaths(modes)
+	if len(paths) == 0 {
+		return nil
+	}
+	held := make(chan struct{})
+	go HandleError(func() {
+		for {
+			// a probe out keeps the lease: its path is held only once it
+			// reports, which is a change
+			admissible, _, changed := hold.waitState(paths)
+			if !admissible {
+				close(held)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-changed:
+			}
+		}
+	})
+	return held
+}
+
+// The wait of waitQuicHold over `paths`, or from `refusals` when set.
+func (self *PlatformTransport) waitQuicHoldPaths(
+	ctx context.Context,
+	hold *quicUnansweredHold,
+	paths []quicPath,
+	refusals *quicDialRefusals,
+	kickGeneration uint64,
+) dialWait {
+	refused := refusals != nil
 	for {
 		var untilProbe time.Duration
 		var changed chan struct{}
