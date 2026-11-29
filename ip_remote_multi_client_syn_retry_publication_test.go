@@ -1178,3 +1178,43 @@ func TestNativeSynLatePublicationRecoveredWarningKeepsOriginalOwner(t *testing.T
 		}
 	})
 }
+
+// An ordinary retransmit can revisit the old providers after prior standing
+// refusals. Publication must be able to use the next genuine vacancy.
+func TestNativeSynRepeatedRefusalWakesPublishedProvider(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		hold := newReraceProviderHold()
+		options := &synPublicationPacketOptions{
+			providerHold: hold,
+			beforeRetry: func(*synPublicationTestFixture) {
+				hold.set(true)
+			},
+		}
+		f := newSynPublicationPacketFixture(t, 4, false, nil, options)
+		beforeRefusals := f.h.metrics().DialFailuresIntercepted
+		beforeRetries := f.retainedOffers.Load()
+		f.resume()
+		<-f.callbackDone
+		f.h.settle()
+		f.update.stateLock.Lock()
+		race := f.update.race
+		full := race != nil && race.clientLimit == 4 && len(race.clientStates) == 4 &&
+			f.h.multiClient.synRetryRaceSlotsWithLock(f.update, nil) == 0 && race.synRetryPending
+		prior := len(f.update.dialFailedClients)
+		f.update.stateLock.Unlock()
+		if !full || prior != 4 || len(f.lateExit.syns(f.path)) != 0 {
+			t.Fatalf("publication must find the real retry race full before repeated refusal: full=%t prior=%d", full, prior)
+		}
+		hold.set(false)
+		f.h.settle()
+		if observed := f.h.metrics().DialFailuresIntercepted - beforeRefusals; observed != 4 {
+			t.Fatalf("expected four standing repeated refusals, got %d", observed)
+		}
+		if len(f.lateExit.syns(f.path)) == 0 {
+			t.Fatalf("REPEATED_REFUSAL_MISSED_PUBLICATION: repeated refusals freed the race without a retained SYN, dispatches=%d", f.retainedOffers.Load()-beforeRetries)
+		}
+		f.requireAnswer(t)
+	})
+}

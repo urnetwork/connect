@@ -77,6 +77,8 @@ type reraceExitSpec struct {
 	answer func(path *IpPath) reraceAnswer
 	// Optional source settings are applied before real Client construction.
 	clientSettings func(*ClientSettings)
+	// Optional provider settings are applied before its route readers start.
+	providerSettings func(*ClientSettings)
 	// the first this many channels minted for the provider fail their
 	// construction, as a provider whose evaluation fails does
 	failEvaluations int
@@ -617,6 +619,9 @@ func newReraceHarnessWithGenerator(
 func (self *reraceHarness) addExit(spec reraceExitSpec) *reraceExit {
 	providerSettings := DefaultClientSettingsWithBufferSize(testClientTransferBufferSize)
 	providerSettings.Log = NewNoopLogger()
+	if spec.providerSettings != nil {
+		spec.providerSettings(providerSettings)
+	}
 	exit := &reraceExit{
 		reraceExitSpec: spec,
 		t:              self.t,

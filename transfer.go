@@ -10720,7 +10720,7 @@ sendSequenceLoop:
 		// (see writeMaybeWrappedBytes) instead of stalling the sequence.
 		flightGates := self.unreliableFlightGates(flightPolicy)
 		flightEligible := func(sendPack *SendPack) bool {
-			return self.immediateSendAvailable(sendPack) && scheduler.canPassTcpLifecycle(sendPack) && (sendPack.NoBudget || flightPolicy.flowIsolation &&
+			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && (sendPack.NoBudget || flightPolicy.flowIsolation &&
 				self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
 				!flightGates ||
 				self.flightController.canSendForKey(sendPack.schedulingKey))
@@ -10733,7 +10733,7 @@ sendSequenceLoop:
 		held := func(candidate *SendPack) bool {
 			// Already-unordered pure TCP feedback owns no sequence-space
 			// dependency. Its separate receipt count cannot hold eligible DATA.
-			if candidate.pureTcpAck && !self.immediateSendAvailable(candidate) {
+			if candidate.pureTcpAck && !self.immediateSendAvailable(candidate, sendTime) {
 				return true
 			}
 			if !self.noAckPackHeldAtContract(candidate, sendTime) {
@@ -10743,7 +10743,7 @@ sendSequenceLoop:
 			return true
 		}
 		sendEligible := func(sendPack *SendPack) bool {
-			return self.immediateSendAvailable(sendPack) && scheduler.canPassTcpLifecycle(sendPack) && !held(sendPack) && (sendPack.NoBudget || self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
+			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && !held(sendPack) && (sendPack.NoBudget || self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
 				(resendCapacity || preparedFlightAvailable && self.preparedPackFits(sendPack)) &&
 					self.retainedSendPackFits(sendPack) &&
 					(!flightGates || self.flightController.canSendForKey(sendPack.schedulingKey)))
@@ -11327,6 +11327,9 @@ sendSequenceLoop:
 					}
 				}
 			}
+		}
+		if deadline := self.queuedHandshakeAgeDeadline(scheduler, sendTime); !deadline.IsZero() && deadline.Before(wakeDeadline) {
+			wakeDeadline = deadline
 		}
 		// Snapshot may drain a withdrawal's wake after the earlier cut.
 		// Re-enter the ordinary capture-before-snapshot boundary, not a
@@ -12849,9 +12852,11 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 				connectRace = group.solicitConnectedRaceReset(self, sequenceNumber)
 			}
 		}
-		if item.deliverImmediately && immediateIpHandshakeFrames(sendFrames) && !self.immediateGapYoung(sendTime) {
-			// The gap ahead is older than the bound: this SYN-ACK waits in
-			// order behind it. Decided once, before the identity is derived.
+		if item.deliverImmediately && immediateIpHandshakeFrames(sendFrames) &&
+			(!self.immediateGapYoung(sendTime) || self.immediateSlotsFull()) {
+			// Keep the SYN-ACK ordered behind an aged gap. If its age
+			// changed after admission, a full receipt ledger still requires
+			// ordered delivery. Decide before deriving the wire identity.
 			item.deliverImmediately = false
 		}
 		if item.deliverImmediately {

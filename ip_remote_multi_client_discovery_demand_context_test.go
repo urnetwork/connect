@@ -74,15 +74,20 @@ func TestDiscoveryDemandApiFamilyContextCancelsHttp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	entered, handlerJoined := make(chan struct{}), make(chan struct{})
+	releaseHandler := make(chan struct{})
 	var once, joinedOnce sync.Once
 	var calls atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		calls.Add(1)
 		once.Do(func() { close(entered) })
-		<-request.Context().Done()
-		joinedOnce.Do(func() { close(handlerJoined) })
+		select {
+		case <-request.Context().Done():
+			joinedOnce.Do(func() { close(handlerJoined) })
+		case <-releaseHandler:
+		}
 	}))
 	defer server.Close()
+	defer close(releaseHandler)
 	settings := DefaultClientStrategySettings()
 	settings.EnableResilient = false
 	strategy := NewClientStrategy(ctx, settings)

@@ -10456,6 +10456,12 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 	for _, frame := range frames {
 		switch frame.MessageType {
 		case protocol.MessageType_IpIpPing:
+			if !frame.Raw && len(frame.MessageBytes) != 0 {
+				var ping protocol.IpPing
+				if ProtoUnmarshal(frame.MessageBytes, &ping) == nil && ping.GetReceiptOnly() {
+					continue
+				}
+			}
 			if self.client.log.V(1).Enabled() {
 				self.client.log.Infof("[ip]provider ping <- %s(%d)\n", source, provideMode)
 			}

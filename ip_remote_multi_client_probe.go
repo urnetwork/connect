@@ -1,6 +1,8 @@
 package connect
 
 import (
+	"github.com/urnetwork/connect/protocol"
+
 	"context"
 	"encoding/binary"
 	mathrand "math/rand/v2"
@@ -254,7 +256,8 @@ type probeFlow struct {
 	// Resolution questions share one UDP flow. This immutable, bounded table
 	// is published under stateLock before sending; only its anchor occupies a
 	// path-map entry. Each question still has its own completion and DNS id.
-	dnsQueries map[uint16]*probeFlow
+	dnsQueries  map[uint16]*probeFlow
+	resolverCtx context.Context
 }
 
 // complete records the probe's outcome exactly once and wakes the waiter. Late
@@ -536,6 +539,9 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 		}
 		update := newMultiClientChannelUpdate(self.probeCtx(), ipPath)
 		update.probe = probe
+		if len(dnsNames) != 0 {
+			probe.resolverCtx = update.ctx
+		}
 		update.activityTime = time.Now()
 		update.selectAffinityClient(client)
 
@@ -1051,6 +1057,10 @@ func (self *RemoteUserNatMultiClient) probeDialFailure(
 	}()
 
 	if probe != nil {
+		if probe.resolverCtx != nil {
+			// Revoke any still-waiting admission before signaling retirement.
+			update.cancel()
+		}
 		// the answer to the question is "no". That is the entire effect.
 		probe.complete(false)
 		for _, question := range probe.dnsQueries {
@@ -1317,4 +1327,46 @@ func (self *multiClientChannel) sendProbe(parsedPacket *parsedPacket, timeout ti
 		MessagePoolReturn(parsedPacket.packet)
 	}
 	return true
+}
+
+// Sends a bounded batch on the resolver's shared tuple. Transfer chooses
+// the normal carrier's wire chunk sizes. The caller owns originals on refusal.
+func (self *multiClientChannel) sendResolverProbeGroup(ctx context.Context, packets [][]byte, timeout time.Duration) bool {
+	version := DefaultProtocolVersion
+	if self.settings != nil {
+		version = self.settings.ProtocolVersion
+	}
+	frames := make([]*protocol.Frame, 0, len(packets))
+	for _, packet := range packets {
+		frame, err := ipPacketToProviderFrame(packet, version)
+		if err != nil {
+			break
+		}
+		frames = append(frames, frame)
+	}
+	stalled := self.stalled.Load()
+	admitted := false
+	if len(frames) == len(packets) {
+		if stalled {
+			admitted = true
+		} else if self.client != nil {
+			opts := [3]any{sendPackHealthProbeOption{}, Ctx(ctx)}
+			count := 2
+			if self.performanceProfile != nil && self.performanceProfile.AllowDirect {
+				opts[count] = ForceStream()
+				count++
+			}
+			success, err := self.client.sendMultiHopGroupWithTimeoutDetailed(frames, self.args.Destination, nil, timeout, opts[:count]...)
+			admitted = err == nil && success
+		}
+	}
+	for i, frame := range frames {
+		if !frame.Raw && (!admitted || stalled) {
+			MessagePoolReturn(frame.MessageBytes)
+		}
+		if admitted && (!frame.Raw || stalled) {
+			MessagePoolReturn(packets[i])
+		}
+	}
+	return admitted
 }

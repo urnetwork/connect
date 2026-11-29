@@ -23,9 +23,14 @@ func TestNativeRaceLoserBeforeOrdinalKeepsIndependentConnectClock(t *testing.T) 
 	testNativeRaceLoserOrdinal(t, nativeRaceLoserOrdinalCase{independent: true})
 }
 
+func TestNativeRaceLoserClosedWinnerBeforeOrdinalKeepsOnlyIndependentConnect(t *testing.T) {
+	testNativeRaceLoserOrdinal(t, nativeRaceLoserOrdinalCase{independent: true, closeWinnerBeforeOrdinal: true})
+}
+
 type nativeRaceLoserOrdinalCase struct {
-	alreadyRetained bool
-	independent     bool
+	closeWinnerBeforeOrdinal bool
+	alreadyRetained          bool
+	independent              bool
 }
 
 type nativeRaceLoserWirePack struct {
@@ -223,6 +228,55 @@ func testNativeRaceLoserOrdinal(t *testing.T, mode nativeRaceLoserOrdinalCase) {
 			t.Fatal("the slow source acquired wire while still parked")
 		}
 
+		if mode.closeWinnerBeforeOrdinal {
+			update.stateLock.Lock()
+			winner := update.client.loadSelection()
+			request := original.synRetry
+			winnerRecorded := winner != nil && winner.client == sibling && request != nil &&
+				request.openingRaceWinner == winner && request.openingRaceWinnerEpoch == update.sequenceAdmissionEpoch &&
+				request.openingSerial == update.synOpeningSerial && !original.connectSynOffer.materialized.Load()
+			update.stateLock.Unlock()
+			if !winnerRecorded {
+				t.Fatal("the still-unwritten loser missed the original authenticated winner selection")
+			}
+
+			// Close through the winning native path while the other Transfer source
+			// still owns only a local opening. The app RST is distinct from the
+			// zero-sequence cleanup RST sent to the losing provider.
+			resetSequence := replyPath.AckSequenceNumber
+			resetAck := replyPath.SequenceNumber + 1
+			packet := reraceTcpPacket(path, tcpFlagRst|tcpFlagAck, resetSequence, resetAck, nil)
+			accepted := [1]bool{}
+			if n := harness.multiClient.SendNativePacketBatchWithResults(
+				harness.source, protocol.ProvideMode_Network, [][]byte{packet}, reraceSendTimeout, accepted[:],
+			); n != 1 || !accepted[0] {
+				t.Fatal("the winning path refused the native application reset")
+			}
+			deadline := time.Now().Add(reraceSendTimeout)
+			for {
+				harness.settle()
+				resets := 0
+				for _, seen := range siblingExit.received(path) {
+					if seen.source == sibling.ClientId() && seen.path.Rst && seen.path.Ack &&
+						seen.path.SequenceNumber == resetSequence && seen.path.AckSequenceNumber == resetAck {
+						resets++
+					}
+				}
+				if resets == 1 && update.IsDone() && harness.update(path) == nil {
+					break
+				}
+				remaining := time.Until(deadline)
+				if remaining <= 0 || resets > 1 {
+					t.Fatalf("winning reset failed to close its exact native flow: resets=%d done=%t", resets, update.IsDone())
+				}
+				time.Sleep(min(10*time.Millisecond, remaining))
+			}
+			if slow.IsDone() || sibling.IsDone() || source.ctx.Err() != nil || original.connectSynOffer.materialized.Load() ||
+				source.nextSequenceNumber != nextOrdinal || len(slowExit.received(path)) != 0 {
+				t.Fatal("the old flow did not close between winner selection and the live losing source's ordinal")
+			}
+		}
+
 		releaseSource()
 		// Cumulative peer ACKs have their own timer. Quiescence alone says
 		// neither that Transfer has acknowledged the wire nor that it failed.
@@ -300,6 +354,10 @@ func testNativeRaceLoserOrdinal(t *testing.T, mode nativeRaceLoserOrdinalCase) {
 			}
 			return
 		}
+		if mode.closeWinnerBeforeOrdinal && len(slowSyns) == 1 && clock.Equal(slowestOfferedAt) && reason == blackholeNoReceiveSyn {
+			t.Fatalf("NATIVE_CLOSED_WINNER_SERIALIZED_LOSING_SYN originals=%d nat_owners=%d upstream_dials=%d independent_syns=%d verdict=%s",
+				len(slowSyns), targetOwnerCount.Load(), targetDialCount.Load(), len(slowExit.syns(independentPath)), reason)
+		}
 		if !clock.Equal(independentOfferedAt) || len(slowSyns) != 0 || reason != blackholeNone {
 			t.Fatalf("NATIVE_UNWRITTEN_RACE_LOSER_RETAINED: losing SYNs=%d clock=%s want=%s verdict=%q", len(slowSyns), clock, independentOfferedAt, reason)
 		}
@@ -308,6 +366,9 @@ func testNativeRaceLoserOrdinal(t *testing.T, mode nativeRaceLoserOrdinalCase) {
 			if reason != blackholeNoReceiveSyn {
 				t.Fatalf("later independently unanswered SYN lost its deadline: %q", reason)
 			}
+		}
+		if mode.closeWinnerBeforeOrdinal {
+			t.Log("NATIVE_CLOSED_WINNER_WITHDREW_UNWRITTEN_SYN originals=0 nat_owners=0 independent_syns=1")
 		}
 		if !mode.independent && resetPack.ordinal != nextOrdinal {
 			t.Fatalf("local SYN retraction left a wire hole: reset ordinal=%d want=%d", resetPack.ordinal, nextOrdinal)

@@ -261,6 +261,30 @@ func (self *ApiOutOfBandControl) SendControlWithCtx(
 	if self.localControl == nil && !self.probeClaimed && len(frames) == 1 &&
 		frames[0].GetMessageType() == protocol.MessageType_TransferCreateContract && !frames[0].GetRaw() {
 		ctx = context.WithValue(ctx, contractControlPostKey{}, true)
+		operation := &verifiedHttpOperation{strategy: self.api.clientStrategy, endpoint: contractControlHttpEndpoint}
+		ctx = context.WithValue(ctx, contractControlHttpOperationKey{}, operation)
+		resultCallback := callback
+		callback = func(frames []*protocol.Frame, err error) {
+			operation.finish(err == nil && len(frames) == 1 &&
+				frames[0].GetMessageType() == protocol.MessageType_TransferCreateContractResult)
+			if resultCallback != nil {
+				resultCallback(frames, err)
+			}
+		}
+	}
+	if self.localControl == nil && !self.probeClaimed && len(frames) == 1 &&
+		frames[0].GetMessageType() == protocol.MessageType_TransferProvide && !frames[0].GetRaw() {
+		// One registration on the sole configured route. ControlSyncOob
+		// retains ownership of registration retries and supersession.
+		operation := &verifiedHttpOperation{strategy: self.api.clientStrategy, endpoint: provideControlHttpEndpoint}
+		ctx = context.WithValue(ctx, contractControlHttpOperationKey{}, operation)
+		resultCallback := callback
+		callback = func(frames []*protocol.Frame, err error) {
+			operation.finish(err == nil && len(frames) == 0)
+			if resultCallback != nil {
+				resultCallback(frames, err)
+			}
+		}
 	}
 	connectControl := func(connectControlArgs *ConnectControlArgs, apiCallback ConnectControlCallback) {
 		if self.localControl == nil {

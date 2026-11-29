@@ -28,6 +28,7 @@ type retainedNativeRaceRelay struct {
 	overflow      atomic.Bool
 	omitOutcome   bool
 	outcomeCount  atomic.Int32
+	wireLoss      *nativeResetAckWireLoss
 }
 
 // Both normal and legacy wire envelopes can carry the old cumulative ACK.
@@ -87,6 +88,10 @@ func (self *retainedNativeRaceRelay) relay(ctx context.Context, provider <-chan 
 				}
 				if self.losingSynAck(pack) {
 					self.matchedSynAck.Add(1)
+					MessagePoolReturn(packet)
+					continue
+				}
+				if self.wireLoss != nil && self.wireLoss.dropFirst(&transfer, ack) {
 					MessagePoolReturn(packet)
 					continue
 				}
@@ -177,6 +182,7 @@ const (
 	retainedNativeRaceLegacy
 	retainedNativeRaceEarlier
 	retainedNativeRaceAfterSynTerminal
+	retainedNativeRaceLostWireAck
 )
 
 func TestNativeRetainedRaceLoserPreclosedOwnerKeepsConnectClock(t *testing.T) {
@@ -212,6 +218,11 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 		returnPath.AckSequenceNumber = path.SequenceNumber + 1
 		relay := &retainedNativeRaceRelay{path: returnPath, release: make(chan struct{}),
 			resetAckHeld: make(chan struct{}), omitOutcome: control == retainedNativeRaceLegacy}
+		var loss *nativeResetAckWireLoss
+		if control == retainedNativeRaceLostWireAck {
+			loss = newNativeResetAckWireLoss()
+			relay.wireLoss = loss
+		}
 		release := sync.OnceFunc(func() { close(relay.release) })
 		defer release()
 		var synPack, resetPack nativeRaceLoserWirePack
@@ -221,7 +232,15 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 				name:          "slow",
 				answer:        reraceAlways(reraceSilent),
 				providerRelay: relay,
+				providerSettings: func(settings *ClientSettings) {
+					if loss != nil {
+						settings.ReceiveBufferSettings.ProgressObserver = loss.observeProvider
+					}
+				},
 				clientSettings: func(settings *ClientSettings) {
+					if loss != nil {
+						settings.SendBufferSettings.TransferWireMessageObserver = loss.observeSend
+					}
 					settings.SendBufferSettings.afterGroupDispositionForTest = func(source *SendSequence, disposition sendGroupDisposition, _ []*protocol.Frame) {
 						group, ok := disposition.target.(*parsedPacketGroup)
 						if !ok {
@@ -229,6 +248,9 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 						}
 						if group.ipPath.Syn && reraceSameFlow(group.ipPath, independentPath) {
 							independentOffer = group.connectSynOffer
+							if loss != nil {
+								loss.predecessor.Store(nativeResetWireOwnerOf(source))
+							}
 						}
 						if !reraceSameFlow(group.ipPath, path) {
 							return
@@ -246,6 +268,9 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 							if retained := source.resendQueue.GetBySequenceNumber(pack.ordinal); retained != nil {
 								messageId := retained.messageId
 								relay.resetMessage.Store(&messageId)
+								if loss != nil {
+									loss.reset.Store(nativeResetWireOwnerOf(source))
+								}
 							}
 						}
 					}
@@ -387,6 +412,16 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 				t.Fatal("the independently silent opening did not reach both peers")
 			}
 		}
+		if loss != nil {
+			// Keep a real cumulative ACK through the independent opening in the
+			// relay. Once the reset proof drops, both earlier Pack owners can
+			// complete without eliciting another copy of the cumulative head.
+			select {
+			case <-loss.predecessorAck:
+			case <-time.After(reraceSendTimeout):
+				t.Fatal("the relay did not hold the preceding ordinary cumulative ACK")
+			}
+		}
 		siblingExit.sendTo(siblingSyns[0].source, reraceSynAck(siblingSyns[0].path))
 		deadline := time.Now().Add(harness.multiClient.settings.MultiRaceSetOnResponseTimeout + reraceSettle)
 		if !harness.waitForSynAck(path, deadline) || harness.boundTo(path) != sibling {
@@ -419,7 +454,24 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 		} else if target.ctx.Err() != context.Canceled || targetOwnerCount.Load() != 1 {
 			t.Fatalf("the generated reset did not cancel the original connected NAT generation: %v", target.ctx.Err())
 		}
-		if control != retainedNativeRaceAfterSynTerminal {
+		if loss != nil {
+			previous, reset := loss.predecessor.Load(), loss.reset.Load()
+			if previous == nil || reset == nil || previous.sequenceId != synPack.sequence ||
+				reset.sequenceId != synPack.sequence || previous.ordinal != synPack.ordinal+1 ||
+				reset.ordinal != previous.ordinal+1 {
+				t.Fatal("the independent opening did not intervene between the original and reset on their real sequence")
+			}
+			select {
+			case first := <-loss.firstAck:
+				if first.outcome != 2 || first.providerCopies != 1 || first.sourceResends != 0 ||
+					original.completionFlags.Load()&groupCompletionTerminal != 0 ||
+					resetPack.group.completionFlags.Load()&groupCompletionTerminal != 0 {
+					t.Fatalf("the relay did not discard the first exact connected-reset proof while both originals were retained: %+v", first)
+				}
+			case <-time.After(reraceSendTimeout):
+				t.Fatal("the relay never saw the exact first reset cumulative ACK")
+			}
+		} else if control != retainedNativeRaceAfterSynTerminal {
 			if relay.resetMessage.Load() == nil {
 				t.Fatal("the source did not publish its retained reset message before the wire")
 			}
@@ -451,6 +503,19 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 		}
 
 		release()
+		var recovered nativeResetWireAck
+		if loss != nil {
+			// The original sender owns retry timing. Wait for an observed wire
+			// response rather than submitting a reset or constructing an ACK.
+			select {
+			case recovered = <-loss.nextAck:
+				if recovered.sourceResends != 1 || recovered.providerCopies != 2 {
+					t.Fatalf("the next cumulative ACK did not follow the genuine same-message reset retry: %+v", recovered)
+				}
+			case <-time.After(harness.multiClient.settings.BlackholeConnectTimeout):
+				t.Fatal("the normal retransmission and its cumulative response did not reach the relay")
+			}
+		}
 		// Keep the same ordinary ACK compression cut as the adjacent
 		// pre-ordinal test. Synchronization is on both exact terminal flags.
 		deadline = time.Now().Add(reraceSendTimeout)
@@ -482,6 +547,28 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 		timeout := harness.multiClient.settings.BlackholeConnectTimeout
 		clock := unansweredConnectSince(stats)
 		reason, _ := blackholeReasonFromStats(started.Add(timeout), stats, 0, 0, timeout, blackholeGates{})
+		if loss != nil {
+			if loss.providerAccepted.Load() != 2 || loss.resetAcks.Load() != 2 ||
+				independentOffer == nil || independentOffer.orderedAnswer.Load() ||
+				len(slowExit.received(path)) != 2 || targetOwnerCount.Load() != 1 || targetDialCount.Load() != 1 {
+				t.Fatal("the retry was not deduplicated at the same live provider or an independent opening acquired delivery")
+			}
+			if recovered.outcome == 0 && !original.connectSynOffer.orderedAnswer.Load() &&
+				clock.Equal(started) && reason == blackholeNoReceiveSyn {
+				t.Fatal("CONNECTED_RESET_WIRE_RETRY_LOST first=2 retry=0 provider_copies=2 source_resends=1 terminals=2 original_answer=false independent_answer=false")
+			}
+			if recovered.outcome != 2 || !original.connectSynOffer.orderedAnswer.Load() ||
+				!clock.Equal(independentAt) || reason != blackholeNone {
+				t.Fatalf("the recovered proof did not retire only the original opening: outcome=%d answered=%t clock=%v want=%v reason=%v",
+					recovered.outcome, original.connectSynOffer.orderedAnswer.Load(), clock, independentAt, reason)
+			}
+			at, _ := blackholeReasonFromStats(independentAt.Add(timeout), stats, 0, 0, timeout, blackholeGates{})
+			if at != blackholeNoReceiveSyn {
+				t.Fatal("the independent unanswered opening lost its original deadline")
+			}
+			t.Log("CONNECTED_RESET_WIRE_RETRY_RECOVERED first=2 retry=2 provider_copies=2 source_resends=1 terminals=2 original_answer=true independent_answer=false")
+			return
+		}
 		if orphan || control == retainedNativeRacePreclosed || control == retainedNativeRaceLegacy {
 			if control == retainedNativeRaceLegacy && relay.outcomeCount.Load() == 0 {
 				t.Fatal("the legacy control did not omit a genuine connected-reset outcome")

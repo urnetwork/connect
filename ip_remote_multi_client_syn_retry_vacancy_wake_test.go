@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -19,13 +20,34 @@ func nativeSynRetryVacancyReopens(t *testing.T, gate string, retire string) {
 	GetMessagePoolAggregateStats()
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
+		lastLocalRefusal := gate == "last-local"
+		if lastLocalRefusal {
+			gate = "dispatch"
+		}
 		credit := newNativeBatchCreditFixture(t)
-		harness := newPrivateCrossWindowHarness(t, []privateCrossWindowExitSpec{
+		exits := []privateCrossWindowExitSpec{
 			{exitSpec: reraceExitSpec{name: "first", tier: 0, answer: reraceAlways(reraceSilent)}, windowType: WindowTypeQuality},
 			{exitSpec: reraceExitSpec{name: "refused", tier: 1, answer: reraceAlways(reraceSilent)}, windowType: WindowTypeQuality},
 			{exitSpec: reraceExitSpec{name: "live", tier: 1, answer: reraceAlways(reraceSilent)}, windowType: WindowTypeQuality},
 			{exitSpec: reraceExitSpec{name: "speed", answer: reraceAlways(reraceSilent)}, windowType: WindowTypeSpeed},
-		}, func(settings *MultiClientSettings) { settings.MultiRaceClientCount = 2 })
+		}
+		if lastLocalRefusal {
+			exits = append(exits, privateCrossWindowExitSpec{
+				exitSpec: reraceExitSpec{name: "ready", tier: 2}, windowType: WindowTypeQuality,
+			})
+		}
+		harness := newPrivateCrossWindowHarness(t, exits, func(settings *MultiClientSettings) {
+			settings.MultiRaceClientCount = 2
+			if lastLocalRefusal {
+				settings.MultiRaceDegradedClientCount = 1
+			}
+		})
+		var degraded atomic.Bool
+		var ready *multiClientChannel
+		if lastLocalRefusal {
+			harness.multiClient.backendDegradedForTest = degraded.Load
+			ready = privateCrossWindowChannel(t, harness, "ready")
+		}
 		first := privateCrossWindowChannel(t, harness, "first")
 		refused := privateCrossWindowChannel(t, harness, "refused")
 		live := privateCrossWindowChannel(t, harness, "live")
@@ -46,6 +68,20 @@ func nativeSynRetryVacancyReopens(t *testing.T, gate string, retire string) {
 		}
 
 		path := privateCrossWindowFlow(4, 71, 48371)
+		if lastLocalRefusal {
+			// Keep the already-live recovery provider out of the initial
+			// race. Wrapped selection after the first failure uses a new
+			// weighted order even when every provider is healthy.
+			harness.multiClient.groupRaceCandidatesForTest = func(group *parsedPacketGroup) []*multiClientChannel {
+				if !reraceSameFlow(group.ipPath, path) {
+					return []*multiClientChannel{speed}
+				}
+				if group.isSynRetry() {
+					return []*multiClientChannel{refused, live}
+				}
+				return []*multiClientChannel{first}
+			}
+		}
 		if !privateNativeDataSyn(t, harness, path, reraceSendTimeout) || harness.boundTo(path) != first {
 			t.Fatal("original native source did not acquire the preferred owner")
 		}
@@ -115,12 +151,16 @@ func nativeSynRetryVacancyReopens(t *testing.T, gate string, retire string) {
 		}
 		// Route this exact target to an owned real source; other source flows
 		// keep a fixed actual pair while the reaper barrier is held.
+		var finalHandoff atomic.Bool
 		harness.multiClient.groupRaceCandidatesForTest = func(group *parsedPacketGroup) []*multiClientChannel {
 			if !reraceSameFlow(group.ipPath, path) {
 				return []*multiClientChannel{refused, live}
 			}
 			if group.ipPath.Rst || group.ipPath.SequenceNumber != path.SequenceNumber {
 				return []*multiClientChannel{live}
+			}
+			if finalHandoff.Load() && group.isSynRetry() {
+				return []*multiClientChannel{ready}
 			}
 			if gate == "registration" && group.isSynRetry() && gateCalls.Add(1) == 1 {
 				close(firstDispatchEntered)
@@ -264,6 +304,27 @@ func nativeSynRetryVacancyReopens(t *testing.T, gate string, retire string) {
 			t.Fatal("full unchanged race spun another retry or source admission")
 		}
 
+		beforeFinalRefusal := time.Now()
+		if lastLocalRefusal {
+			// The remaining real remote refuses after the same native SYN has
+			// registered the local admission. The degraded bound leaves that
+			// pending admission as the only seat, so the paid request parks.
+			degraded.Store(true)
+			harness.exit("live").sendTo(live.ClientId(), reraceProviderSignal(t, path))
+			harness.settle()
+			privateCrossWindowAssertFailed(t, harness, path, "live")
+			update.stateLock.Lock()
+			solePending := update.race == race && !race.single && len(race.clientStates) == 1 &&
+				race.clientStates[fresh] != nil && race.pendingSendCount == 1 && race.synRetryPending &&
+				update.synRetry == owner && owner.validWithLock(update) && bytes.Equal(owner.packet, original) &&
+				harness.multiClient.synRetryRaceSlotsWithLock(update, nil) == 0
+			update.stateLock.Unlock()
+			if !solePending || dispatchCalls.Load() != beforeRefusal || len(harness.exit("ready").syns(path)) != 0 {
+				t.Fatal("authentic refusal did not leave the exact pending request on the last local admission")
+			}
+			finalHandoff.Store(true)
+		}
+
 		// The retained seed owns the real resend window until its exact peer ack.
 		// Its false public result and candidate removal precede the wake check.
 		releaseNative()
@@ -279,6 +340,43 @@ func nativeSynRetryVacancyReopens(t *testing.T, gate string, retire string) {
 		if credit.base.started.Load() != started+1 || credit.base.terminal.Load() != terminal+1 ||
 			!credit.source.resendCapacityUnavailable.Load() || len(credit.base.route) != 0 {
 			t.Fatal("native refusal did not complete exactly one actual closed-source admission")
+		}
+		if lastLocalRefusal {
+			update.stateLock.Lock()
+			cleared := update.race == nil && update.client.Load() == nil && !update.receivedInbound.Load() &&
+				update.synRetry == owner && owner.validWithLock(update) && bytes.Equal(owner.packet, original)
+			update.stateLock.Unlock()
+			if !cleared || nativeCalls.Load() != 1 || fresh.dialFailureCount() != 0 || ready.IsDone() ||
+				len(harness.exit("ready").syns(path)) != 0 || !time.Now().Equal(beforeFinalRefusal) {
+				t.Fatal("actual local refusal failed to clear the old race and preserve the original paid SYN")
+			}
+			select {
+			case <-secondDispatchEntered:
+			default:
+				t.Fatalf("RETAINED_SYN_EMPTY_RACE_WAKE_LOST: pending=true final_local_refusal=true race_cleared=true same_paid_syn=true native_offers=1 dispatches=%d want=%d", dispatchCalls.Load(), beforeRefusal+1)
+			}
+			releaseSecond()
+			harness.settle()
+			readySyns := harness.exit("ready").syns(path)
+			_, originalPayload, err := ParseIpPathWithPayload(original)
+			if err != nil || len(readySyns) != 1 || readySyns[0].source != ready.ClientId() ||
+				readySyns[0].path.SequenceNumber != path.SequenceNumber || !bytes.Equal(readySyns[0].payload, originalPayload) {
+				t.Fatal("recovery provider did not receive the same paid SYN and payload")
+			}
+			if harness.update(path) != update || harness.boundTo(path) != ready ||
+				!update.receivedInbound.Load() || len(harness.delivered(path)) != 1 ||
+				dispatchCalls.Load() != beforeRefusal+1 ||
+				!time.Now().Equal(beforeFinalRefusal) || nativeCalls.Load() != 1 {
+				t.Fatal("restored request did not complete one original SYN through the unused provider")
+			}
+			if harness.update(sibling) != siblingUpdate || harness.boundTo(sibling) != speed ||
+				len(harness.delivered(sibling)) != 1 || !credit.source.resendCapacityUnavailable.Load() {
+				t.Fatal("restored request changed the independent sibling or the closed source")
+			}
+			synRetryControlReleased(t, owner)
+			reraceAssertNoErrorDelivered(t, harness, path)
+			t.Log("RETAINED_SYN_EMPTY_RACE_WAKE_RESTORED: same_paid_syn=true native_offers=1 provider_syns=1")
+			return
 		}
 		update.stateLock.Lock()
 		reopened := update.race == race && len(race.clientStates) == 1 && race.clientStates[live] != nil &&
@@ -383,4 +481,9 @@ func TestNativeSynRetryVacancyDoesNotRestoreAfterFlowClose(t *testing.T) {
 // A successfully admitted new SYN revokes the old cache's suspended request.
 func TestNativeSynRetryVacancyDoesNotRestoreStaleCache(t *testing.T) {
 	nativeSynRetryVacancyReopens(t, "dispatch", "stale")
+}
+
+// A real local admission may be the last owner of a pending retry's race.
+func TestNativeSynRetryVacancyRestartsAfterLastLocalRefusal(t *testing.T) {
+	nativeSynRetryVacancyReopens(t, "last-local", "")
 }

@@ -2573,7 +2573,13 @@ func (self *ClientStrategy) httpSerial(
 		return result, nil
 	}
 
-	operation, _ := request.Context().Value(findProvidersHttpOperationKey{}).(*findProvidersHttpOperation)
+	operation, _ := request.Context().Value(findProvidersHttpOperationKey{}).(*verifiedHttpOperation)
+	if operation == nil {
+		operation, _ = request.Context().Value(contractControlHttpOperationKey{}).(*verifiedHttpOperation)
+	}
+	if operation == nil {
+		operation, _ = request.Context().Value(authNetworkClientHttpOperationKey{}).(*verifiedHttpOperation)
+	}
 	if operation != nil && (oneRequestClient || operation.strategy != self || !operation.prepare(request)) {
 		operation = nil
 	}
@@ -2604,6 +2610,9 @@ func (self *ClientStrategy) httpSerial(
 		}
 		if operation != nil {
 			attemptRequest = operation.begin(attemptRequest, dialer, httpPool)
+		}
+		if verifiedPool != nil && operation.endpoint != findProvidersHttpEndpoint {
+			attemptRequest = attemptRequest.WithContext(WithHttpRedirectsDisabled(attemptRequest.Context()))
 		}
 		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
 		sendTime := extenderCamouflageLocalNow()
@@ -2668,7 +2677,17 @@ func (self *ClientStrategy) httpSerial(
 	var tryVerifiedOrigin func(context.Context) *evalResult
 	if operation != nil && !oneRequestClient {
 		tryVerifiedOrigin = func(handleCtx context.Context) *evalResult {
-			pool := operation.acquire(handleCtx)
+			var pool *clientHttpPool
+			if operation.endpoint != provideControlHttpEndpoint {
+				pool = operation.acquire(handleCtx)
+			}
+			if pool == nil && (operation.endpoint == authNetworkClientHttpEndpoint ||
+				operation.endpoint == provideControlHttpEndpoint || operation.windowDiscovery) {
+				pool = operation.acquireSoleRoute(handleCtx)
+				if operation.windowDiscovery {
+					handleCtx = WithHttpRedirectsDisabled(handleCtx)
+				}
+			}
 			if pool == nil {
 				return nil
 			}
@@ -3548,9 +3567,12 @@ func (self *clientDialer) newHttpClientWithLock(
 		TLSHandshakeTimeout:   self.settings.ConnectSettings.TlsTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		ExpectContinueTimeout: self.settings.ConnectTimeout,
-		DisableKeepAlives:     false,
-		ReadBufferSize:        self.settings.HttpReadBufferSize,
-		WriteBufferSize:       self.settings.HttpWriteBufferSize,
+		// Reuse a small burst of idle HTTP/1 control connections so
+		// successive bursts need fewer handshakes on a busy access link.
+		MaxIdleConnsPerHost: 4,
+		DisableKeepAlives:   false,
+		ReadBufferSize:      self.settings.HttpReadBufferSize,
+		WriteBufferSize:     self.settings.HttpWriteBufferSize,
 		// A custom DialTLSContext disables net/http's automatic HTTP/2
 		// attempt unless this is set. ConnectControl and peer-key requests
 		// arrive in parallel while a provider window forms; keeping the

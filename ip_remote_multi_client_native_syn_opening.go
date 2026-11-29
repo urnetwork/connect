@@ -5,7 +5,6 @@ package connect
 
 import (
 	"errors"
-	"slices"
 	"unsafe"
 )
 
@@ -177,12 +176,24 @@ func (self *multiClientChannelUpdate) noteNativeOpeningRaceWinnerWithLock(client
 		!state.collapseControl.synSeen || state.collapseControl.synNumber != self.dialFailedSyn {
 		return false
 	}
-	if !slices.ContainsFunc(packets, func(packet *receivePacket) bool {
+	ordered := false
+	matched := false
+	for _, packet := range packets {
 		control := packet.tcpControl
-		return packet.generation == self && control.valid && control.syn && control.ack && !control.fin && !control.rst &&
-			!control.aheadOfGap && control.ackSequenceNumber == self.dialFailedSyn+1 && client.isConnectSynReturnSource(packet.Source)
-	}) {
-		return false
+		if packet.generation != self || !control.valid || !control.syn || !control.ack || control.fin || control.rst ||
+			control.ackSequenceNumber != self.dialFailedSyn+1 || !client.isConnectSynReturnSource(packet.Source) {
+			continue
+		}
+		matched = true
+		if !control.aheadOfGap {
+			ordered = true
+			break
+		}
+	}
+	if !ordered {
+		// The selected SYN-ACK can request proof from the losing provider.
+		// Only an ordered answer can suppress an unwritten losing opening.
+		return matched
 	}
 	const admittedCandidate = groupCompletionAdmitted | groupCompletionCandidate | groupCompletionTracked
 	const requiredState = admittedCandidate | groupCompletionAbandoned | groupCompletionDone
@@ -214,6 +225,11 @@ func (self *parsedPacketGroup) nativeSynOpeningCurrentWithLock() bool {
 	request := self.synRetry
 	if request.serial == 0 {
 		update, winner := request.update, request.openingRaceWinner
+		// A proven loser cannot regain permission to write after the
+		// original application flow closes while it is still unassigned.
+		if winner != nil && winner.client != self.completionClient && update.IsDone() {
+			return false
+		}
 		return winner == nil || winner.client == self.completionClient || update.client.loadSelection() != winner ||
 			request.openingRaceWinnerEpoch != update.sequenceAdmissionEpoch || request.openingSerial != update.synOpeningSerial ||
 			!update.dialFailedSynSeen || update.dialFailedSyn != self.packets[0].ipPath.SequenceNumber ||

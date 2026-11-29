@@ -26,8 +26,8 @@ type clientHttpPool struct {
 	drained     bool
 	conns       map[*clientHttpPoolConn]bool
 
-	findProvidersHint    findProvidersHttpHint
-	findProvidersVersion uint64
+	findProvidersEvidence                   verifiedHttpEvidence
+	verifiedHttpAuthorityEvidenceByEndpoint [verifiedHttpEndpointCount]map[verifiedHttpAuthority]*verifiedHttpEvidence
 }
 
 // Allocates once per cached client; request leases require no new allocation.
@@ -209,10 +209,12 @@ func (self *clientHttpPoolConn) Close() error {
 			self.pool.stateLock.Lock()
 			defer self.pool.stateLock.Unlock()
 			delete(self.pool.conns, self)
-			if self.pool.findProvidersHint.connection == self {
-				self.pool.findProvidersHint = findProvidersHttpHint{}
+			self.pool.findProvidersEvidence.clearConnection(self)
+			for _, endpointEvidence := range self.pool.verifiedHttpAuthorityEvidenceByEndpoint {
+				for _, evidence := range endpointEvidence {
+					evidence.clearConnection(self)
+				}
 			}
-
 		}()
 		self.err = self.Conn.Close()
 	})

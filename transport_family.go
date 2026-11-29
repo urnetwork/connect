@@ -593,6 +593,9 @@ func (self *PlatformTransport) pinned() bool {
 // parks every mode runner before its next dial; enabling lets them dial again.
 // A transport constructed with StartDisabled begins parked.
 func (self *PlatformTransport) SetEnabled(enabled bool) {
+	if !enabled {
+		self.preparedH1Invalidated.Store(true)
+	}
 	self.enabled.Store(enabled)
 	self.updateHold()
 }
