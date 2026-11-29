@@ -51,7 +51,7 @@ import (
 // key as 64 hex characters. Empty until the owner makes the key pair
 // (blocker/README.md, "Signing key"). The value is public; the private half
 // never leaves the build host.
-const blockerUpdatePublicKeyHex = ""
+const blockerUpdatePublicKeyHex = "33eac5c3d7e9f81b2f46e2e9015fa1f12e0fdcd2ba32938ef3ebbb0954d95b3f"
 
 const blockerUpdateMagic = "URBLKUP1"
 
