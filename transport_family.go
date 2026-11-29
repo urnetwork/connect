@@ -20,7 +20,9 @@ package connect
 // ULA or link-local, or whose default route of the family is scoped to a vpn's
 // tunnel -- so a dial in which every attempt was refused with no route also
 // puts the transport to sleep, for a hold that doubles while the refusals
-// continue and ends at once on a network change (pinnedRouteHold).
+// continue and ends at once on a network change (pinnedRouteHold). A refusal
+// in the first seconds after a network change starts no hold: the new path's
+// route is expected back.
 //
 // The family reaches the dial layers by two routes, because the transport does
 // not own them. A context value narrows the network inside
@@ -454,8 +456,10 @@ type pinnedRouteHoldState struct {
 // hold runs out, the path changes or the policy moves it. Each refused dial
 // after a hold ran out doubles the next hold, from PinnedNoRouteHoldTimeout up
 // to PinnedNoRouteHoldMaxTimeout. A connection or a network change forgets the
-// strikes. A non-positive base, and a nil hold -- a family-agnostic
-// transport's -- hold nothing.
+// strikes. A dial refused within PinnedNoRouteHoldGraceTimeout of a network
+// change starts no hold (noteDialFailure): a path that has just come up often
+// has no route for a moment. A non-positive base, and a nil hold -- a
+// family-agnostic transport's -- hold nothing.
 //
 // Safe for concurrent use. The state is a MonitorValue, so the hold watcher
 // (runFamilyHoldWatcher) wakes on every change.
@@ -961,8 +965,9 @@ func (self *PlatformTransport) noteDialFailure(err error) {
 	if self.pinned() {
 		self.pinnedBackoff.fail()
 		// a live connection of another mode is a route of the family,
-		// whatever this dial met
-		if dialRouteRefused(err) && !self.IsConnected() {
+		// whatever this dial met; right after a network change the route is
+		// expected back, and the backoff alone paces the next dial
+		if dialRouteRefused(err) && !self.IsConnected() && !self.withinNoRouteHoldGrace() {
 			if 0 < self.routeHold.refuse() {
 				// in force before this runner can dial again
 				self.refreshFamilyHold()
@@ -972,6 +977,21 @@ func (self *PlatformTransport) noteDialFailure(err error) {
 	}
 	self.failBackoff.fail()
 	noteBackendFailure()
+}
+
+// Whether the last network change kick was less than
+// PinnedNoRouteHoldGraceTimeout ago, a window in which a dial that meets no
+// route starts no no-route hold. Never before the first kick: a transport's
+// start is not a network change.
+func (self *PlatformTransport) withinNoRouteHoldGrace() bool {
+	if self.settings == nil || self.settings.PinnedNoRouteHoldGraceTimeout <= 0 {
+		return false
+	}
+	kickNanos := self.lastKickNanos.Load()
+	if kickNanos == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, kickNanos)) < self.settings.PinnedNoRouteHoldGraceTimeout
 }
 
 // dialRetryAfter is the wait after a failed dial before the loop tries again.
