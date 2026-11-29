@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -2258,10 +2259,25 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 		if !auto {
 			fallback = self.h3BudgetFallback
 		}
+		// on a network whose QUIC handshakes of every mode's every path go
+		// unanswered, an Auto group holds no optional lease either: it waits
+		// for a probe to come due, an answer or a network change, and the lease
+		// stays with the budget, which the tcp and extender carriers dial with
+		// (quic_unanswered_hold.go)
+		quicYields := auto && reservation != nil
 		for self.ctx.Err() == nil {
 			// a held transport neither dials nor holds an optional lease
 			if !self.waitDialAdmission(self.ctx) {
 				return
+			}
+			if quicYields {
+				switch self.waitQuicHoldModes(self.ctx, modes) {
+				case dialWaitClosed:
+					return
+				case dialWaitHeld, dialWaitKicked:
+					// admission runs again
+					continue
+				}
 			}
 			if reservation != nil && fallback != nil {
 				admitted, parked := fallback.acquire(self.ctx, reservation)
@@ -2318,6 +2334,12 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 				close(closed)
 				holdNotify = closed
 			}
+			// the QUIC hold coming to refuse every path of every mode stops the
+			// runners and yields the lease as a hold does
+			var quicHeld <-chan struct{}
+			if quicYields {
+				quicHeld = self.quicHeldModes(groupCtx, modes)
+			}
 			preempted := false
 			heldNow := false
 			select {
@@ -2326,6 +2348,8 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 			case <-preempt:
 				preempted = true
 			case <-holdNotify:
+				heldNow = true
+			case <-quicHeld:
 				heldNow = true
 			}
 			cancelGroup()
@@ -3709,6 +3733,9 @@ func (self *PlatformTransport) runH3(
 	// a compulsory move's replacement tries its target once per carrier
 	// (transport_move.go)
 	moveTargetAttempted := false
+	// the paths the QUIC hold judges are named by the platform host; an error
+	// here is the dial's own to return
+	quicServerName, _ := connectHost(self.platformUrl)
 
 	for {
 		// wait until we are back in the specific pt mode or auto mode
@@ -3749,6 +3776,25 @@ func (self *PlatformTransport) runH3(
 		// target (transport_move.go)
 		if !self.waitMoveCarrierAdmission(ctx, ptMode) {
 			return
+		}
+		// on a network whose QUIC handshakes of this mode's every path went
+		// unanswered, no carrier starts until a probe is due, an answer comes
+		// or the network changes (quic_unanswered_hold.go). The wait takes no
+		// pacing, no gate and no resolution, so a held mode neither delays the
+		// other transports' dials nor ends a lower mode's connection.
+		switch self.waitQuicHold(ctx, ptMode, quicServerName, nil, self.kickGeneration.Load()) {
+		case dialWaitClosed:
+			return
+		case dialWaitHeld:
+			// admission runs again
+			hadConnection = false
+			continue
+		case dialWaitKicked:
+			// the network changed: dial over the new path now
+			self.noteKick()
+			hadConnection = true
+			afterKick = true
+			continue
 		}
 		auth := self.authSnapshot()
 		// read after the auth snapshot (transport_client_limit.go)
@@ -3852,7 +3898,10 @@ func (self *PlatformTransport) runH3(
 					extraByteCount = self.h3BudgetByteCount()
 				}
 				nestedByteCount := self.h3NestedBudget.Stats().TotalByteCount
-				attempt, err = raceH3DialWithMemoryProgressive(attemptCtx, candidates, source, budget, extraByteCount, nestedByteCount, self.h3DialRaceSchedule(ptMode), func(dialCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
+				// a candidate whose path the QUIC hold refuses takes no claim
+				schedule := self.h3DialRaceSchedule(ptMode)
+				schedule.quicHold = self.quicRaceHold(ptMode, quicDialRefusalsFromContext(attemptCtx))
+				attempt, err = raceH3DialWithMemoryProgressive(attemptCtx, candidates, source, budget, extraByteCount, nestedByteCount, schedule, func(dialCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
 					return self.dialH3(dialCtx, ptMode, serverName, udpAddr, wrapPacketConn, tlsConfig, quicConfig, slowMultiple, true)
 				})
 			} else {
@@ -3985,6 +4034,10 @@ func (self *PlatformTransport) runH3(
 		// a kick cancels the dial, as in the h1 loop; the connection keeps
 		// the context until this iteration ends
 		dialCtx, cancelDial := context.WithCancel(attemptCtx)
+		// where the QUIC hold records the candidates it refuses, which the
+		// wait after a dial it refused entirely reads
+		quicRefusals := &quicDialRefusals{}
+		dialCtx = context.WithValue(dialCtx, quicDialRefusalsContextKey{}, quicRefusals)
 		stopDialKickWatch := self.cancelOnKick(dialCtx, kickGeneration, cancelDial)
 		moveAttempt = nil
 		if ptMode == TransportModeH3 {
@@ -4007,6 +4060,24 @@ func (self *PlatformTransport) runH3(
 			attemptCanceled := attemptCtx.Err() != nil
 			cancelDial()
 			releaseAttempt()
+			if errors.Is(err, errQuicHeld) {
+				// the QUIC hold refused every candidate, so nothing was
+				// dialed: no failure, and no dial until the hold changes
+				// (quic_unanswered_hold.go) or the network does
+				wait := dialWaitKicked
+				if !kickedDuringDial {
+					wait = self.waitQuicHold(ctx, ptMode, quicServerName, quicRefusals, kickGeneration)
+				}
+				switch wait {
+				case dialWaitClosed:
+					return
+				case dialWaitKicked:
+					self.noteKick()
+					hadConnection = true
+					afterKick = true
+				}
+				continue
+			}
 			// a hold cancels the dial through the kick monitor (see the h1
 			// loop): no failure
 			heldDuringDial := self.heldNow()

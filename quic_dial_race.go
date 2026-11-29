@@ -52,6 +52,27 @@ type quicDialRaceSchedule struct {
 	// Non-positive never ends an attempt for its silence: a refused candidate
 	// waits for an attempt to end.
 	stallTimeout time.Duration
+	// The QUIC hold the candidates' paths are checked against
+	// (quic_unanswered_hold.go). A race that takes a claim per candidate fails a
+	// candidate the hold refuses at once with errQuicHeld, so it takes no claim
+	// and ends no attempt out for it; the dial still asks the hold itself. Nil,
+	// as every default schedule is, refuses none.
+	quicHold *quicRaceHold
+}
+
+// The QUIC hold a race checks its candidates against, whether their packets
+// travel as dns, and the dial's refusals, nil for none.
+type quicRaceHold struct {
+	hold     *quicUnansweredHold
+	dns      bool
+	refusals *quicDialRefusals
+}
+
+// Whether the schedule's QUIC hold refuses the candidate now. It takes no
+// probe.
+func (self quicDialRaceSchedule) quicRefuses(udpAddr *net.UDPAddr) bool {
+	return self.quicHold != nil &&
+		self.quicHold.hold.refuses(newQuicPath(udpAddr, self.quicHold.dns), self.quicHold.refusals)
 }
 
 // The cause a race cancels a stalled attempt with, which its dial returns: a
