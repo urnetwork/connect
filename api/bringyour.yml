@@ -20653,6 +20653,8 @@ components:
             `client_id`, whose answer is one client and never truncated, and
             for a refused query.
           type: integer
+        provided:
+          $ref: "#/components/schemas/ProviderStatusNetworkProvided"
         error:
           description: a refused query, which has no providers
           type: object
@@ -20686,6 +20688,8 @@ components:
         total_clients:
           description: as `GetProviderStatusResult.total_clients`
           type: integer
+        provided:
+          $ref: "#/components/schemas/ProviderStatusNetworkProvided"
         error:
           description: a refused query, which has no providers; as `GetProviderStatusResult.error`
           type: object
@@ -20757,6 +20761,73 @@ components:
           format: date-time
         appearances:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
+        provided:
+          $ref: "#/components/schemas/ProviderStatusProvided"
+
+    ProviderStatusProvided:
+      description: |
+        The data SN25 counted for the client in the newest settled epoch: the
+        usage bytes of its row in that epoch's settlement, which the epoch's
+        operator pool was split by. These are data, never an amount; the
+        amounts are in `GET /account/epochs`. Read fresh with the appearances.
+        Absent while the answering api process has not read a settled epoch
+        yet (the first answers after it starts), which the apps show as not
+        known yet.
+      type: object
+      required:
+        - epoch
+        - usage_byte_count
+        - payout
+      properties:
+        epoch:
+          description: the newest settled epoch, the one `GET /account/epochs` lists newest with an amount
+          type: integer
+        usage_byte_count:
+          description: the usage bytes of the client's row in that epoch, 0 without one
+          type: integer
+          format: int64
+        payout:
+          description: |
+            How the epoch treated the client's row: `paid`, counted in the
+            epoch's operator pool and paid to the row's coldkey; `head`,
+            excluded from the pool for the network's Top 200 seat, which earns
+            it; `unpaid`, the row had no payout wallet, so SN25 paid nothing for
+            it; `none`, the client has no row: it provided nothing the epoch
+            counted.
+          type: string
+          enum:
+            - paid
+            - head
+            - unpaid
+            - none
+
+    ProviderStatusNetworkProvided:
+      description: |
+        The network's data in the newest settled epoch, over all its top-level
+        clients, active or not, so a device removed since still counts, up to
+        10000 clients. Only in the network's answer, like `total_clients`:
+        absent with `client_id`, and while the answering api process has not
+        read a settled epoch yet.
+      type: object
+      required:
+        - epoch
+        - usage_byte_count
+        - unpaid_byte_count
+      properties:
+        epoch:
+          description: the newest settled epoch, as `ProviderStatusProvided.epoch`
+          type: integer
+        usage_byte_count:
+          description: the usage bytes of the network's rows in that epoch
+          type: integer
+          format: int64
+        unpaid_byte_count:
+          description: the usage bytes of the network's rows that had no payout wallet, the data SN25 paid nothing for
+          type: integer
+          format: int64
+        truncated:
+          description: the network has more clients than the totals read, so they are a lower bound
+          type: boolean
 
     ProviderStatusReasonCode:
       description: |
@@ -21002,6 +21073,8 @@ components:
           format: date-time
         appearances:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
+        provided:
+          $ref: "#/components/schemas/ProviderStatusProvided"
 
     ProviderRankingNumberCompact:
       description: |
