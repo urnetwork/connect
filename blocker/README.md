@@ -46,7 +46,8 @@ on the ASCII path.
 
 The owner decided on 2026-11-28 that the blocker's lists update from the
 network as signed files (connect issue 80, "update new lists from the
-network"). Each nightly publishes the list it generated, signed. Apps with
+network"). A block-list release publishes a newly generated list, signed.
+The owner runs that release by hand; it is not part of the nightly. Apps with
 the blocker on check about once a day, verify the file against a key built
 into connect, and swap it in. The built-in list stays the fallback.
 
@@ -70,34 +71,49 @@ update.
 
 ## Publishing
 
-The nightly regenerates the lists and writes the payload in the same step
-(`CONNECT_IP_UPDATE`). `build/all/blocker-update-sign.zsh` then signs it
-with `go run ./blocker/sign`. The run attaches the signed file to the
-nightly's GitHub release as `urnetwork-blocker-update.bin`.
+The owner decided on 2026-11-29 that a signed list ships as a release of its
+own. The owner runs it by hand, and the signing key stays in the private
+release repository. The nightly still regenerates the embedded lists
+(`ip_blocker_block.go`) for each build, but it does not sign or publish an
+update.
 
-Apps never fetch from GitHub. The api serves the file at
-`GET /blocker/update`. Each api process downloads the latest release's copy
-on a timer and keeps the newest copy that verifies under the compiled key.
-It serves that copy with a `304` for a caller that already holds that
-version or a newer one.
+The block-list release does these steps:
+
+1. It runs this generator, with its feed validation, in a fresh worktree of
+   connect's `origin/main`, and writes the payload with `-update-out`.
+2. It signs the payload and uploads it as
+   `https://apt.ur.io/blocker/v1/urnetwork-blocker-update.bin`, with a copy
+   per version beside it.
+3. It downloads both back and verifies them against the compiled key.
+
+apt reads only its own paths on that host, and no updater reads `blocker/`.
+
+Apps never fetch from that host. The api serves the file at
+`GET /blocker/update`. Each api process downloads the published copy on a
+timer and keeps the newest copy that verifies under the compiled key. It
+serves that copy with a `304` for a caller that already holds that version
+or a newer one.
 
 The channel is the api because apps already reach it through the same
 transport as every api call. That transport includes the fallbacks that keep
 it reachable in censored networks: DoH, extenders and the other client
 strategy routes. An extender forwards only to the platform's own hosts, so a
-GitHub URL would get none of those routes. GitHub is also blocked or
-throttled in some of the countries that need them, and fetching from it
-would show each user's address to a third party. GitHub stays the build's
-origin, which the servers read. The nightly needs no new credential or write
-access to production.
+storage URL would get none of those routes. A storage or CDN host can also be
+blocked or throttled in some of the countries that need the lists, and
+fetching from it would show each user's address to a third party. The
+storage host is only the api's origin.
 
-## Missing key
+## Failures
 
-Without a private key file on the build host, the sign step prints one line
-saying so and exits 0. The release goes on without the asset. Publishing is
-best effort throughout: a missing payload, a failed signature or a failed
-upload is a warning and never fails the release. Apps keep the list they
-have.
+The release fails with the reason and publishes nothing in these cases:
+
+- a feed fails validation;
+- the generator writes no payload;
+- the payload does not decode;
+- the signing key is not the compiled one;
+- the version is not newer than the published one.
+
+Apps keep the list they have.
 
 ## The client
 
@@ -130,31 +146,26 @@ app device (`DeviceLocal`). The app UI does not change.
 
 ## Signing key
 
-The production key does not exist yet, so `blockerUpdatePublicKeyHex` is
-empty. With no key, `DefaultBlockerUpdateSettings` trusts nothing and
+The production key was made on 2026-11-29. Its public half is
+`blockerUpdatePublicKeyHex` in `ip_blocker_update.go`, and apps and the api
+verify every file against it.
+
+The private half is kept encrypted in the private release repository. Only
+the block-list release reads it. It is never printed, and it never goes in
+the vault, which ships to services.
+
+With no key compiled in, `DefaultBlockerUpdateSettings` trusts nothing and
 `NewBlockerUpdater` returns nil. No app fetches or reads anything, and the
-api route answers `404`. The code stays inert until the key is committed.
-Tests use keys made from fixed test seeds or in temporary directories.
+api route answers `404`. Tests use keys made from fixed test seeds or in
+temporary directories.
 
-The owner makes the key pair once, on the build host, from its connect
-checkout:
-
-    go run ./blocker/sign -generate-key ~/.blocker-update-signing-key.pem
-
-This writes the private key with mode 600 and never replaces an existing
-key. It prints only the public key line.
-
-`openssl genpkey -algorithm ed25519` from OpenSSL 3 makes the same PKCS#8
-key. The macOS system `openssl` is LibreSSL, which cannot. Then
-`go run ./blocker/sign -public-key -key <file>` prints the line.
-
-The private key stays in that file, which the sign step reads; set
-`BLOCKER_UPDATE_SIGNING_KEY_FILE` to use another path. It never goes in the
-vault, which ships to services, and it is never printed or committed. The
-public half is safe to publish. Commit it as the one line
-`const blockerUpdatePublicKeyHex = "<64 hex characters>"` in
-`ip_blocker_update.go`. With a key compiled in, the sign step refuses any
-other signing key.
+`go run ./blocker/sign -generate-key <file>` makes such a key pair. It writes
+the private key with mode 600, never replaces an existing key, and prints
+only the public key line. `openssl genpkey -algorithm ed25519` from OpenSSL 3
+makes the same PKCS#8 key; the macOS system `openssl` is LibreSSL, which
+cannot. `go run ./blocker/sign -public-key -key <file>` prints the public key
+line of a key. `go run ./blocker/sign -key <file> -in <payload> -out <signed>`
+signs a payload by hand, and refuses any key but the compiled one.
 
 ## Privacy
 

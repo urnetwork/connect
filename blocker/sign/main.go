@@ -2,12 +2,13 @@
 // signing key, and makes that key (connect blocker/README.md, "Network
 // updates").
 //
-// The nightly's publish step signs the payload the generator wrote
-// (go run ./blocker -update-out ...):
+// A payload the generator wrote (go run ./blocker -update-out ...) is signed
+// by hand with:
 //
 //	go run ./blocker/sign -key <private key file> -in <payload> -out <signed file>
 //
-// The owner makes the key pair once, on the build host:
+// The block-list release signs the same way in its own code. A key pair is
+// made once with:
 //
 //	go run ./blocker/sign -generate-key <private key file>
 //
