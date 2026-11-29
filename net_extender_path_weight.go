@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/netip"
 	"slices"
+	"time"
 )
 
 // The path weight of an extender (EXTENDER.md E8, owner 2026-11-29): how close
@@ -15,9 +16,14 @@ import (
 // with d the great-circle distance. It is 1 for an extender on the path -- one
 // beside the client, one at the platform, one between them -- and falls toward
 // 0 the further the extender takes the path out of its way; by the triangle
-// inequality it is never above 1. The client strategy multiplies each extender
-// dialer's weight by it in the weighted selection that orders its dialers
-// (ClientStrategy.dialerWeightsSnapshot).
+// inequality it is never above 1. It is used twice. The client strategy
+// multiplies each extender dialer's weight by it in the weighted selection
+// that orders its dialers (ClientStrategy.dialerWeightsSnapshot). And the
+// directory's draw of candidates orders each class by it, the greater first,
+// in place of the hinted continent (candidatesWithLock; owner 2026-11-29,
+// "Within each class"): the gated preference's classes and verified before
+// unverified still lead, and measured latency still orders the extenders the
+// path weight places alike, which are those of one country.
 //
 // Where the three points come from:
 //   - The platform: the operator's hint (GetExtenderHint), which says where
@@ -39,7 +45,8 @@ import (
 //
 // The fallbacks:
 //   - No point for this client or for the platform: every weight is 1, so the
-//     selection is what it was.
+//     selection is what it was, and the draw orders by the hinted continent as
+//     it did.
 //   - No point for an extender -- an unverified address, a record without a
 //     country, a country with no point: the mean of the known weights among
 //     those weighed together, so it is neither preferred nor passed over
@@ -50,7 +57,8 @@ import (
 //   - A two-hop distance of zero: the client, the extender and the platform are
 //     one place, and the extender is on the path, 1.
 //   - Every known weight zero -- the client at the platform, every extender
-//     away from it: there is no direction to prefer, and every weight is 1.
+//     away from it: there is no direction to prefer, every weight is 1, and the
+//     draw orders by the hinted continent.
 //
 // The weights of one selection are normalized to the largest known one, so the
 // best placed extender keeps the weight it had against the other dialers of
@@ -89,18 +97,19 @@ func extenderPathWeight(
 
 // The weights of one selection: every address of `extenderLocations` gets one,
 // its normalized path weight, or the neutral value where its location is nil.
-// A nil client or platform is no bias, every weight 1.
+// A nil client or platform is no bias, every weight 1. Reports whether the
+// weights carry a direction; with none every weight is 1.
 func extenderPathWeights(
 	client *LocationCoordinates,
 	platform *LocationCoordinates,
 	extenderLocations map[netip.Addr]*LocationCoordinates,
-) map[netip.Addr]float32 {
+) (map[netip.Addr]float32, bool) {
 	weights := map[netip.Addr]float32{}
-	noBias := func() map[netip.Addr]float32 {
+	noBias := func() (map[netip.Addr]float32, bool) {
 		for ip := range extenderLocations {
 			weights[ip] = 1
 		}
-		return weights
+		return weights, false
 	}
 	if client == nil || platform == nil {
 		return noBias()
@@ -140,7 +149,7 @@ func extenderPathWeights(
 			weights[ip] = neutral
 		}
 	}
-	return weights
+	return weights, true
 }
 
 // The point of a country (extenderCountryPoints), nil for an empty or malformed
@@ -174,12 +183,6 @@ func extenderValidCoordinates(coordinates *LocationCoordinates) *LocationCoordin
 // E8): every ip passed gets a weight, keyed by its unmapped form, 1 for every
 // one while this client or the platform has no point. A caller multiplies a
 // dialer's weight by its address's.
-//
-// This client is placed by the operator's hint while it is current; else by
-// the network country the host reports, at the hint's coordinates when the
-// hint, within its max age, is of that same country, and at the country's
-// point otherwise; else by the hint's last answer within CountryHintMaxAge;
-// else nowhere. A hint without coordinates places it at its country's point.
 func (self *ExtenderDirectory) PathWeights(ips []netip.Addr) map[netip.Addr]float32 {
 	now := self.settings.Now()
 	// an atomic of the process, read before the lock
@@ -188,6 +191,23 @@ func (self *ExtenderDirectory) PathWeights(ips []netip.Addr) map[netip.Addr]floa
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	weights, _ := self.pathWeightsWithLock(ips, now, networkCountryCode)
+	return weights
+}
+
+// The weights of PathWeights, and whether they carry a direction, which the
+// draw orders a class by only when they do (candidatesWithLock).
+//
+// This client is placed by the operator's hint while it is current; else by
+// the network country the host reports, at the hint's coordinates when the
+// hint, within its max age, is of that same country, and at the country's
+// point otherwise; else by the hint's last answer within CountryHintMaxAge;
+// else nowhere. A hint without coordinates places it at its country's point.
+func (self *ExtenderDirectory) pathWeightsWithLock(
+	ips []netip.Addr,
+	now time.Time,
+	networkCountryCode string,
+) (map[netip.Addr]float32, bool) {
 	client, clientCountryCode := func() (*LocationCoordinates, string) {
 		hintClient := func() *LocationCoordinates {
 			if self.countryHintCoordinates != nil {
