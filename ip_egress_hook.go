@@ -375,7 +375,11 @@ func newLocalUserNatEgress(settings *LocalUserNatSettings) *localUserNatEgress {
 		settings:   settings,
 		principals: map[egressPrincipalKey]*egressPrincipalAnswer{},
 		shardScans: map[uint64]egressShardScan{},
-		deliver:    newLocalUserNatDeliver(settings.EgressDeliverSettings, loggerOrDefault(settings.Log)),
+		deliver: newLocalUserNatDeliver(
+			settings.EgressDeliverSettings,
+			settings.MemoryBudget,
+			loggerOrDefault(settings.Log),
+		),
 	}
 }
 

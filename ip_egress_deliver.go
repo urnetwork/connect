@@ -168,8 +168,11 @@ type egressDeliverPortScope struct {
 // nothing holds it across a call out. Safe for concurrent use.
 type localUserNatDeliver struct {
 	settings *EgressDeliverSettings
-	log      Logger
-	box      atomic.Pointer[egressDelivererBox]
+	// the NAT's own budget, which each queued packet is charged to until it is
+	// written or dropped; nil charges nothing
+	memoryBudget *TransferMemoryBudget
+	log          Logger
+	box          atomic.Pointer[egressDelivererBox]
 	// live delivered flows, so a NAT with none answers a reply with one load
 	activeFlowCount atomic.Int64
 
@@ -193,16 +196,21 @@ type localUserNatDeliver struct {
 	replyCount         atomic.Uint64
 }
 
-func newLocalUserNatDeliver(settings *EgressDeliverSettings, log Logger) *localUserNatDeliver {
+func newLocalUserNatDeliver(
+	settings *EgressDeliverSettings,
+	memoryBudget *TransferMemoryBudget,
+	log Logger,
+) *localUserNatDeliver {
 	if settings == nil {
 		settings = DefaultEgressDeliverSettings()
 	}
 	return &localUserNatDeliver{
-		settings:    settings,
-		log:         log,
-		flows:       map[egressDeliverKey]*egressDeliverFlow{},
-		ports:       map[egressDeliverPortScope]map[uint16]struct{}{},
-		portCursors: map[IpProtocol]int{},
+		settings:     settings,
+		memoryBudget: memoryBudget,
+		log:          log,
+		flows:        map[egressDeliverKey]*egressDeliverFlow{},
+		ports:        map[egressDeliverPortScope]map[uint16]struct{}{},
+		portCursors:  map[IpProtocol]int{},
 	}
 }
 
@@ -224,7 +232,7 @@ func (self *localUserNatDeliver) install(deliverer EgressDeliverer) bool {
 			return false
 		}
 		if deliverer != nil {
-			box = newEgressDelivererBox(deliverer, self.settings)
+			box = newEgressDelivererBox(deliverer, self.settings, self.memoryBudget)
 			self.writers.Add(1)
 		}
 		previous = self.box.Swap(box)
@@ -266,10 +274,10 @@ func (self *localUserNatDeliver) close() {
 // is left is written first. Every packet it takes goes back to the pool.
 func (self *localUserNatDeliver) runWriter(box *egressDelivererBox) {
 	defer self.writers.Done()
-	write := func(packet []byte) {
-		box.queuedByteCount.Add(-int64(len(packet)))
+	write := func(queued egressDeliverQueued) {
+		defer box.release(queued)
 		HandleError(func() {
-			if err := box.deliverer.WritePacket(packet); err != nil {
+			if err := box.deliverer.WritePacket(queued.packet); err != nil {
 				self.writeErrorCount.Add(1)
 				if self.log.V(2).Enabled() {
 					self.log.Infof("[deliver]write error = %s\n", err)
@@ -278,7 +286,6 @@ func (self *localUserNatDeliver) runWriter(box *egressDelivererBox) {
 		}, func() {
 			self.writeErrorCount.Add(1)
 		})
-		MessagePoolReturn(packet)
 	}
 	stop := func(writeRest bool) {
 		// no offer is admitted after this, so the drain below is the last
@@ -286,13 +293,12 @@ func (self *localUserNatDeliver) runWriter(box *egressDelivererBox) {
 		<-box.offers.Done()
 		for {
 			select {
-			case packet := <-box.packets:
+			case queued := <-box.packets:
 				if writeRest {
-					write(packet)
+					write(queued)
 				} else {
-					box.queuedByteCount.Add(-int64(len(packet)))
 					self.droppedPacketCount.Add(1)
-					MessagePoolReturn(packet)
+					box.release(queued)
 				}
 			default:
 				return
@@ -307,8 +313,8 @@ func (self *localUserNatDeliver) runWriter(box *egressDelivererBox) {
 		case <-box.ended:
 			stop(true)
 			return
-		case packet := <-box.packets:
-			write(packet)
+		case queued := <-box.packets:
+			write(queued)
 		}
 	}
 }
@@ -501,15 +507,25 @@ func (self *localUserNatDeliver) stats() EgressDeliverStats {
 	}
 }
 
+// One packet waiting for the writer, with what it is charged to the NAT's
+// budget.
+type egressDeliverQueued struct {
+	packet []byte
+	memory natMemoryReservation
+}
+
 // One installed deliverer and its writer's queue: bounded in packets and in
-// bytes, offered to without waiting, and drained by one goroutine, which a
-// replacement or the NAT's end stops (CODESTYLE's carrier adapter).
+// bytes, each packet charged to the NAT's budget while it waits, offered to
+// without waiting, and drained by one goroutine, which a replacement or the
+// NAT's end stops (CODESTYLE's carrier adapter).
 type egressDelivererBox struct {
 	deliverer EgressDeliverer
-	packets   chan []byte
+	packets   chan egressDeliverQueued
 	// bytes queued now, against `byteLimit`; non-positive is no byte bound
 	queuedByteCount atomic.Int64
 	byteLimit       int64
+	// nil charges nothing
+	memoryBudget *TransferMemoryBudget
 	// admits offers until the writer stops, so its last drain sees every
 	// packet an offer queued
 	offers *lifecycleAdmission
@@ -522,15 +538,28 @@ type egressDelivererBox struct {
 	endOnce sync.Once
 }
 
-func newEgressDelivererBox(deliverer EgressDeliverer, settings *EgressDeliverSettings) *egressDelivererBox {
+func newEgressDelivererBox(
+	deliverer EgressDeliverer,
+	settings *EgressDeliverSettings,
+	memoryBudget *TransferMemoryBudget,
+) *egressDelivererBox {
 	return &egressDelivererBox{
-		deliverer: deliverer,
-		packets:   make(chan []byte, max(0, settings.WriteQueuePacketCount)),
-		byteLimit: int64(settings.WriteQueueByteCount),
-		offers:    newLifecycleAdmission(),
-		replaced:  make(chan struct{}),
-		ended:     make(chan struct{}),
+		deliverer:    deliverer,
+		packets:      make(chan egressDeliverQueued, max(0, settings.WriteQueuePacketCount)),
+		byteLimit:    int64(settings.WriteQueueByteCount),
+		memoryBudget: memoryBudget,
+		offers:       newLifecycleAdmission(),
+		replaced:     make(chan struct{}),
+		ended:        make(chan struct{}),
 	}
+}
+
+// Gives back what a dequeued packet held: its bytes in the queue, its charge
+// to the budget, and its buffer.
+func (self *egressDelivererBox) release(queued egressDeliverQueued) {
+	self.queuedByteCount.Add(-int64(len(queued.packet)))
+	queued.memory.release()
+	MessagePoolReturn(queued.packet)
 }
 
 func (self *egressDelivererBox) replace() {
@@ -545,8 +574,8 @@ func (self *egressDelivererBox) end() {
 	})
 }
 
-// Queues one packet without waiting: false when the writer has stopped or the
-// queue is at either bound.
+// Queues one packet without waiting: false when the writer has stopped, the
+// queue is at either bound, or the NAT's budget cannot take it.
 //
 // Takes the packet on success only: a true return transfers ownership, and on
 // false the caller still owns it and must return it.
@@ -560,10 +589,16 @@ func (self *egressDelivererBox) offer(packet []byte) bool {
 		self.queuedByteCount.Add(-byteCount)
 		return false
 	}
+	memory, admitted := reserveNatMemory(self.memoryBudget, natPacketMemoryByteCount(packet))
+	if !admitted {
+		self.queuedByteCount.Add(-byteCount)
+		return false
+	}
 	select {
-	case self.packets <- packet:
+	case self.packets <- egressDeliverQueued{packet: packet, memory: memory}:
 		return true
 	default:
+		memory.release()
 		self.queuedByteCount.Add(-byteCount)
 		return false
 	}

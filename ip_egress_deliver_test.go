@@ -980,7 +980,7 @@ func TestEgressDeliverPortsComeBackAfterTheRestOfTheRange(t *testing.T) {
 	settings := DefaultEgressDeliverSettings()
 	settings.SourcePortFirst = 50000
 	settings.SourcePortLast = 50002
-	deliver := newLocalUserNatDeliver(settings, NewNoopLogger())
+	deliver := newLocalUserNatDeliver(settings, nil, NewNoopLogger())
 	scope := egressDeliverPortScope{protocol: IpProtocolTcp, source: egressDeliverTestSource}
 	draw := func() (uint16, bool) {
 		deliver.stateLock.Lock()
@@ -1004,11 +1004,51 @@ func TestEgressDeliverPortsComeBackAfterTheRestOfTheRange(t *testing.T) {
 		t.Fatalf("a full range drew %d", port)
 	}
 	settings.SourcePortLast = 49999
-	empty := newLocalUserNatDeliver(settings, NewNoopLogger())
+	empty := newLocalUserNatDeliver(settings, nil, NewNoopLogger())
 	empty.stateLock.Lock()
 	_, ok := empty.drawPortWithLock(scope)
 	empty.stateLock.Unlock()
 	if ok {
 		t.Fatal("an empty range drew a port")
+	}
+}
+
+// Each queued packet is charged to the NAT's budget until it is written: a
+// packet the budget cannot take drops, and the charge goes back once the writer
+// has written what it took.
+func TestEgressDeliverQueueChargesTheNatBudget(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	packet := MessagePoolCopy(make([]byte, 100))
+	cost := natPacketMemoryByteCount(packet)
+	budget := NewTransferMemoryBudget(cost)
+	deliverer := newEgressDeliverTestDeliverer()
+	deliverer.hold = make(chan struct{})
+	deliver := newLocalUserNatDeliver(DefaultEgressDeliverSettings(), budget, NewNoopLogger())
+	if !deliver.install(deliverer) {
+		t.Fatal("the deliverer was not installed")
+	}
+	box := deliver.current()
+	if !box.offer(packet) {
+		MessagePoolReturn(packet)
+		t.Fatal("a packet within the budget was refused")
+	}
+	select {
+	case <-deliverer.writing:
+	case <-time.After(egressTestTimeout):
+		t.Fatal("the writer never took the packet")
+	}
+	second := MessagePoolCopy(make([]byte, 100))
+	if box.offer(second) {
+		t.Fatal("a packet past the budget was queued")
+	}
+	MessagePoolReturn(second)
+	if used := budget.UsedByteCount(); used != cost {
+		t.Fatalf("the budget holds %d bytes for the packet being written, want %d", used, cost)
+	}
+	close(deliverer.hold)
+	deliverer.take(t)
+	deliver.close()
+	if used := budget.UsedByteCount(); used != 0 {
+		t.Fatalf("the budget still holds %d bytes after the write", used)
 	}
 }
