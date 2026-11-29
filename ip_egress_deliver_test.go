@@ -1052,3 +1052,51 @@ func TestEgressDeliverQueueChargesTheNatBudget(t *testing.T) {
 		t.Fatalf("the budget still holds %d bytes after the write", used)
 	}
 }
+
+// A replaced deliverer is written nothing offered after its replacement, and
+// what waited in its queue drops, counted; the write already under way
+// finishes.
+func TestEgressDeliverReplacedDelivererIsWrittenNothingMore(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	deliverer := newEgressDeliverTestDeliverer()
+	deliverer.hold = make(chan struct{})
+	deliver := newLocalUserNatDeliver(DefaultEgressDeliverSettings(), nil, NewNoopLogger())
+	if !deliver.install(deliverer) {
+		t.Fatal("the deliverer was not installed")
+	}
+	box := deliver.current()
+	offer := func(payload string) bool {
+		packet := MessagePoolCopy([]byte(payload))
+		if box.offer(packet) {
+			return true
+		}
+		MessagePoolReturn(packet)
+		return false
+	}
+	if !offer("first") {
+		t.Fatal("the first packet was refused")
+	}
+	select {
+	case <-deliverer.writing:
+	case <-time.After(egressTestTimeout):
+		t.Fatal("the writer never took the first packet")
+	}
+	if !offer("queued") {
+		t.Fatal("a packet behind the held write was refused")
+	}
+	if !deliver.install(nil) {
+		t.Fatal("the deliverer was not removed")
+	}
+	if offer("late") {
+		t.Fatal("a packet offered after the removal was queued")
+	}
+	close(deliverer.hold)
+	if written := deliverer.take(t); string(written) != "first" {
+		t.Fatalf("the write under way wrote %q", written)
+	}
+	deliver.close()
+	deliverer.none(t)
+	if dropped := deliver.droppedPacketCount.Load(); dropped != 1 {
+		t.Fatalf("%d queued packets dropped, want 1", dropped)
+	}
+}

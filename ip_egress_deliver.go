@@ -314,6 +314,15 @@ func (self *localUserNatDeliver) runWriter(box *egressDelivererBox) {
 			stop(true)
 			return
 		case queued := <-box.packets:
+			select {
+			case <-box.replaced:
+				// replaced while it waited: it drops with what is left
+				self.droppedPacketCount.Add(1)
+				box.release(queued)
+				stop(false)
+				return
+			default:
+			}
 			write(queued)
 		}
 	}
@@ -574,8 +583,10 @@ func (self *egressDelivererBox) end() {
 	})
 }
 
-// Queues one packet without waiting: false when the writer has stopped, the
-// queue is at either bound, or the NAT's budget cannot take it.
+// Queues one packet without waiting: false when the deliverer has been
+// replaced or removed, the writer has stopped, the queue is at either bound, or
+// the NAT's budget cannot take it. Nothing offered after a replacement reaches
+// the replaced deliverer.
 //
 // Takes the packet on success only: a true return transfers ownership, and on
 // false the caller still owns it and must return it.
@@ -584,6 +595,11 @@ func (self *egressDelivererBox) offer(packet []byte) bool {
 		return false
 	}
 	defer self.offers.finish()
+	select {
+	case <-self.replaced:
+		return false
+	default:
+	}
 	byteCount := int64(len(packet))
 	if 0 < self.byteLimit && self.byteLimit < self.queuedByteCount.Add(byteCount) {
 		self.queuedByteCount.Add(-byteCount)
