@@ -25,6 +25,10 @@ import (
 // cannot see; the recheck closes it. Nothing here runs per packet: the recheck
 // is one atomic load per flow, and the flows' idle timeouts are read once when
 // their loops start.
+//
+// A delivered flow dials nothing (ip_egress_deliver.go): it registers before its
+// first packet reaches the host, rechecks before that packet, and keeps its
+// decision only under the same deliverer and `DeliverSource`.
 
 // The flows of one NAT, as a hook reaches them.
 type EgressFlowCloser interface {
@@ -77,8 +81,10 @@ func (self *LocalUserNat) CloseFlows(ruleTag uint64) int {
 // one atomic load of the published generation; when it moved past the
 // decision's, the hook decides the flow again with its contract's principal,
 // and only the same verdict and target keep it (plan-BRIDGE-small-readings
-// #10), under the new decision. False ends the flow: the caller answers its
-// source through its deny, which a close that ended it first has already done.
+// #10), under the new decision; a delivered flow also keeps only its
+// `DeliverSource` and only while its deliverer is still installed. False ends
+// the flow: the caller answers its source through its deny, which a close that
+// ended it first has already done.
 func (self *egressFlowState) recheck(
 	ctx context.Context,
 	source TransferPath,
@@ -101,6 +107,10 @@ func (self *egressFlowState) recheck(
 	for {
 		if ended() || self.nat.hook.Load() != registration.box {
 			// a replaced hook's install closes this flow
+			return false
+		}
+		if registration.deliverer != nil && self.nat.deliver.current() != registration.deliverer {
+			// so does a replaced deliverer's
 			return false
 		}
 		published := registration.box.hook.PolicyGeneration()
@@ -127,11 +137,16 @@ func (self *egressFlowState) recheck(
 			decision.PolicyGeneration < published {
 			return false
 		}
+		if decision.Verdict == EgressVerdictDeliver && decision.DeliverSource != registration.decision.DeliverSource {
+			// the host would see another source than the flow's packets came from
+			return false
+		}
 		registration = &egressRegistration{
 			box:       registration.box,
 			decision:  decision,
 			principal: registration.principal,
 			dial:      dial,
+			deliverer: registration.deliverer,
 		}
 		self.registration.Store(registration)
 		// a revocation published since is caught by the loop's next load, or

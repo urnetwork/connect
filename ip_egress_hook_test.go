@@ -25,10 +25,11 @@ func TestEgressVerdictZeroValueDenies(t *testing.T) {
 		t.Fatalf("zero verdict = %s, want deny", decision.Verdict)
 	}
 	for verdict, name := range map[EgressVerdict]string{
-		EgressVerdictDeny: "deny",
-		EgressVerdictPass: "pass",
-		EgressVerdictMap:  "map",
-		EgressVerdict(9):  "unknown(9)",
+		EgressVerdictDeny:    "deny",
+		EgressVerdictPass:    "pass",
+		EgressVerdictMap:     "map",
+		EgressVerdictDeliver: "deliver",
+		EgressVerdict(9):     "unknown(9)",
 	} {
 		if verdict.String() != name {
 			t.Fatalf("%d named %q, want %q", int(verdict), verdict.String(), name)

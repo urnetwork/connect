@@ -827,7 +827,8 @@ func (self *IcmpSequence) Run() {
 	self.log.V(2).Infof("[init]icmp connect\n")
 	// The egress hook decides the flow before its first echo. A map echoes its
 	// target, while every reply keeps the flow's destination as its source
-	// (echoReplyPacket). A refused echo gets no answer.
+	// (echoReplyPacket). A refused echo gets no answer. A deliver opens no
+	// backend: the host answers each echo itself (ip_egress_deliver.go).
 	echoIp := self.destinationIp
 	_, transferKey := self.transferState.get()
 	switch outcome, dial := self.egressFlow.resolve(self.ctx, self.source, transferKey, self.provideMode, self.IpPath()); outcome {
@@ -839,6 +840,9 @@ func (self *IcmpSequence) Run() {
 		self.egressFlow.closed.Store(true)
 		return
 	case egressOutcomeEnd:
+		return
+	case egressOutcomeDeliver:
+		self.runEgressDeliver()
 		return
 	}
 	newEgress := newIcmpEgress

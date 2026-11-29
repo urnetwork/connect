@@ -262,6 +262,7 @@ must return it after the call.
 - `RemoteUserNatProvider.ReceiveBatch`, `receiveTransferBatch`
 - `TcpSequence.retainReturnChunk`
 - every `ReceiveFunction` / `ReceivePacketFunction` callback
+- `LocalUserNat.DeliverReply`, taken or not, and every `EgressDeliverer`'s `WritePacket`
 
 **Takes** — ownership moves at the call and the buffer is returned by the
 callee. The caller must not return it and must not use it afterwards.
@@ -270,6 +271,7 @@ callee. The caller must not return it and must not use it afterwards.
 - `ipPacketGroupBatch.offer`
 - `RemoteUserNatMultiClient.SendNativePacketBatch`, `SendNativePacketBatchWithResults`
 - `UpgradeMux.SendNativePacketBatch`
+- `egressDeliverFlow.forward`
 
 **Takes on success** — a true return transfers ownership; a false return
 leaves it with the caller, who must return it.
@@ -279,6 +281,7 @@ leaves it with the caller, who must return it.
 - `Client.sendWithTimeoutAdmissionDetailed` (internal admission diagnostics)
 - `RemoteUserNatMultiClient.sendPreparedPacketGroup`, `sendParsedPacketGroupAttempt`
 - `RemoteUserNatMultiClient.sendNativePacketGroup`
+- `egressDelivererBox.offer`, `localUserNatDeliver.offer`
 
 A batch entry's true return reads as a transfer and means delivered; the
 per-buffer ownership is the heading it sits under, not what the boolean

@@ -557,6 +557,7 @@ func DefaultLocalUserNatSettings() *LocalUserNatSettings {
 		TcpBufferSettings:       DefaultTcpBufferSettings(),
 		IcmpBufferSettings:      DefaultIcmpBufferSettings(),
 		EgressPrincipalMaxCount: defaultEgressPrincipalMaxCount(),
+		EgressDeliverSettings:   DefaultEgressDeliverSettings(),
 	}
 }
 
@@ -726,6 +727,7 @@ func DefaultLocalUserNatSettingsWithBufferSize(bufferSize int) *LocalUserNatSett
 		TcpBufferSettings:       DefaultTcpBufferSettingsWithBufferSize(bufferSize),
 		IcmpBufferSettings:      DefaultIcmpBufferSettingsWithBufferSize(bufferSize),
 		EgressPrincipalMaxCount: defaultEgressPrincipalMaxCount(),
+		EgressDeliverSettings:   DefaultEgressDeliverSettings(),
 	}
 }
 
@@ -766,6 +768,11 @@ type LocalUserNatSettings struct {
 	// contract asks again on its next flow; zero or negative keeps none, so
 	// every flow asks.
 	EgressPrincipalMaxCount int
+	// The flows the hook answers Deliver: their source ports' range and the
+	// deliverer's queue bounds (ip_egress_deliver.go). Nil resolves to the
+	// defaults. Unused until `LocalUserNat.SetEgressDeliverer` installs a
+	// deliverer.
+	EgressDeliverSettings *EgressDeliverSettings
 
 	// Tests observe the terminal dispatch-to-flow join edge. Nil is a
 	// production no-op.
@@ -913,6 +920,9 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 			icmpCopied := *copied.IcmpBufferSettings
 			icmpCopied.Log = log
 			copied.IcmpBufferSettings = &icmpCopied
+		}
+		if copied.EgressDeliverSettings == nil {
+			copied.EgressDeliverSettings = DefaultEgressDeliverSettings()
 		}
 		settings = &copied
 	}
@@ -3717,8 +3727,9 @@ func (self *UdpSequence) openSocket() (net.Conn, error) {
 	self.log.V(2).Infof("[init]udp connect\n")
 	// The egress hook decides the flow before its socket opens. A map dials
 	// its target, while the flow keeps its destination for every datagram
-	// built toward the source. The shared lifecycle opens under the buffer
-	// mutex and is never hooked (see udpSend).
+	// built toward the source. A deliver opens no socket: its caller runs the
+	// flow in the host (errEgressDeliver). The shared lifecycle opens under
+	// the buffer mutex and is never hooked (see udpSend).
 	dialHostPort := self.IpPath().DestinationHostPort()
 	if self.sharedSocketLifecycle {
 		self.egressFlow.resolved.Store(true)
@@ -3734,6 +3745,8 @@ func (self *UdpSequence) openSocket() (net.Conn, error) {
 			return nil, errEgressRefused
 		case egressOutcomeEnd:
 			return nil, errEgressRefused
+		case egressOutcomeDeliver:
+			return nil, errEgressDeliver
 		}
 	}
 	dialCtx, egressDial := self.egressTarget.dialContext(self.ctx)
@@ -3840,6 +3853,9 @@ func (self *UdpSequence) Run() {
 
 	socket, err := self.openSocket()
 	if err != nil {
+		if err == errEgressDeliver {
+			self.runEgressDeliver()
+		}
 		return
 	}
 	defer self.closeSocket(socket)
@@ -4842,7 +4858,10 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		}
 
 		if sequence, ok := self.sequences[bufferId]; ok {
-			if tcp.rst {
+			// a delivered flow's segments go to the host as they came, a reset
+			// and a new SYN among them (ip_egress_deliver.go)
+			delivering := sequence.egressFlow.delivering()
+			if tcp.rst && !delivering {
 				// drop the packet
 				sequence.Cancel()
 				delete(self.sequences, bufferId)
@@ -4857,7 +4876,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 				// accept.
 				return nil
 			}
-			if sequence.ctx.Err() == nil && (!tcp.syn || tcp.seq == sequence.initialSynSeq) {
+			if sequence.ctx.Err() == nil && (delivering || !tcp.syn || tcp.seq == sequence.initialSynSeq) {
 				if terminalOwner != nil && !tcp.syn {
 					generation := sequence.ctx.Done()
 					if terminalOwner.tcpGeneration == nil {
@@ -5113,8 +5132,10 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	// its monotonic acknowledgement/window update directly so a download does
 	// not allocate and schedule one TcpSendItem for every browser ACK. The
 	// sequence method returns false until the SYN has initialized the flow, in
-	// which case the ordinary queue preserves handshake order.
+	// which case the ordinary queue preserves handshake order. A delivered
+	// flow's ACK is the host's to read, so it takes the queue too.
 	if tcp.ack && !tcp.syn && !tcp.fin && !tcp.rst && len(tcp.payload) == 0 &&
+		!sequence.egressFlow.delivering() &&
 		sequence.applyEstablishedPureAck(source, transferKey, tcp, ipPacket) {
 		if credit != nil {
 			credit.release()
@@ -5874,6 +5895,9 @@ func (self *TcpSequence) Run() {
 
 	var packet []byte
 	var packetErr error
+	// the SYN itself, kept until the hook has decided, since a delivered flow
+	// writes it to the host as it came (ip_egress_deliver.go)
+	var synItem *TcpSendItem
 	for syn := false; !syn; {
 		checkpointId := self.idleCondition.Checkpoint()
 		idleTimer.Reset(self.tcpBufferSettings.ConnectTimeout)
@@ -5905,13 +5929,16 @@ func (self *TcpSequence) Run() {
 				}()
 
 				syn = true
+				synItem = sendItem
 			} else {
 				// an ACK here could be for a previous FIN
 				if self.log.V(2).Enabled() {
 					self.log.Infof("[init]waiting for SYN (%s)\n", sendItem.tcp.flagsString())
 				}
 			}
-			sendItem.release()
+			if sendItem != synItem {
+				sendItem.release()
+			}
 		case <-idleTimer.C:
 			if self.idleCondition.Close(checkpointId) {
 				// close the sequence
@@ -5923,6 +5950,7 @@ func (self *TcpSequence) Run() {
 	}
 
 	if packetErr != nil {
+		synItem.release()
 		return
 	}
 
@@ -5930,11 +5958,19 @@ func (self *TcpSequence) Run() {
 	self.log.V(2).Infof("[init]tcp connect\n")
 	// The egress hook decides the flow before anything dials, the synthetic
 	// speed server included. A map dials its target, while the flow keeps its
-	// destination for every packet built toward the source.
+	// destination for every packet built toward the source. A deliver dials
+	// nothing: the host answers the SYN itself.
 	dialHostPort := self.IpPath().DestinationHostPort()
 	dialIp := self.IpPath().DestinationIp
 	_, transferKey := self.transferState.get()
-	switch outcome, dial := self.egressFlow.resolve(self.ctx, self.source, transferKey, self.provideMode, self.IpPath()); outcome {
+	outcome, dial := self.egressFlow.resolve(self.ctx, self.source, transferKey, self.provideMode, self.IpPath())
+	if outcome == egressOutcomeDeliver {
+		MessagePoolReturn(packet)
+		self.runEgressDeliver(synItem)
+		return
+	}
+	synItem.release()
+	switch outcome {
 	case egressOutcomeDial:
 		if dial.IsValid() {
 			dialHostPort = dial.String()
@@ -7404,12 +7440,14 @@ func (self *TcpSequence) denyEgress() {
 
 // Ends the flow from outside its goroutine, first resetting the source when
 // `answer` is set, which needs the SYN taken in. The reset goes before the
-// cancel: a dial the cancel ends sends nothing of its own.
+// cancel: a dial the cancel ends sends nothing of its own. A delivered flow
+// that has written to the host resets the source at the host's sequence
+// numbers, which only the flow follows (ip_egress_deliver.go).
 func (self *TcpSequence) closeEgress(answer bool) bool {
 	if !self.egressFlow.closed.CompareAndSwap(false, true) {
 		return false
 	}
-	if answer {
+	if answer && !self.egressFlow.resetDeliveredSource() {
 		self.sendEgressReset()
 	}
 	self.Cancel()

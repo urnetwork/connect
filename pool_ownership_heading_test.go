@@ -78,6 +78,11 @@ func TestEveryPoolBufferEntryPointDeclaresItsOwnership(t *testing.T) {
 		{name: "RemoteUserNatMultiClient.sendNativePacketGroup", rule: takesOnSuccess},
 		{name: "RemoteUserNatMultiClient.sendPreparedPacketGroup", rule: takesOnSuccess},
 		{name: "RemoteUserNatMultiClient.sendParsedPacketGroupAttempt", rule: takesOnSuccess},
+		{name: "LocalUserNat.DeliverReply", rule: borrows},
+		{name: "EgressDeliverer", rule: borrows},
+		{name: "egressDeliverFlow.forward", rule: takes},
+		{name: "egressDelivererBox.offer", rule: takesOnSuccess},
+		{name: "localUserNatDeliver.offer", rule: takesOnSuccess},
 	}
 
 	docs := packageDocComments(t)

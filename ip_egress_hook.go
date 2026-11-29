@@ -31,7 +31,8 @@ import (
 //
 // A flow registers its decision before it dials, opens its socket or sends its
 // first echo, all under its own context, so `SetEgressHook` can close every
-// flow its new hook did not decide.
+// flow its new hook did not decide. A delivered flow registers before its first
+// packet reaches the host (ip_egress_deliver.go).
 
 // What a hook decides for one flow.
 type EgressVerdict int
@@ -47,6 +48,15 @@ const (
 	// the original destination as their source, so a map is a destination NAT
 	// with no rewrite of any packet.
 	EgressVerdictMap
+	// Dial nothing: write the flow's packets, as they came, into the host
+	// through the NAT's `EgressDeliverer`, and take the host's replies back
+	// through `LocalUserNat.DeliverReply` (C5's amendment for the sidecar's
+	// listeners; ip_egress_deliver.go). Nothing is terminated, so sequence
+	// numbers, windows and options pass as sent. A decision that names a
+	// `DeliverSource` has its packets' source rewritten to it. A NAT with no
+	// deliverer installed denies the flow, and so does a decision that names a
+	// `Target`, since a delivered packet keeps its destination.
+	EgressVerdictDeliver
 )
 
 func (self EgressVerdict) String() string {
@@ -57,6 +67,8 @@ func (self EgressVerdict) String() string {
 		return "pass"
 	case EgressVerdictMap:
 		return "map"
+	case EgressVerdictDeliver:
+		return "deliver"
 	default:
 		return "unknown(" + strconv.Itoa(int(self)) + ")"
 	}
@@ -120,6 +132,14 @@ type EgressDecision struct {
 	PolicyGeneration uint64
 	// This flow's idle timeout in place of its NAT's. Zero keeps the NAT's.
 	IdleTimeout time.Duration
+	// For a Deliver, the source address the flow's packets take in the host,
+	// with a port, or an ICMP echo's identifier, that the NAT draws for the
+	// flow from `EgressDeliverSettings`' range, so flows the hook will not let
+	// speak from their own source never meet in one tuple there. The host's
+	// replies are restored to the flow's own source before they reach it. The
+	// zero value writes the packets with their own source. An address of the
+	// other family than the flow's, unspecified or multicast, denies the flow.
+	DeliverSource netip.Addr
 }
 
 // The policy a provider LocalUserNat consults before each new flow. Every
@@ -344,6 +364,10 @@ type localUserNatEgress struct {
 	unbind func()
 	// the NAT has ended, and binds no hook again
 	closed bool
+
+	// the deliverer, the delivered flows' reply index and their ports
+	// (ip_egress_deliver.go)
+	deliver *localUserNatDeliver
 }
 
 func newLocalUserNatEgress(settings *LocalUserNatSettings) *localUserNatEgress {
@@ -351,6 +375,7 @@ func newLocalUserNatEgress(settings *LocalUserNatSettings) *localUserNatEgress {
 		settings:   settings,
 		principals: map[egressPrincipalKey]*egressPrincipalAnswer{},
 		shardScans: map[uint64]egressShardScan{},
+		deliver:    newLocalUserNatDeliver(settings.EgressDeliverSettings, loggerOrDefault(settings.Log)),
 	}
 }
 
@@ -419,7 +444,9 @@ func (self *localUserNatEgress) install(closer EgressFlowCloser, hook EgressHook
 	return box
 }
 
-// Unbinds the installed hook when the NAT ends.
+// Unbinds the installed hook when the NAT ends, once its flows have ended, and
+// ends its deliverer's writer after the writer has written what its flows'
+// ends queued.
 func (self *localUserNatEgress) close() {
 	var unbind func()
 	func() {
@@ -432,6 +459,7 @@ func (self *localUserNatEgress) close() {
 	if unbind != nil {
 		unbind()
 	}
+	self.deliver.close()
 }
 
 // Registers one send shard's scan; the returned function removes it.
@@ -596,6 +624,9 @@ const (
 	egressOutcomeDeny
 	// end the flow without an answer: its context ended, or a close ended it
 	egressOutcomeEnd
+	// dial nothing: write the flow's packets to the NAT's deliverer
+	// (ip_egress_deliver.go)
+	egressOutcomeDeliver
 )
 
 // A decision as its flow registered it.
@@ -603,8 +634,11 @@ type egressRegistration struct {
 	box       *egressHookBox
 	decision  EgressDecision
 	principal *BridgePrincipal
-	// what the flow dials: the destination, or the map's target with its port
+	// what the flow dials: the destination, or the map's target with its port;
+	// for a Deliver, the destination its packets keep
 	dial netip.AddrPort
+	// the deliverer a Deliver was decided under; nil for every other verdict
+	deliverer *egressDelivererBox
 }
 
 // One flow's part in the egress hook, kept on its sequence: the identity its
@@ -625,6 +659,17 @@ type egressFlowState struct {
 	// set by whichever ends the flow first, its own deny or a close from
 	// outside, so the source gets at most one answer
 	closed atomic.Bool
+	// the flow's part in its NAT's delivered flows, once a Deliver has started
+	// it (ip_egress_deliver.go); nil for every other flow
+	deliverFlow atomic.Pointer[egressDeliverFlow]
+}
+
+// Whether the flow's hook answered Deliver, so its packets go to the host as
+// they came and its buffer applies none of TCP's rules to them. One atomic
+// load, safe under a buffer's mutex.
+func (self *egressFlowState) delivering() bool {
+	registration := self.registration.Load()
+	return registration != nil && registration.deliverer != nil
 }
 
 // Asks the hook for the flow's decision and registers it, in the flow's own
@@ -661,34 +706,49 @@ func (self *egressFlowState) resolve(
 	flow.Principal = self.nat.verifyPrincipal(ctx, box, source, transferKey, provideMode, &self.source)
 	decision := box.hook.ResolveEgress(&flow)
 	dial, ok := egressDial(&flow, decision, ipPath.Version)
+	var deliverer *egressDelivererBox
+	if ok && decision.Verdict == EgressVerdictDeliver {
+		// a deliver with no deliverer to write to is a deny
+		if deliverer = self.nat.deliver.current(); deliverer == nil {
+			self.nat.deliver.refusedFlowCount.Add(1)
+			ok = false
+		}
+	}
 	if !ok {
 		self.resolved.Store(true)
 		return egressOutcomeDeny, netip.AddrPort{}
 	}
 	// the flow's own path, before its first reply: a provider admits a
-	// share's replies only for a flow its hook passed or mapped (C18). Written
-	// before `resolved`, which a close from outside reads before it answers on
-	// this path, so the two never race.
+	// share's replies only for a flow its hook passed, mapped or delivered
+	// (C18). Written before `resolved`, which a close from outside reads before
+	// it answers on this path, so the two never race.
 	ipPath.egressAdmitted = true
 	self.registration.Store(&egressRegistration{
 		box:       box,
 		decision:  decision,
 		principal: flow.Principal,
 		dial:      dial,
+		deliverer: deliverer,
 	})
 	self.resolved.Store(true)
 	if ctx.Err() != nil || self.closed.Load() {
 		return egressOutcomeEnd, netip.AddrPort{}
 	}
-	if decision.Verdict == EgressVerdictPass {
+	switch decision.Verdict {
+	case EgressVerdictPass:
 		// the destination exactly as a flow without a hook dials it
 		return egressOutcomeDial, netip.AddrPort{}
+	case EgressVerdictDeliver:
+		return egressOutcomeDeliver, netip.AddrPort{}
+	default:
+		return egressOutcomeDial, dial
 	}
-	return egressOutcomeDial, dial
 }
 
 // What a decision dials, or false when it refuses the flow: a deny, an unknown
-// verdict, a map to no address, or an echo mapped across address families.
+// verdict, a map to no address, an echo mapped across address families, or a
+// deliver that names a target or a source it cannot write from. A deliver
+// dials nothing; its answer is the destination its packets keep.
 func egressDial(flow *EgressFlow, decision EgressDecision, ipVersion int) (netip.AddrPort, bool) {
 	switch decision.Verdict {
 	case EgressVerdictPass:
@@ -706,6 +766,20 @@ func egressDial(flow *EgressFlow, decision EgressDecision, ipVersion int) (netip
 			port = flow.To.Port()
 		}
 		return netip.AddrPortFrom(addr, port), true
+	case EgressVerdictDeliver:
+		if decision.Target.IsValid() {
+			return netip.AddrPort{}, false
+		}
+		if deliverSource := decision.DeliverSource; deliverSource.IsValid() {
+			if ipVersion == 4 {
+				deliverSource = deliverSource.Unmap()
+			}
+			if deliverSource.IsUnspecified() || deliverSource.IsMulticast() ||
+				deliverSource.Is4() != (ipVersion == 4) || deliverSource.Is4In6() {
+				return netip.AddrPort{}, false
+			}
+		}
+		return flow.To, true
 	default:
 		return netip.AddrPort{}, false
 	}
