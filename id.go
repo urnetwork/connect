@@ -166,6 +166,15 @@ func parseUuid(src string) (dst [16]byte, err error) {
 	return dst, err
 }
 
+// The 8-4-4-4-12 lowercase hex form in one allocation: the platform formats
+// ids thousands of times a second.
 func encodeUuid(src [16]byte) string {
-	return fmt.Sprintf("%x-%x-%x-%x-%x", src[0:4], src[4:6], src[6:8], src[8:10], src[10:16])
+	var dst [36]byte
+	hex.Encode(dst[0:8], src[0:4])
+	hex.Encode(dst[9:13], src[4:6])
+	hex.Encode(dst[14:18], src[6:8])
+	hex.Encode(dst[19:23], src[8:10])
+	hex.Encode(dst[24:36], src[10:16])
+	dst[8], dst[13], dst[18], dst[23] = '-', '-', '-', '-'
+	return string(dst[:])
 }

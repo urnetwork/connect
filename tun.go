@@ -4,14 +4,15 @@ package connect
 // `Tun` exposes a packet interface on one side (`Read`/`Write`) and
 // socket interfaces on the other (`DialContext`, `ListenTCP`, `ListenUDP`).
 // each tun instance owns a private gvisor stack with one nic, one link-local
-// ipv4 address and, when the link mtu admits it, one ula ipv6 address.
+// ipv4 address and, when settings permit and the link mtu admits it, one ula
+// ipv6 address.
 //
 // Dual stack (IPV6.md C1): the stack carries both families with a default
 // route for each, so a tun can originate and accept v6 flows exactly like v4.
 // gVisor refuses to emit IPv6 on a link narrower than the protocol's minimum
-// MTU (1280, RFC 8200 §5), so a tun whose settings.Mtu is below
+// MTU (1280, RFC 8200 §5). A tun with DisableIpv6 set or settings.Mtu below
 // tunIpv6MinimumMtu keeps IPv4 only: no v6 address, no v6 route, and v6 dials
-// and writes fail with EAFNOSUPPORT as they always did. See Ipv6Enabled.
+// and writes fail with EAFNOSUPPORT. See Ipv6Enabled.
 
 import (
 	// "bytes"
@@ -95,21 +96,21 @@ const tunBudgetShareDivisor = 8
 // never below it at any budget.
 //
 // A zero budget is the absence of the surface rather than a small share: an
-// unbudgeted process keeps today's constant, because falling to the floor here
+// unbudgeted process keeps a fixed 8 MiB, because falling to the floor here
 // would make every unbudgeted host eight times slower at this layer the moment
 // the rule was turned on.
 func tunBudgetShareByteCount() ByteCount {
 	budget := MemoryBudget()
 	if budget <= 0 {
-		return mib(4)
+		return mib(8)
 	}
 	return max(kib(512), budget/tunBudgetShareDivisor)
 }
 
 // tunReceiveStartByteCount is a tunnel TCP connection's starting receive
 // buffer. Beside the unbudgeted rule window (unbudgetedRuleWindowActive) it
-// is the ceiling (tunBudgetShareByteCount, 4 MiB unbudgeted), which is
-// unchanged: auto-tuning grows the buffer only as the reader drains it, so a
+// is the ceiling (tunBudgetShareByteCount, 8 MiB unbudgeted):
+// auto-tuning grows the buffer only as the reader drains it, so a
 // fresh connection's few-MiB response otherwise spends most of its transfer
 // below the transport's window. The buffer is a limit, not a reservation.
 // Elsewhere the start is today's budget-scaled 1 MiB.
@@ -131,11 +132,8 @@ func DefaultTunSettingsWithBufferSize(bufferSize int) *TunSettings {
 		// queue in milliseconds), so ordinary bulk transfer still sees
 		// backpressure rather than drops.
 		OutboundQueueWaitTimeout: 250 * time.Millisecond,
-		// the link mtu, matching the native tunnel interfaces
-		// (`DefaultTunnelMtu`). Packets written into the tun are at most
-		// `DefaultMtu`, which is below this by design. IPv6 needs at least
-		// tunIpv6MinimumMtu here; below that the tun is IPv4 only (see the
-		// file comment).
+		// the link mtu shares the inner packet default with the native
+		// tunnel interfaces; ipv6 also needs tunIpv6MinimumMtu.
 		Mtu: DefaultTunnelMtu,
 
 		DialRace:          2,
@@ -186,6 +184,12 @@ func DefaultTunSettingsWithBufferSize(bufferSize int) *TunSettings {
 		// (see Tun.WriteBatch). Off in a zero-value TunSettings, which keeps
 		// hand-rolled settings on the per-packet behavior.
 		TcpGro: true,
+
+		TcpBatchAck: true,
+		// a delivery rarely spans more flows
+		TcpBatchAckMaxFlows: 8,
+		// a receive dispatch delivers up to 64 frames
+		WriteBatchScratchPackets: 128,
 	}
 }
 
@@ -195,6 +199,10 @@ type TunSettings struct {
 
 	ChannelSize int
 	Mtu         int
+
+	// Turns ipv6 off without reducing the link mtu (ipv4-only server paths).
+	DisableIpv6 bool
+
 	// OutboundQueueWaitTimeout bounds how long netstack waits for space in
 	// the outbound (tun read) queue before dropping the rest of a write. The
 	// queue's consumer can be inside an inbound injection itself (SendPacket
@@ -251,6 +259,14 @@ type TunSettings struct {
 	// amortizing per-segment dispatch, endpoint enqueue, and ack generation.
 	// Tun.Write is unaffected.
 	TcpGro bool
+
+	// Lets the stack ack a tcp flow's WriteBatch data once, at its last segment
+	// of the batch (stack.TCPBatchRemainder), not once per processor turn.
+	TcpBatchAck bool
+	// Bounds the flows of one WriteBatch that TcpBatchAck tracks.
+	TcpBatchAckMaxFlows int
+	// Bounds the per-packet scratch WriteBatch keeps between calls.
+	WriteBatchScratchPackets int
 }
 
 // TcpBufferRange is a gVisor TCP buffer auto-tuning range in bytes.
@@ -579,7 +595,8 @@ type Tun struct {
 	localIpv4AddressAllocator *LocalIpv4AddressAllocator
 	localIpv6AddressAllocator *LocalIpv6AddressAllocator
 	// ipv6Enabled is whether the stack carries IPv6: a v6 address and default
-	// route exist. False when settings.Mtu is below tunIpv6MinimumMtu.
+	// route exist. False when DisableIpv6 is set or settings.Mtu is below
+	// tunIpv6MinimumMtu.
 	ipv6Enabled bool
 	// mtu                 int
 	// registeredAddresses map[netip.Addr]bool
@@ -592,10 +609,11 @@ type Tun struct {
 	// gro coalesces the tcp packets of a WriteBatch into super-segments
 	// before delivery, amortizing the per-segment dispatch, endpoint
 	// enqueue, and ack generation that dominate the per-packet Write path.
-	// groMu serializes batches (the gvisor GRO state is not thread-safe);
-	// per-batch Flush empties the state, so no packet outlives its batch.
-	groMu sync.Mutex
-	gro   stackgro.GRO
+	// A batch holds a slot (GRO is not thread-safe) to its end.
+	groSlotsLock  sync.Mutex
+	groSlots      []*tunGroSlot
+	nextGroSlot   int
+	shardWaitLock sync.Mutex
 
 	// closeOnce makes Close idempotent: a second Close must not return the nic id and
 	// local address to the shared allocators again — a double return hands the same
@@ -605,13 +623,122 @@ type Tun struct {
 	stateLock sync.Mutex
 }
 
+// A GRO state and WriteBatch's scratch, guarded by mutex.
+type tunGroSlot struct {
+	mutex        sync.Mutex
+	gro          stackgro.GRO
+	batchPackets []tunBatchPacket
+	batchFlows   []tunBatchFlow
+}
+
+// Batches of one tun injecting at once.
+const tunGroSlotCount = 4
+
+// Returns a locked slot: free, new (up to tunGroSlotCount) or next in turn.
+func (self *Tun) lockGroSlot() *tunGroSlot {
+	self.groSlotsLock.Lock()
+	for _, slot := range self.groSlots {
+		if slot.mutex.TryLock() {
+			self.groSlotsLock.Unlock()
+			return slot
+		}
+	}
+	if len(self.groSlots) < tunGroSlotCount {
+		slot := &tunGroSlot{}
+		slot.gro.Init(self.settings.TcpGro)
+		slot.mutex.Lock()
+		self.groSlots = append(self.groSlots, slot)
+		self.groSlotsLock.Unlock()
+		return slot
+	}
+	self.nextGroSlot = (self.nextGroSlot + 1) % len(self.groSlots)
+	slot := self.groSlots[self.nextGroSlot]
+	self.groSlotsLock.Unlock()
+	slot.mutex.Lock()
+	return slot
+}
+
 const (
 	// Yield each producer burst below gVisor's 100-segment processing quantum.
 	// The dispatcher owns endpoint wakeups after injection; no endpoint lock
 	// may be acquired from the reliable receive callback.
-	tunTcpInboundBurstPacketCount = 16
+	tunTcpInboundBurstPacketCount = 64
 	tunTcpInboundShardCount       = 32
 )
+
+// A flow's packets seen so far.
+type tunBatchFlow struct {
+	endpointId stack.TransportEndpointID
+	packets    uint32
+	bytes      uint32
+}
+
+// A WriteBatch packet, parsed.
+type tunBatchPacket struct {
+	skip            bool
+	networkProtocol tcpip.NetworkProtocolNumber
+	endpointId      stack.TransportEndpointID
+	shardIndex      int
+	tcpInbound      bool
+	remainder       stack.TCPBatchRemainder
+}
+
+// Reports whether a tcp packet surely reaches its endpoint as a segment, so
+// it may end the ack deferral of an earlier one of its flow.
+func tcpInboundBatchCountable(packet []byte) bool {
+	var transport []byte
+	switch packet[0] >> 4 {
+	case 4:
+		if packet[0]&0x0f != 5 || int(binary.BigEndian.Uint16(packet[2:4])) != len(packet) ||
+			binary.BigEndian.Uint16(packet[6:8])&0x3fff != 0 {
+			return false
+		}
+		transport = packet[header.IPv4MinimumSize:]
+	case 6:
+		if header.IPv6MinimumSize+int(binary.BigEndian.Uint16(packet[4:6])) != len(packet) {
+			return false
+		}
+		transport = packet[header.IPv6MinimumSize:]
+	default:
+		return false
+	}
+	dataOffset := int(transport[12]>>4) * 4
+	return header.TCPMinimumSize <= dataOffset && dataOffset <= len(transport)
+}
+
+// Records each tcp packet's later countable packets and bytes of its flow.
+func assignTcpBatchRemainders(packets [][]byte, batch []tunBatchPacket, flows []tunBatchFlow) {
+	flowCount := 0
+	for i := len(batch) - 1; 0 <= i; i -= 1 {
+		p := &batch[i]
+		if p.skip || !p.tcpInbound {
+			continue
+		}
+		p.remainder.Injected = true
+		flowIndex := -1
+		for j := 0; j < flowCount; j += 1 {
+			if flows[j].endpointId == p.endpointId {
+				flowIndex = j
+				break
+			}
+		}
+		if flowIndex < 0 {
+			if flowCount == len(flows) {
+				continue
+			}
+			flowIndex = flowCount
+			flowCount += 1
+			flows[flowIndex] = tunBatchFlow{endpointId: p.endpointId}
+		}
+		flow := &flows[flowIndex]
+		p.remainder.Packets = flow.packets
+		p.remainder.Bytes = flow.bytes
+		if tcpInboundBatchCountable(packets[i]) {
+			flow.packets += 1
+			flow.bytes += uint32(len(packets[i]))
+		}
+	}
+}
 
 // tunTcpInboundShard bounds one set of TCP producer bursts without serializing
 // unrelated flows. Its fixed arrays make memory independent of flow churn.
@@ -887,8 +1014,8 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		return nil, fmt.Errorf("No more local addresses")
 	}
 
-	// IPv6 rides only a link wide enough for it (see the file comment)
-	ipv6Enabled := tunIpv6MinimumMtu <= settings.Mtu
+	// an ipv6 link still needs the protocol minimum (see the file comment)
+	ipv6Enabled := !settings.DisableIpv6 && tunIpv6MinimumMtu <= settings.Mtu
 	var localIpv6Address netip.Addr
 	if ipv6Enabled {
 		localIpv6Address, ok = localIpv6AddressAllocator.TakeAddr()
@@ -986,17 +1113,19 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		// ::/0 routes the same way as 0.0.0.0/0: everything leaves the nic
 		tun.stack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: nicId})
 	} else if tun.log.V(1).Enabled() {
-		tun.log.Infof("[tun]ipv6 disabled: mtu %d is below the ipv6 minimum %d\n", settings.Mtu, tunIpv6MinimumMtu)
+		if settings.DisableIpv6 {
+			tun.log.Infof("[tun]ipv6 disabled by settings\n")
+		} else {
+			tun.log.Infof("[tun]ipv6 disabled: mtu %d is below the ipv6 minimum %d\n", settings.Mtu, tunIpv6MinimumMtu)
+		}
 	}
-
-	tun.gro.Init(settings.TcpGro)
 
 	return tun, nil
 }
 
 // Ipv6Enabled reports whether this tun carries IPv6: a v6 local address and
 // default route exist, so v6 packets are accepted and v6 dials are made.
-// False when the link mtu is below tunIpv6MinimumMtu.
+// False when DisableIpv6 is set or the link mtu is below tunIpv6MinimumMtu.
 func (self *Tun) Ipv6Enabled() bool {
 	return self.ipv6Enabled
 }
@@ -1149,7 +1278,7 @@ func (self *Tun) Write(packet []byte) (int, error) {
 // amortizes the per-segment dispatch, endpoint enqueue, processor wake, and
 // ack generation that make per-packet Write the inbound throughput ceiling.
 // Same-flow order is preserved: each touched tcp flow's shard write lock is
-// held from the flow's first packet until the whole batch has been delivered,
+// held until the whole batch has been delivered (all taken first if free),
 // exactly like consecutive Write calls. Cross-flow order within a batch is
 // not guaranteed (IP makes no such guarantee). The caller retains ownership
 // of every packet slice.
@@ -1175,11 +1304,12 @@ func (self *Tun) WriteBatch(packets [][]byte) (int, error) {
 		return total, nil
 	}
 
-	self.groMu.Lock()
-	defer self.groMu.Unlock()
-	self.gro.Dispatcher = dispatcher
+	slot := self.lockGroSlot()
+	defer slot.mutex.Unlock()
+	gro := &slot.gro
+	gro.Dispatcher = dispatcher
 
-	// first-touch shard locks are held until the batch is fully delivered, so
+	// shard locks are held until the batch is fully delivered, so
 	// a concurrent Write on the same flow cannot interleave mid-batch
 	var lockedShards [tunTcpInboundShardCount]bool
 	defer func() {
@@ -1190,18 +1320,60 @@ func (self *Tun) WriteBatch(packets [][]byte) (int, error) {
 		}
 	}()
 
-	total := 0
+	// Parse every packet first.
+	var touched [tunTcpInboundShardCount]bool
+	batch := slot.batchPackets[:0]
 	for _, packet := range packets {
+		var p tunBatchPacket
 		if len(packet) == 0 {
-			continue
-		}
-		networkProtocol, ok := self.injectNetworkProtocol(packet[0] >> 4)
-		if !ok {
+			p.skip = true
+		} else if networkProtocol, ok := self.injectNetworkProtocol(packet[0] >> 4); !ok {
 			// a version this tun does not carry, matching write()
+			p.skip = true
+		} else {
+			p.networkProtocol = networkProtocol
+			p.endpointId, p.shardIndex, p.tcpInbound = tcpInboundFlow(packet)
+			touched[p.shardIndex] = touched[p.shardIndex] || p.tcpInbound
+		}
+		batch = append(batch, p)
+	}
+	if cap(batch) <= self.settings.WriteBatchScratchPackets {
+		slot.batchPackets = batch
+	} else {
+		// a larger batch's scratch lives only for this call
+		slot.batchPackets = nil
+	}
+	if self.settings.TcpBatchAck {
+		if maxFlows := max(0, self.settings.TcpBatchAckMaxFlows); len(slot.batchFlows) != maxFlows {
+			slot.batchFlows = make([]tunBatchFlow, maxFlows)
+		}
+		assignTcpBatchRemainders(packets, batch, slot.batchFlows)
+	}
+
+	// Take all shards if free, else release them and wait (shardWaitLock).
+	for shardIndex := range touched {
+		if touched[shardIndex] && !self.tcpInboundShards[shardIndex].writeLock.TryLock() {
+			for shardIndex := range lockedShards {
+				if lockedShards[shardIndex] {
+					self.tcpInboundShards[shardIndex].writeLock.Unlock()
+					lockedShards[shardIndex] = false
+				}
+			}
+			self.shardWaitLock.Lock()
+			defer self.shardWaitLock.Unlock()
+			break
+		}
+		lockedShards[shardIndex] = touched[shardIndex]
+	}
+
+	total := 0
+	for packetIndex, packet := range packets {
+		p := &batch[packetIndex]
+		if p.skip {
 			continue
 		}
-
-		endpointId, shardIndex, tcpInbound := tcpInboundFlow(packet)
+		networkProtocol := p.networkProtocol
+		endpointId, shardIndex, tcpInbound := p.endpointId, p.shardIndex, p.tcpInbound
 		var shard *tunTcpInboundShard
 		if tcpInbound {
 			shard = &self.tcpInboundShards[shardIndex]
@@ -1218,21 +1390,23 @@ func (self *Tun) WriteBatch(packets [][]byte) (int, error) {
 		// the trusted in-process NAT computed these checksums; skipping GRO's
 		// re-validation matches the link's CapabilityRXChecksumOffload
 		pkb.RXChecksumValidated = true
-		self.gro.Enqueue(pkb)
+		// no early exit: every counted packet is delivered and flushed
+		pkb.TCPBatch = p.remainder
+		gro.Enqueue(pkb)
 		pkb.DecRef()
 		total += len(packet)
 
 		if tcpInbound && !tcpInboundAcknowledgementOnly(packet) && self.advanceTcpInboundShardWithLock(shard, endpointId) {
 			// Publish the full producer burst before yielding, keeping the
 			// bounded per-shard metadata and same-flow ordering intact.
-			self.gro.Flush()
+			gro.Flush()
 			self.finishTcpInboundBurstWithLock(shard)
 			// Give the dispatcher a turn while the same-flow shard remains
 			// gated. This yield never acquires its TCP endpoint lock.
 			runtime.Gosched()
 		}
 	}
-	self.gro.Flush()
+	gro.Flush()
 
 	// Flush publishes a finite tail even below the normal producer quantum.
 	// gVisor's dispatcher and user-unlock path retain responsibility for every

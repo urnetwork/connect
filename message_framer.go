@@ -56,6 +56,9 @@ type Framer struct {
 	maxFrameLen int
 	settings    *FramerSettings
 	log         Logger
+	// The reader's header scratch: a local array passed to an io.Reader would
+	// move to the heap on every frame.
+	readHeaderBytes [4]byte
 }
 
 func NewFramer(settings *FramerSettings) *Framer {
@@ -70,8 +73,8 @@ func NewFramer(settings *FramerSettings) *Framer {
 // used by streaming message carriers, whose caller consumes exactly this many
 // bytes before requesting the next frame. The legacy split hint is ignored.
 func (self *Framer) ReadHeader(r io.Reader) (int, error) {
-	var h [4]byte
-	if _, err := io.ReadFull(r, h[:]); err != nil {
+	h := self.readHeaderBytes[:]
+	if _, err := io.ReadFull(r, h); err != nil {
 		return 0, err
 	}
 
@@ -90,10 +93,15 @@ func (self *Framer) ReadHeader(r io.Reader) (int, error) {
 	return messageLen, nil
 }
 
+// Returns a pooled message the caller owns; a heartbeat (zero-length frame)
+// takes no pooled buffer, and MessagePoolReturn ignores its empty slice.
 func (self *Framer) Read(r io.Reader) ([]byte, error) {
 	messageLen, err := self.ReadHeader(r)
 	if err != nil {
 		return nil, err
+	}
+	if messageLen == 0 {
+		return []byte{}, nil
 	}
 	message := MessagePoolGet(messageLen)
 

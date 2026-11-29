@@ -445,3 +445,24 @@ func TestReceiveAcknowledgedHeadUsesPreviouslyVerifiedContractId(t *testing.T) {
 		)
 	}
 }
+
+// A contract with no room beside a full packet goes first, alone.
+func TestOversizeContractPrecedesAFullPacket(t *testing.T) {
+	client, sequence, destinationId, contract := newSendNoContractHarness(t, context.Background())
+	sequence.sendBuffer = client.sendBuffer
+	contract.contract = &protocol.Contract{StoredContractBytes: make([]byte, 4096)}
+	route := make(chan []byte, 2)
+	client.RouteManager().UpdateTransport(NewSendClientTransport(DestinationId(destinationId)), []Route{route})
+	packet := &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketToProvider, MessageBytes: MessagePoolGet(DefaultMtu)}
+	sequence.sendRecord([]*protocol.Frame{packet}, sendAckRecord{}, noAckSendRecord{}, true, false)
+	for i := range 2 {
+		b := []byte{}
+		if 0 < len(route) {
+			b = <-route
+		}
+		pack := decodeCompactContractTestPack(t, b)
+		if 16*1024 < len(b) || pack.GetSequenceNumber() != uint64(i) || (pack.GetContractFrame() != nil) != (i == 0) || len(pack.GetFrames()) != i {
+			t.Fatalf("Pack %d: %d bytes, %d frames", i, len(b), len(pack.GetFrames()))
+		}
+	}
+}

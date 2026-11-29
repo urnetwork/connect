@@ -1059,3 +1059,127 @@ func TestIcmpBufferIdleReap(t *testing.T) {
 		})
 	})
 }
+
+// What one source port received.
+type evictionResetPort struct {
+	synAcked            bool
+	synAckSeq, resetSeq uint32
+	resets, dataBytes   int
+}
+
+// Both caps reset an evicted flow whose source completed its handshake, once,
+// after the data in flight, under the orphan reset's gate; a half-open one gets
+// none. Handshake ACKs and resets happen before send returns.
+func TestTcpBufferEvictionResetsTheSource(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
+		for _, row := range []struct {
+			name      string
+			configure func(*TcpBufferSettings)
+			dataBytes int
+			// an orphan reset spends the budget first
+			orphanFirst bool
+			resets      int
+		}{
+			{"global cap", func(s *TcpBufferSettings) { s.GlobalLimit = 1 }, 0, false, 1},
+			{"per-source cap", func(s *TcpBufferSettings) { s.GlobalLimit, s.UserLimit = 0, 1 }, 0, false, 1},
+			{"data in flight", func(s *TcpBufferSettings) { s.GlobalLimit = 1 }, 4096, false, 1},
+			{"orphan resets off", func(s *TcpBufferSettings) { s.GlobalLimit, s.EnableOrphanRst = 1, false }, 0, false, 0},
+			{"budget spent", func(s *TcpBufferSettings) { s.GlobalLimit, s.OrphanRstPerSecond = 1, 1 }, 0, true, 0},
+		} {
+			func() {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				settings := DefaultTcpBufferSettingsWithBufferSize(8)
+				row.configure(settings)
+				settings.DialContextSettings = &DialContextSettings{DialContext: func(context.Context, string, string) (net.Conn, error) {
+					local, origin := net.Pipe()
+					go origin.Write(make([]byte, row.dataBytes))
+					return local, nil
+				}}
+
+				var lock sync.Mutex
+				ports := map[uint16]evictionResetPort{}
+				port := func(sourcePort uint16) evictionResetPort {
+					lock.Lock()
+					defer lock.Unlock()
+					return ports[sourcePort]
+				}
+				parse := parseIpv4
+				if ipVersion == 6 {
+					parse = parseIpv6
+				}
+				receive := func(_ TransferPath, _ protocol.ProvideMode, _ *IpPath, packet []byte) {
+					_, sourceIp, destinationIp, transport, ok := parse(packet)
+					var tcp parsedTcp
+					if !ok || !parseTcpPacket(sourceIp, destinationIp, transport, &tcp) {
+						return
+					}
+					lock.Lock()
+					defer lock.Unlock()
+					port := ports[tcp.destinationPort]
+					if tcp.syn && tcp.ack {
+						port.synAcked, port.synAckSeq = true, tcp.seq
+					}
+					if tcp.rst {
+						port.resets, port.resetSeq = port.resets+1, tcp.seq
+					}
+					port.dataBytes += len(tcp.payload)
+					ports[tcp.destinationPort] = port
+				}
+				var send testTcpSendFunction
+				var state testFlowBufferState
+				if ipVersion == 6 {
+					buffer := NewTcp6Buffer(ctx, receive, settings)
+					send, state = buffer.send, tcpFlowBufferState(&buffer.TcpBuffer)
+				} else {
+					buffer := NewTcp4Buffer(ctx, receive, settings)
+					send, state = buffer.send, tcpFlowBufferState(&buffer.TcpBuffer)
+				}
+				sourceIp, destinationIp := testFlowIps(ipVersion, 1)
+				source := SourceId(NewId())
+				segment := func(sourcePort uint16, parsed parsedTcp) bool {
+					parsed.sourceIp, parsed.destinationIp, parsed.sourcePort, parsed.destinationPort = sourceIp, destinationIp, sourcePort, 443
+					parsed.windowSize = 65535
+					packet := MessagePoolGet(32)
+					if success, err := send(source, protocol.ProvideMode_Network, &parsed, -1, packet); err != nil || !success {
+						MessagePoolReturn(packet)
+						return false
+					}
+					return true
+				}
+				// returns the SYN-ACK's number
+				open := func(sourcePort uint16, halfOpen bool) uint32 {
+					t.Helper()
+					if !segment(sourcePort, parsedTcp{syn: true, seq: 1000}) {
+						t.Fatal(sourcePort)
+					}
+					pollUntil(t, 5*time.Second, "syn-ack", func() bool { return port(sourcePort).synAcked })
+					isn := port(sourcePort).synAckSeq
+					if !halfOpen && !segment(sourcePort, parsedTcp{ack: true, seq: 1001, ackNumber: isn + 1}) {
+						t.Fatal(sourcePort)
+					}
+					return isn
+				}
+
+				isn := open(40001, false)
+				pollUntil(t, 5*time.Second, "data in flight", func() bool { return row.dataBytes <= port(40001).dataBytes })
+				if row.orphanFirst {
+					segment(49999, parsedTcp{ack: true, seq: 5000, ackNumber: 6000})
+					if n := port(49999).resets; n != 1 {
+						t.Fatal(n)
+					}
+				}
+				open(40002, true)
+				if evicted := port(40001); evicted.resets != row.resets || 0 < row.resets && evicted.resetSeq != isn+1+uint32(row.dataBytes) {
+					t.Fatal(row.name, evicted)
+				}
+				open(40003, true)
+				if n := port(40002).resets; n != 0 || port(40001).resets != row.resets {
+					t.Fatal(row.name, n)
+				}
+				state.assertConsistent(t, 1)
+			}()
+		}
+	})
+}

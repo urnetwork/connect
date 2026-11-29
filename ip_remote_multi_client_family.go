@@ -15,6 +15,8 @@ package connect
 // only reached from the resize pass with no lock held.
 
 import (
+	"cmp"
+	mathrand "math/rand"
 	"slices"
 	"time"
 
@@ -484,6 +486,7 @@ func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiH
 	ordered := []enumeratedDestination{}
 	seen := map[MultiHopId]bool{}
 	appendAll := func(destinations map[MultiHopId]DestinationStats) {
+		start := len(ordered)
 		for destination, stats := range destinations {
 			if seen[destination] {
 				continue
@@ -493,6 +496,9 @@ func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiH
 				destination: destination,
 				stats:       stats,
 			})
+		}
+		if self.settings.DiscoveryOrderBySpeed {
+			orderDestinationsBySpeed(ordered[start:], cmp.Or(max(0, self.settings.DiscoveryOrderChoices), defaultDiscoveryOrderChoices), mathrand.Float64)
 		}
 	}
 
@@ -551,6 +557,49 @@ func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiH
 	}
 	appendAll(destinations)
 	return ordered, nil
+}
+
+// The exits that compete for a place of the discovery order unless
+// DiscoveryOrderChoices says otherwise.
+const defaultDiscoveryOrderChoices = 3
+
+// Orders one discovery answer by tournament: each place, first to last, goes
+// to the fastest of `choices` exits drawn at random, with replacement, from
+// those left, by the platform's speed estimate. A window dials its answer in
+// this order, so its exits tend to be the answer's faster ones. The order
+// goes by rank, not by how much faster: an exit leads at most
+// choices/n of the windows given an answer of n, however large its estimate.
+// It does shift clients to an answer's faster exits: with three choices the
+// fastest of 20 leads 14.3% of the windows (drawn evenly: 5%), the slowest
+// 0.0125%. Nothing here weighs an exit's load: what spreads clients is the
+// platform's choice of answers, whose lending count takes an answer as used
+// evenly, which this order is not. An exit the platform has not speed-tested
+// (estimate 0) ranks as the mean of the tested ones. random returns values in
+// [0, 1).
+func orderDestinationsBySpeed(destinations []enumeratedDestination, choices int, random func() float64) {
+	total, tested := 0.0, 0
+	for _, d := range destinations {
+		if 0 < d.stats.EstimatedBytesPerSecond {
+			total += float64(d.stats.EstimatedBytesPerSecond)
+			tested++
+		}
+	}
+	speed := func(i int) float64 {
+		if w := float64(destinations[i].stats.EstimatedBytesPerSecond); 0 < w {
+			return w
+		}
+		return total / float64(max(1, tested))
+	}
+	for i := 0; i < len(destinations)-1; i++ {
+		left := len(destinations) - i
+		best := i + min(left-1, int(random()*float64(left)))
+		for range choices - 1 {
+			if j := i + min(left-1, int(random()*float64(left))); speed(best) < speed(j) {
+				best = j
+			}
+		}
+		destinations[i], destinations[best] = destinations[best], destinations[i]
+	}
 }
 
 // --- admission ---

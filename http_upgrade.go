@@ -135,7 +135,20 @@ func AcceptFramedUpgrade(w http.ResponseWriter, r *http.Request, protocol string
 		conn.Close()
 		return nil, err
 	}
-	return &httpUpgradeConn{Conn: conn, reader: buffered.Reader}, nil
+	return &httpUpgradeConn{Conn: conn, reader: buffered.Reader, stream: newH1UpgradeStreamReader(conn)}, nil
+}
+
+// The framed stream's read buffer after the handshake: unbuffered, a framed
+// message costs two reads (its 4-byte header, then its body). A process
+// without a memory budget, or at or above the reference budget (memoryScale),
+// keeps one buffer per connection; larger reads still go straight to the caller.
+const h1UpgradeStreamReadBufferByteCount = 64 * 1024
+
+func newH1UpgradeStreamReader(conn net.Conn) *bufio.Reader {
+	if memoryScale() < 1 {
+		return nil
+	}
+	return bufio.NewReaderSize(conn, h1UpgradeStreamReadBufferByteCount)
 }
 
 // httpUpgradeConn releases the handshake buffer as soon as its prefetched bytes
@@ -143,6 +156,9 @@ func AcceptFramedUpgrade(w http.ResponseWriter, r *http.Request, protocol string
 type httpUpgradeConn struct {
 	net.Conn
 	reader *bufio.Reader
+	// reads after the handshake buffer, when the process keeps one
+	// (newH1UpgradeStreamReader)
+	stream *bufio.Reader
 }
 
 func (c *httpUpgradeConn) Read(p []byte) (int, error) {
@@ -151,6 +167,9 @@ func (c *httpUpgradeConn) Read(p []byte) (int, error) {
 			return c.reader.Read(p)
 		}
 		c.reader = nil
+	}
+	if c.stream != nil {
+		return c.stream.Read(p)
 	}
 	return c.Conn.Read(p)
 }
@@ -364,7 +383,7 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	}
 	limited.remaining = -1
 	success = true
-	return &httpUpgradeConn{Conn: conn, reader: buffered}, nil
+	return &httpUpgradeConn{Conn: conn, reader: buffered, stream: newH1UpgradeStreamReader(conn)}, nil
 }
 
 // DialH1Messages tries the authenticated custom carrier once and falls back to

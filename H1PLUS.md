@@ -155,6 +155,8 @@ Use `WriteBatchWithStorage` for ready messages and sufficiently sized singletons
 it copies each payload once into bounded writer-owned scratch and makes one
 stream write. Drain only immediately ready messages, respecting the existing
 32-message/12-KiB readiness limit and 16-KiB storage where those H1 limits apply.
+The scratch bounds memory; on a plain socket a ready batch is one writev of the
+owner's drain (server H1+: 64 KiB).
 Do not wait to fill a batch, increase sequence depth, or enlarge queues to obtain
 this efficiency. Large singletons can use the existing split fallback if the
 scratch is insufficient; never retain a maximum-size buffer per idle socket

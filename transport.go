@@ -61,13 +61,13 @@ const DebugCloseSend = false
 
 // The platform WebSocket/H1+ writer combines only messages already waiting on
 // its bounded route; it never waits to fill a batch, so sparse traffic is
-// written immediately and alone. ACK-sized traffic may drain 384 at
-// once; ordinary data stops once the batch has reached the drain bound, 8 KiB
+// written immediately and alone. ACK-sized traffic may drain 768 at
+// once; ordinary data stops once the batch has reached the drain bound, 32 KiB
 // below the physical write bound, so one more complete H1 data message (a
-// six-packet Transfer message seals to 6,896 bytes, see
+// ten-unit Transfer message seals to 15,336 bytes, see
 // sendPackH1EstablishedGroupMaxMessageByteCount) and every message's framing still
-// fit a single write. With the 1,792-KiB write bound a sustained download
-// carries up to about 265 six-packet Transfer messages per stream write: far fewer
+// fit a single write. With the 3,584-KiB write bound a sustained download
+// carries up to about 238 ten-unit Transfer messages per stream write: far fewer
 // writer wake-ups, deadline arms, framer flushes and TLS Write calls per byte.
 // The message bound and the byte bound are sized together, and the route queue
 // of an unbudgeted process holds one such batch
@@ -85,7 +85,7 @@ const DebugCloseSend = false
 // every profile. Here the write bound and route queue depth follow the
 // process's memory policy (H1WriteBatchMaxByteCount, TransportBufferSize). A
 // process without a memory budget, or at or above the reference budget, writes
-// up to 1,792 KiB through 384-slot route queues. A process below the reference
+// up to 3,584 KiB through 768-slot route queues. A process below the reference
 // budget scales its bound from 288 KiB down to 96 KiB and its queues from 96
 // slots down to 32, as before (defaultPlatformH1WriteBatchMaxByteCount,
 // defaultPlatformTransportBufferSize). A memory-targeted profile, such as
@@ -97,7 +97,7 @@ const DebugCloseSend = false
 // targets do not change.
 // Both client writer buffers start at the historical 16 KiB and grow to
 // the bound only on a connection whose ready batch needs it (an H1+ heartbeat
-// returns idle scratch); the server drains at most 12 KiB and never grows them.
+// returns idle scratch); the server never grows them: H1+ drains 64 KiB to a writev.
 // A larger handshake carrier may make the bounded wrapper flush its prefix
 // before the batch ends. A dedicated ACK lane may consume at most eight ready
 // slots before one ready ordinary packet gets a turn. The writer then starts
@@ -105,9 +105,9 @@ const DebugCloseSend = false
 // physical flush. If either lane is empty, the other drains without an
 // artificial flush boundary. This prevents Transfer feedback from starving
 // inner TCP ACKs or request data during a sustained download.
-const platformWebSocketWriteBatchMaxMessages = 384
-const platformH1WriteBatchMaxByteCount = 1792 * 1024
-const platformWebSocketWriteBatchDrainByteCount = platformH1WriteBatchMaxByteCount - 8*1024
+const platformWebSocketWriteBatchMaxMessages = 768
+const platformH1WriteBatchMaxByteCount = 3584 * 1024
+const platformWebSocketWriteBatchDrainByteCount = platformH1WriteBatchMaxByteCount - 32*1024
 const platformWebSocketAckPriorityBurstMaxMessages = 8
 
 // A memory-targeted profile's write bound and route queue depth. Its retained

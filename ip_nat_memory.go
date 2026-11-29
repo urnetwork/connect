@@ -108,7 +108,7 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	tcp.SequenceBufferSize = min(max(1, tcp.SequenceBufferSize), 16)
 	tcp.WriteBatchSize = min(max(1, tcp.WriteBatchSize), natMemoryBatchCount)
 	tcp.ReadBufferByteCount = min(max(1, tcp.ReadBufferByteCount), natMemoryReadBytes)
-	tcp.Mtu = min(max(1, tcp.Mtu), DefaultTunnelMtu)
+	tcp.Mtu = min(max(1, tcp.Mtu), packetPoolSize)
 	copy.TcpBufferSettings = &tcp
 	icmp := *copy.IcmpBufferSettings
 	icmp.MemoryBudget = copy.MemoryBudget
@@ -128,7 +128,7 @@ func natTcpFlowMemoryByteCount(s *TcpBufferSettings) ByteCount {
 	// chunks are separately charged for their complete lifetime.
 	packets := 2 + min(s.SequenceBufferSize, max(1, s.WriteBatchSize)) + s.WriteBatchSize + 3
 	return kib(24) + ByteCount(s.ReadBufferByteCount) +
-		ByteCount(packets)*retainedMessageCapacity(ByteCount(s.Mtu)) +
+		ByteCount(packets)*retainedMessageCapacity(ByteCount(min(s.Mtu, s.ReadBufferByteCount+Ipv6HeaderSize+TcpHeaderSizeWithoutExtensions+tcpTimestampOptionByteCount))) +
 		ByteCount(s.SequenceBufferSize)*128
 }
 
@@ -194,7 +194,7 @@ func natUdpFlowMemoryByteCount(s *UdpBufferSettings) ByteCount {
 		fragmentPayload := (mtu - fragmentHeader) &^ 7
 		if fragmentPayload >= 8 {
 			count := (s.ReadBufferByteCount + UdpHeaderSize + fragmentPayload - 1) / fragmentPayload
-			working += ByteCount(count)*(retainedMessageCapacity(ByteCount(s.Mtu))+24) + 128
+			working += ByteCount(count)*(retainedMessageCapacity(ByteCount(min(s.Mtu, fragmentHeader+UdpHeaderSize+s.ReadBufferByteCount)))+24) + 128
 		}
 		packetization = max(packetization, working)
 	}

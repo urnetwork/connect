@@ -9,6 +9,8 @@ package connect
 import (
 	"context"
 	"fmt"
+	"math"
+	mathrand "math/rand"
 	"slices"
 	"sync"
 	"testing"
@@ -1120,5 +1122,91 @@ func TestFixedDestinationExitCarriesEveryVersion(t *testing.T) {
 	}
 	if got := len(window.OrderedClientsForIpVersion(6)); got != 1 {
 		t.Errorf("fixed window offered %d exits to a v6 flow, want 1", got)
+	}
+}
+
+// The fastest of the exits drawn for a place takes it. With two draws the
+// r-th fastest of five leads 9, 7, 5, 3 and 1 of 25 orders, an untested exit
+// (0) ranking as the tested mean, and an exit 2^60 times faster than the rest
+// leads no more; the fastest is second in 7 of 25. Three draws: 61, 37, 19, 7
+// and 1 of 125, second in 37 of 125. One draw is a uniform shuffle.
+func TestOrderDestinationsBySpeedLeadsByRank(t *testing.T) {
+	random := mathrand.New(mathrand.NewSource(1)).Float64
+	spread := []ByteCount{mib(40), mib(30), 0, mib(20), mib(10)}
+	for _, test := range []struct {
+		speeds  []ByteCount
+		choices int
+		want    []float64
+		second  float64
+	}{
+		{spread, 2, []float64{0.36, 0.28, 0.20, 0.12, 0.04}, 0.28},
+		{[]ByteCount{1 << 60, 4, 3, 2, 1}, 2, []float64{0.36, 0.28, 0.20, 0.12, 0.04}, 0.28},
+		{spread, 3, []float64{0.488, 0.296, 0.152, 0.056, 0.008}, 0.296},
+		{spread, 1, []float64{0.2, 0.2, 0.2, 0.2, 0.2}, 0.2},
+	} {
+		index, answer := map[MultiHopId]int{}, []enumeratedDestination{}
+		for i, speed := range test.speeds {
+			id := RequireMultiHopId(NewId())
+			index[id] = i
+			answer = append(answer, enumeratedDestination{destination: id, stats: DestinationStats{EstimatedBytesPerSecond: speed}})
+		}
+		leads, second := make([]float64, len(answer)), 0.0
+		for range 20000 {
+			orderDestinationsBySpeed(answer, test.choices, random)
+			leads[index[answer[0].destination]] += 1.0 / 20000
+			if index[answer[1].destination] == 0 {
+				second += 1.0 / 20000
+			}
+		}
+		for i, want := range test.want {
+			if 0.015 < math.Abs(leads[i]-want) || 0.015 < math.Abs(second-test.second) {
+				t.Fatal(test.choices, i, leads, second)
+			}
+		}
+	}
+}
+
+// Each exit is pushed once. Through the window, 64 choices put the faster of
+// an answer of two first every time (64 draws miss it once in 2^64); the
+// default three, which zero and a negative setting take, in 7 of 8, 6 standard
+// deviations inside the 27 and 29 of 32 that two choices (3 of 4) and 64 miss
+// by 13 and more; one choice in 1 of 2, a shuffle. With the setting off the
+// answer keeps its map order, which Go starts at the slow exit, the first
+// inserted, 7 times in 8.
+func TestDiscoverDestinationsOrdersAnAnswerBySpeed(t *testing.T) {
+	slow, fast := RequireMultiHopId(NewId()), RequireMultiHopId(NewId())
+	destinations := map[MultiHopId]DestinationStats{slow: {EstimatedBytesPerSecond: 1}}
+	destinations[fast] = DestinationStats{EstimatedBytesPerSecond: 2}
+	settings := DefaultMultiClientSettings()
+	window := familyTestWindow(context.Background(), &TestMultiClientGenerator{nextDestinations: func(int, []MultiHopId, string) (map[MultiHopId]DestinationStats, error) {
+		return destinations, nil
+	}}, settings)
+	const n = 4096
+	for _, test := range []struct {
+		choices     int
+		on          bool
+		least, most int
+	}{
+		{64, true, n, n},
+		{settings.DiscoveryOrderChoices, true, n * 27 / 32, n * 29 / 32},
+		{0, true, n * 27 / 32, n * 29 / 32},
+		{-1, true, n * 27 / 32, n * 29 / 32},
+		{1, true, n * 3 / 8, n * 5 / 8},
+		{64, false, 0, n - 1},
+	} {
+		settings.DiscoveryOrderChoices, settings.DiscoveryOrderBySpeed = test.choices, test.on
+		fastFirst := 0
+		for range n {
+			ordered, err := window.discoverDestinations(nil, false, "")
+			if err != nil || len(ordered) != 2 || ordered[0].destination == ordered[1].destination {
+				t.Fatal(test, err, len(ordered))
+			}
+			if ordered[0].destination == fast {
+				fastFirst++
+			}
+		}
+		if fastFirst < test.least || test.most < fastFirst {
+			t.Fatal(test, fastFirst)
+		}
 	}
 }

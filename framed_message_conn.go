@@ -28,7 +28,7 @@ type H1MessageConn interface {
 }
 
 // framedMessageWriteStorageByteCount is the writer scratch every framed stream
-// lazily owns. It is also the default bound on one coalesced stream write.
+// lazily owns. It bounds memory, and one stream write except a plain socket's vectored one.
 const framedMessageWriteStorageByteCount = 16 * 1024
 
 // FramedMessageConn has one reader and one writer, which may run concurrently.
@@ -49,6 +49,10 @@ type FramedMessageConn struct {
 	// storageLimit is the largest scratch a ready multi-message batch may grow
 	// to. Zero keeps the fixed default. Writer-owned, like storage.
 	storageLimit int
+	// A compact stream's plain TCP socket, else nil, and its vector.
+	// Writer-owned.
+	socket       *net.TCPConn
+	socketVector net.Buffers
 	body         framedMessageBody
 	stats        *H1PlusStats
 	progress     *h1PhysicalProgress
@@ -63,6 +67,11 @@ func NewFramedMessageConn(conn net.Conn, protocol string, maximum int, stats *H1
 	c.readLimit.Store(int64(maximum))
 	if protocol == H1FramerProtocol {
 		c.framer = NewFramer(DefaultFramerSettings(maximum))
+		socket := conn
+		if upgraded, ok := conn.(*httpUpgradeConn); ok {
+			socket = upgraded.Conn
+		}
+		c.socket, _ = socket.(*net.TCPConn)
 	} else {
 		c.xl = NewFramerXl(DefaultFramerXlSettings(maximum))
 	}
@@ -71,6 +80,11 @@ func NewFramedMessageConn(conn net.Conn, protocol string, maximum int, stats *H1
 }
 
 func (c *FramedMessageConn) UnderlyingConn() net.Conn { return c.Conn }
+
+// Whether a ready batch larger than scratch leaves in one vectored write
+// (writeSocketBatch), up to framedSocketBatchMaxMessageCount messages: such a
+// stream needs no larger scratch to keep a batch in one write.
+func (c *FramedMessageConn) WritesVectored() bool { return c.socket != nil && c.progress == nil }
 
 // SetWriteBatchByteLimit lets the single writer coalesce a ready multi-message
 // batch of up to limit framed bytes into one stream write. Scratch is not
@@ -199,6 +213,10 @@ func (c *FramedMessageConn) readPooledMessage(limit int64) (int, []byte, error) 
 		c.Conn.Close()
 		return kind, nil, errors.New("framed stream message limit exceeded")
 	}
+	if c.body.remaining == 0 {
+		// a heartbeat's empty slice takes no pooled buffer
+		return kind, []byte{}, nil
+	}
 	message := MessagePoolGet(c.body.remaining)
 	if _, err = io.ReadFull(&c.body, message); err != nil {
 		MessagePoolReturn(message)
@@ -267,7 +285,14 @@ func (c *FramedMessageConn) WriteMessages(messages [][]byte) error {
 			}
 			c.progress.beginWrite()
 		}
-		if c.framer != nil {
+		if c.socket != nil && c.progress == nil && count < len(messages) && len(messages) <= framedSocketBatchMaxMessageCount {
+			// the rest of the ready batch joins this write
+			for _, message := range messages[count:] {
+				bytes += len(message) + 4
+			}
+			count = len(messages)
+			err = c.writeSocketBatch(messages)
+		} else if c.framer != nil {
 			err = c.framer.WriteBatchWithStorage(c, messages[:count], c.storage)
 		} else {
 			err = c.xl.WriteBatchWithStorage(c, messages[:count], c.storage)
@@ -288,6 +313,29 @@ func (c *FramedMessageConn) WriteMessages(messages [][]byte) error {
 		messages = messages[count:]
 	}
 	return nil
+}
+
+// The most messages one vectored write takes: 3 KiB of vector per stream.
+const framedSocketBatchMaxMessageCount = 64
+
+// Writes complete compact frames (split hint zero) to a plain socket in one
+// writev: headers in storage, payloads in place.
+func (c *FramedMessageConn) writeSocketBatch(messages [][]byte) error {
+	vector := c.socketVector[:0]
+	for i, message := range messages {
+		header := c.storage[4*i : 4*i+4]
+		header[0], header[1], header[2], header[3] = byte(len(message)>>8), byte(len(message)), 0, 0
+		vector = append(vector, header, message)
+	}
+	if c.stats != nil {
+		c.stats.writes.Add(1)
+	}
+	// WriteTo consumes the field's view; the local keeps the backing.
+	c.socketVector = vector
+	_, err := c.socketVector.WriteTo(c.socket)
+	clear(vector)
+	c.socketVector = vector[:0]
+	return err
 }
 
 func (c *FramedMessageConn) recordReadError(err error) {

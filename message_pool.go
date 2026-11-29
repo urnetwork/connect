@@ -46,7 +46,7 @@ const (
 )
 
 // InitialMessagePoolByteCount is the initial total free-list byte budget. One
-// third backs the small/full packet classes and two thirds backs the two large
+// third backs the small/full packet classes and a third each of the three large
 // protocol-frame classes (see orderedMessagePools and ResizeMessagePools).
 var InitialMessagePoolByteCount = mib(2)
 
@@ -289,7 +289,7 @@ func (self *messagePool) take(n int, tag uint8) []byte {
 			shard.createdTags[tag] += 1
 		}
 		shard.takenTags[tag] += 1
-		if messagePoolTrackPacketOutstanding && isPacketPoolSize(self.size) {
+		if messagePoolTrackPacketOutstanding && isPacketRootPoolSize(self.size) {
 			shard.outstanding += 1
 		}
 		poolMessage[self.size+8] = tag
@@ -306,7 +306,7 @@ func (self *messagePool) take(n int, tag uint8) []byte {
 	id := shard.nextId<<messagePoolShardBits | uint64(shardIndex)
 	shard.createdTags[tag] += 1
 	shard.takenTags[tag] += 1
-	if messagePoolTrackPacketOutstanding && isPacketPoolSize(self.size) {
+	if messagePoolTrackPacketOutstanding && isPacketRootPoolSize(self.size) {
 		shard.outstanding += 1
 	}
 	shard.stateLock.Unlock()
@@ -347,7 +347,7 @@ func (self *messagePool) release(poolMessage []byte) bool {
 	poolMessage[self.size+9] = 0
 	binary.BigEndian.PutUint16(poolMessage[self.size+10:], 0)
 	shard.returnedTags[tag] += 1
-	if messagePoolTrackPacketOutstanding && isPacketPoolSize(self.size) {
+	if messagePoolTrackPacketOutstanding && isPacketRootPoolSize(self.size) {
 		shard.outstanding -= 1
 	}
 	if flags&messagePoolFlagDeviceTunEgress != 0 {
@@ -378,8 +378,8 @@ const (
 	// 2-KiB packet root. It is also useful for the compact Transfer ACK and
 	// other control frames selected by the generic MessagePoolGet path.
 	smallPacketPoolSize = 256
-	// The full packet class is sized to hold a device MTU packet (see
-	// `DefaultMtu`) plus headers.
+	// The full packet class holds a 1,500-byte packet plus headers; a larger
+	// `DefaultMtu` packet roots in fullMtuPacketPoolSize.
 	packetPoolSize = 2048
 
 	// Keep the packet classes within the historical packet-byte budget. One
@@ -390,6 +390,24 @@ const (
 
 func isPacketPoolSize(poolSize int) bool {
 	return poolSize == smallPacketPoolSize || poolSize == packetPoolSize
+}
+
+// The smallest pool class that holds one complete DefaultMtu packet.
+var fullMtuPacketPoolSize = func() int {
+	for _, size := range [...]int{packetPoolSize, 4096, 8192, 16384} {
+		if DefaultMtu <= size {
+			return size
+		}
+	}
+	return 16384
+}()
+
+// Reports whether a class's roots count as inner IP packet roots: every class
+// up to fullMtuPacketPoolSize, so byte-bounded admission sees a jumbo packet;
+// frames sharing those classes are charged too. Pool sizing keeps isPacketPoolSize.
+func isPacketRootPoolSize(poolSize int) bool {
+	return poolSize == smallPacketPoolSize ||
+		(packetPoolSize <= poolSize && poolSize <= fullMtuPacketPoolSize)
 }
 
 func splitPacketPoolByteCount(byteCount ByteCount) (small ByteCount, full ByteCount) {
@@ -425,12 +443,18 @@ var orderedMessagePools = sync.OnceValue(func() []*messagePool {
 	// full-MTU classes, while each large class keeps its prior byte cap.
 	// 4096 fits an ordinary two-packet transfer batch without retaining an
 	// 8 KiB buffer for a ~3 KiB message. 8192 is the exact pooled class for a
-	// full MinimumMessageLenLimit carrier. Larger frames remain unpooled.
-	poolSizes := []int{smallPacketPoolSize, packetPoolSize, 4096, 8192}
-	initialPacketBytes := InitialMessagePoolByteCount / 3
+	// full MinimumMessageLenLimit carrier; 16384 holds an established H1
+	// group's full Pack. Larger frames remain unpooled.
+	poolSizes := []int{smallPacketPoolSize, packetPoolSize, 4096, 8192, 16384}
+	initialByteCount := InitialMessagePoolByteCount
+	if MemoryBudget() <= 0 {
+		// a cap on returned buffers, not a reservation: the Packs in flight are reused
+		initialByteCount = max(initialByteCount, ByteCount(256*1024*1024))
+	}
+	initialPacketBytes := initialByteCount / 3
 	initialSmallPacketBytes, initialFullPacketBytes :=
 		splitPacketPoolByteCount(initialPacketBytes)
-	initialLargeClassBytes := (InitialMessagePoolByteCount - initialPacketBytes) / 2
+	initialLargeClassBytes := (initialByteCount - initialPacketBytes) / 2
 	pools := []*messagePool{}
 	for _, poolSize := range poolSizes {
 		poolByteCount := initialLargeClassBytes
@@ -495,6 +519,75 @@ func poolStats(pools []*messagePool) {
 	}
 }
 
+var poolsLock sync.Mutex
+var poolsSized bool
+var poolHolders = map[any]bool{}
+var poolsHeld [2]int
+
+// The class a full sendPackH1EstablishedGroupMaxMessageByteCount Pack takes.
+const providerPackPoolIndex = 4
+
+// The classes a provider's sent frames keep: a full DefaultMtu packet's and a
+// full logical group Pack's. Above an 8-KiB MTU they are one class.
+func providerHoldPools() [2]*messagePool {
+	pools := orderedMessagePools()
+	held := [2]*messagePool{pools[1], pools[providerPackPoolIndex]}
+	for _, pool := range pools {
+		if pool.size == fullMtuPacketPoolSize {
+			held[0] = pool
+		}
+	}
+	return held
+}
+
+// A provider that never sizes the pools holds each sent frame until acked, up
+// to its resend window (at most unbudgetedRuleWindowByteCount). While providers
+// run, the classes of providerHoldPools keep that window instead of dropping
+// and reallocating its frames: at most 1/16 of a budget each.
+func holdProviderPools(provider any, settings *SendBufferSettings) bool {
+	poolsLock.Lock()
+	defer poolsLock.Unlock()
+	if poolsSized {
+		return false
+	}
+	pools := providerHoldPools()
+	if len(poolHolders) == 0 {
+		poolsHeld = [2]int{pools[0].capacity(), pools[1].capacity()}
+	}
+	poolHolders[provider] = true
+	window := unbudgetedRuleWindowByteCount()
+	if share := settings.ResendQueueBudget; share != nil {
+		window = min(window, share.LendableByteCount(settings.ResendQueueMinByteCount))
+	}
+	byteCount := (window/sendPackH1EstablishedGroupMaxMessageByteCount + 1) * ByteCount(pools[1].size)
+	if budget := MemoryBudget(); 0 < budget {
+		byteCount = min(byteCount, budget/transferBudgetShareDivisor/2)
+	}
+	if pools[0] == pools[1] {
+		// a packet and its Pack root in the same class
+		byteCount *= 2
+	}
+	for _, pool := range pools {
+		if count := int(byteCount) / pool.size; pool.capacity() < count {
+			pool.Resize(count)
+		}
+	}
+	return true
+}
+
+func releaseProviderPools(provider any) {
+	poolsLock.Lock()
+	defer poolsLock.Unlock()
+	if poolHolders[provider] {
+		delete(poolHolders, provider)
+		if len(poolHolders) == 0 && !poolsSized {
+			pools := providerHoldPools()
+			pools[0].Resize(poolsHeld[0])
+			pools[1].Resize(poolsHeld[1])
+		}
+	}
+}
+
 // ResizeMessagePools bounds the free lists. With two arguments, the small and
 // full-MTU packet classes split packetByteCount 1:3, and the large object
 // classes split the second byte count evenly. The one-argument form preserves
@@ -505,6 +598,9 @@ func poolStats(pools []*messagePool) {
 // with per-class floors that preserve a working reuse set. Safe to call at
 // runtime.
 func ResizeMessagePools(packetByteCount ByteCount, largeObjectByteCounts ...ByteCount) {
+	poolsLock.Lock()
+	defer poolsLock.Unlock()
+	poolsSized = true
 	pools := orderedMessagePools()
 	largeObjectPoolCount := 0
 	for _, pool := range pools {
@@ -695,7 +791,7 @@ func MessagePoolCounts() (taken uint64, returned uint64, created uint64) {
 // packet-class roots that consumers currently own. Shares do not increase this
 // count: a buffer remains outstanding until its final MessagePoolReturn. Use
 // MessagePoolPacketOutstandingByteCount for memory admission, because a small
-// root costs one eighth of a full root.
+// root costs a fraction of a full root.
 //
 // The call is allocation-free, but it takes each packet-pool shard lock. It is
 // therefore intended for sampled admission control and telemetry, not every
@@ -704,7 +800,7 @@ func messagePoolPacketOutstandingSnapshot(fast bool) (uint64, ByteCount) {
 	var outstandingCount uint64
 	var outstandingBytes ByteCount
 	for _, pool := range orderedMessagePools() {
-		if !isPacketPoolSize(pool.size) {
+		if !isPacketRootPoolSize(pool.size) {
 			continue
 		}
 		for shardIndex := range messagePoolShardCount {
@@ -840,7 +936,7 @@ func MessagePoolPacketOutstandingCount() uint64 {
 // MessagePoolPacketOutstandingByteCount is the allocation-free packet-root
 // ownership signal used by byte-bounded mobile admission. It intentionally
 // charges the size class, not len(message): a live pooled ACK owns all 256
-// bytes of its root and a live MTU packet owns all 2048 bytes.
+// bytes of its root and a live full-MTU packet owns all fullMtuPacketPoolSize bytes.
 func MessagePoolPacketOutstandingByteCount() ByteCount {
 	_, outstandingBytes := messagePoolPacketOutstandingSnapshot(
 		messagePoolTrackPacketOutstanding,
@@ -852,11 +948,13 @@ func MessagePoolPacketOutstandingByteCount() ByteCount {
 // ownership are represented by message. Non-packet and unpooled buffers return
 // zero; they are not included in MessagePoolPacketOutstandingByteCount either.
 func MessagePoolPacketRootByteCount(message []byte) ByteCount {
-	switch cap(message) {
-	case smallPacketPoolSize + MessagePoolMetaByteCount:
-		return smallPacketPoolSize
-	case packetPoolSize + MessagePoolMetaByteCount:
-		return packetPoolSize
+	for _, pool := range orderedMessagePools() {
+		if cap(message) == pool.size+MessagePoolMetaByteCount {
+			if isPacketRootPoolSize(pool.size) {
+				return ByteCount(pool.size)
+			}
+			return 0
+		}
 	}
 	return 0
 }
@@ -876,6 +974,8 @@ func MessagePoolRootByteCount(message []byte) ByteCount {
 		return 4096
 	case 8192 + MessagePoolMetaByteCount:
 		return 8192
+	case 16384 + MessagePoolMetaByteCount:
+		return 16384
 	default:
 		return ByteCount(len(message))
 	}
@@ -921,12 +1021,13 @@ func messagePoolIsSmallUnordered(message []byte) bool {
 // client ACK reserve.
 func MessagePoolMarkDeviceTunEgress(message []byte) bool {
 	var pool *messagePool
-	switch cap(message) {
-	case smallPacketPoolSize + MessagePoolMetaByteCount:
-		pool = orderedMessagePools()[0]
-	case packetPoolSize + MessagePoolMetaByteCount:
-		pool = orderedMessagePools()[1]
-	default:
+	for _, candidate := range orderedMessagePools() {
+		if cap(message) == candidate.size+MessagePoolMetaByteCount && isPacketRootPoolSize(candidate.size) {
+			pool = candidate
+			break
+		}
+	}
+	if pool == nil {
 		return false
 	}
 	poolMessage := message[:cap(message)]
@@ -949,7 +1050,7 @@ func MessagePoolMarkDeviceTunEgress(message []byte) bool {
 func MessagePoolDeviceTunEgressOutstandingByteCount() ByteCount {
 	var byteCount ByteCount
 	for _, pool := range orderedMessagePools() {
-		if !isPacketPoolSize(pool.size) {
+		if !isPacketRootPoolSize(pool.size) {
 			continue
 		}
 		for shardIndex := range messagePoolShardCount {
@@ -994,13 +1095,15 @@ func GetMessagePoolAggregateStats() MessagePoolAggregateStats {
 		stats.RetainedCount += snapshot.retained
 		stats.RetainedByteCount += retainedByteCount
 		stats.CapacityByteCount += ByteCount(snapshot.capacity * pool.size)
-		if isPacketPoolSize(pool.size) {
-			stats.PacketRetainedCount += snapshot.retained
-			stats.PacketRetainedByteCount += retainedByteCount
+		if isPacketRootPoolSize(pool.size) {
 			stats.DeviceTunEgressOutstandingCount +=
 				snapshot.deviceTunEgressOutstanding
 			stats.DeviceTunEgressOutstandingByteCount +=
 				ByteCount(snapshot.deviceTunEgressOutstanding) * ByteCount(pool.size)
+		}
+		if isPacketPoolSize(pool.size) {
+			stats.PacketRetainedCount += snapshot.retained
+			stats.PacketRetainedByteCount += retainedByteCount
 		} else {
 			stats.LargeObjectRetainedCount += snapshot.retained
 			stats.LargeObjectRetainedByteCount += retainedByteCount
@@ -1234,9 +1337,14 @@ func MessagePoolUnpooledCounts() (taken uint64, byteCount uint64) {
 }
 
 func MessagePoolReturn(message []byte) bool {
+	c := cap(message)
+	// No pooled root is below the smallest class: a nil or short slice (the
+	// frame decoder releases each frame's empty bytes) skips the lookup.
+	if c < smallPacketPoolSize+MessagePoolMetaByteCount {
+		return false
+	}
 	orderedMessagePools := orderedMessagePools()
 
-	c := cap(message)
 	// Mirror Get's full-packet fast path. Server proxy batches overwhelmingly
 	// return 2-KiB roots; making them scan the preceding 256-byte class measured
 	// as a small but repeatable batch-throughput regression.

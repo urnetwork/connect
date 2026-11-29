@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -21,6 +22,8 @@ import (
 
 	// "google.golang.org/protobuf/proto"
 
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+
 	"github.com/urnetwork/connect/protocol"
 )
 
@@ -30,28 +33,16 @@ import (
 // use 0 for deadlock testing
 const defaultIpBufferSize = 1024
 
-// packets are written directly into the receiver tap/tun interface,
-// so the packet size must not exceed the device interface MTU.
-// this is a contract with the devices and must not be raised.
-// DefaultMtu is the largest packet the provider-side packetizer builds, for
-// both families. At 1,100 bytes, a full steady-state encrypted IP Transfer
-// frame uses H3's reliable stream at QUIC's safe 1,200-byte packet floor and
-// fits one DATAGRAM on the optimistic discovered path; smaller complete
-// messages that fit one DATAGRAM retain the unordered packet lane. IPv6 does
-// not require packets to be 1,280 bytes, only that the link carry them, so
-// the packetizer keeps this size for v6 as well and the link requirement
-// lives in DefaultTunnelMtu.
-const DefaultMtu = 1100
+// The inner MTU of every packetizer and native tunnel. Packets ride the
+// Transfer carrier, not a raw link, so each per-packet step runs once per
+// 12,288 bytes. A full packet leaves 4,096 bytes of the 16,384-byte transport
+// ceiling (ClientSettings.MinimumMessageLenLimit): 268 for the Pack, path and
+// seal fields at their widest and 3,828 for a contract frame, which is 1,510
+// bytes with the default certificate.
+const DefaultMtu = 12288
 
-// DefaultTunnelMtu is the interface mtu every native tunnel and the gVisor tun
-// configure. It is 1,280 because Linux, Darwin and gVisor refuse IPv6 on a
-// link below RFC 8200's minimum, and it stays a separate constant from
-// DefaultMtu because raising the packet size would take a full return packet
-// off H3's single-DATAGRAM lane on every real path (see the H3 mtu sizing
-// test). Packets the client originates may be as large as this; the transfer
-// batch bound admits an oversized first frame on its own, and the provider
-// side accepts any size the tun can carry. Must never be below DefaultMtu.
-const DefaultTunnelMtu = 1280
+// Interfaces and packetizers share one default.
+const DefaultTunnelMtu = DefaultMtu
 const Ipv4HeaderSizeWithoutExtensions = 20
 const Ipv6HeaderSize = 40
 const UdpHeaderSize = 8
@@ -468,6 +459,15 @@ func DefaultUdpBufferSettingsWithBufferSize(bufferSize int) *UdpBufferSettings {
 	}
 }
 
+// Without a memory budget an upstream read takes up to 256 KiB, which a flow
+// also keeps idle (tcpReturnSlab); a budgeted process keeps the scaled 64 KiB.
+func defaultTcpReadBufferByteCount() int {
+	if MemoryBudget() <= 0 {
+		return int(kib(256))
+	}
+	return int(MemoryScaledByteCount(kib(64), kib(16)))
+}
+
 func DefaultTcpBufferSettings() *TcpBufferSettings {
 	return DefaultTcpBufferSettingsWithBufferSize(MemoryScaledCount(defaultTcpFlowBufferSize, 192))
 }
@@ -494,6 +494,10 @@ func DefaultTcpBufferSettingsWithBufferSize(bufferSize int) *TcpBufferSettings {
 		ReturnResendTimeout:     time.Second,
 		ReturnPersistTimeout:    time.Second,
 		ReturnPersistMaxTimeout: 30 * time.Second,
+		// a floor: a read stays in place from half its buffer (returnInPlace)
+		ReturnInPlaceReadByteCount: int(kib(32)),
+		// at least 2 MiB, above the provider profile's 1,792-KiB return allowance
+		ReturnReadBufferCacheCount: 32,
 		// scheduling itself is off unless a profile sets its allowance
 		ReturnScheduleStallTimeout: defaultTcpReturnScheduleStallTimeout,
 		ReturnScheduleAgeTimeout:   defaultTcpReturnScheduleAgeTimeout,
@@ -514,7 +518,7 @@ func DefaultTcpBufferSettingsWithBufferSize(bufferSize int) *TcpBufferSettings {
 		SequenceBufferSize:     bufferSize,
 		Mtu:                    DefaultMtu,
 		// large socket reads are split into mtu-sized data packets by `DataPackets`
-		ReadBufferByteCount: int(MemoryScaledByteCount(kib(64), kib(16))),
+		ReadBufferByteCount: defaultTcpReadBufferByteCount(),
 		WriteBatchSize:      64,
 		MinWindowSize:       minWindowSize,
 		InitialWindowSize:   initialWindowSize,
@@ -598,7 +602,8 @@ const providerTcpFlowByteCount = 8 * 1024
 // TestIcmpFlowMemoryFootprint), rounded up. Like its udp and tcp siblings
 // this figure is heap attributable: goroutine stacks (~10 KiB for a flow's
 // two goroutines) and kernel socket buffers live outside it.
-const providerIcmpFlowByteCount = 8 * 1024
+// At the 12,288-byte MTU its two mtu buffers and packet root model 40 KiB.
+const providerIcmpFlowByteCount = 64 * 1024
 
 // the icmp share of the nat target. icmp is an additive item above the
 // udp/tcp split (see the provider profile below), so the divisor bounds the
@@ -794,6 +799,8 @@ type LocalUserNat struct {
 	controlMemory *TransferMemoryBudget
 	// Shared by the TCP flows of every shard and family; nil when disabled.
 	tcpReturnScheduler *tcpReturnScheduler
+	// Likewise.
+	tcpReadBuffers *tcpReadBufferCache
 
 	// receive callback
 	receiveCallbacks *CallbackList[ReceivePacketFunction]
@@ -913,6 +920,7 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		runDone:                         make(chan struct{}),
 		settings:                        settings,
 		tcpReturnScheduler:              newTcpReturnScheduler(settings.TcpBufferSettings),
+		tcpReadBuffers:                  newTcpReadBufferCache(settings.TcpBufferSettings),
 		receiveCallbacks:                NewCallbackList[ReceivePacketFunction](),
 		receiveTransferCallbacks:        NewCallbackList[receiveTransferPacketFunction](),
 		receivePacketsCallbacks:         NewCallbackList[ReceivePacketsFunction](),
@@ -1412,6 +1420,8 @@ func (self *LocalUserNat) Run() {
 		for _, sendPackets := range shardSendPackets {
 			returnQueuedSendPackets(sendPackets)
 		}
+		// every flow has joined: a closed NAT keeps no free read buffer
+		self.tcpReadBuffers.close()
 	}()
 
 	if shardCount == 1 {
@@ -1650,6 +1660,8 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	tcp6Buffer.flowCloseCallback = self.closeTcpFlow
 	tcp4Buffer.returnScheduler = self.tcpReturnScheduler
 	tcp6Buffer.returnScheduler = self.tcpReturnScheduler
+	tcp4Buffer.readBuffers = self.tcpReadBuffers
+	tcp6Buffer.readBuffers = self.tcpReadBuffers
 	icmp4Buffer := newIcmp4BufferWithTransferKey(self.ctx, self.receiveTransfer, self.settings.IcmpBufferSettings)
 	icmp6Buffer := newIcmp6BufferWithTransferKey(self.ctx, self.receiveTransfer, self.settings.IcmpBufferSettings)
 	sourceRetirementUnsub := self.addSourceRetirementCallback(func(sourceId Id, retired bool) []<-chan struct{} {
@@ -2458,15 +2470,10 @@ var tcpTimestampEpoch = time.Now()
 
 // ones' complement sum in the style of rfc 1071.
 // an odd final byte is padded high.
+// The netstack's sum: congruent to the pairwise sum mod 0xffff and zero only
+// for all-zero input, so `checksumFinish` gives the same value.
 func checksumAdd(sum uint32, b []byte) uint32 {
-	i := 0
-	for ; i+1 < len(b); i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
-	}
-	if i < len(b) {
-		sum += uint32(b[i]) << 8
-	}
-	return sum
+	return sum + uint32(checksum.Checksum(b, 0))
 }
 
 func checksumFinish(sum uint32) uint16 {
@@ -4080,6 +4087,13 @@ type TcpBufferSettings struct {
 	ReturnQueueBudget       *TransferMemoryBudget
 	ReturnQueueMaxByteCount ByteCount
 	ReturnResendTimeout     time.Duration
+	// An origin read of at least this many bytes and half its read buffer stays
+	// in the buffer until acknowledged instead of being copied (tcpReturnSlab).
+	// Non-positive disables it; a NAT with a MemoryBudget always copies.
+	ReturnInPlaceReadByteCount int
+	// Free origin read buffers one NAT keeps for its flows' next reads
+	// (tcpReadBufferCache). Non-positive keeps none.
+	ReturnReadBufferCacheCount int
 	// A socket reader with unsent bytes probes an ACKed zero window after
 	// this interval. Non-positive disables persist; no idle flow is probed.
 	ReturnPersistTimeout time.Duration
@@ -4460,6 +4474,8 @@ type TcpBuffer[BufferId comparable] struct {
 	admissionCapacity              *receiveCapacitySignal
 	// The owning NAT's return scheduler; nil leaves flows unscheduled.
 	returnScheduler *tcpReturnScheduler
+	// The owning NAT's free read buffers; nil keeps none.
+	readBuffers *tcpReadBufferCache
 
 	mutex sync.Mutex
 	// The local NAT closes send admission before waiting, so no Add can race
@@ -4575,6 +4591,13 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	var orphanSourceIp net.IP
 	var orphanDestinationIp net.IP
 	handledTerminalControl := false
+	// Evicted flows whose sources are reset, once the table lock is released.
+	var resetEvictions []*TcpSequence
+	defer func() {
+		for _, evicted := range resetEvictions {
+			self.resetEvictedSequence(evicted)
+		}
+	}()
 	initSequence := func() *TcpSequence {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -4669,7 +4692,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 							),
 						)
 					}
-					self.removeSequenceWithLock(bufferId, sequence)
+					self.evictSequenceWithLock(bufferId, sequence, &resetEvictions)
 					return true
 				})
 			}
@@ -4689,7 +4712,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 							),
 						)
 					}
-					self.removeSequenceWithLock(bufferId, sequence)
+					self.evictSequenceWithLock(bufferId, sequence, &resetEvictions)
 					return true
 				})
 			}
@@ -4720,6 +4743,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		sequence.admissionCapacity = self.admissionCapacity
 		sequence.egressRealism = self.egressRealism
 		sequence.returnSchedule = self.returnScheduler.newFlow()
+		sequence.readBuffers = self.readBuffers
 		sequence.flowCloseCallback = self.flowCloseCallback
 		flowMemory := sequence.memory
 		sequence.memory = natMemoryReservation{}
@@ -4877,8 +4901,16 @@ func (self *TcpBuffer[BufferId]) waitForLifecycle() {
 // goroutines have not reached their deferred cleanup yet. The caller holds
 // mutex.
 func (self *TcpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, sequence *TcpSequence) {
+	if self.detachSequenceWithLock(bufferId, sequence) {
+		sequence.Cancel()
+	}
+}
+
+// Removes the flow from the table without canceling it; reports whether it was
+// the table's flow. The caller holds `mutex`.
+func (self *TcpBuffer[BufferId]) detachSequenceWithLock(bufferId BufferId, sequence *TcpSequence) bool {
 	if self.sequences[bufferId] != sequence {
-		return
+		return false
 	}
 	delete(self.sequences, bufferId)
 	sourceSequences := self.sourceSequences[sequence.source]
@@ -4886,7 +4918,61 @@ func (self *TcpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, seque
 	if len(sourceSequences) == 0 {
 		delete(self.sourceSequences, sequence.source)
 	}
+	return true
+}
+
+// Evicts a flow a cap (UserLimit, GlobalLimit) drops to admit a new one. A
+// source that completed its handshake is reset now, under the orphan reset's
+// gate (EnableOrphanRst and its budget), instead of its next segment meeting
+// an orphan reset: it is only detached here, and resetEvictedSequence completes
+// it once the caller releases the table lock. Other flows are removed and
+// canceled as before. The caller holds `mutex`.
+func (self *TcpBuffer[BufferId]) evictSequenceWithLock(
+	bufferId BufferId,
+	sequence *TcpSequence,
+	resetEvictions *[]*TcpSequence,
+) {
+	if self.sequences[bufferId] != sequence {
+		return
+	}
+	if self.tcpBufferSettings.EnableOrphanRst &&
+		sequence.sourceHandshakeAcked.Load() &&
+		self.allowOrphanRstWithLock() {
+		self.detachSequenceWithLock(bufferId, sequence)
+		*resetEvictions = append(*resetEvictions, sequence)
+		return
+	}
+	self.removeSequenceWithLock(bufferId, sequence)
+}
+
+// Completes an eviction reset without the table lock: RstAck is built under
+// the flow's connection mutex before the flow is canceled and delivered as the
+// orphan reset is, not by the flow's return pipeline, so queued data may arrive
+// around it. A source that has everything accepts it (RFC 5961); any other
+// answers or drops it and its next segment meets the orphan reset.
+func (self *TcpBuffer[BufferId]) resetEvictedSequence(sequence *TcpSequence) {
+	var rstPacket []byte
+	func() {
+		sequence.mutex.Lock()
+		defer sequence.mutex.Unlock()
+		if sequence.ctx.Err() == nil {
+			rstPacket, _ = sequence.RstAck()
+		}
+	}()
 	sequence.Cancel()
+	if rstPacket == nil {
+		return
+	}
+	source, transferKey := sequence.transferState.get()
+	self.receiveCallback(
+		source,
+		transferKey,
+		sequence.provideMode,
+		receiveRecoveryModeRegenerableControl,
+		sequence.IpPath(),
+		rstPacket,
+	)
+	MessagePoolReturn(rstPacket)
 }
 
 // Applies one exact provider-source tombstone and cancels matching TCP flow
@@ -5071,6 +5157,14 @@ type TcpSequence struct {
 	// This flow's place in the NAT's return schedule (see tcpReturnScheduler).
 	// Set before Run; nil leaves the flow unscheduled.
 	returnSchedule *tcpReturnScheduleFlow
+	// The reader's next read buffer, held by no chunk, kept only while the
+	// reader holds none (tcpReturnSlab). Guarded by the connection mutex.
+	returnFreeSlab *tcpReturnSlab
+	// Guarded by the connection mutex: the socket reader holds a buffer.
+	returnReaderHolds bool
+	// The NAT's free read buffers beyond the flow's own. Set before Run; nil
+	// keeps none.
+	readBuffers *tcpReadBufferCache
 
 	sendMutex         sync.Mutex
 	sendItems         chan *TcpSendItem
@@ -5096,7 +5190,10 @@ type TcpSequence struct {
 	// must receive SYN-ACK again, not the pure ACK used for a stale SYN on an
 	// established connection. Guarded by ConnectionState.mutex.
 	handshakeAcked bool
-	flowCloseOnce  sync.Once
+	// handshakeAcked, read by the flow table without the connection mutex
+	// (evictSequenceWithLock).
+	sourceHandshakeAcked atomic.Bool
+	flowCloseOnce        sync.Once
 	// Called once after Run and its child workers release the socket lifecycle.
 	flowCloseCallback tcpFlowCloseFunction
 
@@ -5441,6 +5538,7 @@ func (self *TcpSequence) receiveBatch(packets [][]byte, recoveryMode receiveReco
 
 func (self *TcpSequence) Run() {
 	defer self.memory.release()
+	self.readBuffers.openFlow()
 	var childWorkers sync.WaitGroup
 	defer func() {
 		if self.beforeChildWorkersWaitForTest != nil {
@@ -5448,6 +5546,7 @@ func (self *TcpSequence) Run() {
 		}
 		childWorkers.Wait()
 		self.releaseReturnChunks()
+		self.readBuffers.closeFlow()
 		// the socket reader leaves the schedule itself; this covers a flow
 		// whose reader never started
 		self.returnSchedule.close()
@@ -5972,8 +6071,6 @@ func (self *TcpSequence) Run() {
 			}
 		}()
 
-		buffer := make([]byte, self.tcpBufferSettings.ReadBufferByteCount)
-
 		for forwardIter := uint64(0); ; forwardIter += 1 {
 			select {
 			case <-self.ctx.Done():
@@ -5986,6 +6083,9 @@ func (self *TcpSequence) Run() {
 				return
 			}
 
+			// kept until packetized, then by a bulk read's chunks (tcpReturnSlab)
+			slab := self.takeReturnSlab()
+			buffer := slab.buffer
 			n, err := socket.Read(buffer)
 
 			if err != nil {
@@ -6006,6 +6106,7 @@ func (self *TcpSequence) Run() {
 				// must be emitted before waiting for window room for the next
 				// chunk, since the window only opens as the source acks
 				// emitted data.
+				inPlace := self.returnInPlace(slab, n)
 				stop := false
 				packetCount := 0
 				for i := 0; i < n && !stop; {
@@ -6085,14 +6186,32 @@ func (self *TcpSequence) Run() {
 						}
 						continue
 					}
-					if len(chunkPackets) != 0 && !self.retainReturnChunk(chunkPayload, chunkStart, false) {
-						stop = true
+					if len(chunkPackets) != 0 {
+						var retained bool
+						if inPlace {
+							retained = self.retainReturnSlabChunk(slab, chunkPayload, chunkStart)
+						} else {
+							retained = self.retainReturnChunk(chunkPayload, chunkStart, false)
+						}
+						if !retained {
+							stop = true
+						}
 					}
 					for _, packet := range chunkPackets {
 						if stop {
 							MessagePoolReturn(packet)
 						} else {
 							self.returnUnsent.Add(1)
+							// There is usually room: a send alone skips locking the
+							// context's channel. A full queue or a canceled flow selects.
+							if self.ctx.Err() == nil {
+								select {
+								case readPackets <- packet:
+									packetCount += 1
+									continue
+								default:
+								}
+							}
 							select {
 							case <-self.ctx.Done():
 								self.returnUnsent.Add(-1)
@@ -6104,6 +6223,8 @@ func (self *TcpSequence) Run() {
 						}
 					}
 				}
+				// the packets are built; only retained chunks still need the buffer
+				self.releaseReturnSlab(slab)
 				if stop {
 					return
 				}
@@ -6118,6 +6239,8 @@ func (self *TcpSequence) Run() {
 				if self.log.V(2).Enabled() {
 					self.log.Infof("[f%d]tcp receive %d %d\n", forwardIter, n, packetCount)
 				}
+			} else {
+				self.releaseReturnSlab(slab)
 			}
 
 			if err != nil {
@@ -6845,6 +6968,7 @@ func (self *TcpSequence) applySendAckWithLock(tcp *parsedTcp) (receiveAckUpdated
 		if !self.handshakeAcked &&
 			0 <= int32(tcp.ackNumber-(self.initialSynSeq+1)) {
 			self.handshakeAcked = true
+			self.sourceHandshakeAcked.Store(true)
 		}
 		// ACK generation and upload packetization may run concurrently in the
 		// source TCP stack. A pure ACK can therefore arrive with a sequence
@@ -7950,6 +8074,10 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 	// the security policy runs a background scan goroutine; scope it to this provider (a child of
 	// the client ctx) so Close stops it, rather than leaking it for the life of the client
 	cancelCtx, cancel := context.WithCancel(client.Ctx())
+	if holdProviderPools(cancelCtx, client.settings.SendBufferSettings) {
+		held := cancel // Close ends the hold
+		cancel = func() { held(); releaseProviderPools(cancelCtx) }
+	}
 	securityPolicy := newNatProviderSecurityPolicy(cancelCtx, settings, memory.budget != nil)
 	userNatProvider := &RemoteUserNatProvider{
 		memory:                   memory,
@@ -9440,30 +9568,33 @@ func (self *RemoteUserNatProvider) receiveTransferBatch(
 // inspectReturnPacketsForSender evaluates actual server-to-client packet
 // paths. LocalUserNat's callback path is the canonical outbound identity and
 // intentionally does not contain return-direction endpoints or teardown flags.
+//
+// The path is a stack value backed by the borrowed packet: the SMTP retirement
+// copies its tuple and no policy keeps a path beyond the call.
 func (self *RemoteUserNatProvider) inspectReturnPacketsForSender(
 	senderClientId Id,
 	provideMode protocol.ProvideMode,
 	packets [][]byte,
 ) (SecurityPolicyResult, error) {
-	var returnIpPath *IpPath
-	for _, packet := range packets {
-		packetIpPath, err := ParseIpPath(packet)
-		if err != nil {
+	if len(packets) == 0 {
+		return SecurityPolicyResultDrop, errors.New("empty provider return packet group")
+	}
+	var returnIpPath IpPath
+	for i, packet := range packets {
+		var packetIpPath IpPath
+		if _, err := parseIpPathWithPayloadBorrowed(packet, &packetIpPath); err != nil {
 			return SecurityPolicyResultDrop, err
 		}
-		if returnIpPath == nil {
+		if i == 0 {
 			returnIpPath = packetIpPath
 		}
-		self.smtpIngressGuard.retireReturnForOwner(senderClientId, packetIpPath)
-	}
-	if returnIpPath == nil {
-		return SecurityPolicyResultDrop, errors.New("empty provider return packet group")
+		self.smtpIngressGuard.retireReturnForOwner(senderClientId, &packetIpPath)
 	}
 	return inspectAndRefreshEgressForSenderBorrowed(
 		self.securityPolicy,
 		senderClientId,
 		provideMode,
-		*returnIpPath,
+		returnIpPath,
 		nil,
 	)
 }
@@ -9651,6 +9782,8 @@ func (self *RemoteUserNatProvider) receiveTransferBatchWithRecovery(
 	}
 	item.schedulingKey = ipSendSchedulingKey(ipPath)
 	item.batch = true
+	// The batch send hands this slice off: size it once, not per packet.
+	item.packets = slices.Grow(item.packets, len(packets))
 	for _, packet := range packets {
 		item.packets = append(item.packets, MessagePoolShareReadOnly(packet))
 		item.packetByteCount += ByteCount(len(packet))
@@ -10940,6 +11073,39 @@ func ParseIpPathWithPayload(ipPacket []byte) (*IpPath, []byte, error) {
 	return &ipPath, payload, nil
 }
 
+// One array of paths and one of their addresses for a receive dispatch's
+// packets. A path is owned like ParseIpPath's: its addresses are copied out of
+// the packet. A block outgrowing its capacity continues in a new array.
+type ipPathBlock struct {
+	paths []IpPath
+	ips   []byte
+}
+
+// Sized for packetCount IPv4 packets; IPv6 or more packets grow it.
+func newIpPathBlock(packetCount int) ipPathBlock {
+	return ipPathBlock{
+		paths: make([]IpPath, 0, packetCount),
+		ips:   make([]byte, 0, 2*net.IPv4len*packetCount),
+	}
+}
+
+// As ParseIpPath, with the path and its addresses taken from the block.
+func (self *ipPathBlock) parse(ipPacket []byte) (*IpPath, error) {
+	var ipPath IpPath
+	if _, err := parseIpPathWithPayloadBorrowed(ipPacket, &ipPath); err != nil {
+		return nil, err
+	}
+	start := len(self.ips)
+	self.ips = append(self.ips, ipPath.SourceIp...)
+	middle := len(self.ips)
+	self.ips = append(self.ips, ipPath.DestinationIp...)
+	end := len(self.ips)
+	ipPath.SourceIp = self.ips[start:middle:middle]
+	ipPath.DestinationIp = self.ips[middle:end:end]
+	self.paths = append(self.paths, ipPath)
+	return &self.paths[len(self.paths)-1], nil
+}
+
 // IsTcpAckOnlyPacket identifies a TCP acknowledgement with no sequence-space
 // payload or connection-state edge. SACK, ECN, duplicate ACK, and advertised
 // window information may still be present. Callers may use the classification
@@ -11270,6 +11436,18 @@ func (self *IpPath) ReverseValue() IpPath {
 func (self *IpPath) Reverse() *IpPath {
 	reversed := self.ReverseValue()
 	return &reversed
+}
+
+// Reports whether other has this path's version, protocol, addresses and
+// ports, from which every flow key derives.
+func (self *IpPath) sameFlow(other *IpPath) bool {
+	return self != nil && other != nil &&
+		self.Version == other.Version &&
+		self.Protocol == other.Protocol &&
+		self.SourcePort == other.SourcePort &&
+		self.DestinationPort == other.DestinationPort &&
+		bytes.Equal(self.SourceIp, other.SourceIp) &&
+		bytes.Equal(self.DestinationIp, other.DestinationIp)
 }
 
 // comparable

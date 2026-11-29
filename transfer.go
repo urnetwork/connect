@@ -1068,8 +1068,20 @@ func (self *ReceiveBufferSettings) ApplyWindowSizing() {
 func DefaultReceiveBufferSettings() *ReceiveBufferSettings {
 	// count headroom for the 256 complete messages one unreliable carrier
 	// flight can reach (SendBufferSettings.UnreliableMaximumFlightMessageCount)
-	return DefaultReceiveBufferSettingsWithBufferSize(256)
+	settings := DefaultReceiveBufferSettingsWithBufferSize(256)
+	if unbudgetedRuleWindowActive(settings.WindowSizing) && settings.ReceiveQueueBudget == nil {
+		// The handoff into one sequence holds what its receive queue may hold:
+		// a 256-KiB handoff let one backlogged sequence stall the client's others.
+		settings.SequenceBufferSize = unbudgetedSequenceBufferSize
+		settings.H1SequenceBufferSize = unbudgetedSequenceBufferSize
+		settings.SequenceBufferByteCount = unbudgetedRuleHoldByteCount()
+		settings.H1SequenceBufferByteCount = unbudgetedRuleHoldByteCount()
+	}
+	return settings
 }
+
+// Handoff slots of a default sequence without a memory budget.
+const unbudgetedSequenceBufferSize = 1024
 
 func DefaultReceiveBufferSettingsWithBufferSize(bufferSize int) *ReceiveBufferSettings {
 	settings := &ReceiveBufferSettings{
@@ -1356,36 +1368,37 @@ func (self *SendPack) releaseRaw() {
 // sendPackBatchMaxFrames / sendPackBatchMaxMessageByteCount bound
 // opportunistic sequence coalescing so the complete TransferFrame remains
 // below both the platform transport limit and H3's bounded DATAGRAM-carrier
-// threshold. The byte bound matches the global tunnel MTU: one full tunnel
-// packet or multiple smaller packets with no more than one MTU of message
-// bytes remain eligible for the hybrid packet lane. There is no batching wait:
+// threshold. The byte bound keeps the 1,100-byte packet size of the hybrid
+// packet lane; a larger packet advances alone. There is no batching wait:
 // the sequence only takes a second Pack when it is already queued.
 const sendPackBatchMaxFrames = 2
-const sendPackBatchMaxMessageByteCount = DefaultMtu
+const sendPackBatchMaxMessageByteCount = 1100
 const sendPackH1GroupMaxFrames = 16
 const sendPackH1GroupMaxMessageByteCount = 3 * 1024
 
-// Once no contract frame can ride on the Pack, three complete tunnel-MTU
-// packets still fit the ordinary 4-KiB encrypted H1 data envelope. Opening and
+// The Pack bounds below are byte budgets in 1,500-byte units, not multiples of
+// DefaultMtu: each must stay inside the 16-KiB transport message ceiling
+// (ClientSettings.MinimumMessageLenLimit). A larger packet advances alone.
+const sendPackH1PacketUnitByteCount = 1500
+
+// Once no contract frame can ride on the Pack, the ready drain takes three
+// 1,500-byte units (4,766 bytes sealed, the 8-KiB class). Opening and
 // rotating contracts retain the 3-KiB bound above; handshake carriers use the
 // larger transport minimum.
-const sendPackH1EstablishedMaxMessageByteCount = 3 * DefaultMtu
+const sendPackH1EstablishedMaxMessageByteCount = 3 * sendPackH1PacketUnitByteCount
 
 // A logical group (one admission of ordered frames, the provider's return
-// chunk of one flow) may put six complete tunnel-MTU packets on a
-// contract-free Pack. They seal to 6,896 bytes: inside the 8-KiB message pool
-// class, the largest pooled one, and under half the transport's message
-// ceiling (ClientSettings.MinimumMessageLenLimit). A seventh packet would
-// leave under 200 bytes of that class. A provider's bulk return then travels
-// in half the messages of the three-packet chunk: half the queue slots, relay
-// handoffs, reads and acknowledgements on every hop, and a full
+// chunk of one flow) may put ten 1,500-byte units on a contract-free Pack:
+// 15,336 bytes sealed at most, inside the 16-KiB pool class and the
+// transport's message ceiling (ClientSettings.MinimumMessageLenLimit). Fewer
+// messages cross every hop, and a full
 // platformH1WriteBatchMaxByteCount stream write stays inside the writer's
 // message bound (platformWebSocketWriteBatchMaxMessages). A byte-accounted
-// route queue charges such a message two slots
+// route queue charges such a message four slots
 // (platformH1QueueSlotByteCount), so a memory-targeted profile holds the same
-// bytes as before. Independently queued Packs keep the three-packet bound
+// bytes as before. Independently queued Packs keep the three-unit bound
 // above when the ready drain coalesces them.
-const sendPackH1EstablishedGroupMaxMessageByteCount = 6 * DefaultMtu
+const sendPackH1EstablishedGroupMaxMessageByteCount = 10 * sendPackH1PacketUnitByteCount
 const rawSendPackPoolCapacity = 8
 
 type ReceivePack struct {
@@ -1716,7 +1729,7 @@ type ClientSettings struct {
 //
 // Production captured a 9,124-byte carrier after the original 8-KiB floor was
 // deployed. Keep the ordinary H1 data class at 4 KiB, but admit handshakes at
-// the bounded 16-KiB transport ceiling. Messages above the 8-KiB pool class
+// the bounded 16-KiB transport ceiling. Messages above the 16-KiB pool class
 // remain unpooled, so this admission floor does not permanently multiply the
 // ordinary message-pool footprint. Tests and embedded callers should plumb it
 // through their framer caps (and matching receive-side limits):
@@ -10954,6 +10967,12 @@ func (self *SendSequence) sendWithSetContractDisposition(
 			// this avoid racing the messages with the contract
 			ack = true
 		}
+	}
+	// A contract with no room beside these frames (268: all else, widest) goes first, alone.
+	if c := self.sendContract; c != nil && 0 < len(sendFrames) && (self.sendContractFrameDue || ack && 0 == len(self.sendItems) &&
+		!(self.sendContractAcked && self.sendBufferSettings.CompactContractHead && c.compactContractRecoverySupported)) &&
+		self.client.settings.MinimumMessageLenLimit() < ByteCount(proto.Size(c.contract)+268)+MessageByteCount(sendFrames) && c.update(0) {
+		self.sendWithSetContractDisposition(nil, sendAckSet{}, noAckSendSet{}, ack, false, forceUnwrapped, schedulingKey, nil, sendGroupDisposition{})
 	}
 	var head bool
 	var sequenceNumber uint64

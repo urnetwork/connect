@@ -299,6 +299,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		DiscoveryExpandRetryMax:        2 * time.Minute,
 		DiscoveryDemandListingsPerPass: 3,
 		DiscoveryDemandListingInterval: time.Second,
+		DiscoveryOrderBySpeed:          true,
+		DiscoveryOrderChoices:          defaultDiscoveryOrderChoices,
 		// long enough for a slow-but-alive platform API round trip; a hung
 		// API must never wedge the enumerate/expand machinery
 		WindowGeneratorTimeout: 20 * time.Second,
@@ -887,6 +889,14 @@ type MultiClientSettings struct {
 	// discovery calls. The default and enforced floor are one second, including
 	// for zero or negative values. It never shortens a platform retry or rest.
 	DiscoveryDemandListingInterval time.Duration
+	// DiscoveryOrderBySpeed pushes each discovery answer's exits in a random
+	// order that favors the platform's speed estimates
+	// (orderDestinationsBySpeed). False keeps the answer's map order.
+	DiscoveryOrderBySpeed bool
+	// DiscoveryOrderChoices is how many exits, drawn at random, compete for
+	// each place of that order: an exit then leads at most that many in n of
+	// the windows. One is a uniform shuffle; non-positive takes the default, three.
+	DiscoveryOrderChoices int
 	// WindowGeneratorTimeout bounds each generator call the window's
 	// enumerate/expand machinery makes (NextDestinations, NewClientArgs,
 	// NewClientArgsForDestination). The generator wraps a platform API that
@@ -8658,8 +8668,8 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 
 	// Both slices are bounded by the dispatch batch (one clientReceive burst).
 	// Controls are committed only after their packets have been delivered.
-	var batchPackets [][]byte
-	var batchControls []pendingIngressTcpControl
+	batchPackets := make([][]byte, 0, len(packets))
+	batchControls := make([]pendingIngressTcpControl, 0, len(packets))
 	var batchLeases []multiClientAffinityDeliveryLease
 	defer func() {
 		for _, lease := range batchLeases {
@@ -8675,7 +8685,32 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		}
 		completedUpdates = append(completedUpdates, update)
 	}
+	// A run is consecutive packets of one established flow admitted to the
+	// pending batch. Its first packet does the flow's lookup, takes its delivery
+	// lease and stamps reachability and address activity; later packets share
+	// them once two atomic loads show the flow still established on this client.
+	// The lease is held until the batch callback returns, so every packet had a
+	// live delivery at its admission, as with a lease per packet. A run ends at a
+	// packet of another flow or of a flow no longer established here, and when
+	// the batch is delivered; a refused packet starts none.
+	var runUpdate *multiClientChannelUpdate
+	var runPath *IpPath
+	// Ingress counts are recorded in one call before each delivery, the coarse
+	// uplink stamp once a dispatch.
+	var ingressPacketCount int64
+	var ingressByteCount ByteCount
+	recordIngress := func() {
+		if 0 < ingressPacketCount {
+			self.packetStatsCounters.recordRemoteIngress(transportType, ingressPacketCount, ingressByteCount)
+			ingressPacketCount = 0
+			ingressByteCount = 0
+		}
+	}
+	uplinkStamped := false
 	flush := func() {
+		recordIngress()
+		runUpdate = nil
+		runPath = nil
 		if len(batchPackets) == 0 {
 			return
 		}
@@ -8712,27 +8747,40 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		if r != SecurityPolicyResultAllow {
 			continue
 		}
-		self.packetStatsCounters.recordRemoteIngress(
-			transportType,
-			1,
-			ByteCount(len(packet)),
-		)
-		self.stampUplinkIngress()
+		ingressPacketCount += 1
+		ingressByteCount += ByteCount(len(packet))
+		if !uplinkStamped {
+			self.stampUplinkIngress()
+			uplinkStamped = true
+		}
 		if probeIngressPath(ipPath) {
+			recordIngress()
 			self.clientReceiveProbePacket(sourceClient, ipPath, packet)
 			continue
 		}
-		self.reliabilityMetrics.destinationReachable(ipPath.SourceIp, ipPath.SourcePort, ipPath.DestinationPort)
-		if self.ipAssoc != nil {
-			self.ipAssoc.AddIngressPacket(ipPath)
-		}
 		tcpControl := tcpControlFromIpPath(ipPath)
-		// The committed-flow lookup is synchronous and does not retain its
-		// key. Keep the reversed value on the stack; only the rare resolution
-		// tail below needs a separately owned path for queued race packets.
-		reversed := ipPath.ReverseValue()
 
-		if update := self.receiveUpdate(&reversed); update != nil && update.client.Load() == sourceClient && update.receivedInbound.Load() {
+		update := runUpdate
+		if update == nil || !ipPath.sameFlow(runPath) || update.client.Load() != sourceClient || !update.receivedInbound.Load() {
+			runUpdate = nil
+			runPath = nil
+			self.reliabilityMetrics.destinationReachable(ipPath.SourceIp, ipPath.SourcePort, ipPath.DestinationPort)
+			if self.ipAssoc != nil {
+				self.ipAssoc.AddIngressPacket(ipPath)
+			}
+			// The committed-flow lookup is synchronous and does not retain its
+			// key. Keep the reversed value on the stack; only the rare resolution
+			// tail below needs a separately owned path for queued race packets.
+			reversed := ipPath.ReverseValue()
+			update = self.receiveUpdate(&reversed)
+			if update == nil || update.client.Load() != sourceClient || !update.receivedInbound.Load() {
+				// rare path (unknown flow / race / migration): keep delivery ORDER
+				// relative to the batch by flushing first, then reuse the resolve
+				// tail from its post-accounting point
+				flush()
+				self.clientReceivePacketResolve(sourceClient, source, provideMode, ipPath.Reverse(), packet, tcpControl)
+				continue
+			}
 			lease, admitted := self.acquireAffinityDelivery(&reversed, update)
 			if !admitted {
 				continue
@@ -8740,26 +8788,22 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 			if lease.parent != nil {
 				batchLeases = append(batchLeases, lease)
 			}
-			// Established flows batch application delivery, but every ack-bearing
-			// packet records recovery authority under the flow lock first. The
-			// first-answer resolve path below commits provider ownership under
-			// that same lock.
-			if update.markReceivedInbound(sourceClient, tcpControl) {
-				sourceClient.addConnectSuccess(update.ipPath.Version)
-				self.clearDestinationServiceFailure(sourceClient, update.ipPath)
-				self.logSmtpProviderOutcome(update.ipPath, sourceClient, "connected")
-			}
-			batchPackets = append(batchPackets, packet)
-			if tcpControl.valid {
-				batchControls = append(batchControls, pendingIngressTcpControl{update: update, control: tcpControl})
-			}
-			continue
+			runUpdate = update
+			runPath = ipPath
 		}
-		// rare path (unknown flow / race / migration): keep delivery ORDER
-		// relative to the batch by flushing first, then reuse the resolve
-		// tail from its post-accounting point
-		flush()
-		self.clientReceivePacketResolve(sourceClient, source, provideMode, ipPath.Reverse(), packet, tcpControl)
+		// Established flows batch application delivery, but every ack-bearing
+		// packet records recovery authority under the flow lock first. The
+		// first-answer resolve path above commits provider ownership under
+		// that same lock.
+		if update.markReceivedInbound(sourceClient, tcpControl) {
+			sourceClient.addConnectSuccess(update.ipPath.Version)
+			self.clearDestinationServiceFailure(sourceClient, update.ipPath)
+			self.logSmtpProviderOutcome(update.ipPath, sourceClient, "connected")
+		}
+		batchPackets = append(batchPackets, packet)
+		if tcpControl.valid {
+			batchControls = append(batchControls, pendingIngressTcpControl{update: update, control: tcpControl})
+		}
 	}
 	flush()
 	for _, update := range completedUpdates {
@@ -18897,7 +18941,14 @@ func (self *multiClientChannel) addSendSyn(synCount int) {
 	eventBucket.sendSynCount += synCount
 }
 
-func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount) {
+// Records one received packet of ackByteCount bytes, or packetCount packets of
+// ackByteCount bytes in all: a receive dispatch records its consecutive packets
+// in one call, counting as one call per packet would.
+func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount, packetCount ...int) {
+	receivedPackets := 1
+	if 0 < len(packetCount) {
+		receivedPackets = packetCount[0]
+	}
 	// the lift is decided under the lock and LOGGED outside it: the house rule
 	// here is that no lock is ever held across logging, and a logger is host
 	// code that can do anything (a file write, an ipc hop) while this channel's
@@ -18907,7 +18958,7 @@ func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 
-		self.packetStats.receiveAckCount += 1
+		self.packetStats.receiveAckCount += receivedPackets
 		self.packetStats.receiveAckByteCount += ackByteCount
 
 		// the receive freshness stamp read by hasRecentReceive for the
@@ -18929,7 +18980,7 @@ func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount) {
 		}
 
 		eventBucket := self.eventBucket()
-		eventBucket.receiveAckCount += 1
+		eventBucket.receiveAckCount += receivedPackets
 		eventBucket.receiveAckByteCount += ackByteCount
 	}()
 
@@ -19403,9 +19454,11 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 	// with a batch callback, parsed packets collect and dispatch as ONE call
 	// after the frame loop (the frames slice is one in-order dispatch burst),
 	// amortizing the per-packet delivery pipeline. Packets are borrowed for
-	// the dispatch, same as frames. The per-packet receive accounting
-	// (addReceiveAck / addReceiveSyn) stays exactly where it is -- only the
-	// delivery is batched.
+	// the dispatch, same as frames. The batch path parses its packets into one
+	// block of owned paths (ipPathBlock) and sums consecutive packets' receive
+	// accounting into one addReceiveAck made before any accounting, callback or
+	// delivery after them, so every observer sees the counts of one call per
+	// packet; addReceiveSyn stays per packet.
 	var batchIpPaths []*IpPath
 	var batchPackets [][]byte
 	var ownedBatchPackets [][]byte
@@ -19415,10 +19468,26 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 		}
 	}()
 	batch := self.args != nil && self.args.ReceivePackets != nil
+	var ipPaths ipPathBlock
+	if batch {
+		batchIpPaths = make([]*IpPath, 0, len(frames))
+		batchPackets = make([][]byte, 0, len(frames))
+		ipPaths = newIpPathBlock(len(frames))
+	}
+	receiveAckPacketCount := 0
+	receiveAckByteCount := ByteCount(0)
+	recordReceiveAcks := func() {
+		if 0 < receiveAckPacketCount {
+			self.addReceiveAck(receiveAckByteCount, receiveAckPacketCount)
+			receiveAckPacketCount = 0
+			receiveAckByteCount = 0
+		}
+	}
 
 	for _, frame := range frames {
 		switch frame.MessageType {
 		case protocol.MessageType_IpIpProviderDiagnostics:
+			recordReceiveAcks()
 			message, err := FromFrame(frame)
 			if err != nil {
 				continue
@@ -19441,6 +19510,7 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 				}
 			}
 		case protocol.MessageType_TransferResidentMigrate:
+			recordReceiveAcks()
 			// Drain migration is a platform control instruction. A provider
 			// must not be able to make us churn transports by injecting the
 			// same protobuf on an ordinary data path.
@@ -19471,6 +19541,7 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 		case protocol.MessageType_IpIpPacketFromProvider:
 			if packet, err := ipPacketFromProviderBytes(frame); err == nil {
 				if isIpFragmentPacket(packet) {
+					recordReceiveAcks()
 					result := self.ingressIpv4Fragments.processOwned(
 						source,
 						peer.TransferKey,
@@ -19505,10 +19576,21 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 					continue
 				}
 
-				ipPath, err := ParseIpPath(packet)
+				var ipPath *IpPath
+				if batch {
+					ipPath, err = ipPaths.parse(packet)
+				} else {
+					ipPath, err = ParseIpPath(packet)
+				}
 				if err == nil {
-					self.addReceiveAck(ByteCount(len(packet)))
+					if batch {
+						receiveAckPacketCount += 1
+						receiveAckByteCount += ByteCount(len(packet))
+					} else {
+						self.addReceiveAck(ByteCount(len(packet)))
+					}
 					if ipPath.Syn {
+						recordReceiveAcks()
 						self.addReceiveSyn(1)
 					}
 					if batch {
@@ -19541,6 +19623,7 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 					// provider that answers every dial with a failure must not
 					// look healthy to detectBlackhole.
 					if self.dialFailureCallback != nil {
+						recordReceiveAcks()
 						self.dialFailureCallback(self, egressIpPath)
 					}
 				}
@@ -19555,6 +19638,7 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 		}
 	}
 
+	recordReceiveAcks()
 	if batch && 0 < len(batchPackets) {
 		self.args.ReceivePackets(
 			self,

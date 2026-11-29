@@ -454,6 +454,50 @@ func TestFramedMessageConnDefaultWriteBoundNeverGrows(t *testing.T) {
 	h1WriteBoundTestReadFrames(t, raw.output.Bytes(), messages)
 }
 
+// On a plain TCP socket (an accepted upgrade behind the ingress) a ready batch
+// above the scratch is one vectored write keeping no payload; a wrapped stream
+// does not take that path.
+func TestFramedMessageConnSocketBatchIsOneVectoredWrite(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	peer, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	socket, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	if wrapped, _ := NewFramedMessageConn(&httpUpgradeConn{Conn: NewWebSocketWriteBatchConn(socket)}, H1FramerProtocol, 1024, nil); wrapped.socket != nil {
+		t.Fatal("wrapped")
+	}
+	stats := &H1PlusStats{}
+	conn, _ := NewFramedMessageConn(&httpUpgradeConn{Conn: socket}, H1FramerProtocol, 16*1024, stats)
+	// ten six-packet messages took five writes
+	messages, wire, read := h1WriteBoundTestMessages(10, 6896), make([]byte, 10*(6896+4)), make(chan error, 1)
+	go func() { _, err := io.ReadFull(peer, wire); read <- err }()
+	if err := errors.Join(conn.WriteMessages(messages), <-read); err != nil {
+		t.Fatal(err)
+	}
+	if s := stats.Snapshot(); s.Writes != 1 || s.Messages != 10 || len(conn.storage) != framedMessageWriteStorageByteCount {
+		t.Fatal(s.Writes, s.Messages, len(conn.storage))
+	}
+	for _, buffer := range conn.socketVector[:cap(conn.socketVector)] {
+		if buffer != nil {
+			t.Fatal("kept")
+		}
+	}
+	h1WriteBoundTestReadFrames(t, wire, messages)
+	if err := conn.WriteMessages(h1WriteBoundTestMessages(framedSocketBatchMaxMessageCount+1, 300)); err != nil || 2*framedSocketBatchMaxMessageCount < cap(conn.socketVector) {
+		t.Fatal(cap(conn.socketVector), err)
+	}
+}
+
 // The client opt-in grows scratch once, exactly to the bound, only for a
 // multi-message batch that needs it; a larger batch still splits at message
 // boundaries; an idle heartbeat releases the grown scratch.

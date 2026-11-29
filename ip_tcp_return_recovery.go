@@ -18,6 +18,21 @@ type tcpReturnChunk struct {
 	payload []byte
 	charge  ByteCount
 	fin     bool
+	// The read buffer payload lies in; nil when the chunk owns a copy.
+	slab *tcpReturnSlab
+}
+
+// A socket read buffer whose bytes a bulk read's chunks keep instead of a copy,
+// guarded by the connection mutex. Only a read writes it, while the reader's is
+// its only hold.
+type tcpReturnSlab struct {
+	buffer []byte
+	// The reader's hold while it packetizes a read, and one per chunk.
+	holds int
+	// Reserved for the buffer while a chunk holds it.
+	charge ByteCount
+	// Has held an in-place read.
+	inPlace bool
 }
 
 func (self *TcpSequence) returnMemoryBudget() *TransferMemoryBudget {
@@ -25,6 +40,174 @@ func (self *TcpSequence) returnMemoryBudget() *TransferMemoryBudget {
 		return self.tcpBufferSettings.MemoryBudget
 	}
 	return self.tcpBufferSettings.ReturnQueueBudget
+}
+
+func (self *TcpSequence) returnRetentionLimit() ByteCount {
+	limit := self.tcpBufferSettings.ReturnQueueMaxByteCount
+	if limit <= 0 {
+		limit = max(ByteCount(self.tcpBufferSettings.MaxWindowSize), mib(1))
+		if budget := self.returnMemoryBudget(); budget != nil {
+			limit = budget.TotalByteCount()
+		}
+	}
+	return limit
+}
+
+// A free list, charged to no budget, of read buffers shared by a NAT's TCP flows.
+// Its lock is taken after a flow's connection mutex and calls nothing.
+type tcpReadBufferCache struct {
+	stateLock       sync.Mutex
+	bufferByteCount int
+	limit           int
+	// Open flows.
+	flowCount int
+	closed    bool
+	slabs     []*tcpReturnSlab
+}
+
+func newTcpReadBufferCache(settings *TcpBufferSettings) *tcpReadBufferCache {
+	if settings == nil || settings.ReturnReadBufferCacheCount <= 0 ||
+		settings.ReturnInPlaceReadByteCount <= 0 || settings.MemoryBudget != nil ||
+		settings.ReadBufferByteCount < settings.ReturnInPlaceReadByteCount {
+		return nil
+	}
+	return &tcpReadBufferCache{
+		bufferByteCount: settings.ReadBufferByteCount,
+		limit:           settings.ReturnReadBufferCacheCount,
+	}
+}
+
+func (self *tcpReadBufferCache) openFlow() {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.flowCount += 1
+}
+
+// A flow's Run has ended; the last one drops every free buffer.
+func (self *tcpReadBufferCache) closeFlow() {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.flowCount -= 1
+	if self.flowCount <= 0 {
+		self.flowCount = 0
+		self.slabs = nil
+	}
+}
+
+func (self *tcpReadBufferCache) close() {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.closed = true
+	self.slabs = nil
+}
+
+func (self *tcpReadBufferCache) take() *tcpReturnSlab {
+	if self == nil {
+		return nil
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	n := len(self.slabs)
+	if n == 0 {
+		return nil
+	}
+	slab := self.slabs[n-1]
+	self.slabs[n-1] = nil
+	self.slabs = self.slabs[:n-1]
+	return slab
+}
+
+// Keeps an unheld in-place slab unless the list is full or no flow is open.
+func (self *tcpReadBufferCache) put(slab *tcpReturnSlab) {
+	if self == nil || !slab.inPlace || cap(slab.buffer) != self.bufferByteCount {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.closed && 0 < self.flowCount && len(self.slabs) < self.limit {
+		self.slabs = append(self.slabs, slab)
+	}
+}
+
+// The socket reader's buffer for its next read, held until releaseReturnSlab.
+func (self *TcpSequence) takeReturnSlab() *tcpReturnSlab {
+	self.mutex.Lock()
+	self.returnReaderHolds = true
+	slab := self.returnFreeSlab
+	self.returnFreeSlab = nil
+	if slab != nil {
+		slab.holds = 1
+	}
+	self.mutex.Unlock()
+	if slab != nil {
+		return slab
+	}
+	// No other goroutine knows a free buffer before a chunk retains it.
+	slab = self.readBuffers.take()
+	if slab == nil || len(slab.buffer) != self.tcpBufferSettings.ReadBufferByteCount {
+		slab = &tcpReturnSlab{
+			buffer: make([]byte, self.tcpBufferSettings.ReadBufferByteCount),
+		}
+	}
+	slab.holds = 1
+	return slab
+}
+
+func (self *TcpSequence) releaseReturnSlab(slab *tcpReturnSlab) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.returnReaderHolds = false
+	self.releaseReturnSlabWithLock(slab)
+}
+
+func (self *TcpSequence) releaseReturnSlabWithLock(slab *tcpReturnSlab) {
+	slab.holds -= 1
+	if 0 < slab.holds {
+		return
+	}
+	if slab.charge != 0 {
+		self.returnByteCount -= slab.charge
+		if budget := self.returnMemoryBudget(); budget != nil {
+			budget.Release(slab.charge)
+		}
+		slab.charge = 0
+	}
+	// The flow keeps a released buffer only while the reader holds none.
+	if self.returnFreeSlab == nil && !self.returnReaderHolds && self.ctx.Err() == nil {
+		self.returnFreeSlab = slab
+	} else {
+		self.readBuffers.put(slab)
+	}
+}
+
+// A read of n bytes stays in slab only if it fills half the charged buffer.
+func (self *TcpSequence) returnInPlace(slab *tcpReturnSlab, n int) bool {
+	minimum := self.tcpBufferSettings.ReturnInPlaceReadByteCount
+	if minimum <= 0 || n < minimum || 2*n < cap(slab.buffer) || self.tcpBufferSettings.MemoryBudget != nil {
+		return false
+	}
+	charge := 128 + ByteCount(cap(slab.buffer))
+	if 2*charge > self.returnRetentionLimit() {
+		return false
+	}
+	if budget := self.returnMemoryBudget(); budget != nil && 2*charge > budget.TotalByteCount() {
+		return false
+	}
+	return true
+}
+
+// As retainReturnChunk, but payload stays in slab's buffer.
+func (self *TcpSequence) retainReturnSlabChunk(slab *tcpReturnSlab, payload []byte, start uint32) bool {
+	return self.retainReturnChunkWithSlab(slab, payload, start, false)
 }
 
 // retainReturnChunk borrows payload and keeps an owned copy. Only the socket
@@ -43,11 +226,23 @@ func (self *TcpSequence) returnMemoryBudget() *TransferMemoryBudget {
 // stays valid, and its per-flow limit stays met, while acknowledgements drain
 // the flow.
 func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin bool) bool {
+	return self.retainReturnChunkWithSlab(nil, payload, start, fin)
+}
+
+// The shared body; a nil slab copies payload.
+func (self *TcpSequence) retainReturnChunkWithSlab(slab *tcpReturnSlab, payload []byte, start uint32, fin bool) bool {
 	// Account for the pool root and geometric slice growth of chunk metadata.
 	// Reserve before copying: a blocked flow borrows its existing socket read
 	// buffer and must not allocate another uncharged replay buffer.
 	charge := ByteCount(128)
-	if len(payload) != 0 {
+	// The first chunk kept in a read buffer reserves the whole buffer; the
+	// reader holds slab, so no release changes slab.charge meanwhile.
+	slabCharge := ByteCount(0)
+	if slab != nil {
+		if slab.charge == 0 {
+			slabCharge = ByteCount(cap(slab.buffer))
+		}
+	} else if len(payload) != 0 {
 		capacity := len(payload)
 		for _, pool := range orderedMessagePools() {
 			if capacity <= pool.size {
@@ -58,14 +253,8 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 		charge += ByteCount(capacity + MessagePoolMetaByteCount)
 	}
 	budget := self.returnMemoryBudget()
-	limit := self.tcpBufferSettings.ReturnQueueMaxByteCount
-	if limit <= 0 {
-		limit = max(ByteCount(self.tcpBufferSettings.MaxWindowSize), mib(1))
-		if budget != nil {
-			limit = budget.TotalByteCount()
-		}
-	}
-	if charge > limit || (budget != nil && charge > budget.TotalByteCount()) {
+	limit := self.returnRetentionLimit()
+	if charge+slabCharge > limit || (budget != nil && charge+slabCharge > budget.TotalByteCount()) {
 		self.cancel()
 		return false
 	}
@@ -101,10 +290,10 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 				metadataCapacity = 4
 				metadataCharge = ByteCount(metadataCapacity) * ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
 			}
-			if self.returnByteCount+charge <= limit {
+			if self.returnByteCount+charge+slabCharge <= limit {
 				reserved = budget == nil
 				if budget != nil {
-					reserved, waiter = budget.tryReserveOrQueue(charge + metadataCharge)
+					reserved, waiter = budget.tryReserveOrQueue(charge + slabCharge + metadataCharge)
 				}
 			}
 		} else {
@@ -116,7 +305,9 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 		}
 		if reserved {
 			var owned []byte
-			if len(payload) != 0 {
+			if slab != nil {
+				owned = payload
+			} else if len(payload) != 0 {
 				owned = MessagePoolCopy(payload)
 			}
 			if self.returnHead == len(self.returnChunks) {
@@ -133,8 +324,13 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 				budget.Release(self.returnMetadataByteCount)
 				self.returnMetadataByteCount = metadataCharge
 			}
-			self.returnChunks = append(self.returnChunks, tcpReturnChunk{start: start, end: end, payload: owned, charge: charge, fin: fin})
-			self.returnByteCount += charge
+			self.returnChunks = append(self.returnChunks, tcpReturnChunk{start: start, end: end, payload: owned, charge: charge, fin: fin, slab: slab})
+			if slab != nil {
+				slab.holds += 1
+				slab.charge += slabCharge
+				slab.inPlace = true
+			}
+			self.returnByteCount += charge + slabCharge
 			self.signalReturnRecoveryWithLock()
 			self.mutex.Unlock()
 			return true
@@ -192,11 +388,7 @@ func (self *TcpSequence) acknowledgeReturnWithLock(tcp *parsedTcp) {
 			if int32(ack-chunk.end) < 0 {
 				break
 			}
-			MessagePoolReturn(chunk.payload)
-			self.returnByteCount -= chunk.charge
-			if budget := self.returnMemoryBudget(); budget != nil {
-				budget.Release(chunk.charge)
-			}
+			self.releaseReturnChunkWithLock(chunk)
 			*chunk = tcpReturnChunk{}
 			self.returnHead++
 		}
@@ -426,17 +618,31 @@ func (self *TcpSequence) runReturnRecovery() {
 	}
 }
 
+func (self *TcpSequence) releaseReturnChunkWithLock(chunk *tcpReturnChunk) {
+	if chunk.slab != nil {
+		self.releaseReturnSlabWithLock(chunk.slab)
+	} else {
+		MessagePoolReturn(chunk.payload)
+	}
+	self.returnByteCount -= chunk.charge
+	if budget := self.returnMemoryBudget(); budget != nil {
+		budget.Release(chunk.charge)
+	}
+}
+
 // Run calls this after all readers, callbacks and the replay worker have joined.
 func (self *TcpSequence) releaseReturnChunks() {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
-	for _, chunk := range self.returnChunks[self.returnHead:] {
-		MessagePoolReturn(chunk.payload)
-		if budget := self.returnMemoryBudget(); budget != nil {
-			budget.Release(chunk.charge)
-		}
+	for i := self.returnHead; i < len(self.returnChunks); i += 1 {
+		self.releaseReturnChunkWithLock(&self.returnChunks[i])
 	}
 	self.returnChunks = nil
+	if self.returnFreeSlab != nil {
+		// a closed flow's read buffer serves its NAT's open flows
+		self.readBuffers.put(self.returnFreeSlab)
+		self.returnFreeSlab = nil
+	}
 	if self.returnMetadataByteCount != 0 {
 		self.returnMemoryBudget().Release(self.returnMetadataByteCount)
 		self.returnMetadataByteCount = 0
@@ -529,7 +735,7 @@ type tcpReturnScheduler struct {
 	waitingCount int
 }
 
-// The provider profile's allowance: one platform stream write, so that a
+// The provider profile's allowance: half a platform stream write, so that a
 // younger burst may fill what the older bursts leave of a write (see
 // tcpReturnScheduler). Measured on the latency simulator with 576-KiB writes
 // and a 2-MiB transfer window, one bulk return filled about three fifths of
@@ -543,10 +749,10 @@ type tcpReturnScheduler struct {
 // time to first byte fell (82 to 59 ms) and that of the transfer after it
 // rose (120 to 146 ms). The allowance has since followed the write bound to
 // 1,792 KiB and was measured there only together with the unbudgeted rule
-// window and the larger lead bound. Every profile uses the unbudgeted write
-// bound here; a memory-budgeted process writes less at a time and was not
+// window and the larger lead bound. Every profile keeps that allowance, now
+// half the write bound; a memory-budgeted process writes less at a time and was not
 // measured apart.
-const defaultProviderTcpReturnScheduleByteCount = platformH1WriteBatchMaxByteCount
+const defaultProviderTcpReturnScheduleByteCount = 1792 * 1024
 
 const defaultTcpReturnScheduleStallTimeout = 1 * time.Second
 const defaultTcpReturnScheduleAgeTimeout = 4 * time.Second
@@ -559,8 +765,8 @@ const tcpReturnScheduleMinGrantByteCount = 4 * 1024
 // The most the oldest burst keeps unacknowledged (the lead bound). The
 // platform writer takes what is ready when a write returns, and the
 // acknowledgements of one write release data for the write after the next, so
-// keeping its writes full takes more than three of them in flight
-// (platformH1WriteBatchMaxByteCount). The bound stays under the unbudgeted
+// keeping its writes full takes more than three of them in flight; the bound
+// holds under two (platformH1WriteBatchMaxByteCount). It stays under the unbudgeted
 // rule window (unbudgetedRuleWindowByteCount); where the transfer window is
 // smaller, as for a budgeted process or before the first measured round trip,
 // the window binds first. The price is paid at each handover: what the

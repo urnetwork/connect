@@ -16,11 +16,14 @@ import (
 // Transfer has already returned success at this boundary. The synthetic
 // source models a TUN/kernel dropping one inner segment and cumulatively
 // acknowledging only contiguous bytes. Every event runs in virtual time.
-func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSize int, deadline time.Duration, closeOrigin bool, ipVersion int) {
+func checkTcpReturnHole(t *testing.T, initial uint32, dropOffset int, payloadSize int, deadline time.Duration, closeOrigin bool, ipVersion int, configure ...func(*TcpBufferSettings)) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	local, origin := net.Pipe()
 	settings := DefaultTcpBufferSettingsWithBufferSize(16)
+	for _, f := range configure {
+		f(settings)
+	}
 	settings.Log = NewNoopLogger()
 	settings.ReadBufferByteCount = 64
 	settings.Mtu = 44 // four payload bytes make the exact lost segment visible

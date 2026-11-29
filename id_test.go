@@ -2,6 +2,7 @@ package connect
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -30,6 +31,23 @@ func TestNewIdAllocs(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("NewId allocates %v per call, want 0", allocs)
+	}
+}
+
+var sinkIdString string
+
+// String is fmt's %x of the five groups (every byte in every place), in one
+// allocation.
+func TestIdStringIsHexInOneAllocation(t *testing.T) {
+	for k := range 256 {
+		var id Id
+		for i := range id {
+			id[i] = byte(k + 37*i)
+		}
+		AssertEqual(t, id.String(), fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16]))
+	}
+	if allocs := testing.AllocsPerRun(100, func() { sinkIdString = sinkId.String() }); allocs != 1 {
+		t.Fatal(allocs)
 	}
 }
 

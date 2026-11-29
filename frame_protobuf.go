@@ -22,6 +22,7 @@ package connect
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -771,17 +772,52 @@ func setInlineProtoId(dst *[]byte, storage *Id, value []byte) bool {
 	return true
 }
 
-func (owner *decodedPackOwner) nextFrame() *protocol.Frame {
+// Returns the storage for the Pack's next frame. rest is the encoding after
+// that frame; overflow, initially empty, the caller's unused block of frames.
+func (owner *decodedPackOwner) nextFrame(rest []byte, overflow *[]protocol.Frame) *protocol.Frame {
 	index := len(owner.pack.Frames)
 	if index < len(owner.frames) {
 		frame := &owner.frames[index]
 		owner.framePointers[index] = frame
 		return frame
 	}
-	// A conforming current sender emits at most two data frames per Pack.
-	// Preserve wire compatibility for legacy/untrusted peers with more fields,
-	// but keep that exceptional memory proportional to the exceptional input.
-	return &protocol.Frame{}
+	// Independently queued Packs carry at most two data frames; a provider's
+	// logical group and legacy or untrusted peers carry more. Later frames come
+	// from blocks of at most decodedPackOwnerOverflowFrames, each sized by
+	// counting the following frame fields: work and memory are linear in the Pack's size.
+	if len(*overflow) == 0 {
+		count := 1 + countPackFrames(rest, decodedPackOwnerOverflowFrames-1)
+		*overflow = make([]protocol.Frame, count)
+		owner.pack.Frames = slices.Grow(owner.pack.Frames, count)
+	}
+	frame := &(*overflow)[0]
+	*overflow = (*overflow)[1:]
+	return frame
+}
+
+// Bounds one block of frames beyond the inline ones: the most frames an H1
+// logical group may carry.
+const decodedPackOwnerOverflowFrames = sendPackH1GroupMaxFrames
+
+// Counts up to limit frame fields (field 5), stopping at a malformed field.
+func countPackFrames(b []byte, limit int) int {
+	count := 0
+	for 0 < len(b) && count < limit {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return count
+		}
+		b = b[n:]
+		fn := protowire.ConsumeFieldValue(num, typ, b)
+		if fn < 0 {
+			return count
+		}
+		b = b[fn:]
+		if num == 5 && typ == protowire.BytesType {
+			count += 1
+		}
+	}
+	return count
 }
 
 // decodedTransferFrame keeps every non-queued receive-side protobuf wrapper
@@ -1098,10 +1134,12 @@ func decodeTransferPathProto(b []byte) (*protocol.TransferPath, bool) {
 }
 
 func decodePack(b []byte) (pack *protocol.Pack, success bool) {
-	pack = &protocol.Pack{}
+	decoded := &protocol.Pack{}
+	pack = decoded
 	defer func() {
 		if !success {
-			returnDecodedPackMessageBytes(pack)
+			// a failure return has set pack to nil
+			returnDecodedPackMessageBytes(decoded)
 		}
 	}()
 	for 0 < len(b) {
@@ -1223,10 +1261,13 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 
 func decodePackOwned(b []byte) (owner *decodedPackOwner, success bool) {
 	owner = inboundDecodedPackOwners.take()
+	taken := owner
 	pack := &owner.pack
+	var overflowFrames []protocol.Frame
 	defer func() {
 		if !success {
-			owner.release()
+			// a failure return has set owner to nil
+			taken.release()
 			owner = nil
 		}
 	}()
@@ -1321,7 +1362,7 @@ func decodePackOwned(b []byte) (owner *decodedPackOwner, success bool) {
 				return nil, false
 			}
 			b = b[vn:]
-			frame := owner.nextFrame()
+			frame := owner.nextFrame(b, &overflowFrames)
 			if !decodeFrameInto(v, frame) {
 				return nil, false
 			}
