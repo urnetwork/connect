@@ -20949,6 +20949,18 @@ components:
             creation and inherited by its children; a re-auth may repeat it
             but not add it.
           type: boolean
+        egress_window:
+          description: |
+            Optional, default false. The new client is an egress window a
+            sidecar mints for its compute tools: a child of the sidecar's own
+            client (`source_client_id`) that inherits every mark of that
+            client but `declares_no_egress`, so it may take Public contracts
+            while the sidecar's client and its other windows are refused, and
+            its token says so. Refused with `declares_no_egress`,
+            `forward_only`, `ephemeral` or a proxy configuration, as a
+            top-level client, and under a parent that is no sidecar's client.
+            A re-auth of an egress window may repeat it.
+          type: boolean
         acl_enforcing:
           description: |
             Optional, default false. The new client is an app device client
@@ -21307,6 +21319,9 @@ components:
           type: boolean
         declares_no_egress:
           description: The client is marked `declares_no_egress`, which the request asked for or a parent passed down.
+          type: boolean
+        egress_window:
+          description: The client is an egress window (`egress_window`), which the request asked for.
           type: boolean
         acl_enforcing:
           description: The client is marked `acl_enforcing`, which the request asked for or a parent passed down.
