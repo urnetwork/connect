@@ -27,7 +27,6 @@ type replacementH1Preparation struct {
 	done   chan struct{}
 
 	stateLock   sync.Mutex
-	dialStarted bool
 	transferred bool
 	conn        net.Conn
 	budget      *PlatformTransportBudget
@@ -121,9 +120,6 @@ func (self *replacementH1Preparation) run() {
 		release()
 		return
 	}
-	self.stateLock.Lock()
-	self.dialStarted = true
-	self.stateLock.Unlock()
 	dial := self.dialer.WsDialer(self.strategy.settings).NetDialTLSContext
 	ctx := context.WithValue(self.ctx, h1FramedTcpDialKey{}, self.address)
 	conn, err := dial(ctx, "tcp", self.address)
@@ -194,7 +190,7 @@ func (self *replacementH1Preparation) transfer(ctx context.Context, strategy *Cl
 		return nil, nil
 	}
 	self.stateLock.Lock()
-	if !self.dialStarted || self.transferred || self.ctx.Err() != nil {
+	if self.transferred || self.ctx.Err() != nil {
 		self.stateLock.Unlock()
 		self.cancel()
 		return nil, nil

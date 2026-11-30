@@ -243,3 +243,49 @@ func TestReplacementH1PreparationLeavesTheLastOrdinarySlotAvailable(t *testing.T
 		t.Fatal("ordinary H1 could not take the slot")
 	}
 }
+
+func TestReplacementH1AdoptsBeforeDialWorkerStarts(t *testing.T) {
+	platform := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("prepared socket sent an HTTP request")
+	}))
+	defer platform.Close()
+	strategy, dialer := newDeliveryTestStrategy(t, platform.Client().Transport.(*http.Transport).TLSClientConfig.Clone())
+	settings := DefaultPlatformTransportSettings()
+	byteCount := settings.H1MemoryReservationByteCount()
+	budget := NewPlatformTransportBudget(2*byteCount, 2)
+	settings.PlatformTransportBudget = budget
+	reservation := budget.register(platformTransportBudgetH1, byteCount, true)
+	if !reservation.tryAcquire(true) {
+		t.Fatal("could not reserve preparation capacity")
+	}
+	defer reservation.Release()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	address := strings.TrimPrefix(platform.URL, "https://")
+	preparation := &replacementH1Preparation{
+		strategy: strategy, dialer: dialer, address: address, ctx: ctx, cancel: cancel,
+		networkGeneration: strategy.findProvidersNetworkGeneration,
+		dialerGeneration:  strategy.dialerGeneration, pathGeneration: networkPathGeneration.Load(),
+		budget: budget, byteCount: byteCount, reservation: reservation, done: make(chan struct{}),
+	}
+
+	// Hold the worker at its launch boundary until the constructed transport
+	// claims the preparation. Worker scheduling must not force a cold dial.
+	adopted, adoptedReservation := preparation.transfer(ctx, strategy, settings)
+	if adopted != preparation {
+		t.Fatal("transport discarded its current preparation before the dial worker ran")
+	}
+	if adoptedReservation != reservation || preparation.reservation != nil {
+		t.Fatal("transport did not take exclusive ownership of the existing reservation")
+	}
+	if stats := budget.Stats(); stats.UsedTransportCount != 1 {
+		t.Fatalf("handoff changed the active transport count: %+v", stats)
+	}
+	go preparation.run()
+	defer preparation.closeAndWait()
+	conn, _ := adopted.take(ctx, dialer, address)
+	if conn == nil {
+		t.Fatal("adopted preparation did not deliver its TLS connection")
+	}
+	conn.Close()
+}
