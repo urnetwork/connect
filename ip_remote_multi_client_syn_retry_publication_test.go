@@ -42,13 +42,46 @@ type synPublicationTestFixture struct {
 // source's completed selection without minting, selecting or sending for it.
 func newSynPublicationTestFixture(t *testing.T, version int, partial bool, configure func(*ClientSettings), addLateExit ...func(*synPublicationTestFixture) *reraceExit) *synPublicationTestFixture {
 	t.Helper()
+	return newSynPublicationPacketFixture(t, version, partial, configure, nil, addLateExit...)
+}
+
+// Optional test-owned wire construction preserves the original ordering and
+// all admission predicates while modeling real native metadata refreshes.
+type synPublicationPacketOptions struct {
+	silentRepeat      *atomic.Bool
+	silentRepeatIndex int
+	packet            func(*IpPath, int) []byte
+	beforeRetry       func(*synPublicationTestFixture)
+	afterRetry        func(*synPublicationTestFixture)
+	// Holds the four original providers' frames to their sources while set.
+	providerHold *reraceProviderHold
+}
+
+// Nil options retain the original public native packet and every old oracle.
+func newSynPublicationPacketFixture(t *testing.T, version int, partial bool, configure func(*ClientSettings), options *synPublicationPacketOptions, addLateExit ...func(*synPublicationTestFixture) *reraceExit) *synPublicationTestFixture {
+	t.Helper()
 	f := &synPublicationTestFixture{path: reraceFlow(version, 88, 52920+version)}
+	offerCount := 0
+	offer := func() bool {
+		offerCount++
+		if options == nil || options.packet == nil {
+			return privateCrossWindowNativeSyn(f.h, f.path)
+		}
+		return synRetryControlOffer(t, f.h, MessagePoolCopy(options.packet(f.path, offerCount)))
+	}
+	var providerHold *reraceProviderHold
+	if options != nil {
+		providerHold = options.providerHold
+	}
 	specs := make([]reraceExitSpec, 4)
 	for index := range specs {
 		position := index
-		specs[index] = reraceExitSpec{name: string(rune('a' + index)), clientSettings: configure,
+		specs[index] = reraceExitSpec{name: string(rune('a' + index)), clientSettings: configure, providerHold: providerHold,
 			answer: func(candidate *IpPath) reraceAnswer {
 				if reraceSameFlow(candidate, f.path) {
+					if options != nil && options.silentRepeat != nil && options.silentRepeat.Load() && position == options.silentRepeatIndex {
+						return reraceSilent
+					}
 					if partial && position != 0 {
 						return reraceSilent
 					}
@@ -73,7 +106,7 @@ func newSynPublicationTestFixture(t *testing.T, version int, partial bool, confi
 	f.beforeReads, f.beforeEmpty, f.beforeMints, f.beforeRetired = f.generator.counts()
 	f.expectedReads, f.expectedEmpty = f.beforeReads+2, f.beforeEmpty+1
 	start := time.Now()
-	if !privateCrossWindowNativeSyn(f.h, f.path) {
+	if !offer() {
 		t.Fatal("publication fixture's original native SYN was refused")
 	}
 	f.update = f.h.update(f.path)
@@ -193,7 +226,7 @@ func newSynPublicationTestFixture(t *testing.T, version int, partial bool, confi
 		f.update.stateLock.Unlock()
 		before := observedAt.Add(-time.Nanosecond)
 		f.h.sleep(before.Sub(time.Now()))
-		privateCrossWindowNativeSyn(f.h, f.path)
+		offer()
 		reads, empty, _, _ := f.generator.counts()
 		if !time.Now().Equal(before) || reads != f.beforeReads || empty != f.beforeEmpty {
 			t.Fatal("SYN_PUBLICATION_PARTIAL_DEMAND_EARLY: just-before-boundary source offer triggered a discovery read")
@@ -210,7 +243,13 @@ func newSynPublicationTestFixture(t *testing.T, version int, partial bool, confi
 	} else {
 		f.h.sleep(start.Add(reraceSynSchedule[1]).Sub(time.Now()))
 	}
-	admitted := privateCrossWindowNativeSyn(f.h, f.path)
+	if options != nil && options.beforeRetry != nil {
+		options.beforeRetry(f)
+	}
+	admitted := offer()
+	if options != nil && options.afterRetry != nil {
+		options.afterRetry(f)
+	}
 	if !partial && !admitted {
 		t.Fatal("publication fixture's reasserting source offer was refused")
 	}
@@ -507,18 +546,22 @@ func TestNativeSynLatePublicationKeepsSharedRetainedBudget(t *testing.T) {
 				t.Fatalf("publication retained budget unbalanced: used=%d root=%d reserved=%d released=%d", shared.UsedByteCount(), root.UsedByteCount(), reserved, released)
 			}
 		})
-		f := newSynPublicationTestFixture(t, 4, false, func(settings *ClientSettings) {
+		// This shared-credit arm intentionally carries one real TFO DATA byte.
+		options := &synPublicationPacketOptions{packet: func(path *IpPath, _ int) []byte {
+			return reraceTcpPacket(path, tcpFlagSyn, path.SequenceNumber, 0, []byte{0x64})
+		}}
+		f := newSynPublicationPacketFixture(t, 4, false, func(settings *ClientSettings) {
 			settings.SendBufferSettings.ResendQueueBudget = shared
 			settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
-		})
+		}, options)
 		credit, packet := f.owner.credit, bytes.Clone(f.owner.packet)
-		if credit.budget != shared || credit.local != nil || root.UsedByteCount() > root.TotalByteCount() {
+		if protocolClassPureTcpControl(packet) || credit.noBudget || credit.budget != shared || credit.local != nil || root.UsedByteCount() > root.TotalByteCount() {
 			t.Fatal("retained publication cache did not use the composed source budget")
 		}
 		f.resume()
 		synctest.Wait()
 		f.requireAnswer(t)
-		if !credit.released.Load() || !bytes.Equal(packet, reraceTcpPacket(f.path, tcpFlagSyn, f.path.SequenceNumber, 0, nil)) {
+		if !credit.released.Load() || !bytes.Equal(packet, reraceTcpPacket(f.path, tcpFlagSyn, f.path.SequenceNumber, 0, []byte{0x64})) {
 			t.Fatal("publication changed original source bytes or kept its charged cache")
 		}
 	})
@@ -537,10 +580,36 @@ func testNativeSynLatePublicationDeclinesClient(t *testing.T, reason string) {
 			<-f.callbackDone
 			return
 		}
-		f := newSynPublicationTestFixture(t, 6, false, nil)
+		var addLateExit []func(*synPublicationTestFixture) *reraceExit
+		if reason == "family" {
+			// the server labels the late exit ipv4 in the very listing that
+			// installs it for the v6 flow's demand read: the label, never a
+			// local downgrade, is what makes it incompatible (server
+			// FP2-PROTOCOL.md D11.8)
+			addLateExit = append(addLateExit, func(f *synPublicationTestFixture) *reraceExit {
+				exit := f.h.addExit(reraceExitSpec{name: "late"})
+				capabilities := ProviderCapabilities{
+					Ip:       ProviderIpCapabilityIpv4,
+					Protocol: ProviderProtocolCapabilityDualproto,
+				}
+				f.generator.mutex.Lock()
+				f.generator.resultOverrideForTest = map[MultiHopId]DestinationStats{
+					exit.destination: {IpFamily: capabilities.IpFamily(), Capabilities: capabilities},
+				}
+				f.generator.mutex.Unlock()
+				return exit
+			})
+		}
+		f := newSynPublicationTestFixture(t, 6, false, nil, addLateExit...)
 		switch reason {
 		case "family":
-			f.late.ipFamilyDowngraded.Store(true)
+			if f.late.supportsIpPath(f.path) {
+				t.Fatal("late exit labelled ipv4 can carry the v6 flow")
+			}
+			// installed: no later listing offers it again
+			f.generator.mutex.Lock()
+			f.generator.resultOverrideForTest = nil
+			f.generator.mutex.Unlock()
 		case "closed":
 			f.withdrawLateAvailability(t)
 			f.late.Close()
@@ -1107,5 +1176,45 @@ func TestNativeSynLatePublicationRecoveredWarningKeepsOriginalOwner(t *testing.T
 		if f.nativeOffers.Load() != beforeNative {
 			t.Fatal("healthy warning recovery needed another native SYN offer")
 		}
+	})
+}
+
+// An ordinary retransmit can revisit the old providers after prior standing
+// refusals. Publication must be able to use the next genuine vacancy.
+func TestNativeSynRepeatedRefusalWakesPublishedProvider(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		hold := newReraceProviderHold()
+		options := &synPublicationPacketOptions{
+			providerHold: hold,
+			beforeRetry: func(*synPublicationTestFixture) {
+				hold.set(true)
+			},
+		}
+		f := newSynPublicationPacketFixture(t, 4, false, nil, options)
+		beforeRefusals := f.h.metrics().DialFailuresIntercepted
+		beforeRetries := f.retainedOffers.Load()
+		f.resume()
+		<-f.callbackDone
+		f.h.settle()
+		f.update.stateLock.Lock()
+		race := f.update.race
+		full := race != nil && race.clientLimit == 4 && len(race.clientStates) == 4 &&
+			f.h.multiClient.synRetryRaceSlotsWithLock(f.update, nil) == 0 && race.synRetryPending
+		prior := len(f.update.dialFailedClients)
+		f.update.stateLock.Unlock()
+		if !full || prior != 4 || len(f.lateExit.syns(f.path)) != 0 {
+			t.Fatalf("publication must find the real retry race full before repeated refusal: full=%t prior=%d", full, prior)
+		}
+		hold.set(false)
+		f.h.settle()
+		if observed := f.h.metrics().DialFailuresIntercepted - beforeRefusals; observed != 4 {
+			t.Fatalf("expected four standing repeated refusals, got %d", observed)
+		}
+		if len(f.lateExit.syns(f.path)) == 0 {
+			t.Fatalf("REPEATED_REFUSAL_MISSED_PUBLICATION: repeated refusals freed the race without a retained SYN, dispatches=%d", f.retainedOffers.Load()-beforeRetries)
+		}
+		f.requireAnswer(t)
 	})
 }

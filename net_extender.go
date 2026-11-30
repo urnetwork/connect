@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -24,8 +24,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 
-	quic "github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	quic "github.com/urnetwork/quic-go"
+	"github.com/urnetwork/quic-go/http3"
 
 	"google.golang.org/protobuf/proto"
 
@@ -865,7 +865,12 @@ func extenderStreamRequest(
 // The udp carriers: one QUIC connection with ALPN h3 straight to the extender
 // ip, the dns carrier over the packet translation first, then one H3 request
 // stream that becomes the byte stream. It dials Profile.Port alone; the dns
-// carrier's ports are raced over it by dialExtenderDns.
+// carrier's ports are raced over it by dialExtenderDns, and the dns carrier's
+// translation reports what QUIC reads to the receive clock the context
+// carries. The handshake is bounded by its idle timeout (ConnectTimeout,
+// TlsTimeout and HandshakeTimeout, and twice that in all) and ends at once on
+// a cancel; the request after it is bounded by ConnectTimeout, which a cancel
+// does not cut short. The context's deadline bounds both.
 func dialExtenderQuic(
 	ctx context.Context,
 	connectSettings *ConnectSettings,
@@ -937,8 +942,11 @@ func dialExtenderQuic(
 		if err != nil {
 			return nil, nil, err
 		}
-		packetConn = translation
 		closers = append(closers, func() { translation.Close() })
+		// what QUIC reads reports to the receive clock of the port race's
+		// attempt, which tells a dial hearing the extender from a blackholed
+		// port (net_extender_dns_ports.go)
+		packetConn = quicDialReceiveClockPacketConn(ctx, translation)
 	}
 
 	quicTransport := &quic.Transport{
@@ -1118,7 +1126,7 @@ func (self *ExtenderLimitedSettings) JitterBackoff(retryAfter time.Duration, def
 	if window < math.MaxInt64 {
 		window += 1
 	}
-	return low + time.Duration(mathrand.Int63n(window))
+	return low + time.Duration(mathrand.Int64N(window))
 }
 
 // Limit bytes supplied to http.ReadResponse, not just its bufio read-ahead:
@@ -1162,7 +1170,9 @@ func (self *extenderResponseHeaderReader) Read(b []byte) (int, error) {
 // One unconnected udp endpoint for a carrier dial, narrowed to the family of
 // the extender address. A configured packet endpoint factory wins, so a
 // headless host keeps one source identity; its endpoint is the embedder's, with
-// its own binding, and is left alone.
+// its own binding, and is left alone. A space whose egress is a proxy and that
+// supplies no factory has no udp path: a host socket would leave from this
+// host, outside the proxy, so none is opened (net_proxy_packet_path.go).
 //
 // Otherwise the socket is made through the egress machinery (listenEgressUdp),
 // so both callers, an extender carrier's QUIC dial (the dns carrier rides it
@@ -1178,6 +1188,9 @@ func openExtenderPacketConn(
 ) (net.PacketConn, error) {
 	if connectSettings.DialContextSettings != nil && connectSettings.DialContextSettings.PacketConnFactory != nil {
 		return connectSettings.DialContextSettings.PacketConnFactory(ctx)
+	}
+	if !connectSettingsHavePacketPath(connectSettings) {
+		return nil, ErrExtenderPacketCarrierUnavailable
 	}
 	udpNetwork, wildcard := udpWildcardForFamily(udpAddrFamily(udpAddr))
 	udpConn, err := listenEgressUdp(ctx, udpNetwork, wildcard, udpAddr)

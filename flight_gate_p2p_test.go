@@ -11,7 +11,7 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -98,6 +98,11 @@ func newFlightGateVnetPair(
 	}
 	settingsA.DataPlaneStats = pair.activeStats
 	settingsB.DataPlaneStats = pair.passiveStats
+	// the factories below are built on these virtual networks: declare them,
+	// so the peers' private vnet candidates are applied as the caller's
+	// topology (transport_p2p_webrtc_candidate.go)
+	settingsA.Network = netA
+	settingsB.Network = netB
 	if configure != nil {
 		configure(settingsA, settingsB)
 	}
@@ -165,7 +170,7 @@ func newFlightGateVnetPair(
 // a seeded source, so a run is repeatable; every other chunk passes.
 func rtpLossFilter(activeIp net.IP, p float64, seed int64) (func(vnet.Chunk) bool, *atomic.Bool) {
 	var enabled atomic.Bool
-	random := rand.New(rand.NewSource(seed))
+	random := rand.New(rand.NewPCG(uint64(seed), 0))
 	return func(chunk vnet.Chunk) bool {
 		if !enabled.Load() || !rtpUdpPayload(chunk.UserData()) {
 			return true

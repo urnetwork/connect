@@ -20,6 +20,13 @@
 // collision. it is not secrecy: hashes keep the plain text list out of the
 // source and binary, but membership is testable by anyone holding the binary.
 //
+// Each data set carries a version, its generation time in unix seconds, which
+// orders it against network updates (ip_blocker_update.go). With -update-out
+// the run also writes the same data set as the unsigned payload of a network
+// update file; the block-list release signs and publishes it (README.md,
+// "Network updates"). For the same inputs, pepper and version, both outputs
+// are byte for byte the same.
+//
 // Feed selection per sdk/BLOCKER.md: only permissive, clean-provenance,
 // actively maintained lists (Unlicense/MIT; no GPL, no CC BY-NC/SA, no
 // contaminated aggregates). licenses verified 2026-07-11.
@@ -78,6 +85,8 @@ const maxHostLen = 253
 // probe, and the pepper is regenerated every build so any collision is
 // transient rather than a permanently mis-blocked domain.
 const hostRecordLen = 6
+const hostTailLen = hostRecordLen - 1
+const hostBucketBytes = 257 * 4
 
 // poison guards for source cidrs, per security/main.go
 const minPrefixBits = 8
@@ -99,6 +108,8 @@ type feed struct {
 	name   string
 	url    string
 	format feedFormat
+	// Frogeye hosts variants carry required integrity and freshness metadata.
+	frogeyeVariant string
 	// hard-fail the build if fewer valid host entries than this
 	minCount int
 	// part of the conservative tier (the standard tier uses every feed)
@@ -117,8 +128,8 @@ var feeds = []feed{
 	{name: "shadowwhisperer_tracking", url: "https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Tracking", format: formatHostsOrDomains, minCount: 80000, credit: "ShadowWhisperer BlockLists, Tracking (Unlicense) — github.com/ShadowWhisperer/BlockLists"},
 	{name: "shadowwhisperer_wild_tracking", url: "https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Wild_Tracking", format: formatHostsOrDomains, minCount: 8000, credit: "ShadowWhisperer BlockLists, Wild_Tracking (Unlicense) — github.com/ShadowWhisperer/BlockLists"},
 	{name: "anudeepnd_adservers", url: "https://raw.githubusercontent.com/anudeepND/blacklist/master/adservers.txt", format: formatHostsOrDomains, minCount: 25000, conservative: true, credit: "anudeepND blacklist, adservers (MIT, Copyright (c) 2018 Anudeep ND) — github.com/anudeepND/blacklist"},
-	{name: "frogeye_firstparty", url: "https://hostfiles.frogeye.fr/firstparty-trackers.txt", format: formatHostsOrDomains, minCount: 8000, conservative: true, credit: "Geoffrey Frogeye first-party trackers (MIT) — hostfiles.frogeye.fr"},
-	{name: "frogeye_multiparty", url: "https://hostfiles.frogeye.fr/multiparty-trackers.txt", format: formatHostsOrDomains, minCount: 10000, credit: "Geoffrey Frogeye multiparty trackers (MIT) — hostfiles.frogeye.fr"},
+	{name: "frogeye_firstparty", url: "https://hostfiles.frogeye.fr/firstparty-trackers-hosts.txt", format: formatHostsOrDomains, frogeyeVariant: "first-party trackers", minCount: 4000, conservative: true, credit: "Geoffrey Frogeye first-party trackers (MIT) — hostfiles.frogeye.fr"},
+	{name: "frogeye_multiparty", url: "https://hostfiles.frogeye.fr/multiparty-trackers-hosts.txt", format: formatHostsOrDomains, frogeyeVariant: "multi-party trackers", minCount: 8000, credit: "Geoffrey Frogeye multiparty trackers (MIT) — hostfiles.frogeye.fr"},
 	{name: "hostsvn", url: "https://raw.githubusercontent.com/bigdargon/hostsVN/master/hosts", format: formatHostsOrDomains, minCount: 9000, credit: "hostsVN (MIT, Copyright (c) BigDargon) — github.com/bigdargon/hostsVN"},
 
 	{name: "anudeepnd_whitelist", url: "https://raw.githubusercontent.com/anudeepND/whitelist/master/domains/whitelist.txt", format: formatHostsOrDomains, minCount: 100, conservative: true, allow: true, credit: "anudeepND whitelist (MIT, Copyright (c) 2018 Anudeep ND) — github.com/anudeepND/whitelist [subtracted]"},
@@ -191,6 +202,8 @@ func main() {
 	tier := flag.String("tier", "standard", "feed tier: standard | conservative")
 	allowStale := flag.Bool("allow-stale", false, "generate even if some feeds fail or fall below min-count (skips them)")
 	pepperHex := flag.String("pepper-hex", "", "fixed pepper as 64 hex chars (testing/reproduction only; default: fresh random)")
+	versionUnix := flag.Int64("version-unix", 0, "fixed data set version, unix seconds (testing/reproduction only; default: the generation time)")
+	updateOut := flag.String("update-out", "", "also write the data set as an unsigned network update payload to this path (README.md, \"Network updates\"); a failure to write it warns and never fails the run")
 	maxHosts := flag.Int("max-hosts", 1_500_000, "fail if more unique host entries than this (poison guard)")
 	minHosts := flag.Int("min-hosts", 0, "fail if fewer unique host entries than this (0 = auto by tier)")
 	maxCoverage := flag.Uint64("max-coverage", 1_000_000, "fail if total blocked ipv4 address count exceeds this (poison guard)")
@@ -360,7 +373,7 @@ func main() {
 	// size budget. the packed tables are string constants: the compiler puts
 	// them in the binary's read-only data, so these bytes — not the ~4x larger
 	// .go source (each byte is a \xNN escape) — are what the sdk ships.
-	embedded := len(pepper) + len(keys)*hostRecordLen + len(final)*8 + len(final6)*32
+	embedded := len(pepper) + hostBucketBytes + len(keys)*hostTailLen + len(final)*8 + len(final6)*32
 	fmt.Fprintf(os.Stderr, "embedded tables: %d bytes (%.3f MiB) of %d budget (%.3f MiB)\n",
 		embedded, float64(embedded)/(1<<20), *maxBytes, float64(*maxBytes)/(1<<20))
 	if *maxBytes < embedded {
@@ -368,7 +381,15 @@ func main() {
 			embedded, float64(embedded)/(1<<20), *maxBytes, float64(*maxBytes)/(1<<20)))
 	}
 
-	src := emit(*tier, pepper, keys, final, final6, results)
+	version := *versionUnix
+	if version == 0 {
+		version = time.Now().Unix()
+	}
+	if version < 0 {
+		fatal(fmt.Errorf("-version-unix must be a generation time, got %d", version))
+	}
+
+	src := emit(*tier, version, pepper, keys, final, final6, results)
 	formatted, ferr := format.Source(src)
 	if ferr != nil {
 		fmt.Fprintf(os.Stderr, "warning: gofmt failed (%v); writing unformatted output\n", ferr)
@@ -377,8 +398,82 @@ func main() {
 	if err := os.WriteFile(outPath, formatted, 0o644); err != nil {
 		fatal(err)
 	}
-	fmt.Fprintf(os.Stderr, "wrote %s (%d host records, %d v4 ranges, %d v6 ranges, %d bytes)\n",
-		outPath, len(keys), len(final), len(final6), len(formatted))
+	fmt.Fprintf(os.Stderr, "wrote %s (version %d, %d host records, %d v4 ranges, %d v6 ranges, %d bytes)\n",
+		outPath, version, len(keys), len(final), len(final6), len(formatted))
+
+	// the network update is optional: the embedded data above is this run's
+	// product, so a payload that cannot be written only skips the publish
+	if *updateOut != "" {
+		if err := writeUpdatePayload(*updateOut, version, pepper, keys, final, final6); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: no network update payload this run: %v\n", err)
+		} else {
+			fmt.Fprintf(os.Stderr, "wrote the network update payload %s (version %d)\n", *updateOut, version)
+		}
+	}
+}
+
+// One data set in the packed form the runtime searches: the bytes of the
+// ip_blocker_block.go constants and of a network update payload.
+type packedTables struct {
+	hostBuckets []byte
+	hostData    []byte
+	prefixData  []byte
+	prefix6Data []byte
+}
+
+func packTables(keys []uint64, ranges []iprange, ranges6 []ip6range) packedTables {
+	hostBuckets, hostData := packHostHashes(keys)
+	prefixData := make([]byte, 0, len(ranges)*8)
+	for _, r := range ranges {
+		prefixData = binary.BigEndian.AppendUint32(prefixData, r.lo)
+		prefixData = binary.BigEndian.AppendUint32(prefixData, r.hi)
+	}
+	prefix6Data := make([]byte, 0, len(ranges6)*32)
+	for _, r := range ranges6 {
+		lo := r.lo.As16()
+		hi := r.hi.As16()
+		prefix6Data = append(prefix6Data, lo[:]...)
+		prefix6Data = append(prefix6Data, hi[:]...)
+	}
+	return packedTables{
+		hostBuckets: hostBuckets,
+		hostData:    hostData,
+		prefixData:  prefixData,
+		prefix6Data: prefix6Data,
+	}
+}
+
+// Encodes the same data set the emitted source holds as the unsigned payload
+// of a network update file (connect ip_blocker_update.go).
+func updatePayload(version int64, pepper string, keys []uint64, ranges []iprange, ranges6 []ip6range) ([]byte, error) {
+	packed := packTables(keys, ranges, ranges6)
+	return connect.EncodeBlockerUpdatePayload(&connect.BlockerUpdateTables{
+		Version:     version,
+		Pepper:      pepper,
+		HostBuckets: string(packed.hostBuckets),
+		HostData:    string(packed.hostData),
+		PrefixData:  string(packed.prefixData),
+		Prefix6Data: string(packed.prefix6Data),
+	})
+}
+
+// Replaces the payload through a temporary file, so the publish step never
+// reads a partial one.
+func writeUpdatePayload(path string, version int64, pepper string, keys []uint64, ranges []iprange, ranges6 []ip6range) error {
+	payload, err := updatePayload(version, pepper, keys, ranges, ranges6)
+	if err != nil {
+		return err
+	}
+	tempPath := path + ".tmp"
+	if err := os.WriteFile(tempPath, payload, 0o644); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return nil
 }
 
 func makePepper(pepperHex string) (string, error) {
@@ -425,6 +520,9 @@ func fetchAll(tierFeeds []feed, timeout time.Duration) []parsed {
 // Records the exact decoded response body before parser normalization.
 func parseResponse(f feed, data []byte) parsed {
 	p := parseFeed(f.format, data)
+	if f.frogeyeVariant != "" {
+		p = parseFrogeye(data, f.frogeyeVariant, time.Now())
+	}
 	p.f = f
 	p.contentSHA256 = sha256.Sum256(data)
 	p.contentBytes = len(data)
@@ -739,9 +837,12 @@ func hashHosts(pepper string, set map[string]bool) []uint64 {
 }
 
 // resolverExclusions collects the default resolver endpoints
-// (DefaultDnsResolverSettings): hostnames are added to the allow set, ip
-// endpoints are subtracted from the ip tables. the blocker must never block
-// dns resolution infrastructure.
+// (DefaultDnsResolverSettings) and the well known public resolver addresses
+// (connect.WellKnownResolverAddrs, which keeps resolvers that are no longer
+// defaults, such as Google Public DNS): hostnames are added to the allow set,
+// ip endpoints are subtracted from the ip tables. the blocker must never block
+// dns resolution infrastructure, including the resolvers a device's os or
+// browser queries directly.
 func resolverExclusions() (map[string]bool, []netip.Addr) {
 	names := map[string]bool{}
 	addrs := []netip.Addr{}
@@ -789,6 +890,9 @@ func resolverExclusions() (map[string]bool, []netip.Addr) {
 			}
 			addHost(host)
 		}
+	}
+	for _, addr := range connect.WellKnownResolverAddrs() {
+		addHost(addr.String())
 	}
 	return names, addrs
 }
@@ -934,7 +1038,7 @@ func subtractAll6(block, reserved []ip6range) []ip6range {
 	return res
 }
 
-func emit(tier string, pepper string, keys []uint64, ranges []iprange, ranges6 []ip6range, results []parsed) []byte {
+func emit(tier string, version int64, pepper string, keys []uint64, ranges []iprange, ranges6 []ip6range, results []parsed) []byte {
 	var b strings.Builder
 	c := func(s string) {
 		for _, ln := range strings.Split(s, "\n") {
@@ -956,10 +1060,11 @@ func emit(tier string, pepper string, keys []uint64, ranges []iprange, ranges6 [
 	c("")
 	c(fmt.Sprintf("Tier: %s. Regenerate with:  go generate ./blocker   (or: cd blocker && go run .)", tier))
 	c("")
-	c("Representation: blockerBlockedHostData is a read-only string constant of")
-	c(fmt.Sprintf("blockerBlockedHostCount records of %d bytes each — the first %d bytes, big", hostRecordLen, hostRecordLen))
-	c("endian, of SHA256(blockerPepper || name) — sorted ascending and unique,")
-	c("where name is the normalized (lower case, punycode) entry. an entry")
+	c(fmt.Sprintf("Representation: fingerprints retain the first %d bytes of SHA256(blockerPepper || name).", hostRecordLen))
+	c("blockerBlockedHostBuckets holds 257 big-endian uint32 record offsets;")
+	c(fmt.Sprintf("the first fingerprint byte selects a bucket of sorted %d-byte tails in", hostTailLen))
+	c("blockerBlockedHostData. This lossless encoding preserves all fingerprint bits.")
+	c("The name is the normalized (lower case, punycode) entry. An entry")
 	c("blocks the name and all its subdomains; the lookup walks label suffixes")
 	c("(see dataBlocker.BlockHost). the pepper is regenerated on every run,")
 	c("after the feeds are fetched: collision hardening and per-release")
@@ -967,6 +1072,9 @@ func emit(tier string, pepper string, keys []uint64, ranges []iprange, ranges6 [
 	c("use the same packed range format as the security tables; searches are")
 	c("shared (ip_util.go). Being constants, the tables live in the binary's")
 	c("read-only data: package initialization performs zero heap allocation.")
+	c("blockerGeneratedVersion is the generation time, unix seconds: a network")
+	c("update replaces this data set only with a newer version")
+	c("(ip_blocker_update.go).")
 	c("")
 	c("Source feeds & attribution (composition per sdk/BLOCKER.md):")
 	for _, result := range results {
@@ -1000,39 +1108,46 @@ func emit(tier string, pepper string, keys []uint64, ranges []iprange, ranges6 [
 		b.WriteString("\"\n\n")
 	}
 
+	// the version reaches ip_blocker.go through init rather than a constant it
+	// names, so connect also compiles against a data file from before versions
+	fmt.Fprintf(&b, "const blockerGeneratedVersion = %d\n\n", version)
+	b.WriteString("func init() {\n\tblockerEmbeddedVersion = blockerGeneratedVersion\n}\n\n")
+
 	writeStringConst("blockerPepper", []byte(pepper))
 
+	packed := packTables(keys, ranges, ranges6)
+
 	fmt.Fprintf(&b, "const blockerBlockedHostCount = %d\n\n", len(keys))
-	// each key is written as its low hostRecordLen bytes, big endian — which
-	// are exactly the leading digest bytes hashHost consumed, so the sorted
-	// key order equals the packed records' lexicographic order
-	hostData := make([]byte, 0, len(keys)*hostRecordLen)
-	for _, key := range keys {
-		for i := hostRecordLen - 1; 0 <= i; i -= 1 {
-			hostData = append(hostData, byte(key>>(8*i)))
-		}
-	}
-	writeStringConst("blockerBlockedHostData", hostData)
+	writeStringConst("blockerBlockedHostBuckets", packed.hostBuckets)
+	writeStringConst("blockerBlockedHostData", packed.hostData)
 
 	fmt.Fprintf(&b, "const blockerBlockedPrefixCount = %d\n\n", len(ranges))
-	data4 := make([]byte, 0, len(ranges)*8)
-	for _, r := range ranges {
-		data4 = binary.BigEndian.AppendUint32(data4, r.lo)
-		data4 = binary.BigEndian.AppendUint32(data4, r.hi)
-	}
-	writeStringConst("blockerBlockedPrefixData", data4)
+	writeStringConst("blockerBlockedPrefixData", packed.prefixData)
 
 	fmt.Fprintf(&b, "const blockerBlockedPrefix6Count = %d\n\n", len(ranges6))
-	data6 := make([]byte, 0, len(ranges6)*32)
-	for _, r := range ranges6 {
-		lo := r.lo.As16()
-		hi := r.hi.As16()
-		data6 = append(data6, lo[:]...)
-		data6 = append(data6, hi[:]...)
-	}
-	writeStringConst("blockerBlockedPrefix6Data", data6)
+	writeStringConst("blockerBlockedPrefix6Data", packed.prefix6Data)
 
 	return []byte(b.String())
+}
+
+// keys are sorted unique 48-bit fingerprints. Bucket offsets remove the
+// repeated leading byte without discarding any fingerprint information.
+func packHostHashes(keys []uint64) ([]byte, []byte) {
+	buckets := make([]byte, 0, hostBucketBytes)
+	data := make([]byte, 0, len(keys)*hostTailLen)
+	position := 0
+	for bucket := 0; bucket <= 256; bucket++ {
+		for position < len(keys) && keys[position]>>(8*hostTailLen) < uint64(bucket) {
+			position++
+		}
+		buckets = binary.BigEndian.AppendUint32(buckets, uint32(position))
+	}
+	for _, key := range keys {
+		for i := hostTailLen - 1; i >= 0; i-- {
+			data = append(data, byte(key>>(8*i)))
+		}
+	}
+	return buckets, data
 }
 
 // outputFile is the generated data file. ip_blocker.go (the interface, the

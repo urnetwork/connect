@@ -168,7 +168,9 @@ type sendPackFrame struct {
 	// successor rather than opening it (THROUGHPUTFIX §39.1). Emitted only
 	// when true, and only to a receiver that advertised the capability, so a
 	// legacy peer's wire is unchanged.
-	contractAhead bool
+	contractAhead      bool
+	connectRace        bool
+	deliverImmediately bool
 }
 
 // sizePack returns the encoded size of the Pack submessage body.
@@ -214,6 +216,12 @@ func (m *sendPackFrame) sizePack() int {
 	}
 	if m.contractAhead {
 		n += protoSizeTag(13) + 1
+	}
+	if m.deliverImmediately {
+		n += protoSizeTag(14) + 1
+	}
+	if m.connectRace {
+		n += protoSizeTag(15) + 1
 	}
 	return n
 }
@@ -271,6 +279,14 @@ func (m *sendPackFrame) appendPack(b []byte) []byte {
 	}
 	if m.contractAhead {
 		b = protoAppendTag(b, 13, protoWireVarint)
+		b = append(b, 1)
+	}
+	if m.deliverImmediately {
+		b = protoAppendTag(b, 14, protoWireVarint)
+		b = append(b, 1)
+	}
+	if m.connectRace {
+		b = protoAppendTag(b, 15, protoWireVarint)
 		b = append(b, 1)
 	}
 	return b
@@ -364,8 +380,13 @@ type sendAckFrame struct {
 	// contractAhead is Ack field 10: this receiver registers a successor
 	// contract announced ahead of its data (THROUGHPUTFIX §39.1). Emitted only
 	// when true; absent is the legacy peer.
-	contractAhead bool
-	// nothingDelivered is Ack field 13: on a selective acknowledgement or a
+	contractAhead              bool
+	deliveredImmediately       bool
+	immediateSequenceNumber    uint64
+	immediateSequenceNumberSet bool
+	connectedRaceReset         uint32
+	streamForwardingAcceptance []byte
+	// nothingDelivered is Ack field 17: on a selective acknowledgement or a
 	// request for a missing contract, the receiver has delivered no frame of
 	// the sequence (QD-1232). Emitted only when true; absent is every other
 	// acknowledgement.
@@ -412,8 +433,20 @@ func (m *sendAckFrame) sizeAck() int {
 	if m.receiverAckDelaySet {
 		n += protoSizeTag(12) + protoSizeVarint(uint64(m.receiverAckDelayMicros))
 	}
-	if m.nothingDelivered {
+	if m.deliveredImmediately {
 		n += protoSizeTag(13) + 1
+	}
+	if m.immediateSequenceNumberSet {
+		n += protoSizeTag(14) + protoSizeVarint(m.immediateSequenceNumber)
+	}
+	if m.streamForwardingAcceptance != nil {
+		n += protoSizeTag(15) + protowire.SizeBytes(len(m.streamForwardingAcceptance))
+	}
+	if m.connectedRaceReset != 0 {
+		n += protoSizeTag(16) + protoSizeVarint(uint64(m.connectedRaceReset))
+	}
+	if m.nothingDelivered {
+		n += protoSizeTag(17) + 1
 	}
 	return n
 }
@@ -471,8 +504,24 @@ func (m *sendAckFrame) appendAck(b []byte) []byte {
 		b = protoAppendTag(b, 12, protoWireVarint)
 		b = protoAppendVarint(b, uint64(m.receiverAckDelayMicros))
 	}
-	if m.nothingDelivered {
+	if m.deliveredImmediately {
 		b = protoAppendTag(b, 13, protoWireVarint)
+		b = append(b, 1)
+	}
+	if m.immediateSequenceNumberSet {
+		b = protoAppendTag(b, 14, protoWireVarint)
+		b = protoAppendVarint(b, m.immediateSequenceNumber)
+	}
+	if m.streamForwardingAcceptance != nil {
+		b = protoAppendTag(b, 15, protoWireBytes)
+		b = protowire.AppendBytes(b, m.streamForwardingAcceptance)
+	}
+	if m.connectedRaceReset != 0 {
+		b = protoAppendTag(b, 16, protoWireVarint)
+		b = protoAppendVarint(b, uint64(m.connectedRaceReset))
+	}
+	if m.nothingDelivered {
+		b = protoAppendTag(b, 17, protoWireVarint)
 		b = append(b, 1)
 	}
 	return b
@@ -649,7 +698,7 @@ const (
 	// Free objects, not in-flight objects. 256 covers the parallel receive
 	// width of the production-shaped provider kernel (166 owners created in
 	// the exact profile) while bounding retained protocol + pipeline state to
-	// 250 KiB (1000 bytes/owner on arm64). The previous 1024 x 536-byte
+	// 256 KiB within the checked one-KiB owner envelope. The previous 1024 x 536-byte
 	// protocol-only cache had a ~536 KiB worst retained bound and still
 	// allocated separate ReceivePack/receiveItem envelopes.
 	decodedPackOwnerPoolCapacity = 256
@@ -672,9 +721,9 @@ type decodedPackOwner struct {
 	// / callback -> release. Keeping them in the same owner removes two heap
 	// objects per inbound pack without adding another pool, lock, or lifetime.
 	receivePack ReceivePack
-	receiveItem receiveItem
-
-	inUse bool
+	// Embedding keeps the historical inUse selector in the item flag padding.
+	// The pipeline rebuilds preserve it until release zeroes this item.
+	receiveItem
 }
 
 type decodedPackOwnerPoolShard struct {
@@ -760,7 +809,13 @@ func (owner *decodedPackOwner) release() {
 	if owner == nil || !owner.inUse {
 		return
 	}
+	if pack := owner.receivePack.Pack; pack != nil && pack != &owner.pack {
+		// Legacy protobuf merge/unknown-field semantics use one funded external
+		// Pack; the existing owner still owns its complete terminal return.
+		returnDecodedPackMessageBytes(pack)
+	}
 	returnDecodedPackMessageBytes(&owner.pack)
+	owner.releaseReceiveMemory()
 	owner.pack = protocol.Pack{}
 	for i := range owner.frames {
 		owner.frames[i] = protocol.Frame{}
@@ -803,18 +858,18 @@ func (owner *decodedPackOwner) nextFrame() *protocol.Frame {
 type decodedTransferFrame struct {
 	frame protocol.TransferFrame
 
-	path                   protocol.TransferPath
-	pathIds                [3]Id
-	carrier                protocol.Frame
-	packOwner              *decodedPackOwner
-	ack                    protocol.Ack
-	ackIds                 [3]Id
-	ackWindowByteCount     uint64
-	ackCompressionMicros   uint32
-	ackReceiverDelayMicros uint32
-	ackTag                 protocol.Tag
-	sessionRole            protocol.SequenceRole
-	companion              bool
+	path                       protocol.TransferPath
+	pathIds                    [3]Id
+	packOwner                  *decodedPackOwner
+	ack                        protocol.Ack
+	ackIds                     [3]Id
+	ackWindowByteCount         uint64
+	ackImmediateSequenceNumber uint64
+	ackCompressionMicros       uint32
+	ackReceiverDelayMicros     uint32
+	ackTag                     protocol.Tag
+	sessionRole                protocol.SequenceRole
+	companion                  bool
 }
 
 // decodedTransferFrame itself contains pointer-bearing protobuf views into its
@@ -1109,6 +1164,33 @@ func decodeTransferPathProto(b []byte) (*protocol.TransferPath, bool) {
 	return path, true
 }
 
+// Optional enrollment data does not change ordinary Pack or ACK semantics.
+// Preserve the existing skip for a wire-type mismatch and only copy a known
+// fixed-width record.
+func consumeStreamForwardingRecord(b []byte, typ protowire.Type, size int) ([]byte, int) {
+	if typ != protowire.BytesType {
+		return nil, protowire.ConsumeFieldValue(15, typ, b)
+	}
+	record, n := protowire.ConsumeBytes(b)
+	if n < 0 || len(record) != size {
+		return nil, n
+	}
+	return record, n
+}
+
+// A peer can omit an optional race outcome or request. An otherwise valid
+// protobuf field of another type or beyond the scalar range carries no proof.
+func consumeConnectRaceField(number protowire.Number, typ protowire.Type, b []byte) (uint32, int) {
+	if typ != protowire.VarintType {
+		return 0, protowire.ConsumeFieldValue(number, typ, b)
+	}
+	value, n := protowire.ConsumeVarint(b)
+	if value > 1<<32-1 {
+		return 0, n
+	}
+	return uint32(value), n
+}
+
 func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 	pack = &protocol.Pack{}
 	defer func() {
@@ -1170,7 +1252,7 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 			}
 			b = b[vn:]
 			pack.Nack = protowire.DecodeBool(v)
-		case 10, 11, 12, 13: // force_stream, companion_contract, logical_lane, contract_ahead
+		case 10, 11, 12, 13, 14: // force_stream, companion_contract, logical_lane, contract_ahead, deliver_immediately
 			if typ != protowire.VarintType {
 				return nil, false
 			}
@@ -1186,8 +1268,10 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 				pack.CompanionContract = protowire.DecodeBool(v)
 			case 12:
 				pack.LogicalLane = uint32(v)
-			default:
+			case 13:
 				pack.ContractAhead = protowire.DecodeBool(v)
+			case 14:
+				pack.DeliverImmediately = protowire.DecodeBool(v)
 			}
 		case 5, 7: // frames (repeated), contract_frame (Frame)
 			if typ != protowire.BytesType {
@@ -1222,6 +1306,13 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 				return nil, false
 			}
 			pack.Tag = tg
+		case 15:
+			value, n := consumeConnectRaceField(num, typ, b)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			pack.ConnectRace = value == 1
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -1233,12 +1324,19 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 	return pack, true
 }
 
-func decodePackOwned(b []byte) (owner *decodedPackOwner, success bool) {
-	owner = inboundDecodedPackOwners.take()
+func decodePackOwned(b []byte, prepaid ...*decodedPackOwner) (owner *decodedPackOwner, success bool) {
+	borrowed := len(prepaid) != 0 && prepaid[0] != nil
+	if borrowed {
+		owner = prepaid[0]
+	} else {
+		owner = inboundDecodedPackOwners.take()
+	}
 	pack := &owner.pack
 	defer func() {
 		if !success {
-			owner.release()
+			if !borrowed {
+				owner.release()
+			}
 			owner = nil
 		}
 	}()
@@ -1305,7 +1403,7 @@ func decodePackOwned(b []byte) (owner *decodedPackOwner, success bool) {
 			}
 			b = b[vn:]
 			pack.Nack = protowire.DecodeBool(v)
-		case 10, 11, 12, 13: // force_stream, companion_contract, logical_lane, contract_ahead
+		case 10, 11, 12, 13, 14: // force_stream, companion_contract, logical_lane, contract_ahead, deliver_immediately
 			if typ != protowire.VarintType {
 				return nil, false
 			}
@@ -1321,8 +1419,10 @@ func decodePackOwned(b []byte) (owner *decodedPackOwner, success bool) {
 				pack.CompanionContract = protowire.DecodeBool(v)
 			case 12:
 				pack.LogicalLane = uint32(v)
-			default:
+			case 13:
 				pack.ContractAhead = protowire.DecodeBool(v)
+			case 14:
+				pack.DeliverImmediately = protowire.DecodeBool(v)
 			}
 		case 5: // frames (repeated)
 			if typ != protowire.BytesType {
@@ -1365,6 +1465,13 @@ func decodePackOwned(b []byte) (owner *decodedPackOwner, success bool) {
 				return nil, false
 			}
 			pack.Tag = &owner.tag
+		case 15:
+			value, n := consumeConnectRaceField(num, typ, b)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			pack.ConnectRace = value == 1
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -1378,6 +1485,8 @@ func decodePackOwned(b []byte) (owner *decodedPackOwner, success bool) {
 
 func decodeAck(b []byte) (*protocol.Ack, bool) {
 	ack := &protocol.Ack{}
+	var recordSeen bool
+	var record []byte
 	for 0 < len(b) {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -1481,6 +1590,27 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 				body = body[vn:]
 				ack.EvictedSequenceNumbers = append(ack.EvictedSequenceNumbers, v)
 			}
+		case 14: // immediate_sequence_number
+			if typ != protowire.VarintType {
+				return nil, false
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return nil, false
+			}
+			b = b[vn:]
+			ordinal := v
+			ack.ImmediateSequenceNumber = &ordinal
+		case 13: // delivered_immediately
+			if typ != protowire.VarintType {
+				return nil, false
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return nil, false
+			}
+			b = b[vn:]
+			ack.DeliveredImmediately = protowire.DecodeBool(v)
 		case 10: // contract_ahead
 			if typ != protowire.VarintType {
 				return nil, false
@@ -1513,7 +1643,23 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 			b = b[vn:]
 			micros := uint32(v)
 			ack.ReceiverAckDelayMicros = &micros
-		case 13: // nothing_delivered
+		case 16:
+			value, n := consumeConnectRaceField(num, typ, b)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			ack.ConnectedRaceReset = value
+		case 15:
+			value, vn := consumeStreamForwardingRecord(b, typ, streamForwardingAnswerByteCount)
+			if vn < 0 {
+				return nil, false
+			}
+			b = b[vn:]
+			if typ == protowire.BytesType {
+				record, recordSeen = value, true
+			}
+		case 17: // nothing_delivered
 			if typ != protowire.VarintType {
 				return nil, false
 			}
@@ -1531,6 +1677,9 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 			b = b[fn:]
 		}
 	}
+	if recordSeen {
+		ack.StreamForwardingAcceptance = copyProtoBytes(record)
+	}
 	return ack, true
 }
 
@@ -1540,6 +1689,8 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 // does not allocate a protocol object or three byte slices per frame.
 func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 	ack := &decoded.ack
+	var recordSeen bool
+	var record []byte
 	for 0 < len(b) {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -1644,6 +1795,27 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 				body = body[vn:]
 				ack.EvictedSequenceNumbers = append(ack.EvictedSequenceNumbers, v)
 			}
+		case 14: // immediate_sequence_number
+			if typ != protowire.VarintType {
+				return false
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return false
+			}
+			b = b[vn:]
+			decoded.ackImmediateSequenceNumber = v
+			ack.ImmediateSequenceNumber = &decoded.ackImmediateSequenceNumber
+		case 13: // delivered_immediately
+			if typ != protowire.VarintType {
+				return false
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return false
+			}
+			b = b[vn:]
+			ack.DeliveredImmediately = protowire.DecodeBool(v)
 		case 10: // contract_ahead
 			if typ != protowire.VarintType {
 				return false
@@ -1676,7 +1848,23 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 			b = b[vn:]
 			decoded.ackReceiverDelayMicros = uint32(v)
 			ack.ReceiverAckDelayMicros = &decoded.ackReceiverDelayMicros
-		case 13: // nothing_delivered
+		case 16:
+			value, n := consumeConnectRaceField(num, typ, b)
+			if n < 0 {
+				return false
+			}
+			b = b[n:]
+			ack.ConnectedRaceReset = value
+		case 15:
+			value, vn := consumeStreamForwardingRecord(b, typ, streamForwardingAnswerByteCount)
+			if vn < 0 {
+				return false
+			}
+			b = b[vn:]
+			if typ == protowire.BytesType {
+				record, recordSeen = value, true
+			}
+		case 17: // nothing_delivered
 			if typ != protowire.VarintType {
 				return false
 			}
@@ -1693,6 +1881,9 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 			}
 			b = b[fn:]
 		}
+	}
+	if recordSeen {
+		ack.StreamForwardingAcceptance = copyProtoBytes(record)
 	}
 	return true
 }
@@ -1762,18 +1953,13 @@ func unmarshalTransferFrameInto(
 			}
 			b = b[vn:]
 			returnDecodedFrameMessageBytes(tf.Frame)
-			if decoded == nil {
-				f, ok := decodeFrame(v)
-				if !ok {
-					return false
-				}
-				tf.Frame = f
-			} else {
-				if !decodeFrameInto(v, &decoded.carrier) {
-					return false
-				}
-				tf.Frame = &decoded.carrier
+			// This deprecated envelope owns its Frame only when present;
+			// ordinary V2 ACKs never pay its per-owner inline cost.
+			f, ok := decodeFrame(v)
+			if !ok {
+				return false
 			}
+			tf.Frame = f
 		case 3: // message_type (deprecated) — skip, nothing reads it
 			if typ != protowire.VarintType {
 				return false

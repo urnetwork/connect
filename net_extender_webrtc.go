@@ -217,13 +217,18 @@ func (self *WebRtcExtenderCarrier) openTimeout() time.Duration {
 	return defaultWebRtcExtenderCarrierOpenTimeout
 }
 
-// dialExtenderWebRtc is the dialExtenderStream branch of the webrtc carrier.
+// dialExtenderWebRtc is the dialExtenderStream branch of the webrtc carrier. A
+// space whose egress is a proxy never dials it: ice gathers this host's own
+// candidates, outside the proxy (net_proxy_packet_path.go).
 func dialExtenderWebRtc(
 	ctx context.Context,
 	connectSettings *ConnectSettings,
 	extenderConfig *ExtenderConfig,
 	extenderDial *ExtenderDial,
 ) (net.Conn, *protocol.ExtenderResponse, error) {
+	if !extenderConnectModeDialable(connectSettings, ExtenderConnectModeWebRtc) {
+		return nil, nil, fmt.Errorf("%w: %w", ErrWebRtcExtenderCarrierUnavailable, ErrExtenderPacketCarrierUnavailable)
+	}
 	carrier := connectSettings.WebRtcExtenderCarrier
 	if carrier == nil {
 		return nil, nil, ErrWebRtcExtenderCarrierUnavailable
@@ -393,6 +398,9 @@ func (self *WebRtcExtenderCarrier) negotiateOffer(
 	if err != nil {
 		return fmt.Errorf("exchange extender offer: %w", err)
 	}
+	// an extender is never a same-network peer: its candidates may not point
+	// this host's checks at itself or its lan (transport_p2p_webrtc_candidate.go)
+	answer.SDP = filterRemoteSdpCandidates(answer.SDP, self.settings.callerOwnsIceTopology(), processProviderLocalNetworks)
 	if err := peerConnection.SetRemoteDescription(answer); err != nil {
 		return fmt.Errorf("set extender answer: %w", err)
 	}
@@ -467,6 +475,10 @@ func (self *WebRtcExtenderCarrier) Answer(
 		})
 	})
 
+	// any client may dial an extender, and its offer carries its candidates:
+	// none may point this host's checks at itself or its lan
+	// (transport_p2p_webrtc_candidate.go)
+	offer.SDP = filterRemoteSdpCandidates(offer.SDP, self.settings.callerOwnsIceTopology(), processProviderLocalNetworks)
 	if err := peerConnection.SetRemoteDescription(offer); err != nil {
 		return webrtc.SessionDescription{}, fmt.Errorf("set extender offer: %w", err)
 	}

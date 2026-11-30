@@ -78,7 +78,11 @@ func (self *multiClientChannel) prepareGroupCompletion(group *parsedPacketGroup,
 		group.completionFlags.Or(groupCompletionTracked)
 		update := group.collapseAdmission.update
 		update.stateLock.Lock()
-		if group.isSynRetry() && !group.validSynRetryWithLock(update) {
+		if offer := group.connectSynOffer; offer != nil && len(group.packets) == 1 && !update.isProbe() {
+			path := group.packets[0].ipPath
+			offer.orderedReturnEligible = path.Syn && !path.Ack && !path.Fin && !path.Rst && path.TcpPayloadByteCount == 0
+		}
+		if group.isSynRetry() && (!group.validSynRetryWithLock(update) || update.synRetryRemoteTailRefusedWithLock(self)) {
 			update.stateLock.Unlock()
 			return false
 		}
@@ -381,6 +385,9 @@ func (self *multiClientChannelUpdate) abandonCollapseClaimsWithLock() {
 // Successful channel handoff and source dequeue may race. Either proves
 // admission; exactly one records performance/hold time, before serialization.
 func (self *parsedPacketGroup) sendGroupAdmitted(source *SendSequence) {
+	if self.connectSynOffer != nil {
+		self.completionClient.observeConnectSynAdmission(self.connectSynOffer)
+	}
 	self.admitAffinityTransition()
 	if self.completionFlags.Load()&groupCompletionTracked == 0 {
 		self.completionFlags.Or(groupCompletionAdmitted)
@@ -454,6 +461,9 @@ func (self *parsedPacketGroup) observeCollapseAdmissionWithLock(sourceOrdered bo
 // The sole source consumer supplies FIFO, including an unbuffered handoff.
 // An offer's eventual public return cannot change this order.
 func (self *parsedPacketGroup) sendGroupDequeued(source *SendSequence) {
+	if self.connectSynOffer != nil {
+		self.completionClient.observeConnectSynAdmission(self.connectSynOffer)
+	}
 	self.admitAffinityTransition()
 	if self.completionFlags.Load()&groupCompletionTracked == 0 {
 		self.completionFlags.Or(groupCompletionAdmitted)
@@ -465,6 +475,9 @@ func (self *parsedPacketGroup) sendGroupDequeued(source *SendSequence) {
 	defer update.stateLock.Unlock()
 	if self.completionFlags.Or(groupCompletionReceived)&groupCompletionReceived != 0 {
 		return
+	}
+	if !self.nativeSynOpeningStampCurrentWithLock() {
+		self.completionFlags.Or(groupCompletionAbandoned)
 	}
 	// A canceled receive still proves enqueue if its producer is paused.
 	// Record only successful admission; never replay generation/close state.
@@ -491,6 +504,9 @@ func (self *parsedPacketGroup) sendGroupDequeued(source *SendSequence) {
 		if self.completionFlags.CompareAndSwap(flags, flags&0xffff|groupCompletionDequeued|order<<16) {
 			break
 		}
+	}
+	if !self.nativeSynOpeningCurrentWithLock() {
+		self.completionFlags.Or(groupCompletionAbandoned)
 	}
 	if self.completionFlags.Load()&groupCompletionAbandoned != 0 || update.IsDone() || self.completionClient.IsDone() {
 		return
@@ -693,6 +709,7 @@ func (self *parsedPacketGroup) activateCollapseWithLock() {
 				proof := &observations.synAdmission
 				if proof.update == update && proof.sequence == path.SequenceNumber && proof.responseClient == self.completionClient {
 					update.receivedInbound.Store(true)
+					update.deferredInboundHealth = !proof.responseHealthCredited
 					update.synGenerationAwaiting = false
 					update.observeTcpRecoveryAckWithLock(self.completionClient, proof.responseControl)
 				}
@@ -714,7 +731,7 @@ func (self *parsedPacketGroup) activateCollapseWithLock() {
 		update.sequenceAdmissionWindow = path.TcpWindowSize
 		update.sequenceAdmissionStateSeen = true
 		packet.collapseAdmission.epoch = update.sequenceAdmissionEpoch
-		if update.observeTcpControlWithLock(tcpControlFromIpPath(path), false) {
+		if update.observeTcpControlAtSourceOrderWithLock(tcpControlFromIpPath(path), false, self.collapseOrder()) {
 			update.sequenceCloseReady.Store(true)
 		}
 	}
@@ -790,6 +807,17 @@ func (self *parsedPacketGroup) publishCollapseWithLock() {
 			packet := &self.packets[index]
 			if packet.ipPath.Syn {
 				update.sequenceSynSeen, update.sequenceSynNumber = true, packet.ipPath.SequenceNumber
+				offer, selection := self.connectSynOffer, self.completionSelection
+				if offer != nil && offer.orderedReturnEligible && offer.returnSource == (Id{}) && owner.sourceId != (Id{}) &&
+					update.synGenerationSeen && update.synGenerationNumber == packet.ipPath.SequenceNumber &&
+					selection != nil && selection == update.client.loadSelection() {
+					proof := &update.connectSynReturn
+					if proof.offer == nil || proof.selection != selection ||
+						proof.offer.returnEpoch != update.sequenceAdmissionEpoch || proof.offer.returnSource != owner.sourceId {
+						offer.returnSource, offer.returnEpoch = owner.sourceId, update.sequenceAdmissionEpoch
+						*proof = tcpConnectSynReturn{offer: offer, selection: selection}
+					}
+				}
 			}
 			update.updateMaterializedSequenceWithLock(packet, packet.ipPath.TcpPayloadByteCount)
 		}
@@ -802,6 +830,31 @@ func (self *parsedPacketGroup) publishCollapseWithLock() {
 // Disposition precedes original pool return and follows successful retention.
 // An unfunded first chunk disposes the raw group before its source waits.
 func (self *parsedPacketGroup) sendGroupDisposition(start, end int, materialized bool) {
+	if materialized && self.receiveAckOffer.use != nil && self.completionFlags.Load()&groupCompletionAck != 0 {
+		disposition := receiveAckSourceDispatched
+		offer := &self.receiveAckOffer
+		if offer.clockOffset != 0 && offer.disposition.Load()&receiveAckClockSecured == 0 {
+			// A retained reset-only prefix cannot supply the clock for a
+			// response-bearing suffix that the source later disposes.
+			for index := start; index < end; index++ {
+				if !terminalReceiveAckReset(self.packets[index].ipPath) {
+					disposition |= receiveAckClockSecured
+					break
+				}
+			}
+		}
+		offer.observeDisposition(disposition)
+	}
+	if offer := self.connectSynOffer; offer != nil && materialized {
+		// The group callback joins only errors. A later unwritten chunk
+		// cannot retract a SYN already taken by an earlier serializer.
+		for index := start; index < end; index++ {
+			if self.packets[index].ipPath.Syn {
+				offer.materialized.Store(true)
+				break
+			}
+		}
+	}
 	if self.completionFlags.Load()&groupCompletionTracked == 0 {
 		return
 	}
@@ -811,6 +864,14 @@ func (self *parsedPacketGroup) sendGroupDisposition(start, end int, materialized
 	defer update.stateLock.Unlock()
 	if materialized {
 		self.affinitySourceState |= affinitySourceMaterialized
+	} else if start == 0 && end == len(self.packets) && self.completionFlags.Load()&groupCompletionAdmitted != 0 {
+		// An admitted opening that never materialized has no remaining wake
+		// source. A raw refusal, newer owner or retained prefix keeps its custody.
+		request, opening := self.synRetry, update.synRetry
+		if request != nil && request.serial != 0 && request.openingSerial != 0 && opening != nil &&
+			opening.serial == request.serial && opening.openingSerial == request.openingSerial {
+			update.clearSynRetryWithLock()
+		}
 	}
 	owner := self.collapseOwner
 	if owner == nil {
@@ -860,6 +921,8 @@ func (self *parsedPacketGroup) sendAckResult(_ ByteCount, err error) {
 		self.affinitySourceState |= affinitySourceTerminal
 		if err != nil {
 			self.affinitySourceState |= affinitySourceFailed
+		} else if update.nativeAckReplayEvidence != nil {
+			self.recordNativeAckPeerDataWithLock(update)
 		}
 		self.settleAffinitySourceWithLock()
 		self.publishCollapseWithLock()
@@ -873,6 +936,32 @@ func (self *parsedPacketGroup) sendAckResult(_ ByteCount, err error) {
 		self.collapseAdmission.complete(err)
 	}
 	self.completionClient.observePacketGroupTransferCompletion(self, self.completionFlags.Load()&groupCompletionAck != 0, err)
+}
+
+// Only a materialized singleton proves the exact peer-acknowledged DATA
+// member in constant time. A nil group terminal alone proves neither.
+func (self *parsedPacketGroup) recordNativeAckPeerDataWithLock(update *multiClientChannelUpdate) {
+	owner := self.collapseOwner
+	const custody = groupCompletionAck | groupCompletionAdmitted | groupCompletionDequeued
+	if owner == nil || owner.materialized&1 == 0 || len(self.packets) != 1 ||
+		self.completionFlags.Load()&(custody|groupCompletionAbandoned) != custody ||
+		self.collapseAdmission.epoch != update.sequenceAdmissionEpoch ||
+		self.completionSelection == nil || self.completionSelection != update.client.loadSelection() ||
+		owner.sourceId == (Id{}) {
+		return
+	}
+	path := self.packets[0].ipPath
+	if !path.Ack || path.Syn || path.Fin || path.Rst || path.TcpPayloadByteCount == 0 {
+		return
+	}
+	proof := &update.nativeAckReplayEvidence.peerData
+	order := self.collapseOrder()
+	if proof.sourceId != owner.sourceId || proof.epoch != self.collapseAdmission.epoch || proof.order < order {
+		*proof = nativeAckPeerDataReceipt{
+			sourceId: owner.sourceId, epoch: self.collapseAdmission.epoch, order: order,
+			sequence: path.SequenceNumber, ack: path.AckSequenceNumber,
+		}
+	}
 }
 
 // This defer is installed only after the stalled fast path. The caller still
@@ -908,6 +997,9 @@ func (self *parsedPacketGroup) releaseCollapseMemory() {
 	update := self.collapseAdmission.update
 	update.stateLock.Lock()
 	self.collapseSource = nil
+	self.nativeAckRetry = nil
+	self.nativeAckRetrySelection = nil
+	self.nativeAckRetrySerial = 0
 	if self.completionFlags.Load()&groupCompletionLinked != 0 {
 		// No owner may read these roots after both ownership boundaries.
 		// Existing parsed scalar metadata is sufficient for later promotion.

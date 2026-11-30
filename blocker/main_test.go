@@ -321,8 +321,8 @@ func TestEmitDeterministicAndOpaque(t *testing.T) {
 	ranges6 := []ip6range{{netip.MustParseAddr("2001:db8::"), netip.MustParseAddr("2001:db8::ff")}}
 	results := []parsed{{f: feeds[0]}, {f: feeds[1]}}
 
-	out1 := emit("standard", pepper, keys, ranges, ranges6, results)
-	out2 := emit("standard", pepper, keys, ranges, ranges6, results)
+	out1 := emit("standard", 1764300000, pepper, keys, ranges, ranges6, results)
+	out2 := emit("standard", 1764300000, pepper, keys, ranges, ranges6, results)
 	if string(out1) != string(out2) {
 		t.Fatalf("emit is not deterministic")
 	}
@@ -370,12 +370,12 @@ func TestEmitInputProvenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	unavailable := feed{name: "a-unavailable", url: "https://feeds.example/a", credit: "unavailable credit"}
-	out1 := string(emit("standard", pepper, nil, nil, nil, []parsed{
+	out1 := string(emit("standard", 1764300000, pepper, nil, nil, nil, []parsed{
 		success,
 		skipped,
 		{f: unavailable, err: fmt.Errorf("volatile failure one")},
 	}))
-	out2 := string(emit("standard", pepper, nil, nil, nil, []parsed{
+	out2 := string(emit("standard", 1764300000, pepper, nil, nil, nil, []parsed{
 		success,
 		skipped,
 		{f: unavailable, err: fmt.Errorf("different volatile failure")},
@@ -456,12 +456,12 @@ func TestGeneratedHeaderMatchesHostRecordWidth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	emitted := string(emit("standard", pepper, []uint64{0x010203040506}, nil, nil, []parsed{{f: feeds[0], disposition: feedDispositionAcceptedBlock}}))
+	emitted := string(emit("standard", 1764300000, pepper, []uint64{0x010203040506}, nil, nil, []parsed{{f: feeds[0], disposition: feedDispositionAcceptedBlock}}))
 	generatedBytes, err := os.ReadFile(filepath.Join("..", "ip_blocker_block.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantHeader := fmt.Sprintf("blockerBlockedHostCount records of %d bytes each — the first %d bytes, big", hostRecordLen, hostRecordLen)
+	wantHeader := fmt.Sprintf("fingerprints retain the first %d bytes of SHA256", hostRecordLen)
 	for _, source := range []struct {
 		name string
 		text string
@@ -473,7 +473,7 @@ func TestGeneratedHeaderMatchesHostRecordWidth(t *testing.T) {
 			t.Errorf("%s has reviewed record-width header %d times, want 1", source.name, count)
 		}
 	}
-	const wantPayload = `const blockerBlockedHostData = "\x01\x02\x03\x04\x05\x06"`
+	const wantPayload = `const blockerBlockedHostData = "\x02\x03\x04\x05\x06"`
 	if !strings.Contains(emitted, wantPayload) {
 		t.Fatalf("fresh emission does not encode one exact %d-byte host record", hostRecordLen)
 	}
@@ -493,4 +493,30 @@ func TestResolverExclusions(t *testing.T) {
 		}
 	}
 	_ = names
+}
+
+// The subtraction keeps every well known public resolver, not only the
+// defaults: Google Public DNS and Quad9's filtering 9.9.9.9 left the defaults
+// (2026-11-08), but a device's os or browser still queries them, so a
+// regenerated table must never block them.
+// The other operators' second addresses are kept too, and both of DNS.SB's,
+// a default since 2026-11-09. These are the operators' published service
+// addresses, the subject of the test.
+func TestResolverExclusionsKeepWellKnownResolvers(t *testing.T) {
+	_, addrs := resolverExclusions()
+	subtracted := map[netip.Addr]bool{}
+	for _, addr := range addrs {
+		subtracted[addr] = true
+	}
+	for _, resolver := range []string{
+		"8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844",
+		"1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001",
+		"9.9.9.10", "2620:fe::10", "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9",
+		"185.222.222.222", "45.11.45.11", "2a09::", "2a11::",
+		"208.67.222.222", "208.67.220.220", "2620:119:35::35", "2620:119:53::53",
+	} {
+		if !subtracted[netip.MustParseAddr(resolver)] {
+			t.Errorf("well known resolver %s is not subtracted from the ip tables", resolver)
+		}
+	}
 }

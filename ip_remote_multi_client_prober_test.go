@@ -199,7 +199,7 @@ func TestProbeResolutionThroughChannel(t *testing.T) {
 
 	resultCh := make(chan probeResult, 1)
 	go func() {
-		resultCh <- parent.probeProviderPass(client)
+		resultCh <- parent.probeProviderPass(client, nil)
 	}()
 
 	// stage A: one A query per sampled hostname, udp/53, to the sampled
@@ -282,7 +282,7 @@ func TestProbeResolverDownFallsBackToLiterals(t *testing.T) {
 
 	resultCh := make(chan probeResult, 1)
 	go func() {
-		resultCh <- parent.probeProviderPass(client)
+		resultCh <- parent.probeProviderPass(client, nil)
 	}()
 
 	// the resolution stage registers its udp flows... and the test answers
@@ -1039,7 +1039,7 @@ func TestProbeResolutionThroughChannelByFamily(t *testing.T) {
 
 		resultCh := make(chan probeResult, 1)
 		go func() {
-			resultCh <- parent.probeProviderPass(client)
+			resultCh <- parent.probeProviderPass(client, nil)
 		}()
 
 		// stage A: one address query per sampled hostname, over the pass's
@@ -1146,7 +1146,7 @@ func TestProbeDualstackExitAlternatesFamilies(t *testing.T) {
 	firstVersion := probeIpVersionForFamily(seed, IpFamilyDualstack)
 	resultCh := make(chan probeResult, 1)
 	go func() {
-		resultCh <- parent.probeProviderPass(client)
+		resultCh <- parent.probeProviderPass(client, nil)
 	}()
 	dnsProbes := waitForProbeFlows(t, parent, IpProtocolUdp, 1)
 	for _, probe := range dnsProbes {
@@ -1182,7 +1182,7 @@ func TestProbeDualstackExitAlternatesFamilies(t *testing.T) {
 		t.Fatalf("consecutive dualstack passes both chose v%d", firstVersion)
 	}
 	go func() {
-		resultCh <- parent.probeProviderPass(client)
+		resultCh <- parent.probeProviderPass(client, nil)
 	}()
 	dnsProbes = waitForProbeFlows(t, parent, IpProtocolUdp, 1)
 	for _, probe := range dnsProbes {

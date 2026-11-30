@@ -17,13 +17,21 @@
 # does not. A streaming route (one whose request body the server reads at the
 # client's pace) is a route like any other here.
 #
-# The /competition/* routes are one exception. This api process serves
-# them, but they are a separate security domain with their own document,
-# sn/api/competition.yml, so bringyour.yml must NOT list them: a competition
-# path found there is drift. They are checked against that document instead,
-# looked up at <server>/../sn/api/competition.yml; when it is not reachable
-# that half of the check is skipped with a note rather than failed, so the
-# script still works in a checkout without the sn repo beside the server.
+# Two groups of routes are documented elsewhere, and bringyour.yml must NOT
+# list them: a path of theirs found there is drift. Each is checked against
+# its own document instead, looked up beside the server checkout; when that
+# document is not reachable its half of the check is skipped with a note
+# rather than failed, so the script still works in a checkout without the sn
+# repo beside the server.
+#
+#   - /competition/* is a separate security domain this api process serves:
+#     <server>/../sn/api/competition.yml.
+#   - /sn/ctf, /sn/ctf/* and /sn/openapi.yml are the operator's public SN
+#     routes: <server>/../sn/api/operator.yml, which the server serves at
+#     GET /sn/openapi.yml. That document also lists GET /sn/ledger/account,
+#     which bringyour.yml lists too; every operation it lists must be a
+#     registered route. The default check leaves it to the server's
+#     api/spec_conformance_test.go.
 #
 # The /gkm/* routes are another exception, the other way round: bringyour.yml
 # documents them, but server/cli/gkm serves them on its own host from sidecar's
@@ -100,7 +108,11 @@ fi
 # sidecar and sn sit beside the link. :a makes the path absolute and resolves
 # . and .. as written; :A would follow the link.
 competition_spec=${server_dir:a:h}/sn/api/competition.yml
+operator_spec=${server_dir:a:h}/sn/api/operator.yml
 gkm_routes=${server_dir:a:h}/sidecar/gkmservice/routes.go
+
+# the "METHOD /path" lines sn/api/operator.yml alone documents
+operator_owned='^[A-Z]+ /sn/(ctf(/.*)?|openapi[.]yml)$'
 if (( ! source_only )); then
     export URNETWORK_CONNECT_OPENAPI_SPEC="$spec"
     export URNETWORK_COMPETITION_OPENAPI_SPEC="$competition_spec"
@@ -194,7 +206,7 @@ off_paths() {
 # Their routes can use constants for path fragments. The API's
 # TestEveryRouteIsClassified holds the catalog to the assembled route table.
 route_files=()
-for f in $server_dir/api/api.go $server_dir/oauth/handlers.go; do
+for f in $server_dir/api/api.go $server_dir/api/oauth_routes.go $server_dir/oauth/handlers.go; do
     [[ -f $f ]] && route_files+=$f
 done
 
@@ -214,16 +226,18 @@ spec_paths $spec > $work/spec.all
 other_host_paths $spec > $work/paths.other
 # a first file awk reads must not be empty, so it holds a line no path matches
 print -- '-' >> $work/paths.other
-grep -v -e ' /competition/' -e ' /gkm/' $work/spec.all | off_paths $work/paths.other - > $work/spec
+grep -v -e ' /competition/' -e ' /gkm/' $work/spec.all | grep -Ev "$operator_owned" | off_paths $work/paths.other - > $work/spec
 grep ' /competition/' $work/spec.all > $work/spec.competition
+grep -E "$operator_owned" $work/spec.all > $work/spec.operator_listed
 grep -v ' /gkm/' $work/spec.all | on_paths $work/paths.other - > $work/spec.other
 planned_paths $spec > $work/planned
 
-# api's own routes, apart from the competition's, gkm's and those of a path
-# another host serves, which are drift there
-grep -v -e ' /competition/' -e ' /gkm/' $work/routes.all | off_paths $work/paths.other - > $work/routes
+# api's own routes, apart from the competition's, the operator's, gkm's and
+# those of a path another host serves, which are drift there
+grep -v -e ' /competition/' -e ' /gkm/' $work/routes.all | grep -Ev "$operator_owned" | off_paths $work/paths.other - > $work/routes
 grep -v -e ' /competition/' -e ' /gkm/' $work/routes.all | on_paths $work/paths.other - > $work/routes.other
 grep ' /competition/' $work/routes.all > $work/routes.competition
+grep -E "$operator_owned" $work/routes.all > $work/routes.operator
 
 drifted=0
 
@@ -250,6 +264,11 @@ registered_other=$(cat $work/routes.other)
 listed_competition=$(cat $work/spec.competition)
 [[ -n $listed_competition ]] && \
     report "in bringyour.yml but belongs in sn/api/competition.yml" "$listed_competition"
+
+# likewise the routes sn/api/operator.yml owns
+listed_operator=$(cat $work/spec.operator_listed)
+[[ -n $listed_operator ]] && \
+    report "in bringyour.yml but belongs in sn/api/operator.yml" "$listed_operator"
 
 # --- gkmservice's route table ----------------------------------------------
 grep ' /gkm/' $work/spec.all > $work/spec.gkm
@@ -305,10 +324,33 @@ else
     competition_summary="$competition_route_count competition routes NOT CHECKED (no $competition_spec)"
 fi
 
-if (( drifted == 0 )); then
-    print "ok: $route_count registered routes, $spec_count documented operations ($planned_count planned); $competition_summary; no drift"
+# --- sn/api/operator.yml ---------------------------------------------------
+operator_route_count=$(grep -c . $work/routes.operator)
+
+if [[ -f $operator_spec ]]; then
+    spec_paths $operator_spec > $work/spec.operator.all
+    grep -E "$operator_owned" $work/spec.operator.all > $work/spec.operator
+    operator_spec_count=$(grep -c . $work/spec.operator.all)
+
+    operator_missing=$(comm -23 $work/routes.operator $work/spec.operator)
+    # every operation the document lists, its own and the shared ledger
+    # route alike, is served
+    operator_extra=$(comm -13 $work/routes.all $work/spec.operator.all)
+
+    [[ -n $operator_missing ]] && \
+        report "registered but NOT in sn/api/operator.yml" "$operator_missing"
+    [[ -n $operator_extra ]] && \
+        report "in sn/api/operator.yml but NOT registered" "$operator_extra"
+
+    operator_summary="$operator_route_count operator routes, $operator_spec_count operations documented in sn/api/operator.yml"
 else
-    print -u2 "drift: $route_count registered routes, $spec_count documented operations ($planned_count planned); $competition_summary"
+    operator_summary="$operator_route_count operator routes NOT CHECKED (no $operator_spec)"
+fi
+
+if (( drifted == 0 )); then
+    print "ok: $route_count registered routes, $spec_count documented operations ($planned_count planned); $competition_summary; $operator_summary; no drift"
+else
+    print -u2 "drift: $route_count registered routes, $spec_count documented operations ($planned_count planned); $competition_summary; $operator_summary"
 fi
 
 exit $drifted

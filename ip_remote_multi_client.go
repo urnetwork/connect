@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"runtime/debug"
@@ -90,14 +90,28 @@ type DestinationStats struct {
 	// normalized; see location_match.go). Exact for fixed and restored
 	// destinations and for older servers.
 	LocationMatch LocationMatch
-	// IpFamily is the destination provider's proven address-family
-	// category from find-providers2. Legacy (empty) for fixed and restored
-	// destinations and for older servers; legacy carries v4 only.
+	// The destination provider's proven address-family category from
+	// find-providers2. Legacy (empty) for fixed and restored
+	// destinations and for older servers; legacy carries v4 only. In selector
+	// mode it is the provider's ip label (see addProviderDestinations), so
+	// every placement site reads the server's label through it.
 	IpFamily IpFamily
+	// The provider's labels from find-providers2 (server FP2-PROTOCOL.md
+	// §7.1): from the answer's `capabilities` when it echoed `select`, else
+	// from `ip_family` with dualproto. The zero value, for fixed and restored
+	// destinations and generators that predate the labels, carries udp. The
+	// ip label is mirrored into IpFamily; the protocol label decides udp.
+	Capabilities ProviderCapabilities
+	// 1 for a tcp provider the server gave a dualproto request as overflow;
+	// its Tier already carries the overflow offset. Diagnostics only.
+	OverflowStep int
 }
 
 type WindowType int
 
+// The find-providers2 rank mode of a normal window. The limited window has
+// none of its own: it asks with the performance profile's (see
+// limitedWindowRankMode), so its type reads "" here.
 func (self WindowType) RankMode() string {
 	switch self {
 	case WindowTypeQuality:
@@ -117,6 +131,12 @@ const (
 	WindowTypeAuto    WindowType = 0
 	WindowTypeQuality WindowType = 1
 	WindowTypeSpeed   WindowType = 2
+	// The limited window (server FP2-PROTOCOL.md §7.4): the tcp providers,
+	// asked for with ipv4 and tcp selectors. It is never a performance
+	// profile's window type. Its clients join the race of every flow they
+	// can carry (see coalesceOrderedClients), and it is sized from the normal
+	// windows (see limitedWindowSize).
+	WindowTypeLimited WindowType = 3
 )
 
 // for each `NewClientArgs`,
@@ -158,9 +178,19 @@ const (
 // provider from near-term discovery. Implementations own the retention policy;
 // the API generator uses a bounded oldest-evicted runtime history. Used by
 // RemoteUserNatMultiClient.RemoveProvider so a removed provider is not handed
-// straight back by the next discovery call.
+// straight back by the next discovery call, nor by a call already out, nor
+// through a window identity restored for it (PROXYDRAIN1.md §3.5), which the
+// API generator forgets.
 type MultiClientGeneratorExcluder interface {
 	ExcludeClientId(clientId Id)
+}
+
+// The companion of MultiClientGeneratorExcluder: whether the generator
+// excludes any hop of a destination now. The expansion refuses a candidate
+// listed before its provider was excluded (acceptDiscoveryDemandArgs). A
+// generator without it has its candidates evaluated as before.
+type multiClientGeneratorExclusions interface {
+	excludesDestination(destination MultiHopId) bool
 }
 
 // MultiClientGeneratorWithIpFamily is an optional generator capability:
@@ -193,13 +223,57 @@ type MultiClientGeneratorWithClientId interface {
 // `EncryptionModeRequired`, so a provider that cannot seal a session can never
 // carry its traffic; asking for modern providers keeps a provider without
 // evidence that it negotiates the session from being dialed and evaluated at
-// all. It narrows only the requests the generator makes: fixed `ClientId`
-// destinations and restored window identities bypass discovery and are not
-// filtered. The window clients' required gate still decides every send, and a
-// modern provider that fails to seal costs a failed dial, never plaintext. A
-// generator without the capability discovers as before.
+// all. Fixed `ClientId` destinations and restored window identities bypass
+// discovery, so the generator asks the platform to confirm them modern before
+// it returns them, and returns none it could not confirm. The window clients'
+// required gate still decides every send, and a modern provider that fails to
+// seal costs a failed dial, never plaintext. A generator without the
+// capability discovers as before.
 type MultiClientGeneratorWithPostQuantumEncryption interface {
 	SetPostQuantumEncryption(postQuantumEncryption bool)
+}
+
+// An optional generator capability: discover in find-providers2's selector
+// mode (server FP2-PROTOCOL.md §5, §7.4). Each request carries the asking
+// window's `select`, and the answer labels every provider
+// (`DestinationStats.Capabilities`, with the ip label in `IpFamily`). Each
+// call also reports whether the answer echoed `select`, which a server that
+// predates selector mode never does. A generator without the capability is
+// called as before; its destinations carry udp and their `ip_family`
+// category, and it gets no limited window clients.
+//
+// Like every discovery call, these narrow to modern providers while the
+// generator's post-quantum setting is on
+// (MultiClientGeneratorWithPostQuantumEncryption).
+type MultiClientGeneratorWithCapabilities interface {
+	NextDestinationsWithCapabilities(
+		count int,
+		excludeDestinations []MultiHopId,
+		rankMode string,
+		ipFamily IpFamilyFilter,
+		providerSelect FindProvidersSelect,
+	) (destinations map[MultiHopId]DestinationStats, selectorMode bool, err error)
+	// The cancellation-bounded form, for discovery demand reads.
+	NextDestinationsWithCapabilitiesContext(
+		ctx context.Context,
+		count int,
+		excludeDestinations []MultiHopId,
+		rankMode string,
+		ipFamily IpFamilyFilter,
+		providerSelect FindProvidersSelect,
+	) (destinations map[MultiHopId]DestinationStats, selectorMode bool, err error)
+	// One named provider, as MultiClientGeneratorWithClientId asks for it,
+	// answered with its labels.
+	NextDestinationsForClientIdWithCapabilities(
+		clientId Id,
+		excludeDestinations []MultiHopId,
+		rankMode string,
+		providerSelect FindProvidersSelect,
+	) (destinations map[MultiHopId]DestinationStats, selectorMode bool, err error)
+	// What the platform's latest answer to a request with `select` said:
+	// whether it echoed the selectors, and whether such an answer has come
+	// back yet.
+	SelectorMode() (selectorMode bool, known bool)
 }
 
 func DefaultMultiClientSettings() *MultiClientSettings {
@@ -214,6 +288,14 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// consider them open; traditional vpns hold nat state for 5-30 minutes
 		TcpSequenceIdleTimeout: 600 * time.Second,
 
+		// a window's ipv6 minimum from dualstack providers, dualproto
+		// providers before tcp ones, and the limited window for the tcp
+		// providers (server FP2-PROTOCOL.md D6.1); a host whose windows take
+		// every provider asks with ipv4 and any
+		NormalWindowSelectors: ProviderSelectors{
+			Ip:       ProviderIpCapabilityDualstack,
+			Protocol: ProviderProtocolCapabilityDualproto,
+		},
 		WindowSizes: map[WindowType]WindowSizeSettings{
 			// TODO increase `WindowSizeMinP2pOnly` when p2p is deployed
 			WindowTypeQuality: WindowSizeSettings{
@@ -245,7 +327,14 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 				KeepHealthiestCount:      0,
 			},
 		},
-		SendRetryTimeout: 2000 * time.Millisecond,
+		// the same size as the largest normal window (server
+		// FP2-PROTOCOL.md D8; owner, 2026-11-13: "I want the limited window
+		// to be the same size as the normal window"): 6 limited clients
+		// beside a desktop quality window of 6. The sdk passes 0.5 for its
+		// 32-MiB memory tier (iOS, hosted proxies) until the owner decides.
+		LimitedWindowSizeFraction: 1.0,
+		LimitedWindowSizeMax:      0,
+		SendRetryTimeout:          2000 * time.Millisecond,
 		// Fallback rescan for time-expiring filters; a newly published offer
 		// wakes the empty-window send immediately.
 		FormationPollTimeout:          200 * time.Millisecond,
@@ -320,6 +409,13 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		WindowErrorBackoffMax:     15 * time.Second,
 		WindowRateLimitBackoffMin: 5 * time.Second,
 		WindowRateLimitBackoffMax: 2 * time.Minute,
+		// a busy registration bound frees a slot within one registration's
+		// hold (0.05-0.12 s on Main, 2026-11-18): a window with no usable exit
+		// asks again after 250-500 ms, five times until it has an exit and
+		// at most five times a minute, before the rate-limit backoff
+		WindowRegistrationBusyRetry:         500 * time.Millisecond,
+		WindowRegistrationBusyRetryMaxCount: 5,
+		WindowRegistrationBusyRetryPeriod:   time.Minute,
 		// an unreachable fixed destination is re-dialed after 7.5-15s, then
 		// half as often per failure down to once per 2.5-5 minutes
 		FixedDestinationRetryMin: 15 * time.Second,
@@ -347,12 +443,33 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// on every resize pass, short enough that a provider coming online is
 		// picked up within a minute
 		IpFamilyStarvedRetryTimeout: 60 * time.Second,
+		// the udp swap of a window that asks for any protocol: a udp flow that
+		// found no exit keeps the window looking for one for five minutes,
+		// long enough to outlast a starved minute and a failed candidate or
+		// two, short enough that one failure does not hold the window to udp
+		// once nobody sends it; a platform with no dualproto provider is asked
+		// again after the ipv6 family's minute, and two failed candidates in
+		// a row starve it as they starve the ipv6 fill
+		UdpSwapDemandHold:          5 * time.Minute,
+		UdpSwapStarvedRetryTimeout: 60 * time.Second,
+		UdpSwapStarveAfterFailures: 2,
+		// the single-exit preference ranks a provider that carries udp with
+		// the best listed one only within the same server tier
+		SingleExitDualprotoTierBand: 0,
 		// long enough to cover an outage of a few minutes, counted from the
 		// loss, and short enough that a provider the window has not seen for
 		// longer is found again through discovery like any other
 		RecentExitMemoryTimeout: 5 * time.Minute,
+		// long enough that a pool whose few providers do not answer is not
+		// drawn again every round, short enough that a provider that was only
+		// briefly failing is back within minutes
+		EvaluationFailureCooloff: 5 * time.Minute,
 		// the egress-dial lines' cadence (controlDialLogInterval)
 		EvaluationFailureLogInterval: 5 * time.Second,
+		// a connect server restart's transport reconnect ends well inside it
+		WindowPlatformUnreachableHold: 30 * time.Second,
+		// the outcome watch's cap (outcomeWatchPollTimeout)
+		WindowPlatformUnreachablePollTimeout: 1 * time.Second,
 		// WindowMaxScale:              4.0,
 		// WindowExpandMaxOvershotScale: 2.0,
 		// WindowRevisitTimeout:      2 * time.Minute,
@@ -457,6 +574,10 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// outside any normal ack round trip so ordinary latency is not mistaken
 		// for a stall
 		SendStallTimeout: 3 * time.Second,
+		// a lossy but working return stream fills a hole within a few resend
+		// rounds; one still open after the send-stall bar is a stream that has
+		// stopped, not a slow one
+		ReceiveGapStallTimeout: 3 * time.Second,
 		// ask before convicting: a congested exit answers, a dead one does not.
 		// false is the convict-immediately A/B comparison point
 		BusyProbe: true,
@@ -623,6 +744,36 @@ type MultiClientSettings struct {
 	// Positive limits cap only default windows; explicit profiles and fixed
 	// destinations keep their caller-selected topology. Zero is unchanged.
 	WindowSizeLimit int
+	// The capabilities the normal windows ask find-providers2 for (server
+	// FP2-PROTOCOL.md §5.1, §6.3). Default dualstack and dualproto (D6.1),
+	// which apps keep: a window's ipv6 minimum from dualstack providers first,
+	// then dualproto providers, then tcp ones as overflow, with a limited
+	// window beside them for the tcp providers.
+	//
+	// ipv4 and any (owner, 2026-11-13, for the proxy service's hosted
+	// devices): no ipv6 need and every provider in one pool, ranked by the
+	// window's rank mode alone. Such a multi client builds no limited window,
+	// whatever LimitedWindowSizeFraction or SetLimitedWindowSizeFraction say:
+	// its normal windows hold the tcp providers themselves. A flow still races
+	// only the exits whose labels carry it, so udp never reaches a tcp exit,
+	// and a udp flow with none in its windows is answered as unroutable.
+	//
+	// An empty member reads as the default, and a protocol other than any as
+	// dualproto: tcp is the limited window's.
+	NormalWindowSelectors ProviderSelectors
+	// Sizes the limited window (server FP2-PROTOCOL.md §7.4, D8): its target
+	// is max(1, floor(fraction x S)), S the largest current target among the
+	// active normal windows, and its hard max is max(1, floor(fraction x the
+	// largest active normal hard max)), unbounded when that is. Default 1:
+	// the same size as the normal window. Non-positive or NaN: no limited
+	// window. A fixed destination and the user's Fixed IP never have one.
+	// RemoteUserNatMultiClient.SetLimitedWindowSizeFraction overrides it at
+	// runtime.
+	LimitedWindowSizeFraction float64
+	// Caps the limited window's target and hard max (D11.5: a mobile device
+	// whose memory gate fails holds one limited client). Non-positive: no cap
+	// beyond the fraction's. Default 0.
+	LimitedWindowSizeMax int
 	// StrictWindowSizeHardMax makes WindowSizeHardMax an admission ceiling as
 	// well as a resize target. When a flow-carrying warned client cannot yet be
 	// collapsed, a new identity is declined instead of temporarily growing the
@@ -1007,6 +1158,11 @@ type MultiClientSettings struct {
 	StatsWindowMaxEstimatedByteCountPerSecond ByteCount
 	// StatsWindowMaxEffectiveByteCountPerSecondScale float32
 	StatsWindowEntropy float32
+	// The random source of the race order's weighted shuffles: a window's
+	// offer (orderedClients) and the merged race field (mergeRaceField). nil,
+	// as every constructed settings value has it, draws from the package
+	// generator; a test pins the order with a scripted source.
+	raceOrderRandomForTest weightedRandomSource
 	// WindowExpandTimeout bounds candidate acquisition for one expansion pass.
 	// A candidate accepted inside this phase remains owned by the same pass
 	// through bounded client setup and its full PingTimeout. The pass retains
@@ -1039,6 +1195,23 @@ type MultiClientSettings struct {
 	// lockstep no matter how long the delay. Any success resets it.
 	WindowRateLimitBackoffMin time.Duration
 	WindowRateLimitBackoffMax time.Duration
+	// WindowRegistrationBusyRetry is the retry delay, jittered to [d/2, d), of
+	// a mint refused because an in-process registration bound was full
+	// (ClientRegistrationBusyError) while the window has no usable exit. Such a
+	// bound frees a slot within one registration's hold, so the rate-limit
+	// backoff above only delayed the window's first exit: on Main from
+	// 2026-11-14 one, two or three refusals cost a new hosted proxy's first
+	// CONNECT about 4, 11 or 27 s (server proxy/P90SPEED.md §3.3). A window
+	// takes at most WindowRegistrationBusyRetryMaxCount of these retries until
+	// it has a usable exit again, and at most that many in any
+	// WindowRegistrationBusyRetryPeriod; past either it takes the rate-limit
+	// backoff, which these retries never advance. Every other rate limit,
+	// such as the platform API's, always takes the backoff. Nonpositive
+	// WindowRegistrationBusyRetry or WindowRegistrationBusyRetryMaxCount
+	// retries every refusal on the backoff.
+	WindowRegistrationBusyRetry         time.Duration
+	WindowRegistrationBusyRetryMaxCount int
+	WindowRegistrationBusyRetryPeriod   time.Duration
 	// WindowErrorBackoffMax bounds the same jittered doubling for every other
 	// generator failure, from WindowEnumerateErrorTimeout: a deadline, an
 	// exhausted connection pool, a 503 or an auth refusal. The flat 1s retry
@@ -1086,6 +1259,34 @@ type MultiClientSettings struct {
 	// returned nothing (IPV6.md B2). Non-positive uses the default
 	// (DefaultMultiClientSettings).
 	IpFamilyStarvedRetryTimeout time.Duration
+	// How long a udp flow that no exit could carry keeps the first window it
+	// would use, when that window asks for any protocol
+	// (NormalWindowSelectors), looking for an exit that can, each such flow
+	// restarting it (ip_remote_multi_client_udp_swap.go). While it lasts and
+	// the window holds no exit labelled dualproto, the window probes for a
+	// dualproto provider and, at capacity, gives a flowless tcp-only exit's
+	// slot to it, as the ipv6 family swap does. The user's Fixed IP never
+	// swaps. Default 5 minutes. Non-positive: no udp swap. A window that asks
+	// for dualproto ignores it.
+	UdpSwapDemandHold time.Duration
+	// How long the udp swap waits before asking again once the platform
+	// offered no dualproto provider, or after UdpSwapStarveAfterFailures
+	// dualproto candidates in a row failed their evaluation. Default 60 s,
+	// as IpFamilyStarvedRetryTimeout. Non-positive uses the default.
+	UdpSwapStarvedRetryTimeout time.Duration
+	// How many dualproto candidates in a row may fail their evaluation while
+	// the udp swap is open before it starves (UdpSwapStarvedRetryTimeout), so
+	// a dud candidate cannot churn an exit per pass. Default 2, as the ipv6
+	// fill's. Non-positive starves after the first.
+	UdpSwapStarveAfterFailures int
+	// The tie band of the single-exit preference
+	// (ip_remote_multi_client_udp_swap.go): a window that asks for any
+	// protocol and is sized to one exit lists first a provider that carries
+	// udp when it ranks about as well as the best listed provider: no less
+	// qualified, found at the same or a nearer location level, and a server
+	// tier at most this many above the best's (a lower tier is better).
+	// Default 0, the same tier. Negative reads 0.
+	SingleExitDualprotoTierBand int
 	// RecentExitMemoryTimeout is how long, from the loss, a window remembers an
 	// exit it lost to an outage of ours, so the rounds that re-form the window
 	// ask the platform for that provider by client id ahead of discovery
@@ -1093,12 +1294,35 @@ type MultiClientSettings struct {
 	// Non-positive disables the memory: lost exits are replaced by discovery
 	// alone. The user's Fixed IP keeps its own re-dial and does not read this.
 	RecentExitMemoryTimeout time.Duration
+	// EvaluationFailureCooloff is how long a window leaves out of its
+	// discovery a provider whose candidate failed evaluation, or whose exit a
+	// verdict removed (ip_remote_multi_client_cooloff.go). Non-positive
+	// disables the cool-off: the next round may offer the same provider again.
+	EvaluationFailureCooloff time.Duration
 	// EvaluationFailureLogInterval is the per-line-shape emission floor for a
 	// window's unconditional evaluation-failure lines: client create, ping,
 	// budget and empty-enumerate failures. A hung window retries
 	// continuously, and one line per shape per interval keeps the signal
 	// without the flood. Non-positive logs every line.
 	EvaluationFailureLogInterval time.Duration
+	// How long a window's diagnosis must stay platform-unreachable before the
+	// window publishes it (ip_remote_multi_client_outcome.go
+	// publishStallStatus). Every app offers its "Can't reach URnetwork"
+	// prompt when the published diagnosis turns to it (sdk CantReachOnStall),
+	// so a platform transport that reconnects inside the hold must not turn
+	// it. 30s covers a reconnect after a connect server restart
+	// (PlatformTransportSettings ReconnectTimeout 5s plus up to 5s
+	// ReconnectJitter, then the dial and auth) with room for a second attempt
+	// during a rolling restart, and stays inside the 45s
+	// WindowOutcomeDeadline. Non-positive publishes the diagnosis as soon as
+	// it turns.
+	WindowPlatformUnreachableHold time.Duration
+	// How often a window re-reads a platform-unreachable diagnosis, held or
+	// published, so a transport that came back ends the episode within it
+	// and a held turn lands when the hold ends. Non-positive turns the
+	// re-read off: the diagnosis is read again only when the window publishes
+	// for its own reasons (a failure, an install).
+	WindowPlatformUnreachablePollTimeout time.Duration
 	// WindowMaxScale              float64
 	// WindowExpandMaxOvershotScale float64
 	// WindowRevisitTimeout      time.Duration
@@ -1217,7 +1441,19 @@ type MultiClientSettings struct {
 	// the window. A client in that state looks busy rather than broken, so
 	// without this it survives until AckTimeout (30s) while every flow pinned to
 	// it is frozen. 0 disables the check. See `sendStalled`.
+	//
+	// The same bar keeps new flows and affinity donation off an exit whose
+	// outstanding sends have made no ack progress (a busy-probe answer is not
+	// progress), in a warm window, until an ack arrives; see
+	// ip_remote_multi_client_exit_stall.go.
 	SendStallTimeout time.Duration
+	// ReceiveGapStallTimeout is how long a hole in an exit's return stream may
+	// stay open before new flows and affinity donation avoid the exit, in a
+	// warm window, until the hole fills; a restart does not restore such an
+	// exit either (ip_remote_multi_client_exit_stall.go). Every item behind a
+	// hole waits for it, so the exit's whole return stream is frozen. Removal
+	// stays with the receive sequence's GapTimeout. 0 disables the hold.
+	ReceiveGapStallTimeout time.Duration
 
 	// BusyProbe interposes an active liveness probe between the send-stall bar
 	// tripping and the conviction it used to execute immediately. Concept
@@ -1634,13 +1870,11 @@ type WindowSizeSettings struct {
 	WindowSizeMin int
 	// the minimumum number of items in the windows that must be connected via p2p only
 	WindowSizeMinP2pOnly int
-	// WindowSizeMinIpv6Capable is the SOFT minimum of v6-capable exits
-	// (dualstack or v6-only) an auto-sized window tries to hold (IPV6.md
-	// B1). Like WindowSizeMinP2pOnly it raises the resize target by its
-	// shortfall and steers admission, but it never changes the hard minimum,
-	// so a window with no v6-capable provider in reach still reads as
-	// connected. Fixed-size, fixed-profile and fixed-destination windows
-	// ignore it.
+	// Soft minimum of v6-capable exits. Discovery, admission and refill share
+	// this target, floored at one for auto quality and the active fixed-profile
+	// window. Auto sizing may grow within its caps; a full fixed-size window
+	// swaps a suitable IPv4 exit after discovering supply. It never changes
+	// the hard connected minimum. Fixed destinations are exempt.
 	WindowSizeMinIpv6Capable int
 	// inclusive
 	WindowSizeMax     int
@@ -1720,7 +1954,8 @@ type PerformanceProfile struct {
 	AllowDirect bool
 	// enable the per-peer e2e encryption sessions (post-quantum key
 	// exchange) on the window clients. Required when set: a provider that
-	// cannot seal the session is skipped, never used in plaintext at this
+	// cannot seal the session, with a post-quantum group in both directions,
+	// is skipped, never used in plaintext or under a classical key at this
 	// layer. Unset, the shipping default, the window clients keep
 	// DefaultEncryptionSettings and open no session at all.
 	PostQuantumEncryption bool
@@ -1738,6 +1973,14 @@ func (self *PerformanceProfile) FixedWindow() (windowType WindowType, windowSize
 }
 
 func (self *PerformanceProfile) Validate() error {
+	// the limited window is sized from the normal windows and carries only
+	// the flows its labels allow, so it can never be the window a profile
+	// routes every flow to
+	switch self.WindowType {
+	case WindowTypeAuto, WindowTypeQuality, WindowTypeSpeed:
+	default:
+		return fmt.Errorf("Window type %d is not a performance profile window type", self.WindowType)
+	}
 	err := self.WindowSize.Validate()
 	if err != nil {
 		return err
@@ -1791,6 +2034,11 @@ type tcpControlObservation struct {
 	valid              bool
 	syn                bool
 	windowScaleEnabled bool
+	// TCP ownership may complete ahead of a return gap without exit-health credit.
+	aheadOfGap bool
+	// The returned frame came from this channel's selected peer.
+	selectedSource       bool
+	reliableReceiveToken *byte
 }
 
 type pendingIngressTcpControl struct {
@@ -1803,16 +2051,18 @@ func tcpControlFromIpPath(ipPath *IpPath) tcpControlObservation {
 		return tcpControlObservation{}
 	}
 	return tcpControlObservation{
-		sequenceNumber:     ipPath.SequenceNumber,
-		ackSequenceNumber:  ipPath.AckSequenceNumber,
-		payloadByteCount:   uint32(max(0, ipPath.TcpPayloadByteCount)),
-		windowSize:         ipPath.TcpWindowSize,
-		ack:                ipPath.Ack,
-		fin:                ipPath.Fin,
-		rst:                ipPath.Rst,
-		valid:              true,
-		syn:                ipPath.Syn,
-		windowScaleEnabled: ipPath.TcpWindowScaleEnabled,
+		sequenceNumber:       ipPath.SequenceNumber,
+		ackSequenceNumber:    ipPath.AckSequenceNumber,
+		payloadByteCount:     uint32(max(0, ipPath.TcpPayloadByteCount)),
+		windowSize:           ipPath.TcpWindowSize,
+		ack:                  ipPath.Ack,
+		fin:                  ipPath.Fin,
+		rst:                  ipPath.Rst,
+		valid:                true,
+		syn:                  ipPath.Syn,
+		windowScaleEnabled:   ipPath.TcpWindowScaleEnabled,
+		aheadOfGap:           ipPath.receiveAheadOfGap,
+		reliableReceiveToken: ipPath.receiveReliableToken,
 	}
 }
 
@@ -1825,6 +2075,14 @@ type RemoteUserNatMultiClient struct {
 	// ipv6NoRouteCount counts v6 flows answered with no-route because no
 	// v6-capable exit existed (IPV6.md B6); see replyIpv6NoRoute.
 	ipv6NoRouteCount atomic.Uint64
+	// Counts udp flows answered with port unreachable because no window held
+	// an exit labelled to carry them (server FP2-PROTOCOL.md §7.7); see
+	// replyUdpNoRoute.
+	udpNoRouteCount atomic.Uint64
+	// The limited window's size fraction in force, as math.Float64bits:
+	// MultiClientSettings.LimitedWindowSizeFraction until
+	// SetLimitedWindowSizeFraction overrides it.
+	limitedWindowSizeFractionBits atomic.Uint64
 
 	// receivePacketCallback delivers to the app through an atomic holder so
 	// the owner can be swapped or retired at runtime: later deliveries
@@ -1850,6 +2108,9 @@ type RemoteUserNatMultiClient struct {
 	// Packets refused because their exact tuple could take no flow generation,
 	// counted in packets at the caller's final offer (recordFlowGenerationDrop).
 	flowGenerationDropCount atomic.Uint64
+	// Native ready-only offers can refuse unavailable routes or admission
+	// without a policy block, duplicate, or terminal transport error.
+	nativeAdmissionRefusalCount atomic.Uint64
 	// Best-effort removal-generated packets are delivered by one isolated
 	// worker. A permanently blocked downstream therefore cannot wedge the
 	// maintenance paths; the fixed queue caps retained packets and memory.
@@ -1871,6 +2132,9 @@ type RemoteUserNatMultiClient struct {
 	// Pending SYN retries use the existing parent worker and intrusive owners.
 	synRetryHead *tcpSynRetry
 	synRetryTail *tcpSynRetry
+	// One unsent window-reopen owner per existing flow, dispatched by this reaper.
+	nativeAckRetryHead, nativeAckRetryTail *tcpNativeAckRetry
+	nativeAckRetryCount                    int
 	// Paid cache index and coalesced publication work; parent-lock guarded.
 	synPublicationOwnerHead, synPublicationOwnerTail       *tcpSynRetry
 	synPublicationOwnerCount                               int
@@ -1935,7 +2199,19 @@ type RemoteUserNatMultiClient struct {
 	flowUpdates      map[*multiClientChannelUpdate]bool
 	affinityIp4Paths map[Ip4Path]map[Ip4Path]time.Time
 	affinityIp6Paths map[Ip6Path]map[Ip6Path]time.Time
-	clientUpdates    map[*multiClientChannel]map[*multiClientChannelUpdate]bool
+	// The affinity index entries that no longer name their tuple's current
+	// generation, by group: the entry's writer was replaced or removed, so the
+	// generation the donor scan resolves it to may be newer than the entry
+	// (setIp4PathUpdateWithLock). Always a subset of the group's entries; nil
+	// until an entry goes stale.
+	staleAffinityIp4Paths map[Ip4Path]map[Ip4Path]bool
+	staleAffinityIp6Paths map[Ip6Path]map[Ip6Path]bool
+	// Each group's entry writes in join time order, for the donor scan
+	// (ip_remote_multi_client_affinity_join_log.go). Written with the entries;
+	// nil until an entry is written.
+	affinityIp4JoinLogs map[Ip4Path]*affinityJoinLog[Ip4Path]
+	affinityIp6JoinLogs map[Ip6Path]*affinityJoinLog[Ip6Path]
+	clientUpdates       map[*multiClientChannel]map[*multiClientChannelUpdate]bool
 	// At most one live source-offer reservation per exact incumbent tuple.
 	// The synchronous sender owns its finite deadline and always joins it.
 	affinityTransitions map[*multiClientChannelUpdate]*multiClientAffinityTransition
@@ -2180,6 +2456,9 @@ type RemoteUserNatMultiClient struct {
 type MultiClientMemorySnapshot struct {
 	QualityClientCount int
 	SpeedClientCount   int
+	// the limited window's clients (server FP2-PROTOCOL.md §7.10); their
+	// transfer counters are aggregated below with the other windows'
+	LimitedClientCount int
 	FlowCount          int
 
 	// Aggregate existing per-Client Transfer counters without installing a
@@ -2304,6 +2583,11 @@ func (self *RemoteUserNatMultiClient) MemorySnapshot() MultiClientMemorySnapshot
 		&snapshot,
 		self.windows[WindowTypeSpeed],
 		&snapshot.SpeedClientCount,
+	)
+	addMultiClientTransferMemorySnapshot(
+		&snapshot,
+		self.windows[WindowTypeLimited],
+		&snapshot.LimitedClientCount,
 	)
 	self.stateLock.Lock()
 	snapshot.FlowCount = len(self.flowUpdates)
@@ -2968,6 +3252,8 @@ func NewRemoteUserNatMultiClient(
 	}
 	// every count recorded through the counters wakes a parked event epoch
 	multiClient.packetStatsCounters.changed = multiClient.eventEpochChange
+	// before any window reads it through the limited window's sizing
+	multiClient.limitedWindowSizeFractionBits.Store(math.Float64bits(settings.LimitedWindowSizeFraction))
 	if settings.IpAssocSettings != nil {
 		cache := multiClient.blockActionCache
 		afterShed := cache.clear
@@ -3077,16 +3363,78 @@ func NewRemoteUserNatMultiClient(
 		)
 		multiClient.windows[WindowTypeSpeed].clientMigrateFunc = multiClient.migrateClientFlows
 		multiClient.windows[WindowTypeSpeed].userSentSinceFunc = multiClient.userSentSince
+
+		// the limited window (server FP2-PROTOCOL.md §7.4). A fixed
+		// destination has none: the fixed exit carries every flow. Nor do
+		// normal windows that ask for any protocol: they hold the tcp
+		// providers themselves (MultiClientSettings.NormalWindowSelectors)
+		if settings.NormalWindowSelectors.normalize().Protocol != ProviderProtocolCapabilityAny {
+			multiClient.windows[WindowTypeLimited] = newMultiClientWindow(
+				cancelCtx,
+				cancel,
+				generator,
+				multiClient.clientReceivePacket,
+				multiClient.clientReceivePackets,
+				provideMode == protocol.ProvideMode_Network,
+				multiClient.clientDialFailureSignal,
+				multiClient.securityPolicy,
+				multiClient.removeClient,
+				multiClient.retireSynPublicationClientMetadata,
+				WindowTypeLimited,
+				effectivePerformanceProfile,
+				settings,
+				multiClient.reliabilitySettings,
+				multiClient.uplinkGate,
+				multiClient.uplinkLastIngress,
+				multiClient.reliabilityMetricsRef,
+				multiClient.clientFlowCount,
+				multiClient.providerQualified,
+				multiClient.receivingChannelCount,
+				multiClient.recordProbePass,
+				multiClient.providerPolicyPreference,
+				multiClient.publishTransportDelayStats,
+				multiClient.clientAdded,
+			)
+			multiClient.windows[WindowTypeLimited].clientMigrateFunc = multiClient.migrateClientFlows
+			multiClient.windows[WindowTypeLimited].userSentSinceFunc = multiClient.userSentSince
+		}
 	}
 	// else only keep the quality window for fixed destination
 
+	// The windows are running, and the map is complete and immutable from
+	// here. The hooks are published atomically for the same reason: a window
+	// reads them only after the store, never the map while it was built. The
+	// limited window is woken once for any target a normal window published
+	// before.
+	if limitedWindow := multiClient.windows[WindowTypeLimited]; limitedWindow != nil {
+		limitedHooks := &limitedWindowHooks{
+			sizing: multiClient.limitedWindowSizing,
+			wake: func() {
+				limitedWindow.resizeMonitor.NotifyAll()
+			},
+		}
+		for _, window := range multiClient.windows {
+			window.limitedHooks.Store(limitedHooks)
+		}
+		limitedWindow.resizeMonitor.NotifyAll()
+	}
+
 	multiClient.localUserNatUnsub = localUserNat.AddReceivePacketCallback(multiClient.localReceivePacket)
 
+	// the apps' status reads the normal windows: the limited window adds its
+	// address-family and udp availability only, never its size, readiness,
+	// failure or providers (FP2-PROTOCOL.md §7.8: Connected stays on the
+	// normal windows)
 	monitors := []MultiClientMonitor{}
-	for _, window := range multiClient.windows {
-		monitors = append(monitors, window.monitor)
+	availabilityMonitors := []MultiClientMonitor{}
+	for windowType, window := range multiClient.windows {
+		if windowType == WindowTypeLimited {
+			availabilityMonitors = append(availabilityMonitors, window.monitor)
+		} else {
+			monitors = append(monitors, window.monitor)
+		}
 	}
-	multiClient.monitor = NewMergedMultiClientMonitor(monitors)
+	multiClient.monitor = newMergedMultiClientMonitorWithAvailability(monitors, availabilityMonitors)
 
 	// the session banner (P3): one default-level line naming the build and the
 	// complete effective reliability configuration, emitted before any other
@@ -3385,10 +3733,37 @@ func performanceProfilesEqual(a *PerformanceProfile, b *PerformanceProfile) bool
 	return a.WindowSize == b.WindowSize
 }
 
-// Installs the profile on every window and resets the windows. A profile that
-// does not validate is refused with its error and the previous profile stays in
-// force: the window size comes from the caller, and a bad one must never panic
-// the connection or reach the windows.
+// Whether the window clients installed under the previous profile cannot carry
+// the next one. A client keeps what it was built with (newMultiClientChannel):
+// fail-closed sessions only when post-quantum encryption was on, and direct
+// streams when direct mode was on. A post-quantum toggle, either way,
+// regenerates every window so all of them select under the current setting
+// (owner decision D12.3, server FP2-PROTOCOL.md §12.5); turning direct mode off
+// must end every direct stream now, since a direct stream shows the provider
+// the user's own address. Any other change -- the window type, the window size
+// and Fixed IP, or direct mode turned on -- the installed clients carry as they
+// are: each window takes the new profile and its resize pass grows or drains
+// it to the new target, so exits that work keep their flows. On 2026-11-13 two
+// profile changes on an iOS tunnel retired all 17 working exits and reset 400
+// flows at once.
+func performanceProfileRetiresClients(previous *PerformanceProfile, next *PerformanceProfile) bool {
+	allowDirect := func(profile *PerformanceProfile) bool {
+		return profile != nil && profile.AllowDirect
+	}
+	postQuantumEncryption := func(profile *PerformanceProfile) bool {
+		return profile != nil && profile.PostQuantumEncryption
+	}
+	return postQuantumEncryption(previous) != postQuantumEncryption(next) ||
+		(allowDirect(previous) && !allowDirect(next))
+}
+
+// Installs the profile on every window. A window retires what it formed under
+// the previous profile, its clients, candidates and listings, only when its
+// clients cannot carry the new one (performanceProfileRetiresClients,
+// multiClientWindow.SetPerformanceProfile). A profile that does not validate is
+// refused with its error and the previous profile stays in force: the window
+// size comes from the caller, and a bad one must never panic the connection or
+// reach the windows.
 func (self *RemoteUserNatMultiClient) SetPerformanceProfile(performanceProfile *PerformanceProfile) error {
 	performanceProfile = self.overrideAllowDirect(performanceProfile)
 	if performanceProfile != nil {
@@ -3398,9 +3773,8 @@ func (self *RemoteUserNatMultiClient) SetPerformanceProfile(performanceProfile *
 		}
 	}
 
-	// an equivalent profile is a no-op: shuffle() below retires every window
-	// client, and presentation code commonly re-applies an equal profile on
-	// resume -- that must not tear the window down
+	// an equivalent profile is a no-op: presentation code commonly re-applies
+	// an equal profile on resume, and that must not touch the windows
 	if performanceProfilesEqual(self.config.Load().performanceProfile, performanceProfile) {
 		return nil
 	}
@@ -3419,12 +3793,17 @@ func (self *RemoteUserNatMultiClient) SetPerformanceProfile(performanceProfile *
 			blocker:             prev.blocker,
 		})
 	}()
-	// before the reset windows discover again
+	// before the windows discover again: a window lists under its new profile
+	// generation only after this, so such a listing always carries the
+	// generator's new requirement
 	self.syncGeneratorPostQuantumEncryption()
-	for _, window := range self.windows {
-		window.SetPerformanceProfile(performanceProfile)
-		// reset the window
-		window.shuffle()
+	// the normal windows first, so the limited window, which sizes itself
+	// from their next passes (limitedWindowSizing), never reads a sizing of
+	// the old profile under the new one
+	for _, windowType := range []WindowType{WindowTypeQuality, WindowTypeSpeed, WindowTypeLimited} {
+		if window := self.windows[windowType]; window != nil {
+			window.SetPerformanceProfile(performanceProfile)
+		}
 	}
 	return nil
 }
@@ -3546,10 +3925,11 @@ func (self *RemoteUserNatMultiClient) LocalSecurityBypass() bool {
 	return self.config.Load().localSecurityBypass
 }
 
-// ordered by choice descending
+// ordered by choice descending. The limited window is never listed: its
+// clients join each listed window's race field (see coalesceOrderedClients).
 func (self *RemoteUserNatMultiClient) selectWindowTypes(sendPacket *parsedPacket, appId string) []WindowType {
-	// - web traffic is routed to quality providers
-	// - all other traffic is routed to speed providers
+	// - web traffic and udp are routed to quality providers first
+	// - all other traffic is routed to speed providers first
 
 	if _, fixed := self.generator.FixedDestinationSize(); fixed {
 		return []WindowType{WindowTypeQuality}
@@ -3561,12 +3941,16 @@ func (self *RemoteUserNatMultiClient) selectWindowTypes(sendPacket *parsedPacket
 		// HTTPS remains quality-first even with no classifier. A classifier can
 		// additionally identify streaming carried on another port (or by a
 		// streaming app), which needs the same low-stall quality window rather
-		// than the bulk-oriented speed window.
+		// than the bulk-oriented speed window. Udp of any port goes to quality
+		// first, then to speed's exits labelled to carry it (server
+		// FP2-PROTOCOL.md D11.4): placement only ever offers a udp flow the
+		// exits whose labels carry udp, so speed is no risk to it.
 		flowClass := ClassUnknown
 		if p := self.flowClassifier.Load(); p != nil {
 			flowClass = classifyOrUnknown(*p, sendPacket.ipPath, appId).Class
 		}
-		if sendPacket.ipPath.DestinationPort == 443 || flowClass == ClassStreaming {
+		if sendPacket.ipPath.DestinationPort == 443 || flowClass == ClassStreaming ||
+			sendPacket.ipPath.Protocol == IpProtocolUdp {
 			return []WindowType{WindowTypeQuality, WindowTypeSpeed}
 		}
 		return []WindowType{WindowTypeSpeed, WindowTypeQuality}
@@ -3584,6 +3968,7 @@ type ReliabilitySettings struct {
 	QuicRebindOnExitLoss     bool
 	TcpCollapseMaxHold       time.Duration
 	SendStallTimeout         time.Duration
+	ReceiveGapStallTimeout   time.Duration
 	ClusterAffinityFallback  bool
 	ServerNameAffinityBridge bool
 	SequenceIdleTimeout      time.Duration
@@ -3673,6 +4058,7 @@ func ReliabilitySettingsFrom(settings *MultiClientSettings) *ReliabilitySettings
 		QuicRebindOnExitLoss:       settings.QuicRebindOnExitLoss,
 		TcpCollapseMaxHold:         settings.TcpCollapseMaxHold,
 		SendStallTimeout:           settings.SendStallTimeout,
+		ReceiveGapStallTimeout:     settings.ReceiveGapStallTimeout,
 		ClusterAffinityFallback:    settings.ClusterAffinityFallback,
 		ServerNameAffinityBridge:   settings.ServerNameAffinityBridge,
 		SequenceIdleTimeout:        settings.SequenceIdleTimeout,
@@ -3787,6 +4173,212 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 	}
 	self.affinityIp4Paths = ip4
 	self.affinityIp6Paths = ip6
+	// every rebuilt entry names its tuple's current generation
+	self.staleAffinityIp4Paths = nil
+	self.staleAffinityIp6Paths = nil
+	self.affinityIp4JoinLogs = affinityJoinLogsOf(ip4)
+	self.affinityIp6JoinLogs = affinityJoinLogsOf(ip6)
+}
+
+// The one writer of a tuple's current generation (ip4PathUpdates). Replacing a
+// generation marks every affinity index entry it wrote as stale: the donor
+// scan resolves an entry to the tuple's current generation, which may now be
+// newer than the entry, so a stale entry is always read in full
+// (inheritAffinityGroupClient4WithLock). An entry is unmarked only when the
+// tuple's current generation writes it (joinAffinityIp4WithLock). A generation
+// writes entries only in the groups it records in its affinityIp4Paths.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) setIp4PathUpdateWithLock(path Ip4Path, update *multiClientChannelUpdate) {
+	if previous := self.ip4PathUpdates[path]; previous != nil && previous != update {
+		self.markStaleAffinityIp4WithLock(path, previous)
+	}
+	self.ip4PathUpdates[path] = update
+}
+
+// The one remover of a tuple's current generation; see setIp4PathUpdateWithLock.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) deleteIp4PathUpdateWithLock(path Ip4Path) {
+	if previous := self.ip4PathUpdates[path]; previous != nil {
+		self.markStaleAffinityIp4WithLock(path, previous)
+	}
+	delete(self.ip4PathUpdates, path)
+}
+
+// called with stateLock
+func (self *RemoteUserNatMultiClient) markStaleAffinityIp4WithLock(path Ip4Path, previous *multiClientChannelUpdate) {
+	for group := range previous.affinityIp4Paths {
+		if _, ok := self.affinityIp4Paths[group][path]; !ok {
+			continue
+		}
+		if self.staleAffinityIp4Paths == nil {
+			self.staleAffinityIp4Paths = map[Ip4Path]map[Ip4Path]bool{}
+		}
+		stalePaths := self.staleAffinityIp4Paths[group]
+		if stalePaths == nil {
+			stalePaths = map[Ip4Path]bool{}
+			self.staleAffinityIp4Paths[group] = stalePaths
+		}
+		stalePaths[path] = true
+	}
+}
+
+// An index entry written by the tuple's current generation, and its record in
+// the group's join log.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) joinAffinityIp4WithLock(group Ip4Path, path Ip4Path, joinTime time.Time) {
+	if self.affinityIp4Paths == nil {
+		self.affinityIp4Paths = map[Ip4Path]map[Ip4Path]time.Time{}
+	}
+	paths := self.affinityIp4Paths[group]
+	if paths == nil {
+		paths = map[Ip4Path]time.Time{}
+		self.affinityIp4Paths[group] = paths
+	}
+	_, joined := paths[path]
+	paths[path] = joinTime
+	self.unmarkStaleAffinityIp4WithLock(group, path)
+	if self.affinityIp4JoinLogs == nil {
+		self.affinityIp4JoinLogs = map[Ip4Path]*affinityJoinLog[Ip4Path]{}
+	}
+	joinLog := self.affinityIp4JoinLogs[group]
+	if joinLog == nil {
+		joinLog = &affinityJoinLog[Ip4Path]{}
+		self.affinityIp4JoinLogs[group] = joinLog
+	}
+	joinLog.record(path, joinTime, !joined, self.reliabilitySettings().AffinityMaxTime)
+}
+
+// Removes an index entry, and the group with its join log once it is empty.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) leaveAffinityIp4WithLock(group Ip4Path, path Ip4Path) {
+	paths, ok := self.affinityIp4Paths[group]
+	if !ok {
+		return
+	}
+	if _, joined := paths[path]; joined {
+		delete(paths, path)
+		if joinLog := self.affinityIp4JoinLogs[group]; joinLog != nil {
+			joinLog.entryCount -= 1
+		}
+	}
+	if len(paths) == 0 {
+		delete(self.affinityIp4Paths, group)
+		delete(self.affinityIp4JoinLogs, group)
+	}
+	self.unmarkStaleAffinityIp4WithLock(group, path)
+}
+
+// called with stateLock
+func (self *RemoteUserNatMultiClient) unmarkStaleAffinityIp4WithLock(group Ip4Path, path Ip4Path) {
+	stalePaths, ok := self.staleAffinityIp4Paths[group]
+	if !ok {
+		return
+	}
+	delete(stalePaths, path)
+	if len(stalePaths) == 0 {
+		delete(self.staleAffinityIp4Paths, group)
+	}
+}
+
+// The v6 twin of setIp4PathUpdateWithLock.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) setIp6PathUpdateWithLock(path Ip6Path, update *multiClientChannelUpdate) {
+	if previous := self.ip6PathUpdates[path]; previous != nil && previous != update {
+		self.markStaleAffinityIp6WithLock(path, previous)
+	}
+	self.ip6PathUpdates[path] = update
+}
+
+// The v6 twin of deleteIp4PathUpdateWithLock.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) deleteIp6PathUpdateWithLock(path Ip6Path) {
+	if previous := self.ip6PathUpdates[path]; previous != nil {
+		self.markStaleAffinityIp6WithLock(path, previous)
+	}
+	delete(self.ip6PathUpdates, path)
+}
+
+// called with stateLock
+func (self *RemoteUserNatMultiClient) markStaleAffinityIp6WithLock(path Ip6Path, previous *multiClientChannelUpdate) {
+	for group := range previous.affinityIp6Paths {
+		if _, ok := self.affinityIp6Paths[group][path]; !ok {
+			continue
+		}
+		if self.staleAffinityIp6Paths == nil {
+			self.staleAffinityIp6Paths = map[Ip6Path]map[Ip6Path]bool{}
+		}
+		stalePaths := self.staleAffinityIp6Paths[group]
+		if stalePaths == nil {
+			stalePaths = map[Ip6Path]bool{}
+			self.staleAffinityIp6Paths[group] = stalePaths
+		}
+		stalePaths[path] = true
+	}
+}
+
+// The v6 twin of joinAffinityIp4WithLock.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) joinAffinityIp6WithLock(group Ip6Path, path Ip6Path, joinTime time.Time) {
+	if self.affinityIp6Paths == nil {
+		self.affinityIp6Paths = map[Ip6Path]map[Ip6Path]time.Time{}
+	}
+	paths := self.affinityIp6Paths[group]
+	if paths == nil {
+		paths = map[Ip6Path]time.Time{}
+		self.affinityIp6Paths[group] = paths
+	}
+	_, joined := paths[path]
+	paths[path] = joinTime
+	self.unmarkStaleAffinityIp6WithLock(group, path)
+	if self.affinityIp6JoinLogs == nil {
+		self.affinityIp6JoinLogs = map[Ip6Path]*affinityJoinLog[Ip6Path]{}
+	}
+	joinLog := self.affinityIp6JoinLogs[group]
+	if joinLog == nil {
+		joinLog = &affinityJoinLog[Ip6Path]{}
+		self.affinityIp6JoinLogs[group] = joinLog
+	}
+	joinLog.record(path, joinTime, !joined, self.reliabilitySettings().AffinityMaxTime)
+}
+
+// The v6 twin of leaveAffinityIp4WithLock.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) leaveAffinityIp6WithLock(group Ip6Path, path Ip6Path) {
+	paths, ok := self.affinityIp6Paths[group]
+	if !ok {
+		return
+	}
+	if _, joined := paths[path]; joined {
+		delete(paths, path)
+		if joinLog := self.affinityIp6JoinLogs[group]; joinLog != nil {
+			joinLog.entryCount -= 1
+		}
+	}
+	if len(paths) == 0 {
+		delete(self.affinityIp6Paths, group)
+		delete(self.affinityIp6JoinLogs, group)
+	}
+	self.unmarkStaleAffinityIp6WithLock(group, path)
+}
+
+// called with stateLock
+func (self *RemoteUserNatMultiClient) unmarkStaleAffinityIp6WithLock(group Ip6Path, path Ip6Path) {
+	stalePaths, ok := self.staleAffinityIp6Paths[group]
+	if !ok {
+		return
+	}
+	delete(stalePaths, path)
+	if len(stalePaths) == 0 {
+		delete(self.staleAffinityIp6Paths, group)
+	}
 }
 
 // scoredPlacementEnabled is the single gate the placement path checks. When
@@ -4062,7 +4654,7 @@ func (self *RemoteUserNatMultiClient) underFlowCap(clients []*multiClientChannel
 	return under
 }
 
-// raceCandidates assembles the field a new flow is placed over.
+// Assembles the field a new flow is placed over.
 //
 // The window offers only its best rank (OrderedClients keeps the min tier) so
 // traffic does not cross rank until necessary. With one or two exits in the
@@ -4087,13 +4679,14 @@ func (self *RemoteUserNatMultiClient) underFlowCap(clients []*multiClientChannel
 // rank still has capacity would let a nearby lower-rank exit win on rtt and
 // split traffic off the rank the platform chose. A no-race placement still
 // recovers through the dial-failure and send-error re-race paths.
-// ipVersion is the flow's ip version: every list source is narrowed to the
-// exits that can carry it (IPV6.md B3).
-func (self *RemoteUserNatMultiClient) raceCandidates(window *multiClientWindow, ipVersion int, changed ...*<-chan struct{}) []*multiClientChannel {
+// need is the flow's ip version and protocol: every list source is narrowed
+// to the exits whose labels can carry it (IPV6.md B3, server
+// FP2-PROTOCOL.md §7.2).
+func (self *RemoteUserNatMultiClient) raceCandidates(window *multiClientWindow, need flowNeed, changed ...*<-chan struct{}) []*multiClientChannel {
 	return self.raceCandidatesFrom(
-		func() []*multiClientChannel { return window.orderedClients(false, ipVersion, changed...) },
-		func() []*multiClientChannel { return window.orderedClientsCrossTierForIpVersion(ipVersion) },
-		func() []*multiClientChannel { return window.lastResortClientsForIpVersion(ipVersion) },
+		func() []*multiClientChannel { return window.orderedClients(false, need, changed...) },
+		func() []*multiClientChannel { return window.orderedClientsCrossTierForFlow(need) },
+		func() []*multiClientChannel { return window.lastResortClientsForFlow(need) },
 	)
 }
 
@@ -4549,6 +5142,12 @@ func (self *RemoteUserNatMultiClient) bindClientFlow(update *multiClientChannelU
 	}
 	updates[update] = true
 	update.finishServiceRefreshBinding(client)
+	// the window of the flow's first exit, once per flow (server
+	// FP2-PROTOCOL.md §8.2)
+	if !update.windowFlowCounted {
+		update.windowFlowCounted = true
+		self.windowClientStats().addFlow(client.windowType(), update.ipPath)
+	}
 
 	// an app-pinned flow that got here was placed by the RACE, not by
 	// affinity -- which is the case for the app's first flow of each ip
@@ -4648,8 +5247,44 @@ func betterAffinityDonor(
 // placed WITH its group, not scattered (review finding, 2026-08-03). The
 // caller aggregates across all its calls and books one event per flow.
 //
+// The members are read in full: paths need not be an index group.
+//
 // called with stateLock
 func (self *RemoteUserNatMultiClient) inheritAffinityClient4WithLock(update *multiClientChannelUpdate, paths map[Ip4Path]time.Time) (donorVerdict, bool) {
+	return self.inheritAffinityClient4FromWithLock(update, paths, nil, nil, false)
+}
+
+// The donor scan of one group of the affinity index, with the same result as
+// reading every member (inheritAffinityClient4WithLock). A member is passed
+// over unread once its entry is AffinityMaxTime old, unless the entry is stale
+// or the placement is pinned: an entry that is not stale was written by its
+// tuple's current generation no earlier than that generation's creation, and
+// an affinity origin is never later than its update's creation, so the
+// member's selection is past AffinityMaxTime and selection.eligible refuses
+// it. A busy group holds every flow within its idle timeout, minutes of them,
+// while only the last AffinityMaxTime of them can donate, so the young
+// members are read from the newest end of the group's join log
+// (affinityDonorMembers).
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) inheritAffinityGroupClient4WithLock(update *multiClientChannelUpdate, group Ip4Path) (donorVerdict, bool) {
+	return self.inheritAffinityClient4FromWithLock(
+		update,
+		self.affinityIp4Paths[group],
+		self.staleAffinityIp4Paths[group],
+		self.affinityIp4JoinLogs[group],
+		true,
+	)
+}
+
+// called with stateLock
+func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
+	update *multiClientChannelUpdate,
+	paths map[Ip4Path]time.Time,
+	stalePaths map[Ip4Path]bool,
+	joinLog *affinityJoinLog[Ip4Path],
+	indexed bool,
+) (donorVerdict, bool) {
 	// with AffinityStickyPastCap a donor at the flow cap still donates: the
 	// group's egress ip is worth more than the cap, which continues to gate
 	// every placement that would put a NEW site on the exit
@@ -4677,7 +5312,11 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4WithLock(update *mul
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
 	winnerVerdict, scattered := donorRefused, false
-	for copyIp4Path, createTime := range paths {
+	// see inheritAffinityGroupClient4WithLock; the early return above leaves
+	// AffinityMaxTime positive for an unpinned placement
+	passExpired := indexed && !update.pinned
+	members := affinityDonorMembers(paths, stalePaths, joinLog, !passExpired, now, reliabilitySettings.AffinityMaxTime)
+	for copyIp4Path, createTime := range members {
 		copyUpdate, ok := self.ip4PathUpdates[copyIp4Path]
 		if !ok {
 			continue
@@ -4690,10 +5329,10 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4WithLock(update *mul
 		if !update.pinned && !selection.eligible(c, now, reliabilitySettings.AffinityMaxTime) {
 			continue
 		}
-		// a donor downgraded to v4-only after this group formed still
-		// carries its established flows, but must not receive new ones of
-		// a version it no longer carries (IPV6.md B3, B5)
-		if c == nil || c.IsDone() || !c.supportsIpVersion(4) || (!sticky && self.clientAtFlowCapWithLock(c)) {
+		// a donor must be labelled to carry the new flow (IPV6.md B3, server
+		// FP2-PROTOCOL.md §7.6): a quic flow never inherits the tcp exit its
+		// site's tcp flows share, and egresses from another address instead
+		if c == nil || c.IsDone() || !c.supportsFlow(4, flowNeedOf(update.ipPath).ipProtocol) || (!sticky && self.clientAtFlowCapWithLock(c)) {
 			continue
 		}
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
@@ -4750,6 +5389,30 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4WithLock(update *mul
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) inheritAffinityClient6WithLock(update *multiClientChannelUpdate, paths map[Ip6Path]time.Time) (donorVerdict, bool) {
+	return self.inheritAffinityClient6FromWithLock(update, paths, nil, nil, false)
+}
+
+// The v6 twin of inheritAffinityGroupClient4WithLock.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) inheritAffinityGroupClient6WithLock(update *multiClientChannelUpdate, group Ip6Path) (donorVerdict, bool) {
+	return self.inheritAffinityClient6FromWithLock(
+		update,
+		self.affinityIp6Paths[group],
+		self.staleAffinityIp6Paths[group],
+		self.affinityIp6JoinLogs[group],
+		true,
+	)
+}
+
+// called with stateLock
+func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
+	update *multiClientChannelUpdate,
+	paths map[Ip6Path]time.Time,
+	stalePaths map[Ip6Path]bool,
+	joinLog *affinityJoinLog[Ip6Path],
+	indexed bool,
+) (donorVerdict, bool) {
 	// see inheritAffinityClient4WithLock for the sticky, follow, pin, and
 	// caller-side-counting rationale
 	reliabilitySettings := self.reliabilitySettings()
@@ -4771,7 +5434,9 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6WithLock(update *mul
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
 	winnerVerdict, scattered := donorRefused, false
-	for copyIp6Path, createTime := range paths {
+	passExpired := indexed && !update.pinned
+	members := affinityDonorMembers(paths, stalePaths, joinLog, !passExpired, now, reliabilitySettings.AffinityMaxTime)
+	for copyIp6Path, createTime := range members {
 		copyUpdate, ok := self.ip6PathUpdates[copyIp6Path]
 		if !ok {
 			continue
@@ -4784,8 +5449,8 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6WithLock(update *mul
 		if !update.pinned && !selection.eligible(c, now, reliabilitySettings.AffinityMaxTime) {
 			continue
 		}
-		// see the v4 twin: a downgraded donor takes no new v6 flows
-		if c == nil || c.IsDone() || !c.supportsIpVersion(6) || (!sticky && self.clientAtFlowCapWithLock(c)) {
+		// see the v4 twin: the donor must be labelled to carry the new v6 flow
+		if c == nil || c.IsDone() || !c.supportsFlow(6, flowNeedOf(update.ipPath).ipProtocol) || (!sticky && self.clientAtFlowCapWithLock(c)) {
 			continue
 		}
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
@@ -5189,27 +5854,17 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 				// tuple. Remove routing and affinity state only when it is still
 				// ours; client bookkeeping below remains generation-specific.
 				if current := self.ip4PathUpdates[ip4Path]; current == update {
-					delete(self.ip4PathUpdates, ip4Path)
+					self.deleteIp4PathUpdateWithLock(ip4Path)
 					for affinityIp4Path := range update.affinityIp4Paths {
-						if paths, ok := self.affinityIp4Paths[affinityIp4Path]; ok {
-							delete(paths, ip4Path)
-							if len(paths) == 0 {
-								delete(self.affinityIp4Paths, affinityIp4Path)
-							}
-						}
+						self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
 					}
 				}
 			case 6:
 				ip6Path := update.ipPath.ToIp6Path()
 				if current := self.ip6PathUpdates[ip6Path]; current == update {
-					delete(self.ip6PathUpdates, ip6Path)
+					self.deleteIp6PathUpdateWithLock(ip6Path)
 					for affinityIp6Path := range update.affinityIp6Paths {
-						if paths, ok := self.affinityIp6Paths[affinityIp6Path]; ok {
-							delete(paths, ip6Path)
-							if len(paths) == 0 {
-								delete(self.affinityIp6Paths, affinityIp6Path)
-							}
-						}
+						self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
 					}
 				}
 			}
@@ -5279,6 +5934,7 @@ func stopFlowReaperTimer(timer *time.Timer) {
 
 func (self *RemoteUserNatMultiClient) runFlowReaper() {
 	defer func() {
+		self.discardNativeAckRetries()
 		self.discardSynPublications()
 		self.discardSynRetryReadiness()
 		self.discardSynRetries()
@@ -5291,6 +5947,7 @@ func (self *RemoteUserNatMultiClient) runFlowReaper() {
 	defer timer.Stop()
 
 	for {
+		self.drainNativeAckRetries()
 		self.drainSynRetryReadiness()
 		self.drainSynPublications()
 		self.drainSynRetries()
@@ -5406,7 +6063,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			}
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			self.reliabilityMetrics.flowOpened()
-			self.ip4PathUpdates[ip4Path] = update
+			self.setIp4PathUpdateWithLock(ip4Path, update)
 			if self.flowUpdates == nil {
 				self.flowUpdates = map[*multiClientChannelUpdate]bool{}
 			}
@@ -5451,15 +6108,10 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 					// timestamp while no production decision can read it.
 					continue
 				}
-				paths, ok := self.affinityIp4Paths[affinityIp4Path]
-				if !ok {
-					paths = map[Ip4Path]time.Time{}
-					self.affinityIp4Paths[affinityIp4Path] = paths
-				}
-				paths[ip4Path] = time.Now()
+				self.joinAffinityIp4WithLock(affinityIp4Path, ip4Path, time.Now())
 
 				if update.client.Load() == nil {
-					verdict, scattered := self.inheritAffinityClient4WithLock(update, paths)
+					verdict, scattered := self.inheritAffinityGroupClient4WithLock(update, affinityIp4Path)
 					followWinner = followWinner || verdict == donorQuarantineFollowed
 					sawScatter = sawScatter || scattered
 				}
@@ -5480,7 +6132,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 					true,
 					pinnedFollowWindow(reliabilitySettings.GroupFollowWindow),
 					reliabilitySettings.AffinityStickyPastCap,
-				); donor != nil && donor.supportsIpVersion(4) {
+				); donor != nil && donor.supportsFlow(4, ipPath.Protocol) {
 					// The app's canonical provider is a pin, not a new race.
 					// Missing origin cannot authorize a later ordinary donor.
 					self.adoptAffinityClientWithLock(update, donor, nil)
@@ -5500,8 +6152,8 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 						// already joined and scanned above
 						continue
 					}
-					if paths, ok := self.affinityIp4Paths[fallbackIp4Path]; ok {
-						verdict, scattered := self.inheritAffinityClient4WithLock(update, paths)
+					if _, ok := self.affinityIp4Paths[fallbackIp4Path]; ok {
+						verdict, scattered := self.inheritAffinityGroupClient4WithLock(update, fallbackIp4Path)
 						followWinner = followWinner || verdict == donorQuarantineFollowed
 						sawScatter = sawScatter || scattered
 						if update.client.Load() != nil {
@@ -5536,7 +6188,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			}
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			self.reliabilityMetrics.flowOpened()
-			self.ip6PathUpdates[ip6Path] = update
+			self.setIp6PathUpdateWithLock(ip6Path, update)
 			if self.flowUpdates == nil {
 				self.flowUpdates = map[*multiClientChannelUpdate]bool{}
 			}
@@ -5566,15 +6218,10 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 				if !hardAffinity {
 					continue
 				}
-				paths, ok := self.affinityIp6Paths[affinityIp6Path]
-				if !ok {
-					paths = map[Ip6Path]time.Time{}
-					self.affinityIp6Paths[affinityIp6Path] = paths
-				}
-				paths[ip6Path] = time.Now()
+				self.joinAffinityIp6WithLock(affinityIp6Path, ip6Path, time.Now())
 
 				if update.client.Load() == nil {
-					verdict, scattered := self.inheritAffinityClient6WithLock(update, paths)
+					verdict, scattered := self.inheritAffinityGroupClient6WithLock(update, affinityIp6Path)
 					followWinner = followWinner || verdict == donorQuarantineFollowed
 					sawScatter = sawScatter || scattered
 				}
@@ -5588,7 +6235,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 					true,
 					pinnedFollowWindow(reliabilitySettings.GroupFollowWindow),
 					reliabilitySettings.AffinityStickyPastCap,
-				); donor != nil && donor.supportsIpVersion(6) {
+				); donor != nil && donor.supportsFlow(6, ipPath.Protocol) {
 					// Cross-family app convergence is still inherited placement.
 					self.adoptAffinityClientWithLock(update, donor, nil)
 				}
@@ -5606,8 +6253,8 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 						// already joined and scanned above
 						continue
 					}
-					if paths, ok := self.affinityIp6Paths[fallbackIp6Path]; ok {
-						verdict, scattered := self.inheritAffinityClient6WithLock(update, paths)
+					if _, ok := self.affinityIp6Paths[fallbackIp6Path]; ok {
+						verdict, scattered := self.inheritAffinityGroupClient6WithLock(update, fallbackIp6Path)
 						followWinner = followWinner || verdict == donorQuarantineFollowed
 						sawScatter = sawScatter || scattered
 						if update.client.Load() != nil {
@@ -5831,6 +6478,7 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 			update.stateLock.Lock()
 			update.discoveryAttemptStamp.Add(1)
 			update.sourceReset.Store(true)
+			update.invalidateNativeAckRetryWithLock()
 			update.clearSynRetryWithLock()
 			update.client.Store(nil)
 			update.releaseServiceRefreshBindingWithLock()
@@ -6059,29 +6707,19 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 				case 4:
 					path := update.ipPath.ToIp4Path()
 					for affinityPath := range update.affinityIp4Paths {
-						if paths := self.affinityIp4Paths[affinityPath]; paths != nil {
-							if _, found := paths[path]; found {
-								delete(paths, path)
-								affinityInvalidations += 1
-							}
-							if len(paths) == 0 {
-								delete(self.affinityIp4Paths, affinityPath)
-							}
+						if _, found := self.affinityIp4Paths[affinityPath][path]; found {
+							affinityInvalidations += 1
 						}
+						self.leaveAffinityIp4WithLock(affinityPath, path)
 						delete(update.affinityIp4Paths, affinityPath)
 					}
 				case 6:
 					path := update.ipPath.ToIp6Path()
 					for affinityPath := range update.affinityIp6Paths {
-						if paths := self.affinityIp6Paths[affinityPath]; paths != nil {
-							if _, found := paths[path]; found {
-								delete(paths, path)
-								affinityInvalidations += 1
-							}
-							if len(paths) == 0 {
-								delete(self.affinityIp6Paths, affinityPath)
-							}
+						if _, found := self.affinityIp6Paths[affinityPath][path]; found {
+							affinityInvalidations += 1
 						}
+						self.leaveAffinityIp6WithLock(affinityPath, path)
 						delete(update.affinityIp6Paths, affinityPath)
 					}
 				}
@@ -6111,12 +6749,12 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 				case 4:
 					path := update.ipPath.ToIp4Path()
 					if self.ip4PathUpdates[path] == update {
-						delete(self.ip4PathUpdates, path)
+						self.deleteIp4PathUpdateWithLock(path)
 					}
 				case 6:
 					path := update.ipPath.ToIp6Path()
 					if self.ip6PathUpdates[path] == update {
-						delete(self.ip6PathUpdates, path)
+						self.deleteIp6PathUpdateWithLock(path)
 					}
 				}
 				delete(self.flowUpdates, update)
@@ -6366,7 +7004,9 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 			// guaranteed teardown.
 			return true
 		}
-		return !c.isWarning() && !self.clientAtFlowCapWithLock(c)
+		// a moved flow is a new flow to its replacement: never one that has
+		// stopped making progress (ip_remote_multi_client_exit_stall.go)
+		return !c.isWarning() && !self.clientAtFlowCapWithLock(c) && !c.placementStalled(time.Now())
 	}
 	// headroom is how many more flows a candidate may take; negative means
 	// unbounded (the cap is off, or this is the last-resort pass where the
@@ -6463,12 +7103,13 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 		}
 	}
 
-	// a replacement must carry every flow it is handed (IPV6.md B3): a group
-	// is narrowed to the candidates that can carry all of its versions, and
-	// a single flow to the candidates that can carry its own
+	// a replacement must carry every flow it is handed (IPV6.md B3, server
+	// FP2-PROTOCOL.md §7.6): a group is narrowed to the candidates whose
+	// labels carry all of its versions and protocols, and a single flow to
+	// the candidates that carry its own. A quic flow never moves to a tcp exit
 	carriesUpdates := func(c *multiClientChannel, updates []*multiClientChannelUpdate) bool {
 		for _, update := range updates {
-			if update.ipPath != nil && !c.supportsIpVersion(update.ipPath.Version) {
+			if update.ipPath != nil && !c.supportsIpPath(update.ipPath) {
 				return false
 			}
 		}
@@ -7661,8 +8302,8 @@ func (self *RemoteUserNatMultiClient) SetBlockActionOverrides(overrides []*Block
 // cluster with user traffic. the default security and routing decisions and
 // the packet stats still apply to ignored destinations, but no block actions
 // are surfaced for them. safe to call at runtime.
-// the hard coded remote doh resolver ips are always excluded in addition to
-// these host values (see `defaultRemoteDohIgnoreAddrs`).
+// the well known public resolver ips are always excluded in addition to
+// these host values (see `wellKnownResolverAddrs`).
 func (self *RemoteUserNatMultiClient) SetBlockActionIgnoreHosts(hostValues []string) {
 	func() {
 		self.stateLock.Lock()
@@ -7685,14 +8326,14 @@ func (self *RemoteUserNatMultiClient) SetBlockActionIgnoreHosts(hostValues []str
 
 // blockActionIgnored returns whether the destination is excluded from the
 // override and association logic. the result is cached per destination.
-// the hard coded remote doh resolver ips are always excluded (see
-// `defaultRemoteDohIgnoreAddrs`), independent of `SetBlockActionIgnoreHosts`.
+// the well known public resolver ips are always excluded (see
+// `wellKnownResolverAddrs`), independent of `SetBlockActionIgnoreHosts`.
 func (self *RemoteUserNatMultiClient) blockActionIgnored(ipPath *IpPath) bool {
 	addr, ok := ipAssocAddr(ipPath.DestinationIp)
 	if !ok {
 		return false
 	}
-	if defaultRemoteDohIgnoreAddrs()[addr] {
+	if wellKnownResolverAddrs()[addr] {
 		return true
 	}
 	state := self.blockActionIgnoreState.Load()
@@ -7753,6 +8394,13 @@ func (self *RemoteUserNatMultiClient) recordFlowGenerationDrop(group *parsedPack
 		return
 	}
 	self.flowGenerationDropCount.Add(uint64(len(group.packets)))
+}
+
+// Counts original native packets refused for route, queue or encryption
+// readiness after policy and collapse checks. Internal recovery offers and
+// terminal errors are excluded. Safe to read concurrently with sends.
+func (self *RemoteUserNatMultiClient) NativeAdmissionRefusalCount() uint64 {
+	return self.nativeAdmissionRefusalCount.Load()
 }
 
 // AddTransportDelayStatsCallback subscribes to the per-interval delay stats of
@@ -7879,7 +8527,7 @@ func (self *RemoteUserNatMultiClient) canSendPacketGroupSelection(
 	update.stateLock.Lock()
 	defer update.stateLock.Unlock()
 	selection := update.client.loadSelection()
-	if sendPacketGroup.isSynRetry() && (!sendPacketGroup.validSynRetryWithLock(update) || selection != nil || !self.synRetryDispatchEligibleWithLock(update, sendPacketGroup.synRetry.raceOrder)) {
+	if sendPacketGroup.isSynRetry() && (!sendPacketGroup.validSynRetryWithLock(update) || !update.synRetry.synRetrySelectionCurrentWithLock(update) || !self.synRetryDispatchEligibleWithLock(update, sendPacketGroup.synRetry.raceOrder)) {
 		if self.ctx.Err() == nil && sendPacketGroup.validSynRetryWithLock(update) {
 			update.synRetry.preserveRaceRequestWithLock(sendPacketGroup.synRetry.raceOrder)
 		}
@@ -7967,11 +8615,19 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 	batchAdmission *ipPacketGroupAdmission,
 ) (success bool) {
 	nativeIngress := batchAdmission != nil && batchAdmission.nativeIngress || sendPacketGroup.isSynRetry()
+	nativeReadinessRefused := false
+	nativeTerminalError := false
+	var sentUpdate *multiClientChannelUpdate
 	if nativeIngress {
 		// This is a ready offer, not a shorter delivery or recovery deadline.
 		timeout = 0
 	}
 	defer func() {
+		if !success && nativeReadinessRefused && batchAdmission != nil && batchAdmission.nativeIngress &&
+			!sendPacketGroup.isSynRetry() && !nativeTerminalError && self.ctx.Err() == nil &&
+			sentUpdate != nil && sentUpdate.ctx.Err() == nil {
+			self.nativeAdmissionRefusalCount.Add(uint64(len(sendPacketGroup.packets)))
+		}
 		if !success {
 			sendPacketGroup.collapseAdmission.releaseTcpRecovery()
 		}
@@ -7985,14 +8641,23 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			}
 		}
 		sendPacketGroup.finishCollapseSynOffer()
+		self.finishNativeSynOpening(sendPacketGroup, success)
 	}()
 	firstPacket := &sendPacketGroup.packets[0]
 	ipPath := sendPacketGroup.ipPath
-	var sentUpdate *multiClientChannelUpdate
 	self.sendAffinityClientPath(sendPacketGroup, timeout, func(update *multiClientChannelUpdate, currentClient *multiClientChannel, affinityTimeout time.Duration) {
+		if batchAdmission != nil && batchAdmission.expectedUpdate != nil && batchAdmission.expectedUpdate != update {
+			return
+		}
 		timeout = affinityTimeout
 		defer update.releaseCollapseClaims()
 		sentUpdate = update
+		var protocolEpoch uint64
+		if batchAdmission != nil && batchAdmission.partitionProtocol {
+			update.stateLock.Lock()
+			protocolEpoch = update.sequenceAdmissionEpoch
+			update.stateLock.Unlock()
+		}
 		enterTime := time.Now()
 		if !sendPacketGroup.isSynRetry() {
 			for packetIndex := range sendPacketGroup.packets {
@@ -8003,6 +8668,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				}
 			}
 			self.requestDiscoveryForSourceSyn(update, ipPath)
+			sendPacketGroup.prepareNativeSynOpeningOffer(self, update, nativeIngress)
 		}
 
 		// Client-side dial-failure inference. A connection attempt
@@ -8054,10 +8720,21 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			currentClient = gateSelection.client
 		}
 		if !canSend {
+			nativeReadinessRefused = false
 			if batchAdmission != nil {
 				batchAdmission.stop = true
 			}
 			self.recordCollapsedPacketGroup(sendPacketGroup, batchAdmission)
+			return
+		}
+		if batchAdmission != nil && batchAdmission.partitionProtocol && sendPacketGroup.nativeProtocolPartitionCandidate() {
+			// No child has acquired ownership. Return to the native owner so
+			// contiguous class runs get independent ordinary admission.
+			update.stateLock.Lock()
+			if !update.IsDone() && update.sequenceAdmissionEpoch == protocolEpoch {
+				batchAdmission.protocolUpdate, batchAdmission.protocolEpoch = update, protocolEpoch
+			}
+			update.stateLock.Unlock()
 			return
 		}
 		// Passing the gate is only an offer. Neither SYN generation nor the
@@ -8089,6 +8766,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				return false
 			}
 			if !canSend {
+				nativeReadinessRefused = false
 				if batchAdmission != nil {
 					batchAdmission.stop = true
 				}
@@ -8097,9 +8775,19 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			}
 			client = selection.client
 			sendPacketGroup.completionSelection = selection
-			sendPacketGroup.prepareAdmissionObservations(client)
+			sendPacketGroup.prepareAdmissionObservations(client, nativeIngress)
 			var err error
 			success, err = client.SendGroupDetailed(sendPacketGroup, sendTimeout)
+			if !success {
+				if err == nil || errors.Is(err, ErrEncryptionRequiredNotEstablished) {
+					nativeReadinessRefused = true
+				} else {
+					nativeTerminalError = true
+				}
+			}
+			if !success && err == nil && nativeIngress {
+				self.retainNativeAckRetry(sendPacketGroup, sendPacketGroup.nativeAckRetry, source, provideMode)
+			}
 			if !success && err == nil && update.client.loadSelection() != selection {
 				sendPacketGroup.affinitySynReuse = false
 				return false
@@ -8147,6 +8835,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					update.releaseServiceRefreshBindingWithLock()
 					update.discoveryAttemptStamp.Add(1)
 					update.sourceReset.Store(true)
+					update.invalidateNativeAckRetryWithLock()
 					update.clearSynRetryWithLock()
 					return true
 				}()
@@ -8229,6 +8918,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				update.stateLock.Unlock()
 				orderedClients = freshClients
 				if collapsed && len(orderedClients) == 0 {
+					nativeReadinessRefused = false
 					collapseStopped = true
 					if batchAdmission != nil {
 						batchAdmission.stop = true
@@ -8298,22 +8988,26 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					return
 				}
 
-				if sendPacketGroup.isSynRetry() {
+				if sendPacketGroup.synRetry != nil {
 					sendPacketGroup.noteSynRetryReadinessWidth(1)
 				}
-				sendPacketGroup.prepareAdmissionObservations(client)
+				sendPacketGroup.prepareAdmissionObservations(client, nativeIngress)
 				sendPacketGroup.completionSelection = nil
 				// A one-candidate formation still has an initial race/probe
 				// attempt. Keep that first group reliable; once committed,
 				// sendBoundClient applies the ordinary NoAck UDP policy.
 				sent, sendErr := client.SendGroupDetailedWithAck(sendPacketGroup, sendTimeout, true, race.collapseOrder)
+				if sendErr != nil && !errors.Is(sendErr, ErrEncryptionRequiredNotEstablished) {
+					nativeTerminalError = true
+				}
 				sent = sent && sendErr == nil
-				var abandonedClients []*multiClientChannel
+				var abandonedClients []nativeAbandonedCandidate
 				var receivePackets []*receivePacket
 				var returnPackets []*receivePacket
 				var committedSelection *multiClientAffinitySelection
 				commitOnSend := false
 				retryRequested := false
+				var clearedRetry clearedSynRetryRace
 				connectSucceeded := false
 				func() {
 					update.stateLock.Lock()
@@ -8335,6 +9029,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 							delete(race.clientStates, client)
 						}
 						if len(race.clientStates) == 0 {
+							if retryRequested {
+								clearedRetry = clearedSynRetryRace{owner: update.synRetry, sourceOrder: update.sequenceSourceOrder}
+							}
 							update.clearRaceWithLock()
 						}
 						return
@@ -8353,7 +9050,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					committedSelection = update.client.loadSelection()
 				}()
 				if retryRequested {
-					self.enqueueSynRetryForRace(update, race.collapseOrder)
+					self.enqueueSynRetryForRace(update, race.collapseOrder, clearedRetry)
 				}
 				if !sent {
 					return
@@ -8373,7 +9070,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				if 0 < len(abandonedClients) {
 					if rstPacket, ok := ipOosRst(update.ipPath); ok {
 						for _, abandonedClient := range abandonedClients {
-							update.sendAffinityControl(abandonedClient, rstPacket, 0)
+							update.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
 						}
 					}
 				}
@@ -8396,11 +9093,15 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				return
 
 			default:
-				// a client whose contract requests are held races last, and a
-				// race that would still send to one is bounded like one during
-				// an outage (contractRateLimitHeldRaced)
+				// each window's top races first, then the rest of the field's
+				// one weighted order across the windows (raceWindowTopsFirst,
+				// mergeRaceField), so a bounded race always tries the best of
+				// each window (server FP2-PROTOCOL.md §7.5). A client whose
+				// contract requests are held races last, and a race that
+				// would still send to one is bounded like one during an
+				// outage (contractRateLimitHeldRaced)
 				raceTime := time.Now()
-				orderedClients = contractRateLimitHeldLast(orderedClients, raceTime)
+				orderedClients = contractRateLimitHeldLast(raceWindowTopsFirst(orderedClients, self.settings, raceTime), raceTime)
 				raceOrderedClients := orderedClients[:multiRaceClientCount(
 					len(orderedClients),
 					self.settings.MultiRaceClientCount,
@@ -8476,7 +9177,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					return
 				}
 
-				if sendPacketGroup.isSynRetry() {
+				if sendPacketGroup.synRetry != nil {
 					sendPacketGroup.noteSynRetryReadinessWidth(len(raceOrderedClients))
 				}
 				var scheduleOnce sync.Once
@@ -8489,8 +9190,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				}
 
 				var successCount atomic.Int32
+				var raceTerminalError atomic.Bool
 				for _, client := range raceOrderedClients {
-					sendPacketGroup.prepareAdmissionObservations(client)
+					sendPacketGroup.prepareAdmissionObservations(client, nativeIngress)
 				}
 				send := func(client *multiClientChannel) {
 					sent := false
@@ -8498,20 +9200,25 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					case <-update.ctx.Done():
 					default:
 						if update.client.Load() == nil {
-							sent = sendMultiClientGroupRaceAttempt(
+							var sendErr error
+							sent, sendErr = sendMultiClientGroupRaceAttempt(
 								client,
 								sendPacketGroup,
 								sendTimeout,
 								race.collapseOrder,
 							)
+							if sendErr != nil && !errors.Is(sendErr, ErrEncryptionRequiredNotEstablished) {
+								raceTerminalError.Store(true)
+							}
 						}
 					}
 					if sent {
 						successCount.Add(1)
 					}
 
-					var abandonedClients []*multiClientChannel
+					var abandonedClients []nativeAbandonedCandidate
 					retryRequested := false
+					var clearedRetry clearedSynRetryRace
 					func() {
 						update.stateLock.Lock()
 						defer update.stateLock.Unlock()
@@ -8535,6 +9242,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 							// nothing; end it as the one-candidate send does,
 							// so the flow races afresh or adopts an answer
 							if len(race.clientStates) == 0 {
+								if retryRequested {
+									clearedRetry = clearedSynRetryRace{owner: update.synRetry, sourceOrder: update.sequenceSourceOrder}
+								}
 								update.clearRaceWithLock()
 							}
 							return
@@ -8550,7 +9260,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 							// QUIC/DNS window still require response evidence.
 							for abandonedClient := range race.clientStates {
 								if abandonedClient != client {
-									abandonedClients = append(abandonedClients, abandonedClient)
+									abandonedClients = append(abandonedClients, nativeAbandonedCandidate{client: abandonedClient})
 								}
 							}
 							update.selectAffinityClient(client)
@@ -8565,7 +9275,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					}()
 
 					if retryRequested {
-						self.enqueueSynRetryForRace(update, race.collapseOrder)
+						self.enqueueSynRetryForRace(update, race.collapseOrder, clearedRetry)
 					}
 					// Start the response deadline only after an admission call
 					// returns. Starting it at registration can expire the race
@@ -8574,7 +9284,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					if 0 < len(abandonedClients) {
 						if rstPacket, ok := ipOosRst(update.ipPath); ok {
 							for _, abandonedClient := range abandonedClients {
-								update.sendAffinityControl(abandonedClient, rstPacket, 0)
+								update.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
 							}
 						}
 					}
@@ -8593,6 +9303,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				}
 
 				wg.Wait()
+				nativeTerminalError = nativeTerminalError || raceTerminalError.Load()
 				// } else {
 				// 	for _, client := range raceOrderedClients {
 				// 		send(client)
@@ -8609,10 +9320,10 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			}
 		}
 
-		var qualityOfferChanged, speedOfferChanged <-chan struct{}
+		var qualityOfferChanged, speedOfferChanged, limitedOfferChanged <-chan struct{}
 		coalesceOrderedClients := func() []*multiClientChannel {
 			// Re-arm only the windows selected by this flow on each read.
-			qualityOfferChanged, speedOfferChanged = nil, nil
+			qualityOfferChanged, speedOfferChanged, limitedOfferChanged = nil, nil, nil
 			if self.groupRaceCandidatesForTest != nil {
 				return self.groupRaceCandidatesForTest(sendPacketGroup)
 			}
@@ -8620,6 +9331,8 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			// original field without another health walk.
 			preferHealthyWindows := ipPath.Protocol == IpProtocolTcp && ipPath.Syn && !ipPath.Ack &&
 				!sendPacketGroup.pin.pinned() && !update.receivedInbound.Load()
+			need := flowNeedOf(ipPath)
+			synRetry := sendPacketGroup.isSynRetry()
 			var failedFallback, benchedFallback []*multiClientChannel
 			for _, windowType := range self.selectWindowTypes(firstPacket, sendPacketGroup.pin.appId) {
 				if window, ok := self.windows[windowType]; ok {
@@ -8630,16 +9343,30 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					case WindowTypeSpeed:
 						offerChanged = &speedOfferChanged
 					}
-					orderedClients := self.raceCandidates(window, ipPath.Version, offerChanged)
-					// A destination+port failure is narrower than the
-					// window's rank. Widen across healthy tiers before
-					// filtering so a rejected SMTP endpoint actually gets a
-					// different egress address on its retransmitted SYN.
-					if self.destinationServiceFailurePresent(orderedClients, ipPath) {
-						if crossed := window.orderedClientsCrossTierForIpVersion(ipPath.Version); 0 < len(crossed) {
+					// the window's field with the limited window's merged in
+					// (raceField); every filter below runs on the merged field
+					orderedClients := self.raceField(window, need, offerChanged, &limitedOfferChanged)
+					serviceFailed := self.destinationServiceFailurePresent(orderedClients, ipPath)
+					refusedField := false
+					if synRetry {
+						hadOffer := 0 < len(orderedClients)
+						orderedClients = sendPacketGroup.excludeRefusedSynRetryRemotes(update, orderedClients)
+						refusedField = hadOffer && len(orderedClients) == 0
+					}
+					// A failure of this service is narrower than the window's
+					// rank. A refused paid remote can also exhaust the best tier
+					// after it returns on a new local channel.
+					if refusedField || serviceFailed {
+						if crossed := self.crossTierRaceField(window, need); 0 < len(crossed) {
 							orderedClients = crossed
-						} else if fallback := window.lastResortClientsForIpVersion(ipPath.Version); 0 < len(fallback) {
+						} else if fallback := self.lastResortRaceField(window, need); 0 < len(fallback) {
 							orderedClients = fallback
+						}
+						if synRetry {
+							orderedClients = sendPacketGroup.excludeRefusedSynRetryRemotes(update, orderedClients)
+							if refusedField && sendPacketGroup.pin.pinned() && len(orderedClients) == 0 {
+								return nil
+							}
 						}
 					}
 					benchedField := false
@@ -8744,6 +9471,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				remainingTimeout := enterTime.Add(timeout).Sub(time.Now())
 
 				if remainingTimeout <= 0 {
+					nativeReadinessRefused = nativeIngress
 					// drop
 					return
 				}
@@ -8755,6 +9483,20 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 
 			orderedClients := coalesceOrderedClients()
 			if len(orderedClients) == 0 {
+				// Server FP2-PROTOCOL.md §7.7: once the windows have formed,
+				// a udp flow no window holds an exit labelled to carry is
+				// answered with port unreachable and dropped, so a quic stack
+				// falls back to tcp at once instead of waiting out its
+				// handshake timeout.
+				if ipPath.Protocol == IpProtocolUdp &&
+					self.flowUnroutable(flowNeedOf(ipPath), self.selectWindowTypes(firstPacket, sendPacketGroup.pin.appId)) {
+					// the first of the flow's windows that asks for any
+					// protocol looks for an exit that carries udp (the udp
+					// swap, ip_remote_multi_client_udp_swap.go)
+					self.noteUdpDemand(self.selectWindowTypes(firstPacket, sendPacketGroup.pin.appId))
+					self.replyUdpNoRoute(ipPath)
+					return
+				}
 				// IPV6.md B6: once the windows hold exits and none can carry
 				// v6, a v6 flow is answered with no-route and dropped, so the
 				// application fails fast (and falls back to v4) instead of
@@ -8779,6 +9521,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					return
 				case <-qualityOfferChanged:
 				case <-speedOfferChanged:
+				case <-limitedOfferChanged:
 				case <-resetOrCreateTimer(&retryTimer, retryTimeout):
 				}
 				continue
@@ -8932,12 +9675,15 @@ func (self *RemoteUserNatMultiClient) uplinkLastIngress() time.Time {
 // one at a time with nothing else held. The channel stateLock must never nest
 // under the parent stateLock (see clientDialFailure), and consequently this
 // must never be called while holding a channel or per-flow leaf lock.
+//
+// The snapshot fills an array on this call's stack, which holds the channels
+// of any window, so a sweep allocates only past them.
 func (self *RemoteUserNatMultiClient) sendingChannelCount() int {
-	var clients []*multiClientChannel
+	var clientArray [64]*multiClientChannel
+	clients := clientArray[:0]
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		clients = make([]*multiClientChannel, 0, len(self.clientUpdates))
 		for client := range self.clientUpdates {
 			clients = append(clients, client)
 		}
@@ -8984,15 +9730,16 @@ func (self *RemoteUserNatMultiClient) comparativeReceiveWindow() time.Duration {
 // sendingChannelCount and keeps this to one map iteration: a channel carrying
 // return traffic is a channel with flows bound to it, so the approximation errs
 // only toward undercounting -- which errs toward the patient full timeout,
-// the safe direction for a bar that shortens a removal.
+// the safe direction for a bar that shortens a removal. The snapshot fills a
+// stack array, as sendingChannelCount's does.
 func (self *RemoteUserNatMultiClient) receivingChannelCount(exclude *multiClientChannel) int {
 	window := self.comparativeReceiveWindow()
 
-	var clients []*multiClientChannel
+	var clientArray [64]*multiClientChannel
+	clients := clientArray[:0]
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		clients = make([]*multiClientChannel, 0, len(self.clientUpdates))
 		for client := range self.clientUpdates {
 			if client == exclude {
 				continue
@@ -9857,6 +10604,27 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		}
 	}
 
+	var resets [sendPackH1GroupMaxFrames]parsedPacket
+	resetCount := 0
+	flushResets := func() {
+		if resetCount == 1 {
+			if !sourceClient.sendProbe(&resets[0], 0) {
+				MessagePoolReturn(resets[0].packet)
+			}
+		} else if 1 < resetCount {
+			var resetPackets [sendPackH1GroupMaxFrames][]byte
+			for i, reset := range resets[:resetCount] {
+				resetPackets[i] = reset.packet
+			}
+			if !sourceClient.sendProbeGroup(self.probeCtx(), resetPackets[:resetCount], 0, false) {
+				for _, packet := range resetPackets[:resetCount] {
+					MessagePoolReturn(packet)
+				}
+			}
+		}
+		resetCount = 0
+	}
+	selectedSource := sourceClient.isConnectSynReturnSource(source)
 	for i := range packets {
 		ipPath := ipPaths[i]
 		packet := packets[i]
@@ -9878,7 +10646,13 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		)
 		self.stampUplinkIngress()
 		if probeIngressPath(ipPath) {
-			self.clientReceiveProbePacket(sourceClient, ipPath, packet)
+			if reset := self.consumeProbePacket(sourceClient, ipPath, packet); reset.packet != nil {
+				resets[resetCount] = reset
+				resetCount++
+				if resetCount == len(resets) {
+					flushResets()
+				}
+			}
 			continue
 		}
 		self.reliabilityMetrics.destinationReachable(ipPath.SourceIp, ipPath.SourcePort, ipPath.DestinationPort)
@@ -9886,6 +10660,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 			self.ipAssoc.AddIngressPacket(ipPath)
 		}
 		tcpControl := tcpControlFromIpPath(ipPath)
+		tcpControl.selectedSource = selectedSource
 		// The committed-flow lookup is synchronous and does not retain its
 		// key. Keep the reversed value on the stack; only the rare resolution
 		// tail below needs a separately owned path for queued race packets.
@@ -9921,6 +10696,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		self.clientReceivePacketResolve(sourceClient, source, provideMode, ipPath.Reverse(), packet, tcpControl)
 	}
 	flush()
+	flushResets()
 	for _, update := range completedUpdates {
 		self.retireCompletedTcpFlow(update)
 	}
@@ -9991,6 +10767,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePacket(
 	}
 
 	tcpControl := tcpControlFromIpPath(ipPath)
+	tcpControl.selectedSource = sourceClient.isConnectSynReturnSource(source)
 	ipPath = ipPath.Reverse()
 
 	self.clientReceivePacketResolve(sourceClient, source, provideMode, ipPath, packet, tcpControl)
@@ -10008,7 +10785,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(
 	packet []byte,
 	tcpControl tcpControlObservation,
 ) {
-	var abandonedClients []*multiClientChannel
+	var abandonedClients []nativeAbandonedCandidate
 	var receivePackets []*receivePacket
 	var returnPackets []*receivePacket
 	// connectSucceeded is set when this inbound packet is the first to resolve
@@ -10169,18 +10946,18 @@ func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(
 	})
 	// The sender of inbound for a flow with no client adopts it, binding it as
 	// a race commit would, when it passes the placement filters a race
-	// candidate passes: not quarantined, able to carry the flow's ip version,
-	// and under the flow cap. Those take the channel and parent locks, which
-	// never nest under the flow lock, so they are read here and the commit
-	// re-validates the flow under its lock. A flow that is racing, re-raced
-	// onto other exits by the inference, takes the answer into its race as
-	// that of a candidate and commits it, which resets the candidates as any
-	// race commit does.
+	// candidate passes: not quarantined, labelled to carry the flow's ip
+	// version and protocol, and under the flow cap. Those take the channel
+	// and parent locks, which never nest under the flow lock, so they are
+	// read here and the commit re-validates the flow under its lock. A flow
+	// that is racing, re-raced onto other exits by the inference, takes the
+	// answer into its race as that of a candidate and commits it, which
+	// resets the candidates as any race commit does.
 	if adoptUpdate != nil {
 		adopted, joined, connected := false, false, false
 		var adoptedPackets []*receivePacket
 		placeable := !sourceClient.isQuarantined() &&
-			sourceClient.supportsIpVersion(adoptUpdate.ipPath.Version) &&
+			sourceClient.supportsIpPath(adoptUpdate.ipPath) &&
 			!func() bool {
 				self.stateLock.Lock()
 				defer self.stateLock.Unlock()
@@ -10258,7 +11035,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(
 		if 0 < len(abandonedClients) {
 			if rstPacket, ok := ipOosRst(ipPath); ok {
 				for _, abandonedClient := range abandonedClients {
-					resolvedUpdate.sendAffinityControl(abandonedClient, rstPacket, 0)
+					resolvedUpdate.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
 				}
 			}
 		}
@@ -10367,6 +11144,7 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 	var signaledUpdate *multiClientChannelUpdate
 	// firstFromExit is whether this is the exit's first failure of the flow
 	firstFromExit := false
+	retryPending := false
 	// the sequence of the flow's SYN, which the icmp forwarded with the knob
 	// off must embed
 	var synSequence uint32
@@ -10405,7 +11183,7 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 		// client's flow set. A later outbound packet sees nil and races a
 		// fresh exit. Retained unanswered TCP SYNs additionally schedule a
 		// bounded explicit-failure retry outside these owner locks.
-		standing, firstFromExit = update.dialFailureStanding(sourceClient, rerace, signaled, rerace)
+		standing, firstFromExit, retryPending = update.dialFailureStanding(sourceClient, rerace, signaled, rerace)
 		if standing == dialFailureStale {
 			return
 		}
@@ -10442,18 +11220,16 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 		// retransmitting into this path must not starve-warn the exit by
 		// itself. net.IP.String() on a nil ip yields a stable "<nil>" key, so a
 		// pathological signal still records safely rather than panicking.
+		// The strike keeps its ip version, but no strike changes the exit's
+		// category: placement reads only the server's labels (server
+		// FP2-PROTOCOL.md D11.8 retired IPV6.md B5's local downgrade)
 		sourceClient.addDialFailure(egressIpPath.DestinationIp.String(), egressIpPath.Version)
-		// B5: v6 strikes with healthy v4 downgrade the exit to v4-only; the
-		// window republishes the category and fills the v6 shortfall it opened
-		if egressIpPath.Version == 6 && sourceClient.maybeDowngradeIpv6() {
-			self.noteIpFamilyDowngrade(sourceClient)
-		}
 	}
 	if rerace && firstFromExit {
 		self.requestDiscoveryForFailedAttempt(signaledUpdate, sourceClient, egressIpPath)
 	}
 
-	if rerace && signaled && firstFromExit {
+	if rerace && signaled && (firstFromExit || retryPending) {
 		self.enqueueSynRetry(signaledUpdate)
 	}
 	if standing == dialFailureWithdrawn {
@@ -10515,7 +11291,7 @@ func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 		default:
 		}
 
-		var abandonedClients []*multiClientChannel
+		var abandonedClients []nativeAbandonedCandidate
 		var receivePackets []*receivePacket
 		var returnPackets []*receivePacket
 		// the race winner, recorded for the clientUpdates bookkeeping once the
@@ -10589,7 +11365,7 @@ func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 		if 0 < len(abandonedClients) {
 			if rstPacket, ok := ipOosRst(ipPath); ok {
 				for _, abandonedClient := range abandonedClients {
-					boundUpdate.sendAffinityControl(abandonedClient, rstPacket, 0)
+					boundUpdate.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
 				}
 			}
 		}
@@ -10624,11 +11400,19 @@ func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 // menu: enough to see which exits exist, which the flows are pinned to, and
 // which are on their way out.
 type ExitInfo struct {
-	ClientId   Id
+	ClientId Id
+	// WindowTypeLimited for an exit of the limited window
 	WindowType WindowType
-	// IpFamily is the exit's address-family category as discovered, after any
-	// local downgrade. Legacy reads as v4-only.
+	// The exit's address-family category as discovered: in selector mode its
+	// ip label. Legacy reads as v4-only.
 	IpFamily IpFamily
+	// The exit's labels as placement reads them (server FP2-PROTOCOL.md
+	// §7.1): "dualstack" or "ipv4", and "dualproto" or "tcp". An exit
+	// discovered without labels reads its category and "dualproto".
+	CapabilityIp       ProviderIpCapability
+	CapabilityProtocol ProviderProtocolCapability
+	// 1 when the server gave this tcp exit to a dualproto request as overflow
+	OverflowStep int
 	// Warning marks a client new flows already avoid -- either unhealthy or
 	// past MaxClientLifetime and draining. Note this is isWarning(), which is
 	// true for a quarantined exit as well: quarantine's whole mechanism is
@@ -10737,11 +11521,15 @@ func (self *RemoteUserNatMultiClient) Exits() []*ExitInfo {
 			// effectiveTier below also reaches the parent lock through the
 			// injected lookup -- nothing here may hold it across these calls
 			proven, probeAge := self.qualificationExitInfo(client.probeDestination())
+			capabilities := client.capabilities()
 			exitInfo := &ExitInfo{
-				ClientId:   clientId,
-				WindowType: windowType,
-				IpFamily:   client.IpFamily(),
-				Warning:    client.isWarning(),
+				ClientId:           clientId,
+				WindowType:         windowType,
+				IpFamily:           client.IpFamily(),
+				CapabilityIp:       capabilities.Ip,
+				CapabilityProtocol: capabilities.Protocol,
+				OverflowStep:       client.overflowStep(),
+				Warning:            client.isWarning(),
 				// each of these takes only the channel's own stateLock, and the
 				// parent lock is released above -- the same discipline the rest
 				// of this walk follows
@@ -10942,7 +11730,9 @@ func (self *RemoteUserNatMultiClient) Shuffle() {
 // near-term discovery under the generator's retention policy. Both halves are
 // required: the resize loop wakes as soon as a client dies, so a removal
 // without the exclusion is immediately undone by re-discovering the same
-// provider. Reports whether a window client was actually removed.
+// provider. The exclusion also keeps it from coming back through a window
+// identity restored for it, and from a candidate listed before the removal.
+// Reports whether a window client was actually removed.
 //
 // A fixed-destination connection (every spec is an explicit client id, e.g. a
 // chosen network peer) is NOT excluded — there is nothing to replace it with,
@@ -11023,6 +11813,10 @@ func (self *RemoteUserNatMultiClient) Close() {
 		clear(self.ip6PathUpdates)
 		clear(self.affinityIp4Paths)
 		clear(self.affinityIp6Paths)
+		clear(self.staleAffinityIp4Paths)
+		clear(self.staleAffinityIp6Paths)
+		clear(self.affinityIp4JoinLogs)
+		clear(self.affinityIp6JoinLogs)
 		clear(self.destinationServiceFailures)
 		clear(self.dnsExitHints)
 		clear(self.dnsAddressExitHints)
@@ -11061,10 +11855,17 @@ type multiClientChannelUpdate struct {
 	// value seals an old TCP generation during/after a tuple transition.
 	affinityDelivery atomic.Int64
 	// All admitted sources, including race losers; leaf-lock-owned scalar proof.
-	affinitySources  multiClientAffinitySources
-	synRetry         *tcpSynRetry
-	synRetrySerial   uint64
+	affinitySources multiClientAffinitySources
+	synRetry        *tcpSynRetry
+	synRetrySerial  uint64
+	// Ordinary unestablished TCP offers supersede only an unwritten opening.
+	synOpeningSerial uint64
 	synRetryReleased atomic.Pointer[tcpSynRetry]
+	nativeAckRetry   *tcpNativeAckRetry
+	nativeAckSerial  uint64
+	// Last replay invalidation outside the native TCP offer preparation.
+	nativeAckLastUnrelatedSerial uint64
+	nativeAckReplayEvidence      *nativeAckReplayEvidence
 	// openTime and activityTime bound one TCP generation's active lifetime for
 	// the affinity-performance learner; no timer or goroutine is retained per
 	// flow. Construction initializes it, and a same-tuple fresh SYN resets it
@@ -11092,6 +11893,10 @@ type multiClientChannelUpdate struct {
 	// the cross-version convergence work for an app's FIRST flow of each ip
 	// version (review finding, 2026-08-03).
 	pinAppId string
+	// Whether the process counters (WindowClientStats) have counted this flow
+	// under the window of its first exit, so a re-raced flow counts once.
+	// Guarded by the parent stateLock, which bindClientFlow holds.
+	windowFlowCounted bool
 
 	// receivedInbound is set true the first time an inbound (non-icmp) packet
 	// resolves this flow to its committed client (the receiveClientPath path).
@@ -11100,6 +11905,10 @@ type multiClientChannelUpdate struct {
 	// already carrying data. New-SYN generation commit and its first response
 	// are serialized by stateLock; established ingress remains lock-free.
 	receivedInbound atomic.Bool
+	// An ahead-of-gap first response establishes protocol ownership while its
+	// one health receipt waits for ordered progress. Guarded by stateLock.
+	deferredInboundHealth bool
+	connectSynReturn      tcpConnectSynReturn
 	// Set once the flow was torn down by removeClient, a send error or
 	// quarantine, each of which offers its source a reset. The connect
 	// attempt is then dead to the app, so later inbound for it is never
@@ -11153,9 +11962,12 @@ type multiClientChannelUpdate struct {
 	dialFailedSynEnd  uint32
 	dialFailedSynSeen bool
 	// Source-observed attempt time/version, independent of collapse replay.
-	discoveryAttemptStarted      time.Time
-	discoveryAttemptStamp        atomic.Uint64
-	serviceRefreshRequested      bool
+	discoveryAttemptStarted time.Time
+	discoveryAttemptStamp   atomic.Uint64
+	serviceRefreshRequested bool
+	// Exact optional acquisition lineage survives metadata successors and
+	// receive-cache release; a new native attempt invalidates it.
+	serviceRefreshLineage        atomic.Uint64
 	pendingServiceRefreshBinding *multiClientChannel
 	// Those of dialFailedClients whose failure arrived as the provider's own
 	// signal rather than the silence inference. An exit that said it cannot
@@ -11457,11 +12269,13 @@ func (self *multiClientChannelUpdate) resetSequenceGroup(sendPacketGroup *parsed
 
 // Must be called with stateLock.
 func (self *multiClientChannelUpdate) resetSequenceWithLock(sendPacket *parsedPacket) {
+	self.invalidateNativeAckRetryWithLock()
 	ipPath := sendPacket.ipPath
 	if ipPath.Syn && (!self.synGenerationSeen || self.synGenerationNumber != ipPath.SequenceNumber) {
 		self.resetSynGenerationWithLock(ipPath.SequenceNumber,
 			tcpPacketNextSequenceNumberWithPayloadByteCount(ipPath, ipPath.TcpPayloadByteCount))
 	}
+	self.connectSynReturn = tcpConnectSynReturn{}
 	self.sequenceAdmissionEpoch++
 	self.sequenceCloseReady.Store(false)
 	self.sequenceCovered = false
@@ -11488,6 +12302,7 @@ func (self *multiClientChannelUpdate) resetSequenceWithLock(sendPacket *parsedPa
 // A real new source cohort clears both close directions. Candidate promotion
 // can force this transition even when an intervening unwritten SYN reused an ISN.
 func (self *multiClientChannelUpdate) resetSynGenerationWithLock(sequence uint32, ends ...uint32) {
+	self.invalidateNativeAckRetryWithLock()
 	if self.synRetry != nil && self.synRetry.sequence != sequence {
 		self.clearSynRetryWithLock()
 	}
@@ -11500,6 +12315,7 @@ func (self *multiClientChannelUpdate) resetSynGenerationWithLock(sequence uint32
 	self.ackPerformance.reset()
 	if self.synGenerationSeen || self.sequencePacketCount != 0 {
 		self.receivedInbound.Store(false)
+		self.deferredInboundHealth = false
 		self.synGenerationAwaiting = true
 	}
 	self.synGenerationSeen, self.synGenerationNumber = true, sequence
@@ -11564,6 +12380,7 @@ func (self *multiClientChannelUpdate) commitSequenceGroupForClient(sendPacketGro
 				proof := &observations.synAdmission
 				if proof.update == self && proof.sequence == sendPacket.ipPath.SequenceNumber && proof.responseClient == client {
 					self.receivedInbound.Store(true)
+					self.deferredInboundHealth = !proof.responseHealthCredited
 					self.synGenerationAwaiting = false
 					self.observeTcpRecoveryAckWithLock(client, proof.responseControl)
 				}
@@ -11683,11 +12500,23 @@ func (self *multiClientChannelUpdate) observeTcpControl(
 
 // Source dequeue and winner promotion already hold the generation lock.
 func (self *multiClientChannelUpdate) observeTcpControlWithLock(control tcpControlObservation, ingress bool) bool {
+	return self.observeTcpControlAtSourceOrderWithLock(control, ingress, 0)
+}
+
+func (self *multiClientChannelUpdate) observeTcpControlAtSourceOrderWithLock(control tcpControlObservation, ingress bool, sourceOrder uint64) bool {
 	if !control.valid || ingress && self.pendingCollapseResetWithLock() {
 		return false
 	}
 
 	if control.rst || control.fin {
+		if !ingress && sourceOrder != 0 && control.ordinaryLocalFin() {
+			self.advanceNativeAckRetryWithLock(false)
+			if evidence := self.nativeAckReplayEvidence; evidence != nil {
+				evidence.localFinOrder = sourceOrder
+			}
+		} else {
+			self.invalidateNativeAckRetryWithLock()
+		}
 		self.clearSynRetryWithLock()
 	}
 	if control.rst {
@@ -11803,11 +12632,11 @@ const (
 // finds the flow unbound. A failure the provider signaled is recorded as such
 // for the current attempt even when the flow is no longer bound to or racing
 // on client, so its later answer is never adopted (adoptableInboundWithLock).
-func (self *multiClientChannelUpdate) dialFailureStanding(client *multiClientChannel, withdraw bool, signaled bool, unbind bool) (standing dialFailureStanding, first bool) {
+func (self *multiClientChannelUpdate) dialFailureStanding(client *multiClientChannel, withdraw bool, signaled bool, unbind bool) (standing dialFailureStanding, first bool, retryPending bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.receivedInbound.Load() {
-		return dialFailureStale, false
+		return dialFailureStale, false, false
 	}
 	if signaled && !slices.Contains(self.dialFailureSignaledClients, client) {
 		self.dialFailureSignaledClients = append(self.dialFailureSignaledClients, client)
@@ -11817,9 +12646,17 @@ func (self *multiClientChannelUpdate) dialFailureStanding(client *multiClientCha
 	case bound != nil && bound == client:
 		standing = dialFailureBound
 	case bound == nil && withdraw:
+		// A prior refusal can coexist with a new contender on the same SYN.
+		// Preserve publication's pending retry across the last withdrawal,
+		// including when a partial retry is already queued or being dispatched.
+		if race := self.race; signaled && race != nil {
+			if owner := self.synRetryRemoteRefusalOwnerWithLock(); owner != nil {
+				retryPending = race.synRetryPending || (race.collapseOrder != 0 && owner.raceOrder == race.collapseOrder)
+			}
+		}
 		standing = self.withdrawRaceCandidateWithLock(client)
 		if standing == dialFailureStale {
-			return dialFailureStale, false
+			return dialFailureStale, false, false
 		}
 	case bound == nil && self.race != nil && self.race.single &&
 		self.race.clientStates[client] != nil && len(self.race.clientStates[client].packets) == 0:
@@ -11828,7 +12665,7 @@ func (self *multiClientChannelUpdate) dialFailureStanding(client *multiClientCha
 		// its failure stands as a bound exit's, whichever lands first
 		standing = dialFailureBound
 	default:
-		return dialFailureStale, false
+		return dialFailureStale, false, false
 	}
 	if !slices.Contains(self.dialFailedClients, client) {
 		self.dialFailedClients = append(self.dialFailedClients, client)
@@ -11841,7 +12678,7 @@ func (self *multiClientChannelUpdate) dialFailureStanding(client *multiClientCha
 		self.client.Store(nil)
 		self.releaseServiceRefreshBindingWithLock()
 	}
-	return standing, first
+	return standing, first, retryPending
 }
 
 // Reports whether inbound from client may commit a flow left with no client.
@@ -11919,11 +12756,21 @@ func (self *multiClientChannelUpdate) withdrawRaceCandidateWithLock(client *mult
 // runs before the SYN is sent, so the record belongs to the attempt by the
 // time an exit can answer it.
 func (self *multiClientChannelUpdate) noteConnectAttempt(ipPath *IpPath) {
-	if ipPath.Protocol != IpProtocolTcp || !ipPath.Syn || ipPath.Ack {
+	if ipPath.Protocol != IpProtocolTcp || !(ipPath.Syn || ipPath.Fin || ipPath.Rst) {
 		return
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	// Even a later control refused by collapse cannot leave an older local
+	// window reopening eligible. This does not change the connect clock.
+	if tcpControlFromIpPath(ipPath).ordinaryLocalFin() {
+		self.advanceNativeAckRetryWithLock(false)
+	} else {
+		self.invalidateNativeAckRetryWithLock()
+	}
+	if !ipPath.Syn || ipPath.Ack {
+		return
+	}
 	end := tcpPacketNextSequenceNumberWithPayloadByteCount(ipPath, ipPath.TcpPayloadByteCount)
 	if self.dialFailedSynSeen && self.dialFailedSyn == ipPath.SequenceNumber {
 		if 0 < int32(end-self.dialFailedSynEnd) {
@@ -11932,6 +12779,7 @@ func (self *multiClientChannelUpdate) noteConnectAttempt(ipPath *IpPath) {
 		return
 	}
 	self.serviceRefreshRequested = false
+	self.serviceRefreshLineage.Store(0)
 	self.discoveryAttemptStarted = time.Now()
 	self.discoveryAttemptStamp.Add(1)
 	self.dialFailedSynSeen, self.dialFailedSyn, self.dialFailedSynEnd = true, ipPath.SequenceNumber, end
@@ -12061,7 +12909,7 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 	client *multiClientChannel,
 ) (
 	receivePackets []*receivePacket,
-	abandonedClients []*multiClientChannel,
+	abandonedClients []nativeAbandonedCandidate,
 	returnPackets []*receivePacket,
 	connectSucceeded bool,
 ) {
@@ -12078,7 +12926,7 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 		if abandonedClient == client {
 			continue
 		}
-		abandonedClients = append(abandonedClients, abandonedClient)
+		abandonedClients = append(abandonedClients, nativeAbandonedCandidate{client: abandonedClient})
 		for _, packet := range abandonedState.packets {
 			if packet.Pooled {
 				packet.Pooled = false
@@ -12101,6 +12949,19 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 	}
 	self.sequenceCommittedRaceOrder = race.collapseOrder
 	self.commitCollapseClaimsWithLock(client)
+	if self.noteNativeOpeningRaceWinnerWithLock(client, receivePackets) {
+		for index := range abandonedClients {
+			abandoned := &abandonedClients[index]
+			state := race.clientStates[abandoned.client]
+			opening := state.connectedOpening
+			if opening != nil && !state.collapseControl.closed && !state.collapseControl.ambiguousSyn &&
+				opening.serial == self.synOpeningSerial && opening.isn == self.dialFailedSyn {
+				opening.winner = self.client.loadSelection()
+				opening.epoch = self.sequenceAdmissionEpoch
+				abandoned.opening = opening
+			}
+		}
+	}
 	self.clearRaceWithLock()
 	for _, packet := range receivePackets {
 		if self.markReceivedInboundWithLock(client, packet.tcpControl) {
@@ -12134,12 +12995,12 @@ func (self *multiClientChannelUpdate) IsDone() bool {
 	if self == nil || self.ctx == nil {
 		return false
 	}
-	select {
-	case <-self.ctx.Done():
-		return true
-	default:
-		return false
-	}
+	// Err answers as a receive from Done would: non-nil exactly once the
+	// context is canceled, and its done channel is closed when it returns.
+	// The flow reaper asks every live flow on each pass, and Err of a live
+	// cancel context is one atomic load, where Done makes the context's
+	// channel on first use and the receive reads it.
+	return self.ctx.Err() != nil
 }
 
 func (self *multiClientChannelUpdate) Close() {
@@ -12147,6 +13008,7 @@ func (self *multiClientChannelUpdate) Close() {
 	defer self.releaseCollapseClaims()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	self.invalidateNativeAckRetryWithLock()
 	self.clearSynRetryWithLock()
 	self.clearRaceWithLock()
 	self.releaseServiceRefreshBindingWithLock()
@@ -12221,12 +13083,14 @@ func (self *multiClientChannelUpdateRace) Close() {
 			}
 		}
 		state.packets = nil
+		state.connectedOpening = nil
 		state.collapseControl = tcpCandidateControlState{}
 	}
 	clear(self.clientStates)
 }
 
 type multiClientChannelRaceClientState struct {
+	connectedOpening      *nativeRaceOpening
 	serviceRefreshCounted bool
 	sendTime              time.Time
 	receiveTime           time.Time
@@ -12267,6 +13131,8 @@ type parsedPacketGroup struct {
 	collapseAdmission          tcpCollapseAdmission
 	collapseOwner              *tcpCollapseGroup
 	completionClient           *multiClientChannel
+	connectSynOffer            *connectSynOffer
+	nativeRaceReset            *nativeRaceOpening
 	completionSelection        *multiClientAffinitySelection
 	collapseNext               *parsedPacketGroup
 	collapseSource             *SendSequence
@@ -12277,8 +13143,13 @@ type parsedPacketGroup struct {
 	affinitySourceState        uint8
 	affinitySynReuse           bool
 	// Compacted race copies retain the original owned path allocation.
-	retainedIpPathCount uint32
-	synRetry            *tcpSynRetryRequest
+	retainedIpPathCount     uint32
+	synRetry                *tcpSynRetryRequest
+	nativeAckRetry          *tcpNativeAckRetryAttempt
+	nativeAckRetrySelection *multiClientAffinitySelection
+	nativeAckRetrySerial    uint64
+
+	receiveAckOffer receiveAckOffer
 }
 
 // flowPin is what a pin rule resolved to for one flow: the owning pinned
@@ -12516,9 +13387,22 @@ type multiClientWindow struct {
 	rateLimitStreak atomic.Uint64
 	// Consecutive non-rate-limit generator failures, shared the same way.
 	errorStreak atomic.Uint64
+	// The short retries of busy registration refusals the window took
+	// (ip_remote_multi_client_registration_busy.go). Guarded by stateLock.
+	registrationBusyRetry registrationBusyRetryState
+	// Why the enumerator last had no candidate to offer (a mintStarve value),
+	// for an expansion pass that tried no provider.
+	mintStarve atomic.Int32
+	// The candidates the window's expansion passes have built; a pass reads
+	// it to tell whether it tried a provider.
+	expandCandidateCount atomic.Uint64
 	// Replaces the uniform jitter offset in [0, half) with a deterministic
 	// one. Production leaves it unset.
 	retryJitterForTest func(half time.Duration) time.Duration
+	// Nil in production; a focused test holds accounting before its lock.
+	beforeDiscoveryRetryPublishForTest func(*tcpSynRetry)
+	// Nil in production; orders source invalidation before owned retirement.
+	beforeServiceRefreshRetireForTest func(*tcpSynRetry, *multiClientChannel)
 
 	generator                    MultiClientGenerator
 	clientReceivePacketCallback  clientReceivePacketFunction
@@ -12618,13 +13502,20 @@ type multiClientWindow struct {
 	stateLock          sync.Mutex
 	clients            map[Id]*multiClientChannel
 	performanceProfile *PerformanceProfile
-	windowSizeLimit    int
+	// Counts the profile changes the window's clients cannot carry
+	// (performanceProfileRetiresClients), changed with performanceProfile under
+	// stateLock. A listing is made under one generation, and a pass plans and
+	// builds under one; neither is used under another (see SetPerformanceProfile).
+	profileGeneration uint64
+	windowSizeLimit   int
 	// Nil test seams expose one initial-evaluation callback across the exact
 	// expand-pass phase and terminal boundaries, and hold the ping's
 	// evaluation-cancellation branch before it takes the pass mutex.
 	// Production leaves these unset.
 	// Nil test-only acquisition barrier; called outside every evaluation lock.
 	afterExpandAcquisitionForTest func(*sync.Mutex)
+	// Nil test-only pass barrier, after publication and outside all locks.
+	afterResizePassForTest func()
 	// Nil test-only sender boundary: false after the returned error snapshot,
 	// true after its terminal lock is released. Neither call holds a lock.
 	afterExpandPingSendForTest    func(client *multiClientChannel, finished bool)
@@ -12668,13 +13559,14 @@ type multiClientWindow struct {
 	// The parent's userSentSince, set after construction like
 	// clientMigrateFunc: whether the device sent a user packet at or after a
 	// time. Lock-free. nil (bare test windows) reads as sending.
-	userSentSinceFunc       func(since time.Time) bool
-	serviceRefreshOwner     *tcpSynRetry
-	serviceRefreshVictim    *multiClientChannel
-	serviceRefreshStamp     uint64
-	serviceRefreshAttempted bool
-	discoveryDemand         discoveryAcquisitionDemand
-	discoveryDemandChanged  *Monitor
+	userSentSinceFunc           func(since time.Time) bool
+	serviceRefreshOwner         *tcpSynRetry
+	serviceRefreshVictim        *multiClientChannel
+	serviceRefreshStamp         uint64
+	serviceRefreshAttempted     bool
+	serviceRefreshH1Preparation *replacementH1Preparation
+	discoveryDemand             discoveryAcquisitionDemand
+	discoveryDemandChanged      *Monitor
 	// A strict window's current expansion pass: the candidates the
 	// enumerator may still hand it, and its reservation of a warned client's
 	// slot at the hard max. Guarded by stateLock. See
@@ -12683,6 +13575,14 @@ type multiClientWindow struct {
 	// Nil outside focused tests. Runs before a handover's swap section, with
 	// no lock held. Guarded by stateLock.
 	beforeStrictHandoverSwapForTest func()
+	// The newest owner generation of an extender dot (K1): each channel the
+	// window installs takes the next one, and its watcher publishes the dot
+	// under it (watchExtenderIps). Guarded by stateLock.
+	extenderIpsGeneration uint64
+	// Nil outside focused tests. Runs in watchExtenderIps between its
+	// ownership check and its publish, with no lock held. Guarded by
+	// stateLock.
+	beforeExtenderIpsPublishForTest func(client *multiClientChannel)
 
 	generatorMonitor *Monitor
 	resizeMonitor    *Monitor
@@ -12697,6 +13597,11 @@ type multiClientWindow struct {
 	// Nil outside focused tests. Runs at the start of each send-stall pass
 	// (watchSendStalls). Set before the loop starts.
 	sendStallPassForTest func()
+	// Orders the stall watchdog's and the resize pass's restore-safety notes
+	// (noteIdentityRestore), so the generator sees each exit's changes in the
+	// order they were judged. Taken with no other lock held; channel and
+	// generator locks are taken under it, never the reverse.
+	identityRestoreLock sync.Mutex
 	// networkChangeMonitor ends a platform-error retry wait when the host's
 	// network path changes (see notifyNetworkChanged). nil (bare fixtures)
 	// never wakes a wait.
@@ -12724,6 +13629,12 @@ type multiClientWindow struct {
 	// everAdded: a provider has been installed; permanently disarms the
 	// outcome watchdog for this window.
 	everAdded bool
+	// When the diagnosis turned to platform-unreachable in the episode now
+	// running, zero outside one; the turn is published only
+	// WindowPlatformUnreachableHold after it. The watch flag is held by the one
+	// watchPlatformUnreachable that re-reads the episode.
+	platformUnreachableSince time.Time
+	platformUnreachableWatch bool
 	// evalEpochCtx is the context evaluation channels are built under; the
 	// rebuild cancels and replaces it. See evalEpochContext.
 	evalEpochCtx    context.Context
@@ -12739,7 +13650,7 @@ type multiClientWindow struct {
 	// --- address family (see ip_remote_multi_client_family.go) ---
 
 	// ipv6Shortfall is the v6-capable shortfall the resize pass last
-	// computed: how many v6-capable exits the window wants and has none of
+	// computed: how many requested v6-capable exits the window still lacks
 	// (0 when none, or when the soft minimum does not apply). The enumerator
 	// asks for that many v6-capable candidates ahead of the main fill.
 	// ipv6StarvedUntil is when it may ask again after a request returned
@@ -12757,6 +13668,42 @@ type multiClientWindow struct {
 	ipv6CandidateReady bool
 	ipv6FillFailures   int
 
+	// --- udp swap (see ip_remote_multi_client_udp_swap.go) ---
+
+	// udpDemandUntil is when the udp demand a udp flow without an exit
+	// opened ends (noteUdpDemand); zero for none. udpShortfall is what the
+	// resize pass last computed from it. udpStarvedUntil, udpProbeRequested,
+	// udpCandidateReady and udpFillFailures are the ipv6 fields above for the
+	// protocol axis. All guarded by stateLock.
+	udpDemandUntil    time.Time
+	udpShortfall      int
+	udpStarvedUntil   time.Time
+	udpProbeRequested bool
+	udpCandidateReady bool
+	udpFillFailures   int
+
+	// --- capabilities (see ip_remote_multi_client_limited.go) ---
+
+	// What this window's find-providers2 requests carry beside its held
+	// counts (server FP2-PROTOCOL.md §7.4): the target its last resize pass
+	// computed before the standing reserve, and its ipv6 minimum. Set from
+	// the window's configuration at construction, then by every resize pass.
+	// Guarded by stateLock.
+	requestTargetCount          int
+	requestDualstackTargetCount int
+	// What a normal window's last resize pass published for the limited
+	// window's sizing: whether the window is active, its target before the
+	// standing reserve, and its hard max. Guarded by stateLock.
+	publishedSizing windowSizing
+	// The parent's limited window hooks, stored once the multi client has
+	// built every window. nil before that, without a limited window, and in
+	// bare fixtures.
+	limitedHooks atomic.Pointer[limitedWindowHooks]
+	// The labelled clients this window's last resize pass published to the
+	// process counters (WindowClientStats), retracted when the pass loop
+	// ends. Owned by the resize loop.
+	publishedClientLabels windowClientLabelCounts
+
 	// --- the user's Fixed IP (see ip_remote_multi_client_sticky.go) ---
 
 	// The exit a sticky window lost to transport loss, for the next discovery
@@ -12768,6 +13715,12 @@ type multiClientWindow struct {
 	// The exits any other window lost to an outage of ours, for the rounds
 	// that re-form it to ask for first. Its own lock inside.
 	recentExits recentExitMemory
+
+	// --- cool-off (see ip_remote_multi_client_cooloff.go) ---
+
+	// The providers this window found failing, left out of its discovery
+	// until their cool-off ends. Its own lock inside.
+	cooloff destinationCooloff
 }
 
 func newMultiClientWindow(
@@ -12848,6 +13801,8 @@ func newMultiClientWindow(
 		enumerateZeroThrottle:        newLogThrottle(settings.EvaluationFailureLogInterval),
 	}
 	window.evalEpochCtx, window.evalEpochCancel = context.WithCancel(ctx)
+	// the enumerator's first round can list before the first resize pass
+	window.initRequestSizing()
 
 	go HandleError(window.randomEnumerateClientArgs, cancel)
 	go HandleError(window.resize, cancel)
@@ -12958,6 +13913,12 @@ func (self *multiClientWindow) watchSendStalls() {
 		if stallTimeout <= 0 {
 			continue
 		}
+		// an ack stall starts and ends between resize passes: keep the restore
+		// snapshot in step with it (ip_remote_multi_client_exit_stall.go),
+		// before the busy probes below spend their budget
+		parkClients = self.appendUnorderedClients(parkClients[:0])
+		self.noteIdentityRestore(time.Now(), parkClients)
+		clear(parkClients)
 		if self.convictSendStalls(stallTimeout) {
 			// wake resize for the reap and the backfill only; the verdict has
 			// already been executed above
@@ -13388,8 +14349,27 @@ func (self *multiClientWindow) peerIdentityChanged() {
 	}
 }
 
-// the performance profile will take effect at the next `resize` iteration
+// Installs the profile, which takes effect at the next `resize` iteration. A
+// change the window's clients cannot carry (performanceProfileRetiresClients:
+// a post-quantum toggle either way, or direct mode turned off) retires
+// everything the window formed under the previous profile, not only its
+// installed clients. It starts a new profile generation, in the same critical
+// section as the profile, and ends the evaluation epoch, so every candidate
+// built under the previous profile fails now, as a canceled evaluation rather
+// than a provider failure. A listing made under the previous generation is
+// neither minted nor built (randomEnumerateClientArgs, expand), a pass planned
+// under it ends, and a candidate built under it is never admitted. Then the
+// window shuffles, and the enumerator lists again under the new profile.
+//
+// The toggle used to retire only the installed clients. The enumerator went on
+// minting a listing the platform had answered without the modern requirement,
+// the passes built its providers as post-quantum candidates, and each one that
+// cannot seal a post-quantum session failed its evaluation after the full ping
+// budget: the providers that failed for a while after post-quantum was turned
+// on (owner report 2026-11-17). A candidate built before the change could be
+// admitted after it, running post-quantum and direct mode as they were.
 func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *PerformanceProfile) {
+	retire := false
 	forgottenCount := func() int {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -13397,7 +14377,14 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 		if performanceProfilesEqual(self.performanceProfile, performanceProfile) {
 			return 0
 		}
+		retire = performanceProfileRetiresClients(self.performanceProfile, performanceProfile)
+		if retire {
+			self.profileGeneration += 1
+		}
 		self.performanceProfile = performanceProfile
+		// sized under the old profile: the limited window waits for this
+		// window's next pass rather than size itself from it
+		self.publishedSizing = windowSizing{}
 		// a lost exit is only wanted back under the profile it was lost in
 		self.stickyRedial.Forget()
 		forgottenCount := self.recentExits.Forget()
@@ -13408,6 +14395,47 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 	}()
 	// logged with no lock held
 	self.logRecentExitsForgotten(forgottenCount, "profile_change")
+	if !retire {
+		return
+	}
+
+	// a new evaluation epoch, as the outcome rebuild starts one: the old
+	// epoch's candidates and clients end now, and later ones are built under
+	// the new epoch
+	var cancelEpoch context.CancelFunc
+	func() {
+		self.outcomeLock.Lock()
+		defer self.outcomeLock.Unlock()
+		if self.evalEpochCtx == nil {
+			// a bare fixture window builds under the window ctx
+			return
+		}
+		cancelEpoch = self.evalEpochCancel
+		self.evalEpochCtx, self.evalEpochCancel = context.WithCancel(self.ctx)
+	}()
+	if cancelEpoch != nil {
+		cancelEpoch()
+	}
+	self.shuffle()
+	// the enumerator drops a listing of the old profile and lists under the
+	// new one now, before a pass asks
+	if self.generatorMonitor != nil {
+		self.generatorMonitor.NotifyAll()
+	}
+}
+
+// The window's profile generation (profileGeneration).
+func (self *multiClientWindow) currentProfileGeneration() uint64 {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.profileGeneration
+}
+
+// The profile in force and its generation, read together.
+func (self *multiClientWindow) performanceProfileSnapshot() (*PerformanceProfile, uint64) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.performanceProfile, self.profileGeneration
 }
 
 // generatorCallResult carries one generator call's result across the deadline
@@ -13501,6 +14529,33 @@ func (self *multiClientWindow) removeLateClientArgs(clientArgs *MultiClientGener
 	}
 }
 
+// The exclusions of one discovery round: the destinations of the exits the
+// window holds that take new flows or are reserved for a service refresh, the
+// service refresh's refusals, and the providers cooling off unless the
+// starvation escape skips them (ip_remote_multi_client_cooloff.go). For the
+// escape the window holds a provider while one of its exits does
+// (holdsWindowForCooloff), and only a round that asks the pool spends the
+// skip an empty round left (cooloffRoundAsksThePool: not a probe, nor a
+// family-filtered IPv6 demand read). Returns the cool-off's excluded count
+// and the round's listing.
+func (self *multiClientWindow) discoveryRoundExclusions(probeOnly bool, demandRead *discoveryDemandRead) (map[MultiHopId]bool, int, cooloffListing) {
+	self.stateLock.Lock()
+	windowDestinations := map[MultiHopId]bool{}
+	heldCount := 0
+	for _, client := range self.clients {
+		if !client.isWarning() || client.serviceRefreshReservation.Load() != nil {
+			windowDestinations[client.Destination()] = true
+		}
+		if client.holdsWindowForCooloff() {
+			heldCount += 1
+		}
+	}
+	self.stateLock.Unlock()
+	self.addServiceRefreshExclusions(windowDestinations)
+	cooloffExcluded, cooloffListing := self.addCooloffExclusions(windowDestinations, heldCount, self.cooloffRoundAsksThePool(probeOnly, demandRead))
+	return windowDestinations, cooloffExcluded, cooloffListing
+}
+
 func (self *multiClientWindow) randomEnumerateClientArgs() {
 	defer func() {
 		close(self.clientChannelArgs)
@@ -13541,18 +14596,34 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 			return
 		}
 
-		// exclude healthy destinations that are already in the window
+		// whether this round is a resize-pass probe, decided before its
+		// listing below: for a v6-capable candidate, a candidate that carries
+		// udp (the udp swap), or both
+		probeOnly := false
+		ipv6Probe := false
+		udpProbe := false
+
+		// exclude healthy destinations that are already in the window, and
+		// the providers cooling off (ip_remote_multi_client_cooloff.go). The
+		// round's candidates carry its cool-off listing to the expansion.
+		cooloffExcluded := 0
+		var cooloffListing cooloffListing
 		windowDestinations := func() map[MultiHopId]bool {
-			self.stateLock.Lock()
-			windowDestinations := map[MultiHopId]bool{}
-			for _, client := range self.clients {
-				if !client.isWarning() || client.serviceRefreshReservation.Load() != nil {
-					windowDestinations[client.Destination()] = true
-				}
-			}
-			self.stateLock.Unlock()
-			self.addServiceRefreshExclusions(windowDestinations)
+			var windowDestinations map[MultiHopId]bool
+			windowDestinations, cooloffExcluded, cooloffListing = self.discoveryRoundExclusions(probeOnly, demandRead)
 			return windowDestinations
+		}
+
+		// The profile generation this round lists under, read before its
+		// discovery request. A request out across a profile change the
+		// window's clients cannot carry answers for the old profile: before a
+		// post-quantum toggle the generator asked the platform without the
+		// modern requirement. The parent syncs the generator before it
+		// changes the window's generation, so a round that reads the new
+		// generation also asks with the new requirement.
+		listingGeneration := self.currentProfileGeneration()
+		listingRetired := func() bool {
+			return self.currentProfileGeneration() != listingGeneration
 		}
 
 		// deadline-wrapped: a hung platform API surfaces here as an error on
@@ -13562,34 +14633,53 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		// family-aware discovery order: v6-capable first while a shortfall
 		// is open, then the main fill -- or, for a resize-pass probe, the
 		// v6-capable request alone; see enumerateDestinations
-		probeOnly := false
 		var destinations []enumeratedDestination
+		var demandCandidatesRefused bool
+		var earlyPreparation replacementH1MintPreparation
+		var earlyOwner *tcpSynRetry
 		var err error
 		if demandRead == nil {
-			probeOnly = self.takeIpv6ProbeRequest()
+			ipv6Probe = self.takeIpv6ProbeRequest()
+			udpProbe = self.takeUdpProbeRequest()
+			probeOnly = ipv6Probe || udpProbe
 			// a strict window at its hard max with no handover to fill lists
 			// and mints nothing until an expansion asks again; a family-swap
 			// probe still asks before the window gives anything up
 			// a window the payer's balance holds lists and mints nothing
 			// either; the probe in its expansion step releases it. Nor does
 			// the window of an idle device whose refill is held; its next
-			// user packet wakes the expansion that asks again
-			if !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld()) {
+			// user packet wakes the expansion that asks again. Nor does the
+			// limited window while it has nothing to fill (limitedListingHeld)
+			if !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld() || self.limitedListingHeld()) {
 				demandRead = self.waitDiscoveryDemand(generatorNotify, true)
 				if self.ctx.Err() != nil {
 					return
 				}
 				continue
 			}
+			if generator, ok := self.generator.(*ApiMultiClientGenerator); ok && !probeOnly {
+				refresh := self.serviceRefreshSnapshot()
+				if refresh.hasCurrentLineage() {
+					earlyOwner = refresh.owner
+					earlyPreparation.socket, earlyPreparation.policyVersion = generator.prepareReplacementH1ForMint(refresh.update.ctx)
+					if earlyPreparation.socket != nil && !self.trackServiceRefreshH1Preparation(earlyOwner, earlyPreparation.socket) {
+						earlyPreparation.socket.cancel()
+						earlyPreparation.socket = nil
+					}
+				}
+			}
 			destinations, err = self.enumerateDestinations(slices.Collect(maps.Keys(windowDestinations())), probeOnly)
 		} else {
-			destinations, err = self.listDiscoveryDemand(demandRead, slices.Collect(maps.Keys(windowDestinations())))
+			destinations, demandCandidatesRefused, err = self.listDiscoveryDemand(demandRead, slices.Collect(maps.Keys(windowDestinations())))
 			if !self.discoveryDemandReadLive(demandRead) {
 				notify := demandRead.generatorNotify
 				demandRead = nil
 				demandRead = self.waitDiscoveryDemand(notify, true)
 				continue
 			}
+		}
+		if err != nil && earlyPreparation.socket != nil {
+			self.discardServiceRefreshH1Preparation(earlyPreparation.socket)
 		}
 		if err != nil {
 			if demandRead != nil {
@@ -13609,16 +14699,24 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 			// a hung/erroring platform api is the platform-unreachable class
 			// unless the message names auth or rate limiting
 			class := self.recordEvaluationFailure(windowFailurePlatform, err)
+			self.mintStarve.Store(mintStarveOther)
 			if !self.waitWindowRetry(self.ctx, class, networkChanged) {
 				return
 			}
 			continue
 		}
+		emptyListing := len(destinations) == 0 && !demandCandidatesRefused
+		// a round whose cool-off exclusions left it empty lets the next round
+		// run without them (the starvation escape), unless it asked only for
+		// v6-capable providers, whose absence says nothing of the pool
+		self.noteCooloffRound(cooloffExcluded, emptyListing && self.cooloffRoundAsksThePool(probeOnly, demandRead))
 		// The platform answered, which clears the error backoff so the window
 		// returns to its normal cadence once the platform recovers. A refused
 		// mint keeps its rate-limit backoff until a mint succeeds. A fixed
-		// destination set is listed locally without asking the platform, so
-		// it proves nothing about the platform either.
+		// destination set needs no discovery: it is listed locally, or under
+		// the modern requirement confirmed by a named request that says
+		// nothing of the pool, so its listing keeps the error backoff until a
+		// mint succeeds.
 		if _, fixed := self.generator.FixedDestinationSize(); !fixed {
 			self.windowListingRetryReset()
 		}
@@ -13626,25 +14724,49 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		// unconditional (V0): the platform answered with ZERO candidates. Only
 		// a failure while the window is empty — a full window legitimately
 		// enumerates nothing because its destinations are all excluded.
-		if len(destinations) == 0 && len(self.unorderedClients()) == 0 {
+		if emptyListing && len(self.unorderedClients()) == 0 {
 			if ok, suppressed := self.enumerateZeroThrottle.Allow(time.Now()); ok {
 				self.log.Infof("[multi]window enumerate returned zero providers%s\n",
 					suppressedSuffix(suppressed))
 			}
 			self.recordEvaluationFailure(windowFailureProvider, nil)
 		}
+		if emptyListing {
+			self.mintStarve.Store(mintStarveOther)
+		}
 
-		if probeOnly && 0 < len(destinations) {
-			// the probe found a v6-capable candidate: the resize pass may now
-			// give an exit up for it. The candidate stays "ready" for as long
-			// as the push below is waiting to be consumed.
+		// the probe found the candidate it asked for: the resize pass may now
+		// give an exit up for it. The candidate stays "ready" for as long as
+		// the push below is waiting to be consumed.
+		ipv6Ready := ipv6Probe && slices.ContainsFunc(destinations, func(enumerated enumeratedDestination) bool {
+			return enumerated.stats.IpFamily.SupportsIpv6()
+		})
+		udpReady := udpProbe && slices.ContainsFunc(destinations, func(enumerated enumeratedDestination) bool {
+			return enumerated.stats.Capabilities.CarriesUdp()
+		})
+		if ipv6Ready {
 			self.setIpv6CandidateReady(true)
+		}
+		if udpReady {
+			self.setUdpCandidateReady(true)
+		}
+		if ipv6Ready || udpReady {
 			self.resizeMonitor.NotifyAll()
 		}
 		func() {
+			defer func() {
+				if earlyPreparation.socket != nil {
+					self.discardServiceRefreshH1Preparation(earlyPreparation.socket)
+				}
+			}()
 			// destinations must be used by `expirationTime`
 			expirationTime := time.Now().Add(self.settings.WindowExpandArgsTimeout)
 			for _, enumerated := range destinations {
+				if listingRetired() {
+					// listed under a profile the window has since retired;
+					// the next round lists under the profile in force
+					return
+				}
 				destination, stats := enumerated.destination, enumerated.stats
 				if _, fixed := self.generator.FixedDestinationSize(); fixed {
 					// A destination waiting out its re-dial backoff is not
@@ -13658,6 +14780,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					args := &multiClientChannelArgs{
 						Destination: destination, DestinationStats: stats,
 						FixedDestination: true, deferredClientArgs: true,
+						profileGeneration: listingGeneration,
 					}
 					timeout := time.Until(expirationTime)
 					if timeout <= 0 {
@@ -13673,19 +14796,27 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					continue
 				}
 
-				if demandRead == nil && !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld()) {
+				if demandRead == nil && !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld() || self.limitedListingHeld()) {
 					return
 				}
-				if demandRead != nil && !self.claimDiscoveryDemandMint(demandRead) {
-					return
-				}
-				serviceOwner := self.serviceRefreshSnapshot().owner
+				refresh := self.serviceRefreshSnapshot()
+				serviceOwner := refresh.owner
 				for {
 					if serviceOwner != nil && !self.serviceRefreshLive(serviceOwner) {
 						return
 					}
+					// a mint retry can outlast a profile change
+					if listingRetired() {
+						return
+					}
 					timeout := expirationTime.Sub(time.Now())
 					if timeout <= 0 {
+						return
+					}
+					if !refresh.allowsDestination(destination) {
+						break
+					}
+					if demandRead != nil && !self.claimDiscoveryDemandMint(demandRead) {
 						return
 					}
 					networkChanged := self.networkChangeNotify()
@@ -13700,6 +14831,30 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					var err error
 					if demandRead != nil {
 						clientArgs, err = self.mintDiscoveryDemand(demandRead, destination)
+					} else if generator, ok := self.generator.(*ApiMultiClientGenerator); ok && serviceOwner != nil {
+						if earlyPreparation.socket != nil && earlyOwner != serviceOwner {
+							self.discardServiceRefreshH1Preparation(earlyPreparation.socket)
+							earlyPreparation.socket = nil
+						}
+						var preparation any = true
+						var offeredSocket *replacementH1Preparation
+						if earlyPreparation.socket != nil && earlyOwner == serviceOwner {
+							preparation = earlyPreparation
+							offeredSocket = earlyPreparation.socket
+							earlyPreparation.socket = nil
+						}
+						mintCtx := context.WithValue(self.ctx, replacementH1PreparationKey{}, preparation)
+						cancelMint := func() {}
+						if self.settings.WindowGeneratorTimeout > 0 {
+							mintCtx, cancelMint = context.WithTimeout(mintCtx, self.settings.WindowGeneratorTimeout)
+						}
+						clientArgs, err = windowGeneratorCall(mintCtx, self.settings.WindowGeneratorTimeout, func() (*MultiClientGeneratorClientArgs, error) {
+							return generator.NewClientArgsForDestinationContext(mintCtx, destination)
+						}, self.removeLateClientArgs)
+						cancelMint()
+						if offeredSocket != nil && (clientArgs == nil || clientArgs.h1Preparation != offeredSocket) {
+							self.discardServiceRefreshH1Preparation(offeredSocket)
+						}
 					} else if destinationGenerator, ok := self.generator.(MultiClientGeneratorWithDestination); ok {
 						clientArgs, err = windowGeneratorCall(
 							self.ctx,
@@ -13743,11 +14898,17 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 						// round trip, so its timeout is platform-unreachable
 						// (auth/rate refine via the message)
 						class := self.recordEvaluationFailure(windowFailurePlatform, err)
-						if !self.waitWindowRetry(self.ctx, class, networkChanged) {
+						if class == windowFailureRateLimit {
+							self.mintStarve.Store(mintStarveRefused)
+						} else {
+							self.mintStarve.Store(mintStarveOther)
+						}
+						if !self.waitMintRetry(self.ctx, class, err, networkChanged) {
 							return
 						}
 						continue
 					}
+					self.mintStarve.Store(mintStarveNone)
 					self.windowRetryReset()
 					if serviceOwner != nil && !self.serviceRefreshLive(serviceOwner) {
 						self.generator.RemoveClientArgs(clientArgs)
@@ -13762,6 +14923,8 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 						FixedDestination:               fixedDestination,
 						stickyRedial:                   enumerated.stickyRedial,
 						recentExit:                     enumerated.recentExit,
+						cooloffListing:                 cooloffListing,
+						profileGeneration:              listingGeneration,
 					}
 					offered := self.offerPassCandidate(demandRead, args, time.Now().Add(timeout), serviceOwner)
 					if !offered {
@@ -13778,12 +14941,15 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 				}
 			}
 		}()
-		if probeOnly {
+		if ipv6Ready {
 			self.setIpv6CandidateReady(false)
+		}
+		if udpReady {
+			self.setUdpCandidateReady(false)
 		}
 
 		demandRead = nil
-		demandRead = self.waitDiscoveryDemand(generatorNotify, len(destinations) == 0)
+		demandRead = self.waitDiscoveryDemand(generatorNotify, emptyListing)
 		if self.ctx.Err() != nil {
 			return
 		}
@@ -13851,6 +15017,9 @@ func (self *windowErrorRemoval) begin() {
 	// against the provider: ask for the same provider first (see
 	// stickyRedial)
 	window.rememberStickyRedial(self.client, self.err, self.stickyExit)
+	// a restart must not restore an exit removed with a verdict, even when
+	// it outruns the identity's asynchronous retirement
+	window.forgetIdentityRestore(self.client, self.err)
 }
 
 // The cause the removal counts under.
@@ -13863,6 +15032,11 @@ func (self *windowErrorRemoval) cause() windowRemovalCause {
 func (self *windowErrorRemoval) finish() {
 	if self.rememberLostExit {
 		self.window.rememberRecentExit(self.client, self.lostExit, self.lostExitMaxCount)
+	} else if !self.stickyExit && providerVerdictErr(self.err) && self.window.verdictJudgeable(self.client) {
+		// a verdict against the provider that the recent-exit memory did not
+		// keep as an outage of ours, judged while another exit receives:
+		// discovery leaves it out for a while
+		self.window.noteFailedDestination(self.client.Destination(), cooloffReasonVerdict)
 	}
 }
 
@@ -13882,6 +15056,7 @@ func (self *multiClientWindow) resize() {
 	publishedWindowState := windowStateNone
 	defer func() {
 		windowClientStats.moveWindowState(self.windowType, publishedWindowState, windowStateNone)
+		windowClientStats.moveClientLabels(self.windowType, self.publishedClientLabels, windowClientLabelCounts{})
 	}()
 	warningTransitions := windowWarningTransitions{}
 	for {
@@ -13893,9 +15068,10 @@ func (self *multiClientWindow) resize() {
 		default:
 		}
 		update := self.resizeMonitor.NotifyChannel()
+		self.requestReadyServiceRefresh()
 		refresh := self.serviceRefreshSnapshot()
 		if refresh.owner == nil {
-			self.finishServiceRefresh(nil)
+			self.pruneInvalidServiceRefresh()
 		}
 
 		var windowSize WindowSizeSettings
@@ -13903,17 +15079,24 @@ func (self *multiClientWindow) resize() {
 		// read with the size, under the same lock, so one pass never sizes
 		// for one profile and rotates for another
 		var stickyExit bool
-		func() {
-			self.stateLock.Lock()
-			defer self.stateLock.Unlock()
-			if profileWindowType, profileWindowSize, ok := self.performanceProfile.FixedWindow(); ok {
-				fixedWindowType = &profileWindowType
-				windowSize = profileWindowSize
-			} else {
-				windowSize = self.defaultWindowSizeWithLock()
-			}
-			stickyExit = stickyExitProfile(self.performanceProfile)
-		}()
+		if self.windowType == WindowTypeLimited {
+			// sized from the normal windows' last passes, read with no lock
+			// held: each sibling's sizing is read under its own lock. Never
+			// sticky (the Fixed IP has no limited window) and never inactive
+			windowSize = self.limitedWindowSize()
+		} else {
+			func() {
+				self.stateLock.Lock()
+				defer self.stateLock.Unlock()
+				if profileWindowType, profileWindowSize, ok := self.performanceProfile.FixedWindow(); ok {
+					fixedWindowType = &profileWindowType
+					windowSize = profileWindowSize
+				} else {
+					windowSize = self.defaultWindowSizeWithLock()
+				}
+				stickyExit = stickyExitProfile(self.performanceProfile)
+			}()
+		}
 
 		startTime := time.Now()
 
@@ -14126,11 +15309,12 @@ func (self *multiClientWindow) resize() {
 						if self.clientMigrateFunc != nil && client.markDrainMigrateOnce() {
 							self.clientMigrateFunc(client, "drain")
 						}
-					} else if client.isFamilySwapVictim() {
+					} else if client.isFamilySwapVictim() || client.isUdpSwapVictim() {
 						// chosen to give up its slot to a v6-capable
-						// candidate (see selectFamilySwapVictim): the mark
+						// candidate (see selectFamilySwapVictim), or to one
+						// that carries udp (selectUdpSwapVictim): the mark
 						// persists so the warning survives every pass until
-						// the collapse removes it or the v6 fill starves
+						// the collapse removes it or the fill starves
 						printStats("client family swap")
 						previousCause, causeChanged := client.setWarning(true, warnFamilySwap)
 						self.logWarnTransition(client, previousCause, causeChanged, stats)
@@ -14288,6 +15472,25 @@ func (self *multiClientWindow) resize() {
 		}
 
 		warningTransitions.observe(windowClientStats, self.windowType, warnedClients)
+		// a window whose device has had no user activity for the idle trim
+		// time keeps one exit, and the rest of this pass sees the trimmed
+		// window; a service refresh in flight trims nothing
+		// (ip_remote_multi_client_idle_trim.go)
+		if refresh.owner == nil {
+			releasedClients := self.idleTrim(time.Now(), clients, warnedClients, weights, durations, func(client *multiClientChannel) {
+				removeClient(client, windowRemovalIdleTrim)
+			})
+			if 0 < len(releasedClients) {
+				released := func(client *multiClientChannel) bool {
+					return slices.Contains(releasedClients, client)
+				}
+				clients = slices.DeleteFunc(clients, released)
+				warnedClients = slices.DeleteFunc(warnedClients, released)
+			}
+		}
+		// the warnings this pass set decide which exits a restart restores
+		// (ip_remote_multi_client_exit_stall.go)
+		self.noteIdentityRestore(time.Now(), slices.Concat(clients, warnedClients))
 
 		collapseLowestWeighted := func(targetWindowSize int) {
 
@@ -14343,6 +15546,7 @@ func (self *multiClientWindow) resize() {
 		p2pOnlyWindowSize := 0
 		ipv4CapableCount := 0
 		ipv6CapableCount := 0
+		udpCapableCount := 0
 		for _, client := range clients {
 			if client.IsP2pOnly() {
 				p2pOnlyWindowSize += 1
@@ -14354,28 +15558,31 @@ func (self *multiClientWindow) resize() {
 			if family.SupportsIpv6() {
 				ipv6CapableCount += 1
 			}
+			if client.supportsFlow(0, IpProtocolUdp) {
+				udpCapableCount += 1
+			}
 		}
-		// the soft v6-capable minimum (IPV6.md B1) applies to auto-sized
-		// windows only: a fixed profile, a fixed size or a fixed destination
-		// pins the membership, and a soft minimum has no slot to claim there.
-		// The shortfall is CONFIRMED only once the main fill has produced
-		// exits and none carries v6 -- during formation the dualstack-first
-		// fill is still the way to get one, so nothing extra is asked for.
-		_, familyFixedDestination := self.generator.FixedDestinationSize()
+		fixedDestinationSize, fixedDestination := self.generator.FixedDestinationSize()
+		inactive := !fixedDestination && fixedWindowType != nil && self.windowType != *fixedWindowType
+		dualstackTargetCount := requestDualstackTargetCount(self.windowType, fixedWindowType, windowSize, self.providerSelectors())
+		if fixedDestination || inactive {
+			dualstackTargetCount = 0
+		}
 		ipv6Shortfall := ipv6CapableShortfall(
-			windowSize,
-			fixedWindowType != nil,
-			familyFixedDestination,
-			len(clients),
+			dualstackTargetCount,
+			fixedDestination,
+			inactive,
 			ipv6CapableCount,
 		)
+		// one while a udp flow that found no exit keeps a window that asks
+		// for any protocol looking for an exit that carries udp
+		// (ip_remote_multi_client_udp_swap.go)
+		udpShortfall := self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpCapableCount)
 
 		var windowSizeMin int
 		var targetWindowSize int
-		fixedDestinationSize, fixedDestination := self.generator.FixedDestinationSize()
 		// A fixed peer always routes through its sole quality window. Other
 		// profiles admit new flows only through the selected window class.
-		inactive := !fixedDestination && fixedWindowType != nil && self.windowType != *fixedWindowType
 		if fixedDestination {
 			targetWindowSize = fixedDestinationSize
 			windowSizeMin = targetWindowSize
@@ -14404,6 +15611,10 @@ func (self *multiClientWindow) resize() {
 			if 0 < ipv6Shortfall {
 				targetWindowSize += ipv6Shortfall
 			}
+			// and so does the udp swap's
+			if 0 < udpShortfall {
+				targetWindowSize += udpShortfall
+			}
 
 			targetWindowSize = min(
 				windowSize.WindowSizeMax,
@@ -14413,6 +15624,23 @@ func (self *multiClientWindow) resize() {
 				),
 			)
 			windowSizeMin = windowSize.WindowSizeMin
+		}
+
+		// the target before the standing reserve is what this window's
+		// find-providers2 requests carry, and a normal window publishes it,
+		// with its hard max, for the limited window's size (server
+		// FP2-PROTOCOL.md §7.4)
+		self.setRequestSizing(
+			targetWindowSize,
+			dualstackTargetCount,
+		)
+		if self.windowType != WindowTypeLimited {
+			self.publishSizing(windowSizing{
+				published:  true,
+				active:     !inactive && !fixedDestination,
+				targetSize: targetWindowSize,
+				hardMax:    windowSize.WindowSizeHardMax,
+			})
 		}
 
 		// the standing reserve: hold one spare exit beyond the computed
@@ -14428,11 +15656,12 @@ func (self *multiClientWindow) resize() {
 		// recovery path". windowSizeMin is deliberately untouched -- the
 		// spare must never make the window read as unsatisfied. The user's
 		// Fixed IP holds no spare: a second selectable exit is a second
-		// egress ip (see standingReserveTarget).
+		// egress ip (see standingReserveTarget). Nor does the limited window:
+		// its size is exactly its share of the normal windows'.
 		targetWindowSize = standingReserveTarget(
 			targetWindowSize,
 			windowSize.WindowSizeHardMax,
-			self.reliabilitySettings().StandingReserve,
+			self.reliabilitySettings().StandingReserve && self.windowType != WindowTypeLimited,
 			fixedDestination,
 			stickyExit,
 		)
@@ -14450,6 +15679,7 @@ func (self *multiClientWindow) resize() {
 		// window, so a v6-capable candidate can only enter by taking the slot
 		// of an exit that cannot carry v6. See selectFamilySwapVictim.
 		self.setIpv6Shortfall(ipv6Shortfall)
+		self.setUdpShortfall(udpShortfall)
 		withinCeiling := windowSize.WindowSizeHardMax <= 0 ||
 			len(clients)+len(warnedClients) <= windowSize.WindowSizeHardMax
 		// a family swap is an expansion by another name (it asks the
@@ -14514,13 +15744,65 @@ func (self *multiClientWindow) resize() {
 				client.clearFamilySwapVictim()
 			}
 		}
+		// the udp swap (ip_remote_multi_client_udp_swap.go), the family swap
+		// above on the protocol axis: a window that asks for any protocol, at
+		// capacity, whose udp flow found no exit gives a flowless tcp-only
+		// exit's slot to a candidate that carries udp, with the same probe,
+		// ceiling and limits. It never takes a slot that carries flows.
+		if !degraded && 0 < udpShortfall && targetWindowSize <= len(clients) &&
+			!self.udpStarved(startTime) && !self.hasUdpSwapVictim() {
+			victim := self.selectUdpSwapVictim(clients, weights)
+			if victim != nil && !self.hasUdpCandidateReady() {
+				// ask before giving anything up: the enumerator probes for
+				// one candidate that carries udp and wakes this pass when it
+				// has one
+				self.requestUdpProbe()
+			} else if victim != nil && self.settings.StrictWindowSizeHardMax {
+				// strict: the victim leaves first and the candidate takes its
+				// slot, as in the family swap
+				self.log.Infof("%s\n", relEvent(
+					"udp_swap",
+					"exit", victim.ClientId(),
+					"action", "remove_idle",
+				))
+				removeClient(victim, windowRemovalFamilySwap)
+				clients = slices.DeleteFunc(clients, func(c *multiClientChannel) bool { return c == victim })
+			} else if victim != nil {
+				// non-strict: the victim is warned out of selection and the
+				// window admits one exit in its place. The family swap leaves a
+				// flowless victim unwarned and admits one over target, but the
+				// capacity collapse that sheds an exit above the ceiling orders
+				// by ip family and weight, not protocol, and could shed the new
+				// exit instead; it sheds the warned first.
+				victim.markUdpSwapVictim()
+				previousCause, causeChanged := victim.setWarning(true, warnFamilySwap)
+				self.logWarnTransition(victim, previousCause, causeChanged, clientStats[victim])
+				self.log.Infof("%s\n", relEvent(
+					"udp_swap",
+					"exit", victim.ClientId(),
+					"action", "warn_idle",
+				))
+				clients = slices.DeleteFunc(clients, func(c *multiClientChannel) bool { return c == victim })
+				warnedClients = append(warnedClients, victim)
+				targetWindowSize = len(clients) + 1
+			}
+		} else if udpShortfall == 0 && withinCeiling && self.hasUdpSwapVictim() {
+			// the shortfall closed and the window is within its ceiling: a
+			// victim still warned returns to service on the next pass
+			for _, client := range warnedClients {
+				client.clearUdpSwapVictim()
+			}
+		}
 		// the hard minimum ignores a window whose only exits are v6-only;
 		// see hardMinimumCount
 		hardMinimumCount := hardMinimumCount(clients, fixedDestination)
 
 		// the outcome clock arms the first time this window actually tries to
-		// form (see watchOutcome); a disabled window (target 0) never arms
-		if 0 < targetWindowSize {
+		// form (see watchOutcome); a disabled window (target 0) never arms.
+		// Nor does the limited window: the clock exists for the user's
+		// connection, which the normal windows carry, and a location with no
+		// tcp provider leaves the limited window empty by design
+		if 0 < targetWindowSize && self.windowType != WindowTypeLimited {
 			self.armOutcome()
 		}
 		minSatisfied := func(clientCount int) bool {
@@ -14624,7 +15906,8 @@ func (self *multiClientWindow) resize() {
 					self.settings.StrictWindowSizeHardMax,
 					windowSize.WindowSizeHardMax,
 				),
-				handover: strictHandover,
+				handover:     strictHandover,
+				udpShortfall: udpShortfall,
 			}
 			windowClientStats.addExpandPass(self.windowType, expandPass.state)
 			neededCount := min(targetWindowSize-len(clients), strictCapacity)
@@ -14637,6 +15920,7 @@ func (self *multiClientWindow) resize() {
 				minSatisfied(hardMinimumCount),
 				targetWindowSize+len(warnedClients),
 				self.ipv6Available(),
+				self.udpAvailable(),
 				inactive,
 			)
 			if refresh.owner != nil {
@@ -14645,6 +15929,8 @@ func (self *multiClientWindow) resize() {
 				self.serviceRefreshAttempted = true
 				self.stateLock.Unlock()
 			}
+			passProfileGeneration := self.currentProfileGeneration()
+			passCandidateCount := self.expandCandidateCount.Load()
 			addedCount = self.expand(
 				windowSize,
 				len(clients),
@@ -14662,11 +15948,14 @@ func (self *multiClientWindow) resize() {
 					return client == strictHandover.victim
 				})
 			}
-			if !fixedDestination {
+			// a pass a profile change ended says nothing of the providers: it
+			// neither starts the expansion backoff nor clears it, and neither
+			// does a pass whose mints were all refused
+			if !fixedDestination && self.currentProfileGeneration() == passProfileGeneration {
 				if 0 < addedCount && (refresh.owner == nil || refresh.update.receivedInbound.Load()) {
 					self.noteDiscoveryExpandAdmitted()
-				} else {
-					self.noteDiscoveryExpandUnproductive(time.Now())
+				} else if !self.expandPassOnlyRefusedMints(passCandidateCount) {
+					self.noteDiscoveryExpandUnproductive(time.Now(), expandPass.serviceRefresh)
 				}
 			}
 			if self.log.V(1).Enabled() {
@@ -14688,6 +15977,7 @@ func (self *multiClientWindow) resize() {
 				minSatisfied(self.hardMinimumClientCount(fixedDestination)),
 				windowSize.WindowSizeHardMax,
 				self.ipv6Available(),
+				self.udpAvailable(),
 				inactive,
 			)
 			collapseLowestWeighted(max(0, windowSize.WindowSizeHardMax-addedCount))
@@ -14707,6 +15997,7 @@ func (self *multiClientWindow) resize() {
 				minSatisfied(self.hardMinimumClientCount(fixedDestination)),
 				publishedTargetSize,
 				self.ipv6Available(),
+				self.udpAvailable(),
 				inactive,
 			)
 		}
@@ -14723,8 +16014,16 @@ func (self *multiClientWindow) resize() {
 			)
 			windowClientStats.moveWindowState(self.windowType, publishedWindowState, windowState)
 			publishedWindowState = windowState
+			// the window's clients by label (server FP2-PROTOCOL.md §8.2),
+			// replacing what the last pass published
+			clientLabels := self.clientLabelCounts()
+			windowClientStats.moveClientLabels(self.windowType, self.publishedClientLabels, clientLabels)
+			self.publishedClientLabels = clientLabels
 		}
 
+		if self.afterResizePassForTest != nil {
+			self.afterResizePassForTest()
+		}
 		timeout := self.settings.WindowResizeTimeout - time.Now().Sub(startTime)
 		if redialDeferred {
 			timeout = min(timeout, time.Until(redialTime))
@@ -14766,6 +16065,10 @@ type windowExpandPassPlan struct {
 	// the candidate this pass admits; nil for every other pass
 	handover       *strictWindowHandover
 	serviceRefresh *tcpSynRetry
+	// The window's open udp shortfall (ip_remote_multi_client_udp_swap.go):
+	// while positive and unfilled, an evaluated candidate that carries udp is
+	// admitted ahead of every other, as for the ipv6 shortfall. 0 for none.
+	udpShortfall int
 }
 
 // multiClientExpandStepMax bounds every object-producing expansion pass, not
@@ -14835,12 +16138,21 @@ func (self *multiClientWindow) expand(
 	if pass.serviceRefresh != nil {
 		serviceSourceDone = pass.serviceRefresh.update.ctx.Done()
 	}
+	// The pass builds every candidate under this profile generation, and only
+	// while the window holds it: a change the window's clients cannot carry
+	// ends the pass (passProfileRetired), and the next pass plans under the
+	// profile in force (multiClientWindow.SetPerformanceProfile).
+	passProfileGeneration := self.currentProfileGeneration()
+	passProfileRetired := func() bool {
+		return self.currentProfileGeneration() != passProfileGeneration
+	}
 	evaluationOwner := &multiClientEvaluationOwner{}
 	defer self.releaseOutcomeEvaluation(evaluationOwner)
 	pendingPingDones := []context.Context{}
 	added := 0
 	addedP2pOnly := 0
 	admittedIpv6Capable := 0
+	admittedUdpCapable := 0
 	pingSuccess := 0
 
 	defer func() {
@@ -14995,10 +16307,32 @@ func (self *multiClientWindow) expand(
 		}
 		var replacedClient *multiClientChannel
 		installed := false
+		excluded := false
+		profileRetired := false
+		exclusions, exclusionsOk := self.generator.(multiClientGeneratorExclusions)
 		if admissible || strictHandover != nil {
 			func() {
 				self.stateLock.Lock()
 				defer self.stateLock.Unlock()
+				// a provider removed while this candidate was being evaluated
+				// (RemoveProvider excludes it, then cancels the window's clients
+				// of it under this lock): read here, under the same lock as the
+				// install, either the removal's cut finds the installed client
+				// or this read finds the exclusion. A fixed generator's deferred
+				// destination is never excluded at runtime.
+				if exclusionsOk && !args.deferredClientArgs && exclusions.excludesDestination(args.Destination) {
+					excluded = true
+					return
+				}
+				// built under a profile the window has since retired, with
+				// post-quantum and direct mode as they were: read under the
+				// same lock as the change (SetPerformanceProfile), so either
+				// the change's shuffle finds the installed client or this read
+				// finds the new generation
+				if args.profileGeneration != self.profileGeneration {
+					profileRetired = true
+					return
+				}
 				if strictHandover != nil {
 					// the swap: the victim leaves and the candidate takes its
 					// slot in one section, so the installed count never
@@ -15014,6 +16348,7 @@ func (self *multiClientWindow) expand(
 				// above and here can never leak an uncancelled channel
 				replacedClient = self.clients[clientId]
 				self.clients[clientId] = client
+				self.installExtenderIpsGenerationWithLock(client)
 				if self.resizeMonitor != nil {
 					self.resizeMonitor.NotifyAll()
 				}
@@ -15021,6 +16356,25 @@ func (self *multiClientWindow) expand(
 				self.sendStallWake.signal()
 				installed = true
 			}()
+		}
+		if excluded || profileRetired {
+			reason := "excluded"
+			if profileRetired {
+				reason = "profile_changed"
+			}
+			self.log.Infof("%s\n", relEvent(
+				"expand_decline",
+				"exit", clientId,
+				"provider", args.Destination.Tail(),
+				"reason", reason,
+			))
+			// never visible to selection, as below; a strict handover's victim
+			// keeps its slot, since the swap never ran
+			client.Cancel()
+			self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateNotAdded, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
+			self.noteRecentExitDropped(args, reason)
+			windowClientStats.addCandidate(self.windowType, pass.state, windowCandidateCanceled)
+			return false
 		}
 		if !installed {
 			self.log.Infof("%s\n", relEvent(
@@ -15039,6 +16393,9 @@ func (self *multiClientWindow) expand(
 			return false
 		}
 
+		if !client.dataOnlyProviderProbe && client.settings.startChannelPingForTest == nil {
+			go HandleError(client.ping, client.cancel)
+		}
 		self.log.V(1).Infof("[multi]expand new client\n")
 
 		if strictHandover != nil {
@@ -15054,6 +16411,9 @@ func (self *multiClientWindow) expand(
 			}
 			// the victim's ordinary removal, after the swap: its remaining
 			// flows move or end with it, and its channel cleanup retires it
+			if self.beforeServiceRefreshRetireForTest != nil && strictHandover.serviceRefresh != nil {
+				self.beforeServiceRefreshRetireForTest(strictHandover.serviceRefresh, victim)
+			}
 			victim.Close()
 			self.removeClients(victim)
 			if victimRemoval != nil {
@@ -15074,6 +16434,10 @@ func (self *multiClientWindow) expand(
 		if client.IpFamily().SupportsIpv6() {
 			admittedIpv6Capable += 1
 			self.noteIpv6CandidateAdmitted()
+		}
+		if client.supportsFlow(0, IpProtocolUdp) {
+			admittedUdpCapable += 1
+			self.noteUdpCandidateAdmitted()
 		}
 		if replacedClient != nil {
 			// the replaced client is stored under the same client id as the
@@ -15170,18 +16534,38 @@ func (self *multiClientWindow) expand(
 			}
 			// the open family shortfall outranks qualification: the one
 			// v6-capable candidate this pass asked for must land before
-			// the fill closes the slot with another single-family exit
+			// the fill closes the slot with another single-family exit. The
+			// udp swap's candidate likewise, before another tcp-only exit
 			var pick int
-			if 0 < ipv6Shortfall && admittedIpv6Capable == 0 {
+			ipv6Open := admittedIpv6Capable < ipv6Shortfall
+			udpOpen := admittedUdpCapable < pass.udpShortfall
+			if ipv6Open || udpOpen {
 				closesShortfall := make([]bool, len(pending))
 				for i, candidate := range pending {
-					closesShortfall[i] = candidate.client.IpFamily().SupportsIpv6()
+					closesShortfall[i] = (ipv6Open && candidate.client.IpFamily().SupportsIpv6()) ||
+						(udpOpen && candidate.client.supportsFlow(0, IpProtocolUdp))
 				}
 				pick = poolAdmitOrderWithShortfall(closesShortfall, qualified, 1)[0]
 			} else {
 				pick = poolAdmitOrder(qualified, 1)[0]
 			}
 			candidate := pending[pick]
+			if !candidate.client.IpFamily().SupportsIpv6() &&
+				admitBudget-admitted <= ipv6Shortfall-admittedIpv6Capable &&
+				!expandEnded && !fixedDestination && !self.ipv6Starved(time.Now()) {
+				// Preserve the requested slots while a slower family candidate
+				// can still finish. Terminal cleanup releases the reservation at
+				// the existing pass deadline, so absent/failed IPv6 never prevents
+				// a healthy IPv4 fallback from forming even a size-one window.
+				break
+			}
+			if !candidate.client.supportsFlow(0, IpProtocolUdp) &&
+				admitBudget-admitted <= pass.udpShortfall-admittedUdpCapable &&
+				!expandEnded && !fixedDestination && !self.udpStarved(time.Now()) {
+				// the udp swap's slot is kept the same way while a candidate
+				// that carries udp can still finish
+				break
+			}
 			pending = append(pending[:pick], pending[pick+1:]...)
 			if admitCandidate(candidate) {
 				admitted += 1
@@ -15253,8 +16637,9 @@ func (self *multiClientWindow) expand(
 			effectiveBudgetMin,
 			observedBudgetMax,
 		)
-		// window teardown is lifecycle, not evidence against a destination
-		if self.ctx.Err() == nil {
+		// window teardown is lifecycle, not evidence against a destination,
+		// and so is a profile change that ended the pass's attempts
+		if self.ctx.Err() == nil && !passProfileRetired() {
 			now := time.Now()
 			for _, destination := range failedFixedDestinations {
 				self.noteFixedDestinationFailed(destination, false, now)
@@ -15287,7 +16672,21 @@ requestCandidates:
 		requestExpired := time.After(timeout)
 	awaitCandidate:
 		resizeChanged := self.resizeMonitor.NotifyChannel()
+		if pass.serviceRefresh == nil {
+			self.requestReadyServiceRefresh()
+			mutex.Lock()
+			filled := admitted >= admitBudget
+			mutex.Unlock()
+			if filled && self.serviceRefreshSnapshot().owner != nil {
+				return
+			}
+		}
 		if !self.serviceRefreshLive(pass.serviceRefresh) {
+			return
+		}
+		// the change notifies resize, which lands here; the next pass plans
+		// under the profile in force
+		if passProfileRetired() {
 			return
 		}
 		select {
@@ -15296,12 +16695,6 @@ requestCandidates:
 		case <-serviceSourceDone:
 			return
 		case <-resizeChanged:
-			mutex.Lock()
-			filled := admitted >= admitBudget
-			mutex.Unlock()
-			if pass.serviceRefresh == nil && filled && self.serviceRefreshSnapshot().owner != nil {
-				return
-			}
 			goto awaitCandidate
 		case <-self.finishExpandRequestsForTest:
 			break requestCandidates
@@ -15319,6 +16712,17 @@ requestCandidates:
 					self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
 				}
 				return
+			}
+			// Listed under another profile generation than the pass builds
+			// under, or the window retired the pass's: its destination was
+			// chosen for another profile (before a post-quantum toggle,
+			// without the modern requirement), so it is returned unbuilt. A
+			// retired pass ends at awaitCandidate.
+			if args.profileGeneration != passProfileGeneration || passProfileRetired() {
+				if !args.deferredClientArgs {
+					self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
+				}
+				goto awaitCandidate
 			}
 			if !self.acceptDiscoveryDemandArgs(evaluationOwner, args) {
 				self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
@@ -15394,10 +16798,13 @@ requestCandidates:
 			// constructor signature stays put (nil falls back per-packet)
 			args.ReceivePackets = self.clientReceivePacketsCallback
 			args.ackRouteWriteFailureOwner = &self.ackRouteWriteFailures
+			args.windowType = self.windowType
 			args.NetworkPeerDestination = self.networkPeerDestination
 			args.contractStatus = self.contractStatusFromClient
 			args.providerPolicyPreference = self.providerPolicyPreference
 			args.sendStallWake = self.sendStallWake
+			args.uplinkLastIngress = self.uplinkLastIngressFunc
+			args.deferPeriodicPing = true
 			args.providerEvaluation = &providerEvaluationAttempt{
 				owner:             &self.providerEvaluation,
 				destinationId:     args.Destination.Tail(),
@@ -15407,6 +16814,19 @@ requestCandidates:
 			// rebuilds, and what lets the outcome rebuild fail every
 			// in-flight candidate fast (see evalEpochContext)
 			evaluationCtx := self.beginOutcomeEvaluation(evaluationOwner)
+			// Read after the epoch: the change starts its generation before
+			// it ends the epoch (SetPerformanceProfile), so a change since the
+			// receipt, a fixed destination's mint included, either shows here
+			// or ends the epoch this candidate is built under. The profile is
+			// the latest of the pass's generation, so a change the clients can
+			// carry, direct mode turned on, reaches candidates built after it.
+			performanceProfile, profileGeneration := self.performanceProfileSnapshot()
+			if profileGeneration != passProfileGeneration {
+				self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
+				return
+			}
+			// the pass tries a provider (see expandPassOnlyRefusedMints)
+			self.expandCandidateCount.Add(1)
 			client, err := newMultiClientChannel(
 				evaluationCtx,
 				args,
@@ -15417,7 +16837,7 @@ requestCandidates:
 				self.contractStatus,
 				self.contractStats,
 				self.peerIdentityChanged,
-				self.performanceProfile,
+				performanceProfile,
 				self.settings,
 				self.reliabilitySettings,
 				self.uplinkGateFunc,
@@ -15450,6 +16870,7 @@ requestCandidates:
 				}
 				if providerFailure {
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateEvaluationFailed, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
+					self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
 				} else if setupFailed && evaluationCtx.Err() == nil {
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateNotAdded, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 				}
@@ -15528,10 +16949,14 @@ requestCandidates:
 					state := ProviderStateNotAdded
 					if providerFailure {
 						state = ProviderStateEvaluationFailed
+						self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
 					}
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, state, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 					if providerFailure && 0 < ipv6Shortfall && args.IpFamily.SupportsIpv6() {
 						self.noteIpv6CandidateFailed()
+					}
+					if providerFailure && 0 < pass.udpShortfall && client.supportsFlow(0, IpProtocolUdp) {
+						self.noteUdpCandidateFailed()
 					}
 					self.noteRecentExitDropped(args, recentExitEvaluationReason(providerFailure))
 					windowClientStats.addCandidate(self.windowType, pass.state, failureOutcome)
@@ -15704,8 +17129,10 @@ requestCandidates:
 							pingStartedAt.Add(self.settings.PingTimeout).Sub(time.Now()),
 						)
 					}
+					// Evaluation already waits for the authenticated Transfer
+					// receipt. The application echo carries no readiness evidence.
 					success, err := client.SendDetailedMessage(
-						&protocol.IpPing{},
+						&protocol.IpPing{ReceiptOnly: true},
 						pingSendTimeout,
 						func(err error) {
 							pingPath.observeAckCallback(err)
@@ -15810,18 +17237,26 @@ requestCandidates:
 		defer pingWaitTimer.Stop()
 	awaitPing:
 		resizeChanged := self.resizeMonitor.NotifyChannel()
+		if pass.serviceRefresh == nil {
+			self.requestReadyServiceRefresh()
+			mutex.Lock()
+			filled := admitted >= admitBudget
+			mutex.Unlock()
+			if filled && self.serviceRefreshSnapshot().owner != nil {
+				return
+			}
+		}
+		// the change ended the epoch of this pass's candidates, and notifies
+		// resize, which lands here
+		if passProfileRetired() {
+			return
+		}
 		select {
 		case <-self.ctx.Done():
 			return
 		case <-serviceSourceDone:
 			return
 		case <-resizeChanged:
-			mutex.Lock()
-			filled := admitted >= admitBudget
-			mutex.Unlock()
-			if pass.serviceRefresh == nil && filled && self.serviceRefreshSnapshot().owner != nil {
-				return
-			}
 			if !self.serviceRefreshLive(pass.serviceRefresh) {
 				return
 			}
@@ -16074,6 +17509,13 @@ func (self *multiClientWindow) clientExtenderIps(client *multiClientChannel) []n
 	return ips
 }
 
+// Gives a channel the window is installing the next extender dot generation
+// (extenderIpsGeneration), which its watcher publishes under.
+func (self *multiClientWindow) installExtenderIpsGenerationWithLock(client *multiClientChannel) {
+	self.extenderIpsGeneration += 1
+	client.extenderIpsGeneration = self.extenderIpsGeneration
+}
+
 // watchExtenderIps republishes one exit's extender addresses on this window's
 // monitor whenever they change (K1), so a provider dot follows the transport
 // it is actually carried by. It ends with the window or with the client. The
@@ -16091,16 +17533,22 @@ func (self *multiClientWindow) watchExtenderIps(client *multiClientChannel) {
 		extenderIps, change := source.ClientExtenderIps(client.client)
 		// the dot belongs to whichever channel currently holds this id: a
 		// same-id replacement installs its own watcher, and this one must not
-		// publish over it
-		owned := func() bool {
+		// publish over it. A replacement can be installed and publish between
+		// this check and the publish below, which holds no window lock, so the
+		// publish carries the generation the window gave this channel and the
+		// monitor refuses it once a newer channel has published
+		owned, generation, beforePublish := func() (bool, uint64, func(*multiClientChannel)) {
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
-			return self.clients[clientId] == client
+			return self.clients[clientId] == client, client.extenderIpsGeneration, self.beforeExtenderIpsPublishForTest
 		}()
 		if !owned {
 			return
 		}
-		self.monitor.SetProviderExtenderIps(clientId, extenderIps)
+		if beforePublish != nil {
+			beforePublish(client)
+		}
+		self.monitor.SetProviderExtenderIpsForGeneration(clientId, generation, extenderIps)
 		select {
 		case <-self.ctx.Done():
 			return
@@ -16262,22 +17710,22 @@ func (self *multiClientWindow) appendUnorderedClients(clients []*multiClientChan
 // races it, and the first responder is by construction whichever benched
 // exit is currently moving bytes.
 func (self *multiClientWindow) lastResortClients() []*multiClientChannel {
-	return self.lastResortClientsForIpVersion(0)
+	return self.lastResortClientsForFlow(flowNeed{})
 }
 
-// lastResortClientsForIpVersion is lastResortClients narrowed to the exits
-// that can carry the version -- a benched exit that cannot carry v6 is no
-// exit at all for a v6 flow. 0 is any.
+// The last-resort offer narrowed to the exits whose labels carry the flow --
+// a benched exit that cannot carry v6, or udp, is no exit at all for such a
+// flow. The zero need is any.
 //
 // A sticky window (the user's Fixed IP) can hold two live exits at once, the
 // warned exit and its replacement. Racing both would let each new flow leave
 // on whichever answers first, so the egress ip changes between page loads.
 // Its offer keeps one exit: the most recently used, then the busiest, then
 // the lowest client id, so every call picks the same one.
-func (self *multiClientWindow) lastResortClientsForIpVersion(ipVersion int) []*multiClientChannel {
+func (self *multiClientWindow) lastResortClientsForFlow(need flowNeed) []*multiClientChannel {
 	clients := []*multiClientChannel{}
 	for _, client := range self.unorderedClients() {
-		if client.IsDone() || !client.supportsIpVersion(ipVersion) {
+		if client.IsDone() || !client.supportsFlow(need.ipVersion, need.ipProtocol) {
 			continue
 		}
 		clients = append(clients, client)
@@ -16288,7 +17736,7 @@ func (self *multiClientWindow) lastResortClientsForIpVersion(ipVersion int) []*m
 		for _, client := range clients {
 			if stats, err := client.WindowStats(); err == nil {
 				lruTimes[client] = stats.lastEventTime
-				weights[client] = float32(1 + stats.ExpectedByteCountPerSecond())
+				weights[client] = raceWeight(stats)
 			}
 		}
 		sortClientsByRecentUse(clients, lruTimes, weights)
@@ -16368,33 +17816,33 @@ func windowMinSatisfied(
 }
 
 func (self *multiClientWindow) OrderedClients() []*multiClientChannel {
-	return self.orderedClients(false, 0)
+	return self.orderedClients(false, flowNeed{})
 }
 
-// OrderedClientsForIpVersion is OrderedClients narrowed to the exits that
-// can carry a flow of the packet's ip version (IPV6.md B3). 0 is any.
-func (self *multiClientWindow) OrderedClientsForIpVersion(ipVersion int) []*multiClientChannel {
-	return self.orderedClients(false, ipVersion)
+// The race offer narrowed to the exits whose labels can carry the flow
+// (IPV6.md B3, server FP2-PROTOCOL.md §7.2). The zero need is any.
+func (self *multiClientWindow) OrderedClientsForFlow(need flowNeed) []*multiClientChannel {
+	return self.orderedClients(false, need)
 }
 
 // orderedClientsCrossTier is OrderedClients without the min-tier gate, for
 // the caller that has decided crossing rank IS now necessary -- every min-tier
 // exit sitting at the flow cap. See RemoteUserNatMultiClient.raceCandidates.
 func (self *multiClientWindow) orderedClientsCrossTier() []*multiClientChannel {
-	return self.orderedClients(true, 0)
+	return self.orderedClients(true, flowNeed{})
 }
 
-// orderedClientsCrossTierForIpVersion is orderedClientsCrossTier narrowed
-// to the exits that can carry the version. 0 is any.
-func (self *multiClientWindow) orderedClientsCrossTierForIpVersion(ipVersion int) []*multiClientChannel {
-	return self.orderedClients(true, ipVersion)
+// The cross-tier offer narrowed to the exits whose labels can carry the
+// flow. The zero need is any.
+func (self *multiClientWindow) orderedClientsCrossTierForFlow(need flowNeed) []*multiClientChannel {
+	return self.orderedClients(true, need)
 }
 
-// ipVersion narrows the offer to exits whose category can carry a flow of
-// that version (IPV6.md B3); 0 keeps every exit. The narrowing runs before
-// the weighting and the rank gate, so a v6 flow sees the best rank among
-// the exits that can actually carry it.
-func (self *multiClientWindow) orderedClients(crossTier bool, ipVersion int, changed ...*<-chan struct{}) []*multiClientChannel {
+// need narrows the offer to exits whose labels can carry the flow (IPV6.md
+// B3, server FP2-PROTOCOL.md §7.2); the zero need keeps every exit. The
+// narrowing runs before the weighting and the rank gate, so a v6 or udp flow
+// sees the best rank among the exits that can actually carry it.
+func (self *multiClientWindow) orderedClients(crossTier bool, need flowNeed, changed ...*<-chan struct{}) []*multiClientChannel {
 	var windowSize WindowSizeSettings
 	var offeredClients []*multiClientChannel
 	func() {
@@ -16409,7 +17857,10 @@ func (self *multiClientWindow) orderedClients(crossTier bool, ipVersion int, cha
 			}
 		}
 		offeredClients = slices.Collect(maps.Values(self.clients))
-		if _, profileWindowSize, ok := self.performanceProfile.FixedWindow(); ok {
+		if self.windowType == WindowTypeLimited {
+			// sized from the normal windows with no fixed size: nothing to
+			// truncate the offer to (see limitedWindowSize)
+		} else if _, profileWindowSize, ok := self.performanceProfile.FixedWindow(); ok {
 			windowSize = profileWindowSize
 		} else {
 			windowSize = self.defaultWindowSizeWithLock()
@@ -16420,16 +17871,21 @@ func (self *multiClientWindow) orderedClients(crossTier bool, ipVersion int, cha
 	lruTimes := map[*multiClientChannel]time.Time{}
 	weights := map[*multiClientChannel]float32{}
 
+	now := time.Now()
+	warm := self.windowWarm(now)
 	for _, client := range offeredClients {
-		if !client.supportsIpVersion(ipVersion) {
+		if !client.supportsFlow(need.ipVersion, need.ipProtocol) {
 			continue
 		}
-		if stats, err := client.WindowStats(); err == nil && !client.isWarning() {
+		// an exit that has stopped making progress takes no new flow until it
+		// moves again (ip_remote_multi_client_exit_stall.go); the last-resort
+		// offer still holds it
+		if stats, err := client.WindowStats(); err == nil && !client.isWarning() && client.exitStall(now, warm) == exitStallNone {
 			clients = append(clients, client)
 			if !stats.lastEventTime.IsZero() {
 				lruTimes[client] = stats.lastEventTime
 			}
-			weights[client] = float32(1 + stats.ExpectedByteCountPerSecond())
+			weights[client] = raceWeight(stats)
 		}
 	}
 
@@ -16444,7 +17900,7 @@ func (self *multiClientWindow) orderedClients(crossTier bool, ipVersion int, cha
 		if self.generator != nil {
 			if _, fixed := self.generator.FixedDestinationSize(); fixed {
 				for _, client := range offeredClients {
-					if !client.supportsIpVersion(ipVersion) {
+					if !client.supportsFlow(need.ipVersion, need.ipProtocol) {
 						continue
 					}
 					if stats, err := client.WindowStats(); err == nil {
@@ -16452,7 +17908,7 @@ func (self *multiClientWindow) orderedClients(crossTier bool, ipVersion int, cha
 						if !stats.lastEventTime.IsZero() {
 							lruTimes[client] = stats.lastEventTime
 						}
-						weights[client] = float32(1 + stats.ExpectedByteCountPerSecond())
+						weights[client] = raceWeight(stats)
 					}
 				}
 			}
@@ -16471,7 +17927,7 @@ func (self *multiClientWindow) orderedClients(crossTier bool, ipVersion int, cha
 		clients = clients[:windowSize.FixedWindowSize]
 	}
 
-	WeightedShuffleWithEntropy(clients, weights, self.settings.StatsWindowEntropy)
+	raceWeightedShuffle(self.settings, clients, weights)
 
 	if crossTier {
 		return clients
@@ -16521,9 +17977,34 @@ func minTierClients(clients []*multiClientChannel) []*multiClientChannel {
 	return kept
 }
 
+// The weight an exit takes in a race order: its expected throughput, plus 1
+// so an exit with no headroom left still draws. A window's offer
+// (orderedClients) and the merged race field (mergeRaceField) both order by
+// it.
+func raceWeight(stats *clientWindowStats) float32 {
+	return float32(1 + stats.ExpectedByteCountPerSecond())
+}
+
+// Weighted-shuffles a race order in place (WeightedShuffleWithEntropy) at the
+// settings' StatsWindowEntropy, from their test source when one is set. Nil
+// settings shuffle with no entropy.
+func raceWeightedShuffle(settings *MultiClientSettings, clients []*multiClientChannel, weights map[*multiClientChannel]float32) {
+	entropy := float32(0)
+	var random weightedRandomSource
+	if settings != nil {
+		entropy = settings.StatsWindowEntropy
+		random = settings.raceOrderRandomForTest
+	}
+	if random == nil {
+		WeightedShuffleWithEntropy(clients, weights, entropy)
+		return
+	}
+	weightedShuffleWithEntropy(clients, weights, entropy, random)
+}
+
 func (self *multiClientWindow) statsSampleWeights(weights map[*multiClientChannel]float32) {
 	// randonly sample log statistics for weights
-	if mathrand.Intn(self.settings.StatsSampleWeightsCount) == 0 {
+	if mathrand.IntN(self.settings.StatsSampleWeightsCount) == 0 {
 		// sample the weights
 		weightValues := slices.Collect(maps.Values(weights))
 		slices.SortFunc(weightValues, func(a float32, b float32) int {
@@ -16628,6 +18109,8 @@ type multiClientChannelArgs struct {
 	// A fixed destination offer owns no identity until expand accepts it.
 	// Only the receiving expansion mutates this after the unbuffered handoff.
 	deferredClientArgs bool
+	// The window starts periodic pings once the evaluation owns an admitted slot.
+	deferPeriodicPing bool
 
 	Destination MultiHopId
 	DestinationStats
@@ -16649,7 +18132,7 @@ type multiClientChannelArgs struct {
 	// always legacy, and the user chose the peer whatever its family: the
 	// placement predicate does not narrow a fixed exit by ip version, it
 	// reads as v6 available, and it is never a family-swap victim
-	// (IPV6.md B1 exempts fixed windows from the soft minimum).
+	// (fixed destinations are exempt from the soft family minimum).
 	FixedDestination bool
 
 	// Marks the exit a sticky window lost to transport loss, asked for again by
@@ -16663,6 +18146,25 @@ type multiClientChannelArgs struct {
 	// candidate; the mark only names its outcome in the log.
 	recentExit bool
 
+	// The window that admitted this exit, stamped by expand before the
+	// channel is built: the process counters label the exit's flows by it.
+	// The race orders the exit by its metrics, never by its window
+	// (mergeRaceField).
+	windowType WindowType
+
+	// How the discovery round that listed this candidate read the window's
+	// cool-off; the expansion refuses a candidate listed before its provider
+	// failed (ip_remote_multi_client_cooloff.go). The zero value is a round
+	// that applied the exclusions.
+	cooloffListing cooloffListing
+
+	// The window profile generation the destination was listed under, read
+	// before the round's discovery request (randomEnumerateClientArgs). A
+	// pass builds the candidate only under that generation, and the window
+	// admits it only while it still holds it
+	// (multiClientWindow.SetPerformanceProfile).
+	profileGeneration uint64
+
 	// contractStatus preserves the identity of the channel whose contract
 	// manager emitted a result. The public constructor callback does not carry
 	// that identity; the owning window needs it to retire only the failed route.
@@ -16672,6 +18174,9 @@ type multiClientChannelArgs struct {
 	// The window's send-stall watchdog wake, signaled at the first send of a
 	// run. nil (directly constructed channels) signals nothing.
 	sendStallWake *outstandingSendWake
+	// The parent's tunnel-wide ingress stamp (uplinkLastIngressFunc on the
+	// channel). nil (directly constructed channels) reads as a cold window.
+	uplinkLastIngress func() time.Time
 	// The parent's, shared by every channel: armed from this channel's provider
 	// diagnostics, read by effectiveTier. nil (bare fixtures, or disabled)
 	// leaves the channel at its rank.
@@ -16710,6 +18215,9 @@ type multiClientEventBucket struct {
 	errs                []error
 	ip4Paths            map[Ip4Path]bool
 	ip6Paths            map[Ip6Path]bool
+
+	receiveAckDestinationUses map[receiveAckDestination]*receiveAckDestinationUse
+	terminalResetOffered      bool
 }
 
 func newMultiClientEventBucket() *multiClientEventBucket {
@@ -16725,31 +18233,27 @@ type clientWindowStats struct {
 
 	sourceCount    int
 	netSourceCount int
-	// sendDestinationCount is how many distinct destination paths (protocol,
-	// destination ip, destination port) this channel has sent toward inside
-	// the surviving stats window. Computed as the key count of the
-	// ip{4,6}DestinationSourceCount maps, which addSend maintains per
-	// surviving bucket and coalesceEventBuckets releases with the buckets --
-	// so the count covers exactly the same buckets the packet counters
-	// aggregate over (all surviving buckets, including the newest partial
-	// ones). This is the corroboration input to the no-receive-ack blackhole
-	// gate: with only one destination in the window, tunnel silence is
-	// indistinguishable from that one destination being dead. See
-	// MinBlackholeDestinations.
+	// Offered destinations support the same raw path telemetry as sourceCount.
 	sendDestinationCount int
-	sendAckCount         int
-	sendAckByteCount     ByteCount
-	sendNackCount        int
-	sendNackByteCount    ByteCount
-	sendSynCount         int
-	receiveAckCount      int
-	receiveAckByteCount  ByteCount
-	receiveSynCount      int
-	ackByteCount         ByteCount
-	windowDuration       time.Duration
-	firstSendAckTime     time.Time
-	firstSendNackTime    time.Time
-	firstSendSynTime     time.Time
+	// Accepted destinations with no definitive no-write result corroborate
+	// exit silence across the surviving stats buckets.
+	receiveAckDestinationCount int
+
+	sendAckCount        int
+	sendAckByteCount    ByteCount
+	sendNackCount       int
+	sendNackByteCount   ByteCount
+	sendSynCount        int
+	receiveAckCount     int
+	receiveAckByteCount ByteCount
+	receiveSynCount     int
+	ackByteCount        ByteCount
+	windowDuration      time.Duration
+	firstSendAckTime    time.Time
+	firstSendNackTime   time.Time
+	firstSendSynTime    time.Time
+	// The no-receive-ACK clock in mature buckets with a response-eligible offer.
+	firstReceiveAckOfferTime time.Time
 	// A snapshot of the lifetime outstanding-send clock, not a rolling
 	// bucket. sendProgressKnown distinguishes an idle real channel from old
 	// synthetic stats that only carry firstSendNackTime.
@@ -16768,7 +18272,10 @@ type clientWindowStats struct {
 	// blackholeReasonFromStats doc) — with BlackholeConnectTimeout at that
 	// same scale, the windowed clock ages out at the very moment the
 	// no-receive-syn bar matures and the verdict can barely ever fire.
-	firstUnansweredSendSynTime  time.Time
+	firstUnansweredSendSynTime time.Time
+	// Real channel snapshots distinguish no admitted attempt from legacy
+	// classifier fixtures that supply only the windowed SYN clock.
+	connectProgressKnown        bool
 	estimatedByteCountPerSecond ByteCount
 	// FIXME firstStatDuration
 	clientDuration       time.Duration
@@ -16826,6 +18333,10 @@ type multiClientChannel struct {
 	synPublicationRetryAt  time.Time
 	// Immutable at construction from the explicit fixed-provider authority.
 	dataOnlyProviderProbe bool
+	// The generation of this channel's extender dot, given by the window that
+	// installs it (multiClientWindow.installExtenderIpsGenerationWithLock).
+	// Guarded by that window's stateLock.
+	extenderIpsGeneration uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -16907,6 +18418,14 @@ type multiClientChannel struct {
 	// convention here. The func takes the parent stateLock inside, so it must
 	// never be called with this channel's stateLock (or any leaf lock) held.
 	receivingSiblingsFunc func(exclude *multiClientChannel) int
+	// Reads when the tunnel last received return traffic from any exit (RemoteUserNatMultiClient.uplinkLastIngress), the evidence
+	// that the window is warm (ip_remote_multi_client_exit_stall.go). Lock-free.
+	// nil on channels built directly by tests, which reads as cold: no exit is
+	// held out of placement or restore, as before.
+	uplinkLastIngressFunc func() time.Time
+	// The restore safety last handed to the generator (noteIdentityRestore),
+	// so only a change writes the identity store.
+	restoreUnsafeNoted atomic.Bool
 	// busyProbeSendFunc, when non-nil, overrides how the busy-flow liveness
 	// probe offers its control ping for admission. Test seam only: the real path
 	// needs a live Client under the channel and a provider to answer, and what
@@ -16972,14 +18491,16 @@ type multiClientChannel struct {
 	// replacements or repeat generator mutations.
 	contractReliabilityOnce sync.Once
 
-	stateLock    sync.Mutex
-	eventBuckets []*multiClientEventBucket
+	stateLock         sync.Mutex
+	eventBuckets      []*multiClientEventBucket
+	eventBucketSerial uint64 // increments on append, coalescing only removes a prefix
 	// destination -> source -> count
 	ip4DestinationSourceCount          map[Ip4Path]map[Ip4Path]int
 	ip6DestinationSourceCount          map[Ip6Path]map[Ip6Path]int
 	windowStatsSourceCounts            []int // reused by each window stats read
 	packetStats                        *clientWindowStats
 	endErr                             error
+	blackholeErrorWake                 chan<- struct{}
 	maxEffectiveByteCountPerSecond     ByteCount
 	maxEffectiveByteCountPerSecondTime time.Time
 	firstEventTime                     time.Time
@@ -17082,6 +18603,20 @@ type multiClientChannel struct {
 	pendingSendTime time.Time
 	// Orders pending-episode changes even when their clock readings tie.
 	pendingSendGeneration uint64
+	// Only unresolved admitted SYN offers remain linked. Successful completion
+	// reduces their evidence to one lifetime clock; received SYNs end the epoch.
+	// Guarded by stateLock, like packetStats and the pending-send clock.
+	connectSynEpoch         uint64
+	connectSynPending       *connectSynOffer
+	connectSynConfirmedTime time.Time
+	// Only completed openings with individual return receipts retain an
+	// offer. Overflow preserves strict opaque evidence in the scalar clock.
+	connectSynCompleted      [8]*connectSynOffer
+	connectSynAnswersPending atomic.Bool
+
+	// The same destination can be eligible in several retained event buckets.
+	// Entries exist only while at least one such bucket supplies evidence.
+	receiveAckDestinationBucketCounts map[receiveAckDestination]int
 	// The health loop's wake while it is parked on an idle channel
 	// (parkIdleBlackhole), nil otherwise. The first send of a run and the
 	// channel's first error signal it and clear it, so the loop judges the
@@ -17204,25 +18739,26 @@ type multiClientChannel struct {
 	// still convicts at full speed.
 	dialFailureTimes        []time.Time
 	dialFailureDestinations []string
-	// dialFailureVersions parallels dialFailureTimes entry for entry with the
-	// ip version of the failed dial, pruned with the same prefix cut, so the
-	// v6 downgrade (ipv6DialStarvedWithLock) can judge v6 strikes apart from
-	// v4 ones. connectSuccessVersions does the same for connectSuccessTimes.
-	// Entries a legacy fixture never wrote read as v4 (dialStrikeVersion).
+	// The failed dials' ip versions, parallel to dialFailureTimes entry for
+	// entry and pruned with the same prefix cut.
+	// connectSuccessVersions does the same for connectSuccessTimes. No strike
+	// changes the exit's category: placement reads only the server's labels
+	// (server FP2-PROTOCOL.md D11.8 retired IPV6.md B5's local downgrade).
 	dialFailureVersions    []int
 	connectSuccessTimes    []time.Time
 	connectSuccessVersions []int
 
-	// ipFamilyDowngraded latches the local v6 downgrade (IPV6.md B5): set
-	// once by maybeDowngradeIpv6, never cleared -- for the life of the
-	// window this exit is v4-only whatever discovery said. familySwapVictim
-	// marks an exit the resize pass chose to give up its slot to a
-	// v6-capable candidate (selectFamilySwapVictim). Both atomics: read on
-	// the placement path, written from the strike record and the resize pass.
-	ipFamilyDowngraded           atomic.Bool
+	// Marks an exit the resize pass chose to give up its slot to a
+	// v6-capable candidate (selectFamilySwapVictim). Atomic: read
+	// on the placement path, written by the resize pass.
 	familySwapVictim             atomic.Bool
 	serviceRefreshReservation    atomic.Pointer[tcpSynRetry]
+	serviceRefreshBlocked        atomic.Pointer[serviceRefreshBlockedAttempt]
 	serviceRefreshRaceReferences atomic.Int64
+	// Marks an exit the resize pass chose to give up its slot to a candidate
+	// that carries udp (selectUdpSwapVictim). Apart from familySwapVictim, so
+	// neither swap ends the other's.
+	udpSwapVictim atomic.Bool
 }
 
 func newMultiClientChannel(
@@ -17274,10 +18810,24 @@ func newMultiClientChannel(
 		// carries no application data for this client rather than downgrading it
 		// to plaintext the operator could read. (The provider side runs
 		// Opportunistic so it keeps serving non-pqe consumers.)
-		if clientSettings.EncryptionSettings == nil {
-			clientSettings.EncryptionSettings = DefaultEncryptionSettings()
+		// A copy, so settings a generator shares keep their own encryption.
+		encryption := DefaultEncryptionSettings()
+		if clientSettings.EncryptionSettings != nil {
+			copied := *clientSettings.EncryptionSettings
+			encryption = &copied
 		}
-		clientSettings.EncryptionSettings.Mode = EncryptionModeRequired
+		encryption.Mode = EncryptionModeRequired
+		// A window client is the paying side of its one relationship: it holds
+		// regular contracts to its destination and is never granted a
+		// companion contract toward it, since a companion needs an origin
+		// contract from the destination. So its replies to a session the
+		// destination starts (a provider that seals its return traffic in a
+		// session of its own) ride a regular contract. On a companion carrier
+		// the reply never leaves, that session never seals, and everything the
+		// provider returns arrives in plaintext, which the required gate
+		// discards (2026-11-15).
+		encryption.EncryptionControlUseCompanion = false
+		clientSettings.EncryptionSettings = encryption
 	}
 
 	client, err := newMultiClientChannelClient(
@@ -17345,9 +18895,14 @@ func newMultiClientChannel(
 		receivingSiblingsFunc:     receivingSiblingsFunc,
 		qualificationRefreshFunc:  qualificationRefreshFunc,
 		sendStallWake:             args.sendStallWake,
+		uplinkLastIngressFunc:     args.uplinkLastIngress,
 		// affinityCount:             0,
 		// affinityTime:              time.Time{},
 	}
+	// The eviction notice of a receive hole that outlived GapTimeout
+	// (receiveGapTimedOut). Installed before the first ping and before the
+	// receive callback, so no sequence of this client can time out without it.
+	client.setReceiveGapTimeoutCallback(clientChannel.receiveGapTimedOut)
 
 	// The window-owned callback includes this channel's identity so a typed
 	// reliability failure can retire only its source. Direct constructor users
@@ -17409,7 +18964,7 @@ func newMultiClientChannel(
 		// The finite application probe supplies the first and subsequent data.
 	} else if startForTest := settings.startChannelPingForTest; startForTest != nil {
 		startForTest(func() { go HandleError(clientChannel.ping, cancel) })
-	} else {
+	} else if !args.deferPeriodicPing {
 		go HandleError(clientChannel.ping, cancel)
 	}
 
@@ -18863,10 +20418,16 @@ const (
 // handshake can land in that small transition window and inherit the exact
 // exit the verdict proved receive-silent. The follow arguments remain in the
 // signature for source/settings compatibility but no longer override a
-// quarantine for a newly-created flow.
+// quarantine for a newly-created flow. An exit that has stopped making
+// progress refuses too, until it moves again
+// (ip_remote_multi_client_exit_stall.go). Must not be called with this
+// channel's stateLock held.
 func (self *multiClientChannel) affinityDonorEligible(followQuarantine bool, window time.Duration) donorVerdict {
 	_ = followQuarantine
 	_ = window
+	if self.placementStalled(time.Now()) {
+		return donorRefused
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.warning {
@@ -19134,7 +20695,7 @@ func sendMultiClientGroupRaceAttempt(
 	sendPacketGroup *parsedPacketGroup,
 	timeout time.Duration,
 	raceOrder uint64,
-) bool {
+) (bool, error) {
 	sharedGroup := &parsedPacketGroup{
 		packets:               make([]parsedPacket, len(sendPacketGroup.packets)),
 		retainedIpPathCount:   sendPacketGroup.retainedIpPathCount,
@@ -19155,16 +20716,17 @@ func sendMultiClientGroupRaceAttempt(
 			sendPacketGroup.packets[packetIndex].packet,
 		)
 	}
-	if accepted, err := client.SendGroupDetailedWithAck(sharedGroup, timeout, true, raceOrder); accepted && err == nil {
+	accepted, err := client.SendGroupDetailedWithAck(sharedGroup, timeout, true, raceOrder)
+	if accepted && err == nil {
 		if sharedGroup.completionFlags.Load()&groupCompletionTracked != 0 {
 			sendPacketGroup.completionFlags.Or(groupCompletionSourceControls)
 		}
-		return true
+		return true, nil
 	}
 	for packetIndex := range sharedGroup.packets {
 		MessagePoolReturn(sharedGroup.packets[packetIndex].packet)
 	}
-	return false
+	return false, err
 }
 
 func (self *multiClientChannel) SendWithAck(parsedPacket *parsedPacket, timeout time.Duration, ack bool) bool {
@@ -19243,7 +20805,12 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 		frames[packetIndex] = frame
 	}
 
-	self.addSendGroup(sendPacketGroup)
+	synOffer := self.addSendGroup(sendPacketGroup)
+	sendPacketGroup.connectSynOffer = synOffer
+	synAdmitted := false
+	if synOffer != nil {
+		defer func() { self.resolveConnectSynAdmission(synOffer, synAdmitted) }()
+	}
 	if self.stalled.Load() {
 		if sendPacketGroup.affinityTransition.Load() != nil {
 			// Stalling can change after the entry check. Synthetic success
@@ -19264,6 +20831,12 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 			MessagePoolReturn(sendPacketGroup.packets[packetIndex].packet)
 		}
 		sendPacketGroup.completionSelection = nil
+		// The explicit stall fault accepts and swallows the source input.
+		// It cannot later prove an unwritten local expiry.
+		self.finishConnectSynOffer(synOffer, true)
+		synAdmitted = true
+		sendPacketGroup.receiveAckOffer.observeDisposition(receiveAckClockSecured)
+		self.admitReceiveAckOffer(&sendPacketGroup.receiveAckOffer)
 		return true, nil
 	}
 
@@ -19299,6 +20872,10 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 	}
 	defer sendPacketGroup.finishGroupOffer()
 	opts := []any{scheduleIpFlow(sendPacketGroup.ipPath)}
+	if attempt := sendPacketGroup.nativeAckRetry; attempt != nil && attempt.replay {
+		opts = append(opts, Ctx(attempt.update.ctx))
+	}
+	opts = multiClientProtocolTransferOpts(opts, frames)
 	if sendPacketGroup.admissionObservations != nil && self.client != nil {
 		if observer := self.client.settings.SendBufferSettings.SendPackLifecycleObserver; observer != nil {
 			opts = append(opts, sendPackLifecycleObserverOption{
@@ -19312,11 +20889,10 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 	if !ack {
 		opts = append(opts, NoAck())
 	}
-	if sendPacketGroup.transportAttribution != nil {
-		opts = append(
-			opts,
-			observeTransportWrite(sendPacketGroup.transportAttribution.observe),
-		)
+	if !ack && sendPacketGroup.receiveAckOffer.use != nil {
+		opts = append(opts, observeTransportWrite(sendPacketGroup.observeReceiveAckNoAckRouteWrite))
+	} else if sendPacketGroup.transportAttribution != nil {
+		opts = append(opts, observeTransportWrite(sendPacketGroup.transportAttribution.observe))
 	}
 	var success bool
 	var err error
@@ -19348,6 +20924,8 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 	if self.sendTransferForTest != nil {
 		sendPacketGroup.completionFlags.Or(groupCompletionAdmitted)
 	}
+	synAdmitted = true
+	self.admitReceiveAckOffer(&sendPacketGroup.receiveAckOffer)
 	for packetIndex, frame := range frames {
 		if !frame.Raw {
 			MessagePoolReturn(sendPacketGroup.packets[packetIndex].packet)
@@ -19365,7 +20943,15 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 		return false, err
 	} else {
 		packetByteCount := ByteCount(len(parsedPacket.packet))
-		self.addSend(packetByteCount, parsedPacket.ipPath)
+		var completion struct {
+			once         sync.Once
+			receiveOffer receiveAckOffer
+		}
+		synOffer, sendBucketSerial := self.addSend(packetByteCount, parsedPacket.ipPath, &completion.receiveOffer)
+		synAdmitted := false
+		if synOffer != nil {
+			defer func() { self.resolveConnectSynAdmission(synOffer, synAdmitted) }()
+		}
 		// The packet-local clock is needed only when a peer Ack will complete a
 		// real round trip. A NoAck callback observes the initial route write.
 		var sendTime time.Time
@@ -19391,19 +20977,28 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 				MessagePoolReturn(frame.MessageBytes)
 			}
 			MessagePoolReturn(parsedPacket.packet)
+			self.finishConnectSynOffer(synOffer, true)
+			synAdmitted = true
+			completion.receiveOffer.observeDisposition(receiveAckClockSecured)
+			self.admitReceiveAckOffer(&completion.receiveOffer)
 			return true, nil
 		}
 
-		var completionOnce sync.Once
 		collapseAdmission := parsedPacket.collapseAdmission
 		ackCallback := func(err error) {
-			completionOnce.Do(func() {
+			completion.once.Do(func() {
+				self.finishConnectSynOffer(synOffer, !packetTransferExpiredUnwritten(err))
 				collapseAdmission.complete(err)
-				self.observePacketTransferCompletion(packetByteCount, sendTime, ack, err)
+				self.finishReceiveAckOffer(&completion.receiveOffer, !ack, err)
+				self.observePacketTransferCompletion(packetByteCount, sendBucketSerial, sendTime, ack, err)
 			})
 		}
 
 		opts := []any{scheduleIpFlow(parsedPacket.ipPath)}
+		if completion.receiveOffer.clockOffset != 0 {
+			opts = append(opts, observeTransportWrite(completion.receiveOffer.observeCarrierWrite))
+		}
+		opts = multiClientProtocolTransferOpts(opts, []*protocol.Frame{frame})
 		if self.performanceProfile != nil && self.performanceProfile.AllowDirect {
 			opts = append(opts, ForceStream())
 		}
@@ -19439,18 +21034,20 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 		// send never takes these returns, and a refused send never reaches the
 		// ack callback.
 		if err != nil {
-			self.addSendAbandoned(packetByteCount)
+			self.addSendAbandoned(packetByteCount, sendBucketSerial)
 			if !frame.Raw {
 				MessagePoolReturn(frame.MessageBytes)
 			}
 			return success, err
 		}
 		if success {
+			synAdmitted = true
+			self.admitReceiveAckOffer(&completion.receiveOffer)
 			if !frame.Raw {
 				MessagePoolReturn(parsedPacket.packet)
 			}
 		} else {
-			self.addSendAbandoned(packetByteCount)
+			self.addSendAbandoned(packetByteCount, sendBucketSerial)
 			if !frame.Raw {
 				MessagePoolReturn(frame.MessageBytes)
 			}
@@ -19472,6 +21069,7 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 // no peer acknowledgement completed a round trip.
 func (self *multiClientChannel) observePacketTransferCompletion(
 	packetByteCount ByteCount,
+	sendBucketSerial uint64,
 	sendTime time.Time,
 	ack bool,
 	err error,
@@ -19484,14 +21082,14 @@ func (self *multiClientChannel) observePacketTransferCompletion(
 		return
 	}
 	if packetTransferExpiredUnwritten(err) {
-		self.addSendAbandoned(packetByteCount)
+		self.addSendAbandoned(packetByteCount, sendBucketSerial)
 		return
 	}
 	if ack || !packetLocalTransferFailure(err) {
 		self.addError(err)
 		return
 	}
-	self.addSendAbandoned(packetByteCount)
+	self.addSendAbandoned(packetByteCount, sendBucketSerial)
 }
 
 // Every joined chunk must carry the explicit pre-serialization proof. An
@@ -19561,11 +21159,16 @@ func (self *multiClientChannel) observePacketGroupTransferCompletion(
 	ack bool,
 	err error,
 ) {
+	self.finishReceiveAckOffer(&sendPacketGroup.receiveAckOffer, !ack, err)
+	localUnwritten := packetGroupTransferUnwritten(err)
+	if offer := sendPacketGroup.connectSynOffer; offer != nil {
+		self.finishConnectSynOffer(offer, !localUnwritten || offer.materialized.Load())
+	}
 	if err == nil {
 		self.addSendGroupCompletion(sendPacketGroup, ack)
 		return
 	}
-	if packetTransferExpiredUnwritten(err) || sendGroupCapacityFailure(err) {
+	if localUnwritten || errors.Is(err, errNativeAckRetrySuperseded) || errors.Is(err, errNativeSynOpeningSuperseded) {
 		self.addSendAbandonedGroup(sendPacketGroup)
 		return
 	}
@@ -19582,6 +21185,7 @@ func (self *multiClientChannel) SendDetailedMessage(message proto.Message, timeo
 	if frame, err := ToFrame(message, self.settings.ProtocolVersion); err != nil {
 		return false, err
 	} else {
+		opts = multiClientProtocolTransferOpts(opts, []*protocol.Frame{frame})
 		if self.performanceProfile != nil && self.performanceProfile.AllowDirect {
 			opts = append(opts, ForceStream())
 		}
@@ -19681,7 +21285,7 @@ type blackholeGates struct {
 	receiveFreshSince time.Time
 	// minReceiveAckDestinations is the corroboration bar for the
 	// no-receive-ack verdict: the window must contain sends toward at least
-	// this many distinct destination paths (windowStats.sendDestinationCount)
+	// this many corroborating destinations (windowStats.receiveAckDestinationCount)
 	// or the verdict does not fire at all. One destination silent through an
 	// alive, acking exit is what a single dead website looks like, not what
 	// a broken exit looks like. Strictly speaking this is a config threshold
@@ -19712,14 +21316,16 @@ type blackholeGates struct {
 // and usually past it. The fallback under-reports (that is the defect) but
 // never over-reports, so fixtures that predate the marker keep their meaning.
 //
-// The fallback is skipped once a SYN was answered in the window
+// Real channel snapshots never need the fallback: a zero owned marker means
+// no unanswered admitted offer, even if an attempted SYN remains windowed.
+// The legacy fallback is also skipped once a SYN was answered in the window
 // (receiveSynCount > 0): the marker being zero then means "answered", not
 // "unknown", and the windowed clock must not resurrect a dead attempt.
 func unansweredConnectSince(windowStats *clientWindowStats) time.Time {
 	if !windowStats.firstUnansweredSendSynTime.IsZero() {
 		return windowStats.firstUnansweredSendSynTime
 	}
-	if windowStats.receiveSynCount <= 0 {
+	if !windowStats.connectProgressKnown && windowStats.receiveSynCount <= 0 {
 		return windowStats.firstSendSynTime
 	}
 	return time.Time{}
@@ -19913,8 +21519,8 @@ func blackholeReasonFromStats(
 			return verdict(blackholeNoSendAck, false)
 		}
 	}
-	if !windowStats.firstSendNackTime.IsZero() {
-		receiveNackAge := now.Sub(receiveClockStart(windowStats.firstSendNackTime))
+	if since := receiveAckOfferSince(windowStats); !since.IsZero() {
+		receiveNackAge := now.Sub(receiveClockStart(since))
 		if 0 < receiveTimeout && receiveTimeout <= receiveNackAge && windowStats.receiveAckCount <= 0 &&
 			// This is the ACKing-provider/no-destination-response branch.
 			// Without a true peer ACK it must not become an earlier substitute
@@ -19927,7 +21533,7 @@ func blackholeReasonFromStats(
 			// "held" verdict -- insufficient evidence, not inadmissible; see
 			// blackholeGates.minReceiveAckDestinations
 			(gates.minReceiveAckDestinations <= 1 ||
-				gates.minReceiveAckDestinations <= windowStats.sendDestinationCount) {
+				gates.minReceiveAckDestinations <= windowStats.receiveAckDestinationCount) {
 			return verdict(blackholeNoReceiveAck, true)
 		}
 	}
@@ -20225,6 +21831,20 @@ func (self *multiClientChannel) detectBlackhole() {
 	defer pollTimer.Stop()
 	// handed to the channel while the loop is parked; see parkIdleBlackhole
 	idleWake := make(chan struct{}, 1)
+	self.stateLock.Lock()
+	if self.endErr != nil {
+		self.stateLock.Unlock()
+		return
+	}
+	// Terminal errors must also interrupt an active poll. Use the same
+	// signal as idle evidence, which remains subscribed only while parked.
+	self.blackholeErrorWake = idleWake
+	self.stateLock.Unlock()
+	defer func() {
+		self.stateLock.Lock()
+		self.blackholeErrorWake = nil
+		self.stateLock.Unlock()
+	}()
 	for {
 		if self.blackholePassForTest != nil {
 			self.blackholePassForTest()
@@ -20502,15 +22122,17 @@ func (self *multiClientChannel) detectBlackhole() {
 						if action == verdictActionExecuteExpired {
 							expired = " quarantine expired"
 						}
-						// dsts is the distinct-send-destination count behind the
-						// MinBlackholeDestinations gate: a field capture must be
-						// able to tell "many destinations silent" (a real
-						// blackhole) from "one destination silent" (a dead
-						// website that squeaked past a lowered gate) on the one
-						// line that survives into a field log.
+						// dsts is the corroborating count read by the
+						// no-receive-ACK verdict.
 						nackSince := windowStats.firstSendNackTime
-						if reason == blackholeNoSendAck {
+						synSince := windowStats.firstSendSynTime
+						switch reason {
+						case blackholeNoSendAck:
 							nackSince = unacknowledgedSendSince(windowStats)
+						case blackholeNoReceiveAck:
+							nackSince = receiveAckOfferSince(windowStats)
+						case blackholeNoReceiveSyn:
+							synSince = rebaseReceiveClock(unansweredConnectSince(windowStats), receiveFreshSince)
 						}
 						self.addError(fmt.Errorf(
 							"Blackhole %s%s (send %d/%dB recv %d/%dB syn %d/%d nackAge %s synAge %s dsts=%d)",
@@ -20523,8 +22145,8 @@ func (self *multiClientChannel) detectBlackhole() {
 							windowStats.sendSynCount,
 							windowStats.receiveSynCount,
 							blackholeAgeString(nackSince),
-							blackholeAgeString(windowStats.firstSendSynTime),
-							windowStats.sendDestinationCount,
+							blackholeAgeString(synSince),
+							windowStats.receiveAckDestinationCount,
 						))
 						return
 					}
@@ -20777,7 +22399,7 @@ func (self *multiClientChannel) ping() {
 // addSend records the per-packet send stats (nack, optional syn, and source)
 // in a single locked section, so the hot send path takes the channel lock and
 // resolves the event bucket once per packet instead of two-three times.
-func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPath) {
+func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPath, receiveOffers ...*receiveAckOffer) (*connectSynOffer, uint64) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -20801,10 +22423,9 @@ func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPat
 	eventBucket.sendNackCount += 1
 	eventBucket.sendNackByteCount += packetByteCount
 
+	var synOffer *connectSynOffer
 	if ipPath.Syn {
-		if self.packetStats.firstUnansweredSendSynTime.IsZero() {
-			self.packetStats.firstUnansweredSendSynTime = time.Now()
-		}
+		synOffer = self.newConnectSynOfferWithLock()
 		self.packetStats.sendSynCount += 1
 		if eventBucket.sendSynCount == 0 {
 			eventBucket.sendSynTime = time.Now()
@@ -20813,11 +22434,17 @@ func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPat
 	}
 
 	self.addSourceToEventBucketWithLock(eventBucket, ipPath)
+	var receiveOffer *receiveAckOffer
+	if len(receiveOffers) != 0 {
+		receiveOffer = receiveOffers[0]
+	}
+	eventBucket.prepareReceiveAckOfferWithLock(ipPath, receiveOffer, terminalReceiveAckReset(ipPath))
+	return synOffer, self.eventBucketSerial
 }
 
-// Records an admitted group in one existing channel-lock section while
+// Records one offered group in the existing channel-lock section while
 // retaining packet-accurate health and event accounting.
-func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup) {
+func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup) *connectSynOffer {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -20841,15 +22468,21 @@ func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup)
 	eventBucket.sendNackByteCount += sendPacketGroup.byteCount
 
 	synCount := 0
+	resetOnly := 0 < packetCount
 	for packetIndex := range sendPacketGroup.packets {
-		if sendPacketGroup.packets[packetIndex].ipPath.Syn {
+		path := sendPacketGroup.packets[packetIndex].ipPath
+		if path.Rst && terminalReceiveAckReset(path) {
+			eventBucket.terminalResetOffered = true
+		} else {
+			resetOnly = false
+		}
+		if path.Syn {
 			synCount += 1
 		}
 	}
+	var synOffer *connectSynOffer
 	if 0 < synCount {
-		if self.packetStats.firstUnansweredSendSynTime.IsZero() {
-			self.packetStats.firstUnansweredSendSynTime = time.Now()
-		}
+		synOffer = self.newConnectSynOfferWithLock()
 		self.packetStats.sendSynCount += synCount
 		if eventBucket.sendSynCount == 0 {
 			eventBucket.sendSynTime = time.Now()
@@ -20857,6 +22490,12 @@ func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup)
 		eventBucket.sendSynCount += synCount
 	}
 	self.addSourceToEventBucketWithLock(eventBucket, sendPacketGroup.ipPath)
+	// Only the caller owns a descriptor reused after a public refusal.
+	sendPacketGroup.receiveAckOffer = receiveAckOffer{}
+	if packetCount != 0 {
+		eventBucket.prepareReceiveAckOfferWithLock(sendPacketGroup.ipPath, &sendPacketGroup.receiveAckOffer, resetOnly)
+	}
+	return synOffer
 }
 
 // addSendAbandoned is the symmetric undo of addSend for a send that cannot
@@ -20877,22 +22516,14 @@ func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup)
 // pendingSendTime is a lie waiting for a reader that forgets to check the
 // count first.
 //
-// The bucket undo cannot always be exact. addSend recorded into whichever
-// bucket was current at send time, and by the time the transport reports the
-// refusal that bucket may have rotated out or been coalesced away; holding a
-// reference to it across the transport call would keep dead buckets alive
-// for a case that should be rare. The choice: decrement the newest existing
-// bucket, clamped at zero. Under rotation this can under-count a younger
-// bucket's real nacks by at most the abandoned send, which errs toward "the
-// exit is fine" -- the honest direction for an undo whose purpose is to stop
-// manufacturing guilt. No new bucket is created and eventTime is not
-// advanced: a retraction is not activity, and extending the bucket's life or
-// the stats window on it would fabricate both.
+// The original bucket's serial locates it in the retained suffix without
+// keeping any bucket maps alive. If it already aged out, only the aggregate
+// needs undoing. A retraction leaves event time alone.
 //
-// The syn count addSend may also have recorded is deliberately left alone:
-// it is windowed, so it ages out with its bucket, and unwinding it here could
-// just as easily erase a different live syn's record from the newest bucket.
-func (self *multiClientChannel) addSendAbandoned(packetByteCount ByteCount) {
+// Windowed SYN counters remain attempted-packet telemetry. The separate
+// offer owner retracts lifetime connect evidence exactly, without borrowing
+// another SYN's bucket or discarding an independently admitted attempt.
+func (self *multiClientChannel) addSendAbandoned(packetByteCount ByteCount, sendBucketSerial uint64) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -20903,8 +22534,8 @@ func (self *multiClientChannel) addSendAbandoned(packetByteCount ByteCount) {
 		self.pendingSendGeneration++
 	}
 
-	if n := len(self.eventBuckets); 0 < n {
-		eventBucket := self.eventBuckets[n-1]
+	if offset := self.eventBucketSerial - sendBucketSerial; offset < uint64(len(self.eventBuckets)) {
+		eventBucket := self.eventBuckets[len(self.eventBuckets)-1-int(offset)]
 		if 0 < eventBucket.sendNackCount {
 			eventBucket.sendNackCount -= 1
 		}
@@ -21025,10 +22656,8 @@ func (self *multiClientChannel) addSendSyn(synCount int) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
-	if 0 < synCount && self.packetStats.firstUnansweredSendSynTime.IsZero() {
-		self.packetStats.firstUnansweredSendSynTime = time.Now()
-		// an unanswered connect is evidence for a parked health loop
-		self.wakeBlackholeWithLock()
+	if 0 < synCount {
+		self.confirmConnectSynWithLock(time.Now())
 	}
 	self.packetStats.sendSynCount += synCount
 
@@ -21100,7 +22729,7 @@ func (self *multiClientChannel) addReceiveSyn(synCount int) {
 	if 0 < synCount {
 		// an answered connect: the route forwards connect traffic right now,
 		// so any pending attempt state is stale
-		self.packetStats.firstUnansweredSendSynTime = time.Time{}
+		self.clearConnectSynWithLock()
 	}
 	self.packetStats.receiveSynCount += synCount
 
@@ -21182,8 +22811,10 @@ func (self *multiClientChannel) addError(err error) {
 func (self *multiClientChannel) addErrorWithLock(err error) {
 	if self.endErr == nil {
 		self.endErr = err
-		// the health loop ends on the error
-		self.wakeBlackholeWithLock()
+		select {
+		case self.blackholeErrorWake <- struct{}{}:
+		default:
+		}
 	}
 
 	eventBucket := self.eventBucket()
@@ -21202,6 +22833,7 @@ func (self *multiClientChannel) eventBucket() *multiClientEventBucket {
 	if eventBucket == nil || eventBucket.createTime.Add(self.settings.StatsWindowBucketDuration).Before(now) {
 		eventBucket = newMultiClientEventBucket()
 		self.eventBuckets = append(self.eventBuckets, eventBucket)
+		self.eventBucketSerial++
 	}
 
 	eventBucket.eventTime = now
@@ -21226,6 +22858,12 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 		self.packetStats.receiveAckByteCount -= eventBucket.receiveAckByteCount
 		self.packetStats.receiveSynCount -= eventBucket.receiveSynCount
 
+		for _, use := range eventBucket.receiveAckDestinationUses {
+			use.retired = true
+			if use.pending != 0 || use.retained {
+				self.removeReceiveAckDestinationBucketWithLock(use)
+			}
+		}
 		for ip4Path, _ := range eventBucket.ip4Paths {
 			source := ip4Path.Source()
 			destination := ip4Path.Destination()
@@ -21298,6 +22936,10 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	if self.connectSynAnswersPending.Load() && self.connectSynAnswersPending.Swap(false) {
+		self.recomputeConnectSynWithLock()
+	}
+
 	if coalesce {
 		self.coalesceEventBuckets()
 	}
@@ -21320,10 +22962,16 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 			break
 		}
 	}
-	var firstSendNackTime time.Time
+	var firstSendNackTime, firstReceiveAckOfferTime time.Time
 	for _, eventBucket := range eventBuckets {
-		if 0 < eventBucket.sendNackCount {
+		if eventBucket.sendNackCount <= 0 {
+			continue
+		}
+		if firstSendNackTime.IsZero() {
 			firstSendNackTime = eventBucket.sendNackTime
+		}
+		if since := eventBucket.receiveAckOfferSinceWithLock(); !since.IsZero() {
+			firstReceiveAckOfferTime = since
 			break
 		}
 	}
@@ -21408,6 +23056,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		// keyed by destination path and pruned to zero with their buckets,
 		// so the key count is exactly the window's distinct-destination set
 		sendDestinationCount:       len(self.ip4DestinationSourceCount) + len(self.ip6DestinationSourceCount),
+		receiveAckDestinationCount: len(self.receiveAckDestinationBucketCounts),
 		sendAckCount:               self.packetStats.sendAckCount,
 		sendNackCount:              self.packetStats.sendNackCount,
 		sendAckByteCount:           self.packetStats.sendAckByteCount,
@@ -21419,11 +23068,13 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		windowDuration:             windowDuration,
 		firstSendAckTime:           firstSendAckTime,
 		firstSendNackTime:          firstSendNackTime,
+		firstReceiveAckOfferTime:   firstReceiveAckOfferTime,
 		pendingSendTime:            self.pendingSendTime,
 		sendProgressKnown:          true,
 		peerSendAckInWindow:        !self.lastSendAckTime.IsZero() && time.Since(self.lastSendAckTime) <= self.settings.StatsWindowDuration,
 		firstSendSynTime:           firstSendSynTime,
 		firstUnansweredSendSynTime: self.packetStats.firstUnansweredSendSynTime,
+		connectProgressKnown:       true,
 		bucketCount:                len(eventBuckets),
 	}
 	if 0 < len(eventBuckets) || !self.firstEventTime.IsZero() {
@@ -21551,12 +23202,22 @@ func (self *multiClientChannel) providerDiagnosticsSnapshot() *ProviderDiagnosti
 }
 
 // `connect.ReceiveFunction`
+//
+// A receive delivered ahead of a gap in this exit's return sequence
+// (Peer.aheadOfGap: a SYN-ACK or pure ACK on reliable immediate delivery)
+// still reaches the local stack, so a handshake can finish while one lost Pack
+// is recovered. It is not receive progress: it neither counts, nor stamps the
+// receive clock, nor answers a connect, lifts a quarantine or refreshes
+// qualification, and a probe answer in it is consumed unanswered. The exit's
+// DATA may be waiting behind that gap until the gap timeout, and only the
+// ordered stream moving shows otherwise.
 func (self *multiClientChannel) clientReceive(source TransferPath, frames []*protocol.Frame, peer Peer) {
 	select {
 	case <-self.ctx.Done():
 		return
 	default:
 	}
+	progress := !peer.aheadOfGap
 
 	// only process frames from the destinations
 	// if allow := self.sourceFilter[source]; !allow {
@@ -21645,7 +23306,9 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 						ipPath, parseErr := ParseIpPath(result.packet)
 						if parseErr == nil && ipPath.Protocol == IpProtocolUdp {
 							for _, fragment := range result.fragments {
-								self.addReceiveAck(ByteCount(len(fragment)))
+								if progress {
+									self.addReceiveAck(ByteCount(len(fragment)))
+								}
 								if batch {
 									batchIpPaths = append(batchIpPaths, ipPath)
 									batchPackets = append(batchPackets, fragment)
@@ -21671,9 +23334,19 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 
 				ipPath, err := ParseIpPath(packet)
 				if err == nil {
-					self.addReceiveAck(ByteCount(len(packet)))
-					if ipPath.Syn {
-						self.addReceiveSyn(1)
+					ipPath.receiveAheadOfGap = !progress
+					if ipPath.Protocol == IpProtocolTcp {
+						ipPath.receiveReliableToken = peer.reliableReceiveToken
+					}
+					if progress {
+						self.addReceiveAck(ByteCount(len(packet)))
+						if ipPath.Syn {
+							self.addReceiveSyn(1)
+						}
+					} else if probeIngressPath(ipPath) {
+						// a probe answered only ahead of the gap proves the
+						// dial, not delivery; it must not qualify this exit
+						continue
 					}
 					if batch {
 						batchIpPaths = append(batchIpPaths, ipPath)

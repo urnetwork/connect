@@ -147,6 +147,7 @@ func (self *egressFlowState) recheck(
 			principal: registration.principal,
 			dial:      dial,
 			deliverer: registration.deliverer,
+			share:     registration.share,
 		}
 		self.registration.Store(registration)
 		// a revocation published since is caught by the loop's next load, or

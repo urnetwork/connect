@@ -10,6 +10,9 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Bootstrap fallback tests (support inbox 7956, 7957, 7973): the China DoH
@@ -163,6 +166,72 @@ func TestIngressEgressDnsSeparate(t *testing.T) {
 		t.Fatalf("new ingress = %v after an egress change, expected %v", urls, ingressBefore)
 	}
 
+	// a preset selected for the tunnel (ADBLOCK3RD 6.3) changes nothing on the
+	// ingress side. The ingress servers of each country are read first; then a
+	// preset is applied in place to the settings objects a device starts from
+	// (the mux and egress defaults), a mux runs with it, and the ingress
+	// settings and control-name resolver built afterwards must match what was
+	// read, with no pins, so a filter can never affect the control names.
+	ingressCountryCodes := []string{"", "cn", "ru"}
+	ingressBeforePreset := map[string][][]string{}
+	for _, countryCode := range ingressCountryCodes {
+		ingress := IngressDohSettings(countryCode, nil, nil)
+		for _, ipVersion := range []int{0, 4, 6} {
+			ingressBeforePreset[countryCode] = append(ingressBeforePreset[countryCode], remoteDohUrls(ingress, ipVersion))
+		}
+	}
+	const presetDohUrl = "https://dns.example/dns-query"
+	presetPins := map[string][]string{"dns.example": {"192.0.2.95", "2001:db8::95"}}
+	presetMux := DefaultUpgradeMuxSettings()
+	presetMux.Dns.Resolver.RemoteDohUrlsIpv4 = []string{presetDohUrl}
+	presetMux.Dns.Resolver.RemoteDohUrlsIpv6 = []string{presetDohUrl}
+	presetMux.Dns.Resolver.RemoteDnsIpv4 = nil
+	presetMux.Dns.Resolver.RemoteDnsIpv6 = nil
+	presetMux.Dns.Resolver.DohServerHostAddrs = presetPins
+	presetMux.Dns.Failover = DefaultUpgradeMuxSettings().Dns.Resolver
+	presetMux.Dns.Fallback = DefaultDnsUpgradeFallbackSettings()
+	presetMux.Dns.FallbackUntilTunnelReady = true
+	presetEgress := DefaultDohSettings()
+	presetEgress.DnsResolverSettings.RemoteDohUrlsIpv4 = []string{presetDohUrl}
+	presetEgress.DnsResolverSettings.RemoteDohUrlsIpv6 = []string{presetDohUrl}
+	presetEgress.DnsResolverSettings.DohServerHostAddrs = presetPins
+	presetCtx, presetCancel := context.WithCancel(context.Background())
+	defer presetCancel()
+	presetUpgradeMux, err := NewUpgradeMux(presetCtx, TransferPath{}, protocol.ProvideMode_Network, 0, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {}, presetMux, NewNoopLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer presetUpgradeMux.Close()
+	presetCache := NewDohCache(presetEgress)
+	defer presetCache.Close()
+	if presetCache.pinnedHostAddrs == nil || presetUpgradeMux.mux.Tun().DohCache().pinnedHostAddrs == nil {
+		t.Fatal("the preset settings did not pin their host")
+	}
+	for _, countryCode := range ingressCountryCodes {
+		ingress := IngressDohSettings(countryCode, nil, nil)
+		internal := internalDohSettings(ingress, []string{"api.example"})
+		for i, ipVersion := range []int{0, 4, 6} {
+			want := ingressBeforePreset[countryCode][i]
+			if urls := remoteDohUrls(ingress, ipVersion); !slices.Equal(urls, want) {
+				t.Fatalf("%q ingress v%d = %v with a preset running, expected %v", countryCode, ipVersion, urls, want)
+			}
+			if urls := remoteDohUrls(internal, ipVersion); !slices.Equal(urls, want) {
+				t.Fatalf("%q control-name resolver v%d = %v with a preset running, expected %v", countryCode, ipVersion, urls, want)
+			}
+		}
+		if ingress.DnsResolverSettings.DohServerHostAddrs != nil || internal.DnsResolverSettings.DohServerHostAddrs != nil {
+			t.Fatalf("%q ingress carries the preset's pins", countryCode)
+		}
+		if ingress.DnsResolverSettings == presetMux.Dns.Resolver || ingress.DnsResolverSettings == presetEgress.DnsResolverSettings {
+			t.Fatalf("%q ingress shares resolver settings with the preset", countryCode)
+		}
+		internalCache := NewDohCache(internal)
+		if internalCache.pinnedHostAddrs != nil || internalCache.dohServerNames["dns.example"] {
+			t.Fatalf("%q control-name resolver knows the preset's host", countryCode)
+		}
+		internalCache.Close()
+	}
+
 	// a tunnel cache with every DoH blocked never falls back to plain dns
 	plainDns := &bootstrapPlainDns{answer: net.ParseIP("192.0.2.99")}
 	tunnelSettings := DefaultDohSettings()
@@ -211,8 +280,86 @@ func TestBootstrapPlainDnsOnlyForBootstrapNames(t *testing.T) {
 	}
 }
 
+// Every DoH server black-holed and no ingress country (support inbox 8397,
+// urnetwork/windows#26; 7956): a control dial whose own deadline ends before
+// the encrypted fan-out would, as the platform websocket's 5s handshake ends
+// before the 15s DoH request timeout, still reaches the bootstrap plain dns
+// fallback inside that deadline and dials its answer. Before, the fan-out held
+// the dial's whole deadline, so the fallback never ran and every platform dial
+// ended in "context deadline exceeded" with no address tried.
+func TestInternalDohDialReachesBootstrapPlainDnsBeforeItsDeadline(t *testing.T) {
+	dohDialer := &controlDohTestDialer{}
+	dohSettings := controlDohTestDefaultSettings(dohDialer)
+	// the fan-out outlasts the dial's own deadline below
+	dohSettings.RequestTimeout = 6 * time.Second
+
+	settings := DefaultClientStrategySettings()
+	settings.InternalDohDomains = []string{"space.example"}
+	settings.DohSettings = dohSettings
+	strategy := NewClientStrategy(t.Context(), settings)
+	defer strategy.Close()
+
+	plainAnswer := netip.MustParseAddr("192.0.2.81")
+	plainDns := &bootstrapPlainDns{answer: net.IP(plainAnswer.AsSlice())}
+	strategy.internalDohResolver.getCache().bootstrapLookupIP = plainDns.lookupIP
+
+	dialedAddresses := make(chan string, 4)
+	dial := strategy.internalDohResolver.wrapDialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
+		dialedAddresses <- address
+		client, server := net.Pipe()
+		server.Close()
+		return client, nil
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	conn, err := dial(ctx, "tcp4", "connect.space.example:443")
+	if err != nil {
+		t.Fatalf("control dial = %v, expected the bootstrap plain dns answer inside the dial's deadline (plain dns queried %v)", err, plainDns.queried())
+	}
+	conn.Close()
+	if address := <-dialedAddresses; address != "192.0.2.81:443" {
+		t.Fatalf("dialed %s, expected the plain dns answer", address)
+	}
+	if names := plainDns.queried(); !slices.Equal(names, []string{"connect.space.example"}) {
+		t.Fatalf("plain dns queried %v, expected only the dialed name", names)
+	}
+	// the encrypted resolvers were asked first
+	if dohDialer.blackholedCount.Load() == 0 {
+		t.Fatal("no DoH server was dialed before plain dns")
+	}
+}
+
+// The fallback's share never cuts the encrypted resolvers below the reserve
+// itself: a caller with no more than `DohSettings.BootstrapPlainDnsReserve`
+// left gives DoH all of it, so plain dns is asked only after DoH had at least
+// that long.
+func TestBootstrapPlainDnsLeavesDohAtLeastTheReserve(t *testing.T) {
+	dohDialer := &controlDohTestDialer{}
+	dohSettings := controlDohTestDefaultSettings(dohDialer)
+	dohSettings.RequestTimeout = 6 * time.Second
+	dohSettings.BootstrapPlainDnsReserve = time.Second
+	cache := NewDohCache(internalDohSettings(dohSettings, []string{"space.example"}))
+	defer cache.Close()
+	plainDns := &bootstrapPlainDns{answer: net.ParseIP("192.0.2.82")}
+	cache.bootstrapLookupIP = plainDns.lookupIP
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if addrs, _ := cache.QueryResult(ctx, "A", "connect.space.example"); len(addrs) != 0 {
+		t.Fatalf("lookup = %v, expected none from black-holed DoH servers", addrs)
+	}
+	if names := plainDns.queried(); len(names) != 0 {
+		t.Fatalf("plain dns queried %v with only the reserve left, expected DoH to keep the whole deadline", names)
+	}
+	if dohDialer.blackholedCount.Load() == 0 {
+		t.Fatal("no DoH server was dialed")
+	}
+}
+
 // A DoH answer is final: a found record or an NXDOMAIN never reaches plain
-// dns.
+// dns, also for a caller whose deadline sets aside the fallback's share
+// (`DohSettings.BootstrapPlainDnsReserve`).
 func TestBootstrapPlainDnsNotQueriedWhenDohAnswers(t *testing.T) {
 	defaults := DefaultDnsResolverSettings()
 	defaultHosts := map[string]bool{}
@@ -224,22 +371,31 @@ func TestBootstrapPlainDnsNotQueriedWhenDohAnswers(t *testing.T) {
 		defaultHosts[addr.String()] = true
 	}
 	answer := netip.MustParseAddr("192.0.2.30")
-	for _, nxdomain := range []bool{false, true} {
-		transport := &bootstrapDohTransport{answer: answer, answerHosts: defaultHosts, nxdomain: nxdomain}
-		plainDns := &bootstrapPlainDns{answer: net.ParseIP("192.0.2.99")}
-		cache := newBootstrapTestCache(t, "", transport, plainDns)
-		addrs, authoritative := cache.QueryResult(context.Background(), "A", "api.example.test")
-		if !authoritative {
-			t.Fatalf("nxdomain %t: not authoritative", nxdomain)
-		}
-		if !nxdomain && !slices.Equal(addrs, []netip.Addr{answer}) {
-			t.Fatalf("lookup = %v, expected %v", addrs, answer)
-		}
-		if nxdomain && len(addrs) != 0 {
-			t.Fatalf("nxdomain lookup = %v, expected none", addrs)
-		}
-		if names := plainDns.queried(); len(names) != 0 {
-			t.Fatalf("nxdomain %t: plain dns queried %v, expected never", nxdomain, names)
+	// no deadline, and one shorter than the DoH request timeout
+	for _, timeout := range []time.Duration{0, 3 * time.Second} {
+		for _, nxdomain := range []bool{false, true} {
+			transport := &bootstrapDohTransport{answer: answer, answerHosts: defaultHosts, nxdomain: nxdomain}
+			plainDns := &bootstrapPlainDns{answer: net.ParseIP("192.0.2.99")}
+			cache := newBootstrapTestCache(t, "", transport, plainDns)
+			ctx := context.Background()
+			if 0 < timeout {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+				defer cancel()
+			}
+			addrs, authoritative := cache.QueryResult(ctx, "A", "api.example.test")
+			if !authoritative {
+				t.Fatalf("timeout %s, nxdomain %t: not authoritative", timeout, nxdomain)
+			}
+			if !nxdomain && !slices.Equal(addrs, []netip.Addr{answer}) {
+				t.Fatalf("timeout %s: lookup = %v, expected %v", timeout, addrs, answer)
+			}
+			if nxdomain && len(addrs) != 0 {
+				t.Fatalf("timeout %s: nxdomain lookup = %v, expected none", timeout, addrs)
+			}
+			if names := plainDns.queried(); len(names) != 0 {
+				t.Fatalf("timeout %s, nxdomain %t: plain dns queried %v, expected never", timeout, nxdomain, names)
+			}
 		}
 	}
 }

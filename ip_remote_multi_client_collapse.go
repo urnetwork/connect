@@ -22,8 +22,11 @@ type tcpSynAdmission struct {
 	update          *multiClientChannelUpdate
 	responseClient  *multiClientChannel
 	responseControl tcpControlObservation
-	sequence        uint32
-	sequenceEnd     uint32
+	// Monotonic for this exact client's pending SYN, including ordered DATA
+	// before publication and a later ahead-of-gap SYN-ACK proof overwrite.
+	responseHealthCredited bool
+	sequence               uint32
+	sequenceEnd            uint32
 }
 
 func (admission *tcpSynAdmission) clear() {
@@ -52,11 +55,19 @@ func (self *parsedPacketGroup) prepareCollapseAdmission(update *multiClientChann
 // Carries the synchronous native refusal receipt through the final lease gate.
 func (self *parsedPacketGroup) prepareCollapseAdmissionWithRefusal(update *multiClientChannelUpdate, batchAdmission *ipPacketGroupAdmission, parents ...*RemoteUserNatMultiClient) bool {
 	update.stateLock.Lock()
+	if batchAdmission != nil && batchAdmission.expectedUpdate != nil &&
+		(batchAdmission.expectedUpdate != update || batchAdmission.expectedEpoch != update.sequenceAdmissionEpoch || update.IsDone()) {
+		update.stateLock.Unlock()
+		return false
+	}
 	if len(parents) != 0 {
 		if hook := parents[0].beforeSequenceParentWriteForTest; hook != nil {
 			hook(update)
 		}
 		update.sequenceParent = parents[0]
+	}
+	if batchAdmission != nil && batchAdmission.nativeIngress && self.ipPath.Protocol == IpProtocolTcp {
+		self.prepareNativeAckRetryWithLock(update)
 	}
 	admission := tcpCollapseAdmission{update: update, epoch: update.sequenceAdmissionEpoch}
 	if len(parents) != 0 && parents[0].settings.TcpCollapsePrevention &&
@@ -135,6 +146,9 @@ func (update *multiClientChannelUpdate) markReceivedInboundWithLock(client *mult
 	if control.syn && control.ack {
 		for admission := update.synAdmissions; admission != nil; admission = admission.next {
 			if tcpSynAckInRange(admission.sequence, admission.sequenceEnd, control.ackSequenceNumber) {
+				if admission.responseClient != client {
+					admission.responseHealthCredited = false
+				}
 				admission.responseClient = client
 				admission.responseControl = control
 			}
@@ -148,7 +162,41 @@ func (update *multiClientChannelUpdate) markReceivedInboundWithLock(client *mult
 	}
 	update.observeTcpRecoveryAckWithLock(client, control)
 	update.clearSynRetryWithLock()
-	return update.receivedInbound.CompareAndSwap(false, true)
+	// Preserve protocol establishment and ACK custody ahead of a gap without
+	// spending the first ordered health receipt for this same generation.
+	firstInbound := update.receivedInbound.CompareAndSwap(false, true)
+	if update.connectSynReturn.offer != nil {
+		update.observeConnectSynReturnWithLock(client, control, firstInbound)
+	}
+	if control.aheadOfGap {
+		update.deferredInboundHealth = update.deferredInboundHealth || firstInbound
+		return false
+	}
+	healthProgress := firstInbound || update.deferredInboundHealth
+	update.deferredInboundHealth = false
+	if healthProgress && control.ack {
+		for admission := update.synAdmissions; admission != nil; admission = admission.next {
+			if admission.responseClient != client {
+				continue
+			}
+			synAckRange := tcpSynAckInRange(admission.sequence, admission.sequenceEnd, control.ackSequenceNumber)
+			synResponse := control.syn && synAckRange
+			// A server-first reply may retain the exact SYN/TFO ACK range.
+			// An advancing ACK additionally needs contiguous materialized
+			// source coverage through that frontier before SYN publication.
+			materializedAck := update.sequenceCovered &&
+				tcpSequenceAtOrAfter(admission.sequenceEnd, update.sequenceCoveredFrom) &&
+				tcpSequenceAtOrAfter(update.sequenceCoveredTo, control.ackSequenceNumber)
+			orderedResponse := !control.syn && !control.rst &&
+				tcpSequenceAtOrAfter(control.sequenceNumber, admission.responseControl.sequenceNumber+1) &&
+				tcpSequenceAtOrAfter(control.ackSequenceNumber, admission.responseControl.ackSequenceNumber) &&
+				(synAckRange || materializedAck)
+			if synResponse || orderedResponse {
+				admission.responseHealthCredited = true
+			}
+		}
+	}
+	return healthProgress
 }
 
 func (admission tcpCollapseAdmission) complete(err error) {

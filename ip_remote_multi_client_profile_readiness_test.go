@@ -98,8 +98,14 @@ func TestReadinessFixtureLegacyDiscoveryJoinsOwner(t *testing.T) {
 				}
 			}()
 			synctest.Wait()
-			if generator.entered.Load() != int32(len(multi.windows)) || generator.returned.Load() != 0 {
-				t.Fatalf("fixed=%t: actual legacy discovery not held: entered=%d returned=%d windows=%d", fixed, generator.entered.Load(), generator.returned.Load(), len(multi.windows))
+			// the limited window asks only a capability-aware generator, so
+			// a legacy one is entered by the normal windows alone
+			discovering := len(multi.windows)
+			if multi.windows[WindowTypeLimited] != nil {
+				discovering -= 1
+			}
+			if generator.entered.Load() != int32(discovering) || generator.returned.Load() != 0 {
+				t.Fatalf("fixed=%t: actual legacy discovery not held: entered=%d returned=%d windows=%d", fixed, generator.entered.Load(), generator.returned.Load(), discovering)
 			}
 			if _, providers := multi.Monitor().Events(); len(providers) != 0 {
 				t.Fatalf("fixed=%t: held discovery published %d providers", fixed, len(providers))
@@ -128,13 +134,17 @@ func TestSelectedWindowEmptyDoesNotSatisfyMergedReadiness(t *testing.T) {
 	resetBackendDegraded()
 	defer resetBackendDegraded()
 	cases := []struct {
-		kind    WindowType
-		profile *PerformanceProfile
-		target  int
+		kind     WindowType
+		profile  *PerformanceProfile
+		ipv4Only bool
+		target   int
 	}{
 		{kind: WindowTypeQuality, profile: readinessProfile(WindowTypeQuality), target: 3},
 		{kind: WindowTypeSpeed, profile: readinessProfile(WindowTypeSpeed), target: 3},
-		{kind: WindowTypeQuality, target: 0},
+		// Auto keeps one soft dualstack goal even with a zero hard minimum.
+		{kind: WindowTypeQuality, target: 1},
+		// IPv4 has no soft family goal; preserve the actual zero-target case.
+		{kind: WindowTypeQuality, ipv4Only: true, target: 0},
 	}
 	for _, c := range cases {
 		synctest.Test(t, func(t *testing.T) {
@@ -142,6 +152,13 @@ func TestSelectedWindowEmptyDoesNotSatisfyMergedReadiness(t *testing.T) {
 			settings.Log = NewNoopLogger()
 			settings.DefaultPerformanceProfile = c.profile
 			settings.StandingReserve = false
+			if settings.NormalWindowSelectors.Ip != ProviderIpCapabilityDualstack ||
+				settings.NormalWindowSelectors.Protocol != ProviderProtocolCapabilityDualproto {
+				t.Fatal("readiness fixture requires the production dualstack/dualproto selectors")
+			}
+			if c.ipv4Only {
+				settings.NormalWindowSelectors.Ip = ProviderIpCapabilityIpv4
+			}
 			if c.profile == nil {
 				for _, kind := range []WindowType{WindowTypeQuality, WindowTypeSpeed} {
 					settings.WindowSizes[kind] = WindowSizeSettings{WindowSizeMax: 3, WindowSizeHardMax: 3}

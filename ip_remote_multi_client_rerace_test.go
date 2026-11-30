@@ -15,7 +15,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"sync"
@@ -77,6 +77,81 @@ type reraceExitSpec struct {
 	answer func(path *IpPath) reraceAnswer
 	// Optional source settings are applied before real Client construction.
 	clientSettings func(*ClientSettings)
+	// Optional provider settings are applied before its route readers start.
+	providerSettings func(*ClientSettings)
+	// the first this many channels minted for the provider fail their
+	// construction, as a provider whose evaluation fails does
+	failEvaluations int
+	// Optional test-owned hold on this provider's frames to its source
+	// clients, acknowledgements included. Nil keeps the direct route.
+	providerHold *reraceProviderHold
+	// Optional test-owned relay of this provider's frames to each source
+	// client, in place of the hold, for a test that drops or delays some of
+	// them. Nil keeps the direct route.
+	providerRelay reraceProviderRelay
+}
+
+// Carries one provider's frames to one source client until ctx ends, owning
+// each frame read from provider until source takes it.
+type reraceProviderRelay interface {
+	relay(ctx context.Context, provider <-chan []byte, source chan<- []byte)
+}
+
+// While held, a relay per source client keeps the provider's frames in order
+// without blocking the provider; release forwards them. A frame still held
+// when its source client ends returns to the pool. Safe for concurrent use.
+type reraceProviderHold struct {
+	stateLock sync.Mutex
+	held      bool
+	changed   chan struct{}
+}
+
+func newReraceProviderHold() *reraceProviderHold {
+	return &reraceProviderHold{changed: make(chan struct{})}
+}
+
+func (self *reraceProviderHold) set(held bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.held == held {
+		return
+	}
+	self.held = held
+	close(self.changed)
+	self.changed = make(chan struct{})
+}
+
+func (self *reraceProviderHold) snapshot() (bool, <-chan struct{}) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.held, self.changed
+}
+
+// Owns each frame read from the provider until the source route takes it.
+func (self *reraceProviderHold) relay(ctx context.Context, provider <-chan []byte, source chan<- []byte) {
+	var pending [][]byte
+	defer func() {
+		for _, frame := range pending {
+			MessagePoolReturn(frame)
+		}
+	}()
+	for {
+		held, changed := self.snapshot()
+		var out chan<- []byte
+		var next []byte
+		if !held && 0 < len(pending) {
+			out, next = source, pending[0]
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case frame := <-provider:
+			pending = append(pending, frame)
+		case out <- next:
+			pending = pending[1:]
+		case <-changed:
+		}
+	}
 }
 
 // reraceExitPacket is one packet a test provider received.
@@ -99,6 +174,30 @@ type reraceExit struct {
 
 	mutex   sync.Mutex
 	packets []reraceExitPacket
+	// the channel constructions for this provider so far
+	evaluations atomic.Int32
+	// the next this many constructions fail (failEvaluations to start, and
+	// failNextEvaluations later)
+	failNext atomic.Int32
+}
+
+// The provider's next count channel constructions fail, as its evaluations
+// fail when a transient loses them.
+func (self *reraceExit) failNextEvaluations(count int) {
+	self.failNext.Store(int32(count))
+}
+
+// Consumes one of the provider's pending construction failures.
+func (self *reraceExit) takeEvaluationFailure() bool {
+	for {
+		pending := self.failNext.Load()
+		if pending <= 0 {
+			return false
+		}
+		if self.failNext.CompareAndSwap(pending, pending-1) {
+			return true
+		}
+	}
 }
 
 type reraceReply struct {
@@ -346,6 +445,10 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	if exit == nil {
 		return nil, errors.New("client args were not minted for a destination")
 	}
+	exit.evaluations.Add(1)
+	if exit.takeEvaluationFailure() {
+		return nil, errors.New("the provider did not answer its evaluation")
+	}
 
 	if exit.clientSettings != nil {
 		exit.clientSettings(clientSettings)
@@ -361,8 +464,19 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 
 	providerTransportSend := NewSendClientTransport(DestinationId(args.ClientId))
 	providerTransportReceive := NewReceiveGatewayTransport()
+	providerRoute := routeReceive
+	var relay reraceProviderRelay
+	if exit.providerHold != nil {
+		relay = exit.providerHold
+	} else if exit.providerRelay != nil {
+		relay = exit.providerRelay
+	}
+	if relay != nil {
+		providerRoute = make(chan []byte)
+		go relay.relay(ctx, providerRoute, routeReceive)
+	}
 	exit.provider.RouteManager().UpdateTransport(providerTransportReceive, []Route{routeSend})
-	exit.provider.RouteManager().UpdateTransport(providerTransportSend, []Route{routeReceive})
+	exit.provider.RouteManager().UpdateTransport(providerTransportSend, []Route{providerRoute})
 	exit.provider.ContractManager().AddNoContractPeer(client.ClientId())
 
 	self.mutex.Lock()
@@ -423,6 +537,19 @@ type reraceHarness struct {
 // bubble's -- must not decide whether this window forms.
 func newReraceHarness(t *testing.T, specs []reraceExitSpec, configure func(*MultiClientSettings)) *reraceHarness {
 	t.Helper()
+	return newReraceHarnessWithGenerator(t, specs, configure, nil)
+}
+
+// newReraceHarnessWithGenerator is newReraceHarness with the multi client's
+// generator wrapped by wrap, so a test can add a generator capability (such as
+// exclusions) over the test providers. Nil wrap uses the test generator as is.
+func newReraceHarnessWithGenerator(
+	t *testing.T,
+	specs []reraceExitSpec,
+	configure func(*MultiClientSettings),
+	wrap func(*reraceGenerator) MultiClientGenerator,
+) *reraceHarness {
+	t.Helper()
 	resetBackendDegraded()
 	// registered first, so it runs last: after the clients below have closed
 	t.Cleanup(resetBackendDegraded)
@@ -448,9 +575,13 @@ func newReraceHarness(t *testing.T, specs []reraceExitSpec, configure func(*Mult
 	if configure != nil {
 		configure(settings)
 	}
+	var generator MultiClientGenerator = harness.generator
+	if wrap != nil {
+		generator = wrap(harness.generator)
+	}
 	harness.multiClient = NewRemoteUserNatMultiClient(
 		ctx,
-		harness.generator,
+		generator,
 		harness.receive,
 		protocol.ProvideMode_Network,
 		settings,
@@ -488,6 +619,9 @@ func newReraceHarness(t *testing.T, specs []reraceExitSpec, configure func(*Mult
 func (self *reraceHarness) addExit(spec reraceExitSpec) *reraceExit {
 	providerSettings := DefaultClientSettingsWithBufferSize(testClientTransferBufferSize)
 	providerSettings.Log = NewNoopLogger()
+	if spec.providerSettings != nil {
+		spec.providerSettings(providerSettings)
+	}
 	exit := &reraceExit{
 		reraceExitSpec: spec,
 		t:              self.t,
@@ -497,6 +631,7 @@ func (self *reraceHarness) addExit(spec reraceExitSpec) *reraceExit {
 	if exit.family == "" {
 		exit.family = IpFamilyDualstack
 	}
+	exit.failNext.Store(int32(spec.failEvaluations))
 	exit.destination = RequireMultiHopId(exit.provider.ClientId())
 	exit.provider.AddReceiveCallback(exit.receive)
 	self.exitWorkers.Add(1)
@@ -2071,20 +2206,21 @@ func TestDialFailureRepeatOnTheOnlyExitStillReraces(t *testing.T) {
 	})
 }
 
-// --- RR-7: the v6 downgrade ---
+// --- RR-7: no local downgrade (server FP2-PROTOCOL.md D11.8) ---
 
-// RR-7. A dual-stack exit whose v6 dials fail across two destinations while
-// its v4 connects is downgraded to v4-only by the signals: each failed v6
-// flow is re-raced with nothing reaching the app, the exit's monitor
-// category changes in place, the window fills the v6 shortfall from another
-// exit, new v6 flows go only to the v6-capable exit and v4 flows still use
-// the downgraded one.
-func TestDialFailureDowngradesStarvedIpv6AndFillsShortfall(t *testing.T) {
+// RR-7. IPV6.md B5's old trigger -- a dual-stack exit whose v6 dials fail
+// across two destinations while its v4 connects -- re-races each failed v6
+// flow with nothing reaching the app, as before, but no longer touches the
+// exit's category: placement reads only the server's labels. The exit stays
+// dualstack in its monitor event, no family_downgrade is published, IPv6
+// stays available, and a later v6 flow still goes to it. Pre-change, the
+// third strike latched it to v4-only for the life of the window.
+func TestDialFailureNeverDowngradesAStarvedIpv6Exit(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		harness := newReraceHarness(t, []reraceExitSpec{
 			{name: "a", tier: 0, family: IpFamilyDualstack, answer: func(path *IpPath) reraceAnswer {
-				if path.Version == 6 {
+				if path.Version == 6 && path.SourcePort < 42010 {
 					return reraceSignal
 				}
 				return reraceAccept
@@ -2093,17 +2229,13 @@ func TestDialFailureDowngradesStarvedIpv6AndFillsShortfall(t *testing.T) {
 		}, nil)
 		a := harness.channel("a")
 		window := harness.multiClient.windows[WindowTypeQuality]
-		addedAt := window.monitor.ProviderEvents()[a.ClientId()].EventTime
-		// a v6-only provider is drawn only by a v6-capable request, which the
-		// window makes only while it holds no v6-capable exit
-		c := harness.addExit(reraceExitSpec{name: "c", tier: 0, family: IpFamilyV6Only})
+		before := *window.monitor.ProviderEvents()[a.ClientId()]
 
 		v4 := reraceFlow(4, 0, 42000)
 		if _, _, ok := harness.connect(v4); !ok || harness.boundTo(v4) != a {
 			t.Fatal("A's v4 connect did not complete")
 		}
-		v6Flows := []*IpPath{reraceFlow(6, 1, 42001), reraceFlow(6, 2, 42002), reraceFlow(6, 1, 42003)}
-		for i, path := range v6Flows {
+		for i, path := range []*IpPath{reraceFlow(6, 1, 42001), reraceFlow(6, 2, 42002), reraceFlow(6, 1, 42003)} {
 			harness.syn(path)
 			if got := len(harness.exit("a").syns(path)); got != 1 {
 				t.Fatalf("v6 flow %d: A received %d SYNs, want 1", i, got)
@@ -2114,91 +2246,29 @@ func TestDialFailureDowngradesStarvedIpv6AndFillsShortfall(t *testing.T) {
 			if got := len(harness.delivered(path)); got != 0 {
 				t.Errorf("v6 flow %d: the app received %d packets, want none", i, got)
 			}
-			if i < 2 && a.IpFamily() != IpFamilyDualstack {
-				t.Fatalf("A was downgraded after %d v6 strikes", i+1)
-			}
+		}
+		if got := a.dialFailureCount(); got != 3 {
+			t.Fatalf("A carries %d dial strikes, want 3: the strike record is kept", got)
 		}
 
-		if got := a.IpFamily(); got != IpFamilyV4Only {
-			t.Fatalf("A's category = %q, want v4-only", got)
+		if got := a.IpFamily(); got != IpFamilyDualstack {
+			t.Errorf("A's category = %q, want the server's dualstack", got)
 		}
-		event := window.monitor.ProviderEvents()[a.ClientId()]
-		if event == nil || event.IpFamily != IpFamilyV4Only || event.State != ProviderStateAdded || !event.EventTime.Equal(addedAt) {
-			t.Errorf("A's monitor event = %+v, want v4-only republished in place", event)
-		}
-		downgrade := relEvent("family_downgrade", "exit", a.ClientId(), "to", string(IpFamilyV4Only), "dialfails", 3)
-		if got := len(harness.log.linesWith(downgrade)); got != 1 {
-			t.Errorf("%d %q events, want 1", got, downgrade)
-		}
-
-		// the shortfall is filled by the v6-only provider
-		harness.waitForExits(3)
-		filled := harness.channel("c")
-		if filled.IpFamily() != IpFamilyV6Only || !harness.multiClient.Ipv6Available() {
-			t.Errorf("the filled exit's category = %q and v6 available = %t, want v6-only and true", filled.IpFamily(), harness.multiClient.Ipv6Available())
-		}
-
-		// new v6 flows use only the v6-capable exit; v4 flows still use A
-		for i := range 3 {
-			path := reraceFlow(6, 3+i, 42010+i)
-			if _, elapsed, ok := harness.connect(path); !ok || reraceSettle < elapsed {
-				t.Errorf("v6 flow %d: completed=%t after %s, want at once", i, ok, elapsed)
-			}
-			if harness.boundTo(path) != filled || 0 < len(harness.exit("a").received(path)) {
-				t.Errorf("v6 flow %d did not go to the v6-capable exit alone", i)
-			}
-		}
-		next := reraceFlow(4, 6, 42020)
-		if _, _, ok := harness.connect(next); !ok || harness.boundTo(next) != a {
-			t.Error("a v4 flow no longer goes to the downgraded exit")
-		}
-		if got := len(c.received(next)); got != 0 {
-			t.Errorf("the v6-only exit received %d packets of a v4 flow", got)
-		}
-	})
-}
-
-// RR-7. A v6-only exit is never downgraded: its v6 strikes across two
-// destinations leave its category and its monitor event alone, and read as
-// plain starvation instead.
-func TestDialFailureNeverDowngradesIpv6OnlyExit(t *testing.T) {
-	GetMessagePoolAggregateStats()
-	synctest.Test(t, func(t *testing.T) {
-		// the v6-only provider joins through the v6 shortfall that the v4-only
-		// exit leaves open
-		harness := newReraceHarness(t, []reraceExitSpec{
-			{name: "v4", tier: 1, family: IpFamilyV4Only},
-			{name: "v6", tier: 0, family: IpFamilyV6Only, answer: reraceAlways(reraceSignal)},
-		}, nil)
-		v6 := harness.channel("v6")
-		window := harness.multiClient.windows[WindowTypeQuality]
-		before := *window.monitor.ProviderEvents()[v6.ClientId()]
-		if before.IpFamily != IpFamilyV6Only {
-			t.Fatalf("setup: the v6-only exit's monitor category = %q", before.IpFamily)
-		}
-
-		for i, path := range []*IpPath{reraceFlow(6, 1, 43001), reraceFlow(6, 2, 43002), reraceFlow(6, 1, 43003)} {
-			harness.syn(path)
-			if got := len(harness.exit("v6").syns(path)); got != 1 {
-				t.Fatalf("v6 flow %d: the v6-only exit received %d SYNs, want 1", i, got)
-			}
-			if harness.boundTo(path) != nil {
-				t.Errorf("v6 flow %d was not re-raced", i)
-			}
-		}
-
-		if got := v6.IpFamily(); got != IpFamilyV6Only {
-			t.Errorf("the v6-only exit's category = %q, want v6-only", got)
-		}
-		after := window.monitor.ProviderEvents()[v6.ClientId()]
+		after := window.monitor.ProviderEvents()[a.ClientId()]
 		if after == nil || after.IpFamily != before.IpFamily || after.State != before.State || !after.EventTime.Equal(before.EventTime) {
-			t.Errorf("the v6-only exit's monitor event changed: %+v, want %+v", after, before)
+			t.Errorf("A's monitor event changed: %+v, want %+v", after, before)
 		}
 		if got := len(harness.log.linesWith(relEvent("family_downgrade"))); got != 0 {
 			t.Errorf("%d family_downgrade events, want none", got)
 		}
-		if !v6.dialStarved() {
-			t.Error("the v6-only exit's strikes did not read as starvation")
+		if !harness.multiClient.Ipv6Available() || harness.multiClient.Ipv6Unroutable() {
+			t.Error("IPv6 is no longer available through the window")
+		}
+
+		// a later v6 flow still goes to A
+		later := reraceFlow(6, 3, 42010)
+		if _, _, ok := harness.connect(later); !ok || harness.boundTo(later) != a {
+			t.Error("a later v6 flow did not go to the exit the server labels dualstack")
 		}
 	})
 }
@@ -2836,7 +2906,8 @@ func TestDialFailureSignalsRaceSendsRetransmitsAndResizes(t *testing.T) {
 		go func() {
 			// duplicates and strays for live flows, from every exit
 			defer noise.Done()
-			random := rand.New(rand.NewSource(1))
+			// a fixed noise pattern, so a failure replays
+			random := rand.New(rand.NewPCG(1, 0))
 			names := []string{"a", "b", "c"}
 			for {
 				select {
@@ -2844,8 +2915,8 @@ func TestDialFailureSignalsRaceSendsRetransmitsAndResizes(t *testing.T) {
 					return
 				case <-time.After(5 * time.Millisecond):
 				}
-				path := paths[random.Intn(flowCount)]
-				exit := harness.exit(names[random.Intn(len(names))])
+				path := paths[random.IntN(flowCount)]
+				exit := harness.exit(names[random.IntN(len(names))])
 				for _, channel := range harness.multiClient.windows[WindowTypeQuality].unorderedClients() {
 					if channel.Destination() == exit.destination && !channel.IsDone() {
 						exit.sendTo(channel.ClientId(), reraceProviderSignal(t, path))

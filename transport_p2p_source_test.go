@@ -84,7 +84,7 @@ func newP2pSourceFixture(t *testing.T, peerId Id, prefetched [][]byte, configure
 	for laneIndex := range lanes {
 		lanes[laneIndex].peerId = peerId
 	}
-	if !updateP2pConnectionReceiveRoutes(ctx, fixture.client.RouteManager(), lanes, true) {
+	if !updateP2pConnectionReceiveRoutes(ctx, fixture.client.RouteManager(), lanes, peerId, true) {
 		t.Fatal("the association's routes were not published")
 	}
 	t.Cleanup(func() {

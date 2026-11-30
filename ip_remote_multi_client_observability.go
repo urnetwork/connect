@@ -237,6 +237,9 @@ func relRemovalReason(err error) string {
 	if strings.HasPrefix(message, "send stalled") {
 		return "send-stalled"
 	}
+	if receiveGapTimeoutErr(err) {
+		return "receive-gap"
+	}
 	return relFirstToken(message)
 }
 
@@ -854,7 +857,7 @@ func (self *RemoteUserNatMultiClient) ProbeAllExits() int {
 // signature. The result is recorded in the qualification table by the pass
 // itself; nothing here consumes the return value.
 func (self *RemoteUserNatMultiClient) probeProviderPassIgnoringResult(client *multiClientChannel) {
-	self.probeProviderPass(client)
+	self.probeProviderPass(client, nil)
 }
 
 // SimulateNetworkChange fires the platform network-change path on demand: the

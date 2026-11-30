@@ -8,6 +8,7 @@ package gossip
 
 import (
 	"context"
+	mathrand "math/rand/v2"
 	"slices"
 	"testing"
 	"time"
@@ -106,6 +107,28 @@ func TestGossipDefaultNodeSettingsPerRole(t *testing.T) {
 		if settings.Now == nil {
 			t.Errorf("%q: the node has no clock", c.role)
 		}
+		// nor do the inbound bounds, and the resource limits are left to the
+		// node, which derives them from the high water it is finally given
+		if settings.MaxInboundStreamCountPerConn != 32 {
+			t.Errorf(
+				"%q: inbound streams per connection = %d, expected 32",
+				c.role,
+				settings.MaxInboundStreamCountPerConn,
+			)
+		}
+		if settings.MaxStreamWindowByteCount != 1024*1024 {
+			t.Errorf(
+				"%q: stream window = %d, expected 1 MiB",
+				c.role,
+				settings.MaxStreamWindowByteCount,
+			)
+		}
+		if settings.NegotiationTimeout != 10*time.Second {
+			t.Errorf("%q: negotiation timeout = %s, expected 10s", c.role, settings.NegotiationTimeout)
+		}
+		if settings.ResourceLimits != nil {
+			t.Errorf("%q: the defaults fixed the resource limits ahead of the high water", c.role)
+		}
 	}
 }
 
@@ -200,6 +223,65 @@ func TestGossipNewNodeDoesNotMutateTheCallerSettings(t *testing.T) {
 	}
 	if node.settings.ConnectSettings == nil {
 		t.Errorf("the node has no connect settings")
+	}
+	// the inbound bounds are never off, even for settings built by hand
+	if settings.MaxInboundStreamCountPerConn != 0 ||
+		settings.MaxStreamWindowByteCount != 0 ||
+		settings.NegotiationTimeout != 0 ||
+		settings.ResourceLimits != nil {
+		t.Errorf("the caller's inbound bounds were filled in")
+	}
+	roleDefaults := DefaultNodeSettings(NodeRoleMember)
+	if node.settings.MaxInboundStreamCountPerConn != roleDefaults.MaxInboundStreamCountPerConn {
+		t.Errorf(
+			"the node's inbound streams per connection = %d, expected %d",
+			node.settings.MaxInboundStreamCountPerConn,
+			roleDefaults.MaxInboundStreamCountPerConn,
+		)
+	}
+	if node.settings.MaxStreamWindowByteCount != roleDefaults.MaxStreamWindowByteCount {
+		t.Errorf(
+			"the node's stream window = %d, expected %d",
+			node.settings.MaxStreamWindowByteCount,
+			roleDefaults.MaxStreamWindowByteCount,
+		)
+	}
+	if node.settings.NegotiationTimeout != roleDefaults.NegotiationTimeout {
+		t.Errorf(
+			"the node's negotiation timeout = %s, expected %s",
+			node.settings.NegotiationTimeout,
+			roleDefaults.NegotiationTimeout,
+		)
+	}
+	if node.settings.ResourceLimits == nil {
+		t.Errorf("the node has no resource limits")
+	}
+}
+
+// The peer choice of a node built without an injected generator does not follow
+// from its clock (RANDUPDATE.md C2). It was drawn from a generator seeded with
+// the clock at construction, so anyone who knew roughly when a node started
+// could replay which extenders it would peer with. Two nodes built at one fixed
+// fake instant must draw different streams.
+func TestGossipNodePeerChoiceIsNotSeededFromTheClock(t *testing.T) {
+	now := time.Date(2026, time.November, 13, 12, 0, 0, 0, time.UTC)
+	draws := func() []uint64 {
+		node := newTestLocalNode(t, func(settings *NodeSettings) {
+			settings.Now = func() time.Time { return now }
+			settings.Rand = nil
+		})
+		// the peering loop owns the generator, and close joins it
+		node.Close()
+		values := []uint64{}
+		for range 4 {
+			values = append(values, node.rand.Uint64())
+		}
+		return values
+	}
+	first := draws()
+	second := draws()
+	if slices.Equal(first, second) {
+		t.Fatalf("two nodes built at one instant drew the same peer choice stream %v", first)
 	}
 }
 
@@ -383,7 +465,8 @@ func newTestLocalNode(t *testing.T, configure func(settings *NodeSettings)) *Nod
 	settings.IdentityKeySeed = newTestKey(t).seed
 	settings.PeerTimeout = 5 * time.Minute
 	settings.StatusTimeout = 5 * time.Minute
-	settings.RandSeed = 1
+	// a fixed peer order, so no test depends on the draw
+	settings.Rand = mathrand.New(mathrand.NewPCG(1, 0))
 	if configure != nil {
 		configure(settings)
 	}

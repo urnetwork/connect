@@ -247,8 +247,9 @@ type AuthNetworkClientError struct {
 	ClientLimitExceeded bool `json:"client_limit_exceeded"`
 	// the network is at its PLAN's limit for concurrent connected clients, rather
 	// than a hard cap. The client should prompt the user to upgrade (or, for an
-	// agent, pay inline over x402 -- the same request answers 402 with payment
-	// terms). Distinct from ClientLimitExceeded, which no upgrade can lift.
+	// agent, pay inline over x402 -- a request that asks with `X-UR-X402: 1` is
+	// answered 402 with payment terms instead). Distinct from
+	// ClientLimitExceeded, which no upgrade can lift.
 	UpgradeRequired bool   `json:"upgrade_required,omitempty"`
 	Message         string `json:"message"`
 }
@@ -278,6 +279,17 @@ func (self *BringYourApi) AuthNetworkClientSync(authNetworkClient *AuthNetworkCl
 func (self *BringYourApi) AuthNetworkClientSyncWithCtx(ctx context.Context, authNetworkClient *AuthNetworkClientArgs) (result *AuthNetworkClientResult, err error) {
 	ctx, observation := beginAuthRequestObservation(ctx, self.ctx)
 	defer func() { observation.finish(result, err) }()
+	if authNetworkClient != nil && authNetworkClient.ClientId == nil && authNetworkClient.SourceClientId != nil {
+		operation := &verifiedHttpOperation{
+			strategy:       self.clientStrategy,
+			endpoint:       authNetworkClientHttpEndpoint,
+			sourceClientId: *authNetworkClient.SourceClientId,
+		}
+		ctx = context.WithValue(ctx, authNetworkClientHttpOperationKey{}, operation)
+		defer func() {
+			operation.finish(err == nil && result != nil && result.Error == nil && result.ByClientJwt != "")
+		}()
+	}
 	return HttpPostWithStrategy(
 		ctx,
 		self.clientStrategy,
@@ -383,13 +395,15 @@ type FindProviders2Args struct {
 	// server ignores it.
 	PostQuantumEncryption bool `json:"post_quantum_encryption,omitempty"`
 	// Keeps only modern providers in every draw, providers named by a
-	// `ClientId` spec included. A provider is modern when the platform's
-	// capability probe measured it within the last seven days negotiating
-	// end-to-end post-quantum encryption with resizable transfer windows, or,
-	// for a provider holding only a Network key, which the probe cannot reach,
-	// when its latest provide declared post-quantum encryption. A client whose
-	// window clients require end-to-end encryption sets it. With neither this
-	// nor `PostQuantumEncryption` set, the request is the capability-blind
+	// `ClientId` spec included, except a named provider in the caller's own
+	// network. A provider is modern when the platform's probe measured it
+	// negotiating end-to-end post-quantum encryption with resizable transfer
+	// windows; no provider is modern by its own declaration. The caller's own
+	// devices are answered without the requirement, since the probe cannot
+	// reach a device that provides only to its network; the window client
+	// still requires the sealed session with it. A client whose window
+	// clients require end-to-end encryption sets it. With neither this nor
+	// `PostQuantumEncryption` set, the request is the capability-blind
 	// discovery of an older client. An older server ignores it.
 	RequireModernProvider bool `json:"require_modern_provider,omitempty"`
 	// Asks for the requested targets only. Unset, as before the field, a city
@@ -397,6 +411,12 @@ type FindProviders2Args struct {
 	// answered from its region, then its country, and each provider found
 	// there carries its `Match`. An older server answers exactly either way.
 	Strict bool `json:"strict,omitempty"`
+	// Puts the request in selector mode (server FP2-PROTOCOL.md §5): the
+	// server classifies providers by capability instead of excluding them,
+	// answers each with its labels and echoes the selectors it applied. nil,
+	// as before the field, is legacy mode: exactly the answer an older client
+	// gets. An older server ignores it and does not echo it.
+	Select *FindProvidersSelect `json:"select,omitempty"`
 }
 
 type FindProviders2Result struct {
@@ -406,6 +426,10 @@ type FindProviders2Result struct {
 	// leaves it to the host's setting, and absent, as from an older server,
 	// overrides nothing. See MultiClientGeneratorWithStrictWindowHandoverOverride.
 	WindowStrictHandover *bool `json:"window_strict_handover,omitempty"`
+	// The selectors the server applied, its defaults filled in. Present only
+	// in selector mode, so its absence from the answer to a request that
+	// carried `Select` marks a server that predates selector mode.
+	Select *FindProvidersSelect `json:"select,omitempty"`
 }
 
 type FindProvidersProvider struct {
@@ -431,6 +455,13 @@ type FindProvidersProvider struct {
 	// for a provider of the requested target itself, a provider named by
 	// client id, a `Strict` request, and from an older server.
 	Match string `json:"match,omitempty"`
+	// The provider's labels on the ip and protocol axes. Selector mode only,
+	// on every provider; nil in legacy mode and from an older server.
+	Capabilities *ProviderCapabilities `json:"capabilities,omitempty"`
+	// 1 for a tcp provider given to a dualproto request that its requested
+	// protocol could not fill (server FP2-PROTOCOL.md §6.3); its tier already
+	// carries the overflow offset. Selector mode only; 0 otherwise.
+	OverflowStep int `json:"overflow_step,omitempty"`
 }
 
 func (self *BringYourApi) FindProviders2(findProviders2 *FindProviders2Args, callback FindProviders2Callback) {
@@ -454,15 +485,26 @@ func (self *BringYourApi) FindProviders2Sync(findProviders2 *FindProviders2Args)
 // FindProviders2SyncWithCtx is the caller-bounded form used by multi-client
 // maintenance, so a discovery request cannot own the only enumerator forever.
 func (self *BringYourApi) FindProviders2SyncWithCtx(ctx context.Context, findProviders2 *FindProviders2Args) (*FindProviders2Result, error) {
-	return HttpPostWithStrategy(
+	byJwt := self.ByJwt()
+	var operation *verifiedHttpOperation
+	if byJwt != "" {
+		windowDiscovery, _ := ctx.Value(windowDiscoveryHttpKey{}).(bool)
+		operation = &verifiedHttpOperation{strategy: self.clientStrategy, windowDiscovery: windowDiscovery}
+		ctx = context.WithValue(ctx, findProvidersHttpOperationKey{}, operation)
+	}
+	result, err := HttpPostWithStrategy(
 		ctx,
 		self.clientStrategy,
 		fmt.Sprintf("%s/network/find-providers2", self.apiUrl),
 		findProviders2,
-		self.ByJwt(),
+		byJwt,
 		&FindProviders2Result{},
 		NewNoopApiCallback[*FindProviders2Result](),
 	)
+	if operation != nil {
+		operation.finish(err == nil && result != nil && result.Providers != nil)
+	}
+	return result, err
 }
 
 type ConnectControlCallback ApiCallback[*ConnectControlResult]
@@ -503,7 +545,7 @@ func (self *BringYourApi) connectControlWithCtx(ctx context.Context, connectCont
 		HttpPostWithRawFunction(
 			ctx,
 			func(ctx context.Context, requestUrl string, body []byte, byJwt string) ([]byte, error) {
-				return httpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, body, byJwt, probeClaimed)
+				return httpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, body, byJwt, probeClaimed, 0)
 			},
 			fmt.Sprintf("%s/connect/control", self.apiUrl),
 			connectControl,

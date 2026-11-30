@@ -31,7 +31,7 @@ import (
 	// "encoding/hex"
 	// "syscall"
 
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"sync/atomic"
 	// "golang.org/x/crypto/cryptobyte"
 	// "golang.org/x/net/idna"
@@ -92,6 +92,21 @@ func newResilientDialTlsContext(
 	segment bool,
 	nextProtos []string,
 ) DialTlsContextFunction {
+	return newResilientEchDialTlsContext(connectSettings, nil, fragment, reorder, segment, nextProtos)
+}
+
+// newResilientDialTlsContext with the strategy's ECH store, which dials an
+// edge name with ECH while it plans it (net_ech.go). The ECH hello goes out
+// through the fragment/reorder layer as the others do. A nil store dials as
+// newResilientDialTlsContext.
+func newResilientEchDialTlsContext(
+	connectSettings *ConnectSettings,
+	echConfigStore *EchConfigStore,
+	fragment bool,
+	reorder bool,
+	segment bool,
+	nextProtos []string,
+) DialTlsContextFunction {
 	baseTlsConfig := newClientTlsConfig(connectSettings.TlsConfig, nextProtos)
 	// the Chrome hello, or Go's (net_tls_hello.go); either goes out through the
 	// fragment/reorder layer as one handshake record
@@ -112,54 +127,63 @@ func newResilientDialTlsContext(
 			panic(err)
 		}
 
-		// the handshake half of the dial, split out so the address-family
-		// fallback can own the connection between the connect and the
-		// handshake -- it has to read the family off it before a failed
-		// handshake takes it away.
-		handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
-			rconn := newResilientTlsConn(conn, fragment, reorder, segment)
+		// one dial, offering echConfigList when it is set
+		dial := func(ctx context.Context, echConfigList []byte, handshakeStarted *atomic.Bool) (net.Conn, error) {
+			// the handshake half of the dial, split out so the address-family
+			// fallback can own the connection between the connect and the
+			// handshake -- it has to read the family off it before a failed
+			// handshake takes it away.
+			handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+				rconn := newResilientTlsConn(conn, fragment, reorder, segment)
 
-			// copy and extend
-			tlsConfig := baseTlsConfig.Clone()
-			tlsConfig.ServerName = host
-			ownedConn, err := ownClientHttpPoolConn(ctx, rconn)
-			if err != nil {
-				return nil, err
+				// copy and extend
+				tlsConfig := baseTlsConfig.Clone()
+				tlsConfig.ServerName = host
+				ownedConn, err := ownClientHttpPoolConn(ctx, rconn)
+				if err != nil {
+					return nil, err
+				}
+
+				var tlsConn net.Conn
+				func() {
+					tlsCtx, tlsCancel := context.WithTimeout(ctx, connectSettings.TlsTimeout)
+					defer tlsCancel()
+					// closes the tls connection, and rconn under it, on error
+					if echConfigList != nil {
+						handshakeStarted.Store(true)
+						tlsConn, err = echClientHandshake(tlsCtx, ownedConn, tlsConfig, echConfigList)
+					} else {
+						tlsConn, err = tlsHandshaker.handshake(tlsCtx, ownedConn, tlsConfig)
+					}
+				}()
+				if err != nil {
+					return nil, err
+				}
+				// once the stream is established, no longer need the resilient features
+				if err := offResilientTlsConn(ctx, rconn, connectSettings.ConnectTimeout); err != nil {
+					tlsConn.Close()
+					return nil, err
+				}
+
+				return tlsConn, nil
 			}
 
-			var tlsConn net.Conn
-			func() {
-				tlsCtx, tlsCancel := context.WithTimeout(ctx, connectSettings.TlsTimeout)
-				defer tlsCancel()
-				// closes the tls connection, and rconn under it, on error
-				tlsConn, err = tlsHandshaker.handshake(tlsCtx, ownedConn, tlsConfig)
-			}()
-			if err != nil {
-				return nil, err
-			}
-			// once the stream is established, no longer need the resilient features
-			if err := offResilientTlsConn(ctx, rconn, connectSettings.ConnectTimeout); err != nil {
-				tlsConn.Close()
-				return nil, err
-			}
-
-			return tlsConn, nil
+			// The resilient dialers need the family fallback as much as the
+			// normal one does, and wiring it into newNormalDialTlsContext alone
+			// is the wrong half to have. Api posts do not race the dialers:
+			// they go through HttpSerial -> serialEval, which sorts the dialers
+			// it has already seen succeed by priority, and "fragment" is
+			// priority 0 while "normal" is 25 -- so once a launch is warm, the
+			// fragment dialer is the FIRST one every serial post tries. Before
+			// that it is one of the dialers the parallel hello runs. Either way
+			// a post over a blackholed ipv6 path stalled here, in a dialer with
+			// no timeout classification and no strike, until serialEval's whole
+			// budget was gone -- the exact stall this feature exists to remove,
+			// and with nothing recorded to show for it.
+			return dialControlTlsWithFamilyFallback(
+				ctx, connectSettings, "tcp", addr, connectSettings.DialContext, handshake)
 		}
-
-		// The resilient dialers need the family fallback as much as the normal
-		// one does, and wiring it into newNormalDialTlsContext alone is the
-		// wrong half to have. Api posts do not race the dialers: they go
-		// through HttpSerial -> serialEval, which sorts the dialers it has
-		// already seen succeed by priority, and "fragment" is priority 0 while
-		// "normal" is 25 -- so once a launch is warm, the fragment dialer is
-		// the FIRST one every serial post tries. Before that it is one of the
-		// dialers the parallel hello runs. Either way a post over a
-		// blackholed ipv6 path stalled here, in a dialer with no timeout
-		// classification and no strike, until serialEval's whole budget was
-		// gone -- the exact stall this feature exists to remove, and with
-		// nothing recorded to show for it.
-		return dialControlTlsWithFamilyFallback(
-			ctx, connectSettings, "tcp", addr, connectSettings.DialContext, handshake)
+		return echConfigStore.dialTls(ctx, host, dial)
 	}
 }
 
@@ -399,8 +423,8 @@ func (self *ResilientTlsConn) Write(b []byte) (int, error) {
 							self.buffer = self.buffer[5+tlsHeader.contentLength:]
 							continue
 						}
-						split := meta.ServerNameValueStart + mathrand.Intn(splitRange)
-						step := 1 + mathrand.Intn(stepRange)
+						split := meta.ServerNameValueStart + mathrand.IntN(splitRange)
+						step := 1 + mathrand.IntN(stepRange)
 						blockSize := 64
 
 						if tcpConn, ok := self.conn.(*net.TCPConn); ok {
@@ -446,7 +470,7 @@ func (self *ResilientTlsConn) Write(b []byte) (int, error) {
 
 								for i := split; i < meta.ServerNameValueEnd; i += step {
 									var ttl int
-									if 0 == mathrand.Intn(2) {
+									if 0 == mathrand.IntN(2) {
 										ttl = resilientLowTtl
 									} else {
 										ttl = nativeTtl

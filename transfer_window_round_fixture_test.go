@@ -37,12 +37,25 @@ type windowRoundFixture struct {
 	nextNumber     uint64
 	deliveredCount int
 	ackedCount     int
+	frameFactory   func(int) *protocol.Frame
 }
 
 // Configures every policy before workers start. Background key publication is
 // parked so only the test's application sequence can consume its wire rounds.
 func newWindowRoundFixture(
 	t *testing.T,
+	configureSend func(*SendBufferSettings),
+	configureReceive func(*ReceiveBufferSettings),
+	sendCarrier ...TransportType,
+) *windowRoundFixture {
+	t.Helper()
+	return newWindowRoundFixtureWithIds(t, Id{}, Id{}, configureSend, configureReceive, sendCarrier...)
+}
+
+func newWindowRoundFixtureWithIds(
+	t *testing.T,
+	senderId Id,
+	receiverId Id,
 	configureSend func(*SendBufferSettings),
 	configureReceive func(*ReceiveBufferSettings),
 	sendCarrier ...TransportType,
@@ -71,12 +84,19 @@ func newWindowRoundFixture(
 	if configureReceive != nil {
 		configureReceive(receiverSettings.ReceiveBufferSettings)
 	}
+	// Preserve the ordinary allocation order when the caller uses new IDs.
+	clientId := func(id Id) Id {
+		if id == (Id{}) {
+			return NewId()
+		}
+		return id
+	}
 	fixture := &windowRoundFixture{
 		t:           t,
 		ctx:         ctx,
 		cancel:      cancel,
-		sender:      NewClient(ctx, NewId(), NewNoContractClientOob(), senderSettings),
-		receiver:    NewClient(ctx, NewId(), NewNoContractClientOob(), receiverSettings),
+		sender:      NewClient(ctx, clientId(senderId), NewNoContractClientOob(), senderSettings),
+		receiver:    NewClient(ctx, clientId(receiverId), NewNoContractClientOob(), receiverSettings),
 		senderOut:   make(Route, 128),
 		senderIn:    make(Route, 128),
 		receiverOut: make(Route, 128),
@@ -203,9 +223,14 @@ func (self *windowRoundFixture) write(payloadByteCount int) *windowRoundFrame {
 // Sends one application message and keeps caller ownership on refusal. The
 // acknowledgement callback is counted only after successful terminal delivery.
 func (self *windowRoundFixture) send(payloadByteCount int) (bool, error) {
-	frame := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{
-		Content: string(make([]byte, payloadByteCount)),
-	})
+	var frame *protocol.Frame
+	if self.frameFactory != nil {
+		frame = self.frameFactory(payloadByteCount)
+	} else {
+		frame = RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{
+			Content: string(make([]byte, payloadByteCount)),
+		})
+	}
 	admitted, err := self.sender.SendWithTimeoutDetailed(frame, self.receiver.ClientId(), func(err error) {
 		if err == nil {
 			self.ackedCount += 1

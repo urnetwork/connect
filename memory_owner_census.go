@@ -2,6 +2,7 @@ package connect
 
 import (
 	"net/http"
+	"slices"
 	"unsafe"
 )
 
@@ -193,6 +194,7 @@ type MultiClientOwnerCensus struct {
 	PathEntries           int64               `json:"path_entries"`
 	AffinityGroups        int64               `json:"affinity_groups"`
 	AffinityPaths         int64               `json:"affinity_paths"`
+	AffinityJoins         int64               `json:"affinity_joins"`
 	DnsHints              int64               `json:"dns_hints"`
 	QualificationEntries  int64               `json:"qualification_entries"`
 	ServiceFailureEntries int64               `json:"service_failure_entries"`
@@ -213,7 +215,7 @@ func (self *RemoteUserNatMultiClient) MemoryOwnerCensus() MultiClientOwnerCensus
 	}
 	var clients [64]*Client
 	count := 0
-	for _, kind := range [...]WindowType{WindowTypeQuality, WindowTypeSpeed} {
+	for _, kind := range [...]WindowType{WindowTypeQuality, WindowTypeSpeed, WindowTypeLimited} {
 		window := self.windows[kind]
 		if window == nil {
 			continue
@@ -272,6 +274,12 @@ func (self *RemoteUserNatMultiClient) MemoryOwnerCensus() MultiClientOwnerCensus
 	}
 	for _, paths := range self.affinityIp6Paths {
 		out.AffinityPaths += int64(len(paths))
+	}
+	for _, joinLog := range self.affinityIp4JoinLogs {
+		out.AffinityJoins += int64(joinLog.recordCount())
+	}
+	for _, joinLog := range self.affinityIp6JoinLogs {
+		out.AffinityJoins += int64(joinLog.recordCount())
 	}
 	out.DnsHints = int64(len(self.dnsExitHints) + len(self.dnsAddressExitHints))
 	out.QualificationEntries = int64(len(self.qualification))
@@ -393,13 +401,14 @@ func (self *UpgradeMux) MemoryOwnerCensus() DnsOwnerCensus {
 	if self == nil {
 		return out
 	}
-	var caches [2]*DohCache
+	var caches [3]*DohCache
 	if self.mux != nil && self.mux.Tun() != nil {
 		caches[0] = self.mux.Tun().DohCache()
 	}
 	caches[1] = self.fallbackDohCache.Load()
+	caches[2] = self.failoverDohCache.Load()
 	for i, cache := range caches {
-		if cache == nil || (i == 1 && cache == caches[0]) {
+		if cache == nil || slices.Contains(caches[:i], cache) {
 			continue
 		}
 		cache.stateLock.Lock()

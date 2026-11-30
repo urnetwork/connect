@@ -4,14 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"strconv"
 	"time"
 
-	quic "github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	quic "github.com/urnetwork/quic-go"
+	"github.com/urnetwork/quic-go/http3"
 )
 
 // net_http_alt.go -- the api's two alt dialers (EXTENDER.md L4).
@@ -30,17 +30,29 @@ import (
 // The addresses come from the strategy's own resolver -- the network space DoH
 // cache when the host is protected, the egress-aware resolver otherwise -- for
 // both families, and are raced happy eyeballs style when concurrent complete
-// carrier claims fit. Otherwise a fallback waits for the preceding attempt's
-// teardown. The whodis dialer races 53 before 4053, so a network that passes
+// carrier claims fit. Otherwise alt h3's fallback waits for the teardown of
+// the preceding attempt, which its stagger ends, and whodis's for the
+// preceding attempt to fail or to stall: a whodis handshake hearing from alt
+// is never ended for the next candidate (quic_dial_race.go). The whodis
+// dialer races 53 before 4053, a second apart, so a network that passes
 // public dns still reaches alt on the port the router forwards.
 
 // newAltDialers builds the two api-only alt dialers of one strategy (L4), at
-// the priorities and minimum weight the strategy's settings give them. None
+// the priorities and minimum weight the strategy's settings give them. A race
+// starts whodis late, once none of its other dialers has connected within
+// AltWhodisLateStart, and a faster dialer's win never ends its handshake (a
+// last-resort dialer, parallelEvalWithRouteHedge). None
 // when no alt url is configured, which is every space that has not deployed
-// alt yet.
+// alt yet. None either for a strategy whose egress is a proxy: both dialers are
+// udp, and resolve the alt host on this host before they dial, so even through
+// an endpoint the owner supplied they would look a name up outside the proxy
+// (net_proxy_packet_path.go).
 func newAltDialers(clientStrategy *ClientStrategy, settings *ClientStrategySettings) []*clientDialer {
 	altHost, _ := altUrlHostPort(settings.AltUrl)
 	if altHost == "" {
+		return nil
+	}
+	if settings.ConnectSettings.ProxySettings != nil {
 		return nil
 	}
 	dialers := []*clientDialer{}
@@ -58,6 +70,9 @@ func newAltDialers(clientStrategy *ClientStrategy, settings *ClientStrategySetti
 			createTime:    time.Now(),
 			minimumWeight: settings.AltDialerMinimumWeight,
 			priority:      altDialer.priority,
+			// whodis starts late in a race, and is never ended for
+			// another dialer's win (parallelEvalWithRouteHedge)
+			lastResort: whodis,
 			// no dialTlsContext: there is no websocket over alt from here
 			httpClientFactory: func() *http.Client {
 				return newAltHttpClient(clientStrategy, settings, whodis)
@@ -120,6 +135,9 @@ func (self *ClientStrategy) dialAltQuic(
 	if tlsConfig != nil {
 		serverName = tlsConfig.ServerName
 	}
+	// the api name travels encrypted while the ECH store plans it
+	// (net_ech.go); the dial's outcome keeps the edge's retry configs
+	tlsConfig, observeEch := self.settings.EchConfigStore.quicTlsConfig(tlsConfig)
 	candidates, source, err := self.altDialCandidatesProgressive(ctx, whodis, serverName)
 	if err != nil {
 		return nil, err
@@ -132,17 +150,7 @@ func (self *ClientStrategy) dialAltQuic(
 		ptSettings := policy.packetTranslationSettings()
 		ptSettings.Log = self.settings.ConnectSettings.Log
 		ptSettings.DnsTlds = [][]byte{tld}
-		wrap = func(attemptCtx context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
-			// the cleanup owns the translation; keep its encoder alive while
-			// cancellation closes quic gracefully, exactly as the platform
-			// dns carrier does
-			return NewPacketTranslation(
-				context.WithoutCancel(attemptCtx),
-				PacketTranslationModeDns,
-				packetConn,
-				ptSettings,
-			)
-		}
+		wrap = altWhodisPacketConnWrapper(ptSettings)
 	}
 	dial := func(attemptCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
 		return dialAltQuicAttempt(
@@ -155,14 +163,25 @@ func (self *ClientStrategy) dialAltQuic(
 			policy,
 		)
 	}
+	// whodis races its ports and families as a dns carrier does: no attempt
+	// hearing from alt is ended for the next (quic_dial_race.go)
+	schedule := quicDialRaceSchedule{stagger: self.settings.AltH3RaceStagger}
+	if whodis {
+		schedule = quicDialRaceSchedule{
+			stagger:      self.settings.AltWhodisRaceStagger,
+			whodis:       true,
+			stallTimeout: self.settings.AltWhodisRaceStallTimeout,
+		}
+	}
 	var attempt *h3DialAttempt
 	if len(candidates) == 1 && source == nil {
 		attempt, err = dial(ctx, candidates[0])
 	} else {
-		attempt, err = raceAltQuicDialProgressive(ctx, candidates, source, policy, self.settings.AltQuicRaceStagger, func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+		attempt, err = raceAltQuicDialProgressive(ctx, candidates, source, policy, schedule, func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
 			return dialAltQuicAttemptWithReservation(ctx, &self.settings.ConnectSettings, address, wrap, tlsConfig, quicConfig, policy, claim)
 		})
 	}
+	observeEch(err)
 	if err != nil {
 		return nil, err
 	}
@@ -290,12 +309,33 @@ func (self *ClientStrategy) altDialCandidatesWithResolver(
 	return candidates, nil
 }
 
+// The whodis dialer's packet conn: the dns translation over the attempt's
+// socket, reporting what QUIC reads to the receive clock of the race that
+// launched the attempt (quic_dial_race.go).
+func altWhodisPacketConnWrapper(ptSettings *PacketTranslationSettings) h3PacketConnWrapper {
+	return func(attemptCtx context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
+		// the cleanup owns the translation; keep its encoder alive while
+		// cancellation closes quic gracefully, exactly as the platform dns
+		// carrier does
+		translation, err := NewPacketTranslation(
+			context.WithoutCancel(attemptCtx),
+			PacketTranslationModeDns,
+			packetConn,
+			ptSettings,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return quicDialReceiveClockPacketConn(attemptCtx, translation), nil
+	}
+}
+
 // The encoding tld of the whodis dialer, one at random per dial as the
 // platform dns carrier picks one. The connect default when the settings name
 // none.
 func altDnsTld(settings *ClientStrategySettings) []byte {
 	if 0 < len(settings.DnsTlds) {
-		return settings.DnsTlds[mathrand.Intn(len(settings.DnsTlds))]
+		return settings.DnsTlds[mathrand.IntN(len(settings.DnsTlds))]
 	}
 	return []byte(DefaultExtenderDnsTld)
 }

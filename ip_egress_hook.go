@@ -643,6 +643,11 @@ type egressRegistration struct {
 	dial netip.AddrPort
 	// the deliverer a Deliver was decided under; nil for every other verdict
 	deliverer *egressDelivererBox
+	// C18: a FriendsAndFamily flow to a private destination, which reached the
+	// NAT without the public rules because the hook takes such flows in their
+	// place, so the provider dial guard, which applies those rules again at
+	// the dial, leaves its pass or map to the hook (`dialPolicy`)
+	share bool
 }
 
 // One flow's part in the egress hook, kept on its sequence: the identity its
@@ -676,6 +681,19 @@ func (self *egressFlowState) delivering() bool {
 	return registration != nil && registration.deliverer != nil
 }
 
+// The provider dial guard the flow's socket opens under: the NAT's, or none for
+// a share's flow its hook passed or mapped (C18). The hook decided that flow's
+// destination in place of the public rules, under the share's grant, and maps
+// it to the share's targets, which are private and may be on this host's own
+// links or its loopback; the guard would refuse each one by those same rules.
+// Every other flow, a hooked one included, keeps the guard. One atomic load.
+func (self *egressFlowState) dialPolicy(policy *providerNatDialPolicy) *providerNatDialPolicy {
+	if registration := self.registration.Load(); registration != nil && registration.share {
+		return nil
+	}
+	return policy
+}
+
 // Asks the hook for the flow's decision and registers it, in the flow's own
 // goroutine before its dial. A hook that panics ends the flow there, before any
 // socket exists: the panic reaches the sequence's own handler.
@@ -695,7 +713,8 @@ func (self *egressFlowState) resolve(
 		self.resolved.Store(true)
 		return egressOutcomeLegacy, netip.AddrPort{}
 	}
-	self.nat.foreignFirst.Store(box.hook.FriendsAndFamilyEgress())
+	friendsAndFamilyEgress := box.hook.FriendsAndFamilyEgress()
+	self.nat.foreignFirst.Store(friendsAndFamilyEgress)
 	flow := EgressFlow{
 		Source:        source,
 		ProvideMode:   provideMode,
@@ -733,6 +752,11 @@ func (self *egressFlowState) resolve(
 		principal: flow.Principal,
 		dial:      dial,
 		deliverer: deliverer,
+		// the hook's answer read now, so a hook that has stopped taking
+		// share flows leaves the guard on (fails closed)
+		share: friendsAndFamilyEgress &&
+			provideMode == protocol.ProvideMode_FriendsAndFamily &&
+			egressPrivateAddress(ipPath.DestinationIp),
 	})
 	self.resolved.Store(true)
 	if ctx.Err() != nil || self.closed.Load() {

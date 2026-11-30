@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"hash/fnv"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -231,21 +232,42 @@ func (self *RemoteUserNatMultiClient) probeResolveNames(
 	}
 
 	sent := resolutions[:0]
-	for _, r := range resolutions {
-		probe := r.probe
-		packet, ok := probePacket(probe.ipPath, probe.target, probe.synSequence)
-		if !ok {
-			probe.complete(false)
+	var packets [sendPackH1GroupMaxFrames][]byte
+	var questions [sendPackH1GroupMaxFrames]resolution
+issuing:
+	for chunk := range slices.Chunk(resolutions, sendPackH1GroupMaxFrames) {
+		select {
+		case <-anchor.done:
+			break issuing
+		default:
+		}
+		count := 0
+		for _, question := range chunk {
+			probe := question.probe
+			packet, ok := probePacket(probe.ipPath, probe.target, probe.synSequence)
+			if !ok {
+				probe.complete(false)
+				continue
+			}
+			packets[count] = packet
+			questions[count] = question
+			count++
+		}
+		if count == 0 {
 			continue
 		}
-		if !client.sendProbe(&parsedPacket{packet: packet, ipPath: probe.ipPath}, probeSendTimeout) {
-			// the question was never asked; not counted, not held against anyone
-			MessagePoolReturn(packet)
-			probe.complete(false)
-			continue
+		admitted := client.sendProbeGroup(anchor.resolverCtx, packets[:count], probeSendTimeout, false)
+		for i, question := range questions[:count] {
+			if admitted {
+				self.reliabilityMetrics.probeSent()
+				sent = append(sent, question)
+			} else {
+				MessagePoolReturn(packets[i])
+				question.probe.complete(false)
+			}
 		}
-		self.reliabilityMetrics.probeSent()
-		sent = append(sent, r)
+		clear(packets[:count])
+		clear(questions[:count])
 	}
 	resolutions = sent
 	if len(resolutions) == 0 {
@@ -367,7 +389,9 @@ func probeFallbackLiteralTargetsForIpVersion(ipVersion int) []probeTarget {
 // The two stages share the configured ProbeTimeout each, so a fully silent
 // provider costs one pass at most ~2x ProbeTimeout -- bounded, and paid off
 // the packet path in the prober's own goroutine.
-func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChannel) probeResult {
+// Scheduled passes supply their original qualification snapshot. An explicit
+// re-probe always completes both stages.
+func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChannel, scheduledQualification *time.Time) probeResult {
 	if self == nil || client == nil {
 		return probeResult{}
 	}
@@ -389,7 +413,8 @@ func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChann
 	_, _, passIndex := self.qualificationSnapshot(destination)
 	seed := probeSeedBase(destination) + uint64(passIndex)
 	ipVersion := probeIpVersionForFamily(seed, client.IpFamily())
-	if !client.supportsIpVersion(ipVersion) {
+	// a probe is a tcp handshake, so the ip label alone decides
+	if !client.supportsFlow(ipVersion, IpProtocolTcp) {
 		// unreachable by construction (the category is what the version was
 		// chosen from), kept as the guard that makes the no-wrong-family
 		// rule structural: a pass over a family the exit cannot carry asks
@@ -420,7 +445,17 @@ func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChann
 	resolvedCount := 0
 	resolverIp := net.ParseIP(resolver)
 	if resolverIp != nil && 0 < len(names) {
+		dnsStart := time.Now()
 		resolved, _ := self.probeResolveNames(client, resolverIp, names, timeout)
+		// DNS answers themselves refresh qualification. Only an independent
+		// upstream connection on this channel can make the TCP stage redundant.
+		if scheduledQualification != nil && client.hasConnectSuccessAfter(dnsStart) &&
+			!client.IsDone() && self.ctx.Err() == nil {
+			_, qualifiedAt, _ := self.qualificationSnapshot(destination)
+			if freshProbeQualificationSince(*scheduledQualification, qualifiedAt) {
+				return probeResult{skipped: true}
+			}
+		}
 		resolvedAny := false
 		for _, name := range names {
 			// first address record only: one dial question per name. More
@@ -456,6 +491,17 @@ func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChann
 	return self.probeExit(client, targets, timeout, resolvedCount)
 }
 
+func (self *multiClientChannel) hasConnectSuccessAfter(start time.Time) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	times := self.connectSuccessTimes
+	return len(times) != 0 && freshProbeQualificationSince(start, times[len(times)-1])
+}
+
+func freshProbeQualificationSince(previous, current time.Time) bool {
+	return previous.Before(current) && time.Since(current) < QualificationMaxAge
+}
+
 // proberSweepTally collects one sweep's per-provider outcomes so the sweep
 // can report itself as a whole. Correlated failure is the signal it exists
 // for: every provider is reached through the phone's own uplink, so a device
@@ -472,6 +518,7 @@ type proberSweepTally struct {
 	passed    int
 	failed    int
 	silent    int
+	skipped   int
 	// reported latches the one line. `done == scheduled` alone would fire
 	// again on any extra landing, and one sweep reporting twice would read
 	// as two sweeps in a capture -- exactly the kind of miscount that makes
@@ -485,17 +532,24 @@ type proberSweepLine struct {
 	passed    int
 	failed    int
 	silent    int
+	skipped   int
 }
 
 // record folds one pass's result in and reports the line when the sweep is
 // complete. Returns ok exactly once per sweep, on the last pass to finish --
 // so a sweep whose passes are still in flight never logs a partial verdict.
 func (self *proberSweepTally) record(result probeResult) (proberSweepLine, bool) {
+	return self.recordOutcome(result, false)
+}
+
+func (self *proberSweepTally) recordOutcome(result probeResult, skipped bool) (proberSweepLine, bool) {
 	self.lock.Lock()
 	defer self.lock.Unlock()
 
 	self.done += 1
 	switch {
+	case skipped:
+		self.skipped++
 	case result.Sent <= 0:
 		self.silent += 1
 	case result.Passed:
@@ -512,6 +566,7 @@ func (self *proberSweepTally) record(result probeResult) (proberSweepLine, bool)
 		passed:    self.passed,
 		failed:    self.failed,
 		silent:    self.silent,
+		skipped:   self.skipped,
 	}, true
 }
 
@@ -769,6 +824,8 @@ func (self *RemoteUserNatMultiClient) runProber() {
 
 		for _, i := range picks {
 			client := clients[i]
+			destination := client.probeDestination()
+			previousQualification := candidates[i].qualifiedAt
 			func() {
 				stateMutex.Lock()
 				defer stateMutex.Unlock()
@@ -794,14 +851,23 @@ func (self *RemoteUserNatMultiClient) runProber() {
 				if client.IsDone() {
 					return
 				}
-				result := self.probeProviderPass(client)
-				if line, ok := sweepTally.record(result); ok {
+				// Live traffic can qualify this exact destination while a
+				// planned probe is waiting for a worker.
+				_, qualifiedAt, _ := self.qualificationSnapshot(destination)
+				skipped := freshProbeQualificationSince(previousQualification, qualifiedAt)
+				var result probeResult
+				if !skipped {
+					result = self.probeProviderPass(client, &previousQualification)
+					skipped = result.skipped
+				}
+				if line, ok := sweepTally.recordOutcome(result, skipped); ok {
 					uplinkStale, _ := self.uplinkGate(time.Now())
 					loggerOrDefault(self.log).Infof("%s\n", relEvent(
 						"probe_sweep_result",
 						"passed", line.passed,
 						"failed", line.failed,
 						"silent", line.silent,
+						"skipped", line.skipped,
 						"scheduled", line.scheduled,
 						// the phone-side context for the WHOLE sweep: a sweep
 						// that failed entirely while the tunnel was silent is

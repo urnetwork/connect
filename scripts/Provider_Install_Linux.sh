@@ -24,8 +24,8 @@ default_script_url="https://raw.githubusercontent.com/urnetwork/connect/refs/hea
 script_url="${URNETWORK_TOOLS_URL:-${URNETWORK_TOOLS_SCRIPT_URL:-$default_script_url}}"
 # raise with every change to this script: `update' never installs a urnet-tools
 # with a lower number, so a revert or an old mirror can't downgrade installs
-tools_version=2
-api_base="${URNETWORK_API_BASE:-https://api.github.com/repos/urnetwork/build}"
+tools_version=3
+api_base="${URNETWORK_API_BASE:-https://api.github.com/repos/urfoundation/sn}"
 default_interval="6h"
 # the service runs without URNETWORK_STATE_DIR, so the miner this script runs
 # (sign-in, first-start registration) must use the same ~/.urnetwork
@@ -42,7 +42,7 @@ show_help ()
         echo "  $me [options] status"
         echo "  $me [options] logs"
         echo "  $me [options] update"
-        echo "  $me [options] reinstall [--tag TAG] [--no-modify-bashrc]"
+        echo "  $me [options] reinstall [--tag TAG] [--no-modify-bashrc] [--system]"
         echo "  $me [options] restart"
         echo "  $me [options] version"
         echo "  $me [options] uninstall [--remove-identity [--yes]] [--no-modify-bashrc]"
@@ -83,6 +83,8 @@ show_help ()
         echo "Options for reinstall:"
         echo "  -t, --tag TAG           Reinstall a specific version of URnetwork"
         echo "  -B, --no-modify-bashrc  Do not modify ~/.bashrc"
+        echo "  --system                Run the provider as a system service, as you, that may"
+        echo "                          listen on TCP port 443 for the extender (asks for sudo once)"
         echo ""
         echo "Options for uninstall:"
         echo "  --remove-identity       Also delete ~/.urnetwork (this device's miner identity)"
@@ -103,6 +105,8 @@ show_help ()
         echo "                          Without it, the installer asks when run in a terminal."
         echo "  --no-start              Install only: don't sign in or start the provider"
         echo "  -y, --yes               Don't ask anything (sign in only with --auth-code)"
+        echo "  --system                Run the provider as a system service, as you, that may"
+        echo "                          listen on TCP port 443 for the extender (asks for sudo once)"
     fi
 
     echo ""
@@ -279,6 +283,94 @@ file_sha256 ()
     fi
 }
 
+# The release signs SHA256SUMS ("<sha256>  <name>" lines) with this Ed25519
+# key; SHA256SUMS.sig holds the base64 signature. Staged: until every
+# release carries it, a missing signature or a missing verifier only warns.
+# URNETWORK_TEST_RELEASE_SIG_KEY exists for the tests, which sign with a
+# key they generate.
+release_sig_key="${URNETWORK_TEST_RELEASE_SIG_KEY:-Qm4V/UTZcuIRMFJuAzDhxf2CK6ycwxF0HFOcFhXBIYQ=}"
+release_sig_required=0
+
+# sig_openssl: prints an openssl that verifies raw Ed25519 (OpenSSL 3+)
+sig_openssl ()
+{
+    for so_bin in "$(command -v openssl 2>/dev/null)" /usr/bin/openssl /usr/local/bin/openssl; do
+        [ -n "$so_bin" ] && [ -x "$so_bin" ] || continue
+        "$so_bin" version 2>/dev/null | grep -q '^OpenSSL [3-9]' || continue
+        "$so_bin" pkeyutl -help 2>&1 | grep -q -- '-rawin' || continue
+        echo "$so_bin"
+        return 0
+    done
+    return 1
+}
+
+# release_sig_check FILE NAME SUMS SIG: checks SIG over SUMS with the release
+# key, then FILE's sha256 against the SUMS line for NAME. SUMS and SIG are
+# downloaded files, or empty when the release has none.
+# Returns 0 verified, 1 refuse (reason on stderr), 2 not checked (warned).
+release_sig_check ()
+{
+    rs_file="$1"
+    rs_name="$2"
+    rs_sums="$3"
+    rs_sig="$4"
+    if [ -z "$rs_sums" ] || [ ! -s "$rs_sums" ] || [ -z "$rs_sig" ] || [ ! -s "$rs_sig" ]; then
+        rs_why="the release has no signed SHA256SUMS"
+    elif ! rs_ssl="$(sig_openssl)"; then
+        rs_why="no OpenSSL 3 here to check the release signature"
+    else
+        rs_dir="$(mktemp -d "${TMPDIR:-/tmp}/urnetwork-sig.XXXXXX")" || {
+            echo "could not create a temporary folder to check the release signature" >&2
+            return 1
+        }
+        # SPKI DER: the Ed25519 prefix 302a300506032b6570032100 + the raw key
+        rs_ok=0
+        {
+            printf '\060\052\060\005\006\003\053\145\160\003\041\000'
+            printf '%s' "$release_sig_key" | "$rs_ssl" base64 -d -A
+        } > "$rs_dir/key.der" 2>/dev/null &&
+            tr -d ' \t\r\n' < "$rs_sig" | "$rs_ssl" base64 -d -A > "$rs_dir/sig.bin" 2>/dev/null &&
+            "$rs_ssl" pkeyutl -verify -pubin -keyform DER -inkey "$rs_dir/key.der" -rawin \
+                -in "$rs_sums" -sigfile "$rs_dir/sig.bin" > /dev/null 2>&1 &&
+            rs_ok=1
+        rm -rf "$rs_dir"
+        if [ "$rs_ok" -ne 1 ]; then
+            echo "the release signature does not match SHA256SUMS; the release may have been changed" >&2
+            return 1
+        fi
+        rs_want="$(awk -v n="$rs_name" '$2 == n || $2 == "*" n { print $1; exit }' "$rs_sums" | tr 'A-F' 'a-f')"
+        if [ "${#rs_want}" -ne 64 ]; then
+            echo "the signed SHA256SUMS has no sha256 for $rs_name" >&2
+            return 1
+        fi
+        rs_have="$(file_sha256 "$rs_file" | tr 'A-F' 'a-f')"
+        [ -n "$rs_have" ] || rs_have="$("$rs_ssl" dgst -sha256 "$rs_file" | awk '{ print $NF }')"
+        if [ "$rs_have" != "$rs_want" ]; then
+            echo "the download is damaged or was changed: sha256 is $rs_have, the signed SHA256SUMS says $rs_want" >&2
+            return 1
+        fi
+        return 0
+    fi
+    if [ "$release_sig_required" = 1 ]; then
+        echo "$rs_why; a signature is required" >&2
+        return 1
+    fi
+    echo "warning: $rs_why; continuing with the release checksum only" >&2
+    return 2
+}
+
+# $1 url, $2 output file: a quiet download with curl or wget
+download_quiet ()
+{
+    if command -v curl > /dev/null; then
+        curl -fsSL "$1" -o "$2"
+    elif command -v wget > /dev/null; then
+        wget -q -O "$2" "$1"
+    else
+        return 1
+    fi
+}
+
 installed_version ()
 {
     if [ -f "$install_path/.version" ]; then
@@ -324,6 +416,7 @@ purge=0
 assume_yes=0
 auth_code="${URNETWORK_AUTH_CODE:-}"
 no_start=0
+system_service=0
 want_version=0
 used_opts=""
 arg1=""
@@ -427,6 +520,11 @@ while [ $# -gt 0 ]; do
         --no-start)
             no_start=1
             note_opt --no-start
+            ;;
+
+        --system)
+            system_service=1
+            note_opt --system
             ;;
 
         --)
@@ -584,6 +682,259 @@ unit_enabled ()
 unit_active ()
 {
     systemctl --user is-active --quiet "$1" 2>/dev/null
+}
+
+#
+# The system service (--system). A user service may not listen on a port
+# below 1024, and the extender needs TCP port 443, so on request the provider
+# runs from a system unit instead: as this user, from this install, with the
+# one capability CAP_NET_BIND_SERVICE, which systemd grants at every start, so
+# it survives the updates that replace the binary (a setcap file capability
+# would not). The update timer stays this user's; a root path unit restarts
+# the provider when an update writes .version, since this user may not restart
+# a system service. Root runs only systemctl, never this user's files.
+#
+
+system_unit_dir="/etc/systemd/system"
+system_service_file="$system_unit_dir/urnetwork.service"
+system_restart_path="$system_unit_dir/urnetwork-restart.path"
+system_restart_service="$system_unit_dir/urnetwork-restart.service"
+# present when systemd is the init system
+systemd_booted_dir="/run/systemd/system"
+system_unit_marker="# Installed by urnet-tools --system"
+
+# whether urnetwork.service is this script's system unit for this user
+system_unit_ours ()
+{
+    [ -f "$system_service_file" ] &&
+        [ "$(head -n1 "$system_service_file" | cut -d. -f1)" = "$system_unit_marker" ] &&
+        [ "$(sed -n 's/^User=//p' "$system_service_file" | head -n1)" = "$(id -un)" ]
+}
+
+# Whether this install runs the provider as a system service: asked for with
+# --system, already installed so, or a new install by root with no systemd
+# user session, where a user service can't run at all.
+want_system_service ()
+{
+    if [ "$system_service" -eq 1 ] || system_unit_ours; then
+        return 0
+    fi
+
+    [ "$operation" = "install" ] && [ "$(id -u)" -eq 0 ] && [ "$no_user_manager" -eq 1 ] &&
+        [ -d "$systemd_booted_dir" ]
+}
+
+# runs a command as root: directly as root, else through sudo
+as_root ()
+{
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+# $1: the user; prints the system unit
+render_system_service ()
+{
+    cat <<EOF
+$system_unit_marker. Remove with: urnet-tools uninstall
+[Unit]
+Description=URnetwork Provider
+Documentation=https://ur.xyz/docs/miner/extender
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=$1
+ExecStart="$(unit_path "$install_path")/bin/urnetwork" provide
+Restart=on-failure
+RestartSec=30
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+render_system_restart_path ()
+{
+    cat <<EOF
+$system_unit_marker
+[Unit]
+Description=Restart the URnetwork Provider when urnet-tools installs a new version
+
+[Path]
+PathChanged=$(unit_path "$install_path")/.version
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# $1: the absolute path of systemctl
+render_system_restart_service ()
+{
+    cat <<EOF
+$system_unit_marker
+[Unit]
+Description=Restart the URnetwork Provider after an update
+
+[Service]
+Type=oneshot
+ExecStart=$1 try-restart urnetwork.service
+EOF
+}
+
+# the provider service's state, either kind
+service_active ()
+{
+    if system_unit_ours; then
+        systemctl is-active --quiet urnetwork.service 2>/dev/null
+    else
+        unit_active urnetwork.service
+    fi
+}
+
+service_enabled ()
+{
+    if system_unit_ours; then
+        [ "$(systemctl is-enabled urnetwork.service 2>/dev/null)" = "enabled" ]
+    else
+        unit_enabled urnetwork.service
+    fi
+}
+
+# systemctl for the provider service, either kind; the system one as root
+service_ctl ()
+{
+    if system_unit_ours; then
+        as_root systemctl "$@"
+    else
+        systemctl --user "$@"
+    fi
+}
+
+# where the provider service logs
+service_log_hint ()
+{
+    if system_unit_ours; then
+        echo "journalctl -u urnetwork"
+    else
+        echo "journalctl --user -u urnetwork"
+    fi
+}
+
+# Installs the system units and takes the provider over from the user unit,
+# so the two never run together. Asks for sudo when not root.
+setup_system_service ()
+{
+    if ! command -v systemctl > /dev/null || [ ! -d "$systemd_booted_dir" ]; then
+        pr_err "--system needs systemd as the init system, and this system doesn't run it"
+        return 1
+    fi
+
+    if [ "$(id -u)" -ne 0 ] && ! command -v sudo > /dev/null; then
+        pr_err "--system needs root once to install the system service, and there is no sudo here"
+        pr_err "Run this again as root, or without --system"
+        return 1
+    fi
+
+    systemctl_path="$(command -v systemctl)"
+    service_user="$(id -un)"
+
+    if ! { render_system_service "$service_user" > "$workdir/urnetwork.service" &&
+        render_system_restart_path > "$workdir/urnetwork-restart.path" &&
+        render_system_restart_service "$systemctl_path" > "$workdir/urnetwork-restart.service"; }; then
+        pr_err "Could not write the system service"
+        return 1
+    fi
+
+    changed=0
+
+    if ! cmp -s "$workdir/urnetwork.service" "$system_service_file" ||
+        ! cmp -s "$workdir/urnetwork-restart.path" "$system_restart_path" ||
+        ! cmp -s "$workdir/urnetwork-restart.service" "$system_restart_service"; then
+        changed=1
+    fi
+
+    if [ "$changed" -eq 1 ]; then
+        if [ "$(id -u)" -ne 0 ]; then
+            pr_info "Installing the system service needs sudo once (it runs the provider as %s, not as root)" "$service_user"
+        fi
+
+        pr_info "Installing urnetwork.service in %s" "$system_unit_dir"
+
+        if ! as_root install -m 644 "$workdir/urnetwork.service" "$system_service_file" ||
+            ! as_root install -m 644 "$workdir/urnetwork-restart.path" "$system_restart_path" ||
+            ! as_root install -m 644 "$workdir/urnetwork-restart.service" "$system_restart_service"; then
+            pr_err "Could not install the system service"
+            return 1
+        fi
+    fi
+
+    # the user unit no longer runs the provider: two would mine one identity
+    enable_system=0
+
+    if [ -f "$systemd_service" ]; then
+        if [ "$has_systemd" -eq 1 ] && unit_active urnetwork.service; then
+            # the system service starts in its place
+            service_stopped=1
+        fi
+
+        # and starts at boot in its place
+        if [ "$has_systemd" -eq 1 ] && unit_enabled urnetwork.service; then
+            enable_system=1
+        fi
+
+        if [ "$has_systemd" -eq 1 ]; then
+            systemctl --user disable --now urnetwork.service > /dev/null 2>&1
+        fi
+
+        if [ "$has_systemd" -eq 1 ] && unit_active urnetwork.service; then
+            pr_err "Could not stop the user's urnetwork.service; stop it and run this again"
+            return 1
+        fi
+
+        rm -f "$systemd_service"
+
+        if [ "$has_systemd" -eq 1 ]; then
+            systemctl --user daemon-reload
+            systemctl --user reset-failed urnetwork.service > /dev/null 2>&1
+        fi
+
+        pr_info "Replaced the user's urnetwork.service with the system service"
+    fi
+
+    if ! as_root systemctl daemon-reload ||
+        ! as_root systemctl enable --now urnetwork-restart.path > /dev/null 2>&1; then
+        pr_err "Could not turn on the system service's restart after updates"
+        return 1
+    fi
+
+    if [ "$enable_system" -eq 1 ] && ! as_root systemctl enable urnetwork.service > /dev/null 2>&1; then
+        pr_err "warning: Could not enable urnetwork.service to start at boot"
+    fi
+
+    # an install that changed the unit of a running provider restarts it on it
+    if [ "$changed" -eq 1 ] && systemctl is-active --quiet urnetwork.service 2>/dev/null; then
+        as_root systemctl try-restart urnetwork.service
+    fi
+
+    return 0
+}
+
+# the command that lets this user's provider listen on TCP port 443, for a
+# user service; nothing for root, who may already, or a system service
+extender_bind_hint ()
+{
+    if [ "$(id -u)" -eq 0 ] || system_unit_ours; then
+        return 0
+    fi
+
+    echo "urnet-tools reinstall --system"
 }
 
 signed_in ()
@@ -771,9 +1122,11 @@ write_systemd_units ()
         exit 1
     fi
 
-    pr_info "Installing urnetwork.service in %s" "$systemd_service"
+    # the system service (--system) runs the provider instead
+    if ! want_system_service; then
+        pr_info "Installing urnetwork.service in %s" "$systemd_service"
 
-    cat > "$systemd_service" <<EOF
+        cat > "$systemd_service" <<EOF
 [Unit]
 Description=URnetwork Provider
 Documentation=https://ur.xyz/docs/miner
@@ -786,6 +1139,7 @@ RestartSec=30
 [Install]
 WantedBy=default.target
 EOF
+    fi
 
     pr_info "Installing urnetwork-update.service in %s" "$systemd_update_service"
 
@@ -867,7 +1221,11 @@ cleanup ()
 
     # a failed update must not leave the miner stopped
     if [ "$service_stopped" -eq 1 ]; then
-        systemctl --user start urnetwork.service > /dev/null 2>&1
+        if [ -f "$systemd_service" ]; then
+            systemctl --user start urnetwork.service > /dev/null 2>&1
+        elif system_unit_ours; then
+            as_root systemctl start urnetwork.service > /dev/null 2>&1
+        fi
     fi
 }
 
@@ -996,7 +1354,12 @@ setup_systemd ()
 {
     new_install=0
 
-    if [ ! -f "$systemd_service" ]; then
+    if want_system_service; then
+        # the user units are the update timer's alone
+        if [ ! -f "$systemd_update_timer" ]; then
+            new_install=1
+        fi
+    elif [ ! -f "$systemd_service" ]; then
         new_install=1
     fi
 
@@ -1032,7 +1395,7 @@ setup_systemd ()
     fi
 
     # the provider is only enabled once it is signed in, or it would fail at every boot
-    if [ "$service_was_enabled" -eq 1 ] && ! systemctl --user enable urnetwork.service; then
+    if [ "$service_was_enabled" -eq 1 ] && ! want_system_service && ! systemctl --user enable urnetwork.service; then
         pr_err "warning: Could not re-enable urnetwork.service"
     fi
 }
@@ -1081,29 +1444,29 @@ start_provider ()
         fi
 
         pr_err "warning: %s has no sign-in; if the provider stops, run \`urnetwork auth' (code at https://ur.io)" "$state_dir"
-    elif ! unit_active urnetwork.service && ! register_device; then
+    elif ! service_active && ! register_device; then
         return 1
     fi
 
-    if ! systemctl --user enable urnetwork.service > /dev/null 2>&1; then
+    if ! service_ctl enable urnetwork.service > /dev/null 2>&1; then
         pr_err "warning: Could not enable urnetwork.service to start at boot/login"
     fi
 
-    if unit_active urnetwork.service; then
+    if service_active; then
         return 0
     fi
 
     pr_info "Starting urnetwork.service"
 
-    if ! systemctl --user start urnetwork.service; then
-        pr_err "Failed to start urnetwork.service. See: journalctl --user -u urnetwork"
+    if ! service_ctl start urnetwork.service; then
+        pr_err "Failed to start urnetwork.service. See: %s" "$(service_log_hint)"
         return 1
     fi
 
     sleep 2
 
-    if ! unit_active urnetwork.service; then
-        pr_err "urnetwork.service stopped right after starting. See: journalctl --user -u urnetwork"
+    if ! service_active; then
+        pr_err "urnetwork.service stopped right after starting. See: %s" "$(service_log_hint)"
         return 1
     fi
 
@@ -1138,7 +1501,7 @@ do_install ()
 {
     case "$operation" in
         install)
-            allow_opts --tag --no-modify-bashrc --interval --auth-code --no-start --yes
+            allow_opts --tag --no-modify-bashrc --interval --auth-code --no-start --yes --system
             ;;
 
         update)
@@ -1147,7 +1510,7 @@ do_install ()
             ;;
 
         reinstall)
-            allow_opts --tag --no-modify-bashrc
+            allow_opts --tag --no-modify-bashrc --system
 
             if [ -z "$tag" ]; then
                 tag="$(installed_version)"
@@ -1180,11 +1543,11 @@ do_install ()
     if [ -z "$arch" ]; then
         pr_err "This installer has no URnetwork build for '%s' processors" "$(uname -m)"
         pr_err "Supported: x86_64, i686, aarch64 (64-bit ARM), armv7l (32-bit ARM)"
-        pr_err "Other builds (e.g. MIPS routers) are in the release: https://github.com/urnetwork/build/releases/latest"
+        pr_err "Other builds (e.g. MIPS routers) are in the release: https://github.com/urfoundation/sn/releases/latest"
         exit 1
     fi
 
-    if [ "$no_user_manager" -eq 1 ]; then
+    if [ "$no_user_manager" -eq 1 ] && ! { want_system_service && [ "$(id -u)" -eq 0 ]; }; then
         explain_no_user_manager
     fi
 
@@ -1218,7 +1581,7 @@ do_install ()
 
     if ! network_fetch "$api_url" > "$release_json"; then
         pr_err "Failed to fetch release information for tag: %s" "$tag"
-        pr_err "Check your internet connection, or that the tag exists: https://github.com/urnetwork/build/releases"
+        pr_err "Check your internet connection, or that the tag exists: https://github.com/urfoundation/sn/releases"
         exit 1
     fi
 
@@ -1262,6 +1625,8 @@ do_install ()
     all_name=""
     all_url=""
     all_digest=""
+    sums_url=""
+    sums_sig_url=""
     tab="$(printf '\t')"
 
     assets="$(release_assets "$release_json")"
@@ -1275,6 +1640,14 @@ do_install ()
                 ;;
 
             urnetwork-provider-*-linux-*|urnetwork-provider-*-darwin-*|urnetwork-provider-*-windows-*)
+                ;;
+
+            SHA256SUMS)
+                sums_url="$a_url"
+                ;;
+
+            SHA256SUMS.sig)
+                sums_sig_url="$a_url"
                 ;;
 
             urnetwork-provider-*.tar.gz)
@@ -1335,6 +1708,29 @@ EOF
         exit 1
     fi
 
+    # the signed SHA256SUMS, when the release has one
+    sums_file=""
+    sums_sig_file=""
+    if [ -n "$sums_url" ] && [ -n "$sums_sig_url" ]; then
+        if download_quiet "$sums_url" "$workdir/SHA256SUMS" &&
+            download_quiet "$sums_sig_url" "$workdir/SHA256SUMS.sig"; then
+            sums_file="$workdir/SHA256SUMS"
+            sums_sig_file="$workdir/SHA256SUMS.sig"
+        else
+            pr_err "Failed to download the release's SHA256SUMS and its signature"
+            exit 1
+        fi
+    fi
+
+    sig_status=0
+    release_sig_check "$tarball" "$dl_name" "$sums_file" "$sums_sig_file" || sig_status=$?
+    if [ "$sig_status" -eq 1 ]; then
+        pr_err "Nothing was installed; try again later"
+        exit 1
+    elif [ "$sig_status" -eq 0 ]; then
+        pr_info "Signature OK (signed SHA256SUMS)"
+    fi
+
     if [ -n "$expected_sha256" ]; then
         actual_sha256="$(file_sha256 "$tarball")"
 
@@ -1349,6 +1745,8 @@ EOF
         else
             pr_info "Checksum OK (sha256 %s)" "$actual_sha256"
         fi
+    elif [ "$sig_status" -eq 0 ]; then
+        :
     elif [ "$operation" = "update" ]; then
         pr_err "The release lists no checksum for %s; not updating without one" "$dl_name"
         pr_err "Run \`urnet-tools reinstall --tag %s' to install it anyway" "$version_to_install"
@@ -1424,10 +1822,17 @@ EOF
         setup_systemd "$default_interval"
     fi
 
+    # an update keeps a system service as it is: it needs no root, and the
+    # restart path unit restarts the provider on the new .version
+    if want_system_service && [ "$operation" != "update" ] && ! setup_system_service; then
+        pr_err "The provider stays as it was"
+        exit 1
+    fi
+
     if [ "$service_stopped" -eq 1 ]; then
         service_stopped=0
 
-        if ! systemctl --user start urnetwork.service; then
+        if ! service_ctl start urnetwork.service; then
             pr_err "warning: Unable to restart urnetwork.service after the update; run \`urnet-tools start'"
         fi
     fi
@@ -1465,14 +1870,23 @@ install_summary ()
 {
     running=0
 
-    if [ "$no_start" -eq 0 ] && sign_in && [ "$has_systemd" -eq 1 ] && start_provider; then
+    if [ "$no_start" -eq 0 ] && sign_in && { [ "$has_systemd" -eq 1 ] || system_unit_ours; } && start_provider; then
         running=1
     fi
 
     pr_info "Installed URnetwork %s in %s" "$version_to_install" "$install_path"
     printf "\n"
 
-    if [ "$running" -eq 1 ]; then
+    if [ "$running" -eq 1 ] && system_unit_ours; then
+        printf "%sThe provider is running%s as a system service (urnetwork.service, as %s) and starts again after a reboot.\n" "$bold" "$plain" "$(id -un)"
+        printf "It may listen on TCP port 443 for the extender: <https://ur.xyz/docs/miner/extender>\n"
+
+        if [ "$has_systemd" -eq 1 ]; then
+            printf "Automatic updates: %s (urnet-tools auto-update)\n\n" "$(unit_enabled urnetwork-update.timer && echo "on, $(interval_label "$(current_interval)")" || echo off)"
+        else
+            printf "No automatic updates without a systemd user session; update with \`urnet-tools update'.\n\n"
+        fi
+    elif [ "$running" -eq 1 ]; then
         if [ "$(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null)" = "yes" ]; then
             printf "%sThe provider is running%s in the background and starts again after a reboot.\n" "$bold" "$plain"
         else
@@ -1506,6 +1920,21 @@ install_summary ()
         printf "Check on it:     %surnet-tools status%s\n" "$bold" "$plain"
         printf "Live log:        %surnet-tools logs%s\n" "$bold" "$plain"
         printf "Stop:            %surnet-tools stop%s\n" "$bold" "$plain"
+
+        if [ -n "$(extender_bind_hint)" ]; then
+            printf "Extender:        %s%s%s   # lets it listen on TCP port 443 (asks for sudo once)\n" "$bold" "$(extender_bind_hint)" "$plain"
+        fi
+    elif system_unit_ours; then
+        if [ "$running" -eq 0 ]; then
+            if ! signed_in; then
+                printf "Sign in:         %surnetwork auth%s              # auth code from <https://ur.io>\n" "$bold" "$plain"
+            fi
+
+            printf "Start:           %surnet-tools start%s           # asks for sudo\n" "$bold" "$plain"
+        fi
+
+        printf "Check on it:     %surnet-tools status%s\n" "$bold" "$plain"
+        printf "Live log:        %surnet-tools logs%s\n" "$bold" "$plain"
     else
         if ! signed_in; then
             printf "Sign in:         %surnetwork auth%s              # auth code from <https://ur.io>\n" "$bold" "$plain"
@@ -1613,6 +2042,24 @@ do_uninstall ()
         fi
     fi
 
+    if system_unit_ours; then
+        found=1
+        pr_info "Stopping and removing the system service (asks for sudo)"
+
+        for unit in urnetwork.service urnetwork-restart.path; do
+            as_root systemctl disable --now "$unit" > /dev/null 2>&1
+        done
+
+        if systemctl is-active --quiet urnetwork.service 2>/dev/null; then
+            pr_err "Could not stop urnetwork.service; nothing else was removed"
+            exit 1
+        fi
+
+        as_root rm -f "$system_service_file" "$system_restart_path" "$system_restart_service"
+        as_root systemctl daemon-reload
+        as_root systemctl reset-failed urnetwork.service > /dev/null 2>&1
+    fi
+
     if [ -d "$install_path" ]; then
         found=1
         pr_info "Removing: %s" "$install_path"
@@ -1663,7 +2110,7 @@ change_auto_update_prefs ()
     require_systemd
 
     if [ -z "$mode" ] && [ -n "$interval" ]; then
-        if [ ! -f "$systemd_service" ]; then
+        if [ ! -f "$systemd_service" ] && ! system_unit_ours; then
             pr_err "URnetwork's systemd units are missing; run \`%s reinstall' first" "$me"
             exit 1
         fi
@@ -1698,7 +2145,7 @@ change_auto_update_prefs ()
 
             pr_info "Updating systemd unit files (interval: %s)" "$new_interval"
 
-            if [ ! -f "$systemd_service" ]; then
+            if [ ! -f "$systemd_service" ] && ! system_unit_ours; then
                 pr_err "URnetwork's systemd units are missing; run \`%s reinstall' first" "$me"
                 exit 1
             fi
@@ -1727,7 +2174,10 @@ change_auto_update_prefs ()
 toggle_auto_start ()
 {
     allow_opts
-    require_systemd
+
+    if ! system_unit_ours; then
+        require_systemd
+    fi
 
     if test -z "$arg1"; then
         pr_err "Must provide an argument: Either 'on' or 'off'"
@@ -1740,18 +2190,18 @@ toggle_auto_start ()
     fi
 
     if test "$arg1" = on; then
-        if unit_enabled urnetwork.service; then
+        if service_enabled; then
             pr_info "urnetwork.service already starts at boot/login"
         else
             pr_info "Enabling urnetwork.service (at boot/login)"
-            systemctl --user enable urnetwork.service || exit 1
+            service_ctl enable urnetwork.service || exit 1
         fi
     else
-        if ! unit_enabled urnetwork.service; then
+        if ! service_enabled; then
             pr_info "urnetwork.service is already disabled"
         else
             pr_info "Disabling urnetwork.service"
-            systemctl --user disable urnetwork.service || exit 1
+            service_ctl disable urnetwork.service || exit 1
         fi
     fi
 }
@@ -1760,9 +2210,12 @@ do_start ()
 {
     allow_opts
     no_more_args
-    require_systemd
 
-    if unit_active urnetwork.service; then
+    if ! system_unit_ours; then
+        require_systemd
+    fi
+
+    if service_active; then
         pr_info "Service urnetwork.service is already active"
         return 0
     fi
@@ -1775,11 +2228,14 @@ do_stop ()
 {
     allow_opts
     no_more_args
-    require_systemd
 
-    if unit_active urnetwork.service; then
+    if ! system_unit_ours; then
+        require_systemd
+    fi
+
+    if service_active; then
         pr_info "Stopping urnetwork.service"
-        systemctl --user stop urnetwork.service || { pr_err "Failed to stop urnetwork.service"; exit 1; }
+        service_ctl stop urnetwork.service || { pr_err "Failed to stop urnetwork.service"; exit 1; }
     else
         pr_info "Service urnetwork.service is not active"
     fi
@@ -1799,6 +2255,29 @@ show_status ()
     echo "Signed in:     $(yes_no signed_in)"
     echo "Registered:    $(yes_no device_registered)"
 
+    if system_unit_ours; then
+        echo "Service:       system (urnetwork.service as $(id -un), may listen on TCP port 443)"
+        echo "Running:       $(systemctl is-active urnetwork.service 2>/dev/null)"
+        echo "Start at boot: $(yes_no service_enabled)"
+
+        if [ "$has_systemd" -ne 1 ]; then
+            echo "Auto-update:   none (no systemd user session)"
+        elif unit_enabled urnetwork-update.timer; then
+            echo "Auto-update:   on, $(interval_label "$(current_interval)")"
+        else
+            echo "Auto-update:   off"
+        fi
+
+        echo ""
+        systemctl status urnetwork.service --no-pager -n 5 2>/dev/null
+
+        if service_active; then
+            return 0
+        fi
+
+        return 3
+    fi
+
     if [ "$has_systemd" -ne 1 ]; then
         echo "Service:       none (no systemd user session)"
         exit 3
@@ -1817,6 +2296,10 @@ show_status ()
         echo "Note:          lingering is off, so the provider stops when you log out"
     fi
 
+    if [ -n "$(extender_bind_hint)" ]; then
+        echo "Extender:      a user service can't listen on TCP port 443; $(extender_bind_hint) lets it"
+    fi
+
     echo ""
     systemctl --user status urnetwork.service --no-pager -n 5 2>/dev/null
 
@@ -1831,6 +2314,11 @@ show_logs ()
 {
     allow_opts
     no_more_args
+
+    if system_unit_ours; then
+        exec journalctl -u urnetwork.service -f
+    fi
+
     require_systemd
     exec journalctl --user -u urnetwork.service -f
 }
@@ -1874,8 +2362,14 @@ case "$operation" in
     restart)
         allow_opts
         no_more_args
-        require_systemd
-        systemctl --user stop urnetwork.service
+
+        if system_unit_ours; then
+            service_ctl stop urnetwork.service
+        else
+            require_systemd
+            systemctl --user stop urnetwork.service
+        fi
+
         do_start
         exit 0
         ;;

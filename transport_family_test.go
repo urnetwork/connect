@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	quic "github.com/quic-go/quic-go"
+	quic "github.com/urnetwork/quic-go"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -89,7 +89,9 @@ func newTestingFamilyStrategySettingsWithResolver(t *testing.T, resolver *net.Re
 type testingFamilyConnection struct {
 	remoteFamily int
 	intent       string
-	conn         *websocket.Conn
+	// the HeaderEgressProxy of the handshake (transport_egress_proxy.go)
+	egressProxy string
+	conn        *websocket.Conn
 }
 
 // testingFamilyPlatformServer is a silent websocket platform bound to one
@@ -162,6 +164,7 @@ func newTestingFamilyPlatformServerOnPort(t *testing.T, ipVersion int, port int,
 		platform.connections <- testingFamilyConnection{
 			remoteFamily: remoteFamily,
 			intent:       r.Header.Get(HeaderIpFamily),
+			egressProxy:  r.Header.Get(HeaderEgressProxy),
 			conn:         ws,
 		}
 		first := true
@@ -1245,15 +1248,14 @@ func TestRaceH3DialLaunchesNextOnFailureAndClosesLosers(t *testing.T) {
 			}
 		}
 	}
-	stagger := testingH3FamilyRaceStagger()
-	winner, err := raceH3Dial(ctx, candidates, stagger, dial)
+	winner, err := raceH3Dial(ctx, candidates, testingDirectRaceSchedule, dial)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if winner.udpAddr.Port != 2 {
 		t.Fatalf("winner = %v, want port 2", winner.udpAddr)
 	}
-	if elapsed := time.Since(start); stagger <= elapsed {
+	if elapsed := time.Since(start); testingDirectRaceSchedule.stagger <= elapsed {
 		t.Fatalf("a definitive failure did not launch the next candidate immediately (%s)", elapsed)
 	}
 	launchLock.Lock()
@@ -1271,16 +1273,6 @@ func TestRaceH3DialLaunchesNextOnFailureAndClosesLosers(t *testing.T) {
 		t.Fatalf("unexpected close of port %d", port)
 	case <-time.After(100 * time.Millisecond):
 	}
-}
-
-// The stagger the platform transport's H3 races launch candidates by.
-func testingH3FamilyRaceStagger() time.Duration {
-	return DefaultPlatformTransportSettings().H3FamilyRaceStagger
-}
-
-// The stagger the client strategy's alt quic races launch candidates by.
-func testingAltQuicRaceStagger() time.Duration {
-	return DefaultClientStrategySettings().AltQuicRaceStagger
 }
 
 // closeRecordingPacketConn reports its close for the race test.

@@ -25,10 +25,16 @@ type MultiClientGeneratorClientArgs struct {
 	P2pOnly    bool
 	// The identity key seed of a reused identity, so its next Client
 	// re-registers the same key. In memory only; never persisted or logged.
-	clientKeySeed []byte
+	clientKeySeed              []byte
+	h1Preparation              *replacementH1Preparation
+	h1PreparationPolicyVersion uint64
 	// The destination's transport hint (EXTENDER.md K10), set for a window
 	// client of a pinned stay. In memory only.
 	transportHint *TransportHint
+	// The identity was restored from the store (PROXYDRAIN1.md §3.5), so its
+	// provider saw it before this process. It never parks for the candidate of
+	// another destination. In memory only.
+	restored bool
 }
 
 // NetworkClientCredentials is an optional in-process authority for the
@@ -392,12 +398,17 @@ type ApiMultiClientGenerator struct {
 
 	// While set, every discovery request asks only for modern providers
 	// (`FindProviders2Args.RequireModernProvider`) and leaves
-	// `PostQuantumEncryption` unset (SetPostQuantumEncryption).
+	// `PostQuantumEncryption` unset, and fixed and restored destinations are
+	// returned only once the platform confirms them modern
+	// (SetPostQuantumEncryption).
 	postQuantumEncryption atomic.Bool
 
 	// The platform's override of the strict window handover, as the latest
 	// discovery answer carried it (StrictWindowHandoverOverride).
 	strictWindowHandoverOverride strictWindowHandoverOverride
+	// Whether the latest answer to a request carrying `select` echoed it
+	// (SelectorMode).
+	providerSelectorMode providerSelectorMode
 
 	api *BringYourApi
 
@@ -727,16 +738,35 @@ func (self *ApiMultiClientGenerator) NextDestinations(count int, excludeDestinat
 
 // NextDestinationsWithIpFamily implements MultiClientGeneratorWithIpFamily.
 func (self *ApiMultiClientGenerator) NextDestinationsWithIpFamily(count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
-	return self.nextDestinationsContext(self.ctx, count, excludeDestinations, rankMode, ipFamily)
+	destinations, _, err := self.nextDestinationsContext(self.ctx, count, excludeDestinations, rankMode, ipFamily, nil)
+	return destinations, err
 }
 
-// NextDestinationsWithIpFamilyContext is the cancellation-bounded form of
-// family discovery. It uses the same request, identity and exclusion owner.
+// The cancellation-bounded form of family discovery. It uses the same request, identity and exclusion owner.
 // Wrappers that constrain discovery must override this method as well as
 // NextDestinationsWithIpFamily, retaining their count, exclusion, rank and family
-// policy while forwarding the caller's context.
+// policy while forwarding the caller's context. The same holds for the
+// selector-mode methods of MultiClientGeneratorWithCapabilities.
 func (self *ApiMultiClientGenerator) NextDestinationsWithIpFamilyContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
-	return self.nextDestinationsContext(ctx, count, excludeDestinations, rankMode, ipFamily)
+	destinations, _, err := self.nextDestinationsContext(ctx, count, excludeDestinations, rankMode, ipFamily, nil)
+	return destinations, err
+}
+
+// Implements MultiClientGeneratorWithCapabilities: family discovery in
+// selector mode.
+func (self *ApiMultiClientGenerator) NextDestinationsWithCapabilities(count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+	return self.nextDestinationsContext(self.ctx, count, excludeDestinations, rankMode, ipFamily, &providerSelect)
+}
+
+// Implements MultiClientGeneratorWithCapabilities: the cancellation-bounded
+// form, with the same request, identity and exclusion owner.
+func (self *ApiMultiClientGenerator) NextDestinationsWithCapabilitiesContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+	return self.nextDestinationsContext(ctx, count, excludeDestinations, rankMode, ipFamily, &providerSelect)
+}
+
+// Implements MultiClientGeneratorWithCapabilities.
+func (self *ApiMultiClientGenerator) SelectorMode() (selectorMode bool, known bool) {
+	return self.providerSelectorMode.get()
 }
 
 // Implements MultiClientGeneratorWithPostQuantumEncryption. While it is set,
@@ -744,7 +774,10 @@ func (self *ApiMultiClientGenerator) NextDestinationsWithIpFamilyContext(ctx con
 // and a named redial alike, asks only for modern providers
 // (`FindProviders2Args.RequireModernProvider`) and does not send
 // `PostQuantumEncryption`. Fixed `ClientId` specs and restored window
-// identities make no request, so it does not narrow them.
+// identities, which have nothing to discover, are returned only once a named
+// request with the same requirement confirms every hop modern, and a restored
+// identity the platform does not confirm is forgotten
+// (nextDestinationsContext). Unset, they are returned with no request.
 func (self *ApiMultiClientGenerator) SetPostQuantumEncryption(postQuantumEncryption bool) {
 	self.postQuantumEncryption.Store(postQuantumEncryption)
 }
@@ -794,28 +827,86 @@ func (self *ApiMultiClientGenerator) ExcludeClientId(clientId Id) {
 	self.runtimeExcludeClientIdSet[clientId] = true
 }
 
+// Implements multiClientGeneratorExclusions: whether any hop of the
+// destination, its exit or an intermediary, is excluded now, by the
+// constructor or at runtime (ExcludeClientId). An excluded provider carries
+// none of the routes the generator returns; RemoveProvider's own cut of live
+// window clients matches the exit alone.
+func (self *ApiMultiClientGenerator) excludesDestination(destination MultiHopId) bool {
+	self.excludeLock.Lock()
+	defer self.excludeLock.Unlock()
+	for _, clientId := range destination.Ids() {
+		if self.runtimeExcludeClientIdSet[clientId] || slices.Contains(self.excludeClientIds, clientId) {
+			return true
+		}
+	}
+	return false
+}
+
+// Implements multiClientGeneratorIdentityRestore: a window keeps the identity
+// of an exit it judged held, warned, gapped or in an ack stall out of the
+// snapshot a restart restores, and puts it back once the exit recovers
+// (ip_remote_multi_client_exit_stall.go). Args without a credential name no
+// recorded identity.
+func (self *ApiMultiClientGenerator) setIdentityRestorable(args *MultiClientGeneratorClientArgs, restorable bool) {
+	if args == nil || args.ClientAuth == nil {
+		return
+	}
+	self.identityState.SetRestorable(args.ClientId, args.ClientAuth.InstanceId, restorable)
+}
+
 // NextDestinationsContext implements MultiClientGeneratorContext. Discovery is
 // owned by the caller's maintenance deadline rather than only by the
 // generator's process-lifetime context.
 func (self *ApiMultiClientGenerator) NextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
-	return self.nextDestinationsContext(ctx, count, excludeDestinations, rankMode, IpFamilyFilterDefault)
+	destinations, _, err := self.nextDestinationsContext(ctx, count, excludeDestinations, rankMode, IpFamilyFilterDefault, nil)
+	return destinations, err
 }
 
-// nextDestinationsContext is the discovery body shared by the plain and the
-// family-filtered entry points. The filter rides straight into find-providers2;
-// the server treats the empty filter as v4-capable.
-func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
+// The discovery body shared by the plain, the family-filtered and the
+// selector-mode entry points. The filter rides
+// straight into find-providers2; the server treats the empty filter as
+// v4-capable. A non-nil providerSelect puts the request in selector mode, and
+// selectorMode reports whether the answer echoed it.
+//
+// Fixed `ClientId` specs and restored window identities are their own
+// destinations, with nothing to discover. Without the modern requirement
+// (SetPostQuantumEncryption) they are returned with no request, as always.
+// Under it the platform must confirm them first, since a provider counts as
+// modern only with a positive capability probe handshake (owner, 2026-11-13).
+// One find-providers2 request names every hop of every such destination by
+// `ClientId` with `RequireModernProvider`, and a destination is returned only
+// when the answer names each of its hops. A restored destination left out of
+// a successful answer is forgotten (windowIdentityState.ForgetRestored). A
+// failed confirmation drops all of them from this answer, so none is dialed
+// unconfirmed, and forgets none. The confirmation runs beside the discovery
+// request, so the call still takes one platform round trip, and it carries no
+// `select`, so it says nothing about selector mode.
+//
+// The generator's exclusions (ExcludeClientIds: the constructor's, and a
+// provider the user removed or a reliability verdict cut) hold for every
+// destination returned, whichever way it was found, and for every hop of it.
+// Discovery sends them to the platform. A fixed spec or restored destination
+// with an excluded hop is left out before any request, and a restored one is
+// forgotten, so a provider is never handed back through the identity it held
+// before the restart. The exclusions are read again once the requests are
+// back, so a provider excluded while they were out is left out of this
+// answer too. A destination the caller excludes (`excludeDestinations`, the
+// window's own) is only skipped: its restored identity stays pending.
+func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
 	excludeClientIds := self.ExcludeClientIds()
 	excludeDestinationsIds := [][]Id{}
 	for _, excludeDestination := range excludeDestinations {
 		excludeDestinationsIds = append(excludeDestinationsIds, excludeDestination.Ids())
 	}
-	destinations := map[MultiHopId]DestinationStats{}
+	// the fixed and restored destinations, which discovery does not check
+	undiscoveredDestinations := map[MultiHopId]bool{}
 
 	// A fixed-destination spec (an explicit client id, e.g. a known network peer)
 	// is its own destination — there is nothing to discover. Short-circuit
 	// find-providers2 for these so a peer connect is a direct send with no platform
-	// round trip (and does not hang if the server would not return the peer).
+	// round trip (and does not hang if the server would not return the peer),
+	// unless the modern requirement asks the platform to confirm them below.
 	// Specs that need discovery (location / group / best-available) still go
 	// through the api below.
 	excludedClientIds := map[Id]bool{}
@@ -839,7 +930,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		if slices.Contains(excludeDestinations, destination) {
 			continue
 		}
-		destinations[destination] = DestinationStats{}
+		undiscoveredDestinations[destination] = true
 	}
 
 	// destinations with a restored identity pending reuse are dialed first
@@ -858,23 +949,87 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		// fails), continue this SAME discovery attempt with fresh identities.
 		// Only cancellation of the authoritative generator call stops work.
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 		restoredDestinations = nil
 	}
 	for _, destination := range restoredDestinations {
+		if self.excludesDestination(destination) {
+			// a provider this generator excludes: forgotten, so it never comes
+			// back through the identity it held
+			self.identityState.ForgetRestored(destination)
+			continue
+		}
 		if slices.Contains(excludeDestinations, destination) {
 			continue
 		}
-		if _, ok := destinations[destination]; ok {
-			continue
-		}
-		destinations[destination] = DestinationStats{}
+		undiscoveredDestinations[destination] = true
 	}
 
+	// one read for both requests, so the undiscovered destinations and the
+	// discovered ones are judged under the same setting
+	requireModern := self.postQuantumEncryption.Load()
+
+	// Every hop of every undiscovered destination, once each. The restored
+	// identities are capped (maxRestoredWindowIdentityCount), so one request
+	// holds them with the fixed specs: the platform reads any number of named
+	// providers and bounds only the request body, by megabytes.
+	confirmClientIds := []Id{}
+	if requireModern {
+		seenClientIds := map[Id]bool{}
+		for destination := range undiscoveredDestinations {
+			for _, clientId := range destination.Ids() {
+				if !seenClientIds[clientId] {
+					seenClientIds[clientId] = true
+					confirmClientIds = append(confirmClientIds, clientId)
+				}
+			}
+		}
+	}
+	// the hops the confirmation answered modern; nil until it succeeds
+	var modernClientIds map[Id]bool
+	var confirmErr error
+	confirmDone := make(chan struct{})
+	if 0 < len(confirmClientIds) {
+		confirmSpecs := make([]*ProviderSpec, 0, len(confirmClientIds))
+		for _, clientId := range confirmClientIds {
+			confirmSpecs = append(confirmSpecs, &ProviderSpec{ClientId: &clientId})
+		}
+		// No exclusions ride the request: the destinations above already
+		// passed them here, as without the requirement. The platform still
+		// applies its own rules for named providers, as for a named redial.
+		confirmFindProviders2 := &FindProviders2Args{
+			Specs:                 confirmSpecs,
+			ExcludeClientIds:      []Id{},
+			Count:                 len(confirmSpecs),
+			RankMode:              rankMode,
+			RequireModernProvider: true,
+		}
+		go HandleError(func() {
+			defer close(confirmDone)
+			modernClientIds, confirmErr = HandleError2(func() (map[Id]bool, error) {
+				result, err := self.findProviders2(ctx, confirmFindProviders2)
+				if err != nil {
+					return nil, err
+				}
+				answeredClientIds := map[Id]bool{}
+				for _, provider := range result.Providers {
+					if provider != nil {
+						answeredClientIds[provider.ClientId] = true
+					}
+				}
+				return answeredClientIds, nil
+			}, func(err error) (map[Id]bool, error) {
+				return nil, err
+			})
+		})
+	} else {
+		close(confirmDone)
+	}
+
+	var discoveryResult *FindProviders2Result
+	var discoveryErr error
 	if 0 < len(discoverySpecs) {
-		// the modern requirement narrows only this request: the fixed and
-		// restored destinations above are returned as they are
 		findProviders2 := &FindProviders2Args{
 			Specs:                 discoverySpecs,
 			ExcludeClientIds:      excludeClientIds,
@@ -882,21 +1037,72 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			Count:                 count,
 			RankMode:              rankMode,
 			IpFamily:              ipFamily,
-			RequireModernProvider: self.postQuantumEncryption.Load(),
+			RequireModernProvider: requireModern,
+			Select:                cloneFindProvidersSelect(providerSelect),
 		}
+		discoveryResult, discoveryErr = self.findProviders2(ctx, findProviders2)
+	}
+	<-confirmDone
 
-		result, err := self.findProviders2(ctx, findProviders2)
-		if err != nil {
-			// prefer returning any fixed destinations over failing the whole call
-			if 0 < len(destinations) {
-				return destinations, nil
-			}
-			return nil, err
+	destinations := map[MultiHopId]DestinationStats{}
+	for destination := range undiscoveredDestinations {
+		// the exclusions as they stand now the requests are back: a provider
+		// excluded while they were out is not handed back by this answer
+		// either. A restored identity is forgotten; a fixed spec has none.
+		if self.excludesDestination(destination) {
+			self.identityState.ForgetRestored(destination)
+			continue
 		}
-		addProviderDestinations(destinations, result.Providers)
+		if !requireModern {
+			destinations[destination] = DestinationStats{}
+			continue
+		}
+		if modernClientIds == nil {
+			// the confirmation failed, or had no hop to ask about: never
+			// dialed unconfirmed, and kept for the next call
+			continue
+		}
+		modern := 0 < destination.Len()
+		for _, clientId := range destination.Ids() {
+			if !modernClientIds[clientId] {
+				modern = false
+				break
+			}
+		}
+		if modern {
+			destinations[destination] = DestinationStats{}
+		} else {
+			// a destination with no restored identity forgets nothing
+			self.identityState.ForgetRestored(destination)
+		}
 	}
 
-	return destinations, nil
+	selectorMode := false
+	if 0 < len(discoverySpecs) {
+		if discoveryErr != nil {
+			// prefer returning any fixed destinations over failing the whole call
+			if 0 < len(destinations) {
+				return destinations, false, nil
+			}
+			return nil, false, discoveryErr
+		}
+		selectorMode = self.observeSelectorMode(providerSelect, discoveryResult)
+		discoveredDestinations := map[MultiHopId]DestinationStats{}
+		addProviderDestinations(discoveredDestinations, discoveryResult.Providers, selectorMode)
+		for destination, stats := range discoveredDestinations {
+			// discovery sent the exclusions as they stood before it
+			if self.excludesDestination(destination) {
+				self.identityState.ForgetRestored(destination)
+				continue
+			}
+			destinations[destination] = stats
+		}
+	} else if confirmErr != nil {
+		// with nothing to discover, a failed confirmation fails the call
+		return nil, false, confirmErr
+	}
+
+	return destinations, selectorMode, nil
 }
 
 // Implements MultiClientGeneratorWithClientId: one find-providers2 request that
@@ -904,12 +1110,28 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 // may be dialed again. While SetPostQuantumEncryption is set, the request also
 // requires a modern provider, so a provider that is not modern is answered
 // empty too. An id this generator excludes is answered empty without a
-// request, as discovery would never return it either.
+// request, as discovery would never return it either, and so is one it
+// excluded while the request was out.
 func (self *ApiMultiClientGenerator) NextDestinationsForClientId(clientId Id, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
+	destinations, _, err := self.nextDestinationsForClientId(clientId, excludeDestinations, rankMode, nil)
+	return destinations, err
+}
+
+// Implements MultiClientGeneratorWithCapabilities: NextDestinationsForClientId
+// in selector mode, so the named provider is answered with its labels.
+func (self *ApiMultiClientGenerator) NextDestinationsForClientIdWithCapabilities(clientId Id, excludeDestinations []MultiHopId, rankMode string, providerSelect FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+	return self.nextDestinationsForClientId(clientId, excludeDestinations, rankMode, &providerSelect)
+}
+
+// The by-id request body. A non-nil providerSelect puts it in selector mode;
+// an excluded id makes no request and reports nothing about the server. The
+// exclusions are read again once the answer is back, as discovery reads them
+// (nextDestinationsContext), so no route with an excluded hop is returned.
+func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, excludeDestinations []MultiHopId, rankMode string, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
 	destinations := map[MultiHopId]DestinationStats{}
 	excludeClientIds := self.ExcludeClientIds()
 	if slices.Contains(excludeClientIds, clientId) {
-		return destinations, nil
+		return destinations, false, nil
 	}
 	excludeDestinationsIds := [][]Id{}
 	for _, excludeDestination := range excludeDestinations {
@@ -924,12 +1146,76 @@ func (self *ApiMultiClientGenerator) NextDestinationsForClientId(clientId Id, ex
 		Count:                 1,
 		RankMode:              rankMode,
 		RequireModernProvider: self.postQuantumEncryption.Load(),
+		Select:                cloneFindProvidersSelect(providerSelect),
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	addProviderDestinations(destinations, result.Providers)
-	return destinations, nil
+	selectorMode := self.observeSelectorMode(providerSelect, result)
+	addProviderDestinations(destinations, result.Providers, selectorMode)
+	for destination := range destinations {
+		if self.excludesDestination(destination) {
+			delete(destinations, destination)
+		}
+	}
+	return destinations, selectorMode, nil
+}
+
+// Whether the answer to a request is in selector mode: the request carried
+// `select` and the answer echoed it. Every answer to a request that carried
+// it is recorded for SelectorMode.
+func (self *ApiMultiClientGenerator) observeSelectorMode(providerSelect *FindProvidersSelect, result *FindProviders2Result) bool {
+	if providerSelect == nil {
+		return false
+	}
+	selectorMode := result.Select != nil
+	self.providerSelectorMode.observe(selectorMode)
+	return selectorMode
+}
+
+// A request's own copy of the window's `select`, so the caller's value is
+// never shared with a request in flight. nil stays nil (legacy mode).
+func cloneFindProvidersSelect(providerSelect *FindProvidersSelect) *FindProvidersSelect {
+	if providerSelect == nil {
+		return nil
+	}
+	cloned := *providerSelect
+	return &cloned
+}
+
+// What the platform's answers to requests carrying `select` said: none yet,
+// echoed, or not echoed. Each answer replaces the last, so a server deployed
+// or rolled back mid-session is followed. Safe for concurrent use.
+type providerSelectorMode struct {
+	value atomic.Int32
+}
+
+const (
+	providerSelectorModeUnknown int32 = 0
+	providerSelectorModeEchoed  int32 = 1
+	providerSelectorModeLegacy  int32 = 2
+)
+
+// Records one answer to a request that carried `select`: echoed or not.
+func (self *providerSelectorMode) observe(selectorMode bool) {
+	if selectorMode {
+		self.value.Store(providerSelectorModeEchoed)
+	} else {
+		self.value.Store(providerSelectorModeLegacy)
+	}
+}
+
+// The last recorded answer's mode; known is false until an answer is
+// recorded.
+func (self *providerSelectorMode) get() (selectorMode bool, known bool) {
+	switch self.value.Load() {
+	case providerSelectorModeEchoed:
+		return true, true
+	case providerSelectorModeLegacy:
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 // Sends one discovery request through the injected provider discovery when
@@ -996,8 +1282,15 @@ func (self *strictWindowHandoverOverride) get() (enabled bool, set bool) {
 	}
 }
 
-// Adds each discovered provider as a destination with its discovery stats.
-func addProviderDestinations(destinations map[MultiHopId]DestinationStats, providers []*FindProvidersProvider) {
+// Adds each discovered provider as a destination with its discovery stats and
+// labels (server FP2-PROTOCOL.md §7.1). In selector mode the labels are the
+// answer's, and the ip label is the category placement reads. Otherwise, and
+// for a provider an echoed answer left unlabelled, they come from the proven
+// category with dualproto (§5.4). A v6-only provider keeps its v6-only
+// category there: the two-axis model has no label for it, and reading it as
+// ipv4, the doc's label, would route v4 flows into an exit that cannot carry
+// them.
+func addProviderDestinations(destinations map[MultiHopId]DestinationStats, providers []*FindProvidersProvider, selectorMode bool) {
 	for _, provider := range providers {
 		ids := []Id{}
 		if 0 < len(provider.IntermediaryIds) {
@@ -1009,6 +1302,16 @@ func addProviderDestinations(destinations map[MultiHopId]DestinationStats, provi
 			ids = ids[len(ids)-maximumMultiHopIdLength:]
 		}
 		if destination, err := NewMultiHopId(ids...); err == nil {
+			ipFamily := provider.IpFamily.Normalize()
+			capabilities := providerCapabilitiesFromIpFamily(ipFamily)
+			overflowStep := 0
+			if selectorMode {
+				if provider.Capabilities != nil {
+					capabilities = provider.Capabilities.Normalize()
+					ipFamily = capabilities.IpFamily()
+				}
+				overflowStep = max(0, provider.OverflowStep)
+			}
 			destinations[destination] = DestinationStats{
 				EstimatedBytesPerSecond: provider.EstimatedBytesPerSecond,
 				Tier:                    provider.Tier,
@@ -1016,7 +1319,9 @@ func addProviderDestinations(destinations map[MultiHopId]DestinationStats, provi
 				ReputationFailures:      normalizeProviderReputationFailures(provider.ReputationFailedNames),
 				Location:                provider.Location,
 				LocationMatch:           LocationMatch(provider.Match).Normalize(),
-				IpFamily:                provider.IpFamily.Normalize(),
+				IpFamily:                ipFamily,
+				Capabilities:            capabilities,
+				OverflowStep:            overflowStep,
 			}
 		}
 	}
@@ -1030,6 +1335,26 @@ func (self *ApiMultiClientGenerator) NewClientArgs() (*MultiClientGeneratorClien
 // must not be able to park the sole candidate producer beyond its maintenance
 // budget.
 func (self *ApiMultiClientGenerator) NewClientArgsContext(ctx context.Context) (*MultiClientGeneratorClientArgs, error) {
+	var preparation *replacementH1Preparation
+	var preparationPolicyVersion uint64
+	switch prepare := ctx.Value(replacementH1PreparationKey{}).(type) {
+	case replacementH1MintPreparation:
+		_, _, version := self.platformTransportPolicy()
+		if prepare.socket.ctx.Err() == nil && prepare.socket.current() && prepare.policyVersion == version {
+			preparation, preparationPolicyVersion = prepare.socket, prepare.policyVersion
+		} else if ctx.Err() == nil {
+			preparation, preparationPolicyVersion = self.prepareReplacementH1ForMint(self.ctx)
+		}
+	case bool:
+		if prepare {
+			preparation, preparationPolicyVersion = self.prepareReplacementH1ForMint(self.ctx)
+		}
+	}
+	defer func() {
+		if preparation != nil {
+			preparation.cancel()
+		}
+	}()
 	auth := func() (string, error) {
 		// note the derived client id will be inferred by the api jwt
 		authNetworkClient := &AuthNetworkClientArgs{
@@ -1068,13 +1393,38 @@ func (self *ApiMultiClientGenerator) NewClientArgsContext(ctx context.Context) (
 			InstanceId: NewId(),
 			AppVersion: self.appVersion,
 		}
-		return &MultiClientGeneratorClientArgs{
-			ClientId:   byJwt.ClientId,
-			ClientAuth: clientAuth,
-		}, nil
+		args := &MultiClientGeneratorClientArgs{
+			ClientId: byJwt.ClientId, ClientAuth: clientAuth,
+		}
+		if ctx.Err() == nil {
+			args.h1Preparation = preparation
+			args.h1PreparationPolicyVersion = preparationPolicyVersion
+			preparation = nil
+		}
+		return args, nil
 	} else {
 		return nil, err
 	}
+}
+
+type replacementH1MintPreparation struct {
+	socket        *replacementH1Preparation
+	policyVersion uint64
+}
+
+func (self *ApiMultiClientGenerator) prepareReplacementH1ForMint(ctx context.Context) (*replacementH1Preparation, uint64) {
+	if self.sourceClientId == nil || self.clientCredentials != nil || self.settings == nil || self.newPlatformTransport != nil {
+		return nil, 0
+	}
+	mode, _, version := self.platformTransportPolicy()
+	if mode != TransportModeH1 {
+		return nil, 0
+	}
+	settings := self.newPlatformTransportSettings()
+	if !settings.EnableH1Plus || !settings.V2H1Auth || normalizeIpFamily(settings.IpFamily) != 0 {
+		return nil, 0
+	}
+	return self.clientStrategy.prepareReplacementH1(ctx, self.platformUrl, settings), version
 }
 
 func (self *ApiMultiClientGenerator) authNetworkClient(ctx context.Context, args *AuthNetworkClientArgs) (*AuthNetworkClientResult, error) {
@@ -1129,6 +1479,7 @@ func (self *ApiMultiClientGenerator) newClientArgsForDestinationContext(ctx cont
 				InstanceId: identity.InstanceId,
 				AppVersion: self.appVersion,
 			},
+			restored: true,
 		}, nil
 	}
 	// an identity no provider has seen, parked by an earlier discovery
@@ -1151,6 +1502,9 @@ func (self *ApiMultiClientGenerator) newClientArgsForDestinationContext(ctx cont
 }
 
 func (self *ApiMultiClientGenerator) RemoveClientArgs(args *MultiClientGeneratorClientArgs) {
+	if args.h1Preparation != nil {
+		args.h1Preparation.cancel()
+	}
 	// Args that never reached a generated Client still own a platform identity.
 	// Admit their asynchronous removal before launch so CloseAndWait cannot
 	// cancel the API underneath it. If close already won, retain the historical
@@ -1292,9 +1646,12 @@ func (self *ApiMultiClientGenerator) RemoveClientWithArgs(client *Client, args *
 	// blocks window replacement. CloseAndWait joins every Client-owned producer
 	// of contract-close controls; closing and joining the OOB boundary after
 	// that proves all admitted cleanup requests and callbacks are done before
-	// RemoveClientArgs revokes the identity. These asynchronous owners remain
-	// until actually joined, even when CloseAndWait's caller has timed out.
-	// Only then does identity removal start its independent finite budget.
+	// RemoveClientArgs revokes the identity. A close report's cleanup retries a
+	// transient failure inside its one admitted request, so this join gives each
+	// in-flight report its whole ContractManagerSettings.CloseReportRetry budget
+	// and no more. These asynchronous owners remain until actually joined, even
+	// when CloseAndWait's caller has timed out. Only then does identity removal
+	// start its independent finite budget.
 	go HandleError(func() {
 		if retirementAdmitted {
 			defer retirements.finish()
@@ -1379,6 +1736,9 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	args *MultiClientGeneratorClientArgs,
 	clientSettings *ClientSettings,
 ) (*Client, error) {
+	if args.h1Preparation != nil {
+		defer args.h1Preparation.cancelIfUnowned()
+	}
 	if !self.transportCreation.begin() {
 		return nil, errors.New("platform transport creation is closed")
 	}
@@ -1392,6 +1752,19 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	// window clients are the non-provider client connections that measure
 	// transport delay (DELAY.md D3)
 	clientSettings.TransportDelay = self.settings.TransportDelay
+	// A client whose sessions are required (a post-quantum window client)
+	// seals its traffic from the first application byte, and the provider can
+	// open it only with this client's identity key: from the contract the
+	// platform issues it or from its /key/<client_id> fetch, and both read the
+	// platform's processed registration. So setup waits for that registration
+	// below, as the capability probe's clients do (server
+	// qualityprobe/providertunnel). Without the wait the provider resolves no
+	// key for a client minted moments ago, drops every sealed frame unacked,
+	// and the window fails a healthy candidate (2026-11-15: post-quantum
+	// windows found peers and failed every one).
+	if clientSettings.EncryptionSettings != nil && clientSettings.EncryptionSettings.Mode == EncryptionModeRequired {
+		clientSettings.ClientKeyRegistrationRequired = true
+	}
 	client := NewClient(ctx, args.ClientId, clientOob, clientSettings)
 	settings := self.newPlatformTransportSettings()
 	settings.TransportDelay = self.settings.TransportDelay
@@ -1430,7 +1803,12 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	if hint := args.transportHint; hint != nil && hint.ExtenderIp.IsValid() {
 		pinnedStrategy = self.clientStrategy.newPinnedExtenderClientStrategy(client.Ctx(), hint.ExtenderIp)
 	}
-	transport, _, policyVersion := self.createPlatformTransport(client, args.ClientAuth, settings, pinnedStrategy)
+	initialSettings := *settings
+	_, _, preparationPolicyVersion := self.platformTransportPolicy()
+	if args.h1PreparationPolicyVersion == preparationPolicyVersion {
+		initialSettings.h1Preparation = args.h1Preparation
+	}
+	transport, _, policyVersion := self.createPlatformTransport(client, args.ClientAuth, &initialSettings, pinnedStrategy)
 	auth := *args.ClientAuth
 	self.transportLock.Lock()
 	if self.transports == nil {

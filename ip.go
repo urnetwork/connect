@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	// "runtime/debug"
@@ -423,9 +423,14 @@ func DefaultUdpBufferSettings() *UdpBufferSettings {
 }
 
 func DefaultUdpBufferSettingsWithBufferSize(bufferSize int) *UdpBufferSettings {
+	return defaultUdpBufferSettingsWithMemoryTarget(bufferSize, MemoryBudget())
+}
+
+// Explicit construction and process defaults share all policy literals.
+func defaultUdpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCount ByteCount) *UdpBufferSettings {
 	globalLimit := 0
-	if 0 < MemoryBudget() {
-		globalLimit = MemoryScaledCount(2048, 256)
+	if 0 < memoryTargetByteCount {
+		globalLimit = memoryTargetScaledCount(memoryTargetByteCount, 2048, 256)
 	}
 	return &UdpBufferSettings{
 		ReadTimeout:  300 * time.Second,
@@ -451,7 +456,7 @@ func DefaultUdpBufferSettingsWithBufferSize(bufferSize int) *UdpBufferSettings {
 		// silently assigned the phone cap; provider entry points select their
 		// explicit profile below.
 		GlobalLimit:     globalLimit,
-		MaxWindowSize:   uint32(MemoryScaledByteCount(mib(1), kib(256))),
+		MaxWindowSize:   uint32(MemoryTargetScaledByteCount(memoryTargetByteCount, mib(1), kib(256))),
 		EgressTtlMode:   EgressTtlModeMirror,
 		ConnectSettings: *DefaultConnectSettings(),
 	}
@@ -462,19 +467,25 @@ func DefaultTcpBufferSettings() *TcpBufferSettings {
 }
 
 func DefaultTcpBufferSettingsWithBufferSize(bufferSize int) *TcpBufferSettings {
+	return defaultTcpBufferSettingsWithMemoryTarget(bufferSize, MemoryBudget())
+}
+
+// Keep socket, window and queue sizing on the same explicit owner target.
+func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCount ByteCount) *TcpBufferSettings {
 	minWindowSize := uint32(kib(64))
-	initialWindowSize := scaledPow2WindowSize(
+	initialWindowSize := scaledPow2WindowSizeForMemoryTarget(
+		memoryTargetByteCount,
 		uint32(mib(1)),
 		minWindowSize,
 		uint32(kib(128)),
 	)
 	globalLimit := 0
-	if 0 < MemoryBudget() {
-		globalLimit = MemoryScaledCount(512, 64)
+	if 0 < memoryTargetByteCount {
+		globalLimit = memoryTargetScaledCount(memoryTargetByteCount, 512, 64)
 	}
 	returnBudget := mib(64)
-	if 0 < MemoryBudget() {
-		returnBudget = max(kib(320), transferBudgetShareByteCount())
+	if 0 < memoryTargetByteCount {
+		returnBudget = max(kib(320), transferBudgetShareByteCountForTarget(memoryTargetByteCount))
 	}
 	tcpBufferSettings := &TcpBufferSettings{
 		// ConnectTimeout:     60 * time.Second,
@@ -500,13 +511,14 @@ func DefaultTcpBufferSettingsWithBufferSize(bufferSize int) *TcpBufferSettings {
 		SequenceBufferSize:     bufferSize,
 		Mtu:                    DefaultMtu,
 		// large socket reads are split into mtu-sized data packets by `DataPackets`
-		ReadBufferByteCount:      int(MemoryScaledByteCount(kib(64), kib(16))),
+		ReadBufferByteCount:      int(MemoryTargetScaledByteCount(memoryTargetByteCount, kib(64), kib(16))),
 		WriteBatchSize:           64,
 		MemoryWriteBatchSize:     8,
 		MemoryColdWriteBatchSize: 2,
 		MinWindowSize:            minWindowSize,
 		InitialWindowSize:        initialWindowSize,
-		MaxWindowSize: scaledPow2WindowSize(
+		MaxWindowSize: scaledPow2WindowSizeForMemoryTarget(
+			memoryTargetByteCount,
 			uint32(mib(16)),
 			minWindowSize,
 			uint32(kib(256)),
@@ -538,7 +550,12 @@ func DefaultTcpBufferSettingsWithBufferSize(bufferSize int) *TcpBufferSettings {
 // `minWindowSize` to preserve the `MaxWindowSize` contract (the window
 // doubling ladder must land exactly on the max)
 func scaledPow2WindowSize(maxWindowSize uint32, minWindowSize uint32, floorWindowSize uint32) uint32 {
-	scaledWindowSize := uint32(MemoryScaledByteCount(ByteCount(maxWindowSize), ByteCount(floorWindowSize)))
+	return scaledPow2WindowSizeForMemoryTarget(MemoryBudget(), maxWindowSize, minWindowSize, floorWindowSize)
+}
+
+// Use the same power-of-two ladder for explicit and process-sized owners.
+func scaledPow2WindowSizeForMemoryTarget(memoryTargetByteCount ByteCount, maxWindowSize uint32, minWindowSize uint32, floorWindowSize uint32) uint32 {
+	scaledWindowSize := uint32(MemoryTargetScaledByteCount(memoryTargetByteCount, ByteCount(maxWindowSize), ByteCount(floorWindowSize)))
 	windowSize := minWindowSize
 	for windowSize*2 <= scaledWindowSize {
 		windowSize *= 2
@@ -547,15 +564,20 @@ func scaledPow2WindowSize(maxWindowSize uint32, minWindowSize uint32, floorWindo
 }
 
 func DefaultLocalUserNatSettings() *LocalUserNatSettings {
+	return defaultLocalUserNatSettingsWithMemoryTarget(MemoryBudget())
+}
+
+// Every protocol receives one captured target, without changing host sizing.
+func defaultLocalUserNatSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *LocalUserNatSettings {
 	return &LocalUserNatSettings{
 		// scaled by the memory budget: slots on the dispatch channel pin
 		// in-flight pool buffers under backpressure
-		SequenceBufferSize: MemoryScaledCount(defaultIpBufferSize, 256),
+		SequenceBufferSize: memoryTargetScaledCount(memoryTargetByteCount, defaultIpBufferSize, 256),
 		SendShardCount:     1,
 		// BufferTimeout:      15 * time.Second,
-		UdpBufferSettings:       DefaultUdpBufferSettings(),
-		TcpBufferSettings:       DefaultTcpBufferSettings(),
-		IcmpBufferSettings:      DefaultIcmpBufferSettings(),
+		UdpBufferSettings:       defaultUdpBufferSettingsWithMemoryTarget(memoryTargetScaledCount(memoryTargetByteCount, defaultUdpFlowBufferSize, 32), memoryTargetByteCount),
+		TcpBufferSettings:       defaultTcpBufferSettingsWithMemoryTarget(memoryTargetScaledCount(memoryTargetByteCount, defaultTcpFlowBufferSize, 192), memoryTargetByteCount),
+		IcmpBufferSettings:      defaultIcmpBufferSettingsWithMemoryTarget(memoryTargetScaledCount(memoryTargetByteCount, defaultIcmpFlowBufferSize, 16), memoryTargetByteCount),
 		EgressPrincipalMaxCount: defaultEgressPrincipalMaxCount(),
 		EgressDeliverSettings:   DefaultEgressDeliverSettings(),
 	}
@@ -639,7 +661,19 @@ func DefaultProviderLocalUserNatSettings() *LocalUserNatSettings {
 // the sdk device wiring). 0 is the targetless profile above: unlimited flow
 // counts and the provider udp idle, whether or not a process budget is set.
 func DefaultProviderLocalUserNatSettingsWithMemoryTarget(targetByteCount ByteCount) *LocalUserNatSettings {
-	settings := DefaultLocalUserNatSettings()
+	return DefaultProviderLocalUserNatSettingsWithMemoryTargets(targetByteCount, MemoryBudget())
+}
+
+// Select provider flow-table capacity and the containing device sizing target
+// independently. The latter sizes complete TCP/UDP/ICMP defaults without
+// consulting or changing another device's process target. Nonpositive sizing
+// retains unscaled defaults; the one-target API preserves process defaults.
+func DefaultProviderLocalUserNatSettingsWithMemoryTargets(targetByteCount ByteCount, memoryTargetByteCount ByteCount) *LocalUserNatSettings {
+	settings := defaultLocalUserNatSettingsWithMemoryTarget(memoryTargetByteCount)
+	policy := newProviderNatDialPolicy(processProviderLocalNetworks)
+	settings.TcpBufferSettings.providerDialPolicy = policy
+	settings.UdpBufferSettings.providerDialPolicy = policy
+	settings.IcmpBufferSettings.providerDialPolicy = policy
 	if 0 < targetByteCount {
 		// the provider target has its own gate, independent of the process
 		// budget. Half the target sizes the egress nat flow tables (60% udp /
@@ -809,8 +843,7 @@ type LocalUserNat struct {
 	sendWg           sync.WaitGroup
 	runDone          chan struct{}
 
-	settings      *LocalUserNatSettings
-	controlMemory *TransferMemoryBudget
+	settings *LocalUserNatSettings
 
 	// receive callback
 	receiveCallbacks *CallbackList[ReceivePacketFunction]
@@ -903,22 +936,35 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		if copied.TcpBufferSettings == nil {
 			copied.TcpBufferSettings = DefaultTcpBufferSettings()
 		}
-		if copied.UdpBufferSettings != nil && copied.UdpBufferSettings.Log == nil {
-			udpCopied := *copied.UdpBufferSettings
+		// Each NAT owns one policy slot. Attaching a provider after creation
+		// can safely install its guard without changing another NAT's settings.
+		policy := &providerNatDialPolicy{}
+		policy.current.Store(copied.TcpBufferSettings.providerDialPolicy.guard())
+		udpCopied, tcpCopied := *copied.UdpBufferSettings, *copied.TcpBufferSettings
+		udpCopied.providerDialPolicy, tcpCopied.providerDialPolicy = policy, policy
+		if udpCopied.Log == nil {
 			udpCopied.Log = log
-			copied.UdpBufferSettings = &udpCopied
 		}
-		if copied.TcpBufferSettings != nil && copied.TcpBufferSettings.Log == nil {
-			tcpCopied := *copied.TcpBufferSettings
+		if tcpCopied.Log == nil {
 			tcpCopied.Log = log
-			copied.TcpBufferSettings = &tcpCopied
 		}
+		copied.UdpBufferSettings, copied.TcpBufferSettings = &udpCopied, &tcpCopied
 		if copied.IcmpBufferSettings == nil {
 			copied.IcmpBufferSettings = DefaultIcmpBufferSettings()
 		}
-		if copied.IcmpBufferSettings.Log == nil {
-			icmpCopied := *copied.IcmpBufferSettings
+		icmpCopied := *copied.IcmpBufferSettings
+		icmpCopied.providerDialPolicy = policy
+		if icmpCopied.Log == nil {
 			icmpCopied.Log = log
+		}
+		copied.IcmpBufferSettings = &icmpCopied
+		// an exit whose egress is a proxy dials tcp through it and udp only
+		// through the owner's packet endpoint (ConnectSettings.DialContext), and
+		// sends no icmp echo, whose socket would be this host's
+		// (net_proxy_packet_path.go)
+		if copied.TcpBufferSettings.ProxySettings != nil || copied.UdpBufferSettings.ProxySettings != nil {
+			icmpCopied := *copied.IcmpBufferSettings
+			icmpCopied.proxiedEgress = true
 			copied.IcmpBufferSettings = &icmpCopied
 		}
 		if copied.EgressDeliverSettings == nil {
@@ -946,11 +992,6 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		sourceRetirementDoneIds:         map[Id][]<-chan struct{}{},
 		sourceRetirementCallbacks:       map[uint64]sourceRetirementFunction{},
 		egress:                          newLocalUserNatEgress(settings),
-	}
-	if settings.MemoryBudget != nil {
-		// A subpartition of memory's fixed reservation, not another allowance.
-		// It admits ACKs even when replay/data owners fill the shared root.
-		localUserNat.controlMemory = NewTransferMemoryBudget(kib(16))
 	}
 	// a retired source's principal answers go with it, so the answers stay
 	// within the sources the provider tracks
@@ -1123,8 +1164,10 @@ func (self *LocalUserNat) SendPacketsWithTimeout(source TransferPath, provideMod
 	)
 }
 
-// SendPacketBatch transfers every packet on successful all-or-nothing local
-// admission. A rejection returns every packet to the pool.
+// SendPacketBatch consumes every input packet and borrows the outer slice.
+// A protocol-only burst uses bounded local owners and returns the accepted
+// prefix count; a refused chunk and its unoffered suffix are returned here.
+// DATA and mixed batches retain their single all-or-nothing admission.
 func (self *LocalUserNat) SendPacketBatch(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
@@ -1134,9 +1177,43 @@ func (self *LocalUserNat) SendPacketBatch(
 	if len(packets) == 0 {
 		return 0
 	}
+	protocolOnly := natProtocolOnlyPackets(packets)
+	if protocolOnly && providerReturnBatchMaxFrames < len(packets) {
+		// Bound each queued protocol owner without rejecting a legal native
+		// read burst merely because its caller collected more than one owner.
+		// The recursive calls have at most the fixed frame count, so recursion
+		// is one level. Each owns its copied slice and consumes its full input.
+		var deadline time.Time
+		if timeout > 0 {
+			deadline = time.Now().Add(timeout)
+		}
+		accepted := 0
+		for start := 0; start < len(packets); {
+			end := min(start+providerReturnBatchMaxFrames, len(packets))
+			remaining := timeout
+			if timeout > 0 {
+				remaining = max(time.Duration(0), time.Until(deadline))
+			}
+			count := self.SendPacketBatch(source, provideMode, packets[start:end], remaining)
+			accepted += count
+			if count != end-start {
+				// This chunk already consumed its own rejected roots. Only
+				// later, never-offered roots remain ours to return.
+				for _, packet := range packets[end:] {
+					MessagePoolReturn(packet)
+				}
+				return accepted
+			}
+			start = end
+		}
+		return accepted
+	}
 	var budget *TransferMemoryBudget
 	if self.settings != nil {
 		budget = self.settings.MemoryBudget
+	}
+	if protocolOnly {
+		budget = nil
 	}
 	metadata, admitted := reserveNatMemory(budget, ByteCount(128+24*len(packets)))
 	if !admitted {
@@ -1195,15 +1272,17 @@ func (self *LocalUserNat) sendEgressTransferPacketsWithTimeout(
 }
 
 func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryReservation, bool) {
+	if natProtocolOnlyPackets(packets) {
+		// A public batch previously drew its packet-list/root bound from byte
+		// admission. Retain a concrete owner-count limit after the exemption.
+		return natMemoryReservation{}, len(packets) <= providerReturnBatchMaxFrames
+	}
 	if self.settings != nil && self.settings.MemoryBudget != nil {
 		bytes := ByteCount(256 + 64*len(packets))
 		for _, packet := range packets {
 			bytes = addReceiveQueueByteCount(bytes, natPacketMemoryByteCount(packet))
 		}
 		budget := self.settings.MemoryBudget
-		if natControlPackets(packets) {
-			budget = self.controlMemory
-		}
 		return reserveNatMemory(budget, bytes)
 	}
 	return natMemoryReservation{}, true
@@ -2246,7 +2325,9 @@ func applyPathMtu(
 }
 
 type UdpBufferSettings struct {
-	MemoryBudget *TransferMemoryBudget
+	// Snapshot checked again when a provider flow opens its numeric destination.
+	providerDialPolicy *providerNatDialPolicy
+	MemoryBudget       *TransferMemoryBudget
 	// Shadow observes the socket default; mirror applies the first datagram's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
@@ -3751,7 +3832,7 @@ func (self *UdpSequence) openSocket() (net.Conn, error) {
 	}
 	dialCtx, egressDial := self.egressTarget.dialContext(self.ctx)
 	dialStart := time.Now()
-	socket, err := self.udpBufferSettings.DialContext(
+	socket, err := dialProviderNatDestination(self.egressFlow.dialPolicy(self.udpBufferSettings.providerDialPolicy), &self.udpBufferSettings.ConnectSettings, self.provideMode,
 		dialCtx,
 		"udp",
 		dialHostPort,
@@ -4317,7 +4398,9 @@ func (self *StreamState) udpPacket(payload []byte) []byte {
 }
 
 type TcpBufferSettings struct {
-	MemoryBudget *TransferMemoryBudget
+	// Snapshot checked again when a provider flow opens its numeric destination.
+	providerDialPolicy *providerNatDialPolicy
+	MemoryBudget       *TransferMemoryBudget
 	// Shadow observes the socket default; mirror applies the first SYN's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
@@ -4509,12 +4592,13 @@ type TcpBufferSettings struct {
 	// valve: orphan packets are attacker-influenceable). <= 0 is unlimited.
 	OrphanRstPerSecond int
 
-	// EnableSyntheticSpeed terminates TCP flows to the RFC 2544 benchmark
-	// range 198.18.0.0/15 at an in-memory synthetic speed server instead of
-	// dialing upstream (see ip_synthetic_speed.go). The range is never
-	// publicly routable, so no real destination is shadowed. Serves
-	// measurement of the tunnel path itself, isolated from origin and
-	// upstream network variability.
+	// EnableSyntheticSpeed terminates TCP flows to the benchmark ranges
+	// 198.18.0.0/15 (RFC 2544) and 2001:2::/48 (RFC 5180) at an in-memory
+	// synthetic speed server instead of dialing upstream (see
+	// ip_synthetic_speed.go). The ranges are never publicly routable, so no
+	// real destination is shadowed. Serves measurement of the tunnel path
+	// itself, isolated from origin and upstream network variability. False
+	// refuses those flows; they are never dialed either way.
 	EnableSyntheticSpeed bool
 	// Tests may hold a newly admitted sequence before it can consume its first
 	// pooled packet. Nil is a production no-op.
@@ -4820,17 +4904,18 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	terminalOwner *providerReliablePacket,
 ) (bool, error) {
 	source = source.LocalMask()
+	protocolOnly := protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, ipPacket)
 	// A new flow must already own its initiating packet. Reserve that packet
 	// first so a near-full pool cannot install an idle, SYN-less generation.
 	var memory natMemoryReservation
 	accepted := false
 	if credit != nil {
 		memory = *credit
-		if tcp.syn && (memory.budget != self.tcpBufferSettings.MemoryBudget ||
+		if !protocolOnly && tcp.syn && (memory.budget != self.tcpBufferSettings.MemoryBudget ||
 			memory.budget != nil && memory.bytes < natPacketMemoryByteCount(ipPacket)) {
 			return false, ErrNatMemoryBudget
 		}
-	} else if tcp.syn {
+	} else if tcp.syn && !protocolOnly {
 		var admitted bool
 		memory, admitted = reserveNatMemory(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		if !admitted {
@@ -4846,6 +4931,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	var orphanSourceIp net.IP
 	var orphanDestinationIp net.IP
 	handledTerminalControl := false
+	var connectedRaceReset uint32
 	obsoleteGeneration := false
 	initSequence := func() *TcpSequence {
 		self.mutex.Lock()
@@ -4862,6 +4948,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// and a new SYN among them (ip_egress_deliver.go)
 			delivering := sequence.egressFlow.delivering()
 			if tcp.rst && !delivering {
+				if sequence.connectedRace != nil && sequence.ctx.Err() == nil {
+					connectedRaceReset = sequence.connectedRace.cancelByReset(self.ctx, terminalOwner, tcp)
+				}
 				// drop the packet
 				sequence.Cancel()
 				delete(self.sequences, bufferId)
@@ -5015,6 +5104,14 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		if sequence == nil {
 			return nil
 		}
+		if tcp.syn && !tcp.rst && !tcp.ack && !tcp.fin && !tcp.psh && len(tcp.payload) == 0 {
+			if receipt := terminalOwner.connectedRaceReceipt(); receipt != nil {
+				sequence.connectedRace = &providerRaceOpening{
+					source: receipt.queue.sequence.ctx.Done(), ordinal: receipt.ack.sequenceNumber, cancel: sequence.cancel,
+				}
+				sequence.cancel = sequence.connectedRace.cancelNormally
+			}
+		}
 		sequence.receiveTransferPacketsCallback = self.receiveTransferPacketsCallback
 		sequence.admissionCapacity = self.admissionCapacity
 		sequence.egressRealism = self.egressRealism
@@ -5057,6 +5154,12 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return sequence
 	}
 	finishNoSequence := func() (bool, error) {
+		if connectedRaceReset != 0 {
+			receipt := terminalOwner.connectedRaceReceipt()
+			receipt.queue.mutex.Lock()
+			receipt.ack.connectedRaceReset = connectedRaceReset
+			receipt.queue.mutex.Unlock()
+		}
 		if obsoleteGeneration {
 			return false, errReliableIngressObsoleteFlow
 		}
@@ -5142,7 +5245,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		}
 		return true, nil
 	}
-	if credit != nil && (memory.budget != self.tcpBufferSettings.MemoryBudget ||
+	if !protocolOnly && credit != nil && (memory.budget != self.tcpBufferSettings.MemoryBudget ||
 		memory.budget != nil && memory.bytes < natPacketMemoryByteCount(ipPacket)) {
 		if recheckRetirement && sequence.ctx.Err() != nil && initSequence() == nil {
 			return finishNoSequence()
@@ -5150,7 +5253,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return false, ErrNatMemoryBudget
 	}
 
-	if !tcp.syn && credit == nil {
+	if !tcp.syn && credit == nil && !protocolOnly {
 		var admitted bool
 		memory, admitted = reserveNatMemory(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		if !admitted {
@@ -5480,12 +5583,18 @@ type TcpSequence struct {
 	// immutable generation identity used to distinguish a retransmitted SYN
 	// from four-tuple reuse while the previous flow is still being reaped
 	initialSynSeq uint32
+	connectedRace *providerRaceOpening
 	// handshakeAcked records that the source acknowledged the synthesized
 	// SYN-ACK. Until then an identical SYN is a handshake retransmission and
 	// must receive SYN-ACK again, not the pure ACK used for a stale SYN on an
 	// established connection. Guarded by ConnectionState.mutex.
 	handshakeAcked bool
-	flowCloseOnce  sync.Once
+	// Valid ACK headers keep their raw advertised window separately from the
+	// greatest accepted right edge. Window progress is not duplicate evidence.
+	// Guarded by ConnectionState.mutex.
+	returnAckWindowSeen bool
+	returnAckWindow     uint16
+	flowCloseOnce       sync.Once
 	// Called once after Run and its child workers release the socket lifecycle.
 	flowCloseCallback tcpFlowCloseFunction
 
@@ -5780,6 +5889,8 @@ func (self *TcpSequence) initializeSynWithLock(tcp *parsedTcp) {
 	self.receiveWindowSize = uint32(tcp.windowSize)
 	self.receiveWindowEnd = self.receiveSeqAck + self.receiveWindowSize
 	self.receiveWindowEndSet = true
+	self.returnAckWindowSeen = false
+	self.returnAckWindow = 0
 	self.established = true
 	if self.enableWindowScale {
 		bits := math.Log2(float64(self.tcpBufferSettings.MaxWindowSize) / float64(math.MaxUint16))
@@ -5988,19 +6099,28 @@ func (self *TcpSequence) Run() {
 	var err error
 	var egressDial *providerEgressDial
 	var dialDuration time.Duration
-	synthetic := self.tcpBufferSettings.EnableSyntheticSpeed && isSyntheticSpeedIp(dialIp)
+	// the address the flow dials, after its hook's map, decides: a
+	// benchmarking address is served or refused, never dialed
+	synthetic := isSyntheticSpeedIp(dialIp)
 	if synthetic {
 		// benchmark-range destination: terminate at the in-memory synthetic
-		// speed server (see ip_synthetic_speed.go)
-		if self.log.V(1).Enabled() {
-			self.log.Infof("[init]tcp connect synthetic %s\n", dialHostPort)
+		// speed server (see ip_synthetic_speed.go), or refuse it. It is never
+		// dialed: the security policy admits tcp to this range only because
+		// it is served here, and on a host the range can be a local proxy's
+		// fake-ip space (ip_security_public.go).
+		if self.tcpBufferSettings.EnableSyntheticSpeed {
+			if self.log.V(1).Enabled() {
+				self.log.Infof("[init]tcp connect synthetic %s\n", dialHostPort)
+			}
+			socket = newSyntheticSpeedConn()
+		} else {
+			err = errSyntheticSpeedDisabled
 		}
-		socket = newSyntheticSpeedConn()
 	} else {
 		var dialCtx context.Context
 		dialCtx, egressDial = self.egressTarget.dialContext(self.ctx)
 		dialStart := time.Now()
-		socket, err = self.tcpBufferSettings.DialContext(
+		socket, err = dialProviderNatDestination(self.egressFlow.dialPolicy(self.tcpBufferSettings.providerDialPolicy), &self.tcpBufferSettings.ConnectSettings, self.provideMode,
 			dialCtx,
 			"tcp",
 			dialHostPort,
@@ -6051,6 +6171,9 @@ func (self *TcpSequence) Run() {
 	self.UpdateLastActivityTime()
 	self.log.V(2).Infof("[init]connect success\n")
 
+	if self.connectedRace != nil && !synthetic && socket != nil && self.ctx.Err() == nil {
+		self.connectedRace.connected.Store(true)
+	}
 	defer socket.Close()
 	egressDial.afterConnect(socket)
 	if tcpConn, ok := socket.(*net.TCPConn); ok {
@@ -7368,7 +7491,10 @@ func (self *TcpSequence) applySendAckWithLock(tcp *parsedTcp) (receiveAckUpdated
 		0 <= int32(tcp.ackNumber-self.receiveSeqAck) &&
 		0 <= int32(self.receiveSeq-tcp.ackNumber) {
 		reopenedPendingReturn := self.receiveWindowSize == 0 && tcp.ackNumber == self.receiveSeqAck
-		self.acknowledgeReturnWithLock(tcp.ackNumber)
+		duplicateAck := tcp.ackNumber == self.receiveSeqAck && self.returnAckWindowSeen &&
+			tcp.windowSize == self.returnAckWindow && len(tcp.payload) == 0 && !tcp.syn && !tcp.fin && !tcp.rst
+		self.returnAckWindowSeen, self.returnAckWindow = true, tcp.windowSize
+		self.acknowledgeReturnWithLock(tcp.ackNumber, duplicateAck)
 		if !self.handshakeAcked &&
 			0 <= int32(tcp.ackNumber-(self.initialSynSeq+1)) {
 			self.handshakeAcked = true
@@ -7901,6 +8027,12 @@ type RemoteUserNatProviderSettings struct {
 	// tombstones consume the source bound. The owner must schedule replacement
 	// and return promptly; provider callbacks never join their own Client tree.
 	SourceLifecycleSaturated func()
+
+	// ShareLimiter, when set, paces every return the provider sends to the
+	// clients it serves to the limiter's rate, the owner's maximum sharing
+	// speed (provider_share_limiter.go). The owner keeps the limiter and
+	// changes its rate in place. Nil does not pace.
+	ShareLimiter *ProviderShareLimiter
 }
 
 // RemoteUserNatProviderReturnSendPhase identifies exact item admission and
@@ -8525,7 +8657,12 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 	// the security policy runs a background scan goroutine; scope it to this provider (a child of
 	// the client ctx) so Close stops it, rather than leaking it for the life of the client
 	cancelCtx, cancel := context.WithCancel(client.Ctx())
-	securityPolicy := newNatProviderSecurityPolicy(cancelCtx, settings, memory.budget != nil)
+	providerPolicy := newNatProviderSecurityPolicy(cancelCtx, settings, memory.budget != nil)
+	if reverse, ok := providerPolicy.(*reverseSecurityPolicy); ok {
+		if inner, ok := reverse.policy.(*securityPolicy); ok && inner.providerLocal != nil {
+			localUserNat.settings.TcpBufferSettings.providerDialPolicy.current.Store(inner.providerLocal)
+		}
+	}
 	userNatProvider := &RemoteUserNatProvider{
 		memory:                   memory,
 		retainedMemoryBudget:     memory.budget,
@@ -8534,10 +8671,10 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 		client:                   client,
 		cancel:                   cancel,
 		localUserNat:             localUserNat,
-		securityPolicy:           securityPolicy,
+		securityPolicy:           providerPolicy,
 		buildVersion:             BuildVersion(),
-		securityPolicyHash:       SecurityPolicyHash(securityPolicy),
-		securityPolicyGeneration: SecurityPolicyGeneration(securityPolicy),
+		securityPolicyHash:       SecurityPolicyHash(providerPolicy),
+		securityPolicyGeneration: SecurityPolicyGeneration(providerPolicy),
 		settings:                 settings,
 		packetStatsCounters:      &packetStatsCounters{},
 		packetStatsChange:        newPacketStatsChange(),
@@ -9366,11 +9503,25 @@ func (self *RemoteUserNatProvider) sendReturnItem(item *providerReturnItem) {
 			item.sendAdmissionContext = nil
 		}()
 	}
+	packetCount := item.packetCount()
+	packetByteCount := item.packetByteCount
+	// The owner's sharing speed. This runs on the flow's dedicated socket
+	// reader or on a datagram shard worker, never on a shared receive
+	// callback, so the wait slows only what this sender carries. A wait that
+	// the return's own cancellation ends sends nothing, as a canceled send
+	// does.
+	if self.settings != nil && !self.settings.ShareLimiter.Wait(item.sendContext(self.ctx), packetByteCount) {
+		self.congestionDrops.addReturnSend(packetCount, packetByteCount)
+		self.observeReturnSend(item, providerReturnSendResult{
+			packetCount:     packetCount,
+			packetByteCount: packetByteCount,
+			sent:            false,
+		})
+		return
+	}
 	if self.returnSendStarted != nil {
 		self.returnSendStarted()
 	}
-	packetCount := item.packetCount()
-	packetByteCount := item.packetByteCount
 	var sent bool
 	if item.batch {
 		sent = self.sendReturnBatch(item)
@@ -9901,6 +10052,8 @@ func (self *RemoteUserNatProvider) sendReturnPacket(item *providerReturnItem) bo
 	ackTarget := self.returnSendAckTarget(item)
 	var sent bool
 	if 2 <= self.settings.ProtocolVersion {
+		returnOption.NoBudget = protocolOnlyFrame(protocol.MessageType_IpIpPacketFromProvider, true, packet)
+		returnOption.DeliverImmediately = immediateIpAckFrame(protocol.MessageType_IpIpPacketFromProvider, true, packet)
 		sent = self.retryReturnSend(item, 1, item.packetByteCount, func() bool {
 			attemptSent, _ := self.client.sendRawWithTimeoutDetailed(
 				protocol.MessageType_IpIpPacketFromProvider,
@@ -9934,6 +10087,8 @@ func (self *RemoteUserNatProvider) sendReturnPacket(item *providerReturnItem) bo
 			}
 			panic(err)
 		}
+		returnOption.NoBudget = protocolOnlyFrame(frame.MessageType, frame.Raw, frame.MessageBytes)
+		returnOption.DeliverImmediately = immediateIpAckFrame(frame.MessageType, frame.Raw, frame.MessageBytes)
 		sent = self.retryReturnSend(item, 1, item.packetByteCount, func() bool {
 			return self.client.SendWithTimeout(
 				frame,
@@ -10016,6 +10171,9 @@ func (self *RemoteUserNatProvider) sendReturnBatchWithLimits(
 		}
 		sendFrames := frames
 		frames = make([]*protocol.Frame, 0, maxFrames)
+		groupOptions := returnOption
+		groupOptions.NoBudget = protocolOnlyFrames(sendFrames)
+		groupOptions.DeliverImmediately = immediateIpAckFrames(sendFrames)
 		frameCount := len(sendFrames)
 		packetBytes := chunkPacketBytes
 		transportAttribution := newTransportPacketAttribution(
@@ -10033,7 +10191,7 @@ func (self *RemoteUserNatProvider) sendReturnBatchWithLimits(
 					destinationId,
 					func(err error) {},
 					writeTimeout,
-					returnOption,
+					groupOptions,
 					returnTransferKey,
 					Ctx(item.sendContext(self.ctx)),
 					sendSchedulingKeyOption{key: item.schedulingKey},
@@ -10077,7 +10235,9 @@ func (self *RemoteUserNatProvider) sendReturnBatchWithLimits(
 		// SendSequence later applies its H1/H3 wire-size limit without rerunning
 		// provider routing or changing packet order.
 		if 0 < len(frames) &&
-			maxBytes < chunkBytes+int64(len(frame.MessageBytes)) {
+			(maxBytes < chunkBytes+int64(len(frame.MessageBytes)) ||
+				protocolOnlyFrame(frame.MessageType, frame.Raw, frame.MessageBytes) !=
+					protocolOnlyFrame(frames[0].MessageType, frames[0].Raw, frames[0].MessageBytes)) {
 			flush()
 		}
 		if frame.Raw {
@@ -10633,6 +10793,16 @@ func (self *RemoteUserNatProvider) ClientReceive(source TransferPath, frames []*
 		self.receiveReliableFrames(source, frames, peer)
 		return
 	}
+	if natProtocolOnlyFrames(frames) {
+		if providerReturnBatchMaxFrames < len(frames) || self.memoryOperations != nil && !self.memoryOperations.start() {
+			return
+		}
+		if self.memoryOperations != nil {
+			defer self.memoryOperations.finish()
+		}
+		self.clientReceiveAdmitted(source, frames, peer)
+		return
+	}
 	memory, admitted := self.startMemoryOperation(providerFrameOperationBytes(frames))
 	if !admitted {
 		self.receiveControlFrames(source, frames, peer)
@@ -10659,8 +10829,8 @@ func (self *RemoteUserNatProvider) refuseServiceFrames(frames []*protocol.Frame)
 	self.countBlockIngress(int64(len(frames)), byteCount)
 }
 
-// Both ordinary admission and the independently prepaid control fallback
-// retain the provider graph and callback workspace before entering here.
+// Ordinary DATA admission retains its callback workspace. Validated protocol
+// callbacks hold the same lifecycle gate without a packet-byte claim.
 func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, frames []*protocol.Frame, peer Peer) bool {
 	// receive functions should be non-blocking
 	// clients should manage their own congestion protocols on top to avoid overflowing the sequence queues
@@ -10711,6 +10881,12 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 	for _, frame := range frames {
 		switch frame.MessageType {
 		case protocol.MessageType_IpIpPing:
+			if !frame.Raw && len(frame.MessageBytes) != 0 {
+				var ping protocol.IpPing
+				if ProtoUnmarshal(frame.MessageBytes, &ping) == nil && ping.GetReceiptOnly() {
+					continue
+				}
+			}
 			if self.client.log.V(1).Enabled() {
 				self.client.log.Infof("[ip]provider ping <- %s(%d)\n", source, provideMode)
 			}
@@ -10894,13 +11070,11 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 					switch r {
 					case SecurityPolicyResultAllow:
 						var packet []byte
-						if frame.Raw && (self.memoryBudget() == nil || !smallNatControlPacket(packetBytes)) {
+						if frame.Raw && !protocolOnlyFrame(frame.MessageType, true, packetBytes) {
 							packet = MessagePoolShareReadOnly(packetBytes)
 						} else {
-							// A small control must retain a small root even when
-							// Transfer lent it from a larger raw Pack. Otherwise
-							// scratch admission can succeed but leave too little
-							// data capacity for the ACK to reach the NAT.
+							// A protocol owner must not retain the DATA root of
+							// a larger mixed Pack after its ordinary credit retires.
 							packet = MessagePoolCopy(packetBytes)
 						}
 						if !appendIpPacketGroup(
@@ -10989,8 +11163,8 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 			} else {
 				// A flow group can contain both upload data and the ACKs
 				// needed to release its download replay owners. If the data
-				// admission refused the group, offer each small control to
-				// the prepaid NAT control partition before discarding it.
+				// admission refused the group, offer each small independent
+				// control without a packet-byte claim before discarding it.
 				// Each successful handoff owns its packet and source gate.
 				if self.memoryBudget() != nil {
 					for i, packet := range packetGroup.packets {
@@ -11304,6 +11478,9 @@ func (self *RemoteUserNatClient) SendPacket(source TransferPath, provideMode pro
 			// before the send consumes the packet that ipPath borrows
 			self.dialFailures.syn(&ipPath, destination.Tail())
 		}
+		transferOptions := self.client.settings.DefaultTransferOpts
+		transferOptions.NoBudget = protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, packet)
+		transferOptions.DeliverImmediately = immediateIpAckFrame(protocol.MessageType_IpIpPacketToProvider, true, packet)
 
 		// The default v2 path embeds the raw frame in the pooled SendPack. It
 		// consumes packet only when the send accepts it and avoids both a frame
@@ -11317,6 +11494,7 @@ func (self *RemoteUserNatClient) SendPacket(source TransferPath, provideMode pro
 				nil,
 				0,
 				timeout,
+				transferOptions,
 				// This layer has already parsed the packet for policy and
 				// routing, so it knows the flow and the transfer layer does
 				// not. Telling it costs nothing — the key never crosses the
@@ -11350,6 +11528,7 @@ func (self *RemoteUserNatClient) SendPacket(source TransferPath, provideMode pro
 			destination,
 			func(err error) {},
 			timeout,
+			transferOptions,
 			scheduleIpFlow(&ipPath),
 		)
 		if success {
@@ -11640,7 +11819,7 @@ func (self *pathTable) SelectDestination(packet []byte) (MultiHopId, error) {
 		if destination, ok := self.paths4[ip4Path]; ok {
 			return destination, nil
 		}
-		i := mathrand.Intn(len(self.destinations))
+		i := mathrand.IntN(len(self.destinations))
 		destination := self.destinations[i]
 		self.paths4[ip4Path] = destination
 		return destination, nil
@@ -11649,7 +11828,7 @@ func (self *pathTable) SelectDestination(packet []byte) (MultiHopId, error) {
 		if destination, ok := self.paths6[ip6Path]; ok {
 			return destination, nil
 		}
-		i := mathrand.Intn(len(self.destinations))
+		i := mathrand.IntN(len(self.destinations))
 		destination := self.destinations[i]
 		self.paths6[ip6Path] = destination
 		return destination, nil
@@ -11707,6 +11886,12 @@ type IpPath struct {
 	Fin                 bool
 	Rst                 bool
 	Ack                 bool
+	// Receive-local stream provenance; never serialized or part of a flow key.
+	// The parent preserves it in TCP control receipts across ordinary dispatch.
+	receiveAheadOfGap bool
+	// Private, positive reliable source supplied by the receive worker.
+	// NoAck and mixed dispatches have no such sequence receipt.
+	receiveReliableToken *byte
 
 	ServerName string
 	// Only a TCP constructor's immutable canonical callback path carries this

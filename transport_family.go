@@ -7,18 +7,26 @@ package connect
 // A PINNED transport proves one address family to the platform. It dials its
 // family url with the network narrowed to that family regardless of the
 // control-plane policy or the demotion ledger, resolves only the matching
-// record type, uses direct dialers only, declares its intent in the auth
-// header or frame, and never counts a dial failure against the process-wide
-// backend-degraded gate. A pinned transport that cannot possibly connect is
+// record type, dials on its space's egress only -- no extender or VLESS
+// server, and the space's proxy when it has one (NewEgressClientStrategy,
+// EXTENDER.md J4) -- declares its intent in the auth header or frame, and never
+// counts a dial failure against the process-wide backend-degraded gate. Through
+// a proxy the proxy resolves the family name, so the pin proves the proxy's
+// family, which is the address the platform sees. A pinned transport that cannot possibly connect is
 // HELD rather than spun: it sleeps while the device has no path of its family
 // and idles while a Force policy contradicts it, and it wakes on a network
-// change or a policy change.
+// change or a policy change. An address of the family is not a path when the
+// routing has no route for it -- a host whose only addresses of the family are
+// ULA or link-local, or whose default route of the family is scoped to a vpn's
+// tunnel -- so a dial in which every attempt was refused with no route also
+// puts the transport to sleep, for a hold that doubles while the refusals
+// continue and ends at once on a network change (pinnedRouteHold).
 //
 // The family reaches the dial layers by two routes, because the transport does
 // not own them. A context value narrows the network inside
 // dialControlTlsWithFamilyFallback, which every tls dial (normal and resilient)
 // passes through, so name resolution requests only the pinned record type. A
-// DialContextSettings wrapper installed by NewDirectClientStrategy is the final
+// DialContextSettings wrapper installed by NewEgressClientStrategy is the final
 // enforcement below resolution, and the only route for a plain ws:// dial,
 // which gorilla hands to NetDialContext without any tls chain.
 //
@@ -43,16 +51,17 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	quic "github.com/quic-go/quic-go"
+	quic "github.com/urnetwork/quic-go"
 )
 
 // pinnedIpFamilyContextKey carries a pinned transport's family through the
@@ -212,55 +221,80 @@ func udpAddrFamily(udpAddr *net.UDPAddr) int {
 	return 6
 }
 
-// NewDirectClientStrategy builds the client strategy a family-pinned platform
-// transport dials with: the caller's settings without extenders, VLESS
-// servers or a proxy, so every dial is direct and the observed remote family
-// is the family the provider actually has (A4), and with the pin enforced
-// below name resolution. Each pinned transport owns one, which also gives it
-// connect pacing independent of the process-wide strategy (A5).
+// Builds the client strategy a provider's platform transports dial with
+// (EXTENDER.md J4): the caller's settings without extenders or VLESS
+// servers, so no dial crosses a third party the platform would observe
+// instead, on the space's own egress -- its proxy when it has one, else this
+// host's address -- and with a family pin enforced below name resolution.
+// Each pinned transport owns one, which also gives it connect pacing
+// independent of the process-wide strategy (IPV6.md A5).
+//
+// A space whose egress is a proxy reaches the platform through the proxy on
+// every transport (connect#227, owner 2026-11-18), so the platform observes the
+// proxy's address and places the provider there, as its exit leaves there too.
+// A pinned dial asks the proxy for the family name, which the proxy resolves on
+// its side: a family name carries records of its family alone (IPV6.md A2), so
+// the pin proves the proxy's family. Such a strategy offers no udp carrier
+// (net_proxy_packet_path.go), so its transports carry h1.
 //
 // The caller's settings are not mutated. An injected DialContextSettings
 // (headless hosts) is kept as the inner dial so a source-identity seam still
-// applies; a configured ProxySettings is dropped, because a pinned dial through
-// a proxy would prove the proxy's family, not the provider's. The extenders and
-// VLESS servers stay dropped: the strategy refuses those a later
+// applies, ahead of a proxy, as ConnectSettings.DialContext takes it. The
+// extenders and VLESS servers stay dropped: the strategy refuses those a later
 // `SetCustomExtenders` or `SetVlessConfigs` names (`DisableManualExtenders`,
 // `DisableVless`).
-func NewDirectClientStrategy(ctx context.Context, settings *ClientStrategySettings, ipFamily int) *ClientStrategy {
-	direct := *settings
-	direct.ExtenderConfigs = nil
-	direct.ExtenderDirectory = nil
-	direct.ExpandExtenderProfileCount = 0
-	direct.MaxExtenderCount = 0
-	direct.DisableManualExtenders = true
-	direct.ConnectSettings.ProxySettings = nil
-	// a VLESS server would prove its own family, as a proxy would
-	direct.VlessConfigs = nil
-	direct.DisableVless = true
+func NewEgressClientStrategy(ctx context.Context, settings *ClientStrategySettings, ipFamily int) *ClientStrategy {
+	egress := *settings
+	egress.ExtenderConfigs = nil
+	egress.ExtenderDirectory = nil
+	egress.ExpandExtenderProfileCount = 0
+	egress.MaxExtenderCount = 0
+	egress.DisableManualExtenders = true
+	// a VLESS server would be observed in the provider's place, as an extender
+	// would
+	egress.VlessConfigs = nil
+	egress.DisableVless = true
 
 	ipFamily = normalizeIpFamily(ipFamily)
 	// the alt carriers dial udp themselves, below any dial context, so the pin
 	// reaches them through the settings (L4)
-	direct.ipFamily = ipFamily
+	egress.ipFamily = ipFamily
 	if ipFamily != 0 {
-		base := direct.ConnectSettings
+		base := egress.ConnectSettings
 		base.DialContextSettings = nil
 		inner := func(ctx context.Context, network string, addr string) (net.Conn, error) {
 			return base.NetDialer().DialContext(ctx, network, addr)
 		}
+		if base.ProxySettings != nil {
+			// the proxy resolves the family name on its side
+			inner = func(ctx context.Context, network string, addr string) (net.Conn, error) {
+				return base.proxyDialContext(base.NetDialer())(ctx, network, addr)
+			}
+		}
 		var packetConnFactory func(context.Context) (net.PacketConn, error)
-		if injected := direct.ConnectSettings.DialContextSettings; injected != nil {
+		if injected := egress.ConnectSettings.DialContextSettings; injected != nil {
 			if injected.DialContext != nil {
 				inner = injected.DialContext
 			}
 			packetConnFactory = injected.PacketConnFactory
 		}
-		direct.ConnectSettings.DialContextSettings = &DialContextSettings{
+		egress.ConnectSettings.DialContextSettings = &DialContextSettings{
 			DialContext:       pinnedDialContext(ipFamily, inner),
 			PacketConnFactory: packetConnFactory,
 		}
 	}
-	return NewClientStrategy(ctx, &direct)
+	return NewClientStrategy(ctx, &egress)
+}
+
+// Builds the strategy NewEgressClientStrategy does with any proxy dropped, so
+// every dial leaves from this host's own address: for a dial whose point is
+// this host, such as an extender's activation, which tells the operator the
+// address the extender's carriers listen on (EXTENDER.md C2). A platform
+// transport takes NewEgressClientStrategy, which keeps the space's proxy.
+func NewDirectClientStrategy(ctx context.Context, settings *ClientStrategySettings, ipFamily int) *ClientStrategy {
+	direct := *settings
+	direct.ConnectSettings.ProxySettings = nil
+	return NewEgressClientStrategy(ctx, &direct, ipFamily)
 }
 
 // pinnedDialContext is the enforcement below name resolution: the network is
@@ -380,7 +414,7 @@ func (self *pinnedDialBackoff) delay() time.Duration {
 	if half <= 0 {
 		return d
 	}
-	return half + time.Duration(mathrand.Int63n(int64(half)))
+	return half + time.Duration(mathrand.Int64N(int64(half)))
 }
 
 func (self *pinnedDialBackoff) fail() {
@@ -395,6 +429,148 @@ func (self *pinnedDialBackoff) reset() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.failures = 0
+}
+
+// A no-route hold as one comparable value.
+type pinnedRouteHoldState struct {
+	// the refused dials since the last connection or network change, at most
+	// one per hold
+	strikes int
+	// the hold in force, zero when none is
+	hold time.Duration
+	// counts the holds started, so a timer ends only the hold it was armed for
+	generation uint64
+}
+
+// A pinned transport's memory that the routing has no route for its family
+// (IPV6.md A5). The probe counts an address of the family as a path, but a
+// host whose only addresses of the family are ULA or link-local, or whose
+// default route of the family is scoped to a vpn's tunnel, refuses every dial
+// of it at once with no route, and the transport used to redial on its
+// backoff forever, an auth error each time, with nothing leaving the host.
+//
+// A dial whose every attempt the routing refused (dialRouteRefused) starts a
+// hold: the transport sleeps, as without an address of the family, until the
+// hold runs out, the path changes or the policy moves it. Each refused dial
+// after a hold ran out doubles the next hold, from PinnedNoRouteHoldTimeout up
+// to PinnedNoRouteHoldMaxTimeout. A connection or a network change forgets the
+// strikes. A non-positive base, and a nil hold -- a family-agnostic
+// transport's -- hold nothing.
+//
+// Safe for concurrent use. The state is a MonitorValue, so the hold watcher
+// (runFamilyHoldWatcher) wakes on every change.
+type pinnedRouteHold struct {
+	base  time.Duration
+	max   time.Duration
+	state *MonitorValue[pinnedRouteHoldState]
+}
+
+func newPinnedRouteHold(base time.Duration, max time.Duration) *pinnedRouteHold {
+	return &pinnedRouteHold{
+		base:  base,
+		max:   max,
+		state: NewMonitorValue(pinnedRouteHoldState{}),
+	}
+}
+
+// Records a dial the routing refused and starts a hold, unless one is in
+// force: the mode runners of a transport dial together, and one round of
+// their refusals is one strike. Returns the hold it started, zero when it
+// started none.
+func (self *pinnedRouteHold) refuse() time.Duration {
+	if self == nil || self.base <= 0 {
+		return 0
+	}
+	started := time.Duration(0)
+	self.state.Update(func(state pinnedRouteHoldState) pinnedRouteHoldState {
+		if 0 < state.hold {
+			return state
+		}
+		if state.strikes < 62 {
+			state.strikes += 1
+		}
+		hold := self.base
+		for i := 1; i < state.strikes && hold < self.max; i += 1 {
+			// compare against half the cap, since doubling could overflow
+			if self.max/2 < hold {
+				hold = self.max
+				break
+			}
+			hold *= 2
+		}
+		state.hold = max(self.base, min(hold, self.max))
+		state.generation += 1
+		started = state.hold
+		return state
+	})
+	return started
+}
+
+// The state, and a channel that closes on its next change.
+func (self *pinnedRouteHold) get() (pinnedRouteHoldState, chan struct{}) {
+	if self == nil {
+		return pinnedRouteHoldState{}, nil
+	}
+	return self.state.Get()
+}
+
+func (self *pinnedRouteHold) value() pinnedRouteHoldState {
+	if self == nil {
+		return pinnedRouteHoldState{}
+	}
+	return self.state.Value()
+}
+
+// Ends the hold of `generation` if it is still the one in force. The strikes
+// stay, so the next refused dial holds longer.
+func (self *pinnedRouteHold) end(generation uint64) {
+	if self == nil {
+		return
+	}
+	self.state.Update(func(state pinnedRouteHoldState) pinnedRouteHoldState {
+		if state.generation == generation {
+			state.hold = 0
+		}
+		return state
+	})
+}
+
+// Forgets the strikes and ends any hold in force.
+func (self *pinnedRouteHold) reset() {
+	if self == nil {
+		return
+	}
+	self.state.Update(func(state pinnedRouteHoldState) pinnedRouteHoldState {
+		state.strikes = 0
+		state.hold = 0
+		return state
+	})
+}
+
+// Reports whether a failed dial met no route on every attempt it made: each
+// cause is a no route from the routing (isNoRouteErrno), and none failed any
+// other way. The deadline or cancellation that closes an exhausted strategy
+// budget (HttpRequestExhaustedError) is no attempt's answer and counts neither
+// way, but a dial that ended on those alone was refused nothing. The causes
+// are the exhaustion's own bounded walk (flattenHttpRequestCauses), whose
+// incomplete or overflowing tree leaves a cause of another kind.
+func dialRouteRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	refused := false
+	for _, cause := range flattenHttpRequestCauses(err) {
+		switch cause.err {
+		case context.Canceled, context.DeadlineExceeded:
+			continue
+		}
+		errno, ok := cause.err.(syscall.Errno)
+		if !ok || !isNoRouteErrno(errno) {
+			return false
+		}
+		refused = true
+	}
+	return refused
 }
 
 // ClientLimitBackoff is the client limit hold of this transport, shared with
@@ -417,6 +593,9 @@ func (self *PlatformTransport) pinned() bool {
 // parks every mode runner before its next dial; enabling lets them dial again.
 // A transport constructed with StartDisabled begins parked.
 func (self *PlatformTransport) SetEnabled(enabled bool) {
+	if !enabled {
+		self.preparedH1Invalidated.Store(true)
+	}
 	self.enabled.Store(enabled)
 	self.updateHold()
 }
@@ -518,30 +697,54 @@ func (self *PlatformTransport) heldNotify() (bool, chan struct{}) {
 }
 
 // refreshFamilyHold re-evaluates a pinned transport's own reasons not to dial.
-// Policy first: a Force is definitive and cheaper than an interface walk.
+// Policy first: a Force is definitive and cheaper than an interface walk. An
+// address of the family does not wake a transport whose no-route hold is in
+// force (pinnedRouteHold). The mode runner that starts a no-route hold
+// refreshes at once, beside the hold watcher, so familyHoldLock makes each
+// evaluation and its swap one step: of two refreshes, the later one reads the
+// later evidence and its swap stands.
 func (self *PlatformTransport) refreshFamilyHold() {
 	if !self.pinned() {
 		return
 	}
 	hold := PlatformTransportStateConnecting
-	if pinnedFamilyPolicyConflict(self.ipFamily) {
-		hold = PlatformTransportStateIdlePolicy
-	} else if !pinnedFamilySupported(self.ipFamily) {
-		hold = PlatformTransportStateSleeping
-	}
-	previous := PlatformTransportState(self.familyHold.Swap(int32(hold)))
+	var previous PlatformTransportState
+	var routeHold time.Duration
+	func() {
+		self.familyHoldLock.Lock()
+		defer self.familyHoldLock.Unlock()
+		if pinnedFamilyPolicyConflict(self.ipFamily) {
+			hold = PlatformTransportStateIdlePolicy
+		} else if !pinnedFamilySupported(self.ipFamily) {
+			hold = PlatformTransportStateSleeping
+		} else if routeHold = self.routeHold.value().hold; 0 < routeHold {
+			hold = PlatformTransportStateSleeping
+		}
+		previous = PlatformTransportState(self.familyHold.Swap(int32(hold)))
+	}()
 	if previous != hold {
 		// one line per transition, never per attempt: the hold exists so a
 		// family that cannot work is silent, not noisy
-		self.log.Infof("[t]ipv%d transport %s -> %s\n", self.ipFamily, previous, hold)
+		if 0 < routeHold {
+			self.log.Infof("[t]ipv%d transport %s -> %s: no route for ipv%d, next dial in %s\n", self.ipFamily, previous, hold, self.ipFamily, routeHold)
+		} else {
+			self.log.Infof("[t]ipv%d transport %s -> %s\n", self.ipFamily, previous, hold)
+		}
 	}
 	self.updateHold()
+	if previous != hold {
+		// the group releases its standby early when every pin is held, so it
+		// re-evaluates on a hold change as on a connect change (setUnresolvable)
+		self.connectedMonitor.NotifyAll()
+	}
 }
 
 // runFamilyHoldWatcher keeps a pinned transport's hold current. It wakes on a
-// network change (the kick, which the transport already subscribes to) and on
-// a control family policy change; the channels are captured before each
-// evaluation so a change between the two cannot be missed.
+// network change (the kick, which the transport already subscribes to), on a
+// control family policy change, on a change of the no-route hold, and when a
+// no-route hold runs out; the channels are captured before each evaluation so
+// a change between the two cannot be missed. The timer of a no-route hold is
+// armed once per hold, so a wake for anything else does not lengthen it.
 //
 // It is one of the transport's workers: it ends with the transport's context,
 // and done waits for it (NewPlatformTransportWithTargetMode). A wake that
@@ -551,10 +754,19 @@ func (self *PlatformTransport) refreshFamilyHold() {
 // callback of it may close the transport with the nonblocking Close but never
 // with CloseAndWait, which would wait for this watcher.
 func (self *PlatformTransport) runFamilyHoldWatcher() {
+	var routeHoldEnd <-chan time.Time
+	var routeHoldEndGeneration uint64
 	for self.ctx.Err() == nil {
 		kick := self.kickMonitor.NotifyChannel()
 		policy := controlFamilyPolicyNotify()
+		routeHold, routeHoldChanged := self.routeHold.get()
 		self.refreshFamilyHold()
+		if routeHold.hold <= 0 {
+			routeHoldEnd = nil
+		} else if routeHoldEnd == nil || routeHoldEndGeneration != routeHold.generation {
+			routeHoldEnd = self.routeHoldAfter(routeHold.hold)
+			routeHoldEndGeneration = routeHold.generation
+		}
 		if self.settings.familyHoldWatcherWaitForTest != nil {
 			self.settings.familyHoldWatcherWaitForTest()
 		}
@@ -562,11 +774,25 @@ func (self *PlatformTransport) runFamilyHoldWatcher() {
 		case <-self.ctx.Done():
 		case <-kick:
 		case <-policy:
+		case <-routeHoldChanged:
+		case <-routeHoldEnd:
+			// the next dial tries the family again; the strikes stay, so a
+			// refusal holds it twice as long
+			self.routeHold.end(routeHoldEndGeneration)
+			routeHoldEnd = nil
 		}
 	}
 	if self.settings.familyHoldWatcherExitForTest != nil {
 		self.settings.familyHoldWatcherExitForTest()
 	}
+}
+
+// The timer of a no-route hold, given the hold.
+func (self *PlatformTransport) routeHoldAfter(hold time.Duration) <-chan time.Time {
+	if self.settings != nil && self.settings.routeHoldAfterForTest != nil {
+		return self.settings.routeHoldAfterForTest(hold)
+	}
+	return time.After(hold)
 }
 
 // dialContext tags a dial with the transport's settings, with the pinned family
@@ -744,11 +970,20 @@ func (self *PlatformTransport) waitDialPacing(
 
 // noteDialFailure records a failed connect. A pinned transport's failure is
 // evidence about one family on this device, not about the backend, so it only
-// feeds the transport's own backoff; the process-wide degraded gate is left to
+// feeds the transport's own backoff, and its no-route hold when the routing
+// refused every attempt of the dial; the process-wide degraded gate is left to
 // family-agnostic transports (A5).
-func (self *PlatformTransport) noteDialFailure() {
+func (self *PlatformTransport) noteDialFailure(err error) {
 	if self.pinned() {
 		self.pinnedBackoff.fail()
+		// a live connection of another mode is a route of the family,
+		// whatever this dial met
+		if dialRouteRefused(err) && !self.IsConnected() {
+			if 0 < self.routeHold.refuse() {
+				// in force before this runner can dial again
+				self.refreshFamilyHold()
+			}
+		}
 		return
 	}
 	self.failBackoff.fail()
@@ -769,21 +1004,36 @@ func (self *PlatformTransport) noteDialFailure() {
 // (which keeps the old timing) consecutive failures now back off
 // exponentially from ReconnectTimeout to ReconnectMaxTimeout. A successful
 // dial or a network change resets it.
-func (self *PlatformTransport) dialRetryAfter(reconnect *Reconnect) <-chan time.Time {
+//
+// err is the failed dial's: a refusal that asked the client to wait, a 429
+// with Retry-After or the platform's QUIC connection cap close, holds the
+// retry at least that long, on top of either timing
+// (transport_retry_after.go).
+func (self *PlatformTransport) dialRetryAfter(reconnect *Reconnect, err error) <-chan time.Time {
+	return afterDelay(self.dialRetryDelay(reconnect, err))
+}
+
+// The wait dialRetryAfter waits out.
+func (self *PlatformTransport) dialRetryDelay(reconnect *Reconnect, err error) time.Duration {
+	delay := time.Duration(0)
 	if !self.pinned() {
-		if d := self.failBackoff.delay(); 0 < d {
-			return time.After(d)
-		}
+		delay = self.failBackoff.delay()
 	}
-	return reconnect.After()
+	if delay <= 0 {
+		delay = reconnect.delay()
+	}
+	return max(delay, platformDialRefusalWait(err, nil))
 }
 
 // noteDialSuccess clears the transport's own backoff and, for a
-// family-agnostic transport, the process-wide degraded state.
+// family-agnostic transport, the process-wide degraded state. A pinned
+// transport's connection is a route of its family, so it also forgets the
+// no-route strikes.
 func (self *PlatformTransport) noteDialSuccess() {
 	if self.pinned() {
 		self.pinnedBackoff.reset()
 		self.setUnresolvable(false)
+		self.routeHold.reset()
 		return
 	}
 	self.failBackoff.reset()
@@ -1087,6 +1337,12 @@ func (self *PlatformTransport) openH3PacketConn(
 		// says it is.
 		return packetConn, ExtenderPacketConnRemoteAddr(packetConn), false, nil
 	}
+	// a strategy whose egress is a socks proxy offers no h3 mode; should one
+	// still dial, no host socket leaves outside the proxy
+	// (net_proxy_packet_path.go)
+	if self.clientStrategy != nil && self.clientStrategy.ConnectSettings().ProxySettings != nil {
+		return nil, nil, false, ErrExtenderPacketCarrierUnavailable
+	}
 	udpNetwork, wildcard := udpWildcardForFamily(udpAddrFamily(udpAddr))
 	udpConn, err := net.ListenUDP(udpNetwork, wildcard)
 	if err != nil {
@@ -1108,19 +1364,19 @@ func (self *PlatformTransport) openH3PacketConn(
 }
 
 // raceH3Dial is Happy Eyeballs for QUIC: candidates launch in order, each
-// stagger after the previous one (PlatformTransportSettings.H3FamilyRaceStagger)
-// or immediately after it fails definitively, and the first confirmed handshake
-// wins. Losers are
-// cancelled and closed, including any that complete after the winner, before
-// the race returns. The returned error when nothing wins is the first
-// candidate's error, which names the preferred family's failure.
+// after the schedule's stagger or immediately after the previous one fails
+// definitively, and the first confirmed handshake wins. Losers are cancelled
+// and closed, including any that complete after the winner. The returned
+// error when nothing wins is the first candidate's error, which names the
+// preferred family's failure. Nothing here refuses a launch, so a whodis
+// schedule differs only by its longer stagger (quic_dial_race.go).
 func raceH3Dial(
 	ctx context.Context,
 	candidates []*net.UDPAddr,
-	stagger time.Duration,
+	schedule quicDialRaceSchedule,
 	dial func(ctx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error),
 ) (*h3DialAttempt, error) {
-	return raceH3DialProgressive(ctx, candidates, nil, stagger, dial)
+	return raceH3DialProgressive(ctx, candidates, nil, schedule, dial)
 }
 
 // The first family starts the existing confirmed-handshake race. DNS workers
@@ -1137,7 +1393,7 @@ func raceH3DialProgressive(
 	ctx context.Context,
 	candidates []*net.UDPAddr,
 	source *udpDialCandidateSource,
-	stagger time.Duration,
+	schedule quicDialRaceSchedule,
 	dial func(ctx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error),
 ) (*h3DialAttempt, error) {
 	defer source.close()
@@ -1183,8 +1439,8 @@ func raceH3DialProgressive(
 	launch()
 	var firstErr error
 	staggerReady := false
-	staggerTimer := time.NewTimer(stagger)
-	defer staggerTimer.Stop()
+	stagger := time.NewTimer(schedule.stagger)
+	defer stagger.Stop()
 	for {
 		select {
 		case result := <-results:
@@ -1199,16 +1455,16 @@ func raceH3DialProgressive(
 			if launched < len(candidates) {
 				launch()
 				staggerReady = false
-				staggerTimer.Reset(stagger)
+				stagger.Reset(schedule.stagger)
 			} else if pending == 0 && resolution == nil {
 				return nil, firstErr
 			}
-		case <-staggerTimer.C:
+		case <-stagger.C:
 			staggerReady = true
 			if launched < len(candidates) {
 				launch()
 				staggerReady = false
-				staggerTimer.Reset(stagger)
+				stagger.Reset(schedule.stagger)
 			}
 		case resolved := <-resolution:
 			candidates = source.appendReady(candidates, resolved)
@@ -1216,7 +1472,7 @@ func raceH3DialProgressive(
 			if launched < len(candidates) && (pending == 0 || staggerReady) {
 				launch()
 				staggerReady = false
-				staggerTimer.Reset(stagger)
+				stagger.Reset(schedule.stagger)
 			} else if pending == 0 && resolution == nil {
 				return nil, firstErr
 			}
@@ -1296,7 +1552,8 @@ type FamilyPlatformTransportGroup struct {
 	ipv4Transport    *PlatformTransport
 	ipv6Transport    *PlatformTransport
 	standbyTransport *PlatformTransport
-	// owned direct-only strategies, one per pinned transport
+	// owned egress strategies, one per pinned transport
+	// (NewEgressClientStrategy)
 	ipv4Strategy *ClientStrategy
 	ipv6Strategy *ClientStrategy
 
@@ -1312,9 +1569,12 @@ type FamilyPlatformTransportGroup struct {
 // NewFamilyPlatformTransportGroup starts the group. platformUrlV4 and
 // platformUrlV6 are the family urls (empty disables that pinned transport);
 // platformUrl is the family-agnostic url the standby dials with the caller's
-// full clientStrategy. clientStrategySettings seeds the direct-only strategies
-// the pinned transports own. settings is cloned per transport: the pinned
-// clones carry their family and background budget priority.
+// full clientStrategy. clientStrategySettings seeds the egress strategies the
+// pinned transports own (NewEgressClientStrategy): no extender or VLESS server,
+// and the settings' proxy when they name one, so a provider whose space
+// egresses through a proxy proves the proxy's families (EXTENDER.md J4).
+// settings is cloned per transport: the pinned clones carry their family and
+// background budget priority.
 func NewFamilyPlatformTransportGroup(
 	ctx context.Context,
 	clientStrategySettings *ClientStrategySettings,
@@ -1375,7 +1635,7 @@ func NewFamilyPlatformTransportGroup(
 		return &copied
 	}
 	if platformUrlV4 != "" {
-		group.ipv4Strategy = NewDirectClientStrategy(cancelCtx, clientStrategySettings, 4)
+		group.ipv4Strategy = NewEgressClientStrategy(cancelCtx, clientStrategySettings, 4)
 		group.ipv4Transport = NewPlatformTransportWithTargetMode(
 			cancelCtx,
 			group.ipv4Strategy,
@@ -1387,7 +1647,7 @@ func NewFamilyPlatformTransportGroup(
 		)
 	}
 	if platformUrlV6 != "" {
-		group.ipv6Strategy = NewDirectClientStrategy(cancelCtx, clientStrategySettings, 6)
+		group.ipv6Strategy = NewEgressClientStrategy(cancelCtx, clientStrategySettings, 6)
 		group.ipv6Transport = NewPlatformTransportWithTargetMode(
 			cancelCtx,
 			group.ipv6Strategy,
@@ -1898,10 +2158,13 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 				}
 				return nil, err
 			}
+			// what QUIC reads reports to the dial's receive clock, the
+			// lease's or its race attempt's (quic_dial_race.go)
 			if preadmitted {
-				return translation, nil
+				return quicDialReceiveClockPacketConn(attemptCtx, translation), nil
 			}
-			return &extenderBudgetPacketConn{PacketConn: translation, reservation: claim}, nil
+			return quicDialReceiveClockPacketConn(attemptCtx,
+				&extenderBudgetPacketConn{PacketConn: translation, reservation: claim}), nil
 		}
 	}
 	host, ports, err := self.h3CarrierDestination(ptMode, serverName)
@@ -2018,6 +2281,19 @@ func (self *PlatformTransport) resolveDnsCarrierAddrs(
 	return udpAddrs, nil
 }
 
+// How one H3 dial of the mode races its candidates: a dns carrier's is a
+// whodis race (quic_dial_race.go).
+func (self *PlatformTransport) h3DialRaceSchedule(ptMode TransportMode) quicDialRaceSchedule {
+	if ptMode == TransportModeH3Dns || ptMode == TransportModeH3DnsPump {
+		return quicDialRaceSchedule{
+			stagger:      self.settings.H3DnsRaceStagger,
+			whodis:       true,
+			stallTimeout: self.settings.H3DnsRaceStallTimeout,
+		}
+	}
+	return quicDialRaceSchedule{stagger: self.settings.H3RaceStagger}
+}
+
 // dialH3 opens the socket for one address and completes the QUIC dial on it.
 // confirm waits for the handshake to complete before reporting success, which
 // a race needs: DialEarly may return as soon as cached 0-RTT parameters exist,
@@ -2108,7 +2384,7 @@ func (self *PlatformTransport) dialH3(
 		attemptQuicConfig.Tracer = self.settings.H3QuicPacketStats.tracerForAttempt(handshakeAttempt)
 	}
 	if self.settings.h3RetainedByteAccounting {
-		installQuicSendFlight(attemptQuicConfig)
+		installQuicSendFlightWithLimits(attemptQuicConfig, self.settings.h3SendFlightLimits())
 	}
 	var conn *quic.Conn
 	if self.settings.h3RetainedByteAccounting {
@@ -2195,7 +2471,7 @@ func (self *PlatformTransport) dialH3(
 
 // randomDnsTld picks the tld one dns carrier attempt encodes with.
 func (self *PlatformTransport) randomDnsTld() []byte {
-	return self.settings.DnsTlds[mathrand.Intn(len(self.settings.DnsTlds))]
+	return self.settings.DnsTlds[mathrand.IntN(len(self.settings.DnsTlds))]
 }
 
 // extenderPlaceholderUDPAddr stands in for the address an extender dial does

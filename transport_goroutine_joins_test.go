@@ -33,7 +33,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	quic "github.com/quic-go/quic-go"
+	quic "github.com/urnetwork/quic-go"
 )
 
 // The goroutine label key under which this file's owners run.
@@ -789,7 +789,7 @@ func TestRaceH3DialJoinsALoserThatCompletesAfterTheWinner(t *testing.T) {
 				defer close(raceDone)
 				// the first candidate is still dialing when the stagger
 				// launches the second, which wins
-				winner, raceErr = raceH3Dial(ctx, candidates, testingH3FamilyRaceStagger(), dialer.dial)
+				winner, raceErr = raceH3Dial(ctx, candidates, testingDirectRaceSchedule, dialer.dial)
 			}()
 		})
 
@@ -844,7 +844,7 @@ func TestRaceH3DialEndedByItsContextJoinsEveryDial(t *testing.T) {
 		labelValue := goroutineJoinTestLabeled(ctx, func(ctx context.Context) {
 			go func() {
 				defer close(raceDone)
-				_, raceErr = raceH3Dial(ctx, candidates, testingH3FamilyRaceStagger(), dialer.dial)
+				_, raceErr = raceH3Dial(ctx, candidates, testingDirectRaceSchedule, dialer.dial)
 			}()
 		})
 		// both candidates are dialing once the stagger, on the bubble's

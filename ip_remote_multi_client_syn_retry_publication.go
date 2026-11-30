@@ -63,10 +63,11 @@ func (self *multiClientChannelUpdate) indexSynRetryPublication() {
 	}
 	self.stateLock.Lock()
 	currentParent, owner := self.sequenceParentWithLock(), self.synRetry
+	opening := owner != nil && owner.openingSerial != 0
 	self.stateLock.Unlock()
 	// The before-capture observer may allow another source admission. Never
 	// index a new parent's current owner through a stale parent snapshot.
-	if currentParent != parent || owner == nil {
+	if currentParent != parent || owner == nil || opening {
 		return
 	}
 	parent.stateLock.Lock()
@@ -245,7 +246,7 @@ func (self *RemoteUserNatMultiClient) enqueuePublishedSynOwner(client *multiClie
 	owner := update.synRetry
 	if self.ctx.Err() != nil || client.IsDone() || owner != expected || owner == nil ||
 		self.affinityUpdateWithLock(update.ipPath) != update || self.affinityTransitions[update] != nil ||
-		!client.supportsIpVersion(update.ipPath.Version) || !owner.validWithLock(update) || update.client.Load() != nil ||
+		!client.supportsIpPath(update.ipPath) || !owner.validWithLock(update) || update.client.Load() != nil ||
 		!update.synRetryHasRemoteRefusalWithLock() || update.synRetryRemoteTailRefusedWithLock(client) ||
 		slices.Contains(update.dialFailedClients, client) {
 		return true

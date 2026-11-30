@@ -14,7 +14,7 @@ import (
 	// "strings"
 	// "encoding/json"
 	// "reflect"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 )
 
 type Monitor struct {
@@ -25,12 +25,21 @@ type Monitor struct {
 // resetOrCreateTimer lazily creates a timer and otherwise reuses it. Go 1.23+
 // guarantees Reset cannot expose a stale value from the previous setting, so
 // callers only need to serialize access to the timer and Stop it when a
-// non-timer select arm wins.
+// non-timer select arm wins. A Reset is counted in the timer census under the
+// generic site.
 func resetOrCreateTimer(timer **time.Timer, timeout time.Duration) <-chan time.Time {
+	return resetOrCreateCensusTimer(timer, timeout, TimerCensusSiteTimer)
+}
+
+// resetOrCreateTimer for a caller with a timer census site of its own. The
+// census counts the Reset, which moves the timer if it is pending or still in
+// its P's heap; the create is an insert and is not counted.
+func resetOrCreateCensusTimer(timer **time.Timer, timeout time.Duration, site TimerCensusSite) <-chan time.Time {
 	if *timer == nil {
 		*timer = time.NewTimer(timeout)
 	} else {
 		(*timer).Reset(timeout)
+		censusTimerReset(site, timeout)
 	}
 	return (*timer).C
 }
@@ -503,14 +512,14 @@ func (self *Event) SetOnSignals(signalValues ...syscall.Signal) func() {
 
 // weightedRandomSource is the subset of a random generator used by the
 // weighted ordering routines. The public entry points use the concurrency-safe
-// math/rand package functions; tests can supply an isolated seeded generator.
+// math/rand/v2 package functions; tests can supply an isolated seeded generator.
 type weightedRandomSource interface {
 	Float32() float32
-	Intn(n int) int
+	IntN(n int) int
 	Shuffle(n int, swap func(i int, j int))
 }
 
-// weightedGlobalRandomSource adapts math/rand's package-level generator without
+// weightedGlobalRandomSource adapts the top-level math/rand/v2 generator without
 // changing the public routines' random-stream or concurrency semantics.
 type weightedGlobalRandomSource struct{}
 
@@ -518,8 +527,8 @@ func (weightedGlobalRandomSource) Float32() float32 {
 	return mathrand.Float32()
 }
 
-func (weightedGlobalRandomSource) Intn(n int) int {
-	return mathrand.Intn(n)
+func (weightedGlobalRandomSource) IntN(n int) int {
+	return mathrand.IntN(n)
 }
 
 func (weightedGlobalRandomSource) Shuffle(n int, swap func(i int, j int)) {
@@ -634,7 +643,7 @@ func weightedSelectFuncWithEntropy[T any, R weightedRandomSource](values []T, n 
 			r := random.Float32()
 			rnet := r * netRemaining
 			net := entropy * netRemaining
-			j := i + (random.Intn(len(values)-i) % (len(values) - i))
+			j := i + (random.IntN(len(values)-i) % (len(values) - i))
 			for c := 0; c < len(values)-i; c += 1 {
 				w := weight(values[j])
 				net += w
@@ -643,7 +652,7 @@ func weightedSelectFuncWithEntropy[T any, R weightedRandomSource](values []T, n 
 					return j
 				}
 				// shuffle iteration
-				j = i + (random.Intn(len(values)-i) % (len(values) - i))
+				j = i + (random.IntN(len(values)-i) % (len(values) - i))
 			}
 			// zero weights, use the last value
 			return j
@@ -663,7 +672,7 @@ func uniformJitter(maxJitter time.Duration, testDraw func(maxJitter time.Duratio
 	if testDraw != nil {
 		return max(0, min(maxJitter-1, testDraw(maxJitter)))
 	}
-	return time.Duration(mathrand.Int63n(int64(maxJitter)))
+	return time.Duration(mathrand.Int64N(int64(maxJitter)))
 }
 
 type Reconnect struct {
@@ -695,15 +704,29 @@ func NewPacedReconnect(minTimeout time.Duration) *Reconnect {
 }
 
 func (self *Reconnect) After() <-chan time.Time {
+	return afterDelay(self.delay())
+}
+
+// The wait After draws: what is left of minTimeout since the attempt began,
+// fully jittered when randomized, or zero once it has passed.
+func (self *Reconnect) delay() time.Duration {
 	timeout := self.minTimeout - time.Now().Sub(self.startTime)
 	if timeout <= 0 {
+		return 0
+	}
+	if self.randomized {
+		timeout = time.Duration(mathrand.Int64N(int64(timeout)))
+	}
+	return timeout
+}
+
+// A channel that fires after delay: one already closed when delay is not
+// positive, so a wait on it ends at once.
+func afterDelay(delay time.Duration) <-chan time.Time {
+	if delay <= 0 {
 		c := make(chan time.Time)
 		close(c)
 		return c
-	} else {
-		if self.randomized {
-			timeout = time.Duration(mathrand.Int63n(int64(timeout)))
-		}
-		return time.After(timeout)
 	}
+	return time.After(delay)
 }

@@ -757,6 +757,96 @@ func TestHandshakeEpochResetReplacesEpoch(t *testing.T) {
 	}
 }
 
+// Researcher regression: an unauthenticated maximum epoch must not prevent
+// the server from accepting the legitimate client's next handshake.
+func TestServerEpochIdPoisoning(t *testing.T) {
+	sess, cleanup := newTestEncryptionSession(t, sequenceTlsRoleServer)
+	defer cleanup()
+
+	// poison server with max epoch_id
+	var maxEpochId Id
+	for i := range maxEpochId {
+		maxEpochId[i] = 0xff
+	}
+	sess.DeliverEncryptedControl(&protocol.EncryptedControl{
+		ControlType: protocol.EncryptedControlType_EncryptedControlIdentityProof,
+		SessionRole: sequenceTlsRoleClient.toProtobuf(),
+		EpochId:     maxEpochId.Bytes(),
+		Payload:     []byte{0x00},
+	})
+	sess.completeHandshake(sess.currentEpoch(), errors.New("timeout"))
+
+	// deliver legitimate ClientHello
+	legitEpochId := NewId()
+	sess.DeliverEncryptedControl(&protocol.EncryptedControl{
+		ControlType: protocol.EncryptedControlType_EncryptedControlHandshake,
+		SessionRole: sequenceTlsRoleClient.toProtobuf(),
+		EpochId:     legitEpochId.Bytes(),
+		Payload:     []byte{22, 3, 3, 0, 100, 1, 0, 0, 96},
+	})
+
+	// verify server adopted legitimate epoch
+	if e := sess.currentEpoch(); e == nil || sess.epochIdOf(e) != legitEpochId || isClosed(e.handshakeDone) {
+		t.Fatalf("server wedged on %s; dropped ClientHello %s", sess.epochIdOf(e), legitEpochId)
+	}
+}
+
+// Researcher regression: verifying the established epoch's certificate must
+// not mark the background rekey epoch, which has not finished its handshake.
+func TestRekeyCertVerificationBypass(t *testing.T) {
+	sess, cleanup := newTestEncryptionSession(t, sequenceTlsRoleClient)
+	defer cleanup()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+
+	// Establish initial epoch e1
+	e1 := &tlsHandshakeEpoch{
+		ctx:                  ctx1,
+		cancel:               cancel1,
+		handshakeDone:        make(chan struct{}),
+		establishmentDone:    make(chan struct{}),
+		derivedTlsCipher:     &sequenceCipher{},
+		peerIdentityVerified: true,
+	}
+	close(e1.handshakeDone)
+	close(e1.establishmentDone)
+
+	sess.stateLock.Lock()
+	sess.establishedEpoch = e1
+	sess.epoch = e1
+	sess.stateLock.Unlock()
+
+	// Trigger background rekey epoch e2
+	sess.restartHandshake()
+	e2 := sess.currentEpoch()
+	if e2 == nil || e2 == e1 {
+		t.Fatal("expected restartHandshake to start a new in-flight epoch")
+	}
+
+	// Mark cert verified while checking e1
+	verifiedBefore, _ := sess.CertVerificationState()
+	sess.markCertVerifiedForEpoch(e1)
+
+	// Promote unverified rekey epoch e2
+	sess.stateLock.Lock()
+	e2.derivedTlsCipher = &sequenceCipher{}
+	e2.peerIdentityVerified = true
+	sess.markEstablishedWithLock(e2)
+	e1Verified := e1.certVerified
+	e2Verified := e2.certVerified
+	sess.stateLock.Unlock()
+
+	// verify promoted e2 still requires cert check
+	verifiedAfter, _ := sess.CertVerificationState()
+	if !e1Verified || e2Verified || verifiedAfter {
+		t.Fatalf(
+			"rekey cert check bypassed: before=%v e1.certVerified=%v e2.certVerified=%v afterPromotion=%v",
+			verifiedBefore, e1Verified, e2Verified, verifiedAfter,
+		)
+	}
+}
+
 func TestHandshakeFailureCancelsEpochWorkers(t *testing.T) {
 	sess, cleanup := newTestEncryptionSession(t, sequenceTlsRoleClient)
 	defer cleanup()

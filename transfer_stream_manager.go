@@ -51,9 +51,37 @@ type StreamManager struct {
 	// lifetime, so the first refusal is reported at default verbosity. Later
 	// refusals stay at V(1) to keep a churning peer off the hot log path.
 	rejectedStreamLogOnce sync.Once
+	// The first StreamOpen a client with peer connections off ignores is
+	// reported once at default verbosity, the rest at V(1).
+	disabledStreamLogOnce sync.Once
 
 	rejectedStreamsLock sync.Mutex
 	rejectedStreams     map[Id]*rejectedStreamOpen
+}
+
+// Whether this client opens no p2p stream: its peer connections are off
+// (WebRtcSettings.DisablePeerConnections), as for a client whose egress is a
+// proxy. Every StreamOpen is then ignored, and the peers stay on the platform
+// transport, as they do for a stream a provider's policy refuses.
+func (self *StreamManager) peerConnectionsDisabled() bool {
+	return self.webRtcManager != nil && self.webRtcManager.settings != nil &&
+		self.webRtcManager.settings.DisablePeerConnections
+}
+
+// Reports a StreamOpen ignored because peer connections are off.
+func (self *StreamManager) logDisabledStreamOpen(streamId Id) {
+	logged := false
+	self.disabledStreamLogOnce.Do(func() {
+		logged = true
+		self.client.log.Infof(
+			"[sm]%s ignore s(%s): this client opens no peer connection, its peers stay on the platform transport\n",
+			self.client.ClientTag(),
+			streamId,
+		)
+	})
+	if !logged && self.client.log.V(1).Enabled() {
+		self.client.log.Infof("[sm]%s ignore s(%s): peer connections are off\n", self.client.ClientTag(), streamId)
+	}
 }
 
 // Close retires stream admission and requests teardown without waiting.
@@ -162,16 +190,18 @@ const maxRejectedStreamOpens = 32
 // arrive before the first contract that proves the relationship. Physically
 // observed at 295 ms.
 type rejectedStreamOpen struct {
+	authorization *streamAuthorizationRecord
 	sourceId      *Id
 	destinationId *Id
+	forwarding    bool
 	rejectTime    time.Time
 }
 
-func (self *StreamManager) retainRejectedStreamOpen(sourceId *Id, destinationId *Id, streamId Id) {
+func (self *StreamManager) retainRejectedStreamOpen(sourceId *Id, destinationId *Id, streamId Id, forwarding bool, authorization *streamAuthorizationRecord) {
 	self.rejectedStreamsLock.Lock()
 	defer self.rejectedStreamsLock.Unlock()
 
-	if _, ok := self.rejectedStreams[streamId]; ok {
+	if previous := self.rejectedStreams[streamId]; previous != nil && previous.authorization == authorization {
 		return
 	}
 	for maxRejectedStreamOpens <= len(self.rejectedStreams) {
@@ -191,8 +221,10 @@ func (self *StreamManager) retainRejectedStreamOpen(sourceId *Id, destinationId 
 		delete(self.rejectedStreams, oldestId)
 	}
 	self.rejectedStreams[streamId] = &rejectedStreamOpen{
+		authorization: authorization,
 		sourceId:      sourceId,
 		destinationId: destinationId,
+		forwarding:    forwarding,
 		rejectTime:    time.Now(),
 	}
 }
@@ -212,7 +244,7 @@ func (self *StreamManager) forgetRejectedStreamOpen(streamId Id) {
 // when the platform sent it. A stream that is still refused stays retained,
 // because a later proof may still arrive.
 func (self *StreamManager) reconsiderRejectedStreamOpens() {
-	if !self.providerStreamPolicy {
+	if !self.providerStreamPolicy || self.peerConnectionsDisabled() {
 		return
 	}
 
@@ -247,10 +279,15 @@ func (self *StreamManager) reconsiderRejectedStreamOpens() {
 			)
 		}
 		self.withStreamAuthorization(p.streamId, func() {
-			if _, err := self.streamBuffer.OpenStream(
+			if self.authorization.records[p.streamId] != p.rejected.authorization {
+				return
+			}
+			if _, err := self.streamBuffer.openAuthorizedStream(
 				p.rejected.sourceId,
 				p.rejected.destinationId,
 				p.streamId,
+				p.rejected.forwarding,
+				p.rejected.authorization,
 			); err != nil {
 				self.client.log.Infof(
 					"[sm]%s reconsider s(%s) open err = %s\n",
@@ -335,6 +372,10 @@ func (self *StreamManager) handleControlFrame(frame *protocol.Frame) error {
 		if message, err := FromFrame(frame); err == nil {
 
 			streamOpenIds := func(v *protocol.StreamOpen) (sourceId *Id, destinationId *Id, streamId Id, err error) {
+				if v == nil {
+					err = errors.New("missing stream open")
+					return
+				}
 				if v.SourceId != nil {
 					var sourceId_ Id
 					sourceId_, err = IdFromBytes(v.SourceId)
@@ -362,12 +403,18 @@ func (self *StreamManager) handleControlFrame(frame *protocol.Frame) error {
 				if err != nil {
 					return err
 				}
+				if self.peerConnectionsDisabled() {
+					// no stream, so no p2p transport and no ice of this host's;
+					// not retained, since no later proof can allow it
+					self.logDisabledStreamOpen(streamId)
+					return nil
+				}
 				return self.authorizeStreamOpen(v, func() error {
 					if !self.allowStreamOpen(sourceId, destinationId) {
 						// Retained so the first verified Network contract or peer
 						// update from this identity can reconsider it. The proof
 						// can legitimately arrive after the StreamOpen.
-						self.retainRejectedStreamOpen(sourceId, destinationId, streamId)
+						self.retainRejectedStreamOpen(sourceId, destinationId, streamId, v.GetPathHasIntermediaries(), self.authorization.records[streamId])
 						logged := false
 						self.rejectedStreamLogOnce.Do(func() {
 							logged = true
@@ -395,7 +442,7 @@ func (self *StreamManager) handleControlFrame(frame *protocol.Frame) error {
 					if self.client.log.V(1).Enabled() {
 						self.client.log.Infof("[sm]%s open s(%s) %v->%v\n", self.client.ClientTag(), streamId, sourceId, destinationId)
 					}
-					_, err := self.streamBuffer.OpenStream(sourceId, destinationId, streamId)
+					_, err := self.streamBuffer.openAuthorizedStream(sourceId, destinationId, streamId, v.GetPathHasIntermediaries(), self.authorization.records[streamId])
 					return err
 				})
 			}
@@ -427,24 +474,24 @@ func (self *StreamManager) handleControlFrame(frame *protocol.Frame) error {
 				// streams not in the list are canceled,
 				// and listed streams not yet open are opened below
 				keep := map[streamSequenceId]bool{}
+				authorizations := map[Id]bool{}
 				for _, m := range v.Streams {
 					sourceId, destinationId, streamId, err := streamOpenIds(m)
 					if err != nil {
 						continue
 					}
-					if !self.allowStreamOpen(sourceId, destinationId) || !self.streamAuthorizationActive(streamId) {
+					matches, active := self.resetStreamAuthority(streamId, m.AuthorizationGeneration)
+					if !matches {
+						continue
+					}
+					authorizations[streamId] = true
+					if !active || self.peerConnectionsDisabled() || !self.allowStreamOpen(sourceId, destinationId) {
 						continue
 					}
 					keep[newStreamSequenceId(sourceId, destinationId, streamId)] = true
 				}
 				if self.client.log.V(1).Enabled() {
 					self.client.log.Infof("[sm]%s reset streams = %d\n", self.client.ClientTag(), len(v.Streams))
-				}
-				authorizations := map[Id]bool{}
-				for _, open := range v.Streams {
-					if id, err := IdFromBytes(open.StreamId); err == nil {
-						authorizations[id] = true
-					}
 				}
 				self.retireAbsentAuthorizations(authorizations)
 				self.streamBuffer.ResetStreams(keep)
@@ -513,10 +560,12 @@ const maxLiveStreamSequences = 1024
 // worker. Generation distinguishes a superseding open or close for the same
 // stream id while an older generation is waiting for teardown.
 type streamOpenRequest struct {
+	authorization *streamAuthorizationRecord
 	sourceId      *Id
 	destinationId *Id
 	streamId      Id
 	generation    uint64
+	forwarding    bool
 }
 
 // streamLifecycleSnapshot captures one managed request or live sequence for a
@@ -555,16 +604,18 @@ type StreamBuffer struct {
 	// Lifecycle code that needs both locks takes managementStateLock before
 	// mutex. It never invokes RouteManager or another component while either
 	// state lock is held.
-	managementStateLock       sync.Mutex
-	closed                    bool
-	managedOpenRequests       map[Id]*streamOpenRequest
-	pendingOpenRequests       map[Id]*streamOpenRequest
-	openWorkers               map[Id]bool
-	openWorkerAdmission       *lifecycleAdmission
-	sequenceWorkerAdmission   *lifecycleAdmission
-	mutex                     sync.Mutex
-	streamSequences           map[streamSequenceId]*StreamSequence
-	streamSequencesByStreamId map[Id]*StreamSequence
+	managementStateLock          sync.Mutex
+	closed                       bool
+	managedOpenRequests          map[Id]*streamOpenRequest
+	pendingOpenRequests          map[Id]*streamOpenRequest
+	openWorkers                  map[Id]bool
+	openWorkerAdmission          *lifecycleAdmission
+	sequenceWorkerAdmission      *lifecycleAdmission
+	mutex                        sync.Mutex
+	streamSequences              map[streamSequenceId]*StreamSequence
+	streamSequencesByStreamId    map[Id]*StreamSequence
+	pendingForwardingEnrollments map[Id]streamForwardingEnrollment
+	pendingReciprocalEnrollments map[Id]streamForwardingEnrollment
 
 	// Tests use this hook to stall old-generation teardown before its owned
 	// join, without changing production lifecycle behavior.
@@ -671,6 +722,16 @@ func (self *StreamBuffer) ResetStreams(keep map[streamSequenceId]bool) {
 // older same-id generation to finish. One bounded worker per active stream id
 // preserves same-id order without head-of-line blocking unrelated streams.
 func (self *StreamBuffer) OpenStream(sourceId *Id, destinationId *Id, streamId Id) (bool, error) {
+	return self.openStream(sourceId, destinationId, streamId, false)
+}
+
+// Only an authorized StreamOpen can require forwarding readiness.
+func (self *StreamBuffer) openStream(sourceId *Id, destinationId *Id, streamId Id, forwarding bool) (bool, error) {
+	return self.openAuthorizedStream(sourceId, destinationId, streamId, forwarding, nil)
+}
+
+// The pending request and then the published lifecycle retain the same grant.
+func (self *StreamBuffer) openAuthorizedStream(sourceId *Id, destinationId *Id, streamId Id, forwarding bool, authorization *streamAuthorizationRecord) (bool, error) {
 	select {
 	case <-self.ctx.Done():
 		return false, errors.New("Done.")
@@ -678,9 +739,11 @@ func (self *StreamBuffer) OpenStream(sourceId *Id, destinationId *Id, streamId I
 	}
 
 	request := &streamOpenRequest{
+		authorization: authorization,
 		sourceId:      cloneOptionalId(sourceId),
 		destinationId: cloneOptionalId(destinationId),
 		streamId:      streamId,
+		forwarding:    forwarding && (sourceId == nil) != (destinationId == nil),
 	}
 
 	// Reject obvious saturation before allocating a RouteManager generation.
@@ -942,7 +1005,8 @@ func (self *StreamBuffer) prepareOpenRequest(
 	}
 	self.mutex.Lock()
 	streamSequence = self.streamSequences[streamSequenceId]
-	if streamSequence != nil && streamSequence != skipped {
+	if streamSequence != nil && streamSequence != skipped &&
+		(streamSequence.forwarding != nil) == request.forwarding && streamSequence.authorization == request.authorization {
 		self.mutex.Unlock()
 		self.managementStateLock.Unlock()
 		return streamSequence, nil, true
@@ -971,6 +1035,10 @@ func (self *StreamBuffer) prepareOpenRequest(
 		request.streamId,
 		self.streamBufferSettings,
 	)
+	streamSequence.authorization = request.authorization
+	if request.forwarding {
+		streamSequence.forwarding = &streamForwardingBinding{readiness: newP2pStreamReadiness(streamSequence.ctx)}
+	}
 	if self.configureStreamSequenceForTest != nil {
 		self.configureStreamSequenceForTest(streamSequence)
 	}
@@ -1014,6 +1082,13 @@ func (self *StreamBuffer) prepareOpenRequest(
 	}
 	self.streamSequences[streamSequenceId] = streamSequence
 	self.streamSequencesByStreamId[request.streamId] = streamSequence
+	if enrollment, ok := self.pendingForwardingEnrollments[request.streamId]; ok {
+		delete(self.pendingForwardingEnrollments, request.streamId)
+		self.bindForwardingPrimary(streamSequence, enrollment)
+	}
+	if streamSequence.forwarding == nil {
+		delete(self.pendingReciprocalEnrollments, request.streamId)
+	}
 	self.mutex.Unlock()
 	self.managementStateLock.Unlock()
 	if self.afterStreamSequencePublishForTest != nil {
@@ -1050,6 +1125,10 @@ func (self *StreamBuffer) Close() {
 	}
 	clear(self.managedOpenRequests)
 	clear(self.pendingOpenRequests)
+	self.mutex.Lock()
+	clear(self.pendingForwardingEnrollments)
+	clear(self.pendingReciprocalEnrollments)
+	self.mutex.Unlock()
 	self.managementStateLock.Unlock()
 
 	self.openWorkerAdmission.close()
@@ -1182,6 +1261,10 @@ func (self *StreamBuffer) removeStreamSequenceWithLock(streamSequence *StreamSeq
 // CloseStream orders an authoritative epoch, clears aliases, and cancels old
 // generations without joining their Run workers.
 func (self *StreamBuffer) CloseStream(streamId Id) {
+	self.mutex.Lock()
+	delete(self.pendingForwardingEnrollments, streamId)
+	delete(self.pendingReciprocalEnrollments, streamId)
+	self.mutex.Unlock()
 	closeGeneration := self.streamManager.Client().
 		RouteManager().
 		writerStreamAliasGenerationCheckpoint()
@@ -1273,6 +1356,22 @@ func (self *StreamBuffer) CloseDisconnectedPeerStreams(peerIds map[Id]bool) {
 	}
 }
 
+// Covers the complete pending-to-published handoff under the publication lock order.
+func (self *StreamBuffer) hasLeasedLifecycle(id Id) bool {
+	self.managementStateLock.Lock()
+	defer self.managementStateLock.Unlock()
+	if request := self.managedOpenRequests[id]; request != nil && request.authorization != nil {
+		return true
+	}
+	if request := self.pendingOpenRequests[id]; request != nil && request.authorization != nil {
+		return true
+	}
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	stream := self.streamSequencesByStreamId[id]
+	return stream != nil && stream.authorization != nil
+}
+
 // IsStreamOpen reports whether a sequence is currently indexed for streamId.
 func (self *StreamBuffer) IsStreamOpen(streamId Id) bool {
 	self.mutex.Lock()
@@ -1284,13 +1383,16 @@ func (self *StreamBuffer) IsStreamOpen(streamId Id) bool {
 
 // StreamSequence owns one directional P2P hop generation and its alias scope.
 type StreamSequence struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	// Immutable identity of a platform lease, nil for legacy/direct construction.
+	authorization *streamAuthorizationRecord
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
 
 	streamManager *StreamManager
 
 	streamBufferSettings *StreamBufferSettings
+	forwarding           *streamForwardingBinding
 
 	sourceId      *Id
 	destinationId *Id
@@ -1486,7 +1588,7 @@ func (self *StreamSequence) Run() {
 		var endpointTransport *P2pTransport
 
 		if self.sourceId != nil {
-			endpointTransport = newP2pTransport(
+			endpointTransport = newP2pTransportWithForwarding(
 				self.ctx,
 				self.streamManager.Client(),
 				self.streamManager.WebRtcManager(),
@@ -1497,9 +1599,10 @@ func (self *StreamSequence) Run() {
 				PeerTypeSource,
 				self.streamBufferSettings.P2pTransportSettings,
 				true,
+				self.forwarding,
 			)
 		} else if self.destinationId != nil {
-			endpointTransport = newP2pTransport(
+			endpointTransport = newP2pTransportWithForwarding(
 				self.ctx,
 				self.streamManager.Client(),
 				self.streamManager.WebRtcManager(),
@@ -1510,6 +1613,7 @@ func (self *StreamSequence) Run() {
 				PeerTypeDestination,
 				self.streamBufferSettings.P2pTransportSettings,
 				true,
+				self.forwarding,
 			)
 		} else {
 			// the stream must have one of source or destination
@@ -1614,10 +1718,7 @@ func (self *StreamSequence) Run() {
 		}
 	}
 
-	select {
-	case <-self.ctx.Done():
-		return
-	}
+	self.waitForRetirement()
 }
 
 // Cancel requests teardown without waiting for transport workers. Receive

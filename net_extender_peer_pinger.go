@@ -7,7 +7,7 @@ import (
 	"errors"
 	"maps"
 	"math"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"net/netip"
 	"slices"
 	"strings"
@@ -749,6 +749,7 @@ func (self *ExtenderPeerPinger) ping(publicKey []byte, candidates []*ExtenderCan
 		}
 		candidateProbe, err := probeExtenderCandidate(
 			self.ctx,
+			self.connectSettings,
 			self.directory,
 			candidate,
 			self.settings.ProbeCount,

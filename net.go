@@ -104,8 +104,10 @@ func DefaultConnectSettings() *ConnectSettings {
 
 		QuicVersionPolicy: QuicVersionPolicyPreferV2,
 
-		ExtenderFormatSettings:  DefaultExtenderFormatSettings(),
-		ExtenderLimitedSettings: DefaultExtenderLimitedSettings(),
+		ExtenderFormatSettings:      DefaultExtenderFormatSettings(),
+		ExtenderLimitedSettings:     DefaultExtenderLimitedSettings(),
+		ExtenderDnsRaceStagger:      1 * time.Second,
+		ExtenderDnsRaceStallTimeout: 2 * time.Second,
 
 		TlsConfig:                 tlsConfig,
 		TlsClientHelloFingerprint: TlsClientHelloFingerprintChrome,
@@ -122,7 +124,11 @@ type ConnectSettings struct {
 	// applied to a host-supplied DialContextSettings dial.
 	DialControl func(network string, address string, c syscall.RawConn) error
 
-	RequestTimeout   time.Duration
+	RequestTimeout time.Duration
+	// Bounds a connect: the tcp connect of the default dialer, and the whole of
+	// a dial through ProxySettings -- the connect to the proxy, its negotiation
+	// and its connect to the target -- so a proxy that stalls fails the dial as
+	// an unanswered connect does. <= 0 does not bound it.
 	ConnectTimeout   time.Duration
 	TlsTimeout       time.Duration
 	HandshakeTimeout time.Duration
@@ -188,6 +194,24 @@ type ConnectSettings struct {
 	// How an extender dial takes a 429 (A12, net_extender.go): the most a
 	// Retry-After is believed for. Nil takes DefaultExtenderLimitedSettings().
 	ExtenderLimitedSettings *ExtenderLimitedSettings
+	// ExtenderDnsRaceStagger is the delay between the ports one dial of an
+	// extender's dns carrier races, 53 and 4053 in the order the extender's
+	// record gives (EXTENDER.md L2, net_extender_dns_ports.go): the next port
+	// launches one stagger after the last launch, beside the attempts out,
+	// when the memory budget admits its claim. One second, as alt's whodis
+	// races take (quic_dial_race.go): a dns carried handshake and the
+	// extender's answer take about 0.2 to 1 s, so a healthy dial on the first
+	// port is done before the next port is tried. A port the budget refuses
+	// at the stagger never ends an attempt that is hearing from the extender.
+	// Non-positive launches every port the budget admits at once.
+	ExtenderDnsRaceStagger time.Duration
+	// ExtenderDnsRaceStallTimeout is how long an attempt of that race may hear
+	// nothing from the extender before it gives up its claim to a port the
+	// budget refused. Two seconds: a healthy attempt hears the extender within
+	// a round trip of its ClientHello and then every few paced responses, so
+	// only a blackholed port stays silent that long. Non-positive never ends
+	// an attempt for its silence: a refused port waits for an attempt to fail.
+	ExtenderDnsRaceStallTimeout time.Duration
 
 	// WebRtcExtenderCarrier, when set, is the dial side of the peer-to-peer
 	// webrtc extender carrier (EXTENDER.md S, net_extender_webrtc.go): it
@@ -256,20 +280,25 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 		moveOverride = nil
 	}
 
+	if self.ProxySettings != nil && isDatagramDialNetwork(network) {
+		// a socks proxy carries streams only, and a socket of this host's would
+		// send from this host, outside the proxy: a space whose egress is a
+		// proxy dials udp only through the owner's packet endpoint, or not at
+		// all (net_proxy_packet_path.go). This covers the exit nat's udp too.
+		return self.dialProxiedPacket(ctx, network, addr)
+	}
+
 	var dialContext DialContextFunction
 
-	if self.DialContextSettings != nil {
+	if self.DialContextSettings != nil && self.DialContextSettings.DialContext != nil {
 		dialContext = self.DialContextSettings.DialContext
 	} else {
+		// a DialContextSettings with only a packet endpoint leaves the stream
+		// dial to the proxy or this host
 		netDialer := self.NetDialer()
 		if self.ProxySettings != nil {
-			// the proxy resolves names on its side; there is nothing to race.
-			// A CONNECT's exchange is part of the connect, so ConnectTimeout
-			// bounds it with the dial to the proxy (net_proxy_http.go)
-			dialContext = self.ProxySettings.newDialContext(
-				netDialer,
-				self.ConnectTimeout,
-			)
+			// the proxy resolves names on its side; there is nothing to race
+			dialContext = self.proxyDialContext(netDialer)
 		} else {
 			dialContext = self.raceDialContext(netDialer)
 		}
@@ -341,6 +370,25 @@ func (self *ConnectSettings) NetDialer() *net.Dialer {
 		Resolver:        egressAwareResolver(self.Resolver),
 		Control:         self.DialControl,
 	}))
+}
+
+// The stream dial through ProxySettings over `forward`, bounded end to end by
+// ConnectTimeout: the socks negotiation and the proxy's connect to the target
+// otherwise wait as long as the caller's context does, and a caller such as
+// the exit nat dials with a context that has no deadline, so a proxy that
+// accepts and never answers would hold the dial for the life of the flow. The
+// bound ends with the dial: the connection it returns has no deadline.
+func (self *ConnectSettings) proxyDialContext(forward proxy.Dialer) DialContextFunction {
+	connectTimeout := self.ConnectTimeout
+	proxySettings := self.ProxySettings
+	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
+		if 0 < connectTimeout {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, connectTimeout)
+			defer cancel()
+		}
+		return proxySettings.NewDialContext(ctx, forward)(ctx, network, addr)
+	}
 }
 
 // A proxy every stream dial of a ConnectSettings goes through. The zero

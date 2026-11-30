@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	// "golang.org/x/net/proxy"
@@ -57,10 +58,13 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		DohSettings: DefaultDohSettings(),
 		DnsTlds:     [][]byte{[]byte(DefaultExtenderDnsTld)},
 
-		AltH3DialerPriority:     60,
-		AltWhodisDialerPriority: 130,
-		AltDialerMinimumWeight:  0.25,
-		AltQuicRaceStagger:      250 * time.Millisecond,
+		AltH3DialerPriority:       60,
+		AltWhodisDialerPriority:   130,
+		AltDialerMinimumWeight:    0.25,
+		AltH3RaceStagger:          250 * time.Millisecond,
+		AltWhodisRaceStagger:      1 * time.Second,
+		AltWhodisRaceStallTimeout: 2 * time.Second,
+		AltWhodisLateStart:        3 * time.Second,
 
 		HelloRetryTimeout: 5 * time.Second,
 		// API calls return JSON/control data rather than streamed payloads;
@@ -165,6 +169,19 @@ type ClientStrategySettings struct {
 	// it, and drops the dialers of addresses it retires. Nil disables
 	// discovery, which is what a direct or url-only strategy wants.
 	ExtenderDirectory *ExtenderDirectory
+	// ExtenderDirectoryReadOnly makes this strategy a reader of a directory
+	// that another owner fills and judges: the directory one process shares
+	// among strategies that each dial along a path of their own, such as the
+	// sn miner's slots, each through its own proxy (sdk
+	// NewNetworkSpaceWithUrlsOnExtenderHost). The strategy draws candidates
+	// from the directory and honors its holds and limits, but none of its own
+	// dial outcomes, failures, successes and limits alike, is written there,
+	// since a failure through this strategy's path says nothing about the
+	// owner's. It holds an address it failed to reach for itself instead, on
+	// the directory's hold schedule (net_extender_strategy_evidence.go). The
+	// live connections it carries still count as in use there, which is a
+	// fact of the process. False is a strategy whose directory is its own.
+	ExtenderDirectoryReadOnly bool
 	// How long a cold start waits for the network client's first feed sample
 	// before dialing without extenders (E4). The wait happens only while the
 	// directory has nothing usable and a network client is still on its first
@@ -217,13 +234,35 @@ type ClientStrategySettings struct {
 	// carry, 0.25: a path that is never chosen while direct tcp works must
 	// still be tried often enough to learn that it works when tcp stops.
 	AltDialerMinimumWeight float32
-	// The Happy Eyeballs delay between the candidate addresses of one alt
-	// quic dial (raceAltQuicDialProgressive), the platform transport's H3
-	// stagger (PlatformTransportSettings.H3FamilyRaceStagger): each next
-	// candidate launches this long after the previous one, or at once when
-	// that one fails definitively. Non-positive launches the next candidate
-	// without waiting.
-	AltQuicRaceStagger time.Duration
+	// AltH3RaceStagger is the Happy Eyeballs delay between the candidate
+	// addresses of the alt h3 dialer (raceAltQuicDial): the next candidate
+	// launches when the attempts out have neither connected nor failed within
+	// it. 250 ms, a few round trips of a QUIC handshake. A candidate the
+	// budget cannot admit at the stagger ends the attempts out. Non-positive
+	// launches every candidate the budget admits at once.
+	AltH3RaceStagger time.Duration
+	// AltWhodisRaceStagger is that delay for the alt whodis dialer, between 53
+	// and 4053 and the families, whose handshake takes about 0.4 to 1 s
+	// (quic_dial_race.go). One second, so a healthy handshake on 53 is done
+	// before 4053 is tried. A candidate the budget cannot admit at the stagger
+	// never ends an attempt that is hearing from alt. Non-positive launches
+	// every candidate the budget admits at once.
+	AltWhodisRaceStagger time.Duration
+	// AltWhodisRaceStallTimeout is how long an alt whodis attempt may hear
+	// nothing from alt before it gives up its claim to a candidate the budget
+	// refused. Two seconds: a healthy handshake hears alt within a round trip
+	// of its ClientHello and then every few paced responses. Non-positive
+	// never ends an attempt for its silence: a refused candidate waits for an
+	// attempt to fail.
+	AltWhodisRaceStallTimeout time.Duration
+	// AltWhodisLateStart is how long an api race waits for one of its other
+	// dialers to connect before it starts the alt whodis dialer beside the
+	// dialers still out (parallelEvalWithRouteHedge). Three seconds: a network
+	// where the other dialers work connects well within it, so it never dials
+	// whodis, and a network where only whodis works connects in about this
+	// and one whodis handshake. A round whose other dialers have all failed
+	// starts whodis at once. Non-positive starts it with the others.
+	AltWhodisLateStart time.Duration
 
 	DohSettings *DohSettings
 	// Refuses DoH servers other than the built-in ones, whatever path they
@@ -338,6 +377,15 @@ type ClientStrategySettings struct {
 	// environments, e.g. presenting a forwarded-for address to a local server.
 	ExtraHeaders http.Header
 
+	// EchConfigStore, when set, is the space's ECH state (net_ech.go, ECH.md):
+	// the normal and resilient dialers dial its edge names with ECH while it
+	// holds a config list and ECH does not count as blocked on the network,
+	// and never present those names in the clear then. Verified responses from
+	// its edge names update its list. Nil, the default, and a store holding no
+	// list dial exactly as without it. The store is the owner's, shared by
+	// every strategy built from these settings.
+	EchConfigStore *EchConfigStore
+
 	ConnectSettings
 }
 
@@ -396,6 +444,10 @@ type ClientStrategy struct {
 	// the country whose spoof list the outer names of the extender dialers
 	// were drawn from, "" for the global list (spoofDomainsForCountry)
 	extenderSpoofCountryCode string
+	// The outcomes of this strategy's extender dials, kept here instead of in
+	// a directory it only reads (`ExtenderDirectoryReadOnly`); nil for a
+	// strategy whose directory is its own. Set at construction.
+	extenderEvidence *clientStrategyExtenderEvidence
 
 	// the DoH settings in force: what the internal DoH cache was built from
 	// and what the extender bootstrap queries. `SetInternalDohSettings`
@@ -421,6 +473,14 @@ type ClientStrategy struct {
 	scores            *networkStrategyScores
 	currentNetworkId  string
 	networkGeneration uint64
+	// The network on which a last-resort dialer last won a race: there it
+	// starts with the other dialers, until one of them wins a race there
+	// (parallelEvalWithRouteHedge). Guarded by mutex.
+	lastResortWonNetworkId  string
+	lastResortWonNetworkSet bool
+	// Discovery readiness is fenced by explicit network IDs as well as
+	// physical path transitions, even when an old network ID is revisited.
+	findProvidersNetworkGeneration uint64
 }
 
 func NewClientStrategyWithDefaults(ctx context.Context) *ClientStrategy {
@@ -434,6 +494,8 @@ func newNormalDialTlsContext(
 	tlsConfig := newClientTlsConfig(settings.TlsConfig, nextProtos)
 	// the Chrome hello, or Go's (net_tls_hello.go)
 	tlsHandshaker := newClientTlsHandshaker(settings.TlsClientHelloFingerprint, tlsConfig)
+	// an edge name is dialed with ECH while the store plans it (net_ech.go)
+	echConfigStore := settings.EchConfigStore
 	// Every dial takes the explicit path below, including the mobile shape
 	// (no proxy, no injected dial context) that used to shortcut to a raw
 	// tls.Dialer here. That shortcut bypassed ConnectSettings.DialContext, so
@@ -448,44 +510,58 @@ func newNormalDialTlsContext(
 	// ones.
 
 	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
-		// the handshake half of the dial. It does NOT close the connection it
-		// was handed on its own error paths -- dialControlTlsWithFamilyFallback
-		// owns that connection, because it has to read the family off it before
-		// it goes away.
-		handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
-			netDialer := settings.NetDialer()
-			if netDialer.Timeout != 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, netDialer.Timeout)
-				defer cancel()
-			}
-			if !netDialer.Deadline.IsZero() {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithDeadline(ctx, netDialer.Deadline)
-				defer cancel()
-			}
+		// one dial, offering echConfigList when it is set
+		dial := func(ctx context.Context, echConfigList []byte, handshakeStarted *atomic.Bool) (net.Conn, error) {
+			// the handshake half of the dial. It does NOT close the connection
+			// it was handed on its own error paths --
+			// dialControlTlsWithFamilyFallback owns that connection, because it
+			// has to read the family off it before it goes away.
+			handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+				netDialer := settings.NetDialer()
+				if netDialer.Timeout != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, netDialer.Timeout)
+					defer cancel()
+				}
+				if !netDialer.Deadline.IsZero() {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, netDialer.Deadline)
+					defer cancel()
+				}
 
-			host, _, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
+				host, _, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
 
-			config := tlsConfig.Clone()
-			if config.ServerName == "" {
-				config.ServerName = host
+				config := tlsConfig.Clone()
+				if config.ServerName == "" {
+					config.ServerName = host
+				}
+				ownedConn, err := ownClientHttpPoolConn(ctx, conn)
+				if err != nil {
+					return nil, err
+				}
+				tlsCtx, tlsCancel := context.WithTimeout(ctx, settings.TlsTimeout)
+				defer tlsCancel()
+				if echConfigList != nil {
+					handshakeStarted.Store(true)
+					return echClientHandshake(tlsCtx, ownedConn, config, echConfigList)
+				}
+				return tlsHandshaker.handshake(tlsCtx, ownedConn, config)
 			}
-			ownedConn, err := ownClientHttpPoolConn(ctx, conn)
-			if err != nil {
-				return nil, err
-			}
-			tlsCtx, tlsCancel := context.WithTimeout(ctx, settings.TlsTimeout)
-			defer tlsCancel()
-			return tlsHandshaker.handshake(tlsCtx, ownedConn, config)
+			// DialContext preserves injected userspace networks in tests and
+			// proxy routing in production before wrapping the resulting
+			// connection in TLS.
+			return dialControlTlsWithFamilyFallback(
+				ctx, &settings.ConnectSettings, network, addr, settings.DialContext, handshake)
 		}
-		// DialContext preserves injected userspace networks in tests and proxy
-		// routing in production before wrapping the resulting connection in TLS.
-		return dialControlTlsWithFamilyFallback(
-			ctx, &settings.ConnectSettings, network, addr, settings.DialContext, handshake)
+		serverName := tlsConfig.ServerName
+		if serverName == "" {
+			// an unsplittable address fails in the handshake, as before
+			serverName, _, _ = net.SplitHostPort(addr)
+		}
+		return echConfigStore.dialTls(ctx, serverName, dial)
 	}
 }
 
@@ -537,8 +613,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				createTime:         time.Now(),
 				minimumWeight:      0.25,
 				priority:           50,
-				dialTlsContext:     newResilientDialTlsContext(&settings.ConnectSettings, true, true, false, clientWebSocketNextProtos),
-				httpDialTlsContext: newResilientDialTlsContext(&settings.ConnectSettings, true, true, false, clientHttpNextProtos),
+				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, true, false, clientWebSocketNextProtos),
+				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, true, false, clientHttpNextProtos),
 				settings:           settings,
 			}
 			// fragment
@@ -548,8 +624,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				createTime:         time.Now(),
 				minimumWeight:      0.25,
 				priority:           0,
-				dialTlsContext:     newResilientDialTlsContext(&settings.ConnectSettings, true, false, false, clientWebSocketNextProtos),
-				httpDialTlsContext: newResilientDialTlsContext(&settings.ConnectSettings, true, false, false, clientHttpNextProtos),
+				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, false, clientWebSocketNextProtos),
+				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, false, clientHttpNextProtos),
 				settings:           settings,
 			}
 			// reorder
@@ -558,8 +634,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				createTime:         time.Now(),
 				minimumWeight:      0.25,
 				priority:           50,
-				dialTlsContext:     newResilientDialTlsContext(&settings.ConnectSettings, false, true, false, clientWebSocketNextProtos),
-				httpDialTlsContext: newResilientDialTlsContext(&settings.ConnectSettings, false, true, false, clientHttpNextProtos),
+				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, false, true, false, clientWebSocketNextProtos),
+				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, false, true, false, clientHttpNextProtos),
 				settings:           settings,
 			}
 			// fragment+segment: the combined mode (tls-record AND tcp-segment
@@ -575,8 +651,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				createTime:         time.Now(),
 				minimumWeight:      0.25,
 				priority:           50,
-				dialTlsContext:     newResilientDialTlsContext(&settings.ConnectSettings, true, false, true, clientWebSocketNextProtos),
-				httpDialTlsContext: newResilientDialTlsContext(&settings.ConnectSettings, true, false, true, clientHttpNextProtos),
+				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, true, clientWebSocketNextProtos),
+				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, true, clientHttpNextProtos),
 				settings:           settings,
 			}
 
@@ -588,6 +664,11 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 	}
 	for _, extenderConfig := range settings.ExtenderConfigs {
 		if extenderConfig == nil || settings.DisableManualExtenders {
+			continue
+		}
+		// a carrier the space's egress cannot carry is never dialed
+		// (net_proxy_packet_path.go)
+		if !extenderConnectModeDialable(&settings.ConnectSettings, extenderConfig.Profile.ConnectMode) {
 			continue
 		}
 		copiedConfig := *extenderConfig
@@ -655,6 +736,9 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		dialers:             dialers,
 		extenderIpSecrets:   map[netip.Addr]string{},
 		dohSettings:         settings.DohSettings,
+	}
+	if settings.ExtenderDirectoryReadOnly && settings.ExtenderDirectory != nil {
+		clientStrategy.extenderEvidence = newClientStrategyExtenderEvidence(settings.ExtenderDirectory)
 	}
 	// the alt dialers need the strategy itself, for its resolver and its
 	// lifetime, so they join the same map after it is built and before
@@ -800,6 +884,7 @@ func (self *ClientStrategy) networkChanged() {
 		// Hosts without a stable network identifier still isolate every path
 		// transition. This generation is private and never sent to a server.
 		self.networkGeneration++
+		self.findProvidersNetworkGeneration++
 		self.currentNetworkId = deriveNetworkId("network-change", fmt.Sprint(self.networkGeneration))
 	}()
 	self.CloseIdleConnections()
@@ -852,13 +937,15 @@ func (self *ClientStrategy) SetCustomExtenders(extenderIpSecrets map[netip.Addr]
 //
 // Racing a direct h3 dial against an extender one, the way the stream dialers
 // race, would be the fuller answer and is not what this does. A strategy that
-// refuses extenders configured by hand (`DisableManualExtenders`) answers nil.
+// refuses extenders configured by hand (`DisableManualExtenders`) answers nil,
+// and a configured extender on a carrier the space's egress cannot carry is
+// passed over (net_proxy_packet_path.go).
 func (self *ClientStrategy) H3ExtenderConfig() *ExtenderConfig {
 	if self.settings.EnableNormal || self.settings.EnableResilient || self.settings.DisableManualExtenders {
 		return nil
 	}
 	for _, extenderConfig := range self.settings.ExtenderConfigs {
-		if extenderConfig != nil {
+		if extenderConfig != nil && extenderConnectModeDialable(&self.settings.ConnectSettings, extenderConfig.Profile.ConnectMode) {
 			return extenderConfig
 		}
 	}
@@ -1105,7 +1192,7 @@ func (self *ClientStrategy) NextConnectTime() (time.Time, func()) {
 	connectDelayRange := self.settings.MaxNextConnectDelay - self.settings.MinNextConnectDelay
 	connectDelay := self.settings.MinNextConnectDelay
 	if 0 < connectDelayRange {
-		connectDelay += time.Duration(mathrand.Int63n(int64(connectDelayRange)))
+		connectDelay += time.Duration(mathrand.Int64N(int64(connectDelayRange)))
 	}
 	nextConnectTime := self.nextConnectTime.Add(connectDelay)
 	if nextConnectTime.Before(now) {
@@ -1211,7 +1298,7 @@ func (self *ClientStrategy) nextReconnectTime() (connectTime time.Time, release 
 // uniform in [0, ReconnectFastPathMaxDelay); none when that is non-positive.
 func (self *ClientStrategy) reconnectFastPathJitter() time.Duration {
 	if maxDelay := self.settings.ReconnectFastPathMaxDelay; 0 < maxDelay {
-		return time.Duration(mathrand.Int63n(int64(maxDelay)))
+		return time.Duration(mathrand.Int64N(int64(maxDelay)))
 	}
 	return 0
 }
@@ -1581,6 +1668,39 @@ func preferredHttpAttemptContext(
 	}
 }
 
+// The current network's private id (net_strategy_score.go).
+func (self *ClientStrategy) networkIdSnapshot() string {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.currentNetworkId
+}
+
+// Whether a last-resort dialer last won a race on the network, so that it
+// starts there with the other dialers.
+func (self *ClientStrategy) lastResortWonOn(networkId string) bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.lastResortWonNetworkSet && self.lastResortWonNetworkId == networkId
+}
+
+// A race on the network selected the dialer: a last-resort dialer's win marks
+// the network, where it then starts with the others, and any other dialer's
+// win clears the mark.
+func (self *ClientStrategy) noteRaceWinner(networkId string, dialer *clientDialer) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if dialer.lastResort {
+		self.lastResortWonNetworkId = networkId
+		self.lastResortWonNetworkSet = true
+	} else if self.lastResortWonNetworkSet && self.lastResortWonNetworkId == networkId {
+		self.lastResortWonNetworkId = ""
+		self.lastResortWonNetworkSet = false
+	}
+}
+
+// The error of a last-resort dial whose evaluator returned no result.
+var errLastResortNoResult = errors.New("the last-resort dial returned no result")
+
 // parallelEval races the dialers of one request. `webSocketOnly` restricts it
 // to the dialers that can carry a websocket, which is what a platform dial
 // needs and an api request does not (L4).
@@ -1605,12 +1725,31 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 	eval func(context.Context, *clientDialer) *evalResult,
 	attemptContext func(context.Context, int) (context.Context, context.CancelFunc),
 	preferredHedgeDelay time.Duration,
-) *evalResult {
+) (selected *evalResult) {
 	// Ordinary ordering (GET can retain the first preferred attempt while
 	// allowing known alternatives to race after its establishment head start):
 	// 1. try all dialers that previously worked sequentially
 	// 2. try dialers that previously failed in parallel blocks
 	// 3. expand the extenders and try new extenders in parallel blocks
+	//
+	// The last-resort dialers (alt whodis, L4) take no part in that order.
+	// Their handshake is the slowest, about 0.4 to 1 s for whodis, and a
+	// faster dialer's win ended it, so alt's front waited out its idle
+	// timeout for nearly every one (2026-11-21). A last resort starts late,
+	// beside the dialers still out: once AltWhodisLateStart passes with none
+	// of the round's others connected (none has written its request), or at
+	// once when they have all failed. On a network where it last won a race
+	// it starts with them, and another dialer's win clears that. So a network
+	// whose other dialers connect within the delay never dials it, and one
+	// where only whodis works connects in about the delay and one whodis
+	// handshake, on its first request.
+	//
+	// A started last resort never ends for another dialer's win or the
+	// caller's end: it runs to its own end, the request's deadline or the
+	// strategy's close, and the call does not wait for it. When the race ends
+	// without it, an attempt still dialing that has heard nothing from alt for
+	// AltWhodisRaceStallTimeout ends then, to free its socket; one hearing
+	// alt goes on, and its result is released.
 
 	handleCtx, handleCancel := context.WithTimeout(ctx, self.settings.RequestTimeout)
 	// Every parallel attempt remains owned by this call until its eval stack
@@ -1648,6 +1787,173 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 
 	out := make(chan *evalResult)
 
+	// Whether a dialer other than the last resort has connected in this
+	// round: written its request, which takes a connection on every carrier.
+	// Traced only in a round with a last resort to start.
+	var roundConnected atomic.Bool
+	var traceConnected atomic.Bool
+	evalDialer := func(evalCtx context.Context, dialer *clientDialer) *evalResult {
+		if traceConnected.Load() {
+			// a trace of its own: WithClientTrace composes into the one it is given
+			evalCtx = httptrace.WithClientTrace(evalCtx, &httptrace.ClientTrace{
+				WroteHeaders: func() { roundConnected.Store(true) },
+			})
+		}
+		return eval(evalCtx, dialer)
+	}
+
+	// The last resort's attempts. Each is this goroutine's once its result
+	// is received, and its own goroutine's until then.
+	type lateAttempt struct {
+		ctx    context.Context
+		cancel func()
+		// what the attempt's dial has heard from alt (quic_dial_race.go)
+		clock *quicDialReceiveClock
+		// the attempt wrote its request: its dial is done
+		connected atomic.Bool
+		received  bool
+	}
+	type lateResult struct {
+		attempt *lateAttempt
+		result  *evalResult
+	}
+	lateOut := make(chan lateResult)
+	callDone := make(chan struct{})
+	lateAttempts := []*lateAttempt{}
+	latePending := 0
+	// a late result found the dialer retired (canRefreshRetiredSnapshot)
+	lateRetired := false
+	var lateWinner *lateAttempt
+	// the current round's network
+	var networkId string
+	defer func() {
+		close(callDone)
+		// an attempt still dialing that has heard nothing from alt for the
+		// stall timeout ends with the race; any other goes on
+		stallTimeout := self.settings.AltWhodisRaceStallTimeout
+		now := time.Now()
+		for _, attempt := range lateAttempts {
+			if attempt.received || attempt.connected.Load() || stallTimeout <= 0 {
+				continue
+			}
+			if !now.Before(attempt.clock.silentSince().Add(stallTimeout)) {
+				attempt.cancel()
+			}
+		}
+		if lateWinner != nil {
+			lateWinner.cancel()
+		}
+		if selected != nil && selected.err == nil && selected.dialer != nil {
+			self.noteRaceWinner(networkId, selected.dialer)
+		}
+	}()
+	startLate := func(dialers []*clientDialer) {
+		// the request's deadline, which the attempt keeps without its cancel
+		deadline, _ := handleCtx.Deadline()
+		for _, dialer := range dialers {
+			attempt := &lateAttempt{clock: newQuicDialReceiveClock(nil)}
+			attemptCtx, attemptCancel := context.WithDeadline(context.WithoutCancel(handleCtx), deadline)
+			stopStrategyClose := context.AfterFunc(self.ctx, attemptCancel)
+			attempt.cancel = func() {
+				stopStrategyClose()
+				attemptCancel()
+			}
+			attemptCtx = httptrace.WithClientTrace(attemptCtx, &httptrace.ClientTrace{
+				WroteHeaders: func() { attempt.connected.Store(true) },
+			})
+			attempt.ctx = withQuicDialReceiveClock(attemptCtx, attempt.clock)
+			lateAttempts = append(lateAttempts, attempt)
+			latePending += 1
+			go HandleError(func() {
+				result := eval(attempt.ctx, dialer)
+				if result == nil {
+					result = &evalResult{err: errLastResortNoResult}
+				}
+				result.dialer = dialer
+				select {
+				case lateOut <- lateResult{attempt: attempt, result: result}:
+				case <-callDone:
+					// the race ended without it: its result is no one's
+					result.releaseAfterUse(attempt.ctx)
+					attempt.cancel()
+				}
+			})
+		}
+	}
+	// A received last-resort result: a win to return, or a failure released.
+	handleLate := func(late lateResult) *evalResult {
+		latePending -= 1
+		late.attempt.received = true
+		lateRetired = lateRetired || late.result.err == errClientDialerRetired
+		if late.result.Selected().err == nil || late.result.terminal {
+			lateWinner = late.attempt
+			if self.log.V(2).Enabled() {
+				self.log.Infof("[net][p]select last resort: %s\n", late.result.dialer.String())
+			}
+			return late.result
+		}
+		if self.log.V(2).Enabled() {
+			self.log.Infof("[net][p]select last resort: %s = %s\n", late.result.dialer.String(), late.result.err)
+		}
+		late.result.releaseAfterUse(late.attempt.ctx)
+		late.attempt.cancel()
+		return nil
+	}
+	// the current round's last-resort dialers, and their start
+	lastResortDialers := []*clientDialer{}
+	lateStarted := false
+	var lateDue <-chan time.Time
+	startRoundLate := func() {
+		if lateStarted || len(lastResortDialers) == 0 {
+			return
+		}
+		lateStarted = true
+		lateDue = nil
+		startLate(lastResortDialers)
+	}
+	// the late start came due: unless one of the others connected
+	lateStartDue := func() {
+		lateDue = nil
+		if !roundConnected.Load() {
+			startRoundLate()
+		}
+	}
+	// Waits for the next result of a dialer other than the last resort,
+	// starting the last resort when due and receiving its results meanwhile.
+	// ended is set when the request ends, or the last resort won (won).
+	receive := func() (result *evalResult, won *evalResult, ended bool) {
+		for {
+			select {
+			case <-handleCtx.Done():
+				return nil, nil, true
+			case <-lateDue:
+				lateStartDue()
+			case late := <-lateOut:
+				if won := handleLate(late); won != nil {
+					return nil, won, true
+				}
+			case result := <-out:
+				return result, nil, false
+			}
+		}
+	}
+	// receive without waiting, for the last resort's start or results that
+	// came due while a serial attempt ran
+	pollLate := func() *evalResult {
+		for {
+			select {
+			case <-lateDue:
+				lateStartDue()
+			case late := <-lateOut:
+				if won := handleLate(late); won != nil {
+					return won
+				}
+			default:
+				return nil
+			}
+		}
+	}
+
 	runWithContext := func(evalCtx context.Context, dialer *clientDialer) {
 		success := false
 		defer func() {
@@ -1658,7 +1964,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 				}
 			}
 		}()
-		result := eval(evalCtx, dialer)
+		result := evalDialer(evalCtx, dialer)
 		if result == nil {
 			return
 		}
@@ -1693,7 +1999,32 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		// the number of runs with pending out
 		p := 0
 
+		networkId = self.networkIdSnapshot()
 		dialerWeights, limitedUntil, dialerGeneration := self.dialerWeightsSnapshot(webSocketOnly)
+		dialerCount := len(dialerWeights)
+		// the last resort starts late, or with the others where it last won
+		lastResortDialers = []*clientDialer{}
+		for dialer := range dialerWeights {
+			if dialer.lastResort {
+				lastResortDialers = append(lastResortDialers, dialer)
+				delete(dialerWeights, dialer)
+			}
+		}
+		slices.SortStableFunc(lastResortDialers, func(a *clientDialer, b *clientDialer) int {
+			return a.priority - b.priority
+		})
+		lateStarted = false
+		lateDue = nil
+		lateRetired = false
+		roundConnected.Store(false)
+		traceConnected.Store(0 < len(lastResortDialers))
+		if 0 < len(lastResortDialers) {
+			if self.settings.AltWhodisLateStart <= 0 || self.lastResortWonOn(networkId) {
+				startRoundLate()
+			} else {
+				lateDue = time.After(self.settings.AltWhodisLateStart)
+			}
+		}
 
 		if 0 < len(dialerWeights) {
 			serialDialers := []*clientDialer{}
@@ -1749,6 +2080,13 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					case <-handleCtx.Done():
 						timer.Stop()
 						return nil
+					case <-lateDue:
+						lateStartDue()
+					case late := <-lateOut:
+						if won := handleLate(late); won != nil {
+							timer.Stop()
+							return won
+						}
 					case <-writtenSignal:
 						// A valid slow response is not a stale establishment.
 						timer.Stop()
@@ -1784,12 +2122,15 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					return nil
 				default:
 				}
+				if won := pollLate(); won != nil {
+					return won
+				}
 
 				attemptCtx, attemptCancel := attemptContext(
 					handleCtx,
 					len(serialDialers)-i,
 				)
-				result := eval(attemptCtx, dialer)
+				result := evalDialer(attemptCtx, dialer)
 				if result != nil {
 					retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
 					result.dialer = dialer
@@ -1825,27 +2166,26 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 				})
 			}
 			for _, dialer := range parallelDialers[n:] {
-				select {
-				case <-handleCtx.Done():
-					return nil
-				case result := <-out:
-					if result != nil {
-						retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
-						if result.Selected().err == nil || result.terminal {
-							if self.log.V(2).Enabled() {
-								self.log.Infof("[net][p]select: %s\n", result.dialer.String())
-							}
-							return result
-						}
-						if self.log.V(2).Enabled() {
-							self.log.Infof("[net][p]select: %s = %s\n", result.dialer.String(), result.err)
-						}
-						result.releaseAfterUse(handleCtx)
-					}
-					startWorker(func() {
-						run(dialer)
-					})
+				result, won, ended := receive()
+				if ended {
+					return won
 				}
+				if result != nil {
+					retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
+					if result.Selected().err == nil || result.terminal {
+						if self.log.V(2).Enabled() {
+							self.log.Infof("[net][p]select: %s\n", result.dialer.String())
+						}
+						return result
+					}
+					if self.log.V(2).Enabled() {
+						self.log.Infof("[net][p]select: %s = %s\n", result.dialer.String(), result.err)
+					}
+					result.releaseAfterUse(handleCtx)
+				}
+				startWorker(func() {
+					run(dialer)
+				})
 			}
 		}
 
@@ -1858,44 +2198,57 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 				})
 			}
 			for _, dialer := range expandedDialers[n:] {
-				select {
-				case <-handleCtx.Done():
-					return nil
-				case result := <-out:
-					if result != nil {
-						retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
-						if result.Selected().err == nil || result.terminal {
-							if self.log.V(2).Enabled() {
-								self.log.Infof("[net][p]select: %s\n", result.dialer.String())
-							}
-							return result
-						}
-						if self.log.V(2).Enabled() {
-							self.log.Infof("[net][p]select: %s = %s\n", result.dialer.String(), result.err)
-						}
-						result.releaseAfterUse(handleCtx)
-					}
-					startWorker(func() {
-						run(dialer)
-					})
+				result, won, ended := receive()
+				if ended {
+					return won
 				}
+				if result != nil {
+					retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
+					if result.Selected().err == nil || result.terminal {
+						if self.log.V(2).Enabled() {
+							self.log.Infof("[net][p]select: %s\n", result.dialer.String())
+						}
+						return result
+					}
+					if self.log.V(2).Enabled() {
+						self.log.Infof("[net][p]select: %s = %s\n", result.dialer.String(), result.err)
+					}
+					result.releaseAfterUse(handleCtx)
+				}
+				startWorker(func() {
+					run(dialer)
+				})
 			}
 		}
 
 		for range p {
+			result, won, ended := receive()
+			if ended {
+				return won
+			}
+			if result != nil {
+				retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
+				if result.Selected().err == nil || result.terminal {
+					return result
+				}
+				result.releaseAfterUse(handleCtx)
+			}
+		}
+
+		// every other dialer of the round is done without a winner: the last
+		// resort starts now if it has not, and the round waits for it
+		startRoundLate()
+		for 0 < latePending {
 			select {
 			case <-handleCtx.Done():
 				return nil
-			case result := <-out:
-				if result != nil {
-					retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
-					if result.Selected().err == nil || result.terminal {
-						return result
-					}
-					result.releaseAfterUse(handleCtx)
+			case late := <-lateOut:
+				if won := handleLate(late); won != nil {
+					return won
 				}
 			}
 		}
+		retiredSnapshot = retiredSnapshot || lateRetired
 
 		if !retirementRefreshed && retiredSnapshot && self.canRefreshRetiredSnapshot(dialerGeneration, webSocketOnly) {
 			retirementRefreshed = true
@@ -1909,7 +2262,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			return nil
 		case <-reconnect.After():
 		}
-		if len(dialerWeights) == 0 && p == 0 && !limitedUntil.IsZero() {
+		if dialerCount == 0 && p == 0 && !limitedUntil.IsZero() {
 			// every dialer there was is a limited extender: nothing is dialed
 			// again before the first backoff passes (A12)
 			select {
@@ -1923,18 +2276,23 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 }
 
 func (self *ClientStrategy) serialEval(ctx context.Context, eval func(ctx context.Context, dialer *clientDialer) *evalResult, helloEval func(ctx context.Context, dialer *clientDialer) *evalResult) *evalResult {
-	return self.serialEvalWithAttemptContext(ctx, eval, helloEval, preferredEvalAttemptContext)
+	return self.serialEvalWithAttemptContext(ctx, eval, helloEval, preferredEvalAttemptContext, self.settings.RequestTimeout, nil)
 }
 
 // HTTP can distinguish a stalled route from a request already written;
 // other evaluators retain their complete-attempt timeout semantics.
+// `requestTimeout` bounds the whole evaluation: the strategy's RequestTimeout,
+// or the longer budget of a request's own (httpSerial). The hellos it races
+// keep the strategy's.
 func (self *ClientStrategy) serialEvalWithAttemptContext(
 	ctx context.Context,
 	eval func(context.Context, *clientDialer) *evalResult,
 	helloEval func(context.Context, *clientDialer) *evalResult,
 	attemptContext func(context.Context, int) (context.Context, context.CancelFunc),
+	requestTimeout time.Duration,
+	tryVerifiedOrigin func(context.Context) *evalResult,
 ) *evalResult {
-	handleCtx, handleCancel := context.WithTimeout(ctx, self.settings.RequestTimeout)
+	handleCtx, handleCancel := context.WithTimeout(ctx, requestTimeout)
 	// merge handleCtx with self.ctx. A registration on self.ctx rather than a
 	// goroutine parked for the call: the callback starts only if the strategy
 	// is canceled first. The bridge is function-owned; join a started callback
@@ -1954,6 +2312,12 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 		handleCancel()
 		contextWaitGroup.Wait()
 	}()
+
+	if tryVerifiedOrigin != nil {
+		if result := tryVerifiedOrigin(handleCtx); result != nil {
+			return result
+		}
+	}
 
 	// A short hello can establish this operation without becoming lasting
 	// delivery evidence for future races.
@@ -2161,6 +2525,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
+		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
@@ -2189,12 +2554,109 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 	return materializeHttpResult(result)
 }
 
+// A contract POST and its readiness probe can give their first raw TCP dial
+// the existing shorter stagger. The permit is local to one HTTP attempt.
+// Checkout disarms it before any request bytes or redirect.
+type contractControlPostKey struct{}
+
+type contractControlDialKey struct{}
+
+type contractControlDial struct {
+	address string
+	owner   context.Context
+	used    atomic.Bool
+}
+
+func (self *contractControlDial) claim(address string) bool {
+	return self != nil && self.address == address && self.used.CompareAndSwap(false, true) && self.owner.Err() == nil
+}
+
+func (self *contractControlDial) disarm() {
+	if self != nil {
+		self.used.Store(true)
+	}
+}
+
+func armContractControlDial(request *http.Request, dialer *clientDialer, client *http.Client) (*http.Request, *contractControlDial) {
+	ctx := request.Context()
+	if typed, _ := ctx.Value(contractControlPostKey{}).(bool); !typed {
+		return request, nil
+	}
+	transport, _ := client.Transport.(*http.Transport)
+	if dialer.description != "normal" || dialer.dialContext != nil || dialer.httpClientFactory != nil ||
+		transport == nil || transport.Proxy != nil || moveDialOverrideFromContext(ctx) != nil {
+		return request, nil
+	}
+	settings := &dialer.settings.ConnectSettings
+	if settings.ProxySettings != nil || settings.DialContextSettings == nil || settings.DialContextSettings.DialContext == nil {
+		return request, nil
+	}
+
+	target := request.URL
+	bearer, hasBearer := strings.CutPrefix(request.Header.Get("Authorization"), "Bearer ")
+	contractPost := request.Method == http.MethodPost && target.Path == "/connect/control"
+	contractHello := request.Method == http.MethodGet && target.Path == "/hello"
+	if (!contractPost && !contractHello) || target.Scheme != "http" ||
+		target.RawPath != "" || target.Opaque != "" ||
+		target.RawQuery != "" || target.ForceQuery || target.Fragment != "" || target.User != nil ||
+		request.Host != target.Host || !hasBearer || bearer == "" {
+		return request, nil
+	}
+	port := target.Port()
+	if port == "" {
+		port = "80"
+	}
+	address := net.JoinHostPort(target.Hostname(), port)
+	if ipPort, err := netip.ParseAddrPort(address); err != nil || ipPort.Addr().Zone() != "" {
+		return request, nil
+	}
+
+	dial := &contractControlDial{address: address, owner: ctx}
+	ctx = context.WithValue(ctx, contractControlDialKey{}, dial)
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { dial.disarm() },
+	})
+	return request.WithContext(ctx), dial
+}
+
 func (self *ClientStrategy) HttpSerial(request *http.Request, helloRequest *http.Request) (*httpResult, error) {
+	return self.httpSerial(request, helloRequest, 0)
+}
+
+// HttpSerial with a budget of the request's own, `requestTimeout`, for a
+// request the server answers only after work that can outlast the strategy's
+// bounds: an extender activation, which the operator answers once its probe of
+// the host has run (PostExtenderActivate). The budget lengthens, for this
+// request alone, each bound of the strategy that would end it first: the
+// whole request and each attempt's client timeout (RequestTimeout), and each
+// attempt's wait for the response headers once the request is written
+// (ConnectTimeout, when it bounds that wait at all). Each attempt then takes a
+// client of its own (acquireOneRequestHttpClient), since the strategy's cached
+// clients carry those bounds for every other request. The hellos it races keep
+// the strategy's bounds, and the request's context still ends it. A budget
+// that no bound would cut short, or a non-positive one, keeps the strategy's
+// cached client.
+func (self *ClientStrategy) httpSerial(
+	request *http.Request,
+	helloRequest *http.Request,
+	requestTimeout time.Duration,
+) (*httpResult, error) {
 	// in this order:
 	// 1. try all dialers that previously worked sequentially
 	// 2. retest and expand dialers using get of the hello request.
 	//    This is a basic ping to the server, which is run in parallel.
 	// 3. continue from 1 until timeout
+	serialTimeout := self.settings.RequestTimeout
+	responseHeaderTimeout := self.settings.ConnectTimeout
+	if 0 < requestTimeout {
+		serialTimeout = max(serialTimeout, requestTimeout)
+		if 0 < responseHeaderTimeout {
+			responseHeaderTimeout = max(responseHeaderTimeout, requestTimeout)
+		}
+	}
+	oneRequestClient := serialTimeout != self.settings.RequestTimeout ||
+		responseHeaderTimeout != self.settings.ConnectTimeout
+
 	if err := validateHttpRequestForAttempts(request); err != nil {
 		return nil, err
 	}
@@ -2220,23 +2682,53 @@ func (self *ClientStrategy) HttpSerial(request *http.Request, helloRequest *http
 		return result, nil
 	}
 
-	eval := func(handleCtx context.Context, dialer *clientDialer) *evalResult {
+	operation, _ := request.Context().Value(findProvidersHttpOperationKey{}).(*verifiedHttpOperation)
+	if operation == nil {
+		operation, _ = request.Context().Value(contractControlHttpOperationKey{}).(*verifiedHttpOperation)
+	}
+	if operation == nil {
+		operation, _ = request.Context().Value(authNetworkClientHttpOperationKey{}).(*verifiedHttpOperation)
+	}
+	if operation != nil && (oneRequestClient || operation.strategy != self || !operation.prepare(request)) {
+		operation = nil
+	}
+	evaluate := func(handleCtx context.Context, dialer *clientDialer, verifiedPool *clientHttpPool) *evalResult {
 		handleCtx, authProgress := traceAuthPostAttempt(handleCtx)
 		info := self.dialerInfo(dialer)
 		attemptRequest, err := cloneHttpRequestForAttempt(handleCtx, request)
 		if err != nil {
+			if verifiedPool != nil {
+				verifiedPool.release()
+			}
 			return causes.track(&evalResult{err: err})
 		}
-		httpClient, httpPool := dialer.acquireHttpClient()
+		var httpClient *http.Client
+		httpPool := verifiedPool
+		if httpPool != nil {
+			httpClient = httpPool.httpClient
+		} else if oneRequestClient {
+			httpClient, httpPool = dialer.acquireOneRequestHttpClient(serialTimeout, responseHeaderTimeout)
+		} else {
+			httpClient, httpPool = dialer.acquireHttpClient()
+		}
 		if httpClient == nil {
 			if attemptRequest.Body != nil {
 				attemptRequest.Body.Close()
 			}
 			return causes.track(&evalResult{err: errClientDialerRetired})
 		}
+		if operation != nil {
+			attemptRequest = operation.begin(attemptRequest, dialer, httpPool)
+		}
+		if verifiedPool != nil && operation.endpoint != findProvidersHttpEndpoint {
+			attemptRequest = attemptRequest.WithContext(WithHttpRedirectsDisabled(attemptRequest.Context()))
+		}
+		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
+		contractDial.disarm()
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
+		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		authProgress.responseHeaders(response, err)
 		if self.log.V(2).Enabled() {
@@ -2254,6 +2746,9 @@ func (self *ClientStrategy) HttpSerial(request *http.Request, helloRequest *http
 		result.httpPool = httpPool
 		return causes.track(result)
 	}
+	eval := func(handleCtx context.Context, dialer *clientDialer) *evalResult {
+		return evaluate(handleCtx, dialer, nil)
+	}
 	helloEval := func(handleCtx context.Context, dialer *clientDialer) *evalResult {
 		info := self.dialerInfo(dialer)
 		attemptRequest, err := cloneHttpRequestForAttempt(handleCtx, helloRequest)
@@ -2267,9 +2762,12 @@ func (self *ClientStrategy) HttpSerial(request *http.Request, helloRequest *http
 			}
 			return causes.track(&evalResult{err: errClientDialerRetired})
 		}
+		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
+		contractDial.disarm()
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
+		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
@@ -2287,10 +2785,33 @@ func (self *ClientStrategy) HttpSerial(request *http.Request, helloRequest *http
 		return causes.track(result)
 	}
 
-	result := self.serialEvalWithAttemptContext(request.Context(), eval, helloEval, preferredHttpAttemptContext)
+	var tryVerifiedOrigin func(context.Context) *evalResult
+	if operation != nil && !oneRequestClient {
+		tryVerifiedOrigin = func(handleCtx context.Context) *evalResult {
+			var pool *clientHttpPool
+			if operation.endpoint != registrationControlHttpEndpoint {
+				pool = operation.acquire(handleCtx)
+			}
+			if pool == nil && (operation.endpoint == authNetworkClientHttpEndpoint ||
+				operation.endpoint == registrationControlHttpEndpoint || operation.windowDiscovery) {
+				pool = operation.acquireSoleRoute(handleCtx)
+				if operation.windowDiscovery {
+					handleCtx = WithHttpRedirectsDisabled(handleCtx)
+				}
+			}
+			if pool == nil {
+				return nil
+			}
+			return evaluate(handleCtx, operation.dialer, pool).Selected()
+		}
+	}
+	result := self.serialEvalWithAttemptContext(request.Context(), eval, helloEval, preferredHttpAttemptContext, serialTimeout, tryVerifiedOrigin)
 	if result == nil {
 		observeAuthStrategyEnd(request.Context(), self.ctx)
 		return nil, causes.exhausted(request.Context(), self.ctx)
+	}
+	if operation != nil {
+		operation.observe(result)
 	}
 	return materializeHttpResult(result)
 }
@@ -2468,6 +2989,10 @@ func (self *ClientStrategy) collapseExtenderDialers() {
 			// working connections drain (EXTENDER-UPDATE2 §1.1 rule 5)
 			if !directory.ConnectAddressUsable(dialer.extenderConfig.Ip) {
 				dropDialers = append(dropDialers, dialer)
+			} else if self.extenderEvidence != nil && self.extenderEvidence.held(dialer.extenderConfig.Ip) {
+				// held by this strategy's own failures, where it only reads
+				// the directory
+				dropDialers = append(dropDialers, dialer)
 			}
 		}
 	}
@@ -2594,6 +3119,11 @@ func (self *ClientStrategy) expandExtenderDialers() (expandedDialers []*clientDi
 			)
 		}
 	} else if directory := self.settings.ExtenderDirectory; directory != nil {
+		// where the directory is only read, the addresses this strategy holds
+		// itself are no candidates either
+		if self.extenderEvidence != nil {
+			visitedExtenderIps = append(visitedExtenderIps, self.extenderEvidence.heldIps()...)
+		}
 		// the connection draw of each family the host has (E2), under the
 		// directory's gated preference (EXTENDER-UPDATE2 §1.1); with
 		// DisableManualExtenders never a manual address no signed record
@@ -2627,6 +3157,9 @@ func (self *ClientStrategy) expandExtenderDialers() (expandedDialers []*clientDi
 			}
 		}
 	}
+	// a carrier the space's egress cannot carry is never dialed, so it never
+	// counts against its extender (net_proxy_packet_path.go)
+	extenderConfigs = dialableExtenderConfigs(&self.settings.ConnectSettings, extenderConfigs)
 
 	func() {
 		self.mutex.Lock()
@@ -2652,6 +3185,13 @@ func (self *ClientStrategy) expandExtenderDialers() (expandedDialers []*clientDi
 			if maxNewDialerCount <= len(expandedDialers) {
 				break
 			}
+			if self.extenderEvidence != nil && extenderConfig.Profile.ConnectMode == ExtenderConnectModeWebRtc &&
+				self.settings.ConnectSettings.WebRtcExtenderCarrier == nil {
+				// a strategy that only reads the directory has no carrier to
+				// dial it with: the carrier and its signaling belong to the
+				// owner that opened the directory's webrtc gate (S8)
+				continue
+			}
 			ipProfile := extenderIpProfile{
 				ip:      extenderConfig.Ip,
 				profile: extenderConfig.Profile,
@@ -2660,7 +3200,7 @@ func (self *ClientStrategy) expandExtenderDialers() (expandedDialers []*clientDi
 				continue
 			}
 			visitedExtenderIpProfiles[ipProfile] = true
-			dialer := newExtenderClientDialer(self.settings, extenderConfig)
+			dialer := newExtenderClientDialer(self.settings, extenderConfig, self.extenderEvidence)
 			expandedDialers = append(expandedDialers, dialer)
 			self.dialers[dialer] = true
 		}
@@ -2727,12 +3267,12 @@ func (self *ClientStrategy) expandPinnedExtenderDialers() (expandedDialers []*cl
 	if candidate == nil || !candidate.LimitedUntil.IsZero() {
 		return []*clientDialer{}
 	}
-	extenderConfigs := extenderConfigsForCandidate(
+	extenderConfigs := dialableExtenderConfigs(&self.settings.ConnectSettings, extenderConfigsForCandidate(
 		candidate,
 		secret,
 		spoofDomains,
 		directoryBorrowCountryCode(self.settings.ExtenderDirectory),
-	)
+	))
 
 	func() {
 		self.mutex.Lock()
@@ -2742,7 +3282,7 @@ func (self *ClientStrategy) expandPinnedExtenderDialers() (expandedDialers []*cl
 			return
 		}
 		for _, extenderConfig := range extenderConfigs {
-			dialer := newExtenderClientDialer(self.settings, extenderConfig)
+			dialer := newExtenderClientDialer(self.settings, extenderConfig, self.extenderEvidence)
 			expandedDialers = append(expandedDialers, dialer)
 			self.dialers[dialer] = true
 		}
@@ -2780,7 +3320,7 @@ func customExtenderCandidate(ip netip.Addr) *ExtenderCandidate {
 }
 
 // One dialer for one extender config, as discovery expands it (E2).
-func newExtenderClientDialer(settings *ClientStrategySettings, extenderConfig *ExtenderConfig) *clientDialer {
+func newExtenderClientDialer(settings *ClientStrategySettings, extenderConfig *ExtenderConfig, extenderEvidence *clientStrategyExtenderEvidence) *clientDialer {
 	return &clientDialer{
 		description:        fmt.Sprintf("extender %s", extenderConfig.Profile.ConnectMode),
 		createTime:         time.Now(),
@@ -2789,6 +3329,7 @@ func newExtenderClientDialer(settings *ClientStrategySettings, extenderConfig *E
 		dialTlsContext:     newExtenderDialTlsContext(&settings.ConnectSettings, extenderConfig, clientWebSocketNextProtos),
 		httpDialTlsContext: newExtenderDialTlsContext(&settings.ConnectSettings, extenderConfig, clientHttpNextProtos),
 		extenderConfig:     extenderConfig,
+		extenderEvidence:   extenderEvidence,
 		settings:           settings,
 	}
 }
@@ -2801,13 +3342,18 @@ type extenderIpProfile struct {
 }
 
 // The dialer priority of a carrier (E2). tcp is tried before quic before dns,
-// which is the order of how ordinary the traffic looks.
+// which is the order of how ordinary the traffic looks. webrtc comes last
+// (EXTENDER.md S3, S8): it is a second path that needs this client's own
+// exchange connection to signal through, the order orderedExtenderCarriers
+// gives the feed and the probes.
 func extenderDialerPriority(connectMode ExtenderConnectMode) int {
 	switch connectMode {
 	case ExtenderConnectModeQuic:
 		return 110
 	case ExtenderConnectModeDns:
 		return 120
+	case ExtenderConnectModeWebRtc:
+		return 130
 	default:
 		return 100
 	}
@@ -2822,7 +3368,9 @@ func extenderDialerPriority(connectMode ExtenderConnectMode) int {
 // (directorySpoofDomains). The tcp config also carries the record's camouflage
 // key and the client's borrow country (borrowCountryCode, the directory's
 // SpoofCountryCode), so its dial fronts the camouflaged attempt with the name
-// the extender covers (EXTENDER-UPDATE2 §3.1, §3.2).
+// the extender covers (EXTENDER-UPDATE2 §3.1, §3.2). The webrtc config is no
+// ip:port dial: the carrier signals to the record's rendezvous id, and there is
+// no outer tls to front, so it carries no outer name (EXTENDER.md S1, S8).
 func extenderConfigsForCandidate(
 	candidate *ExtenderCandidate,
 	secret string,
@@ -2831,8 +3379,8 @@ func extenderConfigsForCandidate(
 ) []*ExtenderConfig {
 	extenderConfigs := []*ExtenderConfig{}
 	appendConfig := func(profile ExtenderProfile, dnsPorts []int) {
-		if 0 < len(spoofDomains) {
-			profile.ServerName = spoofDomains[mathrand.Intn(len(spoofDomains))]
+		if 0 < len(spoofDomains) && profile.ConnectMode != ExtenderConnectModeWebRtc {
+			profile.ServerName = spoofDomains[mathrand.IntN(len(spoofDomains))]
 		}
 		if profile.Port <= 0 {
 			return
@@ -2869,11 +3417,18 @@ func extenderConfigsForCandidate(
 				profile.Port = dnsPorts[0]
 			}
 			appendConfig(profile, dnsPorts)
+		case ExtenderConnectModeWebRtc:
+			// the port is the tcp carrier's default only so the request
+			// authority is well formed, as the operator's webrtc probe sets it:
+			// nothing dials it, and a record's tcp port says nothing about
+			// this carrier (webRtcProbeExtenderConfig)
+			profile.Port = ExtenderTcpPort
+			appendConfig(profile, nil)
 		default:
 			profile.Port = candidate.TcpPort
 			// fragment and reorder apply to tcp only
-			profile.Fragment = mathrand.Intn(2) != 0
-			profile.Reorder = mathrand.Intn(2) != 0
+			profile.Fragment = mathrand.IntN(2) != 0
+			profile.Reorder = mathrand.IntN(2) != 0
 			appendConfig(profile, nil)
 		}
 	}
@@ -2936,6 +3491,11 @@ type clientDialer struct {
 	minimumWeight float32
 	// 0 is max
 	priority int
+	// A dialer a race starts late, beside the others still out, and never
+	// ends for their win: alt whodis (L4), the slowest path, whose handshake a
+	// faster dialer's win would end (parallelEvalWithRouteHedge). Constant
+	// after construction.
+	lastResort bool
 
 	// WebSocket upgrades require HTTP/1.1, while ordinary API requests can
 	// negotiate HTTP/2. Keep protocol-specific TLS dialers so enabling h2 for
@@ -2956,6 +3516,10 @@ type clientDialer struct {
 	httpClientFactory func() *http.Client
 
 	extenderConfig *ExtenderConfig
+	// where an extender dialer of a strategy that only reads its directory
+	// keeps its outcomes (`ExtenderDirectoryReadOnly`), nil when they go to
+	// the directory. Never changed after construction.
+	extenderEvidence *clientStrategyExtenderEvidence
 	// the server of a VLESS dialer, nil for every other dialer. Never changed
 	// after construction.
 	vlessConfig *VlessConfig
@@ -3046,82 +3610,132 @@ func (self *clientDialer) httpClientWithLock() *http.Client {
 	if self.httpClient == nil {
 		if self.httpClientFactory != nil {
 			self.httpClient = self.httpClientFactory()
-			self.httpPool.httpClient = self.httpClient
-			return self.httpClient
-		}
-		dialTlsContext := self.httpDialTlsContext
-		if dialTlsContext == nil {
-			dialTlsContext = self.dialTlsContext
-		}
-		// control-dial evidence: while an egress interface is forced (the
-		// windows service/app providing a tunnel), each api dial logs its
-		// local bind address so tester logs prove the escape path. See
-		// egress_dial.go; a no-op everywhere else.
-		dialTlsContext = wrapControlDial("api", self.settings.ConnectSettings.Log, true, dialTlsContext)
-		transport := &http.Transport{
-			DialTLSContext:        self.httpPool.dialContext(dialTlsContext, true),
-			IdleConnTimeout:       self.settings.ConnectSettings.IdleConnTimeout,
-			TLSHandshakeTimeout:   self.settings.ConnectSettings.TlsTimeout,
-			ResponseHeaderTimeout: self.settings.ConnectTimeout,
-			ExpectContinueTimeout: self.settings.ConnectTimeout,
-			DisableKeepAlives:     false,
-			ReadBufferSize:        self.settings.HttpReadBufferSize,
-			WriteBufferSize:       self.settings.HttpWriteBufferSize,
-			// A custom DialTLSContext disables net/http's automatic HTTP/2
-			// attempt unless this is set. ConnectControl and peer-key requests
-			// arrive in parallel while a provider window forms; keeping the
-			// implicit HTTP/1.1 fallback opened one TLS connection per request,
-			// repeatedly paying the pinned P-384 certificate-chain verification
-			// and creating visible CPU/pause bursts on mobile. HTTP/2
-			// multiplexes those requests over the established connection.
-			ForceAttemptHTTP2: true,
-		}
-		// A control-plane connection that went dark AFTER connecting is
-		// invisible to any dial-time policy: http/2 multiplexes every later
-		// request onto it and each one hangs to the request timeout, for as
-		// long as the idle pool holds it. Go performs NO health check when
-		// SendPingTimeout is zero (net/http.HTTP2Config: "If zero, no health
-		// check is performed"), which is what leaves that connection in the
-		// pool. The ping is what turns a silent pool poisoning into an
-		// eviction.
-		//
-		// Built unconditionally. The memory-budget fields below are set only
-		// when an embedder asked for them -- that guard is about the mobile
-		// heap -- but it used to gate the whole config, so a desktop build had
-		// no HTTP2Config at all and therefore no health check either.
-		transport.HTTP2 = nativeHttp2Config(&self.settings.ConnectSettings)
-		transport.HTTP2.SendPingTimeout = self.settings.Http2SendPingTimeout
-		transport.HTTP2.PingTimeout = self.settings.Http2PingTimeout
-		if 0 < self.settings.Http2MaxDecoderHeaderTableSize ||
-			0 < self.settings.Http2MaxEncoderHeaderTableSize ||
-			0 < self.settings.Http2MaxReceiveBufferPerConnection ||
-			0 < self.settings.Http2MaxReceiveBufferPerStream {
-			transport.HTTP2.MaxDecoderHeaderTableSize = self.settings.Http2MaxDecoderHeaderTableSize
-			transport.HTTP2.MaxEncoderHeaderTableSize = self.settings.Http2MaxEncoderHeaderTableSize
-			transport.HTTP2.MaxReceiveBufferPerConnection = self.settings.Http2MaxReceiveBufferPerConnection
-			transport.HTTP2.MaxReceiveBufferPerStream = self.settings.Http2MaxReceiveBufferPerStream
-		}
-		// Plain http:// has no tls dialer through which to reach ConnectSettings.
-		// Always install its DialContext seam so an explicit caller dial remains
-		// authoritative and, without one, the configured resolver, family policy,
-		// proxy, and address race still apply. https:// uses the dialTlsContext
-		// chain above, which reaches the same ConnectSettings.DialContext boundary.
-		//
-		// A dialer with its own plain dial -- an extender -- uses that instead.
-		// The shared settings dial goes straight to the destination, which for
-		// an extender dialer is the one thing it must not do.
-		if self.dialContext != nil {
-			transport.DialContext = self.httpPool.dialContext(self.dialContext, false)
 		} else {
-			transport.DialContext = self.httpPool.dialContext(self.settings.ConnectSettings.DialContext, false)
-		}
-		self.httpClient = &http.Client{
-			Transport: transport,
-			Timeout:   self.settings.RequestTimeout,
+			self.httpClient = self.newHttpClientWithLock(
+				self.httpPool,
+				self.settings.RequestTimeout,
+				self.settings.ConnectTimeout,
+			)
 		}
 		self.httpPool.httpClient = self.httpClient
 	}
 	return self.httpClient
+}
+
+// Lends a client of its own for one request whose bounds are longer than the
+// strategy's (ClientStrategy.httpSerial): `requestTimeout` bounds the request
+// and `responseHeaderTimeout` its wait for the response headers once it is
+// written, over the same dials as the cached client. The cached client's
+// transport holds those bounds for every request it carries, so it cannot
+// lengthen them for one. The client is a one-request owner: the release of the
+// result that acquired it drains it, which closes every socket it dialed. A
+// dialer with a client factory (the alt dialers) builds the client there, with
+// the longer timeout; its round tripper has no response-header wait to
+// lengthen. Nil after terminal retirement, as acquireHttpClient.
+func (self *clientDialer) acquireOneRequestHttpClient(
+	requestTimeout time.Duration,
+	responseHeaderTimeout time.Duration,
+) (*http.Client, *clientHttpPool) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.retired {
+		return nil, nil
+	}
+	httpPool := newClientHttpPool()
+	if self.httpClientFactory != nil {
+		httpPool.httpClient = self.httpClientFactory()
+		httpPool.httpClient.Timeout = requestTimeout
+	} else {
+		httpPool.httpClient = self.newHttpClientWithLock(httpPool, requestTimeout, responseHeaderTimeout)
+	}
+	httpPool.acquire()
+	// terminal at once, so the one release drains it
+	httpPool.retire()
+	return httpPool.httpClient, httpPool
+}
+
+// A new api client over this dialer's dials, owned by `httpPool`, where every
+// socket it dials is registered. `requestTimeout` bounds each request, and
+// `responseHeaderTimeout` each request's wait for its response headers once it
+// is written.
+func (self *clientDialer) newHttpClientWithLock(
+	httpPool *clientHttpPool,
+	requestTimeout time.Duration,
+	responseHeaderTimeout time.Duration,
+) *http.Client {
+	dialTlsContext := self.httpDialTlsContext
+	if dialTlsContext == nil {
+		dialTlsContext = self.dialTlsContext
+	}
+	// control-dial evidence: while an egress interface is forced (the
+	// windows service/app providing a tunnel), each api dial logs its
+	// local bind address so tester logs prove the escape path. See
+	// egress_dial.go; a no-op everywhere else.
+	dialTlsContext = wrapControlDial("api", self.settings.ConnectSettings.Log, true, dialTlsContext)
+	transport := &http.Transport{
+		DialTLSContext:        httpPool.dialContext(dialTlsContext, true),
+		IdleConnTimeout:       self.settings.ConnectSettings.IdleConnTimeout,
+		TLSHandshakeTimeout:   self.settings.ConnectSettings.TlsTimeout,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		ExpectContinueTimeout: self.settings.ConnectTimeout,
+		// Reuse a small burst of idle HTTP/1 control connections so
+		// successive bursts need fewer handshakes on a busy access link.
+		MaxIdleConnsPerHost: 4,
+		DisableKeepAlives:   false,
+		ReadBufferSize:      self.settings.HttpReadBufferSize,
+		WriteBufferSize:     self.settings.HttpWriteBufferSize,
+		// A custom DialTLSContext disables net/http's automatic HTTP/2
+		// attempt unless this is set. ConnectControl and peer-key requests
+		// arrive in parallel while a provider window forms; keeping the
+		// implicit HTTP/1.1 fallback opened one TLS connection per request,
+		// repeatedly paying the pinned P-384 certificate-chain verification
+		// and creating visible CPU/pause bursts on mobile. HTTP/2
+		// multiplexes those requests over the established connection.
+		ForceAttemptHTTP2: true,
+	}
+	// A control-plane connection that went dark AFTER connecting is
+	// invisible to any dial-time policy: http/2 multiplexes every later
+	// request onto it and each one hangs to the request timeout, for as
+	// long as the idle pool holds it. Go performs NO health check when
+	// SendPingTimeout is zero (net/http.HTTP2Config: "If zero, no health
+	// check is performed"), which is what leaves that connection in the
+	// pool. The ping is what turns a silent pool poisoning into an
+	// eviction.
+	//
+	// Built unconditionally. The memory-budget fields below are set only
+	// when an embedder asked for them -- that guard is about the mobile
+	// heap -- but it used to gate the whole config, so a desktop build had
+	// no HTTP2Config at all and therefore no health check either.
+	transport.HTTP2 = nativeHttp2Config(&self.settings.ConnectSettings)
+	transport.HTTP2.SendPingTimeout = self.settings.Http2SendPingTimeout
+	transport.HTTP2.PingTimeout = self.settings.Http2PingTimeout
+	if 0 < self.settings.Http2MaxDecoderHeaderTableSize ||
+		0 < self.settings.Http2MaxEncoderHeaderTableSize ||
+		0 < self.settings.Http2MaxReceiveBufferPerConnection ||
+		0 < self.settings.Http2MaxReceiveBufferPerStream {
+		transport.HTTP2.MaxDecoderHeaderTableSize = self.settings.Http2MaxDecoderHeaderTableSize
+		transport.HTTP2.MaxEncoderHeaderTableSize = self.settings.Http2MaxEncoderHeaderTableSize
+		transport.HTTP2.MaxReceiveBufferPerConnection = self.settings.Http2MaxReceiveBufferPerConnection
+		transport.HTTP2.MaxReceiveBufferPerStream = self.settings.Http2MaxReceiveBufferPerStream
+	}
+	// Plain http:// has no tls dialer through which to reach ConnectSettings.
+	// Always install its DialContext seam so an explicit caller dial remains
+	// authoritative and, without one, the configured resolver, family policy,
+	// proxy, and address race still apply. https:// uses the dialTlsContext
+	// chain above, which reaches the same ConnectSettings.DialContext boundary.
+	//
+	// A dialer with its own plain dial -- an extender -- uses that instead.
+	// The shared settings dial goes straight to the destination, which for
+	// an extender dialer is the one thing it must not do.
+	if self.dialContext != nil {
+		transport.DialContext = httpPool.dialContext(self.dialContext, false)
+	} else {
+		transport.DialContext = httpPool.dialContext(self.settings.ConnectSettings.DialContext, false)
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   requestTimeout,
+	}
 }
 
 func (self *clientDialer) WsDialer(settings *ClientStrategySettings) *websocket.Dialer {
@@ -3255,6 +3869,15 @@ func (self *clientDialer) Update(handleCtx context.Context, err error) {
 	if !recorded || self.extenderConfig == nil || self.settings == nil {
 		return
 	}
+	if self.extenderEvidence != nil {
+		// a directory this strategy only reads hears nothing of its dials
+		if err == nil {
+			self.extenderEvidence.recordSuccess(self.extenderConfig.Ip)
+		} else {
+			self.extenderEvidence.recordFailure(self.extenderConfig.Ip, self.extenderConfig.Profile.ConnectMode)
+		}
+		return
+	}
 	directory := self.settings.ExtenderDirectory
 	if directory == nil {
 		return
@@ -3274,7 +3897,9 @@ func (self *clientDialer) limit(retryAfter time.Duration) {
 	directorySettings := DefaultExtenderDirectorySettings()
 	if self.settings != nil && self.settings.ExtenderDirectory != nil {
 		directory := self.settings.ExtenderDirectory
-		if !directory.RecordLimited(self.extenderConfig.Ip, retryAfter).IsZero() {
+		// a directory this strategy only reads keeps no limit of its: the
+		// extender limited this strategy's path, which the dialer keeps
+		if self.extenderEvidence == nil && !directory.RecordLimited(self.extenderConfig.Ip, retryAfter).IsZero() {
 			return
 		}
 		directorySettings = directory.settings
@@ -3451,11 +4076,13 @@ func HttpPostWithStrategyRaw(
 	requestBodyBytes []byte,
 	byJwt string,
 ) ([]byte, error) {
-	return httpPostWithStrategyRaw(ctx, clientStrategy, requestUrl, requestBodyBytes, byJwt, false)
+	return httpPostWithStrategyRaw(ctx, clientStrategy, requestUrl, requestBodyBytes, byJwt, false, 0)
 }
 
 // Only the private control-call boundary enables this self-reported marker.
 // Hello discovery and shared strategy headers remain untouched.
+// `requestTimeout` is the post's own budget where it outlasts the strategy's
+// bounds (ClientStrategy.httpSerial), and 0 keeps the strategy's.
 func httpPostWithStrategyRaw(
 	ctx context.Context,
 	clientStrategy *ClientStrategy,
@@ -3463,6 +4090,7 @@ func httpPostWithStrategyRaw(
 	requestBodyBytes []byte,
 	byJwt string,
 	probeControl bool,
+	requestTimeout time.Duration,
 ) ([]byte, error) {
 	request, err := http.NewRequestWithContext(
 		ctx,
@@ -3490,7 +4118,7 @@ func httpPostWithStrategyRaw(
 		return nil, err
 	}
 
-	r, err := clientStrategy.HttpSerial(request, helloRequest)
+	r, err := clientStrategy.httpSerial(request, helloRequest, requestTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -3511,9 +4139,10 @@ func httpPostWithStrategyRaw(
 // HttpStatusError carries a non-200 response so callers can act on the STATUS rather
 // than string-matching an error message.
 //
-// This matters for 402: when a network is over its plan, the server answers 402 and
-// the body carries x402 payment terms. An agent needs to see the status and the body
-// to sign a payment and retry -- an opaque error string is unusable for that.
+// This matters for 402: when a network is over its plan and the caller asked for
+// x402 terms (`X-UR-X402: 1`), the server answers 402 and the body carries x402
+// payment terms. An agent needs to see the status and the body to sign a payment and
+// retry -- an opaque error string is unusable for that.
 //
 // Error() renders exactly as the untyped error it replaces, so existing callers that
 // only log or string-match are unaffected.
@@ -3647,7 +4276,7 @@ func HttpGetWithStrategyRaw(
 			// jittered pause before the retry
 			retryTimeout := settings.GetRetryMinTimeout
 			if settings.GetRetryMinTimeout < settings.GetRetryMaxTimeout {
-				retryTimeout += time.Duration(mathrand.Int63n(int64(settings.GetRetryMaxTimeout - settings.GetRetryMinTimeout)))
+				retryTimeout += time.Duration(mathrand.Int64N(int64(settings.GetRetryMaxTimeout - settings.GetRetryMinTimeout)))
 			}
 			select {
 			case <-ctx.Done():

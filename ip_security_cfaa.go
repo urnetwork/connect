@@ -55,15 +55,17 @@ type CfaaSecurityPolicySettings struct {
 	AllowTelegramCalls bool
 
 	// Drops a public-rule egress to 100.64.0.0/10 (RFC 6598) with
-	// `SecurityPolicyReasonSharedAddressSpace`, ahead of the static rules and
-	// DPI, so a public exit cannot carry overlay traffic. It is a Drop and never
-	// an Incident, so nobody is reported for reaching a carrier's address.
-	// Network sources keep their bypass.
+	// `SecurityPolicyReasonSharedAddressSpace`, ahead of the public-unicast
+	// rule, the static rules and DPI. The public-unicast rule refuses the range
+	// as not public, an Incident that reports the source for abuse; this refuses
+	// it as a Drop instead, so nobody is reported for reaching a carrier's or an
+	// overlay's address. Network sources keep their bypass.
 	//
-	// False, the default, changes no verdict: the reason is only counted, so a
-	// release can measure what the drop would refuse before one turns it on.
-	// Unlike the rules above it applies whatever `Enabled` says, as the
-	// public-unicast rule beside it does.
+	// False, the default, changes no verdict: the packet is the not-public
+	// Incident, and the reason is counted beside it, so a release can measure
+	// what the drop would decide before one turns it on. Unlike the rules above
+	// it applies whatever `Enabled` says, as the public-unicast rule beside it
+	// does.
 	//
 	// Omitted from JSON while false, so a default policy's SecurityPolicyHash and
 	// rules pin are unchanged, and turning it on changes the hash. Making true

@@ -68,6 +68,9 @@ type sendWindowHarness struct {
 	// decides whether a window's permission can become occupancy at all
 	// (THROUGHPUTFIX §37.15), so a cell that reads a queue records it.
 	wireFrameCapacity int
+	// Nil on the ordinary drop/recovery workload; only the explicit modeled
+	// lossless carrier waits for the receiver's local handoff release.
+	wireCredit *sendWindowWireCredit
 }
 
 // Sets and advertises the receiver's full hold capacity, independent of its
@@ -149,9 +152,14 @@ func newPacedSendWindowHarnessWithClient(
 	carrierFrameCapacity int,
 	configure func(*SendBufferSettings),
 	configureClient func(*ClientSettings),
+	losslessCredit ...*sendWindowWireCredit,
 ) *sendWindowHarness {
 	t.Helper()
-	newSettings := func() *ClientSettings {
+	var credit *sendWindowWireCredit
+	if len(losslessCredit) != 0 {
+		credit = losslessCredit[0]
+	}
+	newSettings := func(receiver bool) *ClientSettings {
 		settings := DefaultClientSettings()
 		settings.EncryptionSettings.Mode = EncryptionModeOff
 		settings.SendBufferSettings.AckTimeout = 60 * time.Second
@@ -165,12 +173,25 @@ func newPacedSendWindowHarnessWithClient(
 		if configureClient != nil {
 			configureClient(settings)
 		}
+		if receiver && credit != nil {
+			previous := settings.ReceiveBufferSettings.receiveOwnerStageForTest
+			settings.ReceiveBufferSettings.receiveOwnerStageForTest = func(sequence *ReceiveSequence, owner *decodedPackOwner, stage string) {
+				if previous != nil {
+					previous(sequence, owner, stage)
+				}
+				credit.observe(sequence, owner, stage)
+			}
+		}
 		return settings
 	}
 	senderId := NewId()
 	receiverId := NewId()
-	sender := NewClient(ctx, senderId, NewNoContractClientOob(), newSettings())
-	receiver := NewClient(ctx, receiverId, NewNoContractClientOob(), newSettings())
+	sender := NewClient(ctx, senderId, NewNoContractClientOob(), newSettings(false))
+	receiver := NewClient(ctx, receiverId, NewNoContractClientOob(), newSettings(true))
+	if credit != nil {
+		credit.receiver = receiver
+		credit.path = TransferPath{SourceId: senderId, DestinationId: receiverId}
+	}
 	sender.ContractManager().AddNoContractPeer(receiverId)
 	receiver.ContractManager().AddNoContractPeer(senderId)
 
@@ -178,9 +199,9 @@ func newPacedSendWindowHarnessWithClient(
 	senderIn := make(Route, deepCarrierFrameCapacity)
 	receiverIn := make(Route, deepCarrierFrameCapacity)
 	receiverOut := make(Route, deepCarrierFrameCapacity)
-	// These lossless links retain complete frames under receive backpressure.
-	// Leave the carrier family unspecified so this fixture does not enable
-	// transport-specific pacing, but identify each reliable physical lane.
+	// Reliable lane metadata does not make shared Client admission wait.
+	// Default traffic may drop/recover there; an explicit local wire credit
+	// below supplies the separate lossless modeled-carrier precondition.
 	carrier := TransferCarrierProperties{ReceiveReliability: CarrierReliabilityReliable}
 	sender.RouteManager().UpdateTransport(NewSendGatewayTransport(), []Route{senderOut})
 	sender.RouteManager().UpdateTransportWithProperties(NewReceiveGatewayTransport(), []Route{senderIn}, carrier)
@@ -241,10 +262,18 @@ func newPacedSendWindowHarnessWithClient(
 			link.run(ctx, from, to)
 		}()
 	}
+	dataDestination := receiverIn
+	if credit != nil {
+		// No added propagation, serialization or buffered queue. This one
+		// carrier stage owns at most one pending physical Pack identity.
+		dataDestination = make(Route)
+		pumpsDone = append(pumpsDone, credit.done)
+		go credit.run(ctx, dataDestination, receiverIn)
+	}
 	if 0 < bytesPerSecond {
-		ratePump(senderOut, receiverIn)
+		ratePump(senderOut, dataDestination)
 	} else {
-		pump(senderOut, receiverIn, 0)
+		pump(senderOut, dataDestination, 0)
 	}
 	pump(receiverOut, senderIn, ackDelay)
 	t.Cleanup(func() {
@@ -277,6 +306,7 @@ func newPacedSendWindowHarnessWithClient(
 		receiverId:        receiverId,
 		bytesPerSecond:    rate,
 		wireFrameCapacity: cap(senderOut),
+		wireCredit:        credit,
 	}
 }
 
@@ -727,70 +757,99 @@ func TestReceiveAdvertisementStopsTheLossRetransmitStorm(t *testing.T) {
 func TestWindowRetainedCandidateUsesMeasuredRoundTrip(t *testing.T) {
 	assertMessagePoolOwnership(t)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	const propagation = 25 * time.Millisecond
-	const ceiling = ByteCount(16 * 1024 * 1024)
-	harness := newSendWindowHarness(t, ctx, propagation, func(settings *SendBufferSettings) {
-		settings.DeliverySizedWindowScale = 2
-		settings.DeliverySizedWindowCeilingByteCount = ceiling
-		settings.ResendQueueBudget = NewTransferMemoryBudget(ceiling)
-		// the target clamp is a separate mechanism with its own rows, and it
-		// ships on; this row measures the rule, so the clamp is held out
-		settings.TargetGoodputByteRate = 0
+	synctest.Test(t, func(t *testing.T) {
+		const propagation = 25 * time.Millisecond
+		const offerDuration = 2 * time.Second
+		const packsPerFlight = 48
+		const payloadByteCount = 4 * 1024
+		const ceiling = ByteCount(16 * 1024 * 1024)
+		fixture := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
+			settings.DeliverySizedWindowScale = 2
+			settings.DeliverySizedWindowCeilingByteCount = ceiling
+			settings.ResendQueueBudget = NewTransferMemoryBudget(ceiling)
+			settings.TargetGoodputByteRate = 0
+		}, func(settings *ReceiveBufferSettings) {
+			settings.ReceiveQueueMaxByteCount = ceiling
+			settings.AdvertiseReceiveWindow = true
+		})
+		// Release a fixed delivered flight at each measured RTT boundary.
+		for range int(offerDuration / propagation) {
+			var lastAck *windowRoundFrame
+			for range packsPerFlight {
+				lastAck = fixture.receive(fixture.write(payloadByteCount))
+			}
+			time.Sleep(propagation)
+			fixture.forward(lastAck, fixture.senderIn)
+		}
+		wantPacks := int(offerDuration/propagation) * packsPerFlight
+		if fixture.deliveredCount != wantPacks || fixture.ackedCount != wantPacks {
+			t.Fatalf("delivered and acknowledged %d/%d Packs, want %d", fixture.deliveredCount, fixture.ackedCount, wantPacks)
+		}
+		estimate := fixture.sender.DestinationSendStats(fixture.receiver.ClientId()).SendWindow
+
+		t.Logf(
+			"window %d candidate %d from %d bytes over %s at a %s round trip, floor %d ceiling %d, reason %q",
+			estimate.Window, estimate.CandidateWindow, estimate.DeliveredByteCount, estimate.Interval,
+			estimate.RoundTrip, estimate.Floor, estimate.Ceiling, estimate.Reason,
+		)
+
+		if !estimate.Sized {
+			t.Fatalf("the window rule did not engage, so this cell does not test it: %+v", estimate)
+		}
+		// the rule's own arithmetic, recomputed from the evidence it published
+		want := ByteCount(int64(estimate.DeliveredByteCount) *
+			estimate.WindowRoundTrip.Nanoseconds() / estimate.Interval.Nanoseconds())
+		want = min(max(ByteCount(2)*want, estimate.Floor), estimate.Ceiling)
+		if estimate.ServiceSized {
+			service := ByteCount(2 * float64(estimate.ServiceByteRate) * estimate.WindowRoundTrip.Seconds())
+			want = max(want, min(max(service, estimate.Floor), estimate.Ceiling))
+		}
+		if estimate.CandidateWindow != want {
+			t.Errorf(
+				"the current candidate is %d but its reported evidence gives %d",
+				estimate.CandidateWindow,
+				want,
+			)
+		}
+		if estimate.LearnedWindow < estimate.Initial || estimate.Window != min(max(estimate.LearnedWindow, estimate.Floor), estimate.Ceiling) {
+			t.Errorf("the effective window lost retained capacity or its hard bounds: %+v", estimate)
+		}
+		if estimate.RoundTrip != propagation {
+			t.Errorf("measured round trip = %s, want %s", estimate.RoundTrip, propagation)
+		}
+		// The floored resend timer is 300 ms. The same delivered flight must
+		// distinguish that counterfactual from the measured round trip.
+		if floor := DefaultSendBufferSettings().RttMinResendInterval; estimate.RoundTrip >= floor {
+			t.Errorf(
+				"the rule multiplied by %s on a %s path, at or above the %s resend floor, which is the defect this step corrects",
+				estimate.RoundTrip,
+				propagation,
+				floor,
+			)
+		}
+		resendFloor := DefaultSendBufferSettings().RttMinResendInterval
+		resendCandidate := ByteCount(int64(estimate.DeliveredByteCount) * resendFloor.Nanoseconds() / estimate.Interval.Nanoseconds())
+		resendCandidate = min(max(ByteCount(2)*resendCandidate, estimate.Floor), estimate.Ceiling)
+		if estimate.ServiceSized {
+			service := ByteCount(2 * float64(estimate.ServiceByteRate) * resendFloor.Seconds())
+			resendCandidate = max(resendCandidate, min(max(service, estimate.Floor), estimate.Ceiling))
+		}
+		if estimate.CandidateWindow == resendCandidate {
+			t.Errorf("the measured and resend-timer candidates both size to %d", resendCandidate)
+		}
+		if estimate.CandidateWindow >= estimate.Ceiling || estimate.Window >= estimate.Ceiling {
+			t.Errorf(
+				"the window reached its %d byte ceiling, so this cell measured the ceiling rather than the path; the rule is supposed to converge to what the path delivers",
+				estimate.Ceiling,
+			)
+		}
+		if estimate.CandidateWindow <= estimate.Floor {
+			t.Errorf(
+				"the window sits on its %d byte floor, so this cell measured a clamp and would pass with the rule reading a resend timer",
+				estimate.Floor,
+			)
+		}
 	})
-	harness.receiveHold(ceiling)
-	harness.offer(t, 4*1024, 2*time.Second)
-	estimate := harness.sender.DestinationSendStats(harness.receiverId).SendWindow
-
-	t.Logf(
-		"window %d candidate %d from %d bytes over %s at a %s round trip, floor %d ceiling %d, reason %q",
-		estimate.Window, estimate.CandidateWindow, estimate.DeliveredByteCount, estimate.Interval,
-		estimate.RoundTrip, estimate.Floor, estimate.Ceiling, estimate.Reason,
-	)
-
-	if !estimate.Sized {
-		t.Fatalf("the window rule did not engage, so this cell does not test it: %+v", estimate)
-	}
-	// the rule's own arithmetic, recomputed from the evidence it published
-	want := ByteCount(int64(estimate.DeliveredByteCount) *
-		estimate.WindowRoundTrip.Nanoseconds() / estimate.Interval.Nanoseconds())
-	want = min(max(ByteCount(2)*want, estimate.Floor), estimate.Ceiling)
-	if estimate.ServiceSized {
-		service := ByteCount(2 * float64(estimate.ServiceByteRate) * estimate.WindowRoundTrip.Seconds())
-		want = max(want, min(max(service, estimate.Floor), estimate.Ceiling))
-	}
-	if estimate.CandidateWindow != want {
-		t.Errorf(
-			"the current candidate is %d but its reported evidence gives %d",
-			estimate.CandidateWindow,
-			want,
-		)
-	}
-	if estimate.LearnedWindow < estimate.Initial || estimate.Window != min(max(estimate.LearnedWindow, estimate.Floor), estimate.Ceiling) {
-		t.Errorf("the effective window lost retained capacity or its hard bounds: %+v", estimate)
-	}
-	// the floored resend timer is 300 ms; a rule reading it would be here
-	if floor := DefaultSendBufferSettings().RttMinResendInterval; estimate.RoundTrip >= floor {
-		t.Errorf(
-			"the rule multiplied by %s on a %s path, at or above the %s resend floor, which is the defect this step corrects",
-			estimate.RoundTrip,
-			propagation,
-			floor,
-		)
-	}
-	if estimate.CandidateWindow >= estimate.Ceiling || estimate.Window >= estimate.Ceiling {
-		t.Errorf(
-			"the window reached its %d byte ceiling, so this cell measured the ceiling rather than the path; the rule is supposed to converge to what the path delivers",
-			estimate.Ceiling,
-		)
-	}
-	if estimate.CandidateWindow <= estimate.Floor {
-		t.Errorf(
-			"the window sits on its %d byte floor, so this cell measured a clamp and would pass with the rule reading a resend timer",
-			estimate.Floor,
-		)
-	}
 }
 
 // An eightfold reduction in physical drain must lower the fresh candidate
@@ -964,7 +1023,7 @@ func TestALargerWindowIsFasterAtALongRoundTrip(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			harness := newSendWindowHarnessWithClient(t, ctx, propagation,
+			harness := newLosslessSendWindowHarnessWithClient(t, ctx, propagation,
 				func(settings *SendBufferSettings) {
 					settings.WindowSizing = WindowSizingConstant
 					if sized {
@@ -975,6 +1034,17 @@ func TestALargerWindowIsFasterAtALongRoundTrip(t *testing.T) {
 					}
 				}, func(settings *ClientSettings) {
 					settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
+					// Since d90ac7f4 the shared receive loop hands each Pack to
+					// its sequence with zero wait and refuses one that finds the
+					// handoff full, leaving the sender to retransmit it. Whether
+					// the worker drains between two arrivals of one virtual
+					// instant is goroutine scheduling, not path timing, so this
+					// lossless cell gives the handoff room for its largest window.
+					receive := settings.ReceiveBufferSettings
+					receive.SequenceBufferSize = 2 * int(ceiling/payloadByteCount)
+					receive.H1SequenceBufferSize = receive.SequenceBufferSize
+					receive.SequenceBufferByteCount = 2 * ceiling
+					receive.H1SequenceBufferByteCount = receive.SequenceBufferByteCount
 				})
 			if advertise {
 				harness.receiveHold(ceiling)
@@ -993,6 +1063,11 @@ func TestALargerWindowIsFasterAtALongRoundTrip(t *testing.T) {
 			elapsed := time.Since(start)
 			if elapsed != offerWindow || delivered.Load() == 0 {
 				t.Fatalf("modeled offer delivered %d payload bytes over %s, want positive delivery over %s", delivered.Load(), elapsed, offerWindow)
+			}
+			credit := harness.wireCredit.snapshot()
+			if credit.maxPending != 1 || credit.released == 0 || credit.released > credit.transferred ||
+				credit.transferred > credit.armed || credit.armed-credit.released > 1 || credit.closed {
+				t.Fatalf("modeled lossless carrier did not preserve one actual handoff credit: %+v", credit)
 			}
 			stats := harness.sender.DestinationSendStats(harness.receiverId)
 			receiveStats := harness.receiver.ReceiveStats()

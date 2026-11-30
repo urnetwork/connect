@@ -5,6 +5,7 @@ package connect
 import (
 	"slices"
 	"time"
+	"weak"
 )
 
 // One static terminal token cannot be confused with any paid source owner.
@@ -19,9 +20,127 @@ type serviceRefreshSnapshot struct {
 	stamp  uint64
 }
 
+// Early TLS needs the same paid lineage as the subsequent identity mint.
+func (self serviceRefreshSnapshot) hasCurrentLineage() bool {
+	if self.owner == nil {
+		return false
+	}
+	self.update.stateLock.Lock()
+	defer self.update.stateLock.Unlock()
+	return self.update.currentSynRetryLineageWithLock(self.owner) != nil &&
+		discoveryDemandAttemptLive(self.update, self.stamp)
+}
+
+// A blocked attempt is a wake hint, not an owner or a packet reference.
+type serviceRefreshBlockedAttempt struct {
+	update  weak.Pointer[multiClientChannelUpdate]
+	stamp   uint64
+	lineage uint64
+	victim  *multiClientChannel
+}
+
+func (self *serviceRefreshBlockedAttempt) liveUpdate() *multiClientChannelUpdate {
+	update := self.update.Value()
+	if update == nil {
+		return nil
+	}
+	update.stateLock.Lock()
+	defer update.stateLock.Unlock()
+	if !discoveryDemandAttemptLive(update, self.stamp) || update.client.Load() != nil ||
+		update.serviceRefreshRequested || update.pinned || !update.synRetryHasRemoteRefusalWithLock() ||
+		update.synRetry.remoteRefusalOverflow || update.synRetry.retryLineage != self.lineage ||
+		!update.synRetryRemoteTailRefusedWithLock(self.victim) {
+		return nil
+	}
+	return update
+}
+
+func (self *multiClientChannel) serviceRefreshCandidateWarning(attempt *serviceRefreshBlockedAttempt) bool {
+	if attempt == nil || self != attempt.victim {
+		return self.isWarning()
+	}
+	// The exact claim handles an intervening reservation.
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.warning || self.quarantined
+}
+
+func (self *multiClientChannel) noteServiceRefreshBlocked(attempt *serviceRefreshBlockedAttempt) {
+	for {
+		current := self.serviceRefreshBlocked.Load()
+		if current != nil && current.liveUpdate() != nil {
+			// Validation can overlap a resize pass consuming this hint.
+			if self.serviceRefreshBlocked.Load() == current {
+				return
+			}
+			continue
+		}
+		if self.serviceRefreshBlocked.CompareAndSwap(current, attempt) {
+			break
+		}
+	}
+	// Cover a release between observing the busy provider and storing the hint.
+	self.wakeBlockedServiceRefresh()
+}
+
+func (self *multiClientChannel) wakeBlockedServiceRefresh() {
+	if self.serviceRefreshBlocked.Load() != nil && self.serviceRefreshReservation.Load() == nil &&
+		self.serviceRefreshRaceReferences.Load() == 0 {
+		self.resizeWake()
+	}
+}
+
+func (self *multiClientChannel) releaseServiceRefreshReference() {
+	references := self.serviceRefreshRaceReferences.Add(-1)
+	if references < 0 {
+		panic("negative service refresh references")
+	}
+	if references == 0 {
+		self.wakeBlockedServiceRefresh()
+	}
+}
+
+func (self *multiClientWindow) takeReadyServiceRefresh() []*serviceRefreshBlockedAttempt {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	var attempts []*serviceRefreshBlockedAttempt
+	for _, client := range self.clients {
+		attempt := client.serviceRefreshBlocked.Load()
+		if attempt != nil && client.serviceRefreshRaceReferences.Load() == 0 &&
+			client.serviceRefreshReservation.Load() == nil && client.serviceRefreshBlocked.CompareAndSwap(attempt, nil) {
+			attempts = append(attempts, attempt)
+		}
+	}
+	return attempts
+}
+
+func (self *multiClientWindow) requestReadyServiceRefresh() {
+	for _, attempt := range self.takeReadyServiceRefresh() {
+		if update := attempt.liveUpdate(); update != nil {
+			if parent := update.sequenceParentSnapshot(); parent != nil {
+				parent.requestServiceRefresh(update, update.ipPath, attempt)
+			}
+		}
+	}
+}
+
+// A pending original may have blocked the refusal callback's one request.
+// Reconsider only after actual SYN materialization, publication indexing and
+// memory release. The ordinary claim rechecks current paid lineage and every
+// refusal, lifetime, capacity and reservation guard; no authority is retained.
+func (self *multiClientChannelUpdate) reassertServiceRefreshAfterMaterialization() {
+	if parent := self.sequenceParentSnapshot(); parent != nil {
+		parent.requestServiceRefresh(self, self.ipPath)
+	}
+}
+
 // No parent/window lock nesting: gather membership first, then qualify the
 // exact source and claim one idle victim under the parent's routing lock.
-func (self *RemoteUserNatMultiClient) requestServiceRefresh(update *multiClientChannelUpdate, path *IpPath) {
+func (self *RemoteUserNatMultiClient) requestServiceRefresh(update *multiClientChannelUpdate, path *IpPath, retry ...*serviceRefreshBlockedAttempt) {
+	var attempt *serviceRefreshBlockedAttempt
+	if len(retry) == 1 {
+		attempt = retry[0]
+	}
 	if update == nil || path == nil || path.Protocol != IpProtocolTcp || self.ctx.Err() != nil {
 		return
 	}
@@ -46,13 +165,19 @@ func (self *RemoteUserNatMultiClient) requestServiceRefresh(update *multiClientC
 		return
 	}
 	windowTypes := self.selectWindowTypes(&parsedPacket{ipPath: path}, appId)
+	// the limited window's exits race tcp flows beside every selected
+	// window's (server FP2-PROTOCOL.md §7.5), so they are offered too, and
+	// its slots rotate last
+	if self.windows[WindowTypeLimited] != nil {
+		windowTypes = append(windowTypes, WindowTypeLimited)
+	}
 	members := make(map[WindowType][]*multiClientChannel, len(windowTypes))
 	var offered []*multiClientChannel
 	for _, windowType := range windowTypes {
 		if window := self.windows[windowType]; window != nil {
 			members[windowType] = window.unorderedClients()
 			for _, client := range members[windowType] {
-				if !client.IsDone() && !client.isWarning() && client.supportsIpVersion(path.Version) {
+				if !client.IsDone() && !client.serviceRefreshCandidateWarning(attempt) && client.supportsIpPath(path) {
 					offered = append(offered, client)
 				}
 			}
@@ -64,14 +189,6 @@ func (self *RemoteUserNatMultiClient) requestServiceRefresh(update *multiClientC
 	update.stateLock.Lock()
 	qualified := update.client.Load() == nil && !update.serviceRefreshRequested && !update.pinned && update.synRetryHasRemoteRefusalWithLock() &&
 		!update.synRetry.remoteRefusalOverflow && discoveryDemandAttemptLive(update, update.discoveryAttemptStamp.Load())
-	if qualified {
-		for _, client := range offered {
-			if !update.synRetryRemoteTailRefusedWithLock(client) {
-				qualified = false
-				break
-			}
-		}
-	}
 	update.stateLock.Unlock()
 	if !qualified {
 		return
@@ -82,10 +199,10 @@ func (self *RemoteUserNatMultiClient) requestServiceRefresh(update *multiClientC
 			continue
 		}
 		for _, victim := range members[windowType] {
-			if victim.IsDone() || victim.isWarning() || !victim.supportsIpVersion(path.Version) {
+			if (attempt != nil && victim != attempt.victim) || victim.IsDone() || victim.serviceRefreshCandidateWarning(attempt) || !victim.supportsIpPath(path) {
 				continue
 			}
-			owner, stamp := self.claimServiceRefreshOwner(update, path, victim, offered)
+			owner, stamp := self.claimServiceRefreshOwner(update, path, victim, offered, attempt)
 			if owner == nil {
 				continue
 			}
@@ -94,7 +211,7 @@ func (self *RemoteUserNatMultiClient) requestServiceRefresh(update *multiClientC
 			}
 			victim.releaseServiceRefreshReservation(owner)
 			update.stateLock.Lock()
-			if update.synRetry == owner && update.discoveryAttemptStamp.Load() == stamp {
+			if update.currentSynRetryLineageWithLock(owner) != nil && update.discoveryAttemptStamp.Load() == stamp {
 				update.serviceRefreshRequested = false
 			}
 			update.releaseSynRetryReferenceWithLock(owner)
@@ -104,9 +221,26 @@ func (self *RemoteUserNatMultiClient) requestServiceRefresh(update *multiClientC
 	}
 }
 
+// Only the exact paid reservation may reassert its bounded acquisition before
+// ordinary exhausted-field observation. Metadata successors keep that lineage.
+func (self *multiClientWindow) observeServiceRefreshAttempt(update *multiClientChannelUpdate, source *IpPath) (discoveryAttemptObservation, bool) {
+	snapshot := self.serviceRefreshSnapshot()
+	if snapshot.owner == nil || snapshot.update != update {
+		return discoveryAttemptObservation{}, false
+	}
+	update.stateLock.Lock()
+	defer update.stateLock.Unlock()
+	if update.currentSynRetryLineageWithLock(snapshot.owner) == nil || !update.synRetryHasRemoteRefusalWithLock() || !update.synRetryRemoteTailRefusedWithLock(snapshot.victim) ||
+		!discoveryDemandAttemptLive(update, snapshot.stamp) ||
+		(source != nil && (source.Protocol != IpProtocolTcp || !source.Syn || source.Ack || source.SequenceNumber != update.dialFailedSyn)) {
+		return discoveryAttemptObservation{}, false
+	}
+	return discoveryAttemptObservation{stamp: snapshot.stamp, serviceOwner: snapshot.owner}, true
+}
+
 // The fence precedes the scan. Fresh race registration/adoption observes it
 // under each flow lock; earlier registrations make the victim busy instead.
-func (self *RemoteUserNatMultiClient) claimServiceRefreshOwner(update *multiClientChannelUpdate, path *IpPath, victim *multiClientChannel, offered []*multiClientChannel) (*tcpSynRetry, uint64) {
+func (self *RemoteUserNatMultiClient) claimServiceRefreshOwner(update *multiClientChannelUpdate, path *IpPath, victim *multiClientChannel, offered []*multiClientChannel, retry ...*serviceRefreshBlockedAttempt) (*tcpSynRetry, uint64) {
 	update.stateLock.Lock()
 	owner := update.synRetry
 	if update.serviceRefreshRequested || !update.synRetryHasRemoteRefusalWithLock() || owner.remoteRefusalOverflow {
@@ -115,44 +249,71 @@ func (self *RemoteUserNatMultiClient) claimServiceRefreshOwner(update *multiClie
 	}
 	owner.references++
 	update.stateLock.Unlock()
-	claimed := false
+	claimed, reservationAcquired := false, false
+	var blocked *serviceRefreshBlockedAttempt
 	defer func() {
 		if !claimed {
-			victim.releaseServiceRefreshReservation(owner)
+			if reservationAcquired {
+				victim.releaseServiceRefreshReservation(owner)
+			}
 			update.stateLock.Lock()
 			update.releaseSynRetryReferenceWithLock(owner)
 			update.stateLock.Unlock()
 			update.releaseSynRetryMemory()
+			if blocked != nil {
+				victim.noteServiceRefreshBlocked(blocked)
+			}
 		}
 	}()
 	if !victim.serviceRefreshReservation.CompareAndSwap(nil, owner) {
+		if len(retry) == 1 {
+			blocked = retry[0]
+		}
 		return nil, 0
 	}
+	reservationAcquired = true
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.ctx.Err() != nil || self.affinityUpdateWithLock(path) != update || self.affinityTransitions[update] != nil {
 		return nil, 0
 	}
 	victim.stateLock.Lock()
-	busy := len(self.clientUpdates[victim]) != 0 || victim.serviceRefreshRaceReferences.Load() != 0
+	references := victim.serviceRefreshRaceReferences.Load()
 	victim.stateLock.Unlock()
-	if busy {
+	if len(self.clientUpdates[victim]) != 0 {
 		return nil, 0
 	}
 	update.stateLock.Lock()
 	defer update.stateLock.Unlock()
 	stamp := update.discoveryAttemptStamp.Load()
+	current := update.currentSynRetryLineageWithLock(owner)
 	if update.client.Load() != nil || update.serviceRefreshRequested || !discoveryDemandAttemptLive(update, stamp) ||
-		update.synRetry != owner || !update.synRetryHasRemoteRefusalWithLock() || owner.remoteRefusalOverflow || victim.IsDone() ||
+		current == nil || !update.synRetryHasRemoteRefusalWithLock() || current.remoteRefusalOverflow || victim.IsDone() ||
 		victim.serviceRefreshReservation.Load() != owner {
 		return nil, 0
 	}
-	for _, client := range offered {
-		if client.IsDone() || !update.synRetryRemoteTailRefusedWithLock(client) {
-			return nil, 0
+	// The retirement authority is this idle victim's authenticated refusal.
+	// Other candidates may still answer; they retain their race references.
+	// Requiring every peer to refuse delays replacement of an unusable idle
+	// slot behind unrelated silent peers and their native retry schedule.
+	if !update.synRetryRemoteTailRefusedWithLock(victim) {
+		return nil, 0
+	}
+	if len(retry) == 1 && retry[0] != nil &&
+		(retry[0].stamp != stamp || retry[0].lineage != current.retryLineage) {
+		return nil, 0
+	}
+	if references != 0 {
+		blocked = &serviceRefreshBlockedAttempt{
+			update:  weak.Make(update),
+			stamp:   stamp,
+			lineage: current.retryLineage,
+			victim:  victim,
 		}
+		return nil, 0
 	}
 	update.serviceRefreshRequested = true
+	update.serviceRefreshLineage.Store(owner.retryLineage)
 	claimed = true
 	return owner, stamp
 }
@@ -214,21 +375,60 @@ func (self *multiClientWindow) serviceRefreshSnapshot() serviceRefreshSnapshot {
 		victim: self.serviceRefreshVictim, stamp: self.serviceRefreshStamp}
 }
 
-// A pending invalid owner must release its fence even before expansion starts.
+// A prior empty snapshot cannot authorize clearing a new live reservation.
+// Recheck validity under the same window lock that detaches the current owner.
+func (self *multiClientWindow) pruneInvalidServiceRefresh() {
+	self.finishServiceRefreshMatching(nil, true)
+}
+
+// An exact pass owner may finish itself; nil remains force cleanup for teardown.
 func (self *multiClientWindow) finishServiceRefresh(expected *tcpSynRetry) {
+	self.finishServiceRefreshMatching(expected, false)
+}
+
+// The enumerator owns the tentative socket until mint. Keep a cancellation
+// reference with the exact refresh so pass retirement can interrupt it even
+// when the source and listing remain open.
+func (self *multiClientWindow) trackServiceRefreshH1Preparation(owner *tcpSynRetry, preparation *replacementH1Preparation) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.serviceRefreshOwner != owner || !self.serviceRefreshLiveWithLock() || self.serviceRefreshH1Preparation != nil {
+		return false
+	}
+	self.serviceRefreshH1Preparation = preparation
+	return true
+}
+
+func (self *multiClientWindow) discardServiceRefreshH1Preparation(preparation *replacementH1Preparation) {
+	self.stateLock.Lock()
+	if self.serviceRefreshH1Preparation == preparation {
+		self.serviceRefreshH1Preparation = nil
+	}
+	self.stateLock.Unlock()
+	preparation.cancelIfUnowned()
+}
+
+// Detachment is atomic with its predicate. Returning the source reference and
+// its paid memory remains outside the window lock for both cleanup paths.
+func (self *multiClientWindow) finishServiceRefreshMatching(expected *tcpSynRetry, invalidOnly bool) {
 	self.stateLock.Lock()
 	owner, victim := self.serviceRefreshOwner, self.serviceRefreshVictim
-	if owner == nil || expected != nil && owner != expected {
+	if owner == nil || expected != nil && owner != expected || invalidOnly && self.serviceRefreshLiveWithLock() {
 		self.stateLock.Unlock()
 		return
 	}
 	update, attempted, stamp := owner.update, self.serviceRefreshAttempted, self.serviceRefreshStamp
 	self.serviceRefreshOwner, self.serviceRefreshVictim, self.serviceRefreshStamp = nil, nil, 0
 	self.serviceRefreshAttempted = false
+	preparation := self.serviceRefreshH1Preparation
+	self.serviceRefreshH1Preparation = nil
 	self.stateLock.Unlock()
+	if preparation != nil {
+		preparation.cancelIfUnowned()
+	}
 	victim.releaseServiceRefreshReservation(owner)
 	update.stateLock.Lock()
-	if !attempted && update.synRetry == owner && update.discoveryAttemptStamp.Load() == stamp {
+	if !attempted && update.currentSynRetryLineageWithLock(owner) != nil && update.discoveryAttemptStamp.Load() == stamp {
 		update.serviceRefreshRequested = false
 	}
 	update.releaseSynRetryReferenceWithLock(owner)
@@ -247,11 +447,11 @@ func (self *multiClientWindow) addServiceRefreshExclusions(excluded map[MultiHop
 	}
 	snapshot.update.stateLock.Lock()
 	defer snapshot.update.stateLock.Unlock()
-	if snapshot.owner.references == 0 || snapshot.update.synRetry != snapshot.owner ||
-		!discoveryDemandAttemptLive(snapshot.update, snapshot.stamp) {
+	current := snapshot.update.currentSynRetryLineageWithLock(snapshot.owner)
+	if current == nil || !discoveryDemandAttemptLive(snapshot.update, snapshot.stamp) {
 		return
 	}
-	for _, id := range snapshot.owner.refusedRemoteIds {
+	for _, id := range current.refusedRemoteIds {
 		excluded[RequireMultiHopId(id)] = true
 	}
 }
@@ -267,6 +467,19 @@ func (self *multiClientWindow) serviceRefreshLive(owner *tcpSynRetry) bool {
 	return self.serviceRefreshOwner == owner && self.serviceRefreshLiveWithLock()
 }
 
+// A listing can outlive another refusal from this same SYN. Check its paid
+// remote-tail history before spending the pass's one identity on a provider.
+func (self serviceRefreshSnapshot) allowsDestination(destination MultiHopId) bool {
+	if self.owner == nil {
+		return true
+	}
+	self.update.stateLock.Lock()
+	defer self.update.stateLock.Unlock()
+	current := self.update.currentSynRetryLineageWithLock(self.owner)
+	return current != nil && discoveryDemandAttemptLive(self.update, self.stamp) &&
+		destination.Len() != 0 && !current.remoteDestinationRefusedWithLock(destination)
+}
+
 // Caller exclusions are not authority to admit a newly minted local alias.
 // The original paid generation still decides whether its remote tail refused.
 func (self *multiClientWindow) serviceRefreshCandidateAllowed(owner *tcpSynRetry, client *multiClientChannel) bool {
@@ -279,7 +492,7 @@ func (self *multiClientWindow) serviceRefreshCandidateAllowed(owner *tcpSynRetry
 	}
 	snapshot.update.stateLock.Lock()
 	defer snapshot.update.stateLock.Unlock()
-	return snapshot.update.synRetry == owner && discoveryDemandAttemptLive(snapshot.update, snapshot.stamp) &&
+	return snapshot.update.currentSynRetryLineageWithLock(owner) != nil && discoveryDemandAttemptLive(snapshot.update, snapshot.stamp) &&
 		!snapshot.update.synRetryRemoteTailRefusedWithLock(client)
 }
 
@@ -292,10 +505,17 @@ func (self *RemoteUserNatMultiClient) serviceRefreshConnected(path *IpPath) {
 	}
 	update.stateLock.Lock()
 	useful := update.serviceRefreshRequested && update.receivedInbound.Load()
+	lineage := update.serviceRefreshLineage.Load()
+	if useful {
+		update.serviceRefreshRequested = false
+	}
 	update.stateLock.Unlock()
 	if useful {
 		for _, window := range self.windows {
-			window.clearDiscoveryExpandRetry()
+			window.clearDiscoveryExpandRetryForService(update, lineage)
+			if window.resizeMonitor != nil && window.serviceRefreshAnswerObserved(update) {
+				window.resizeMonitor.NotifyAll()
+			}
 		}
 	}
 }
@@ -322,9 +542,7 @@ func (self *multiClientChannel) tryServiceRefreshRaceReference() bool {
 func (self *multiClientChannelRaceClientState) releaseServiceRefreshRaceReference(client *multiClientChannel) {
 	if self.serviceRefreshCounted {
 		self.serviceRefreshCounted = false
-		if client.serviceRefreshRaceReferences.Add(-1) < 0 {
-			panic("negative service refresh candidate references")
-		}
+		client.releaseServiceRefreshReference()
 	}
 }
 
@@ -334,8 +552,8 @@ func (self *multiClientChannelRaceClientState) releaseServiceRefreshRaceReferenc
 func (self *multiClientChannelUpdate) transferServiceRefreshBindingWithLock(client *multiClientChannel) {
 	previous := self.pendingServiceRefreshBinding
 	self.pendingServiceRefreshBinding = client
-	if previous != nil && previous.serviceRefreshRaceReferences.Add(-1) < 0 {
-		panic("negative service refresh binding references")
+	if previous != nil {
+		previous.releaseServiceRefreshReference()
 	}
 }
 
@@ -344,9 +562,7 @@ func (self *multiClientChannelUpdate) transferServiceRefreshBindingWithLock(clie
 func (self *multiClientChannelUpdate) releaseServiceRefreshBindingWithLock() {
 	if client := self.pendingServiceRefreshBinding; client != nil {
 		self.pendingServiceRefreshBinding = nil
-		if client.serviceRefreshRaceReferences.Add(-1) < 0 {
-			panic("negative service refresh binding references")
-		}
+		client.releaseServiceRefreshReference()
 	}
 }
 
@@ -389,5 +605,34 @@ func (self *multiClientChannel) releaseServiceRefreshReservation(owner *tcpSynRe
 		self.warning, self.warnCause = false, warnNone
 	}
 	self.stateLock.Unlock()
+	self.wakeBlockedServiceRefresh()
 	return true
+}
+
+// A pass canceled by the same source's actual useful answer is no longer an
+// unproductive service attempt. A new source generation cannot inherit this.
+func (self *multiClientWindow) serviceRefreshAnswerObserved(update *multiClientChannelUpdate) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	owner := self.serviceRefreshOwner
+	return owner != nil && owner.update != nil && (update == nil || owner.update == update) && owner.update.ctx != nil && owner.update.ctx.Err() == nil &&
+		owner.retryLineage != 0 && owner.update.serviceRefreshLineage.Load() == owner.retryLineage &&
+		!owner.update.sourceReset.Load() && owner.update.receivedInbound.Load()
+}
+
+// Only the refresh actually attempted by this resize pass may exempt its own
+// canceled speculative work. A pending unrelated owner supplies no authority.
+func (self *multiClientWindow) serviceRefreshPassAnswered(expected *tcpSynRetry) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.serviceRefreshPassAnsweredWithLock(expected)
+}
+
+// The caller owns the window lock through the backoff decision/publication.
+func (self *multiClientWindow) serviceRefreshPassAnsweredWithLock(expected *tcpSynRetry) bool {
+	owner := self.serviceRefreshOwner
+	return expected != nil && owner == expected && self.serviceRefreshAttempted &&
+		owner.update != nil && owner.update.ctx != nil && owner.update.ctx.Err() == nil &&
+		owner.retryLineage != 0 && owner.update.serviceRefreshLineage.Load() == owner.retryLineage &&
+		!owner.update.sourceReset.Load() && owner.update.receivedInbound.Load()
 }

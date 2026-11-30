@@ -32,7 +32,7 @@ func (self *multiClientChannelUpdate) noteSynRetryRemoteRefusalWithLock(client *
 // A standing signal records a fact for this exact live owner. A pending
 // ordinary sibling may delay dispatch without erasing that received fact.
 func (self *tcpSynRetry) noteRemoteRefusalWithLock(update *multiClientChannelUpdate, client *multiClientChannel) {
-	if client == nil || client.args == nil || !self.validGenerationWithLock(update) ||
+	if client == nil || client.args == nil || !self.validGenerationWithLock(update) || self.openingSerial != 0 ||
 		self.serial == 0 || self.references == 0 || !update.dialFailedSynSeen || self.sequence != update.dialFailedSyn ||
 		self.pendingGenerationChangeWithLock(update) {
 		return
@@ -70,19 +70,48 @@ func (self *tcpSynRetry) pendingGenerationChangeWithLock(update *multiClientChan
 }
 
 // The flow lock protects the paid owner and its exact current source sequence.
-func (self *multiClientChannelUpdate) synRetryHasRemoteRefusalWithLock() bool {
+func (self *multiClientChannelUpdate) synRetryRemoteRefusalOwnerWithLock() *tcpSynRetry {
 	owner := self.synRetry
-	return owner != nil && owner.validWithLock(self) && self.dialFailedSynSeen &&
-		owner.sequence == self.dialFailedSyn && len(owner.refusedRemoteIds) != 0
+	if owner == nil || owner.openingSerial != 0 || !owner.validWithLock(self) ||
+		!self.dialFailedSynSeen || owner.sequence != self.dialFailedSyn {
+		return nil
+	}
+	return owner
+}
+
+// A publication needs a standing remote refusal before it may wake work.
+func (self *multiClientChannelUpdate) synRetryHasRemoteRefusalWithLock() bool {
+	owner := self.synRetryRemoteRefusalOwnerWithLock()
+	return owner != nil && len(owner.refusedRemoteIds) != 0
 }
 
 // Overflow is unknown freshness and therefore refuses automatic continuation.
 // A later ordinary native source offer retains its existing routing policy.
+func (self *tcpSynRetry) remoteTailRefusedWithLock(client *multiClientChannel) bool {
+	return client != nil && client.args != nil && self.remoteDestinationRefusedWithLock(client.Destination())
+}
+
+// The same paid history applies before and after a local channel is minted.
+func (self *tcpSynRetry) remoteDestinationRefusedWithLock(destination MultiHopId) bool {
+	return self != nil && (self.remoteRefusalOverflow || slices.Contains(self.refusedRemoteIds, destination.Tail()))
+}
+
+// Publication and final admission use the same paid generation's remote proof.
 func (self *multiClientChannelUpdate) synRetryRemoteTailRefusedWithLock(client *multiClientChannel) bool {
-	owner := self.synRetry
-	if client == nil || client.args == nil || owner == nil || !owner.validWithLock(self) ||
-		!self.dialFailedSynSeen || owner.sequence != self.dialFailedSyn {
-		return false
+	return self.synRetryRemoteRefusalOwnerWithLock().remoteTailRefusedWithLock(client)
+}
+
+// The publication that woke this retry is only a wake. Check every candidate
+// in the actual selection field, including new channels to a refused provider.
+func (self *parsedPacketGroup) excludeRefusedSynRetryRemotes(update *multiClientChannelUpdate, candidates []*multiClientChannel) []*multiClientChannel {
+	if len(candidates) == 0 {
+		return candidates
 	}
-	return owner.remoteRefusalOverflow || slices.Contains(owner.refusedRemoteIds, client.Destination().Tail())
+	update.stateLock.Lock()
+	defer update.stateLock.Unlock()
+	owner := update.synRetryRemoteRefusalOwnerWithLock()
+	if owner == nil || self.synRetry.update != update || self.synRetry.serial != owner.serial {
+		return candidates
+	}
+	return slices.DeleteFunc(candidates, owner.remoteTailRefusedWithLock)
 }

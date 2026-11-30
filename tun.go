@@ -17,6 +17,7 @@ package connect
 import (
 	// "bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -25,7 +26,7 @@ import (
 	"os"
 	"runtime"
 	// "regexp"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,6 +128,8 @@ func DefaultTunSettingsWithBufferSize(bufferSize int) *TunSettings {
 		DialRaceTimeout:   2 * time.Second,
 		DialTimeout:       30 * time.Second,
 		DohRequestTimeout: 60 * time.Second,
+		// a tunnel that is still forming can hold a handshake's round trips
+		DohTlsTimeout: 30 * time.Second,
 
 		// the gvisor udp endpoint buffers default to 32KiB, which is too small for fast
 		// transfer; cap at 1MiB (gvisor clamps to at most 4MiB) to bound per-endpoint
@@ -210,11 +213,17 @@ type TunSettings struct {
 	// TLS + query). The IpMux sets it from DnsUpgradeSettings.ResolveTimeout so DNS resolution has
 	// a single timeout knob. 0 falls back to a default.
 	DohRequestTimeout time.Duration
+	// DohTlsTimeout bounds the tls handshake of a DoH connection through this
+	// tun's resolver. The UpgradeMux sets its in-tunnel DoH timer here
+	// (DnsUpgradeSettings.DohTlsTimeout). Zero or negative keeps the
+	// TlsTimeout of the base DohSettings.
+	DohTlsTimeout time.Duration
 
 	// DohSettings, when set, is the base settings for the tun's resolver cache — a
 	// memory-constrained consumer bounds the cache and fan-out here (see the UpgradeMux).
-	// buildDohCache copies it and overlays the tun dialer, log, timeouts, and resolver
-	// settings, so those fields of the base are ignored. nil uses DefaultDohSettings.
+	// buildDohCache copies it and overlays the tun dialer, log, request timeout, tls timeout
+	// (DohTlsTimeout, when set) and resolver settings, so those fields of the base are
+	// ignored. nil uses DefaultDohSettings.
 	DohSettings *DohSettings
 
 	UdpReceiveBufferByteCount int
@@ -470,7 +479,7 @@ func ReturnLocalIpv6Address(addr netip.Addr) {
 func RandomLocalIpv6() netip.Addr {
 	addr := LocalIpv6Prefix.Masked().Addr().As16()
 	for {
-		mathrand.Read(addr[8:])
+		cryptorand.Read(addr[8:])
 		candidate := netip.AddrFrom16(addr)
 		// keep clear of the subnet anycast address and the tun pool
 		if candidate != LocalIpv6Prefix.Masked().Addr() && !localIpv6AllocatorPrefix.Contains(candidate) {
@@ -536,7 +545,7 @@ func LocalIpv4Networks() []netip.Prefix {
 // /24 lands on common subnets such as 10.0.0.0/24 that blend in. If every /24 is
 // excluded (e.g. the device holds all of 10/8), it falls back to 10.0.0.h.
 func RandomLocalIpv4(avoid []netip.Prefix) netip.Addr {
-	h := byte(2 + mathrand.Intn(253)) // 2..254, never .0/.1/.255
+	h := byte(2 + mathrand.IntN(253)) // 2..254, never .0/.1/.255
 	for a := 0; a < 256; a++ {
 		for b := 0; b < 256; b++ {
 			subnet := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(a), byte(b), 0}), 24)
@@ -1031,7 +1040,9 @@ func (self *Tun) buildDohCache(dnsResolverSettings *DnsResolverSettings, request
 	if dohSettings.RequestTimeout <= 0 {
 		dohSettings.RequestTimeout = 60 * time.Second
 	}
-	dohSettings.TlsTimeout = 30 * time.Second
+	if 0 < self.settings.DohTlsTimeout {
+		dohSettings.TlsTimeout = self.settings.DohTlsTimeout
+	}
 	dohSettings.DialContextSettings = &DialContextSettings{
 		DialContext: self.DialContext,
 		dohTun:      true,
@@ -1043,6 +1054,7 @@ func (self *Tun) buildDohCache(dnsResolverSettings *DnsResolverSettings, request
 		// Only the remote paths traverse this tun. Keep host-side fallback and
 		// explicit resolver choices intact; never mutate the caller's settings.
 		resolverSettings := *dohSettings.DnsResolverSettings
+		resolverSettings.DohServerHostAddrs = cloneDohServerHostAddrs(resolverSettings.DohServerHostAddrs)
 		resolverSettings.RemoteDohUrlsIpv6 = nil
 		resolverSettings.RemoteDnsIpv6 = nil
 		if dohSettings.IpVersion == 6 {
@@ -1398,16 +1410,31 @@ func (self *Tun) dialUdp(laddr *tcpip.FullAddress, raddr *tcpip.FullAddress, pro
 
 // safe to call from multiple goroutines
 func (self *Tun) DialContext(ctx context.Context, network string, address string) (net.Conn, error) {
-	return raceTunDialContext(
+	stagger := self.settings.DialRaceTimeout
+	framedAddress, _ := ctx.Value(h1FramedTcpDialKey{}).(string)
+	framed := framedAddress != "" && framedAddress == address
+	if self.settings.DialRace == 2 && isRaceableDialNetwork(network) {
+		contractDial, _ := ctx.Value(contractControlDialKey{}).(*contractControlDial)
+		if framed || contractDial.claim(address) {
+			// The ordinary two-second stagger lets a lost SYN wait for
+			// the stack's initial retransmit before considering a hedge.
+			stagger = min(stagger, DefaultDialFallbackDelay)
+		}
+	}
+	conn, err := raceTunDialContext(
 		ctx,
 		self.ctx,
 		network,
 		address,
 		self.settings.DialRace,
-		self.settings.DialRaceTimeout,
+		stagger,
 		self.settings.DialTimeout,
 		self.dialContext,
 	)
+	if tcpConn, ok := conn.(*TunTcpConn); framed && ok {
+		tcpConn.endpoint.(*tcp.Endpoint).EnableCarrierPacing()
+	}
+	return conn, err
 }
 
 // Dials an explicitly resolved stream without issuing another DNS query. The

@@ -1,10 +1,10 @@
 package connect
 
 // transport_h3_race_stagger_test.go — the Happy Eyeballs stagger of the H3
-// and alt quic races is a setting of each race's owner (QD-702), the platform
-// transport's H3FamilyRaceStagger and the client strategy's
-// AltQuicRaceStagger, where it was the package constant
-// platformH3FamilyRaceStagger.
+// and alt quic races is a setting of each race's owner (QD-702), carried in
+// the race's schedule (quic_dial_race.go): the platform transport's
+// H3RaceStagger and the client strategy's AltH3RaceStagger, where it was the
+// package constant platformH3FamilyRaceStagger.
 
 import (
 	"context"
@@ -17,9 +17,9 @@ import (
 
 // The defaults are the constant the stagger was, 250 ms.
 func TestH3RaceStaggerDefaultsAreTheFormerConstant(t *testing.T) {
-	AssertEqual(t, DefaultPlatformTransportSettings().H3FamilyRaceStagger, 250*time.Millisecond)
-	AssertEqual(t, DefaultClientStrategySettings().AltQuicRaceStagger, 250*time.Millisecond)
-	AssertEqual(t, DefaultPlatformTransportSettingsWithMemoryTarget(mib(64)).H3FamilyRaceStagger, 250*time.Millisecond)
+	AssertEqual(t, DefaultPlatformTransportSettings().H3RaceStagger, 250*time.Millisecond)
+	AssertEqual(t, DefaultClientStrategySettings().AltH3RaceStagger, 250*time.Millisecond)
+	AssertEqual(t, DefaultPlatformTransportSettingsWithMemoryTarget(mib(64)).H3RaceStagger, 250*time.Millisecond)
 }
 
 // Each race launches its second candidate its stagger after the first, while
@@ -51,12 +51,12 @@ func TestH3RacesLaunchTheNextCandidateTheirStaggerLater(t *testing.T) {
 					var err error
 					switch kind {
 					case "plain":
-						_, err = raceH3Dial(ctx, candidates, stagger, h3Dial)
+						_, err = raceH3Dial(ctx, candidates, quicDialRaceSchedule{stagger: stagger}, h3Dial)
 					case "memory":
-						_, err = raceH3DialWithMemory(ctx, candidates, budget, 4096, 0, stagger, h3Dial)
+						_, err = raceH3DialWithMemory(ctx, candidates, budget, 4096, 0, quicDialRaceSchedule{stagger: stagger}, h3Dial)
 					case "alt":
 						_, err = raceAltQuicDial(ctx, candidates,
-							extenderQuicMemoryPolicy{budget: budget, byteCount: 4096, usesSlot: true}, stagger, dial)
+							extenderQuicMemoryPolicy{budget: budget, byteCount: 4096, usesSlot: true}, quicDialRaceSchedule{stagger: stagger}, dial)
 					default:
 						err = errors.New("invalid synthetic race")
 					}

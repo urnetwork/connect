@@ -21,7 +21,8 @@ func TestNativeDuplicateAckAfterInnerLossReachesProviderFastRecovery(t *testing.
 	checkNativeDuplicateAckRecovery(t, true, false)
 }
 
-// A real window change traverses the same public entry and provider ACK handler.
+// Real window changes traverse the same public entry and provider ACK handler
+// without supplying loss credit. Three later equal-window ACKs repair the loss.
 func TestNativeWindowChangingDuplicateAcksRepairInnerLoss(t *testing.T) {
 	checkNativeDuplicateAckRecovery(t, true, true)
 }
@@ -119,7 +120,16 @@ func newNativeDuplicateAckFixture(t *testing.T, loss bool, returnFlightPacketCou
 	return newNativeDuplicateAckFixtureWithWindow(t, loss, 4096, returnFlightPacketCount...)
 }
 
+// Optional provider policy belongs to fixture construction, never a live budget mutation.
+func newNativeDuplicateAckFixtureWithProviderSettings(t *testing.T, providerSettings *RemoteUserNatProviderSettings) *nativeDuplicateAckFixture {
+	return newNativeDuplicateAckFixtureConfigured(t, false, 4096, providerSettings)
+}
+
 func newNativeDuplicateAckFixtureWithWindow(t *testing.T, loss bool, window uint16, returnFlightPacketCount ...int) *nativeDuplicateAckFixture {
+	return newNativeDuplicateAckFixtureConfigured(t, loss, window, nil, returnFlightPacketCount...)
+}
+
+func newNativeDuplicateAckFixtureConfigured(t *testing.T, loss bool, window uint16, providerSettings *RemoteUserNatProviderSettings, returnFlightPacketCount ...int) *nativeDuplicateAckFixture {
 	t.Helper()
 	if len(returnFlightPacketCount) > 1 {
 		t.Fatal("native recovery fixture accepts at most one explicit flight bound")
@@ -186,7 +196,9 @@ func newNativeDuplicateAckFixtureWithWindow(t *testing.T, loss bool, window uint
 		return local, nil
 	}}
 	f.nat = NewLocalUserNat(ctx, "native duplicate ACK recovery", natSettings)
-	providerSettings := DefaultRemoteUserNatProviderSettings()
+	if providerSettings == nil {
+		providerSettings = DefaultRemoteUserNatProviderSettings()
+	}
 	providerSettings.SecurityPolicyGenerator = DisableSecurityPolicyWithStats
 	f.provider = NewRemoteUserNatProvider(f.receiver, f.nat, providerSettings)
 	multiSettings := DefaultMultiClientSettings()
@@ -277,6 +289,31 @@ func checkNativeDuplicateAckRecovery(t *testing.T, loss, changeWindow bool) {
 		if loss && ack != base || !loss && ack != base+uint32(len(want)) {
 			t.Fatal("synthetic inner consumer did not retain the exact expected cumulative frontier")
 		}
+		duplicateWindow := f.window
+		if changeWindow {
+			phaseStarted := time.Now()
+			sequence.mutex.Lock()
+			progress := sequence.returnProgressTime
+			sequence.mutex.Unlock()
+			for index := range 3 {
+				duplicateWindow = f.window + uint16(index+1)
+				if !f.offer(groupRecoveryPacket(f.initial+1, ack, duplicateWindow, tcpFlagAck, nil)) {
+					t.Fatal("actual native window update was refused")
+				}
+				synctest.Wait()
+			}
+			sequence.mutex.Lock()
+			windowProgressOnly := sequence.returnDuplicateAcks == 0 && sequence.returnAttempts == 0 &&
+				sequence.receiveSeqAck == base && sequence.receiveWindowEnd == base+uint32(duplicateWindow) &&
+				sequence.returnByteCount == retained && sequence.returnProgressTime.Equal(progress)
+			sequence.mutex.Unlock()
+			f.consumer.stateLock.Lock()
+			noReplay := f.consumer.replays == 0 && f.consumer.received == ""
+			f.consumer.stateLock.Unlock()
+			if !windowProgressOnly || !noReplay || !time.Now().Equal(phaseStarted) {
+				t.Fatal("actual increasing native windows became duplicate-ACK loss evidence")
+			}
+		}
 		before := time.Now()
 		drops := f.parent.TcpCollapseDropCount()
 		beforeTerminals := f.senderTerminals.Load()
@@ -286,11 +323,7 @@ func checkNativeDuplicateAckRecovery(t *testing.T, loss, changeWindow bool) {
 			count = 3
 		}
 		for index := 0; index < count; index++ {
-			window := f.window
-			if changeWindow {
-				window += uint16(index + 1)
-			}
-			if f.offer(groupRecoveryPacket(f.initial+1, ack, window, tcpFlagAck, nil)) {
+			if f.offer(groupRecoveryPacket(f.initial+1, ack, duplicateWindow, tcpFlagAck, nil)) {
 				accepted++
 			}
 			synctest.Wait()

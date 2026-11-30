@@ -1,9 +1,11 @@
 package connect
 
 import (
+	"github.com/urnetwork/connect/protocol"
+
 	"context"
 	"encoding/binary"
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -44,7 +46,9 @@ import (
 //   - the receive records normally. A real SynAck or dns answer through the
 //     exit IS delivery, and the ordinary counters (addReceiveAck /
 //     addReceiveSyn at the channel, addConnectSuccess here) are the honest
-//     place to say so.
+//     place to say so. The exception is a SynAck delivered ahead of a gap in
+//     the exit's return sequence: the channel consumes it unanswered, because
+//     the exit's data may be stuck behind that gap.
 //   - probe flows never enter clientUpdates (no flow-cap or blast-radius
 //     impact), never join affinity maps, never open a reliabilityMetrics flow,
 //     and are removed from the path maps explicitly when the probe ends rather
@@ -153,7 +157,9 @@ type probeResult struct {
 	Answered int
 	// Passed is Answered/Sent at or above probePassFraction, with at least one
 	// probe sent. A pass that asked nothing never qualifies anyone.
-	Passed   bool
+	Passed bool
+	// A scheduled pass stopped after independent upstream success during DNS.
+	skipped  bool
 	Duration time.Duration
 	// Resolved is how many of the pass's hostnames the provider carried a
 	// usable dns answer back for, supplied by the caller that ran the
@@ -252,7 +258,8 @@ type probeFlow struct {
 	// Resolution questions share one UDP flow. This immutable, bounded table
 	// is published under stateLock before sending; only its anchor occupies a
 	// path-map entry. Each question still has its own completion and DNS id.
-	dnsQueries map[uint16]*probeFlow
+	dnsQueries  map[uint16]*probeFlow
+	resolverCtx context.Context
 }
 
 // complete records the probe's outcome exactly once and wakes the waiter. Late
@@ -534,14 +541,17 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 		}
 		update := newMultiClientChannelUpdate(self.probeCtx(), ipPath)
 		update.probe = probe
+		if len(dnsNames) != 0 {
+			probe.resolverCtx = update.ctx
+		}
 		update.activityTime = time.Now()
 		update.selectAffinityClient(client)
 
 		switch version {
 		case 4:
-			self.ip4PathUpdates[ipPath.ToIp4Path()] = update
+			self.setIp4PathUpdateWithLock(ipPath.ToIp4Path(), update)
 		case 6:
-			self.ip6PathUpdates[ipPath.ToIp6Path()] = update
+			self.setIp6PathUpdateWithLock(ipPath.ToIp6Path(), update)
 		}
 		// note: no clientUpdates entry, no affinity join, no flowOpened, and no
 		// idle-reaper goroutine -- see the comment above.
@@ -581,13 +591,13 @@ func (self *RemoteUserNatMultiClient) unregisterProbeFlows(probes []*probeFlow) 
 			case 4:
 				key := probe.ipPath.ToIp4Path()
 				if update, ok := self.ip4PathUpdates[key]; ok && update.probe == probe {
-					delete(self.ip4PathUpdates, key)
+					self.deleteIp4PathUpdateWithLock(key)
 					removed = append(removed, update)
 				}
 			case 6:
 				key := probe.ipPath.ToIp6Path()
 				if update, ok := self.ip6PathUpdates[key]; ok && update.probe == probe {
-					delete(self.ip6PathUpdates, key)
+					self.deleteIp6PathUpdateWithLock(key)
 					removed = append(removed, update)
 				}
 			}
@@ -660,7 +670,37 @@ func (self *RemoteUserNatMultiClient) probeExit(
 	startTime := time.Now()
 
 	probes := []*probeFlow{}
+	recordSent := func(probe *probeFlow) {
+		result.Sent++
+		probe.sent.Store(true)
+		self.reliabilityMetrics.probeSent()
+		probes = append(probes, probe)
+	}
+
+	var packets [sendPackH1GroupMaxFrames][]byte
+	var batch [sendPackH1GroupMaxFrames]*probeFlow
+	count := 0
+	sendBatch := func() {
+		if count == 0 {
+			return
+		}
+		if client.sendProbeGroup(self.probeCtx(), packets[:count], probeSendTimeout, true) {
+			for _, probe := range batch[:count] {
+				recordSent(probe)
+			}
+		} else {
+			for _, packet := range packets[:count] {
+				MessagePoolReturn(packet)
+			}
+			self.unregisterProbeFlows(batch[:count])
+		}
+		count = 0
+	}
 	for _, target := range targets {
+		if target.Class != probeClassHealth {
+			// Keep DNS on its own transport lane.
+			sendBatch()
+		}
 		probe, ok := self.registerProbeFlow(client, target)
 		if !ok {
 			continue
@@ -670,18 +710,23 @@ func (self *RemoteUserNatMultiClient) probeExit(
 			self.unregisterProbeFlows([]*probeFlow{probe})
 			continue
 		}
-		if !client.sendProbe(&parsedPacket{packet: packet, ipPath: probe.ipPath}, probeSendTimeout) {
-			// the transport refused the packet, so the question was never
-			// asked. Not counted as sent, and -- like every other probe failure
-			// -- not held against the exit either.
-			self.unregisterProbeFlows([]*probeFlow{probe})
+		if target.Class != probeClassHealth {
+			if client.sendProbe(&parsedPacket{packet: packet, ipPath: probe.ipPath}, probeSendTimeout) {
+				recordSent(probe)
+			} else {
+				MessagePoolReturn(packet)
+				self.unregisterProbeFlows([]*probeFlow{probe})
+			}
 			continue
 		}
-		result.Sent += 1
-		probe.sent.Store(true)
-		self.reliabilityMetrics.probeSent()
-		probes = append(probes, probe)
+		packets[count] = packet
+		batch[count] = probe
+		count++
+		if count == len(batch) {
+			sendBatch()
+		}
 	}
+	sendBatch()
 
 	if len(probes) == 0 {
 		// no question was asked -- every target failed to register, or the
@@ -838,6 +883,17 @@ func (self *RemoteUserNatMultiClient) clientReceiveProbePacket(
 	ipPath *IpPath,
 	packet []byte,
 ) {
+	reset := self.consumeProbePacket(sourceClient, ipPath, packet)
+	if reset.packet != nil && !sourceClient.sendProbe(&reset, 0) {
+		MessagePoolReturn(reset.packet)
+	}
+}
+
+func (self *RemoteUserNatMultiClient) consumeProbePacket(
+	sourceClient *multiClientChannel,
+	ipPath *IpPath,
+	packet []byte,
+) (reset parsedPacket) {
 	// ipPath is ingress-oriented; the probe flow is keyed on the egress
 	// direction it was registered with
 	egressIpPath := ipPath.Reverse()
@@ -876,9 +932,9 @@ func (self *RemoteUserNatMultiClient) clientReceiveProbePacket(
 		}
 		switch egressIpPath.Version {
 		case 4:
-			delete(self.ip4PathUpdates, egressIpPath.ToIp4Path())
+			self.deleteIp4PathUpdateWithLock(egressIpPath.ToIp4Path())
 		case 6:
-			delete(self.ip6PathUpdates, egressIpPath.ToIp6Path())
+			self.deleteIp6PathUpdateWithLock(egressIpPath.ToIp6Path())
 		}
 		// removed as it is answered: a retransmitted answer then finds nothing,
 		// is consumed by the unmatched path above, and cannot re-complete or
@@ -953,24 +1009,16 @@ func (self *RemoteUserNatMultiClient) clientReceiveProbePacket(
 		sourceClient.addConnectSuccess(ipPath.Version)
 	}
 
-	// courtesy close, so the destination is not left holding a half-open
-	// connection for its own timeout and the provider can release the socket
+	// The caller sends the optional reset with zero admission wait.
 	if sourceClient != nil && probe.target.Class == probeClassHealth {
-		if rstPacket, ok := probeCourtesyRstPacket(probe.ipPath, probe.synSequence); ok {
-			// Optional cleanup cannot wait on the shared receive callback.
-			// Refusal leaves the provider's existing dial/idle timeout in charge.
-			if !sourceClient.sendProbe(&parsedPacket{
-				packet: rstPacket,
-				ipPath: probe.ipPath,
-			}, 0) {
-				MessagePoolReturn(rstPacket)
-			}
+		if packet, ok := probeCourtesyRstPacket(probe.ipPath, probe.synSequence); ok {
+			reset = parsedPacket{packet: packet, ipPath: probe.ipPath}
 		}
 	}
-
 	if update != nil {
 		update.Close()
 	}
+	return
 }
 
 // --- dial failure: record, never strike ---
@@ -1019,13 +1067,13 @@ func (self *RemoteUserNatMultiClient) probeDialFailure(
 			key := egressIpPath.ToIp4Path()
 			if u, ok := self.ip4PathUpdates[key]; ok && u.isProbe() {
 				found = u
-				delete(self.ip4PathUpdates, key)
+				self.deleteIp4PathUpdateWithLock(key)
 			}
 		case 6:
 			key := egressIpPath.ToIp6Path()
 			if u, ok := self.ip6PathUpdates[key]; ok && u.isProbe() {
 				found = u
-				delete(self.ip6PathUpdates, key)
+				self.deleteIp6PathUpdateWithLock(key)
 			}
 		}
 		if found == nil {
@@ -1038,9 +1086,9 @@ func (self *RemoteUserNatMultiClient) probeDialFailure(
 			// put it back; another exit's probe is still live on this key
 			switch egressIpPath.Version {
 			case 4:
-				self.ip4PathUpdates[egressIpPath.ToIp4Path()] = found
+				self.setIp4PathUpdateWithLock(egressIpPath.ToIp4Path(), found)
 			case 6:
-				self.ip6PathUpdates[egressIpPath.ToIp6Path()] = found
+				self.setIp6PathUpdateWithLock(egressIpPath.ToIp6Path(), found)
 			}
 			return
 		}
@@ -1049,6 +1097,10 @@ func (self *RemoteUserNatMultiClient) probeDialFailure(
 	}()
 
 	if probe != nil {
+		if probe.resolverCtx != nil {
+			// Revoke any still-waiting admission before signaling retirement.
+			update.cancel()
+		}
 		// the answer to the question is "no". That is the entire effect.
 		probe.complete(false)
 		for _, question := range probe.dnsQueries {
@@ -1315,4 +1367,46 @@ func (self *multiClientChannel) sendProbe(parsedPacket *parsedPacket, timeout ti
 		MessagePoolReturn(parsedPacket.packet)
 	}
 	return true
+}
+
+// Sends a bounded batch of probe packets. Transfer chooses
+// the normal carrier's wire chunk sizes. The caller owns originals on refusal.
+func (self *multiClientChannel) sendProbeGroup(ctx context.Context, packets [][]byte, timeout time.Duration, expireGrouped bool) bool {
+	version := DefaultProtocolVersion
+	if self.settings != nil {
+		version = self.settings.ProtocolVersion
+	}
+	frames := make([]*protocol.Frame, 0, len(packets))
+	for _, packet := range packets {
+		frame, err := ipPacketToProviderFrame(packet, version)
+		if err != nil {
+			break
+		}
+		frames = append(frames, frame)
+	}
+	stalled := self.stalled.Load()
+	admitted := false
+	if len(frames) == len(packets) {
+		if stalled {
+			admitted = true
+		} else if self.client != nil {
+			opts := [3]any{sendPackHealthProbeOption{expireGrouped: expireGrouped}, Ctx(ctx)}
+			count := 2
+			if self.performanceProfile != nil && self.performanceProfile.AllowDirect {
+				opts[count] = ForceStream()
+				count++
+			}
+			success, err := self.client.sendMultiHopGroupWithTimeoutDetailed(frames, self.args.Destination, nil, timeout, opts[:count]...)
+			admitted = err == nil && success
+		}
+	}
+	for i, frame := range frames {
+		if !frame.Raw && (!admitted || stalled) {
+			MessagePoolReturn(frame.MessageBytes)
+		}
+		if admitted && (!frame.Raw || stalled) {
+			MessagePoolReturn(packets[i])
+		}
+	}
+	return admitted
 }

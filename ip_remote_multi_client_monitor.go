@@ -33,11 +33,17 @@ type WindowExpandEvent struct {
 	// Failed is the terminal outcome state: the window hit its outcome
 	// deadline twice with zero providers Added. Cleared when a provider lands.
 	Failed bool
-	// Ipv6Available is whether the window holds an added, unwarned exit that
-	// can carry v6 (IPV6.md B6). Merged across windows by OR. While false the
-	// apps can tell the user v6 is not carried, the in-tunnel resolver
-	// answers AAAA empty, and v6 flows are answered with no-route.
+	// Whether the window holds an added, unwarned exit that can carry v6
+	// (IPV6.md B6). Merged across windows by OR, the limited
+	// window's included. While false the apps can tell the user v6 is not
+	// carried, the in-tunnel resolver answers AAAA empty, and v6 flows are
+	// answered with no-route.
 	Ipv6Available bool
+	// Whether the window holds an added, unwarned exit labelled dualproto
+	// (server FP2-PROTOCOL.md §7.7). Merged across windows by OR. While false
+	// once the windows have formed, udp flows are answered with port
+	// unreachable. False from a publisher that predates it.
+	UdpAvailable bool
 	// Whether the Added providers are in the location that was asked for, or
 	// in its region or country because it had none (see location_match.go).
 	// A provider counts once Added, while the window may still be short of
@@ -152,6 +158,10 @@ type RemoteUserNatMultiClientMonitor struct {
 
 	windowExpandEvent      WindowExpandEvent
 	clientIdProviderEvents map[Id]*ProviderEvent
+	// the newest owner generation each provider id's extender addresses were
+	// published under (SetProviderExtenderIpsForGeneration), kept while the id
+	// has an event
+	clientIdExtenderIpsGenerations map[Id]uint64
 	// the fold of clientIdProviderEvents behind windowExpandEvent.LocationMatch,
 	// kept so a merged monitor can merge it without copying the events
 	locationMatchFold locationMatchFold
@@ -190,8 +200,9 @@ func NewRemoteUserNatMultiClientMonitor(settings *RemoteUserNatMultiClientMonito
 			MinSatisfied: false,
 			Reason:       WindowStallEvaluating,
 		},
-		clientIdProviderEvents: map[Id]*ProviderEvent{},
-		monitorEventCallbacks:  NewCallbackList[*monitorEventCallbackWorker](),
+		clientIdProviderEvents:         map[Id]*ProviderEvent{},
+		clientIdExtenderIpsGenerations: map[Id]uint64{},
+		monitorEventCallbacks:          NewCallbackList[*monitorEventCallbackWorker](),
 	}
 }
 
@@ -454,14 +465,21 @@ func (self *RemoteUserNatMultiClientMonitor) ProviderEvents() map[Id]*ProviderEv
 	return maps.Clone(self.clientIdProviderEvents)
 }
 
+// A publisher that predates udp availability: UdpAvailable reads false.
 func (self *RemoteUserNatMultiClientMonitor) AddWindowExpandEvent(minSatisfied bool, targetSize int, ipv6Available bool) {
-	self.addWindowExpandEvent(minSatisfied, targetSize, ipv6Available, false)
+	self.addWindowExpandEvent(minSatisfied, targetSize, ipv6Available, false, false)
+}
+
+// AddWindowExpandEvent with the window's udp availability (server
+// FP2-PROTOCOL.md §7.8), for a publisher outside the window's resize pass.
+func (self *RemoteUserNatMultiClientMonitor) AddWindowExpandEventWithAvailability(minSatisfied bool, targetSize int, ipv6Available bool, udpAvailable bool) {
+	self.addWindowExpandEvent(minSatisfied, targetSize, ipv6Available, udpAvailable, false)
 }
 
 // Resize publishes profile activity with the same snapshot as its size. Keep
 // the raw state for later outcome/provider updates; every public copy masks
 // inactive admission fields, including queued and coalesced callbacks.
-func (self *RemoteUserNatMultiClientMonitor) addWindowExpandEvent(minSatisfied bool, targetSize int, ipv6Available bool, inactive bool) {
+func (self *RemoteUserNatMultiClientMonitor) addWindowExpandEvent(minSatisfied bool, targetSize int, ipv6Available bool, udpAvailable bool, inactive bool) {
 	var windowExpandEvent WindowExpandEvent
 	changed := false
 	func() {
@@ -475,6 +493,7 @@ func (self *RemoteUserNatMultiClientMonitor) addWindowExpandEvent(minSatisfied b
 			TargetSize:    targetSize,
 			MinSatisfied:  minSatisfied,
 			Ipv6Available: ipv6Available,
+			UdpAvailable:  udpAvailable,
 			// the stall diagnosis is carried, not owned, by the expand event:
 			// this call updates the size half only (SetStallStatus owns the
 			// other half)
@@ -591,6 +610,7 @@ func (self *RemoteUserNatMultiClientMonitor) AddProviderEventWithLocationMatch(
 		// self.coalesceProviderEvents()
 		if state.IsTerminal() {
 			delete(self.clientIdProviderEvents, clientId)
+			delete(self.clientIdExtenderIpsGenerations, clientId)
 		} else {
 			self.clientIdProviderEvents[clientId] = providerEvent
 		}
@@ -619,6 +639,32 @@ func (self *RemoteUserNatMultiClientMonitor) AddProviderEventWithLocationMatch(
 // transport moved to another extender. Returns whether anything changed;
 // unknown client ids and an unchanged set are no-ops.
 func (self *RemoteUserNatMultiClientMonitor) SetProviderExtenderIps(clientId Id, extenderIps []netip.Addr) bool {
+	return self.setProviderExtenderIps(clientId, extenderIps, nil)
+}
+
+// SetProviderExtenderIpsForGeneration is SetProviderExtenderIps from the owner
+// of a provider id's dot at `generation`: a window gives each channel it
+// installs the next generation, and the channel's watcher publishes under it
+// (multiClientWindow.watchExtenderIps). A publish under a generation older
+// than one already published for the id is refused, so a replaced channel's
+// watcher whose publish lands after its replacement's cannot put the departed
+// channel's extenders back on the live channel's dot. The generation is kept
+// even when the set is unchanged, and dropped with the id's event.
+func (self *RemoteUserNatMultiClientMonitor) SetProviderExtenderIpsForGeneration(
+	clientId Id,
+	generation uint64,
+	extenderIps []netip.Addr,
+) bool {
+	return self.setProviderExtenderIps(clientId, extenderIps, &generation)
+}
+
+// The rewrite of SetProviderExtenderIps, under the owner generation
+// `generation` when it is not nil (SetProviderExtenderIpsForGeneration).
+func (self *RemoteUserNatMultiClientMonitor) setProviderExtenderIps(
+	clientId Id,
+	extenderIps []netip.Addr,
+	generation *uint64,
+) bool {
 	var windowExpandEvent WindowExpandEvent
 	clientIdProviderEvents := map[Id]*ProviderEvent{}
 	changed := false
@@ -628,7 +674,17 @@ func (self *RemoteUserNatMultiClientMonitor) SetProviderExtenderIps(clientId Id,
 		defer self.stateLock.Unlock()
 
 		providerEvent, ok := self.clientIdProviderEvents[clientId]
-		if !ok || slices.Equal(providerEvent.ExtenderIps, extenderIps) {
+		if !ok {
+			return
+		}
+		if generation != nil {
+			if *generation < self.clientIdExtenderIpsGenerations[clientId] {
+				// a newer channel owns the dot
+				return
+			}
+			self.clientIdExtenderIpsGenerations[clientId] = *generation
+		}
+		if slices.Equal(providerEvent.ExtenderIps, extenderIps) {
 			return
 		}
 		// shallow clone: events are shared with listeners by pointer, so the
@@ -653,6 +709,12 @@ func (self *RemoteUserNatMultiClientMonitor) SetProviderExtenderIps(clientId Id,
 
 type MergedMultiClientMonitor struct {
 	monitors []MultiClientMonitor
+	// Windows that contribute only their address-family and udp availability:
+	// the limited window (server FP2-PROTOCOL.md §7.8). Their size,
+	// readiness, stall reason, failure and provider events are not merged, so
+	// the apps' Connected status, grid and provider counts read the normal
+	// windows alone.
+	availabilityMonitors []MultiClientMonitor
 
 	// Test hook, set before AddMonitorEventCallback: runs in a window's
 	// callback after the merged event is read and before it is dispatched,
@@ -661,8 +723,15 @@ type MergedMultiClientMonitor struct {
 }
 
 func NewMergedMultiClientMonitor(monitors []MultiClientMonitor) *MergedMultiClientMonitor {
+	return newMergedMultiClientMonitorWithAvailability(monitors, nil)
+}
+
+// A merged monitor whose availabilityMonitors contribute their availability
+// only (see MergedMultiClientMonitor.availabilityMonitors).
+func newMergedMultiClientMonitorWithAvailability(monitors []MultiClientMonitor, availabilityMonitors []MultiClientMonitor) *MergedMultiClientMonitor {
 	return &MergedMultiClientMonitor{
-		monitors: monitors,
+		monitors:             monitors,
+		availabilityMonitors: availabilityMonitors,
 	}
 }
 
@@ -688,10 +757,24 @@ func (self *MergedMultiClientMonitor) AddMonitorEventCallback(monitorEventCallba
 		}
 		worker.Dispatch(windowExpandEvent, providerEvents, reset)
 	}
+	// an availability window's change dispatches the merged expand event
+	// alone: its providers are never the listener's
+	availabilityChanged := func(_ *WindowExpandEvent, _ map[Id]*ProviderEvent, reset bool) {
+		windowExpandEvent := self.WindowExpandEvent()
+		var providerEvents map[Id]*ProviderEvent
+		if reset {
+			windowExpandEvent, providerEvents = self.Events()
+		}
+		worker.Dispatch(windowExpandEvent, providerEvents, reset)
+	}
 
 	subs := []func(){}
 	for _, monitor := range self.monitors {
 		sub := monitor.AddMonitorEventCallback(c)
+		subs = append(subs, sub)
+	}
+	for _, monitor := range self.availabilityMonitors {
+		sub := monitor.AddMonitorEventCallback(availabilityChanged)
 		subs = append(subs, sub)
 	}
 	return func() {
@@ -719,23 +802,49 @@ func (self *MergedMultiClientMonitor) WindowExpandEvent() *WindowExpandEvent {
 	// the stall diagnosis merges by sharpness (stallReasonRank), and Failed
 	// only when EVERY window that is actually trying (failed, or a non-zero
 	// target) has failed — a disabled window (target 0 under a fixed-window
-	// profile) must not veto, and a live window must
+	// profile) must not veto, and a live window must.
+	//
+	// platform-unreachable follows the Failed rule, not sharpness: it is the
+	// merged reason only when every trying window says it (with no window
+	// trying, when any window does). Every app offers its "Can't reach
+	// URnetwork" prompt on that turn (sdk CantReachOnStall), and a window
+	// that is still working proves the platform reachable: on iOS the speed
+	// window holds one exit, and that one exit's carrier dropping turned the
+	// whole connection platform-unreachable while the quality window's exits
+	// carried traffic.
 	trying := 0
 	failed := 0
+	unreachable := 0
+	anyUnreachable := false
+	for _, monitor := range self.availabilityMonitors {
+		windowExpandEvent := monitor.WindowExpandEvent()
+		netWindowExpandEvent.Ipv6Available = netWindowExpandEvent.Ipv6Available || windowExpandEvent.Ipv6Available
+		netWindowExpandEvent.UdpAvailable = netWindowExpandEvent.UdpAvailable || windowExpandEvent.UdpAvailable
+	}
 	for _, monitor := range self.monitors {
 		windowExpandEvent := monitor.WindowExpandEvent()
 		netWindowExpandEvent.TargetSize += windowExpandEvent.TargetSize
 		netWindowExpandEvent.MinSatisfied = netWindowExpandEvent.MinSatisfied || windowExpandEvent.MinSatisfied
 		netWindowExpandEvent.Ipv6Available = netWindowExpandEvent.Ipv6Available || windowExpandEvent.Ipv6Available
-		if stallReasonRank(netWindowExpandEvent.Reason) < stallReasonRank(windowExpandEvent.Reason) {
+		netWindowExpandEvent.UdpAvailable = netWindowExpandEvent.UdpAvailable || windowExpandEvent.UdpAvailable
+		windowTrying := windowExpandEvent.Failed || 0 < windowExpandEvent.TargetSize
+		if windowExpandEvent.Reason == WindowStallPlatformUnreachable {
+			anyUnreachable = true
+			if windowTrying {
+				unreachable += 1
+			}
+		} else if stallReasonRank(netWindowExpandEvent.Reason) < stallReasonRank(windowExpandEvent.Reason) {
 			netWindowExpandEvent.Reason = windowExpandEvent.Reason
 		}
 		if windowExpandEvent.Failed {
 			trying += 1
 			failed += 1
-		} else if 0 < windowExpandEvent.TargetSize {
+		} else if windowTrying {
 			trying += 1
 		}
+	}
+	if (0 < trying && unreachable == trying) || (trying == 0 && anyUnreachable) {
+		netWindowExpandEvent.Reason = WindowStallPlatformUnreachable
 	}
 	if netWindowExpandEvent.Reason == "" {
 		netWindowExpandEvent.Reason = WindowStallEvaluating
@@ -764,12 +873,13 @@ func (self *MergedMultiClientMonitor) ProviderEvents() map[Id]*ProviderEvent {
 	return netProviderEvents
 }
 
-// SetProviderIpFamily rewrites the address-family category of a provider's
-// current event in place (IPV6.md B5, the local v6 downgrade) and dispatches
-// the change. The event's state and EventTime are untouched: the provider is
-// still Added and its connected-since time must not restart because its
-// category was corrected. Returns whether anything changed; unknown client
-// ids and unchanged categories are no-ops.
+// Rewrites the address-family category of a provider's current event in
+// place and dispatches the change. The event's state and
+// EventTime are untouched: the provider is still Added and its connected-since
+// time must not restart because its category was corrected. Returns whether
+// anything changed; unknown client ids and unchanged categories are no-ops.
+// The multi client no longer calls it: IPV6.md B5's local downgrade, its one
+// caller, is retired (server FP2-PROTOCOL.md D11.8).
 func (self *RemoteUserNatMultiClientMonitor) SetProviderIpFamily(clientId Id, ipFamily IpFamily) bool {
 	var windowExpandEvent WindowExpandEvent
 	clientIdProviderEvents := map[Id]*ProviderEvent{}

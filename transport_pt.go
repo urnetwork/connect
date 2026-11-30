@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -13,7 +14,7 @@ import (
 	"time"
 	// "runtime/debug"
 
-	mathrand "math/rand"
+	mathrand "math/rand/v2"
 
 	"golang.org/x/crypto/sha3"
 	"golang.org/x/net/dns/dnsmessage"
@@ -198,18 +199,6 @@ func NewPacketTranslation(
 	packetConn net.PacketConn,
 	settings *PacketTranslationSettings,
 ) (*packetTranslation, error) {
-	if settings.DnsStateTimeout <= 0 {
-		return nil, fmt.Errorf("DNS state timeout must be positive")
-	}
-	if settings.DnsMaxCombinePerAddress <= 0 || settings.DnsMaxCombine <= 0 ||
-		settings.DnsMaxCombineFragmentCount <= 0 ||
-		settings.DnsMaxCombinedPacketByteCount <= 0 ||
-		settings.DnsMaxCombineBytesPerAddress <= 0 || settings.DnsMaxCombineBytes <= 0 {
-		return nil, fmt.Errorf("DNS combine limits must be positive")
-	}
-	if settings.DnsMaxPumpHostsPerAddress <= 0 || settings.DnsMaxPumpHosts <= 0 {
-		return nil, fmt.Errorf("DNS pump limits must be positive")
-	}
 	return NewPacketTranslationWithPrefix(
 		ctx,
 		ptMode,
@@ -227,7 +216,25 @@ func NewPacketTranslationWithPrefix(
 	settings *PacketTranslationSettings,
 	headerPrefix []byte,
 ) (*packetTranslation, error) {
+	if settings == nil || len(settings.DnsTlds) == 0 || len(headerPrefix) > 16 {
+		return nil, fmt.Errorf("DNS carrier requires a suffix and at most 16 prefix bytes")
+	}
+	if settings.DnsStateTimeout <= 0 {
+		return nil, fmt.Errorf("DNS state timeout must be positive")
+	}
+	if settings.DnsMaxCombinePerAddress <= 0 || settings.DnsMaxCombine <= 0 ||
+		settings.DnsMaxCombineFragmentCount <= 0 ||
+		settings.DnsMaxCombinedPacketByteCount <= 0 ||
+		settings.DnsMaxCombineBytesPerAddress <= 0 || settings.DnsMaxCombineBytes <= 0 {
+		return nil, fmt.Errorf("DNS combine limits must be positive")
+	}
+	if settings.DnsMaxPumpHostsPerAddress <= 0 || settings.DnsMaxPumpHosts <= 0 {
+		return nil, fmt.Errorf("DNS pump limits must be positive")
+	}
 	for _, tld := range settings.DnsTlds {
+		if len(tld) >= dnsCarrierFragmentBudget-18 {
+			return nil, fmt.Errorf("DNS suffix leaves no room for payload")
+		}
 		if len(tld) == 0 || tld[len(tld)-1] != '.' || tld[0] == '.' {
 			return nil, fmt.Errorf("TLD must be canonical (end with a ., not start with a .): %s", string(tld))
 		}
@@ -324,9 +331,9 @@ func (self *packetTranslation) newHeader() [18]byte {
 	var header [18]byte
 	if 0 < len(self.headerPrefix) {
 		copy(header[0:len(self.headerPrefix)], self.headerPrefix)
-		mathrand.Read(header[len(self.headerPrefix):16])
+		cryptorand.Read(header[len(self.headerPrefix):16])
 	} else {
-		mathrand.Read(header[0:16])
+		cryptorand.Read(header[0:16])
 	}
 	return header
 }
@@ -363,7 +370,7 @@ func (self *packetTranslation) encodeDns() {
 		if maxJitterNanoseconds <= 0 {
 			return true
 		}
-		randTimeout := time.Duration(mathrand.Intn(maxJitterNanoseconds)) * time.Nanosecond
+		randTimeout := time.Duration(mathrand.IntN(maxJitterNanoseconds)) * time.Nanosecond
 		timerC := resetOrCreateTimer(&paceTimer, randTimeout)
 		select {
 		case <-timerC:
@@ -381,7 +388,7 @@ func (self *packetTranslation) encodeDns() {
 
 				// fmt.Printf("WRITE ONE\n")
 
-				tld := self.settings.DnsTlds[mathrand.Intn(len(self.settings.DnsTlds))]
+				tld := self.settings.DnsTlds[mathrand.IntN(len(self.settings.DnsTlds))]
 
 				c := encodeDnsRequestCount(p.data, tld)
 
@@ -455,7 +462,7 @@ func (self *packetTranslation) encodeDns() {
 					if mostRecentAddr != nil {
 						startTime := time.Now()
 
-						tld := self.settings.DnsTlds[mathrand.Intn(len(self.settings.DnsTlds))]
+						tld := self.settings.DnsTlds[mathrand.IntN(len(self.settings.DnsTlds))]
 
 						header := self.newHeader()
 
@@ -542,7 +549,7 @@ func (self *packetTranslation) encodeDns() {
 					// even when its paired header was consumed by an earlier write.
 					for len(pumpItems) < c {
 						header := self.newHeader()
-						tld := self.settings.DnsTlds[mathrand.Intn(len(self.settings.DnsTlds))]
+						tld := self.settings.DnsTlds[mathrand.IntN(len(self.settings.DnsTlds))]
 						item := &pumpItem{
 							id:     id,
 							header: header,
@@ -700,6 +707,52 @@ func packetTranslationReadRetries(err error) bool {
 	return errors.As(err, &netErr) && netErr.Temporary()
 }
 
+// The DNS translation's expiry timer, armed for its oldest entry's deadline.
+//
+// A pending timer is never moved. Moving a timer in a P's timer heap makes the
+// runtime walk that whole heap once the new deadline arrives (Go 1.23+
+// timers.adjust), and the translation re-arms on every packet, so a server
+// translating DNS walked its heaps continually (server LBALTOPT2 §3.4). The
+// oldest entry only gets younger, so a pending deadline is never later than
+// the one wanted: it fires, at worst early, the loop removes what has expired
+// and arms again from there. A fired timer is in no heap, so arming it again
+// only adds it.
+type dnsExpiryTimer struct {
+	timer *time.Timer
+	// the deadline armed and not yet fired; zero when none is
+	deadline time.Time
+}
+
+func newDnsExpiryTimer() *dnsExpiryTimer {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	return &dnsExpiryTimer{timer: timer}
+}
+
+// Makes the timer fire no later than deadline, and returns its channel.
+func (self *dnsExpiryTimer) armBy(deadline time.Time) <-chan time.Time {
+	if !self.deadline.IsZero() {
+		if !deadline.Before(self.deadline) {
+			return self.timer.C
+		}
+		// earlier than the pending deadline, which the queue's order rules
+		// out; move it rather than expire late
+		self.timer.Stop()
+	}
+	self.timer.Reset(max(time.Duration(0), time.Until(deadline)))
+	self.deadline = deadline
+	return self.timer.C
+}
+
+// Records that the armed deadline fired.
+func (self *dnsExpiryTimer) fired() {
+	self.deadline = time.Time{}
+}
+
+func (self *dnsExpiryTimer) stop() {
+	self.timer.Stop()
+}
+
 func (self *packetTranslation) decodeDns() {
 	type readData struct {
 		addr   net.Addr
@@ -750,26 +803,15 @@ func (self *packetTranslation) decodeDns() {
 				}
 			}
 		}()
-		expiryTimer := time.NewTimer(time.Hour)
-		if !expiryTimer.Stop() {
-			<-expiryTimer.C
-		}
-		defer expiryTimer.Stop()
+		expiryTimer := newDnsExpiryTimer()
+		defer expiryTimer.stop()
 		var expiry <-chan time.Time
 		resetExpiry := func() {
-			if !expiryTimer.Stop() && expiry != nil {
-				select {
-				case <-expiryTimer.C:
-				default:
-				}
-			}
 			if oldest, ok := dnsCombineQueue.OldestUpdateTime(); ok {
-				delay := time.Until(oldest.Add(self.settings.DnsStateTimeout))
-				expiryTimer.Reset(max(time.Duration(0), delay))
-				expiry = expiryTimer.C
-			} else {
-				expiry = nil
+				expiry = expiryTimer.armBy(oldest.Add(self.settings.DnsStateTimeout))
 			}
+			// with nothing to expire, a pending timer fires once more and
+			// finds nothing
 		}
 
 		for {
@@ -777,6 +819,8 @@ func (self *packetTranslation) decodeDns() {
 			case <-self.ctx.Done():
 				return
 			case <-expiry:
+				expiryTimer.fired()
+				expiry = nil
 				dnsCombineQueue.RemoveOlder(time.Now().Add(-self.settings.DnsStateTimeout))
 				resetExpiry()
 			case r := <-readPipeline:
@@ -923,6 +967,9 @@ func (self *packetTranslation) decodeDns() {
 				buf,
 				self.settings.DnsTlds,
 			)
+			if err != nil {
+				continue
+			}
 		} else {
 			var id uint16
 			var otherData bool
@@ -932,6 +979,9 @@ func (self *packetTranslation) decodeDns() {
 				buf,
 				self.settings.DnsTlds,
 			)
+			if err != nil {
+				continue
+			}
 			if otherData {
 				// a normal non-pt dns request
 				self.handleDnsOther(packetData[:n], addr)
