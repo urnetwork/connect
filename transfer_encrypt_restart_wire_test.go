@@ -122,8 +122,12 @@ func TestRequiredSessionRestartWithDelayedWireProof(t *testing.T) {
 			}
 			receiver.stateLock.Lock()
 			epoch := receiver.epoch
-			refused := epoch != nil && epoch.epochId == wantId && len(epoch.pendingPeerIdentityProof) == 0 &&
-				!epoch.peerIdentityVerified && !epoch.identityFailed
+			// before the ClientHello, the responder holds no epoch the delayed
+			// proof could reach: a named proof of an attempt it never answered
+			// opens none (deliverAttemptHandshake)
+			refused := epoch == nil && beforeHello ||
+				epoch != nil && epoch.epochId == wantId && len(epoch.pendingPeerIdentityProof) == 0 &&
+					!epoch.peerIdentityVerified && !epoch.identityFailed
 			receiver.stateLock.Unlock()
 			if !refused {
 				t.Fatalf("before ClientHello=%t: an earlier wire proof affected the replacement epoch", beforeHello)

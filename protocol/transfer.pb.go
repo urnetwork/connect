@@ -1186,20 +1186,6 @@ type Ack struct {
 	// not merely retained. It retires only that original, never predecessors.
 	// Older receivers omit this field and preserve ordered reliable custody.
 	DeliveredImmediately bool `protobuf:"varint,13,opt,name=delivered_immediately,json=deliveredImmediately,proto3" json:"delivered_immediately,omitempty"`
-	// Optional evidence that the named reliable prefix includes a requested
-	// reset that canceled its own already-connected upstream TCP generation.
-	// Lower 16 bits are the positive distance from opening SYN to reset.
-	// Upper 16 bits are the distance from that reset to the acknowledged head.
-	// Zero or unavailable evidence preserves ordinary acknowledgement.
-	ConnectedRaceReset uint32 `protobuf:"varint,16,opt,name=connected_race_reset,json=connectedRaceReset,proto3" json:"connected_race_reset,omitempty"`
-	// Actual ordinal of a deterministically identified immediate original.
-	// This is not independent ACK authority: the sender verifies the exact
-	// identity against its live original or known terminal-delivery range.
-	ImmediateSequenceNumber *uint64 `protobuf:"varint,14,opt,name=immediate_sequence_number,json=immediateSequenceNumber,proto3,oneof" json:"immediate_sequence_number,omitempty"`
-	// Versioned endpoint public key and commitment to the grant introduction.
-	// Only a delivery ACK carried by a verified physical platform receive
-	// lane can complete enrollment.
-	StreamForwardingAcceptance []byte `protobuf:"bytes,15,opt,name=stream_forwarding_acceptance,json=streamForwardingAcceptance,proto3,oneof" json:"stream_forwarding_acceptance,omitempty"`
 	// On a selective acknowledgement, and on a request for a compact head's
 	// contract (missing_contract_id): the receiver has delivered no frame of
 	// this sequence, so beyond what it has acknowledged it holds nothing below
@@ -1217,10 +1203,25 @@ type Ack struct {
 	// spends none of its backoff. False, or absent, on every other
 	// acknowledgement and from a legacy receiver, and a legacy sender does not
 	// read it, so either side alone keeps today's recovery. Field 17: 13 is
-	// delivered_immediately's.
+	// delivered_immediately's. Declared beside it so the generated struct
+	// packs the two flags into one word, as main's decoded-frame size allows.
 	NothingDelivered bool `protobuf:"varint,17,opt,name=nothing_delivered,json=nothingDelivered,proto3" json:"nothing_delivered,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Optional evidence that the named reliable prefix includes a requested
+	// reset that canceled its own already-connected upstream TCP generation.
+	// Lower 16 bits are the positive distance from opening SYN to reset.
+	// Upper 16 bits are the distance from that reset to the acknowledged head.
+	// Zero or unavailable evidence preserves ordinary acknowledgement.
+	ConnectedRaceReset uint32 `protobuf:"varint,16,opt,name=connected_race_reset,json=connectedRaceReset,proto3" json:"connected_race_reset,omitempty"`
+	// Actual ordinal of a deterministically identified immediate original.
+	// This is not independent ACK authority: the sender verifies the exact
+	// identity against its live original or known terminal-delivery range.
+	ImmediateSequenceNumber *uint64 `protobuf:"varint,14,opt,name=immediate_sequence_number,json=immediateSequenceNumber,proto3,oneof" json:"immediate_sequence_number,omitempty"`
+	// Versioned endpoint public key and commitment to the grant introduction.
+	// Only a delivery ACK carried by a verified physical platform receive
+	// lane can complete enrollment.
+	StreamForwardingAcceptance []byte `protobuf:"bytes,15,opt,name=stream_forwarding_acceptance,json=streamForwardingAcceptance,proto3,oneof" json:"stream_forwarding_acceptance,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *Ack) Reset() {
@@ -1344,6 +1345,13 @@ func (x *Ack) GetDeliveredImmediately() bool {
 	return false
 }
 
+func (x *Ack) GetNothingDelivered() bool {
+	if x != nil {
+		return x.NothingDelivered
+	}
+	return false
+}
+
 func (x *Ack) GetConnectedRaceReset() uint32 {
 	if x != nil {
 		return x.ConnectedRaceReset
@@ -1363,13 +1371,6 @@ func (x *Ack) GetStreamForwardingAcceptance() []byte {
 		return x.StreamForwardingAcceptance
 	}
 	return nil
-}
-
-func (x *Ack) GetNothingDelivered() bool {
-	if x != nil {
-		return x.NothingDelivered
-	}
-	return false
 }
 
 type Tag struct {
@@ -3943,11 +3944,11 @@ const file_transfer_proto_rawDesc = "" +
 	"\x18evicted_sequence_numbers\x18\t \x03(\x04R\x16evictedSequenceNumbers\x12%\n" +
 	"\x0econtract_ahead\x18\n" +
 	" \x01(\bR\rcontractAhead\x123\n" +
-	"\x15delivered_immediately\x18\r \x01(\bR\x14deliveredImmediately\x120\n" +
+	"\x15delivered_immediately\x18\r \x01(\bR\x14deliveredImmediately\x12+\n" +
+	"\x11nothing_delivered\x18\x11 \x01(\bR\x10nothingDelivered\x120\n" +
 	"\x14connected_race_reset\x18\x10 \x01(\rR\x12connectedRaceReset\x12?\n" +
 	"\x19immediate_sequence_number\x18\x0e \x01(\x04H\x05R\x17immediateSequenceNumber\x88\x01\x01\x12E\n" +
-	"\x1cstream_forwarding_acceptance\x18\x0f \x01(\fH\x06R\x1astreamForwardingAcceptance\x88\x01\x01\x12+\n" +
-	"\x11nothing_delivered\x18\x11 \x01(\bR\x10nothingDeliveredB\x06\n" +
+	"\x1cstream_forwarding_acceptance\x18\x0f \x01(\fH\x06R\x1astreamForwardingAcceptance\x88\x01\x01B\x06\n" +
 	"\x04_tagB\x16\n" +
 	"\x14_missing_contract_idB\x1c\n" +
 	"\x1a_receive_window_byte_countB\x1e\n" +

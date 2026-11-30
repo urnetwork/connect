@@ -1,10 +1,11 @@
 package connect
 
-// C6a: 100.64.0.0/10 under the public rules. isPublicUnicast keeps calling it
-// public, so nothing here can become an Incident and call ReportAbuse. With
+// C6a: 100.64.0.0/10 under the public rules. isPublicUnicast refuses it, as IANA
+// lists it (ip_security_public.go), so with
 // `CfaaSecurityPolicySettings.DropSharedAddressSpace` off, the default, a packet
-// keeps its verdict and only counts the reason. With it on, the packet is a Drop
-// with that reason, on every public-rule path and through Reverse.
+// to it is the not-public Incident, which calls ReportAbuse, and the reason is
+// counted beside that verdict. With it on, the packet is a Drop with that reason
+// instead, on every public-rule path and through Reverse, and reports nobody.
 
 import (
 	"bytes"
@@ -169,12 +170,12 @@ func TestIsSharedAddressSpaceBoundaries(t *testing.T) {
 	}
 }
 
-// The separate check leaves isPublicUnicast alone: were this range not public
-// there, a packet to it would become an Incident and call ReportAbuse.
-func TestSharedAddressSpaceStaysPublicUnicast(t *testing.T) {
+// The public rule refuses the range itself, so with the drop off a packet to it
+// is an Incident: the separate check is what makes it a drop instead.
+func TestSharedAddressSpaceIsNotPublicUnicast(t *testing.T) {
 	for _, ip := range []string{"100.64.0.0", "100.64.0.1", "100.127.255.255", "::ffff:100.64.0.1"} {
-		if !isPublicUnicast(net.ParseIP(ip)) {
-			t.Errorf("isPublicUnicast(%s) = false, which makes it an Incident", ip)
+		if isPublicUnicast(net.ParseIP(ip)) {
+			t.Errorf("isPublicUnicast(%s) = true", ip)
 		}
 	}
 }
@@ -186,33 +187,30 @@ func TestSharedAddressReasonNameAndRange(t *testing.T) {
 	}
 }
 
-// Off, the default, every path counts the reason and changes nothing else: the
-// verdict and the deciding reason are those of the same packet to an address the
-// rule does not know, and the result table counts the packet once.
-func TestSharedAddressShadowCountsAndKeepsTheVerdict(t *testing.T) {
+// Off, the default, every path gives the range the not-public Incident and
+// counts the shared-address reason beside it, which is what the drop would decide
+// instead; the result table counts the packet once. The same packets to a public
+// address count no shared-address reason.
+func TestSharedAddressShadowCountsBesideTheNotPublicIncident(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	packets := []struct {
 		protocol IpProtocol
 		port     int
-		// the verdict the rules give both addresses
-		result SecurityPolicyResult
-		reason SecurityPolicyReason
 	}{
-		{protocol: IpProtocolTcp, port: 22, result: SecurityPolicyResultDrop, reason: SecurityPolicyReasonCfaaDropPort},
-		{protocol: IpProtocolUdp, port: 123, result: SecurityPolicyResultAllow, reason: SecurityPolicyReasonCfaaAllow},
-		{protocol: IpProtocolTcp, port: 8080, result: SecurityPolicyResultAllow, reason: SecurityPolicyReasonInspecting},
+		{protocol: IpProtocolTcp, port: 22},
+		{protocol: IpProtocolUdp, port: 123},
+		{protocol: IpProtocolTcp, port: 8080},
 	}
 	for _, entry := range sharedAddressEntries() {
 		for _, packet := range packets {
 			twinPolicy, twinStats := sharedAddressPolicy(ctx, false)
-			twinResult, err := entry.inspect(
+			if _, err := entry.inspect(
 				twinPolicy,
 				protocol.ProvideMode_Public,
 				sharedAddressPath(sharedAddressPublicTwinIp, 4, packet.protocol, packet.port),
-			)
-			if err != nil {
+			); err != nil {
 				t.Fatal(err)
 			}
 			policy, stats := sharedAddressPolicy(ctx, false)
@@ -222,20 +220,20 @@ func TestSharedAddressShadowCountsAndKeepsTheVerdict(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if result != packet.result || result != twinResult {
-				t.Errorf("%s %s/%d: result %s, twin %s, want %s", entry.name, packet.protocol, packet.port, result, twinResult, packet.result)
+			if result != SecurityPolicyResultIncident {
+				t.Errorf("%s %s/%d: result %s, want incident", entry.name, packet.protocol, packet.port, result)
 			}
 			destination := newSecurityDestinationPort(ipPath)
 			reasons := stats.Reasons(false)
 			if count := reasons[SecurityPolicyReasonSharedAddressSpace][destination]; count != entry.packetCount {
 				t.Errorf("%s %s/%d: shared-address count %d, want %d", entry.name, packet.protocol, packet.port, count, entry.packetCount)
 			}
-			if count := reasons[packet.reason][destination]; count != entry.packetCount {
-				t.Errorf("%s %s/%d: deciding reason %s counted %d, want %d; reasons = %v", entry.name, packet.protocol, packet.port, packet.reason, count, entry.packetCount, reasons)
+			if count := reasons[SecurityPolicyReasonNotPublic][destination]; count != entry.packetCount {
+				t.Errorf("%s %s/%d: not-public counted %d, want %d; reasons = %v", entry.name, packet.protocol, packet.port, count, entry.packetCount, reasons)
 			}
 			// the shadow count adds to the reason table alone
-			if count := stats.Stats(false)[packet.result][destination]; count != entry.packetCount {
-				t.Errorf("%s %s/%d: result counted %d, want %d", entry.name, packet.protocol, packet.port, count, entry.packetCount)
+			if count := stats.Stats(false)[SecurityPolicyResultIncident][destination]; count != entry.packetCount {
+				t.Errorf("%s %s/%d: incidents counted %d, want %d", entry.name, packet.protocol, packet.port, count, entry.packetCount)
 			}
 			if twinReasons := twinStats.Reasons(false); 0 < len(twinReasons[SecurityPolicyReasonSharedAddressSpace]) {
 				t.Errorf("%s: the public twin counted the shared-address reason", entry.name)
@@ -260,8 +258,8 @@ func TestSharedAddressShadowLeavesTheDecidingReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	AssertEqual(t, result, SecurityPolicyResultDrop)
-	AssertEqual(t, decision.reason, SecurityPolicyReasonCfaaDropPort)
+	AssertEqual(t, result, SecurityPolicyResultIncident)
+	AssertEqual(t, decision.reason, SecurityPolicyReasonNotPublic)
 	AssertEqual(t, decision.shadowReason, SecurityPolicyReasonSharedAddressSpace)
 
 	result, decision, err = inspectAndRefreshEgressGroupDetailedBorrowed(
@@ -273,8 +271,8 @@ func TestSharedAddressShadowLeavesTheDecidingReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	AssertEqual(t, result, SecurityPolicyResultAllow)
-	AssertEqual(t, decision.reason, SecurityPolicyReasonCfaaAllow)
+	AssertEqual(t, result, SecurityPolicyResultIncident)
+	AssertEqual(t, decision.reason, SecurityPolicyReasonNotPublic)
 	AssertEqual(t, decision.shadowReason, SecurityPolicyReasonSharedAddressSpace)
 }
 
@@ -358,8 +356,8 @@ func TestSharedAddressMappedV6JudgedAsItsV4Address(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result != SecurityPolicyResultAllow {
-			t.Errorf("%s shadow: result %s, want allow", entry.name, result)
+		if result != SecurityPolicyResultIncident {
+			t.Errorf("%s shadow: result %s, want incident", entry.name, result)
 		}
 		destination := newSecurityDestinationPort(ipPath)
 		if count := stats.Reasons(false)[SecurityPolicyReasonSharedAddressSpace][destination]; count != entry.packetCount {
@@ -639,8 +637,9 @@ func TestProviderDropsSharedAddressWithoutReportingAbuse(t *testing.T) {
 	}
 }
 
-// With the drop off, the provider's verdict on the same packet is today's: not
-// blocked, counted, and on through the NAT to its dial.
+// With the drop off, the provider's verdict on the same packet is the public
+// rule's: blocked as not public, an Incident that reports the source once, with
+// the shared-address reason counted beside it, and never dialed.
 func TestProviderShadowCountsSharedAddress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -648,14 +647,14 @@ func TestProviderShadowCountsSharedAddress(t *testing.T) {
 
 	flow := sharedAddressPath(sharedAddressIp, 4, IpProtocolUdp, 8080)
 	sharedAddressProviderReceive(t, provider, SourceId(NewId()), ipOosUdpPacket(flow, []byte("query")))
-	AssertEqual(t, provider.PacketStats().BlockIngressPacketCount, int64(0))
+	AssertEqual(t, provider.PacketStats().BlockIngressPacketCount, int64(1))
 	AssertEqual(t, provider.SecurityPolicyReasons(false)[SecurityPolicyReasonSharedAddressSpace][newSecurityDestinationPort(flow)], uint64(1))
-	AssertEqual(t, sharedAddressAbuseReports(oob), 0)
+	AssertEqual(t, provider.SecurityPolicyReasons(false)[SecurityPolicyReasonNotPublic][newSecurityDestinationPort(flow)], uint64(1))
+	AssertEqual(t, sharedAddressAbuseReports(oob), 1)
 	select {
 	case address := <-dials:
-		AssertEqual(t, address, "100.64.0.1:8080")
-	case <-ctx.Done():
-		t.Fatal("the packet the policy passed never reached the dial")
+		t.Fatalf("a refused packet reached the dial of %s", address)
+	default:
 	}
 }
 

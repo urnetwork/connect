@@ -348,7 +348,8 @@ func TestP2pPeerSourceOnlyReturnsTheRefusedBuffer(t *testing.T) {
 	fixture.client.RouteManager().UpdateTransportWithProperties(
 		NewReceiveGatewayTransportWithType(TransportTypeP2p),
 		[]Route{route},
-		TransferCarrierProperties{receivePeerId: peerId},
+		// a P2P lane names its peer to both rules, as the association does
+		TransferCarrierProperties{receivePeerId: peerId, boundSourceId: peerId},
 	)
 
 	wire := sourceRulePackBytes(t, fixture.client.ClientId(), newSourceRuleSequence(ControlId), sourceRuleSimpleFrame("forged"))

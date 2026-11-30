@@ -8842,14 +8842,15 @@ type receiveAckMessage struct {
 	compactContractRecoverySupported bool
 	// the receiver registers a contract announced ahead of its data
 	// (THROUGHPUTFIX §39.1); absent is the legacy peer
-	contractAheadSupported     bool
-	deliveredImmediately       bool
+	contractAheadSupported bool
+	deliveredImmediately   bool
+	// Ack.nothing_delivered, read on a selective ack and on a request for a
+	// missing contract only (QD-1232). Beside deliveredImmediately, it takes
+	// the word's spare byte and adds none.
+	nothingDelivered           bool
 	connectedRaceReset         uint32
 	immediateSequenceNumber    uint64
 	immediateSequenceNumberSet bool
-	// Ack.nothing_delivered, read on a selective ack and on a request for a
-	// missing contract only (QD-1232)
-	nothingDelivered bool
 	// what the receiver said it can still hold out of order; unset is a
 	// legacy peer, and zero is a receiver that is currently full. A receive
 	// hold is never near four gibibytes, so this is the narrow type and packs

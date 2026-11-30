@@ -306,8 +306,11 @@ func TestSubprotocolControlSourceReachesOptedInListenerOnPlatformCarriers(t *tes
 
 // The opt-in is no way past the carrier: only a platform carrier delivers the
 // control id, so a forged frame on a P2P route, or on a route nothing vouches
-// for, is dropped from an opted-in listener too, whatever the client's other
-// settings. The transport type is the carrier's, not the frame's.
+// for, never reaches an opted-in listener, whatever the client's other
+// settings. Since connect's main (QD-1462) the receive loop drops such a Pack
+// whole, before decode, as a forged source, so the subprotocol layer never
+// counts it, and nothing of its sequence is delivered. The transport type is
+// the carrier's, not the frame's.
 func TestSubprotocolControlSourceDroppedFromOptedInListenerOffPlatformCarriers(t *testing.T) {
 	for _, transportType := range []TransportType{TransportTypeP2p, TransportTypeUnknown} {
 		fixture := newSourceRuleFixture(t, transportType)
@@ -316,13 +319,17 @@ func TestSubprotocolControlSourceDroppedFromOptedInListenerOffPlatformCarriers(t
 
 		control := newSourceRuleSequence(ControlId)
 		fixture.inject(control, subprotocolTestFrame(subprotocolSourceTestId, []byte("forged")))
-		fixture.fence(control)
+		if !waitForCondition(30*time.Second, func() bool {
+			return fixture.client.ReceiveStats().ForgedSourceDropCount == 1
+		}) {
+			t.Fatalf("%s: the forged control Pack was not dropped as a forged source", transportType)
+		}
 
 		if raw, typed := receipts.get("raw"), receipts.get("typed"); len(raw) != 0 || len(typed) != 0 {
 			t.Fatalf("%s: forged control frame reached raw=%v typed=%v", transportType, raw, typed)
 		}
 		stats := fixture.client.SubprotocolStats()
-		if stats.DroppedControlSource != 1 || stats.Received != 0 {
+		if stats.DroppedControlSource != 0 || stats.Received != 0 {
 			t.Fatalf("%s: stats %+v", transportType, stats)
 		}
 	}

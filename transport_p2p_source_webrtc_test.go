@@ -259,11 +259,13 @@ func TestP2pPeerSourceOnlyOverARealAssociation(t *testing.T) {
 	}
 }
 
-// A client that did not opt in: a P2P carrier delivers whatever its peer writes,
-// exactly as before, and the client's stats never move. §22.5's "ControlId push
-// dropped over p2p" still holds for a listener that opted in to control frames,
-// by the dispatch's own carrier check.
-func TestDefaultClientP2pCarrierOverARealAssociationIsUnchanged(t *testing.T) {
+// A client that did not opt in: a P2P carrier delivers what its peer writes in
+// the peer's own name, and, since connect's main (QD-1462), drops a frame its
+// peer writes in another's name, a third party's or the control id's, as a
+// forged source before decode, where before it delivered it. C3's counters never
+// move. §22.5's "ControlId push dropped over p2p" holds all the more: the push
+// never reaches the dispatch.
+func TestDefaultClientP2pCarrierOverARealAssociation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	peerId := NewId()
@@ -291,9 +293,8 @@ func TestDefaultClientP2pCarrierOverARealAssociationIsUnchanged(t *testing.T) {
 		newSourceRuleSequence(thirdId),
 		sourceRuleSimpleFrame("third"),
 	))
-	if delivery := recorder.requireDelivery("third"); delivery.source.SourceId != thirdId ||
-		delivery.peer.TransportType != TransportTypeP2p {
-		t.Fatalf("delivery %+v", delivery)
+	if !waitForCondition(30*time.Second, func() bool { return client.ReceiveStats().ForgedSourceDropCount == 1 }) {
+		t.Fatalf("a third party's frame was not dropped as forged: %+v", client.ReceiveStats())
 	}
 
 	control := newSourceRuleSequence(ControlId)
@@ -304,14 +305,16 @@ func TestDefaultClientP2pCarrierOverARealAssociationIsUnchanged(t *testing.T) {
 		subprotocolTestFrame(subprotocolSourceTestId, []byte("forged push")),
 		sourceRuleSimpleFrame("control"),
 	))
-	if delivery := recorder.requireDelivery("control"); !delivery.source.IsControlSource() ||
-		delivery.peer.TransportType != TransportTypeP2p {
-		t.Fatalf("delivery %+v", delivery)
+	if !waitForCondition(30*time.Second, func() bool { return client.ReceiveStats().ForgedSourceDropCount == 2 }) {
+		t.Fatalf("a control push over p2p was not dropped as forged: %+v", client.ReceiveStats())
+	}
+	if len(recorder.deliveries) != 0 {
+		t.Fatalf("a forged frame was delivered: %+v", <-recorder.deliveries)
 	}
 	if raw, typed := receipts.get("raw"), receipts.get("typed"); len(raw) != 0 || len(typed) != 0 {
 		t.Fatalf("a push forged over p2p reached raw=%v typed=%v", raw, typed)
 	}
-	if stats := client.SubprotocolStats(); stats.DroppedControlSource != 1 {
+	if stats := client.SubprotocolStats(); stats.DroppedControlSource != 0 || stats.Received != 0 {
 		t.Fatalf("stats %+v", stats)
 	}
 	if stats := client.ReceiveStats(); stats.P2pSourceDropCount != 0 || stats.P2pSourceDropByteCount != 0 {
@@ -320,9 +323,11 @@ func TestDefaultClientP2pCarrierOverARealAssociationIsUnchanged(t *testing.T) {
 }
 
 // A multihop stream: the far end's frames reach an endpoint over an association
-// with the adjacent hop. A client that did not opt in keeps taking them. An
-// opted-in client refuses them, since its carrier's peer is the hop, which is the
-// stated cost of the setting (SUBPROTOCOL.md §11).
+// with the adjacent hop, relayed in plaintext without a verified forwarding
+// association. An opted-in client refuses them, since its carrier's peer is the
+// hop, which is the stated cost of the setting (SUBPROTOCOL.md §11). Since
+// connect's main (QD-1462) a client that did not opt in refuses them too, by
+// main's bound-source rule, as forged; before, it took them.
 func TestMultihopFarEndOverARealStream(t *testing.T) {
 	for _, c := range []struct {
 		name      string
@@ -366,9 +371,11 @@ func TestMultihopFarEndOverARealStream(t *testing.T) {
 					t.Fatalf("%s: delivered %+v", c.name, <-recorder.deliveries)
 				}
 			} else {
-				delivery := recorder.requireDelivery("far")
-				if delivery.source.SourceId != farId || delivery.peer.TransportType != TransportTypeP2p {
-					t.Fatalf("%s: delivery %+v", c.name, delivery)
+				if !waitForCondition(30*time.Second, func() bool { return endpoint.ReceiveStats().ForgedSourceDropCount == 1 }) {
+					t.Fatalf("%s: the far end's frame was not dropped as forged: %+v", c.name, endpoint.ReceiveStats())
+				}
+				if len(recorder.deliveries) != 0 {
+					t.Fatalf("%s: delivered %+v", c.name, <-recorder.deliveries)
 				}
 				if stats := endpoint.ReceiveStats(); stats.P2pSourceDropCount != 0 {
 					t.Fatalf("%s: stats %+v", c.name, stats)
@@ -380,7 +387,10 @@ func TestMultihopFarEndOverARealStream(t *testing.T) {
 
 // The relay in the middle of a stream forwards on private routes and never
 // reads a frame's source, so the setting on an intermediary changes nothing: it
-// is an endpoint rule. The far end's frame crosses an opted-in hop.
+// is an endpoint rule. The far end's frame crosses an opted-in hop and reaches
+// the endpoint, where, relayed in plaintext without a verified forwarding
+// association, its source is not the adjacent peer the endpoint's lane is
+// bound to, so the endpoint's own bound-source rule refuses it.
 func TestP2pPeerSourceOnlyOnAnIntermediaryChangesNothing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -403,8 +413,13 @@ func TestP2pPeerSourceOnlyOnAnIntermediaryChangesNothing(t *testing.T) {
 		newSourceRuleSequence(farId),
 		sourceRuleSimpleFrame("far"),
 	))
-	recorder.requireDelivery("far")
-	if stats := hop.ReceiveStats(); stats.P2pSourceDropCount != 0 {
+	if !waitForCondition(30*time.Second, func() bool { return endpoint.ReceiveStats().ForgedSourceDropCount == 1 }) {
+		t.Fatalf("the frame did not reach the endpoint: %+v", endpoint.ReceiveStats())
+	}
+	if len(recorder.deliveries) != 0 {
+		t.Fatalf("a relayed frame of another source was delivered: %+v", <-recorder.deliveries)
+	}
+	if stats := hop.ReceiveStats(); stats.P2pSourceDropCount != 0 || stats.ForgedSourceDropCount != 0 {
 		t.Fatalf("stats %+v", stats)
 	}
 }

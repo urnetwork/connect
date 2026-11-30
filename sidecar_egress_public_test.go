@@ -23,11 +23,12 @@ func TestSidecarEgressPublicMatchesEgress(t *testing.T) {
 		address string
 		public  bool
 	}{
-		// RFC 5737's TEST-NETs and RFC 9637's 3fff::/20 stand for public addresses: no table names them
+		// RFC 5737's TEST-NETs stand for public addresses, which the public rule
+		// keeps public; RFC 9637's 3fff::/20 it does not (ip_security_public.go)
 		{address: "192.0.2.10", public: true},
 		{address: "198.51.100.20", public: true},
 		{address: "203.0.113.30", public: true},
-		{address: "3fff:10::1", public: true},
+		{address: "3fff:10::1", public: false},
 		{address: "::ffff:203.0.113.31", public: true},
 		{address: "10.1.2.3", public: false},
 		{address: "172.16.5.6", public: false},

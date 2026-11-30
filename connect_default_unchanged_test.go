@@ -5,7 +5,12 @@ package connect
 // and pass, unchanged, on the commit before it, so each one states a behavior
 // that did not move rather than one that merely holds today. The one thing that
 // moved for such a client is §11.5's control-sourced subprotocol frame, which
-// subprotocol_source_test.go pins.
+// subprotocol_source_test.go pins. Connect's main then moved one more, for
+// every client (QD-1462): a carrier the platform does not attribute, P2P or
+// unknown, takes a plaintext Pack only from the one peer its lane is bound to
+// (TransferCarrierProperties.boundSourceId), and drops the control id, the
+// client's own id and every other source as forged. The tests below pin that
+// in place of the any-source rule they pinned before.
 
 import (
 	"context"
@@ -83,6 +88,39 @@ func (self *defaultClientFixture) route(transportType TransportType) chan []byte
 	return route
 }
 
+// A route of the given carrier whose lane is bound to `peerId`, as a P2P
+// association binds its receive lanes to its adjacent peer.
+func (self *defaultClientFixture) boundRoute(transportType TransportType, peerId Id) chan []byte {
+	route := make(chan []byte)
+	self.client.RouteManager().UpdateTransportWithProperties(
+		NewReceiveGatewayTransportWithType(transportType),
+		[]Route{route},
+		TransferCarrierProperties{}.WithAuthenticatedSource(peerId),
+	)
+	return route
+}
+
+// Waits up to 30 seconds for the client's count of Packs dropped as forged
+// sources to reach `want`.
+func (self *defaultClientFixture) requireForgedDrops(want uint64) {
+	self.t.Helper()
+	if !waitForCondition(30*time.Second, func() bool {
+		return self.client.ReceiveStats().ForgedSourceDropCount == want
+	}) {
+		self.t.Fatalf("forged source drops %d, want %d", self.client.ReceiveStats().ForgedSourceDropCount, want)
+	}
+}
+
+// Fails the test if anything was delivered.
+func (self *defaultClientFixture) requireNoDelivery() {
+	self.t.Helper()
+	select {
+	case got := <-self.deliveries:
+		self.t.Fatalf("delivered %q", got)
+	default:
+	}
+}
+
 // Hands one sequence's first Pack to a route and takes the frame's bytes.
 func (self *defaultClientFixture) inject(route chan []byte, sourceId Id, frames ...*protocol.Frame) {
 	self.t.Helper()
@@ -136,7 +174,9 @@ func defaultClientSubprotocolFrame(id SubprotocolId, payload string) *protocol.F
 }
 
 // Peers reach generic callbacks and subprotocol listeners on every carrier, and
-// the platform's top-level frames reach the generic callbacks.
+// the platform's top-level frames reach the generic callbacks on a platform
+// carrier. A P2P or unknown carrier's lane is bound to its peer, and drops the
+// control id as forged (connect's main, QD-1462).
 func TestDefaultClientDeliversPeersAndControlFrames(t *testing.T) {
 	for _, transportType := range []TransportType{
 		TransportTypeH1,
@@ -146,8 +186,15 @@ func TestDefaultClientDeliversPeersAndControlFrames(t *testing.T) {
 		TransportTypeP2p,
 		TransportTypeUnknown,
 	} {
+		platform := transportType != TransportTypeP2p && transportType != TransportTypeUnknown
 		fixture := newDefaultClientFixture(t)
-		route := fixture.route(transportType)
+		peerId := NewId()
+		var route chan []byte
+		if platform {
+			route = fixture.route(transportType)
+		} else {
+			route = fixture.boundRoute(transportType, peerId)
+		}
 		const id SubprotocolId = 4500
 		listened := make(chan string, 4)
 		if _, err := fixture.client.AddSubprotocolRawCallback(id, func(source TransferPath, _ SubprotocolId, messageBytes []byte, peer Peer) {
@@ -156,7 +203,6 @@ func TestDefaultClientDeliversPeersAndControlFrames(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		peerId := NewId()
 		fixture.client.ContractManager().AddNoContractPeer(peerId)
 		fixture.inject(route, peerId, defaultClientSubprotocolFrame(id, "hello"), defaultClientSimpleFrame("peer"))
 		fixture.requireDelivery(fmt.Sprintf("generic peer %s peer", transportType))
@@ -170,7 +216,12 @@ func TestDefaultClientDeliversPeersAndControlFrames(t *testing.T) {
 		}
 
 		fixture.inject(route, ControlId, defaultClientSimpleFrame("control"))
-		fixture.requireDelivery(fmt.Sprintf("generic control %s control", transportType))
+		if platform {
+			fixture.requireDelivery(fmt.Sprintf("generic control %s control", transportType))
+		} else {
+			fixture.requireForgedDrops(1)
+			fixture.requireNoDelivery()
+		}
 
 		stats := fixture.client.SubprotocolStats()
 		if stats.Received != 1 || stats.DroppedUnregistered != 0 || stats.DroppedDecode != 0 || stats.ReceivedById[id] != 1 {
@@ -179,32 +230,39 @@ func TestDefaultClientDeliversPeersAndControlFrames(t *testing.T) {
 	}
 }
 
-// A P2P carrier takes any source from a client that did not ask otherwise, a
-// multihop far end included: nothing in the receive loop compares them.
-func TestDefaultClientP2pRouteAcceptsAnySource(t *testing.T) {
+// A P2P carrier takes a plaintext Pack only from the peer its lane is bound
+// to, from a client that did not ask otherwise: a multihop far end, the
+// control id and the client's own id are dropped as forged (connect's main,
+// QD-1462), where before nothing in the receive loop compared them.
+func TestDefaultClientP2pRouteTakesOnlyItsBoundPeer(t *testing.T) {
 	fixture := newDefaultClientFixture(t)
-	route := fixture.route(TransportTypeP2p)
+	peerId := NewId()
+	route := fixture.boundRoute(TransportTypeP2p, peerId)
 	farId := NewId()
+	fixture.client.ContractManager().AddNoContractPeer(peerId)
 	fixture.client.ContractManager().AddNoContractPeer(farId)
 
+	fixture.inject(route, peerId, defaultClientSimpleFrame("near"))
+	fixture.requireDelivery("generic peer p2p near")
 	fixture.inject(route, farId, defaultClientSimpleFrame("far"))
-	fixture.requireDelivery("generic peer p2p far")
 	fixture.inject(route, ControlId, defaultClientSimpleFrame("control"))
-	fixture.requireDelivery("generic control p2p control")
 	fixture.inject(route, fixture.client.ClientId(), defaultClientSimpleFrame("self"))
-	fixture.requireDelivery("generic self p2p self")
+	fixture.requireForgedDrops(3)
+	fixture.requireNoDelivery()
 }
 
-// A frame addressed elsewhere still reaches the forward callbacks from any
-// source, a P2P route included.
-func TestDefaultClientForwardsFromAnySource(t *testing.T) {
+// A frame addressed elsewhere still reaches the forward callbacks from a source
+// its carrier vouches for, a P2P route bound to it included. Since connect's
+// main (QD-1462) an unbound P2P route forwards nothing (see
+// TestDefaultClientP2pRouteTakesOnlyItsBoundPeer).
+func TestDefaultClientForwardsFromAnAuthenticatedSource(t *testing.T) {
 	fixture := newDefaultClientFixture(t)
-	route := fixture.route(TransportTypeP2p)
+	sourceId := NewId()
+	route := fixture.boundRoute(TransportTypeP2p, sourceId)
 	forwards := make(chan TransferPath, 1)
 	fixture.client.AddForwardCallback(func(path TransferPath, _ []byte) {
 		forwards <- path
 	})
-	sourceId := NewId()
 	destinationId := NewId()
 	frame := defaultClientSimpleFrame("elsewhere")
 	wire, err := ProtoMarshal(&protocol.TransferFrame{

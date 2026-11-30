@@ -774,7 +774,14 @@ func TestServerEpochIdPoisoning(t *testing.T) {
 		EpochId:     maxEpochId.Bytes(),
 		Payload:     []byte{0x00},
 	})
-	sess.completeHandshake(sess.currentEpoch(), errors.New("timeout"))
+	// a responder's named proof for an attempt it never answered opens no epoch
+	// (deliverAttemptHandshake); an epoch some other way opened still fails here
+	if e := sess.currentEpoch(); e != nil {
+		if sess.epochIdOf(e) == maxEpochId {
+			t.Fatal("the injected proof named the responder's epoch")
+		}
+		sess.completeHandshake(e, errors.New("timeout"))
+	}
 
 	// deliver legitimate ClientHello
 	legitEpochId := NewId()
@@ -1757,7 +1764,9 @@ func TestResponderOpensANewerAttemptAndDropsAnOlderOne(t *testing.T) {
 	sess, cleanup := newTestEncryptionSession(t, sequenceTlsRoleServer)
 	defer cleanup()
 	olderId, currentId, newerId := NewId(), NewId(), NewId()
-	e := injectTestAttemptEpoch(sess, currentId, testAttemptClientHello(1), true, nil)
+	// in flight under the session's positive TlsTimeout, which is when an older
+	// attempt is a straggler (selectSequenceHandshake)
+	e := injectTestAttemptEpoch(sess, currentId, testAttemptClientHello(1), false, nil)
 
 	sess.deliverHandshake(testAttemptClientHello(2), olderId)
 	if current, _, _ := testCurrentAttempt(sess); current != e || testInboxByteCount(e) != 0 {
@@ -1773,6 +1782,28 @@ func TestResponderOpensANewerAttemptAndDropsAnOlderOne(t *testing.T) {
 	case <-e.ctx.Done():
 	default:
 		t.Fatal("the replaced epoch was left running")
+	}
+}
+
+// Once the current attempt has ended, an older attempt's ClientHello opens a
+// fresh epoch: epoch_id is outside the signed TLS exporter, so it sets no
+// lasting lower bound, and a forged high id cannot wedge the session
+// (TestServerEpochIdPoisoning). The attempt is still answered once.
+func TestResponderOpensAnOlderAttemptOnceTheCurrentOneEnds(t *testing.T) {
+	sess, cleanup := newTestEncryptionSession(t, sequenceTlsRoleServer)
+	defer cleanup()
+	olderId, currentId := NewId(), NewId()
+	e := injectTestAttemptEpoch(sess, currentId, testAttemptClientHello(1), true, nil)
+
+	sess.deliverHandshake(testAttemptClientHello(2), olderId)
+	current, attemptId, answered := testCurrentAttempt(sess)
+	if current == e || attemptId != olderId || !answered {
+		t.Fatalf("an older attempt after the current one ended opened %s (answered=%t), want a fresh epoch of %s", attemptId, answered, olderId)
+	}
+	opened := current
+	sess.deliverHandshake(testAttemptClientHello(2), olderId)
+	if current, _, _ := testCurrentAttempt(sess); current != opened {
+		t.Fatal("a retransmit of the older attempt's ClientHello opened another epoch")
 	}
 }
 

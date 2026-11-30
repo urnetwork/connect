@@ -310,7 +310,14 @@ func TestServerEpochIdPoisoningRecoversEncryptedDelivery(t *testing.T) {
 		SessionRole: sequenceTlsRoleClient.toProtobuf(),
 		EpochId:     maxEpochId.Bytes(), Payload: []byte{0},
 	})
-	sess.completeHandshake(sess.currentEpoch(), errors.New("synthetic handshake timeout"))
+	// a responder's named proof for an attempt it never answered opens no epoch
+	// (deliverAttemptHandshake); an epoch some other way opened still fails here
+	if e := sess.currentEpoch(); e != nil {
+		if sess.epochIdOf(e) == maxEpochId {
+			t.Fatal("the injected proof named the responder's epoch")
+		}
+		sess.completeHandshake(e, errors.New("synthetic handshake timeout"))
+	}
 	if !a.SendWithTimeout(requiredGateFrame(t, "recovered after epoch injection"), bClientId, func(error) {}, 20*time.Second) {
 		t.Fatal("required-mode send did not establish after epoch injection")
 	}

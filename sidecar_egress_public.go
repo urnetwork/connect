@@ -3,7 +3,8 @@ package connect
 // sidecar's views of the rules a public exit applies to a public-rule egress (sidecar's DESIGN-COMPUTE §22.4,
 // FETCH-M13-01). sidecar's own way out through the network checks every address and port with these before a packet
 // leaves, so it refuses exactly what an exit would: an address the exit judges non-public is an Incident, which reports
-// the person behind the flow, and one in the shared address space or on a port the static rule drops would only stall.
+// the person behind the flow, the shared address space among them unless the exit drops it under
+// DropSharedAddressSpace, and one on a port the static rule drops would only stall.
 //
 // Generic, additive and read-only: nothing in connect calls these, and no verdict changes.
 
@@ -13,8 +14,7 @@ import (
 )
 
 // Whether a public-rule egress may reach addr: public unicast as isPublicUnicast judges it, since anything else is an
-// Incident (SecurityPolicyReasonNotPublic), and outside the shared address space egressPrivateAddress adds, which an
-// exit drops under DropSharedAddressSpace. A v4-mapped v6 address is judged as the v4 address it carries. An invalid
+// Incident (SecurityPolicyReasonNotPublic), or a drop for the shared address space under DropSharedAddressSpace. A v4-mapped v6 address is judged as the v4 address it carries. An invalid
 // or zoned address is never public.
 func SidecarEgressPublic(addr netip.Addr) bool {
 	if !addr.IsValid() || addr.Zone() != "" {

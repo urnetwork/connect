@@ -367,19 +367,24 @@ func TestDohForwardDnssecAfterCloseAnswersNothing(t *testing.T) {
 	}
 }
 
-// Default off (C20): Forward's query is the bytes it always was, with no OPT
-// record, before and after the same cache has forwarded with the DO bit.
+// Default off (C20): Forward's query is main's, one OPT record without the DO
+// bit, before and after the same cache has forwarded with the DO bit, and a
+// DNSSEC forward neither reads nor fills main's forward cache, which answers
+// the second Forward.
 func TestDohForwardQuerySetsNoDoBit(t *testing.T) {
 	question := testDnssecQuestion(t, "plain.example.", dnsmessage.Type(65))
 	server := newTestDnssecDohServer(t, testDnssecResponseWithoutOpt(t, question))
 	cache := newTestDnssecDohCache(t, server)
 
-	// id 0, recursion desired, one question and no other record; the name
-	// plain.example; type HTTPS (65), class IN
+	// id 0, recursion desired, one question and one additional record; the
+	// name plain.example; type HTTPS (65), class IN; then main's OPT record:
+	// the root, type 41, the advertised UDP payload size, extended RCODE 0,
+	// version 0, no DO bit and no options
 	wantQuery := []byte{
-		0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+		0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1,
 		5, 'p', 'l', 'a', 'i', 'n', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0,
 		0, 65, 0, 1,
+		0, 0, 41, byte(dohEdnsUdpPayloadSize >> 8), byte(dohEdnsUdpPayloadSize & 0xff), 0, 0, 0, 0, 0, 0,
 	}
 	if _, usable := cache.Forward(context.Background(), dnsmessage.Type(65), "plain.example"); !usable {
 		t.Fatal("Forward refused a plain answer")
@@ -392,13 +397,11 @@ func TestDohForwardQuerySetsNoDoBit(t *testing.T) {
 		t.Fatal("Forward refused a plain answer after a DNSSEC forward")
 	}
 	queries := server.queries()
-	if len(queries) != 3 {
-		t.Fatalf("the server took %d queries, want 3", len(queries))
+	if len(queries) != 2 {
+		t.Fatalf("the server took %d queries, want 2: Forward's and ForwardDnssec's, the second Forward answered from the cache", len(queries))
 	}
-	for _, index := range []int{0, 2} {
-		if !bytes.Equal(queries[index], wantQuery) {
-			t.Errorf("Forward's query %d is %x, want %x", index, queries[index], wantQuery)
-		}
+	if !bytes.Equal(queries[0], wantQuery) {
+		t.Errorf("Forward's query is %x, want %x", queries[0], wantQuery)
 	}
 	if bytes.Equal(queries[1], wantQuery) {
 		t.Error("ForwardDnssec sent Forward's query")

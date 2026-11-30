@@ -169,12 +169,15 @@ func TestReceiveSequenceReplacementTakesItsPackWithoutWaiting(t *testing.T) {
 			&ReceivePack{
 				Source:     source,
 				SequenceId: newSequenceId,
+				// a data frame: main hands a Pack of protocol frames alone
+				// to the sequence's protocol queue instead
 				Pack: &protocol.Pack{
 					MessageId:      NewId().Bytes(),
 					SequenceId:     newSequenceId.Bytes(),
 					SequenceNumber: 0,
 					Head:           true,
 					Nack:           true,
+					Frames:         []*protocol.Frame{{MessageType: protocol.MessageType_TestSimpleMessage}},
 				},
 				ReceiveCallback:    func(TransferPath, []*protocol.Frame, Peer) {},
 				TransferFrameBytes: transferFrameBytes,
