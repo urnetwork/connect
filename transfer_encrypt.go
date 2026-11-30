@@ -5004,6 +5004,19 @@ func (self *peerEncryptionSession) verifiedClientKey() *[ed25519.PublicKeySize]b
 	return self.verifiedClientKeyValue
 }
 
+// The key a receive sequence hands the Peer of a frame this session opened
+// (QD-1524): `verifiedClientKey`, and only while this session is still its
+// manager's current session for its peer, role and companion. A session the
+// manager replaced while a sequence still holds it answers nil, so a frame is
+// attributed to the key its own session proved or to none.
+func (self *peerEncryptionSession) currentVerifiedClientKey() *[ed25519.PublicKeySize]byte {
+	key := self.verifiedClientKey()
+	if key == nil || self.manager == nil || self.manager.Lookup(self.peerId, self.role, self.companion) != self {
+		return nil
+	}
+	return key
+}
+
 // PeerIdentities returns the peers with an established, identity-verified
 // session, deduplicated by peer id across roles and companion modes.
 func (self *EncryptionSessionManager) PeerIdentities() []*PeerIdentity {

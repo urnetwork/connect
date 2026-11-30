@@ -1487,9 +1487,6 @@ type ReceivePack struct {
 	// Only pre-admission waits observe the exact retired physical lane. Once
 	// Pack takes ownership, closing that lane never revokes accepted work.
 	carrier *receivePackCarrier
-	// The peer key of the session that opened this Pack, carried to Peer. Nil
-	// for a plaintext Pack, whatever session the sequence holds.
-	verifiedClientKey *[ed25519.PublicKeySize]byte
 	// Client-relative monotonic ingress; zero means no timing provenance.
 	receivedAtNanos    int64
 	Source             TransferPath
@@ -2815,8 +2812,11 @@ func (self *Client) unwrapFrame(sourceId Id, roleHint protocol.SequenceRole, com
 		return nil, false
 	}
 	opened := func(session *peerEncryptionSession, plaintext []byte) ([]byte, sequenceTlsRole, bool, *[ed25519.PublicKeySize]byte, error) {
-		// Taken here, from the session that authenticated this frame,
-		// not later from the session a receive sequence holds.
+		// The key of the session that authenticated this frame, for a caller
+		// that opens one frame. The receive loop does not carry it: a Pack's
+		// Peer takes its key at delivery from the session its sequence holds,
+		// while that session is still current (QD-1524,
+		// ReceiveSequence.verifiedClientKeyFor).
 		var verifiedClientKey *[ed25519.PublicKeySize]byte
 		if self.encryptionSessionManager.settings.ExposeVerifiedPeerClientKey {
 			verifiedClientKey = session.verifiedClientKey()
@@ -5154,9 +5154,6 @@ func (self *Client) run() {
 			// from the decrypting session, the plaintext companion hint, or the
 			// EncryptedControl.
 			receiveCompanion := false
-			// the opening session's peer key, for a frame that arrived wrapped
-			// (EncryptionSettings.ExposeVerifiedPeerClientKey)
-			var verifiedClientKey *[ed25519.PublicKeySize]byte
 
 			// outer encrypted wrap: the inner bytes are themselves a
 			// `TransferFrame`. A per-peer session for `source` carries the
@@ -5178,7 +5175,7 @@ func (self *Client) run() {
 				// responder session rebuilds it — the drop is transient, not
 				// a wedge. Keeping the unwrap path wait-free means no single
 				// peer can park the single-threaded, all-peers receive loop.
-				unwrappedTransferFrameBytes, decryptRole, decryptCompanion, decryptClientKey, err := self.unwrapFrame(
+				unwrappedTransferFrameBytes, decryptRole, decryptCompanion, _, err := self.unwrapFrame(
 					path.SourceId, transferFrame.GetSessionRole(), transferFrame.SessionCompanion, transferFrame.EncryptedTransferFrame)
 				if err != nil {
 					if errors.Is(err, errInboundKeyHistoryBlocked) {
@@ -5222,7 +5219,6 @@ func (self *Client) run() {
 				}
 				receiveRole = decryptRole
 				receiveCompanion = decryptCompanion
-				verifiedClientKey = decryptClientKey
 				// inner frame: decode the path too — it is tamper-checked against
 				// the routing path below.
 				innerDecodedFrame := inboundDecodedTransferFrames.take()
@@ -5553,7 +5549,6 @@ func (self *Client) run() {
 						Unwrapped:                unwrapped,
 						EncryptionRole:           receiveRole,
 						EncryptionCompanion:      receiveCompanion,
-						verifiedClientKey:        verifiedClientKey,
 					}
 					if paidRoot != nil {
 						paidRoot.admissionLock.Unlock()
@@ -19360,7 +19355,6 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		transferFrameBytes: receivePack.TransferFrameBytes,
 		transportType:      receivePack.TransportType,
 		unwrapped:          receivePack.Unwrapped,
-		verifiedClientKey:  receivePack.verifiedClientKey,
 	}
 	if paidBudget != nil {
 		paidBudget.admissionRoot().admissionLock.Unlock()
@@ -19911,8 +19905,7 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 		// nack items send no ack, so `unwrapped` was historically unused here;
 		// the EncryptionModeRequired receive gate in `receiveHead` now reads it
 		// to refuse plaintext application frames on this path too
-		unwrapped:         receivePack.Unwrapped,
-		verifiedClientKey: receivePack.verifiedClientKey,
+		unwrapped: receivePack.Unwrapped,
 	}
 
 	if paidBudget != nil {
@@ -19962,6 +19955,22 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 	}
 }
 
+// The verified peer key a Peer carries for item (QD-1524): none for an item
+// that arrived plaintext, or on a client without
+// EncryptionSettings.ExposeVerifiedPeerClientKey; otherwise the key of the
+// session this sequence holds, which opened the item, while that session has
+// verified its peer, key history admits it, and its manager still holds it as
+// current (peerEncryptionSession.currentVerifiedClientKey). Nothing per Pack
+// carries the key, so a decoded Pack owner keeps main's size.
+func (self *ReceiveSequence) verifiedClientKeyFor(item *receiveItem) *[ed25519.PublicKeySize]byte {
+	session := self.session
+	if item.unwrapped || session == nil || session.manager == nil ||
+		!session.manager.settings.ExposeVerifiedPeerClientKey {
+		return nil
+	}
+	return session.currentVerifiedClientKey()
+}
+
 // Extracts a platform-authenticated local stream without changing the
 // end-to-end callback source. A mismatched contract cannot describe the
 // observed relationship.
@@ -19999,6 +20008,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 		self.frameDelivered = true
 	}
 	var peer Peer
+	verifiedClientKey := self.verifiedClientKeyFor(item)
 
 	if item.contractId != nil {
 		receiveContract := self.openReceiveContracts[*item.contractId]
@@ -20013,7 +20023,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 			WindowDelegation:  receiveContract.windowDelegation,
 			TransferKey:       self.transferKey,
 			TransportType:     item.transportType,
-			verifiedClientKey: item.verifiedClientKey,
+			verifiedClientKey: verifiedClientKey,
 			contractId:        receiveContract.contractId,
 			aheadOfGap:        item.aheadOfGap,
 		}
@@ -20023,7 +20033,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 			ProvideMode:       protocol.ProvideMode_Network,
 			TransferKey:       self.transferKey,
 			TransportType:     item.transportType,
-			verifiedClientKey: item.verifiedClientKey,
+			verifiedClientKey: verifiedClientKey,
 			aheadOfGap:        item.aheadOfGap,
 		}
 	}
@@ -20696,8 +20706,6 @@ type receiveItem struct {
 	transferFrameBytes []byte
 	transportType      TransportType
 	immediateReceipt   *receiveDeliveryReceipt
-	// The peer key of the session that opened this item; see ReceivePack.
-	verifiedClientKey *[ed25519.PublicKeySize]byte
 	// Keep flags together: this item is embedded in every decodedPackOwner,
 	// whose allocation must fit the fixed 1-KiB receive-budget charge.
 	head                 bool

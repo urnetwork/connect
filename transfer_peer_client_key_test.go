@@ -473,68 +473,95 @@ func TestUnwrapFrameTakesTheKeyOfTheSessionThatOpenedIt(t *testing.T) {
 }
 
 // One callback carries one Peer, so a sealed frame never rides a callback with
-// a plaintext one. A client that did not opt in has no keys, so its batches form
-// as they always did: one callback here.
+// a plaintext one. The key is the one the sequence's own session verified,
+// taken at delivery (QD-1524): a sealed item carries it while that session is
+// still its manager's current one, and carries none once the manager replaced
+// it, or on a client that did not opt in, whose batches form as they always
+// did.
 func TestReceiveBatchBoundaryFollowsTheVerifiedKey(t *testing.T) {
-	key := &[ed25519.PublicKeySize]byte{1}
-	otherKey := &[ed25519.PublicKeySize]byte{2}
 	for _, c := range []struct {
-		itemKeys []*[ed25519.PublicKeySize]byte
+		name string
+		// whether each item arrived plaintext
+		itemPlaintext []bool
+		expose        bool
+		replaced      bool
 		// frames per callback, and whether that callback's Peer has a key
 		callbacks []int
 		verified  []bool
 	}{
+		{name: "plaintext", itemPlaintext: []bool{true, true, true}, expose: true, callbacks: []int{3}, verified: []bool{false}},
+		{name: "sealed", itemPlaintext: []bool{false, false}, expose: true, callbacks: []int{2}, verified: []bool{true}},
 		{
-			itemKeys:  []*[ed25519.PublicKeySize]byte{nil, nil, nil},
-			callbacks: []int{3},
-			verified:  []bool{false},
+			name:          "mixed",
+			itemPlaintext: []bool{true, false, false, true},
+			expose:        true,
+			callbacks:     []int{1, 2, 1},
+			verified:      []bool{false, true, false},
 		},
-		{
-			itemKeys:  []*[ed25519.PublicKeySize]byte{key, key},
-			callbacks: []int{2},
-			verified:  []bool{true},
-		},
-		{
-			itemKeys:  []*[ed25519.PublicKeySize]byte{nil, key, key, nil},
-			callbacks: []int{1, 2, 1},
-			verified:  []bool{false, true, false},
-		},
-		{
-			itemKeys:  []*[ed25519.PublicKeySize]byte{key, otherKey},
-			callbacks: []int{1, 1},
-			verified:  []bool{true, true},
-		},
+		{name: "replaced session", itemPlaintext: []bool{false, false}, expose: true, replaced: true, callbacks: []int{2}, verified: []bool{false}},
+		{name: "not opted in", itemPlaintext: []bool{true, false, true}, callbacks: []int{3}, verified: []bool{false}},
 	} {
 		func() {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			client := NewClient(ctx, NewId(), NewNoContractClientOob(), closeWaitClientSettings())
+			settings := closeWaitClientSettings()
+			settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
+			if c.expose {
+				exposeVerifiedPeerClientKey(settings)
+			}
+			client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 			defer client.Cancel()
-			source := SourceId(NewId())
+			peerId := NewId()
+			source := SourceId(peerId)
+			session := client.encryptionSessionManager.Acquire(peerId, sequenceTlsRoleServer, false)
+			if session == nil {
+				t.Fatalf("%s: no session", c.name)
+			}
+			publicKey, _, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			func() {
+				session.stateLock.Lock()
+				defer session.stateLock.Unlock()
+				session.peerClientPublicKey = publicKey
+				session.establishedEpoch = &tlsHandshakeEpoch{
+					derivedTlsCipher:     testPeerKeyCipher(t),
+					peerIdentityVerified: true,
+					cancel:               func() {},
+				}
+			}()
+			if c.replaced {
+				client.encryptionSessionManager.Testing_DropSessions(peerId)
+			}
 			sequence := NewReceiveSequence(ctx, client, source, NewId(), sequenceTlsRoleServer, false, DefaultReceiveBufferSettings())
 			sequence.peerAudit = NewSequencePeerAudit(client, source, 0)
+			sequence.session = session
 
 			var callbacks []int
 			var verified []bool
 			callback := func(_ TransferPath, frames []*protocol.Frame, peer Peer) {
 				callbacks = append(callbacks, len(frames))
-				_, ok := peer.VerifiedClientPublicKey()
+				key, ok := peer.VerifiedClientPublicKey()
+				if ok && !bytes.Equal(key[:], publicKey) {
+					t.Errorf("%s: a Peer carried %x, not its session's key", c.name, key)
+				}
 				verified = append(verified, ok)
 			}
-			for _, itemKey := range c.itemKeys {
+			for _, plaintext := range c.itemPlaintext {
 				sequence.receiveHead(&receiveItem{
-					frames:            []*protocol.Frame{{MessageType: protocol.MessageType_TestSimpleMessage}},
-					receiveCallback:   callback,
-					verifiedClientKey: itemKey,
+					frames:          []*protocol.Frame{{MessageType: protocol.MessageType_TestSimpleMessage}},
+					receiveCallback: callback,
+					unwrapped:       plaintext,
 				})
 			}
 			sequence.flushDeliver()
 			if len(callbacks) != len(c.callbacks) {
-				t.Fatalf("callbacks %v, want %v", callbacks, c.callbacks)
+				t.Fatalf("%s: callbacks %v, want %v", c.name, callbacks, c.callbacks)
 			}
 			for i := range callbacks {
 				if callbacks[i] != c.callbacks[i] || verified[i] != c.verified[i] {
-					t.Fatalf("callbacks %v verified %v, want %v %v", callbacks, verified, c.callbacks, c.verified)
+					t.Fatalf("%s: callbacks %v verified %v, want %v %v", c.name, callbacks, verified, c.callbacks, c.verified)
 				}
 			}
 		}()
