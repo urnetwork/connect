@@ -3281,6 +3281,15 @@ paths:
         request may also select protocol `any`: every provider of both
         protocol labels in one pool. A request without `select` gets exactly
         the answer it got before the field.
+
+        A request with `exit_class` (UR Pro) is answered for the caller its
+        `Authorization` header names: `Bearer` with the network credential,
+        an API key or a client token. No other request reads a credential.
+        Without one, or for a network that is not on UR Pro, the answer is
+        200 with `error.upgrade_required`, the message "Residential-only
+        exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.",
+        and no providers. A credential that does not verify is a 401, and an
+        `exit_class` other than `residential` is a 400 that says so.
       operationId: networkFindProviders2
       security: []
       requestBody:
@@ -16792,9 +16801,12 @@ components:
             24 hours, and whose connection address both classify as a
             consumer access ISP, in every draw of the request: providers
             named by `client_id`, and the Speed and Online providers a
-            short bucket borrows, included. A caller not on UR Pro is
-            refused, and so is any other value. A residential-locked hosted
-            proxy's device has it set on every request it makes.
+            short bucket borrows, included. The request is answered for the
+            caller of its `Authorization` header: a caller not on UR Pro, or
+            a request without a credential, gets `error.upgrade_required`
+            and no providers, and any other value is a 400. A
+            residential-locked hosted proxy's device has it set on every
+            request it makes.
           type: string
           oneOf:
             - title: ExitClassResidential
@@ -17034,6 +17046,23 @@ components:
             The api answers it over http only; in-process callers never see
             it.
           type: boolean
+        error:
+          description: |
+            A refused request, answered with HTTP 200 and no providers, as
+            `/network/auth-client` answers its refusals. Today only
+            `exit_class` is refused this way, to a caller not on UR Pro or a
+            request without a credential. Absent otherwise.
+          type: object
+          required:
+            - message
+          properties:
+            upgrade_required:
+              description: |
+                The request asked for a UR Pro feature, and its caller is not
+                on UR Pro.
+              type: boolean
+            message:
+              type: string
 
     WalletBalanceResult:
       type: object

@@ -259,6 +259,25 @@ class SpecTest(unittest.TestCase):
         self.assertIn("Residential-only exits are a UR Pro feature.", description)
         self.assertIn('unique_exit_replace must be "auto", "manual" or "strict".', description)
 
+    def test_find_providers2_refuses_exit_class_as_auth_client_does(self):
+        # server api/handlers findProviders2WithExitClassGate and
+        # model.FindProviders2ExitClassRefusal: a caller not on UR Pro gets a
+        # 200 with error.upgrade_required and no providers, the shape
+        # auth-client refuses a Pro feature in, and only a request with
+        # exit_class reads the credential, so the route stays public
+        schemas = self.spec["components"]["schemas"]
+        error = schemas["FindProviders2Result"]["properties"]["error"]
+        self.assertEqual(["message"], error["required"])
+        self.assertEqual("boolean", error["properties"]["upgrade_required"]["type"])
+        self.assertEqual("string", error["properties"]["message"]["type"])
+        find = self.spec["paths"]["/network/find-providers2"]["post"]
+        self.assertEqual([], find["security"])
+        description = " ".join(find["description"].split())
+        self.assertIn("answered for the caller its `Authorization` header names", description)
+        self.assertIn("No other request reads a credential.", description)
+        self.assertIn("Residential-only exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.", description)
+        self.assertIn("A credential that does not verify is a 401", description)
+
     def test_local_references_resolve(self):
         def visit(value):
             if isinstance(value, dict):
