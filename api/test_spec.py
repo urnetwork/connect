@@ -253,6 +253,60 @@ class SpecTest(unittest.TestCase):
 
         visit(self.spec)
 
+    def test_paywall_and_purchase_attempt_events_match_the_server(self):
+        # server model/onboarding_event_paywall_schema.go; the sdk's
+        # client_events_paywall.go and purchase_attempt.go
+        schemas = self.spec["components"]["schemas"]
+        client_event = schemas["ClientEvent"]
+        self.assertIn(
+            {"$ref": "#/components/schemas/ClientEventPaywallShown"},
+            client_event["oneOf"],
+        )
+        self.assertEqual(
+            "#/components/schemas/ClientEventPaywallShown",
+            client_event["discriminator"]["mapping"]["paywall.shown"],
+        )
+        paywall = schemas["ClientEventPaywallShown"]["allOf"][1]["properties"]
+        self.assertEqual("paywall.shown", paywall["name"]["const"])
+        self.assertEqual(["entry_point"], paywall["props"]["required"])
+        self.assertEqual(
+            ["entry_point", "feature", "offer"],
+            sorted(paywall["props"]["properties"]),
+        )
+        self.assertEqual(
+            [
+                "onboarding_plan",
+                "onboarding_offer",
+                "get_pro",
+                "out_of_data",
+                "feature_gate",
+                "payment_failed",
+                "email_link",
+                "other",
+            ],
+            schemas["PaywallEntryPoint"]["enum"],
+        )
+        self.assertEqual(
+            ["client_limit", "proxy_protocol", "unique_exit"],
+            schemas["PaywallFeature"]["enum"],
+        )
+        self.assertEqual("^p_[0-9a-f]{16}$", schemas["PurchaseId"]["pattern"])
+        self.assertEqual(255, schemas["PurchaseStoreRef"]["maxLength"])
+        for name, terminal in (
+            ("ClientEventPurchaseStarted", False),
+            ("ClientEventPurchaseCompleted", True),
+            ("ClientEventPurchaseCancelled", False),
+            ("ClientEventPurchaseFailed", True),
+        ):
+            with self.subTest(name=name):
+                props = schemas[name]["allOf"][1]["properties"]["props"]
+                self.assertEqual(["store"], props["required"])
+                self.assertEqual(
+                    "#/components/schemas/PurchaseId",
+                    props["properties"]["purchase_id"]["$ref"],
+                )
+                self.assertEqual(terminal, "store_ref" in props["properties"])
+
 
 if __name__ == "__main__":
     unittest.main()
