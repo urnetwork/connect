@@ -11891,7 +11891,12 @@ paths:
         platforms: an event without one is rejected. Unknown event names, unknown prop keys,
         missing required props and ill-typed values are refused PER EVENT in
         `rejected` (the rest of the batch is stored); a rejection is final,
-        the client must not resend that event. No free text is stored except
+        the client must not resend that event. `connect.first` (once per
+        network) and `offer.screen.eligible` (once per network and surface)
+        are accepted and not stored again when the network already has them.
+        The server counts every event by platform, name, outcome and refusal
+        reason (`urnetwork_onboarding_client_events_total`); the answer does
+        not change with it. No free text is stored except
         `feedback.submitted.text`, which is redacted (emails, phone numbers,
         IP addresses) before storage.
 
@@ -17635,6 +17640,7 @@ components:
         - $ref: "#/components/schemas/ClientEventOnboardingStepCompleted"
         - $ref: "#/components/schemas/ClientEventOnboardingStepSkipped"
         - $ref: "#/components/schemas/ClientEventOfferScreenShown"
+        - $ref: "#/components/schemas/ClientEventOfferScreenEligible"
         - $ref: "#/components/schemas/ClientEventOfferCardTapped"
         - $ref: "#/components/schemas/ClientEventOfferCtaTapped"
         - $ref: "#/components/schemas/ClientEventOfferDeclined"
@@ -17653,6 +17659,7 @@ components:
           onboarding.step.completed: "#/components/schemas/ClientEventOnboardingStepCompleted"
           onboarding.step.skipped: "#/components/schemas/ClientEventOnboardingStepSkipped"
           offer.screen.shown: "#/components/schemas/ClientEventOfferScreenShown"
+          offer.screen.eligible: "#/components/schemas/ClientEventOfferScreenEligible"
           offer.card.tapped: "#/components/schemas/ClientEventOfferCardTapped"
           offer.cta.tapped: "#/components/schemas/ClientEventOfferCtaTapped"
           offer.declined: "#/components/schemas/ClientEventOfferDeclined"
@@ -17809,6 +17816,50 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 expires_in_s:
                   type: integer
+
+    ClientEventOfferScreenEligible:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The onboarding's welcome offer decision, sent in every arm of the
+            in-app offer experiment where the flow decides whether to show the
+            offer (the sdk's WelcomeOfferShows), and only where the app can
+            show this account the offer at all. `shows` is the decision:
+            false for the in-app offer holdout, which records where it would
+            have seen the offer. The server stamps the experiment and variant
+            of the surface, as for `offer.screen.shown`, and keeps the first
+            decision per network and surface (a resend is accepted and not
+            stored again). The results rollup counts the networks that sent it
+            as the experiment's triggered exposure (`<experiment>@exposed`).
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: offer.screen.eligible
+            props:
+              type: object
+              additionalProperties: false
+              required: [surface, shows]
+              properties:
+                surface:
+                  type: string
+                  description: |
+                    The onboarding surface the decision is for: intro_step
+                    where the flow decides (the apps send it), final_screen for
+                    the final offer page alone.
+                  enum:
+                    - intro_step
+                    - final_screen
+                shows:
+                  type: boolean
+                  description: whether this client shows the welcome offer
+                experiment:
+                  $ref: "#/components/schemas/EventToken"
+                variant:
+                  $ref: "#/components/schemas/EventToken"
 
     ClientEventOfferCardTapped:
       allOf:
