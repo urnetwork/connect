@@ -577,28 +577,36 @@ func TestProbeExclusionCallSites(t *testing.T) {
 		t.Error("sendProbe no longer sends through the transport")
 	}
 
-	// 2. the ingress paths -- per-packet AND batch -- consume probe packets
-	// before anything can forward them. The resolution/delivery tail lives in
-	// clientReceivePacketResolve, which is only reachable after each entry's
-	// gate; the batch fast path additionally delivers directly, so its gate
-	// must precede the batching too (index order pins both).
-	for _, entry := range []string{
-		"func (self *RemoteUserNatMultiClient) clientReceivePacket(",
-		"func (self *RemoteUserNatMultiClient) clientReceivePackets(",
+	// 2. each ingress path consumes probes before ordinary flow resolution.
+	// The scalar handler sends its courtesy reset immediately. The batch
+	// handler consumes directly so it can collect resets for a grouped send.
+	for _, entry := range []struct {
+		signature   string
+		consumeCall string
+	}{
+		{
+			signature:   "func (self *RemoteUserNatMultiClient) clientReceivePacket(",
+			consumeCall: "self.clientReceiveProbePacket(",
+		},
+		{
+			signature:   "func (self *RemoteUserNatMultiClient) clientReceivePackets(",
+			consumeCall: "self.consumeProbePacket(",
+		},
 	} {
-		receiveBody, ok := functionBody(source, entry)
+		receiveBody, ok := functionBody(source, entry.signature)
 		if !ok {
-			t.Fatalf("could not find %s", entry)
+			t.Fatalf("could not find %s", entry.signature)
 		}
 		gate := strings.Index(receiveBody, "probeIngressPath(ipPath)")
 		if gate < 0 {
-			t.Fatalf("%s has no probe intercept: probe answers can reach the tun", entry)
+			t.Fatalf("%s has no probe intercept: probe answers can reach the tun", entry.signature)
 		}
-		if consume := strings.Index(receiveBody, "self.clientReceiveProbePacket("); consume < 0 || consume < gate {
-			t.Errorf("%s: the probe intercept does not consume the packet", entry)
+		consume := strings.Index(receiveBody, entry.consumeCall)
+		if consume < gate {
+			t.Errorf("%s: the probe intercept does not consume the packet", entry.signature)
 		}
-		if resolve := strings.Index(receiveBody, "self.clientReceivePacketResolve("); resolve < 0 || resolve < gate {
-			t.Errorf("%s: the probe intercept must sit before the flow resolution", entry)
+		if resolve := strings.Index(receiveBody, "self.clientReceivePacketResolve("); resolve < gate || resolve < consume {
+			t.Errorf("%s: the probe intercept must sit before the flow resolution", entry.signature)
 		}
 	}
 
