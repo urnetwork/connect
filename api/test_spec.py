@@ -51,7 +51,7 @@ class SpecTest(unittest.TestCase):
         proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]
         self.assertEqual("boolean", proxy_config["properties"]["unique_exit"]["type"])
         self.assertEqual(
-            ["auto", "manual"],
+            ["auto", "manual", "strict"],
             [o["const"] for o in proxy_config["properties"]["unique_exit_replace"]["oneOf"]],
         )
         result = schemas["AuthNetworkClientResult"]["properties"]
@@ -64,7 +64,7 @@ class SpecTest(unittest.TestCase):
         self.assertEqual("#/components/schemas/ProxyExit", item["properties"]["exit"]["$ref"])
         exit = schemas["ProxyExit"]
         self.assertEqual(
-            {"exit_id", "country_code", "region", "city", "exit_since", "state", "state_reason", "replace_mode"},
+            {"exit_id", "country_code", "region", "city", "exit_since", "state", "state_reason", "replace_mode", "exit_class"},
             set(exit["properties"]),
         )
         self.assertEqual(
@@ -233,6 +233,31 @@ class SpecTest(unittest.TestCase):
         self.assertIn("renews the caller's own session", description)
         self.assertIn("leaves the code unused", description)
         self.assertIn("never refused here", description)
+
+    def test_hosted_proxy_residential_lock_and_strict_mode(self):
+        # server model/proxy_exit_class_model.go and the unique-exit strict
+        # mode: the values the server enforces, and nothing else
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def consts(node):
+            return [option["const"] for option in node["oneOf"]]
+
+        self.assertEqual(["residential"], consts(proxy_config["exit_class"]))
+        self.assertEqual(["auto", "manual", "strict"], consts(proxy_config["unique_exit_replace"]))
+        self.assertEqual("array", proxy_config["exit_location_ids"]["type"])
+        exit_properties = schemas["ProxyExit"]["properties"]
+        self.assertEqual(["auto", "manual", "strict"], consts(exit_properties["replace_mode"]))
+        self.assertIn("exit_class", exit_properties)
+        reason = " ".join(exit_properties["state_reason"]["description"].split())
+        self.assertIn("`exit_class`", reason)
+        self.assertIn("`ip_changed`", reason)
+        self.assertEqual(["residential"], consts(schemas["FindProviders2Args"]["properties"]["exit_class"]))
+        error = schemas["AuthNetworkClientResult"]["properties"]["error"]["properties"]
+        self.assertEqual("boolean", error["no_residential_supply"]["type"])
+        description = " ".join(self.spec["paths"]["/network/auth-client"]["post"]["description"].split())
+        self.assertIn("Residential-only exits are a UR Pro feature.", description)
+        self.assertIn('unique_exit_replace must be "auto", "manual" or "strict".', description)
 
     def test_local_references_resolve(self):
         def visit(value):

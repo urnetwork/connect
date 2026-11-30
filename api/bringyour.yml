@@ -1771,13 +1771,32 @@ paths:
         - the location names one provider (`connect_location_id.client_id`):
           "A unique exit picks its own provider: use a country, region, city,
           group or best available location."
-        - `unique_exit_replace` is not `auto` or `manual`:
-          'unique_exit_replace must be "auto" or "manual".'
         - no exit the network does not already hold is available in the
           location: `error.no_unique_supply` with the message "No unique exit
           IP is available in this location right now. Try another location,
-          or best available."
+          or best available." (with `exit_class`: "No unique residential
+          exit IP is available in this location right now. Try more
+          locations, or try again later.")
         The created proxy reports its exit in `proxy_config_result.exit`.
+
+        `proxy_config.exit_class` and `exit_location_ids` are refused in
+        the same way, before anything is created and without spending the
+        cap or the rate, when:
+        - `exit_class` is not `residential`: 'exit_class must be
+          "residential".'
+        - the network is not on UR Pro: `error.upgrade_required` with the
+          message "Residential-only exits are a UR Pro feature. Upgrade to
+          UR Pro to lock a proxy to residential exits." (with
+          `unique_exit`, the unique-exit message above)
+        - without `unique_exit`, no residential exit is available where the
+          proxy draws: `error.no_residential_supply` with the message "No
+          residential exit is available in this location right now. Try
+          another location, or try again later."
+        - `exit_location_ids` without `unique_exit`: "exit_location_ids
+          requires unique_exit."; with more than 64 ids, or an id that names
+          no location, a message saying so
+        - `unique_exit_replace` is not `auto`, `manual` or `strict`:
+          'unique_exit_replace must be "auto", "manual" or "strict".'
 
         A re-auth of an existing client (`client_id` set) ignores
         `proxy_config`.
@@ -2974,8 +2993,10 @@ paths:
         other unique-exit proxy of the network holds, and not one the proxy
         left in the last 24 hours. The proxy keeps its URLs and credentials;
         its `exit.exit_id` and `exit.exit_since` change. A proxy in `manual`
-        replace mode (`unique_exit_replace`) waiting on a failed exit
-        (`exit.state` `replacing`) is moved with this call.
+        or `strict` replace mode (`unique_exit_replace`) waiting on a failed
+        exit (`exit.state` `replacing`) is moved with this call. The new exit
+        has the proxy's `exit_class`, and a `strict` proxy carries nothing
+        until the new exit's first confirm.
 
         A proxy may rotate once a minute and 60 times a day; over that, the
         call answers 200 with `error.rate_limited`. Without another unique
@@ -13621,10 +13642,13 @@ components:
           description: |
             `assigned`: the proxy runs on its exit. `replacing`: the exit
             failed and the proxy waits for a new one (the replacement caps,
-            or `manual` replace mode until `/network/proxy/rotate-exit`).
-            `no_supply`: the exit failed and no other unique exit is
-            available in the location yet; the proxy is retried
-            automatically in `auto` mode.
+            or `manual` and `strict` replace modes until
+            `/network/proxy/rotate-exit`). `no_supply`: the exit failed and
+            no other unique exit is available in the location yet; the
+            proxy is retried automatically in `auto` mode. A `strict` proxy
+            carries no traffic unless `assigned`, and goes back to
+            `assigned` on its own only when its exit answers again from the
+            address it was pinned to.
           type: string
           oneOf:
             - title: ProxyExitStateAssigned
@@ -13636,17 +13660,27 @@ components:
         state_reason:
           description: |
             With `replacing` or `no_supply`, why: `offline`,
-            `unreachable`, `verdict`, `collision`, `cap`, `manual`, or
-            `no_supply`.
+            `unreachable`, `verdict`, `collision`, `cap`, `manual`,
+            `no_supply`, `exit_class` (the exit no longer passes the
+            proxy's `exit_class`), or `ip_changed` (a `strict` proxy's exit
+            answered from another address). A `strict` proxy reports the
+            failure itself, never `manual`.
           type: string
         replace_mode:
-          description: The proxy's `unique_exit_replace`, `auto` or `manual`.
+          description: The proxy's `unique_exit_replace`, `auto`, `manual` or `strict`.
           type: string
           oneOf:
             - title: UniqueExitReplaceAuto
               const: auto
             - title: UniqueExitReplaceManual
               const: manual
+            - title: UniqueExitReplaceStrict
+              const: strict
+        exit_class:
+          description: |
+            The proxy's `exit_class`, `residential`; absent for a proxy
+            without one.
+          type: string
 
     RotateProxyExitArgs:
       type: object
@@ -14508,13 +14542,54 @@ components:
                 unique-exit proxies an hour. `manual` keeps the proxy on its
                 failing exit, `exit.state` `replacing`, until
                 `/network/proxy/rotate-exit` moves it: for sessions that must
-                not change IP on their own.
+                not change IP on their own. `strict` is `manual` that fails
+                closed: the proxy carries traffic only while its exit has
+                been confirmed, through the proxy's own tunnel, to answer
+                from the address it was pinned to. It refuses new
+                connections and ends open ones while the exit is offline,
+                unreachable or answering from another address, never sends
+                them through another IP, and reopens on its own when the
+                pinned address answers again. The proxy confirms its exit
+                every minute, and at every 15-second check while closed. A
+                new strict exit, from creation or a rotate, carries nothing
+                until its first confirm.
               type: string
               oneOf:
                 - title: UniqueExitReplaceAuto
                   const: auto
                 - title: UniqueExitReplaceManual
                   const: manual
+                - title: UniqueExitReplaceStrict
+                  const: strict
+            exit_class:
+              description: |
+                Optional, UR Pro. `residential` limits every exit of the
+                proxy to providers whose exit address, as seen by our egress
+                probe, and whose connection address both classify as a
+                consumer access ISP (home broadband or mobile) in our IP
+                classification, observed within the last 24 hours. The class
+                is checked whenever the proxy picks an exit, and a pinned
+                exit (`unique_exit`) that stops passing is moved (`auto`) or
+                held (`manual`, `strict`). There is never a fallback to
+                another kind of exit: without supply the create is refused,
+                and a running proxy without supply has no exit. Without
+                `unique_exit` the proxy still spreads its connections over
+                several residential exits, which can change during a
+                session. Absent allows any exit.
+              type: string
+              oneOf:
+                - title: ExitClassResidential
+                  const: residential
+            exit_location_ids:
+              description: |
+                Optional, with `unique_exit`. Up to 64 country, region or
+                city location ids; the exit is drawn from any of them in
+                place of `initial_device_state`'s location, for example the
+                US states of one coast. `initial_device_state` is still
+                required.
+              type: array
+              items:
+                type: string
             initial_device_state:
               description: |
                 Required when the call creates the client (`client_id`
@@ -14803,6 +14878,14 @@ components:
                 exit in the location that the network does not already hold.
                 Nothing was created, and neither the proxy cap nor the create
                 rate was spent: try another location, or best available.
+              type: boolean
+            no_residential_supply:
+              description: |
+                A residential-locked create (`proxy_config.exit_class`)
+                without `unique_exit` found no residential exit where the
+                proxy draws. Nothing was created, and neither the proxy cap
+                nor the create rate was spent: try another location, or
+                later.
               type: boolean
             message:
               type: string
@@ -16702,6 +16785,20 @@ components:
             A target whose admitted providers the request's own exclusions
             removed is not widened.
           type: boolean
+        exit_class:
+          description: |
+            Optional, UR Pro. `residential` keeps only providers whose exit
+            address, as seen by the platform's egress probe within the last
+            24 hours, and whose connection address both classify as a
+            consumer access ISP, in every draw of the request: providers
+            named by `client_id`, and the Speed and Online providers a
+            short bucket borrows, included. A caller not on UR Pro is
+            refused, and so is any other value. A residential-locked hosted
+            proxy's device has it set on every request it makes.
+          type: string
+          oneOf:
+            - title: ExitClassResidential
+              const: residential
         select:
           description: |
             Selector mode. Absent or null is legacy mode: exactly the answer
