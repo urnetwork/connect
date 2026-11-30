@@ -695,6 +695,8 @@ type PlatformTransportSettings struct {
 	// StartDisabled constructs the transport held (see SetEnabled): it dials
 	// nothing until its owner enables it. The provider group's standby uses it.
 	StartDisabled bool
+
+	h1Preparation *replacementH1Preparation
 	// PinnedReconnectMaxTimeout caps a pinned transport's own exponential
 	// dial backoff. Non-positive resolves to five minutes.
 	PinnedReconnectMaxTimeout time.Duration
@@ -1243,9 +1245,11 @@ type PlatformTransport struct {
 	h3DatagramReassemblyBudget *H3DatagramReassemblyBudget
 	// Claims register synchronously in the constructor, before carrier
 	// goroutines start, so pending H1 demand is visible to every H3 admission.
-	h1BudgetReservation *platformTransportBudgetReservation
-	h1RetainedBudget    *platformH1RetainedBudget
-	h3BudgetReservation *platformTransportBudgetReservation
+	h1BudgetReservation   *platformTransportBudgetReservation
+	preparedH1Invalidated atomic.Bool
+	preparedH1            *replacementH1Preparation
+	h1RetainedBudget      *platformH1RetainedBudget
+	h3BudgetReservation   *platformTransportBudgetReservation
 	// DNS translation and a selected outer extender draw from this bounded
 	// subdivision of h3BudgetReservation, never from unreserved process space.
 	h3NestedBudget *PlatformTransportBudget
@@ -2011,8 +2015,15 @@ func NewPlatformTransportWithTargetMode(
 		transport.h1RetainedBudget = newPlatformH1RetainedBudget(settings)
 		transport.h3BudgetFallback = newPlatformH3BudgetFallback(transport, settings.H3BudgetFallbackTimeout)
 	}
+	if preparation := settings.h1Preparation; preparation != nil {
+		if targetMode == TransportModeH1 && !transport.pinned() && settings.EnableH1Plus && settings.V2H1Auth {
+			transport.preparedH1, transport.h1BudgetReservation = preparation.transfer(cancelCtx, clientStrategy, settings)
+		} else {
+			preparation.cancel()
+		}
+	}
 	if settings.PlatformTransportBudget != nil {
-		if h1Enabled {
+		if h1Enabled && transport.h1BudgetReservation == nil {
 			transport.h1BudgetReservation = settings.PlatformTransportBudget.register(
 				platformTransportBudgetH1,
 				transport.h1BudgetByteCount(),
@@ -2393,6 +2404,9 @@ func (self *PlatformTransport) run() {
 		}
 		// Keep H1 admission until every mode has closed its native graph.
 		// A separate later defer would release it before this join.
+		if self.preparedH1 != nil {
+			self.preparedH1.closeAndWait()
+		}
 		self.h1BudgetReservation.Release()
 		// H3 may never start when required H1 admission is canceled.
 		self.h3BudgetReservation.Release()
@@ -2835,7 +2849,29 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// serializing staircase; see waitDialPacing. The release frees the
 		// fast-path slot as soon as the dial attempt completes, on every exit
 		// path. A pinned transport paces itself.
-		pacing, releaseReconnect, _ := self.waitDialPacing(ctx, hadConnection, afterKick, &kickGeneration)
+		var prepared *replacementH1Socket
+		var pacing dialWait
+		releaseReconnect := func() {}
+		if preparation := self.preparedH1; preparation != nil {
+			self.preparedH1 = nil
+			if !parked && !afterKick && !hadConnection && kickGeneration == 0 &&
+				!self.preparedH1Invalidated.Load() && preparation.current() {
+				preparationCtx, cancelPreparation := context.WithCancel(ctx)
+				stopPreparation := self.cancelOnKick(preparationCtx, kickGeneration, cancelPreparation)
+				conn, _ := preparation.take(preparationCtx, preparation.dialer, preparation.address)
+				stopPreparation()
+				cancelPreparation()
+				if conn != nil {
+					prepared = &replacementH1Socket{preparation: preparation, transport: self, kick: kickGeneration, conn: conn}
+				}
+			}
+			preparation.closeAndWait()
+		}
+		if prepared == nil {
+			pacing, releaseReconnect, _ = self.waitDialPacing(ctx, hadConnection, afterKick, &kickGeneration)
+		} else {
+			pacing = dialWaitElapsed
+		}
 		hadConnection = false
 		afterKick = false
 		switch pacing {
@@ -2855,6 +2891,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		dialCtx, cancelDial := context.WithCancel(ctx)
 		stopDialKickWatch := self.cancelOnKick(dialCtx, kickGeneration, cancelDial)
 		moveAttempt = self.moveDialAttempt(moveTargetAttempted)
+		if prepared != nil {
+			dialCtx = context.WithValue(dialCtx, replacementH1SocketKey{}, prepared)
+		}
 		var ws H1MessageConn
 		var err error
 		if self.log.V(2).Enabled() {
@@ -2865,6 +2904,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			ws, err = connect(dialCtx)
 		}
 		stopDialKickWatch()
+		if prepared != nil {
+			prepared.close()
+		}
 		releaseReconnect()
 		// a kick during the dial: the attempt was made on the path that changed
 		kickedDuringDial := self.kicked(kickGeneration)

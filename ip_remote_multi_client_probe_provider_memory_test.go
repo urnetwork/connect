@@ -18,20 +18,22 @@ import (
 // NAT socket owners and return packet parsing. Only the physical route and
 // upstream socket are in memory; no host network or wall-clock sleeps occur.
 type probeProviderMemoryFixture struct {
-	parent     *RemoteUserNatMultiClient
-	channel    *multiClientChannel
-	nat        *LocalUserNat
-	provider   *RemoteUserNatProvider
-	budget     *TransferMemoryBudget
-	root       *TransferMemoryBudget
-	close      func()
-	dropResets atomic.Bool
-	resetCount atomic.Int64
-	dnsCount   atomic.Int64
-	dnsBytes   atomic.Int64
+	parent           *RemoteUserNatMultiClient
+	channel          *multiClientChannel
+	nat              *LocalUserNat
+	provider         *RemoteUserNatProvider
+	budget           *TransferMemoryBudget
+	root             *TransferMemoryBudget
+	close            func()
+	dropResets       atomic.Bool
+	resetCount       atomic.Int64
+	dnsCount         atomic.Int64
+	dnsBytes         atomic.Int64
+	dnsPackCount     atomic.Int64
+	dnsPackByteCount atomic.Int64
 }
 
-func newProbeProviderMemoryFixture(t *testing.T, target ByteCount, version int, udpDial, tcpDial DialContextFunction, overlap ...bool) *probeProviderMemoryFixture {
+func newProbeProviderMemoryFixture(t *testing.T, target ByteCount, version int, udpDial, tcpDial DialContextFunction, overlap, h1, fragmented bool) *probeProviderMemoryFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	// SDK's client (9/20) plus provider (4/20) stable transfer root. Other
@@ -60,6 +62,15 @@ func newProbeProviderMemoryFixture(t *testing.T, target ByteCount, version int, 
 	newClient := func() *Client {
 		s := DefaultClientSettings()
 		s.Log = NewNoopLogger()
+		if fragmented {
+			s.SendBufferSettings.SendPackLifecycleObserver = func(event SendPackLifecycleObservation) {
+				if event.HealthProbe && event.Phase == SendPackLifecyclePhaseStarted {
+					// Let the real sender drain the preceding submission before
+					// this producer reaches its next admission.
+					synctest.Wait()
+				}
+			}
+		}
 		s.ProtocolVersion, s.SendBufferSettings.ProtocolVersion = version, version
 		s.EncryptionSettings.Mode = EncryptionModeOff
 		s.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
@@ -77,7 +88,7 @@ func newProbeProviderMemoryFixture(t *testing.T, target ByteCount, version int, 
 	subscriptions := []func(){unsubStats}
 	nats := []*LocalUserNat{nat, fallback}
 	wantFixed := 2*natMemoryFixedBytes + natProviderMemoryByteCount(natProviderSourceLimit) + kib(1)
-	if len(overlap) != 0 && overlap[0] {
+	if overlap {
 		oldNat, err := TryNewLocalUserNat(ctx, "retiring-provider", settings)
 		if err != nil {
 			t.Fatal(err)
@@ -100,7 +111,12 @@ func newProbeProviderMemoryFixture(t *testing.T, target ByteCount, version int, 
 	channel.stalled.Store(false)
 	sender.ContractManager().AddNoContractPeer(receiver.ClientId())
 	route := make(Route, 16)
-	sender.RouteManager().UpdateTransport(NewSendClientTransport(DestinationId(receiver.ClientId())), []Route{route})
+	sendTransport := NewSendClientTransport(DestinationId(receiver.ClientId()))
+	if h1 {
+		sender.RouteManager().UpdateTransport(&h1SendClientTransportForGroupTest{sendClientTransport: sendTransport}, []Route{route})
+	} else {
+		sender.RouteManager().UpdateTransport(sendTransport, []Route{route})
+	}
 	fixture := &probeProviderMemoryFixture{parent: parent, channel: channel, nat: nat, provider: provider, budget: budget, root: root}
 	var pump sync.WaitGroup
 	pump.Add(1)
@@ -117,6 +133,7 @@ func newProbeProviderMemoryFixture(t *testing.T, target ByteCount, version int, 
 				time.Sleep(time.Millisecond)
 				pack := decodeSendPackLifecycleWirePack(t, wire)
 				frames := make([]*protocol.Frame, 0, len(pack.Frames))
+				containsDns := false
 				for _, frame := range pack.Frames {
 					packet, err := ipPacketToProviderBytes(frame)
 					if err != nil {
@@ -129,6 +146,7 @@ func newProbeProviderMemoryFixture(t *testing.T, target ByteCount, version int, 
 						continue
 					}
 					if path.Protocol == IpProtocolUdp {
+						containsDns = true
 						fixture.dnsCount.Add(1)
 						fixture.dnsBytes.Add(int64(len(packet)))
 					}
@@ -139,6 +157,10 @@ func newProbeProviderMemoryFixture(t *testing.T, target ByteCount, version int, 
 						}
 					}
 					frames = append(frames, frame)
+				}
+				if containsDns {
+					fixture.dnsPackCount.Add(1)
+					fixture.dnsPackByteCount.Add(int64(len(wire)))
 				}
 				provider.ClientReceive(SourceId(sender.ClientId()), frames, Peer{ProvideMode: protocol.ProvideMode_Network})
 				acknowledgeSendPackLifecycleWirePack(t, sender, receiver.ClientId(), pack)
@@ -199,6 +221,19 @@ func probeOwnerNoDial(context.Context, string, string) (net.Conn, error) {
 // The 20-MiB sizing case is the iOS 24-MiB absolute-gate profile; 24 and 28
 // cover literal sizing and the failed Android run, respectively.
 func TestProbeResolverProviderOwnerBudget(t *testing.T) {
+	testProbeResolverProviderOwnerBudget(t, false, false)
+}
+
+func TestProbeResolverH1WirePacks(t *testing.T) {
+	testProbeResolverProviderOwnerBudget(t, true, false)
+}
+
+func TestProbeResolverH1WirePackAtAdmissionBoundary(t *testing.T) {
+	testProbeResolverProviderOwnerBudget(t, true, true)
+}
+
+func testProbeResolverProviderOwnerBudget(t *testing.T, h1, fragmented bool) {
+	t.Helper()
 	for _, target := range []ByteCount{mib(20), mib(24), mib(28)} {
 		for _, version := range []int{1, 2} {
 			for _, overlap := range []bool{false, true} {
@@ -241,7 +276,7 @@ func TestProbeResolverProviderOwnerBudget(t *testing.T) {
 							}()
 							return local, nil
 						}
-						f := newProbeProviderMemoryFixture(t, target, version, dial, probeOwnerNoDial, overlap)
+						f := newProbeProviderMemoryFixture(t, target, version, dial, probeOwnerNoDial, overlap, h1, fragmented)
 						defer workers.Wait()
 						defer f.close()
 						fixed := f.budget.UsedByteCount()
@@ -254,6 +289,9 @@ func TestProbeResolverProviderOwnerBudget(t *testing.T) {
 								names = append(names, name)
 							}
 						}
+						if fragmented {
+							names = names[:sendPackH1GroupMaxFrames]
+						}
 						start := time.Now()
 						resolved, answered := f.parent.probeResolveNames(f.channel, net.IPv4(1, 1, 1, 1), names, 4*time.Second)
 						synctest.Wait()
@@ -265,6 +303,10 @@ func TestProbeResolverProviderOwnerBudget(t *testing.T) {
 						}
 						if f.dnsCount.Load() != int64(len(names)) {
 							t.Error("shared resolver added retries or skipped questions")
+						}
+						t.Logf("DNS_TRANSFER_WIRE packs=%d bytes=%d", f.dnsPackCount.Load(), f.dnsPackByteCount.Load())
+						if fragmented && f.dnsPackCount.Load() != 1 {
+							t.Errorf("DNS_H1_WIRE_FRAGMENTATION: %d DNS questions crossed in %d H1 Transfer packs, want 1", len(names), f.dnsPackCount.Load())
 						}
 						t.Logf("DNS request IP wire bytes=%d packets=%d", f.dnsBytes.Load(), f.dnsCount.Load())
 						wantSockets := int64(1)
@@ -313,7 +355,7 @@ func TestProbePendingDialProviderFullBudgetAndLostReset(t *testing.T) {
 							return nil, context.DeadlineExceeded
 						}
 					}
-					f = newProbeProviderMemoryFixture(t, mib(20), version, probeOwnerNoDial, dial)
+					f = newProbeProviderMemoryFixture(t, mib(20), version, probeOwnerNoDial, dial, false, false, false)
 					f.dropResets.Store(dropReset)
 					defer f.close()
 					defer func() { f.budget.Release(ByteCount(fill.Load())) }()
@@ -366,7 +408,7 @@ func TestProbePendingDialProviderOwnerDeadline(t *testing.T) {
 						return nil, context.DeadlineExceeded
 					}
 				}
-				f := newProbeProviderMemoryFixture(t, mib(20), version, probeOwnerNoDial, dial)
+				f := newProbeProviderMemoryFixture(t, mib(20), version, probeOwnerNoDial, dial, false, false, false)
 				defer f.close()
 				fixed := f.budget.UsedByteCount()
 				start := time.Now()

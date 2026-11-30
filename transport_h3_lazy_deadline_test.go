@@ -52,11 +52,11 @@ func (self *h3LazyDeadlineStats) observe(settings *PlatformTransportSettings) {
 	}
 }
 
-// Forgets the counts so far.
+// Resets the send counters and keeps the deadline on the pending receive.
 func (self *h3LazyDeadlineStats) reset() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.counts = h3LazyDeadlineCounts{}
+	self.counts = h3LazyDeadlineCounts{readDeadlineCount: self.counts.readDeadlineCount}
 }
 
 // The counts since the last reset.
@@ -160,6 +160,9 @@ func TestH3NativeDeadlinesKeepPingTimerPacing(t *testing.T) {
 		defer cancel()
 		stats := &h3LazyDeadlineStats{}
 		clientReceived := make(chan struct{}, receiveCount)
+		firstReadDeadline := make(chan struct{})
+		var firstReadDeadlineOnce sync.Once
+		receivedCount := 0
 		settings := testingPlatformTransportSettings()
 		settings.H3Port = listener.Addr().(*net.UDPAddr).Port
 		settings.resolveH3AddrsForTest = testingH3LoopbackResolver(ipVersion, settings.H3Port)
@@ -169,9 +172,22 @@ func TestH3NativeDeadlinesKeepPingTimerPacing(t *testing.T) {
 		}
 		settings.FramerSettings = framerSettings
 		settings.afterH3ReceiveEnqueueForTest = func([]byte) {
+			receivedCount += 1
 			clientReceived <- struct{}{}
+			if receivedCount == receiveCount {
+				<-ctx.Done()
+			}
 		}
 		stats.observe(settings)
+		countDeadline := settings.h3StreamDeadlineForTest
+		settings.h3StreamDeadlineForTest = func(write bool, deadline time.Time) {
+			countDeadline(write, deadline)
+			if !write {
+				firstReadDeadlineOnce.Do(func() {
+					close(firstReadDeadline)
+				})
+			}
+		}
 		routeManager := NewRouteManager(ctx, "h3-lazy-deadline")
 		transport := NewPlatformTransportWithTargetMode(
 			ctx,
@@ -189,6 +205,11 @@ func TestH3NativeDeadlinesKeepPingTimerPacing(t *testing.T) {
 		t.Cleanup(transport.Close)
 		if !testingWaitForActiveMode(transport, TransportModeH3, 5*time.Second) {
 			t.Fatal("the H3 transport was never elected")
+		}
+		select {
+		case <-firstReadDeadline:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the first stream read deadline was never installed")
 		}
 		stats.reset()
 

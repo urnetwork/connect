@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"hash/fnv"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -231,21 +232,42 @@ func (self *RemoteUserNatMultiClient) probeResolveNames(
 	}
 
 	sent := resolutions[:0]
-	for _, r := range resolutions {
-		probe := r.probe
-		packet, ok := probePacket(probe.ipPath, probe.target, probe.synSequence)
-		if !ok {
-			probe.complete(false)
+	var packets [sendPackH1GroupMaxFrames][]byte
+	var questions [sendPackH1GroupMaxFrames]resolution
+issuing:
+	for chunk := range slices.Chunk(resolutions, sendPackH1GroupMaxFrames) {
+		select {
+		case <-anchor.done:
+			break issuing
+		default:
+		}
+		count := 0
+		for _, question := range chunk {
+			probe := question.probe
+			packet, ok := probePacket(probe.ipPath, probe.target, probe.synSequence)
+			if !ok {
+				probe.complete(false)
+				continue
+			}
+			packets[count] = packet
+			questions[count] = question
+			count++
+		}
+		if count == 0 {
 			continue
 		}
-		if !client.sendProbe(&parsedPacket{packet: packet, ipPath: probe.ipPath}, probeSendTimeout) {
-			// the question was never asked; not counted, not held against anyone
-			MessagePoolReturn(packet)
-			probe.complete(false)
-			continue
+		admitted := client.sendResolverProbeGroup(anchor.resolverCtx, packets[:count], probeSendTimeout)
+		for i, question := range questions[:count] {
+			if admitted {
+				self.reliabilityMetrics.probeSent()
+				sent = append(sent, question)
+			} else {
+				MessagePoolReturn(packets[i])
+				question.probe.complete(false)
+			}
 		}
-		self.reliabilityMetrics.probeSent()
-		sent = append(sent, r)
+		clear(packets[:count])
+		clear(questions[:count])
 	}
 	resolutions = sent
 	if len(resolutions) == 0 {
@@ -473,6 +495,7 @@ type proberSweepTally struct {
 	passed    int
 	failed    int
 	silent    int
+	skipped   int
 	// reported latches the one line. `done == scheduled` alone would fire
 	// again on any extra landing, and one sweep reporting twice would read
 	// as two sweeps in a capture -- exactly the kind of miscount that makes
@@ -486,17 +509,24 @@ type proberSweepLine struct {
 	passed    int
 	failed    int
 	silent    int
+	skipped   int
 }
 
 // record folds one pass's result in and reports the line when the sweep is
 // complete. Returns ok exactly once per sweep, on the last pass to finish --
 // so a sweep whose passes are still in flight never logs a partial verdict.
 func (self *proberSweepTally) record(result probeResult) (proberSweepLine, bool) {
+	return self.recordOutcome(result, false)
+}
+
+func (self *proberSweepTally) recordOutcome(result probeResult, skipped bool) (proberSweepLine, bool) {
 	self.lock.Lock()
 	defer self.lock.Unlock()
 
 	self.done += 1
 	switch {
+	case skipped:
+		self.skipped++
 	case result.Sent <= 0:
 		self.silent += 1
 	case result.Passed:
@@ -513,6 +543,7 @@ func (self *proberSweepTally) record(result probeResult) (proberSweepLine, bool)
 		passed:    self.passed,
 		failed:    self.failed,
 		silent:    self.silent,
+		skipped:   self.skipped,
 	}, true
 }
 
@@ -770,6 +801,8 @@ func (self *RemoteUserNatMultiClient) runProber() {
 
 		for _, i := range picks {
 			client := clients[i]
+			destination := client.probeDestination()
+			previousQualification := candidates[i].qualifiedAt
 			func() {
 				stateMutex.Lock()
 				defer stateMutex.Unlock()
@@ -795,14 +828,23 @@ func (self *RemoteUserNatMultiClient) runProber() {
 				if client.IsDone() {
 					return
 				}
-				result := self.probeProviderPass(client)
-				if line, ok := sweepTally.record(result); ok {
+				// Live traffic can qualify this exact destination while a
+				// planned probe is waiting for a worker.
+				_, qualifiedAt, _ := self.qualificationSnapshot(destination)
+				skipped := previousQualification.Before(qualifiedAt) &&
+					time.Since(qualifiedAt) < QualificationMaxAge
+				var result probeResult
+				if !skipped {
+					result = self.probeProviderPass(client)
+				}
+				if line, ok := sweepTally.recordOutcome(result, skipped); ok {
 					uplinkStale, _ := self.uplinkGate(time.Now())
 					loggerOrDefault(self.log).Infof("%s\n", relEvent(
 						"probe_sweep_result",
 						"passed", line.passed,
 						"failed", line.failed,
 						"silent", line.silent,
+						"skipped", line.skipped,
 						"scheduled", line.scheduled,
 						// the phone-side context for the WHOLE sweep: a sweep
 						// that failed entirely while the tunnel was silent is

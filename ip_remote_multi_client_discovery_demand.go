@@ -45,6 +45,27 @@ type discoveryDemandRead struct {
 	stamp           uint64
 	members         map[Id]*multiClientChannel
 	generatorNotify <-chan struct{}
+
+	h1Preparation              *replacementH1Preparation
+	h1PreparationPolicyVersion uint64
+	stopH1PreparationCancel    func() bool
+}
+
+func (self *discoveryDemandRead) cancelH1Preparation(window *multiClientWindow) {
+	if self.h1Preparation != nil {
+		self.stopH1PreparationCancel()
+		window.discardServiceRefreshH1Preparation(self.h1Preparation)
+		self.h1Preparation = nil
+	}
+}
+
+func (self *discoveryDemandRead) takeH1Preparation() replacementH1MintPreparation {
+	preparation := self.h1Preparation
+	if preparation == nil || !self.stopH1PreparationCancel() {
+		return replacementH1MintPreparation{}
+	}
+	self.h1Preparation = nil
+	return replacementH1MintPreparation{socket: preparation, policyVersion: self.h1PreparationPolicyVersion}
 }
 
 func (self *multiClientWindow) discoveryDemandChangedWithLock() <-chan struct{} {
@@ -322,6 +343,29 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 	if timeout <= 0 {
 		return nil, false, context.DeadlineExceeded
 	}
+	// The socket is for the stable platform address. Discovery still owns
+	// provider selection, and the mint owns any authenticated use.
+	if generator, ok := self.generator.(*ApiMultiClientGenerator); ok {
+		refresh := self.serviceRefreshSnapshot()
+		if refresh.hasCurrentLineage() {
+			if preparation, version := generator.prepareReplacementH1ForMint(refresh.update.ctx); preparation != nil {
+				if self.trackServiceRefreshH1Preparation(refresh.owner, preparation) {
+					read.h1Preparation, read.h1PreparationPolicyVersion = preparation, version
+					read.stopH1PreparationCancel = context.AfterFunc(read.ctx, func() {
+						self.discardServiceRefreshH1Preparation(preparation)
+					})
+				} else {
+					preparation.cancel()
+				}
+			}
+		}
+	}
+	keepPreparation := false
+	defer func() {
+		if !keepPreparation {
+			read.cancelH1Preparation(self)
+		}
+	}()
 	destinations, err := callDiscoveryDemand(self, read, timeout, func(ctx context.Context) (map[MultiHopId]DestinationStats, error) {
 		if err := read.ctx.Err(); err != nil {
 			return nil, &discoveryDemandLocalCancel{cause: err}
@@ -329,6 +373,9 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 		family := IpFamilyFilterV4Capable
 		if read.need.ipVersion == 6 {
 			family = IpFamilyFilterV6Capable
+		}
+		if self.serviceRefreshSnapshot().owner != nil {
+			ctx = context.WithValue(ctx, windowDiscoveryHttpKey{}, true)
 		}
 		// selector mode where the generator has it, with the window's
 		// `select` (server FP2-PROTOCOL.md §7.4)
@@ -358,12 +405,14 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 			allRefused = true
 			continue
 		}
+		keepPreparation = true
 		return []enumeratedDestination{{destination: destination, stats: stats}}, false, nil
 	}
 	return nil, allRefused, nil
 }
 
 func (self *multiClientWindow) mintDiscoveryDemand(read *discoveryDemandRead, destination MultiHopId) (*MultiClientGeneratorClientArgs, error) {
+	defer read.cancelH1Preparation(self)
 	if !self.discoveryDemandReadLive(read) {
 		return nil, context.Canceled
 	}
@@ -374,9 +423,21 @@ func (self *multiClientWindow) mintDiscoveryDemand(read *discoveryDemandRead, de
 	if timeout <= 0 {
 		return nil, context.DeadlineExceeded
 	}
-	return callDiscoveryDemand(self, read, timeout, func(ctx context.Context) (*MultiClientGeneratorClientArgs, error) {
+	return callDiscoveryDemand(self, read, timeout, func(ctx context.Context) (args *MultiClientGeneratorClientArgs, err error) {
 		if err := read.ctx.Err(); err != nil {
 			return nil, &discoveryDemandLocalCancel{cause: err}
+		}
+		if self.serviceRefreshSnapshot().owner != nil {
+			var preparation any = true
+			if early := read.takeH1Preparation(); early.socket != nil {
+				preparation = early
+				defer func() {
+					if args == nil || args.h1Preparation != early.socket {
+						self.discardServiceRefreshH1Preparation(early.socket)
+					}
+				}()
+			}
+			ctx = context.WithValue(ctx, replacementH1PreparationKey{}, preparation)
 		}
 		if generator, ok := self.generator.(MultiClientGeneratorWithDestinationContext); ok {
 			return generator.NewClientArgsForDestinationContext(ctx, destination)

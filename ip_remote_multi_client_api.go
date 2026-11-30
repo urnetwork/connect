@@ -25,7 +25,9 @@ type MultiClientGeneratorClientArgs struct {
 	P2pOnly    bool
 	// The identity key seed of a reused identity, so its next Client
 	// re-registers the same key. In memory only; never persisted or logged.
-	clientKeySeed []byte
+	clientKeySeed              []byte
+	h1Preparation              *replacementH1Preparation
+	h1PreparationPolicyVersion uint64
 	// The destination's transport hint (EXTENDER.md K10), set for a window
 	// client of a pinned stay. In memory only.
 	transportHint *TransportHint
@@ -1333,6 +1335,26 @@ func (self *ApiMultiClientGenerator) NewClientArgs() (*MultiClientGeneratorClien
 // must not be able to park the sole candidate producer beyond its maintenance
 // budget.
 func (self *ApiMultiClientGenerator) NewClientArgsContext(ctx context.Context) (*MultiClientGeneratorClientArgs, error) {
+	var preparation *replacementH1Preparation
+	var preparationPolicyVersion uint64
+	switch prepare := ctx.Value(replacementH1PreparationKey{}).(type) {
+	case replacementH1MintPreparation:
+		_, _, version := self.platformTransportPolicy()
+		if prepare.socket.ctx.Err() == nil && prepare.socket.current() && prepare.policyVersion == version {
+			preparation, preparationPolicyVersion = prepare.socket, prepare.policyVersion
+		} else if ctx.Err() == nil {
+			preparation, preparationPolicyVersion = self.prepareReplacementH1ForMint(self.ctx)
+		}
+	case bool:
+		if prepare {
+			preparation, preparationPolicyVersion = self.prepareReplacementH1ForMint(self.ctx)
+		}
+	}
+	defer func() {
+		if preparation != nil {
+			preparation.cancel()
+		}
+	}()
 	auth := func() (string, error) {
 		// note the derived client id will be inferred by the api jwt
 		authNetworkClient := &AuthNetworkClientArgs{
@@ -1371,13 +1393,38 @@ func (self *ApiMultiClientGenerator) NewClientArgsContext(ctx context.Context) (
 			InstanceId: NewId(),
 			AppVersion: self.appVersion,
 		}
-		return &MultiClientGeneratorClientArgs{
-			ClientId:   byJwt.ClientId,
-			ClientAuth: clientAuth,
-		}, nil
+		args := &MultiClientGeneratorClientArgs{
+			ClientId: byJwt.ClientId, ClientAuth: clientAuth,
+		}
+		if ctx.Err() == nil {
+			args.h1Preparation = preparation
+			args.h1PreparationPolicyVersion = preparationPolicyVersion
+			preparation = nil
+		}
+		return args, nil
 	} else {
 		return nil, err
 	}
+}
+
+type replacementH1MintPreparation struct {
+	socket        *replacementH1Preparation
+	policyVersion uint64
+}
+
+func (self *ApiMultiClientGenerator) prepareReplacementH1ForMint(ctx context.Context) (*replacementH1Preparation, uint64) {
+	if self.sourceClientId == nil || self.clientCredentials != nil || self.settings == nil || self.newPlatformTransport != nil {
+		return nil, 0
+	}
+	mode, _, version := self.platformTransportPolicy()
+	if mode != TransportModeH1 {
+		return nil, 0
+	}
+	settings := self.newPlatformTransportSettings()
+	if !settings.EnableH1Plus || !settings.V2H1Auth || normalizeIpFamily(settings.IpFamily) != 0 {
+		return nil, 0
+	}
+	return self.clientStrategy.prepareReplacementH1(ctx, self.platformUrl, settings), version
 }
 
 func (self *ApiMultiClientGenerator) authNetworkClient(ctx context.Context, args *AuthNetworkClientArgs) (*AuthNetworkClientResult, error) {
@@ -1455,6 +1502,9 @@ func (self *ApiMultiClientGenerator) newClientArgsForDestinationContext(ctx cont
 }
 
 func (self *ApiMultiClientGenerator) RemoveClientArgs(args *MultiClientGeneratorClientArgs) {
+	if args.h1Preparation != nil {
+		args.h1Preparation.cancel()
+	}
 	// Args that never reached a generated Client still own a platform identity.
 	// Admit their asynchronous removal before launch so CloseAndWait cannot
 	// cancel the API underneath it. If close already won, retain the historical
@@ -1686,6 +1736,9 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	args *MultiClientGeneratorClientArgs,
 	clientSettings *ClientSettings,
 ) (*Client, error) {
+	if args.h1Preparation != nil {
+		defer args.h1Preparation.cancelIfUnowned()
+	}
 	if !self.transportCreation.begin() {
 		return nil, errors.New("platform transport creation is closed")
 	}
@@ -1750,7 +1803,12 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	if hint := args.transportHint; hint != nil && hint.ExtenderIp.IsValid() {
 		pinnedStrategy = self.clientStrategy.newPinnedExtenderClientStrategy(client.Ctx(), hint.ExtenderIp)
 	}
-	transport, _, policyVersion := self.createPlatformTransport(client, args.ClientAuth, settings, pinnedStrategy)
+	initialSettings := *settings
+	_, _, preparationPolicyVersion := self.platformTransportPolicy()
+	if args.h1PreparationPolicyVersion == preparationPolicyVersion {
+		initialSettings.h1Preparation = args.h1Preparation
+	}
+	transport, _, policyVersion := self.createPlatformTransport(client, args.ClientAuth, &initialSettings, pinnedStrategy)
 	auth := *args.ClientAuth
 	self.transportLock.Lock()
 	if self.transports == nil {

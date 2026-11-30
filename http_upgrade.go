@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"io"
 	"net"
 	"net/http"
@@ -294,7 +295,10 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 		plainDial = (&net.Dialer{}).DialContext
 	}
 	var conn net.Conn
-	if secure && dialer.NetDialTLSContext != nil {
+	prepared, _ := ctx.Value(replacementH1SocketKey{}).(*replacementH1Socket)
+	if prepared != nil && secure && protocol == H1FramerProtocol && moveDialOverrideFromContext(ctx) == nil {
+		conn, err = prepared.take(dialCtx, hostPort)
+	} else if secure && dialer.NetDialTLSContext != nil {
 		conn, err = dialer.NetDialTLSContext(dialCtx, "tcp", hostPort)
 	} else {
 		conn, err = plainDial(dialCtx, "tcp", hostPort)
@@ -320,6 +324,9 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 			err = errors.Join(err, stopErr, context.Cause(attemptCtx))
 		}
 		return nil, err
+	}
+	if secure && protocol == H1FramerProtocol {
+		defer limitH1UpgradeBackoff(conn)()
 	}
 	responseCtx, responseCancel := context.WithTimeout(attemptCtx, responseTimeout)
 	defer responseCancel()
@@ -623,4 +630,32 @@ func RecordFramedUpgradeFailure(address, protocol string, err error) {
 		clear(framedUpgradeCache.until)
 	}
 	framedUpgradeCache.until[key] = time.Now().Add(5 * time.Minute)
+}
+
+// limitH1UpgradeBackoff bounds recovery while this socket exchanges the HTTP
+// upgrade. Leave the first RTT-based timer and established-carrier policy in
+// place. Only the local userspace TCP stack exposes this socket option.
+func limitH1UpgradeBackoff(conn net.Conn) func() {
+	for depth := 0; depth < 4; depth++ {
+		switch socket := conn.(type) {
+		case *TunTcpConn:
+			info, err := socket.TcpInfo()
+			if err != nil || info.RTT <= 0 {
+				return func() {}
+			}
+			cap := tcpip.TCPMaxRTOOption(max(600*time.Millisecond, 4*info.RTT, info.RTO))
+			var original tcpip.TCPMaxRTOOption
+			if socket.endpoint.GetSockOpt(&original) != nil || original <= cap || socket.endpoint.SetSockOpt(&cap) != nil {
+				return func() {}
+			}
+			return func() { socket.endpoint.SetSockOpt(&original) }
+		case *WebSocketWriteBatchConn:
+			conn = socket.conn
+		case interface{ NetConn() net.Conn }:
+			conn = socket.NetConn()
+		default:
+			return func() {}
+		}
+	}
+	return func() {}
 }

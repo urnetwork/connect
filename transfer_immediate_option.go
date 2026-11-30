@@ -28,20 +28,62 @@ func (self *sendAckSet) deliversImmediately() bool {
 // refreshes an item's sendTime, but such an item is no gap. Called by the
 // send worker, the sole sendItems mutator.
 func (self *SendSequence) immediateGapYoung(now time.Time) bool {
-	for _, item := range self.sendItems {
-		if item == nil || item.selectiveAcked {
-			continue
-		}
-		maxGapAge := self.sendBufferSettings.ImmediateHandshakeMaxGapAge
-		return 0 < maxGapAge && now.Sub(item.sendTime) <= maxGapAge
-	}
-	return true
+	ageDeadline, exists := self.immediateGapAgeDeadline()
+	return !exists || now.Before(ageDeadline)
 }
 
-// The configured count bounds serialized immediate custody independently of
-// DATA windows. Its reliable receipts recycle the count even behind a DATA gap.
-func (self *SendSequence) immediateSendAvailable(pack *SendPack) bool {
-	return !pack.DeliverImmediately || self.immediateSendCount < max(1, self.immediateSendLimit)
+// The bound is inclusive. Recheck one tick after the oldest gap reaches it.
+func (self *SendSequence) immediateGapAgeDeadline() (time.Time, bool) {
+	for _, item := range self.sendItems {
+		if item != nil && !item.selectiveAcked {
+			maxGapAge := self.sendBufferSettings.ImmediateHandshakeMaxGapAge
+			if maxGapAge <= 0 {
+				return time.Time{}, true
+			}
+			return item.sendTime.Add(maxGapAge).Add(time.Nanosecond), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// Immediate custody is bounded separately from DATA windows. Reliable
+// receipts recycle the count even behind a DATA gap.
+func (self *SendSequence) immediateSlotsFull() bool {
+	return self.immediateSendCount >= max(1, self.immediateSendLimit)
+}
+
+// A handshake will serialize in order behind an aged gap. For a logical
+// group, every possible next chunk includes its first remaining frame,
+// even when a carrier change shrinks the envelope. Recheck each suffix.
+func (self *SendPack) canSendHandshakeInOrder() bool {
+	if !self.DeliverImmediately || self.pureTcpAck {
+		return false
+	}
+	if self.logicalGroup {
+		start := self.groupFrameIndex
+		return start < len(self.Frames) && immediateIpHandshakeFrames(self.Frames[start:start+1])
+	}
+	return immediateIpHandshakeFrames(self.frameList())
+}
+
+// Checks whether the next wire Pack can proceed with the current receipt count.
+func (self *SendSequence) immediateSendAvailable(pack *SendPack, now time.Time) bool {
+	return !pack.DeliverImmediately || !self.immediateSlotsFull() ||
+		pack.canSendHandshakeInOrder() && !self.immediateGapYoung(now)
+}
+
+// Returns the next time a queued handshake can proceed in order.
+func (self *SendSequence) queuedHandshakeAgeDeadline(scheduler *sendPackScheduler, now time.Time) time.Time {
+	if self.immediateSlotsFull() {
+		if deadline, exists := self.immediateGapAgeDeadline(); exists && now.Before(deadline) {
+			for _, pack := range scheduler.order {
+				if pack.canSendHandshakeInOrder() {
+					return deadline
+				}
+			}
+		}
+	}
+	return time.Time{}
 }
 
 // Count pressure is observed only with a real queued immediate owner. It never
@@ -51,7 +93,7 @@ func (self *SendSequence) observeImmediateCapacityWait(scheduler *sendPackSchedu
 	blocked := false
 	if self.immediateSendCount >= max(1, self.immediateSendLimit) {
 		for _, pack := range scheduler.order {
-			if pack.DeliverImmediately {
+			if !self.immediateSendAvailable(pack, now) {
 				blocked = true
 				break
 			}

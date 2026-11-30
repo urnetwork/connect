@@ -27,13 +27,14 @@ type sequenceAckWindow struct {
 	// There is exactly one draining consumer per sequence. A
 	// capacity-one signal coalesces any number of updates while that consumer
 	// is running and avoids allocating/closing a broadcast channel per packet.
-	ackNotify                 chan struct{}
-	ackLock                   sync.Mutex
-	headAck                   sequenceAck
-	hasHeadAck                bool
-	cumulativeProgressPending bool
-	ackUpdateCount            int
-	headQuietNotify           chan struct{}
+	ackNotify                     chan struct{}
+	ackLock                       sync.Mutex
+	headAck                       sequenceAck
+	emittedHeadConnectedRaceReset uint32
+	hasHeadAck                    bool
+	cumulativeProgressPending     bool
+	ackUpdateCount                int
+	headQuietNotify               chan struct{}
 	// Unspent allowance for one extra head survives an ordinary timed
 	// response. A quiet head or the first response after idle consumes it.
 	headDeliveredByteCount ByteCount
@@ -257,6 +258,13 @@ func (self *sequenceAckWindow) Restore(acks []sequenceAck) {
 	}
 }
 
+func (self *sequenceAckWindow) consumeHeadConnectedRaceResetWithLock() {
+	if self.headAck.connectedRaceReset != 0 {
+		self.emittedHeadConnectedRaceReset = self.headAck.connectedRaceReset
+		self.headAck.connectedRaceReset = 0
+	}
+}
+
 func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCount ByteCount) {
 
 	if !self.hasHeadAck || self.headAck.sequenceNumber < ack.sequenceNumber {
@@ -356,6 +364,7 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 				}
 				ack.receiverTiming = ack.receiverTiming || prior.receiverTiming
 			}
+			self.emittedHeadConnectedRaceReset = 0
 			self.headAck = ack
 			self.hasHeadAck = true
 			// no need to clean up `selectiveAcks` here
@@ -364,6 +373,19 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 	} else {
 		if self.headAck.messageId == ack.messageId && ack.receiverTiming {
 			self.headAck.receiverTiming = true
+		}
+		// Control results can arrive behind a newer cumulative ACK. Preserve
+		// their exact reset ordinal while that newer head is still pending.
+		if self.ackUpdateCount != 0 && ack.connectedRaceReset != 0 &&
+			!ack.contractMissing && !ack.deliveredImmediately && !ack.immediateSequenceNumberSet {
+			self.headAck.inheritConnectedRaceReset(ack)
+		}
+		// A duplicate of the same cumulative head can mean that the first
+		// ACK was lost. Repeat its optional reset result without restoring
+		// delivery credit or attaching it to unrelated later progress.
+		if !ack.selective && !ack.contractMissing && ack.sequenceNumber == self.headAck.sequenceNumber &&
+			ack.messageId == self.headAck.messageId && self.headAck.connectedRaceReset == 0 {
+			self.headAck.connectedRaceReset = self.emittedHeadConnectedRaceReset
 		}
 		// past the head
 		// resend the head — fold this late ack's plaintext bit into the
@@ -426,7 +448,7 @@ func (self *sequenceAckWindow) Snapshot(reset bool) sequenceAckWindowSnapshot {
 	if reset {
 		// keep the head ack in place. clear() reuses the live map's storage
 		// instead of allocating a fresh map; the caller holds only a copy.
-		self.headAck.connectedRaceReset = 0
+		self.consumeHeadConnectedRaceResetWithLock()
 		self.ackUpdateCount = 0
 		self.cumulativeProgressPending = false
 		self.headDeliveredByteCount = 0
@@ -474,7 +496,7 @@ func (self *sequenceAckWindow) takeResponseKeepingBurstCredit(scratch []sequence
 	acks := scratch[:0]
 	if self.ackUpdateCount != 0 {
 		acks = append(acks, self.headAck)
-		self.headAck.connectedRaceReset = 0
+		self.consumeHeadConnectedRaceResetWithLock()
 		self.ackUpdateCount = 0
 		self.cumulativeProgressPending = false
 		if !keepBurstCredit {
@@ -555,7 +577,7 @@ func (self *sequenceAckWindow) takeQuietHead(now time.Time, quiet time.Duration)
 		return sequenceAck{}, false, deadline
 	}
 	ack := self.headAck
-	self.headAck.connectedRaceReset = 0
+	self.consumeHeadConnectedRaceResetWithLock()
 	self.ackUpdateCount = 0
 	self.cumulativeProgressPending = false
 	self.headDeliveredByteCount = 0

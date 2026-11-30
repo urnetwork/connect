@@ -35,6 +35,7 @@ package connect
 // window, so a hook never reads the windows map while it is being built.
 
 import (
+	"context"
 	"math"
 	"slices"
 	"time"
@@ -411,7 +412,19 @@ func (self *multiClientWindow) discoverDestinationsWithCapabilities(
 			self.ctx,
 			self.settings.WindowGeneratorTimeout,
 			func() (capabilityDiscovery, error) {
-				destinations, selectorMode, err := generator.NextDestinationsWithCapabilities(
+				discover := generator.NextDestinationsWithCapabilities
+				if self.serviceRefreshSnapshot().owner != nil && !probeOnly {
+					discover = func(count int, excluded []MultiHopId, rank string, family IpFamilyFilter, selector FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+						ctx := context.WithValue(self.ctx, windowDiscoveryHttpKey{}, true)
+						if timeout := self.settings.WindowGeneratorTimeout; timeout > 0 {
+							var cancel context.CancelFunc
+							ctx, cancel = context.WithTimeout(ctx, timeout)
+							defer cancel()
+						}
+						return generator.NextDestinationsWithCapabilitiesContext(ctx, count, excluded, rank, family, selector)
+					}
+				}
+				destinations, selectorMode, err := discover(
 					count,
 					excludeDestinations,
 					rankMode,
