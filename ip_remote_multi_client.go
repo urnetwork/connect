@@ -10521,6 +10521,26 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		}
 	}
 
+	var resets [sendPackH1GroupMaxFrames]parsedPacket
+	resetCount := 0
+	flushResets := func() {
+		if resetCount == 1 {
+			if !sourceClient.sendProbe(&resets[0], 0) {
+				MessagePoolReturn(resets[0].packet)
+			}
+		} else if 1 < resetCount {
+			var resetPackets [sendPackH1GroupMaxFrames][]byte
+			for i, reset := range resets[:resetCount] {
+				resetPackets[i] = reset.packet
+			}
+			if !sourceClient.sendProbeGroup(self.probeCtx(), resetPackets[:resetCount], 0, false) {
+				for _, packet := range resetPackets[:resetCount] {
+					MessagePoolReturn(packet)
+				}
+			}
+		}
+		resetCount = 0
+	}
 	selectedSource := sourceClient.isConnectSynReturnSource(source)
 	for i := range packets {
 		ipPath := ipPaths[i]
@@ -10543,7 +10563,13 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		)
 		self.stampUplinkIngress()
 		if probeIngressPath(ipPath) {
-			self.clientReceiveProbePacket(sourceClient, ipPath, packet)
+			if reset := self.consumeProbePacket(sourceClient, ipPath, packet); reset.packet != nil {
+				resets[resetCount] = reset
+				resetCount++
+				if resetCount == len(resets) {
+					flushResets()
+				}
+			}
 			continue
 		}
 		self.reliabilityMetrics.destinationReachable(ipPath.SourceIp, ipPath.SourcePort, ipPath.DestinationPort)
@@ -10587,6 +10613,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		self.clientReceivePacketResolve(sourceClient, source, provideMode, ipPath.Reverse(), packet, tcpControl)
 	}
 	flush()
+	flushResets()
 	for _, update := range completedUpdates {
 		self.retireCompletedTcpFlow(update)
 	}

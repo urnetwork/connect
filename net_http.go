@@ -2706,11 +2706,11 @@ func (self *ClientStrategy) httpSerial(
 	if operation != nil && !oneRequestClient {
 		tryVerifiedOrigin = func(handleCtx context.Context) *evalResult {
 			var pool *clientHttpPool
-			if operation.endpoint != provideControlHttpEndpoint {
+			if operation.endpoint != registrationControlHttpEndpoint {
 				pool = operation.acquire(handleCtx)
 			}
 			if pool == nil && (operation.endpoint == authNetworkClientHttpEndpoint ||
-				operation.endpoint == provideControlHttpEndpoint || operation.windowDiscovery) {
+				operation.endpoint == registrationControlHttpEndpoint || operation.windowDiscovery) {
 				pool = operation.acquireSoleRoute(handleCtx)
 				if operation.windowDiscovery {
 					handleCtx = WithHttpRedirectsDisabled(handleCtx)

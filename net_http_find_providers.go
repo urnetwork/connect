@@ -23,13 +23,13 @@ const (
 	findProvidersHttpEndpoint verifiedHttpEndpoint = iota
 	contractControlHttpEndpoint
 	authNetworkClientHttpEndpoint
-	provideControlHttpEndpoint
+	registrationControlHttpEndpoint
 	verifiedHttpEndpointCount
 )
 
 func (self verifiedHttpEndpoint) path() string {
 	switch self {
-	case contractControlHttpEndpoint, provideControlHttpEndpoint:
+	case contractControlHttpEndpoint, registrationControlHttpEndpoint:
 		return "/connect/control"
 	case authNetworkClientHttpEndpoint:
 		return "/network/auth-client"
@@ -90,8 +90,8 @@ func (self *clientHttpPool) verifiedHttpEvidenceWithLock(operation *verifiedHttp
 	}
 	authority := verifiedHttpAuthority{sourceClientId: operation.sourceClientId, origin: operation.origin, credentialHash: operation.credentialHash}
 	endpoint := operation.endpoint
-	// Successful provider registration exercises the same signed control route.
-	if endpoint == provideControlHttpEndpoint {
+	// Successful registration exercises the same signed control route.
+	if endpoint == registrationControlHttpEndpoint {
 		endpoint = contractControlHttpEndpoint
 	}
 	endpointEvidence := &self.verifiedHttpAuthorityEvidenceByEndpoint[endpoint]
@@ -338,7 +338,7 @@ func (self *verifiedHttpOperation) finish(valid bool) {
 	}
 	connection := self.connection.Load()
 	if !valid || !self.positiveResponse || !self.pool.conns[connection] {
-		if self.endpoint == provideControlHttpEndpoint {
+		if self.endpoint == registrationControlHttpEndpoint {
 			return
 		}
 		evidence.version++
@@ -363,5 +363,5 @@ func (self *verifiedHttpOperation) finish(valid bool) {
 		dialerGeneration:   self.dialerGeneration,
 		extenderGeneration: self.extenderGeneration,
 		deadline:           time.Now().Add(timeout),
-	}, self.endpoint == contractControlHttpEndpoint || self.endpoint == provideControlHttpEndpoint)
+	}, self.endpoint == contractControlHttpEndpoint || self.endpoint == registrationControlHttpEndpoint)
 }

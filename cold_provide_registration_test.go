@@ -16,14 +16,22 @@ import (
 )
 
 func TestColdProvideRegistrationUsesSoleDirectRoute(t *testing.T) {
-	testColdProvideRegistration(t, false)
+	testColdControlRegistration(t, protocol.MessageType_TransferProvide, false)
 }
 
 func TestColdProvideRegistrationDoesNotFollowRedirect(t *testing.T) {
-	testColdProvideRegistration(t, true)
+	testColdControlRegistration(t, protocol.MessageType_TransferProvide, true)
 }
 
-func testColdProvideRegistration(t *testing.T, redirect bool) {
+func TestColdClientKeyRegistrationUsesSoleDirectRoute(t *testing.T) {
+	testColdControlRegistration(t, protocol.MessageType_TransferClientKey, false)
+}
+
+func TestColdClientKeyRegistrationDoesNotFollowRedirect(t *testing.T) {
+	testColdControlRegistration(t, protocol.MessageType_TransferClientKey, true)
+}
+
+func testColdControlRegistration(t *testing.T, messageType protocol.MessageType, redirect bool) {
 	t.Helper()
 	credential := rand.Text()
 	helloEntered := make(chan struct{}, 1)
@@ -49,7 +57,7 @@ func testColdProvideRegistration(t *testing.T, redirect bool) {
 			payload, err := base64.StdEncoding.DecodeString(args.Pack)
 			pack := &protocol.Pack{}
 			if err != nil || proto.Unmarshal(payload, pack) != nil || len(pack.Frames) != 1 ||
-				pack.Frames[0].GetMessageType() != protocol.MessageType_TransferProvide {
+				pack.Frames[0].GetMessageType() != messageType {
 				http.Error(w, "unexpected control frame", http.StatusBadRequest)
 				return
 			}
@@ -78,7 +86,7 @@ func testColdProvideRegistration(t *testing.T, redirect bool) {
 	defer cancel()
 	done := make(chan error, 1)
 	control.SendControlWithCtx(ctx, []*protocol.Frame{
-		{MessageType: protocol.MessageType_TransferProvide},
+		{MessageType: messageType},
 	}, func(_ []*protocol.Frame, err error) { done <- err })
 
 	select {
@@ -88,7 +96,7 @@ func testColdProvideRegistration(t *testing.T, redirect bool) {
 		if posts.Load() != 0 {
 			t.Fatal("held hello did not precede the registration")
 		}
-		t.Fatal("COLD_PROVIDE_HELLO_BLOCKS_SOLE_ROUTE")
+		t.Fatalf("COLD_REGISTRATION_HELLO_BLOCKS_SOLE_ROUTE: %s", messageType)
 	case err := <-done:
 		if (err != nil) != redirect || posts.Load() != 1 || redirects.Load() != 0 || strategy.dialerDelivered(dialer) {
 			t.Fatalf("unexpected registration result: err=%v posts=%d redirects=%d", err, posts.Load(), redirects.Load())

@@ -256,7 +256,7 @@ issuing:
 		if count == 0 {
 			continue
 		}
-		admitted := client.sendResolverProbeGroup(anchor.resolverCtx, packets[:count], probeSendTimeout)
+		admitted := client.sendProbeGroup(anchor.resolverCtx, packets[:count], probeSendTimeout, false)
 		for i, question := range questions[:count] {
 			if admitted {
 				self.reliabilityMetrics.probeSent()
@@ -389,7 +389,9 @@ func probeFallbackLiteralTargetsForIpVersion(ipVersion int) []probeTarget {
 // The two stages share the configured ProbeTimeout each, so a fully silent
 // provider costs one pass at most ~2x ProbeTimeout -- bounded, and paid off
 // the packet path in the prober's own goroutine.
-func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChannel) probeResult {
+// Scheduled passes supply their original qualification snapshot. An explicit
+// re-probe always completes both stages.
+func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChannel, scheduledQualification *time.Time) probeResult {
 	if self == nil || client == nil {
 		return probeResult{}
 	}
@@ -443,7 +445,17 @@ func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChann
 	resolvedCount := 0
 	resolverIp := net.ParseIP(resolver)
 	if resolverIp != nil && 0 < len(names) {
+		dnsStart := time.Now()
 		resolved, _ := self.probeResolveNames(client, resolverIp, names, timeout)
+		// DNS answers themselves refresh qualification. Only an independent
+		// upstream connection on this channel can make the TCP stage redundant.
+		if scheduledQualification != nil && client.hasConnectSuccessAfter(dnsStart) &&
+			!client.IsDone() && self.ctx.Err() == nil {
+			_, qualifiedAt, _ := self.qualificationSnapshot(destination)
+			if freshProbeQualificationSince(*scheduledQualification, qualifiedAt) {
+				return probeResult{skipped: true}
+			}
+		}
 		resolvedAny := false
 		for _, name := range names {
 			// first address record only: one dial question per name. More
@@ -477,6 +489,17 @@ func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChann
 	}
 
 	return self.probeExit(client, targets, timeout, resolvedCount)
+}
+
+func (self *multiClientChannel) hasConnectSuccessAfter(start time.Time) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	times := self.connectSuccessTimes
+	return len(times) != 0 && freshProbeQualificationSince(start, times[len(times)-1])
+}
+
+func freshProbeQualificationSince(previous, current time.Time) bool {
+	return previous.Before(current) && time.Since(current) < QualificationMaxAge
 }
 
 // proberSweepTally collects one sweep's per-provider outcomes so the sweep
@@ -831,11 +854,11 @@ func (self *RemoteUserNatMultiClient) runProber() {
 				// Live traffic can qualify this exact destination while a
 				// planned probe is waiting for a worker.
 				_, qualifiedAt, _ := self.qualificationSnapshot(destination)
-				skipped := previousQualification.Before(qualifiedAt) &&
-					time.Since(qualifiedAt) < QualificationMaxAge
+				skipped := freshProbeQualificationSince(previousQualification, qualifiedAt)
 				var result probeResult
 				if !skipped {
-					result = self.probeProviderPass(client)
+					result = self.probeProviderPass(client, &previousQualification)
+					skipped = result.skipped
 				}
 				if line, ok := sweepTally.recordOutcome(result, skipped); ok {
 					uplinkStale, _ := self.uplinkGate(time.Now())

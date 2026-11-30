@@ -273,10 +273,12 @@ func (self *ApiOutOfBandControl) SendControlWithCtx(
 		}
 	}
 	if self.localControl == nil && !self.probeClaimed && len(frames) == 1 &&
-		frames[0].GetMessageType() == protocol.MessageType_TransferProvide && !frames[0].GetRaw() {
+		!frames[0].GetRaw() &&
+		(frames[0].GetMessageType() == protocol.MessageType_TransferProvide ||
+			frames[0].GetMessageType() == protocol.MessageType_TransferClientKey) {
 		// One registration on the sole configured route. ControlSyncOob
 		// retains ownership of registration retries and supersession.
-		operation := &verifiedHttpOperation{strategy: self.api.clientStrategy, endpoint: provideControlHttpEndpoint}
+		operation := &verifiedHttpOperation{strategy: self.api.clientStrategy, endpoint: registrationControlHttpEndpoint}
 		ctx = context.WithValue(ctx, contractControlHttpOperationKey{}, operation)
 		resultCallback := callback
 		callback = func(frames []*protocol.Frame, err error) {

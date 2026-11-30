@@ -1637,8 +1637,10 @@ type sendPackRecoveryOption struct {
 }
 
 // Only the qualification-probe producer supplies this observation marker.
-// It changes neither packet classification nor admission/reliability policy.
-type sendPackHealthProbeOption struct{}
+// TCP qualification groups can also retain the singleton queue deadline.
+type sendPackHealthProbeOption struct {
+	expireGrouped bool
+}
 
 // A send option naming the `sendAckTarget` of the Pack, for callers whose
 // entry point takes an `AckFunction`. A target takes precedence over the
@@ -4005,6 +4007,9 @@ func (self *Client) sendGroupToTargetWithTimeoutDetailed(
 		lifecycleHealthProbe:         resolved.healthProbe,
 		retainAfterAckTimeout:        resolved.retainAfterAckTimeout,
 	}
+	if resolved.expireGroupedProbe && 0 < timeout {
+		sendPack.deadline = time.Now().Add(timeout)
+	}
 	return self.enqueueSendPack(sendPack, timeout)
 }
 
@@ -4092,6 +4097,7 @@ type resolvedSendOptions struct {
 	transferOptions        TransferOptions
 	encryptionRole         sequenceTlsRole
 	encryptionCompanion    bool
+	expireGroupedProbe     bool
 	transportWriteObserver func(TransportType)
 	schedulingKey          sendSchedulingKey
 	logicalLane            uint32
@@ -4171,6 +4177,7 @@ func (self *Client) resolveSendOptions(opts []any) resolvedSendOptions {
 			resolved.retainAfterAckTimeout = v.retainAfterAckTimeout
 		case sendPackHealthProbeOption:
 			resolved.healthProbe = true
+			resolved.expireGroupedProbe = v.expireGrouped
 		case sendAckTargetOption:
 			resolved.ackTarget = v.target
 		case sendPackLifecycleObserverOption:
