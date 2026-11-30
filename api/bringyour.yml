@@ -3294,6 +3294,50 @@ paths:
         "503":
           $ref: "#/components/responses/ComputeUnavailable"
 
+  /v1/infer/settle:
+    servers:
+      - url: https://compute.bringyour.com
+    post:
+      x-internal: true
+      x-status: planned
+      tags: [Other]
+      summary: Settle a direct call
+      description: |
+        A direct call's settlement: the provider's signed receipt, the
+        btauth/1 nonce, the body's hash and the settlement tag the device
+        kept, sent until the broker answers that the call settled, idempotent
+        by nonce (§6.6's step 4; compute-plan-direct-settle-route). The answer
+        says whether the call settled, was released at no charge or is still
+        pending, with the provider's usage, the charge, the part charged and
+        what URnetwork covered. INFER's messages, from protocol/infer.proto;
+        the handler is INFER's.
+      operationId: computeInferSettle
+      security:
+        - ServiceTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Where the call's settlement stands.
+          content:
+            application/x-protobuf:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/ComputeInvalid"
+        "401":
+          $ref: "#/components/responses/ComputeUnauthenticated"
+        "403":
+          $ref: "#/components/responses/ComputeScope"
+        "503":
+          $ref: "#/components/responses/ComputeUnavailable"
+
   /v1/search/authorize:
     servers:
       - url: https://compute.bringyour.com
