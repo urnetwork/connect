@@ -146,6 +146,15 @@ func (self *cfaaDetector) inspectReason(ip net.IP, port int, protocol IpProtocol
 		return cfaaAllow, SecurityPolicyReasonCfaaAllow
 	}
 
+	return cfaaPortVerdict(port, protocol)
+}
+
+// cfaaPortVerdict is the static port policy alone, which inspectReason applies
+// after its address rules (the ip reputation table, icmp and the Telegram
+// endpoint exception): the verdict for a non-icmp protocol and port, whatever
+// the address. Kept apart so sidecar's egress reads the same policy an exit
+// applies (SidecarEgressPortAllowed).
+func cfaaPortVerdict(port int, protocol IpProtocol) (cfaaVerdict, SecurityPolicyReason) {
 	switch {
 	case 6881 <= port && port <= 6889, port == 6969, port == 1337, port == 9337, port == 2710:
 		// bittorrent and unofficial bittorrent-related ports
