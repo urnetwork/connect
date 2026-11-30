@@ -68,7 +68,7 @@ class SpecTest(unittest.TestCase):
             set(exit["properties"]),
         )
         self.assertEqual(
-            ["assigned", "replacing", "no_supply"],
+            ["assigned", "replacing", "no_supply", "pending"],
             [o["const"] for o in exit["properties"]["state"]["oneOf"]],
         )
         rotate = self.spec["paths"]["/network/proxy/rotate-exit"]["post"]
@@ -252,6 +252,14 @@ class SpecTest(unittest.TestCase):
         reason = " ".join(exit_properties["state_reason"]["description"].split())
         self.assertIn("`exit_class`", reason)
         self.assertIn("`ip_changed`", reason)
+        # server model.proxyExitApiState: a strict exit reads pending before
+        # its first confirm, and replacing from the moment it is marked
+        # failing, because its device carries nothing then
+        self.assertEqual(["assigned", "replacing", "no_supply", "pending"], consts(exit_properties["state"]))
+        state = " ".join(exit_properties["state"]["description"].split())
+        self.assertIn("`pending`, for a `strict` proxy only", state)
+        self.assertIn("A `strict` proxy carries traffic only while `assigned`.", state)
+        self.assertIn("from the moment its exit is marked failing", state)
         self.assertEqual(["residential"], consts(schemas["FindProviders2Args"]["properties"]["exit_class"]))
         error = schemas["AuthNetworkClientResult"]["properties"]["error"]["properties"]
         self.assertEqual("boolean", error["no_residential_supply"]["type"])
