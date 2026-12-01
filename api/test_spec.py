@@ -319,6 +319,29 @@ class SpecTest(unittest.TestCase):
         store_ref = self.spec["components"]["schemas"]["PurchaseStoreRef"]
         self.assertIn("invoice_id", store_ref["description"])
 
+    def test_client_events_take_the_welcome_offer_decision(self):
+        # server model/onboarding_event_schema.go and the sdk's
+        # client_events_exposure.go: the onboarding's welcome offer decision,
+        # sent in every arm with whether this client shows the offer
+        schemas = self.spec["components"]["schemas"]
+        event = schemas["ClientEvent"]
+        reference = "#/components/schemas/ClientEventOfferScreenEligible"
+        self.assertIn({"$ref": reference}, event["oneOf"])
+        self.assertEqual(reference, event["discriminator"]["mapping"]["offer.screen.eligible"])
+        variant = schemas["ClientEventOfferScreenEligible"]["allOf"][1]
+        self.assertEqual("offer.screen.eligible", variant["properties"]["name"]["const"])
+        props = variant["properties"]["props"]
+        self.assertFalse(props["additionalProperties"])
+        self.assertEqual(["surface", "shows"], props["required"])
+        self.assertEqual(
+            {"surface", "shows", "experiment", "variant"}, set(props["properties"])
+        )
+        self.assertEqual(["intro_step", "final_screen"], props["properties"]["surface"]["enum"])
+        self.assertEqual("boolean", props["properties"]["shows"]["type"])
+        description = " ".join(self.spec["paths"]["/client/events"]["post"]["description"].split())
+        self.assertIn("once per network and surface", description)
+        self.assertIn("urnetwork_onboarding_client_events_total", description)
+
 
 if __name__ == "__main__":
     unittest.main()
