@@ -314,7 +314,7 @@ func newDnsFailoverMux(t *testing.T, servers *dnsFailoverServers, dohUrlsIpv4 []
 	}
 	log := NewNoopLogger()
 	ctx, cancel := context.WithCancel(context.Background())
-	mux := newUpgradeMuxState(ctx, cancel, TransferPath{}, protocol.ProvideMode_Network, settings)
+	mux := newUpgradeMuxState(ctx, cancel, TransferPath{}, protocol.ProvideMode_Network, settings, log)
 	tunSettings := upgradeMuxTunSettings(settings, log)
 	tunSettings.DohSettings = mux.tunnelDohSettings(settings)
 	tunSettings.DohRequestTimeout = dohRequestTimeout(settings)

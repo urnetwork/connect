@@ -210,6 +210,19 @@ type DnsUpgradeSettings struct {
 	// first answer switches back. Non-positive never probes, so the mux stays
 	// failed over until a network change or a settings swap.
 	FailoverProbeInterval time.Duration
+	// How long the lookups the mux answers collect before they reach the
+	// lookup callbacks as one batch (UpgradeMux.AddDnsLookupCallback). The
+	// default matches the multi client's EventEpoch, so a device's dns
+	// lookup window refreshes as often as its block action window.
+	// Non-positive hands the pending lookups over as soon as the flush worker
+	// wakes.
+	LookupEpoch time.Duration
+	// The most lookups one epoch hands over. A lookup past the cap is
+	// dropped and counted, and the epoch's flush logs the count, so a burst
+	// bounds the batch's memory and the loss is not silent. The default
+	// matches the multi client's BlockActionAggMaxCount. Non-positive records
+	// no lookups.
+	LookupEpochMaxCount int
 	// MemoryTarget, when set, is the owner's live dns byte budget, shared by
 	// the mux's tunnel and fallback resolver caches: every in-flight DoH
 	// request reserves the response read ceiling from it, so the owner's
@@ -334,6 +347,12 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			// returns within half a minute of answering again, at the cost of one
 			// small query per server each interval
 			FailoverProbeInterval: 30 * time.Second,
+			// the dns lookup window updates on the block action window's
+			// cadence (the multi client's EventEpoch, 1s), and one epoch hands
+			// over at most what one block action epoch does (1024): a page
+			// load asks a few dozen names, so only a pathological burst drops
+			LookupEpoch:         1 * time.Second,
+			LookupEpochMaxCount: 1024,
 		},
 		Http: &HttpUpgradeSettings{Mode: HttpUpgradeUnencrypted},
 	}
@@ -433,6 +452,10 @@ type UpgradeMux struct {
 	// deliberately not part of the swappable settings, so SetSettings
 	// cannot clear it.
 	blocker atomic.Pointer[Blocker]
+
+	// the lookups the mux answers, for the owner's lookup callbacks
+	// (AddDnsLookupCallback); records nothing while none is registered
+	dnsLookups *dnsLookupLog
 
 	// ipv6Unroutable, when set and true, answers every AAAA query with an
 	// empty NOERROR without an upstream lookup (IPV6.md B6): the windows have
@@ -652,7 +675,7 @@ func NewUpgradeMux(
 ) (*UpgradeMux, error) {
 	cancelCtx, cancel := context.WithCancel(ctx)
 	tunSettings := upgradeMuxTunSettings(settings, log)
-	self := newUpgradeMuxState(cancelCtx, cancel, source, provideMode, settings)
+	self := newUpgradeMuxState(cancelCtx, cancel, source, provideMode, settings, log)
 	var dnsMemoryTarget *MemoryTarget
 	var serverStatsSeed map[string]float64
 	if settings != nil && settings.Dns != nil {
@@ -738,6 +761,7 @@ func newUpgradeMuxState(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
 	settings *UpgradeMuxSettings,
+	log Logger,
 ) *UpgradeMux {
 	self := &UpgradeMux{
 		ctx:                        cancelCtx,
@@ -769,6 +793,9 @@ func newUpgradeMuxState(
 	self.sni = newSniSniffer(func(dstAddr netip.Addr, serverName string) {
 		self.reverse.record([]netip.Addr{dstAddr}, serverName)
 	})
+	// the lookup log reads its epoch and cap from the live settings
+	// (dnsLookupLimits), so a SetSettings change applies at the next lookup
+	self.dnsLookups = newDnsLookupLog(cancelCtx, self.dnsLookupLimits, log)
 	return self
 }
 
@@ -967,6 +994,22 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 	}
 	domain := strings.ToLower(strings.TrimSuffix(question.Name.String(), "."))
 	responder := &dnsResponder{id: header.ID, question: question, edns: DnsQueryHasOpt(&parser)}
+	if self.dnsLookups.enabled() {
+		// the start of the query's lookup latency (recordDnsLookup)
+		responder.arrivalTime = time.Now()
+	}
+	// a failure code, which no resolver answered
+	serverFailure := func() []byte {
+		failure, _ := buildDnsStatusResponse(header.ID, question, dnsmessage.RCodeServerFailure, false)
+		self.recordDnsLookup(DnsLookup{
+			Name:        domain,
+			Type:        question.Type,
+			Answered:    true,
+			Rcode:       dnsmessage.RCodeServerFailure,
+			arrivalTime: responder.arrivalTime,
+		})
+		return failure
+	}
 
 	// resolver.arpa is a locally served special-use zone (RFC 9462 §6.1).
 	// A tunnel DNS forwarder must not ask an unrelated upstream resolver to
@@ -975,6 +1018,7 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 	// name and type in the zone with prompt NODATA.
 	if isResolverArpaDomain(domain) {
 		response, _ := buildDnsResponse(header.ID, question, nil, 0)
+		self.recordDnsLookup(dnsAddressLookup(responder, domain, nil, false, dnsAnswerOrigin{source: DnsLookupSourceLocal}))
 		return response
 	}
 
@@ -991,6 +1035,7 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 			addrs = []netip.Addr{netip.IPv6Unspecified()}
 		}
 		response, _ := buildDnsResponse(header.ID, question, addrs, responseTtl)
+		self.recordDnsLookup(dnsAddressLookup(responder, domain, addrs, true, dnsAnswerOrigin{source: DnsLookupSourceBlocker}))
 		return response
 	}
 
@@ -1007,12 +1052,11 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 	tunnelDohGeneration := self.tunnelDohGeneration.Load()
 	// the resolver or, while failed over, the failover: one of them, never
 	// both; an attempt the warm cap ended is retried at once (forwardTunnelDoh)
-	result := self.forwardTunnelDoh(queryCtx, question.Type, domain)
+	result, primary := self.forwardTunnelDoh(queryCtx, question.Type, domain)
 	self.firstLoad.dnsDone(key, result.usable)
 	if !result.usable {
 		self.recordTunnelDohFailure(tunnelDohGeneration)
-		failure, _ := buildDnsStatusResponse(header.ID, question, dnsmessage.RCodeServerFailure, false)
-		return failure
+		return serverFailure()
 	}
 	if result.stale {
 		self.recordTunnelDohFailure(tunnelDohGeneration)
@@ -1041,12 +1085,13 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 
 	patched, ok := dnsResponseForResponder(response, responder)
 	if !ok {
-		failure, _ := buildDnsStatusResponse(header.ID, question, dnsmessage.RCodeServerFailure, false)
-		return failure
+		return serverFailure()
 	}
-	if dnsResponseBlockAnswer(response) {
+	blockAnswer := dnsResponseBlockAnswer(response)
+	if blockAnswer {
 		self.blockedAnswerCount.Add(1)
 	}
+	self.recordDnsLookup(dnsForwardedLookup(responder, domain, response, blockAnswer, dnsForwardOrigin(dnsTunnelLookupSource(primary), result)))
 	return patched
 }
 
@@ -1907,6 +1952,9 @@ type dnsResponder struct {
 	source      TransferPath
 	provideMode protocol.ProvideMode
 	reverse     *IpPath
+	// when the query reached the mux, for its lookup's latency
+	// (recordDnsLookup); zero when unknown
+	arrivalTime time.Time
 }
 
 // dnsFlight is the shared resolution pipeline for one in-flight question (see
@@ -1966,6 +2014,20 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 	// carried separately on the responder.
 	domain := strings.ToLower(strings.TrimSuffix(question.Name.String(), "."))
 
+	responder := dnsResponder{
+		id:          header.ID,
+		question:    question,
+		edns:        edns,
+		source:      source,
+		provideMode: provideMode,
+		// the response flows from the queried resolver back to the client
+		reverse: ipPath.Reverse(),
+	}
+	if self.dnsLookups.enabled() {
+		// the start of the query's lookup latency (recordDnsLookup)
+		responder.arrivalTime = time.Now()
+	}
+
 	// resolver.arpa is a locally served special-use zone (RFC 9462 §6.1).
 	// Android performs `_dns.resolver.arpa` SVCB discovery before ordinary
 	// lookups. Forwarding that query over a cold tunnel both gives the wrong
@@ -1977,8 +2039,9 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 		if err != nil {
 			return false
 		}
-		reverse := ipPath.Reverse()
+		reverse := responder.reverse
 		self.mux.deliverDownstream(source, provideMode, reverse, ipOosPacket(reverse, respPayload))
+		self.recordDnsLookup(dnsAddressLookup(&responder, domain, nil, false, dnsAnswerOrigin{source: DnsLookupSourceLocal}))
 		return true
 	}
 
@@ -2005,8 +2068,9 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 		if err != nil {
 			return false
 		}
-		reverse := ipPath.Reverse()
+		reverse := responder.reverse
 		self.mux.deliverDownstream(source, provideMode, reverse, ipOosPacket(reverse, respPayload))
+		self.recordDnsLookup(dnsAddressLookup(&responder, domain, addrs, true, dnsAnswerOrigin{source: DnsLookupSourceBlocker}))
 		return true
 	}
 
@@ -2023,8 +2087,9 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 		if err != nil {
 			return false
 		}
-		reverse := ipPath.Reverse()
+		reverse := responder.reverse
 		self.mux.deliverDownstream(source, provideMode, reverse, ipOosPacket(reverse, respPayload))
+		self.recordDnsLookup(dnsAddressLookup(&responder, domain, nil, false, dnsAnswerOrigin{source: DnsLookupSourceLocal}))
 		return true
 	}
 
@@ -2042,15 +2107,6 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 		forward = true
 	}
 
-	responder := dnsResponder{
-		id:          header.ID,
-		question:    question,
-		edns:        edns,
-		source:      source,
-		provideMode: provideMode,
-		// the response flows from the queried resolver back to the client
-		reverse: ipPath.Reverse(),
-	}
 	key := NewDohKey(recordType, domain)
 	// a cached answer goes out at once, ahead of the in-flight cap: a burst of
 	// new names that fills the cap must not drop the names the cache holds
@@ -2079,21 +2135,22 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 // (DohCache.cachedForward) for a forwarded type, each with its remaining TTL
 // (answerTtl). A cache hit is no evidence of the tunnel's health either way.
 func (self *UpgradeMux) answerFromCache(responder dnsResponder, forward bool, qType dnsmessage.Type, recordType string, domain string) bool {
-	cache, _ := self.activeTunnelDohCache()
+	cache, primary := self.activeTunnelDohCache()
+	origin := dnsAnswerOrigin{source: dnsTunnelLookupSource(primary), cached: true}
 	now := time.Now()
 	if forward {
 		response, ok := cache.cachedForward(qType, domain, now)
 		if !ok {
 			return false
 		}
-		self.deliverRawForwardResponse([]dnsResponder{responder}, domain, self.answerTtlResponse(response, false))
+		self.deliverRawForwardResponse([]dnsResponder{responder}, domain, self.answerTtlResponse(response, false), origin)
 		return true
 	}
 	result, ok := cache.cachedLookup(recordType, domain, now)
 	if !ok {
 		return false
 	}
-	self.deliverDnsAnswer([]dnsResponder{responder}, domain, result.addrs, result.blocked, self.answerTtl(result.ttl, false))
+	self.deliverDnsAnswer([]dnsResponder{responder}, domain, result.addrs, result.blocked, self.answerTtl(result.ttl, false), origin)
 	return true
 }
 
@@ -2105,16 +2162,17 @@ func (self *UpgradeMux) answerStaleFromCache(responder dnsResponder, forward boo
 	if self.answerFromCache(responder, forward, qType, recordType, domain) {
 		return
 	}
-	cache, _ := self.activeTunnelDohCache()
+	cache, primary := self.activeTunnelDohCache()
+	origin := dnsAnswerOrigin{source: dnsTunnelLookupSource(primary), stale: true}
 	now := time.Now()
 	if forward {
 		if response, ok := cache.staleForward(qType, domain, now); ok {
-			self.deliverRawForwardResponse([]dnsResponder{responder}, domain, self.answerTtlResponse(response, true))
+			self.deliverRawForwardResponse([]dnsResponder{responder}, domain, self.answerTtlResponse(response, true), origin)
 		}
 		return
 	}
 	if addrs, ok := cache.staleLookup(recordType, domain, now); ok {
-		self.deliverDnsAnswer([]dnsResponder{responder}, domain, addrs, false, self.answerTtl(0, true))
+		self.deliverDnsAnswer([]dnsResponder{responder}, domain, addrs, false, self.answerTtl(0, true), origin)
 	}
 }
 
@@ -2154,7 +2212,8 @@ func (self *UpgradeMux) answerTtlResponse(response []byte, stale bool) []byte {
 // reverse index under domain, unless they are a sink answer (0.0.0.0, ::); a
 // sink, or an empty answer that a filter blocked, is a block answer and is
 // counted per delivery (DnsResolverHealth.BlockedAnswerCount, ADBLOCK3RD B4).
-func (self *UpgradeMux) deliverDnsAnswer(responders []dnsResponder, domain string, addrs []netip.Addr, blocked bool, ttl uint32) {
+// Each delivery is recorded as a lookup from origin (recordDnsLookup).
+func (self *UpgradeMux) deliverDnsAnswer(responders []dnsResponder, domain string, addrs []netip.Addr, blocked bool, ttl uint32, origin dnsAnswerOrigin) {
 	sink := dnsSinkAddrs(addrs)
 	if 0 < len(addrs) && !sink {
 		self.reverse.record(addrs, domain)
@@ -2170,6 +2229,7 @@ func (self *UpgradeMux) deliverDnsAnswer(responders []dnsResponder, domain strin
 		if blockAnswer {
 			self.blockedAnswerCount.Add(1)
 		}
+		self.recordDnsLookup(dnsAddressLookup(r, domain, addrs, blockAnswer, origin))
 	}
 }
 
@@ -2287,8 +2347,9 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	// authoritative miss that was a filtering block (blocked) are block answers: each
 	// delivery is counted (DnsResolverHealth.BlockedAnswerCount), and a sink is never
 	// named in the reverse index (ADBLOCK3RD B4). A stale answer leaves the tunnel worker
-	// resolving; any other cancels every losing worker.
-	reply := func(result dohLookupResult) {
+	// resolving; any other cancels every losing worker. source names the worker's
+	// resolver in the lookups the delivery records.
+	reply := func(result dohLookupResult, source string) {
 		if len(result.addrs) == 0 && !result.authoritative {
 			return
 		}
@@ -2318,21 +2379,34 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		if cancel != nil {
 			cancel()
 		}
-		self.deliverDnsAnswer(responders, domain, result.addrs, result.blocked, self.answerTtl(result.ttl, result.stale))
+		origin := dnsAnswerOrigin{
+			source:    source,
+			serverUrl: result.server,
+			// no network resolution produced it now: the cache answered
+			cached: !result.fresh && !result.stale,
+			stale:  result.stale,
+		}
+		self.deliverDnsAnswer(responders, domain, result.addrs, result.blocked, self.answerTtl(result.ttl, result.stale), origin)
 		self.firstLoad.dnsDone(key, true)
 	}
 
 	// workerDone retires the flight once every worker has exited without an answer, so a
 	// failed question frees its slot for the clients' retries to start a fresh pipeline.
+	// The queries of a failed question are recorded as lookups with no response.
 	workerDone := func() {
 		var cancel context.CancelFunc
 		failed := false
 		finished := false
+		var failedResponders []dnsResponder
 		self.inflightLock.Lock()
 		fl.workers -= 1
 		if fl.workers == 0 {
 			finished = true
 			failed = !fl.replied
+			if failed {
+				// closed to new responders below, so the slice no longer changes
+				failedResponders = fl.responders
+			}
 			// Keep this generation in the map, but closed to new responders,
 			// until its first-load accounting is complete. Deleting first
 			// creates a gap where a new same-key generation can start and the
@@ -2347,6 +2421,9 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		}
 		if failed {
 			self.firstLoad.dnsDone(key, false)
+			for i := range failedResponders {
+				self.recordDnsLookup(dnsUnansweredLookup(&failedResponders[i], domain))
+			}
 		}
 		if finished {
 			self.retireDnsFlight(key, fl)
@@ -2356,7 +2433,7 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	fallbackWorker := fallback != nil && 0 < localFallbackTimeout
 	// a stale answer can only come from an entry already stale-usable now: an
 	// entry fresh now was answered from the cache (answerFromCache)
-	tunnelCache, _ := self.activeTunnelDohCache()
+	tunnelCache, tunnelCachePrimary := self.activeTunnelDohCache()
 	staleWorker := false
 	if 0 < staleAnswerTimeout {
 		_, staleWorker = tunnelCache.staleLookup(recordType, domain, time.Now())
@@ -2402,7 +2479,7 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 			// re-prove recovery
 			self.recordTunnelDohFailure(tunnelDohGeneration)
 		}
-		reply(result.dohLookupResult)
+		reply(result.dohLookupResult, dnsTunnelLookupSource(result.primary))
 	})
 
 	// handicapped local fallback: if the tunnel-DoH hasn't produced an answer within
@@ -2426,7 +2503,7 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 				// the connect window closed while this query waited its handicap
 				return
 			}
-			reply(fallback.lookup(answeredCtx, recordType, domain))
+			reply(fallback.lookup(answeredCtx, recordType, domain), DnsLookupSourceFallback)
 		})
 	}
 
@@ -2445,7 +2522,7 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 			}
 			// read again: a refresh that landed meanwhile answers fresh
 			if addrs, ok := tunnelCache.staleLookup(recordType, domain, time.Now()); ok {
-				reply(dohLookupResult{addrs: addrs, authoritative: true, stale: true})
+				reply(dohLookupResult{addrs: addrs, authoritative: true, stale: true}, dnsTunnelLookupSource(tunnelCachePrimary))
 			}
 		})
 	}
@@ -2491,7 +2568,7 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 	}
 	// a stale response can only come from an entry already stale-usable now:
 	// an entry fresh now was answered from the cache (answerFromCache)
-	tunnelCache, _ := self.activeTunnelDohCache()
+	tunnelCache, tunnelCachePrimary := self.activeTunnelDohCache()
 	staleWorker := false
 	if 0 < staleAnswerTimeout {
 		_, staleWorker = tunnelCache.staleForward(qType, domain, time.Now())
@@ -2523,6 +2600,8 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			response []byte
 			ok       bool
 			stale    bool
+			// who answered, for the lookups the delivery records
+			origin dnsAnswerOrigin
 		}
 		results := make(chan rawForwardResult, 3)
 		tunnelOk := make(chan struct{})
@@ -2533,14 +2612,19 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			defer workers.Done()
 			tunnelDohGeneration := self.tunnelDohGeneration.Load()
 			// the resolver or, while failed over, the failover: never both
-			result := self.forwardTunnelDoh(queryCtx, qType, domain)
+			result, primary := self.forwardTunnelDoh(queryCtx, qType, domain)
 			if result.usable && !result.stale {
 				self.markTunnelDohProvenForGeneration(tunnelDohGeneration)
 				close(tunnelOk)
 			} else {
 				self.recordTunnelDohFailure(tunnelDohGeneration)
 			}
-			results <- rawForwardResult{response: result.response, ok: result.usable, stale: result.stale}
+			results <- rawForwardResult{
+				response: result.response,
+				ok:       result.usable,
+				stale:    result.stale,
+				origin:   dnsForwardOrigin(dnsTunnelLookupSource(primary), result),
+			}
 		})
 
 		if fallback != nil && 0 < localFallbackTimeout {
@@ -2561,7 +2645,12 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 					return
 				}
 				result := fallback.forward(answeredCtx, qType, domain)
-				results <- rawForwardResult{response: result.response, ok: result.usable, stale: result.stale}
+				results <- rawForwardResult{
+					response: result.response,
+					ok:       result.usable,
+					stale:    result.stale,
+					origin:   dnsForwardOrigin(DnsLookupSourceFallback, result),
+				}
 			})
 		}
 
@@ -2579,7 +2668,12 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 				}
 				// read again: a refresh that landed meanwhile answers fresh
 				if response, ok := tunnelCache.staleForward(qType, domain, time.Now()); ok {
-					results <- rawForwardResult{response: response, ok: true, stale: true}
+					results <- rawForwardResult{
+						response: response,
+						ok:       true,
+						stale:    true,
+						origin:   dnsAnswerOrigin{source: dnsTunnelLookupSource(tunnelCachePrimary), stale: true},
+					}
 				}
 			})
 		}
@@ -2604,6 +2698,7 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 				self.takeRawForwardResponders(key, fl, result.stale),
 				domain,
 				self.answerTtlResponse(result.response, result.stale),
+				result.origin,
 			)
 			// Keep the replied generation installed until the canceled loser
 			// releases its resolver admission. This preserves the mux's hard
@@ -2612,11 +2707,13 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 		if !succeeded {
 			// Both paths failed. Every raw type is claimed, so answer SERVFAIL
 			// rather than leaving the advertised DNS identity silent until the
-			// client's own timeout.
+			// client's own timeout. No resolver answered it.
 			self.deliverDnsStatus(
 				self.takeRawForwardResponders(key, fl, false),
+				domain,
 				dnsmessage.RCodeServerFailure,
 				false,
+				dnsAnswerOrigin{},
 			)
 		}
 	})
@@ -2671,8 +2768,9 @@ func (self *UpgradeMux) completeRawDnsFlight(key DohKey, fl *dnsFlight, succeede
 
 // deliverDnsStatus answers each responder with a header+question-only response carrying
 // `rcode` and, when `truncated`, the TC bit — the fail-fast replies (SERVFAIL for a dead
-// forward, TC for an answer that exceeds UDP/53).
-func (self *UpgradeMux) deliverDnsStatus(responders []dnsResponder, rcode dnsmessage.RCode, truncated bool) {
+// forward, TC for an answer that exceeds UDP/53). Each delivery is recorded as a lookup
+// from origin (recordDnsLookup).
+func (self *UpgradeMux) deliverDnsStatus(responders []dnsResponder, domain string, rcode dnsmessage.RCode, truncated bool, origin dnsAnswerOrigin) {
 	for i := range responders {
 		r := &responders[i]
 		respPayload, err := buildDnsStatusResponse(r.id, r.question, rcode, truncated)
@@ -2680,24 +2778,39 @@ func (self *UpgradeMux) deliverDnsStatus(responders []dnsResponder, rcode dnsmes
 			continue
 		}
 		self.mux.deliverDownstream(r.source, r.provideMode, r.reverse, ipOosPacket(r.reverse, respPayload))
+		self.recordDnsLookup(DnsLookup{
+			Name:        domain,
+			Type:        r.question.Type,
+			Answered:    true,
+			Rcode:       rcode,
+			Truncated:   truncated,
+			Source:      origin.source,
+			Cached:      origin.cached,
+			Stale:       origin.stale,
+			arrivalTime: r.arrivalTime,
+			serverUrl:   origin.serverUrl,
+		})
 	}
 }
 
 // fanOutRawForward delivers a forwarded record to the flight's responders
 // (each with its own DNS transaction id stamped in). For SVCB/HTTPS, it records
 // ipv4hint/ipv6hint addresses into the reverse index. An oversized response is
-// answered with TC for TCP retry; malformed input is answered SERVFAIL.
+// answered with TC for TCP retry; malformed input is answered SERVFAIL. The
+// lookups it records name the resolver as their source.
 func (self *UpgradeMux) fanOutRawForward(key DohKey, fl *dnsFlight, domain string, response []byte) {
 	defer self.completeRawDnsFlight(key, fl, true)
 	responders := self.takeRawForwardResponders(key, fl, false)
-	self.deliverRawForwardResponse(responders, domain, self.answerTtlResponse(response, false))
+	self.deliverRawForwardResponse(responders, domain, self.answerTtlResponse(response, false), dnsAnswerOrigin{source: DnsLookupSourceResolver})
 }
 
 // deliverRawForwardResponse performs the delivery half after a pipeline has
 // atomically snapshotted its responders. Keeping it separate lets a winning
 // local fallback answer immediately while the canceled tunnel worker releases
 // its bounded HTTP/memory admission before the flight generation is retired.
-func (self *UpgradeMux) deliverRawForwardResponse(responders []dnsResponder, domain string, response []byte) {
+// Each delivery is recorded as a lookup from origin, its response summarized
+// later, off the packet path (DnsLookup.summarize).
+func (self *UpgradeMux) deliverRawForwardResponse(responders []dnsResponder, domain string, response []byte, origin dnsAnswerOrigin) {
 	if responders == nil {
 		return
 	}
@@ -2712,12 +2825,12 @@ func (self *UpgradeMux) deliverRawForwardResponse(responders []dnsResponder, dom
 		// oversized for UDP/53: truncation is the accurate signal — the client
 		// retries over its own TCP path (unclaimed pass-through) or falls back
 		// to A/AAAA, instead of timing out on silence
-		self.deliverDnsStatus(responders, dnsmessage.RCodeSuccess, true)
+		self.deliverDnsStatus(responders, domain, dnsmessage.RCodeSuccess, true, origin)
 		return
 	}
 	if len(response) < 2 {
 		// malformed beyond repair (no transaction id to patch): a failure
-		self.deliverDnsStatus(responders, dnsmessage.RCodeServerFailure, false)
+		self.deliverDnsStatus(responders, domain, dnsmessage.RCodeServerFailure, false, origin)
 		return
 	}
 	// a forwarded block answer (an NXDOMAIN with a block's extended dns error,
@@ -2737,6 +2850,7 @@ func (self *UpgradeMux) deliverRawForwardResponse(responders []dnsResponder, dom
 		if blockAnswer {
 			self.blockedAnswerCount.Add(1)
 		}
+		self.recordDnsLookup(dnsForwardedLookup(r, domain, response, blockAnswer, origin))
 	}
 }
 
@@ -3008,20 +3122,25 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 // (dohForwardResult.capped) is retried at once through the servers its stall
 // did not demote, as resolveTunnelDoh retries; an attempt that failed before
 // any deadline ends it, as a raw forward always has. A response only stale is
-// returned when nothing fresher comes.
-func (self *UpgradeMux) forwardTunnelDoh(ctx context.Context, qType dnsmessage.Type, domain string) dohForwardResult {
+// returned when nothing fresher comes. primary reports whether the returned
+// response's attempt went to the resolver rather than the failover.
+func (self *UpgradeMux) forwardTunnelDoh(ctx context.Context, qType dnsmessage.Type, domain string) (dohForwardResult, bool) {
 	var result dohForwardResult
+	primary := true
 	var staleResult dohForwardResult
+	stalePrimary := true
 	for {
 		// paces the capped retries: an attempt shorter than this cannot spin
 		reconnect := NewPacedReconnect(DefaultDialFallbackDelay)
-		doh, _ := self.activeTunnelDohCache()
+		var doh *DohCache
+		doh, primary = self.activeTunnelDohCache()
 		result = doh.forward(ctx, qType, domain)
 		if result.usable && !result.stale {
-			return result
+			return result, primary
 		}
 		if result.stale {
 			staleResult = result
+			stalePrimary = primary
 		}
 		if !result.capped || ctx.Err() != nil {
 			break
@@ -3034,9 +3153,9 @@ func (self *UpgradeMux) forwardTunnelDoh(ctx context.Context, qType dnsmessage.T
 		break
 	}
 	if staleResult.stale {
-		return staleResult
+		return staleResult, stalePrimary
 	}
-	return result
+	return result, primary
 }
 
 // buildDnsStatusResponse builds a header+question-only response: `rcode` (SERVFAIL for a
