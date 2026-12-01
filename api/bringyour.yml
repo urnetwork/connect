@@ -14260,6 +14260,59 @@ components:
           type: array
           items:
             type: string
+        acquisition:
+          $ref: "#/components/schemas/NetworkAcquisition"
+
+    NetworkAcquisition:
+      description: |
+        Optional. Where the sign-up came from, as the client saw it first:
+        ur.io's first page in the browser tab, or the Play install referrer.
+        First-party and coarse: an allowlist of the fields below, each
+        normalized by the server whatever the client sent. A `utm_*` value is
+        lowercased and its whitespace becomes `_`; it is kept only when it is
+        1 to 64 characters of `[a-z0-9._-]` that do not look like an id or
+        token (a UUID, or 16 or more letters and digits in a row with a digit
+        among them); otherwise the field is dropped. Unknown keys are dropped,
+        so a click id (`gclid`, `fbclid`, `msclkid`), a cookie, a visitor or
+        device id, an address or a user agent is never stored. A malformed
+        value never refuses the sign-up. The server keeps one row per network,
+        written once at its creation, and deletes it with the network. A
+        sign-up with nothing allowlisted stores nothing.
+      type: object
+      required: []
+      properties:
+        channel:
+          description: Where the client read the fields. Any other value is dropped.
+          type: string
+          enum:
+            - web
+            - play
+        utm_source:
+          type: string
+        utm_medium:
+          type: string
+        utm_campaign:
+          type: string
+        utm_content:
+          type: string
+        utm_term:
+          type: string
+        referrer_host:
+          description: |
+            The host of the page that linked to the first ur.io page, without
+            its scheme, port, path or query, and without a leading `www.`: a
+            bare host, or the field is dropped. Also dropped when it is an IP
+            address, has no public top-level domain (`localhost`, `.local`,
+            `.internal`, `.lan`, `.home`, `.corp`, ...), is ur.io's own, or is
+            longer than 128 characters.
+          type: string
+        landing_path:
+          description: |
+            The path of the first ur.io page, lowercase, without its query or
+            fragment: at most 4 segments of `[a-z0-9._~-]` and 128
+            characters. The path ends before the first segment outside that
+            set, and a segment that looks like an id or token becomes `-`.
+          type: string
 
     NetworkCreateResult:
       type: object
