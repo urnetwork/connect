@@ -4676,7 +4676,9 @@ paths:
         subscription that was never credited, and a data pack checkout older
         than 72 hours are `invalid` here; the webhooks and the reconcile still
         judge them. `expiry_time` is the end of the period the invoice pays
-        for.
+        for, and a Pro purchase's `credited`, `already_credited` or `pending`
+        answer names the invoice (`invoice_id`): the id its purchase events
+        send as `store_ref`.
 
         A trial's card is checked when it is attached, before the trial is
         credited: the yearly plan's 14-day trial, through the payment sheet or
@@ -17503,7 +17505,11 @@ components:
         `play_purchase_binding.purchase_token` through the same hash.
         `stripe`: a subscription (`sub_`), checkout session (`cs_`) or
         invoice (`in_`) id (`^(sub|cs|in)_[A-Za-z0-9_]+$`). A value holding
-        `_secret` is refused: a client secret is never sent.
+        `_secret` is refused: a client secret is never sent. The invoice the
+        card purchase report's answer names (`invoice_id`) is sent when there
+        is one: it is `stripe_invoice.invoice_id` and
+        `subscription_renewal.transaction_id`. Otherwise the id the purchase
+        was reported by.
         A crypto purchase sends none and one is refused: the link between a
         crypto payment and its account is kept 30 days only.
         Absent from older clients.
@@ -27106,6 +27112,19 @@ components:
             checkout. Absent otherwise, and from older servers; a client that
             does not read it stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
+        invoice_id:
+          description: |
+            The invoice a card purchase stands on, on a
+            /subscription/verify-stripe-checkout answer that is `credited`,
+            `already_credited` or `pending` for the caller's own network: the
+            id the server's invoice ledger and renewals key the credit on.
+            Send it as the purchase events' `store_ref`, so they join those
+            records. Absent on every other answer, from the other verify
+            endpoints and from older servers; the purchase is then named by
+            the checkout session or subscription it was reported by.
+          type: string
+          pattern: "^in_[A-Za-z0-9_]+$"
+          maxLength: 255
 
     # ----- x402 -----
 
