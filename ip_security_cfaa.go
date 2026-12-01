@@ -26,6 +26,7 @@ package connect
 import (
 	"encoding/binary"
 	"net"
+	"net/netip"
 )
 
 type cfaaVerdict int
@@ -72,6 +73,28 @@ type CfaaSecurityPolicySettings struct {
 	// the default is a default change, which raises
 	// SecurityPolicyRulesGeneration.
 	DropSharedAddressSpace bool `json:",omitempty"`
+
+	// Prefixes the public-unicast rule judges public unicast whatever IANA's
+	// special-purpose tables say (ip_security_public.go): a public-rule egress
+	// to an address inside one passes that rule, and every rule after it still
+	// applies, the provider-local guard, the static rules and DPI. The shared
+	// address space drop above runs first, so a prefix inside 100.64.0.0/10 is
+	// still dropped where `DropSharedAddressSpace` is on, and its reason is
+	// counted beside the verdict where it is off. A v4-mapped v6 destination is
+	// judged as the v4 address it carries. Like the drop, it applies whatever
+	// `Enabled` says.
+	//
+	// The sidecar names its network's overlay block here on the clients and
+	// hosts it builds (sidecar design §17.6, QD-1523), so a flow to an overlay
+	// address reaches the host's egress hook while the rest of 100.64.0.0/10
+	// keeps the not-public incident. Nothing else reads it: a share's private
+	// destinations (C18), the provider's dial guard (ip_security_dial.go) and
+	// the provider-local snapshot judge addresses by the tables alone.
+	//
+	// Empty, the default, changes no verdict. Omitted from JSON while empty, so
+	// a default policy's SecurityPolicyHash and rules pin are unchanged, and
+	// naming a prefix changes the hash.
+	PublicUnicastPrefixes []netip.Prefix `json:",omitempty"`
 }
 
 func DefaultCfaaSecurityPolicySettings() *CfaaSecurityPolicySettings {
@@ -89,6 +112,17 @@ func newCfaaDetector(settings *CfaaSecurityPolicySettings) *cfaaDetector {
 	return &cfaaDetector{
 		settings: settings,
 	}
+}
+
+// Whether ip lies inside one of `PublicUnicastPrefixes`, a v4-mapped v6
+// address judged as the v4 address it carries. It never allocates.
+func (self *cfaaDetector) publicUnicastPrefixesContain(ip net.IP) bool {
+	prefixes := self.settings.PublicUnicastPrefixes
+	if len(prefixes) == 0 {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	return ok && prefixesContain(prefixes, addr.Unmap())
 }
 
 // inspect applies the static rules to a single endpoint (destination on egress,

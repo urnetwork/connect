@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/urnetwork/connect/protocol"
@@ -67,10 +68,29 @@ func natProviderPolicySupported(settings *RemoteUserNatProviderSettings) bool {
 		pointer == reflect.ValueOf(DisableSecurityPolicyWithStats).Pointer()
 }
 
+// The provider's policy. A memory-bounded provider builds the built-in policy
+// itself, whatever generator but the disabled one its settings name. An
+// unbounded provider runs its generator, except that it builds the default
+// generator's policy itself when the settings name `PublicUnicastPrefixes`, so
+// they reach the built-in policy on both paths.
 func newNatProviderSecurityPolicy(ctx context.Context, settings *RemoteUserNatProviderSettings, bounded bool) SecurityPolicy {
 	stats := DefaultSecurityPolicyStatsCollector()
+	cfaa := DefaultCfaaSecurityPolicySettings()
+	cfaa.PublicUnicastPrefixes = slices.Clone(settings.PublicUnicastPrefixes)
 	if !bounded {
-		return settings.SecurityPolicyGenerator(ctx, stats)
+		if len(cfaa.PublicUnicastPrefixes) == 0 || reflect.ValueOf(settings.SecurityPolicyGenerator).Pointer() !=
+			reflect.ValueOf(DefaultProviderSecurityPolicyWithStats).Pointer() {
+			return settings.SecurityPolicyGenerator(ctx, stats)
+		}
+		return newProviderSecurityPolicy(
+			ctx,
+			cfaa,
+			DefaultDmcaSecurityPolicySettings(),
+			DefaultWebStandardSettings(),
+			DefaultProviderLocalSecurityPolicySettings(),
+			processProviderLocalNetworks,
+			stats,
+		)
 	}
 	stats.maxDestinationsPerResult = 32
 	if settings.SecurityPolicyGenerator != nil && reflect.ValueOf(settings.SecurityPolicyGenerator).Pointer() ==
@@ -81,7 +101,7 @@ func newNatProviderSecurityPolicy(ctx context.Context, settings *RemoteUserNatPr
 	dmca.MaxFlows = 64
 	return newProviderSecurityPolicy(
 		ctx,
-		DefaultCfaaSecurityPolicySettings(),
+		cfaa,
 		dmca,
 		DefaultWebStandardSettings(),
 		DefaultProviderLocalSecurityPolicySettings(),

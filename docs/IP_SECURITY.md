@@ -98,7 +98,14 @@ For each egress packet, in order:
    which is the shadow release that comes before the drop. The drop exists so
    that reaching carrier and overlay addresses refuses without reporting anyone.
 4. **Public-unicast** — destination not globally reachable (§2.2.1) →
-   **Incident** (`not-public`), except TCP to the synthetic speed server.
+   **Incident** (`not-public`), except TCP to the synthetic speed server and a
+   destination inside one of `CfaaSecurityPolicySettings.PublicUnicastPrefixes`,
+   which this rule judges public unicast whatever the tables say. The setting is
+   empty by default, which changes nothing; the sidecar names its network's
+   overlay block there on the bridge's clients and hosts, so a flow to an overlay
+   address reaches the host's egress hook while the rest of `100.64.0.0/10` keeps
+   the Incident. Step 3 still runs first, and every step after this one still
+   applies.
 5. **Provider-local** — provider role only (§2.2.2): destination is the provider
    host, on one of its links or a service anycast address → **Incident**
    (`provider-local`); no read of the host's addresses has succeeded yet →

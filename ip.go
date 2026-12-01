@@ -9,6 +9,7 @@ import (
 	"math"
 	mathrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	// "runtime/debug"
 	"slices"
@@ -8005,6 +8006,13 @@ type RemoteUserNatProviderSettings struct {
 
 	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
 
+	// Prefixes the provider's built-in policy judges public unicast, its
+	// `CfaaSecurityPolicySettings.PublicUnicastPrefixes`: the policy a
+	// memory-bounded provider builds itself, and the default generator's,
+	// take them. A custom generator's policy names its own, and these are not
+	// read. Empty, the default, changes nothing.
+	PublicUnicastPrefixes []netip.Prefix
+
 	// epoch to flush packet stats events to listeners
 	EventEpoch time.Duration
 
@@ -11362,6 +11370,48 @@ func NewRemoteUserNatClientWithClose(
 	provideMode protocol.ProvideMode,
 	closeCallback func(),
 ) *RemoteUserNatClient {
+	return NewRemoteUserNatClientWithSettings(
+		client,
+		receivePacketCallback,
+		destinations,
+		provideMode,
+		closeCallback,
+		DefaultRemoteUserNatClientSettings(),
+	)
+}
+
+// What a `RemoteUserNatClient` is built with beyond its destinations.
+type RemoteUserNatClientSettings struct {
+	// Builds the client's security policy, as
+	// `MultiClientSettings.SecurityPolicyGenerator` does the multi client's.
+	// Nil is the default, DefaultSecurityPolicyWithStats.
+	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
+}
+
+// The client policy, as a `RemoteUserNatClient` has always built it. New
+// settings on every call.
+func DefaultRemoteUserNatClientSettings() *RemoteUserNatClientSettings {
+	return &RemoteUserNatClientSettings{
+		SecurityPolicyGenerator: DefaultSecurityPolicyWithStats,
+	}
+}
+
+// NewRemoteUserNatClientWithClose on settings, nil the defaults.
+func NewRemoteUserNatClientWithSettings(
+	client *Client,
+	receivePacketCallback ReceivePacketFunction,
+	destinations []MultiHopId,
+	provideMode protocol.ProvideMode,
+	closeCallback func(),
+	settings *RemoteUserNatClientSettings,
+) *RemoteUserNatClient {
+	if settings == nil {
+		settings = DefaultRemoteUserNatClientSettings()
+	}
+	securityPolicyGenerator := settings.SecurityPolicyGenerator
+	if securityPolicyGenerator == nil {
+		securityPolicyGenerator = DefaultSecurityPolicyWithStats
+	}
 	pathTable := newPathTable(destinations)
 
 	localUserNatSettings := DefaultLocalUserNatSettings()
@@ -11377,7 +11427,7 @@ func NewRemoteUserNatClientWithClose(
 		client:                client,
 		cancel:                cancel,
 		receivePacketCallback: receivePacketCallback,
-		securityPolicy:        DefaultSecurityPolicy(cancelCtx),
+		securityPolicy:        securityPolicyGenerator(cancelCtx, DefaultSecurityPolicyStatsCollector()),
 		pathTable:             pathTable,
 		provideMode:           provideMode,
 		localUserNat:          localUserNat,

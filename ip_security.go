@@ -475,10 +475,13 @@ func newProviderSecurityPolicy(
 
 // inspectDestination applies the destination rules of every relationship but
 // a same-network one: the destination is public unicast (ip_security_public.go)
-// or the synthetic speed server, and in the provider role it is not this host
-// or on one of its links. decided is false when the destination passes.
+// or inside one of the prefixes the settings judge so, or the synthetic speed
+// server, and in the provider role it is not this host or on one of its links.
+// decided is false when the destination passes.
 func (self *securityPolicy) inspectDestination(ipPath *IpPath) (result SecurityPolicyResult, reason SecurityPolicyReason, decided bool) {
-	if !isPublicUnicast(ipPath.DestinationIp) && !isSyntheticSpeedDestination(ipPath) {
+	if !isPublicUnicast(ipPath.DestinationIp) &&
+		!self.cfaa.publicUnicastPrefixesContain(ipPath.DestinationIp) &&
+		!isSyntheticSpeedDestination(ipPath) {
 		return SecurityPolicyResultIncident, SecurityPolicyReasonNotPublic, true
 	}
 	if self.providerLocal != nil {
