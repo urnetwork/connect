@@ -4676,7 +4676,9 @@ paths:
         subscription that was never credited, and a data pack checkout older
         than 72 hours are `invalid` here; the webhooks and the reconcile still
         judge them. `expiry_time` is the end of the period the invoice pays
-        for.
+        for, and a Pro purchase's `credited`, `already_credited` or `pending`
+        answer names the invoice (`invoice_id`): the id its purchase events
+        send as `store_ref`.
 
         A trial's card is checked when it is attached, before the trial is
         credited: the yearly plan's 14-day trial, through the payment sheet or
@@ -11910,9 +11912,18 @@ paths:
               $ref: "#/components/schemas/ClientEventsSendArgs"
             examples:
               batch:
-                summary: An offer exposure and a purchase start
+                summary: A paywall view, an offer exposure and a purchase start
                 value:
                   events:
+                    - name: paywall.shown
+                      at: "2026-09-09T16:00:02Z"
+                      platform: android
+                      app_version: 2026.9.9
+                      locale: en-US
+                      session: 3f9c1a
+                      props:
+                        entry_point: onboarding_plan
+                        offer: true
                     - name: offer.screen.shown
                       at: "2026-09-09T16:00:03Z"
                       platform: android
@@ -11940,6 +11951,7 @@ paths:
                         trial: true
                         price: 29.99
                         currency: USD
+                        purchase_id: p_0123456789abcdef
       responses:
         "200":
           description: Per-event acceptance for the batch.
@@ -17425,6 +17437,83 @@ components:
         - email_link
         - account
 
+    PaywallEntryPoint:
+      type: string
+      description: |
+        Where a paywall was opened from, the same set on every platform
+        (the sdk's `PaywallEntryPoint*`):
+        `onboarding_plan`: the onboarding's plan picker, its first step.
+        `onboarding_offer`: the onboarding's welcome-offer page, its last
+        step.
+        `get_pro`: a plan button the user chose with no other reason in view
+        (Get Pro, Upgrade, Change or Renew on an account, plan, settings or
+        connect surface).
+        `out_of_data`: the balance ran out or is running out (an out-of-data
+        or insufficient balance notice, a connect the balance refused, the
+        low data warning).
+        `feature_gate`: a Pro feature the network does not have; `feature`
+        names it.
+        `payment_failed`: a payment that did not go through (the past due
+        notice, or a refused purchase tried again).
+        `email_link`: a campaign email's offer link.
+        `other`: anything else.
+      enum:
+        - onboarding_plan
+        - onboarding_offer
+        - get_pro
+        - out_of_data
+        - feature_gate
+        - payment_failed
+        - email_link
+        - other
+
+    PaywallFeature:
+      type: string
+      description: |
+        The Pro feature a feature gate is about (the sdk's `PaywallFeature*`):
+        `client_limit`: the network's client limit (a device held at the
+        limit, or a proxy over it). `proxy_protocol`: a SOCKS or WireGuard
+        proxy. `unique_exit`: a proxy whose exit no other proxy of the
+        network uses.
+      enum:
+        - client_limit
+        - proxy_protocol
+        - unique_exit
+
+    PurchaseId:
+      type: string
+      pattern: "^p_[0-9a-f]{16}$"
+      description: |
+        The purchase attempt's id, made by the sdk (`PurchaseAttempt`): the
+        same on `purchase.started` and on the attempt's one terminal event
+        (`purchase.completed`, `.cancelled` or `.failed`). Absent from older
+        clients.
+
+    PurchaseStoreRef:
+      type: string
+      maxLength: 255
+      description: |
+        The store's own id of the purchase's record, on a terminal event, so
+        the event joins the server's ledgers. Its shape depends on `store`,
+        and any other shape is refused with the event:
+        `apple`: the StoreKit transaction id (`^[0-9]{1,20}$`), which is
+        `subscription_renewal.transaction_id` and
+        `apple_subscription_transaction.transaction_id`.
+        `play`: the lowercase hex sha-256 of the purchase token
+        (`^[0-9a-f]{64}$`); the token itself is never sent. It joins
+        `subscription_renewal.purchase_token` and
+        `play_purchase_binding.purchase_token` through the same hash.
+        `stripe`: a subscription (`sub_`), checkout session (`cs_`) or
+        invoice (`in_`) id (`^(sub|cs|in)_[A-Za-z0-9_]+$`). A value holding
+        `_secret` is refused: a client secret is never sent. The invoice the
+        card purchase report's answer names (`invoice_id`) is sent when there
+        is one: it is `stripe_invoice.invoice_id` and
+        `subscription_renewal.transaction_id`. Otherwise the id the purchase
+        was reported by.
+        A crypto purchase sends none and one is refused: the link between a
+        crypto payment and its account is kept 30 days only.
+        Absent from older clients.
+
     OfferDeclineControl:
       type: string
       enum:
@@ -17646,6 +17735,7 @@ components:
         - $ref: "#/components/schemas/ClientEventWidgetAdded"
         - $ref: "#/components/schemas/ClientEventFeedbackSubmitted"
         - $ref: "#/components/schemas/ClientEventSignupOptoutChanged"
+        - $ref: "#/components/schemas/ClientEventPaywallShown"
       discriminator:
         propertyName: name
         mapping:
@@ -17664,6 +17754,7 @@ components:
           widget.added: "#/components/schemas/ClientEventWidgetAdded"
           feedback.submitted: "#/components/schemas/ClientEventFeedbackSubmitted"
           signup.optout_changed: "#/components/schemas/ClientEventSignupOptoutChanged"
+          paywall.shown: "#/components/schemas/ClientEventPaywallShown"
 
     ClientEventBase:
       type: object
@@ -17878,7 +17969,10 @@ components:
       allOf:
         - $ref: "#/components/schemas/ClientEventBase"
         - type: object
-          description: A purchase started, completed or was cancelled.
+          description: |
+            A purchase started, completed or was cancelled. An attempt's
+            `purchase.started` and its one terminal event carry the same
+            `purchase_id`.
           required:
             - name
             - props
@@ -17905,6 +17999,8 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 error_class:
                   $ref: "#/components/schemas/EventToken"
+                purchase_id:
+                  $ref: "#/components/schemas/PurchaseId"
 
     ClientEventPurchaseCompleted:
       allOf:
@@ -17937,6 +18033,10 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 error_class:
                   $ref: "#/components/schemas/EventToken"
+                purchase_id:
+                  $ref: "#/components/schemas/PurchaseId"
+                store_ref:
+                  $ref: "#/components/schemas/PurchaseStoreRef"
 
     ClientEventPurchaseCancelled:
       allOf:
@@ -17969,6 +18069,8 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 error_class:
                   $ref: "#/components/schemas/EventToken"
+                purchase_id:
+                  $ref: "#/components/schemas/PurchaseId"
 
     ClientEventPurchaseFailed:
       allOf:
@@ -18001,6 +18103,10 @@ components:
                   $ref: "#/components/schemas/CurrencyCode"
                 error_class:
                   $ref: "#/components/schemas/EventToken"
+                purchase_id:
+                  $ref: "#/components/schemas/PurchaseId"
+                store_ref:
+                  $ref: "#/components/schemas/PurchaseStoreRef"
 
     ClientEventConnectFirst:
       allOf:
@@ -18087,6 +18193,36 @@ components:
               properties:
                 product_updates:
                   type: boolean
+
+    ClientEventPaywallShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            A surface that sells Pro was presented: one event per
+            presentation, on every platform, whether or not a welcome offer
+            is on it (`offer.screen.shown` is the welcome offer's own
+            exposure). `feature` goes with `entry_point` `feature_gate` only;
+            with another entry point the event is refused.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: paywall.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: [entry_point]
+              properties:
+                entry_point:
+                  $ref: "#/components/schemas/PaywallEntryPoint"
+                feature:
+                  $ref: "#/components/schemas/PaywallFeature"
+                offer:
+                  type: boolean
+                  description: the welcome offer is on the surface
 
     ClientEventsSendArgs:
       type: object
@@ -26976,6 +27112,19 @@ components:
             checkout. Absent otherwise, and from older servers; a client that
             does not read it stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
+        invoice_id:
+          description: |
+            The invoice a card purchase stands on, on a
+            /subscription/verify-stripe-checkout answer that is `credited`,
+            `already_credited` or `pending` for the caller's own network: the
+            id the server's invoice ledger and renewals key the credit on.
+            Send it as the purchase events' `store_ref`, so they join those
+            records. Absent on every other answer, from the other verify
+            endpoints and from older servers; the purchase is then named by
+            the checkout session or subscription it was reported by.
+          type: string
+          pattern: "^in_[A-Za-z0-9_]+$"
+          maxLength: 255
 
     # ----- x402 -----
 
