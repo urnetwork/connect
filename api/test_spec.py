@@ -307,6 +307,18 @@ class SpecTest(unittest.TestCase):
                 )
                 self.assertEqual(terminal, "store_ref" in props["properties"])
 
+    def test_card_purchase_report_names_its_invoice(self):
+        # server controller/subscription_verify_stripe_controller.go
+        # (stripeVerifyNamingInvoice); the sdk's PurchaseReportStoreId
+        result = self.spec["components"]["schemas"]["VerifyStorePurchaseResult"]
+        invoice_id = result["properties"]["invoice_id"]
+        self.assertEqual("string", invoice_id["type"])
+        self.assertEqual("^in_[A-Za-z0-9_]+$", invoice_id["pattern"])
+        self.assertEqual(255, invoice_id["maxLength"])
+        self.assertNotIn("invoice_id", result["required"])
+        store_ref = self.spec["components"]["schemas"]["PurchaseStoreRef"]
+        self.assertIn("invoice_id", store_ref["description"])
+
 
 if __name__ == "__main__":
     unittest.main()
