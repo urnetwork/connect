@@ -1933,9 +1933,11 @@ type ClientReceiveStatsSnapshot struct {
 	SignedIdentityDropCount uint64
 	// Transfer frames `ClientSettings.P2pPeerSourceOnly` refused, and their
 	// encoded bytes: read from a P2P route with a source other than its peer.
-	// Zero with the setting off.
-	P2pSourceDropCount             uint64
-	P2pSourceDropByteCount         uint64
+	// Zero with the setting off. Left out of the snapshot's JSON, which mobile
+	// receive diagnostics write for every client in rows held under 3,500
+	// bytes, so an opt-in rule's counters grow no default client's row.
+	P2pSourceDropCount             uint64 `json:"-"`
+	P2pSourceDropByteCount         uint64 `json:"-"`
 	ReceiveDecodeReservedByteCount ByteCount
 	ReceiveDecodePressureDropCount uint64
 	// Frames a direct peer (P2P) route delivered that named the platform, this

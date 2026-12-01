@@ -6,7 +6,9 @@ package connect
 // transport_p2p_source_webrtc_test.go runs the same rule over real associations.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"testing"
 	"time"
@@ -377,4 +379,22 @@ func TestP2pPeerSourceOnlyReturnsTheRefusedBuffer(t *testing.T) {
 		t.Fatal("the client kept a reference to the refused frame")
 	}
 	fixture.requireDelivery("next")
+}
+
+// The rule's counters stay out of the receive snapshot's JSON, which mobile
+// receive diagnostics write for every client under a 3,500-byte row bound, so
+// the opt-in rule grows no default client's row; ReceiveStats still carries
+// them.
+func TestP2pSourceDropCountsStayOutOfTheReceiveDiagnostic(t *testing.T) {
+	snapshot := ClientReceiveStatsSnapshot{P2pSourceDropCount: 3, P2pSourceDropByteCount: 300, ForgedSourceDropCount: 1}
+	encoded, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("P2pSourceDrop")) {
+		t.Fatalf("the receive diagnostic carries the P2P source rule's counters: %s", encoded)
+	}
+	if !bytes.Contains(encoded, []byte(`"ForgedSourceDropCount":1`)) {
+		t.Fatalf("the receive diagnostic lost a default counter: %s", encoded)
+	}
 }
