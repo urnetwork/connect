@@ -2,8 +2,10 @@ package connect
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 	"google.golang.org/protobuf/proto"
@@ -163,5 +165,148 @@ func TestNativeConnectedRaceSenderRequiresBothExactRetainedOrdinals(t *testing.T
 	source.applyConnectedRaceReset(item, ack, 12)
 	if !offer.orderedAnswer.Load() || !channel.connectSynAnswersPending.Load() {
 		t.Fatal("exact cumulative original and reset failed to settle their offer")
+	}
+}
+
+// Two different connected losing TCP generations on the same Transfer
+// sequence prove that resets 5 and 6 canceled openings 4 and 3 respectively.
+// Both are an ordered prefix's final delivery, not two separate ACK writes.
+// The cited ordinals match the two distinct live NAT reset results from the
+// retained native Fast failure. Only the optional reset outcome is injected:
+// real receive-owner compaction, ACK publication/drain, source validation,
+// retained send disposal and connect-health adjudication handle it below.
+func TestNativeConnectedRaceCumulativePrefixRetiresBothExactOpenings(t *testing.T) {
+	for _, mode := range []string{"ack-head-advance", "adjacent-secured-receipts"} {
+		t.Run(mode, func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			f := newTimeoutProgressFreshnessFixture(t, 7)
+			source := f.sequence
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			source.ctx = ctx
+			settings := DefaultMultiClientSettings()
+			channel := evidenceTestChannel(ctx, settings)
+			start := time.Unix(1000, 0)
+			makeOffer := func(at time.Time) *connectSynOffer {
+				channel.packetTransferNowForTest = func() time.Time { return at }
+				channel.stateLock.Lock()
+				offer := channel.newConnectSynOfferWithLock()
+				channel.stateLock.Unlock()
+				offer.orderedReturnEligible = true
+				offer.materialized.Store(true)
+				channel.resolveConnectSynAdmission(offer, true)
+				channel.finishConnectSynOffer(offer, true)
+				return offer
+			}
+			earlierAt, laterAt, silentAt := start, start.Add(time.Second), start.Add(2*time.Second)
+			earlier, later, silent := makeOffer(earlierAt), makeOffer(laterAt), makeOffer(silentAt)
+			bindReset := func(original, reset uint64, offer *connectSynOffer) {
+				item := f.items[reset]
+				if item.sequenceNumber != reset || item.acks.count != 1 || item.acks.records[0].callback == nil {
+					t.Fatal("fixture lost the exact source item or its terminal callback")
+				}
+				record := &item.acks.records[0]
+				record.target = &parsedPacketGroup{completionClient: channel, nativeRaceReset: &nativeRaceOpening{
+					source: source.ctx.Done(), ordinal: original, resetOrdinal: reset, offer: offer,
+				}}
+				// An exact target replaces the ordinary callback in invoke.
+				// Keep the retained fixture's genuine terminal counter on
+				// the same dispatch's independent lifecycle observer.
+				callback := record.callback
+				record.callback = nil
+				record.lifecycle.observer = func(observation SendPackLifecycleObservation) {
+					if observation.Phase == SendPackLifecyclePhaseTerminal {
+						callback(observation.Err)
+					}
+				}
+			}
+			bindReset(4, 5, later)
+			bindReset(3, 6, earlier)
+			reset5 := sequenceAck{sequenceNumber: 5, messageId: f.items[5].messageId, connectedRaceReset: 1, transportType: TransportTypeH1}
+			reset6 := sequenceAck{sequenceNumber: 6, messageId: f.items[6].messageId, connectedRaceReset: 3, transportType: TransportTypeH1}
+
+			var window *sequenceAckWindow
+			switch mode {
+			case "ack-head-advance":
+				window = newSequenceAckWindow()
+				window.UpdateDeliveredPrefix(func() {
+					window.updateDeliveredWithLock(reset5, 64)
+					window.updateDeliveredWithLock(reset6, 64)
+				})
+			case "adjacent-secured-receipts":
+				q, _ := testReceiveDeliveryLedger(t, 4)
+				window = q.sequence.ackWindow
+				admitHeld := func(item *receiveItem) (*receiveDeliveryReceipt, *receiveDeliveryClaim) {
+					t.Helper()
+					r, ok := q.append(item, true)
+					if !ok {
+						item.messagePoolReturn()
+						t.Fatal("fixture could not admit an original")
+					}
+					claim := r.hold()
+					r.seal()
+					return r, claim
+				}
+				_, gapClaim := admitHeld(testReceiveDeliveryItem(4))
+				t.Cleanup(func() { gapClaim.complete(false) })
+				control := func(ack sequenceAck) (*receiveDeliveryReceipt, *receiveDeliveryClaim) {
+					item := testReceiveDeliveryTcpControl(ack.sequenceNumber)
+					item.messageId, item.transportType, item.messageByteCount = ack.messageId, ack.transportType, 64
+					r, claim := admitHeld(item)
+					q.mutex.Lock()
+					r.ack.connectedRaceReset = ack.connectedRaceReset
+					q.mutex.Unlock()
+					return r, claim
+				}
+				_, claim5 := control(reset5)
+				t.Cleanup(func() { claim5.complete(false) })
+				_, claim6 := control(reset6)
+				t.Cleanup(func() { claim6.complete(false) })
+				claim6.complete(true)
+				claim5.complete(true)
+				if present, _ := reliableIngressCumulativeHead(q.sequence); present || len(q.items) != 2 ||
+					q.items[1].firstSequenceNumber != 5 || q.items[1].ack.sequenceNumber != 6 {
+					t.Fatal("two secured adjacent resets did not compact behind the still-owned gap")
+				}
+				gapClaim.complete(true)
+				if len(q.items) != 0 || q.bytes != 0 || q.controlCount != 0 || q.controlBytes != 0 {
+					t.Fatal("secured reset prefix leaked receive ownership")
+				}
+			}
+			var buffer [ackResponseMaxCount]sequenceAck
+			acks, _ := window.takeResponse(buffer[:0], len(buffer))
+			if len(acks) != 1 || acks[0].selective || acks[0].sequenceNumber != 6 || acks[0].messageId != reset6.messageId {
+				t.Fatal("receiver did not preserve one ordinary cumulative head at the actual retained reset6 boundary")
+			}
+			ack := acks[0]
+			source.receiveAckFeedbackAt(ack.messageId, false, ack.tag, false, 0, true, ack)
+			if len(source.sendItems) != 0 || source.resendQueue.Len() != 0 {
+				t.Fatal("ordinary cumulative delivery failed to retire its requested prefix")
+			}
+			// Repeated feedback may not reuse a disposed original.
+			source.receiveAckFeedbackAt(ack.messageId, false, ack.tag, false, 0, true, ack)
+			for index, terminals := range f.terminal {
+				if terminals != 1 || f.success[index] != 1 {
+					t.Fatalf("retained owner %d terminal=%d successes=%d, want one each", index, terminals, f.success[index])
+				}
+			}
+
+			stats, err := channel.WindowStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !earlier.orderedAnswer.Load() || !later.orderedAnswer.Load() || silent.orderedAnswer.Load() || !unansweredConnectSince(stats).Equal(silentAt) {
+				t.Fatalf("CONNECTED_RESET_CUMULATIVE_PREFIX_LOST: reset5 answered=%t reset6 answered=%t silent answered=%t clock=%s want=%s",
+					later.orderedAnswer.Load(), earlier.orderedAnswer.Load(), silent.orderedAnswer.Load(), unansweredConnectSince(stats), silentAt)
+			}
+			resolve := func(now time.Time) blackholeReason {
+				reason, _ := blackholeReasonFromStats(now, stats, 0, 0, settings.BlackholeConnectTimeout, blackholeGates{})
+				return reason
+			}
+			deadline := silentAt.Add(settings.BlackholeConnectTimeout)
+			if resolve(deadline.Add(-time.Nanosecond)) != blackholeNone || resolve(deadline) != blackholeNoReceiveSyn {
+				t.Fatal("independently silent opening lost its exact original deadline")
+			}
+		})
 	}
 }

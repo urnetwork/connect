@@ -27,14 +27,15 @@ type sequenceAckWindow struct {
 	// There is exactly one draining consumer per sequence. A
 	// capacity-one signal coalesces any number of updates while that consumer
 	// is running and avoids allocating/closing a broadcast channel per packet.
-	ackNotify                     chan struct{}
-	ackLock                       sync.Mutex
-	headAck                       sequenceAck
-	emittedHeadConnectedRaceReset uint32
-	hasHeadAck                    bool
-	cumulativeProgressPending     bool
-	ackUpdateCount                int
-	headQuietNotify               chan struct{}
+	ackNotify                                 chan struct{}
+	ackLock                                   sync.Mutex
+	headAck                                   sequenceAck
+	emittedHeadConnectedRaceReset             uint32
+	emittedHeadConnectedRaceResetPredecessors *nativeConnectedRaceResetPredecessors
+	hasHeadAck                                bool
+	cumulativeProgressPending                 bool
+	ackUpdateCount                            int
+	headQuietNotify                           chan struct{}
 	// Unspent allowance for one extra head survives an ordinary timed
 	// response. A quiet head or the first response after idle consumes it.
 	headDeliveredByteCount ByteCount
@@ -267,7 +268,9 @@ func (self *sequenceAckWindow) Restore(acks []sequenceAck) {
 func (self *sequenceAckWindow) consumeHeadConnectedRaceResetWithLock() {
 	if self.headAck.connectedRaceReset != 0 {
 		self.emittedHeadConnectedRaceReset = self.headAck.connectedRaceReset
+		self.emittedHeadConnectedRaceResetPredecessors = self.headAck.connectedRaceResetPredecessors
 		self.headAck.connectedRaceReset = 0
+		self.headAck.connectedRaceResetPredecessors = nil
 	}
 }
 
@@ -376,6 +379,7 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 				ack.receiverTiming = ack.receiverTiming || prior.receiverTiming
 			}
 			self.emittedHeadConnectedRaceReset = 0
+			self.emittedHeadConnectedRaceResetPredecessors = nil
 			self.headAck = ack
 			self.hasHeadAck = true
 			// no need to clean up `selectiveAcks` here
@@ -397,6 +401,7 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 		if !ack.selective && !ack.contractMissing && ack.sequenceNumber == self.headAck.sequenceNumber &&
 			ack.messageId == self.headAck.messageId && self.headAck.connectedRaceReset == 0 {
 			self.headAck.connectedRaceReset = self.emittedHeadConnectedRaceReset
+			self.headAck.connectedRaceResetPredecessors = self.emittedHeadConnectedRaceResetPredecessors
 		}
 		// past the head
 		// resend the head — fold this late ack's plaintext bit into the

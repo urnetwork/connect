@@ -720,6 +720,7 @@ type dohFlight struct {
 	blocked       bool
 	capped        bool
 	ttl           uint32
+	server        string
 	ownerCanceled bool
 }
 
@@ -733,6 +734,7 @@ func (self *dohFlight) result() dohLookupResult {
 		blocked:       self.blocked,
 		capped:        self.capped,
 		ttl:           self.ttl,
+		server:        self.server,
 	}
 }
 
@@ -745,6 +747,7 @@ func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 	self.blocked = result.blocked
 	self.capped = result.capped
 	self.ttl = result.ttl
+	self.server = result.server
 	return result
 }
 
@@ -772,6 +775,10 @@ type dohLookupResult struct {
 	// the record set in the cache (its TTL, floored by MinCacheTtl), 0 for
 	// no addresses
 	ttl uint32
+	// the DoH url whose response the fresh resolution took, empty for any
+	// other answer (a cache hit, a stale answer, plain dns) and a failure.
+	// For the mux's lookup log only (UpgradeMux.AddDnsLookupCallback).
+	server string
 }
 
 // The pinned addresses of DnsResolverSettings.DohServerHostAddrs by host, lower
@@ -1905,7 +1912,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	}
 	if !dnssecOk {
 		if response, ok := self.cachedForward(qType, domain, time.Now()); ok {
-			return dohForwardResult{response: response, usable: true}
+			return dohForwardResult{response: response, usable: true, cached: true}
 		}
 	}
 	now := time.Now()
@@ -1971,6 +1978,8 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	loneMiss := false
 	// a DoH miss carried a filtering block's extended dns error
 	blockedMiss := false
+	// the DoH url whose response the resolution took (dohLookupResult.server)
+	server := ""
 	minCacheTtl := self.settings.MinCacheTtl
 
 	// a doh server name can not resolve through doh (circular). it resolves
@@ -2019,6 +2028,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			loneMiss = queryResult.LoneMiss
 			blockedMiss = queryResult.Blocked
 		}
+		if 0 < len(addrExpirations) || cacheMiss {
+			server = queryResult.Server
+		}
 		capped = queryResult.Capped
 	}
 
@@ -2033,6 +2045,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			loneMiss = !cacheMiss && queryResult.LoneMiss
 			cacheMiss = true
 			blockedMiss = blockedMiss || queryResult.Blocked
+		}
+		if 0 < len(addrExpirations) || (server == "" && queryResult.Miss) {
+			server = queryResult.Server
 		}
 	}
 
@@ -2051,7 +2066,10 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 					found = true
 				}
 			}
-			if !found {
+			if found {
+				// plain dns answered, which names no DoH server
+				server = ""
+			} else {
 				cacheMiss = true
 				loneMiss = false
 			}
@@ -2076,7 +2094,10 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 					found = true
 				}
 			}
-			if !found {
+			if found {
+				// plain dns answered, which names no DoH server
+				server = ""
+			} else {
 				cacheMiss = true
 				loneMiss = false
 			}
@@ -2107,6 +2128,8 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 				}
 			}
 			if 0 < len(addrExpirations) {
+				// plain dns answered, which names no DoH server
+				server = ""
 				self.log.Infof("[doh]bootstrap plain dns fallback (%s)\n", q.Domain)
 			}
 		} else if log := self.log.V(2); log.Enabled() {
@@ -2151,6 +2174,9 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		Time:            now,
 		AddrExpirations: addrExpirations,
 	}
+	if !authoritative {
+		server = ""
+	}
 	return dohLookupResult{
 		addrs:         answer.Addrs(),
 		authoritative: authoritative,
@@ -2158,6 +2184,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 		blocked:       blocked,
 		capped:        capped && !authoritative,
 		ttl:           answer.remainingTtl(now),
+		server:        server,
 	}
 }
 
@@ -2367,7 +2394,9 @@ type dohQueryResult struct {
 	// The fan-out reached its cap (DohSettings.DohRequestCap) with neither
 	// records nor a miss: the servers it waited on are stalled.
 	Capped bool
-	// The DoH url that answered, for one server's result.
+	// The DoH url that answered: for one server's result that server, and
+	// for a fan-out's the server whose records won the race, or the first
+	// that reported its Miss.
 	Server string
 	Route  *DohRoute
 }
@@ -3025,6 +3054,10 @@ func (self *dohClient) queryResult(
 				stalls.record(self.stats)
 			}
 			miss := mergedResult.Miss && ctx.Err() == nil
+			missServer := ""
+			if miss {
+				missServer = mergedResult.Server
+			}
 			return &dohQueryResult{
 				AddrTtls: mergedResult.AddrTtls,
 				Txts:     mergedResult.Txts,
@@ -3036,6 +3069,7 @@ func (self *dohClient) queryResult(
 				// our own cap ended an unanswered fan-out
 				Capped: capApplied && !miss && ctx.Err() == nil &&
 					len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0,
+				Server: missServer,
 			}
 		case result := <-receiveResults:
 			stalls.completed(result.Server)
@@ -3051,6 +3085,10 @@ func (self *dohClient) queryResult(
 			}
 			if result.Miss {
 				mergedResult.Miss = true
+				// the first source of the miss names it
+				if mergedResult.Server == "" {
+					mergedResult.Server = result.Server
+				}
 				missSources[missSource(result.Server)] = true
 				if !dohEndpointGuarded(result.Server) {
 					builtInMisses = false
@@ -3071,11 +3109,16 @@ func (self *dohClient) queryResult(
 					AddrTtls: mergedResult.AddrTtls,
 					Txts:     mergedResult.Txts,
 					Route:    mergedResult.Route,
+					// the server whose records won the race
+					Server: result.Server,
 				}
 			}
 		}
 	}
 	mergedResult.Miss = len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0 && mergedResult.Miss
+	if !mergedResult.Miss {
+		mergedResult.Server = ""
+	}
 	mergedResult.Blocked = mergedResult.Miss && blockedMiss
 	mergedResult.LoneMiss = mergedResult.Miss && len(missSources) == 1 && builtInMisses
 	return mergedResult
@@ -3284,6 +3327,8 @@ type dohForwardResult struct {
 	capped bool
 	// the DoH url that answered, for a usable response
 	server string
+	// the response is a fresh one the cache kept (DohCache.cachedForward)
+	cached bool
 }
 
 // forwardRaw resolves qType for domain across dohUrls (lead servers, then best
