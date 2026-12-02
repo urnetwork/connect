@@ -1018,10 +1018,10 @@ func TestMoveDialOverrideMatchesOnlyItsHost(t *testing.T) {
 	if none.matches(testMoveHostAddress()) {
 		t.Fatal("a nil override matched")
 	}
-	if got := override.targetIpsForNetwork("tcp4"); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
+	if got := override.dialIpsForNetwork("tcp4"); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
 		t.Fatalf("tcp4 targets = %v", got)
 	}
-	if got := override.targetIpsForNetwork("tcp6"); !slices.Equal(got, []netip.Addr{testMoveTargetIpv6}) {
+	if got := override.dialIpsForNetwork("tcp6"); !slices.Equal(got, []netip.Addr{testMoveTargetIpv6}) {
 		t.Fatalf("tcp6 targets = %v", got)
 	}
 	if got := override.udpAddrs(6, 443); len(got) != 1 || got[0].String() != "[2001:db8::10]:443" {

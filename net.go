@@ -107,6 +107,8 @@ func DefaultConnectSettings() *ConnectSettings {
 		ExtenderDnsRaceStagger:      1 * time.Second,
 		ExtenderDnsRaceStallTimeout: 2 * time.Second,
 
+		DialPreferenceTimeout: 1 * time.Second,
+
 		TlsConfig:                 tlsConfig,
 		TlsClientHelloFingerprint: TlsClientHelloFingerprintChrome,
 	}
@@ -229,6 +231,18 @@ type ConnectSettings struct {
 
 	DialContextSettings *DialContextSettings
 
+	// When set, names addresses that a stream dial of a host tries before it
+	// resolves the name (net_dial_preference.go): a process that runs beside
+	// a platform service prefers its own host's address of it. Nil, which
+	// every app is, resolves every name.
+	DialPreference DialPreference
+	// How long a preferred address may take to connect before the dial
+	// resolves the name. One second by default: a preferred address is on the
+	// dialing host, where a connect takes well under a millisecond, so only
+	// one that drops the dial reaches it. Non-positive leaves the dial's own
+	// bounds.
+	DialPreferenceTimeout time.Duration
+
 	// DialNetworkHook, when set, is called at the top of DialContext with the
 	// network string this dial will actually use -- AFTER controlDialNetwork
 	// has resolved it -- and the address.
@@ -300,7 +314,7 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 	if moveOverride != nil {
 		noteMoveDialOverrideUsed(ctx)
 		conn, err = moveOverride.dialTargets(ctx, network, addr, dialContext)
-	} else {
+	} else if conn = self.dialPreferred(ctx, network, addr, dialContext); conn == nil {
 		conn, err = dialContext(ctx, network, addr)
 	}
 	if log := loggerOrDefault(self.Log).V(2); log.Enabled() {
