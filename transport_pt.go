@@ -191,6 +191,9 @@ type packetTranslation struct {
 	// queue, so a test can wait for the exact items a request produced
 	// instead of polling the queue. nil in production.
 	pumpAddedForTest func(item *pumpItem, limit bool)
+	// runs on the pump consumer before pumpAddedForTest, with how many times
+	// it has armed the pump queue's expiry so far. nil in production.
+	pumpExpiryArmsForTest func(arms int)
 }
 
 func NewPacketTranslation(
@@ -712,15 +715,17 @@ func packetTranslationReadRetries(err error) bool {
 // A pending timer is never moved. Moving a timer in a P's timer heap makes the
 // runtime walk that whole heap once the new deadline arrives (Go 1.23+
 // timers.adjust), and the translation re-arms on every packet, so a server
-// translating DNS walked its heaps continually (server LBALTOPT2 §3.4). The
-// oldest entry only gets younger, so a pending deadline is never later than
-// the one wanted: it fires, at worst early, the loop removes what has expired
-// and arms again from there. A fired timer is in no heap, so arming it again
-// only adds it.
+// translating DNS walked its heaps continually (server LBALTOPT2 §3.4). Both
+// the combine queue and the pump queue expire this way. The oldest entry only
+// gets younger, so a pending deadline is never later than the one wanted: it
+// fires, at worst early, the loop removes what has expired and arms again from
+// there. A fired timer is in no heap, so arming it again only adds it.
 type dnsExpiryTimer struct {
 	timer *time.Timer
 	// the deadline armed and not yet fired; zero when none is
 	deadline time.Time
+	// how many times the timer was armed, read by the tests
+	arms int
 }
 
 func newDnsExpiryTimer() *dnsExpiryTimer {
@@ -741,6 +746,7 @@ func (self *dnsExpiryTimer) armBy(deadline time.Time) <-chan time.Time {
 	}
 	self.timer.Reset(max(time.Duration(0), time.Until(deadline)))
 	self.deadline = deadline
+	self.arms++
 	return self.timer.C
 }
 
@@ -867,26 +873,15 @@ func (self *packetTranslation) decodeDns() {
 			<-self.ctx.Done()
 			return
 		}
-		expiryTimer := time.NewTimer(time.Hour)
-		if !expiryTimer.Stop() {
-			<-expiryTimer.C
-		}
-		defer expiryTimer.Stop()
+		expiryTimer := newDnsExpiryTimer()
+		defer expiryTimer.stop()
 		var expiry <-chan time.Time
 		resetExpiry := func() {
-			if !expiryTimer.Stop() && expiry != nil {
-				select {
-				case <-expiryTimer.C:
-				default:
-				}
-			}
 			if oldest, ok := self.dnsPumpQueue.OldestUpdateTime(); ok {
-				delay := time.Until(oldest.Add(self.settings.DnsStateTimeout))
-				expiryTimer.Reset(max(time.Duration(0), delay))
-				expiry = expiryTimer.C
-			} else {
-				expiry = nil
+				expiry = expiryTimer.armBy(oldest.Add(self.settings.DnsStateTimeout))
 			}
+			// with nothing to expire, a pending timer fires once more and
+			// finds nothing
 		}
 
 		for {
@@ -894,6 +889,8 @@ func (self *packetTranslation) decodeDns() {
 			case <-self.ctx.Done():
 				return
 			case <-expiry:
+				expiryTimer.fired()
+				expiry = nil
 				self.dnsPumpQueue.RemoveOlder(time.Now().Add(-self.settings.DnsStateTimeout))
 				resetExpiry()
 			case item := <-pumpPipeline:
@@ -902,6 +899,9 @@ func (self *packetTranslation) decodeDns() {
 				// if limit, drop the pump header but continue to process the packet
 				limit := self.dnsPumpQueue.Add(item)
 				resetExpiry()
+				if self.pumpExpiryArmsForTest != nil {
+					self.pumpExpiryArmsForTest(expiryTimer.arms)
+				}
 				if self.pumpAddedForTest != nil {
 					self.pumpAddedForTest(item, limit)
 				}
