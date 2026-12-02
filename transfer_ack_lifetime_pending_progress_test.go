@@ -102,13 +102,13 @@ func testAckLifetimePendingPacedHead(t *testing.T, feedback string) {
 			ack.selective = true
 		case "wrong_sequence":
 			ack.sequenceId = NewId()
-			ack.evictions = &ackEvictionNotice{sequenceNumbers: []uint64{1}}
+			ack.details = &ackFeedbackDetails{sequenceNumbers: []uint64{1}}
 			wantHandoff = receiveAckHandoffSequenceMissing
 		case "unknown":
 			ack.messageId = NewId()
 		case "withdrawal":
 			ack.messageId = NewId()
-			ack.evictions = &ackEvictionNotice{sequenceNumbers: []uint64{1}}
+			ack.details = &ackFeedbackDetails{sequenceNumbers: []uint64{1}}
 		}
 		if result, err := sequence.ackMessageDetailed(ack, 0); result != wantHandoff || err != nil {
 			t.Fatalf("feedback=%s handoff=%d error=%v", feedback, result, err)

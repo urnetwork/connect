@@ -1131,6 +1131,11 @@ type Ack struct {
 	// Upper 16 bits are the distance from that reset to the acknowledged head.
 	// Zero or unavailable evidence preserves ordinary acknowledgement.
 	ConnectedRaceReset uint32 `protobuf:"varint,16,opt,name=connected_race_reset,json=connectedRaceReset,proto3" json:"connected_race_reset,omitempty"`
+	// Up to seven distinct older reset results on the same cumulative head.
+	// Each is a little-endian uint32 with the same ordinal distances as
+	// connected_race_reset, ordered nearest reset first. Omitted for one
+	// result. Legacy peers still read the newest result from field 16.
+	ConnectedRaceResetPredecessors []byte `protobuf:"bytes,17,opt,name=connected_race_reset_predecessors,json=connectedRaceResetPredecessors,proto3" json:"connected_race_reset_predecessors,omitempty"`
 	// Actual ordinal of a deterministically identified immediate original.
 	// This is not independent ACK authority: the sender verifies the exact
 	// identity against its live original or known terminal-delivery range.
@@ -1269,6 +1274,13 @@ func (x *Ack) GetConnectedRaceReset() uint32 {
 		return x.ConnectedRaceReset
 	}
 	return 0
+}
+
+func (x *Ack) GetConnectedRaceResetPredecessors() []byte {
+	if x != nil {
+		return x.ConnectedRaceResetPredecessors
+	}
+	return nil
 }
 
 func (x *Ack) GetImmediateSequenceNumber() uint64 {
@@ -3786,7 +3798,7 @@ const file_transfer_proto_rawDesc = "" +
 	"\f_contract_id\"_\n" +
 	"\fFilteredPack\x12<\n" +
 	"\x0econtract_frame\x18\a \x01(\v2\x10.bringyour.FrameH\x00R\rcontractFrame\x88\x01\x01B\x11\n" +
-	"\x0f_contract_frame\"\xfc\a\n" +
+	"\x0f_contract_frame\"\xc7\b\n" +
 	"\x03Ack\x12\x1d\n" +
 	"\n" +
 	"message_id\x18\x01 \x01(\fR\tmessageId\x12\x1f\n" +
@@ -3804,7 +3816,8 @@ const file_transfer_proto_rawDesc = "" +
 	"\x0econtract_ahead\x18\n" +
 	" \x01(\bR\rcontractAhead\x123\n" +
 	"\x15delivered_immediately\x18\r \x01(\bR\x14deliveredImmediately\x120\n" +
-	"\x14connected_race_reset\x18\x10 \x01(\rR\x12connectedRaceReset\x12?\n" +
+	"\x14connected_race_reset\x18\x10 \x01(\rR\x12connectedRaceReset\x12I\n" +
+	"!connected_race_reset_predecessors\x18\x11 \x01(\fR\x1econnectedRaceResetPredecessors\x12?\n" +
 	"\x19immediate_sequence_number\x18\x0e \x01(\x04H\x05R\x17immediateSequenceNumber\x88\x01\x01\x12E\n" +
 	"\x1cstream_forwarding_acceptance\x18\x0f \x01(\fH\x06R\x1astreamForwardingAcceptance\x88\x01\x01B\x06\n" +
 	"\x04_tagB\x16\n" +
