@@ -25,6 +25,14 @@ package connect
 // a space with no alt url -- and does not depend on `EnableMove`: a probe that
 // declines moves (D15) is still placed when it connects.
 //
+// A placement that prefers an edge rather than choosing among equals, such as
+// the edge the client itself runs on, also names where a dial goes when that
+// edge does not answer (`PlatformPlacementFallback`). The H1 dial goes on within
+// the same attempt (`moveDialOverride`), so a preferred edge that is down or
+// refuses costs the client a moment and not a failed dial, which would count
+// against the backend and retry the one edge for the strategy's whole request
+// timeout. The client keeps the edge it reached.
+//
 // Concurrency: one `PlatformPlacement` serves every transport of its owner, so
 // an implementation must be safe for concurrent use.
 
@@ -42,4 +50,20 @@ type PlatformPlacement interface {
 	// A dial to `targetIps`, which the placement offered for `host`, failed.
 	// The placement should stop offering them for a while.
 	PlatformPlacementFailed(host string, targetIps []netip.Addr)
+}
+
+// A placement whose answers have alternatives. Optional: a dial of any other
+// placement's answer fails when its targets do.
+type PlatformPlacementFallback interface {
+	PlatformPlacement
+	// The edge addresses a dial of `targetIps`, an answer of this placement for
+	// `host`, goes on to when they do not connect, at most one per family, in
+	// the order to dial. Asked on every dial attempt that uses the answer, so
+	// it must answer from memory and not block. None leaves the dial to its
+	// targets.
+	PlatformPlacementFallbacks(host string, targetIps []netip.Addr) []netip.Addr
+	// A dial to `targetIps` connected elsewhere: to a fallback, or through a
+	// relay after a target failed. `err` is the first failure the dial met on
+	// a target. The placement should stop offering them for a while.
+	PlatformPlacementFellBack(host string, targetIps []netip.Addr, err error)
 }

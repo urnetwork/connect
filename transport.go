@@ -866,6 +866,23 @@ type PlatformTransportSettings struct {
 	// interface does not cost every reconnect a failed dial, short enough that
 	// a repaired one is used again. Non-positive holds none.
 	PlacementFailHold time.Duration
+	// How long a placed edge has to connect before the placement's fallbacks
+	// (PlatformPlacementFallback) are dialed beside it. One second by default: a
+	// placement names fallbacks for an edge beside the client, where a connect
+	// takes well under a millisecond, so a whole second of nothing means the
+	// edge drops the dial, and not that this process was too busy to see it
+	// complete. Non-positive uses the dial race's own delay. A placement
+	// without fallbacks never uses it.
+	PlacementFallbackDelay time.Duration
+	// How long a placed edge that connected has to finish its handshake and
+	// upgrade before the dialer goes on to the placement's fallbacks
+	// (PlatformPlacementFallback). Two seconds by default: a placement names
+	// fallbacks for an edge beside the client, whose handshake takes
+	// milliseconds, and two seconds of one that accepts and never answers is
+	// well under the strategy's five second handshake bound. A fallback has
+	// the dialer's own bounds. Non-positive leaves those to the placed edge
+	// too. A placement without fallbacks never uses it.
+	PlacementFallbackTimeout time.Duration
 
 	// Nil outside package tests. A barrier here can hold the exact seam after
 	// logical route removal and before connection and writer cleanup.
@@ -1024,6 +1041,9 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 
 		PlacementPreferDuration: 6 * time.Hour,
 		PlacementFailHold:       10 * time.Minute,
+
+		PlacementFallbackDelay:   1 * time.Second,
+		PlacementFallbackTimeout: 2 * time.Second,
 	}
 	applyPlatformH3MemoryPolicy(settings, MemoryBudget())
 	return settings
@@ -2729,6 +2749,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// whether a relay (an extender or a VLESS server) carried the winning
 		// dial, written and read like dialExtenderIp
 		dialRelayed := false
+		// DialerInfo.overrideIp of the winning dial, written and read like
+		// dialExtenderIp
+		var dialOverrideIp netip.Addr
 		// the move targets this attempt dials in place of the platform host,
 		// nil to resolve it (transport_move.go). Set right before the dial.
 		var moveAttempt *platformMoveDialAttempt
@@ -2772,6 +2795,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if dialerInfo != nil {
 				dialExtenderIp = dialerInfo.ExtenderIp
 				dialRelayed = dialerInfo.relay
+				dialOverrideIp = dialerInfo.overrideIp
 			}
 			ws.SetReadLimit(self.h1MaxMessageByteCount())
 
@@ -3180,7 +3204,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// is published (transport_move.go)
 			if moveAttempt.dialedTargets() {
 				moveTargetAttempted = moveTargetAttempted || moveAttempt.dial != nil
-				self.noteMoveDialArrived(moveAttempt, dialRelayed)
+				self.noteMoveDialArrived(moveAttempt, dialRelayed, dialOverrideIp)
 			}
 
 			defer func() {
@@ -4335,7 +4359,7 @@ func (self *PlatformTransport) runH3(
 			// is published (transport_move.go)
 			if moveAttempt.dialedTargets() {
 				moveTargetAttempted = moveTargetAttempted || moveAttempt.dial != nil
-				self.noteMoveDialArrived(moveAttempt, relayed)
+				self.noteMoveDialArrived(moveAttempt, relayed, netip.Addr{})
 			}
 
 			defer func() {

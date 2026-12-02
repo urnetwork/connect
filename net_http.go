@@ -2742,6 +2742,9 @@ type DialerInfo struct {
 	// a relay -- an extender or a VLESS server -- carries the dial and
 	// resolves its destination name itself (resident_move.go)
 	relay bool
+	// the address of an override with fallbacks that the winning dial reached,
+	// the zero address for any other dial (resident_move.go)
+	overrideIp netip.Addr
 	// The scoring identity is private; public telemetry keeps the family name.
 	strategyKey string
 	// Private attempt ownership is never serialized or uploaded.
@@ -2829,10 +2832,16 @@ func (self *ClientStrategy) H1DialContextWithDialer(ctx context.Context, address
 		// a strict move dials its target direct: a relay resolves the
 		// platform name itself and cannot reach the target. Refused before
 		// the dial, so the relay's health is untouched (resident_move.go).
-		if override := moveDialOverrideFromContext(handleCtx); override != nil && override.strict && dialer.relays() {
+		override := moveDialOverrideFromContext(handleCtx)
+		if override != nil && override.strict && dialer.relays() {
 			return causes.track(&evalResult{dialerInfo: info, err: errResidentMoveRelay})
 		}
-		conn, err := dialH1MessagesWithinDeadline(handleCtx, address, requestHeader, dialer.WsDialer(self.settings), H1FramerProtocol, maximum, enabled, stats)
+		conn, overrideIp, err := override.dialH1(handleCtx, func(dialCtx context.Context) (H1MessageConn, error) {
+			return dialH1MessagesWithinDeadline(dialCtx, address, requestHeader, dialer.WsDialer(self.settings), H1FramerProtocol, maximum, enabled, stats)
+		})
+		if err == nil && info != nil {
+			info.overrideIp = overrideIp
+		}
 		terminal, refusalOnly := httpUpgradeTerminalCauses(err)
 		// An authorization denial is not an unhealthy extender. It is terminal
 		// for this logical dial and must not be retried across every strategy.
