@@ -935,7 +935,7 @@ type moveDialOverrideContextKey struct{}
 // A placement that prefers its targets without requiring them
 // (PlatformPlacementFallback) adds fallbacks, which the dial goes on to within
 // the same attempt: they are raced behind the targets, at once when a target
-// refuses and one fallback delay behind a target that does not answer, and a
+// refuses and `fallbackDelay` behind a target that does not answer, and a
 // target whose handshake failed goes behind them for the rest of the attempt.
 // So a placed edge that is down costs the attempt a moment rather than the
 // strategy's whole request timeout, through which the strategy otherwise dials
@@ -949,6 +949,10 @@ type moveDialOverride struct {
 	strict    bool
 	// dialed, in order, behind the targets
 	fallbackIps []netip.Addr
+	// how long a target has to connect before a fallback is dialed beside it
+	// (PlatformTransportSettings.PlacementFallbackDelay). Non-positive is
+	// DefaultDialFallbackDelay.
+	fallbackDelay time.Duration
 	// bounds one dialer's connect, handshake and upgrade on a target before it
 	// goes on to the fallbacks (PlatformTransportSettings.
 	// PlacementFallbackTimeout). Non-positive leaves the dialer's own bounds.
@@ -1144,7 +1148,11 @@ func (self *moveDialOverride) dialTargets(
 	if len(dialIps) == 1 {
 		conn, err = dialOne(ctx, dialIps[0])
 	} else {
-		conn, err = dialAddrsRace(ctx, dialIps, DefaultDialFallbackDelay, dialOne)
+		raceDelay := DefaultDialFallbackDelay
+		if 0 < len(self.fallbackIps) && 0 < self.fallbackDelay {
+			raceDelay = self.fallbackDelay
+		}
+		conn, err = dialAddrsRace(ctx, dialIps, raceDelay, dialOne)
 	}
 	dialed, ok := conn.(*moveDialConn)
 	if err != nil || !ok {

@@ -866,6 +866,14 @@ type PlatformTransportSettings struct {
 	// interface does not cost every reconnect a failed dial, short enough that
 	// a repaired one is used again. Non-positive holds none.
 	PlacementFailHold time.Duration
+	// How long a placed edge has to connect before the placement's fallbacks
+	// (PlatformPlacementFallback) are dialed beside it. One second by default: a
+	// placement names fallbacks for an edge beside the client, where a connect
+	// takes well under a millisecond, so a whole second of nothing means the
+	// edge drops the dial, and not that this process was too busy to see it
+	// complete. Non-positive uses the dial race's own delay. A placement
+	// without fallbacks never uses it.
+	PlacementFallbackDelay time.Duration
 	// How long one dialer's connect, handshake and upgrade on a placed edge
 	// may take before it goes on to the placement's fallbacks
 	// (PlatformPlacementFallback). Two seconds by default: a placement names
@@ -1034,6 +1042,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		PlacementPreferDuration: 6 * time.Hour,
 		PlacementFailHold:       10 * time.Minute,
 
+		PlacementFallbackDelay:   1 * time.Second,
 		PlacementFallbackTimeout: 2 * time.Second,
 	}
 	applyPlatformH3MemoryPolicy(settings, MemoryBudget())

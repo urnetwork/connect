@@ -84,22 +84,14 @@ func (self *PlatformTransport) moveDialAttempt(targetAttempted bool) *platformMo
 		}
 		if targetIps := self.residentMoveTracker.preferredTargetIps(host, self.ipFamily, now); 0 < len(targetIps) {
 			return &platformMoveDialAttempt{
-				override: &moveDialOverride{
-					host:      host,
-					targetIps: targetIps,
-				},
+				override:  self.placementDialOverride(host, targetIps, now),
 				startTime: now,
 			}
 		}
 	}
 	if targetIps := self.placementTargetIps(host, now); 0 < len(targetIps) {
 		return &platformMoveDialAttempt{
-			override: &moveDialOverride{
-				host:            host,
-				targetIps:       targetIps,
-				fallbackIps:     self.placementFallbackIps(host, targetIps, now),
-				fallbackTimeout: self.settings.PlacementFallbackTimeout,
-			},
+			override:  self.placementDialOverride(host, targetIps, now),
 			placement: true,
 			startTime: now,
 		}
@@ -107,10 +99,24 @@ func (self *PlatformTransport) moveDialAttempt(targetAttempted bool) *platformMo
 	return nil
 }
 
-// The addresses of this transport's family that a dial of the placement's
-// `targetIps` goes on to when they do not connect, less the targets themselves
-// and the addresses held after a failed dial. None for a placement that names
-// none (PlatformPlacementFallback).
+// The override of a dial the client may go on from: a placement's answer, or a
+// preference a move left for one of its edges, such as a drain's for the edge
+// the client already was on. Without a placement that names fallbacks for the
+// targets it dials them alone.
+func (self *PlatformTransport) placementDialOverride(host string, targetIps []netip.Addr, now time.Time) *moveDialOverride {
+	return &moveDialOverride{
+		host:            host,
+		targetIps:       targetIps,
+		fallbackIps:     self.placementFallbackIps(host, targetIps, now),
+		fallbackDelay:   self.settings.PlacementFallbackDelay,
+		fallbackTimeout: self.settings.PlacementFallbackTimeout,
+	}
+}
+
+// The addresses of this transport's family that a dial of `targetIps` goes on
+// to when they do not connect, less the targets themselves and the addresses
+// held after a failed dial. None for a placement that names none
+// (PlatformPlacementFallback).
 func (self *PlatformTransport) placementFallbackIps(host string, targetIps []netip.Addr, now time.Time) []netip.Addr {
 	placement, ok := self.settings.Placement.(PlatformPlacementFallback)
 	if !ok {
@@ -212,9 +218,9 @@ func (self *platformMoveDialAttempt) dialedTargets() bool {
 // `mode`) and a preference is dropped, so the next attempt resolves the name. A
 // placement is dropped, its addresses held for `PlacementFailHold` and the
 // placement told, so the next attempt asks again and resolves the name when
-// every address offered is held. A dial canceled by the transport's own
-// teardown or a network change is no failure of the target; the caller does
-// not report it.
+// every address offered is held; a refused credential drops, holds and tells
+// nothing. A dial canceled by the transport's own teardown or a network change
+// is no failure of the target; the caller does not report it.
 func (self *PlatformTransport) noteMoveDialFailed(
 	attempt *platformMoveDialAttempt,
 	mode TransportMode,
@@ -225,6 +231,12 @@ func (self *PlatformTransport) noteMoveDialFailed(
 	}
 	now := time.Now()
 	if attempt.placement {
+		if credentialRefusalCause(err) != 0 {
+			// the edge answered, and every other edge would refuse the same
+			// credential: it says nothing about the edge, which the placement
+			// would otherwise hold from every client of its process
+			return
+		}
 		failedIps := attempt.override.failedIps()
 		self.residentMoveTracker.dropPlacedTargets(attempt.override.host, failedIps)
 		for _, failedIp := range failedIps {
@@ -257,21 +269,22 @@ func (self *PlatformTransport) noteMoveDialArrived(attempt *platformMoveDialAtte
 	if !attempt.dialedTargets() {
 		return
 	}
-	if attempt.placement {
+	if attempt.dial == nil {
 		self.notePlacementFellBack(attempt, relayed, overrideIp)
 		return
 	}
-	if relayed || attempt.dial == nil {
+	if relayed {
 		return
 	}
 	attempt.dial.noteArrived(attempt.override.host, attempt.override.targetIps, time.Now())
 }
 
-// Reports a placed connection that did not reach its targets: the dial went on
-// to a fallback, or a relay carried it after a target failed. The targets are
-// dropped and held as after a failed dial, the client keeps the fallback it
-// reached, which holds its resident now, and the placement is told why. A
-// connection on a target reports nothing.
+// Reports a placed or preferred connection that did not reach its targets: the
+// dial went on to a fallback, or a relay carried it after a target failed. The
+// targets are dropped and held as after a failed dial, the client keeps the
+// fallback it reached, which holds its resident now, and the placement is told
+// why. A connection on a target reports nothing, and so does a dial that had no
+// fallback.
 func (self *PlatformTransport) notePlacementFellBack(attempt *platformMoveDialAttempt, relayed bool, overrideIp netip.Addr) {
 	override := attempt.override
 	err := override.targetErr()
@@ -280,6 +293,7 @@ func (self *PlatformTransport) notePlacementFellBack(attempt *platformMoveDialAt
 		return
 	}
 	now := time.Now()
+	self.residentMoveTracker.dropPreferredTargets(override.host, override.targetIps)
 	self.residentMoveTracker.dropPlacedTargets(override.host, override.targetIps)
 	for _, targetIp := range override.targetIps {
 		self.residentMoveTracker.NoteTargetFailed(targetIp, now)
