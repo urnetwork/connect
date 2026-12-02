@@ -349,3 +349,32 @@ func TestDialPreferenceKeepsTheNameThroughAStrategy(t *testing.T) {
 		t.Fatal("a preferred address without the name's certificate carried a request")
 	}
 }
+
+// A name the strategy's own resolver leaves to the settings beneath it is asked
+// for once, above the resolver: a preferred address that fails is dialed once,
+// and then the name.
+func TestDialPreferenceIsAskedOnceAboveTheResolver(t *testing.T) {
+	seam := newTestFallbackDialSeam()
+	seam.errs[testPreferenceAddress(testPreferredAddr)] = syscall.ECONNREFUSED
+	seam.servers[testPreferenceHostAddress()] = newTestPreferenceListener(t)
+	preference := &testDialPreference{addrs: []netip.Addr{testPreferredAddr}}
+	settings := DefaultClientStrategySettings()
+	settings.ConnectSettings = *testPreferenceSettings(preference, seam)
+	settings.InternalDohDomains = []string{"other.example"}
+	resolving, resolver := clientStrategySettingsWithInternalDoh(settings)
+	if resolver == nil {
+		t.Fatal("the settings installed no resolver")
+	}
+	defer resolver.Close()
+	conn, err := resolving.ConnectSettings.DialContext(context.Background(), "tcp", testPreferenceHostAddress())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if got := preference.asked(); !slices.Equal(got, []string{testPreferenceHost}) {
+		t.Fatalf("asked for %v, want the host once", got)
+	}
+	if got, want := seam.dialed(), []string{testPreferenceAddress(testPreferredAddr), testPreferenceHostAddress()}; !slices.Equal(got, want) {
+		t.Fatalf("dials = %v, want the preferred address and then the name, once each", got)
+	}
+}
