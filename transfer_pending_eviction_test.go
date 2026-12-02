@@ -124,7 +124,7 @@ func newPendingEvictionOwners(t *testing.T, numbers ...uint64) (*SendSequence, [
 }
 
 func pendingEvictionAckForTest(numbers ...uint64) receiveAckMessage {
-	return receiveAckMessage{evictions: &ackEvictionNotice{sequenceNumbers: numbers}}
+	return receiveAckMessage{details: &ackFeedbackDetails{sequenceNumbers: numbers}}
 }
 
 // Unknown/future input cannot create a pending map entry, vector or wake.

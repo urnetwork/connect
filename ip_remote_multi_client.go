@@ -18528,7 +18528,7 @@ type multiClientChannel struct {
 	connectSynConfirmedTime time.Time
 	// Only completed openings with individual return receipts retain an
 	// offer. Overflow preserves strict opaque evidence in the scalar clock.
-	connectSynCompleted      [8]*connectSynOffer
+	connectSynCompleted      [nativeConnectedRaceResetMaxCount]*connectSynOffer
 	connectSynAnswersPending atomic.Bool
 
 	// The same destination can be eligible in several retained event buckets.

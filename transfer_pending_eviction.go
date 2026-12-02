@@ -35,7 +35,7 @@ func (self *SendSequence) publishEvictionFeedback(window *sequenceAckWindow, ack
 // marker. The one detached identity is still a live retry owner. Unknown,
 // retired and future numbers retain no state; duplicate marks do not allocate.
 func (self *SendSequence) observeEvictions(ack receiveAckMessage) bool {
-	if ack.evictions == nil || len(ack.evictions.sequenceNumbers) == 0 {
+	if ack.details == nil || len(ack.details.sequenceNumbers) == 0 {
 		return false
 	}
 	changed := func() bool {
@@ -44,7 +44,7 @@ func (self *SendSequence) observeEvictions(ack receiveAckMessage) bool {
 		defer queue.stateLock.Unlock()
 		phase := self.pendingEvictionPhaseWithLock()
 		changed := false
-		for _, number := range ack.evictions.sequenceNumbers {
+		for _, number := range ack.details.sequenceNumbers {
 			if item := queue.sequenceNumberItems[number]; item != nil {
 				if item.pendingEvictionPhases&phase == 0 {
 					item.pendingEvictionPhases |= phase
