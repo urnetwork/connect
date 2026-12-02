@@ -138,6 +138,29 @@ func newTestRefusingServer(t *testing.T, certPem []byte, keyPem []byte, statusCo
 	return server.Listener.Addr().String()
 }
 
+// A TLS server that takes framed (h1+) upgrades, as the platform's do, and
+// reports each connection.
+func newTestFramedServer(t *testing.T, certPem []byte, keyPem []byte) (string, chan net.Conn) {
+	t.Helper()
+	certificate, err := tls.X509KeyPair(certPem, keyPem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	framed := make(chan net.Conn, 16)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		conn, err := AcceptFramedUpgrade(w, request, H1FramerProtocol, time.Second)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		framed <- conn
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server.Listener.Addr().String(), framed
+}
+
 // A listener that accepts and never speaks: a stalled handshake.
 func newTestSilentServer(t *testing.T) string {
 	t.Helper()
@@ -558,59 +581,49 @@ func TestPlatformTransportPlacementHurriesOnlyItsTarget(t *testing.T) {
 }
 
 // The same over the h1+ carrier, the production default: a target that refuses
-// the framed upgrade while it drains reaches the fallback in the same dial,
-// which carries the framed connection.
+// the framed upgrade, while it drains or the credential alone, reaches the
+// fallback in the same dial, which carries the framed connection.
 func TestPlatformTransportPlacementFramedUpgradeReachesTheFallback(t *testing.T) {
-	// a host of its own: a process remembers which hosts take framed upgrades
-	const host = "connect.framed.example"
-	certPem, keyPem, roots := newTestFallbackCertificate(t, host)
-	certificate, err := tls.X509KeyPair(certPem, keyPem)
-	if err != nil {
-		t.Fatal(err)
-	}
-	framed := make(chan net.Conn, 16)
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		conn, err := AcceptFramedUpgrade(w, request, H1FramerProtocol, time.Second)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
+	for _, c := range []struct {
+		host       string
+		statusCode int
+	}{
+		{host: "connect.draining.example", statusCode: http.StatusServiceUnavailable},
+		{host: "connect.refusing.example", statusCode: http.StatusUnauthorized},
+	} {
+		certPem, keyPem, roots := newTestFallbackCertificate(t, c.host)
+		framedAddress, framed := newTestFramedServer(t, certPem, keyPem)
+		seam := newTestFallbackDialSeam()
+		targetAddress := testMoveTargetAddress(testMoveTargetIpv4)
+		fallbackAddress := testMoveTargetAddress(testMoveTargetIpv4Other)
+		seam.servers[targetAddress] = newTestRefusingServer(t, certPem, keyPem, c.statusCode, nil)
+		seam.servers[fallbackAddress] = framedAddress
+		ctx, cancel := context.WithCancel(context.Background())
+		strategySettings := testMoveStrategySettings(roots, seam.dial)
+		strategySettings.RequestTimeout = 30 * time.Second
+		strategySettings.ConnectTimeout = 30 * time.Second
+		strategy := NewClientStrategy(ctx, strategySettings)
+		placement := newTestFallbackPlacement(testMoveTargetIpv4, testMoveTargetIpv4Other)
+		settings := testingPlatformTransportSettings()
+		settings.EnableH1Plus = true
+		settings.H1MaxMessageByteCount = 60 * 1024
+		settings.Placement = placement
+		settings.ResidentMoveTracker = NewResidentMoveTracker()
+		transport := NewPlatformTransportWithTargetMode(ctx, strategy, NewRouteManager(ctx, "placement-framed"), "wss://"+c.host, testingFamilyAuth(), TransportModeH1, settings)
+
+		conn := receiveTestMoveValue(t, framed, "the fallback was not reached over the framed upgrade")
+		targetIps, err := waitTestFellBack(t, placement)
+		var upgradeErr *HTTPUpgradeError
+		if !slices.Equal(targetIps, []netip.Addr{testMoveTargetIpv4}) || !errors.As(err, &upgradeErr) || upgradeErr.StatusCode != c.statusCode {
+			t.Errorf("%s: fell back from %v with %v, want the target's refused upgrade", c.host, targetIps, err)
 		}
-		framed <- conn
-	}))
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
-	server.StartTLS()
-	defer server.Close()
-
-	seam := newTestFallbackDialSeam()
-	targetAddress := testMoveTargetAddress(testMoveTargetIpv4)
-	fallbackAddress := testMoveTargetAddress(testMoveTargetIpv4Other)
-	seam.servers[targetAddress] = newTestRefusingServer(t, certPem, keyPem, http.StatusServiceUnavailable, nil)
-	seam.servers[fallbackAddress] = server.Listener.Addr().String()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	strategySettings := testMoveStrategySettings(roots, seam.dial)
-	strategySettings.RequestTimeout = 30 * time.Second
-	strategySettings.ConnectTimeout = 30 * time.Second
-	strategy := NewClientStrategy(ctx, strategySettings)
-	defer strategy.Close()
-	placement := newTestFallbackPlacement(testMoveTargetIpv4, testMoveTargetIpv4Other)
-	settings := testingPlatformTransportSettings()
-	settings.EnableH1Plus = true
-	settings.H1MaxMessageByteCount = 60 * 1024
-	settings.Placement = placement
-	settings.ResidentMoveTracker = NewResidentMoveTracker()
-	transport := NewPlatformTransportWithTargetMode(ctx, strategy, NewRouteManager(ctx, "placement-framed"), "wss://"+host, testingFamilyAuth(), TransportModeH1, settings)
-	defer transport.Close()
-
-	conn := receiveTestMoveValue(t, framed, "the fallback was not reached over the framed upgrade")
-	defer conn.Close()
-	targetIps, err := waitTestFellBack(t, placement)
-	var upgradeErr *HTTPUpgradeError
-	if !slices.Equal(targetIps, []netip.Addr{testMoveTargetIpv4}) || !errors.As(err, &upgradeErr) || upgradeErr.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("fell back from %v with %v, want the target's refused upgrade", targetIps, err)
-	}
-	if dialed := seam.dialed(); dialed[len(dialed)-1] != fallbackAddress || slices.Contains(dialed[:len(dialed)-1], fallbackAddress) {
-		t.Fatalf("dials = %v, want the fallback once, after the target", dialed)
+		if dialed := seam.dialed(); dialed[len(dialed)-1] != fallbackAddress || slices.Contains(dialed[:len(dialed)-1], fallbackAddress) {
+			t.Errorf("%s: dials = %v, want the fallback once, after the target", c.host, dialed)
+		}
+		conn.Close()
+		transport.Close()
+		strategy.Close()
+		cancel()
 	}
 }
 
@@ -666,47 +679,65 @@ func TestPlatformTransportPlacementVerifiesTheNameOnEveryAddress(t *testing.T) {
 	}
 }
 
-// A refused credential is the same at every edge: it ends the dial at the
-// target, and the target is not reported for it.
-func TestPlatformTransportPlacementCredentialRefusalIsNotTheEdges(t *testing.T) {
-	certPem, keyPem, roots := newTestFallbackCertificate(t, testMoveHost)
-	server := newTestMoveH1ServerWithCertificate(t, certPem, keyPem)
-	seam := newTestFallbackDialSeam()
+// A refused credential is asked of the fallback, once. One the fallback takes
+// was the target's fault, as with an edge that does not know a new signing key
+// yet, and the dial connects there; one it refuses too ends the dial.
+func TestPlatformTransportPlacementRefusedCredentialAsksTheFallback(t *testing.T) {
 	targetAddress := testMoveTargetAddress(testMoveTargetIpv4)
-	seam.servers[targetAddress] = newTestRefusingServer(t, certPem, keyPem, http.StatusUnauthorized, nil)
-	seam.servers[testMoveTargetAddress(testMoveTargetIpv4Other)] = server.address
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	override := &moveDialOverride{
-		host:        testMoveHost,
-		targetIps:   []netip.Addr{testMoveTargetIpv4},
-		fallbackIps: []netip.Addr{testMoveTargetIpv4Other},
-	}
-	strategySettings := testMoveStrategySettings(roots, seam.dial)
-	strategy := NewClientStrategy(ctx, strategySettings)
-	defer strategy.Close()
-	// framed upgrades are where the platform's refusal of a credential is
-	// recognized
-	conn, _, err := strategy.H1DialContextWithDialer(withMoveDialOverride(ctx, override), "wss://"+testMoveHost, http.Header{}, 60*1024, true, nil)
-	if conn != nil {
-		conn.Close()
-		t.Fatal("the dial connected past a refused credential")
-	}
-	if credentialRefusalCause(err) == 0 {
-		t.Fatalf("the dial ended with %v, want the credential's refusal", err)
-	}
-	if got := seam.dialed(); slices.ContainsFunc(got, func(address string) bool { return address != targetAddress }) {
-		t.Fatalf("dials = %v, want the target only", got)
-	}
-	if err := override.targetErr(); err != nil {
-		t.Fatalf("the refused credential counts against the target: %v", err)
+	fallbackAddress := testMoveTargetAddress(testMoveTargetIpv4Other)
+	for _, c := range []struct {
+		name string
+		// a host no test serves without framed upgrades, which a process
+		// remembers: the platform's refusal of a credential is recognized in
+		// the answer to one
+		host string
+		// the fallback takes the credential
+		taken bool
+	}{
+		{name: "taken by the fallback", host: "connect.taken.example", taken: true},
+		{name: "refused by both", host: "connect.refused.example"},
+	} {
+		certPem, keyPem, roots := newTestFallbackCertificate(t, c.host)
+		seam := newTestFallbackDialSeam()
+		seam.servers[targetAddress] = newTestRefusingServer(t, certPem, keyPem, http.StatusUnauthorized, nil)
+		if c.taken {
+			seam.servers[fallbackAddress], _ = newTestFramedServer(t, certPem, keyPem)
+		} else {
+			seam.servers[fallbackAddress] = newTestRefusingServer(t, certPem, keyPem, http.StatusUnauthorized, nil)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		strategy := NewClientStrategy(ctx, testMoveStrategySettings(roots, seam.dial))
+		override := &moveDialOverride{
+			host:        c.host,
+			targetIps:   []netip.Addr{testMoveTargetIpv4},
+			fallbackIps: []netip.Addr{testMoveTargetIpv4Other},
+		}
+		conn, info, err := strategy.H1DialContextWithDialer(withMoveDialOverride(ctx, override), "wss://"+c.host, http.Header{}, 60*1024, true, nil)
+		if conn != nil {
+			conn.Close()
+		}
+		if c.taken {
+			if err != nil || info == nil || info.overrideIp != testMoveTargetIpv4Other {
+				t.Errorf("%s: the dial ended with %v, want a connection on the fallback", c.name, err)
+			}
+		} else if credentialRefusalCause(err) == 0 {
+			t.Errorf("%s: the dial ended with %v, want the credential's refusal", c.name, err)
+		}
+		if credentialRefusalCause(override.targetErr()) == 0 {
+			t.Errorf("%s: the target's failure = %v, want the credential's refusal", c.name, override.targetErr())
+		}
+		if got := seam.dialed(); !slices.Equal(got, []string{targetAddress, fallbackAddress}) {
+			t.Errorf("%s: dials = %v, want the target and then the fallback, once each", c.name, got)
+		}
+		strategy.Close()
+		cancel()
 	}
 }
 
-// A placed dial that ends with the credential refused reports no address: the
-// edge answered, and a placement would hold it from every client of its
-// process. Any other failure is reported.
+// A credential the target and its fallback both refused reports no address: a
+// placement would hold the edges from every client of its process. A refusal
+// the target gave alone, with no fallback to ask or one that did not answer, is
+// reported as any other failure is.
 func TestPlatformTransportPlacementRefusedCredentialHoldsNoAddress(t *testing.T) {
 	placement := newTestFallbackPlacement(testMoveTargetIpv4, testMoveTargetIpv4Other)
 	settings := testingDefaultPlatformTransportSettings()
@@ -715,30 +746,53 @@ func TestPlatformTransportPlacementRefusedCredentialHoldsNoAddress(t *testing.T)
 	transport := newTestAltTransport(t, settings)
 	tracker := NewResidentMoveTracker()
 	transport.residentMoveTracker = tracker
-	newAttempt := func() *platformMoveDialAttempt {
+	refusals := []error{
+		&HTTPUpgradeError{StatusCode: http.StatusUnauthorized, Reason: "rejected", Terminal: true},
+		&HTTPUpgradeError{StatusCode: http.StatusForbidden, Reason: "rejected", Terminal: true},
+	}
+	newAttempt := func(fallbackIps ...netip.Addr) *platformMoveDialAttempt {
 		attempt := &platformMoveDialAttempt{
-			override:  &moveDialOverride{host: testMoveHost, targetIps: []netip.Addr{testMoveTargetIpv4}},
+			override: &moveDialOverride{
+				host:        testMoveHost,
+				targetIps:   []netip.Addr{testMoveTargetIpv4},
+				fallbackIps: fallbackIps,
+			},
 			placement: true,
 		}
 		attempt.used.Store(true)
 		return attempt
 	}
+
 	tracker.placeTargets(testMoveHost, []netip.Addr{testMoveTargetIpv4}, time.Now().Add(time.Hour))
-	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden} {
-		transport.noteMoveDialFailed(newAttempt(), TransportModeH1, &HTTPUpgradeError{StatusCode: statusCode, Reason: "rejected", Terminal: true})
+	for _, refusal := range refusals {
+		attempt := newAttempt(testMoveTargetIpv4Other)
+		if !attempt.override.noteHandshakeFailed(context.Background(), testMoveTargetIpv4, refusal) {
+			t.Fatal("a refused credential is not asked of the fallback")
+		}
+		attempt.override.noteHandshakeFailed(context.Background(), testMoveTargetIpv4Other, refusal)
+		transport.noteMoveDialFailed(attempt, TransportModeH1, refusal)
 	}
 	if got := placement.failed(); 0 < len(got) {
-		t.Fatalf("a refused credential reported %v", got)
+		t.Fatalf("a credential both edges refused reported %v", got)
 	}
 	if got := tracker.placedTargetIps(testMoveHost, 0, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
-		t.Fatalf("kept placement after a refused credential = %v, want it kept", got)
+		t.Fatalf("kept placement after a credential both edges refused = %v, want it kept", got)
 	}
 	if tracker.TargetFailedWithin(testMoveTargetIpv4, time.Hour, time.Now()) {
-		t.Fatal("a refused credential holds the address")
+		t.Fatal("a credential both edges refused holds the address")
 	}
-	transport.noteMoveDialFailed(newAttempt(), TransportModeH1, &HTTPUpgradeError{StatusCode: http.StatusServiceUnavailable, Reason: "rejected"})
-	if got := placement.failed(); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
-		t.Fatalf("a refused upgrade reported %v, want the target", got)
+
+	for _, refusal := range refusals {
+		transport.noteMoveDialFailed(newAttempt(), TransportModeH1, refusal)
+	}
+	unanswered := newAttempt(testMoveTargetIpv4Other)
+	unanswered.override.noteHandshakeFailed(context.Background(), testMoveTargetIpv4, refusals[0])
+	transport.noteMoveDialFailed(unanswered, TransportModeH1, errors.New("test: the fallback did not answer"))
+	if got, want := placement.failed(), []netip.Addr{testMoveTargetIpv4, testMoveTargetIpv4, testMoveTargetIpv4}; !slices.Equal(got, want) {
+		t.Fatalf("refusals the target gave alone reported %v, want %v", got, want)
+	}
+	if got := tracker.placedTargetIps(testMoveHost, 0, time.Now()); 0 < len(got) {
+		t.Fatalf("kept placement after a refusal the target gave alone = %v", got)
 	}
 }
 
