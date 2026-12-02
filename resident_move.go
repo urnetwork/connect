@@ -61,6 +61,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -930,10 +931,33 @@ type moveDialOverrideContextKey struct{}
 // Stands the target addresses in for the platform hostname of one dial. The
 // hostname stays the TLS server name and the HTTP host. A strict override also
 // refuses relay dialers.
+//
+// A placement that prefers its targets without requiring them
+// (PlatformPlacementFallback) adds fallbacks, which the dial goes on to within
+// the same attempt: they are raced behind the targets, at once when a target
+// refuses and one fallback delay behind a target that does not answer, and a
+// target whose handshake failed goes behind them for the rest of the attempt.
+// So a placed edge that is down costs the attempt a moment rather than the
+// strategy's whole request timeout, through which the strategy otherwise dials
+// the one target again and again. An override without fallbacks dials its
+// targets only.
+//
+// Safe for concurrent use: the strategy's dialers race through one override.
 type moveDialOverride struct {
 	host      string
 	targetIps []netip.Addr
 	strict    bool
+	// dialed, in order, behind the targets
+	fallbackIps []netip.Addr
+	// bounds one dialer's connect, handshake and upgrade on a target before it
+	// goes on to the fallbacks (PlatformTransportSettings.
+	// PlacementFallbackTimeout). Non-positive leaves the dialer's own bounds.
+	fallbackTimeout time.Duration
+
+	stateLock sync.Mutex
+	// the first failure of each address a dial of this attempt met, recorded
+	// only with fallbacks to go on to
+	dialIpErrs map[netip.Addr]error
 }
 
 func withMoveDialOverride(ctx context.Context, override *moveDialOverride) context.Context {
@@ -964,9 +988,115 @@ func (self *moveDialOverride) matches(address string) bool {
 	return normalizeInternalDohName(host) == normalizeInternalDohName(self.host)
 }
 
-// The targets a (possibly narrowed) network can dial.
-func (self *moveDialOverride) targetIpsForNetwork(network string) []netip.Addr {
-	return dialAddrsMatchNetwork(network, self.targetIps)
+// The addresses a (possibly narrowed) network can dial, in the order to dial
+// them: the targets, then the fallbacks, then whatever this attempt already
+// met a failure on, which is dialed again only when nothing else is left.
+func (self *moveDialOverride) dialIpsForNetwork(network string) []netip.Addr {
+	targetIps := dialAddrsMatchNetwork(network, self.targetIps)
+	if len(self.fallbackIps) == 0 {
+		return targetIps
+	}
+	dialIps := append(slices.Clone(targetIps), dialAddrsMatchNetwork(network, self.fallbackIps)...)
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	slices.SortStableFunc(dialIps, func(a netip.Addr, b netip.Addr) int {
+		return failedDialIpRank(self.dialIpErrs, a) - failedDialIpRank(self.dialIpErrs, b)
+	})
+	return dialIps
+}
+
+func failedDialIpRank(dialIpErrs map[netip.Addr]error, dialIp netip.Addr) int {
+	if _, ok := dialIpErrs[dialIp.Unmap()]; ok {
+		return 1
+	}
+	return 0
+}
+
+// Records the first failure of an address this attempt dialed, so the rest of
+// the attempt tries the others first. Nothing is recorded without fallbacks:
+// the attempt has nothing else to dial, and its owner reports the dial's own
+// error.
+func (self *moveDialOverride) noteDialIpFailed(dialIp netip.Addr, err error) {
+	if len(self.fallbackIps) == 0 || err == nil || !dialIp.IsValid() {
+		return
+	}
+	dialIp = dialIp.Unmap()
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if _, ok := self.dialIpErrs[dialIp]; ok {
+		return
+	}
+	if self.dialIpErrs == nil {
+		self.dialIpErrs = map[netip.Addr]error{}
+	}
+	self.dialIpErrs[dialIp] = err
+}
+
+// Records a failed handshake or upgrade on an address this attempt connected
+// to, and reports whether the attempt has time and an address it has not failed
+// on to go on to. A dial the strategy or the owner ended says nothing about
+// the address, and a refused credential is the same at every edge. False
+// without an override or its fallbacks, or when no override address connected.
+func (self *moveDialOverride) noteHandshakeFailed(ctx context.Context, dialIp netip.Addr, err error) bool {
+	if self == nil || len(self.fallbackIps) == 0 || !dialIp.IsValid() || credentialRefusalCause(err) != 0 {
+		return false
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	self.noteDialIpFailed(dialIp, err)
+	if ctx.Err() != nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, dialIp := range slices.Concat(self.targetIps, self.fallbackIps) {
+		if failedDialIpRank(self.dialIpErrs, dialIp) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// The addresses a failed dial failed on: its targets, and the fallbacks it met
+// a failure on. A carrier that dials no fallback meets none.
+func (self *moveDialOverride) failedIps() []netip.Addr {
+	failedIps := slices.Clone(self.targetIps)
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, fallbackIp := range self.fallbackIps {
+		if failedDialIpRank(self.dialIpErrs, fallbackIp) != 0 {
+			failedIps = append(failedIps, fallbackIp)
+		}
+	}
+	return failedIps
+}
+
+// The first failure this attempt met on one of its targets, nil when it met
+// none.
+func (self *moveDialOverride) targetErr() error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, targetIp := range self.targetIps {
+		if err, ok := self.dialIpErrs[targetIp.Unmap()]; ok {
+			return err
+		}
+	}
+	return nil
+}
+
+// The bound of a dialer's first attempt, zero for none: without fallbacks the
+// attempt has nothing to go on to.
+func (self *moveDialOverride) targetTimeout() time.Duration {
+	if self == nil || len(self.fallbackIps) == 0 {
+		return 0
+	}
+	return max(0, self.fallbackTimeout)
+}
+
+// Whether `dialIp` is one of the fallbacks.
+func (self *moveDialOverride) fallback(dialIp netip.Addr) bool {
+	return dialIp.IsValid() && slices.Contains(self.fallbackIps, dialIp.Unmap())
 }
 
 // The H3 candidates for a transport of `ipFamily` on `port`.
@@ -981,8 +1111,9 @@ func (self *moveDialOverride) udpAddrs(ipFamily int, port int) []*net.UDPAddr {
 	return udpAddrs
 }
 
-// Dials the override's targets for `address` through `dial`, racing them when
-// the network permits more than one.
+// Dials the override's targets for `address` through `dial`, racing them, and
+// their fallbacks behind them, when the network permits more than one. The
+// address that connected is left with the dialer attempt of ctx, if any.
 func (self *moveDialOverride) dialTargets(
 	ctx context.Context,
 	network string,
@@ -993,15 +1124,93 @@ func (self *moveDialOverride) dialTargets(
 	if err != nil {
 		return nil, err
 	}
-	targetIps := self.targetIpsForNetwork(network)
-	switch len(targetIps) {
-	case 0:
+	dialIps := self.dialIpsForNetwork(network)
+	if len(dialIps) == 0 {
 		return nil, errResidentMoveNoFamilyTarget
-	case 1:
-		return dial(ctx, familyDialNetwork(network, targetIps[0]), net.JoinHostPort(targetIps[0].String(), port))
-	default:
-		return dialHostPortRace(ctx, network, port, targetIps, DefaultDialFallbackDelay, dial)
 	}
+	dialOne := func(ctx context.Context, dialIp netip.Addr) (net.Conn, error) {
+		conn, err := dial(ctx, familyDialNetwork(network, dialIp), net.JoinHostPort(dialIp.String(), port))
+		if err != nil {
+			// a dial the race, the strategy or the owner ended is no failure
+			// of the address
+			if ctx.Err() == nil {
+				self.noteDialIpFailed(dialIp, err)
+			}
+			return conn, err
+		}
+		return &moveDialConn{Conn: conn, dialIp: dialIp}, nil
+	}
+	var conn net.Conn
+	if len(dialIps) == 1 {
+		conn, err = dialOne(ctx, dialIps[0])
+	} else {
+		conn, err = dialAddrsRace(ctx, dialIps, DefaultDialFallbackDelay, dialOne)
+	}
+	dialed, ok := conn.(*moveDialConn)
+	if err != nil || !ok {
+		return conn, err
+	}
+	if self.fallback(dialed.dialIp) {
+		// a target the race passed over without an error did not answer
+		// within the fallback delay
+		for _, targetIp := range dialAddrsMatchNetwork(network, self.targetIps) {
+			self.noteDialIpFailed(targetIp, errMoveDialTargetUnanswered)
+		}
+	}
+	noteMoveDialIp(ctx, dialed.dialIp)
+	return dialed.Conn, nil
+}
+
+// One connection of a targets race with the address it reached, which only the
+// race sees: the winner is unwrapped.
+type moveDialConn struct {
+	net.Conn
+	dialIp netip.Addr
+}
+
+// A target whose connect did not complete within the fallback delay, so the
+// dial's fallback connected first.
+var errMoveDialTargetUnanswered = fmt.Errorf("the target did not answer within the fallback delay: %w", context.DeadlineExceeded)
+
+// Carries one dialer attempt's note of the override address it connected to,
+// so the layer that ran the attempt can tell which address its outcome is
+// about.
+type moveDialIpContextKey struct{}
+
+type moveDialIpNote struct {
+	stateLock sync.Mutex
+	dialIp    netip.Addr
+}
+
+// A context whose override dials leave the address they connected to in the
+// note. The note is nil for a context that carries no override.
+func withMoveDialIpNote(ctx context.Context) (context.Context, *moveDialIpNote) {
+	if moveDialOverrideFromContext(ctx) == nil {
+		return ctx, nil
+	}
+	note := &moveDialIpNote{}
+	return context.WithValue(ctx, moveDialIpContextKey{}, note), note
+}
+
+func noteMoveDialIp(ctx context.Context, dialIp netip.Addr) {
+	note, _ := ctx.Value(moveDialIpContextKey{}).(*moveDialIpNote)
+	if note == nil {
+		return
+	}
+	note.stateLock.Lock()
+	defer note.stateLock.Unlock()
+	note.dialIp = dialIp
+}
+
+// The last override address the attempt connected to, the zero address for
+// none.
+func (self *moveDialIpNote) value() netip.Addr {
+	if self == nil {
+		return netip.Addr{}
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.dialIp
 }
 
 // The typed errors of the attempts one strategy dial made, which the strategy
