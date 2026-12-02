@@ -2105,12 +2105,16 @@ type RemoteUserNatMultiClient struct {
 	// worker. A permanently blocked downstream therefore cannot wedge the
 	// maintenance paths; the fixed queue caps retained packets and memory.
 	removalReceiveQueue         chan receivePacket
+	removalReceiveDone          chan struct{}
 	removalReceiveDropCount     atomic.Uint64
 	raceCommitDeliveryDropCount atomic.Uint64
 	// removalReceiveOwnedLock orders worker-owned enqueues against the
 	// worker's exit so pooled bytes handed to it are always returned.
 	removalReceiveOwnedLock   sync.Mutex
 	removalReceiveOwnedClosed bool
+	// Executing timer callbacks can own race replies after the flow ledger
+	// has surrendered them. Pending timers own no detached packets.
+	raceCompletions *lifecycleAdmission
 	// flowReaperWake drives one parent-level idle-flow reaper. A buffered edge
 	// is sufficient: activity can only move an existing deadline later, while
 	// creating a flow is the only operation that can introduce an earlier one.
@@ -3239,6 +3243,8 @@ func NewRemoteUserNatMultiClient(
 		reliabilityMetrics:           newReliabilityMetrics(),
 		flowReaperWake:               make(chan struct{}, 1),
 		flowReaperDone:               make(chan struct{}),
+		raceCompletions:              newLifecycleAdmission(),
+		removalReceiveDone:           make(chan struct{}),
 	}
 	// every count recorded through the counters wakes a parked event epoch
 	multiClient.packetStatsCounters.changed = multiClient.eventEpochChange
@@ -10248,6 +10254,9 @@ func (self *RemoteUserNatMultiClient) clientFlowCount(client *multiClientChannel
 // from the maintenance paths. Normal ingress keeps its direct low-latency
 // path; only synthetic teardown traffic pays this queue hop.
 func (self *RemoteUserNatMultiClient) runRemovalReceive() {
+	if self.removalReceiveDone != nil {
+		defer close(self.removalReceiveDone)
+	}
 	defer func() {
 		// nothing owned by this worker may outlive it: mark the queue closed
 		// to owned enqueues and return every pooled buffer still queued
@@ -11200,6 +11209,9 @@ func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 	ipPath *IpPath,
 	race *multiClientChannelUpdateRace,
 ) {
+	if race.ctx.Err() != nil {
+		return
+	}
 	complete := func() {
 		// the window ended or enough candidates answered: choose
 		select {
@@ -11207,10 +11219,23 @@ func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 			return
 		default:
 		}
+		if self.raceCompletions != nil {
+			if !self.raceCompletions.start() {
+				return
+			}
+			defer self.raceCompletions.finish()
+		}
 
 		var abandonedClients []nativeAbandonedCandidate
 		var receivePackets []*receivePacket
 		var returnPackets []*receivePacket
+		// Return detached replies before leaving the lifecycle, even if the
+		// downstream callback panics.
+		defer func() {
+			for _, packet := range returnPackets {
+				MessagePoolReturn(packet.Packet)
+			}
+		}()
 		// the race winner, recorded for the clientUpdates bookkeeping once the
 		// per-flow leaf lock below is released -- bindClientFlow takes the
 		// parent lock and must never nest under it
@@ -11296,9 +11321,6 @@ func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 		if completed {
 			self.retireCompletedTcpFlow(boundUpdate)
 		}
-		for _, p := range returnPackets {
-			MessagePoolReturn(p.Packet)
-		}
 	}
 	var completeOnce sync.Once
 	completeTimer := time.AfterFunc(self.settings.MultiRaceSetOnResponseTimeout, func() {
@@ -11307,8 +11329,11 @@ func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 		})
 	})
 	race.completeTimer.Store(completeTimer)
-	// an early completion asked before the timer existed
-	if race.completeRequested.Load() {
+	if race.ctx.Err() != nil {
+		// Close may have seen no timer while the first send was returning.
+		completeTimer.Stop()
+	} else if race.completeRequested.Load() {
+		// An early completion asked before the timer existed.
 		completeTimer.Reset(0)
 	}
 }
@@ -11671,6 +11696,9 @@ func (self *RemoteUserNatMultiClient) RemoveProvider(egressClientId Id) bool {
 }
 
 func (self *RemoteUserNatMultiClient) Close() {
+	if self.raceCompletions != nil {
+		self.raceCompletions.close()
+	}
 	self.blockActionCache.close()
 	self.cancel()
 	self.egressIpv4Fragments.close()
@@ -11750,12 +11778,24 @@ func (self *RemoteUserNatMultiClient) Close() {
 	self.localUserNatUnsub()
 }
 
-// A successful join makes the embedded local packet dispatcher's ownership
-// terminal. Generated network clients remain owned by their generator.
+// Joins the local packet dispatcher, the flow reaper, and asynchronous race
+// reply owners. Generated network clients remain owned by their generator.
+// An owned receive callback must use nonjoining Close and let a separate
+// owner wait, otherwise it could wait for itself.
 func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 	self.Close()
 	if self.flowReaperDone != nil {
 		if err := waitForLifecycleDone(ctx, self.flowReaperDone, "multi-client flow reaper"); err != nil {
+			return err
+		}
+	}
+	if self.raceCompletions != nil {
+		if err := waitForLifecycleDone(ctx, self.raceCompletions.Done(), "multi-client race completions"); err != nil {
+			return err
+		}
+	}
+	if self.removalReceiveDone != nil {
+		if err := waitForLifecycleDone(ctx, self.removalReceiveDone, "multi-client removal receive"); err != nil {
 			return err
 		}
 	}

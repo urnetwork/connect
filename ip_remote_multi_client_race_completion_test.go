@@ -2,12 +2,15 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"net"
 	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // The goroutines whose stack is inside a race completion.
@@ -152,5 +155,118 @@ func TestRaceCompletionHonorsAnEarlyCompletionBeforeScheduling(t *testing.T) {
 		if !raceCompletionTestCompleted(update, race) {
 			t.Fatal("an early completion asked before scheduling was lost")
 		}
+	})
+}
+
+// Use the production constructor so the test also exercises shutdown wiring.
+func newRaceCustodyTestParent(ctx context.Context, receive ReceivePacketFunction) *RemoteUserNatMultiClient {
+	settings := DefaultMultiClientSettings()
+	settings.Log = NewNoopLogger()
+	settings.HeartbeatInterval = 0
+	settings.ProviderProbe = false
+	settings.IpAssocSettings = nil
+	settings.SchedulerPauseTolerance = 0
+	return NewRemoteUserNatMultiClient(ctx, &testingEmptyMultiClientGenerator{}, receive, protocol.ProvideMode_Network, settings)
+}
+
+// Close must cancel without waiting for the owner; a canceled waiter must
+// leave custody for a later join. Check the actual roots, not pool totals.
+func assertRaceCustodyJoins(t *testing.T, parent *RemoteUserNatMultiClient, release chan struct{}, packets ...[]byte) {
+	t.Helper()
+	parent.Close()
+	closedBeforeRelease := parent.ctx.Err() != nil
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	cancelWait()
+	firstErr := parent.CloseAndWait(waitCtx)
+	pooledBeforeRelease := true
+	for _, packet := range packets {
+		pooled, _ := MessagePoolCheck(packet)
+		pooledBeforeRelease = pooledBeforeRelease && pooled
+	}
+	joined := make(chan error, 1)
+	go func() { joined <- parent.CloseAndWait(context.Background()) }()
+	synctest.Wait()
+	var joinErr error
+	joinedBeforeRelease := false
+	select {
+	case joinErr = <-joined:
+		joinedBeforeRelease = true
+	default:
+	}
+
+	close(release)
+	synctest.Wait()
+	if !joinedBeforeRelease {
+		joinErr = <-joined
+	}
+	pooledAfterRelease := false
+	for _, packet := range packets {
+		pooled, _ := MessagePoolCheck(packet)
+		pooledAfterRelease = pooledAfterRelease || pooled
+	}
+	if !closedBeforeRelease || !pooledBeforeRelease || pooledAfterRelease || joinErr != nil {
+		t.Fatalf("broken receive-custody fixture: canceled=%t pooled=%t->%t join=%v",
+			closedBeforeRelease, pooledBeforeRelease, pooledAfterRelease, joinErr)
+	}
+	if joinedBeforeRelease {
+		t.Fatal("CloseAndWait returned with a pooled race reply still owned")
+	}
+	if !errors.Is(firstErr, context.Canceled) {
+		t.Fatalf("first waiter did not report cancellation: %v", firstErr)
+	}
+}
+
+// The race winner has detached its packet from the flow's ledger even though
+// no application callback has started. Closing the flow cannot release it.
+func TestMultiClientCloseJoinsExactRaceReplyCustody(t *testing.T) {
+	// Keep the process-owned pool sampler outside the fake-time bubble.
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		parent := newRaceCustodyTestParent(t.Context(), nil)
+		defer parent.Close()
+		update, race := startRaceCompletionTestRace(parent.ctx, parent, 40000)
+		packet := MessagePoolGet(1500)
+		if MessagePoolPacketRootByteCount(packet) != 2048 {
+			MessagePoolReturn(packet)
+			t.Fatal("fixture packet did not use the 2048-byte class")
+		}
+		clear(race.clientStates)
+		client := stallTestChannel()
+		client.ctx = parent.ctx
+		race.clientStates[client] = &multiClientChannelRaceClientState{
+			sendTime:    time.Now(),
+			receiveTime: time.Now().Add(time.Millisecond),
+			packets: []*receivePacket{{
+				IpPath: update.ipPath, Packet: packet, Pooled: true, generation: update,
+			}},
+		}
+
+		detached, release := make(chan struct{}), make(chan struct{})
+		parent.beforeServiceRefreshBindForTest = func(*multiClientChannelUpdate, *multiClientChannel) {
+			close(detached)
+			<-release
+		}
+		parent.scheduleCompleteRace(update.ipPath, race)
+		race.completeEarly()
+		<-detached
+		assertRaceCustodyJoins(t, parent, release, packet)
+	})
+}
+
+// The same shutdown boundary includes the adjacent handoff: one winner is
+// already borrowed by the app and another is still owned by the worker queue.
+func TestMultiClientCloseJoinsQueuedRaceReplyCustody(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		parent := newRaceCustodyTestParent(t.Context(), func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {
+			close(entered)
+			<-release
+		})
+		defer parent.Close()
+		first, second := MessagePoolGet(1500), MessagePoolGet(1500)
+		parent.deliverRaceCommitPackets(nil, nil, []*receivePacket{{Packet: first}, {Packet: second}})
+		<-entered
+		assertRaceCustodyJoins(t, parent, release, first, second)
 	})
 }
