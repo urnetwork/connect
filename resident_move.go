@@ -1042,10 +1042,13 @@ func (self *moveDialOverride) noteDialIpFailed(dialIp netip.Addr, err error) {
 // Records a failed handshake or upgrade on an address this attempt connected
 // to, and reports whether the attempt has time and an address it has not failed
 // on to go on to. A dial the strategy or the owner ended says nothing about
-// the address, and a refused credential is the same at every edge. False
-// without an override or its fallbacks, or when no override address connected.
+// the address. A refused credential goes on too: a second edge's answer tells
+// whether the first edge or the credential is at fault, and the clients of an
+// edge that refuses good credentials would otherwise be placed on it again and
+// again. False without an override or its fallbacks, or when no override
+// address connected.
 func (self *moveDialOverride) noteHandshakeFailed(ctx context.Context, dialIp netip.Addr, err error) bool {
-	if self == nil || len(self.fallbackIps) == 0 || !dialIp.IsValid() || credentialRefusalCause(err) != 0 {
+	if self == nil || len(self.fallbackIps) == 0 || !dialIp.IsValid() {
 		return false
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {

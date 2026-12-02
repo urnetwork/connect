@@ -218,9 +218,10 @@ func (self *platformMoveDialAttempt) dialedTargets() bool {
 // `mode`) and a preference is dropped, so the next attempt resolves the name. A
 // placement is dropped, its addresses held for `PlacementFailHold` and the
 // placement told, so the next attempt asks again and resolves the name when
-// every address offered is held; a refused credential drops, holds and tells
-// nothing. A dial canceled by the transport's own teardown or a network change
-// is no failure of the target; the caller does not report it.
+// every address offered is held; a credential the target and its fallback both
+// refused drops, holds and tells nothing. A dial canceled by the transport's own
+// teardown or a network change is no failure of the target; the caller does not
+// report it.
 func (self *PlatformTransport) noteMoveDialFailed(
 	attempt *platformMoveDialAttempt,
 	mode TransportMode,
@@ -231,10 +232,10 @@ func (self *PlatformTransport) noteMoveDialFailed(
 	}
 	now := time.Now()
 	if attempt.placement {
-		if credentialRefusalCause(err) != 0 {
-			// the edge answered, and every other edge would refuse the same
-			// credential: it says nothing about the edge, which the placement
-			// would otherwise hold from every client of its process
+		if credentialRefusalCause(err) != 0 && credentialRefusalCause(attempt.override.targetErr()) != 0 {
+			// the target and its fallback refused the credential alike, so it
+			// says nothing about either edge, which the placement would hold
+			// from every client of its process
 			return
 		}
 		failedIps := attempt.override.failedIps()
