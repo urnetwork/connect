@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -64,7 +65,9 @@ type testFallbackDialSeam struct {
 	// dial address to the error its dial returns
 	errs map[string]error
 	// dial addresses that never answer
-	hangs     map[string]bool
+	hangs map[string]bool
+	// dial addresses that answer late
+	delays    map[string]time.Duration
 	addresses []string
 }
 
@@ -73,19 +76,27 @@ func newTestFallbackDialSeam() *testFallbackDialSeam {
 		servers: map[string]string{},
 		errs:    map[string]error{},
 		hangs:   map[string]bool{},
+		delays:  map[string]time.Duration{},
 	}
 }
 
 func (self *testFallbackDialSeam) dial(ctx context.Context, network string, address string) (net.Conn, error) {
-	server, err, hang := func() (string, error, bool) {
+	server, err, hang, delay := func() (string, error, bool, time.Duration) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		self.addresses = append(self.addresses, address)
-		return self.servers[address], self.errs[address], self.hangs[address]
+		return self.servers[address], self.errs[address], self.hangs[address], self.delays[address]
 	}()
 	if hang {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if 0 < delay {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
 	}
 	if err != nil {
 		return nil, &net.OpError{Op: "dial", Net: network, Err: err}
@@ -159,6 +170,64 @@ func newTestSilentServer(t *testing.T) string {
 		for _, conn := range conns {
 			conn.Close()
 		}
+	})
+	return listener.Addr().String()
+}
+
+// A listener that accepts at once and carries each connection to `address`
+// after `delay`: a slow handshake.
+func newTestSlowServer(t *testing.T, address string, delay time.Duration) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var workers sync.WaitGroup
+	relay := func(conn net.Conn) {
+		defer conn.Close()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		serverConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err != nil {
+			return
+		}
+		defer serverConn.Close()
+		stop := context.AfterFunc(ctx, func() {
+			conn.Close()
+			serverConn.Close()
+		})
+		defer stop()
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			io.Copy(serverConn, conn)
+			serverConn.Close()
+		}()
+		io.Copy(conn, serverConn)
+	}
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				relay(conn)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		listener.Close()
+		cancel()
+		workers.Wait()
 	})
 	return listener.Addr().String()
 }
@@ -368,8 +437,6 @@ func TestPlatformTransportPlacementUnansweredTargetLosesToTheFallback(t *testing
 	placement := newTestFallbackPlacement(testMoveTargetIpv4, testMoveTargetIpv4Other)
 	newTestFallbackTransport(t, ctx, server.roots, seam, placement, func(settings *PlatformTransportSettings) {
 		settings.PlacementFallbackDelay = 50 * time.Millisecond
-		// the race alone, not the dialer's bound on the target
-		settings.PlacementFallbackTimeout = 0
 	})
 
 	receiveTestMoveValue(t, server.requests, "the fallback was not reached")
@@ -387,7 +454,7 @@ func TestPlatformTransportPlacementRefusedUpgradeReachesTheFallback(t *testing.T
 	for _, c := range []struct {
 		name   string
 		target func() string
-		// the dialer's bound on the target
+		// how long the target has to handshake
 		timeout time.Duration
 		cause   func(err error) bool
 	}{
@@ -412,7 +479,7 @@ func TestPlatformTransportPlacementRefusedUpgradeReachesTheFallback(t *testing.T
 			name:    "stalled handshake",
 			target:  func() string { return newTestSilentServer(t) },
 			timeout: 100 * time.Millisecond,
-			cause:   func(err error) bool { return err != nil },
+			cause:   func(err error) bool { return errors.Is(err, context.DeadlineExceeded) },
 		},
 	} {
 		server := newTestMoveH1ServerWithCertificate(t, certPem, keyPem)
@@ -435,6 +502,57 @@ func TestPlatformTransportPlacementRefusedUpgradeReachesTheFallback(t *testing.T
 		if targetIps, err := waitTestFellBack(t, placement); !slices.Equal(targetIps, []netip.Addr{testMoveTargetIpv4}) || !c.cause(err) {
 			t.Errorf("%s: fell back from %v with %v", c.name, targetIps, err)
 		}
+		cancel()
+	}
+}
+
+// The bounds that take a dial off its target are the target's alone: the clients
+// of an edge that went down reach the others together, so a fallback slower than
+// both bounds, to connect or to handshake, keeps the dial it was given.
+func TestPlatformTransportPlacementHurriesOnlyItsTarget(t *testing.T) {
+	const bound = 50 * time.Millisecond
+	const slow = 10 * bound
+	certPem, keyPem, roots := newTestFallbackCertificate(t, testMoveHost)
+	for _, c := range []struct {
+		name string
+		// the target answers no connect, and otherwise refuses it
+		unanswered bool
+		// the fallback connects late, and otherwise handshakes late
+		slowConnect bool
+	}{
+		{name: "refused target, slow connect", slowConnect: true},
+		{name: "refused target, slow handshake"},
+		{name: "unanswered target, slow connect", unanswered: true, slowConnect: true},
+		{name: "unanswered target, slow handshake", unanswered: true},
+	} {
+		server := newTestMoveH1ServerWithCertificate(t, certPem, keyPem)
+		seam := newTestFallbackDialSeam()
+		targetAddress := testMoveTargetAddress(testMoveTargetIpv4)
+		fallbackAddress := testMoveTargetAddress(testMoveTargetIpv4Other)
+		if c.unanswered {
+			seam.hangs[targetAddress] = true
+		} else {
+			seam.errs[targetAddress] = syscall.ECONNREFUSED
+		}
+		if c.slowConnect {
+			seam.delays[fallbackAddress] = slow
+			seam.servers[fallbackAddress] = server.address
+		} else {
+			seam.servers[fallbackAddress] = newTestSlowServer(t, server.address, slow)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+
+		placement := newTestFallbackPlacement(testMoveTargetIpv4, testMoveTargetIpv4Other)
+		newTestFallbackTransport(t, ctx, roots, seam, placement, func(settings *PlatformTransportSettings) {
+			settings.PlacementFallbackDelay = bound
+			settings.PlacementFallbackTimeout = bound
+		})
+
+		receiveTestMoveValue(t, server.requests, c.name+": the fallback was not reached")
+		if got, want := seam.dialed(), []string{targetAddress, fallbackAddress}; !slices.Equal(got, want) {
+			t.Errorf("%s: dials = %v, want the target and then the fallback, once each", c.name, got)
+		}
+		waitTestFellBack(t, placement)
 		cancel()
 	}
 }
@@ -670,12 +788,116 @@ func TestMoveDialOverrideOrdersItsFallbacks(t *testing.T) {
 	if got, want := alone.dialIpsForNetwork("tcp4"), []netip.Addr{testMoveTargetIpv4}; !slices.Equal(got, want) || alone.targetErr() != nil {
 		t.Fatalf("an override without fallbacks: order = %v, target failure = %v", got, alone.targetErr())
 	}
-	if alone.noteHandshakeFailed(context.Background(), testMoveTargetIpv4, firstErr) || alone.targetTimeout() != 0 {
+	if alone.noteHandshakeFailed(context.Background(), testMoveTargetIpv4, firstErr) {
 		t.Fatal("an override without fallbacks has something to go on to")
 	}
 	var none *moveDialOverride
-	if none.noteHandshakeFailed(context.Background(), testMoveTargetIpv4, firstErr) || none.targetTimeout() != 0 {
+	if none.noteHandshakeFailed(context.Background(), testMoveTargetIpv4, firstErr) {
 		t.Fatal("no override has something to go on to")
+	}
+}
+
+// What one dialer's dial of an override does about a target that connects and
+// does not finish its handshake: it ends that dial and dials once more, when
+// there is another address to go on to, and leaves every other dial alone.
+func TestMoveDialOverrideEndsOnlyAStalledTarget(t *testing.T) {
+	const timeout = 20 * time.Millisecond
+	const slow = 10 * timeout
+	newOverride := func(fallbackTimeout time.Duration) *moveDialOverride {
+		return &moveDialOverride{
+			host:            testMoveHost,
+			targetIps:       []netip.Addr{testMoveTargetIpv4},
+			fallbackIps:     []netip.Addr{testMoveTargetIpv4Other},
+			fallbackTimeout: fallbackTimeout,
+		}
+	}
+	// connects to each address in turn, and handshakes for `slow` on the last
+	dialTo := func(dials *int, dialIps ...netip.Addr) func(ctx context.Context) (H1MessageConn, error) {
+		return func(ctx context.Context) (H1MessageConn, error) {
+			*dials++
+			for _, dialIp := range dialIps {
+				moveDialAttemptFromContext(ctx).noteConnected(dialIp)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(slow):
+				return nil, nil
+			}
+		}
+	}
+
+	// a target that never finishes, and then the fallback it goes on to
+	dials := 0
+	override := newOverride(timeout)
+	_, dialIp, err := override.dialH1(context.Background(), func(ctx context.Context) (H1MessageConn, error) {
+		if dials == 0 {
+			dials++
+			moveDialAttemptFromContext(ctx).noteConnected(testMoveTargetIpv4)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return dialTo(&dials, testMoveTargetIpv4Other)(ctx)
+	})
+	if err != nil || dials != 2 || dialIp != testMoveTargetIpv4Other {
+		t.Fatalf("a stalled target: %d dials reached %s with %v, want the fallback by the second", dials, dialIp, err)
+	}
+	if err := override.targetErr(); !errors.Is(err, errMoveDialTargetStalled) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a stalled target's failure = %v", err)
+	}
+
+	for _, c := range []struct {
+		name    string
+		timeout time.Duration
+		// fails before the dial
+		failedIp netip.Addr
+		dialIps  []netip.Addr
+	}{
+		{name: "a slow fallback", timeout: timeout, dialIps: []netip.Addr{testMoveTargetIpv4Other}},
+		{name: "a fallback after a target", timeout: timeout, dialIps: []netip.Addr{testMoveTargetIpv4, testMoveTargetIpv4Other}},
+		{name: "a target with nothing to go on to", timeout: timeout, failedIp: testMoveTargetIpv4Other, dialIps: []netip.Addr{testMoveTargetIpv4}},
+		{name: "a target without a bound", dialIps: []netip.Addr{testMoveTargetIpv4}},
+	} {
+		dials := 0
+		override := newOverride(c.timeout)
+		override.noteDialIpFailed(c.failedIp, errors.New("test: failed"))
+		_, dialIp, err := override.dialH1(context.Background(), dialTo(&dials, c.dialIps...))
+		if err != nil || dials != 1 || dialIp != c.dialIps[len(c.dialIps)-1] {
+			t.Errorf("%s: %d dials reached %s with %v, want the one dial", c.name, dials, dialIp, err)
+		}
+	}
+
+	// no dial of an owner that ended is run again
+	dials = 0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, _, err = newOverride(slow).dialH1(ctx, func(dialCtx context.Context) (H1MessageConn, error) {
+		dials++
+		moveDialAttemptFromContext(dialCtx).noteConnected(testMoveTargetIpv4)
+		cancel()
+		<-dialCtx.Done()
+		return nil, dialCtx.Err()
+	})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, errMoveDialTargetStalled) || dials != 1 {
+		t.Fatalf("a canceled dial ran %d times and ended with %v", dials, err)
+	}
+
+	// without fallbacks the dial is run as it is
+	for _, override := range []*moveDialOverride{
+		nil,
+		{host: testMoveHost, targetIps: []netip.Addr{testMoveTargetIpv4}, fallbackTimeout: timeout},
+	} {
+		dials := 0
+		_, dialIp, err := override.dialH1(context.Background(), func(ctx context.Context) (H1MessageConn, error) {
+			dials++
+			if moveDialAttemptFromContext(ctx) != nil {
+				t.Error("a dial with nothing to go on to carries an attempt")
+			}
+			return nil, errors.New("test: handshake")
+		})
+		if err == nil || dials != 1 || dialIp.IsValid() {
+			t.Errorf("an override without fallbacks ran %d dials and reached %s with %v", dials, dialIp, err)
+		}
 	}
 }
 
