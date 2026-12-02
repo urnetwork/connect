@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -515,6 +517,9 @@ type ExtenderDirectory struct {
 	// test seam only, nil otherwise: runs between the verification of an
 	// applied message and its apply, where a reset can land
 	applyVerifiedHook func()
+	// test seam only, nil otherwise: runs before each stored record is judged
+	// under new root keys, on the goroutine that judges it (judgeWithLock)
+	judgeHook func()
 	// the live connections through each address (SetInUse), by ip whether or
 	// not the address is known: a connection outlives a reset that dropped
 	// its address, and its release must still balance its hold once the
@@ -687,20 +692,17 @@ func (self *ExtenderDirectory) SetRootKeys(keySet *ExtenderRootKeySet) {
 		if keySet.Len() == 0 {
 			return
 		}
-		for keyHex, keyRecord := range self.keyHexRecords {
-			if keyRecord.record != nil {
-				if _, err := keySet.VerifyRecord(keyRecord.record); err != nil {
-					keyRecord.record = nil
-					keyRecord.recordBody = nil
-					changed = true
-				}
+		for keyHex, judgement := range self.judgeWithLock(keySet) {
+			keyRecord := self.keyHexRecords[keyHex]
+			if keyRecord.record != nil && !judgement.recordVerified {
+				keyRecord.record = nil
+				keyRecord.recordBody = nil
+				changed = true
 			}
-			if keyRecord.revocation != nil {
-				if _, err := keySet.VerifyRevocation(keyRecord.revocation); err != nil {
-					keyRecord.revocation = nil
-					keyRecord.revocationBody = nil
-					changed = true
-				}
+			if keyRecord.revocation != nil && !judgement.revocationVerified {
+				keyRecord.revocation = nil
+				keyRecord.revocationBody = nil
+				changed = true
 			}
 			if keyRecord.record == nil && keyRecord.revocation == nil {
 				self.deleteKeyRecordWithLock(keyHex)
@@ -719,6 +721,63 @@ func (self *ExtenderDirectory) SetRootKeys(keySet *ExtenderRootKeySet) {
 			self.changedWithLock()
 		}
 	}()
+}
+
+// Whether a key's stored record and revocation verify under a key set. One that
+// was not judged does not.
+type extenderDirectoryJudgement struct {
+	recordVerified     bool
+	revocationVerified bool
+}
+
+// Verifies every stored record and revocation under keySet. Must be called with
+// the state lock, which the goroutines here work under: they only read the
+// records.
+//
+// The signatures are verified on as many goroutines as the process runs at once.
+// One takes some milliseconds on a 32-bit phone, a directory holds some
+// hundreds, and a space that is being built waits for them, at an app's start on
+// its main thread (Play Android vitals, 60 days to 12-02: ed25519 under
+// newNetworkSpaceManager and updateNetworkSpace).
+func (self *ExtenderDirectory) judgeWithLock(keySet *ExtenderRootKeySet) map[string]*extenderDirectoryJudgement {
+	keyHexJudgements := make(map[string]*extenderDirectoryJudgement, len(self.keyHexRecords))
+	keyHexes := make([]string, 0, len(self.keyHexRecords))
+	for keyHex := range self.keyHexRecords {
+		keyHexJudgements[keyHex] = &extenderDirectoryJudgement{}
+		keyHexes = append(keyHexes, keyHex)
+	}
+	var nextIndex atomic.Int64
+	judge := func() {
+		for {
+			index := int(nextIndex.Add(1)) - 1
+			if len(keyHexes) <= index {
+				return
+			}
+			if self.judgeHook != nil {
+				self.judgeHook()
+			}
+			keyRecord := self.keyHexRecords[keyHexes[index]]
+			judgement := keyHexJudgements[keyHexes[index]]
+			if keyRecord.record != nil {
+				_, err := keySet.VerifyRecord(keyRecord.record)
+				judgement.recordVerified = err == nil
+			}
+			if keyRecord.revocation != nil {
+				_, err := keySet.VerifyRevocation(keyRecord.revocation)
+				judgement.revocationVerified = err == nil
+			}
+		}
+	}
+	var judges sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), len(keyHexes)) {
+		judges.Add(1)
+		go HandleError(func() {
+			defer judges.Done()
+			judge()
+		})
+	}
+	judges.Wait()
+	return keyHexJudgements
 }
 
 // The accepted root keys.
