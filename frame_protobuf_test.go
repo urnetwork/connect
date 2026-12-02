@@ -743,13 +743,13 @@ func TestTheAckCodecRoundTripsAWholeEvictionGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decoding the acknowledgement: %s", err)
 	}
-	if decoded.evictions == nil {
+	if decoded.details == nil {
 		t.Fatal("the consumer's decode produced no eviction notice from an acknowledgement carrying a full generation")
 	}
-	if len(decoded.evictions.sequenceNumbers) != len(generation) {
+	if len(decoded.details.sequenceNumbers) != len(generation) {
 		t.Errorf(
 			"the consumer's decode carried %d of %d evicted sequence numbers",
-			len(decoded.evictions.sequenceNumbers), len(generation),
+			len(decoded.details.sequenceNumbers), len(generation),
 		)
 	}
 
@@ -770,7 +770,7 @@ func TestTheAckCodecRoundTripsAWholeEvictionGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decoding the empty acknowledgement: %s", err)
 	}
-	if emptyDecoded.evictions != nil {
+	if emptyDecoded.details != nil {
 		t.Error("an acknowledgement carrying no evicted sequence numbers produced an eviction notice")
 	}
 }
@@ -1621,7 +1621,9 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	// storage: the hot decoder keeps these fields allocation-free.
 	// Compensate for the optional ACK field with the deprecated V1 Frame
 	// that now allocates only for that wire form. The ceiling is unchanged.
-	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
+	// The ACK's optional fixed-bounded predecessor field adds one generated
+	// byte-slice descriptor. Both the 704-byte cap and pool count stay fixed.
+	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
 		t.Fatalf("decoded TransferFrame owner=%d expected=%d, header-inclusive limit704, fixed pool256", size, want)
 	}
 	t.Logf(

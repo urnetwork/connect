@@ -2,7 +2,9 @@ package connect
 
 import (
 	"context"
+	"encoding/binary"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -123,17 +125,113 @@ func (opening *providerRaceOpening) cancelByReset(parent context.Context, owner 
 	return outcome
 }
 
-// Carry at most one outcome with an ordinary cumulative prefix. The newer
-// outcome wins. An unrepresentable distance drops optional evidence only.
+// The optional results never exceed the channel's exact completed-opening
+// ledger. The newest result occupies the original wire scalar; only a second
+// distinct result needs an immutable supplemental owner.
+const nativeConnectedRaceResetMaxCount = 8
+const nativeConnectedRaceResetPredecessorMax = nativeConnectedRaceResetMaxCount - 1
+const nativeConnectedRaceResetPredecessorBytes = 4 * nativeConnectedRaceResetPredecessorMax
+
+type nativeConnectedRaceResetPredecessors struct {
+	outcomes [nativeConnectedRaceResetPredecessorMax]uint32
+	count    uint8
+}
+
+func (self *nativeConnectedRaceResetPredecessors) values() []uint32 {
+	if self == nil {
+		return nil
+	}
+	return self.outcomes[:self.count]
+}
+
+func (self *nativeConnectedRaceResetPredecessors) appendWire(buf []byte) []byte {
+	for _, outcome := range self.values() {
+		buf = binary.LittleEndian.AppendUint32(buf, outcome)
+	}
+	return buf
+}
+
+// The new field is all-or-nothing optional evidence. A duplicate, reversed,
+// oversized or invalid pair cannot affect the legacy result or ACK delivery.
+func nativeConnectedRaceResetPredecessorsFromWire(primary uint32, raw []byte) *nativeConnectedRaceResetPredecessors {
+	if uint16(primary) == 0 || len(raw) == 0 || len(raw) > nativeConnectedRaceResetPredecessorBytes || len(raw)%4 != 0 {
+		return nil
+	}
+	var predecessors nativeConnectedRaceResetPredecessors
+	previousDistance := primary >> 16
+	for len(raw) != 0 {
+		outcome := binary.LittleEndian.Uint32(raw)
+		distance := outcome >> 16
+		if uint16(outcome) == 0 || distance <= previousDistance {
+			return nil
+		}
+		predecessors.outcomes[predecessors.count] = outcome
+		predecessors.count++
+		previousDistance = distance
+		raw = raw[4:]
+	}
+	return &predecessors
+}
+
+func (ack *sequenceAck) allowsConnectedRaceReset() bool {
+	return !ack.selective && !ack.contractMissing && !ack.deliveredImmediately && !ack.immediateSequenceNumberSet
+}
+
+// Preserve distinct reset results in one ordinary cumulative prefix; writing
+// a later cumulative ACK may retire the old source items before any separate
+// feedback reaches them. Distances are always rebased against the real head.
 func (ack *sequenceAck) inheritConnectedRaceReset(previous sequenceAck) {
-	if ack.connectedRaceReset != 0 || uint16(previous.connectedRaceReset) == 0 || previous.selective ||
-		ack.selective || ack.sequenceNumber < previous.sequenceNumber {
+	if uint16(previous.connectedRaceReset) == 0 || !previous.allowsConnectedRaceReset() ||
+		!ack.allowsConnectedRaceReset() || ack.sequenceNumber < previous.sequenceNumber {
 		return
 	}
 	delta := ack.sequenceNumber - previous.sequenceNumber
-	distance := uint64(previous.connectedRaceReset >> 16)
-	if delta <= math.MaxUint16-distance {
-		ack.connectedRaceReset = uint32(delta+distance)<<16 | uint32(uint16(previous.connectedRaceReset))
+	if delta > math.MaxUint16 {
+		return
+	}
+
+	var retained [nativeConnectedRaceResetMaxCount]uint32
+	count := 0
+	keep := func(outcome uint32, rebase uint64) {
+		distance := uint64(outcome >> 16)
+		if uint16(outcome) == 0 || rebase > math.MaxUint16-distance {
+			return
+		}
+		distance += rebase
+		outcome = uint32(distance)<<16 | uint32(uint16(outcome))
+		index := 0
+		for index < count && uint64(retained[index]>>16) < distance {
+			index++
+		}
+		if index == len(retained) || index < count && uint64(retained[index]>>16) == distance {
+			// Keep an existing proof for the same reset. Never give a
+			// conflicting pair a second claim on that exact source item.
+			return
+		}
+		count = min(count+1, len(retained))
+		copy(retained[index+1:count], retained[index:count-1])
+		retained[index] = outcome
+	}
+	keep(ack.connectedRaceReset, 0)
+	for _, outcome := range ack.connectedRaceResetPredecessors.values() {
+		keep(outcome, 0)
+	}
+	keep(previous.connectedRaceReset, delta)
+	for _, outcome := range previous.connectedRaceResetPredecessors.values() {
+		keep(outcome, delta)
+	}
+	if count == 0 {
+		return
+	}
+	if ack.connectedRaceReset == retained[0] && slices.Equal(ack.connectedRaceResetPredecessors.values(), retained[1:count]) {
+		return
+	}
+	ack.connectedRaceReset = retained[0]
+	ack.connectedRaceResetPredecessors = nil
+	if count > 1 {
+		predecessors := &nativeConnectedRaceResetPredecessors{count: uint8(count - 1)}
+		copy(predecessors.outcomes[:], retained[1:count])
+		ack.connectedRaceResetPredecessors = predecessors
 	}
 }
 
@@ -143,8 +241,7 @@ func (ack *sequenceAck) inheritConnectedRaceReset(previous sequenceAck) {
 func (source *SendSequence) applyConnectedRaceReset(item *sendItem, ack sequenceAck, head uint64) {
 	distance := uint64(ack.connectedRaceReset >> 16)
 	originalDistance := uint64(uint16(ack.connectedRaceReset))
-	if originalDistance == 0 || ack.selective || ack.contractMissing || ack.deliveredImmediately ||
-		ack.immediateSequenceNumberSet || ack.sequenceNumber != head || distance > head ||
+	if originalDistance == 0 || !ack.allowsConnectedRaceReset() || ack.sequenceNumber != head || distance > head ||
 		head-distance != item.sequenceNumber || originalDistance > item.sequenceNumber ||
 		item.deliverImmediately || item.acks.count != 1 {
 		return

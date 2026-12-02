@@ -8591,16 +8591,15 @@ type receiveAckMessage struct {
 	receiveWindowByteCount   uint32
 	ackCompressTimeoutMicros uint32
 	receiverAckDelayMicros   uint32
-	// Set when the receiver removed items from its hold after acknowledging
-	// them. A pointer rather than a slice so this struct stays comparable and
-	// so the common case, which is every acknowledgement that evicts nothing,
-	// costs one word.
-	evictions *ackEvictionNotice
+	// Optional feedback shares the existing pointer so ordinary ACKs keep
+	// the same comparable, fixed-width handoff and allocate no extra owner.
+	details *ackFeedbackDetails
 }
 
-// The items a receiver removed from its hold after acknowledging them.
-type ackEvictionNotice struct {
-	sequenceNumbers []uint64
+type ackFeedbackDetails struct {
+	// The items a receiver removed from its hold after acknowledging them.
+	sequenceNumbers                []uint64
+	connectedRaceResetPredecessors *nativeConnectedRaceResetPredecessors
 }
 
 type receiveAckHandoffResult uint8
@@ -8656,17 +8655,19 @@ func receiveAckMessageFromProtocol(ack *protocol.Ack) (receiveAckMessage, error)
 		receiveAck.receiverAckDelayMicros = *ack.ReceiverAckDelayMicros
 		receiveAck.receiverAckDelaySet = true
 	}
-	if 0 < len(ack.EvictedSequenceNumbers) {
-		receiveAck.evictions = &ackEvictionNotice{
-			sequenceNumbers: ack.EvictedSequenceNumbers,
-		}
-	}
 	if 0 < len(ack.MissingContractId) {
 		receiveAck.missingContractId, err = IdFromBytes(ack.MissingContractId)
 		if err != nil {
 			return receiveAckMessage{}, err
 		}
 		receiveAck.contractMissing = true
+	}
+	var predecessors *nativeConnectedRaceResetPredecessors
+	if !receiveAck.selective && !receiveAck.contractMissing && !receiveAck.deliveredImmediately && !receiveAck.immediateSequenceNumberSet {
+		predecessors = nativeConnectedRaceResetPredecessorsFromWire(ack.ConnectedRaceReset, ack.ConnectedRaceResetPredecessors)
+	}
+	if len(ack.EvictedSequenceNumbers) != 0 || predecessors != nil {
+		receiveAck.details = &ackFeedbackDetails{sequenceNumbers: ack.EvictedSequenceNumbers, connectedRaceResetPredecessors: predecessors}
 	}
 	return receiveAck, nil
 }
@@ -8864,6 +8865,9 @@ func (self *SendSequence) coalesceReceivedAck(
 		compactContractRecoverySupported: ack.compactContractRecoverySupported,
 		receiverTiming:                   ack.receiverAckDelaySet,
 		connectedRaceReset:               ack.connectedRaceReset,
+	}
+	if ack.details != nil {
+		sequenceAck.connectedRaceResetPredecessors = ack.details.connectedRaceResetPredecessors
 	}
 	if ack.contractMissing {
 		sequenceAck.contractMissing = true
@@ -14638,14 +14642,23 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	// had its oldest unacknowledged item acknowledged. Collect those lanes
 	// and promote their new heads once the acknowledged prefix is gone.
 	promoteLanes := uint32(0)
-	// Resolve this optional result once before retiring its exact local reset.
-	// Ordinary cumulative progress pays no per-item receipt or lookup cost.
+	// Resolve each exact optional result before ordinary cumulative delivery
+	// retires any retained original. Unrelated progress pays no extra lookup.
 	if len(immediateBoundary) == 1 && immediateBoundary[0].connectedRaceReset != 0 {
 		receipt := immediateBoundary[0]
-		distance := uint64(receipt.connectedRaceReset >> 16)
-		if distance <= ackSequenceNumber {
-			if reset := self.resendQueue.GetBySequenceNumber(ackSequenceNumber - distance); reset != nil {
-				self.applyConnectedRaceReset(reset, receipt, ackSequenceNumber)
+		if receipt.allowsConnectedRaceReset() {
+			apply := func(outcome uint32) {
+				distance := uint64(outcome >> 16)
+				if distance <= ackSequenceNumber {
+					if reset := self.resendQueue.GetBySequenceNumber(ackSequenceNumber - distance); reset != nil {
+						receipt.connectedRaceReset = outcome
+						self.applyConnectedRaceReset(reset, receipt, ackSequenceNumber)
+					}
+				}
+			}
+			apply(receipt.connectedRaceReset)
+			for _, outcome := range receipt.connectedRaceResetPredecessors.values() {
+				apply(outcome)
 			}
 		}
 	}
@@ -17759,8 +17772,12 @@ func (self *ReceiveSequence) Run() {
 			}
 
 			connectedRaceReset := sendAck.connectedRaceReset
-			if sendAck.selective || sendAck.contractMissing || sendAck.deliveredImmediately || sendAck.immediateSequenceNumberSet {
+			var resetPredecessors []byte
+			if !sendAck.allowsConnectedRaceReset() {
 				connectedRaceReset = 0
+			} else if connectedRaceReset != 0 && sendAck.connectedRaceResetPredecessors != nil {
+				var resetBuffer [nativeConnectedRaceResetPredecessorBytes]byte
+				resetPredecessors = sendAck.connectedRaceResetPredecessors.appendWire(resetBuffer[:0])
 			}
 			var transferFrameBytes []byte
 			if 2 <= self.receiveBufferSettings.ProtocolVersion {
@@ -17789,11 +17806,16 @@ func (self *ReceiveSequence) Run() {
 					streamForwardingAcceptance: forwardingAcceptance,
 					connectedRaceReset:         connectedRaceReset,
 				}
+				saf.connectedRaceResetPredecessors = resetPredecessors
 				if sendAck.contractMissing {
 					saf.missingContractId = &sendAck.missingContractId
 				}
-				if saf.connectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, saf.size(), len(evictedSequenceNumbers)) {
-					saf.connectedRaceReset = 0
+				for saf.connectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, saf.size(), len(evictedSequenceNumbers)) {
+					if n := len(saf.connectedRaceResetPredecessors); n != 0 {
+						saf.connectedRaceResetPredecessors = saf.connectedRaceResetPredecessors[:n-4]
+					} else {
+						saf.connectedRaceReset = 0
+					}
 				}
 				transferFrameBytes = marshalSendAckTransferFrame(&saf)
 			} else {
@@ -17809,6 +17831,7 @@ func (self *ReceiveSequence) Run() {
 					StreamForwardingAcceptance: forwardingAcceptance,
 					ConnectedRaceReset:         connectedRaceReset,
 				}
+				ack.ConnectedRaceResetPredecessors = resetPredecessors
 				if sendAck.immediateSequenceNumberSet {
 					ordinal := sendAck.immediateSequenceNumber
 					ack.ImmediateSequenceNumber = &ordinal
@@ -17834,9 +17857,13 @@ func (self *ReceiveSequence) Run() {
 						MessageBytes: ackBytes,
 					},
 				}
-				if ack.ConnectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, proto.Size(transferFrame), len(evictedSequenceNumbers)) {
+				for ack.ConnectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, proto.Size(transferFrame), len(evictedSequenceNumbers)) {
 					MessagePoolReturn(ackBytes)
-					ack.ConnectedRaceReset = 0
+					if n := len(ack.ConnectedRaceResetPredecessors); n != 0 {
+						ack.ConnectedRaceResetPredecessors = ack.ConnectedRaceResetPredecessors[:n-4]
+					} else {
+						ack.ConnectedRaceReset = 0
+					}
 					ackBytes, _ = ProtoMarshal(ack)
 					transferFrame.Frame.MessageBytes = ackBytes
 				}
@@ -20180,20 +20207,21 @@ func (tag *sequenceTag) protocol() *protocol.Tag {
 type sequenceAck struct {
 	// Sender windows keep ACK arrival Unix nanos. Receiver windows keep the
 	// named Pack's client-relative monotonic ingress (elapsed nanos plus one).
-	receivedAtNanos            int64
-	sequenceNumber             uint64
-	messageId                  Id
-	selective                  bool
-	deliveredImmediately       bool
-	connectedRaceReset         uint32
-	immediateSequenceNumber    uint64
-	immediateSequenceNumberSet bool
-	tag                        sequenceTag
+	receivedAtNanos         int64
+	sequenceNumber          uint64
+	messageId               Id
+	immediateSequenceNumber uint64
+	tag                     sequenceTag
 	// transportType is the carrier that delivered the packet covered by this
 	// ACK. The receiver uses it only as reply affinity; it is not serialized.
 	transportType                    TransportType
-	contractMissing                  bool
 	missingContractId                Id
+	connectedRaceResetPredecessors   *nativeConnectedRaceResetPredecessors
+	connectedRaceReset               uint32
+	selective                        bool
+	deliveredImmediately             bool
+	immediateSequenceNumberSet       bool
+	contractMissing                  bool
 	compactContractRecoverySupported bool
 	// unwrapped is true when any pack covered by this ack arrived on
 	// the wire as plaintext. The ack writer mirrors that state — a
