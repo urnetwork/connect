@@ -100,3 +100,46 @@ func TestCongestionDecreaseClearsFlightEligibility(t *testing.T) {
 		t.Fatal("congestion reduction retained old growth eligibility")
 	}
 }
+
+// A peer restart (RFC 9260 section 5.2.4, action A) opens a new congestion
+// window. The limited flight was the previous association's, so its mark must
+// not let an application-limited flight of the new one grow the window. The
+// window is below the one a restart opens (a loss left it at one MTU), so
+// setCWND's own rule, which clears the mark on a decrease, doesn't apply.
+func TestPeerRestartClearsFlightEligibility(t *testing.T) {
+	a := newCwndLimitedGrowthAssociation(t)
+	a.setState(established)
+	a.setCWND(a.MTU())
+	a.cwndLimitedFlight, a.cwndLimitedUntilTSN = true, 300
+
+	a.lock.Lock()
+	err := a.restartAssociation(
+		restartCookie{LocalTag: 7, LocalTSN: 200},
+		&chunkInitCommon{
+			initiateTag:                    9,
+			advertisedReceiverWindowCredit: 1_000_000,
+			numOutboundStreams:             8,
+			numInboundStreams:              8,
+			initialTSN:                     500,
+		},
+		[]byte("cookie"),
+	)
+	a.lock.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := a.CWND()
+	if opened <= a.MTU() {
+		t.Fatalf("restart opened a window of %d, not above the %d before it", opened, a.MTU())
+	}
+	if a.cwndLimitedFlight {
+		t.Fatal("restart retained the previous association's limited flight")
+	}
+
+	// the new association's first, application-limited flight is acknowledged
+	a.cumulativeTSNAckPoint = 200
+	a.onCumulativeTSNAckPointAdvanced(1000)
+	if a.CWND() != opened {
+		t.Fatal("the previous association's limited flight grew the new window")
+	}
+}
