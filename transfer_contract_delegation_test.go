@@ -897,9 +897,18 @@ func TestParseByJwtUnverifiedExpireTime(t *testing.T) {
 		t.Errorf("parsed %+v, want expiry %s", byJwt, expireTime)
 	}
 
+	// golang-jwt v5.4.0 reads a zero exp as 1970, long expired; v5.3.1 read it as
+	// absent
+	byJwt, err = ParseByJwtUnverified(signed(gojwt.MapClaims{"client_id": clientId.String(), "exp": 0}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !byJwt.ExpireTime.Equal(time.Unix(0, 0)) || byJwt.ClientId != clientId {
+		t.Errorf("zero: parsed %+v, want expiry %s", byJwt, time.Unix(0, 0))
+	}
+
 	for name, claims := range map[string]gojwt.MapClaims{
 		"absent":    {"client_id": clientId.String()},
-		"zero":      {"client_id": clientId.String(), "exp": 0},
 		"malformed": {"client_id": clientId.String(), "exp": "tomorrow"},
 	} {
 		byJwt, err := ParseByJwtUnverified(signed(claims))
