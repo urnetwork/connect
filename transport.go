@@ -3951,11 +3951,13 @@ func (self *PlatformTransport) runH3(
 					extraByteCount = self.h3BudgetByteCount()
 				}
 				nestedByteCount := self.h3NestedBudget.Stats().TotalByteCount
-				attempt, err = raceH3DialWithMemoryProgressive(attemptCtx, candidates, source, budget, extraByteCount, nestedByteCount, self.h3DialRaceSchedule(ptMode), func(dialCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
+				schedule := self.h3DialRaceSchedule(ptMode, quicConfig.HandshakeIdleTimeout)
+				attempt, err = raceH3DialWithMemoryProgressive(attemptCtx, candidates, source, budget, extraByteCount, nestedByteCount, schedule, func(dialCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
 					return self.dialH3(dialCtx, ptMode, serverName, udpAddr, wrapPacketConn, tlsConfig, quicConfig, slowMultiple, true)
 				})
 			} else {
-				attempt, err = raceH3DialProgressive(attemptCtx, candidates, source, self.h3DialRaceSchedule(ptMode), func(dialCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
+				schedule := self.h3DialRaceSchedule(ptMode, quicConfig.HandshakeIdleTimeout)
+				attempt, err = raceH3DialProgressive(attemptCtx, candidates, source, schedule, func(dialCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
 					return self.dialH3(dialCtx, ptMode, serverName, udpAddr, wrapPacketConn, tlsConfig, quicConfig, slowMultiple, true)
 				})
 			}

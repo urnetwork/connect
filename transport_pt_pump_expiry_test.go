@@ -122,6 +122,11 @@ func TestPacketTranslationPumpExpiryRunsOnTimeWithoutRequests(t *testing.T) {
 			}
 			return time.Since(queueOldest)
 		}
+		queuedCount := func() int {
+			queue.stateLock.Lock()
+			defer queue.stateLock.Unlock()
+			return len(queue.orderedItems)
+		}
 
 		// three requests, a second apart
 		start := time.Now()
@@ -129,20 +134,20 @@ func TestPacketTranslationPumpExpiryRunsOnTimeWithoutRequests(t *testing.T) {
 			server.request(t)
 			time.Sleep(time.Second)
 		}
-		if queued := len(queue.orderedItems); queued != 3 {
+		if queued := queuedCount(); queued != 3 {
 			t.Fatalf("queued %d items, want 3", queued)
 		}
 
 		// the third request left 3 s ago, the first expires 2 s from now
 		time.Sleep(2*time.Second - time.Nanosecond)
 		synctest.Wait()
-		if queued := len(queue.orderedItems); queued != 3 {
+		if queued := queuedCount(); queued != 3 {
 			t.Fatalf("an item expired before its timeout, %d left at %s", queued, time.Since(start))
 		}
 		for i := range 3 {
 			time.Sleep(time.Nanosecond)
 			synctest.Wait()
-			if queued := len(queue.orderedItems); queued != 2-i {
+			if queued := queuedCount(); queued != 2-i {
 				t.Fatalf("%d items left after the %d-th expiry at %s, want %d", queued, i+1, time.Since(start), 2-i)
 			}
 			if age := oldest(); age != -1 && stateTimeout <= age {
@@ -159,7 +164,7 @@ func TestPacketTranslationPumpExpiryRunsOnTimeWithoutRequests(t *testing.T) {
 		server.request(t)
 		time.Sleep(stateTimeout + time.Second)
 		synctest.Wait()
-		if queued := len(queue.orderedItems); queued != 0 {
+		if queued := queuedCount(); queued != 0 {
 			t.Fatalf("%d items outlived the timeout after a quiet spell", queued)
 		}
 	})

@@ -186,10 +186,11 @@ func (self *ClientStrategy) dialAltQuic(
 			stagger:      self.settings.AltWhodisRaceStagger,
 			whodis:       true,
 			stallTimeout: self.settings.AltWhodisRaceStallTimeout,
+			retryTimeout: quicConfig.HandshakeIdleTimeout,
 		}
 	}
 	var attempt *h3DialAttempt
-	if len(candidates) == 1 && source == nil {
+	if len(candidates) == 1 && source == nil && !whodis {
 		attempt, err = dial(ctx, candidates[0])
 	} else {
 		attempt, err = raceAltQuicDialProgressive(ctx, candidates, source, policy, schedule, func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {

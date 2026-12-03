@@ -2270,14 +2270,16 @@ func (self *PlatformTransport) resolveDnsCarrierAddrs(
 	return udpAddrsOnPorts(hostAddrs, dnsPorts), nil
 }
 
-// How one H3 dial of the mode races its candidates: a dns carrier's is a
-// whodis race (quic_dial_race.go).
-func (self *PlatformTransport) h3DialRaceSchedule(ptMode TransportMode) quicDialRaceSchedule {
-	if ptMode == TransportModeH3Dns || ptMode == TransportModeH3DnsPump {
+// How one H3 dial of the mode races its candidates, each of which is bounded
+// by the handshake timeout: a dns carrier's is a whodis race
+// (quic_dial_race.go).
+func (self *PlatformTransport) h3DialRaceSchedule(ptMode TransportMode, handshakeTimeout time.Duration) quicDialRaceSchedule {
+	if isDnsTransportMode(ptMode) {
 		return quicDialRaceSchedule{
 			stagger:      self.settings.H3DnsRaceStagger,
 			whodis:       true,
 			stallTimeout: self.settings.H3DnsRaceStallTimeout,
+			retryTimeout: handshakeTimeout,
 		}
 	}
 	return quicDialRaceSchedule{stagger: self.settings.H3RaceStagger}

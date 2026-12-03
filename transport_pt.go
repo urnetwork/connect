@@ -173,9 +173,11 @@ type packetTranslation struct {
 	forward chan *packet
 
 	// what the server modes logged of a datagram they dropped and of a read
-	// they retried, at most a line an interval
-	writeDropLog *logThrottle
-	readRetryLog *logThrottle
+	// they retried, and what any mode did of a fragment it dropped, at most a
+	// line an interval
+	writeDropLog   *logThrottle
+	readRetryLog   *logThrottle
+	combineDropLog *logThrottle
 	// the first failure that ended a server mode (EndError)
 	endError atomic.Pointer[error]
 
@@ -261,6 +263,7 @@ func NewPacketTranslationWithPrefix(
 		forward:              make(chan *packet, settings.SequenceBufferSize),
 		writeDropLog:         newLogThrottle(packetTranslationErrorLogInterval),
 		readRetryLog:         newLogThrottle(packetTranslationErrorLogInterval),
+		combineDropLog:       newLogThrottle(packetTranslationErrorLogInterval),
 		readDeadlineMonitor:  NewMonitor(),
 		writeDeadlineMonitor: NewMonitor(),
 	}
@@ -835,18 +838,16 @@ func (self *packetTranslation) decodeDns() {
 
 				out, limit, err := dnsCombineQueue.Combine(r.addr, r.header, r.data)
 				resetExpiry()
-				if err != nil {
-					// drop the packet
+				if err != nil || limit {
+					// drop the fragment, which is anyone's to send, so one line an
+					// interval says as much as one a fragment
 					MessagePoolReturn(r.data)
-					self.log.Errorf("[pt]combine err = %s\n", err)
-					continue
-				}
-
-				if limit {
-					// drop the packet
-					MessagePoolReturn(r.data)
-					// fmt.Printf("PACKET READ ONE DROP LIMIT\n")
-					self.log.Errorf("[pt]combine limit\n")
+					if allowed, suppressed := self.combineDropLog.Allow(time.Now()); allowed {
+						if err == nil {
+							err = errors.New("over a limit")
+						}
+						self.log.Errorf("[pt]dropped a fragment, %d more since the last line: %s\n", suppressed, err)
+					}
 					continue
 				}
 
@@ -924,16 +925,17 @@ func (self *packetTranslation) decodeDns() {
 			}
 			retries := packetTranslationReadRetries(err)
 			err = socketErrorWithoutAddress(err)
-			if self.dnsClient {
-				self.log.Infof("[pt]read err = %s\n", err)
-				return
-			}
 			if errors.Is(err, packetTranslationReadTooLong) {
-				// a lost datagram, with nothing to wait out
+				// a lost datagram, with nothing to wait out. A client's socket takes
+				// one from anyone who knows its port, as a server's does
 				if allowed, suppressed := self.readRetryLog.Allow(time.Now()); allowed {
 					self.log.Errorf("[pt]dropped a datagram too long to read, %d more since the last line\n", suppressed)
 				}
 				continue
+			}
+			if self.dnsClient {
+				self.log.Infof("[pt]read err = %s\n", err)
+				return
 			}
 			if !retries {
 				self.log.Errorf("[pt]read err = %s\n", err)
