@@ -6230,9 +6230,9 @@ h1 or H3 works.
 - **The retries of the carriers the network drops latched the degraded backend**
   (`noteDialFailure`), and with it every contract request. A dial that fails
   beside a live connection of its strategy does not count.
-- **Bounds.** With tcp blackholed an Auto transport connects when h1's first dial
-  fails, 15 s; with tcp reset, about 4 s. Whodis stays the api's last resort,
-  3 s after the others.
+- **Bounds.** An Auto transport connects when h1's first dial fails, 15 s whether
+  the network drops tcp or resets it. Whodis stays the api's last resort, 3 s
+  after the others.
 - **Tests.** `transport_dns_only_network_test.go` runs the production transport
   and api against an in-memory front on a synctest clock: the dns only network,
   direct H3 and h1 coming back, h1 and direct H3 ending, and the networks where
