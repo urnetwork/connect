@@ -20,7 +20,7 @@
 // AS32934 (an ISP-hosted cache) and the RPKI-to-IRR conversions are left out.
 //
 // Generated input provenance v1:
-//   - name=radb server=whois.radb.net:43 query="-i origin AS32934" accepted_v4=447 accepted_v6=665 accepted_sha256=4ec6da977d07de4605c2192595247a618fe3d87dba7301947f6292910823c69b prefixes_v4=22 prefixes_v6=5 disposition=accepted_allow
+//   - name=radb server=whois.radb.net:43 query="-i origin AS32934" accepted_v4=449 accepted_v6=667 accepted_sha256=7fa4e940ffc34341b9d5fea8ef601cbea13130e331cdff2f08d19c9728ffe3f6 prefixes_v4=22 prefixes_v6=5 disposition=accepted_allow
 
 package connect
 
@@ -36,7 +36,7 @@ var metaNetworkPrefixes = [...]netip.Prefix{
 	netip.MustParsePrefix("31.13.64.0/18"),
 	netip.MustParsePrefix("45.64.40.0/22"),
 	netip.MustParsePrefix("57.141.0.0/19"),
-	netip.MustParsePrefix("57.141.32.0/23"),
+	netip.MustParsePrefix("57.141.32.0/22"),
 	netip.MustParsePrefix("57.144.0.0/14"),
 	netip.MustParsePrefix("66.220.144.0/20"),
 	netip.MustParsePrefix("69.63.176.0/20"),
