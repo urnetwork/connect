@@ -53,12 +53,16 @@ info:
     In a team network, a member's credential (a JWT naming a `member_id`, an
     API key its creator made as a member, or a member's admin token) reaches a
     route that administers the network or the account only where the member's
-    role holds the route's permission, cut by the credential's own scopes; no
-    role reaches the network's own account (its sign-ins, seedphrases and auth
-    codes). Every other such call answers 403 with the plain text "Your role in
-    this network does not permit this route." (see `RolePermissionRefused`)
-    before doing anything, never a 401. A personal network's owner reaches
-    every such route, within an API key's scopes.
+    role holds the route's permission, cut by the credential's own scopes;
+    every role reaches the person's own account (its sign-ins, email, seed
+    phrases and auth codes), which those routes change for the caller's own
+    user, never the team's. Every other such call answers 403 with the plain
+    text "Your role in this network does not permit this route." (see
+    `RolePermissionRefused`) before doing anything, never a 401. A personal
+    network's owner reaches every such route, within an API key's scopes. A
+    credential minted before its network converted into a team names no
+    member and is taken as the team's first Owner's membership, its role asked
+    the same way.
 
     This api process also serves the sim-latency competition under
     `/competition`. Those routes are a separate, fail-closed security domain
@@ -29988,8 +29992,8 @@ components:
       properties:
         code:
           description: |
-            `owner_only`: only the network's own sign-in can change its email
-            (not an API key).
+            `owner_only`: only the network's own sign-in, or in a team a
+            member's own sign-in, can change its email (not an API key).
             `no_email`: the account has no email sign-in; add one instead.
             `email_unverified`: the current email sign-in is not verified yet.
             `invalid_email`: `new_email` is not an email address.
