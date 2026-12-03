@@ -1293,6 +1293,12 @@ type PlatformTransport struct {
 	// h1's last dial on this network failed, which lets a dns carrier take the
 	// h3 gate from a blackholed dial (platform_h3_gate.go)
 	h1DialFailed atomic.Bool
+	// when an h1 connection whose peer was heard to the end was last lost, zero
+	// before the first and after a network change, and when h1 last began to
+	// dial, for the dns carriers' hold while h1 dials again (holdAfterH1Loss).
+	// Guarded by stateLock.
+	h1LossTime time.Time
+	h1DialTime time.Time
 	// Set when the target is an h3 mode with a budget and
 	// H3BudgetFallbackTimeout is not negative: the h1 the transport carries
 	// its client on while the budget cannot admit its h3 claim. Immutable.
@@ -1479,6 +1485,8 @@ func (self *PlatformTransport) Kick() {
 	// before the notify, so the hold watcher's refresh reads the new path's
 	// evidence
 	self.routeHold.reset()
+	// h1 dials the new path at once, and holdAfterKick holds the lower modes
+	self.clearH1Loss()
 	// generation before notify: a runner that fetched the notify channel
 	// first sees it close, and one that fetches it later sees the generation
 	self.lastKickNanos.Store(time.Now().UnixNano())
@@ -1577,6 +1585,100 @@ func (self *PlatformTransport) holdAfterKick(ctx context.Context, mode Transport
 		case <-time.After(remaining):
 		}
 	}
+}
+
+// holdAfterH1Loss parks a dns carrier that was standing down while h1 dials
+// again a connection it lost on a path that works, as when a server restarts or
+// drains. The carrier waits for its ModeInitialDelay from h1's dial, exactly as
+// at startup, where h1 first waits out its re-dial spread (ReconnectJitter),
+// and no longer than until h1 fails on this network. Direct H3 takes over at
+// once, so only a transport that H3 cannot carry waits. Without the hold the
+// dns carriers, which connect in about a second, beat the spread whenever the
+// front refused direct H3, and then kept half of the client's messages beside
+// an h1 that worked (2026-12-03).
+//
+// Returns false when ctx ends, and true when the hold is over, a better mode
+// became active (the caller re-checks stand down) or the network changed (the
+// caller holds for the kick).
+func (self *PlatformTransport) holdAfterH1Loss(ctx context.Context, mode TransportMode) bool {
+	if self.targetMode != TransportModeAuto || !isDnsTransportMode(mode) {
+		return true
+	}
+	delay := self.modeInitialDelay(mode)
+	if delay <= 0 {
+		return true
+	}
+	for {
+		// the gate announces h1's dial and its outcome, and the kick monitor a
+		// network change
+		gateNotify := self.h3Gate.changeNotify()
+		kickNotify := self.kickMonitor.NotifyChannel()
+		h1LossTime, h1DialTime := self.h1LossAndDialTimes()
+		if h1LossTime.IsZero() || self.h1Failed() {
+			return true
+		}
+		remaining := delay
+		if h1DialTime.Before(h1LossTime) {
+			// not yet, and at most the spread after the loss
+			remaining += max(0, self.settings.ReconnectJitter) - time.Since(h1LossTime)
+		} else {
+			remaining -= time.Since(h1DialTime)
+		}
+		if remaining <= 0 {
+			return true
+		}
+		standDown, notify := self.standDown(mode)
+		if standDown {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-notify:
+		case <-gateNotify:
+		case <-kickNotify:
+		case <-time.After(remaining):
+		}
+	}
+}
+
+// Notes the loss of an h1 connection whose peer had been silent for silence.
+// One whose peer was heard until about its end died with the peer, and its path
+// works, unless a hold or a network change closed it, which the caller knows.
+// One whose path went silent is no such loss: an h1 that a filter freezes
+// connects again as readily, so it is no reason for a dns carrier to wait. Call
+// it before the election hears of the loss, which wakes the lower modes.
+func (self *PlatformTransport) noteH1Loss(silence time.Duration) {
+	// a write that a frozen path blocks fails after this long
+	if self.settings.WriteTimeout <= silence {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.h1LossTime = time.Now()
+}
+
+// Forgets a lost h1 connection, for a network change.
+func (self *PlatformTransport) clearH1Loss() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.h1LossTime = time.Time{}
+}
+
+// Notes that h1 begins to dial.
+func (self *PlatformTransport) noteH1Dial() {
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.h1DialTime = time.Now()
+	}()
+	self.h3Gate.notifyChanged()
+}
+
+func (self *PlatformTransport) h1LossAndDialTimes() (h1LossTime time.Time, h1DialTime time.Time) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.h1LossTime, self.h1DialTime
 }
 
 // IsConnected reports whether the transport has a connection with routes
@@ -2583,20 +2685,22 @@ func (self *PlatformTransport) h3StreamDeadlineInstalledForTest(write bool, dead
 // runInactiveDrain bounds a carrier only after a strictly better mode has
 // superseded it. Control frames and keepalives never reset the quiet interval;
 // callers increment the counters only for routed payload. Even continuous
-// payload cannot retain the fallback beyond the absolute deadline.
+// payload cannot retain the fallback beyond the absolute deadline. Every
+// carrier has the same bounds: the slow multiple of the dns carriers is for
+// what their own path takes, where a superseded carrier is as slow for the
+// messages it goes on taking, which are as many as its successor's.
 func (self *PlatformTransport) runInactiveDrain(
 	ctx context.Context,
 	mode TransportMode,
-	slowMultiple int,
 	readCounter *atomic.Uint64,
 	writeCounter *atomic.Uint64,
 	cancel context.CancelFunc,
 ) {
-	quietTimeout := time.Duration(slowMultiple) * self.settings.InactiveDrainTimeout
+	quietTimeout := self.settings.InactiveDrainTimeout
 	if quietTimeout <= 0 {
 		quietTimeout = time.Millisecond
 	}
-	maxTimeout := time.Duration(slowMultiple) * self.settings.InactiveDrainMaxTimeout
+	maxTimeout := self.settings.InactiveDrainMaxTimeout
 	if maxTimeout <= 0 {
 		maxTimeout = 2 * quietTimeout
 	}
@@ -2946,6 +3050,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		if prepared != nil {
 			dialCtx = context.WithValue(dialCtx, replacementH1SocketKey{}, prepared)
 		}
+		self.noteH1Dial()
 		var ws H1MessageConn
 		var err error
 		if self.log.V(2).Enabled() {
@@ -3072,8 +3177,17 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		c := func() {
 			defer ws.Close()
 
+			// when the reader last went to read, from the connection's start, on
+			// the clock that a sleep of the device stops
+			startTime := time.Now()
+			var readStartNanos atomic.Int64
 			self.setModeAvailable(TransportModeH1, true)
-			defer self.setModeAvailable(TransportModeH1, false)
+			defer func() {
+				if !closedByHold.Load() && !self.kicked(kickGeneration) {
+					self.noteH1Loss(time.Since(startTime) - time.Duration(readStartNanos.Load()))
+				}
+				self.setModeAvailable(TransportModeH1, false)
+			}()
 
 			handleCtx, handleCancel := context.WithCancel(ctx)
 			defer handleCancel()
@@ -3278,7 +3392,6 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				self.runInactiveDrain(
 					handleCtx,
 					TransportModeH1,
-					1,
 					&readCounter,
 					&writeCounter,
 					handleCancel,
@@ -3611,7 +3724,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					if !handoffStartTime.IsZero() {
 						delayH1.noteHandoff(time.Since(handoffStartTime))
 					}
-					if err := ws.SetReadDeadline(time.Now().Add(self.settings.ReadTimeout)); err != nil {
+					readStartTime := time.Now()
+					readStartNanos.Store(int64(readStartTime.Sub(startTime)))
+					if err := ws.SetReadDeadline(readStartTime.Add(self.settings.ReadTimeout)); err != nil {
 						h1Progress.event("h1_read_deadline_error", nil, false, err)
 						return
 					}
@@ -3826,8 +3941,9 @@ func (self *PlatformTransport) runH3(
 			return
 		}
 		if !hadConnection {
-			// see the h1 loop: only a mode that was standing down holds
-			if !self.holdAfterKick(ctx, ptMode) {
+			// see the h1 loop: only a mode that was standing down holds. A kick
+			// ends the hold of an h1 loss, and has its own
+			if !self.holdAfterH1Loss(ctx, ptMode) || !self.holdAfterKick(ctx, ptMode) {
 				return
 			}
 			if standDown, _ := self.standDown(ptMode); standDown {
@@ -4587,7 +4703,6 @@ func (self *PlatformTransport) runH3(
 				self.runInactiveDrain(
 					handleCtx,
 					ptMode,
-					slowMultiple,
 					&readCounter,
 					&writeCounter,
 					handleCancel,

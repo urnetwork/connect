@@ -36,7 +36,9 @@ import (
 //     lower family waiting, once h1 has failed on this network, so a
 //     blackholed direct H3 cannot hold the gate from the dns carriers for its
 //     handshake bound (30 s). Until h1 has failed the lower family waits, so a
-//     transport whose h1 is reconnecting dials no dns carrier meanwhile.
+//     transport whose h1 is reconnecting dials no dns carrier meanwhile. Nor
+//     does it once direct H3 has failed: the dns carriers come to the gate only
+//     after PlatformTransport.holdAfterH1Loss.
 //
 // A lease carries a receive clock in its context, which its dial's packet
 // conns and QUIC trace report to (quic_dial_race.go). A dial without a clock
@@ -107,6 +109,17 @@ func (self *platformH3Gate) notifyChanged() {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	self.notifyChangedLocked()
+}
+
+// Closes at the next change of the gate, or of what its waiters read with it.
+// Nil-safe, for a transport without a gate, which changes never.
+func (self *platformH3Gate) changeNotify() <-chan struct{} {
+	if self == nil {
+		return nil
+	}
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.notify
 }
 
 func (self *platformH3Gate) bestWaitingModeLocked() TransportMode {

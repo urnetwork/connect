@@ -516,6 +516,9 @@ func (self *carrierTestFront) release() {
 // A test front's h1: connect's websocket, which authenticates by its headers,
 // on in-memory pipes.
 type carrierTestH1Front struct {
+	// its connections write nothing, as ones a filter froze
+	silent bool
+
 	workers sync.WaitGroup
 
 	stateLock sync.Mutex
@@ -560,6 +563,9 @@ func (self *carrierTestH1Front) serve(conn net.Conn) {
 			case <-readDone:
 				return
 			case <-time.After(testingDefaultPlatformTransportSettings().PingTimeout):
+			}
+			if self.silent {
+				continue
 			}
 			if err := ws.WriteMessage(websocket.BinaryMessage, []byte{}); err != nil {
 				return
