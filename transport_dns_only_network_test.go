@@ -183,7 +183,7 @@ func TestPlatformTransportTakesTheDnsCarrierWhenH1Ends(t *testing.T) {
 		}
 
 		network.setTcpFront(nil)
-		h1Front.close()
+		h1Front.drop()
 		transport.watch(120 * time.Second)
 		// the two dns carriers start together, and a pump that got the gate
 		// first makes way for h3dns once that has connected beside it
@@ -197,6 +197,7 @@ func TestPlatformTransportTakesTheDnsCarrierWhenH1Ends(t *testing.T) {
 		}
 		transport.close(t)
 		carrierTestCancelAndWait(cancel)
+		h1Front.close()
 		whodisFront.close()
 	})
 }
@@ -321,7 +322,7 @@ func TestPlatformTransportLeavesNoDnsCarrierBesideAReconnectedH1(t *testing.T) {
 		settings := newCarrierTestTransportSettings(network, roots)
 		transport := newCarrierTestTransport(ctx, strategy, settings, TransportModeAuto)
 		transport.watch(60 * time.Second)
-		h1Front.close()
+		h1Front.drop()
 		transport.watch(300 * time.Second)
 		if mode, _ := transport.transport.activeMode(); mode != TransportModeH1 || 2 < len(transport.connectedTimes) {
 			t.Errorf("the active mode is %s, connected at %v and lost at %v", mode, transport.connectedTimes, transport.disconnectedTimes)

@@ -470,8 +470,8 @@ func (self *carrierTestH1Front) connectCount() int {
 	return len(self.conns)
 }
 
-// Ends every connection, as a front that goes away does, and joins them.
-func (self *carrierTestH1Front) close() {
+// Ends every connection, as a front that drains does, and takes the next.
+func (self *carrierTestH1Front) drop() {
 	conns := func() []*websocket.Conn {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -480,6 +480,11 @@ func (self *carrierTestH1Front) close() {
 	for _, conn := range conns {
 		conn.Close()
 	}
+}
+
+// Ends every connection and joins them, once nothing dials it.
+func (self *carrierTestH1Front) close() {
+	self.drop()
 	self.workers.Wait()
 }
 
