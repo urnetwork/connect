@@ -719,6 +719,17 @@ type PlatformTransportSettings struct {
 	// the family once an hour and finds a route that came back within the
 	// hour. At or below PinnedNoRouteHoldTimeout the hold does not grow.
 	PinnedNoRouteHoldMaxTimeout time.Duration
+	// How long after a network change kick a dial that met no route starts no
+	// no-route hold: the route of a path that has just come up is often not in
+	// place for a moment, and the hold it started then outlasted it, five
+	// minutes of a family whose route was back within seconds (a phone's
+	// network change after a 20 s outage, 2026-11-28). A dial refused in the
+	// window keeps the pinned backoff, so the family is tried again within
+	// seconds; after it a refusal holds as before. Thirty seconds: a route a
+	// phone's radio brings back is in place well within it, while a host with
+	// no route of the family pays a few more refused dials per network change.
+	// Non-positive holds from the first refusal.
+	PinnedNoRouteHoldGraceTimeout time.Duration
 	// ReconnectMaxTimeout caps a family-agnostic transport's exponential
 	// backoff after consecutive failed dials (see dialRetryAfter).
 	// Non-positive resolves to one minute.
@@ -995,7 +1006,9 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		// instead of a dial of every mode every few minutes
 		PinnedNoRouteHoldTimeout:    5 * time.Minute,
 		PinnedNoRouteHoldMaxTimeout: 1 * time.Hour,
-		ReconnectMaxTimeout:         60 * time.Second,
+		// a refusal in the first seconds of a new path holds nothing
+		PinnedNoRouteHoldGraceTimeout: 30 * time.Second,
+		ReconnectMaxTimeout:           60 * time.Second,
 		// A fleet-wide re-dial spreads over 5 s instead of 250 ms. A window
 		// whose k exits lost their connections together has its first one back
 		// after 5/(k+1) s on average, well inside the window's 20 s exit

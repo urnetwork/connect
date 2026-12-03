@@ -3600,8 +3600,10 @@ func (self *clientDialer) newHttpClientWithLock(
 	// control-dial evidence: while an egress interface is forced (the
 	// windows service/app providing a tunnel), each api dial logs its
 	// local bind address so tester logs prove the escape path. See
-	// egress_dial.go; a no-op everywhere else.
-	dialTlsContext = wrapControlDial("api", self.settings.ConnectSettings.Log, true, dialTlsContext)
+	// egress_dial.go; a no-op everywhere else. A dial this host aborted, as a
+	// phone's vpn establishing does, is dialed again (control_dial_abort.go).
+	dialTlsContext = redialAbortedControlDial("api", &self.settings.ConnectSettings,
+		wrapControlDial("api", self.settings.ConnectSettings.Log, true, dialTlsContext))
 	transport := &http.Transport{
 		DialTLSContext:        httpPool.dialContext(dialTlsContext, true),
 		IdleConnTimeout:       self.settings.ConnectSettings.IdleConnTimeout,
@@ -3676,8 +3678,10 @@ func (self *clientDialer) WsDialer(settings *ClientStrategySettings) *websocket.
 		var netDialTlsContext DialTlsContextFunction
 		if self.dialTlsContext != nil {
 			// control-dial evidence for the platform transport dials, same as
-			// HttpClient's api tag. See egress_dial.go.
-			dialTlsContext := wrapControlDial("platform", settings.ConnectSettings.Log, true, self.dialTlsContext)
+			// HttpClient's api tag. See egress_dial.go. A dial this host
+			// aborted is dialed again (control_dial_abort.go).
+			dialTlsContext := redialAbortedControlDial("platform", &settings.ConnectSettings,
+				wrapControlDial("platform", settings.ConnectSettings.Log, true, self.dialTlsContext))
 			netDialTlsContext = func(
 				ctx context.Context,
 				network string,
@@ -3711,9 +3715,9 @@ func (self *clientDialer) WsDialer(settings *ClientStrategySettings) *websocket.
 		// what an extender dialer exists to avoid.
 		plainDialContext := settings.ConnectSettings.DialContext
 		if self.dialContext != nil {
-			plainDialContext = wrapControlDial(
+			plainDialContext = redialAbortedControlDial("platform", &settings.ConnectSettings, wrapControlDial(
 				"platform", settings.ConnectSettings.Log, true, self.dialContext,
-			)
+			))
 		}
 		self.websocketDialer.NetDialContext = func(
 			ctx context.Context,
@@ -4297,7 +4301,7 @@ func HttpGetWithRawFunction[R any](
 // the same dial and HTTP/2 progress bounds as other API clients.
 func newHttpPostStreamTransport(settings *ConnectSettings) *http.Transport {
 	return &http.Transport{
-		DialContext:         wrapControlDial("api", settings.Log, true, settings.DialContext),
+		DialContext:         redialAbortedControlDial("api", settings, wrapControlDial("api", settings.Log, true, settings.DialContext)),
 		TLSClientConfig:     settings.TlsConfig,
 		TLSHandshakeTimeout: settings.TlsTimeout,
 		ForceAttemptHTTP2:   true,

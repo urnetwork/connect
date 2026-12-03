@@ -102,6 +102,9 @@ func DefaultConnectSettings() *ConnectSettings {
 		ControlFamilyFirstHandshakeTimeout: 8 * time.Second,
 		ControlFamilyRetryReserve:          5 * time.Second,
 
+		AbortedDialRedialCount:   1,
+		AbortedDialRedialTimeout: 2 * time.Second,
+
 		QuicVersionPolicy: QuicVersionPolicyPreferV2,
 
 		ExtenderDnsRaceStagger:      1 * time.Second,
@@ -181,6 +184,20 @@ type ConnectSettings struct {
 	//
 	// <= 0 disables the bound.
 	ControlFamilyRetryReserve time.Duration
+
+	// How many times a control dial, the tls dial of an api request or of a
+	// platform transport, that this host aborted ("software caused connection
+	// abort", ECONNABORTED) is dialed again (control_dial_abort.go). A phone
+	// aborts the app's sockets as its vpn is established or torn down; the
+	// abort says nothing about the destination, and the dial used to fail its
+	// request outright. One: a second abort in a row is the dial's answer.
+	// Non-positive dials nothing again.
+	AbortedDialRedialCount int
+	// How long a control dial this host aborted waits before it is dialed
+	// again, so the redial goes out once the vpn is up, over the routing it
+	// left. Two seconds: in the field each abort came within two seconds of
+	// the vpn's establish. Non-positive dials again at once.
+	AbortedDialRedialTimeout time.Duration
 
 	// The QUIC versions the extender udp and dns carriers and the alt api
 	// dialers offer (A13, net_quic_version.go). The zero value and an unknown
