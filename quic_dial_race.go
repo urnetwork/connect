@@ -32,8 +32,8 @@ import (
 // the bound that keeps a blackholed 53 or v6 from holding the only claim to
 // the request deadline, while a healthy handshake, which hears alt within a
 // round trip of its ClientHello and then every few paced responses, keeps its
-// whole budget. The platform's h3 gate holds a dns carrier's dial to the same
-// rule against a better mode waiting for the gate (platform_h3_gate.go).
+// whole budget. The platform's h3 gate holds a dial to the same rule against
+// the other modes waiting for the gate (platform_h3_gate.go).
 //
 // The races run on one goroutine each; only the receive clock is read across
 // goroutines.
@@ -60,27 +60,63 @@ var errQuicDialStalled = errors.New("quic dial attempt heard nothing from its pe
 
 // When one dial attempt's socket last delivered a packet from its peer, from
 // the clock's start until the first. A race attempt's clock starts at its
-// launch, and a platform dial's at its gate lease (platform_h3_gate.go),
-// which is also the parent of the clocks of the attempts its race launches.
-// Safe for concurrent use: the socket's reader stores, and the race or the
-// gate loads.
+// launch. A platform dial's, which its gate lease carries
+// (platform_h3_gate.go), starts with the dial's first launch, so the name
+// lookup before it is no silence, and again with each candidate the dial
+// launches after, so the dial is silent only once its last candidate is; it
+// is also the parent of the clocks of the attempts its race launches. Safe
+// for concurrent use: the socket's reader stores, the dial launches, and the
+// race or the gate loads.
 type quicDialReceiveClock struct {
 	startTime time.Time
-	// the last delivery, as the time since startTime
+	// the last delivery or launch, as the time since startTime
 	lastReceiveOffset atomic.Int64
-	// moved by every delivery this clock records; nil for none
+	// a candidate was launched: the clock runs
+	launched atomic.Bool
+	// a packet was delivered
+	heard atomic.Bool
+	// moved by every delivery this clock records, and by its launch; nil for
+	// none
 	parent *quicDialReceiveClock
+	// tells the owner of a lease's clock that it runs; nil for none
+	onLaunch func()
 }
 
+// The clock of one race attempt, running from now.
 func newQuicDialReceiveClock(parent *quicDialReceiveClock) *quicDialReceiveClock {
-	return &quicDialReceiveClock{startTime: time.Now(), parent: parent}
+	clock := &quicDialReceiveClock{startTime: time.Now(), parent: parent}
+	clock.launched.Store(true)
+	parent.launch()
+	return clock
 }
 
-func (self *quicDialReceiveClock) received() {
-	self.lastReceiveOffset.Store(int64(time.Since(self.startTime)))
-	if self.parent != nil {
-		self.parent.received()
+// The clock of one gate lease, which runs from its dial's first launch.
+// onLaunch runs on the launching goroutine and may take the owner's lock.
+func newQuicDialLeaseClock(onLaunch func()) *quicDialReceiveClock {
+	return &quicDialReceiveClock{startTime: time.Now(), onLaunch: onLaunch}
+}
+
+// The dial sent its first packets to one more candidate. Nil-safe, as a dial
+// outside a race or a lease carries no clock.
+func (self *quicDialReceiveClock) launch() {
+	if self == nil {
+		return
 	}
+	self.lastReceiveOffset.Store(int64(time.Since(self.startTime)))
+	if !self.launched.Swap(true) && self.onLaunch != nil {
+		self.onLaunch()
+	}
+	self.parent.launch()
+}
+
+// A packet arrived from the peer. Nil-safe, as launch.
+func (self *quicDialReceiveClock) received() {
+	if self == nil {
+		return
+	}
+	self.lastReceiveOffset.Store(int64(time.Since(self.startTime)))
+	self.heard.Store(true)
+	self.parent.received()
 }
 
 // From when the attempt has heard nothing from its peer.

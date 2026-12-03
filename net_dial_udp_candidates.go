@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 )
 
@@ -118,6 +119,35 @@ func (self *udpDialCandidateSource) candidates(result dohDialQueryResult) []*net
 		}
 	}
 	return candidates
+}
+
+// Takes the ports of the first family's candidates, in their order, for the
+// families still to come. Nil-safe, for a list with none to come.
+func (self *udpDialCandidateSource) setPorts(candidates []*net.UDPAddr) {
+	if self == nil {
+		return
+	}
+	self.ports = nil
+	for _, candidate := range candidates {
+		if !slices.Contains(self.ports, candidate.Port) {
+			self.ports = append(self.ports, candidate.Port)
+		}
+	}
+}
+
+// Each address on each port, every address on a port before the next port.
+func udpAddrsOnPorts(udpAddrs []*net.UDPAddr, ports []int) []*net.UDPAddr {
+	portUdpAddrs := make([]*net.UDPAddr, 0, len(udpAddrs)*len(ports))
+	for _, port := range ports {
+		for _, udpAddr := range udpAddrs {
+			portUdpAddrs = append(portUdpAddrs, &net.UDPAddr{
+				IP:   udpAddr.IP,
+				Port: port,
+				Zone: udpAddr.Zone,
+			})
+		}
+	}
+	return portUdpAddrs
 }
 
 // Joins the bounded request workers before their dial owner can finish.

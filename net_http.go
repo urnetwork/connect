@@ -426,6 +426,10 @@ type ClientStrategy struct {
 	// kickReconnectCount is the number of kick re-dial slots currently held
 	// (see NextKickReconnectTime). Guarded by mutex; zero means all free.
 	kickReconnectCount int
+	// The live platform connections of the transports on this strategy: while
+	// there is one, a dial that fails beside it says nothing about the backend
+	// (PlatformTransport.noteDialFailure).
+	platformConnectionCount atomic.Int64
 
 	// Delivery evidence scales static route weights and controls serial
 	// preference. NetworkChanged advances a private path generation; hosts

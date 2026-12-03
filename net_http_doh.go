@@ -3209,7 +3209,8 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	// (ADBLOCK3RD B7)
 	logUrl := DohUrlForLog(dohUrl)
 
-	request, err := http.NewRequestWithContext(ctx, "GET", requestUrl, nil)
+	// not under the trace of the request whose dial looks the name up
+	request, err := http.NewRequestWithContext(untracedContext(ctx), "GET", requestUrl, nil)
 	if err != nil {
 		var urlError *url.Error
 		if errors.As(err, &urlError) {

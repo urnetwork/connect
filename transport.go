@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -679,9 +680,11 @@ type PlatformTransportSettings struct {
 	// from alt before it gives up its claim to a candidate the budget
 	// refused. Two seconds: a healthy whodis handshake hears alt within a
 	// round trip of its ClientHello and then every few paced responses, so
-	// only a blackholed port or family stays silent that long. Non-positive
-	// never ends an attempt for its silence: a refused candidate waits for an
-	// attempt to fail.
+	// only a blackholed port or family stays silent that long. The h3 gate
+	// holds a dial of any H3 mode to it against the other modes waiting, and
+	// gives a dial beside a live connection no longer (platform_h3_gate.go).
+	// Non-positive never ends an attempt for its silence: a refused candidate
+	// waits for an attempt to fail.
 	H3DnsRaceStallTimeout time.Duration
 	// ModePreferences configures the enabled Auto modes and their priorities.
 	// Lower values are preferred and every healthy mode tied at the best live
@@ -1274,6 +1277,9 @@ type PlatformTransport struct {
 	// subdivision of h3BudgetReservation, never from unreserved process space.
 	h3NestedBudget *PlatformTransportBudget
 	h3Gate         *platformH3Gate
+	// h1's last dial on this network failed, which lets a dns carrier take the
+	// h3 gate from a blackholed dial (platform_h3_gate.go)
+	h1DialFailed atomic.Bool
 	// Set when the target is an h3 mode with a budget and
 	// H3BudgetFallbackTimeout is not negative: the h1 the transport carries
 	// its client on while the budget cannot admit its h3 claim. Immutable.
@@ -1465,6 +1471,8 @@ func (self *PlatformTransport) Kick() {
 	self.lastKickNanos.Store(time.Now().UnixNano())
 	self.kickGeneration.Add(1)
 	self.kickMonitor.NotifyAll()
+	// h1 has not failed on the new path
+	self.setH1DialFailed(false)
 }
 
 // closedKickNotify is the channel kickedSince returns once the kick it asks
@@ -1828,8 +1836,10 @@ func (self *PlatformTransport) setRegistered(registered bool) {
 	if registered {
 		self.everRegistered.Store(true)
 		self.registeredCount.Add(1)
+		self.clientStrategy.addPlatformConnection(1)
 	} else {
 		self.registeredCount.Add(-1)
+		self.clientStrategy.addPlatformConnection(-1)
 	}
 	self.connectedMonitor.NotifyAll()
 }
@@ -2272,6 +2282,11 @@ func isH3TransportMode(mode TransportMode) bool {
 	default:
 		return false
 	}
+}
+
+// Whether the mode is a dns carrier, whose packets the dns translation carries.
+func isDnsTransportMode(mode TransportMode) bool {
+	return mode == TransportModeH3Dns || mode == TransportModeH3DnsPump
 }
 
 func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool) {
@@ -2970,6 +2985,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// neither does one the owner's or the family's hold canceled.
 			if ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial {
 				self.noteDialFailure(err)
+				self.setH1DialFailed(true)
 			}
 			// err here is the strategy's exhaustion, whose own message names
 			// no cause; a pinned transport also classified each dialer
@@ -3003,6 +3019,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 
 		// auth succeeded: the backend is reachable
 		self.noteDialSuccess()
+		self.setH1DialFailed(false)
 		if kickedDuringDial {
 			// the dial completed just as the network changed, so it may ride
 			// the path that went away: replace it now rather than find out
@@ -3873,6 +3890,9 @@ func (self *PlatformTransport) runH3(
 			success := false
 
 			quicConfig := newPlatformQuicConfig(self.settings, slowMultiple)
+			if besideTimeout := self.h3DialBesideTimeout(attemptCtx); 0 < besideTimeout {
+				quicConfig.HandshakeIdleTimeout = besideTimeout
+			}
 			var tlsConfig *tls.Config
 			if self.settings.QuicTlsConfig != nil {
 				// copy
@@ -4039,8 +4059,9 @@ func (self *PlatformTransport) runH3(
 			// see the h1 loop: admission runs again
 			continue
 		}
-		// a better mode waiting for the gate ends this mode's connection, but
-		// its dial only once a dns carrier's has stalled (platform_h3_gate.go)
+		// another mode waiting for the gate ends this mode's dial once it has
+		// stalled, and a better one its connection once it has connected beside
+		// it (platform_h3_gate.go)
 		attemptCtx, attemptConnected, releaseAttempt, acquired := self.h3Gate.Acquire(ctx, ptMode)
 		if !acquired {
 			releaseReconnect()
@@ -4077,6 +4098,12 @@ func (self *PlatformTransport) runH3(
 		kickedDuringDial := self.kicked(kickGeneration)
 		if err != nil {
 			attemptCanceled := attemptCtx.Err() != nil
+			if cause := context.Cause(attemptCtx); errors.Is(cause, errQuicDialStalled) {
+				// the gate ended a dial that heard nothing: a failure of its
+				// path, unlike the cancel of a dial that was superseded
+				attemptCanceled = false
+				err = cause
+			}
 			cancelDial()
 			releaseAttempt()
 			// a hold cancels the dial through the kick monitor (see the h1
@@ -4158,8 +4185,9 @@ func (self *PlatformTransport) runH3(
 			afterKick = true
 			continue
 		}
-		// the handshake and the auth are done: from here a better mode
-		// waiting for the gate may end this connection
+		// the handshake and the auth are done: a better mode may dial beside
+		// this connection from here, and this one takes the gate over from the
+		// connection it dialed beside, once that has closed
 		attemptConnected()
 
 		conn := connStream.conn

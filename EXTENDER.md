@@ -6191,3 +6191,51 @@ hearing from the extender.
     old race failed at the dial's deadline);
   - the dial feeds the attempt's clock (it did not before);
   - the caller's clock hears nothing.
+
+## Design note: the dns carriers on a network that passes only dns (2026-12-03)
+
+On a network that passes udp 53 and 4053 and drops tcp and udp 443, an Auto
+platform transport carried traffic for 19% of a 300 s run, first connected after
+32 s, and the first api request failed at its deadline where the network answers
+DoH. The carrier itself was sound: an explicit h3dns transport on the same
+network was connected for all of it. The owner approved (2026-12-03) fixing the
+client in connect, with no change of the wire, the settings or a network where
+h1 or H3 works.
+
+- **The gate ended h3dns for each of direct H3's dials**
+  (`platform_h3_gate.go`). A better family that came to dial ended a lower
+  family's connection before its own dial had shown that it works.
+  - The connection that carries the transport stays. A better family dials
+    beside it on a claim of its own (the transient dial claim and a nested
+    graph), for the stall timeout (`H3DnsRaceStallTimeout`) at most, and the
+    connection ends once the better family has connected.
+  - A claim the budget refuses waits for capacity or for the gate, so on a small
+    budget a transport keeps h3dns rather than trying direct H3 beside it.
+  - A connection that a better mode has superseded, as when h1 connects, is
+    left only to drain, and still ends for a better family waiting.
+- **A blackholed direct H3 dial held the gate for its handshake bound** (30 s).
+  Once h1 has failed on the network, a dial that has heard nothing at all for
+  the stall timeout ends for the family waiting. Direct H3 is heard through its
+  QUIC trace, so its socket keeps its batched and ECN reads. Until h1 has failed
+  the dns carriers wait, so a transport whose h1 is connecting, connected or
+  reconnecting dials none on that ground.
+- **The dns carriers dialed one address** (`resolveDnsCarrierAddrs`). They dial
+  every family the pin and the policy permit, on each port, as the api's whodis
+  dialer does: 53 of each family before 4053 of either. An injected endpoint
+  keeps its one address.
+- **A dial's own DoH lookup read as the dialer connected** (`net_http_trace.go`).
+  The lookup ran under the client trace of the request that waited for the dial.
+  The api race then never started alt whodis, the last resort. A lookup runs
+  under a context without the trace.
+- **The retries of the carriers the network drops latched the degraded backend**
+  (`noteDialFailure`), and with it every contract request. A dial that fails
+  beside a live connection of its strategy does not count.
+- **Bounds.** An Auto transport connects when h1's first dial fails, 15 s whether
+  the network drops tcp or resets it. Whodis stays the api's last resort, 3 s
+  after the others.
+- **Tests.** `transport_dns_only_network_test.go` runs the production transport
+  and api against an in-memory front on a synctest clock: the dns only network,
+  direct H3 and h1 coming back, h1 and direct H3 ending, and the networks where
+  h1 or H3 works, which send the dns ports nothing. Unit tests are in
+  `platform_h3_gate_test.go`, `net_http_trace_test.go`, `transport_alt_test.go`,
+  `net_dial_udp_progressive_policy_test.go` and `backend_degraded_test.go`.
