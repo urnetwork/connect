@@ -1859,7 +1859,9 @@ func (self *ExtenderDirectory) Expire(now time.Time) (changed bool) {
 // consecutive failures, then the most recent success, then the address --
 // because the strategy does its own weighting on top and a stable order makes
 // the policy testable. With no hint and no samples it is the order it always
-// was.
+// was. While the path weight carries a direction (EXTENDER.md E8) it takes the
+// hinted continent's place: within each class the greater path weight comes
+// first, and measured latency orders the addresses it places alike.
 //
 // After every active address and every manual one comes the last tier: the
 // unheld addresses of the retained expired identities (MaxExpiredRecordCount),
@@ -1914,6 +1916,11 @@ func (self *ExtenderDirectory) candidates(
 // each tier, lowest first, and leaves out every address it gives a negative
 // class: the gated preference's order (connectCandidatesWithLock). Nil is the
 // order of `Candidates`.
+//
+// The path weight (EXTENDER.md E8, owner 2026-11-29: "Within each class") is
+// weighed over every address the draw orders, and while it carries a direction
+// it orders each class in the hinted continent's place: the class, verified
+// before unverified, and an expired identity's recency still lead it.
 func (self *ExtenderDirectory) candidatesWithLock(
 	ipVersion int,
 	count int,
@@ -1922,6 +1929,9 @@ func (self *ExtenderDirectory) candidatesWithLock(
 	now time.Time,
 	class func(address *extenderDirectoryAddress) int,
 ) []*ExtenderCandidate {
+	// set below, once the addresses the draw orders are known; nil is the
+	// hinted continent's order
+	var drawPathWeights map[netip.Addr]float32
 	compareClass := func(a *extenderDirectoryAddress, b *extenderDirectoryAddress) int {
 		if class == nil {
 			return 0
@@ -1935,7 +1945,7 @@ func (self *ExtenderDirectory) candidatesWithLock(
 		if c := compareExtenderVerified(a, b); c != 0 {
 			return c
 		}
-		return self.compareCandidateWithLock(a, b, now)
+		return self.compareCandidateWithLock(a, b, now, drawPathWeights)
 	}
 	compareExpired := func(a *extenderDirectoryAddress, b *extenderDirectoryAddress) int {
 		if c := compareClass(a, b); c != 0 {
@@ -1949,7 +1959,7 @@ func (self *ExtenderDirectory) candidatesWithLock(
 		); c != 0 {
 			return c
 		}
-		return self.compareCandidateWithLock(a, b, now)
+		return self.compareCandidateWithLock(a, b, now, drawPathWeights)
 	}
 	// a limited address comes after every healthy one, whatever its latency
 	// or continent, and the one whose backoff ends first leads them (A12)
@@ -1975,6 +1985,13 @@ func (self *ExtenderDirectory) candidatesWithLock(
 		}
 		usable = slices.DeleteFunc(usable, withheld)
 		expired = slices.DeleteFunc(expired, withheld)
+	}
+	drawIps := []netip.Addr{}
+	for _, address := range slices.Concat(usable, expired) {
+		drawIps = append(drawIps, address.ip)
+	}
+	if pathWeights, biased := self.pathWeightsWithLock(drawIps, now, NetworkCountryCode()); biased {
+		drawPathWeights = pathWeights
 	}
 	usableAddresses, limitedUsableAddresses := splitExtenderLimitedAddresses(usable, now)
 	expiredAddresses, limitedExpiredAddresses := splitExtenderLimitedAddresses(expired, now)
@@ -2020,13 +2037,16 @@ func splitExtenderLimitedAddresses(
 }
 
 // The candidate order after the tier: proximity, then fewest consecutive
-// failures, then the most recent success, then the address.
+// failures, then the most recent success, then the address. `pathWeights`,
+// when set, leads proximity in the hinted continent's place (the draw's,
+// candidatesWithLock); nil is the hinted continent's order.
 func (self *ExtenderDirectory) compareCandidateWithLock(
 	a *extenderDirectoryAddress,
 	b *extenderDirectoryAddress,
 	now time.Time,
+	pathWeights map[netip.Addr]float32,
 ) int {
-	if c := self.compareProximityWithLock(a, b, now, false, false); c != 0 {
+	if c := self.compareProximityWithLock(a, b, now, false, false, pathWeights); c != 0 {
 		return c
 	}
 	if a.consecutiveFailureCount != b.consecutiveFailureCount {
@@ -2120,18 +2140,29 @@ func compareExtenderVerified(a *extenderDirectoryAddress, b *extenderDirectoryAd
 // stands. `explore` is the probe pass asking for what to measure: the samples
 // due a refresh first, ascending, since they lead the order until they are
 // measured again, then the unmeasured, then the rest; `attesting` counts only
-// an attested sample as a measurement.
+// an attested sample as a measurement. `pathWeights`, when set, takes the
+// continent tier's place: the greater path weight first (EXTENDER.md E8).
 func (self *ExtenderDirectory) compareProximityWithLock(
 	a *extenderDirectoryAddress,
 	b *extenderDirectoryAddress,
 	now time.Time,
 	explore bool,
 	attesting bool,
+	pathWeights map[netip.Addr]float32,
 ) int {
-	aTier := self.continentTierWithLock(a)
-	bTier := self.continentTierWithLock(b)
-	if aTier != bTier {
-		return aTier - bTier
+	if pathWeights != nil {
+		if aWeight, bWeight := pathWeights[a.ip], pathWeights[b.ip]; aWeight != bWeight {
+			if bWeight < aWeight {
+				return -1
+			}
+			return 1
+		}
+	} else {
+		aTier := self.continentTierWithLock(a)
+		bTier := self.continentTierWithLock(b)
+		if aTier != bTier {
+			return aTier - bTier
+		}
 	}
 	aLatency, aMeasured := self.latencyWithLock(a, now, attesting)
 	bLatency, bMeasured := self.latencyWithLock(b, now, attesting)
@@ -2218,7 +2249,7 @@ func (self *ExtenderDirectory) ProbeCandidates(
 		if c := compareExtenderVerified(a, b); c != 0 {
 			return c
 		}
-		if c := self.compareProximityWithLock(a, b, now, true, attesting); c != 0 {
+		if c := self.compareProximityWithLock(a, b, now, true, attesting, nil); c != 0 {
 			return c
 		}
 		if a.consecutiveFailureCount != b.consecutiveFailureCount {

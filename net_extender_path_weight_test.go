@@ -111,7 +111,10 @@ func TestExtenderPathWeightsWithoutAClientOrPlatformPointAreOne(t *testing.T) {
 		{name: "neither", client: nil, platform: nil},
 	}
 	for _, c := range cases {
-		weights := extenderPathWeights(c.client, c.platform, locations)
+		weights, biased := extenderPathWeights(c.client, c.platform, locations)
+		if biased {
+			t.Errorf("%s: the weights carry a direction, expected none", c.name)
+		}
 		for ip := range locations {
 			if weights[ip] != 1 {
 				t.Errorf("%s: weight of %s = %v, expected 1", c.name, ip, weights[ip])
@@ -130,12 +133,15 @@ func TestExtenderPathWeightsNormalizeAndWeighTheUnknownAsTheMean(t *testing.T) {
 	half := netip.MustParseAddr("192.0.2.1")
 	third := netip.MustParseAddr("192.0.2.2")
 	unknown := netip.MustParseAddr("192.0.2.3")
-	weights := extenderPathWeights(client, platform, map[netip.Addr]*LocationCoordinates{
+	weights, biased := extenderPathWeights(client, platform, map[netip.Addr]*LocationCoordinates{
 		// raw 1/2 and 1/3: normalized 1 and 2/3
 		half:    testPathPoint(0, -30),
 		third:   testPathPoint(0, -60),
 		unknown: nil,
 	})
+	if !biased {
+		t.Error("the weights carry no direction, expected one")
+	}
 	expected := map[netip.Addr]float64{
 		half:    1,
 		third:   2.0 / 3,
@@ -147,10 +153,13 @@ func TestExtenderPathWeightsNormalizeAndWeighTheUnknownAsTheMean(t *testing.T) {
 		}
 	}
 
-	weights = extenderPathWeights(client, platform, map[netip.Addr]*LocationCoordinates{
+	weights, biased = extenderPathWeights(client, platform, map[netip.Addr]*LocationCoordinates{
 		half:    nil,
 		unknown: nil,
 	})
+	if biased {
+		t.Error("the weights carry a direction with no known extender, expected none")
+	}
 	for _, ip := range []netip.Addr{half, unknown} {
 		if weights[ip] != 1 {
 			t.Errorf("weight of %s = %v, expected 1 with no known extender", ip, weights[ip])
@@ -165,10 +174,13 @@ func TestExtenderPathWeightsWithTheClientAtThePlatform(t *testing.T) {
 	place := testPathPoint(10, 10)
 	away := netip.MustParseAddr("192.0.2.1")
 	elsewhere := netip.MustParseAddr("192.0.2.2")
-	weights := extenderPathWeights(place, place, map[netip.Addr]*LocationCoordinates{
+	weights, biased := extenderPathWeights(place, place, map[netip.Addr]*LocationCoordinates{
 		away:      testPathPoint(10, 40),
 		elsewhere: testPathPoint(-20, 10),
 	})
+	if biased {
+		t.Error("the weights carry a direction with the client at the platform, expected none")
+	}
 	for ip, weight := range weights {
 		if weight != 1 {
 			t.Errorf("weight of %s = %v, expected 1 with no direction to prefer", ip, weight)
@@ -176,10 +188,13 @@ func TestExtenderPathWeightsWithTheClientAtThePlatform(t *testing.T) {
 	}
 
 	there := netip.MustParseAddr("192.0.2.3")
-	weights = extenderPathWeights(place, place, map[netip.Addr]*LocationCoordinates{
+	weights, biased = extenderPathWeights(place, place, map[netip.Addr]*LocationCoordinates{
 		away:  testPathPoint(10, 40),
 		there: testPathPoint(10, 10),
 	})
+	if !biased {
+		t.Error("the weights carry no direction with an extender at the platform, expected one")
+	}
 	if weights[there] != 1 || weights[away] != 0 {
 		t.Errorf("weights there %v, away %v: expected 1 and 0", weights[there], weights[away])
 	}
@@ -307,13 +322,14 @@ func expectedTestPathWeights(client *LocationCoordinates, domesticCountryCode st
 		}
 		return extenderCountryPoint(countryCode)
 	}
-	return extenderPathWeights(client, testPathPlatform, map[netip.Addr]*LocationCoordinates{
+	weights, _ := extenderPathWeights(client, testPathPlatform, map[netip.Addr]*LocationCoordinates{
 		testPathRuIp:         place("ru"),
 		testPathFiIp:         place("fi"),
 		testPathJpIp:         place("jp"),
 		testPathBrIp:         place("br"),
 		testPathUnverifiedIp: nil,
 	})
+	return weights
 }
 
 func requireTestPathWeights(t *testing.T, what string, weights map[netip.Addr]float32, expected map[netip.Addr]float32) {
