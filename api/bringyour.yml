@@ -724,6 +724,10 @@ paths:
         `error.code` `signature_mismatch` when the request sets
         `result_errors`, as a 200. Without it, that refusal is a 401 with a
         plain text body. Every other wallet refusal keeps its HTTP status.
+
+        A person whose network became a team signs in to that team. While the
+        team takes only its own identity provider's sign-ins, this one is
+        refused with 403 `team_sso_required`.
       operationId: authLogin
       security: []
       requestBody:
@@ -739,6 +743,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthLoginResult"
+        "403":
+          description: The team takes only its own identity provider's sign-ins (team_sso_required).
 
   /auth/wallet-challenge:
     post:
@@ -805,6 +811,10 @@ paths:
       summary: Auth Login With Password
       description: |
         Password login for email and phone number.
+
+        A person whose network became a team signs in to that team. While the
+        team takes only its own identity provider's sign-ins, this one is
+        refused with 403 `team_sso_required`.
       operationId: authLoginWithPassword
       security: []
       requestBody:
@@ -820,6 +830,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthLoginWithPasswordResult"
+        "403":
+          description: The team takes only its own identity provider's sign-ins (team_sso_required).
 
   /auth/verify:
     post:
@@ -841,6 +853,10 @@ paths:
         and user (another network's, an ended session's, a client token, an
         API key), the verify starts a new session, as a sign-in does; such a
         bearer is never refused here.
+
+        A person whose network became a team signs in to that team. While the
+        team takes only its own identity provider's sign-ins, a new session is
+        refused with 403 `team_sso_required`, the code left unused.
       operationId: authVerify
       # optional auth: anonymous callers sign in, a signed-in caller's own session is renewed
       security:
@@ -859,6 +875,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthVerifyResult"
+        "403":
+          description: The team takes only its own identity provider's sign-ins (team_sso_required).
 
   /auth/refresh:
     get:
@@ -1390,6 +1408,10 @@ paths:
         request_id after a lost response. Reusing it with another code returns
         a generic request_id_conflict without exposing the prior redemption.
         This is a subset of an OAuth flow.
+
+        In a team, a code signs in as the member that made it. While the team
+        takes only its own identity provider's sign-ins, the code is refused
+        with 403 `team_sso_required` and left unused.
       operationId: authCodeLogin
       security: []
       requestBody:
@@ -1405,6 +1427,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthCodeLoginResult"
+        "403":
+          description: The team takes only its own identity provider's sign-ins (team_sso_required).
         "409":
           description: The request_id was already used with a different auth code (request_id_conflict).
 
