@@ -18884,6 +18884,12 @@ paths:
         that lands in the log with no denial before it ends the member's auth
         keys and API keys the same way.
 
+        A person whose own network became this team has no other network. If
+        the removal leaves the person with none, it gives the person a new,
+        empty personal network in the same write, and every sign-in the person
+        has lands there. A member that keeps a personal network is given
+        nothing.
+
         A member's credential reaches the route only with the members
         permission (`RolePermissionRefused`), and any other caller is refused
         403 "Only the team's Owners and Admins may remove members." A member
