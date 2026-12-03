@@ -2,7 +2,9 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -144,8 +146,8 @@ func TestPlatformTransportLeavesTheDnsCarrierWhenH1Works(t *testing.T) {
 		if mode, _ := transport.transport.activeMode(); mode != TransportModeH1 {
 			t.Errorf("after: the active mode is %s", mode)
 		}
-		// a superseded dns carrier drains for at most four of the drain's bound
-		transport.watch(4*settings.InactiveDrainMaxTimeout + 10*time.Second)
+		// a superseded dns carrier drains as any other carrier does
+		transport.watch(settings.InactiveDrainMaxTimeout + 10*time.Second)
 		sentCount := network.sentCount(DefaultDnsPort) + network.sentCount(443)
 		transport.watch(60 * time.Second)
 		if sent := network.sentCount(DefaultDnsPort) + network.sentCount(443) - sentCount; sent != 0 {
@@ -331,6 +333,203 @@ func TestPlatformTransportLeavesNoDnsCarrierBesideAReconnectedH1(t *testing.T) {
 		// for thousands
 		if sent := network.sentCount(DefaultDnsPort) + network.sentCount(DefaultWhodisPort); 400 < sent {
 			t.Errorf("the dns carriers sent %d datagrams where h1 works", sent)
+		}
+		transport.close(t)
+		carrierTestCancelAndWait(cancel)
+		h1Front.close()
+		h3Front.close()
+		whodisFront.close()
+	})
+}
+
+// A front that refuses direct H3, as one past its rate limit does.
+func carrierTestRefuseH3() error {
+	return errors.New("synthetic refusal")
+}
+
+// A network where h1 works and the front refuses direct H3. The front ends h1,
+// and h1 dials again at the very end of its re-dial spread, 5 s in production:
+// it is the carrier again, and the dns carriers, which connect within a second
+// or so, were never dialed. They beat the spread before, and were then left
+// beside h1 with half of the client's messages (the next test).
+func TestPlatformTransportDialsNoDnsCarrierWhileH1Redials(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network := newCarrierTestNetwork(carrierTestLatency)
+		certificate := newCarrierTestSpaceCertificate(t)
+		whodisFront := newCarrierTestFront(t, network, DefaultDnsPort, certificate, carrierTestFrontOptions{whodis: true})
+		h3Front := newCarrierTestFront(t, network, 443, certificate, carrierTestFrontOptions{admit: carrierTestRefuseH3})
+		h1Front := &carrierTestH1Front{}
+		network.setTcpFront(h1Front)
+		strategy := newCarrierTestStrategy(ctx, network, certificate.roots, carrierTestClientOptions{})
+		settings := newCarrierTestTransportSettings(network, certificate.roots)
+		settings.ReconnectJitter = DefaultPlatformTransportSettings().ReconnectJitter
+		settings.reconnectJitterForTest = func(maxJitter time.Duration) time.Duration { return maxJitter }
+		transport := newCarrierTestTransport(ctx, strategy, settings, TransportModeAuto)
+		transport.watch(60 * time.Second)
+		if mode, _ := transport.transport.activeMode(); mode != TransportModeH1 {
+			t.Fatalf("before: the active mode is %s", mode)
+		}
+
+		h1Front.drop()
+		transport.watch(60 * time.Second)
+		if mode, _ := transport.transport.activeMode(); mode != TransportModeH1 || len(transport.connectedTimes) != 2 {
+			t.Errorf("after: the active mode is %s, connected at %v and lost at %v", mode, transport.connectedTimes, transport.disconnectedTimes)
+		}
+		if bound := settings.ReconnectJitter + time.Second; bound < transport.gap() {
+			t.Errorf("after: without a connection for %s, want at most %s", transport.gap(), bound)
+		}
+		if sent := network.sentCount(DefaultDnsPort) + network.sentCount(DefaultWhodisPort); sent != 0 {
+			t.Errorf("a network where h1 works was sent %d dns carrier datagrams", sent)
+		}
+		transport.close(t)
+		carrierTestCancelAndWait(cancel)
+		h1Front.close()
+		h3Front.close()
+		whodisFront.close()
+	})
+}
+
+// The transport is on the dns carrier, and h1 opens. Messages go on being
+// written, at random to either carrier, so the dns carrier is never quiet: it
+// ends at the drain's bound, as direct H3 does, rather than at four of them.
+func TestPlatformTransportEndsASupersededDnsCarrierAtTheDrainsBound(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network := newCarrierTestNetwork(carrierTestLatency)
+		network.setShape(carrierTestOnlyPorts(carrierTestLatency, DefaultDnsPort))
+		certificate := newCarrierTestSpaceCertificate(t)
+		whodisFront := newCarrierTestFront(t, network, DefaultDnsPort, certificate, carrierTestFrontOptions{whodis: true})
+		strategy := newCarrierTestStrategy(ctx, network, certificate.roots, carrierTestClientOptions{})
+		settings := newCarrierTestTransportSettings(network, certificate.roots)
+		transport := newCarrierTestTransport(ctx, strategy, settings, TransportModeAuto)
+		transport.watch(60 * time.Second)
+		if mode, _ := transport.transport.activeMode(); mode != TransportModeH3Dns {
+			t.Fatalf("before: the active mode is %s", mode)
+		}
+
+		h1Front := &carrierTestH1Front{}
+		network.setTcpFront(h1Front)
+		// h1's next try is within the rest of a dial that began blackholed and
+		// the reconnect backoff's cap
+		h1Deadline := time.Now().Add(strategy.settings.RequestTimeout + settings.ReconnectMaxTimeout + 10*time.Second)
+		for mode, _ := transport.transport.activeMode(); mode != TransportModeH1; mode, _ = transport.transport.activeMode() {
+			if h1Deadline.Before(time.Now()) {
+				t.Fatal("h1 did not take over from the dns carrier")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		supersededTime := time.Now()
+		writer := transport.transport.routeManager.OpenMultiRouteWriter(DestinationId(NewId())).(*MultiRouteSelector)
+		transportTypeCounts := map[TransportType]int{}
+		drainTime := time.Duration(0)
+		for time.Since(supersededTime) < 4*settings.InactiveDrainMaxTimeout+10*time.Second {
+			if available, _ := transport.transport.modesAvailable(); available[TransportModeH3Dns] {
+				drainTime = time.Since(supersededTime)
+			}
+			message := MessagePoolGet(1200)
+			success, transportType, err := writer.WriteDetailedWithTransport(ctx, message, time.Second)
+			if success && err == nil {
+				transportTypeCounts[transportType] += 1
+			} else {
+				MessagePoolReturn(message)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if transportTypeCounts[TransportTypeH3Dns] == 0 {
+			t.Fatal("the dns carrier was quiet, so the drain's bound is not under test")
+		}
+		if bound := settings.InactiveDrainMaxTimeout + time.Second; bound < drainTime {
+			t.Errorf("the dns carrier was left beside h1 for %s, want at most %s: %v", drainTime, bound, transportTypeCounts)
+		}
+		transport.close(t)
+		carrierTestCancelAndWait(cancel)
+		h1Front.close()
+		whodisFront.close()
+	})
+}
+
+// The network ends h1 and then refuses tcp, and the front refuses direct H3:
+// the dns carrier has its head start behind h1's re-dial, as at startup, rather
+// than behind the longest spread h1 could have drawn.
+func TestPlatformTransportTakesTheDnsCarrierBehindARefusedH1Redial(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network := newCarrierTestNetwork(carrierTestLatency)
+		certificate := newCarrierTestSpaceCertificate(t)
+		whodisFront := newCarrierTestFront(t, network, DefaultDnsPort, certificate, carrierTestFrontOptions{whodis: true})
+		h3Front := newCarrierTestFront(t, network, 443, certificate, carrierTestFrontOptions{admit: carrierTestRefuseH3})
+		h1Front := &carrierTestH1Front{}
+		network.setTcpFront(h1Front)
+		var refuseTcp atomic.Bool
+		strategy := newCarrierTestStrategy(ctx, network, certificate.roots, carrierTestClientOptions{
+			configure: func(settings *ClientStrategySettings) {
+				settings.ConnectSettings.DialContextSettings.DialContext = func(ctx context.Context, networkName string, addr string) (net.Conn, error) {
+					if refuseTcp.Load() {
+						return nil, errors.New("synthetic refusal")
+					}
+					return network.dialTcp(ctx, networkName, addr)
+				}
+			},
+		})
+		settings := newCarrierTestTransportSettings(network, certificate.roots)
+		settings.ReconnectJitter = DefaultPlatformTransportSettings().ReconnectJitter
+		const spread = time.Second
+		settings.reconnectJitterForTest = func(time.Duration) time.Duration { return spread }
+		transport := newCarrierTestTransport(ctx, strategy, settings, TransportModeAuto)
+		transport.watch(58 * time.Second)
+
+		refuseTcp.Store(true)
+		h1Front.drop()
+		transport.watch(60 * time.Second)
+		if mode, _ := transport.transport.activeMode(); mode != TransportModeH3Dns {
+			t.Errorf("after: the active mode is %s, connected at %v and lost at %v", mode, transport.connectedTimes, transport.disconnectedTimes)
+		}
+		headStart := spread + transport.transport.modeInitialDelay(TransportModeH3Dns)
+		if settings.ReconnectJitter <= spread+3*time.Second {
+			t.Fatal("the spread is the longest one, so h1's re-dial is not under test")
+		}
+		// the fast path's jitter, the dns carriers' pacing and a handshake
+		if len(transport.disconnectedTimes) == 0 || len(transport.connectedTimes) < 2 ||
+			headStart+3*time.Second < transport.connectedTimes[1]-transport.disconnectedTimes[0] {
+			t.Errorf("after: connected at %v and lost at %v, want back within %s", transport.connectedTimes, transport.disconnectedTimes, headStart+3*time.Second)
+		}
+		transport.close(t)
+		carrierTestCancelAndWait(cancel)
+		h1Front.close()
+		h3Front.close()
+		whodisFront.close()
+	})
+}
+
+// The path under h1 goes silent, as one that a filter froze does, and the
+// front refuses direct H3: the dns carriers do not wait for h1, which may
+// connect and freeze again.
+func TestPlatformTransportTakesTheDnsCarrierAtOnceAfterASilentH1(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network := newCarrierTestNetwork(carrierTestLatency)
+		certificate := newCarrierTestSpaceCertificate(t)
+		whodisFront := newCarrierTestFront(t, network, DefaultDnsPort, certificate, carrierTestFrontOptions{whodis: true})
+		h3Front := newCarrierTestFront(t, network, 443, certificate, carrierTestFrontOptions{admit: carrierTestRefuseH3})
+		h1Front := &carrierTestH1Front{silent: true}
+		network.setTcpFront(h1Front)
+		strategy := newCarrierTestStrategy(ctx, network, certificate.roots, carrierTestClientOptions{})
+		settings := newCarrierTestTransportSettings(network, certificate.roots)
+		settings.ReconnectJitter = DefaultPlatformTransportSettings().ReconnectJitter
+		settings.reconnectJitterForTest = func(maxJitter time.Duration) time.Duration { return maxJitter }
+		transport := newCarrierTestTransport(ctx, strategy, settings, TransportModeAuto)
+		transport.watch(settings.ReadTimeout + 4*time.Second)
+		if whodisFront.connectCount() == 0 || len(transport.connectedTimes) < 2 {
+			t.Errorf("connected at %v and lost at %v, over %d whodis connections", transport.connectedTimes, transport.disconnectedTimes, whodisFront.connectCount())
 		}
 		transport.close(t)
 		carrierTestCancelAndWait(cancel)

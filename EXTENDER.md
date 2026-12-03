@@ -6318,6 +6318,38 @@ h1 or H3 works.
   `platform_h3_gate_test.go`, `net_http_trace_test.go`, `transport_alt_test.go`,
   `net_dial_udp_progressive_policy_test.go` and `backend_degraded_test.go`.
 
+## Design note: the dns carriers on a network where h1 works (2026-12-03)
+
+A phone on a good Wi-Fi kept saying that URnetwork was using a slower fallback
+connection (owner report, 2026-12-03). On the simulated network of the note
+above, with h1 up and the front refusing direct H3, as it does past its rate
+limit, 91% of the h1 connections that their server ended were followed by a dns
+carrier, and 79% by one that stayed beside the h1 that came back. Both were there
+before (94% and 36% on the 2026-11-28 release); the note above raised the second,
+since direct H3's retries no longer end the dns carrier first.
+
+- **The dns carriers beat h1's re-dial.** h1 waits a spread of up to 5 s before
+  it dials again a connection that died without a network change
+  (`ReconnectJitter`), and the modes below it dialed at once, in any order.
+  - A dns carrier waits for its `ModeInitialDelay` from h1's dial, exactly as at
+    startup, or until h1 fails (`holdAfterH1Loss`). Direct H3 still takes over at
+    once.
+  - Only an h1 connection whose peer was heard within `WriteTimeout` of its end
+    holds them. A path that went silent may carry no h1, as where a filter
+    freezes it, and the dns carriers dial at once, as before.
+  - A network change has its own hold (`holdAfterKick`), and an Auto transport's
+    start is unchanged.
+- **A superseded dns carrier drained for 120 to 240 s**, four times any other
+  carrier's 30 to 60 s. Its slow multiple is for its own dial, writes and reads.
+  Until it ends it takes half of the client's messages, since the routes of one
+  client are drawn alike, and it is as slow for them as it was alone. Every
+  carrier has the same drain now (`runInactiveDrain`).
+- **Bounds.** Where h1 and direct H3 stop working together and h1 is refused, a
+  transport that lost h1 is on a dns carrier 4 s after h1's re-dial, at most 9 s
+  after the loss and one handshake, where it was there in about a second.
+- **Tests.** `transport_h1_loss_test.go` and, on the simulated network,
+  `transport_dns_only_network_test.go`.
+
 ## Design note: the failure cases of the dns carrier (2026-12-03)
 
 Each failure case of the carrier, its client and its server, with the test that

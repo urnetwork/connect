@@ -50,6 +50,7 @@ Out of scope:
 | D8 | Consumer | Display only, as a real-time notification on Apple and Android. No control behavior yet. |
 | D9 | Plumbing | Every new multi-client window client adds the multi client as a subscriber. The multi client passes samples through unchanged to its own subscriber (DeviceLocal). |
 | D10 | DNS fallback | When the worst reading comes from a DNS-carried transport (`h3dns`, `h3dnspump`), keep the indicator but say URnetwork is using a slower fallback connection, not that the user's internet is slow. The payload carries `Fallback` (§10.4). |
+| D12 | DNS beside the usual transports | A DNS-carried transport measures the device's connection only while the device is on the fallback: DNS carries most of the window's bytes of that direction, or most of the connected window transports (2026-12-03, §10.1). |
 
 ## 3. Changes from the original proposal
 
@@ -525,6 +526,17 @@ threshold research, `~/urnetwork/reports/Transport delay quality thresholds.md`
     a stalled server edge or a slow P2P peer shows on only one (§14.1).
   - **Fallback** is set when DNS-carried transports (`TransportTypeH3Dns`,
     `TransportTypeH3DnsPump`) carried most of that second's bytes (D10).
+  - **DNS beside the usual transports (D12, 2026-12-03).** A DNS-carried
+    transport is held to about 170 kbit/s up by its own packet pacing, so it is
+    network-limited under any load. Beside H1 transports that nothing holds
+    back, which have no throughput reading however much they carry, its quiet
+    seconds were the only readings, so they set the level and `Fallback` on a
+    link that moved megabits in every other second. So while DNS carries
+    neither most of the window's bytes of the direction nor most of the
+    connected window transports (by the mode each elected, so a DNS connection
+    that drains beside H1 is H1's), its sample counts as that of a transport the
+    link does not hold back: its bytes add to the second's rate, and it has no
+    throughput reading and no queue.
 - **Score the second-worst sampled second (D11)** among the last N sampled
   seconds within M (default `TransportDelayWindowCount` = 10): the
   second-lowest throughput and the second-highest delay. With fewer than two
@@ -956,7 +968,9 @@ helper comes from connect (`replace github.com/urnetwork/connect => ../connect`)
    the active mode, the score will usually be non-zero. The indicator stays,
    because the experience really is slow, and `TransportDelay.Fallback` switches
    the copy to "using a slower fallback connection" so it doesn't blame the
-   user's network.
+   user's network. It is the active mode only where H1 and direct H3 fail
+   (2026-12-03, EXTENDER.md "The client on a network that passes only dns"), and
+   a DNS transport beside the usual ones measures nothing (D12).
 6. **Header overhead on small frames.** Measure it (§5.4).
 7. **Windows sleep-inclusive clock.** Verify (§5.2).
 8. **Provide-mode ordinal comparison: fixed 2026-10-27.**
@@ -1113,6 +1127,10 @@ stats.
     connections report late. Second-worst absorbs one of them.
   - A backward wall-clock step can misorder seconds for up to M = 20 s.
   - The remote cache is not cleared on a downgrade to an older device process.
+
+- **Log.** Since 2026-12-03 the device logs one line as the reading leaves or
+  returns to normal operation and as `Fallback` comes and goes, with the count
+  of window transports on each carrier (`[device]transport delay ...`).
 
 **Tests added.**
 
