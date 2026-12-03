@@ -48,8 +48,8 @@ func TestPlatformTransportStaysConnectedOnADnsOnlyNetwork(t *testing.T) {
 			t.Errorf("connected %.0f%% of %s", 100*share, duration)
 		}
 		// direct H3 goes on trying, each time for its stall, on a backoff that
-		// reaches a minute
-		if sent := network.sentCount(443); sent < 3 || 100 < sent {
+		// reaches a minute: about ten dials of up to ten datagrams each
+		if sent := network.sentCount(443); sent < 3 || 300 < sent {
 			t.Errorf("direct H3 sent the network %d datagrams in %s", sent, duration)
 		}
 		if isBackendDegraded() {
