@@ -2030,6 +2030,15 @@ func NewPlatformTransportWithTargetMode(
 			transport.targetMode = targetMode
 		}
 	}
+	if clientStrategy.WebSocketCarrier() != nil {
+		// C4: only h1 rides a carrier, which opens the platform's WebSocket
+		// for a browser that can dial nothing else (transport_carrier_ws_auth.go)
+		transport.modePreferences = map[TransportMode]int{
+			TransportModeH1: DefaultTransportModePreferences()[TransportModeH1],
+		}
+		targetMode = TransportModeH1
+		transport.targetMode = targetMode
+	}
 	transport.h3Gate = newPlatformH3Gate(transport)
 	h1Enabled := targetMode == TransportModeH1 ||
 		(targetMode == TransportModeAuto &&
@@ -2062,7 +2071,8 @@ func NewPlatformTransportWithTargetMode(
 		transport.h3BudgetFallback = newPlatformH3BudgetFallback(transport, settings.H3BudgetFallbackTimeout)
 	}
 	if preparation := settings.h1Preparation; preparation != nil {
-		if targetMode == TransportModeH1 && !transport.pinned() && settings.EnableH1Plus && settings.V2H1Auth {
+		if targetMode == TransportModeH1 && !transport.pinned() && settings.EnableH1Plus && settings.V2H1Auth &&
+			clientStrategy.WebSocketCarrier() == nil {
 			transport.preparedH1, transport.h1BudgetReservation = preparation.transfer(cancelCtx, clientStrategy, settings)
 		} else {
 			preparation.cancel()
@@ -2749,6 +2759,11 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 	// a compulsory move's replacement tries its target once per carrier
 	// (transport_move.go)
 	moveTargetAttempted := false
+	// C4's carrier, when the strategy has one, opens each connection in place
+	// of its dialers, and the connection authenticates in band
+	// (transport_carrier_ws_auth.go); nil dials as always
+	carrier := self.clientStrategy.WebSocketCarrier()
+	authInBand := self.authInBand(carrier)
 
 	for {
 		// stand down while a strictly better mode is active
@@ -2814,43 +2829,55 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// the delay header rides header auth only, where the first message
 		// after the 101 is the switch point, and never a connection that
 		// declares provide intent (DELAY.md §6, D3)
-		offerTransportDelay := self.settings.V2H1Auth && self.settings.TransportDelay.offered() && !auth.ProvideIntent
+		offerTransportDelay := !authInBand && self.settings.TransportDelay.offered() && !auth.ProvideIntent
 		connect := func(dialCtx context.Context) (H1MessageConn, error) {
-			header := http.Header{}
-			if self.settings.V2H1Auth {
-				header.Add("Authorization", fmt.Sprintf("Bearer %s", auth.ByJwt))
-				header.Add("X-UR-AppVersion", auth.AppVersion)
-				header.Set(ClientInfoHeader, auth.ClientInfo.Json())
-				header.Set("X-UR-StreamLeaseVersion", "1")
-				if self.settings.EnableMove {
-					header.Set(HeaderResidentMoveVersion, residentMoveVersionHeader())
+			var ws H1MessageConn
+			if carrier != nil {
+				// C4: the carrier sets no header, so the auth goes in band
+				// below, and dials no move target
+				conn, err := dialWebSocketCarrier(dialCtx, carrier, self.platformUrl)
+				if err != nil {
+					return nil, err
 				}
-				header.Add("X-UR-InstanceId", auth.InstanceId.String())
-				header.Add("X-UR-TransportVersion", fmt.Sprintf("%d", TransportVersion))
-				self.applyIntentHeader(header)
-				applyProvideIntentHeader(header, auth)
-				if offerTransportDelay {
-					applyTransportDelayH1Offer(header)
+				ws = conn
+			} else {
+				header := http.Header{}
+				if self.settings.V2H1Auth {
+					header.Add("Authorization", fmt.Sprintf("Bearer %s", auth.ByJwt))
+					header.Add("X-UR-AppVersion", auth.AppVersion)
+					header.Set(ClientInfoHeader, auth.ClientInfo.Json())
+					header.Set("X-UR-StreamLeaseVersion", "1")
+					if self.settings.EnableMove {
+						header.Set(HeaderResidentMoveVersion, residentMoveVersionHeader())
+					}
+					header.Add("X-UR-InstanceId", auth.InstanceId.String())
+					header.Add("X-UR-TransportVersion", fmt.Sprintf("%d", TransportVersion))
+					self.applyIntentHeader(header)
+					applyProvideIntentHeader(header, auth)
+					if offerTransportDelay {
+						applyTransportDelayH1Offer(header)
+					}
 				}
-			}
-			// in either auth generation: the platform reads it from the
-			// handshake (transport_egress_proxy.go)
-			applyEgressProxyHeader(header, self.clientStrategy)
+				// in either auth generation: the platform reads it from the
+				// handshake (transport_egress_proxy.go)
+				applyEgressProxyHeader(header, self.clientStrategy)
 
-			ws, dialerInfo, err := self.clientStrategy.H1DialContextWithDialer(
-				moveAttempt.withContext(self.dialContext(dialCtx)),
-				self.platformUrl,
-				header,
-				int(self.h1MaxMessageByteCount()),
-				self.settings.EnableH1Plus && self.settings.V2H1Auth && self.h1MaxMessageByteCount() <= math.MaxUint16,
-				self.settings.H1PlusStats,
-			)
-			if err != nil {
-				return nil, err
-			}
-			if dialerInfo != nil {
-				dialExtenderIp = dialerInfo.ExtenderIp
-				dialRelayed = dialerInfo.relay
+				conn, dialerInfo, err := self.clientStrategy.H1DialContextWithDialer(
+					moveAttempt.withContext(self.dialContext(dialCtx)),
+					self.platformUrl,
+					header,
+					int(self.h1MaxMessageByteCount()),
+					self.settings.EnableH1Plus && self.settings.V2H1Auth && self.h1MaxMessageByteCount() <= math.MaxUint16,
+					self.settings.H1PlusStats,
+				)
+				if err != nil {
+					return nil, err
+				}
+				if dialerInfo != nil {
+					dialExtenderIp = dialerInfo.ExtenderIp
+					dialRelayed = dialerInfo.relay
+				}
+				ws = conn
 			}
 			ws.SetReadLimit(self.h1MaxMessageByteCount())
 
@@ -2861,7 +2888,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				}
 			}()
 
-			if !self.settings.V2H1Auth {
+			if authInBand {
 				authBytes, err := EncodeFrame(&protocol.Auth{
 					ByJwt:               auth.ByJwt,
 					AppVersion:          auth.AppVersion,
@@ -2870,7 +2897,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					InstanceId:          auth.InstanceId.Bytes(),
 					IpFamily:            self.authIntent(),
 					ProvideIntent:       auth.ProvideIntent,
-					ResidentMoveVersion: self.residentMoveVersion(),
+					ResidentMoveVersion: self.authResidentMoveVersion(carrier),
 				}, self.settings.ProtocolVersion)
 				if err != nil {
 					return nil, err
@@ -2968,7 +2995,12 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// (the strategy observes delivery through it), so it ends with this
 		// iteration.
 		dialCtx, cancelDial := context.WithCancel(ctx)
-		moveAttempt = self.moveDialAttempt(moveTargetAttempted)
+		if carrier == nil {
+			moveAttempt = self.moveDialAttempt(moveTargetAttempted)
+		} else {
+			// a carrier dials the platform's url alone (transport_carrier_ws_auth.go)
+			moveAttempt = nil
+		}
 		if prepared != nil {
 			dialCtx = context.WithValue(dialCtx, replacementH1SocketKey{}, prepared)
 		}

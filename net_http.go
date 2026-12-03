@@ -386,6 +386,13 @@ type ClientStrategySettings struct {
 	// every strategy built from these settings.
 	EchConfigStore *EchConfigStore
 
+	// WebSocketCarrier, when set, opens every platform transport's H1
+	// WebSocket in place of this strategy's dialers: C4's browser carrier
+	// (transport_carrier_ws_auth.go), which ur.io's page Worker sets on js. A
+	// transport on it authenticates in band and runs H1 alone. Nil, the
+	// default, dials as before.
+	WebSocketCarrier WebSocketCarrier
+
 	ConnectSettings
 }
 
