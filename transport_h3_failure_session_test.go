@@ -13,6 +13,7 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -448,6 +449,28 @@ func TestH3SessionCarriesAfterAStallPastTheWriteTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A host whose sends are refused under a live carrier, as by a route that went
+// away for a moment, loses the carrier at the first refused send, since quic-go
+// ends a connection on any send error but a size one, and has another within
+// the reconnect wait of the route's return.
+func TestH3SessionRefusedSendEndsTheCarrierAtOnce(t *testing.T) {
+	h3FailureSessionTest(t, h3FakePeerConfig{}, func(t *testing.T, network *h3FakeNetwork, peer *h3FakePeer, fixture *h3FailureFixture) {
+		time.Sleep(time.Minute)
+		network.setWriteErr(func(netip.AddrPort) error {
+			return &net.OpError{Op: "write", Net: "udp", Err: syscall.ENETUNREACH}
+		})
+		fixture.offer(100)
+		if took := fixture.waitFor(time.Minute, func() bool { return fixture.withdrawCount.Load() == 1 }); took != 0 {
+			t.Errorf("withdrawn %s after the refused send", took)
+		}
+		time.Sleep(time.Second)
+		network.setWriteErr(nil)
+		if took := fixture.waitFor(time.Minute, func() bool { return fixture.publishCount.Load() == 2 }); took < 0 || 2*fixture.settings.ReconnectTimeout+time.Second < took {
+			t.Errorf("replaced %s after the route came back", took)
+		}
+	})
 }
 
 // Bytes no framer or datagram envelope made: a datagram that isn't an envelope
