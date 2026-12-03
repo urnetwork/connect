@@ -26,16 +26,24 @@ const ExtenderHintPath = "/network/extender-hint"
 // country, the ISO 3166-1 alpha-2 code a dial picks its spoof list by
 // (SpoofDomainsForCountry). Each is empty when the operator cannot place the
 // caller, and an operator that predates the country answers none.
+//
+// The path weight (EXTENDER.md E8) reads the two points: where the operator
+// places the caller's address, which pairs with the country, and where the
+// operator's platform is. Each is nil when the operator does not say, as one
+// that predates the fields does not.
 type ExtenderHintResult struct {
-	ContinentCode string `json:"continent_code"`
-	CountryCode   string `json:"country_code"`
+	ContinentCode       string               `json:"continent_code"`
+	CountryCode         string               `json:"country_code"`
+	Coordinates         *LocationCoordinates `json:"coordinates,omitempty"`
+	PlatformCoordinates *LocationCoordinates `json:"platform_coordinates,omitempty"`
 }
 
 // Reads the hint (DESIGNNOTES4.md §4), the continent upper case and the country
-// lower case, each empty when the operator did not place the caller. It carries
-// no credential: the answer is derived from the caller's address, which the
-// operator sees on every request anyway, and a client needs it before it has
-// logged in.
+// lower case, each empty when the operator did not place the caller, and the
+// two points of the path weight (EXTENDER.md E8), each nil when the operator
+// gave none or one that is not a wgs84 point. It carries no credential: the
+// answer is derived from the caller's address, which the operator sees on
+// every request anyway, and a client needs it before it has logged in.
 //
 // For the same reason it is read through direct dialers only, never through
 // an extender, a VLESS server or a proxy: through any of those the address the
@@ -78,8 +86,10 @@ func GetExtenderHint(
 		return nil, err
 	}
 	return &ExtenderHintResult{
-		ContinentCode: strings.ToUpper(strings.TrimSpace(result.ContinentCode)),
-		CountryCode:   NormalizeSpoofCountryCode(result.CountryCode),
+		ContinentCode:       strings.ToUpper(strings.TrimSpace(result.ContinentCode)),
+		CountryCode:         NormalizeSpoofCountryCode(result.CountryCode),
+		Coordinates:         extenderValidCoordinates(result.Coordinates),
+		PlatformCoordinates: extenderValidCoordinates(result.PlatformCoordinates),
 	}, nil
 }
 

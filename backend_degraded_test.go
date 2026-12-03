@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -298,8 +299,8 @@ func TestAuthCancellationIsNotBackendFailure(t *testing.T) {
 		method string
 		guards []string
 	}{
-		{method: "runH1", guards: []string{"ctx.Err() == nil", "refusal == 0"}},
-		{method: "runH3", guards: []string{"ctx.Err() == nil", "refusal == 0", "!attemptCanceled"}},
+		{method: "runH1", guards: []string{"ctx.Err() == nil", "refusal == 0", "!kickedDuringDial", "!heldDuringDial"}},
+		{method: "runH3", guards: []string{"ctx.Err() == nil", "refusal == 0", "!kickedDuringDial", "!heldDuringDial", "!attemptCanceled"}},
 	} {
 		if err := authFailureSourceGuards(source, test.method, test.guards); err != nil {
 			t.Errorf("%s: %v", test.method, err)
@@ -463,7 +464,7 @@ func TestAuthFailureSourceGuardAcceptsMandatoryConjuncts(t *testing.T) {
 		guards             []string
 	}{
 		{name: "old bare guard", method: "runH1", body: "if self.ctx.Err() == nil { self.noteDialFailure() }", guards: []string{"self.ctx.Err() == nil"}},
-		{name: "current h1 guard", method: "runH1", body: "if self.ctx.Err() == nil && refusal == 0 { self.noteDialFailure() }", guards: []string{"self.ctx.Err() == nil", "refusal == 0"}},
+		{name: "current h1 guard", method: "runH1", body: "if ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial { self.noteDialFailure() }", guards: []string{"ctx.Err() == nil", "refusal == 0", "!kickedDuringDial", "!heldDuringDial"}},
 		{name: "reordered and parenthesized", method: "runH1", body: "if ((refusal == 0) && ((self.ctx.Err()) == (nil))) { self.noteDialFailure() }", guards: []string{"self.ctx.Err() == nil", "refusal == 0"}},
 		{name: "nested h3 attempt", method: "runH3", body: "if ctx.Err() == nil && refusal == 0 { if !attemptCanceled { self.noteDialFailure() } }", guards: []string{"ctx.Err() == nil", "refusal == 0", "!attemptCanceled"}},
 		{name: "both guarded calls", method: "runH1", body: "if self.ctx.Err() == nil && refusal == 0 { self.noteDialFailure(); self.noteDialFailure() }", guards: []string{"self.ctx.Err() == nil", "refusal == 0"}},
@@ -498,6 +499,17 @@ func TestAuthFailureSourceGuardRejectsUnsafeMutants(t *testing.T) {
 			t.Fatalf("%s admitted unsafe auth accounting", test.name)
 		}
 	}
+	for _, condition := range []string{
+		"self.ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial",
+		"dialCtx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial",
+		"ctx.Err() == nil && refusal == 0 && !heldDuringDial",
+		"ctx.Err() == nil && refusal == 0 && !kickedDuringDial",
+	} {
+		source := "package connect\nfunc (self *PlatformTransport) runH1() { if " + condition + " { self.noteDialFailure() } }\n"
+		if err := authFailureSourceGuards(source, "runH1", []string{"ctx.Err() == nil", "refusal == 0", "!kickedDuringDial", "!heldDuringDial"}); err == nil {
+			t.Fatalf("h1 accounting admitted an unsafe runner guard %q", condition)
+		}
+	}
 	for _, body := range []string{
 		"if ctx.Err() == nil && refusal == 0 { self.noteDialFailure() }",
 		"if ctx.Err() == nil && refusal == 0 { if !attemptCanceled || other { self.noteDialFailure() } }",
@@ -515,5 +527,44 @@ func TestAuthFailureSourceGuardRejectsUnsafeMutants(t *testing.T) {
 		if err := authFailureSourceGuards(source, "runH1", []string{"self.ctx.Err() == nil", "refusal == 0"}); err == nil {
 			t.Fatal("missing or malformed runner passed the guard check")
 		}
+	}
+}
+
+// A dial that fails beside a live connection of its strategy is no evidence
+// about the backend, which that connection reaches: on a network that passes
+// only dns, h1 and direct H3 fail at every retry for as long as the dns
+// carrier carries the client. The transport's own backoff still grows, and
+// with no connection left the failures count again.
+func TestBackendDegraded_DialFailureBesideAConnectionDoesNotCount(t *testing.T) {
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+
+	strategy := &ClientStrategy{}
+	newTransport := func() *PlatformTransport {
+		return &PlatformTransport{
+			clientStrategy:   strategy,
+			settings:         testingDefaultPlatformTransportSettings(),
+			failBackoff:      newDialFailureBackoff(time.Second, time.Minute),
+			connectedMonitor: NewMonitor(),
+		}
+	}
+	transport := newTransport()
+	connected := newTransport()
+	connected.setRegistered(true)
+	for i := 0; i < backendDegradedFailThreshold+5; i++ {
+		transport.noteDialFailure(errors.New("synthetic dial failure"))
+	}
+	if got := consecutiveBackendFails.Load(); got != 0 || isBackendDegraded() {
+		t.Fatalf("dials failing beside a connection counted %d backend failures, degraded=%t", got, isBackendDegraded())
+	}
+	if transport.failBackoff.delay() <= 0 {
+		t.Fatal("the failures did not grow the transport's own backoff")
+	}
+	connected.setRegistered(false)
+	for i := 0; i < backendDegradedFailThreshold; i++ {
+		transport.noteDialFailure(errors.New("synthetic dial failure"))
+	}
+	if !isBackendDegraded() {
+		t.Fatal("dials failing with no connection left did not count")
 	}
 }

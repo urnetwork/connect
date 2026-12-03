@@ -32,8 +32,19 @@ import (
 // the bound that keeps a blackholed 53 or v6 from holding the only claim to
 // the request deadline, while a healthy handshake, which hears alt within a
 // round trip of its ClientHello and then every few paced responses, keeps its
-// whole budget. The platform's h3 gate holds a dns carrier's dial to the same
-// rule against a better mode waiting for the gate (platform_h3_gate.go).
+// whole budget. The platform's h3 gate holds a dial to the same rule against
+// the other modes waiting for the gate (platform_h3_gate.go).
+//
+// A candidate that has stalled goes again behind the others, each time for
+// twice as long, while the attempt's own handshake bound has not passed and no
+// peer has refused an attempt: a path that was down, or lost the few datagrams
+// that one attempt sent, says nothing of which candidate it passes. Once a peer
+// has refused one the path is up, and a candidate that stalls is one it does not
+// pass, so the race ends with the refusal rather than at that one's bound. Until
+// 2026-12-03 the claim went one way, from each candidate to the next, so on a
+// network that passes 53 alone a dial that heard nothing in its first two
+// seconds was left with a blackholed 4053 for the rest of its bound, two
+// minutes of a platform dial and the whole of an api request.
 //
 // The races run on one goroutine each; only the receive clock is read across
 // goroutines.
@@ -52,6 +63,10 @@ type quicDialRaceSchedule struct {
 	// Non-positive never ends an attempt for its silence: a refused candidate
 	// waits for an attempt to end.
 	stallTimeout time.Duration
+	// For a whodis race, how long after its first launch a candidate that has
+	// stalled goes again, behind the others: the handshake bound of one
+	// attempt. Non-positive launches each candidate once.
+	retryTimeout time.Duration
 }
 
 // The cause a race cancels a stalled attempt with, which its dial returns: a
@@ -60,27 +75,74 @@ var errQuicDialStalled = errors.New("quic dial attempt heard nothing from its pe
 
 // When one dial attempt's socket last delivered a packet from its peer, from
 // the clock's start until the first. A race attempt's clock starts at its
-// launch, and a platform dial's at its gate lease (platform_h3_gate.go),
-// which is also the parent of the clocks of the attempts its race launches.
-// Safe for concurrent use: the socket's reader stores, and the race or the
-// gate loads.
+// launch. A platform dial's, which its gate lease carries
+// (platform_h3_gate.go), starts with the dial's first launch, so the name
+// lookup before it is no silence, and again with each further candidate the
+// dial launches, so the dial is silent only once its last candidate is. It is
+// also the parent of the clocks of the attempts its race launches; a candidate
+// that goes again does not start it again, so a dial that hears nothing is
+// silent however often it tries. Safe for concurrent use: the socket's reader
+// stores, the dial launches, and the race or the gate loads.
 type quicDialReceiveClock struct {
 	startTime time.Time
-	// the last delivery, as the time since startTime
+	// the last delivery or launch, as the time since startTime
 	lastReceiveOffset atomic.Int64
-	// moved by every delivery this clock records; nil for none
+	// a candidate was launched: the clock runs
+	launched atomic.Bool
+	// a packet was delivered
+	heard atomic.Bool
+	// moved by every delivery this clock records, and by its launch unless the
+	// attempt is a retry; nil for none
 	parent *quicDialReceiveClock
+	retry  bool
+	// tells the owner of a lease's clock that it runs; nil for none
+	onLaunch func()
 }
 
+// The clock of a candidate's first attempt, running from now.
 func newQuicDialReceiveClock(parent *quicDialReceiveClock) *quicDialReceiveClock {
-	return &quicDialReceiveClock{startTime: time.Now(), parent: parent}
+	clock := &quicDialReceiveClock{startTime: time.Now(), parent: parent}
+	clock.launched.Store(true)
+	parent.launch()
+	return clock
 }
 
-func (self *quicDialReceiveClock) received() {
-	self.lastReceiveOffset.Store(int64(time.Since(self.startTime)))
-	if self.parent != nil {
-		self.parent.received()
+// The clock of a candidate that goes again, running from now.
+func newQuicDialRetryClock(parent *quicDialReceiveClock) *quicDialReceiveClock {
+	clock := &quicDialReceiveClock{startTime: time.Now(), parent: parent, retry: true}
+	clock.launched.Store(true)
+	return clock
+}
+
+// The clock of one gate lease, which runs from its dial's first launch.
+// onLaunch runs on the launching goroutine and may take the owner's lock.
+func newQuicDialLeaseClock(onLaunch func()) *quicDialReceiveClock {
+	return &quicDialReceiveClock{startTime: time.Now(), onLaunch: onLaunch}
+}
+
+// The dial sent its first packets to one more candidate. Nil-safe, as a dial
+// outside a race or a lease carries no clock.
+func (self *quicDialReceiveClock) launch() {
+	if self == nil {
+		return
 	}
+	self.lastReceiveOffset.Store(int64(time.Since(self.startTime)))
+	if !self.launched.Swap(true) && self.onLaunch != nil {
+		self.onLaunch()
+	}
+	if !self.retry {
+		self.parent.launch()
+	}
+}
+
+// A packet arrived from the peer. Nil-safe, as launch.
+func (self *quicDialReceiveClock) received() {
+	if self == nil {
+		return
+	}
+	self.lastReceiveOffset.Store(int64(time.Since(self.startTime)))
+	self.heard.Store(true)
+	self.parent.received()
 }
 
 // From when the attempt has heard nothing from its peer.
@@ -151,36 +213,73 @@ func (self *quicDialReceiveClockConn) SetWriteBuffer(byteCount int) error {
 // The attempts one race has launched, in launch order. Owned by the race's
 // goroutine.
 type quicDialRaceAttempts struct {
-	schedule quicDialRaceSchedule
-	attempts []*quicDialRaceAttempt
+	schedule  quicDialRaceSchedule
+	startTime time.Time
+	attempts  []*quicDialRaceAttempt
+	// how often each candidate has stalled
+	stallCounts map[string]int
+	// a peer answered an attempt, which failed on its own
+	refused bool
 }
 
 type quicDialRaceAttempt struct {
-	cancel context.CancelCauseFunc
+	candidate string
+	cancel    context.CancelCauseFunc
 	// a whodis race's; nil otherwise
 	clock *quicDialReceiveClock
+	// how long it may hear nothing
+	stallTimeout time.Duration
 	// the race has its result
 	ended bool
 	// canceled for its silence, its result still to come
 	stalled bool
 }
 
-// The context of the next attempt, canceled with the race and carrying a
-// whodis race's receive clock, under the dial's own when it has one, and the
-// attempt's index.
-func (self *quicDialRaceAttempts) launch(ctx context.Context) (context.Context, int) {
+// The context of the candidate's next attempt, canceled with the race and
+// carrying a whodis race's receive clock, under the dial's own when it has
+// one, and the attempt's index.
+func (self *quicDialRaceAttempts) launch(ctx context.Context, candidate string) (context.Context, int) {
+	if len(self.attempts) == 0 {
+		self.startTime = time.Now()
+	}
 	attemptCtx, cancel := context.WithCancelCause(ctx)
-	attempt := &quicDialRaceAttempt{cancel: cancel}
+	attempt := &quicDialRaceAttempt{candidate: candidate, cancel: cancel, stallTimeout: self.schedule.stallTimeout}
 	if self.schedule.whodis {
-		attempt.clock = newQuicDialReceiveClock(quicDialReceiveClockFromContext(ctx))
+		dialClock := quicDialReceiveClockFromContext(ctx)
+		if stallCount := self.stallCounts[candidate]; stallCount == 0 {
+			attempt.clock = newQuicDialReceiveClock(dialClock)
+		} else {
+			attempt.clock = newQuicDialRetryClock(dialClock)
+			for range stallCount {
+				attempt.stallTimeout *= 2
+			}
+		}
 		attemptCtx = withQuicDialReceiveClock(attemptCtx, attempt.clock)
 	}
 	self.attempts = append(self.attempts, attempt)
 	return attemptCtx, len(self.attempts) - 1
 }
 
-func (self *quicDialRaceAttempts) ended(index int) {
-	self.attempts[index].ended = true
+// The race has the attempt's result, and err is how it failed.
+func (self *quicDialRaceAttempts) ended(index int, err error) {
+	attempt := self.attempts[index]
+	attempt.ended = true
+	if err != nil && !attempt.stalled && attempt.clock != nil && attempt.clock.heard.Load() {
+		self.refused = true
+	}
+}
+
+// Whether the ended attempt's candidate goes again, behind the others.
+func (self *quicDialRaceAttempts) retries(index int) bool {
+	attempt := self.attempts[index]
+	return attempt.stalled && !self.dropped(attempt.candidate)
+}
+
+// Whether the candidate has stalled and goes no more: a peer has refused an
+// attempt, or the race has gone on for an attempt's handshake bound.
+func (self *quicDialRaceAttempts) dropped(candidate string) bool {
+	return 0 < self.stallCounts[candidate] &&
+		(self.refused || self.schedule.retryTimeout <= time.Since(self.startTime))
 }
 
 func (self *quicDialRaceAttempts) cancelAll() {
@@ -189,7 +288,7 @@ func (self *quicDialRaceAttempts) cancelAll() {
 	}
 }
 
-// Ends each attempt out that has heard nothing from its peer for the stall
+// Ends each attempt out that has heard nothing from its peer for its stall
 // timeout, and returns when the next attempt out could stall, zero when none
 // can.
 func (self *quicDialRaceAttempts) cancelStalled(now time.Time) time.Time {
@@ -201,9 +300,13 @@ func (self *quicDialRaceAttempts) cancelStalled(now time.Time) time.Time {
 		if attempt.ended || attempt.stalled {
 			continue
 		}
-		stallTime := attempt.clock.silentSince().Add(self.schedule.stallTimeout)
+		stallTime := attempt.clock.silentSince().Add(attempt.stallTimeout)
 		if !now.Before(stallTime) {
 			attempt.stalled = true
+			if self.stallCounts == nil {
+				self.stallCounts = map[string]int{}
+			}
+			self.stallCounts[attempt.candidate] += 1
 			attempt.cancel(errQuicDialStalled)
 		} else if nextStallTime.IsZero() || stallTime.Before(nextStallTime) {
 			nextStallTime = stallTime

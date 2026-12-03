@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/transport/v4"
+	"github.com/pion/transport/v5"
 )
 
 // p2pUdpBatchNet preserves a selected Pion network implementation and wraps

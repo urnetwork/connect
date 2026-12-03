@@ -25,12 +25,14 @@ type tcpSynRetryRequest struct {
 	// Nonzero only for a continuation of this exact unanswered wide race.
 	raceOrder uint64
 	// The flow lock guards tentative first-offer custody shared by race clones.
-	openingSerial    uint64
-	openingSelection *multiClientAffinitySelection
-	openingEpoch     uint64
-	openingWidth     int
-	openingOwner     *tcpSynRetry
-	openingOverflow  bool
+	openingSerial          uint64
+	openingSelection       *multiClientAffinitySelection
+	openingEpoch           uint64
+	openingWidth           int
+	openingOwner           *tcpSynRetry
+	openingOverflow        bool
+	openingRaceWinner      *multiClientAffinitySelection
+	openingRaceWinnerEpoch uint64
 }
 
 // The flow lock guards cache/queue references. Packet and credit remain live
@@ -462,12 +464,19 @@ func (self *RemoteUserNatMultiClient) freshSynRetryCandidatesWithLock(group *par
 // A first standing explicit failure earns one coalesced continuation. If an
 // admission still owns the vacated slot, its actual return retries this enqueue.
 func (self *RemoteUserNatMultiClient) enqueueSynRetry(update *multiClientChannelUpdate) {
-	self.enqueueSynRetryForRace(update, 0)
+	self.enqueueSynRetryForRace(update, 0, clearedSynRetryRace{})
+}
+
+// A local refusal may clear the last contender before the parent lock can be
+// acquired. Keep the exact retained owner and source order across that handoff.
+type clearedSynRetryRace struct {
+	owner       *tcpSynRetry
+	sourceOrder uint64
 }
 
 // A nonzero completion token may consume only its race's existing request.
 // It never grants a retry merely because an unrelated admission completed.
-func (self *RemoteUserNatMultiClient) enqueueSynRetryForRace(update *multiClientChannelUpdate, completedOrder uint64) {
+func (self *RemoteUserNatMultiClient) enqueueSynRetryForRace(update *multiClientChannelUpdate, completedOrder uint64, cleared clearedSynRetryRace) {
 	if update == nil || self.flowReaperDone == nil {
 		return
 	}
@@ -480,6 +489,12 @@ func (self *RemoteUserNatMultiClient) enqueueSynRetryForRace(update *multiClient
 	defer update.stateLock.Unlock()
 	owner := update.synRetry
 	if owner == nil || owner.openingSerial != 0 || !owner.validWithLock(update) || update.client.Load() != nil {
+		return
+	}
+	if cleared.owner != nil {
+		if update.race == nil && owner == cleared.owner && update.sequenceSourceOrder == cleared.sourceOrder {
+			self.queueSynRetryWithLock(owner, 0)
+		}
 		return
 	}
 	if completedOrder != 0 && (update.race == nil || update.race.collapseOrder != completedOrder || !update.race.synRetryPending) {

@@ -582,14 +582,14 @@ func TestEvictionMetadataWakeUsesThePassedOwnerWindow(t *testing.T) {
 		if !legacy {
 			sequence.ackWindow = other
 		}
-		for _, evictions := range []*ackEvictionNotice{nil, {}} {
-			sequence.coalesceReceivedAck(window, receiveAckMessage{messageId: NewId(), evictions: evictions})
+		for _, evictions := range []*ackFeedbackDetails{nil, {}} {
+			sequence.coalesceReceivedAck(window, receiveAckMessage{messageId: NewId(), details: evictions})
 			if window.Pending() || len(window.ackNotify) != 0 || len(pendingEvictionStateForTest(sequence).numbers) != 0 {
 				t.Fatal("empty metadata fabricated acknowledgement progress or a wake")
 			}
 		}
 		sequence.coalesceReceivedAck(window, receiveAckMessage{
-			messageId: NewId(), evictions: &ackEvictionNotice{sequenceNumbers: []uint64{7}},
+			messageId: NewId(), details: &ackFeedbackDetails{sequenceNumbers: []uint64{7}},
 		})
 		if len(window.ackNotify) != 1 || len(other.ackNotify) != 0 || window.Pending() ||
 			len(pendingEvictionStateForTest(sequence).numbers) != 1 || pendingEvictionStateForTest(sequence).numbers[0] != 7 {
@@ -608,7 +608,7 @@ func TestEvictionMetadataWakeCoalescesWithoutDeliveryCredit(t *testing.T) {
 	}
 	for _, number := range []uint64{3, 5} {
 		sequence.coalesceReceivedAck(window, receiveAckMessage{
-			messageId: NewId(), evictions: &ackEvictionNotice{sequenceNumbers: []uint64{number}},
+			messageId: NewId(), details: &ackFeedbackDetails{sequenceNumbers: []uint64{number}},
 		})
 	}
 	if len(window.ackNotify) != 1 || window.Pending() {

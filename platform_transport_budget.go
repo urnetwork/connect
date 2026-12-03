@@ -904,6 +904,10 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 // capacity here could wait on that same caller forever. A failed attempt is
 // left registered until its owner releases it.
 func (self *platformTransportBudgetReservation) TryAcquire() bool {
+	return self.tryAcquire(false)
+}
+
+func (self *platformTransportBudgetReservation) tryAcquire(leaveH1Capacity bool) bool {
 	if self == nil {
 		return true
 	}
@@ -918,6 +922,15 @@ func (self *platformTransportBudgetReservation) TryAcquire() bool {
 	}
 	for claim := self; claim != nil; claim = claim.parent {
 		byteCount, transportCount := claim.requiredCapacityLocked()
+		if leaveH1Capacity {
+			// A socket prepared before mint completion cannot take the last
+			// ordinary H1 slot or run ahead of an already pending H1.
+			if 1 < claim.budget.pendingH1SlotCount {
+				return false
+			}
+			byteCount = byteCount.addByteCount(claim.byteCount)
+			transportCount++
+		}
 		if !claim.capacityFitsLocked(byteCount, transportCount) {
 			return false
 		}

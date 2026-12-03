@@ -25,6 +25,12 @@ const (
 	providerControlSynAckBatch
 	// a pure ACK on the stalled flow, as when the client uploads
 	providerControlPureAck
+	providerControlFullImmediate
+	providerControlOneImmediateFree
+	providerControlFullImmediateCrossing
+	providerControlBatchSingletonFull
+	providerControlBatchPairFull
+	providerControlBatchSuffixFull
 )
 
 // What the client observed for the control original sent behind the gap.
@@ -158,6 +164,16 @@ func observeProviderControlBehindGap(t *testing.T, shape providerControlGapShape
 		if time.Since(started) != gapAge || receiver.nextSequenceNumber != base {
 			t.Fatal("the gap did not stay open for exactly the requested age")
 		}
+		if shape >= providerControlFullImmediate {
+			repair := missing
+			if resend != nil {
+				repair = resend
+				fixture.drop(missing)
+			}
+			exerciseProviderAgedSynAckCustody(t, shape, fixture, provider, receiver, &controlPath,
+				synAckPacket, ackPacket, &controlVisits, repair, base)
+			return
+		}
 		fixture.drop(missing)
 
 		switch shape {
@@ -267,5 +283,135 @@ func TestGuardProviderSynAckBehindTwoSecondGapStaysImmediate(t *testing.T) {
 			t.Errorf("guard: a 2s gap lost immediate delivery: shape=%d wire_immediate=%t delivered_before_repair=%d after_repair=%d want=%d",
 				shape, observation.wireImmediate, observation.beforeRepair, observation.afterRepair, observation.want)
 		}
+	}
+}
+
+// An already ordered provider handshake must not spend a receipt belonging to
+// another flow. The peer still cannot deliver it until the signed gap repairs.
+func TestProviderAgedSynAckDoesNotWaitForUnrelatedImmediateReceipt(t *testing.T) {
+	observeProviderControlBehindGap(t, providerControlFullImmediate, 2*time.Second+time.Millisecond)
+}
+
+// One available immediate slot provides the same ordered wire item under nearly
+// identical pressure without debiting that slot.
+func TestProviderAgedSynAckWithOneImmediateSlotFree(t *testing.T) {
+	observeProviderControlBehindGap(t, providerControlOneImmediateFree, 2*time.Second+time.Millisecond)
+}
+
+// Exactly at the age bound immediate delivery is still due. One nanosecond
+// later the same already queued handshake is eligible for ordered serialization.
+func TestProviderQueuedSynAckRechecksAgedGapAtFullImmediateCustody(t *testing.T) {
+	observeProviderControlBehindGap(t, providerControlFullImmediateCrossing, 2*time.Second)
+}
+
+// Retains real terminal receipts on the reliable signed return lane. A refused
+// target is rescued by releasing exactly one of them at the same virtual instant,
+// so the failure also proves its serialized policy, repair and final accounting.
+func exerciseProviderAgedSynAckCustody(t *testing.T, shape providerControlGapShape,
+	f *windowRoundFixture, provider *RemoteUserNatProvider, receiver *ReceiveSequence, controlPath *IpPath,
+	synAckPacket, ackPacket []byte, controlVisits *atomic.Int32, repair *windowRoundFrame, base uint64,
+) {
+	t.Helper()
+	started := time.Now()
+	sequence := f.sequence()
+	limit := sequence.immediateSendLimit
+	if limit != 32 || sequence.logicalLane != 0 || sequence.sendContract == nil ||
+		receiver.receiveContract == nil || sequence.sendContract.contractId != receiver.receiveContract.contractId ||
+		sequence.immediateSendCount != 0 || receiver.nextSequenceNumber != base ||
+		sequence.immediateGapYoung(started) != (shape == providerControlFullImmediateCrossing) {
+		t.Fatal("signed lane, gap age or initial custody did not match the fixture")
+	}
+
+	occupied := limit
+	if shape == providerControlOneImmediateFree {
+		occupied--
+	}
+	feedbackPath := *controlPath
+	feedbackPath.SourcePort++
+	var receipts []*windowRoundFrame
+	for i := range occupied {
+		packet := ipOosTcpPacketSequence(&feedbackPath, tcpFlagAck, uint32(9000+i), nil)
+		provider.Receive(SourceId(f.receiver.ClientId()), protocol.ProvideMode_Network, &feedbackPath, packet)
+		original := synAckProviderApplicationWire(t, f, packet)
+		if original.pack.SequenceNumber != base+2+uint64(i) ||
+			!bytes.Equal(original.pack.SequenceId, repair.pack.SequenceId) {
+			t.Fatal("feedback did not use the existing signed return generation")
+		}
+		f.forward(original, f.receiverIn)
+		receipts = append(receipts, takePureAckCustodyReceipts(t, f, original)...)
+		if receiver.nextSequenceNumber != base || sequence.immediateSendCount != i+1 ||
+			f.deliveredCount != i+2 || len(f.senderOut) != 0 {
+			t.Fatalf("peer feedback custody differed at %d: floor=%d held=%d delivered=%d queued=%d",
+				i, receiver.nextSequenceNumber, sequence.immediateSendCount, f.deliveredCount, len(f.senderOut))
+		}
+	}
+	if !time.Now().Equal(started) || controlVisits.Load() != 0 {
+		t.Fatal("filling the custody limit moved the clock or delivered the handshake")
+	}
+
+	if shape >= providerControlBatchSingletonFull {
+		exerciseProviderAgedSynAckBatch(t, shape, f, provider, receiver, controlPath,
+			synAckPacket, ackPacket, controlVisits, repair, receipts)
+		return
+	}
+
+	provider.Receive(SourceId(f.receiver.ClientId()), protocol.ProvideMode_Network, controlPath, synAckPacket)
+	synctest.Wait()
+	queued := func() int {
+		sequence.protocolAdmission.mutex.Lock()
+		defer sequence.protocolAdmission.mutex.Unlock()
+		return sequence.protocolAdmission.count
+	}
+	if shape == providerControlFullImmediateCrossing {
+		if len(f.senderOut) != 0 || queued() != 1 || !time.Now().Equal(started) {
+			t.Fatal("exactly at the cutoff the immediate handshake did not wait behind its occupied capacity")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+	}
+	now := time.Now()
+	if receiver.nextSequenceNumber != base ||
+		sequence.immediateSendCount != occupied || controlVisits.Load() != 0 {
+		t.Fatal("aged gap, occupied receipts or withheld handshake changed before the decision")
+	}
+	waited := len(f.senderOut) == 0
+	released := 0
+	if waited {
+		if queued() != 1 || occupied != limit || sequence.resendCapacityUnavailable.Load() ||
+			sequence.fifoRepair.admission.set {
+			t.Fatalf("additional admission boundary at the stall: queued=%d custody=%d resend_unavailable=%t repair_gate=%t",
+				queued(), occupied, sequence.resendCapacityUnavailable.Load(), sequence.fifoRepair.admission.set)
+		}
+		f.forward(receipts[0], f.senderIn)
+		released = 1
+	}
+	target := synAckProviderApplicationWire(t, f, synAckPacket)
+	if target.pack.Head || target.pack.DeliverImmediately || target.pack.SequenceNumber != base+2+uint64(occupied) ||
+		!bytes.Equal(target.pack.SequenceId, repair.pack.SequenceId) ||
+		sequence.immediateSendCount != occupied-released || queued() != 0 || !time.Now().Equal(now) {
+		t.Fatal("the aged handshake changed signed generation, order, immediate count, time or protocol custody")
+	}
+	f.forward(target, f.receiverIn)
+	if receiver.nextSequenceNumber != base || controlVisits.Load() != 0 {
+		t.Fatal("the peer delivered the handshake before receiving the missing predecessor")
+	}
+	f.forward(repair, f.receiverIn)
+	if controlVisits.Load() != 1 || receiver.nextSequenceNumber != target.pack.SequenceNumber+1 ||
+		sequence.immediateSendCount != occupied-released || !time.Now().Equal(now) {
+		t.Fatalf("real prefix repair did not deliver the handshake exactly once: visits=%d floor=%d held=%d",
+			controlVisits.Load(), receiver.nextSequenceNumber, sequence.immediateSendCount)
+	}
+	for _, receipt := range receipts[released:] {
+		f.forward(receipt, f.senderIn)
+	}
+	f.acknowledge()
+	if sequence.immediateSendCount != 0 || len(sequence.sendItems) != 0 ||
+		controlVisits.Load() != 1 || f.receiver.Ctx().Err() != nil || !time.Now().Equal(now) {
+		t.Fatal("reliable completion left retained custody, repeated delivery or closed a live receiver")
+	}
+	t.Logf("aged_synack shape=%d limit=%d occupied=%d receipt_released=%d ordered=true before_repair=0 after_repair=1 outstanding=0 decision_elapsed=%s",
+		shape, limit, occupied, released, time.Since(started))
+	if waited {
+		t.Error("AGED_PROVIDER_SYNACK_WAITED_FOR_UNRELATED_IMMEDIATE_RECEIPT")
 	}
 }

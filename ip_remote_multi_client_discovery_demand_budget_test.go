@@ -159,7 +159,7 @@ func testDiscoveryDemandMixedFamily(t *testing.T, latestVersion int) {
 		defer v6.Close()
 		v6.noteConnectAttempt(v6.ipPath)
 		v6.client.Store(f.client)
-		if _, first := v6.dialFailureStanding(f.client, true, true, true); !first {
+		if _, first, _ := v6.dialFailureStanding(f.client, true, true, true); !first {
 			t.Fatal("mixed-family control lacks an actual IPv6 refusal")
 		}
 		request6 := func() { f.window.requestDiscoveryDemand(v6, flowNeed{ipVersion: 6}, v6.ipPath, nil) }
@@ -202,7 +202,7 @@ func newDiscoveryDemandTestBudgetFixture(t *testing.T) *discoveryDemandTestBudge
 	u := newMultiClientChannelUpdate(ctx, unboundFlowTcpPath(52900))
 	u.noteConnectAttempt(u.ipPath)
 	u.client.Store(client)
-	if standing, first := u.dialFailureStanding(client, true, true, true); standing != dialFailureBound || !first {
+	if standing, first, _ := u.dialFailureStanding(client, true, true, true); standing != dialFailureBound || !first {
 		t.Fatal("budget fixture has no actual current failed SYN attempt")
 	}
 	f := &discoveryDemandTestBudgetFixture{window: w, generator: g, update: u, client: client, owner: &multiClientEvaluationOwner{}, cancel: cancel}
@@ -687,7 +687,7 @@ func testDiscoveryDemandDeclined(t *testing.T, kind string) {
 				args: &multiClientChannelArgs{MultiClientGeneratorClientArgs: MultiClientGeneratorClientArgs{ClientId: id}, Destination: RequireMultiHopId(NewId())}}
 			f.window.clients[id] = second
 			f.update.client.Store(second)
-			if _, first := f.update.dialFailureStanding(second, true, true, true); !first {
+			if _, first, _ := f.update.dialFailureStanding(second, true, true, true); !first {
 				t.Fatal("full-window premise lacks the second offered member's actual refusal")
 			}
 		case "warned-full":

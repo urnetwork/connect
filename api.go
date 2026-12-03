@@ -279,6 +279,17 @@ func (self *BringYourApi) AuthNetworkClientSync(authNetworkClient *AuthNetworkCl
 func (self *BringYourApi) AuthNetworkClientSyncWithCtx(ctx context.Context, authNetworkClient *AuthNetworkClientArgs) (result *AuthNetworkClientResult, err error) {
 	ctx, observation := beginAuthRequestObservation(ctx, self.ctx)
 	defer func() { observation.finish(result, err) }()
+	if authNetworkClient != nil && authNetworkClient.ClientId == nil && authNetworkClient.SourceClientId != nil {
+		operation := &verifiedHttpOperation{
+			strategy:       self.clientStrategy,
+			endpoint:       authNetworkClientHttpEndpoint,
+			sourceClientId: *authNetworkClient.SourceClientId,
+		}
+		ctx = context.WithValue(ctx, authNetworkClientHttpOperationKey{}, operation)
+		defer func() {
+			operation.finish(err == nil && result != nil && result.Error == nil && result.ByClientJwt != "")
+		}()
+	}
 	return HttpPostWithStrategy(
 		ctx,
 		self.clientStrategy,
@@ -474,15 +485,26 @@ func (self *BringYourApi) FindProviders2Sync(findProviders2 *FindProviders2Args)
 // FindProviders2SyncWithCtx is the caller-bounded form used by multi-client
 // maintenance, so a discovery request cannot own the only enumerator forever.
 func (self *BringYourApi) FindProviders2SyncWithCtx(ctx context.Context, findProviders2 *FindProviders2Args) (*FindProviders2Result, error) {
-	return HttpPostWithStrategy(
+	byJwt := self.ByJwt()
+	var operation *verifiedHttpOperation
+	if byJwt != "" {
+		windowDiscovery, _ := ctx.Value(windowDiscoveryHttpKey{}).(bool)
+		operation = &verifiedHttpOperation{strategy: self.clientStrategy, windowDiscovery: windowDiscovery}
+		ctx = context.WithValue(ctx, findProvidersHttpOperationKey{}, operation)
+	}
+	result, err := HttpPostWithStrategy(
 		ctx,
 		self.clientStrategy,
 		fmt.Sprintf("%s/network/find-providers2", self.apiUrl),
 		findProviders2,
-		self.ByJwt(),
+		byJwt,
 		&FindProviders2Result{},
 		NewNoopApiCallback[*FindProviders2Result](),
 	)
+	if operation != nil {
+		operation.finish(err == nil && result != nil && result.Providers != nil)
+	}
+	return result, err
 }
 
 type ConnectControlCallback ApiCallback[*ConnectControlResult]
@@ -523,7 +545,7 @@ func (self *BringYourApi) connectControlWithCtx(ctx context.Context, connectCont
 		HttpPostWithRawFunction(
 			ctx,
 			func(ctx context.Context, requestUrl string, body []byte, byJwt string) ([]byte, error) {
-				return httpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, body, byJwt, probeClaimed)
+				return httpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, body, byJwt, probeClaimed, 0)
 			},
 			fmt.Sprintf("%s/connect/control", self.apiUrl),
 			connectControl,

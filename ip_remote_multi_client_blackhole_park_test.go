@@ -123,6 +123,34 @@ func TestDetectBlackholeParksOnIdleChannel(t *testing.T) {
 	})
 }
 
+func TestDetectBlackholeActivePollEndsOnErrorWithoutAdvancingTime(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		channel, _, passes, closeChannel := newParkingHealthTestChannel(ctx, cancel)
+		defer closeChannel()
+		channel.addSend(64, healthParkTestPath(1, false))
+		done, endTime := startParkingHealthLoop(channel)
+		synctest.Wait()
+		if passes.Load() == 0 {
+			t.Fatal("health loop did not enter its active poll")
+		}
+
+		failure := errors.New("send sequence failed")
+		errorTime := time.Now()
+		channel.addError(failure)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("terminal send error left the active health loop waiting for its next poll")
+		}
+		if !endTime().Equal(errorTime) || ctx.Err() == nil || healthParkTestEndErr(channel) != failure {
+			t.Fatal("health loop did not cancel immediately with its recorded error")
+		}
+	})
+}
+
 // An error on a parked channel ends its health loop, and with it the channel,
 // within one poll, as it did before the loop parked.
 func TestDetectBlackholeParkedChannelEndsOnError(t *testing.T) {

@@ -6,9 +6,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"strings"
@@ -25,6 +27,10 @@ const (
 	h1UpgradeMaxHeaderBytes = 32 * 1024
 	h1UpgradeTimeout        = 5 * time.Second
 )
+
+// A framed platform upgrade can ask the literal TUN dial for a faster
+// second TCP attempt. TLS and HTTP still run only on the selected socket.
+type h1FramedTcpDialKey struct{}
 
 var h1PlusDisabled atomic.Bool
 
@@ -278,15 +284,24 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 		}
 		hostPort = net.JoinHostPort(u.Hostname(), port)
 	}
+	dialCtx := attemptCtx
+	if secure && protocol == H1FramerProtocol && moveDialOverrideFromContext(attemptCtx) == nil {
+		if _, err := netip.ParseAddrPort(hostPort); err == nil {
+			dialCtx = context.WithValue(attemptCtx, h1FramedTcpDialKey{}, hostPort)
+		}
+	}
 	plainDial := dialer.NetDialContext
 	if plainDial == nil {
 		plainDial = (&net.Dialer{}).DialContext
 	}
 	var conn net.Conn
-	if secure && dialer.NetDialTLSContext != nil {
-		conn, err = dialer.NetDialTLSContext(attemptCtx, "tcp", hostPort)
+	prepared, _ := ctx.Value(replacementH1SocketKey{}).(*replacementH1Socket)
+	if prepared != nil && secure && protocol == H1FramerProtocol && moveDialOverrideFromContext(ctx) == nil {
+		conn, err = prepared.take(dialCtx, hostPort)
+	} else if secure && dialer.NetDialTLSContext != nil {
+		conn, err = dialer.NetDialTLSContext(dialCtx, "tcp", hostPort)
 	} else {
-		conn, err = plainDial(attemptCtx, "tcp", hostPort)
+		conn, err = plainDial(dialCtx, "tcp", hostPort)
 		if err == nil && secure {
 			config := &tls.Config{MinVersion: tls.VersionTLS12}
 			if dialer.TLSClientConfig != nil {
@@ -309,6 +324,9 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 			err = errors.Join(err, stopErr, context.Cause(attemptCtx))
 		}
 		return nil, err
+	}
+	if secure && protocol == H1FramerProtocol {
+		defer limitH1UpgradeBackoff(conn)()
 	}
 	responseCtx, responseCancel := context.WithTimeout(attemptCtx, responseTimeout)
 	defer responseCancel()
@@ -612,4 +630,32 @@ func RecordFramedUpgradeFailure(address, protocol string, err error) {
 		clear(framedUpgradeCache.until)
 	}
 	framedUpgradeCache.until[key] = time.Now().Add(5 * time.Minute)
+}
+
+// limitH1UpgradeBackoff bounds recovery while this socket exchanges the HTTP
+// upgrade. Leave the first RTT-based timer and established-carrier policy in
+// place. Only the local userspace TCP stack exposes this socket option.
+func limitH1UpgradeBackoff(conn net.Conn) func() {
+	for depth := 0; depth < 4; depth++ {
+		switch socket := conn.(type) {
+		case *TunTcpConn:
+			info, err := socket.TcpInfo()
+			if err != nil || info.RTT <= 0 {
+				return func() {}
+			}
+			cap := tcpip.TCPMaxRTOOption(max(600*time.Millisecond, 4*info.RTT, info.RTO))
+			var original tcpip.TCPMaxRTOOption
+			if socket.endpoint.GetSockOpt(&original) != nil || original <= cap || socket.endpoint.SetSockOpt(&cap) != nil {
+				return func() {}
+			}
+			return func() { socket.endpoint.SetSockOpt(&original) }
+		case *WebSocketWriteBatchConn:
+			conn = socket.conn
+		case interface{ NetConn() net.Conn }:
+			conn = socket.NetConn()
+		default:
+			return func() {}
+		}
+	}
+	return func() {}
 }

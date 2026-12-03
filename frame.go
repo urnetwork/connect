@@ -59,7 +59,7 @@ func ToFrame(message proto.Message, protocolVersion int) (*protocol.Frame, error
 		}
 	case *protocol.IpPing:
 		messageType = protocol.MessageType_IpIpPing
-		if 2 <= protocolVersion {
+		if 2 <= protocolVersion && !v.GetReceiptOnly() {
 			return &protocol.Frame{
 				MessageType: messageType,
 				Raw:         true,

@@ -169,6 +169,7 @@ type sendPackFrame struct {
 	// when true, and only to a receiver that advertised the capability, so a
 	// legacy peer's wire is unchanged.
 	contractAhead      bool
+	connectRace        bool
 	deliverImmediately bool
 }
 
@@ -218,6 +219,9 @@ func (m *sendPackFrame) sizePack() int {
 	}
 	if m.deliverImmediately {
 		n += protoSizeTag(14) + 1
+	}
+	if m.connectRace {
+		n += protoSizeTag(15) + 1
 	}
 	return n
 }
@@ -279,6 +283,10 @@ func (m *sendPackFrame) appendPack(b []byte) []byte {
 	}
 	if m.deliverImmediately {
 		b = protoAppendTag(b, 14, protoWireVarint)
+		b = append(b, 1)
+	}
+	if m.connectRace {
+		b = protoAppendTag(b, 15, protoWireVarint)
 		b = append(b, 1)
 	}
 	return b
@@ -376,7 +384,10 @@ type sendAckFrame struct {
 	deliveredImmediately       bool
 	immediateSequenceNumber    uint64
 	immediateSequenceNumberSet bool
+	connectedRaceReset         uint32
 	streamForwardingAcceptance []byte
+
+	connectedRaceResetPredecessors []byte
 }
 
 func (m *sendAckFrame) sizeAck() int {
@@ -427,6 +438,12 @@ func (m *sendAckFrame) sizeAck() int {
 	}
 	if m.streamForwardingAcceptance != nil {
 		n += protoSizeTag(15) + protowire.SizeBytes(len(m.streamForwardingAcceptance))
+	}
+	if m.connectedRaceReset != 0 {
+		n += protoSizeTag(16) + protoSizeVarint(uint64(m.connectedRaceReset))
+	}
+	if count := len(m.connectedRaceResetPredecessors); count != 0 {
+		n += protoSizeTag(17) + protowire.SizeBytes(count)
 	}
 	return n
 }
@@ -495,6 +512,14 @@ func (m *sendAckFrame) appendAck(b []byte) []byte {
 	if m.streamForwardingAcceptance != nil {
 		b = protoAppendTag(b, 15, protoWireBytes)
 		b = protowire.AppendBytes(b, m.streamForwardingAcceptance)
+	}
+	if m.connectedRaceReset != 0 {
+		b = protoAppendTag(b, 16, protoWireVarint)
+		b = protoAppendVarint(b, uint64(m.connectedRaceReset))
+	}
+	if len(m.connectedRaceResetPredecessors) != 0 {
+		b = protoAppendTag(b, 17, protoWireBytes)
+		b = protowire.AppendBytes(b, m.connectedRaceResetPredecessors)
 	}
 	return b
 }
@@ -1150,6 +1175,19 @@ func consumeStreamForwardingRecord(b []byte, typ protowire.Type, size int) ([]by
 	return record, n
 }
 
+// A peer can omit an optional race outcome or request. An otherwise valid
+// protobuf field of another type or beyond the scalar range carries no proof.
+func consumeConnectRaceField(number protowire.Number, typ protowire.Type, b []byte) (uint32, int) {
+	if typ != protowire.VarintType {
+		return 0, protowire.ConsumeFieldValue(number, typ, b)
+	}
+	value, n := protowire.ConsumeVarint(b)
+	if value > 1<<32-1 {
+		return 0, n
+	}
+	return uint32(value), n
+}
+
 func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 	pack = &protocol.Pack{}
 	defer func() {
@@ -1265,6 +1303,13 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 				return nil, false
 			}
 			pack.Tag = tg
+		case 15:
+			value, n := consumeConnectRaceField(num, typ, b)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			pack.ConnectRace = value == 1
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -1417,6 +1462,13 @@ func decodePackOwned(b []byte, prepaid ...*decodedPackOwner) (owner *decodedPack
 				return nil, false
 			}
 			pack.Tag = &owner.tag
+		case 15:
+			value, n := consumeConnectRaceField(num, typ, b)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			pack.ConnectRace = value == 1
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -1428,10 +1480,24 @@ func decodePackOwned(b []byte, prepaid ...*decodedPackOwner) (owner *decodedPack
 	return owner, true
 }
 
+// An invalid optional supplemental result doesn't invalidate ordinary
+// acknowledgement. Do not allocate or retain an arbitrary-length field.
+func consumeConnectedRaceResetPredecessors(typ protowire.Type, b []byte) ([]byte, int) {
+	if typ != protowire.BytesType {
+		return nil, protowire.ConsumeFieldValue(17, typ, b)
+	}
+	value, n := protowire.ConsumeBytes(b)
+	if n < 0 || len(value) > nativeConnectedRaceResetPredecessorBytes || len(value)%4 != 0 {
+		return nil, n
+	}
+	return value, n
+}
+
 func decodeAck(b []byte) (*protocol.Ack, bool) {
 	ack := &protocol.Ack{}
 	var recordSeen bool
 	var record []byte
+	var resetPredecessors []byte
 	for 0 < len(b) {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -1588,6 +1654,22 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 			b = b[vn:]
 			micros := uint32(v)
 			ack.ReceiverAckDelayMicros = &micros
+		case 16:
+			value, n := consumeConnectRaceField(num, typ, b)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			ack.ConnectedRaceReset = value
+		case 17:
+			value, n := consumeConnectedRaceResetPredecessors(typ, b)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			if typ == protowire.BytesType {
+				resetPredecessors = value
+			}
 		case 15:
 			value, vn := consumeStreamForwardingRecord(b, typ, streamForwardingAnswerByteCount)
 			if vn < 0 {
@@ -1608,6 +1690,7 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 	if recordSeen {
 		ack.StreamForwardingAcceptance = copyProtoBytes(record)
 	}
+	ack.ConnectedRaceResetPredecessors = copyProtoBytes(resetPredecessors)
 	return ack, true
 }
 
@@ -1619,6 +1702,8 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 	ack := &decoded.ack
 	var recordSeen bool
 	var record []byte
+	var resetPredecessorsSeen bool
+	var resetPredecessors []byte
 	for 0 < len(b) {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -1776,6 +1861,22 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 			b = b[vn:]
 			decoded.ackReceiverDelayMicros = uint32(v)
 			ack.ReceiverAckDelayMicros = &decoded.ackReceiverDelayMicros
+		case 16:
+			value, n := consumeConnectRaceField(num, typ, b)
+			if n < 0 {
+				return false
+			}
+			b = b[n:]
+			ack.ConnectedRaceReset = value
+		case 17:
+			value, n := consumeConnectedRaceResetPredecessors(typ, b)
+			if n < 0 {
+				return false
+			}
+			b = b[n:]
+			if typ == protowire.BytesType {
+				resetPredecessors, resetPredecessorsSeen = value, true
+			}
 		case 15:
 			value, vn := consumeStreamForwardingRecord(b, typ, streamForwardingAnswerByteCount)
 			if vn < 0 {
@@ -1795,6 +1896,16 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 	}
 	if recordSeen {
 		ack.StreamForwardingAcceptance = copyProtoBytes(record)
+	}
+	if resetPredecessorsSeen {
+		// Outer ACK submessages are merged. Missing or wrongly typed fields
+		// must not clear a valid earlier field; a replacement can reuse its
+		// already-owned bounded storage during the synchronous merge.
+		if len(resetPredecessors) == 0 {
+			ack.ConnectedRaceResetPredecessors = nil
+		} else {
+			ack.ConnectedRaceResetPredecessors = append(ack.ConnectedRaceResetPredecessors[:0], resetPredecessors...)
+		}
 	}
 	return true
 }

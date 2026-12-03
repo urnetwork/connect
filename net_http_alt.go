@@ -111,6 +111,10 @@ func newAltHttpClient(
 		QUICConfig: &quic.Config{
 			HandshakeIdleTimeout: settings.ConnectTimeout + settings.TlsTimeout,
 			MaxIdleTimeout:       settings.IdleConnTimeout,
+			// the size every QUIC path carries, as the platform carrier's:
+			// quic-go's own 1280 doesn't fit a path with IPv6's least MTU,
+			// and its Initials are all this size
+			InitialPacketSize: H3InitialPacketByteCount,
 		},
 	}
 	bounded := newAltQuicBoundedTransport(transport)
@@ -146,6 +150,9 @@ func (self *ClientStrategy) dialAltQuic(
 	if tlsConfig != nil {
 		serverName = tlsConfig.ServerName
 	}
+	// the api name travels encrypted while the ECH store plans it
+	// (net_ech.go); the dial's outcome keeps the edge's retry configs
+	tlsConfig, observeEch := self.settings.EchConfigStore.quicTlsConfig(tlsConfig)
 	candidates, source, err := self.altDialCandidatesProgressive(ctx, whodis, serverName)
 	if err != nil {
 		return nil, err
@@ -179,16 +186,18 @@ func (self *ClientStrategy) dialAltQuic(
 			stagger:      self.settings.AltWhodisRaceStagger,
 			whodis:       true,
 			stallTimeout: self.settings.AltWhodisRaceStallTimeout,
+			retryTimeout: quicConfig.HandshakeIdleTimeout,
 		}
 	}
 	var attempt *h3DialAttempt
-	if len(candidates) == 1 && source == nil {
+	if len(candidates) == 1 && source == nil && !whodis {
 		attempt, err = dial(ctx, candidates[0])
 	} else {
 		attempt, err = raceAltQuicDialProgressive(ctx, candidates, source, policy, schedule, func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
 			return dialAltQuicAttemptWithReservation(ctx, &self.settings.ConnectSettings, address, wrap, tlsConfig, quicConfig, policy, claim)
 		})
 	}
+	observeEch(err)
 	if err != nil {
 		return nil, err
 	}
@@ -234,16 +243,7 @@ func (self *ClientStrategy) altDialCandidatesProgressive(
 		source.close()
 		return nil, nil, err
 	}
-	if source != nil {
-		source.ports = nil
-		seen := map[int]bool{}
-		for _, candidate := range candidates {
-			if !seen[candidate.Port] {
-				seen[candidate.Port] = true
-				source.ports = append(source.ports, candidate.Port)
-			}
-		}
-	}
+	source.setPorts(candidates)
 	return candidates, source, nil
 }
 
@@ -278,16 +278,7 @@ func (self *ClientStrategy) altDialCandidatesWithResolver(
 	if err != nil {
 		return nil, err
 	}
-	candidates := []*net.UDPAddr{}
-	for _, port := range ports {
-		for _, udpAddr := range udpAddrs {
-			candidates = append(candidates, &net.UDPAddr{
-				IP:   udpAddr.IP,
-				Port: port,
-				Zone: udpAddr.Zone,
-			})
-		}
-	}
+	candidates := udpAddrsOnPorts(udpAddrs, ports)
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("the alt host resolved no address")
 	}

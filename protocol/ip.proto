@@ -22,6 +22,9 @@ message IpPacketFromProvider {
 
 
 message IpPing {
+    // The sender needs the reliable Transfer receipt only. A provider
+    // that understands this field does not enqueue an application echo.
+    bool receipt_only = 1;
 }
 
 // ProviderDiagnostics lets a client distinguish a stale provider build or

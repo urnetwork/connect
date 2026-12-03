@@ -1222,6 +1222,84 @@ identity key it had, which stays registered to the network that first activated
 it: under another network's account its activations are refused until the key
 is replaced (C2c).
 
+E8. Path weight (owner, 2026-11-29: "bias towards extenders that are on a
+linear path from the user to the platform ... the extender hop should ideally
+be on the path the user would already take to the network operator"). Each
+extender gets
+
+    weight = d(client, platform) / (d(client, extender) + d(extender, platform))
+
+with d the great-circle distance (`net_extender_path_weight.go`). It is 1 for
+an extender on the path -- beside the client, at the platform, or between
+them -- and falls toward 0 for a detour; by the triangle inequality it never
+exceeds 1. It is a weight in the strategy's weighted selection of its dialers,
+the one already in force: `parallelEval` orders every dialer with
+`WeightedShuffle` over `dialerWeightsSnapshot`, whose weight is what the dialer
+has delivered on this network (the minimum weight times the delivery score,
+or the success ratio without scores). The path weight multiplies that weight
+rather than replacing it. The two are independent reasons -- where an extender
+lies, and whether it works here -- so a working extender on the path leads, a
+failing one stays near its floor wherever it lies, and between extenders that
+deliver alike the choice follows the owner's ratio exactly. The weights of one
+selection are normalized to the largest among the extender dialers weighed,
+so the best placed extender keeps its weight against the direct, resilient,
+alt and VLESS dialers of the same selection and no extender gains on them;
+the path weight decides between extenders.
+
+The draw (owner, 2026-11-29: "Within each class"). The directory's draw of new
+candidates (E2, DESIGNNOTES4.md §4) orders each class by the path weight in
+the hinted continent's place. The classes still lead as they did: the tiers
+(current, then the retained expired identities, then the limited of each),
+the gated preference's classes, and verified before unverified, with an
+expired identity's recency first in its tier. Inside a class the greater path
+weight comes first, and the extenders it places alike -- those of one country,
+at that country's point -- are ordered as the continent's tier ordered them:
+measured before unmeasured, then by latency, then by fewest failures and the
+latest success. The order stays deterministic, so a dialer drawn this round is
+dialed in the draw's order, and from the next round on the strategy's weighted
+selection orders it with every other extender dialer it holds. While the path
+weight carries no direction -- no point for the client or the platform, or the
+client at the platform -- the draw is the hinted continent's, as before. The
+probe pass's order (what to measure first) and the active records' preference
+for the hinted continent (E6) are not the draw and are unchanged.
+
+The points. The platform's is the operator's hint (`GET
+/network/extender-hint`, `platform_coordinates`): the location of the api host
+that answers, which is where the platform is. The directory stores it, in an
+envelope section of its own (`platform_hint`), since it is the operator's
+location and not the client's. The client's is the operator's hint as well
+(`coordinates`, where GeoLite2 places the caller's own address; the hint is
+read directly, never through an extender), placed with the precedence of the
+spoof country (A10): the hint while it is current, else the network country
+the host reports, else the hint's last answer within `CountryHintMaxAge`. The
+hint's coordinates pair with its country and are kept in memory only, since
+the store keeps the country and nothing finer (E1). A host's country that is
+the hint's takes the hint's coordinates while they last; a restart, a hint
+without coordinates and a host's country of its own place the client at its
+country's point. An extender's is its signed record's country, at that country's point
+(`extenderCountryPoints`: the capital, Tel Aviv for Israel and Ramallah for
+Palestine), because the record places it no finer. An extender in the client's
+own country is placed with the client: at the resolution of a country it is on
+the path, which leaves that country first.
+
+The fallbacks. No point for the client or the platform -- no hint yet, an
+operator that predates the fields, a reset -- is no bias: every weight is 1.
+An extender with no point -- an unverified address, a record without a country,
+a country with no point (Antarctica and the uninhabited territories) -- weighs
+the mean of the known weights it is weighed with, the neutral value: it keeps
+the pool's expected weight as it was, where 1 would prefer the unknown
+extender over every known detour and 0 would bury it behind them all; with no
+known extender every weight is 1. A two-hop distance of zero puts the client,
+the extender and the platform at one place, which is on the path, 1. Every
+known weight zero -- the client at the platform, every extender away from it --
+leaves no direction to prefer, and every weight is 1.
+
+There is no setting: the weight is on by default, and inert, every weight 1,
+until the operator's hint carries the platform. A record that carries the
+extender's own coordinates would place an extender finer than its country, at
+a few bytes in every record, which the dns sets of a country with tight answer
+limits pay for (C5, China's set): not done.
+
 ### F. SDK surface and network space
 
 F1. Network space values gain `ExtenderDnsName` (default `extender.<host>`
@@ -1428,7 +1506,12 @@ moved. A pass posts the families that are due, in ip version order, each to
 its family api url with the client jwt through a direct-only client
 strategy, since an activation that crossed an extender would publish the
 extender's address; it applies the bootstrap records to the directory and
-records the status. A success moves the family to its tick. A failure holds
+records the status. A post waits for its answer as long as the loop's request
+budget, 60 s, and not the strategy's 15 s, which bound every request until
+2026-11-27 (support inbox 8791): the operator answers only once its probe has
+run, and for a host whose tcp carrier it does not reach the webrtc test ends
+up to 15 s after the judging began, before the store (S8). Every other request
+of the strategy keeps its 15 s. A success moves the family to its tick. A failure holds
 that family alone, 10 minutes doubling to 6 hours, and a success resets its
 hold, so a family the operator keeps refusing never re-posts one that works.
 A refusal that carries `retry_after_seconds` (C2: a spent activation budget,
@@ -6186,3 +6269,114 @@ hearing from the extender.
     old race failed at the dial's deadline);
   - the dial feeds the attempt's clock (it did not before);
   - the caller's clock hears nothing.
+
+## Design note: the dns carriers on a network that passes only dns (2026-12-03)
+
+On a network that passes udp 53 and 4053 and drops tcp and udp 443, an Auto
+platform transport carried traffic for 19% of a 300 s run, first connected after
+32 s, and the first api request failed at its deadline where the network answers
+DoH. The carrier itself was sound: an explicit h3dns transport on the same
+network was connected for all of it. The owner approved (2026-12-03) fixing the
+client in connect, with no change of the wire, the settings or a network where
+h1 or H3 works.
+
+- **The gate ended h3dns for each of direct H3's dials**
+  (`platform_h3_gate.go`). A better family that came to dial ended a lower
+  family's connection before its own dial had shown that it works.
+  - The connection that carries the transport stays. A better family dials
+    beside it on a claim of its own (the transient dial claim and a nested
+    graph), for the stall timeout (`H3DnsRaceStallTimeout`) at most, and the
+    connection ends once the better family has connected.
+  - A claim the budget refuses waits for capacity or for the gate, so on a small
+    budget a transport keeps h3dns rather than trying direct H3 beside it.
+  - A connection that a better mode has superseded, as when h1 connects, is
+    left only to drain, and still ends for a better family waiting.
+- **A blackholed direct H3 dial held the gate for its handshake bound** (30 s).
+  Once h1 has failed on the network, a dial that has heard nothing at all for
+  the stall timeout ends for the family waiting. Direct H3 is heard through its
+  QUIC trace, so its socket keeps its batched and ECN reads. Until h1 has failed
+  the dns carriers wait, so a transport whose h1 is connecting, connected or
+  reconnecting dials none on that ground.
+- **The dns carriers dialed one address** (`resolveDnsCarrierAddrs`). They dial
+  every family the pin and the policy permit, on each port, as the api's whodis
+  dialer does: 53 of each family before 4053 of either. An injected endpoint
+  keeps its one address.
+- **A dial's own DoH lookup read as the dialer connected** (`net_http_trace.go`).
+  The lookup ran under the client trace of the request that waited for the dial.
+  The api race then never started alt whodis, the last resort. A lookup runs
+  under a context without the trace.
+- **The retries of the carriers the network drops latched the degraded backend**
+  (`noteDialFailure`), and with it every contract request. A dial that fails
+  beside a live connection of its strategy does not count.
+- **Bounds.** An Auto transport connects when h1's first dial fails, 15 s whether
+  the network drops tcp or resets it. Whodis stays the api's last resort, 3 s
+  after the others.
+- **Tests.** `transport_dns_only_network_test.go` runs the production transport
+  and api against an in-memory front on a synctest clock: the dns only network,
+  direct H3 and h1 coming back, h1 and direct H3 ending, and the networks where
+  h1 or H3 works, which send the dns ports nothing. Unit tests are in
+  `platform_h3_gate_test.go`, `net_http_trace_test.go`, `transport_alt_test.go`,
+  `net_dial_udp_progressive_policy_test.go` and `backend_degraded_test.go`.
+
+## Design note: the failure cases of the dns carrier (2026-12-03)
+
+Each failure case of the carrier, its client and its server, with the test that
+covers it, and the defects those tests found.
+
+- **A stalled candidate goes again** (`quic_dial_race.go`). A whodis race moved
+  the claim on from each stalled candidate to the next and left it with the last,
+  as silent as the others, for the handshake bound: 120 s of a platform dial, the
+  rest of an api request. So a network that passes 53 alone, whose first two
+  seconds were lost, was not dialed on 53 again. A candidate that stalled goes
+  again behind the others, for twice as long each time, within the handshake bound
+  of one attempt. An explicit h3dns transport whose path was down for 30 s was back
+  112 s after it, and is back 3 s after it. The extender's port race does the same.
+- **A refusal ends a whodis race once the others stall.** A front at its cap on one
+  port left the dial with a blackholed second port for the handshake bound.
+- **Alt whodis waits a stall for its claim** (`acquireWithin`). A request made as the
+  one before it was canceled or timed out was refused the memory that one's
+  connection was about to give back, and failed at once.
+- **A datagram too long to read** ended a client's carrier on windows, as it had a
+  server's.
+- **A dropped fragment** was a line in the log, at either end, which anyone could
+  write. It is a line a minute.
+
+The cases, and where they are tested:
+
+- **A dial**: no answer; one port or one family blackholed; a path that is down
+  first; a socket that fails; a handshake refused at a cap; a certificate for
+  another name, expired or untrusted; queries under another name; a lookup that
+  fails, is slow, or has DoH blackholed; a host of one family; a budget that refuses
+  the claim: `dns_carrier_failure_test.go`, `quic_dial_race_test.go`,
+  `net_http_alt_*_test.go`, `transport_alt_test.go`, `transport_h3_*_test.go`,
+  `transport_pt_server_failure_test.go`, `transport_dns_only_network_test.go`.
+- **A datagram**: any one lost, repeated, reordered, altered, cut short or malformed;
+  loss at random and in bursts; a path that admits few a second; a wrong id; an
+  NXDOMAIN, SERVFAIL, REFUSED, FORMERR or NOTIMP; an option stripped or refused;
+  nothing over 512 bytes; too many questions, answers, fragments or bytes; a packet
+  never completed; too long to read: `dns_carrier_failure_test.go`,
+  `transport_pt_*_test.go`.
+- **The server's end**: writes and reads that fail, a socket that closes, floods of
+  fragments and pumps, queries that are not its own, a drain, a host that goes down:
+  `transport_pt_*_test.go`, `dns_carrier_failure_test.go`,
+  `transport_dns_carrier_failure_test.go`. The front's caps, rate limits and drain
+  are the server repository's.
+- **A connection**: idle; a path down for less and for more than the idle timeout; a
+  rebinding; a network change, connected and dialing; h3 and h1 coming back and
+  going; h1 draining where it works; a close at every point; the retry schedule:
+  `transport_dns_carrier_failure_test.go`, `transport_dns_only_network_test.go`,
+  `platform_h3_gate_test.go`.
+- **The api's race**: the last resort's start, end and mark, a lookup under the
+  request's trace, a cancel at every point: `net_http_last_resort_test.go`,
+  `net_http_trace_test.go`, `dns_carrier_failure_test.go`.
+
+Known limits, which would change the wire or the order of the carriers:
+
+- a packet is about ten queries or four responses, and is lost with any of them. At
+  one datagram in ten lost a first api request misses its 15 s in about one of eight,
+  at one in five in about four of five;
+- a full response is over 512 bytes, so a path that passes no larger dns answer
+  carries nothing;
+- a resolver that forwards only needs the carrier's name delegated to the front;
+- where DoH is blackholed, the plain dns fallback leaves about two of a request's
+  15 s.

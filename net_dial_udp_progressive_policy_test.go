@@ -1,18 +1,25 @@
-// The translated H3 modes intentionally select one address, while pins and
-// custom resolvers retain their existing policy rather than joining DNS races.
+// The translated H3 modes dial every family on every port, as they come, while
+// pins, custom resolvers and injected endpoints retain their existing policy
+// rather than joining DNS races.
 package connect
 
 import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-func checkH3DohScalarCarrier(t *testing.T, mode TransportMode, readyIpv6 bool) {
+// One translated carrier's plan while the family its host's other address is
+// of is still pending: the first family's address on each port at once, and
+// the late family's on the same ports after it. The plan kept the first
+// family alone, so a carrier whose first family the network blackholes never
+// dialed the other.
+func checkH3DohTranslatedCarrier(t *testing.T, mode TransportMode, readyIpv6 bool, alt bool) {
 	t.Helper()
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
@@ -22,6 +29,11 @@ func checkH3DohScalarCarrier(t *testing.T, mode TransportMode, readyIpv6 bool) {
 		defer cancel()
 		transport := newH3DohProgressTransport(ctx, cache)
 		transport.settings.DnsPumpHost = "first-answer.example"
+		ports := []int{DefaultDnsPort}
+		if alt {
+			transport.settings.AltUrl = "https://first-answer.example"
+			ports = []int{DefaultDnsPort, DefaultWhodisPort}
+		}
 		type outcome struct {
 			addrs   []*net.UDPAddr
 			pending *udpDialCandidateSource
@@ -38,30 +50,95 @@ func checkH3DohScalarCarrier(t *testing.T, mode TransportMode, readyIpv6 bool) {
 		select {
 		case result = <-done:
 		default:
-			t.Error("translated H3 scalar pick waited for a pending DNS family")
+			t.Error("translated H3 waited for a pending DNS family")
 			cancel()
 			result = <-done
 		}
 		defer result.pending.close()
-		if result.err != nil || len(result.addrs) != 1 || !result.addrs[0].IP.Equal(net.IP(readyAddr.AsSlice())) {
-			t.Errorf("translated H3 first answer lost: addrs=%v error=%v", result.addrs, result.err)
-		}
-		if result.pending != nil {
-			t.Error("translated H3 changed its single-address socket policy")
+		if result.err != nil || result.pending == nil || len(result.addrs) != len(ports) {
+			t.Errorf("translated H3 first family: addrs=%v late family kept=%t error=%v", result.addrs, result.pending != nil, result.err)
+			return
 		}
 		if !time.Now().Equal(started) {
 			t.Errorf("translated H3 consumed a timer: %s", time.Since(started))
 		}
+		lateType, lateAddr := "AAAA", netip.MustParseAddr("2001:db8::93")
+		if readyIpv6 {
+			lateType, lateAddr = "A", netip.MustParseAddr("192.0.2.93")
+		}
+		cache.stateLock.Lock()
+		flight := cache.inflight[NewDohKey(lateType, "first-answer.example")]
+		cache.stateLock.Unlock()
+		flight.addrs = []netip.Addr{lateAddr}
+		flight.authoritative = true
+		close(flight.done)
+		all := result.pending.appendReady(result.addrs, <-result.pending.resultChannel())
+		want := []*net.UDPAddr{}
+		for _, addr := range []netip.Addr{readyAddr, lateAddr} {
+			for _, port := range ports {
+				want = append(want, &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: port})
+			}
+		}
+		if len(all) != len(want) {
+			t.Fatalf("translated H3 dials %v, want %v", all, want)
+		}
+		for i := range want {
+			if all[i].String() != want[i].String() {
+				t.Errorf("translated H3 candidate %d is %s, want %s", i, all[i], want[i])
+			}
+		}
 	})
 }
 
-func TestH3DohScalarDnsIpv4(t *testing.T) { checkH3DohScalarCarrier(t, TransportModeH3Dns, false) }
-func TestH3DohScalarDnsIpv6(t *testing.T) { checkH3DohScalarCarrier(t, TransportModeH3Dns, true) }
-func TestH3DohScalarDnsPumpIpv4(t *testing.T) {
-	checkH3DohScalarCarrier(t, TransportModeH3DnsPump, false)
+func TestH3DohTranslatedDnsIpv4(t *testing.T) {
+	checkH3DohTranslatedCarrier(t, TransportModeH3Dns, false, false)
 }
-func TestH3DohScalarDnsPumpIpv6(t *testing.T) {
-	checkH3DohScalarCarrier(t, TransportModeH3DnsPump, true)
+
+func TestH3DohTranslatedDnsIpv6(t *testing.T) {
+	checkH3DohTranslatedCarrier(t, TransportModeH3Dns, true, false)
+}
+
+func TestH3DohTranslatedDnsPumpIpv4(t *testing.T) {
+	checkH3DohTranslatedCarrier(t, TransportModeH3DnsPump, false, false)
+}
+
+func TestH3DohTranslatedDnsPumpIpv6(t *testing.T) {
+	checkH3DohTranslatedCarrier(t, TransportModeH3DnsPump, true, false)
+}
+
+func TestH3DohTranslatedAltIpv4(t *testing.T) {
+	checkH3DohTranslatedCarrier(t, TransportModeH3Dns, false, true)
+}
+
+func TestH3DohTranslatedAltIpv6(t *testing.T) {
+	checkH3DohTranslatedCarrier(t, TransportModeH3Dns, true, true)
+}
+
+// An injected endpoint is one socket with its own routing: its translated
+// carrier dials one address, on each of its ports, and waits for no family.
+func TestH3DohTranslatedInjectedEndpointDialsOneAddress(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		cache, readyAddr := newDohFirstAnswerCache(false)
+		defer cache.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		transport := newH3DohProgressTransport(ctx, cache)
+		transport.settings.AltUrl = "https://first-answer.example"
+		transport.settings.H3PacketConnFactory = func(context.Context) (net.PacketConn, error) {
+			return nil, errors.New("synthetic endpoint refusal")
+		}
+		addrs, _, pending, err := transport.h3DialCandidatesProgressive(ctx, TransportModeH3Dns, "first-answer.example")
+		if err != nil || pending != nil || len(addrs) != 2 {
+			pending.close()
+			t.Fatalf("injected endpoint: addrs=%v late family kept=%t error=%v", addrs, pending != nil, err)
+		}
+		for i, port := range []int{DefaultDnsPort, DefaultWhodisPort} {
+			if addrs[i].Port != port || !addrs[i].IP.Equal(net.IP(readyAddr.AsSlice())) {
+				t.Errorf("injected endpoint candidate %d is %s", i, addrs[i])
+			}
+		}
+	})
 }
 
 // A pinned carrier resolves only its configured family; a pending sibling

@@ -20,7 +20,9 @@ package connect
 // ULA or link-local, or whose default route of the family is scoped to a vpn's
 // tunnel -- so a dial in which every attempt was refused with no route also
 // puts the transport to sleep, for a hold that doubles while the refusals
-// continue and ends at once on a network change (pinnedRouteHold).
+// continue and ends at once on a network change (pinnedRouteHold). A refusal
+// in the first seconds after a network change starts no hold: the new path's
+// route is expected back.
 //
 // The family reaches the dial layers by two routes, because the transport does
 // not own them. A context value narrows the network inside
@@ -454,8 +456,10 @@ type pinnedRouteHoldState struct {
 // hold runs out, the path changes or the policy moves it. Each refused dial
 // after a hold ran out doubles the next hold, from PinnedNoRouteHoldTimeout up
 // to PinnedNoRouteHoldMaxTimeout. A connection or a network change forgets the
-// strikes. A non-positive base, and a nil hold -- a family-agnostic
-// transport's -- hold nothing.
+// strikes. A dial refused within PinnedNoRouteHoldGraceTimeout of a network
+// change starts no hold (noteDialFailure): a path that has just come up often
+// has no route for a moment. A non-positive base, and a nil hold -- a
+// family-agnostic transport's -- hold nothing.
 //
 // Safe for concurrent use. The state is a MonitorValue, so the hold watcher
 // (runFamilyHoldWatcher) wakes on every change.
@@ -593,6 +597,9 @@ func (self *PlatformTransport) pinned() bool {
 // parks every mode runner before its next dial; enabling lets them dial again.
 // A transport constructed with StartDisabled begins parked.
 func (self *PlatformTransport) SetEnabled(enabled bool) {
+	if !enabled {
+		self.preparedH1Invalidated.Store(true)
+	}
 	self.enabled.Store(enabled)
 	self.updateHold()
 }
@@ -956,13 +963,19 @@ func (self *PlatformTransport) waitDialPacing(
 // evidence about one family on this device, not about the backend, so it only
 // feeds the transport's own backoff, and its no-route hold when the routing
 // refused every attempt of the dial; the process-wide degraded gate is left to
-// family-agnostic transports (A5).
+// family-agnostic transports (A5). So is a failure beside a live connection of
+// the same strategy, which shows that the backend is reachable: it says that
+// one mode or one route fails on this path, as h1 and direct H3 do at every
+// retry on a network that passes only dns. Counted, those retries held the
+// gate for as long as the dns carrier carried the client, and with it every
+// contract request and the window's growth.
 func (self *PlatformTransport) noteDialFailure(err error) {
 	if self.pinned() {
 		self.pinnedBackoff.fail()
 		// a live connection of another mode is a route of the family,
-		// whatever this dial met
-		if dialRouteRefused(err) && !self.IsConnected() {
+		// whatever this dial met; right after a network change the route is
+		// expected back, and the backoff alone paces the next dial
+		if dialRouteRefused(err) && !self.IsConnected() && !self.withinNoRouteHoldGrace() {
 			if 0 < self.routeHold.refuse() {
 				// in force before this runner can dial again
 				self.refreshFamilyHold()
@@ -971,7 +984,38 @@ func (self *PlatformTransport) noteDialFailure(err error) {
 		return
 	}
 	self.failBackoff.fail()
-	noteBackendFailure()
+	if !self.clientStrategy.platformConnected() {
+		noteBackendFailure()
+	}
+}
+
+// Whether a platform transport on this strategy holds a live connection.
+// Nil-safe.
+func (self *ClientStrategy) platformConnected() bool {
+	return self != nil && 0 < self.platformConnectionCount.Load()
+}
+
+// Counts a platform connection of a transport on this strategy, or its end.
+// Nil-safe.
+func (self *ClientStrategy) addPlatformConnection(delta int64) {
+	if self != nil {
+		self.platformConnectionCount.Add(delta)
+	}
+}
+
+// Whether the last network change kick was less than
+// PinnedNoRouteHoldGraceTimeout ago, a window in which a dial that meets no
+// route starts no no-route hold. Never before the first kick: a transport's
+// start is not a network change.
+func (self *PlatformTransport) withinNoRouteHoldGrace() bool {
+	if self.settings == nil || self.settings.PinnedNoRouteHoldGraceTimeout <= 0 {
+		return false
+	}
+	kickNanos := self.lastKickNanos.Load()
+	if kickNanos == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, kickNanos)) < self.settings.PinnedNoRouteHoldGraceTimeout
 }
 
 // dialRetryAfter is the wait after a failed dial before the loop tries again.
@@ -2026,11 +2070,11 @@ func (self *PlatformTransport) acquireH3TranslationMemory(ctx context.Context) (
 }
 
 // h3DialCandidates resolves the addresses one H3 connect attempt may dial, in
-// dial order, and how their sockets are wrapped. The dns modes translate one
-// socket and so dial one address. The plain mode dials one address when a
-// packet-connection factory owns the endpoint, and otherwise every resolved
+// dial order, and how their sockets are wrapped. A mode dials one address when
+// a packet-connection factory owns the endpoint, and otherwise every resolved
 // address: the pinned family only for a pinned transport, both families
-// interleaved v6 first for a family-agnostic one (C6).
+// interleaved v6 first for a family-agnostic one (C6). The dns modes dial each
+// of them on each of their ports, translating each socket.
 func (self *PlatformTransport) h3DialCandidates(ctx context.Context, ptMode TransportMode, serverName string) ([]*net.UDPAddr, h3PacketConnWrapper, error) {
 	return self.h3DialCandidatesWithResolver(ctx, ptMode, serverName, self.clientStrategy.resolveControlUDPAddrs)
 }
@@ -2049,6 +2093,7 @@ func (self *PlatformTransport) h3DialCandidatesProgressive(ctx context.Context, 
 		source.close()
 		return nil, nil, nil, err
 	}
+	source.setPorts(candidates)
 	return candidates, wrap, source, nil
 }
 
@@ -2130,14 +2175,14 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 	switch ptMode {
 	case TransportModeH3Dns:
 		tld := self.randomDnsTld()
-		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, host, ports)
+		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, host, ports, resolve)
 		if err != nil {
 			return nil, nil, err
 		}
 		return udpAddrs, translated(PacketTranslationModeDns, tld), nil
 	case TransportModeH3DnsPump:
 		tld := self.randomDnsTld()
-		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, host, ports)
+		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, host, ports, resolve)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2184,11 +2229,16 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 }
 
 // resolveDnsCarrierAddrs is the candidate list of one dns carrier dial, in
-// dial order (L2). The host is resolved once -- the translation wraps one
-// socket, so one address is dialed -- and each port becomes one candidate: 53
-// before 4053 where alt offers both. Several candidates go through the same
-// race the family dial uses, so the second port costs one stagger rather than
-// a whole attempt.
+// dial order (L2): every address of the host that the family pin and policy
+// permit, on each port, 53 before 4053 where alt offers both, as the api's
+// whodis dialer lists them (altDialCandidates). Each is a socket and a
+// translation of its own, and they go through the same race the family dial
+// uses, so a port or a family the network blackholes costs one stagger, or a
+// stall where the budget admits one attempt, rather than a whole dial. Until
+// 2026-12-03 the list was one address's ports, so a host whose v6 answered
+// first on a network that blackholes v6 dialed v6 alone for the whole
+// handshake bound. An injected endpoint is one socket with its own routing,
+// so it is dialed to one address.
 //
 // The strategy resolver applies the network-space DoH policy before preserving
 // the existing egress-aware fallback. The socket can be pinned while an OS name
@@ -2197,33 +2247,39 @@ func (self *PlatformTransport) resolveDnsCarrierAddrs(
 	ctx context.Context,
 	host string,
 	dnsPorts []int,
+	resolve func(context.Context, string, int) ([]*net.UDPAddr, error),
 ) ([]*net.UDPAddr, error) {
 	if len(dnsPorts) == 0 {
 		return nil, fmt.Errorf("the H3 dns carrier has no port")
 	}
-	udpAddr, err := self.resolveSingleControlUDPAddr(ctx, net.JoinHostPort(host, strconv.Itoa(dnsPorts[0])))
-	if err != nil {
-		return nil, err
+	address := net.JoinHostPort(host, strconv.Itoa(dnsPorts[0]))
+	var hostAddrs []*net.UDPAddr
+	if self.settings.H3PacketConnFactory != nil {
+		hostAddr, err := self.resolveSingleControlUDPAddr(ctx, address)
+		if err != nil {
+			return nil, err
+		}
+		hostAddrs = []*net.UDPAddr{hostAddr}
+	} else {
+		var err error
+		hostAddrs, err = resolve(ctx, address, self.ipFamily)
+		if err != nil {
+			return nil, err
+		}
 	}
-	udpAddrs := []*net.UDPAddr{}
-	for _, dnsPort := range dnsPorts {
-		udpAddrs = append(udpAddrs, &net.UDPAddr{
-			IP:   udpAddr.IP,
-			Port: dnsPort,
-			Zone: udpAddr.Zone,
-		})
-	}
-	return udpAddrs, nil
+	return udpAddrsOnPorts(hostAddrs, dnsPorts), nil
 }
 
-// How one H3 dial of the mode races its candidates: a dns carrier's is a
-// whodis race (quic_dial_race.go).
-func (self *PlatformTransport) h3DialRaceSchedule(ptMode TransportMode) quicDialRaceSchedule {
-	if ptMode == TransportModeH3Dns || ptMode == TransportModeH3DnsPump {
+// How one H3 dial of the mode races its candidates, each of which is bounded
+// by the handshake timeout: a dns carrier's is a whodis race
+// (quic_dial_race.go).
+func (self *PlatformTransport) h3DialRaceSchedule(ptMode TransportMode, handshakeTimeout time.Duration) quicDialRaceSchedule {
+	if isDnsTransportMode(ptMode) {
 		return quicDialRaceSchedule{
 			stagger:      self.settings.H3DnsRaceStagger,
 			whodis:       true,
 			stallTimeout: self.settings.H3DnsRaceStallTimeout,
+			retryTimeout: handshakeTimeout,
 		}
 	}
 	return quicDialRaceSchedule{stagger: self.settings.H3RaceStagger}
@@ -2308,6 +2364,10 @@ func (self *PlatformTransport) dialH3(
 	// socket, and a packet translation reports the address of the one it wraps.
 	self.log.Infof("[c]h3 connect to %v (%s) local=%v bound=%t\n", peerAddr, tlsConfig.ServerName, attempt.packetConn.LocalAddr(), egressPinned)
 
+	// what this dial hears: its race and the h3 gate time its silence from here
+	clock := quicDialReceiveClockFromContext(ctx)
+	clock.launch()
+
 	attempt.quicTransport = &quic.Transport{
 		Conn: attempt.packetConn,
 	}
@@ -2316,6 +2376,7 @@ func (self *PlatformTransport) dialH3(
 	attemptQuicConfig := quicConfig.Clone()
 	handshakeAttempt := self.settings.H3QuicPacketStats.beginHandshakeAttempt()
 	if handshakeAttempt != nil {
+		handshakeAttempt.clock = clock
 		attemptQuicConfig.Tracer = self.settings.H3QuicPacketStats.tracerForAttempt(handshakeAttempt)
 	}
 	if self.settings.h3RetainedByteAccounting {

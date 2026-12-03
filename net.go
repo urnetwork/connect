@@ -102,10 +102,15 @@ func DefaultConnectSettings() *ConnectSettings {
 		ControlFamilyFirstHandshakeTimeout: 8 * time.Second,
 		ControlFamilyRetryReserve:          5 * time.Second,
 
+		AbortedDialRedialCount:   1,
+		AbortedDialRedialTimeout: 2 * time.Second,
+
 		QuicVersionPolicy: QuicVersionPolicyPreferV2,
 
 		ExtenderDnsRaceStagger:      1 * time.Second,
 		ExtenderDnsRaceStallTimeout: 2 * time.Second,
+
+		DialPreferenceTimeout: 1 * time.Second,
 
 		TlsConfig:                 tlsConfig,
 		TlsClientHelloFingerprint: TlsClientHelloFingerprintChrome,
@@ -180,6 +185,20 @@ type ConnectSettings struct {
 	// <= 0 disables the bound.
 	ControlFamilyRetryReserve time.Duration
 
+	// How many times a control dial, the tls dial of an api request or of a
+	// platform transport, that this host aborted ("software caused connection
+	// abort", ECONNABORTED) is dialed again (control_dial_abort.go). A phone
+	// aborts the app's sockets as its vpn is established or torn down; the
+	// abort says nothing about the destination, and the dial used to fail its
+	// request outright. One: a second abort in a row is the dial's answer.
+	// Non-positive dials nothing again.
+	AbortedDialRedialCount int
+	// How long a control dial this host aborted waits before it is dialed
+	// again, so the redial goes out once the vpn is up, over the routing it
+	// left. Two seconds: in the field each abort came within two seconds of
+	// the vpn's establish. Non-positive dials again at once.
+	AbortedDialRedialTimeout time.Duration
+
 	// The QUIC versions the extender udp and dns carriers and the alt api
 	// dialers offer (A13, net_quic_version.go). The zero value and an unknown
 	// value offer version 2 first with version 1 behind it.
@@ -228,6 +247,18 @@ type ConnectSettings struct {
 	Resolver      *net.Resolver
 
 	DialContextSettings *DialContextSettings
+
+	// When set, names addresses that a stream dial of a host tries before it
+	// resolves the name (net_dial_preference.go): a process that runs beside
+	// a platform service prefers its own host's address of it. Nil, which
+	// every app is, resolves every name.
+	DialPreference DialPreference
+	// How long a preferred address may take to connect before the dial
+	// resolves the name. One second by default: a preferred address is on the
+	// dialing host, where a connect takes well under a millisecond, so only
+	// one that drops the dial reaches it. Non-positive leaves the dial's own
+	// bounds.
+	DialPreferenceTimeout time.Duration
 
 	// DialNetworkHook, when set, is called at the top of DialContext with the
 	// network string this dial will actually use -- AFTER controlDialNetwork
@@ -300,7 +331,7 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 	if moveOverride != nil {
 		noteMoveDialOverrideUsed(ctx)
 		conn, err = moveOverride.dialTargets(ctx, network, addr, dialContext)
-	} else {
+	} else if conn = self.dialPreferred(ctx, network, addr, dialContext); conn == nil {
 		conn, err = dialContext(ctx, network, addr)
 	}
 	if log := loggerOrDefault(self.Log).V(2); log.Enabled() {
