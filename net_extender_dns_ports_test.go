@@ -417,10 +417,13 @@ func TestExtenderConfigDnsDialPorts(t *testing.T) {
 }
 
 // The dial races its ports as a whodis race on the connect defaults: a 1 s
-// stagger and a 2 s stall timeout.
+// stagger, a 2 s stall timeout, and retries within an attempt's handshake bound.
 func TestExtenderDnsPortRaceDefaultSchedule(t *testing.T) {
-	if schedule := DefaultConnectSettings().extenderDnsRaceSchedule(); schedule != testingWhodisRaceSchedule {
-		t.Fatalf("schedule = %+v, want %+v", schedule, testingWhodisRaceSchedule)
+	settings := DefaultConnectSettings()
+	want := testingWhodisRaceSchedule
+	want.retryTimeout = settings.extenderQuicHandshakeTimeout()
+	if schedule := settings.extenderDnsRaceSchedule(); schedule != want || schedule.retryTimeout <= 0 {
+		t.Fatalf("schedule = %+v, want %+v", schedule, want)
 	}
 }
 
@@ -826,7 +829,8 @@ func TestExtenderDnsPortRaceEndsAtTheCallerDeadlineWhileHearing(t *testing.T) {
 
 // A non-positive stagger launches every port at once, and the budget admits as
 // many as it holds, in the order their dials reach it; the port it refuses
-// waits for a claim as at any stagger, here until the silent ones stall.
+// waits for a claim as at any stagger, here until the silent ones stall, which
+// go again behind it.
 func TestExtenderDnsPortRaceWithoutAStaggerLaunchesEveryAdmittedPort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -836,7 +840,7 @@ func TestExtenderDnsPortRaceWithoutAStaggerLaunchesEveryAdmittedPort(t *testing.
 		dnsPorts := []int{DefaultDnsPort, ExtenderDnsPort, 5353}
 		race := runTestDnsPortScriptedRace(ctx, dnsPorts, 2, schedule, map[int]testDnsPortScript{})
 		admitted := race.admittedLaunches()
-		if len(admitted) != 3 || admitted[0].after != 0 || admitted[1].after != 0 ||
+		if len(admitted) < 3 || admitted[0].after != 0 || admitted[1].after != 0 ||
 			admitted[2].after != schedule.stallTimeout {
 			t.Fatalf("launches = %+v, want two at once and the third at the stall timeout", admitted)
 		}
@@ -872,6 +876,29 @@ func TestExtenderDnsPortRaceWithoutAStallTimeoutWaitsForAFailure(t *testing.T) {
 		}
 		if admitted := race.admittedLaunches(); !slices.Equal(admitted, []testDnsPortLaunchAt{{dnsPort: DefaultDnsPort}}) {
 			t.Fatalf("launches = %+v, want 53 alone", admitted)
+		}
+		race.assertReleased(t)
+	})
+}
+
+// A port that stalled goes again behind the other, for twice as long: here 53,
+// whose extender answers after three seconds and whose claim the silent 4053
+// took at two. The claim moved on once, and stayed with 4053 to the caller's
+// deadline.
+func TestExtenderDnsPortRaceTriesASilentPortAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		schedule := testingWhodisRaceSchedule
+		race := runTestDnsPortScriptedRace(ctx, []int{DefaultDnsPort, ExtenderDnsPort}, 1, schedule,
+			map[int]testDnsPortScript{DefaultDnsPort: {answerAfter: 3 * schedule.stallTimeout / 2}})
+		want := []testDnsPortLaunchAt{
+			{dnsPort: DefaultDnsPort},
+			{dnsPort: ExtenderDnsPort, after: schedule.stallTimeout},
+			{dnsPort: DefaultDnsPort, after: 2 * schedule.stallTimeout},
+		}
+		if admitted := race.admittedLaunches(); race.err != nil || race.winnerPort() != DefaultDnsPort || !slices.Equal(admitted, want) {
+			t.Fatalf("race = port %d, %v, launches = %+v, want %+v", race.winnerPort(), race.err, admitted, want)
 		}
 		race.assertReleased(t)
 	})

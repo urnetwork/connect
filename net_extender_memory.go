@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"time"
 
 	quic "github.com/urnetwork/quic-go"
 )
@@ -111,6 +112,11 @@ type extenderQuicMemoryPolicy struct {
 	unbudgeted           bool
 }
 
+// The handshake bound of one QUIC dial of an extender's carrier.
+func (self *ConnectSettings) extenderQuicHandshakeTimeout() time.Duration {
+	return self.ConnectTimeout + self.TlsTimeout + self.HandshakeTimeout
+}
+
 func newExtenderQuicMemoryPolicy(ctx context.Context, connectSettings *ConnectSettings) extenderQuicMemoryPolicy {
 	settings, owned := ctx.Value(extenderTransportSettingsContextKey{}).(*PlatformTransportSettings)
 	if !owned || settings == nil {
@@ -119,7 +125,7 @@ func newExtenderQuicMemoryPolicy(ctx context.Context, connectSettings *ConnectSe
 	}
 	transport := &PlatformTransport{settings: settings}
 	config := newPlatformQuicConfig(settings, 1)
-	config.HandshakeIdleTimeout = connectSettings.ConnectTimeout + connectSettings.TlsTimeout + connectSettings.HandshakeTimeout
+	config.HandshakeIdleTimeout = connectSettings.extenderQuicHandshakeTimeout()
 	// QUIC notices a dead extender MaxIdleTimeout after the first
 	// ack-eliciting packet that follows the extender's last packet. A QUIC
 	// PING one ping timeout after that last packet bounds the wait at one ping
@@ -217,6 +223,31 @@ func (self extenderQuicMemoryPolicy) acquire(ctx context.Context) (*platformTran
 		return nil, errExtenderMemoryBudget
 	}
 	return reservation, nil
+}
+
+// Acquires the claim as soon as the budget admits it, for a dial that nothing
+// else of its request can stand in for. Fails with the budget's refusal, and the
+// context's cause, when ctx ends first.
+func (self extenderQuicMemoryPolicy) acquireWhenFree(ctx context.Context) (*platformTransportBudgetReservation, error) {
+	if self.unbudgeted {
+		return nil, ctx.Err()
+	}
+	// one registration for the whole wait, since a registration wakes every
+	// waiter of the budget
+	reservation := self.budget.register(platformTransportBudgetExtender, self.byteCount, self.usesSlot)
+	for {
+		// before the admission, so that capacity freed after it wakes this
+		capacity := self.budget.CapacityNotify()
+		if ctx.Err() == nil && reservation.TryAcquire() {
+			return reservation, nil
+		}
+		select {
+		case <-ctx.Done():
+			reservation.Release()
+			return nil, errors.Join(errExtenderMemoryBudget, ctx.Err())
+		case <-capacity:
+		}
+	}
 }
 
 // HTTP/3 prepares its own config for alt API dials. Preserve its protocol and
