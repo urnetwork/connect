@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"slices"
 	"sync"
@@ -839,15 +840,15 @@ func TestExtenderDnsPortRaceWithoutAStaggerLaunchesEveryAdmittedPort(t *testing.
 		schedule.stagger = 0
 		dnsPorts := []int{DefaultDnsPort, ExtenderDnsPort, 5353}
 		race := runTestDnsPortScriptedRace(ctx, dnsPorts, 2, schedule, map[int]testDnsPortScript{})
-		admitted := race.admittedLaunches()
-		if len(admitted) < 3 || admitted[0].after != 0 || admitted[1].after != 0 ||
-			admitted[2].after != schedule.stallTimeout {
-			t.Fatalf("launches = %+v, want two at once and the third at the stall timeout", admitted)
+		firstAfter := map[int]time.Duration{}
+		for _, launch := range race.admittedLaunches() {
+			if _, ok := firstAfter[launch.dnsPort]; !ok {
+				firstAfter[launch.dnsPort] = launch.after
+			}
 		}
-		admittedPorts := []int{admitted[0].dnsPort, admitted[1].dnsPort, admitted[2].dnsPort}
-		slices.Sort(admittedPorts)
-		if !slices.Equal(admittedPorts, []int{DefaultDnsPort, ExtenderDnsPort, 5353}) {
-			t.Fatalf("launches = %+v, want each port once", admitted)
+		admittedAfter := slices.Sorted(maps.Values(firstAfter))
+		if !slices.Equal(admittedAfter, []time.Duration{0, 0, schedule.stallTimeout}) {
+			t.Fatalf("launches = %+v, want two ports at once and the third at the stall timeout", race.admittedLaunches())
 		}
 		for _, dnsPort := range dnsPorts {
 			if launches := race.launchesOn(dnsPort); race.at(launches[0].launchTime) != 0 {

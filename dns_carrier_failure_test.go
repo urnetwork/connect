@@ -645,6 +645,9 @@ func TestDnsCarrierOutlivesItsFront(t *testing.T) {
 		runCarrierTestPath(t, carrierTestPathOptions{}, func(t *testing.T, path *carrierTestPath) {
 			took, err := carrierTestWhodisGet(t, path.ctx, path.strategy)
 			expectCarrierTestAnswer(t, what+": the first request", took, err, time.Second)
+			// past the end of its exchange, which a lost acknowledgement would
+			// end with the connection
+			time.Sleep(5 * time.Second)
 			if drains {
 				path.fronts[0].close()
 			} else {
