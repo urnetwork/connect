@@ -17788,27 +17788,37 @@ paths:
   /network/team-create:
     post:
       tags: [Network]
-      summary: Create a team network
+      summary: Convert the caller's network into a team
       description: |
-        Makes a new team network named `network_name`, with the caller its first
-        Owner. A personal network is never converted: the caller's own network
-        is unchanged, and the team is a network of its own beside it.
+        Converts the caller's own personal network into a team in place: the
+        network keeps its id, name, devices, config, mail addresses and
+        storage, and the caller becomes its first Owner and first seat. The
+        network's admin user moves, once, to a synthetic owner of record that
+        has no sign-in method and never authenticates, so every person in the
+        team, its first Owner included, is a member that a removal can take
+        out. The first Owner's `member_id` is the caller's user id, the member
+        the personal network already named.
 
-        The team's admin user is a synthetic owner of record that has no sign-in
-        method and never authenticates, so every person in the team, its first
-        Owner included, is a member that a removal can take out. The answer
-        names the team's network and the caller's membership; `member_id` is new
-        for this join.
+        Every credential minted for the network before the conversion names no
+        member, and is taken from then on as the first Owner's membership, never
+        as the network's owner; the answer's `by_jwt` is the caller's own
+        credential re-minted as that membership, its session kept, so the
+        client needs no switch. `network_name` is not read: the network keeps
+        its name, and a rename is its own route.
 
-        The name meets a rename's rules: no other network holds it or one a
-        single edit from it, no released name's 24-hour hold covers it, and it
-        is no DNS label or alias. A user creates at most 5 teams in 24 hours.
-        Each refusal is a 200 with `error` and its `code`: `invalid`,
-        `not_available` or `rate_limited`.
+        Only the network's owner, signed in, converts it: a client token, an
+        API key, an OAuth client's token and an admin token are refused with
+        403. A user converts at most 5 networks in 24 hours, and one in all,
+        since its user id names one membership. Each refusal is a 200 with
+        `error` and its `code`: `already_team` for a network that is a team, or
+        a user that converted another, `not_owner` for a caller that is not the
+        network's owner, or `rate_limited`.
 
-        The new network is outside the team tier until its checkout, so its Team
-        routes answer a `QuotaRefusal` until then. Creating a team records two
-        admin events in its own log. 503 while teams are not available.
+        The team is outside the team tier until its checkout, so its Team
+        routes answer a `QuotaRefusal` until then; the checkout credits a Pro
+        subscription's unused time. The conversion records two admin events in
+        the network's log. 503 while teams are not available, or while the
+        conversion cannot reach the revocation records.
       operationId: networkTeamCreate
       security:
         - BearerAuth: []
@@ -17828,7 +17838,7 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
-          description: Teams are not available.
+          description: Teams are not available, or the revocation records cannot be reached.
 
   /network/team-checkout:
     post:
@@ -17848,6 +17858,12 @@ paths:
         from the payment to the anchor and every later one starts at 00:00:00
         UTC. The plan is granted by the `invoice.paid` webhook, never by the
         client: the network's Team routes answer a `QuotaRefusal` until then.
+
+        A network converted into a team while Stripe still bills its Pro
+        subscription is sold the Team beside it: the Team's first paid invoice
+        ends the Pro subscription, and Stripe credits the time it has left to
+        the customer's balance, which the Team's next invoice takes. A Pro
+        bought in another store keeps the `already_subscribed` refusal.
 
         `ui_mode` and `redirect_on_completion` are as
         `POST /stripe/create-checkout-session` takes them: "hosted" (the
@@ -41061,27 +41077,28 @@ components:
 
     NetworkTeamCreateArgs:
       type: object
-      required:
-        - network_name
       properties:
         network_name:
-          description: The team network's name, 5 to 50 lowercase letters, digits and dashes.
+          description: Not read. The converted network keeps its name.
           type: string
 
     NetworkTeamCreateResult:
       type: object
       properties:
         network_id:
-          description: udid. The team's network.
+          description: udid. The team's network, the caller's own, converted.
           type: string
         network_name:
           description: The name as the network holds it.
           type: string
         member_id:
-          description: udid. The caller's membership, new for this join.
+          description: udid. The caller's membership, the first Owner's, whose id is the caller's user id.
           type: string
         role:
           description: "`owner`."
+          type: string
+        by_jwt:
+          description: The caller's credential re-minted as the first Owner's membership, its session kept; absent when the renewal failed, the earlier credential standing as that membership.
           type: string
         error:
           type: object
@@ -41090,7 +41107,7 @@ components:
             - message
           properties:
             code:
-              description: "`invalid`, `not_available` or `rate_limited`."
+              description: "`already_team`, `not_owner` or `rate_limited`."
               type: string
             message:
               type: string
