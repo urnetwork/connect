@@ -305,6 +305,95 @@ class SpecTest(unittest.TestCase):
 
         visit(self.spec)
 
+    def test_paywall_and_purchase_attempt_events_match_the_server(self):
+        # server model/onboarding_event_paywall_schema.go; the sdk's
+        # client_events_paywall.go and purchase_attempt.go
+        schemas = self.spec["components"]["schemas"]
+        client_event = schemas["ClientEvent"]
+        self.assertIn(
+            {"$ref": "#/components/schemas/ClientEventPaywallShown"},
+            client_event["oneOf"],
+        )
+        self.assertEqual(
+            "#/components/schemas/ClientEventPaywallShown",
+            client_event["discriminator"]["mapping"]["paywall.shown"],
+        )
+        paywall = schemas["ClientEventPaywallShown"]["allOf"][1]["properties"]
+        self.assertEqual("paywall.shown", paywall["name"]["const"])
+        self.assertEqual(["entry_point"], paywall["props"]["required"])
+        self.assertEqual(
+            ["entry_point", "feature", "offer"],
+            sorted(paywall["props"]["properties"]),
+        )
+        self.assertEqual(
+            [
+                "onboarding_plan",
+                "onboarding_offer",
+                "get_pro",
+                "out_of_data",
+                "feature_gate",
+                "payment_failed",
+                "email_link",
+                "other",
+            ],
+            schemas["PaywallEntryPoint"]["enum"],
+        )
+        self.assertEqual(
+            ["client_limit", "proxy_protocol", "unique_exit"],
+            schemas["PaywallFeature"]["enum"],
+        )
+        self.assertEqual("^p_[0-9a-f]{16}$", schemas["PurchaseId"]["pattern"])
+        self.assertEqual(255, schemas["PurchaseStoreRef"]["maxLength"])
+        for name, terminal in (
+            ("ClientEventPurchaseStarted", False),
+            ("ClientEventPurchaseCompleted", True),
+            ("ClientEventPurchaseCancelled", False),
+            ("ClientEventPurchaseFailed", True),
+        ):
+            with self.subTest(name=name):
+                props = schemas[name]["allOf"][1]["properties"]["props"]
+                self.assertEqual(["store"], props["required"])
+                self.assertEqual(
+                    "#/components/schemas/PurchaseId",
+                    props["properties"]["purchase_id"]["$ref"],
+                )
+                self.assertEqual(terminal, "store_ref" in props["properties"])
+
+    def test_card_purchase_report_names_its_invoice(self):
+        # server controller/subscription_verify_stripe_controller.go
+        # (stripeVerifyNamingInvoice); the sdk's PurchaseReportStoreId
+        result = self.spec["components"]["schemas"]["VerifyStorePurchaseResult"]
+        invoice_id = result["properties"]["invoice_id"]
+        self.assertEqual("string", invoice_id["type"])
+        self.assertEqual("^in_[A-Za-z0-9_]+$", invoice_id["pattern"])
+        self.assertEqual(255, invoice_id["maxLength"])
+        self.assertNotIn("invoice_id", result["required"])
+        store_ref = self.spec["components"]["schemas"]["PurchaseStoreRef"]
+        self.assertIn("invoice_id", store_ref["description"])
+
+    def test_client_events_take_the_welcome_offer_decision(self):
+        # server model/onboarding_event_schema.go and the sdk's
+        # client_events_exposure.go: the onboarding's welcome offer decision,
+        # sent in every arm with whether this client shows the offer
+        schemas = self.spec["components"]["schemas"]
+        event = schemas["ClientEvent"]
+        reference = "#/components/schemas/ClientEventOfferScreenEligible"
+        self.assertIn({"$ref": reference}, event["oneOf"])
+        self.assertEqual(reference, event["discriminator"]["mapping"]["offer.screen.eligible"])
+        variant = schemas["ClientEventOfferScreenEligible"]["allOf"][1]
+        self.assertEqual("offer.screen.eligible", variant["properties"]["name"]["const"])
+        props = variant["properties"]["props"]
+        self.assertFalse(props["additionalProperties"])
+        self.assertEqual(["surface", "shows"], props["required"])
+        self.assertEqual(
+            {"surface", "shows", "experiment", "variant"}, set(props["properties"])
+        )
+        self.assertEqual(["intro_step", "final_screen"], props["properties"]["surface"]["enum"])
+        self.assertEqual("boolean", props["properties"]["shows"]["type"])
+        description = " ".join(self.spec["paths"]["/client/events"]["post"]["description"].split())
+        self.assertIn("once per network and surface", description)
+        self.assertIn("urnetwork_onboarding_client_events_total", description)
+
 
 if __name__ == "__main__":
     unittest.main()
