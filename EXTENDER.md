@@ -6255,9 +6255,9 @@ covers it, and the defects those tests found.
   112 s after it, and is back 3 s after it. The extender's port race does the same.
 - **A refusal ends a whodis race once the others stall.** A front at its cap on one
   port left the dial with a blackholed second port for the handshake bound.
-- **Alt whodis waits for its claim** (`acquireWhenFree`). A request made as the one
-  before it was canceled or timed out was refused the memory that one's connection
-  was about to give back, and failed at once.
+- **Alt whodis waits a stall for its claim** (`acquireWithin`). A request made as the
+  one before it was canceled or timed out was refused the memory that one's
+  connection was about to give back, and failed at once.
 - **A datagram too long to read** ended a client's carrier on windows, as it had a
   server's.
 - **A dropped fragment** was a line in the log, at either end, which anyone could

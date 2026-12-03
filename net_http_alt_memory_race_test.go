@@ -264,15 +264,17 @@ func TestAltMemoryRaceRefusesBeforeDialAndReturnsCancellation(t *testing.T) {
 	}
 }
 
-// Alt whodis, which nothing of its request stands in for, waits for a claim that
-// the budget refuses, and dials once it is free; it opens nothing while it waits,
-// and its context ends the wait. It failed at once, so a request made as the one
-// before it was canceled was refused the claim that one's connection still held.
+// Alt whodis, which nothing of its request stands in for, waits a stall for a
+// claim that the budget refuses, and dials once it is free; it opens nothing
+// while it waits, and fails with the budget's refusal after it, or with its
+// context. It failed at once, so a request made as the one before it was canceled
+// was refused the claim that one's connection still held.
 func TestAltMemoryRaceWhodisWaitsForItsClaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		budget := NewPlatformTransportBudget(4096, 1)
 		policy := extenderQuicMemoryPolicy{budget: budget, byteCount: 4096, usesSlot: true}
 		candidates := []*net.UDPAddr{{IP: net.ParseIP("192.0.2.53"), Port: 53}}
+		stallTimeout := testingWhodisRaceSchedule.stallTimeout
 		hold := func() *platformTransportBudgetReservation {
 			held := budget.register(platformTransportBudgetExtender, 4096, true)
 			if !held.TryAcquire() {
@@ -282,28 +284,35 @@ func TestAltMemoryRaceWhodisWaitsForItsClaim(t *testing.T) {
 		}
 		held := hold()
 		start := time.Now()
-		time.AfterFunc(time.Second, held.Release)
+		time.AfterFunc(stallTimeout/2, held.Release)
 		winner, err := raceAltQuicDial(t.Context(), candidates, policy, testingWhodisRaceSchedule, func(_ context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
 			return &h3DialAttempt{udpAddr: address, budgetReservation: claim}, nil
 		})
-		if err != nil || time.Since(start) != time.Second || budget.Stats().UsedByteCount != 4096 {
+		if err != nil || time.Since(start) != stallTimeout/2 || budget.Stats().UsedByteCount != 4096 {
 			t.Fatalf("whodis dialed after %s with %v, %d bytes claimed", time.Since(start), err, budget.Stats().UsedByteCount)
 		}
 		winner.close()
 
 		held = hold()
 		defer held.Release()
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		_, err = raceAltQuicDial(ctx, candidates, policy, testingWhodisRaceSchedule, func(context.Context, *net.UDPAddr, *platformTransportBudgetReservation) (*h3DialAttempt, error) {
-			t.Error("a dial without a claim opened a socket")
-			return nil, errors.New("must not dial")
-		})
-		if !errors.Is(err, errExtenderMemoryBudget) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("a wait that its context ended returned %v", err)
+		refused := func(ctx context.Context) error {
+			_, err := raceAltQuicDial(ctx, candidates, policy, testingWhodisRaceSchedule, func(context.Context, *net.UDPAddr, *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+				t.Error("a dial without a claim opened a socket")
+				return nil, errors.New("must not dial")
+			})
+			if stats := budget.Stats(); stats.UsedByteCount != 4096 {
+				t.Fatalf("the ended wait changed the budget: %+v", stats)
+			}
+			return err
 		}
-		if stats := budget.Stats(); stats.UsedByteCount != 4096 {
-			t.Fatalf("the ended wait changed the budget: %+v", stats)
+		start = time.Now()
+		if err := refused(t.Context()); !errors.Is(err, errExtenderMemoryBudget) || time.Since(start) != stallTimeout {
+			t.Fatalf("a budget that stayed full refused with %v after %s", err, time.Since(start))
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), stallTimeout/2)
+		defer cancel()
+		if err := refused(ctx); !errors.Is(err, errExtenderMemoryBudget) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a wait that its context ended returned %v", err)
 		}
 	})
 }

@@ -58,13 +58,13 @@ func raceAltQuicDialProgressive(
 		return launched < len(candidates)
 	}
 	launch := func() error {
-		acquire := policy.acquire
+		timeout := time.Duration(0)
 		if schedule.whodis && pending == 0 {
-			// the api's last carrier waits for its claim: one that an ended
-			// request's connection still holds is given back in a moment
-			acquire = policy.acquireWhenFree
+			// the api's last carrier waits a stall for its claim, which the
+			// connection of an ended request gives back in a moment
+			timeout = schedule.stallTimeout
 		}
-		claim, err := acquire(ctx)
+		claim, err := policy.acquireWithin(ctx, timeout)
 		if err != nil {
 			return err
 		}
