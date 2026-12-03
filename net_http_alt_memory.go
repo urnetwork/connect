@@ -364,6 +364,12 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 		// upload failure while the asynchronous terminal-ACK join is running.
 		stopRequest()
 		responseFinished.Store(ctx.Err() == nil)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// what stalled this response, a path whose MTU shrank most of
+			// all, would stall the next one on the same connection, which
+			// the small packets that still cross keep up
+			entry.conn.CloseWithError(0, "alt response deadline")
+		}
 		if !sendFinished.Load() {
 			stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 		}
