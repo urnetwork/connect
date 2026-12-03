@@ -3936,6 +3936,12 @@ func (self *PlatformTransport) runH3(
 					attempt.close()
 				}
 			}()
+			// the auth exchange below waits on its stream's deadlines alone, so
+			// a close, a kick or a hold ends it through the connection
+			stopCancelClose := context.AfterFunc(attemptCtx, func() {
+				conn.CloseWithError(0, "")
+			})
+			defer stopCancelClose()
 
 			stream, err := conn.OpenStreamSync(attemptCtx)
 			if err != nil {
@@ -4546,14 +4552,17 @@ func (self *PlatformTransport) runH3(
 			}, handleCancel)
 
 			startConnectionWorker(func() {
-				defer handleCancel()
-				if streamSend != nil {
-					defer func() {
+				defer func() {
+					// the lane dispatcher closes the handoff only once the
+					// connection ends, so a writer that fails ends it before
+					// it waits for that close
+					handleCancel()
+					if streamSend != nil {
 						for message := range streamSend {
 							releaseStreamMessage(message)
 						}
-					}()
-				}
+					}
+				}()
 
 				// writes only note their time; the timer re-arms when it fires
 				pinger := newPingPacer(

@@ -1338,6 +1338,9 @@ func (self *ExtenderServer) serveQuicCarrier(
 	}
 	quicConfig := &quic.Config{
 		MaxIdleTimeout: self.settings.QuicIdleTimeout,
+		// the size every QUIC path carries: quic-go's own 1280 doesn't fit a
+		// path with IPv6's least MTU, and the certificate flight is this size
+		InitialPacketSize: connect.H3InitialPacketByteCount,
 		// accept the version 2 Initial a client past the filters sends first,
 		// and version 1 from an older client (A13)
 		Versions: self.settings.QuicVersionPolicy.Versions(),

@@ -111,6 +111,10 @@ func newAltHttpClient(
 		QUICConfig: &quic.Config{
 			HandshakeIdleTimeout: settings.ConnectTimeout + settings.TlsTimeout,
 			MaxIdleTimeout:       settings.IdleConnTimeout,
+			// the size every QUIC path carries, as the platform carrier's:
+			// quic-go's own 1280 doesn't fit a path with IPv6's least MTU,
+			// and its Initials are all this size
+			InitialPacketSize: H3InitialPacketByteCount,
 		},
 	}
 	bounded := newAltQuicBoundedTransport(transport)
