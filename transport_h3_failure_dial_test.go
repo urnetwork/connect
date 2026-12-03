@@ -102,28 +102,38 @@ func TestH3DialUnansweredEndsAtTheHandshakeTimeoutAndBacksOff(t *testing.T) {
 	})
 }
 
-// A host that can't send to a candidate, as a host without a route of its
-// family, fails that candidate at once, and the next is dialed without its
-// Happy Eyeballs delay.
+// A host that can't send to a candidate, as an IPv4-only or an IPv6-only host
+// to the other family's, fails that candidate at once, and the next is dialed
+// without its Happy Eyeballs delay.
 func TestH3DialFailsARefusedSendAtOnce(t *testing.T) {
-	h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
-		newH3FakePeer(t, network, authority, h3FakePeerConfig{})
-		network.setWriteErr(func(platform netip.AddrPort) error {
-			if platform.Addr().Is6() {
-				return &net.OpError{Op: "write", Net: "udp", Err: syscall.ENETUNREACH}
+	for _, c := range []struct {
+		candidates []netip.AddrPort
+		sockets    int
+	}{
+		{candidates: []netip.AddrPort{h3FailurePlatformV6, h3FailurePlatformV4}, sockets: 2},
+		{candidates: []netip.AddrPort{h3FailurePlatformV4, h3FailurePlatformV6}, sockets: 2},
+	} {
+		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+			for _, candidate := range c.candidates {
+				newH3FakePeer(t, network, authority, h3FakePeerConfig{addr: candidate})
 			}
-			return nil
+			network.setWriteErr(func(platform netip.AddrPort) error {
+				if platform == c.candidates[0] {
+					return &net.OpError{Op: "write", Net: "udp", Err: syscall.ENETUNREACH}
+				}
+				return nil
+			})
+			fixture := newH3FailureFixture(t, network, authority, c.candidates)
+			took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 })
+			if took != 4*h3FailureLatency {
+				t.Errorf("%v: published after %s, want %s", c.candidates, took, 4*h3FailureLatency)
+			}
+			sockets, _ := network.clientSocketsMade()
+			if len(sockets) != c.sockets || !sockets[0].isClosed() {
+				t.Errorf("%v: sockets = %d, want two with the first closed", c.candidates, len(sockets))
+			}
 		})
-		fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV6, h3FailurePlatformV4})
-		took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 })
-		if took != 4*h3FailureLatency {
-			t.Fatalf("published after %s, want %s", took, 4*h3FailureLatency)
-		}
-		sockets, _ := network.clientSocketsMade()
-		if len(sockets) != 2 || !sockets[0].isClosed() {
-			t.Fatalf("sockets = %d, want two with the first closed", len(sockets))
-		}
-	})
+	}
 }
 
 // With every candidate's send refused the dial fails at once, not at the
@@ -327,8 +337,7 @@ func TestH3DialRecoversFromAnInvalidRetryToken(t *testing.T) {
 		peer := newH3FakePeer(t, network, authority, h3FakePeerConfig{transport: func(transport *quic.Transport) {
 			transport.VerifySourceAddress = func(net.Addr) bool { return true }
 		}})
-		fixture, start := newHeldH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4})
-		start()
+		fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4})
 		// the Retry is on its way back; the client's answer leaves from the
 		// new address
 		time.Sleep(h3FailureLatency + h3FailureLatency/2)

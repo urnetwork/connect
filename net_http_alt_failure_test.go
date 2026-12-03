@@ -373,6 +373,37 @@ func TestAltH3ErrorStatusKeepsTheConnection(t *testing.T) {
 	})
 }
 
+// A connection the platform closes right after the handshake, as one over its
+// address's connection cap or one that drains, fails its request at once and
+// not at its deadline, and the next request is served.
+func TestAltH3RefusedConnectionFailsItsRequestAtOnce(t *testing.T) {
+	for _, code := range []quic.ApplicationErrorCode{0, quicConnectionCapCloseCode, 0x1000} {
+		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
+			refuse := atomic.Bool{}
+			refuse.Store(true)
+			newAltFailureApi(t, network, authority, nil, func(config *h3FakePeerConfig) {
+				serve := config.serve
+				config.serve = func(peer *h3FakePeer, conn *quic.Conn) {
+					if refuse.Load() {
+						<-conn.HandshakeComplete()
+						conn.CloseWithError(code, "refused")
+						return
+					}
+					serve(peer, conn)
+				}
+			})
+			client := newAltFailureClient(t, network, authority)
+			if _, _, took, err := altFailureGet(client, 10*time.Second); err == nil || 4*h3FailureLatency < took {
+				t.Errorf("code %#x: failed after %s, err %v", uint64(code), took, err)
+			}
+			refuse.Store(false)
+			if status, _, took, err := altFailureGet(client, 10*time.Second); err != nil || status != http.StatusOK || took != 4*h3FailureLatency {
+				t.Errorf("code %#x: the next request: %d after %s, err %v", uint64(code), status, took, err)
+			}
+		})
+	}
+}
+
 // A request the platform resets, before or inside its response, fails, and the
 // next is served.
 func TestAltH3ResetRequestCostsOneRequest(t *testing.T) {

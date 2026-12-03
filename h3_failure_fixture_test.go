@@ -718,19 +718,19 @@ func newH3FailureFixture(
 	configure ...func(settings *PlatformTransportSettings),
 ) *h3FailureFixture {
 	t.Helper()
-	fixture, start := newHeldH3FailureFixture(t, network, authority, platforms, configure...)
-	start()
-	return fixture
+	return newH3FailureFixtureWithMode(t, network, authority, platforms, TransportModeH3, nil, configure...)
 }
 
-// The fixture before its transport starts, so a test can arm a rule first.
-func newHeldH3FailureFixture(
+// The fixture with another target mode, and H1 dialed as given.
+func newH3FailureFixtureWithMode(
 	t *testing.T,
 	network *h3FakeNetwork,
 	authority *h3FailureAuthority,
 	platforms []netip.AddrPort,
+	targetMode TransportMode,
+	dialH1 DialContextFunction,
 	configure ...func(settings *PlatformTransportSettings),
-) (*h3FailureFixture, func()) {
+) *h3FailureFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	fixture := &h3FailureFixture{t: t, network: network, cancel: cancel}
@@ -779,38 +779,42 @@ func newHeldH3FailureFixture(
 	}()
 	strategySettings := DefaultClientStrategySettings()
 	strategySettings.Log = NewNoopLogger()
-	strategySettings.EnableNormal = false
+	strategySettings.EnableNormal = dialH1 != nil
 	strategySettings.EnableResilient = false
 	strategySettings.ExtenderConfigs = nil
 	strategySettings.DnsTlds = nil
 	strategySettings.InternalDohDomains = nil
 	strategySettings.MinNextConnectDelay = 0
 	strategySettings.MaxNextConnectDelay = 0
-	strategy := NewClientStrategy(ctx, strategySettings)
-	start := func() {
-		fixture.transport = NewPlatformTransportWithTargetMode(
-			ctx,
-			strategy,
-			fixture.routes,
-			"wss://"+h3FailureServerName,
-			&ClientAuth{ByJwt: "synthetic-test-token", InstanceId: NewId(), AppVersion: "h3-failure"},
-			TransportModeH3,
-			settings,
-		)
+	if dialH1 != nil {
+		strategySettings.DialContextSettings = &DialContextSettings{DialContext: dialH1}
 	}
+	strategy := NewClientStrategy(ctx, strategySettings)
+	platformUrl := "wss://" + h3FailureServerName
+	if dialH1 != nil {
+		// H1's pipes carry no tls
+		platformUrl = "ws://" + h3FailureServerName
+	}
+	fixture.transport = NewPlatformTransportWithTargetMode(
+		ctx,
+		strategy,
+		fixture.routes,
+		platformUrl,
+		&ClientAuth{ByJwt: "synthetic-test-token", InstanceId: NewId(), AppVersion: "h3-failure"},
+		targetMode,
+		settings,
+	)
 	t.Cleanup(func() {
 		cancel()
-		if fixture.transport != nil {
-			if err := fixture.transport.CloseAndWait(context.Background()); err != nil {
-				t.Error(err)
-			}
+		if err := fixture.transport.CloseAndWait(context.Background()); err != nil {
+			t.Error(err)
 		}
 		strategy.Close()
 		// quic-go keeps a closed connection's timers for a few round trips
 		time.Sleep(time.Minute)
 		synctest.Wait()
 	})
-	return fixture, start
+	return fixture
 }
 
 // Waits on the virtual clock, at most timeout, for the condition, and returns

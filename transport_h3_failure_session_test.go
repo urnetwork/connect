@@ -7,8 +7,10 @@
 package connect
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"testing"
@@ -443,6 +445,67 @@ func TestH3SessionCarriesAfterAStallPastTheWriteTimeout(t *testing.T) {
 			synctest.Wait()
 			if got := peer.readCount() - read; got < 4 {
 				t.Errorf("stalled %s: the platform read %d of 4 messages offered after it (published %d, withdrawn %d)", stall, got, fixture.publishCount.Load(), fixture.withdrawCount.Load())
+			}
+		})
+	}
+}
+
+// Bytes no framer or datagram envelope made: a datagram that isn't an envelope
+// is dropped and counted, and the carrier goes on; a stream frame past the
+// framer's bound ends the carrier, which is replaced.
+func TestH3SessionMalformedBytes(t *testing.T) {
+	h3FailureSessionTest(t, h3FakePeerConfig{}, func(t *testing.T, network *h3FakeNetwork, peer *h3FakePeer, fixture *h3FailureFixture) {
+		time.Sleep(time.Minute)
+		conn, stream := peer.last()
+		for byteCount := range 64 {
+			if err := conn.SendDatagram(bytes.Repeat([]byte{0xff}, byteCount)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(time.Second)
+		for range 4 {
+			if err := peer.write(stream, make([]byte, 100)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if fixture.received.Load() != 4 || fixture.withdrawCount.Load() != 0 {
+			t.Errorf("after malformed datagrams: received %d of 4 messages, withdrawn %d", fixture.received.Load(), fixture.withdrawCount.Load())
+		}
+		if dropped := fixture.transport.DatagramStats().MalformedFragmentCount; dropped == 0 {
+			t.Errorf("no malformed datagram was counted")
+		}
+		if _, err := stream.Write([]byte{0xff, 0xff, 0xff, 0xff}); err != nil {
+			t.Fatal(err)
+		}
+		if took := fixture.waitFor(time.Minute, func() bool { return fixture.withdrawCount.Load() == 1 }); took != h3FailureLatency {
+			t.Errorf("after an oversized frame: withdrawn after %s", took)
+		}
+		if took := fixture.waitFor(time.Minute, func() bool { return fixture.publishCount.Load() == 2 }); took < 0 || fixture.settings.ReconnectTimeout+time.Second < took {
+			t.Errorf("after an oversized frame: replaced after %s", took)
+		}
+	})
+}
+
+// A path that loses a tenth to a third of its datagrams at random both ways
+// costs the carrier time, never the connection, and no stream message.
+func TestH3SessionCarriesOverALossyPath(t *testing.T) {
+	for _, loss := range []float64{0.05, 0.1, 0.2, 0.3} {
+		h3FailureSessionTest(t, h3FakePeerConfig{streamOnly: true}, func(t *testing.T, network *h3FakeNetwork, peer *h3FakePeer, fixture *h3FailureFixture) {
+			// a fixed seed: the same datagrams are lost in every run
+			lost := mathrand.New(mathrand.NewPCG(1, uint64(loss*100)))
+			network.setRule(func(h3FakePacket) bool { return loss <= lost.Float64() })
+			const messageCount = 100
+			sent := int64(0)
+			took := fixture.waitFor(5*time.Minute, func() bool {
+				for sent < messageCount && fixture.offer(4096) {
+					sent += 1
+				}
+				return peer.readCount() == messageCount
+			})
+			if took < 0 || fixture.withdrawCount.Load() != 0 {
+				t.Errorf("loss %.2f: the platform read %d of %d messages in %s, withdrawn %d", loss, peer.readCount(), messageCount, took, fixture.withdrawCount.Load())
 			}
 		})
 	}
