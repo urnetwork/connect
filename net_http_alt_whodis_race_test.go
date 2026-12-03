@@ -274,7 +274,9 @@ func checkAltWhodisOneClaimKeepsTheHandshake(t *testing.T, latency time.Duration
 // in-process alt, and the clock has heard alt by then. A dial outside a
 // whodis race keeps its packet conn unwrapped, and so does a direct H3 dial
 // whose context carries a clock: only a translation is ever wrapped, so QUIC
-// keeps a UDP socket's batched and ECN reads.
+// keeps a UDP socket's batched and ECN reads. The platform's direct H3 dial,
+// whose context carries its gate lease's clock, reports what its QUIC trace
+// receives instead, and the api's, which nothing times, reports nothing.
 func TestWhodisDialsFeedTheRaceReceiveClock(t *testing.T) {
 	server := newTestAltServer(t, true)
 	h3Server := newTestAltServer(t, false)
@@ -318,7 +320,7 @@ func TestWhodisDialsFeedTheRaceReceiveClock(t *testing.T) {
 			t.Fatalf("%s: a dial outside a whodis race was wrapped", description)
 		}
 	}
-	checkDirect := func(description string, dial func(context.Context) (*h3DialAttempt, error)) {
+	checkDirect := func(description string, heard bool, dial func(context.Context) (*h3DialAttempt, error)) {
 		clock := newQuicDialReceiveClock(nil)
 		attempt, err := dial(withQuicDialReceiveClock(ctx, clock))
 		if err != nil {
@@ -328,8 +330,8 @@ func TestWhodisDialsFeedTheRaceReceiveClock(t *testing.T) {
 		if _, ok := attempt.packetConn.(*quicDialReceiveClockConn); ok {
 			t.Fatalf("%s: a direct H3 socket was wrapped", description)
 		}
-		if !clock.silentSince().Equal(clock.startTime) {
-			t.Fatalf("%s: a direct H3 dial moved a clock", description)
+		if clock.heard.Load() != heard {
+			t.Fatalf("%s: the clock heard a direct H3 dial: %t, want %t", description, !heard, heard)
 		}
 	}
 
@@ -349,7 +351,7 @@ func TestWhodisDialsFeedTheRaceReceiveClock(t *testing.T) {
 		}
 	}
 	checkClock("alt whodis", altDial(remote, altWhodisPacketConnWrapper(ptSettings), tlsConfigFor(server)))
-	checkDirect("alt h3", altDial(h3Remote, func(_ context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
+	checkDirect("alt h3", false, altDial(h3Remote, func(_ context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
 		return packetConn, nil
 	}, tlsConfigFor(h3Server)))
 
@@ -372,7 +374,7 @@ func TestWhodisDialsFeedTheRaceReceiveClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkDirect("platform h3", func(dialCtx context.Context) (*h3DialAttempt, error) {
+	checkDirect("platform h3", true, func(dialCtx context.Context) (*h3DialAttempt, error) {
 		return h3Transport.dialH3(dialCtx, TransportModeH3, testAltApiHost, h3Remote, h3Wrap,
 			tlsConfigFor(h3Server), newPlatformQuicConfig(h3Settings, 1), 1, true)
 	})

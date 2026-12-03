@@ -238,16 +238,7 @@ func (self *ClientStrategy) altDialCandidatesProgressive(
 		source.close()
 		return nil, nil, err
 	}
-	if source != nil {
-		source.ports = nil
-		seen := map[int]bool{}
-		for _, candidate := range candidates {
-			if !seen[candidate.Port] {
-				seen[candidate.Port] = true
-				source.ports = append(source.ports, candidate.Port)
-			}
-		}
-	}
+	source.setPorts(candidates)
 	return candidates, source, nil
 }
 
@@ -282,16 +273,7 @@ func (self *ClientStrategy) altDialCandidatesWithResolver(
 	if err != nil {
 		return nil, err
 	}
-	candidates := []*net.UDPAddr{}
-	for _, port := range ports {
-		for _, udpAddr := range udpAddrs {
-			candidates = append(candidates, &net.UDPAddr{
-				IP:   udpAddr.IP,
-				Port: port,
-				Zone: udpAddr.Zone,
-			})
-		}
-	}
+	candidates := udpAddrsOnPorts(udpAddrs, ports)
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("the alt host resolved no address")
 	}

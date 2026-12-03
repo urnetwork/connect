@@ -293,7 +293,10 @@ func (self *H3QuicPacketStats) tracerForAttempt(
 }
 
 type h3QuicHandshakeAttempt struct {
-	stats    *H3QuicPacketStats
+	stats *H3QuicPacketStats
+	// told of each packet the attempt receives until its handshake ends; nil
+	// for none (quic_dial_race.go)
+	clock    *quicDialReceiveClock
 	sent     atomic.Uint64
 	received atomic.Uint64
 	pto      atomic.Uint64
@@ -383,6 +386,9 @@ func (self *h3QuicPacketStatsRecorder) recordReceived(event qlog.PacketReceived)
 	self.stats.receivedPacketCount.Add(1)
 	if self.attempt != nil {
 		self.attempt.received.Add(1)
+		if !self.attempt.finished.Load() {
+			self.attempt.clock.received()
+		}
 	}
 	self.stats.receivedPacketByteCount.Add(uint64(max(0, event.Raw.Length)))
 	self.stats.PacketFingerprints.recordReceived(event.DatagramPayloadChecksum)
