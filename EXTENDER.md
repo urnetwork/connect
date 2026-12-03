@@ -6239,3 +6239,66 @@ h1 or H3 works.
   h1 or H3 works, which send the dns ports nothing. Unit tests are in
   `platform_h3_gate_test.go`, `net_http_trace_test.go`, `transport_alt_test.go`,
   `net_dial_udp_progressive_policy_test.go` and `backend_degraded_test.go`.
+
+## Design note: the failure cases of the dns carrier (2026-12-03)
+
+Each failure case of the carrier, its client and its server, with the test that
+covers it, and the defects those tests found.
+
+- **A stalled candidate goes again** (`quic_dial_race.go`). A whodis race moved
+  the claim on from each stalled candidate to the next and left it with the last,
+  as silent as the others, for the handshake bound: 120 s of a platform dial, the
+  rest of an api request. So a network that passes 53 alone, whose first two
+  seconds were lost, was not dialed on 53 again. A candidate that stalled goes
+  again behind the others, for twice as long each time, within the handshake bound
+  of one attempt. An explicit h3dns transport whose path was down for 30 s was back
+  112 s after it, and is back 3 s after it. The extender's port race does the same.
+- **A refusal ends a whodis race once the others stall.** A front at its cap on one
+  port left the dial with a blackholed second port for the handshake bound.
+- **Alt whodis waits for its claim** (`acquireWhenFree`). A request made as the one
+  before it was canceled or timed out was refused the memory that one's connection
+  was about to give back, and failed at once.
+- **A datagram too long to read** ended a client's carrier on windows, as it had a
+  server's.
+- **A dropped fragment** was a line in the log, at either end, which anyone could
+  write. It is a line a minute.
+
+The cases, and where they are tested:
+
+- **A dial**: no answer; one port or one family blackholed; a path that is down
+  first; a socket that fails; a handshake refused at a cap; a certificate for
+  another name, expired or untrusted; queries under another name; a lookup that
+  fails, is slow, or has DoH blackholed; a host of one family; a budget that refuses
+  the claim: `dns_carrier_failure_test.go`, `quic_dial_race_test.go`,
+  `net_http_alt_*_test.go`, `transport_alt_test.go`, `transport_h3_*_test.go`,
+  `transport_pt_server_failure_test.go`, `transport_dns_only_network_test.go`.
+- **A datagram**: any one lost, repeated, reordered, altered, cut short or malformed;
+  loss at random and in bursts; a path that admits few a second; a wrong id; an
+  NXDOMAIN, SERVFAIL, REFUSED, FORMERR or NOTIMP; an option stripped or refused;
+  nothing over 512 bytes; too many questions, answers, fragments or bytes; a packet
+  never completed; too long to read: `dns_carrier_failure_test.go`,
+  `transport_pt_*_test.go`.
+- **The server's end**: writes and reads that fail, a socket that closes, floods of
+  fragments and pumps, queries that are not its own, a drain, a host that goes down:
+  `transport_pt_*_test.go`, `dns_carrier_failure_test.go`,
+  `transport_dns_carrier_failure_test.go`. The front's caps, rate limits and drain
+  are the server repository's.
+- **A connection**: idle; a path down for less and for more than the idle timeout; a
+  rebinding; a network change, connected and dialing; h3 and h1 coming back and
+  going; h1 draining where it works; a close at every point; the retry schedule:
+  `transport_dns_carrier_failure_test.go`, `transport_dns_only_network_test.go`,
+  `platform_h3_gate_test.go`.
+- **The api's race**: the last resort's start, end and mark, a lookup under the
+  request's trace, a cancel at every point: `net_http_last_resort_test.go`,
+  `net_http_trace_test.go`, `dns_carrier_failure_test.go`.
+
+Known limits, which would change the wire or the order of the carriers:
+
+- a packet is about ten queries or four responses, and is lost with any of them. At
+  one datagram in ten lost a first api request misses its 15 s in about one of eight,
+  at one in five in about four of five;
+- a full response is over 512 bytes, so a path that passes no larger dns answer
+  carries nothing;
+- a resolver that forwards only needs the carrier's name delegated to the front;
+- where DoH is blackholed, the plain dns fallback leaves about two of a request's
+  15 s.

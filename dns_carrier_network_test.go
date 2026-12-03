@@ -13,6 +13,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -37,14 +38,25 @@ const (
 	carrierTestAltHost     = "alt.space.example"
 )
 
-// The front's address, and a client's.
+// The front's addresses, and a client's.
 var (
 	carrierTestFrontIp  = net.ParseIP("192.0.2.10").To4()
+	carrierTestFrontIp6 = net.ParseIP("2001:db8::10")
 	carrierTestClientIp = net.ParseIP("198.51.100.20").To4()
 )
 
+// The address as one of the front's, of either family.
+func carrierTestFrontAddr(addr net.Addr) (*net.UDPAddr, bool) {
+	udpAddr, ok := addr.(*net.UDPAddr)
+	if !ok || !udpAddr.IP.Equal(carrierTestFrontIp) && !udpAddr.IP.Equal(carrierTestFrontIp6) {
+		return nil, false
+	}
+	return udpAddr, true
+}
+
 // What the network does with one datagram: each entry delivers a copy of it
-// after the delay, and none drops it. It may replace the datagram's data.
+// after the delay, and none drops it. It may replace the datagram's data and
+// addresses.
 type carrierTestShape func(packet *simnet.Packet) []time.Duration
 
 // A simulated network whose every datagram goes through a shape, by default
@@ -56,10 +68,14 @@ type carrierTestNetwork struct {
 	nodes     map[string]simnet.PacketReceiver
 	shape     carrierTestShape
 	nextPort  int
-	// the datagrams sent to each port of the front, delivered or not
+	// the datagrams sent to each port of the front, of either family,
+	// delivered or not
 	portSentCounts map[int]int
 	// what serves the tcp connections, nil for a network that blackholes them
 	tcpFront *carrierTestH1Front
+	// the clients' sockets, ever and still open
+	openedCount int
+	liveCount   int
 }
 
 func newCarrierTestNetwork(latency time.Duration) *carrierTestNetwork {
@@ -80,27 +96,26 @@ func (self *carrierTestNetwork) AddNode(addr net.Addr, receiver simnet.PacketRec
 
 // simnet.Router
 func (self *carrierTestNetwork) SendPacket(packet simnet.Packet) error {
-	var receiver simnet.PacketReceiver
-	var delays []time.Duration
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		if udpAddr, ok := packet.To.(*net.UDPAddr); ok && udpAddr.IP.Equal(carrierTestFrontIp) {
-			self.portSentCounts[udpAddr.Port] += 1
-		}
-		receiver = self.nodes[packet.To.String()]
-		delays = []time.Duration{self.latency}
-		if self.shape != nil {
-			delays = self.shape(&packet)
-		}
-	}()
-	if receiver == nil {
-		return nil
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if frontAddr, ok := carrierTestFrontAddr(packet.To); ok {
+		self.portSentCounts[frontAddr.Port] += 1
+	}
+	delays := []time.Duration{self.latency}
+	if self.shape != nil {
+		delays = self.shape(&packet)
 	}
 	for _, delay := range delays {
-		time.AfterFunc(delay, func() { receiver.RecvPacket(packet) })
+		self.deliverLocked(packet, delay)
 	}
 	return nil
+}
+
+// Delivers the datagram after the delay, as a shape may for one of its own.
+func (self *carrierTestNetwork) deliverLocked(packet simnet.Packet, delay time.Duration) {
+	if receiver := self.nodes[packet.To.String()]; receiver != nil {
+		time.AfterFunc(delay, func() { receiver.RecvPacket(packet) })
+	}
 }
 
 func (self *carrierTestNetwork) setShape(shape carrierTestShape) {
@@ -121,14 +136,42 @@ func (self *carrierTestNetwork) listen(addr *net.UDPAddr) *simnet.SimConn {
 }
 
 // A client's socket, on a port of its own.
-func (self *carrierTestNetwork) dial() *simnet.SimConn {
+func (self *carrierTestNetwork) dial() net.PacketConn {
 	port := func() int {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		self.nextPort += 1
+		self.openedCount += 1
+		self.liveCount += 1
 		return self.nextPort
 	}()
-	return self.listen(&net.UDPAddr{IP: carrierTestClientIp, Port: port})
+	return &carrierTestSocket{
+		SimConn: self.listen(&net.UDPAddr{IP: carrierTestClientIp, Port: port}),
+		onClose: func() {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			self.liveCount -= 1
+		},
+	}
+}
+
+// The sockets the clients have opened, and those still open.
+func (self *carrierTestNetwork) socketCounts() (openedCount int, liveCount int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.openedCount, self.liveCount
+}
+
+// A client's socket, which counts its close.
+type carrierTestSocket struct {
+	*simnet.SimConn
+	closeOnce sync.Once
+	onClose   func()
+}
+
+func (self *carrierTestSocket) Close() error {
+	self.closeOnce.Do(self.onClose)
+	return self.SimConn.Close()
 }
 
 // The front that serves the network's tcp connections from here on, or nil to
@@ -161,21 +204,25 @@ func carrierTestOnlyPorts(latency time.Duration, ports ...int) carrierTestShape 
 		open[port] = true
 	}
 	return func(packet *simnet.Packet) []time.Duration {
-		frontAddr, ok := packet.To.(*net.UDPAddr)
-		if !ok || !frontAddr.IP.Equal(carrierTestFrontIp) {
-			frontAddr, _ = packet.From.(*net.UDPAddr)
+		frontAddr, ok := carrierTestFrontAddr(packet.To)
+		if !ok {
+			frontAddr, ok = carrierTestFrontAddr(packet.From)
 		}
-		if frontAddr == nil || !open[frontAddr.Port] {
+		if !ok || !open[frontAddr.Port] {
 			return nil
 		}
 		return []time.Duration{latency}
 	}
 }
 
+// A shape that drops every datagram.
+func carrierTestBlackhole(*simnet.Packet) []time.Duration {
+	return nil
+}
+
 // A test front: the api over http3 and connect's auth exchange, as alt
 // dispatches them, on one port, under the dns translation for whodis.
 type carrierTestFront struct {
-	t           *testing.T
 	ctx         context.Context
 	cancel      context.CancelFunc
 	translation net.PacketConn
@@ -185,6 +232,8 @@ type carrierTestFront struct {
 	workers     sync.WaitGroup
 
 	stateLock sync.Mutex
+	// every connection accepted, in order
+	conns []*quic.Conn
 	// the connect connections whose auth exchange completed, in order
 	connectConns []*quic.Conn
 	// api requests answered
@@ -193,57 +242,90 @@ type carrierTestFront struct {
 
 // What a front serves with.
 type carrierTestFrontOptions struct {
-	whodis     bool
-	quicConfig *quic.Config
-	// refuses every connect connection after its handshake, with the code
-	refuseCode quic.ApplicationErrorCode
-	refuse     bool
+	whodis bool
+	// the front's v6 address, rather than its v4
+	ipv6 bool
 	// the translation's settings, changed from a front's
 	translation func(settings *PacketTranslationSettings)
+	// wraps what the front's QUIC reads and writes
+	wrap func(packetConn net.PacketConn) net.PacketConn
+	// asked of each connection before its handshake; a failure refuses it, as a
+	// front at its cap does
+	admit func() error
 }
 
-// The certificate of the space's names, its roots, and a server config of it.
-func carrierTestTls(t *testing.T, hosts ...string) (serverTlsConfig *tls.Config, roots *x509.CertPool) {
+// One certificate of the fixture, made once: the bubbles of a test binary all
+// start at the same instant, and it holds for a century around it.
+type carrierTestCertificate struct {
+	certificate tls.Certificate
+	roots       *x509.CertPool
+}
+
+var carrierTestCertificatesLock sync.Mutex
+var carrierTestCertificates = map[string]*carrierTestCertificate{}
+
+// The certificate of the names, which verifies under its roots alone.
+func newCarrierTestCertificate(t *testing.T, hosts ...string) *carrierTestCertificate {
 	t.Helper()
-	if len(hosts) == 0 {
-		hosts = []string{carrierTestApiHost, carrierTestConnectHost}
+	key := strings.Join(hosts, ",")
+	carrierTestCertificatesLock.Lock()
+	defer carrierTestCertificatesLock.Unlock()
+	if certificate, ok := carrierTestCertificates[key]; ok {
+		return certificate
 	}
-	certPem, keyPem, err := selfSign(hosts, "dns carrier test", time.Hour, 24*time.Hour)
+	const validity = 50 * 365 * 24 * time.Hour
+	certPem, keyPem, err := selfSign(hosts, "dns carrier test", validity, 2*validity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert, err := tls.X509KeyPair(certPem, keyPem)
+	certificate := &carrierTestCertificate{roots: x509.NewCertPool()}
+	certificate.certificate, err = tls.X509KeyPair(certPem, keyPem)
 	if err != nil {
 		t.Fatal(err)
 	}
-	roots = x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(certPem) {
+	if !certificate.roots.AppendCertsFromPEM(certPem) {
 		t.Fatal("the fixture certificate is not a usable root")
 	}
-	// h3 for the api; a connect client offers no protocol
+	carrierTestCertificates[key] = certificate
+	return certificate
+}
+
+// The server config of a front with the certificate: h3 for the api, and no
+// protocol for a connect client, which offers none.
+func (self *carrierTestCertificate) serverTlsConfig() *tls.Config {
 	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
+		Certificates: []tls.Certificate{self.certificate},
 		GetConfigForClient: func(clientHello *tls.ClientHelloInfo) (*tls.Config, error) {
-			config := &tls.Config{Certificates: []tls.Certificate{cert}}
+			config := &tls.Config{Certificates: []tls.Certificate{self.certificate}}
 			if 0 < len(clientHello.SupportedProtos) {
 				config.NextProtos = []string{http3.NextProtoH3}
 			}
 			return config, nil
 		},
-	}, roots
+	}
+}
+
+// The certificate of the space's names.
+func newCarrierTestSpaceCertificate(t *testing.T) *carrierTestCertificate {
+	t.Helper()
+	return newCarrierTestCertificate(t, carrierTestApiHost, carrierTestConnectHost)
 }
 
 func newCarrierTestFront(
 	t *testing.T,
 	network *carrierTestNetwork,
 	port int,
-	serverTlsConfig *tls.Config,
+	certificate *carrierTestCertificate,
 	options carrierTestFrontOptions,
 ) *carrierTestFront {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	front := &carrierTestFront{t: t, ctx: ctx, cancel: cancel}
-	front.socket = network.listen(&net.UDPAddr{IP: carrierTestFrontIp, Port: port})
+	front := &carrierTestFront{ctx: ctx, cancel: cancel}
+	frontIp := carrierTestFrontIp
+	if options.ipv6 {
+		frontIp = carrierTestFrontIp6
+	}
+	front.socket = network.listen(&net.UDPAddr{IP: frontIp, Port: port})
 	served := front.socket
 	if options.whodis {
 		ptSettings := DefaultPacketTranslationSettings()
@@ -261,14 +343,18 @@ func newCarrierTestFront(
 		front.translation = translation
 		served = translation
 	}
-	quicConfig := options.quicConfig
-	if quicConfig == nil {
-		quicConfig = &quic.Config{}
+	if options.wrap != nil {
+		served = options.wrap(served)
 	}
-	quicConfig = quicConfig.Clone()
-	quicConfig.EnableDatagrams = true
 	front.transport = &quic.Transport{Conn: served}
-	listener, err := front.transport.Listen(serverTlsConfig, quicConfig)
+	quicConfig := &quic.Config{EnableDatagrams: true}
+	if options.admit != nil {
+		admittedQuicConfig := quicConfig.Clone()
+		quicConfig.GetConfigForClient = func(*quic.ClientInfo) (*quic.Config, error) {
+			return admittedQuicConfig, options.admit()
+		}
+	}
+	listener, err := front.transport.Listen(certificate.serverTlsConfig(), quicConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,13 +367,14 @@ func newCarrierTestFront(
 			if err != nil {
 				return
 			}
+			func() {
+				front.stateLock.Lock()
+				defer front.stateLock.Unlock()
+				front.conns = append(front.conns, conn)
+			}()
 			front.workers.Add(1)
 			go func() {
 				defer front.workers.Done()
-				if options.refuse && conn.ConnectionState().TLS.NegotiatedProtocol == "" {
-					conn.CloseWithError(options.refuseCode, "refused")
-					return
-				}
 				front.serve(conn)
 			}()
 		}
@@ -297,8 +384,6 @@ func newCarrierTestFront(
 
 func (self *carrierTestFront) serve(conn *quic.Conn) {
 	defer conn.CloseWithError(0, "")
-	stop := context.AfterFunc(self.ctx, func() { conn.CloseWithError(0, "") })
-	defer stop()
 	if conn.ConnectionState().TLS.NegotiatedProtocol == http3.NextProtoH3 {
 		server := &http3.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			func() {
@@ -368,6 +453,13 @@ func (self *carrierTestFront) serve(conn *quic.Conn) {
 	}
 }
 
+// The connections accepted so far.
+func (self *carrierTestFront) connCount() int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return len(self.conns)
+}
+
 // The connect connections authenticated so far.
 func (self *carrierTestFront) connectCount() int {
 	self.stateLock.Lock()
@@ -391,12 +483,30 @@ func (self *carrierTestFront) apiRequestCount() int {
 	return self.apiCount
 }
 
-// Ends the front as a process exit does not: every connection is closed first.
+// Drains the front, closing every connection before it goes away.
 func (self *carrierTestFront) close() {
+	conns := func() []*quic.Conn {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		return slices.Clone(self.conns)
+	}()
+	for _, conn := range conns {
+		conn.CloseWithError(0, "")
+	}
+	self.release()
+}
+
+// Ends the front without a word, as a host that goes down does.
+func (self *carrierTestFront) kill() {
+	self.socket.Close()
+	self.release()
+}
+
+func (self *carrierTestFront) release() {
 	self.cancel()
 	self.listener.Close()
-	self.workers.Wait()
 	self.transport.Close()
+	self.workers.Wait()
 	if self.translation != nil {
 		self.translation.Close()
 	}
@@ -556,7 +666,6 @@ func newCarrierTestStrategy(
 	}
 	settings.DohSettings = DefaultDohSettings()
 	settings.DohSettings.Log = NewNoopLogger()
-	settings.DohSettings.IpVersion = 4
 	settings.DohSettings.DialContextSettings = &DialContextSettings{DialContext: network.dialTcp}
 	if options.configure != nil {
 		options.configure(settings)
