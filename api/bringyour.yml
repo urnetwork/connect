@@ -13691,6 +13691,17 @@ paths:
         `/feedback/send-feedback` and reports `feedback.submitted` through
         `/client/events`.
 
+        The Team launch email's six answers are links too,
+        `https://ur.io/f/<token>?job=<answer>`, and they are the exception:
+        mail scanners follow every link in a message, so opening one saves
+        nothing, however often. The answer carries the link's `answer`, the
+        `follow_up` it picks and whether an answer is saved
+        (`answer_saved`), and nothing else about the network. The page saves
+        the answer with `POST /onboarding/answer` only when the reader
+        presses its button. A launch link without `job` still answers `ok`;
+        a `job` that is none of the six, or that comes with another email's
+        token, is `invalid`.
+
         No authentication: the signed token is the credential. Budgeted per
         caller address (60 per 10 minutes) -> 429 with Retry-After.
       operationId: onboardingFeedbackToken
@@ -13720,9 +13731,17 @@ paths:
             carry `1` to `4`.
           schema:
             type: string
+        - name: job
+          in: query
+          required: false
+          description: The answer a Team launch email's link stands for.
+          schema:
+            $ref: "#/components/schemas/OnboardingAnswer"
       responses:
         "200":
-          description: The pre-fill for the feedback screen.
+          description: |
+            The pre-fill for the feedback screen, or what a Team launch
+            email's answer link stands for.
           content:
             application/json:
               schema:
@@ -13746,6 +13765,147 @@ paths:
                     ok: true
                     step: feedback
                     reason: not_working
+                launchAnswer:
+                  summary: A Team launch answer link (`?job=agents`)
+                  value:
+                    ok: true
+                    step: feedback
+                    answer: agents
+                    follow_up: product
+        "429":
+          description: |
+            Too many requests from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            written by the shared error path, which sends the message as
+            `text/plain`. Read `Retry-After` for the wait.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /onboarding/answer:
+    post:
+      tags: [Other]
+      summary: Save the Team launch email's one-tap answer
+      description: |
+        Save the answer a reader chose in the Team launch email, when they
+        press the button on its answer page
+        (`https://ur.io/f/<token>?job=<answer>`). Call it only on the press,
+        never when the page loads: opening the link saves nothing
+        (`GET /onboarding/feedback/{token}`).
+
+        The answer is kept only to choose which follow-up email the reader
+        gets. Another press with another answer changes it. A press once the
+        campaign has ended for the reader saves nothing and answers `ended`;
+        the campaign ends with its last email, or earlier when the reader has
+        a team or has stopped its emails.
+
+        No authentication: the launch email's signed token is the
+        credential, and no other email's token is taken. The response says
+        nothing about the network but what the link stands for. An answer
+        outside the six, or a token that is not the launch email's, is
+        `invalid`; a launch link past its life is `expired`. Budgeted per
+        caller address with `POST /onboarding/click` (60 per 10 minutes
+        together) -> 429 with Retry-After.
+      operationId: onboardingAnswer
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OnboardingAnswerArgs"
+            examples:
+              press:
+                value:
+                  token: eyJzIjoiZmVlZGJhY2siLCJuIjouLi59.sig
+                  answer: agents
+      responses:
+        "200":
+          description: Whether the answer is the saved one now.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OnboardingAnswerResult"
+              examples:
+                saved:
+                  value:
+                    ok: true
+                    answer: agents
+                    follow_up: product
+                ended:
+                  summary: The campaign has ended for the reader
+                  value:
+                    ok: false
+                    error: ended
+        "429":
+          description: |
+            Too many requests from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            written by the shared error path, which sends the message as
+            `text/plain`. Read `Retry-After` for the wait.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /onboarding/answer/call:
+    post:
+      tags: [Other]
+      summary: Ask for a call about Team
+      description: |
+        Take a reader's yes to the call invite on the Team launch email's
+        answer page, when they press its second button. It needs no saved
+        answer. The yes is used only to arrange the call: support gets one
+        email that says a reader asked for a call about Team and which
+        answer they saved, and a reply to it goes to the reader.
+
+        Once a campaign: a second press answers `ok` and sends nothing more.
+        With `ok` false nothing was recorded: `ended` once the campaign has
+        ended for the reader, `unavailable` when no call can be taken now,
+        `invalid` for a token that is not the launch email's, and `expired`
+        for a launch link past its life.
+
+        No authentication: the launch email's signed token is the
+        credential. The response says nothing about the network. Budgeted
+        per caller address with `POST /onboarding/click` (60 per 10 minutes
+        together) -> 429 with Retry-After.
+      operationId: onboardingAnswerCall
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OnboardingAnswerCallArgs"
+            examples:
+              press:
+                value:
+                  token: eyJzIjoiZmVlZGJhY2siLCJuIjouLi59.sig
+      responses:
+        "200":
+          description: Whether support has the reader's yes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OnboardingAnswerCallResult"
+              examples:
+                asked:
+                  value:
+                    ok: true
+                ended:
+                  summary: The campaign has ended for the reader
+                  value:
+                    ok: false
+                    error: ended
         "429":
           description: |
             Too many requests from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
@@ -28477,11 +28637,116 @@ components:
             four to the reason tapped (`stopped` and `slow` → `not_working`,
             `not_needed` → `not_needed`, `switched` and `other` → `other`),
             absent when the link carried none of its five reasons.
+        answer:
+          description: |
+            For a Team launch link, the answer it stands for. Absent for
+            every other link, and for a launch link without `job`.
+          $ref: "#/components/schemas/OnboardingAnswer"
+        follow_up:
+          description: |
+            For a Team launch link with an answer, the follow-up the answer
+            picks.
+          $ref: "#/components/schemas/OnboardingFollowUp"
+        answer_saved:
+          type: boolean
+          description: |
+            For a Team launch link, `true` when the reader has saved an
+            answer, this link's or another. The key is ABSENT when none is
+            saved, and for every other link.
         error:
           type: string
           enum:
             - invalid
             - expired
+
+    OnboardingAnswer:
+      type: string
+      description: |
+        An answer of the Team launch email's "What would you put on it
+        first?": `machines` (My machines), `domain` (A service on my own
+        domain), `agents` (My AI agents), `files` (Files we share),
+        `security` (Checking it for security) or `other` (Something else).
+      enum:
+        - machines
+        - domain
+        - agents
+        - files
+        - security
+        - other
+
+    OnboardingFollowUp:
+      type: string
+      description: |
+        The follow-up email an answer picks: `ops` for `machines`, `dev` for
+        `domain`, `product` for `agents`, `security` for `security`, and
+        `general` for `files` and `other`.
+      enum:
+        - ops
+        - dev
+        - product
+        - general
+        - security
+
+    OnboardingAnswerArgs:
+      type: object
+      required:
+        - token
+        - answer
+      properties:
+        token:
+          type: string
+          description: The token in the answer link's path.
+        answer:
+          description: The answer whose button was pressed, the link's `job`.
+          $ref: "#/components/schemas/OnboardingAnswer"
+
+    OnboardingAnswerResult:
+      type: object
+      required:
+        - ok
+      properties:
+        ok:
+          type: boolean
+          description: Whether the answer is the saved one now.
+        answer:
+          description: The saved answer, when `ok`.
+          $ref: "#/components/schemas/OnboardingAnswer"
+        follow_up:
+          description: The follow-up the answer picks, when `ok`.
+          $ref: "#/components/schemas/OnboardingFollowUp"
+        error:
+          type: string
+          enum:
+            - invalid
+            - expired
+            - ended
+
+    OnboardingAnswerCallArgs:
+      type: object
+      required:
+        - token
+      properties:
+        token:
+          type: string
+          description: The token in the answer link's path.
+
+    OnboardingAnswerCallResult:
+      type: object
+      required:
+        - ok
+      properties:
+        ok:
+          type: boolean
+          description: |
+            Whether support has the reader's yes, from this press or an
+            earlier one.
+        error:
+          type: string
+          enum:
+            - invalid
+            - expired
+            - ended
+            - unavailable
 
     StripePaymentSheetArgs:
       type: object
