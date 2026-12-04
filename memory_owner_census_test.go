@@ -169,12 +169,21 @@ func TestMemoryOwnerCensusFlowGenerationAndBoundedTopology(t *testing.T) {
 }
 
 func TestMemoryOwnerCensusReportsScratchCapacityAndPressureRelease(t *testing.T) {
+	// with one name for all the pairs compact to nothing, and the newest block's raw
+	// input is still retained
 	assoc := testingIpAssocScratchMatrix(40, 4, true)
 	assoc.updateClusters()
 	before := assoc.MemoryOwnerCensus()
 	if before.Blocks != 4 || before.Entities != 160 || before.Pairs != 3120 ||
-		before.ScratchRawPairCapacity < 3120 || before.KnownScratchSliceBytes == 0 || before.PublishedEntities != 40 {
+		before.ScratchRawPairCapacity < 780 || before.KnownScratchSliceBytes == 0 || before.PublishedEntities != 40 {
 		t.Fatalf("compact output hid raw retained scratch: %+v", before)
+	}
+	// without names the list of all pairs is retained too, and counted
+	unnamed := testingIpAssocScratchMatrix(40, 4, false)
+	unnamed.updateClusters()
+	if census := unnamed.MemoryOwnerCensus(); census.ScratchAllPairCapacity < 780 ||
+		census.KnownScratchSliceBytes < 16*(census.ScratchRawPairCapacity+census.ScratchAllPairCapacity) {
+		t.Fatalf("the census does not count the retained pairs: %+v", census)
 	}
 	if n := testing.AllocsPerRun(100, func() { _ = assoc.MemoryOwnerCensus() }); n != 0 {
 		t.Fatalf("scratch census allocations=%g", n)
