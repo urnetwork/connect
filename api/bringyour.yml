@@ -3001,9 +3001,9 @@ paths:
         or `strict` replace mode (`unique_exit_replace`) waiting on a failed
         exit (`exit.state` `replacing`) is moved with this call. The new exit
         has the proxy's `exit_class`. The proxy follows within about 20
-        seconds: after rotate-exit the old exit can answer for a few
-        seconds. A `strict` proxy then carries nothing until the new exit's
-        first check passes (`exit.state` `pending`).
+        seconds, and until then the old exit can still carry its traffic. A
+        `strict` proxy then carries nothing until the new exit's first check
+        passes (`exit.state` `pending`).
 
         A proxy may rotate once a minute and 60 times a day; over that, the
         call answers 200 with `error.rate_limited`. Without another unique
@@ -13818,16 +13818,18 @@ components:
             proxy is retried automatically in `auto` mode. `pending`, for a
             `strict` proxy only: its new exit, after a create or a rotate,
             is not confirmed yet. The new exit carries nothing until it is;
-            after a rotate the old exit can answer for a few seconds first.
+            after a rotate the old exit can still carry traffic for up to
+            about 20 seconds first.
 
             A `strict` proxy reads `replacing`, with the failure as
             `state_reason`, from the moment its exit is marked failing,
-            before the 120-second grace that `auto` waits, and goes back to
-            `assigned` on its own only when its exit answers again from the
-            address it was pinned to. The proxy follows its state within
-            about 20 seconds, so it can still carry some traffic for a short
-            time after it reads `replacing`. An `auto` or `manual` proxy
-            reads `assigned` until its exit is replaced or held.
+            before the 120-second grace that `auto` waits. It goes back to
+            `assigned` on its own only once the reason has cleared and its
+            exit answers again from the address it was pinned to. The proxy
+            follows its state within about 20 seconds, so it can still carry
+            some traffic for a short time after it reads `replacing`. An
+            `auto` or `manual` proxy reads `assigned` until its exit is
+            replaced or held.
           type: string
           oneOf:
             - title: ProxyExitStateAssigned
@@ -14777,18 +14779,27 @@ components:
                 failing exit, `exit.state` `replacing`, until
                 `/network/proxy/rotate-exit` moves it: for sessions that must
                 not change IP on their own. `strict` is `manual` that also
-                stops traffic. Strict mode checks the exit about once a
-                minute. If its address changes or it fails, the proxy stops
-                carrying traffic, usually within a minute or two, and starts
-                again when the same address returns. Only rotate-exit moves
-                it to a new address. Each check is a request through the
-                proxy's own tunnel, and traffic can leave from a new address
-                until a check finds the change. While stopped, the proxy
-                refuses new connections, ends open ones, and checks about
-                every 15 seconds. A new exit carries nothing until its first
-                check passes, and reads `exit.state` `pending` until then.
-                After rotate-exit the old exit can answer for a few seconds,
-                until the proxy follows.
+                stops traffic. Strict mode checks the exit's address with a
+                request through the proxy's own tunnel: every 15 to 20
+                seconds while the proxy carries traffic, and once a minute
+                after 10 minutes without traffic. When traffic starts again,
+                the next check comes within about 20 seconds. If a check
+                finds a new address or no answer, the proxy stops carrying
+                traffic. Until that check, traffic can leave from the new
+                address: up to about 20 seconds, or longer if the exit is
+                slow to answer. The proxy also stops while its exit is held
+                for another reason, such as a failed quality check or a
+                provider that no longer counts as residential. Those are
+                found by URnetwork's regular checks of every exit, which can
+                take much longer. While stopped, the proxy refuses new
+                connections, ends open ones, and checks every 15 to 20
+                seconds. It starts again on its own only once the reason it
+                stopped has cleared and a check finds the same address. Only
+                rotate-exit moves it to a new address. A new exit carries
+                nothing until its first check passes, and reads `exit.state`
+                `pending` until then. After rotate-exit the old exit can
+                still carry traffic until the proxy follows, within about 20
+                seconds.
               type: string
               oneOf:
                 - title: UniqueExitReplaceAuto

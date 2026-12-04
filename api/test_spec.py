@@ -269,9 +269,19 @@ class SpecTest(unittest.TestCase):
     def test_strict_mode_is_described_by_its_checks(self):
         # server proxy/proxy_unique_exit.go: a strict proxy acts on its
         # checks, so traffic can leave from a new address until a check finds
-        # it, and through the old exit for a few seconds after a rotate. The
+        # it, and through the old exit until the proxy follows a rotate. The
         # text said that it never sends traffic through another IP, and that
         # it carries traffic only while its exit reads assigned.
+        #
+        # Since 2026-12-04 (owner: "Fix the wording, then check more often")
+        # the device checks at every poll while the proxy is in use, and once
+        # a minute after 10 minutes without traffic (model
+        # UniqueExitSettings: StrictConfirmInterval 15 s,
+        # StrictQuietConfirmInterval 60 s, StrictInUseWindow 10 minutes). A
+        # poll comes 15 s plus up to a quarter of that after the last one
+        # ends, and the first traffic of a quiet proxy makes the next poll
+        # check. A held exit reopens only when the reason it was held for has
+        # cleared (model strictProxyExitFailure).
         schemas = self.spec["components"]["schemas"]
         proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
 
@@ -279,26 +289,54 @@ class SpecTest(unittest.TestCase):
             return " ".join(node["description"].split())
 
         replace = description(proxy_config["unique_exit_replace"])
-        # the owner's words (2026-12-04)
+        # the owner's sentences of 2026-12-04, with the new intervals
         self.assertIn(
-            "Strict mode checks the exit about once a minute. If its address "
-            "changes or it fails, the proxy stops carrying traffic, usually "
-            "within a minute or two, and starts again when the same address "
-            "returns. Only rotate-exit moves it to a new address.",
+            "Strict mode checks the exit's address with a request through the "
+            "proxy's own tunnel: every 15 to 20 seconds while the proxy carries "
+            "traffic, and once a minute after 10 minutes without traffic. When "
+            "traffic starts again, the next check comes within about 20 "
+            "seconds. If a check finds a new address or no answer, the proxy "
+            "stops carrying traffic. Until that check, traffic can leave from "
+            "the new address: up to about 20 seconds, or longer if the exit is "
+            "slow to answer.",
             replace,
         )
-        self.assertIn("After rotate-exit the old exit can answer for a few seconds", replace)
         self.assertIn(
-            "after rotate-exit the old exit can answer for a few seconds",
-            description(self.spec["paths"]["/network/proxy/rotate-exit"]["post"]),
+            "It starts again on its own only once the reason it stopped has "
+            "cleared and a check finds the same address. Only rotate-exit "
+            "moves it to a new address.",
+            replace,
+        )
+        self.assertIn("which can take much longer", replace)
+        self.assertIn(
+            "After rotate-exit the old exit can still carry traffic until the "
+            "proxy follows, within about 20 seconds.",
+            replace,
+        )
+        rotate = description(self.spec["paths"]["/network/proxy/rotate-exit"]["post"])
+        self.assertIn(
+            "The proxy follows within about 20 seconds, and until then the old "
+            "exit can still carry its traffic.",
+            rotate,
         )
         state = description(schemas["ProxyExit"]["properties"]["state"])
-        self.assertIn("after a rotate the old exit can answer for a few seconds", state)
+        self.assertIn("after a rotate the old exit can still carry traffic for up to about 20 seconds", state)
+        self.assertIn("only once the reason has cleared and its exit answers again", state)
         self.assertIn("The proxy follows its state within about 20 seconds", state)
         exit_class = description(proxy_config["exit_class"])
         self.assertIn("A held `manual` exit keeps carrying traffic until you rotate it.", exit_class)
-        for text in (replace, state, exit_class):
-            for claim in ("never sends", "only while", "fails closed", "never a fallback"):
+        for text in (replace, rotate, state, exit_class):
+            for claim in (
+                "never sends",
+                "only while",
+                "fails closed",
+                "never a fallback",
+                # the intervals before 2026-12-04
+                "about once a minute",
+                "within a minute or two",
+                "every minute",
+                "for a few seconds",
+            ):
                 self.assertNotIn(claim, text)
 
     def test_find_providers2_refuses_exit_class_as_auth_client_does(self):
