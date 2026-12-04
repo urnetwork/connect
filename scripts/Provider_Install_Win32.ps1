@@ -199,9 +199,12 @@ function Test-FileSha256 {
     return ($Actual -eq $Expected)
 }
 
-# The release signs SHA256SUMS ("<sha256>  <name>" lines) with this Ed25519
-# key; SHA256SUMS.sig holds the base64 signature. Staged: until every release
-# carries it, a missing signature or verifier only warns.
+# The release signs SHA256SUMS ("<sha256>  <name>" lines) twice:
+# SHA256SUMS.sig holds the Ed25519 signature (this key), and SHA256SUMS.sigs
+# holds Ed25519 and ML-DSA-87. PowerShell can't check ML-DSA-87, so the
+# installed provider checks both ("provider check-release"); without one,
+# OpenSSL 3 checks the Ed25519 signature. Staged: until every release carries
+# them, a missing signature or checker only warns.
 # URNETWORK_TEST_RELEASE_SIG_KEY exists for the tests, which sign with a key
 # they generate.
 $ReleaseSigRequired = $false
@@ -283,6 +286,97 @@ function Test-ReleaseSignature {
     finally {
         Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# Get-CheckingProvider returns the provider installed in Folder when it has
+# "check-release" (older ones don't). Only its exact answer counts: an older
+# program may exit 0 on a command it doesn't know.
+function Get-CheckingProvider {
+    param([String]$Folder)
+    $Suffix = ""
+    if (Test-IsWindows) {
+        $Suffix = ".exe"
+    }
+    $Path = Join-Path $Folder -ChildPath "urnetwork$Suffix"
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $null
+    }
+    $ErrorActionPreference = "Continue"
+    try {
+        $Answer = & $Path check-release --probe 2>$null
+        if ("$Answer".Trim() -eq "check-release 1") {
+            return $Path
+        }
+    }
+    catch {
+    }
+    return $null
+}
+
+# Invoke-ProviderCheck has the installed provider check FilePath (named Name
+# in the release's SHA256SUMS) against both signatures. It returns "checked",
+# "unsigned" (the release has no signed SHA256SUMS) or "refused".
+function Invoke-ProviderCheck {
+    param(
+        [String]$Provider,
+        [String]$Version,
+        [String]$Name,
+        [String]$FilePath,
+        [String]$SumsPath,
+        [String]$SigPath,
+        [String]$SigsPath
+    )
+    $Arguments = @("check-release", "--release=$Version", "--name=$Name", "--file=$FilePath", "--sums=$SumsPath")
+    if ($SigPath) {
+        $Arguments += "--sig=$SigPath"
+    }
+    if ($SigsPath) {
+        $Arguments += "--sigs=$SigsPath"
+    }
+    $ErrorActionPreference = "Continue"
+    $null = & $Provider @Arguments 2>&1
+    switch ($LASTEXITCODE) {
+        0 { return "checked" }
+        3 { return "unsigned" }
+    }
+    return "refused"
+}
+
+# Test-SignedFile checks a file from the release against its SHA256SUMS: with
+# the installed provider (both signatures) when it can, else with OpenSSL 3
+# (Ed25519). It returns "checked", "refused", "unsigned" or "nochecker".
+function Test-SignedFile {
+    param(
+        [String]$Folder,
+        [String]$Version,
+        [String]$Name,
+        [String]$FilePath,
+        [String]$SumsPath,
+        [String]$SigPath,
+        [String]$SigsPath
+    )
+    if (-not $SumsPath) {
+        return "unsigned"
+    }
+    $Provider = Get-CheckingProvider $Folder
+    if ($Provider) {
+        return Invoke-ProviderCheck -Provider $Provider -Version $Version -Name $Name -FilePath $FilePath -SumsPath $SumsPath -SigPath $SigPath -SigsPath $SigsPath
+    }
+    if (-not $SigPath) {
+        return "unsigned"
+    }
+    $SigOk = Test-ReleaseSignature -SumsPath $SumsPath -SigPath $SigPath
+    if ($null -eq $SigOk) {
+        return "nochecker"
+    }
+    if (-not $SigOk) {
+        return "refused"
+    }
+    $Want = Get-SumsSha256 -SumsText ([IO.File]::ReadAllText($SumsPath)) -Name $Name
+    if ($Want -and (Test-FileSha256 $FilePath $Want)) {
+        return "checked"
+    }
+    return "refused"
 }
 
 function Save-Download {
@@ -430,22 +524,61 @@ function Invoke-Tools {
     return ($LASTEXITCODE -eq 0)
 }
 
+# Install-ScriptFile installs Name (urnet-tools.ps1, urnetwork-updater.ps1):
+# from LocalPath when the installer runs from a folder that has it, else the
+# release's copy (<name>-<version>.ps1, listed in its signed SHA256SUMS),
+# only when it passes the signature check (Test-SignedFile). A copy the check
+# refuses is never used, and with an installed provider that can check, an
+# unchecked copy isn't either: the installed script stays. Staged: while
+# nothing here can check, the copy is taken unchecked this once, with a
+# warning. An address set by hand (a fork or a test) is used as before.
 function Install-ScriptFile {
     param(
         [String]$Name,
         [String]$LocalPath,
         [String]$BaseUrl,
-        [String]$Target
+        [String]$Target,
+        $Release
     )
     $Temp = "$Target.download"
     if ($LocalPath) {
         Write-Host "Installing $Name from $LocalPath"
         Copy-Item -LiteralPath $LocalPath -Destination $Temp -Force
     }
-    else {
-        Write-Host "Installing $Name from $BaseUrl"
+    elseif ($BaseUrl -ne $DefaultScriptsBaseUrl) {
+        Write-Host "Installing $Name from $BaseUrl (not signed; set by hand)"
         $ProgressPreference = "SilentlyContinue"
         Invoke-WebRequest -Uri "$BaseUrl/$Name" -OutFile $Temp -UseBasicParsing
+    }
+    else {
+        $CopyName = ($Name -replace "\.ps1$", "") + "-$($Release.Version).ps1"
+        $Copy = @($Release.Info.assets | Where-Object { $_.name -ceq $CopyName }) | Select-Object -First 1
+        $Status = "none"
+        if ($Copy) {
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -Uri $Copy.browser_download_url -OutFile $Temp -UseBasicParsing
+            $Status = Test-SignedFile -Folder $Release.Folder -Version $Release.Version -Name $CopyName -FilePath $Temp -SumsPath $Release.SumsPath -SigPath $Release.SigPath -SigsPath $Release.SigsPath
+        }
+        $Checker = Get-CheckingProvider $Release.Folder
+        if ($Status -eq "checked") {
+            Write-Host "Installing $Name from the release (signature checked)"
+        }
+        elseif ($Status -eq "nochecker" -or ($Status -eq "unsigned" -and -not $Checker)) {
+            Write-Host "Warning: nothing here can check the release's $Name; taking it unchecked this once"
+        }
+        elseif ($Status -eq "none" -and -not $Checker) {
+            Write-Host "Warning: the release has no signed $Name; taking the one at $BaseUrl unchecked this once"
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -Uri "$BaseUrl/$Name" -OutFile $Temp -UseBasicParsing
+        }
+        else {
+            Remove-Item -LiteralPath $Temp -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $Target) {
+                Write-Host "Warning: keeping the installed $Name; the release's copy is $Status"
+                return
+            }
+            throw "The release's $Name can't be used ($Status); nothing was installed"
+        }
     }
     # A broken or wrong download (an HTML error page, a cut-off file) must not
     # replace a working script.
@@ -609,13 +742,42 @@ function Invoke-Install {
         $SumsChecked = $false
         $SumsAsset = @($ReleaseInfo.assets | Where-Object { $_.name -ceq "SHA256SUMS" }) | Select-Object -First 1
         $SigAsset = @($ReleaseInfo.assets | Where-Object { $_.name -ceq "SHA256SUMS.sig" }) | Select-Object -First 1
+        $SigsAsset = @($ReleaseInfo.assets | Where-Object { $_.name -ceq "SHA256SUMS.sigs" }) | Select-Object -First 1
         $SigWhy = ""
+        $SumsPath = ""
+        $SigPath = ""
+        $SigsPath = ""
         if ($SumsAsset) {
             $SumsPath = Join-Path $WorkDir -ChildPath "SHA256SUMS"
             Remove-Item -LiteralPath $SumsPath -Force -ErrorAction SilentlyContinue
             Save-Download -URL $SumsAsset.browser_download_url -Destination $SumsPath
+            if ($SigsAsset) {
+                $SigsPath = Join-Path $WorkDir -ChildPath "SHA256SUMS.sigs"
+                Remove-Item -LiteralPath $SigsPath -Force -ErrorAction SilentlyContinue
+                Save-Download -URL $SigsAsset.browser_download_url -Destination $SigsPath
+            }
             $SigOk = $null
-            if ($SigAsset) {
+            $Provider = Get-CheckingProvider $Folder
+            if ($Provider) {
+                if ($SigAsset) {
+                    $SigPath = Join-Path $WorkDir -ChildPath "SHA256SUMS.sig"
+                    Remove-Item -LiteralPath $SigPath -Force -ErrorAction SilentlyContinue
+                    Save-Download -URL $SigAsset.browser_download_url -Destination $SigPath
+                }
+                $Checked = Invoke-ProviderCheck -Provider $Provider -Version ($ReleaseVersion -replace "^v", "") -Name $Asset.name -FilePath $ArchivePath -SumsPath $SumsPath -SigPath $SigPath -SigsPath $SigsPath
+                if ($Checked -eq "refused") {
+                    Remove-Item -LiteralPath $ArchivePath -Force -ErrorAction SilentlyContinue
+                    throw "The installed provider refused the download of $($Asset.name) (provider check-release). Nothing was installed."
+                }
+                if ($Checked -eq "checked") {
+                    # both signatures and the archive's line, checked by the provider
+                    $SigOk = $true
+                }
+                else {
+                    $SigWhy = "the release has no signed SHA256SUMS"
+                }
+            }
+            elseif ($SigAsset) {
                 $SigPath = Join-Path $WorkDir -ChildPath "SHA256SUMS.sig"
                 Remove-Item -LiteralPath $SigPath -Force -ErrorAction SilentlyContinue
                 Save-Download -URL $SigAsset.browser_download_url -Destination $SigPath
@@ -743,8 +905,9 @@ function Invoke-Install {
         $InstalledUpdaterPath = Join-Path $Folder -ChildPath "urnetwork-updater.ps1"
 
         # The scripts first: if one can't be fetched, nothing else changed.
-        Install-ScriptFile -Name "urnet-tools.ps1" -LocalPath $ToolsScriptPath -BaseUrl $BaseUrl -Target $InstalledToolsPath
-        Install-ScriptFile -Name "urnetwork-updater.ps1" -LocalPath $UpdaterScriptPath -BaseUrl $BaseUrl -Target $InstalledUpdaterPath
+        $Release = @{ Info = $ReleaseInfo; Version = ($ReleaseVersion -replace "^v", ""); Folder = $Folder; SumsPath = $SumsPath; SigPath = $SigPath; SigsPath = $SigsPath }
+        Install-ScriptFile -Name "urnet-tools.ps1" -LocalPath $ToolsScriptPath -BaseUrl $BaseUrl -Target $InstalledToolsPath -Release $Release
+        Install-ScriptFile -Name "urnetwork-updater.ps1" -LocalPath $UpdaterScriptPath -BaseUrl $BaseUrl -Target $InstalledUpdaterPath -Release $Release
 
         # Leftovers of earlier updates; one still in use stays until next time.
         Get-ChildItem -LiteralPath $Folder -Filter "urnetwork$BinarySuffix.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
