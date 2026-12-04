@@ -3327,9 +3327,9 @@ func NewRemoteUserNatMultiClient(
 		multiClient.providerPolicyPreference,
 		multiClient.publishTransportDelayStats,
 		multiClient.clientAdded,
+		multiClient.migrateClientFlows,
+		multiClient.userSentSince,
 	)
-	multiClient.windows[WindowTypeQuality].clientMigrateFunc = multiClient.migrateClientFlows
-	multiClient.windows[WindowTypeQuality].userSentSinceFunc = multiClient.userSentSince
 	if _, fixed := generator.FixedDestinationSize(); !fixed {
 		multiClient.windows[WindowTypeSpeed] = newMultiClientWindow(
 			cancelCtx,
@@ -3356,9 +3356,9 @@ func NewRemoteUserNatMultiClient(
 			multiClient.providerPolicyPreference,
 			multiClient.publishTransportDelayStats,
 			multiClient.clientAdded,
+			multiClient.migrateClientFlows,
+			multiClient.userSentSince,
 		)
-		multiClient.windows[WindowTypeSpeed].clientMigrateFunc = multiClient.migrateClientFlows
-		multiClient.windows[WindowTypeSpeed].userSentSinceFunc = multiClient.userSentSince
 
 		// the limited window (server FP2-PROTOCOL.md §7.4). A fixed
 		// destination has none: the fixed exit carries every flow. Nor do
@@ -3390,9 +3390,9 @@ func NewRemoteUserNatMultiClient(
 				multiClient.providerPolicyPreference,
 				multiClient.publishTransportDelayStats,
 				multiClient.clientAdded,
+				multiClient.migrateClientFlows,
+				multiClient.userSentSince,
 			)
-			multiClient.windows[WindowTypeLimited].clientMigrateFunc = multiClient.migrateClientFlows
-			multiClient.windows[WindowTypeLimited].userSentSinceFunc = multiClient.userSentSince
 		}
 	}
 	// else only keep the quality window for fixed destination
@@ -13436,11 +13436,11 @@ type multiClientWindow struct {
 	// clientMigrateFunc is G-3's drain-time seam: the parent's
 	// migrateClientFlows, called once when the resize pass starts draining an
 	// exit so its movable flows leave while everything else finishes
-	// naturally. Set by the parent after construction rather than through the
-	// (already long) constructor; nil -- bare test windows -- makes a drain
-	// behave exactly as it did before migration existed. The func takes the
-	// parent stateLock inside, so the same contract as flowCountFunc applies:
-	// call it with no window or channel lock held.
+	// naturally. Set at construction, before the window's goroutines start,
+	// and never changed; nil -- bare test windows -- makes a drain behave
+	// exactly as it did before migration existed. The func takes the parent
+	// stateLock inside, so the same contract as flowCountFunc applies: call it
+	// with no window or channel lock held.
 	clientMigrateFunc func(client *multiClientChannel, cause string) (rebound int, replacements int, remaining int)
 	// transportDelayStats is the parent's pass-through; every client this
 	// window creates subscribes it (DELAY.md §9). Set at construction and
@@ -13513,9 +13513,9 @@ type multiClientWindow struct {
 	// keeps the window from expanding. See ip_remote_multi_client_idle_refill.go.
 	idleRefillSince time.Time
 	idleRefillWake  atomic.Bool
-	// The parent's userSentSince, set after construction like
-	// clientMigrateFunc: whether the device sent a user packet at or after a
-	// time. Lock-free. nil (bare test windows) reads as sending.
+	// The parent's userSentSince, set at construction like clientMigrateFunc:
+	// whether the device sent a user packet at or after a time. Lock-free.
+	// nil (bare test windows) reads as sending.
 	userSentSinceFunc           func(since time.Time) bool
 	serviceRefreshOwner         *tcpSynRetry
 	serviceRefreshVictim        *multiClientChannel
@@ -13711,11 +13711,18 @@ func newMultiClientWindow(
 	// channel state locks and under expand's admission mutex, so it must not
 	// block; nil in bare fixtures
 	clientAddCallback func(client *multiClientChannel),
+	// the parent's drain-time hand-off and its record of user activity, set
+	// before the window's goroutines start, which read them from their first
+	// pass; nil in bare fixtures
+	clientMigrateFunc func(client *multiClientChannel, cause string) (rebound int, replacements int, remaining int),
+	userSentSinceFunc func(since time.Time) bool,
 ) *multiClientWindow {
 	window := &multiClientWindow{
 		ctx:                          ctx,
 		transportDelayStats:          transportDelayStats,
 		clientAddCallback:            clientAddCallback,
+		clientMigrateFunc:            clientMigrateFunc,
+		userSentSinceFunc:            userSentSinceFunc,
 		cancel:                       cancel,
 		log:                          loggerOrDefault(settings.Log),
 		generator:                    generator,

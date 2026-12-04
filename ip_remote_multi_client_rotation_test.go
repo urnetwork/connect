@@ -407,10 +407,11 @@ func TestDrainBranchWarnsUnconditionally(t *testing.T) {
 	if !strings.Contains(drainBranch, "self.clientMigrateFunc(client, \"drain\")") {
 		t.Error("the drain branch does not call the migration seam: retirement tears down movable flows at the deadline instead of handing them off")
 	}
-	// and the seam is actually WIRED by the parent for both windows -- a
-	// correct-but-unwired seam is the failure mode this suite pins against,
-	// and deleting the two wiring lines would otherwise fail no test
-	if got := strings.Count(source, "clientMigrateFunc = multiClient.migrateClientFlows"); got < 2 {
+	// and the seam is actually WIRED by the parent for both windows, through
+	// each window's constructor -- a correct-but-unwired seam is the failure
+	// mode this suite pins against (the windows of a real parent are checked in
+	// TestMultiClientWindowSeamsAreSetBeforeTheWindowRuns)
+	if got := strings.Count(source, "\t\tmultiClient.migrateClientFlows,\n"); got < 2 {
 		t.Errorf("the migration seam is wired %d time(s), want 2 (quality and speed windows): an unwired seam makes every drain a deadline teardown again", got)
 	}
 	if got := nextWarningCall(`printStats("client health warning")`); got != "setWarning(remove, warnUnhealthy)" {
@@ -627,6 +628,8 @@ func stickyTestWindow(
 		performanceProfile,
 		settings,
 		func() *ReliabilitySettings { return ReliabilitySettingsFrom(settings) },
+		nil,
+		nil,
 		nil,
 		nil,
 		nil,
