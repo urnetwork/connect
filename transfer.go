@@ -1801,6 +1801,9 @@ type ClientSettings struct {
 	// Nil test barrier pauses the actual client-key publisher after readiness,
 	// before it publishes or skips publication.
 	beforeClientKeyPublishForTest func()
+	// Nil test barrier pauses NewClientWithTag once every part of the client is
+	// built, just before the client joins the process-wide network quality list.
+	beforeNetworkQualityListenForTest func()
 	// The provider-local snapshot the platform's ObservedAddresses feed
 	// (transfer_observed_addresses.go). Nil, outside tests, is the process
 	// snapshot every provider policy reads.
@@ -2408,7 +2411,8 @@ type Client struct {
 	receiveGapTimeoutCallback atomic.Pointer[receiveGapTimeoutFunction]
 
 	// ready is closed by NewClientWithTag right before it returns, once every
-	// manager, buffer, callback, and the `run` loop are wired up. See
+	// manager, buffer, callback, and the `run` loop are wired up, and the
+	// client has joined the process-wide network quality list. See
 	// ReadyNotify for the gating contract.
 	ready chan struct{}
 	// runDone closes after the main reader and both child workers have exited.
@@ -2557,6 +2561,7 @@ func NewClientWithTag(
 	client.observedAddressesUnsub = client.AddReceiveCallback(client.receiveObservedAddresses)
 
 	client.initBuffers(routeManager, contractManager, webRtcManager, streamManager, clientKeyManager, encryptionSessionManager)
+	// host reports can't reach it yet: it joins their list at the end (listen)
 	client.networkQuality = newClientNetworkQualityState(client)
 	// Reserve before ready lets any sender/receiver consume the shared tree.
 	client.prepareReceiveDecodeMemory(nil, int(settings.MinimumMessageLenLimit()))
@@ -2565,6 +2570,16 @@ func NewClientWithTag(
 		defer close(client.runDone)
 		HandleError(client.run, cancel)
 	}()
+
+	if settings.beforeNetworkQualityListenForTest != nil {
+		settings.beforeNetworkQualityListenForTest()
+	}
+	// Join the process-wide network quality list only now, with the client
+	// fully built. A host reports network changes from its own thread at any
+	// time, and each report reads client.networkQuality, so a client must not
+	// be in the list before that field is set. A report that comes before the
+	// ready mark below has no peers to tell yet, so nothing is sent early.
+	client.networkQuality.listen()
 
 	// Mark the client fully constructed: manager goroutines started above (e.g.
 	// `publishEncryptedKey`, `providePing`) gate their first send on this so they

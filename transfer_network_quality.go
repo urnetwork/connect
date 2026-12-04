@@ -48,6 +48,9 @@ type networkQualityPendingLocal struct {
 
 // One client-owned worker keeps OS listener and shared receive callbacks
 // nonblocking. State under stateLock is copied before estimator or send calls.
+// The client joins the process-wide listener list (listen) only once
+// NewClientWithTag has built all of it: a host reports on its own thread at
+// any time, and a report reads client.networkQuality.
 type clientNetworkQualityState struct {
 	client     *Client
 	instanceId Id
@@ -65,7 +68,8 @@ type clientNetworkQualityState struct {
 	pendingPeerNotifications map[Id]networkQualityPendingPeer
 	observedPeers            map[Id]networkQualityPeer
 	remoteGenerations        map[Id]networkQualityRemoteGeneration
-	removeGlobalListener     func()
+	// a no-op until listen adds the client to the process-wide list
+	removeGlobalListener func()
 	// whether this client is in the process-wide listener list
 	// (ClientSettings.SkipNetworkQualityListener)
 	globalListener               bool
@@ -87,6 +91,7 @@ func newClientNetworkQualityState(client *Client) *clientNetworkQualityState {
 		pendingPeerNotifications:  map[Id]networkQualityPendingPeer{},
 		observedPeers:             map[Id]networkQualityPeer{},
 		remoteGenerations:         map[Id]networkQualityRemoteGeneration{},
+		removeGlobalListener:      func() {},
 	}
 	state.worker = newCoalescingCallbackWorker(client.ctx, state.applyPending)
 	removeSubprotocolListener, err := client.addReservedSubprotocolRawCallback(
@@ -97,13 +102,21 @@ func newClientNetworkQualityState(client *Client) *clientNetworkQualityState {
 		panic(err)
 	}
 	state.removeSubprotocolListener = removeSubprotocolListener
-	if client.settings.SkipNetworkQualityListener {
-		state.removeGlobalListener = func() {}
-	} else {
-		state.removeGlobalListener = AddNetworkQualityChangeListener(client.NetworkQualityChanged)
-		state.globalListener = true
-	}
 	return state
+}
+
+// Adds the client to the process-wide list that NetworkQualityChanged calls,
+// unless its settings skip the list. NewClientWithTag calls this last, once
+// every part of the client is built and just before it marks the client
+// ready. So no report reaches a half-built client. And Close never runs at
+// the same time as this: only the owner, after construction, or a worker that
+// waited for ready, can call Close.
+func (self *clientNetworkQualityState) listen() {
+	if self.client.settings.SkipNetworkQualityListener {
+		return
+	}
+	self.removeGlobalListener = AddNetworkQualityChangeListener(self.client.NetworkQualityChanged)
+	self.globalListener = true
 }
 
 // NetworkQualityChanged requests a bounded estimator remeasurement for this
