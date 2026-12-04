@@ -918,6 +918,7 @@ paths:
         admin token, buys a network credential of the same user for another
         network it signs in to: a personal network it owns, or a team it is a
         live member of, whose credential names the membership's `member_id`.
+        A JWT that carries API-key provenance is also refused.
         The target's sign-in rule holds: a team that requires its IdP refuses
         every switch, "This team signs in only through its IdP.", since no
         credential of another network came through that IdP. A network the
@@ -16851,9 +16852,14 @@ paths:
         Report the rollout eligibility and client-facing gates of the network
         in the signed network JWT. The lookup takes no network selector,
         creates no client, and changes no enrollment or rollout state.
+        The deployment must support marked client mints, enrollment and identity
+        binding before it reports availability.
         Before stage 2 the network must be on the same preview list the mint
         uses. Stage 2 opens preview eligibility. In either stage, at least
         one component gate must be open for the network to be available.
+        Deployments that previously issued JWTs without preserving API-key
+        provenance keep the rollout closed until those issuers are retired
+        and their affected JWTs no longer authenticate.
       operationId: sidecarAvailability
       security:
         - NetworkJwtAuth: []
@@ -16879,8 +16885,8 @@ paths:
           $ref: "#/components/responses/ClientJwtRefused"
           description: |
             This route accepts a signed network sign-in JWT only. It refuses
-            client JWTs (including sidecar JWTs), API keys and tokens derived
-            from API keys, and credentials without the required role. The
+            client JWTs (including sidecar JWTs), API keys, JWTs carrying
+            API-key provenance, and credentials without the required role. The
             refusal is plain text.
         "412":
           description: The intended network does not match the bearer credential.
@@ -23640,7 +23646,7 @@ components:
       description: |
         `Authorization: Bearer <network JWT>`, using the network sign-in
         JWT returned by the login routes under `/auth`. Client JWTs, API
-        keys, and credentials derived from API keys are refused.
+        keys, and JWTs carrying API-key provenance are refused.
     BearerAuth:
       type: http
       scheme: bearer
@@ -40937,8 +40943,9 @@ components:
           enum: ["", not_preview, gate_closed, client_unsupported]
           description: |
             Empty when available. `not_preview` means the network is
-            outside the preview rollout. `gate_closed` means no component
-            gate is open. `client_unsupported` is reserved for a client
+            outside the preview rollout. `gate_closed` means enrollment
+            support is unavailable or no component gate is open.
+            `client_unsupported` is reserved for a client
             compatibility check. This request carries no compatibility signal.
         components:
           type: array
