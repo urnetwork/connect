@@ -267,8 +267,8 @@ func TestStallUnansweredProbeCannotBorrowQuarantineOrSharedFate(t *testing.T) {
 // --- fix 3: the shared-fate gate at the blackhole verdict site ---
 
 // The wiring anchor, in the house style: the gate must sit in detectBlackhole
-// between the verdict decision and addError -- endErr is first-write-wins, so
-// a hold that runs after addError holds nothing -- and it must FALL THROUGH
+// between the verdict decision and terminal commit -- endErr is first-write-wins,
+// so a hold after the commit holds nothing -- and it must fall through
 // to the pass wait rather than continue, or a held exit spins the verdict
 // loop hot.
 func TestBlackholeSharedFateGateCallSites(t *testing.T) {
@@ -282,9 +282,9 @@ func TestBlackholeSharedFateGateCallSites(t *testing.T) {
 	}
 	record := indexOfOrFatal(t, body, "self.metrics().recordSharedFate(")
 	gate := indexOfOrFatal(t, body, "self.metrics().sharedFatePeers(")
-	execute := indexOfOrFatal(t, body, `self.addError(fmt.Errorf(`)
+	execute := indexOfOrFatal(t, body, `self.commitBlackholeVerdict(reason, windowStats, fmt.Errorf(`)
 	if !(record < gate && gate < execute) {
-		t.Error("the shared-fate record and gate must precede the blackhole execution: record, then gate, then addError")
+		t.Error("the shared-fate record and gate must precede the blackhole execution: record, then gate, then commit")
 	}
 	if heldVar := indexOfOrFatal(t, body, "sharedFateHeld := false"); !(heldVar < execute) {
 		t.Error("the hold must be expressed as a fall-through guard around the execution, not a continue past the pass wait")

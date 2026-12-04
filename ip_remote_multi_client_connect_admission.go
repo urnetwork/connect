@@ -194,6 +194,14 @@ func (self *multiClientChannel) clearConnectSynWithLock() {
 	self.packetStats.firstUnansweredSendSynTime = time.Time{}
 }
 
+// Applies any exact answers published by flow or send-sequence owners before
+// reading or acting on this channel's connect evidence.
+func (self *multiClientChannel) refreshConnectSynAnswersWithLock() {
+	if self.connectSynAnswersPending.Load() && self.connectSynAnswersPending.Swap(false) {
+		self.recomputeConnectSynWithLock()
+	}
+}
+
 // Recompute only when exact evidence was retracted or acquired an ordered
 // answer. A different pending, completed or conservatively aggregated offer
 // keeps its own original time.

@@ -18232,7 +18232,12 @@ type clientWindowStats struct {
 	firstUnansweredSendSynTime time.Time
 	// Real channel snapshots distinguish no admitted attempt from legacy
 	// classifier fixtures that supply only the windowed SYN clock.
-	connectProgressKnown        bool
+	connectProgressKnown bool
+	// A verdict must still refer to this connect episode and receive cut when
+	// it commits. The receive stamp also survives rolling-bucket coalescing.
+	connectSynEpoch       uint64
+	connectReceiveAckTime time.Time
+
 	estimatedByteCountPerSecond ByteCount
 	// FIXME firstStatDuration
 	clientDuration       time.Duration
@@ -19229,6 +19234,12 @@ func (self *multiClientChannel) setQuarantined(reason blackholeReason) bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	return self.setQuarantinedWithLock(reason)
+}
+
+// Starts or updates the quarantine without allowing another channel-local
+// progress update between validation and the change.
+func (self *multiClientChannel) setQuarantinedWithLock(reason blackholeReason) bool {
 	if self.quarantined && self.quarantineReason == reason {
 		return false
 	}
@@ -21753,6 +21764,29 @@ func transportDownExpired(
 		maxHold <= now.Sub(transportDownSince)
 }
 
+// Commits a quarantine (nil error) or terminal verdict. A connect verdict
+// can go stale while the loop reads other owners, so verify its channel-local
+// evidence in the same critical section as the action.
+func (self *multiClientChannel) commitBlackholeVerdict(reason blackholeReason, stats *clientWindowStats, err error) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+
+	if reason == blackholeNoReceiveSyn {
+		self.refreshConnectSynAnswersWithLock()
+		if self.endErr != nil || self.connectSynEpoch != stats.connectSynEpoch ||
+			!self.lastReceiveAckTime.Equal(stats.connectReceiveAckTime) ||
+			self.packetStats.receiveAckCount > 0 || self.packetStats.receiveSynCount > 0 ||
+			!self.packetStats.firstUnansweredSendSynTime.Equal(stats.firstUnansweredSendSynTime) {
+			return false
+		}
+	}
+	if err == nil {
+		return self.setQuarantinedWithLock(reason)
+	}
+	self.addErrorWithLock(err)
+	return true
+}
+
 func (self *multiClientChannel) detectBlackhole() {
 	// within a timeout window, if there are sent data but none received,
 	// error out. This is similar to an ack timeout.
@@ -21996,7 +22030,7 @@ func (self *multiClientChannel) detectBlackhole() {
 					// execute. The loop keeps running and re-judges every
 					// pass: receive progress lifts the quarantine, a drained
 					// flow count or the expiry bound executes it.
-					if self.setQuarantined(reason) {
+					if self.commitBlackholeVerdict(reason, windowStats, nil) {
 						self.log.Infof("%s\n", relEvent(
 							"quarantine",
 							"exit", self.ClientId(),
@@ -22087,7 +22121,7 @@ func (self *multiClientChannel) detectBlackhole() {
 						case blackholeNoReceiveSyn:
 							synSince = rebaseReceiveClock(unansweredConnectSince(windowStats), receiveFreshSince)
 						}
-						self.addError(fmt.Errorf(
+						if self.commitBlackholeVerdict(reason, windowStats, fmt.Errorf(
 							"Blackhole %s%s (send %d/%dB recv %d/%dB syn %d/%d nackAge %s synAge %s dsts=%d)",
 							reason,
 							expired,
@@ -22100,8 +22134,9 @@ func (self *multiClientChannel) detectBlackhole() {
 							blackholeAgeString(nackSince),
 							blackholeAgeString(synSince),
 							windowStats.receiveAckDestinationCount,
-						))
-						return
+						)) {
+							return
+						}
 					}
 				}
 			} else {
@@ -22889,9 +22924,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
-	if self.connectSynAnswersPending.Load() && self.connectSynAnswersPending.Swap(false) {
-		self.recomputeConnectSynWithLock()
-	}
+	self.refreshConnectSynAnswersWithLock()
 
 	if coalesce {
 		self.coalesceEventBuckets()
@@ -23028,6 +23061,8 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		firstSendSynTime:           firstSendSynTime,
 		firstUnansweredSendSynTime: self.packetStats.firstUnansweredSendSynTime,
 		connectProgressKnown:       true,
+		connectSynEpoch:            self.connectSynEpoch,
+		connectReceiveAckTime:      self.lastReceiveAckTime,
 		bucketCount:                len(eventBuckets),
 	}
 	if 0 < len(eventBuckets) || !self.firstEventTime.IsZero() {
