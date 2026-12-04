@@ -1435,52 +1435,66 @@ func splitIpAssocCluster(
 ) (cluster []uint32, rest []uint32) {
 	scratch.splitInCluster = growBool(scratch.splitInCluster, len(scratch.nodeCounts))
 	scratch.splitSums = growFloat64(scratch.splitSums, len(scratch.nodeCounts))
+	// most of a pass is in these loops, so they run over local slices
+	inCluster := scratch.splitInCluster
+	sums := scratch.splitSums
+	edges := func(node uint32) (neighbors []uint32, ps []float64) {
+		start, end := scratch.adjInit[node], scratch.adjInit[node+1]
+		return scratch.adjNodes[start:end], scratch.adjPs[start:end]
+	}
 	for _, node := range pool {
-		scratch.splitInCluster[node] = true
-		scratch.splitSums[node] = 0
+		inCluster[node] = true
 	}
 	// sum of associations to other members
 	for _, node := range pool {
-		for ai := scratch.adjInit[node]; ai < scratch.adjInit[node+1]; ai += 1 {
-			if scratch.splitInCluster[scratch.adjNodes[ai]] {
-				scratch.splitSums[node] += scratch.adjPs[ai]
+		neighbors, ps := edges(node)
+		sum := 0.0
+		for i, neighbor := range neighbors {
+			if inCluster[neighbor] {
+				sum += ps[i]
 			}
 		}
+		sums[node] = sum
 	}
 
 	activeCount := len(pool)
 	for 2 <= activeCount {
+		// the means all divide by the same count, and dividing keeps the order, so only a
+		// lower sum can have a lower mean
 		minIndex := 0
-		minMean := 0.0
+		minSum := sums[pool[0]]
+		minMean := minSum / float64(activeCount-1)
 		for i, node := range pool[:activeCount] {
-			mean := scratch.splitSums[node] / float64(activeCount-1)
-			if i == 0 || mean < minMean {
-				minIndex = i
-				minMean = mean
+			if sum := sums[node]; sum < minSum {
+				minSum = sum
+				if mean := sum / float64(activeCount-1); mean < minMean {
+					minIndex = i
+					minMean = mean
+				}
 			}
 		}
 		if minMeanAssociation <= minMean {
 			// all members satisfy the threshold
 			slices.Reverse(pool[activeCount:])
 			for _, node := range pool[:activeCount] {
-				scratch.splitInCluster[node] = false
+				inCluster[node] = false
 			}
 			return pool[:activeCount], pool[activeCount:]
 		}
 		// split off the weakest member
 		minNode := pool[minIndex]
-		scratch.splitInCluster[minNode] = false
-		for ai := scratch.adjInit[minNode]; ai < scratch.adjInit[minNode+1]; ai += 1 {
-			neighbor := scratch.adjNodes[ai]
-			if scratch.splitInCluster[neighbor] {
-				scratch.splitSums[neighbor] -= scratch.adjPs[ai]
+		inCluster[minNode] = false
+		neighbors, ps := edges(minNode)
+		for i, neighbor := range neighbors {
+			if inCluster[neighbor] {
+				sums[neighbor] -= ps[i]
 			}
 		}
 		copy(pool[minIndex:activeCount-1], pool[minIndex+1:activeCount])
 		activeCount -= 1
 		pool[activeCount] = minNode
 	}
-	scratch.splitInCluster[pool[0]] = false
+	inCluster[pool[0]] = false
 	slices.Reverse(pool)
 	return nil, pool
 }
