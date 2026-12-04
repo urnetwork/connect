@@ -340,7 +340,7 @@ func TestBuiltInPolicy(t *testing.T) {
 	}
 	// without a built-in ML-DSA-87 key, demanding it would refuse every release
 	if (DefaultPolicy.RequireBothFrom != "" || DefaultPolicy.State >= State2) && len(ReleaseKeys.MlDsa87) < 2 {
-		t.Fatal("demanding ML-DSA-87 needs the daily and the offline key built in")
+		t.Fatal("demanding ML-DSA-87 needs the daily and the spare key built in")
 	}
 	if DefaultPolicy.RequireBothFrom != "" {
 		if _, err := parseVersion(DefaultPolicy.RequireBothFrom); err != nil {

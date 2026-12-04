@@ -10,8 +10,8 @@ import (
 // release; TestBuiltInPolicy holds them, so a change is always on purpose.
 //
 // Roll-out (design H4, section 4): State0 now, so a missing or bad ML-DSA-87
-// signature is only logged. The ML-DSA-87 public keys (a daily key and an
-// offline spare) are added once they exist; RequireBothFrom is set in the
+// signature is only logged. The ML-DSA-87 public keys (a daily key and a
+// spare) are added once they exist; RequireBothFrom is set in the
 // same change, never before, since without a built-in key every release at
 // or above it would be refused. A later release moves to State2.
 
