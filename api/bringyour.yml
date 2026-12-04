@@ -53,12 +53,16 @@ info:
     In a team network, a member's credential (a JWT naming a `member_id`, an
     API key its creator made as a member, or a member's admin token) reaches a
     route that administers the network or the account only where the member's
-    role holds the route's permission, cut by the credential's own scopes; no
-    role reaches the network's own account (its sign-ins, seedphrases and auth
-    codes). Every other such call answers 403 with the plain text "Your role in
-    this network does not permit this route." (see `RolePermissionRefused`)
-    before doing anything, never a 401. A personal network's owner reaches
-    every such route, within an API key's scopes.
+    role holds the route's permission, cut by the credential's own scopes;
+    every role reaches the person's own account (its sign-ins, email, seed
+    phrases and auth codes), which those routes change for the caller's own
+    user, never the team's. Every other such call answers 403 with the plain
+    text "Your role in this network does not permit this route." (see
+    `RolePermissionRefused`) before doing anything, never a 401. A personal
+    network's owner reaches every such route, within an API key's scopes. A
+    credential minted before its network converted into a team names no
+    member and is taken as the team's first Owner's membership, its role asked
+    the same way.
 
     This api process also serves the sim-latency competition under
     `/competition`. Those routes are a separate, fail-closed security domain
@@ -720,6 +724,10 @@ paths:
         `error.code` `signature_mismatch` when the request sets
         `result_errors`, as a 200. Without it, that refusal is a 401 with a
         plain text body. Every other wallet refusal keeps its HTTP status.
+
+        A person whose network became a team signs in to that team. While the
+        team takes only its own identity provider's sign-ins, this one is
+        refused with 403 `team_sso_required`.
       operationId: authLogin
       security: []
       requestBody:
@@ -735,6 +743,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthLoginResult"
+        "403":
+          description: The team takes only its own identity provider's sign-ins (team_sso_required).
 
   /auth/wallet-challenge:
     post:
@@ -801,6 +811,10 @@ paths:
       summary: Auth Login With Password
       description: |
         Password login for email and phone number.
+
+        A person whose network became a team signs in to that team. While the
+        team takes only its own identity provider's sign-ins, this one is
+        refused with 403 `team_sso_required`.
       operationId: authLoginWithPassword
       security: []
       requestBody:
@@ -816,6 +830,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthLoginWithPasswordResult"
+        "403":
+          description: The team takes only its own identity provider's sign-ins (team_sso_required).
 
   /auth/verify:
     post:
@@ -837,6 +853,10 @@ paths:
         and user (another network's, an ended session's, a client token, an
         API key), the verify starts a new session, as a sign-in does; such a
         bearer is never refused here.
+
+        A person whose network became a team signs in to that team. While the
+        team takes only its own identity provider's sign-ins, a new session is
+        refused with 403 `team_sso_required`, the code left unused.
       operationId: authVerify
       # optional auth: anonymous callers sign in, a signed-in caller's own session is renewed
       security:
@@ -855,6 +875,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthVerifyResult"
+        "403":
+          description: The team takes only its own identity provider's sign-ins (team_sso_required).
 
   /auth/refresh:
     get:
@@ -1386,6 +1408,10 @@ paths:
         request_id after a lost response. Reusing it with another code returns
         a generic request_id_conflict without exposing the prior redemption.
         This is a subset of an OAuth flow.
+
+        In a team, a code signs in as the member that made it. While the team
+        takes only its own identity provider's sign-ins, the code is refused
+        with 403 `team_sso_required` and left unused.
       operationId: authCodeLogin
       security: []
       requestBody:
@@ -1401,6 +1427,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthCodeLoginResult"
+        "403":
+          description: The team takes only its own identity provider's sign-ins (team_sso_required).
         "409":
           description: The request_id was already used with a different auth code (request_id_conflict).
 
@@ -17788,27 +17816,37 @@ paths:
   /network/team-create:
     post:
       tags: [Network]
-      summary: Create a team network
+      summary: Convert the caller's network into a team
       description: |
-        Makes a new team network named `network_name`, with the caller its first
-        Owner. A personal network is never converted: the caller's own network
-        is unchanged, and the team is a network of its own beside it.
+        Converts the caller's own personal network into a team in place: the
+        network keeps its id, name, devices, config, mail addresses and
+        storage, and the caller becomes its first Owner and first seat. The
+        network's admin user moves, once, to a synthetic owner of record that
+        has no sign-in method and never authenticates, so every person in the
+        team, its first Owner included, is a member that a removal can take
+        out. The first Owner's `member_id` is the caller's user id, the member
+        the personal network already named.
 
-        The team's admin user is a synthetic owner of record that has no sign-in
-        method and never authenticates, so every person in the team, its first
-        Owner included, is a member that a removal can take out. The answer
-        names the team's network and the caller's membership; `member_id` is new
-        for this join.
+        Every credential minted for the network before the conversion names no
+        member, and is taken from then on as the first Owner's membership, never
+        as the network's owner; the answer's `by_jwt` is the caller's own
+        credential re-minted as that membership, its session kept, so the
+        client needs no switch. `network_name` is not read: the network keeps
+        its name, and a rename is its own route.
 
-        The name meets a rename's rules: no other network holds it or one a
-        single edit from it, no released name's 24-hour hold covers it, and it
-        is no DNS label or alias. A user creates at most 5 teams in 24 hours.
-        Each refusal is a 200 with `error` and its `code`: `invalid`,
-        `not_available` or `rate_limited`.
+        Only the network's owner, signed in, converts it: a client token, an
+        API key, an OAuth client's token and an admin token are refused with
+        403. A user converts at most 5 networks in 24 hours, and one in all,
+        since its user id names one membership. Each refusal is a 200 with
+        `error` and its `code`: `already_team` for a network that is a team, or
+        a user that converted another, `not_owner` for a caller that is not the
+        network's owner, or `rate_limited`.
 
-        The new network is outside the team tier until its checkout, so its Team
-        routes answer a `QuotaRefusal` until then. Creating a team records two
-        admin events in its own log. 503 while teams are not available.
+        The team is outside the team tier until its checkout, so its Team
+        routes answer a `QuotaRefusal` until then; the checkout credits a Pro
+        subscription's unused time. The conversion records two admin events in
+        the network's log. 503 while teams are not available, or while the
+        conversion cannot reach the revocation records.
       operationId: networkTeamCreate
       security:
         - BearerAuth: []
@@ -17828,7 +17866,7 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
-          description: Teams are not available.
+          description: Teams are not available, or the revocation records cannot be reached.
 
   /network/team-checkout:
     post:
@@ -17848,6 +17886,12 @@ paths:
         from the payment to the anchor and every later one starts at 00:00:00
         UTC. The plan is granted by the `invoice.paid` webhook, never by the
         client: the network's Team routes answer a `QuotaRefusal` until then.
+
+        A network converted into a team while Stripe still bills its Pro
+        subscription is sold the Team beside it: the Team's first paid invoice
+        ends the Pro subscription, and Stripe credits the time it has left to
+        the customer's balance, which the Team's next invoice takes. A Pro
+        bought in another store keeps the `already_subscribed` refusal.
 
         `ui_mode` and `redirect_on_completion` are as
         `POST /stripe/create-checkout-session` takes them: "hosted" (the
@@ -18839,6 +18883,12 @@ paths:
         keys alone. Each count is left out when it is zero. A `MemberRevoke`
         that lands in the log with no denial before it ends the member's auth
         keys and API keys the same way.
+
+        A person whose own network became this team has no other network. If
+        the removal leaves the person with none, it gives the person a new,
+        empty personal network in the same write, and every sign-in the person
+        has lands there. A member that keeps a personal network is given
+        nothing.
 
         A member's credential reaches the route only with the members
         permission (`RolePermissionRefused`), and any other caller is refused
@@ -29972,8 +30022,8 @@ components:
       properties:
         code:
           description: |
-            `owner_only`: only the network's own sign-in can change its email
-            (not an API key).
+            `owner_only`: only the network's own sign-in, or in a team a
+            member's own sign-in, can change its email (not an API key).
             `no_email`: the account has no email sign-in; add one instead.
             `email_unverified`: the current email sign-in is not verified yet.
             `invalid_email`: `new_email` is not an email address.
@@ -41061,27 +41111,28 @@ components:
 
     NetworkTeamCreateArgs:
       type: object
-      required:
-        - network_name
       properties:
         network_name:
-          description: The team network's name, 5 to 50 lowercase letters, digits and dashes.
+          description: Not read. The converted network keeps its name.
           type: string
 
     NetworkTeamCreateResult:
       type: object
       properties:
         network_id:
-          description: udid. The team's network.
+          description: udid. The team's network, the caller's own, converted.
           type: string
         network_name:
           description: The name as the network holds it.
           type: string
         member_id:
-          description: udid. The caller's membership, new for this join.
+          description: udid. The caller's membership, the first Owner's, whose id is the caller's user id.
           type: string
         role:
           description: "`owner`."
+          type: string
+        by_jwt:
+          description: The caller's credential re-minted as the first Owner's membership, its session kept; absent when the renewal failed, the earlier credential standing as that membership.
           type: string
         error:
           type: object
@@ -41090,7 +41141,7 @@ components:
             - message
           properties:
             code:
-              description: "`invalid`, `not_available` or `rate_limited`."
+              description: "`already_team`, `not_owner` or `rate_limited`."
               type: string
             message:
               type: string
