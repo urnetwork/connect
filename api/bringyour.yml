@@ -16256,13 +16256,19 @@ paths:
                     for, such as `repo:<id>:r`, at most 64 `repo:` scopes.
       responses:
         "200":
-          description: OK. `OauthTokenResponse`, or for the token exchange `OauthTokenExchangeResponse`.
+          description: |
+            OK. `OauthTokenResponse`, for the token exchange
+            `OauthTokenExchangeResponse`, and for an edge login's code (a
+            published name's own origin as `client_id`)
+            `OauthEdgeTokenResponse`: the ID token and, where the visitor
+            agreed to pay for its own data, its `charge_grant`.
           content:
             application/json:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/OauthTokenResponse"
                   - $ref: "#/components/schemas/OauthTokenExchangeResponse"
+                  - $ref: "#/components/schemas/OauthEdgeTokenResponse"
         "400":
           description: |
             invalid_request, invalid_client, invalid_grant, or
@@ -16520,6 +16526,14 @@ paths:
         signed-in credential also reaches it for a members site's sign-in and
         for `ur login`'s one command, a single-use key for its own devices.
         Any other is refused by the role gate (`RolePermissionRefused`).
+
+        For an edge login (a published name's own origin as `client_id`) the
+        answer also names the site (`endpoint_name`,
+        `endpoint_network_name`), whom it signs in (`edge_audience`) and
+        whether its visitors pay for their own data (`visitor_pays`,
+        `accept_charge_unavailable`). Its refusals the page names are
+        `not_invited` (403), `accept_charge_required` (403) and
+        `accept_charge_unavailable` (503), in the `OauthError` envelope.
       operationId: oauthConsent
       security:
         - BearerAuth: []
@@ -16550,6 +16564,12 @@ paths:
                 $ref: "#/components/schemas/OauthError"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: accept_charge_unavailable -- an edge login to a site that requires visitors to pay, while no charge grant can be issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthError"
 
   /oauth/authorize:
     get:
@@ -16598,6 +16618,13 @@ paths:
         signed-in credential also reaches it for a members site's sign-in and
         for `ur login`'s one command, a single-use key for its own devices.
         Any other is refused by the role gate (`RolePermissionRefused`).
+
+        For an edge login whose visitor agrees to pay for its own data
+        (`accept_charge`), the code carries a charge grant for the visitor's
+        /64 or /32, the address this request comes from. The grant is sealed
+        under the code itself until the code is redeemed, so the server
+        stores no address it can read. Where no grant can be issued,
+        `accept_charge` is refused 503 `accept_charge_unavailable`.
       operationId: oauthAuthorize
       security:
         - BearerAuth: []
@@ -16628,6 +16655,103 @@ paths:
                 $ref: "#/components/schemas/OauthError"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: accept_charge_unavailable -- the visitor agreed to pay and no charge grant can be issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthError"
+
+  /oauth/charge-grants:
+    get:
+      tags: [Other]
+      summary: List the sites the person signed in to, with their charge grants
+      description: |
+        Account › Connected apps (sidecar DESIGN.md §7.8, §13.7; owner
+        decisions 812 and 813). The sites the caller signed in to with
+        "Sign in with URnetwork", newest first, in the caller's network:
+        each one's origin, when it was first and last signed in to, the
+        client that signed in where there was one, and whether the next
+        sign-in there renews a charge without asking. A site where the
+        visitor agreed to pay for its own data also has `charge`: the
+        newest grant, the active one where there is one, its mode (`ask` or
+        `required`), its times, whether it is revoked, and the bytes this
+        site cost the caller's network this month (UTC), all its grants
+        counted. A site with an active grant and no remembered sign-in in
+        this network is listed too, with no sign-in times.
+
+        Only a person's own sign-in reads this list: a client token is
+        refused by the router, and an API key, a token an API key made and
+        an admin token are refused 403. Every team role reads its own. 503
+        while charge grants are not available.
+      operationId: oauthChargeGrants
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthChargeGrantsResult"
+        "401":
+          description: No signed-in URnetwork session.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Charge grants are not available.
+
+  /oauth/charge-grant-revoke:
+    post:
+      tags: [Other]
+      summary: Stop a charge grant, or forget a site
+      description: |
+        Stops the caller paying for a site's traffic (sidecar DESIGN.md
+        §7.8, §13.7). Name exactly one of `grant_id` and `origin`.
+
+        By `grant_id`: that grant of the caller's is revoked, and the site's
+        remembered sign-in no longer renews a charge without asking, so the
+        next sign-in there asks again. An id the caller holds no grant of
+        answers `error.code` `unknown_grant`.
+
+        By `origin` (`https://<host>`, with `:<port>` where it is not 443):
+        every grant the caller holds for that site is revoked, and the site
+        is forgotten. Pending sign-ins for the caller at that site are
+        withdrawn, and a new sign-in there asks for consent again.
+
+        A revoked grant is stopped at the TLS edge within 5 seconds: the
+        answer comes only once the edge's revocation mark is set, and
+        `grant_ids` names each grant that was still live. A revoke that
+        could not set its mark answers 503, and calling again finishes it.
+        Calling again is always safe.
+
+        Only a person's own sign-in revokes: an API key, a token an API key
+        made and an admin token are refused 403. 400 for a body that names
+        neither or both, or an origin that is not a site's.
+      operationId: oauthChargeGrantRevoke
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OauthChargeGrantRevokeArgs"
+      responses:
+        "200":
+          description: The revocation, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthChargeGrantRevokeResult"
+        "400":
+          description: Neither or both of `grant_id` and `origin`, or an origin that is not a site's.
+        "401":
+          description: No signed-in URnetwork session.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: The revocation mark could not be set yet, or charge grants are not available. Call again.
 
   # The sidecar's routes (sidecar DESIGN.md §7, §8, §11). Each is planned until a
   # service serves it: `x-status: planned` keeps the server's conformance test and
@@ -38990,6 +39114,36 @@ components:
         scope:
           type: string
 
+    OauthEdgeTokenResponse:
+      type: object
+      description: |
+        What an edge login's code redeems for (sidecar DESIGN.md §7.8): the
+        ID token, and the charge grant where the visitor agreed to pay for
+        its own data on the site.
+      required:
+        - id_token
+        - token_type
+        - expires_in
+      properties:
+        id_token:
+          type: string
+          description: The ID token, signed by the keys `/.well-known/ur/id-jwks.json` lists. It lives 60 seconds.
+        token_type:
+          type: string
+          description: "`Bearer`."
+        expires_in:
+          type: integer
+          description: The ID token's life in seconds.
+        charge_grant:
+          type: string
+          description: |
+            The visitor's `TlsChargeGrant`: a compact JWS, ES256 under the
+            issuer's `chg-` keys, naming the visitor, the site and the
+            visitor's /64 or /32, for 30 days from the consent. The site's
+            front keeps it in the visitor's session and binds the visitor's
+            connections with it at the TLS edge (§13.7). Absent where the
+            visitor did not agree to pay, or the grant was revoked meanwhile.
+
     OauthTokenExchangeResponse:
       type: object
       description: The rfc 8693 section 2.2.1 answer of the token exchange.
@@ -39127,6 +39281,20 @@ components:
         prompt:
           description: '`consent` forces the screen even when the scopes are already approved.'
           type: string
+        ur_invite:
+          description: |
+            An edge login to an `invited` site: the invite hashes its front
+            sent as `ur_invite`, passed through unchanged. At most 64.
+          type: array
+          items:
+            type: string
+        accept_charge:
+          description: |
+            An edge login to a site whose visitors pay for their own data: the
+            visitor's answer, true to pay and false not to. Absent keeps what
+            the visitor's remembered sign-in agreed to. Refused where the site
+            asks no charge.
+          type: boolean
 
     OauthConsentResult:
       type: object
@@ -39155,6 +39323,142 @@ components:
           type: boolean
         error:
           type: string
+        edge_audience:
+          description: An edge login's alone. Whom the site signs in, `members`, `accounts` or `invited`.
+          type: string
+        visitor_pays:
+          description: |
+            An edge login's alone. `ask` where the page offers "pay for your
+            own data" as a checkbox, `required` where it is a condition of
+            entry; absent when the site pays.
+          type: string
+        accept_charge_unavailable:
+          description: |
+            An edge login's alone. The site asks visitors to pay and no charge
+            grant can be issued now: the page shows no checkbox, and the
+            visitor signs in without paying. Where the site requires it, the
+            consent is refused instead with `accept_charge_unavailable`.
+          type: boolean
+        endpoint_name:
+          description: An edge login's alone. The site's host, as the visitor's browser shows it.
+          type: string
+        endpoint_network_name:
+          description: An edge login's alone. The name of the network that publishes the site.
+          type: string
+
+    OauthChargeGrantsResult:
+      type: object
+      required:
+        - sites
+      properties:
+        sites:
+          type: array
+          items:
+            $ref: "#/components/schemas/OauthChargeGrantSite"
+
+    OauthChargeGrantSite:
+      type: object
+      required:
+        - origin
+        - host
+        - port
+        - accept_charge
+      properties:
+        origin:
+          description: "`https://<host>`, with `:<port>` where it is not 443."
+          type: string
+        host:
+          type: string
+        port:
+          type: integer
+        first_sign_in_time:
+          description: Absent for a site with an active grant and no remembered sign-in in this network.
+          type: string
+          format: date-time
+        last_sign_in_time:
+          type: string
+          format: date-time
+        client_id:
+          description: The client that signed in; absent where the person signed in on ur.io with no client.
+          type: string
+        accept_charge:
+          description: Whether the next sign-in there renews a charge without asking.
+          type: boolean
+        charge:
+          $ref: "#/components/schemas/OauthChargeGrantSiteCharge"
+
+    OauthChargeGrantSiteCharge:
+      type: object
+      description: The site's newest charge grant, the active one where there is one.
+      required:
+        - grant_id
+        - visitor_pays
+        - issue_time
+        - renew_time
+        - expire_time
+        - revoked
+        - month_start
+        - month_byte_count
+      properties:
+        grant_id:
+          type: string
+        visitor_pays:
+          description: "`ask` or `required`, as the site stood at the last sign-in."
+          type: string
+        issue_time:
+          type: string
+          format: date-time
+        renew_time:
+          type: string
+          format: date-time
+        expire_time:
+          type: string
+          format: date-time
+        revoked:
+          type: boolean
+        revoke_time:
+          type: string
+          format: date-time
+        month_start:
+          description: The first day of this month, UTC, as `YYYY-MM-DD`.
+          type: string
+        month_byte_count:
+          description: The bytes this site cost the caller's network since month_start, all its grants counted.
+          type: integer
+          format: int64
+
+    OauthChargeGrantRevokeArgs:
+      type: object
+      description: Exactly one of the two.
+      properties:
+        grant_id:
+          type: string
+        origin:
+          description: "`https://<host>`, with `:<port>` where it is not 443."
+          type: string
+
+    OauthChargeGrantRevokeResult:
+      type: object
+      required:
+        - grant_ids
+        - forgotten
+      properties:
+        grant_ids:
+          description: The grants that were still live, each stopped at the edge by now.
+          type: array
+          items:
+            type: string
+        forgotten:
+          description: By origin, whether the caller had signed in to the site, which is forgotten now.
+          type: boolean
+        error:
+          type: object
+          properties:
+            code:
+              description: "`unknown_grant`: the caller holds no grant of that id."
+              type: string
+            message:
+              type: string
 
     OauthAuthorizeResult:
       type: object
