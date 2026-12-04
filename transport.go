@@ -1413,6 +1413,21 @@ type PlatformTransport struct {
 	pingOffset time.Duration
 }
 
+// The strategy's key exchange policy (net_key_exchange.go), nil without one.
+func (self *PlatformTransport) keyExchangePolicy() *KeyExchangePolicy {
+	if self.clientStrategy == nil {
+		return nil
+	}
+	return self.clientStrategy.KeyExchangePolicy()
+}
+
+// Notes that the platform refused a dial for its key exchange: the next ones are
+// held to the hybrid, after the wait platformDialRefusalWait asks for.
+func (self *PlatformTransport) noteKeyExchangeRefusal(ptMode TransportMode) {
+	self.keyExchangePolicy().notePlatformRefusal()
+	self.log.Infof("[t]the platform refused the key exchange of a %s connection, which is not post-quantum: an update of the app may be needed\n", ptMode)
+}
+
 // newPlatformQuicConfig keeps H3's memory and path-MTU behavior explicit and
 // testable. DPLPMTUD remains enabled so a validated path can grow beyond the
 // conservative initial packet and adapt after migration without fragmentation.
@@ -3092,6 +3107,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if refusal != 0 {
 				self.noteCredentialRefusal(TransportModeH1, auth.ByJwt, refusal)
 			}
+			if keyExchangeRefused(err) {
+				self.noteKeyExchangeRefusal(TransportModeH1)
+			}
 			// a canceled dial is local teardown -- this transport or its owner
 			// shutting down mid-connect -- not a backend signal. Without this
 			// carve-out, closing a multi-client window cancels many transports
@@ -4094,6 +4112,20 @@ func (self *PlatformTransport) runH3(
 			})
 			defer stopCancelClose()
 
+			// nothing is sent to the platform on a plain key exchange
+			// (net_key_exchange.go)
+			if keyExchangePolicy := self.keyExchangePolicy(); keyExchangePolicy.Applies(serverName) {
+				// an early connection is judged once its handshake is done
+				select {
+				case <-conn.HandshakeComplete():
+				case <-conn.Context().Done():
+					return nil, fmt.Errorf("h3 handshake failed: %w", context.Cause(conn.Context()))
+				}
+				if err := keyExchangePolicy.Check(serverName, conn.ConnectionState().TLS.CurveID); err != nil {
+					return nil, err
+				}
+			}
+
 			stream, err := conn.OpenStreamSync(attemptCtx)
 			if err != nil {
 				self.log.Infof("[c]h3 open stream err = %s\n", err)
@@ -4258,6 +4290,9 @@ func (self *PlatformTransport) runH3(
 			// waitDialAdmission for the hold instead
 			refusal := credentialRefusalCause(err)
 			self.noteConnectionAuthorizationClose(ptMode, auth.ByJwt, authorizationCloseCause(err))
+			if keyExchangeRefused(err) {
+				self.noteKeyExchangeRefusal(ptMode)
+			}
 			if isClientLimitCloseError(err) {
 				self.noteClientLimitClose(ptMode, auth.ProvideIntent, clientLimitResetGeneration)
 				hadConnection = true

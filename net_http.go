@@ -460,6 +460,7 @@ func newNormalDialTlsContext(
 	tlsConfig := newClientTlsConfig(settings.TlsConfig, nextProtos)
 	// the Chrome hello, or Go's (net_tls_hello.go)
 	tlsHandshaker := newClientTlsHandshaker(settings.TlsClientHelloFingerprint, tlsConfig)
+	tlsHandshaker.keyExchangePolicy = settings.KeyExchangePolicy
 	// an edge name is dialed with ECH while the store plans it (net_ech.go)
 	echConfigStore := settings.EchConfigStore
 	// Every dial takes the explicit path below, including the mobile shape
@@ -527,7 +528,13 @@ func newNormalDialTlsContext(
 			// an unsplittable address fails in the handshake, as before
 			serverName, _, _ = net.SplitHostPort(addr)
 		}
-		return echConfigStore.dialTls(ctx, serverName, dial)
+		conn, err := echConfigStore.dialTls(ctx, serverName, dial)
+		if err != nil {
+			return nil, err
+		}
+		// after the ECH store's account of the dial: a refused key exchange is
+		// no failure of ECH
+		return settings.KeyExchangePolicy.checkConn(serverName, conn)
 	}
 }
 
