@@ -13260,6 +13260,8 @@ paths:
 
   /abuse/report:
     post:
+      x-internal: true
+      x-status: planned
       tags: [Other]
       summary: Report abuse of a URnetwork name
       description: |
@@ -13302,6 +13304,8 @@ paths:
 
   /abuse/cases:
     get:
+      x-internal: true
+      x-status: planned
       tags: [Other]
       summary: The network's abuse cases
       description: |
@@ -13326,6 +13330,8 @@ paths:
 
   /abuse/appeal:
     post:
+      x-internal: true
+      x-status: planned
       tags: [Other]
       summary: Appeal an abuse action
       description: |
@@ -13365,6 +13371,7 @@ paths:
 
   /abuse/status:
     get:
+      x-status: planned
       x-internal: true
       tags: [Other]
       summary: The caller's network's abuse standing
