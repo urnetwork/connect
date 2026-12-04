@@ -1300,6 +1300,61 @@ extender's own coordinates would place an extender finer than its country, at
 a few bytes in every record, which the dns sets of a country with tight answer
 limits pay for (C5, China's set): not done.
 
+Every selection (owner, 2026-12-04: "all extender selection should use
+weighting towards a linear path to the network operator locations"). The
+weighted order is the one choice among dialers the strategy makes, so every
+eval takes it: `parallelEval` for its race and the preferred route it hedges,
+and since 2026-12-04 `serialEval` as well, which used to order the dialers that
+delivered by priority over the map's random order, so the path weight chose
+nothing for a post (`shuffleDialers`). The draw orders new candidates (above),
+and the feed and the gossip node draw theirs through it. A pinned window client
+keeps the one extender its stay is on (K10), which is not a choice.
+
+The operator's locations. The hint carries one platform point, the configured
+location of the api host that answers (server `settings.yml`, `latitude` and
+`longitude` per host). On 2026-12-04 every host of the main operator is
+configured at one place, so the one point is all of them. An operator with
+sites in more than one place would need
+the hint to carry every site, and the weight to take the best path among them,
+the largest ratio: not done while there is one.
+
+E9. Always use extenders (owner, 2026-12-04: "a setting to "always use
+extenders" for extenders, where the client strategy will always use an
+extender"). `ClientStrategy.SetAlwaysUseExtenders`, off by default, set by the
+sdk from the device's saved setting (sdk `EXTENDER-ALWAYS.md`). While it is on:
+
+- `dialerWeightsSnapshot` holds the extender dialers alone: no normal,
+  resilient, VLESS or alt dialer is drawn, so every request and every h1
+  platform dial goes through an extender, with the path weight (E8) choosing
+  among them.
+- A round that reaches no extender dials nothing else. The eval keeps trying
+  extenders, those it holds and those it draws from the directory, on its
+  usual pacing until its request ends, and the caller retries as it always
+  does. There is no fallback to a direct dial: the user asked for none.
+  `ExtenderUnreachableMonitor` turns true at a complete round with no winner
+  and false at the next extender win, which the apps show as "No extender
+  reachable" while no extender carries a live connection either.
+- The h3 modes wait (`PlatformTransport.waitH3ExtenderPath`): direct h3 and the
+  dns carriers leave from this host to the platform. h1 carries the transport.
+  A strategy with a configured extender for the h3 carrier (`H3ExtenderConfig`)
+  keeps h3 through it.
+- The hint is not read directly. It is read through the extenders, and only
+  its platform point is kept, since the rest placed the extender
+  (`GetExtenderHint`). The client is placed as when the operator cannot be
+  asked: the host's network country, else the stored country within
+  `CountryHintMaxAge`.
+- Turning it on retires what a direct dialer still carries: pooled
+  connections close, verified routes and snapshots go stale with the dialer
+  generation, the direct h1 replacement preparation is off, and each platform
+  transport on the strategy is kicked, so its live connection re-dials through
+  an extender at once.
+
+What it does not cover: a provider's own transports and its extender role,
+which dial from the provider's own address by design (J4, C2) on strategies of
+their own (`NewEgressClientStrategy`, `NewDirectClientStrategy`); and a
+strategy the setting was not given, such as the app process's own when the
+device runs in another process.
+
 ### F. SDK surface and network space
 
 F1. Network space values gain `ExtenderDnsName` (default `extender.<host>`

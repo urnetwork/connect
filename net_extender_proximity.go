@@ -57,6 +57,14 @@ type ExtenderHintResult struct {
 // instead (ExtenderDirectory.SpoofCountryCode). A strategy that relays every
 // request, through a manual extender or a proxy, has no direct path to read
 // through, so there the read fails without a dial.
+//
+// A strategy that always uses extenders (EXTENDER.md E9) reads it through
+// them instead, and never directly: where the platform is does not depend on
+// the path that asks, so the answer's platform point is kept, and the rest of
+// it, which placed the extender's address, is dropped. This client is then
+// placed as when the operator cannot be asked (SpoofCountryCode,
+// pathWeightsWithLock), and the path weight still has the platform's point on
+// a network where no direct read ever answered.
 func GetExtenderHint(
 	ctx context.Context,
 	clientStrategy *ClientStrategy,
@@ -74,6 +82,19 @@ func GetExtenderHint(
 		// every request (dialerWeights), a proxy every dial -- and the hint
 		// is not the one request that does
 		return nil, fmt.Errorf("the extender hint has no direct path: the strategy relays every request")
+	}
+	if clientStrategy.AlwaysUseExtenders() {
+		bodyBytes, err := HttpGetWithStrategyRaw(ctx, clientStrategy, apiUrl+ExtenderHintPath, "")
+		if err != nil {
+			return nil, err
+		}
+		result := &ExtenderHintResult{}
+		if err := json.Unmarshal(bodyBytes, result); err != nil {
+			return nil, err
+		}
+		return &ExtenderHintResult{
+			PlatformCoordinates: extenderValidCoordinates(result.PlatformCoordinates),
+		}, nil
 	}
 	directClientStrategy := clientStrategy.newDirectClientStrategy(ctx)
 	defer directClientStrategy.Close()
