@@ -14770,15 +14770,22 @@ components:
             unique_exit_replace:
               description: |
                 Optional, with `unique_exit`. `auto`, the default, moves the
-                proxy to a new unique exit when its provider goes offline for
-                more than 120 seconds, stops answering, is excluded for a
-                failed verdict, or starts sharing an exit with another of the
-                network's unique-exit proxies (the last two at once), at most
-                6 times an hour per proxy and for a tenth of the network's
-                unique-exit proxies an hour. `manual` keeps the proxy on its
-                failing exit, `exit.state` `replacing`, until
-                `/network/proxy/rotate-exit` moves it: for sessions that must
-                not change IP on their own. `strict` is `manual` that also
+                proxy to a new unique exit when its exit fails: its provider
+                goes offline, stops answering, fails a quality check
+                (`verdict`), or starts sharing an exit with another of the
+                network's unique-exit proxies. The move is not immediate. A
+                regular pass over every unique exit finds failures and makes
+                the moves, and one pass takes about 30 minutes today. A failed
+                quality check or a shared exit is moved at the first pass that
+                finds it. An exit that is offline or not answering is first
+                marked as failing. A later pass, at least 120 seconds after
+                that, moves it if it is still failing. If it has recovered,
+                the proxy keeps it. So a move usually comes within an hour of
+                the failure. Moves are limited to 6 an hour per proxy, and to
+                a tenth of the network's unique-exit proxies an hour. `manual`
+                keeps the proxy on its failing exit, `exit.state` `replacing`,
+                until `/network/proxy/rotate-exit` moves it: for sessions that
+                must not change IP on their own. `strict` is `manual` that also
                 stops traffic. Strict mode checks the exit's address with a
                 request through the proxy's own tunnel: every 15 to 20
                 seconds while the proxy carries traffic, and once a minute

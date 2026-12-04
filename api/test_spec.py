@@ -339,6 +339,37 @@ class SpecTest(unittest.TestCase):
             ):
                 self.assertNotIn(claim, text)
 
+    def test_auto_mode_says_when_the_sweep_moves_a_proxy(self):
+        # server model.SweepProxyExits: only the sweep moves an auto proxy. It
+        # runs every 30 s and walks part of the live exits each run, so one
+        # pass over all of them takes about 30 minutes on Main (median 32
+        # minutes on the day before 2026-12-04). A failed verdict or a
+        # collision is replaced at the first pass that finds it. An offline
+        # or unreachable exit is first marked failing, and a later pass
+        # replaces it once ReplacementGrace (120 s) has passed since the mark,
+        # if it is still failing; one that recovered is cleared. The text said
+        # a provider offline for more than 120 seconds was moved, and the last
+        # two reasons at once.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+        replace = " ".join(proxy_config["unique_exit_replace"]["description"].split())
+        self.assertIn("The move is not immediate.", replace)
+        self.assertIn(
+            "A regular pass over every unique exit finds failures and makes the "
+            "moves, and one pass takes about 30 minutes today.",
+            replace,
+        )
+        self.assertIn(
+            "A failed quality check or a shared exit is moved at the first pass "
+            "that finds it. An exit that is offline or not answering is first "
+            "marked as failing. A later pass, at least 120 seconds after that, "
+            "moves it if it is still failing. If it has recovered, the proxy "
+            "keeps it. So a move usually comes within an hour of the failure.",
+            replace,
+        )
+        for claim in ("offline for more than 120 seconds", "at once"):
+            self.assertNotIn(claim, replace)
+
     def test_find_providers2_refuses_exit_class_as_auth_client_does(self):
         # server api/handlers findProviders2WithExitClassGate and
         # model.FindProviders2ExitClassRefusal: a caller not on UR Pro gets a
