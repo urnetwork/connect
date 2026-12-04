@@ -2964,6 +2964,12 @@ paths:
         shape as `/network/clients` otherwise: resident status, connections,
         provide status.
 
+        A WireGuard config with a shared secret is shown only in the answer
+        that makes it. Its `wg_config` here has the public fields and
+        `has_preshared_key`; `client_private_key` and `config` are empty and
+        `preshared_key` is absent. To download a config again, make a new
+        one with `/network/proxy/wg-config`.
+
         SOCKS and WireGuard are part of Pro. Each proxy's `pro_features` lists
         the Pro-only features it holds credentials for (`socks_proxy` for a
         SOCKS url, `wireguard_proxy` for a WireGuard config), and the list's
@@ -3025,6 +3031,74 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RotateProxyExitResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /network/proxy/wg-config:
+    post:
+      tags: [Network]
+      summary: Make a proxy a new WireGuard config
+      description: |
+        Makes a WireGuard proxy a new config: a new key pair, a new tunnel
+        address and a shared secret (WireGuard's preshared key, 32 random
+        bytes). The answer is the only place the config is shown: we keep
+        neither its private key nor a readable copy of its secret, so save
+        `wg_config.config` as it is. It is the whole file:
+
+        ```
+        [Interface]
+        PrivateKey = <client_private_key>
+        Address = 10.66.12.34/32
+        DNS = 1.1.1.1
+
+        [Peer]
+        PublicKey = <proxy_public_key>
+        PresharedKey = <preshared_key>
+        Endpoint = <proxy_host>:<wg_proxy_port>
+        AllowedIPs = 0.0.0.0/0
+        PersistentKeepalive = 25
+        ```
+
+        To use it with wg-quick:
+
+        ```
+        sudo install -m 600 urnetwork.conf /etc/wireguard/urnetwork.conf
+        sudo wg-quick up urnetwork
+        ```
+
+        A client that leaves the `PresharedKey` line out never connects with
+        this config.
+
+        The config used until now keeps working for 30 days, or until the
+        next new config, whichever comes first. `revoke_previous` ends it at
+        once, for a lost device or a leaked file. A config without a shared
+        secret, from before they existed or from a create that did not ask
+        for one, is replaced the same way.
+
+        A proxy gets at most one new config a minute and 20 a day; over that,
+        the call answers 200 with `error.rate_limited`. When the proxy's host
+        cannot set a shared secret right now, it answers 200 with
+        `error.unavailable` and changes nothing. A config is never made
+        without the secret instead. A `client_id` that is not a WireGuard
+        proxy of the network answers 200 with `error.message` "Not a
+        WireGuard proxy of this network." The response is `Cache-Control:
+        no-store`.
+      operationId: networkProxyWgConfig
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProxyWgConfigArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyWgConfigResult"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
@@ -13754,6 +13828,97 @@ components:
             message:
               type: string
 
+    ProxyWgConfigArgs:
+      type: object
+      required:
+        - client_id
+      properties:
+        client_id:
+          description: udid. The WireGuard proxy's client id.
+          type: string
+        revoke_previous:
+          description: |
+            Optional, default false. End the config used until now at once,
+            instead of after 30 days.
+          type: boolean
+
+    ProxyWgConfigResult:
+      type: object
+      required: []
+      properties:
+        wg_config:
+          description: The new config. It is not shown again.
+          $ref: "#/components/schemas/WgConfig"
+        previous_expire_time:
+          description: |
+            datetime. When the config used until now stops working. Absent
+            when it already did.
+          type: string
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            rate_limited:
+              description: |
+                The proxy got a new config in the last minute, or 20 today.
+              type: boolean
+            upgrade_required:
+              description: WireGuard is not in the network's plan.
+              type: boolean
+            unavailable:
+              description: |
+                A shared secret cannot be set for this proxy right now. The
+                config in use keeps working.
+              type: boolean
+            message:
+              type: string
+
+    WgConfig:
+      type: object
+      required:
+        - wg_proxy_port
+        - client_private_key
+        - client_public_key
+        - client_ipv4
+        - proxy_public_key
+        - config
+      properties:
+        wg_proxy_port:
+          type: integer
+        client_private_key:
+          description: |
+            Empty in `/network/proxies` for a config with a shared secret.
+          type: string
+        client_public_key:
+          type: string
+        client_ipv4:
+          type: string
+        proxy_public_key:
+          type: string
+        preshared_key:
+          description: |
+            The shared secret, the same value as the config's `PresharedKey`
+            line: 32 random bytes in base64. Present only in the answer that
+            makes a config with one. A client that sets the other fields by
+            hand must set this too.
+          type: string
+        has_preshared_key:
+          description: |
+            The config has a shared secret. Absent for one without.
+          type: boolean
+        previous_expire_time:
+          description: |
+            datetime, `/network/proxies` only. When the config before this
+            one stops working; absent when there is none.
+          type: string
+        config:
+          description: |
+            The WireGuard config file for this client, with its `PresharedKey`
+            line when it has a shared secret. Empty in `/network/proxies` for
+            a config with a shared secret.
+          type: string
+
     ProxyClient:
       type: object
       required:
@@ -13811,28 +13976,10 @@ components:
         https_proxy_port:
           type: integer
         wg_config:
-          type: [object, "null"]
-          required:
-            - wg_proxy_port
-            - client_private_key
-            - client_public_key
-            - client_ipv4
-            - proxy_public_key
-            - config
-          properties:
-            wg_proxy_port:
-              type: integer
-            client_private_key:
-              type: string
-            client_public_key:
-              type: string
-            client_ipv4:
-              type: string
-            proxy_public_key:
-              type: string
-            config:
-              description: The WireGuard config file for this client.
-              type: string
+          description: Null for a proxy without WireGuard.
+          oneOf:
+            - $ref: "#/components/schemas/WgConfig"
+            - type: "null"
 
     StatsResult:
       type: object
@@ -14608,6 +14755,16 @@ components:
               description: Optional. |
                 If enabled, a WireGuard configuration will be created for the proxy.
               type: boolean
+            wg_preshared_key:
+              description: |
+                Optional, with `enable_wg`. Give the WireGuard config a shared
+                secret (WireGuard's preshared key), which keeps recorded
+                traffic closed even if its key exchange is broken later.
+                Recommended: use `wg_config.config` as it is, since it holds
+                the secret. The config is then shown only in this answer. If
+                no proxy host can set a secret, the create is refused with
+                `wg_preshared_key_unavailable`. Default false.
+              type: boolean
             unique_exit:
               description: |
                 Optional, UR Pro. Pins the proxy to one provider whose exit IP
@@ -14979,6 +15136,13 @@ components:
                 proxy draws. Nothing was created, and neither the proxy cap
                 nor the create rate was spent: try another location, or
                 later.
+              type: boolean
+            wg_preshared_key_unavailable:
+              description: |
+                A create that needs a WireGuard shared secret
+                (`proxy_config.wg_preshared_key`) found no proxy host that can
+                set one right now. Nothing was created, and neither the proxy
+                cap nor the create rate was spent: try again later.
               type: boolean
             message:
               type: string
