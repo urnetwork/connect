@@ -914,10 +914,13 @@ func (self *ClientStrategy) SetAlwaysUseExtenders(alwaysUseExtenders bool) {
 	}
 }
 
-// Whether always use extenders is on (SetAlwaysUseExtenders).
+// Whether always use extenders is on (SetAlwaysUseExtenders). A bare test
+// strategy reads off.
 func (self *ClientStrategy) AlwaysUseExtenders() bool {
-	alwaysUseExtenders, _ := self.alwaysUseExtendersNotify()
-	return alwaysUseExtenders
+	if self.alwaysUseExtenders == nil {
+		return false
+	}
+	return self.alwaysUseExtenders.Value()
 }
 
 // The setting, and a channel that closes at its next change. A bare test
