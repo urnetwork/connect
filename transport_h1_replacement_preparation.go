@@ -53,7 +53,8 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 	address := net.JoinHostPort(target.Hostname(), port)
 	self.mutex.Lock()
 	settings := self.settings
-	if self.closed || len(self.dialers) != 1 || len(self.extenderIpSecrets) != 0 ||
+	// the one dialer prepared is direct, which always use extenders rules out
+	if self.closed || self.AlwaysUseExtenders() || len(self.dialers) != 1 || len(self.extenderIpSecrets) != 0 ||
 		!settings.EnableNormal || settings.EnableResilient || settings.ExtenderDirectory != nil ||
 		settings.AltUrl != "" || settings.ConnectSettings.ProxySettings != nil ||
 		len(settings.ExtenderConfigs) != 0 || len(settings.VlessConfigs) != 0 ||

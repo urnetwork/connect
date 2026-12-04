@@ -411,6 +411,28 @@ type ClientStrategy struct {
 	// strategy whose directory is its own. Set at construction.
 	extenderEvidence *clientStrategyExtenderEvidence
 
+	// Always use extenders (EXTENDER.md E9, SetAlwaysUseExtenders): while
+	// true, every request and platform dial goes through an extender dialer
+	// and never a direct, VLESS or alt one. Written under mutex, with the
+	// generation it bumps; read anywhere. Set at construction, so never nil
+	// on a constructed strategy; a bare test strategy has none, which reads
+	// as off.
+	alwaysUseExtenders *MonitorValue[bool]
+	// While alwaysUseExtenders is on: whether the last complete dial round
+	// reached no extender. An extender's win clears it, and so does any
+	// change of the setting (ExtenderUnreachableMonitor). Set at
+	// construction, as alwaysUseExtenders is.
+	extenderUnreachable *MonitorValue[bool]
+	// Called with no lock held each time alwaysUseExtenders turns on: the
+	// platform transports on this strategy, which re-dial their live
+	// connection through an extender (addAlwaysUseExtendersListener).
+	alwaysUseExtendersListeners *CallbackList[func()]
+	// The generator the weighted order of an eval draws from
+	// (shuffleDialers). Nil, as production leaves it, is the top-level
+	// math/rand/v2 generator; a test sets a seeded one, so the draw is the
+	// same in every run (CODESTYLE.md "Randomness"). Set before first use.
+	dialerShuffleRandom weightedRandomSource
+
 	// the DoH settings in force: what the internal DoH cache was built from
 	// and what the extender bootstrap queries. `SetInternalDohSettings`
 	// replaces them; `settings.DohSettings` stays what the strategy was built
@@ -702,6 +724,10 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		dialers:             dialers,
 		extenderIpSecrets:   map[netip.Addr]string{},
 		dohSettings:         settings.DohSettings,
+
+		alwaysUseExtenders:          NewMonitorValue(false),
+		extenderUnreachable:         NewMonitorValue(false),
+		alwaysUseExtendersListeners: NewCallbackList[func()](),
 	}
 	if settings.ExtenderDirectoryReadOnly && settings.ExtenderDirectory != nil {
 		clientStrategy.extenderEvidence = newClientStrategyExtenderEvidence(settings.ExtenderDirectory)
@@ -841,6 +867,128 @@ func (self *ClientStrategy) SetCustomExtenders(extenderIpSecrets map[netip.Addr]
 	for _, dialer := range retiredDialers {
 		dialer.retire()
 	}
+}
+
+// Turns always use extenders on or off (EXTENDER.md E9). On, every request
+// and every platform dial of this strategy goes through an extender dialer:
+// the dialers an eval draws from are its extender dialers alone, so a round
+// that reaches no extender dials nothing else, and the eval keeps trying
+// extenders on its usual pacing until its request ends. The extender hint is
+// not read directly (GetExtenderHint), and an h3 carrier waits unless the
+// strategy names an extender for it (PlatformTransport.waitH3ExtenderPath).
+// Off is the ordinary strategy.
+//
+// Turning it on retires what a direct dialer could still carry: the pooled
+// connections of every dialer close, the verified routes and snapshots taken
+// before go stale with the generation, and each platform transport on this
+// strategy re-dials its live connection now (addAlwaysUseExtendersListener).
+// Either change clears the reach state (ExtenderUnreachableMonitor). A closed
+// strategy keeps what it had.
+func (self *ClientStrategy) SetAlwaysUseExtenders(alwaysUseExtenders bool) {
+	changed := func() bool {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		if self.closed || self.alwaysUseExtenders == nil {
+			return false
+		}
+		if !self.alwaysUseExtenders.Set(alwaysUseExtenders) {
+			return false
+		}
+		// the dialers a snapshot may hold changed with the setting
+		self.dialerGeneration++
+		return true
+	}()
+	if !changed {
+		return
+	}
+	self.extenderUnreachable.Set(false)
+	if self.log.V(1).Enabled() {
+		self.log.Infof("[net]always use extenders = %t\n", alwaysUseExtenders)
+	}
+	if !alwaysUseExtenders {
+		return
+	}
+	self.CloseIdleConnections()
+	for _, listener := range self.alwaysUseExtendersListeners.Get() {
+		HandleError(listener)
+	}
+}
+
+// Whether always use extenders is on (SetAlwaysUseExtenders). A bare test
+// strategy reads off.
+func (self *ClientStrategy) AlwaysUseExtenders() bool {
+	if self.alwaysUseExtenders == nil {
+		return false
+	}
+	return self.alwaysUseExtenders.Value()
+}
+
+// The setting, and a channel that closes at its next change. A bare test
+// strategy reads off, with a nil channel, which never closes.
+func (self *ClientStrategy) alwaysUseExtendersNotify() (bool, chan struct{}) {
+	if self.alwaysUseExtenders == nil {
+		return false, nil
+	}
+	return self.alwaysUseExtenders.Get()
+}
+
+// While always use extenders is on, whether the last complete dial round of an
+// eval -- every extender dialer the strategy had, and those it drew from the
+// directory -- reached no extender; false while the setting is off. The first
+// eval an extender dialer wins clears it. The apps show it as "no extender
+// reachable" while no extender carries a live connection either (sdk
+// ExtenderStatus.NoExtenderReachable). A failed round reads as unreachable
+// whatever failed in it: through an extender, an answer the platform refused
+// fails the round too. Never nil on a constructed strategy.
+func (self *ClientStrategy) ExtenderUnreachableMonitor() *MonitorValue[bool] {
+	return self.extenderUnreachable
+}
+
+// Calls `listener` each time always use extenders turns on, with no lock held,
+// after the pooled connections closed. Returns the unsubscribe, which may be
+// called more than once.
+func (self *ClientStrategy) addAlwaysUseExtendersListener(listener func()) func() {
+	if self.alwaysUseExtendersListeners == nil {
+		return func() {}
+	}
+	callbackId := self.alwaysUseExtendersListeners.Add(listener)
+	return func() {
+		self.alwaysUseExtendersListeners.Remove(callbackId)
+	}
+}
+
+// An eval was won by `dialer`: with always use extenders on, an extender's win
+// is one reached.
+func (self *ClientStrategy) noteExtenderReached(dialer *clientDialer) {
+	if dialer == nil || self.extenderUnreachable == nil || !dialer.IsExtender() {
+		return
+	}
+	self.extenderUnreachable.Set(false)
+}
+
+// A complete dial round of an eval won nothing: with always use extenders on,
+// no extender was reached.
+func (self *ClientStrategy) noteExtenderRoundFailed() {
+	if self.extenderUnreachable == nil || !self.AlwaysUseExtenders() {
+		return
+	}
+	self.extenderUnreachable.Set(true)
+}
+
+// Puts `dialers` in the weighted order an eval tries them in: each dialer's
+// chance to come first is its weight's share, the path weight of an extender
+// included (EXTENDER.md E8). Draws from dialerShuffleRandom when a test set
+// one, from a fixed start so the seed alone decides the order.
+func (self *ClientStrategy) shuffleDialers(dialers []*clientDialer, weights map[*clientDialer]float32) {
+	if self.dialerShuffleRandom == nil {
+		WeightedShuffle(dialers, weights)
+		return
+	}
+	// the map's order is random of its own; the key order is not
+	slices.SortStableFunc(dialers, func(a *clientDialer, b *clientDialer) int {
+		return strings.Compare(a.dialerKey(), b.dialerKey())
+	})
+	weightedShuffleWithEntropy(dialers, weights, 0, self.dialerShuffleRandom)
 }
 
 // ExtenderDirectory is the directory this strategy draws extenders from, nil
@@ -1297,9 +1445,16 @@ func (self *ClientStrategy) dialerWeightsSnapshot(webSocketOnly bool) (map[*clie
 			return weights, self.dialerGeneration
 		}
 
+		// read with the generation, which a change of the setting bumps
+		alwaysUseExtenders := self.AlwaysUseExtenders()
 		if len(self.extenderIpSecrets) == 0 {
 			for dialer, _ := range self.dialers {
 				if webSocketOnly && !dialer.supportsWebSocket() {
+					continue
+				}
+				if alwaysUseExtenders && dialer.extenderConfig == nil {
+					// every dial goes through an extender (E9): no normal,
+					// resilient, VLESS or alt dialer is drawn
 					continue
 				}
 				w := dialer.minimumWeight
@@ -1802,6 +1957,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		}
 		if selected != nil && selected.err == nil && selected.dialer != nil {
 			self.noteRaceWinner(networkId, selected.dialer)
+			self.noteExtenderReached(selected.dialer)
 		}
 	}()
 	startLate := func(dialers []*clientDialer) {
@@ -1988,7 +2144,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			parallelDialers := []*clientDialer{}
 
 			dialers := slices.Collect(maps.Keys(dialerWeights))
-			WeightedShuffle(dialers, dialerWeights)
+			self.shuffleDialers(dialers, dialerWeights)
 
 			for _, dialer := range dialers {
 				if self.dialerDelivered(dialer) {
@@ -2211,6 +2367,8 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			retirementRefreshed = true
 			continue
 		}
+		// a round with every extender tried, or none to try, and no winner
+		self.noteExtenderRoundFailed()
 
 		// the rate limit is important when when the connect timeout is small
 		// e.g. local closes due to disconnected network
@@ -2248,7 +2406,7 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 	attemptContext func(context.Context, int) (context.Context, context.CancelFunc),
 	requestTimeout time.Duration,
 	tryVerifiedOrigin func(context.Context) *evalResult,
-) *evalResult {
+) (selected *evalResult) {
 	handleCtx, handleCancel := context.WithTimeout(ctx, requestTimeout)
 	// merge handleCtx with self.ctx. A registration on self.ctx rather than a
 	// goroutine parked for the call: the callback starts only if the strategy
@@ -2268,6 +2426,9 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 		}
 		handleCancel()
 		contextWaitGroup.Wait()
+		if selected != nil && selected.err == nil {
+			self.noteExtenderReached(selected.dialer)
+		}
 	}()
 
 	if tryVerifiedOrigin != nil {
@@ -2293,9 +2454,13 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 		dialerWeights, _, dialerGeneration := self.dialerWeightsSnapshot(false)
 		retiredSnapshot := false
 
+		// in the weighted order a race draws (parallelEval), so among the
+		// dialers of one priority the delivery and path weights choose here
+		// too (EXTENDER.md E8); before, the map's random order chose
+		dialers := slices.Collect(maps.Keys(dialerWeights))
+		self.shuffleDialers(dialers, dialerWeights)
 		serialDialers := []*clientDialer{}
-
-		for dialer, _ := range dialerWeights {
+		for _, dialer := range dialers {
 			if dialer == discoveredDialer || self.dialerDelivered(dialer) {
 				serialDialers = append(serialDialers, dialer)
 			}
@@ -2745,6 +2910,12 @@ func (self *ClientStrategy) httpSerial(
 	var tryVerifiedOrigin func(context.Context) *evalResult
 	if operation != nil && !oneRequestClient {
 		tryVerifiedOrigin = func(handleCtx context.Context) *evalResult {
+			if self.AlwaysUseExtenders() && (operation.dialer == nil || !operation.dialer.IsExtender()) {
+				// the route a direct dialer verified is not reused while every
+				// dial goes through an extender (E9); the generation the
+				// setting bumps retires it as well
+				return nil
+			}
 			var pool *clientHttpPool
 			if operation.endpoint != registrationControlHttpEndpoint {
 				pool = operation.acquire(handleCtx)
