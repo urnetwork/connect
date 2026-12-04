@@ -16842,6 +16842,51 @@ paths:
         "503":
           description: Enrollment or the network's log is not available.
 
+  /sidecar/availability:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: Check the signed-in network's sidecar availability before enrollment
+      description: |
+        Report the rollout eligibility and client-facing gates of the network
+        in the signed network JWT. The lookup takes no network selector,
+        creates no client, and changes no enrollment or rollout state.
+        Before stage 2 the network must be on the same preview list the mint
+        uses. Stage 2 opens preview eligibility. In either stage, at least
+        one component gate must be open for the network to be available.
+      operationId: sidecarAvailability
+      security:
+        - NetworkJwtAuth: []
+      parameters:
+        - name: X-UR-Intended-Network-Id
+          in: header
+          description: The network the client is signed in to. A credential for a different network is refused.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: This network's sidecar availability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SidecarAvailabilityResult"
+        "400":
+          description: The intended network header is malformed.
+        "401":
+          description: The network JWT is missing, invalid or revoked.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+          description: |
+            This route accepts a signed network sign-in JWT only. It refuses
+            client JWTs (including sidecar JWTs), API keys and tokens derived
+            from API keys, and credentials without the required role. The
+            refusal is plain text.
+        "412":
+          description: The intended network does not match the bearer credential.
+        "503":
+          description: Authentication is unavailable, or the API is held for a restore.
+
   /sidecar/bind:
     post:
       x-internal: true
@@ -23588,6 +23633,14 @@ components:
         type: integer
         minimum: 1
   securitySchemes:
+    NetworkJwtAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        `Authorization: Bearer <network JWT>`, using the network sign-in
+        JWT returned by the login routes under `/auth`. Client JWTs, API
+        keys, and credentials derived from API keys are refused.
     BearerAuth:
       type: http
       scheme: bearer
@@ -40868,6 +40921,28 @@ components:
           type: string
         values:
           type: array
+          items:
+            type: string
+    SidecarAvailabilityResult:
+      type: object
+      required: [v, available, reason, components]
+      properties:
+        v:
+          type: integer
+          const: 1
+        available:
+          type: boolean
+        reason:
+          type: string
+          enum: ["", not_preview, gate_closed, client_unsupported]
+          description: |
+            Empty when available. `not_preview` means the network is
+            outside the preview rollout. `gate_closed` means no component
+            gate is open. `client_unsupported` is reserved for a client
+            compatibility check. This request carries no compatibility signal.
+        components:
+          type: array
+          description: Client-facing gate names open to this network, or an empty array when unavailable.
           items:
             type: string
     SidecarLabel:
