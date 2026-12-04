@@ -150,6 +150,34 @@ Check "bad digest" (Get-AssetSha256 ([pscustomobject]@{ digest = "sha512:00" }))
     }
 }
 
+# The installed provider checks both signatures ("provider check-release").
+# An older provider that exits 0 for any command is not a checker.
+if (-not $IsWindows) {
+    . (Get-ScriptFunction "Provider_Install_Win32.ps1" @("Test-IsWindows", "Get-CheckingProvider", "Invoke-ProviderCheck", "Test-SignedFile", "Get-ReleaseSigKey", "Get-SumsSha256", "Get-SigOpenSsl", "Test-ReleaseSignature", "Test-FileSha256"))
+    $Dir = Join-Path ([IO.Path]::GetTempPath()) -ChildPath "urnetwork-checker-$PID"
+    $null = New-Item -ItemType Directory -Path $Dir -Force
+    try {
+        $Provider = Join-Path $Dir -ChildPath "urnetwork"
+        $CodePath = Join-Path $Dir -ChildPath "code"
+        Set-Content -LiteralPath $Provider -Value "#!/bin/sh`n[ `"`$2`" = --probe ] && { echo 'check-release 1'; exit 0; }`nexit `$(cat '$CodePath')"
+        & chmod +x $Provider
+        $Sums = Join-Path $Dir -ChildPath "SHA256SUMS"
+        Set-Content -LiteralPath $Sums -Value "x"
+        Check "a provider that can check" (Get-CheckingProvider $Dir) $Provider
+        foreach ($Case in @(@("0", "checked"), @("10", "refused"), @("3", "unsigned"))) {
+            Set-Content -LiteralPath $CodePath -Value $Case[0]
+            Check "provider answers $($Case[0])" (Test-SignedFile -Folder $Dir -Version "1.2.3-4" -Name "a-1.2.3-4.ps1" -FilePath $Sums -SumsPath $Sums -SigPath "" -SigsPath "") $Case[1]
+        }
+        Check "no SHA256SUMS" (Test-SignedFile -Folder $Dir -Version "1.2.3-4" -Name "a-1.2.3-4.ps1" -FilePath $Sums -SumsPath "" -SigPath "" -SigsPath "") "unsigned"
+        Set-Content -LiteralPath $Provider -Value "#!/bin/sh`nexit 0"
+        Check "an older provider" (Get-CheckingProvider $Dir) ""
+        Check "an older provider, no .sig" (Test-SignedFile -Folder $Dir -Version "1.2.3-4" -Name "a-1.2.3-4.ps1" -FilePath $Sums -SumsPath $Sums -SigPath "" -SigsPath "") "unsigned"
+    }
+    finally {
+        Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # urnet-tools helpers.
 . (Get-ScriptFunction "urnet-tools.ps1" @("ConvertTo-Interval", "Remove-PathEntry"))
 Check "interval daily" (ConvertTo-Interval "daily") "day"
