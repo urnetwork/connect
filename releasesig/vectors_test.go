@@ -335,8 +335,11 @@ func TestBuiltInPolicy(t *testing.T) {
 	if DefaultPolicy.State != State0 {
 		t.Fatalf("state %d: moving to State2 is a release of its own (design H4, section 4)", DefaultPolicy.State)
 	}
-	if len(ReleaseKeys.Ed25519) != 1 || base64.StdEncoding.EncodeToString(ReleaseKeys.Ed25519[0]) != "Qm4V/UTZcuIRMFJuAzDhxf2CK6ycwxF0HFOcFhXBIYQ=" {
-		t.Fatal("the Ed25519 key older updaters know must stay built in")
+	if DefaultPolicy.RequireBothFrom != "" {
+		t.Fatal("RequireBothFrom is set only after release A, the first release that checks ML-DSA-87")
+	}
+	if len(ReleaseKeys.Ed25519) == 0 || base64.StdEncoding.EncodeToString(ReleaseKeys.Ed25519[0]) != "Qm4V/UTZcuIRMFJuAzDhxf2CK6ycwxF0HFOcFhXBIYQ=" {
+		t.Fatal("the Ed25519 key older updaters know must stay built in, first")
 	}
 	// without a built-in ML-DSA-87 key, demanding it would refuse every release
 	if (DefaultPolicy.RequireBothFrom != "" || DefaultPolicy.State >= State2) && len(ReleaseKeys.MlDsa87) < 2 {
@@ -346,5 +349,40 @@ func TestBuiltInPolicy(t *testing.T) {
 		if _, err := parseVersion(DefaultPolicy.RequireBothFrom); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// The built-in keys are the key ceremony's public lines: testdata/public-keys.txt
+// is a copy of the file the ceremony saved. Each line is "role kind keyid
+// publickey", and each key id must be its key's.
+func TestBuiltInKeysMatchCeremony(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "public-keys.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 4 {
+			t.Fatalf("not a public line: %q", line)
+		}
+		raw, err := base64.StdEncoding.DecodeString(fields[3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if KeyId(fields[1], raw) != fields[2] {
+			t.Fatalf("%s %s: the key id is not the key's", fields[0], fields[1])
+		}
+		lines[fields[0]+" "+fields[1]] = fields[3]
+	}
+	b64 := base64.StdEncoding.EncodeToString
+	if len(ReleaseKeys.Ed25519) != 2 || b64(ReleaseKeys.Ed25519[1]) != lines["spare ed25519"] {
+		t.Fatal("ReleaseKeys.Ed25519 must be today's key, then the spare of testdata/public-keys.txt")
+	}
+	if len(ReleaseKeys.MlDsa87) != 2 || b64(ReleaseKeys.MlDsa87[0].Bytes()) != lines["daily ml-dsa-87"] || b64(ReleaseKeys.MlDsa87[1].Bytes()) != lines["spare ml-dsa-87"] {
+		t.Fatal("ReleaseKeys.MlDsa87 must be the daily, then the spare key of testdata/public-keys.txt")
 	}
 }
