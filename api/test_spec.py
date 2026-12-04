@@ -254,11 +254,10 @@ class SpecTest(unittest.TestCase):
         self.assertIn("`ip_changed`", reason)
         # server model.proxyExitApiState: a strict exit reads pending before
         # its first confirm, and replacing from the moment it is marked
-        # failing, because its device carries nothing then
+        # failing
         self.assertEqual(["assigned", "replacing", "no_supply", "pending"], consts(exit_properties["state"]))
         state = " ".join(exit_properties["state"]["description"].split())
         self.assertIn("`pending`, for a `strict` proxy only", state)
-        self.assertIn("A `strict` proxy carries traffic only while `assigned`.", state)
         self.assertIn("from the moment its exit is marked failing", state)
         self.assertEqual(["residential"], consts(schemas["FindProviders2Args"]["properties"]["exit_class"]))
         error = schemas["AuthNetworkClientResult"]["properties"]["error"]["properties"]
@@ -266,6 +265,41 @@ class SpecTest(unittest.TestCase):
         description = " ".join(self.spec["paths"]["/network/auth-client"]["post"]["description"].split())
         self.assertIn("Residential-only exits are a UR Pro feature.", description)
         self.assertIn('unique_exit_replace must be "auto", "manual" or "strict".', description)
+
+    def test_strict_mode_is_described_by_its_checks(self):
+        # server proxy/proxy_unique_exit.go: a strict proxy acts on its
+        # checks, so traffic can leave from a new address until a check finds
+        # it, and through the old exit for a few seconds after a rotate. The
+        # text said that it never sends traffic through another IP, and that
+        # it carries traffic only while its exit reads assigned.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        replace = description(proxy_config["unique_exit_replace"])
+        # the owner's words (2026-12-04)
+        self.assertIn(
+            "Strict mode checks the exit about once a minute. If its address "
+            "changes or it fails, the proxy stops carrying traffic, usually "
+            "within a minute or two, and starts again when the same address "
+            "returns. Only rotate-exit moves it to a new address.",
+            replace,
+        )
+        self.assertIn("After rotate-exit the old exit can answer for a few seconds", replace)
+        self.assertIn(
+            "after rotate-exit the old exit can answer for a few seconds",
+            description(self.spec["paths"]["/network/proxy/rotate-exit"]["post"]),
+        )
+        state = description(schemas["ProxyExit"]["properties"]["state"])
+        self.assertIn("after a rotate the old exit can answer for a few seconds", state)
+        self.assertIn("The proxy follows its state within about 20 seconds", state)
+        exit_class = description(proxy_config["exit_class"])
+        self.assertIn("A held `manual` exit keeps carrying traffic until you rotate it.", exit_class)
+        for text in (replace, state, exit_class):
+            for claim in ("never sends", "only while", "fails closed", "never a fallback"):
+                self.assertNotIn(claim, text)
 
     def test_find_providers2_refuses_exit_class_as_auth_client_does(self):
         # server api/handlers findProviders2WithExitClassGate and
