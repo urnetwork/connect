@@ -385,6 +385,11 @@ func TestBuiltInKeysMatchCeremony(t *testing.T) {
 	if len(ReleaseKeys.MlDsa87) != 2 || b64(ReleaseKeys.MlDsa87[0].Bytes()) != lines["daily ml-dsa-87"] || b64(ReleaseKeys.MlDsa87[1].Bytes()) != lines["spare ml-dsa-87"] {
 		t.Fatal("ReleaseKeys.MlDsa87 must be the daily, then the spare key of testdata/public-keys.txt")
 	}
+	// notices are signed by the two spares, and only by them
+	if len(NoticeKeys.Ed25519) != 1 || b64(NoticeKeys.Ed25519[0]) != lines["spare ed25519"] ||
+		len(NoticeKeys.MlDsa87) != 1 || b64(NoticeKeys.MlDsa87[0].Bytes()) != lines["spare ml-dsa-87"] {
+		t.Fatal("NoticeKeys must be the spare Ed25519 and the spare ML-DSA-87 key of testdata/public-keys.txt")
+	}
 	// the build machine's key signs only the builder's own list, never a
 	// release: updaters must not trust it
 	if lines["build ml-dsa-87"] == "" {
