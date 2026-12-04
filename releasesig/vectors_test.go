@@ -385,4 +385,14 @@ func TestBuiltInKeysMatchCeremony(t *testing.T) {
 	if len(ReleaseKeys.MlDsa87) != 2 || b64(ReleaseKeys.MlDsa87[0].Bytes()) != lines["daily ml-dsa-87"] || b64(ReleaseKeys.MlDsa87[1].Bytes()) != lines["spare ml-dsa-87"] {
 		t.Fatal("ReleaseKeys.MlDsa87 must be the daily, then the spare key of testdata/public-keys.txt")
 	}
+	// the build machine's key signs only the builder's own list, never a
+	// release: updaters must not trust it
+	if lines["build ml-dsa-87"] == "" {
+		t.Fatal("testdata/public-keys.txt has no build ml-dsa-87 line")
+	}
+	for _, key := range ReleaseKeys.MlDsa87 {
+		if b64(key.Bytes()) == lines["build ml-dsa-87"] {
+			t.Fatal("the build machine's key must not be a release key")
+		}
+	}
 }
