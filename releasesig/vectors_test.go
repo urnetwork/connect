@@ -395,9 +395,14 @@ func TestBuiltInKeysMatchCeremony(t *testing.T) {
 	if lines["build ml-dsa-87"] == "" {
 		t.Fatal("testdata/public-keys.txt has no build ml-dsa-87 line")
 	}
-	for _, key := range ReleaseKeys.MlDsa87 {
+	for _, key := range append(append([]*mldsa.PublicKey{}, ReleaseKeys.MlDsa87...), NoticeKeys.MlDsa87...) {
 		if b64(key.Bytes()) == lines["build ml-dsa-87"] {
-			t.Fatal("the build machine's key must not be a release key")
+			t.Fatal("the build machine's key must not be a release or notice key")
 		}
+	}
+	// the build key made in the nightly's launchd context (2026-12-04); the
+	// one made before it in a terminal could not sign there and is retired
+	if !strings.Contains(string(data), "\nbuild ml-dsa-87 f16e7e1d7bd53451 ") || strings.Contains(string(data), "dffce3700fc77f9b") {
+		t.Fatal("testdata/public-keys.txt must have the launchd-made build key f16e7e1d7bd53451, and not the retired dffce3700fc77f9b")
 	}
 }
