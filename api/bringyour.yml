@@ -16857,8 +16857,10 @@ paths:
         Before stage 2 the network must be on the same preview list the mint
         uses. Stage 2 opens preview eligibility. In either stage, at least
         one component gate must be open for the network to be available.
-        Deployments that previously issued JWTs without preserving API-key
-        provenance keep the rollout closed until those issuers are retired
+        Availability is off by default. Until `sidecar.availability.enabled`
+        is true in `sidecar.yml`, every accepted network sign-in receives
+        `gate_closed` and an empty component list in both stages. Enable it
+        only after issuers that omitted API-key provenance have been retired
         and their affected JWTs no longer authenticate.
       operationId: sidecarAvailability
       security:
@@ -40943,9 +40945,9 @@ components:
           enum: ["", not_preview, gate_closed, client_unsupported]
           description: |
             Empty when available. `not_preview` means the network is
-            outside the preview rollout. `gate_closed` means enrollment
-            support is unavailable or no component gate is open.
-            `client_unsupported` is reserved for a client
+            outside the preview rollout. `gate_closed` means the availability
+            rollout is off, enrollment support is unavailable, or no component
+            gate is open. `client_unsupported` is reserved for a client
             compatibility check. This request carries no compatibility signal.
         components:
           type: array
