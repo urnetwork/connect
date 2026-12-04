@@ -243,7 +243,8 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 	flight := quicSendFlightForConn(entry.conn)
 	writer := flight.newWriter(stream) // must precede even the request HEADERS
 	var sendFinished atomic.Bool
-	// True only when response closure precedes request-context cancellation.
+	// True only when response closure precedes both the request deadline and
+	// request-context cancellation.
 	var responseFinished atomic.Bool
 	stopRequest := context.AfterFunc(ctx, func() {
 		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
@@ -252,7 +253,11 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 			body.Close()
 		}
 	})
-	if deadline, ok := ctx.Deadline(); ok {
+	// The stream deadlines are the request deadline's own instant. The context
+	// ends on a timer goroutine of its own, so either can end a stalled
+	// exchange first.
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline {
 		stream.SetReadDeadline(deadline)
 		writer.SetWriteDeadline(deadline)
 	}
@@ -363,8 +368,14 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 		// synchronously; that later cancellation must not masquerade as an
 		// upload failure while the asynchronous terminal-ACK join is running.
 		stopRequest()
-		responseFinished.Store(ctx.Err() == nil)
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		// The stream's read deadline can end a stalled read, and the caller
+		// close the body, before the context's timer has run. The clock says
+		// the deadline came whichever of the two ended the read.
+		ctxErr := ctx.Err()
+		deadlineReached := errors.Is(ctxErr, context.DeadlineExceeded) ||
+			hasDeadline && !time.Now().Before(deadline)
+		responseFinished.Store(ctxErr == nil && !deadlineReached)
+		if deadlineReached {
 			// what stalled this response, a path whose MTU shrank most of
 			// all, would stall the next one on the same connection, which
 			// the small packets that still cross keep up
