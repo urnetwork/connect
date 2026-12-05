@@ -517,6 +517,30 @@ func TestExtenderSeedBootstrapVerifiesTheIntendedServerName(t *testing.T) {
 	requireNothingDialable(t, bootstrap.directory)
 }
 
+// A mirror that speaks nothing newer than tls 1.2 is refused as tls, once,
+// with nothing made dialable: the pass offers tls 1.3 only, as every dial to
+// the platform's servers. Before the change it accepted the mirror's bundle.
+func TestExtenderSeedBootstrapRefusesAMirrorOfTls12Only(t *testing.T) {
+	bootstrap := newTestSeedBootstrap(t)
+	server := httptest.NewUnstartedServer(testSeedArtifactHandler(bootstrap.artifact(t, 1)))
+	server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{bootstrap.certificate},
+		MaxVersion:   tls.VersionTLS12,
+	}
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	settings := bootstrap.settings(
+		&ExtenderSeedMirror{Url: "https://seed-a.example/seed", Address: server.Listener.Addr().String()},
+	)
+	result, err, _ := bootstrap.run(t, t.Context(), settings)
+	requireExtenderSeedCode(t, err, ExtenderSeedCodeFetch)
+	if result.Mirrors[0].Outcome != ExtenderSeedMirrorOutcomeTls || result.Mirrors[0].AttemptCount != 1 {
+		t.Fatalf("outcome = %s after %d attempts, expected one tls refusal", result.Mirrors[0].Outcome, result.Mirrors[0].AttemptCount)
+	}
+	requireNothingDialable(t, bootstrap.directory)
+}
+
 // A mirror that is overloaded or mid-update is tried again after a backoff;
 // one that answers that it has nothing is not.
 func TestExtenderSeedBootstrapRetries(t *testing.T) {

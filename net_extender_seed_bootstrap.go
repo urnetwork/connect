@@ -373,8 +373,9 @@ func newExtenderSeedBootstrapPass(
 		Proxy:       nil,
 		DialContext: self.dialContext,
 		TLSClientConfig: &tls.Config{
-			RootCAs:    settings.RootCAs,
-			MinVersion: tls.VersionTLS12,
+			RootCAs: settings.RootCAs,
+			// as every dial to the platform's own servers
+			MinVersion: tls.VersionTLS13,
 		},
 		TLSHandshakeTimeout:    settings.AttemptTimeout,
 		ResponseHeaderTimeout:  settings.AttemptTimeout,
@@ -811,6 +812,13 @@ func (self *extenderSeedBootstrapPass) classifyFetchError(
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
 		return ExtenderSeedMirrorOutcomeDial, true
+	}
+	// an alert the mirror sent, such as the protocol_version alert of a mirror
+	// without tls 1.3: crypto/tls reports it as a "remote error", and
+	// tls.AlertError is only an alert of the client's own. Another attempt
+	// gets the same answer
+	if errors.As(err, &opErr) && opErr.Op == "remote error" {
+		return ExtenderSeedMirrorOutcomeTls, false
 	}
 	return ExtenderSeedMirrorOutcomeFetch, true
 }

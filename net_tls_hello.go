@@ -39,8 +39,11 @@ package connect
 //
 // A configuration the Chrome hello cannot carry exactly keeps Go's hello too:
 // client certificates, an ech configuration, or a restriction of the cipher
-// suites, groups or versions, each of which the Chrome hello would drop or
-// widen.
+// suites, groups or newest version, each of which the Chrome hello would drop
+// or widen. An oldest version of TLS 1.3 it carries: the hello still lists
+// TLS 1.2, as Chrome's does, so its bytes are Chrome's, and the dial refuses a
+// server that picks TLS 1.2 with a protocol_version alert, before anything of
+// the client's but the hello is sent (setChromeClientHelloMinVersion).
 //
 // A Chrome-hello dial that verifies against connect's pinned roots verifies
 // its chain through the process verified-chain cache (net_tls_chain_cache.go),
@@ -85,11 +88,12 @@ func chromeClientHelloApplies(fingerprint string, config *tls.Config, readsTlsCo
 	if len(config.EncryptedClientHelloConfigList) != 0 {
 		return false
 	}
-	// the hello offers its own suites and groups, and tls 1.2 and 1.3
+	// the hello offers its own suites and groups, and tls 1.2 and 1.3; a dial
+	// may refuse tls 1.2 (setChromeClientHelloMinVersion)
 	if len(config.CipherSuites) != 0 || len(config.CurvePreferences) != 0 {
 		return false
 	}
-	if tls.VersionTLS12 < config.MinVersion || (config.MaxVersion != 0 && config.MaxVersion < tls.VersionTLS13) {
+	if tls.VersionTLS13 < config.MinVersion || (config.MaxVersion != 0 && config.MaxVersion < tls.VersionTLS13) {
 		return false
 	}
 	if slices.Contains(config.NextProtos, "h2") && !readsTlsConnectionState {
@@ -127,6 +131,20 @@ func chromeClientHelloSpec(nextProtos []string) (*utls.ClientHelloSpec, error) {
 	extensions = append(extensions, &utls.UtlsPreSharedKeyExtension{})
 	spec.Extensions = extensions
 	return &spec, nil
+}
+
+// Holds a Chrome hello's dial to minVersion when that is TLS 1.3, while the
+// hello keeps listing every version Chrome's lists, TLS 1.2 included: uTLS
+// takes the versions it accepts from the spec's bounds, and writes the hello's
+// supported_versions from the spec's extension. A server that picks TLS 1.2 is
+// then refused with a protocol_version alert, before the client sends anything
+// past its hello. An older minVersion leaves the spec as Chrome's.
+func setChromeClientHelloMinVersion(spec *utls.ClientHelloSpec, minVersion uint16) {
+	if minVersion < tls.VersionTLS13 {
+		return
+	}
+	spec.TLSVersMin = tls.VersionTLS13
+	spec.TLSVersMax = tls.VersionTLS13
 }
 
 // The uTLS form of a dial's crypto/tls configuration: its server name, its
@@ -307,6 +325,7 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 		conn.Close()
 		return nil, err
 	}
+	setChromeClientHelloMinVersion(spec, config.MinVersion)
 	chromeConfig := newChromeTlsConfig(config, self.chromeSessionCache)
 	chainVerification := self.chainCache.verification(config)
 	if chainVerification != nil {

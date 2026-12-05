@@ -303,7 +303,8 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	} else {
 		conn, err = plainDial(dialCtx, "tcp", hostPort)
 		if err == nil && secure {
-			config := &tls.Config{MinVersion: tls.VersionTLS12}
+			// as every dial to the platform's own servers (DefaultTlsConfig)
+			config := &tls.Config{MinVersion: tls.VersionTLS13}
 			if dialer.TLSClientConfig != nil {
 				config = dialer.TLSClientConfig.Clone()
 			}
