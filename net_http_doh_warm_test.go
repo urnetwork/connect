@@ -78,7 +78,7 @@ func TestDohClientSessionCache(t *testing.T) {
 	pinned := &tls.Config{ServerName: "pinned.example"}
 	settings.DnsResolverSettings.TlsConfig = pinned
 
-	httpClient := httpClientWithDialer(settings, settings.DialContext, tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity))
+	httpClient := httpClientWithDialer(settings, settings.DialContext, tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity), &dohTlsNameCounts{})
 	tr := httpClient.Transport.(*http.Transport)
 	if tr.TLSClientConfig.ClientSessionCache == nil {
 		t.Fatalf("doh client tls config must carry a session cache")
@@ -96,7 +96,7 @@ func TestDohClientSessionCache(t *testing.T) {
 	// a config that already has a cache keeps it
 	ownCache := tls.NewLRUClientSessionCache(4)
 	settings.DnsResolverSettings.TlsConfig = &tls.Config{ClientSessionCache: ownCache}
-	httpClient = httpClientWithDialer(settings, settings.DialContext, tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity))
+	httpClient = httpClientWithDialer(settings, settings.DialContext, tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity), &dohTlsNameCounts{})
 	tr = httpClient.Transport.(*http.Transport)
 	if tr.TLSClientConfig.ClientSessionCache != tls.ClientSessionCache(ownCache) {
 		t.Fatalf("existing session cache must be kept")

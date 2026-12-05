@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"log"
 	"math/big"
@@ -39,8 +40,10 @@ import (
 // handshake: for the server name the ClientHello carries, or, once
 // certifyAddrOnly is set, for that address alone whatever the ClientHello
 // carries. A ClientHello without a name gets a certificate that names nothing.
-// It records the name of every ClientHello, "" for none, and answers every A
-// and AAAA query with documentation addresses. Safe for concurrent use.
+// Before that, helloAction may end the handshake instead, as a censor or a
+// name-filtering proxy would (testDohHelloAction). It records the name of
+// every ClientHello, "" for none, and answers every A and AAAA query with
+// documentation addresses. Safe for concurrent use.
 type testDohNameServer struct {
 	listener net.Listener
 	rootCas  *x509.CertPool
@@ -51,7 +54,25 @@ type testDohNameServer struct {
 	helloNames      []string
 	certifyAddr     netip.Addr
 	dialedAddresses []string
+	// what to do with a ClientHello by its server name, nil to serve every one
+	helloAction func(helloName string) testDohHelloAction
 }
+
+// What the test server does with a ClientHello, before any ServerHello.
+type testDohHelloAction int
+
+const (
+	// answer it: a ServerHello and a minted certificate
+	testDohHelloServe testDohHelloAction = iota
+	// reset the connection
+	testDohHelloReset
+	// close the connection, an end of stream
+	testDohHelloEnd
+	// answer plaintext that is no tls, as a block page, and close
+	testDohHelloGarbage
+	// answer with a certificate for another name than the one asked
+	testDohHelloWrongName
+)
 
 func newTestDohNameServer(t *testing.T) *testDohNameServer {
 	t.Helper()
@@ -91,7 +112,29 @@ func newTestDohNameServer(t *testing.T) *testDohNameServer {
 	}
 	tlsListener := tls.NewListener(listener, &tls.Config{
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			certificate, err := server.mint(hello.ServerName)
+			action := server.record(hello.ServerName)
+			switch action {
+			case testDohHelloReset:
+				if tcpConn, ok := hello.Conn.(*net.TCPConn); ok {
+					tcpConn.SetLinger(0)
+				}
+				hello.Conn.Close()
+				return nil, errors.New("reset")
+			case testDohHelloEnd:
+				hello.Conn.Close()
+				return nil, errors.New("end of stream")
+			case testDohHelloGarbage:
+				hello.Conn.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+				hello.Conn.Close()
+				return nil, errors.New("garbage")
+			}
+			var certificate tls.Certificate
+			var err error
+			if action == testDohHelloWrongName {
+				certificate, err = server.mintFor("other.example", netip.Addr{})
+			} else {
+				certificate, err = server.mint(hello.ServerName)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -115,15 +158,41 @@ func newTestDohNameServer(t *testing.T) *testDohNameServer {
 	return server
 }
 
-// Records the ClientHello's name and mints the certificate it is answered
-// with (see testDohNameServer).
+// Records a ClientHello's name, and returns what to do with it.
+func (self *testDohNameServer) record(helloName string) testDohHelloAction {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.helloNames = append(self.helloNames, helloName)
+	if self.helloAction == nil {
+		return testDohHelloServe
+	}
+	return self.helloAction(helloName)
+}
+
+// From here on, act on each ClientHello as helloAction says.
+func (self *testDohNameServer) actOnHellos(helloAction func(helloName string) testDohHelloAction) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.helloAction = helloAction
+}
+
+// Mints the certificate a ClientHello is answered with: for helloName, or
+// for certifyAddr once that is set (see testDohNameServer).
 func (self *testDohNameServer) mint(helloName string) (tls.Certificate, error) {
 	certifyAddr := func() netip.Addr {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		self.helloNames = append(self.helloNames, helloName)
 		return self.certifyAddr
 	}()
+	if certifyAddr.IsValid() {
+		return self.mintFor("", certifyAddr)
+	}
+	return self.mintFor(helloName, netip.Addr{})
+}
+
+// Mints a certificate of the test authority for name, or for addr when it is
+// valid; for neither, one that names nothing.
+func (self *testDohNameServer) mintFor(name string, addr netip.Addr) (tls.Certificate, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, err
@@ -136,10 +205,10 @@ func (self *testDohNameServer) mint(helloName string) (tls.Certificate, error) {
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	switch {
-	case certifyAddr.IsValid():
-		template.IPAddresses = []net.IP{net.IP(certifyAddr.AsSlice())}
-	case helloName != "":
-		template.DNSNames = []string{helloName}
+	case addr.IsValid():
+		template.IPAddresses = []net.IP{net.IP(addr.AsSlice())}
+	case name != "":
+		template.DNSNames = []string{name}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, self.caCert, &key.PublicKey, self.caKey)
 	if err != nil {

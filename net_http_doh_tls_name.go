@@ -13,10 +13,23 @@ package connect
 // address on 2026-12-02 while their handshakes with a name passed; and an
 // address certificate is a side offer of the operator's (DNS.SB's is
 // reissued every few days by a different authority than its name
-// certificate). So every DoH dial of an operator's address sends the name the
-// operator serves DoH under, the one a browser sends, and verifies the
-// certificate against that name and never the address (DohTlsServerName,
-// which httpClientWithDialer's tls dial applies).
+// certificate). So every DoH dial of an operator's address first sends the
+// name the operator serves DoH under, the one a browser sends, and verifies
+// the certificate against that name (DohTlsServerName, which
+// httpClientWithDialer's tls dial applies).
+//
+// A censor that blocks a well known DoH name (as in ir, ru, tm, and cn beyond
+// its regional presets) can do the opposite: let a handshake without a name
+// through and stop one with the name. So a named handshake that ends before
+// the server's hello, by a reset, an end of stream, a refusal or its share of
+// the handshake timer (DohSettings.NamedTlsTimeout), and with no certificate
+// seen, is retried once on the same server without a name and verified
+// against the address, as every dial was before 2026-12-05. A named handshake
+// that got the server's hello and then failed, a certificate that does not
+// verify for the name above all, is never retried without the name: the
+// server answered under the name, and the failure is its own. The retry stays
+// inside the handshake timer, and the connection that answers says which way
+// it was made (DohRoute.TlsServerName; dohTlsNameCounts).
 //
 // Each operator's name is kept here with the addresses it serves it at
 // (dohOperatorTlsNames), and every ip addressed DoH url that connect or the
@@ -26,9 +39,11 @@ package connect
 // user wrote it, by address, and verified against the address.
 
 import (
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // One DoH operator's service: the name it serves DoH under, and the addresses
@@ -103,4 +118,46 @@ func DohTlsServerName(host string) (tlsServerName string, ok bool) {
 		}
 	}
 	return host, false
+}
+
+// The tls handshakes of one DoH owner's dials of servers that an operator of
+// dohOperatorTlsNames serves at an address (httpClientWithDialer): the named
+// handshakes that completed, the nameless retries made after a named
+// handshake ended before the server's hello, and the retries that completed.
+// Safe for concurrent use; the zero value counts from zero.
+type dohTlsNameCounts struct {
+	named           atomic.Uint64
+	namelessRetries atomic.Uint64
+	nameless        atomic.Uint64
+}
+
+// A connection a client's tls handshake reads through, which keeps the first
+// bytes the server sent, enough to tell whether its first record was a
+// ServerHello (serverHello). Read and serverHello are not safe for concurrent
+// use with each other: the handshake reads, then its caller asks.
+type dohServerHelloWatch struct {
+	net.Conn
+	head []byte
+}
+
+// The bytes of a TLS record header and the type of the handshake message
+// that follows it: what tells a ServerHello from anything else.
+const dohServerHelloHeadByteCount = 6
+
+func (self *dohServerHelloWatch) Read(b []byte) (int, error) {
+	n, err := self.Conn.Read(b)
+	if 0 < n && len(self.head) < dohServerHelloHeadByteCount {
+		self.head = append(self.head, b[:min(n, dohServerHelloHeadByteCount-len(self.head))]...)
+	}
+	return n, err
+}
+
+// Whether the server's first record was a handshake record that starts with
+// a ServerHello (a HelloRetryRequest is one too): the server engaged with the
+// handshake as it was sent. Nothing read, an alert, or anything else is no
+// ServerHello.
+func (self *dohServerHelloWatch) serverHello() bool {
+	const recordTypeHandshake = 22
+	const handshakeTypeServerHello = 2
+	return dohServerHelloHeadByteCount <= len(self.head) && self.head[0] == recordTypeHandshake && self.head[5] == handshakeTypeServerHello
 }
