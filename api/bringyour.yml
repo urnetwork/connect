@@ -6459,7 +6459,8 @@ paths:
       tags: [Other]
       summary: Get Client Key
       description: |
-        Fetch the published Ed25519 public key for a client id.
+        Fetch the published Ed25519 public key for a client id, and the hash
+        of the post-quantum key published beside it, if any.
         Unauthenticated by design - the value is a public key meant to be
         fetchable by any peer. A client that has never published a key
         returns `{"public_key": null}` with HTTP 200.
@@ -24208,6 +24209,27 @@ components:
             base64 encoded Ed25519 public key for the client id.
             null when the client has never published a key.
           type: [string, "null"]
+        post_quantum_key:
+          description: |
+            The post-quantum identity key the client published beside this
+            Ed25519 key, by its hash. Peers get the key itself from the
+            client and compare its hash with this one. Absent when the
+            client published none, or published it with an Ed25519 key that
+            is no longer current.
+          type: object
+          required:
+            - kind
+            - hash
+          properties:
+            kind:
+              description: The key's kind, `ml-dsa-87` (FIPS 204).
+              type: string
+            hash:
+              description: |
+                base64 encoded 32-byte SHA-256 of the tag
+                `urnetwork-client-post-quantum-key-hash-v1`, a zero byte,
+                the kind's number (1 for ML-DSA-87) and the public key.
+              type: string
 
     GetClientKeyHistoryResult:
       type: object
