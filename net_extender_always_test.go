@@ -8,8 +8,10 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -420,4 +422,180 @@ func TestH3WaitsWhileEveryDialGoesThroughAnExtender(t *testing.T) {
 			t.Fatal("h3 did not connect again once the setting was off")
 		}
 	})
+}
+
+// Turning the setting on closes the direct connections an earlier request
+// left pooled, so no direct connection to the platform outlives the change,
+// and the next request goes through the extender on a connection of its own.
+// Both requests enter through HttpGetWithStrategyRaw on a strategy built from
+// DefaultClientStrategySettings, whose race dials every direct route; the
+// server sees each connection's state.
+func TestClientStrategyAlwaysUseExtendersClosesThePooledDirectConnections(t *testing.T) {
+	// the server's last state of each connection, by its client address
+	var stateLock sync.Mutex
+	connStates := map[string]http.ConnState{}
+	stateChanged := NewMonitor()
+	server := newFamilyHttptestUnstartedServer(t, 4, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	}))
+	server.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+		stateLock.Lock()
+		defer stateLock.Unlock()
+		connStates[conn.RemoteAddr().String()] = state
+		stateChanged.NotifyAll()
+	}
+	server.Start()
+	defer server.Close()
+	serverAddr := server.Listener.Addr().String()
+
+	// the local address of every direct connection the strategy dialed
+	var directAddrs sync.Map
+	var directDialCount atomic.Int64
+	settings := DefaultClientStrategySettings()
+	settings.GetPreferredRouteHedgeDelay = 0
+	settings.DialContextSettings = &DialContextSettings{
+		DialContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
+			directDialCount.Add(1)
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err == nil {
+				directAddrs.Store(conn.LocalAddr().String(), true)
+			}
+			return conn, err
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	clientStrategy := NewClientStrategy(ctx, settings)
+	defer clientStrategy.Close()
+
+	if _, err := HttpGetWithStrategyRaw(ctx, clientStrategy, server.URL+"/status", ""); err != nil {
+		t.Fatal(err)
+	}
+	if directDialCount.Load() == 0 {
+		t.Fatal("off: the request was served without a direct dial")
+	}
+	// the direct connections that served the request and stay pooled
+	pooledAddrs := func() []string {
+		stateLock.Lock()
+		defer stateLock.Unlock()
+		addrs := []string{}
+		directAddrs.Range(func(key any, _ any) bool {
+			if addr := key.(string); connStates[addr] == http.StateIdle {
+				addrs = append(addrs, addr)
+			}
+			return true
+		})
+		return addrs
+	}()
+	if len(pooledAddrs) == 0 {
+		t.Fatal("off: the request left no direct connection pooled")
+	}
+
+	// a stand-in extender: its plain dial reaches the server, which is what a
+	// relay does with what the strategy sends through it
+	var extenderDialCount atomic.Int64
+	extenderDialer := newExtenderClientDialer(clientStrategy.settings, &ExtenderConfig{
+		Ip:      netip.MustParseAddr("192.0.2.44"),
+		Profile: ExtenderProfile{ConnectMode: ExtenderConnectModeTcpTls},
+	}, nil)
+	extenderDialer.dialContext = func(ctx context.Context, network string, addr string) (net.Conn, error) {
+		extenderDialCount.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, "tcp", serverAddr)
+	}
+	clientStrategy.mutex.Lock()
+	clientStrategy.dialers[extenderDialer] = true
+	clientStrategy.dialerGeneration++
+	clientStrategy.mutex.Unlock()
+
+	clientStrategy.SetAlwaysUseExtenders(true)
+	for {
+		openCount, update := func() (int, chan struct{}) {
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			update := stateChanged.NotifyChannel()
+			openCount := 0
+			for _, addr := range pooledAddrs {
+				if connStates[addr] != http.StateClosed {
+					openCount += 1
+				}
+			}
+			return openCount, update
+		}()
+		if openCount == 0 {
+			break
+		}
+		select {
+		case <-update:
+		case <-ctx.Done():
+			t.Fatalf("on: %d of the %d pooled direct connections stayed open after every dial went through an extender", openCount, len(pooledAddrs))
+		}
+	}
+
+	directDialCount.Store(0)
+	if _, err := HttpGetWithStrategyRaw(ctx, clientStrategy, server.URL+"/status", ""); err != nil {
+		t.Fatal(err)
+	}
+	if count := directDialCount.Load(); count != 0 {
+		t.Fatalf("on: %d direct dials, expected none", count)
+	}
+	if extenderDialCount.Load() == 0 {
+		t.Fatal("on: the request did not go through the extender")
+	}
+}
+
+// The replacement h1 a window mint prepares (prepareReplacementH1) is a direct
+// TLS dial to the platform through the strategy's sole direct route. Off, the
+// route is eligible and the platform sees the prepared connection. On, nothing
+// is prepared and the platform sees no connection: the window's h1, which the
+// setting makes every window transport's mode, dials through an extender.
+func TestClientStrategyAlwaysUseExtendersPreparesNoDirectReplacementH1(t *testing.T) {
+	var connectionCount atomic.Int64
+	platform := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	platform.Config.ConnState = func(conn net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connectionCount.Add(1)
+		}
+	}
+	platform.StartTLS()
+	defer platform.Close()
+	tlsConfig := platform.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	clientStrategy, dialer := newDeliveryTestStrategy(t, tlsConfig)
+	address := strings.TrimPrefix(platform.URL, "https://")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	settings := DefaultPlatformTransportSettings()
+
+	preparation := clientStrategy.prepareReplacementH1(ctx, "wss://"+address, settings)
+	if preparation == nil {
+		t.Fatal("off: the sole direct route was not eligible for a prepared h1")
+	}
+	conn, reservation := preparation.take(ctx, dialer, address)
+	if conn == nil {
+		t.Fatal("off: no TLS connection was prepared")
+	}
+	conn.Close()
+	if reservation != nil {
+		reservation.Release()
+	}
+	if count := connectionCount.Load(); count != 1 {
+		t.Fatalf("off: the platform saw %d connections, expected the prepared one", count)
+	}
+
+	clientStrategy.SetAlwaysUseExtenders(true)
+	if preparation := clientStrategy.prepareReplacementH1(ctx, "wss://"+address, settings); preparation != nil {
+		conn, reservation := preparation.take(ctx, dialer, address)
+		if conn != nil {
+			conn.Close()
+		}
+		if reservation != nil {
+			reservation.Release()
+		}
+		t.Fatal("on: a direct h1 was prepared through the sole direct route")
+	}
+	if count := connectionCount.Load(); count != 1 {
+		t.Fatalf("on: the platform saw %d connections, expected no new one", count)
+	}
 }
