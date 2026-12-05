@@ -7,6 +7,7 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -26,14 +27,21 @@ func testingH3PathHoldEnd(lifetime time.Duration, silent bool) h3ConnectionEnd {
 	}
 }
 
+// A hold, and an h1 connection that has carried for an hour beside it.
+func testingH3PathHoldWithCarrier(now time.Time) (*h3PathHold, *H3PathHoldSettings, uint64) {
+	settings := DefaultH3PathHoldSettings()
+	pathHold := newH3PathHold(*settings)
+	generation := pathHold.generation()
+	pathHold.noteCarrierUp(h3PathHoldKey{mode: TransportModeH1}, generation, now.Add(-time.Hour))
+	return pathHold, settings, generation
+}
+
 // EarlyDeathCount early deaths in a row hold the mode for HoldTimeout; after a
 // hold, one early death holds it again for twice as long, up to HoldMaxTimeout.
 func TestH3PathHoldHoldsAfterEarlyDeathsAndDoubles(t *testing.T) {
-	settings := DefaultH3PathHoldSettings()
-	pathHold := newH3PathHold(*settings)
-	key := h3PathHoldKey{mode: TransportModeH3}
 	now := time.Unix(1_000_000, 0)
-	generation := pathHold.generation()
+	pathHold, settings, generation := testingH3PathHoldWithCarrier(now)
+	key := h3PathHoldKey{mode: TransportModeH3}
 
 	for i := range settings.EarlyDeathCount - 1 {
 		if hold := pathHold.noteEnd(key, generation, testingH3PathHoldEnd(25*time.Second, true), now); hold != 0 {
@@ -47,10 +55,10 @@ func TestH3PathHoldHoldsAfterEarlyDeathsAndDoubles(t *testing.T) {
 		if hold != want {
 			t.Fatalf("hold = %s, want %s", hold, want)
 		}
-		if holdEndTime, _ := pathHold.holdEnd(key, now.Add(hold-time.Millisecond)); !holdEndTime.Equal(now.Add(hold)) {
-			t.Fatalf("hold ends at %s, want %s", holdEndTime, now.Add(hold))
+		if heldUntil, _ := pathHold.heldUntil(key, now.Add(hold-time.Millisecond)); !heldUntil.Equal(now.Add(hold)) {
+			t.Fatalf("held until %s, want %s", heldUntil, now.Add(hold))
 		}
-		if holdEndTime, _ := pathHold.holdEnd(key, now.Add(hold)); !holdEndTime.IsZero() {
+		if heldUntil, _ := pathHold.heldUntil(key, now.Add(hold)); !heldUntil.IsZero() {
 			t.Fatalf("the hold outlived its end")
 		}
 		// a connection made before the hold that dies in it starts no hold
@@ -65,11 +73,9 @@ func TestH3PathHoldHoldsAfterEarlyDeathsAndDoubles(t *testing.T) {
 // A connection that outlived the early window ends the holds, however it
 // ended; ends that say nothing of the path count as neither.
 func TestH3PathHoldCountsOnlySilentEarlyDeaths(t *testing.T) {
-	settings := DefaultH3PathHoldSettings()
-	pathHold := newH3PathHold(*settings)
-	key := h3PathHoldKey{mode: TransportModeH3}
 	now := time.Unix(1_000_000, 0)
-	generation := pathHold.generation()
+	pathHold, settings, generation := testingH3PathHoldWithCarrier(now)
+	key := h3PathHoldKey{mode: TransportModeH3}
 	earlyDeath := testingH3PathHoldEnd(25*time.Second, true)
 	early := func() time.Duration {
 		now = now.Add(30 * time.Second)
@@ -100,7 +106,7 @@ func TestH3PathHoldCountsOnlySilentEarlyDeaths(t *testing.T) {
 
 	// a healthy connection, however it ended, ends the holds at once, and
 	// wakes what waits them out
-	_, notify := pathHold.holdEnd(key, now)
+	_, notify := pathHold.heldUntil(key, now)
 	now = now.Add(time.Second)
 	healthy := testingH3PathHoldEnd(20*time.Second+settings.EarlySilenceTimeout, true)
 	if hold := pathHold.noteEnd(key, generation, healthy, now); hold != 0 {
@@ -111,7 +117,7 @@ func TestH3PathHoldCountsOnlySilentEarlyDeaths(t *testing.T) {
 	default:
 		t.Fatalf("the end of the hold woke nothing")
 	}
-	if holdEndTime, _ := pathHold.holdEnd(key, now); !holdEndTime.IsZero() {
+	if heldUntil, _ := pathHold.heldUntil(key, now); !heldUntil.IsZero() {
 		t.Fatalf("held after a healthy connection")
 	}
 	if early() != 0 {
@@ -122,15 +128,16 @@ func TestH3PathHoldCountsOnlySilentEarlyDeaths(t *testing.T) {
 	}
 	// other modes and families are their own
 	for _, otherKey := range []h3PathHoldKey{{mode: TransportModeH3Dns}, {mode: TransportModeH3, ipFamily: 6}} {
-		if holdEndTime, _ := pathHold.holdEnd(otherKey, now); !holdEndTime.IsZero() {
+		if heldUntil, _ := pathHold.heldUntil(otherKey, now); !heldUntil.IsZero() {
 			t.Fatalf("%+v is held", otherKey)
 		}
 	}
 }
 
-// A network change ends every hold at once, wakes what waits it out, and
-// counts no end of a connection dialed on the network before.
-func TestH3PathHoldEndsOnANetworkChange(t *testing.T) {
+// A hold holds the mode only while another mode carries on its family: a
+// connection up for CarrierProvenTimeout, or one that ended with its peer
+// still heard within CarrierRecentTimeout. Nothing else that is up counts.
+func TestH3PathHoldHoldsOnlyWhileAnotherModeCarries(t *testing.T) {
 	settings := DefaultH3PathHoldSettings()
 	pathHold := newH3PathHold(*settings)
 	key := h3PathHoldKey{mode: TransportModeH3}
@@ -140,8 +147,68 @@ func TestH3PathHoldEndsOnANetworkChange(t *testing.T) {
 		now = now.Add(30 * time.Second)
 		pathHold.noteEnd(key, generation, testingH3PathHoldEnd(25*time.Second, true), now)
 	}
-	holdEndTime, notify := pathHold.holdEnd(key, now)
-	if holdEndTime.IsZero() {
+	holdEndTime := now.Add(settings.HoldTimeout)
+	held := func(at time.Time) time.Time {
+		heldUntil, _ := pathHold.heldUntil(key, at)
+		return heldUntil
+	}
+	if !held(now).IsZero() {
+		t.Fatalf("held with nothing else up")
+	}
+	// the held mode itself, another family, and a connection too young to
+	// have outlived an early death show nothing
+	pathHold.noteCarrierUp(key, generation, now.Add(-time.Hour))
+	pathHold.noteCarrierUp(h3PathHoldKey{mode: TransportModeH1, ipFamily: 6}, generation, now.Add(-time.Hour))
+	h1Token := pathHold.noteCarrierUp(h3PathHoldKey{mode: TransportModeH1}, generation, now)
+	if !held(now).IsZero() || !held(now.Add(settings.CarrierProvenTimeout-time.Millisecond)).IsZero() {
+		t.Fatalf("held by a carrier that shows nothing")
+	}
+	now = now.Add(settings.CarrierProvenTimeout)
+	if !held(now).Equal(holdEndTime) {
+		t.Fatalf("held until %s beside a proven h1, want %s", held(now), holdEndTime)
+	}
+	// h1 goes silent: the hold no longer holds, and what waits it out wakes
+	_, notify := pathHold.heldUntil(key, now)
+	pathHold.noteCarrierDown(h1Token, false, now)
+	select {
+	case <-notify:
+	default:
+		t.Fatalf("the end of the carrier woke nothing")
+	}
+	if !held(now).IsZero() {
+		t.Fatalf("held after the carrier went silent")
+	}
+	// a dns carrier that a better mode replaced, its peer heard: it counts
+	// for CarrierRecentTimeout after its end
+	dnsToken := pathHold.noteCarrierUp(h3PathHoldKey{mode: TransportModeH3Dns}, generation, now)
+	now = now.Add(time.Second)
+	pathHold.noteCarrierDown(dnsToken, true, now)
+	recentEndTime := now.Add(settings.CarrierRecentTimeout)
+	want := holdEndTime
+	if recentEndTime.Before(want) {
+		want = recentEndTime
+	}
+	if !held(now).Equal(want) {
+		t.Fatalf("held until %s after a replaced dns carrier, want %s", held(now), want)
+	}
+	if !held(recentEndTime).IsZero() {
+		t.Fatalf("held past the recent carrier")
+	}
+}
+
+// A network change ends every hold at once, wakes what waits it out, and
+// counts no connection of the network before.
+func TestH3PathHoldEndsOnANetworkChange(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	pathHold, settings, generation := testingH3PathHoldWithCarrier(now)
+	key := h3PathHoldKey{mode: TransportModeH3}
+	h1Token := pathHold.noteCarrierUp(h3PathHoldKey{mode: TransportModeH1}, generation, now.Add(-time.Hour))
+	for range settings.EarlyDeathCount {
+		now = now.Add(30 * time.Second)
+		pathHold.noteEnd(key, generation, testingH3PathHoldEnd(25*time.Second, true), now)
+	}
+	heldUntil, notify := pathHold.heldUntil(key, now)
+	if heldUntil.IsZero() {
 		t.Fatalf("not held")
 	}
 	pathHold.networkChanged()
@@ -150,8 +217,13 @@ func TestH3PathHoldEndsOnANetworkChange(t *testing.T) {
 	default:
 		t.Fatalf("the network change woke nothing")
 	}
-	if holdEndTime, _ := pathHold.holdEnd(key, now); !holdEndTime.IsZero() {
+	if heldUntil, _ := pathHold.heldUntil(key, now); !heldUntil.IsZero() {
 		t.Fatalf("held after the network change")
+	}
+	// the old network's connections count for nothing
+	pathHold.noteCarrierDown(h1Token, true, now)
+	if token := pathHold.noteCarrierUp(h3PathHoldKey{mode: TransportModeH1}, generation, now.Add(-time.Hour)); token != 0 {
+		t.Fatalf("a connection of the old network counted")
 	}
 	for range settings.EarlyDeathCount {
 		now = now.Add(30 * time.Second)
@@ -182,6 +254,8 @@ type h3PathHoldFixture struct {
 	peer    *h3FakePeer
 	h1      *h3FallbackH1
 	fixture *h3FailureFixture
+	// the host has no H3 socket to give: an H3 dial fails before it makes one
+	refuseH3 atomic.Bool
 	// the path drops the flows of each H3 connection a second after its auth
 	hostile atomic.Bool
 	// the H3 flow of the newest connection is dropped
@@ -208,6 +282,9 @@ func h3PathHoldTest(t *testing.T, run func(t *testing.T, test *h3PathHoldFixture
 			settings.ModePreferences = map[TransportMode]int{TransportModeH3: 1, TransportModeH1: 2}
 			newSocket := settings.H3PacketConnFactory
 			settings.H3PacketConnFactory = func(ctx context.Context) (net.PacketConn, error) {
+				if test.refuseH3.Load() {
+					return nil, errors.New("synthetic: no udp socket")
+				}
 				sockets, _ := network.clientSocketsMade()
 				for _, socket := range sockets {
 					if !socket.isClosed() {
@@ -297,13 +374,30 @@ func (self *h3PathHoldFixture) waitForDeath(count int, timeout time.Duration) ti
 	return time.Now()
 }
 
+// H1 carries alone until it has been up long enough to show it carries, with
+// no H3 socket to be had; then H3 can dial again, on a path whose flows die
+// right after their handshake.
+func (self *h3PathHoldFixture) h1CarriesThenHostileH3() {
+	self.t.Helper()
+	self.refuseH3.Store(true)
+	if took := self.fixture.waitFor(time.Minute, func() bool { return self.mode() == TransportModeH1 }); took < 0 {
+		self.t.Fatalf("H1 did not carry")
+	}
+	time.Sleep(2 * DefaultH3PathHoldSettings().CarrierProvenTimeout)
+	if dialCount, _, _ := self.h3Dials(); dialCount != 0 || self.mode() != TransportModeH1 {
+		self.t.Fatalf("%d H3 dials without a socket, carrier %q", dialCount, self.mode())
+	}
+	self.hostile.Store(true)
+	self.refuseH3.Store(false)
+}
+
 // A network that lets each H3 handshake through and then drops the flow costs
-// an Auto transport EarlyDeathCount early deaths of H3. Then H1 carries it for
-// the hold, in which H3 dials nothing.
+// an Auto transport EarlyDeathCount early deaths of H3, while H1 carries. Then
+// H1 carries it for the hold, in which H3 dials nothing.
 func TestH3PathHoldFallsBackToH1AfterEarlyDeaths(t *testing.T) {
 	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
 		holdSettings := DefaultH3PathHoldSettings()
-		test.hostile.Store(true)
+		test.h1CarriesThenHostileH3()
 		holdStart := test.waitForDeath(holdSettings.EarlyDeathCount, 5*time.Minute)
 		// the carrier comes back on H1 within its reconnect bound, and stays
 		h1Bound := test.fixture.settings.ReconnectMaxTimeout + time.Second
@@ -316,6 +410,44 @@ func TestH3PathHoldFallsBackToH1AfterEarlyDeaths(t *testing.T) {
 			if h1Bound <= time.Since(holdStart) && test.mode() != TransportModeH1 {
 				t.Fatalf("the carrier is %q %s into the hold, want h1", test.mode(), time.Since(holdStart))
 			}
+		}
+	})
+}
+
+// With nothing else to carry the transport, H3 dials on at its own pace,
+// however early its connections die: on a network where it gives the only
+// seconds of service, it keeps giving them. Once H1 comes up and carries, the
+// hold those deaths built holds H3 off.
+func TestH3PathHoldDialsOnWhileNothingElseCarries(t *testing.T) {
+	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
+		holdSettings := DefaultH3PathHoldSettings()
+		test.h1.down()
+		test.hostile.Store(true)
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		dialCount, closedCount, times := test.h3Dials()
+		if dialCount < 15 || closedCount < dialCount-1 {
+			t.Fatalf("%d H3 dials, %d dead, in 10 minutes with nothing else up", dialCount, closedCount)
+		}
+		for i := 1; i < len(times); i += 1 {
+			// a round is the idle timeout, the keepalive and the re-dial
+			if gap := times[i].Sub(times[i-1]); time.Minute < gap {
+				t.Fatalf("H3 dial %d came %s after the one before, with nothing else up", i+1, gap)
+			}
+		}
+
+		test.h1.up.Store(true)
+		if took := test.fixture.waitFor(3*time.Minute, func() bool { return test.mode() == TransportModeH1 }); took < 0 {
+			t.Fatalf("H1 did not carry once it was up")
+		}
+		// H1 shows it carries, and the next early death of H3 holds it
+		time.Sleep(holdSettings.CarrierProvenTimeout + time.Minute)
+		synctest.Wait()
+		heldDialCount, _, _ := test.h3Dials()
+		time.Sleep(holdSettings.HoldTimeout)
+		synctest.Wait()
+		if dialCount, _, _ := test.h3Dials(); dialCount != heldDialCount || test.mode() != TransportModeH1 {
+			t.Fatalf("%d H3 dials in %s of the hold beside H1, carrier %q", dialCount-heldDialCount, holdSettings.HoldTimeout, test.mode())
 		}
 	})
 }
@@ -365,7 +497,7 @@ func TestH3PathHoldNeverHoldsAHealthyPath(t *testing.T) {
 func TestH3PathHoldRetriesH3AfterTheBackoff(t *testing.T) {
 	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
 		holdSettings := DefaultH3PathHoldSettings()
-		test.hostile.Store(true)
+		test.h1CarriesThenHostileH3()
 		holdStart := test.waitForDeath(holdSettings.EarlyDeathCount, 5*time.Minute)
 		hold := holdSettings.HoldTimeout
 		for retry := range 3 {
@@ -404,12 +536,11 @@ func TestH3PathHoldRetriesH3AfterTheBackoff(t *testing.T) {
 // A dial never starts while an earlier H3 connection of the transport is open.
 // With traffic, a silent path ends a connection at its write deadline, which
 // the platform does not hear of, so a re-dial meets the platform still holding
-// the given up connection; the hold stops those re-dials after the early
-// deaths it counts.
+// the given up connection; while H1 carries, the hold stops those re-dials
+// after the early deaths it counts.
 func TestH3PathHoldRedialsNeverOverlap(t *testing.T) {
 	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
 		holdSettings := DefaultH3PathHoldSettings()
-		test.hostile.Store(true)
 		// traffic on the stream lane, as a busy carrier has
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -423,6 +554,7 @@ func TestH3PathHoldRedialsNeverOverlap(t *testing.T) {
 				test.fixture.offer(4096)
 			}
 		}()
+		test.h1CarriesThenHostileH3()
 		time.Sleep(10 * time.Minute)
 		synctest.Wait()
 		cancel()

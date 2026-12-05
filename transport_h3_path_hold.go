@@ -1,7 +1,7 @@
 package connect
 
 // transport_h3_path_hold.go — holds a QUIC carrier mode off a network that ends
-// its connections right after their handshake.
+// its connections right after their handshake, while another mode carries.
 //
 // Some networks let a QUIC handshake through and then drop the flow. The
 // connection dies silent: QUIC's idle timeout of its last packet ends it, so
@@ -14,13 +14,17 @@ package connect
 //
 // The transports of one client strategy share what they learn of the current
 // network, so the identities of a window, which come and go, learn it once.
-// After EarlyDeathCount early deaths in a row of one mode, the mode dials
-// nothing for HoldTimeout while the other offered modes carry the transport.
-// When the hold ends the mode dials once more: an early death again holds it
-// twice as long, up to HoldMaxTimeout, and a connection that outlives the
-// early window ends the holds. A network change forgets all of it, so a mode
-// is held only on the network that showed the deaths. Only an Auto transport
-// that offers another mode is held; one set to a single mode runs it.
+// After EarlyDeathCount early deaths in a row of one mode, the mode is held
+// for HoldTimeout. A held mode dials nothing while another mode carries on the
+// same ip family: a connection of it that has been up for
+// CarrierProvenTimeout, past any early death, or one that ended within
+// CarrierRecentTimeout with its peer still heard. While no other mode carries,
+// the held mode dials as it would without the hold, so on a network where it
+// is the only mode that gives any service it keeps giving it. When the hold
+// ends the mode dials once more: an early death again holds it twice as long,
+// up to HoldMaxTimeout, and a connection that outlives the early window ends
+// the holds. A network change forgets all of it. Only an Auto transport that
+// offers another mode is held; one set to a single mode runs it.
 
 import (
 	"context"
@@ -48,14 +52,28 @@ type H3PathHoldSettings struct {
 	HoldTimeout time.Duration
 	// The longest hold. Below HoldTimeout, every hold is HoldTimeout.
 	HoldMaxTimeout time.Duration
+	// How long another mode's connection must have been up to show that the
+	// mode carries: past any early death of a filtering network, which ends a
+	// QUIC connection by its idle timeout plus EarlySilenceTimeout (30 s) and
+	// an h1 one by its read timeout (30 s). A younger connection, which such a
+	// network may still end, shows nothing. Non-positive counts a connection
+	// as soon as it is up.
+	CarrierProvenTimeout time.Duration
+	// How long another mode's connection that ended with its peer still heard
+	// keeps showing that the mode carries, so a mode a better one replaced, or
+	// one between connections, still counts. Non-positive counts only
+	// connections that are up.
+	CarrierRecentTimeout time.Duration
 }
 
 func DefaultH3PathHoldSettings() *H3PathHoldSettings {
 	return &H3PathHoldSettings{
-		EarlySilenceTimeout: 10 * time.Second,
-		EarlyDeathCount:     2,
-		HoldTimeout:         2 * time.Minute,
-		HoldMaxTimeout:      30 * time.Minute,
+		EarlySilenceTimeout:  10 * time.Second,
+		EarlyDeathCount:      2,
+		HoldTimeout:          2 * time.Minute,
+		HoldMaxTimeout:       30 * time.Minute,
+		CarrierProvenTimeout: 45 * time.Second,
+		CarrierRecentTimeout: 5 * time.Minute,
 	}
 }
 
@@ -75,8 +93,14 @@ type h3PathHoldState struct {
 	earlyDeathCount int
 	// holds in a row since the last healthy connection
 	holdCount int
-	// the mode dials again from here; zero for no hold
+	// the hold lasts until here; zero for none
 	holdEndTime time.Time
+}
+
+// A connection that is up, of any mode.
+type h3PathCarrier struct {
+	key    h3PathHoldKey
+	upTime time.Time
 }
 
 // How a carrier connection ended, as its transport saw it.
@@ -92,30 +116,37 @@ type h3ConnectionEnd struct {
 }
 
 // What the transports of one client strategy learned of the current network's
-// QUIC carriers. A nil hold holds nothing. Safe for concurrent use.
+// carriers. A nil hold holds nothing. Safe for concurrent use.
 type h3PathHold struct {
 	settings H3PathHoldSettings
-	// changes whenever a hold ends before its time, at a network change or a
-	// healthy connection; a transport that waits out a hold reads it. Changed
-	// under stateLock, with the state that ends the hold.
+	// changes whenever what decides a hold changes other than by time: a
+	// network change, a healthy connection, a carrier that ends. A transport
+	// that waits out a hold reads it. Changed under stateLock, with that state.
 	holdChange *MonitorValue[uint64]
 
 	stateLock sync.Mutex
-	// counts network changes: a connection's end counts only on the network it
-	// was dialed on
+	// counts network changes: a connection counts only on the network it was
+	// dialed on
 	networkGeneration uint64
 	keyStates         map[h3PathHoldKey]*h3PathHoldState
+	// the connections up now, by the token their transports end them with
+	liveCarriers     map[uint64]h3PathCarrier
+	nextCarrierToken uint64
+	// when a connection of the key last ended with its peer still heard
+	carriedEndTimes map[h3PathHoldKey]time.Time
 }
 
 func newH3PathHold(settings H3PathHoldSettings) *h3PathHold {
 	return &h3PathHold{
-		settings:   settings,
-		holdChange: NewMonitorValue[uint64](0),
-		keyStates:  map[h3PathHoldKey]*h3PathHoldState{},
+		settings:        settings,
+		holdChange:      NewMonitorValue[uint64](0),
+		keyStates:       map[h3PathHoldKey]*h3PathHoldState{},
+		liveCarriers:    map[uint64]h3PathCarrier{},
+		carriedEndTimes: map[h3PathHoldKey]time.Time{},
 	}
 }
 
-// The network a dial starts on, for its end to be counted on.
+// The network a dial starts on, for its connection to be counted on.
 func (self *h3PathHold) generation() uint64 {
 	if self == nil {
 		return 0
@@ -123,6 +154,10 @@ func (self *h3PathHold) generation() uint64 {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return self.networkGeneration
+}
+
+func (self *h3PathHold) notifyChangedWithLock() {
+	self.holdChange.Update(func(change uint64) uint64 { return change + 1 })
 }
 
 // Forgets what the old network showed.
@@ -134,12 +169,78 @@ func (self *h3PathHold) networkChanged() {
 	defer self.stateLock.Unlock()
 	self.networkGeneration += 1
 	clear(self.keyStates)
-	self.holdChange.Update(func(change uint64) uint64 { return change + 1 })
+	clear(self.liveCarriers)
+	clear(self.carriedEndTimes)
+	self.notifyChangedWithLock()
 }
 
-// When the key's hold ends, zero when it holds nothing at now, and a channel
-// that closes when a hold ends before its time.
-func (self *h3PathHold) holdEnd(key h3PathHoldKey, now time.Time) (time.Time, chan struct{}) {
+// A connection of the key is up from now, dialed on the network of generation.
+// Returns the token to end it with, 0 for one that counts for nothing.
+func (self *h3PathHold) noteCarrierUp(key h3PathHoldKey, generation uint64, now time.Time) uint64 {
+	if self == nil {
+		return 0
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if generation != self.networkGeneration {
+		return 0
+	}
+	self.nextCarrierToken += 1
+	self.liveCarriers[self.nextCarrierToken] = h3PathCarrier{key: key, upTime: now}
+	return self.nextCarrierToken
+}
+
+// The connection of the token ended. One whose peer was still heard keeps
+// showing that its mode carries for CarrierRecentTimeout.
+func (self *h3PathHold) noteCarrierDown(token uint64, peerHeard bool, now time.Time) {
+	if self == nil || token == 0 {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	carrier, ok := self.liveCarriers[token]
+	if !ok {
+		// a connection of a network before this one
+		return
+	}
+	delete(self.liveCarriers, token)
+	if peerHeard {
+		if endTime, ok := self.carriedEndTimes[carrier.key]; !ok || endTime.Before(now) {
+			self.carriedEndTimes[carrier.key] = now
+		}
+	}
+	self.notifyChangedWithLock()
+}
+
+// Whether a mode other than the key's carries on its ip family at now, and
+// when that ends unless a carrier comes up, zero for not by time alone.
+func (self *h3PathHold) otherCarrierWithLock(key h3PathHoldKey, now time.Time) (carrying bool, carryingEndTime time.Time) {
+	for _, carrier := range self.liveCarriers {
+		if carrier.key.ipFamily != key.ipFamily || carrier.key.mode == key.mode {
+			continue
+		}
+		if self.settings.CarrierProvenTimeout <= now.Sub(carrier.upTime) {
+			return true, time.Time{}
+		}
+	}
+	for carrierKey, endTime := range self.carriedEndTimes {
+		if carrierKey.ipFamily != key.ipFamily || carrierKey.mode == key.mode {
+			continue
+		}
+		if recentEndTime := endTime.Add(self.settings.CarrierRecentTimeout); now.Before(recentEndTime) {
+			carrying = true
+			if carryingEndTime.Before(recentEndTime) {
+				carryingEndTime = recentEndTime
+			}
+		}
+	}
+	return carrying, carryingEndTime
+}
+
+// Until when the key's mode is held, zero when it may dial at now: it is held
+// while its hold lasts and another mode carries. Also returns a channel that
+// closes when what decides it changes other than by time.
+func (self *h3PathHold) heldUntil(key h3PathHoldKey, now time.Time) (time.Time, chan struct{}) {
 	if self == nil {
 		return time.Time{}, nil
 	}
@@ -149,6 +250,13 @@ func (self *h3PathHold) holdEnd(key h3PathHoldKey, now time.Time) (time.Time, ch
 	state := self.keyStates[key]
 	if state == nil || !now.Before(state.holdEndTime) {
 		return time.Time{}, notify
+	}
+	carrying, carryingEndTime := self.otherCarrierWithLock(key, now)
+	if !carrying {
+		return time.Time{}, notify
+	}
+	if !carryingEndTime.IsZero() && carryingEndTime.Before(state.holdEndTime) {
+		return carryingEndTime, notify
 	}
 	return state.holdEndTime, notify
 }
@@ -177,7 +285,7 @@ func (self *h3PathHold) noteEnd(
 		if state := self.keyStates[key]; state != nil {
 			delete(self.keyStates, key)
 			if now.Before(state.holdEndTime) {
-				self.holdChange.Update(func(change uint64) uint64 { return change + 1 })
+				self.notifyChangedWithLock()
 			}
 		}
 		return 0
@@ -191,7 +299,8 @@ func (self *h3PathHold) noteEnd(
 		self.keyStates[key] = state
 	}
 	if now.Before(state.holdEndTime) {
-		// a connection made before the hold, which the hold already answers
+		// a connection dialed in the hold, made while nothing else carried or
+		// before it, which the hold already answers
 		return 0
 	}
 	state.earlyDeathCount += 1
@@ -245,9 +354,9 @@ func (self *PlatformTransport) h3PathHoldKey(mode TransportMode) h3PathHoldKey {
 }
 
 // Waits while the network holds the mode for connections that died right after
-// their handshake, so the other modes carry the transport meanwhile. A network
-// change ends the wait. Returns whether it waited, and false for ok when ctx
-// ended.
+// their handshake and another mode carries the transport. A network change,
+// and the end of what carries, end the wait. Returns whether it waited, and
+// false for ok when ctx ended.
 func (self *PlatformTransport) waitH3PathHold(ctx context.Context, mode TransportMode) (waited bool, ok bool) {
 	pathHold := self.h3PathHold()
 	if pathHold == nil || !self.h3PathHoldApplies(mode) {
@@ -255,16 +364,16 @@ func (self *PlatformTransport) waitH3PathHold(ctx context.Context, mode Transpor
 	}
 	key := self.h3PathHoldKey(mode)
 	for {
-		holdEndTime, networkNotify := pathHold.holdEnd(key, time.Now())
-		if holdEndTime.IsZero() {
+		heldUntil, notify := pathHold.heldUntil(key, time.Now())
+		if heldUntil.IsZero() {
 			return waited, true
 		}
 		waited = true
 		select {
 		case <-ctx.Done():
 			return waited, false
-		case <-networkNotify:
-		case <-time.After(time.Until(holdEndTime)):
+		case <-notify:
+		case <-time.After(time.Until(heldUntil)):
 		}
 	}
 }
@@ -278,7 +387,7 @@ func (self *PlatformTransport) noteH3ConnectionEnd(mode TransportMode, generatio
 	}
 	if hold := pathHold.noteEnd(self.h3PathHoldKey(mode), generation, end, time.Now()); 0 < hold {
 		self.log.Infof(
-			"[t]%s connections on this network went silent right after their handshake; %s dials again in %s\n",
+			"[t]%s connections on this network went silent right after their handshake; %s waits up to %s while another mode carries\n",
 			mode,
 			mode,
 			hold,
