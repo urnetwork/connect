@@ -110,8 +110,8 @@ func RegionalDnsServers() []*RegionalDnsServer {
 
 // a well known regional DoH server a user can take as a bootstrap DoH server
 // for the control names (net_http_doh_control.go), associated to a country
-// code. DohUrlIpv6 is empty where the operator serves no v6 DoH endpoint whose
-// certificate names its v6 address.
+// code. DohUrlIpv6 is empty where the operator serves no v6 DoH endpoint that
+// was found to verify.
 type RegionalControlDohServer struct {
 	CountryCode string
 	Name        string
@@ -121,9 +121,11 @@ type RegionalControlDohServer struct {
 
 // the presets of the bootstrap DoH setting. Each was checked to answer RFC
 // 8484 wire format (an application/dns-message GET and POST) with a
-// certificate whose SAN carries the url's ip, which is what the DoH client
-// verifies (2026-10-04). Alidns's v6 endpoints present a certificate without
-// their v6 addresses and DNSPod serves no v6 DoH, so the cn presets are v4.
+// certificate whose SAN carries the url's ip (2026-10-04), and again under
+// its operator's DoH name, which the DoH client sends and verifies the
+// certificate against (dohOperatorTlsNames, 2026-12-05). Alidns's v6
+// endpoints presented a certificate without their v6 addresses and DNSPod
+// serves no v6 DoH, so the cn presets are v4.
 var regionalControlDohServers = []*RegionalControlDohServer{
 	{CountryCode: "cn", Name: "Alidns", DohUrlIpv4: "https://223.5.5.5/dns-query"},
 	{CountryCode: "cn", Name: "Alidns", DohUrlIpv4: "https://223.6.6.6/dns-query"},
