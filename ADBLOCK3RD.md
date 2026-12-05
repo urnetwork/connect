@@ -1113,7 +1113,15 @@ six-day address certificate onto its name certificate. Every name was
 checked live with the name sent, v4 and v6, and answered (2026-12-05). An
 ip-literal url of an address no known operator serves, which only a user's
 own list can hold, is still dialed without a name and verified against the
-address.
+address. Censors that block a well known DoH name (ir, ru, tm, cn beyond its
+presets) do the opposite of those fleets, so a named handshake that ends
+before the server's hello (a reset, an end of stream, a refusal, or
+`NamedTlsTimeout` of the handshake timer) with no certificate seen is retried
+once on the same server without a name, verified against the address, inside
+the handshake timer; a certificate that does not verify for the name is
+never retried. The answering connection reports which way it was made
+(`DohRoute.TlsServerName`), and the probe counts it (server
+`urnetwork_url_probe_dns_attempts_total{tls}`).
 
 B7. Logs carry a DoH url as scheme and host only. Error strings that include
 the url (`net_http_doh.go:2033,2055,2059,2063`) and the warm failure line
