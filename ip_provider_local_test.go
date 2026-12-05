@@ -355,3 +355,66 @@ func TestProviderRefusesEveryInterfaceKind(t *testing.T) {
 		}
 	}
 }
+
+// A relayed client never reaches link-local through a provider, over either
+// family: the cloud metadata endpoint 169.254.169.254 and the rest of
+// 169.254.0.0/16, IPv6 link-local fe80::/10 and the metadata endpoint's IPv6
+// identity fd00:ec2::254 (unique local) are not public, so ClientReceive
+// refuses them as not-public incidents before the exit LocalUserNat, over tcp
+// and udp, while public destinations of both families still egress. This is
+// the provider side of the owner's decision of 2026-12-05 that the apps'
+// own traffic to 169.254.169.254 follows the rest of link-local around the
+// tunnel: a provider on a cloud host is held here whatever the host's
+// firewall allows.
+func TestRemoteUserNatProviderRefusesLinkLocalAndMetadataAtClientReceive(t *testing.T) {
+	rig := newProviderLocalEntryRig(t, "203.0.113.10/32")
+	source := SourceId(NewId())
+
+	blocked := []*IpPath{
+		providerLocalEntryFlow(IpProtocolTcp, "169.254.169.254", 80),
+		providerLocalEntryFlow(IpProtocolUdp, "169.254.169.254", 80),
+		providerLocalEntryFlow(IpProtocolTcp, "169.254.1.1", 443),
+		providerLocalEntryFlow(IpProtocolTcp, "fe80::1", 80),
+		providerLocalEntryFlow(IpProtocolUdp, "fe80::1", 5353),
+		providerLocalEntryFlow(IpProtocolTcp, "fd00:ec2::254", 80),
+		providerLocalEntryFlow(IpProtocolUdp, "fd00:ec2::254", 80),
+	}
+	for i, flow := range blocked {
+		flow.SourcePort = 46000 + i
+		rig.receive(t, source, flow)
+		if rig.admittedTo(flow.DestinationIp.String()) {
+			t.Fatalf("%s %s: reached the exit LocalUserNat", flow.Protocol, flow.DestinationHostPort())
+		}
+	}
+	if len(rig.admitted) != 0 {
+		t.Fatalf("link-local reached the exit: admitted %v", rig.admitted)
+	}
+
+	for i, c := range []struct {
+		destination string
+		address     string
+	}{
+		{destination: "198.51.100.7", address: "198.51.100.7:443"},
+		{destination: "2001:20::7", address: "[2001:20::7]:443"},
+	} {
+		public := providerLocalEntryFlow(IpProtocolTcp, c.destination, 443)
+		public.SourcePort = 47000 + i
+		rig.receive(t, source, public)
+		if !rig.admittedTo(c.destination) {
+			t.Fatalf("the public %s did not reach the exit: admitted %v", c.destination, rig.admitted)
+		}
+		rig.awaitDial(t, c.address)
+	}
+
+	reasons := rig.provider.SecurityPolicyReasons(false)
+	stats := rig.provider.SecurityPolicyStats(false)
+	for _, flow := range blocked {
+		destination := newSecurityDestinationPort(flow)
+		if count := reasons[SecurityPolicyReasonNotPublic][destination]; count == 0 {
+			t.Errorf("%s %s: no not-public count; reasons = %v", flow.Protocol, flow.DestinationHostPort(), reasons)
+		}
+		if count := stats[SecurityPolicyResultIncident][destination]; count == 0 {
+			t.Errorf("%s %s: no incident; stats = %v", flow.Protocol, flow.DestinationHostPort(), stats)
+		}
+	}
+}
