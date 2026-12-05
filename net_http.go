@@ -74,6 +74,8 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		GetRetryMaxTimeout:          1000 * time.Millisecond,
 		GetPreferredRouteHedgeDelay: time.Second,
 
+		HttpRateLimitSettings: DefaultHttpRateLimitSettings(),
+
 		MinNextConnectDelay: 100 * time.Millisecond,
 		MaxNextConnectDelay: 1000 * time.Millisecond,
 
@@ -294,7 +296,9 @@ type ClientStrategySettings struct {
 	GetRetryCount       int
 	GetRetryStatusCodes []int
 	// the jittered pause before a retry, uniform in
-	// [GetRetryMinTimeout, GetRetryMaxTimeout)
+	// [GetRetryMinTimeout, GetRetryMaxTimeout), and at least the status's
+	// Retry-After. A status whose Retry-After is longer than
+	// GetRetryMaxTimeout is not retried.
 	GetRetryMinTimeout time.Duration
 	GetRetryMaxTimeout time.Duration
 
@@ -347,6 +351,12 @@ type ClientStrategySettings struct {
 	// the hello ping, and websocket dials. Intended for test/simulation
 	// environments, e.g. presenting a forwarded-for address to a local server.
 	ExtraHeaders http.Header
+
+	// HttpRateLimitSettings tunes the limit that the requests with one
+	// credential to one route share after the server refused one of them for
+	// its rate, a 429 (net_http_rate_limit.go). The limit is the process's,
+	// whichever strategy sends the request. Nil takes the defaults.
+	HttpRateLimitSettings *HttpRateLimitSettings
 
 	// EchConfigStore, when set, is the space's ECH state (net_ech.go, ECH.md):
 	// the normal and resilient dialers dial its edge names with ECH while it
@@ -4266,6 +4276,13 @@ func httpPostWithStrategyRaw(
 		return nil, err
 	}
 
+	// after a refusal of the credential on this route, wait for its turn
+	rateLimitSettings := clientStrategy.settings.HttpRateLimitSettings
+	rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, request.Method, request.URL)
+	if err != nil {
+		return nil, err
+	}
+
 	r, err := clientStrategy.httpSerial(request, helloRequest, requestTimeout)
 	if err != nil {
 		return nil, err
@@ -4274,12 +4291,16 @@ func httpPostWithStrategyRaw(
 	if http.StatusOK != r.response.StatusCode {
 		// the response body is the error message. Typed so a caller can act on the
 		// status -- notably 402, whose body carries x402 payment terms.
-		return nil, &HttpStatusError{
+		statusErr := &HttpStatusError{
 			StatusCode: r.response.StatusCode,
 			Status:     r.response.Status,
 			Body:       r.bodyBytes,
+			RetryAfter: httpResponseRetryAfter(rateLimitSettings, r.response.Header),
 		}
+		processHttpRateLimits.record(rateLimitTicket, rateLimitSettings, statusErr)
+		return nil, statusErr
 	}
+	processHttpRateLimits.record(rateLimitTicket, rateLimitSettings, nil)
 
 	return r.bodyBytes, nil
 }
@@ -4298,6 +4319,11 @@ type HttpStatusError struct {
 	StatusCode int
 	Status     string
 	Body       []byte
+	// The wait the response's Retry-After asked for, from when it arrived,
+	// held to HttpRateLimitSettings.MaxRetryAfter; zero when it had none, or
+	// none readable. A 429 holds the next request with the same credential to
+	// the same route at least this long (net_http_rate_limit.go).
+	RetryAfter time.Duration
 }
 
 func (self *HttpStatusError) Error() string {
@@ -4418,14 +4444,17 @@ func HttpGetWithStrategyRaw(
 		return request, nil
 	}
 
+	rateLimitSettings := settings.HttpRateLimitSettings
 	var statusError *HttpStatusError
 	for attempt := 0; attempt <= max(0, settings.GetRetryCount); attempt += 1 {
 		if 0 < attempt {
-			// jittered pause before the retry
+			// jittered pause before the retry, and no sooner than the status's
+			// Retry-After
 			retryTimeout := settings.GetRetryMinTimeout
 			if settings.GetRetryMinTimeout < settings.GetRetryMaxTimeout {
 				retryTimeout += time.Duration(mathrand.Int64N(int64(settings.GetRetryMaxTimeout - settings.GetRetryMinTimeout)))
 			}
+			retryTimeout = max(retryTimeout, statusError.RetryAfter)
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -4438,12 +4467,19 @@ func HttpGetWithStrategyRaw(
 			return nil, err
 		}
 
+		// after a refusal of the credential on this route, wait for its turn
+		rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, request.Method, request.URL)
+		if err != nil {
+			return nil, err
+		}
+
 		r, err := clientStrategy.HttpParallel(request)
 		if err != nil {
 			return nil, err
 		}
 
 		if http.StatusOK == r.response.StatusCode {
+			processHttpRateLimits.record(rateLimitTicket, rateLimitSettings, nil)
 			return r.bodyBytes, nil
 		}
 
@@ -4453,8 +4489,15 @@ func HttpGetWithStrategyRaw(
 			StatusCode: r.response.StatusCode,
 			Status:     r.response.Status,
 			Body:       r.bodyBytes,
+			RetryAfter: httpResponseRetryAfter(rateLimitSettings, r.response.Header),
 		}
+		processHttpRateLimits.record(rateLimitTicket, rateLimitSettings, statusError)
 		if !slices.Contains(settings.GetRetryStatusCodes, r.response.StatusCode) {
+			return nil, statusError
+		}
+		if settings.GetRetryMaxTimeout < statusError.RetryAfter {
+			// the server asked for a longer wait than this quick retry of a
+			// gateway's blip is for: its answer stands
 			return nil, statusError
 		}
 		// a transient gateway status; pause and retry
@@ -4582,6 +4625,7 @@ func httpPostStreamRaw(
 			StatusCode: res.StatusCode,
 			Status:     res.Status,
 			Body:       bodyBytes,
+			RetryAfter: httpResponseRetryAfter(nil, res.Header),
 		}
 	}
 
