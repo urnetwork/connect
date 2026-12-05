@@ -4010,6 +4010,15 @@ func (self *PlatformTransport) runH3(
 			hadConnection = false
 			continue
 		}
+		// a network on which this mode's connections went silent right after
+		// their handshake holds the mode, while the other modes carry the
+		// transport (transport_h3_path_hold.go)
+		if waited, ok := self.waitH3PathHold(ctx, ptMode); !ok {
+			return
+		} else if waited {
+			hadConnection = false
+			continue
+		}
 		if !hadConnection {
 			// see the h1 loop: only a mode that was standing down holds. A kick
 			// ends the hold of an h1 loss, and has its own
@@ -4041,6 +4050,9 @@ func (self *PlatformTransport) runH3(
 		// every kick after this point belongs to this iteration (see the h1
 		// loop and kickedSince)
 		kickGeneration := self.kickGeneration.Load()
+		// the network the dial is made on, which the path hold counts the
+		// connection's end on
+		pathHoldGeneration := self.h3PathHold().generation()
 		// the move targets this attempt dials in place of the platform host,
 		// nil to resolve it (transport_move.go). Only plain H3 can use a
 		// target. Set right before the dial.
@@ -4407,6 +4419,7 @@ func (self *PlatformTransport) runH3(
 		// this connection from here, and this one takes the gate over from the
 		// connection it dialed beside, once that has closed
 		attemptConnected()
+		connectedTime := time.Now()
 
 		conn := connStream.conn
 		stream := connStream.stream
@@ -4414,6 +4427,9 @@ func (self *PlatformTransport) runH3(
 
 		// set when a hold, not the platform or the path, closed the connection
 		var closedByHold atomic.Bool
+		// set when a stream read or write outlived its deadline, which a path
+		// gone silent ends a connection with before QUIC's idle timeout does
+		var pathTimedOut atomic.Bool
 		c := func() {
 			// Keep the complete dial owner through success, including any
 			// pre-socket DNS lease; copying only its socket/QUIC fields would
@@ -4425,6 +4441,12 @@ func (self *PlatformTransport) runH3(
 
 			handleCtx, handleCancel := context.WithCancel(attemptCtx)
 			defer handleCancel()
+
+			notePathTimeout := func(err error) {
+				if isPathTimeout(err) {
+					pathTimedOut.Store(true)
+				}
+			}
 
 			// The connection owns every worker it starts. Registration happens
 			// synchronously before cleanup can Wait, and the outer wrapper keeps
@@ -4853,6 +4875,7 @@ func (self *PlatformTransport) runH3(
 								self.settings.afterH3StreamIoForTest(true)
 							}
 							if err != nil {
+								notePathTimeout(err)
 								return
 							}
 							pinger.pinged(time.Now())
@@ -4862,6 +4885,7 @@ func (self *PlatformTransport) runH3(
 					sendOpen, nextMessage, err := writeReadySendBatch(message)
 					pendingMessage = nextMessage
 					if err != nil {
+						notePathTimeout(err)
 						logH3WriteError(err)
 						return
 					}
@@ -5065,6 +5089,7 @@ func (self *PlatformTransport) runH3(
 							self.settings.afterH3StreamIoForTest(false)
 						}
 						if err != nil {
+							notePathTimeout(err)
 							self.log.Infof("[tr]%s<- error = %s\n", clientId, err)
 							return
 						}
@@ -5108,6 +5133,15 @@ func (self *PlatformTransport) runH3(
 		}
 		cancelDial()
 		releaseAttempt()
+		// a connection whose path went silent right after its handshake counts
+		// toward holding the mode on this network, and one that outlived that
+		// ends the holds (transport_h3_path_hold.go)
+		self.noteH3ConnectionEnd(ptMode, pathHoldGeneration, h3ConnectionEnd{
+			lifetime:      time.Since(connectedTime),
+			idleTimeout:   newPlatformQuicConfig(self.settings, slowMultiple).MaxIdleTimeout,
+			silent:        pathTimedOut.Load() || isPathTimeout(context.Cause(conn.Context())),
+			closedLocally: closedByHold.Load() || self.kicked(kickGeneration) || ctx.Err() != nil,
+		})
 		// the connection ran and died: the next dial is a reconnect, unless a
 		// hold closed it (see the h1 loop above)
 		hadConnection = !closedByHold.Load()
