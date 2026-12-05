@@ -202,6 +202,10 @@ func (self *ClientStrategy) dialAltQuic(
 		return nil, err
 	}
 	conn := attempt.conn
+	if err := self.settings.KeyExchangePolicy.Check(serverName, conn.ConnectionState().TLS.CurveID); err != nil {
+		attempt.close()
+		return nil, err
+	}
 	go HandleError(func() {
 		select {
 		case <-conn.Context().Done():

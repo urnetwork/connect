@@ -111,6 +111,8 @@ func newResilientEchDialTlsContext(
 	// the Chrome hello, or Go's (net_tls_hello.go); either goes out through the
 	// fragment/reorder layer as one handshake record
 	tlsHandshaker := newClientTlsHandshaker(connectSettings.TlsClientHelloFingerprint, baseTlsConfig)
+	tlsHandshaker.keyExchangePolicy = connectSettings.KeyExchangePolicy
+	tlsHandshaker.fragmented = true
 	return func(
 		ctx context.Context,
 		network string,
@@ -183,7 +185,11 @@ func newResilientEchDialTlsContext(
 			return dialControlTlsWithFamilyFallback(
 				ctx, connectSettings, "tcp", addr, connectSettings.DialContext, handshake)
 		}
-		return echConfigStore.dialTls(ctx, host, dial)
+		conn, err := echConfigStore.dialTls(ctx, host, dial)
+		if err != nil {
+			return nil, err
+		}
+		return connectSettings.KeyExchangePolicy.checkConn(host, conn)
 	}
 }
 
