@@ -82,6 +82,7 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ReconnectFastPathLimit:    4,
 		ReconnectFastPathMaxDelay: 250 * time.Millisecond,
 		KickReconnectLimit:        12,
+		H3PathHold:                *DefaultH3PathHoldSettings(),
 
 		Http2SendPingTimeout: 10 * time.Second,
 		Http2PingTimeout:     5 * time.Second,
@@ -336,6 +337,10 @@ type ClientStrategySettings struct {
 	// in transports per device. Callers past the cap take the ordinary
 	// reconnect path (NextReconnectTime). Non-positive removes the cap.
 	KickReconnectLimit int
+	// How the platform transports on the strategy hold a QUIC carrier mode on
+	// a network that ends its connections right after their handshake
+	// (transport_h3_path_hold.go).
+	H3PathHold H3PathHoldSettings
 
 	// PlatformApiHosts are the hosts of the platform's own api, normalized
 	// (PlatformApiHostNames). The Date of a response from one of them whose tls
@@ -462,6 +467,10 @@ type ClientStrategy struct {
 	// there is one, a dial that fails beside it says nothing about the backend
 	// (PlatformTransport.noteDialFailure).
 	platformConnectionCount atomic.Int64
+	// What the transports on this strategy learned of the current network's
+	// QUIC carriers (transport_h3_path_hold.go). Set at construction; a bare
+	// test strategy has none, which holds nothing.
+	h3PathHold *h3PathHold
 
 	// Delivery evidence scales static route weights and controls serial
 	// preference. NetworkChanged advances a private path generation; hosts
@@ -745,6 +754,7 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		alwaysUseExtenders:          NewMonitorValue(false),
 		extenderUnreachable:         NewMonitorValue(false),
 		alwaysUseExtendersListeners: NewCallbackList[func()](),
+		h3PathHold:                  newH3PathHold(settings.H3PathHold),
 	}
 	if settings.ExtenderDirectoryReadOnly && settings.ExtenderDirectory != nil {
 		clientStrategy.extenderEvidence = newClientStrategyExtenderEvidence(settings.ExtenderDirectory)
@@ -851,6 +861,9 @@ func (self *ClientStrategy) networkChanged() {
 		self.findProvidersNetworkGeneration++
 		self.currentNetworkId = deriveNetworkId("network-change", fmt.Sprint(self.networkGeneration))
 	}()
+	// the new network holds no mode yet: a transport waiting out a hold dials
+	// at once, as the kicks of the others do
+	self.h3PathHold.networkChanged()
 	self.CloseIdleConnections()
 }
 

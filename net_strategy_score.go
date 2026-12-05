@@ -581,11 +581,19 @@ func (self *DialerInfo) observeRead(ctx context.Context, count int, err error, f
 // Existing attempts retain their original identity after either kind of change.
 func (self *ClientStrategy) SetNetworkId(identifiers ...string) {
 	networkId := deriveNetworkId(identifiers...)
-	self.mutex.Lock()
-	defer self.mutex.Unlock()
-	if self.currentNetworkId != networkId {
-		self.findProvidersNetworkGeneration++
-		self.currentNetworkId = networkId
+	changed := false
+	func() {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		if self.currentNetworkId != networkId {
+			self.findProvidersNetworkGeneration++
+			self.currentNetworkId = networkId
+			changed = true
+		}
+	}()
+	if changed {
+		// another network holds no mode for what this one showed
+		self.h3PathHold.networkChanged()
 	}
 }
 

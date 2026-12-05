@@ -2931,6 +2931,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// pre-dial wait, cancels the dial, skips the retry wait, or closes the
 		// connection the dial produced (see kickedSince)
 		kickGeneration := self.kickGeneration.Load()
+		// the network the dial is made on, on which the connection shows the
+		// path hold that h1 carries (transport_h3_path_hold.go)
+		pathHoldGeneration := self.h3PathHold().generation()
 		// the extender the winning dialer used, zero for a direct dial (K1).
 		// Written by the single dial below and read by the connection it
 		// produced, both on this goroutine.
@@ -3241,11 +3244,22 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// the clock that a sleep of the device stops
 			startTime := time.Now()
 			var readStartNanos atomic.Int64
+			// set once the reader has read a message
+			var peerHeard atomic.Bool
+			// h1 carrying is what lets the network hold a QUIC mode whose
+			// connections die right after their handshake
+			// (transport_h3_path_hold.go)
+			carrierToken := self.h3PathHold().noteCarrierUp(self.h3PathHoldKey(TransportModeH1), pathHoldGeneration, startTime)
 			self.setModeAvailable(TransportModeH1, true)
 			defer func() {
+				silence := time.Since(startTime) - time.Duration(readStartNanos.Load())
 				if !closedByHold.Load() && !self.kicked(kickGeneration) {
-					self.noteH1Loss(time.Since(startTime) - time.Duration(readStartNanos.Load()))
+					self.noteH1Loss(silence)
 				}
+				// heard, and until about the end: a write that a frozen path
+				// blocks fails after WriteTimeout (see noteH1Loss)
+				carried := peerHeard.Load() && silence < self.settings.WriteTimeout
+				self.h3PathHold().noteCarrierDown(carrierToken, carried, time.Now())
 				self.setModeAvailable(TransportModeH1, false)
 			}()
 
@@ -3807,6 +3821,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 						}
 						return
 					}
+					if !peerHeard.Load() {
+						peerHeard.Store(true)
+					}
 					readProgress := h1Progress.event("h1_read", message, true, nil)
 
 					switch messageType {
@@ -4010,6 +4027,15 @@ func (self *PlatformTransport) runH3(
 			hadConnection = false
 			continue
 		}
+		// a network on which this mode's connections went silent right after
+		// their handshake holds the mode, while the other modes carry the
+		// transport (transport_h3_path_hold.go)
+		if waited, ok := self.waitH3PathHold(ctx, ptMode); !ok {
+			return
+		} else if waited {
+			hadConnection = false
+			continue
+		}
 		if !hadConnection {
 			// see the h1 loop: only a mode that was standing down holds. A kick
 			// ends the hold of an h1 loss, and has its own
@@ -4041,6 +4067,9 @@ func (self *PlatformTransport) runH3(
 		// every kick after this point belongs to this iteration (see the h1
 		// loop and kickedSince)
 		kickGeneration := self.kickGeneration.Load()
+		// the network the dial is made on, which the path hold counts the
+		// connection's end on
+		pathHoldGeneration := self.h3PathHold().generation()
 		// the move targets this attempt dials in place of the platform host,
 		// nil to resolve it (transport_move.go). Only plain H3 can use a
 		// target. Set right before the dial.
@@ -4407,6 +4436,10 @@ func (self *PlatformTransport) runH3(
 		// this connection from here, and this one takes the gate over from the
 		// connection it dialed beside, once that has closed
 		attemptConnected()
+		connectedTime := time.Now()
+		// this mode carrying is what lets the network hold another QUIC mode
+		// (transport_h3_path_hold.go)
+		carrierToken := self.h3PathHold().noteCarrierUp(self.h3PathHoldKey(ptMode), pathHoldGeneration, connectedTime)
 
 		conn := connStream.conn
 		stream := connStream.stream
@@ -4414,6 +4447,16 @@ func (self *PlatformTransport) runH3(
 
 		// set when a hold, not the platform or the path, closed the connection
 		var closedByHold atomic.Bool
+		// set when a stream read or write outlived its deadline, which a path
+		// gone silent ends a connection with before QUIC's idle timeout does
+		var pathTimedOut atomic.Bool
+		// set once a frame or datagram arrived after the auth
+		var peerHeard atomic.Bool
+		notePeerHeard := func() {
+			if !peerHeard.Load() {
+				peerHeard.Store(true)
+			}
+		}
 		c := func() {
 			// Keep the complete dial owner through success, including any
 			// pre-socket DNS lease; copying only its socket/QUIC fields would
@@ -4425,6 +4468,12 @@ func (self *PlatformTransport) runH3(
 
 			handleCtx, handleCancel := context.WithCancel(attemptCtx)
 			defer handleCancel()
+
+			notePathTimeout := func(err error) {
+				if isPathTimeout(err) {
+					pathTimedOut.Store(true)
+				}
+			}
 
 			// The connection owns every worker it starts. Registration happens
 			// synchronously before cleanup can Wait, and the outer wrapper keeps
@@ -4853,6 +4902,7 @@ func (self *PlatformTransport) runH3(
 								self.settings.afterH3StreamIoForTest(true)
 							}
 							if err != nil {
+								notePathTimeout(err)
 								return
 							}
 							pinger.pinged(time.Now())
@@ -4862,6 +4912,7 @@ func (self *PlatformTransport) runH3(
 					sendOpen, nextMessage, err := writeReadySendBatch(message)
 					pendingMessage = nextMessage
 					if err != nil {
+						notePathTimeout(err)
 						logH3WriteError(err)
 						return
 					}
@@ -5004,6 +5055,7 @@ func (self *PlatformTransport) runH3(
 						if err != nil {
 							return
 						}
+						notePeerHeard()
 						if len(message) != 0 {
 							self.h3DatagramStats.RecordStreamReceived(len(message))
 							if !offerRoutedMessage(
@@ -5047,6 +5099,7 @@ func (self *PlatformTransport) runH3(
 						if err != nil {
 							return
 						}
+						notePeerHeard()
 						if delayH3 != nil {
 							message = delayH3.Accept(datagramReassembler, datagram, time.Now())
 						} else {
@@ -5065,9 +5118,11 @@ func (self *PlatformTransport) runH3(
 							self.settings.afterH3StreamIoForTest(false)
 						}
 						if err != nil {
+							notePathTimeout(err)
 							self.log.Infof("[tr]%s<- error = %s\n", clientId, err)
 							return
 						}
+						notePeerHeard()
 						if 0 == len(message) {
 							// ping
 							if self.log.V(2).Enabled() {
@@ -5108,6 +5163,18 @@ func (self *PlatformTransport) runH3(
 		}
 		cancelDial()
 		releaseAttempt()
+		// a connection whose path went silent right after its handshake counts
+		// toward holding the mode on this network, and one that outlived that
+		// ends the holds; one whose peer was heard until its end showed that
+		// the mode carries (transport_h3_path_hold.go)
+		silent := pathTimedOut.Load() || isPathTimeout(context.Cause(conn.Context()))
+		self.noteH3ConnectionEnd(ptMode, pathHoldGeneration, h3ConnectionEnd{
+			lifetime:      time.Since(connectedTime),
+			idleTimeout:   newPlatformQuicConfig(self.settings, slowMultiple).MaxIdleTimeout,
+			silent:        silent,
+			closedLocally: closedByHold.Load() || self.kicked(kickGeneration) || ctx.Err() != nil,
+		})
+		self.h3PathHold().noteCarrierDown(carrierToken, peerHeard.Load() && !silent, time.Now())
 		// the connection ran and died: the next dial is a reconnect, unless a
 		// hold closed it (see the h1 loop above)
 		hadConnection = !closedByHold.Load()
