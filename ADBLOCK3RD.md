@@ -1098,6 +1098,23 @@ literal that fails falls back to the adblock provider's hostname
 `dns.quad9.net`) with the same addresses as pins. AdGuard, Control D and
 DNS4EU were not tested by ip literal and use hostname urls with pins.
 
+Amended 2026-12-05: an ip-literal url still needs no bootstrap, but it no
+longer sends no SNI. Every DoH dial of an address a known operator serves
+sends that operator's DoH name and verifies the certificate against the
+name, never the address (`net_http_doh_tls_name.go`, `DohTlsServerName`):
+`cloudflare-dns.com`, `security.cloudflare-dns.com`,
+`family.cloudflare-dns.com`, `dns10.quad9.net` for `9.9.9.10`,
+`dns.quad9.net` for the filtering addresses, `doh.dns.sb`, and the
+user-nameable and cn operators' names. The reason: since 2026-12-02 whole
+provider fleets' egress resets, times out or garbles a handshake without a
+name while handshakes with a name pass, so every DoH lookup through them,
+and the egress probe's DNS step, failed. The name also takes DNS.SB off its
+six-day address certificate onto its name certificate. Every name was
+checked live with the name sent, v4 and v6, and answered (2026-12-05). An
+ip-literal url of an address no known operator serves, which only a user's
+own list can hold, is still dialed without a name and verified against the
+address.
+
 B7. Logs carry a DoH url as scheme and host only. Error strings that include
 the url (`net_http_doh.go:2033,2055,2059,2063`) and the warm failure line
 (`:856,871`) go through one helper, so a personal id in a path never reaches
@@ -1557,8 +1574,9 @@ F3. Catalog verification. Before a catalog change merges, a Go program
 (`sdk/dnspresetcheck`, per CODESTYLE's rule for helpers) checks every preset
 live from at least one dual-stack host: RFC 8484 GET over HTTP/2 at each url
 and pin, through connect's own DoH client so the ALPN offer is the one users
-send, the certificate verified against the url's host (an IP SAN for ip
-literals), both families, a normal name resolving, the canary answered as
+send, under the server name connect's clients send, the certificate verified
+against it (the url's host, or for an ip literal its operator's DoH name,
+`DohTlsServerName`, since 2026-12-05; B6), both families, a normal name resolving, the canary answered as
 the catalog says, and the HTTPS record of a blocked name carrying no address
 hints (B4). Results and the date go into each entry's `checked`. It never
 runs as a unit test (tests touch no network); running it in the nightly as a

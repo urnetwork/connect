@@ -171,7 +171,8 @@ func dnsTargetCacheEntries(targetByteCount ByteCount, fallback int) int {
 // the remote doh servers are queried as RFC 8484 wire-format (application/dns-message) in a
 // staggered, weighted-random order (see dohClient.queryResult); the first server to return records
 // wins, and a built-in endpoint's policy-filtered response never does (see dohBuiltInEndpoints).
-// each must present an IP-SAN cert when addressed by IP; these do, serving wire-format on :443.
+// a server addressed by ip is dialed under the name its operator serves DoH under, and its
+// certificate verified against that name (DohTlsServerName); these all serve wire-format on :443.
 // https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/
 //
 // The defaults are Cloudflare, at both of its addresses (1.1.1.1 and 1.0.0.1, which guards
@@ -180,8 +181,8 @@ func dnsTargetCacheEntries(targetByteCount ByteCount, fallback int) int {
 // 9.9.9.9, Quad9's malware filter, is not among them. The operators interleave, so a list
 // walked in order asks Quad9 second. DNS.SB (xTom GmbH, Düsseldorf) follows them at both of its
 // addresses (owner decision 2026-11-09): it is unfiltered, keeps no query logs, sends no ECS and
-// validates DNSSEC, and its ip-literal DoH certificate names its v4 and v6 addresses (research
-// 2026-11-08). A third operator also means fewer lookups whose two picks both fail on a French
+// validates DNSSEC (research 2026-11-08); it is dialed under its DoH name, whose certificate
+// outlives its address certificate by months (dohOperatorTlsNames). A third operator also means fewer lookups whose two picks both fail on a French
 // exit once Quad9 leaves France on 2026-11-24. None of these lists, nor the regional ones
 // (net_http_doh_regional.go), names Google Public DNS (owner decision 2026-11-08 for user
 // privacy, support inbox 8236) or OpenDNS (it refuses French clients and has left Portugal and
@@ -490,7 +491,10 @@ type DnsResolverSettings struct {
 	// upstream resolver and must not be dialed by DohCache.
 	DnsUpgradeMaskAddress string `json:"dns_upgrade_mask_address,omitempty"`
 	// DoH server URLs, queried as RFC 8484 wire-format (GET ?dns=<base64url DNS message>,
-	// Accept application/dns-message). Each must present an IP-SAN cert when addressed by IP.
+	// Accept application/dns-message). A url addressed by ip is dialed under the name
+	// its operator serves DoH under, and the certificate verified against that name
+	// (DohTlsServerName); an address no known operator serves, as a user may type,
+	// is verified against the address, which its certificate must then name.
 	RemoteDohUrlsIpv4 []string `json:"remote_doh_urls_ipv4,omitempty"`
 	RemoteDohUrlsIpv6 []string `json:"remote_doh_urls_ipv6,omitempty"`
 	LocalDohUrlsIpv4  []string `json:"local_doh_urls_ipv4,omitempty"`
@@ -533,10 +537,13 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 // uses the tun dialer (settings.DialContext); local DoH uses the host dialer.
 // sessionCache holds TLS session tickets so a re-dial resumes instead of paying a
 // full handshake; the owner passes a distinct cache per dial path (see NewDohCache).
+// Every https dial makes its own tls handshake, under the name the server's
+// operator serves DoH under (DohTlsServerName): net/http would hand an ip
+// addressed server no name at all, and verify it against the address.
 func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, sessionCache tls.ClientSessionCache) *http.Client {
 	tr := &http.Transport{
-		DialContext:         dialContext,
-		TLSHandshakeTimeout: settings.TlsTimeout,
+		// plain http urls only: every https dial is DialTLSContext's, below
+		DialContext: dialContext,
 		// Request cancellation releases httpSem, but net/http may keep its
 		// reusable dial alive. Bound dialing, handshaking and pooled sockets
 		// per resolver origin in this transport, including those detached dials.
@@ -576,6 +583,41 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 		panic(err)
 	}
 	configureDohHttp2Transport(h2tr, settings)
+	// The tcp dial, then the tls handshake under the server's name
+	// (DohTlsServerName), unless the caller's tls config names one itself, so
+	// that an ip addressed server's certificate is verified against its
+	// operator's name and never its address. The config is cloned at each
+	// dial, after ConfigureTransports put h2 in its offer, and the transport
+	// takes h2 from the negotiated protocol of the *tls.Conn returned. The
+	// handshake is bounded by TlsTimeout, as the transport bounds its own
+	// (TLSHandshakeTimeout, which a DialTLSContext replaces); zero or negative
+	// leaves it to the dial's context.
+	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+		config := tr.TLSClientConfig.Clone()
+		if config.ServerName == "" {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				host = address
+			}
+			config.ServerName, _ = DohTlsServerName(host)
+		}
+		conn, err := dialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		handshakeCtx := ctx
+		if 0 < settings.TlsTimeout {
+			var handshakeCancel context.CancelFunc
+			handshakeCtx, handshakeCancel = context.WithTimeout(ctx, settings.TlsTimeout)
+			defer handshakeCancel()
+		}
+		tlsConn := tls.Client(conn, config)
+		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
 	httpClient := &http.Client{
 		Timeout:   settings.RequestTimeout,
 		Transport: tr,
