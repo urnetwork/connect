@@ -469,3 +469,51 @@ func TestHttpGetWithStrategyGatewayRetryHonorsRetryAfter(t *testing.T) {
 		t.Fatalf("%d requests reached the server, want 1: the retry came sooner than Retry-After", count)
 	}
 }
+
+// A limit that nobody waits on is forgotten IdleTimeout after its wait ends:
+// the next request goes at once, and a refusal of it starts the backoff over
+// from MinBackoff.
+func TestHttpRateLimitIdleLimitIsForgotten(t *testing.T) {
+	clock := newRateLimitTestClock()
+	server := newRateLimitTestServer(t, func(count int, w http.ResponseWriter) {
+		rateLimitTestRefuse(w, 1)
+	})
+	rateLimitSettings := DefaultHttpRateLimitSettings()
+	rateLimitSettings.MinBackoff = 4 * time.Second
+	rateLimitSettings.MaxBackoff = 64 * time.Second
+	rateLimitSettings.IdleTimeout = 30 * time.Second
+	strategy := newRateLimitTestStrategy(t, clock, rateLimitSettings)
+	byJwt := rateLimitTestJwt(t, "network")
+	requestUrl := server.server.URL + "/network/register-client-v1"
+
+	// three refusals in a row: the next wait would be at least 8 s
+	if r := rateLimitTestAwait(t, rateLimitTestPost(t.Context(), strategy, requestUrl, byJwt)); r.status() != http.StatusTooManyRequests {
+		t.Fatalf("the first request = %v", r.err)
+	}
+	server.nextRequest(t)
+	for i := 0; i < 2; i += 1 {
+		result := rateLimitTestPost(t.Context(), strategy, requestUrl, byJwt)
+		clock.Advance(clock.nextWait(t, server))
+		server.nextRequest(t)
+		if r := rateLimitTestAwait(t, result); r.status() != http.StatusTooManyRequests {
+			t.Fatalf("refusal %d = %v", i+2, r.err)
+		}
+	}
+
+	clock.Advance(64*time.Second + rateLimitSettings.IdleTimeout + time.Second)
+	if r := rateLimitTestAwait(t, rateLimitTestPost(t.Context(), strategy, requestUrl, byJwt)); r.status() != http.StatusTooManyRequests {
+		t.Fatalf("the request after the idle time = %v", r.err)
+	}
+	server.nextRequest(t)
+	if waitCount := len(clock.waits); waitCount != 0 {
+		t.Fatalf("the request after the idle time waited %d times", waitCount)
+	}
+	// the refusal started a new run
+	result := rateLimitTestPost(t.Context(), strategy, requestUrl, byJwt)
+	if wait := clock.nextWait(t, server); wait < 2*time.Second || 4*time.Second < wait {
+		t.Fatalf("the wait after a forgotten limit's first refusal is %s, want [2s, 4s]", wait)
+	}
+	clock.Advance(4 * time.Second)
+	server.nextRequest(t)
+	rateLimitTestAwait(t, result)
+}
