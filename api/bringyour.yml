@@ -1634,6 +1634,27 @@ paths:
         '405':
           description: Not a `GET`.
 
+  /auth/sign-in-methods:
+    get:
+      tags: [Authentication]
+      summary: The sign-in providers this api completes
+      description: |
+        The single sign-on providers the api can complete, in the order the
+        apps and ur.io stack their buttons: `google`, `apple`, `microsoft`,
+        `x`. Google and Apple are always listed; Microsoft and X only once
+        their server configuration is complete. The apps show a provider's
+        button only when it is listed. An api without this route (404)
+        completes Google and Apple only.
+      operationId: authSignInMethods
+      security: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SignInMethodsResult"
+
   /auth/generate-seedphrase:
     post:
       tags: [Authentication]
@@ -14260,6 +14281,21 @@ components:
           items:
             type: string
 
+    SignInMethodsResult:
+      type: object
+      required:
+        - methods
+      properties:
+        methods:
+          description: The providers the api completes, in the sign-in stack's order.
+          type: array
+          items:
+            type: string
+            enum:
+              - google
+              - apple
+              - microsoft
+              - x
     AuthLoginResult:
       type: object
       required: []
