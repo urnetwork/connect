@@ -20143,6 +20143,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkConfigProjectionResult"
+        "409":
+          description: The network's log is held by its local store (`local_store`), outside a downgrade's grace.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
         "503":
           description: The log or its genesis is not readable yet.
     post:
@@ -20192,7 +20198,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkConfigRefusal"
         "409":
-          description: The tip moved. The body names it, and the writer re-signs.
+          description: The tip moved (`config_tip_moved`), and the writer re-signs; or the network's log is held by its local store (`local_store`), base 1 included for a network whose sidecars enrolled while it was Community.
           content:
             application/json:
               schema:
@@ -20249,6 +20255,60 @@ paths:
         "503":
           description: The store or the restored head cannot be read.
 
+  /network/config/adopt:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Hand a local store's authorization log to the hosted store
+      description: |
+        An upgrade's first migration, or a renewal's hand-back inside a
+        downgrade's grace, uploads the log a Community network's local store
+        holds. With no entry 0 at the server the body carries the Signed
+        Genesis, the entries from the retention point, the rows of their bases
+        and every config push from version 1: the run is checked as a new
+        device and as a site-loss upload, by descent from C_0, and its Genesis
+        must name the uploading device, an untagged sidecar of the network's
+        owner. With entry 0 only a renewal inside a grace is taken: the
+        entries past the server's tip, verified on its own log at its pin; an
+        empty continuation reopens the log at its tip. The caller is an
+        untagged, lasting top-level client whose sidecar the run admits
+        standing at its tip, neither read_only nor paired. The entries are
+        written at their own positions, a retry giving one adoption, and the
+        gates reload. A second adoption is refused 409 `config_adopted`. A
+        Community network answers 409 `local_store`.
+      operationId: networkConfigAdopt
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkConfigAdoptArgs"
+      responses:
+        "200":
+          description: The adopted tip.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigPinResult"
+        "400":
+          description: A malformed adoption.
+        "403":
+          description: A run that does not verify, a Genesis naming another device or owner, or a caller the run does not admit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
+        "409":
+          description: A second adoption outside a grace (`config_adopted`), or a Community network (`local_store`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
+        "503":
+          description: The store is unavailable; retry the same body.
+
   /network/config/delta:
     post:
       x-internal: true
@@ -20297,6 +20357,12 @@ paths:
             Revocations, `Suspend`, `BridgeWithdraw` and `RecoveryVeto` are exempt.
             Or a statement that admits a device past the network's
             `config_admissions` limit, with a `QuotaRefusal` body.
+        "409":
+          description: The network's log is held by its local store (`local_store`), a Community network or a paid one before its first migration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
         "503":
           description: The store's outcome is unknown or the log is unavailable; retry the same bytes.
 
@@ -42269,6 +42335,35 @@ components:
           description: Members follow the last one.
           type: boolean
 
+    NetworkConfigAdoptArgs:
+      type: object
+      required:
+        - entries
+        - rows
+      properties:
+        genesis:
+          description: The network's marshalled `Signed` `Genesis`, verbatim, for an upgrade's first migration, base64.
+          type: string
+          format: byte
+        entries:
+          description: The `AuthEntry` bytes from the retention point, or past the server's tip for a renewal, verbatim and in order, base64.
+          type: array
+          items:
+            type: string
+            format: byte
+        rows:
+          description: The `ProjectionRows` bytes of each base among the entries, verbatim, base64.
+          type: array
+          items:
+            type: string
+            format: byte
+        config_pushes:
+          description: The marshalled `Signed` `EvsPush` of each config version from version 1, oldest first, base64.
+          type: array
+          items:
+            type: string
+            format: byte
+
     NetworkConfigDeltaArgs:
       type: object
       required:
@@ -42358,7 +42453,7 @@ components:
         error:
           type: string
         code:
-          description: config_refused, config_tip_moved, config_unadmitted, config_no_log or feature_unsupported.
+          description: config_refused, config_tip_moved, config_unadmitted, config_no_log, feature_unsupported, config_adopted or local_store.
           type: string
         tip:
           $ref: "#/components/schemas/NetworkConfigPinResult"
