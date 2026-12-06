@@ -22684,6 +22684,54 @@ paths:
             No service token of audience `sockets`, an expired one, or one whose
             client, sidecar or member a revocation object voids.
 
+  /socket/listeners:
+    servers:
+      - url: https://sockets.bringyour.com
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: List who listens on a name
+      description: |
+        Every client of the caller's own network listening on one name now,
+        a page at a time: per live lease its client and sidecar ids, listen
+        id, protocol, version, ALPN, `app_mode`, `store_genesis`, `serving`,
+        `draining` and its signed claim, never its load, weight, ejection
+        state or certified and ACME names, which only route. A name in the
+        clear is a `tls/`, `smtp/` or `evs/store` name; any other name is sent
+        as the token path the caller would dial, so a blinded name stays
+        blinded. A `<net>:` prefix and `ur/` names, which name another
+        network, answer 400. A listener that is offline is never listed, and
+        the answer is a snapshot. A listing is a hint: the caller checks each
+        claim against the listener's identity binding before acting on it.
+        Takes a service token of audience `sockets` of the network, on every
+        tier, with no grant; a `urnetwork-edge` caller is denied. Each page
+        takes one token of the caller's control-plane bucket.
+      operationId: socketListeners
+      security:
+        - ServiceTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SocketListenersArgs"
+      responses:
+        "200":
+          description: A page of listeners, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SocketListenersResult"
+        "400":
+          description: |
+            A malformed body, a name both or neither of `name` and
+            `name_token` give, a `<net>:` prefix, a `ur/` name, or a name in
+            the clear that is no `tls/`, `smtp/` or `evs/store` name.
+        "401":
+          description: |
+            No service token of audience `sockets`, an expired one, or one whose
+            client, sidecar or member a revocation object voids.
+
   /socket/keys:
     servers:
       - url: https://sockets.bringyour.com
@@ -43353,6 +43401,86 @@ components:
           items:
             $ref: "#/components/schemas/SocketListName"
         next_cursor:
+          description: The next page's `cursor`. Empty on the last page.
+          type: string
+        error:
+          $ref: "#/components/schemas/SocketError"
+
+    SocketListenersArgs:
+      description: Exactly one of `name` and `name_token` names the group.
+      type: object
+      properties:
+        name:
+          description: A `tls/`, `smtp/` or `evs/store` name in the clear.
+          type: string
+        name_token:
+          description: Any other name's token path, the one the caller would dial.
+          type: string
+          format: byte
+        cursor:
+          description: The previous page's `cursor`. Absent for the first page.
+          type: string
+
+    SocketListenersEntry:
+      description: One live listener of the name, as its registration carries it.
+      type: object
+      required:
+        - listener_client_id
+        - sidecar_id
+        - listen_id
+        - protocol
+        - version
+        - serving
+        - draining
+        - claim
+      properties:
+        listener_client_id:
+          description: udid.
+          type: string
+        sidecar_id:
+          description: udid. The listener's sidecar, from its own service token.
+          type: string
+        listen_id:
+          description: udid.
+          type: string
+        protocol:
+          type: string
+        version:
+          type: integer
+        alpn:
+          type: array
+          items:
+            type: string
+        app_mode:
+          description: |
+            `evs/store`: its mark, `network` or `island`; `tls/`: `http` or
+            `raw`; other names: empty.
+          type: string
+        store_genesis:
+          description: |
+            `evs/store`: the SHA-256 of its store's signed Genesis, which its
+            claim covers. Absent for other names.
+          type: string
+          format: byte
+        serving:
+          type: boolean
+        draining:
+          type: boolean
+        claim:
+          description: The listener's signed registration claim, as it filed it.
+          type: string
+          format: byte
+
+    SocketListenersResult:
+      type: object
+      required:
+        - listeners
+      properties:
+        listeners:
+          type: array
+          items:
+            $ref: "#/components/schemas/SocketListenersEntry"
+        cursor:
           description: The next page's `cursor`. Empty on the last page.
           type: string
         error:
