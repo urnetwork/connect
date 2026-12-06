@@ -1739,7 +1739,6 @@ paths:
 
   /auth/sign-in-methods:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: The sign-in providers this api completes
       description: |
