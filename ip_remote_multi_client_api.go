@@ -403,6 +403,10 @@ type ApiMultiClientGenerator struct {
 	// (SetPostQuantumEncryption).
 	postQuantumEncryption atomic.Bool
 
+	// The exit class and carrier every request asks for, and the observer of
+	// what the answers say about them (ip_remote_multi_client_api_exit_filter.go).
+	exitFilter apiExitFilter
+
 	// The platform's override of the strict window handover, as the latest
 	// discovery answer carried it (StrictWindowHandoverOverride).
 	strictWindowHandoverOverride strictWindowHandoverOverride
@@ -1221,8 +1225,12 @@ func (self *providerSelectorMode) get() (selectorMode bool, known bool) {
 // Sends one discovery request through the injected provider discovery when
 // there is one, else the api.
 func (self *ApiMultiClientGenerator) findProviders2(ctx context.Context, findProviders2 *FindProviders2Args) (*FindProviders2Result, error) {
+	findProviders2, exitFilter := self.exitFilter.stamp(findProviders2)
 	var result *FindProviders2Result
 	var err error
+	defer func() {
+		self.exitFilter.observe(exitFilter, findProviders2, result, err)
+	}()
 	if self.providerDiscovery != nil {
 		discoveryCtx, cancel := context.WithTimeout(ctx, self.clientStrategy.settings.RequestTimeout)
 		result, err = self.providerDiscovery.FindProviders2(discoveryCtx, self.api.ByJwt(), findProviders2)

@@ -347,6 +347,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		WindowClientSetupTimeout: 30 * time.Second,
 		PingTimeout:              30 * time.Second,
 		CPingTimeout:             30 * time.Second,
+		// a minute between asks for Fixed IP's fixed exit while on its backup
+		StickyPrimaryRecheckInterval: 60 * time.Second,
 		// the rest between continuous pings. decoupled from `CPingTimeout` (the
 		// ack wait) so a dead idle client is detected within
 		// ~CPingRestTimeout+CPingTimeout instead of ~2x CPingTimeout
@@ -894,7 +896,12 @@ type MultiClientSettings struct {
 	startChannelPingForTest func(start func())
 	CPingTimeout            time.Duration
 	CPingRestTimeout        time.Duration
-	AckTimeout              time.Duration
+	// How often a sticky window on Fixed IP's backup asks whether its fixed
+	// exit is back (ip_remote_multi_client_sticky_backup.go). A minute brings
+	// the fixed exit back soon after it returns at one small request a minute.
+	// Non-positive never asks: the window stays on what it holds.
+	StickyPrimaryRecheckInterval time.Duration
+	AckTimeout                   time.Duration
 	// BlackholeTimeout is the fallback no-send-ACK liveness interval for a
 	// generator without MultiClientGeneratorReadTimeout. The API generator
 	// uses its effective per-client transport ReadTimeout instead, so a
@@ -1952,6 +1959,10 @@ type PerformanceProfile struct {
 	// layer. Unset, the shipping default, the window clients keep
 	// DefaultEncryptionSettings and open no session at all.
 	PostQuantumEncryption bool
+	// Fixed IP only: the exit (`ClientId`) or place (`LocationId`,
+	// `LocationGroupId`) a sticky window falls back to while its fixed exit is
+	// offline (ip_remote_multi_client_sticky_backup.go). nil is none.
+	FixedIpBackup *ProviderSpec
 }
 
 // FixedWindow returns the fixed window type and size when the profile fixes
@@ -3726,7 +3737,24 @@ func performanceProfilesEqual(a *PerformanceProfile, b *PerformanceProfile) bool
 	if aWindowType == WindowTypeAuto {
 		return true
 	}
-	return a.WindowSize == b.WindowSize
+	return a.WindowSize == b.WindowSize && providerSpecsEqual(a.FixedIpBackup, b.FixedIpBackup)
+}
+
+// Whether two specs name the same target. Both nil is equal.
+func providerSpecsEqual(a *ProviderSpec, b *ProviderSpec) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	idsEqual := func(a *Id, b *Id) bool {
+		if a == nil || b == nil {
+			return a == b
+		}
+		return *a == *b
+	}
+	return idsEqual(a.LocationId, b.LocationId) &&
+		idsEqual(a.LocationGroupId, b.LocationGroupId) &&
+		idsEqual(a.ClientId, b.ClientId) &&
+		a.BestAvailable == b.BestAvailable
 }
 
 // Whether the window clients installed under the previous profile cannot carry
@@ -11416,6 +11444,21 @@ type ExitInfo struct {
 	ProviderBlockEgressPackets       int64
 	ProviderBlockEgressBytes         int64
 	ProviderDiagnosticsSequence      int64
+
+	// The exit's provider: its destination's egress client id, the id the
+	// user's provider list and RemoveProvider use.
+	ProviderClientId Id
+	// The exit's latency and throughput as the scorer reads them
+	// (exitMetricsSnapshot): the smoothed round trip of its timed sends and
+	// its deviation, in milliseconds, and the bytes per second it carried in
+	// its recent window. RttOk and JitterOk are false while unmeasured, never
+	// a zero that would read as the best; 0 goodput is an exit that carried
+	// nothing.
+	RttMillis             float64
+	RttOk                 bool
+	JitterMillis          float64
+	JitterOk              bool
+	GoodputBytesPerSecond float64
 }
 
 // Exits reports the provider channels across every window, with the number of
@@ -11485,6 +11528,22 @@ func (self *RemoteUserNatMultiClient) Exits() []*ExitInfo {
 				EffectiveTier:    client.effectiveTier(),
 				Proven:           proven,
 				ProbeAge:         probeAge,
+				ProviderClientId: client.providerClientId(),
+			}
+			// what the scorer reads, with unmeasured as not ok rather than
+			// NaN. packetStats is set at construction; a bare fixture channel
+			// has none and reports nothing measured
+			if client.packetStats != nil {
+				metrics := exitMetricsSnapshot(client, flowCounts[clientId])
+				if !math.IsNaN(metrics.RttMillis) {
+					exitInfo.RttMillis = metrics.RttMillis
+					exitInfo.RttOk = true
+				}
+				if !math.IsNaN(metrics.Jitter) {
+					exitInfo.JitterMillis = metrics.Jitter
+					exitInfo.JitterOk = true
+				}
+				exitInfo.GoodputBytesPerSecond = metrics.GoodputBytesPerSec
 			}
 			if diagnostics := client.providerDiagnosticsSnapshot(); diagnostics != nil {
 				exitInfo.ProviderDiagnosticsAvailable = true
@@ -13666,6 +13725,10 @@ type multiClientWindow struct {
 	// The exit a sticky window lost to transport loss, for the next discovery
 	// round to ask for first. Its own lock inside.
 	stickyRedial stickyRedial
+	// The fixed exit of a sticky window that moved to Fixed IP's backup, or
+	// on to discovery, while it was offline: asked for until it is back
+	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
+	stickyPrimary stickyPrimary
 
 	// --- recent exits (see ip_remote_multi_client_recent_exits.go) ---
 
@@ -14349,8 +14412,10 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 		// sized under the old profile: the limited window waits for this
 		// window's next pass rather than size itself from it
 		self.publishedSizing = windowSizing{}
-		// a lost exit is only wanted back under the profile it was lost in
+		// a lost exit is only wanted back under the profile it was lost in,
+		// and so is a fixed exit the window moved off
 		self.stickyRedial.Forget()
+		self.stickyPrimary.Forget()
 		forgottenCount := self.recentExits.Forget()
 		if self.resizeMonitor != nil {
 			self.resizeMonitor.NotifyAll()
@@ -17614,8 +17679,10 @@ func (self *multiClientWindow) pruneVerdictRemovalTimesWithLock(now time.Time, b
 }
 
 func (self *multiClientWindow) shuffle() {
-	// a shuffle asks for new exits, so a lost exit is not dialed again
+	// a shuffle asks for new exits, so a lost exit is not dialed again, nor
+	// a fixed exit the window moved off
 	self.stickyRedial.Forget()
+	self.stickyPrimary.Forget()
 	self.logRecentExitsForgotten(self.recentExits.Forget(), "shuffle")
 	for _, client := range self.unorderedClients() {
 		client.Cancel()
@@ -18432,6 +18499,9 @@ type multiClientChannel struct {
 	// timeout lifecycle can be tested without constructing a full Transfer
 	// route. Production uses SendDetailedMessage with the same signature.
 	pingSendForTest func(time.Duration, func(error)) (bool, error)
+	// Nil outside package tests: replaces one timed ping of an exit
+	// measurement (MeasureExits) as pingSendForTest replaces the window ping.
+	measureSendForTest func(time.Duration, func(error)) (bool, error)
 	// Nil outside focused tests. Runs at the start of each health pass
 	// (detectBlackhole). Set before the loop starts.
 	blackholePassForTest func()
@@ -21184,6 +21254,15 @@ func (self *multiClientChannel) Done() <-chan struct{} {
 
 func (self *multiClientChannel) Destination() MultiHopId {
 	return self.args.Destination
+}
+
+// The exit's provider: its destination's egress client id, the zero id for a
+// bare channel with no destination.
+func (self *multiClientChannel) providerClientId() Id {
+	if self.args == nil || self.args.Destination.Len() == 0 {
+		return Id{}
+	}
+	return self.args.Destination.Tail()
 }
 
 // blackholeReason names which signal removed a provider. The three used to
