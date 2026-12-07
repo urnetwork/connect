@@ -63,6 +63,10 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		AltWhodisRaceStallTimeout: 2 * time.Second,
 		AltWhodisLateStart:        3 * time.Second,
 
+		QuicUnansweredHandshakeCount:  4,
+		QuicUnansweredProbeTimeout:    2 * time.Minute,
+		QuicUnansweredProbeMaxTimeout: 30 * time.Minute,
+
 		HelloRetryTimeout: 5 * time.Second,
 		// API calls return JSON/control data rather than streamed payloads;
 		// larger payloads must use an explicitly streaming transport
@@ -237,6 +241,28 @@ type ClientStrategySettings struct {
 	// and one whodis handshake. A round whose other dialers have all failed
 	// starts whodis at once. Non-positive starts it with the others.
 	AltWhodisLateStart time.Duration
+
+	// The QUIC handshakes of one path to the platform's ingress (a family, a
+	// port, plain or dns) that may go unanswered in a row on one network, with
+	// none answered between them, before the path is held: the platform
+	// transports' h3 carriers and the alt dialers start no carrier on it until
+	// a probe (quic_unanswered_hold.go). Four: about one round of a device's
+	// transports' dials, so one lost handshake does not hold a path, while a
+	// network that drops QUIC stops spending the carrier budget, which the tcp
+	// and extender carriers need, within seconds. Non-positive never holds a
+	// path.
+	QuicUnansweredHandshakeCount int
+	// How long a held path waits before one probe handshake is let through.
+	// Two minutes: on a network that drops QUIC the carriers start rarely, and
+	// a network that starts to pass QUIC without a network change still gets
+	// it back within minutes. Non-positive lets the next probe start as soon
+	// as the last one ends.
+	QuicUnansweredProbeTimeout time.Duration
+	// Caps the doubling of QuicUnansweredProbeTimeout per unanswered probe.
+	// Thirty minutes: a network that drops QUIC all day costs two probe
+	// handshakes an hour per path. At or below QuicUnansweredProbeTimeout the
+	// wait does not grow.
+	QuicUnansweredProbeMaxTimeout time.Duration
 
 	DohSettings *DohSettings
 	// Refuses DoH servers other than the built-in ones, whatever path they
@@ -453,6 +479,12 @@ type ClientStrategy struct {
 	// replaces them; `settings.DohSettings` stays what the strategy was built
 	// with.
 	dohSettings *DohSettings
+
+	// the paths to the platform's ingress whose QUIC handshakes go unanswered
+	// on the current network, which the h3 carriers dialed with this strategy
+	// and its alt dialers start no carrier on (quic_unanswered_hold.go). Set at
+	// construction; a network change clears it.
+	quicUnansweredHold *quicUnansweredHold
 
 	nextConnectTime time.Time
 	// reconnectFastPathCount is the number of reconnect fast-path slots
@@ -740,16 +772,18 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 	*/
 
 	strategyCtx, strategyCancel := context.WithCancel(ctx)
+	log := loggerOrDefault(settings.Log)
 	clientStrategy := &ClientStrategy{
 		ctx:                 strategyCtx,
 		cancel:              strategyCancel,
-		log:                 loggerOrDefault(settings.Log),
+		log:                 log,
 		settings:            settings,
 		baseSettings:        &baseSettings,
 		internalDohResolver: internalDohResolver,
 		dialers:             dialers,
 		extenderIpSecrets:   map[netip.Addr]string{},
 		dohSettings:         settings.DohSettings,
+		quicUnansweredHold:  newQuicUnansweredHold(settings, log),
 
 		alwaysUseExtenders:          NewMonitorValue(false),
 		extenderUnreachable:         NewMonitorValue(false),
@@ -850,7 +884,8 @@ func (self *ClientStrategy) Close() {
 
 // networkChanged drops every dialer's pooled connections (idle sockets bound
 // to the old network path); in-flight requests finish on their own
-// connections, and the http clients rebuild lazily on next use.
+// connections, and the http clients rebuild lazily on next use. QUIC is tried
+// again on every path: what went unanswered was the old network's.
 func (self *ClientStrategy) networkChanged() {
 	func() {
 		self.mutex.Lock()
@@ -861,10 +896,21 @@ func (self *ClientStrategy) networkChanged() {
 		self.findProvidersNetworkGeneration++
 		self.currentNetworkId = deriveNetworkId("network-change", fmt.Sprint(self.networkGeneration))
 	}()
+	// a strategy registers for network changes before any transport dialing
+	// with it, so the transports' kicks find every path open
+	self.quicUnansweredHold.networkChanged()
 	// the new network holds no mode yet: a transport waiting out a hold dials
 	// at once, as the kicks of the others do
 	self.h3PathHold.networkChanged()
 	self.CloseIdleConnections()
+}
+
+// The QUIC hold of this strategy, nil for none (quic_unanswered_hold.go).
+func (self *ClientStrategy) quicHold() *quicUnansweredHold {
+	if self == nil {
+		return nil
+	}
+	return self.quicUnansweredHold
 }
 
 // Replaces the custom extenders, which override discovery while any are set.

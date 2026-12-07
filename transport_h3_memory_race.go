@@ -71,6 +71,18 @@ func raceH3DialWithMemoryProgressive(
 		return launched < len(candidates)
 	}
 	launch := func() bool {
+		if schedule.quicRefuses(candidates[launched]) {
+			// the QUIC hold refuses its path: the candidate fails at once,
+			// with no claim, and ends no attempt out
+			address := candidates[launched]
+			_, index := attempts.launch(ctx, address.String())
+			launched++
+			pending++
+			go func() {
+				results <- result{index: index, address: address, err: errQuicHeld}
+			}()
+			return true
+		}
 		var claim *platformTransportBudgetReservation
 		dialCtx := ctx
 		if pending != 0 {
@@ -158,7 +170,7 @@ func raceH3DialWithMemoryProgressive(
 			}
 			completed.attempt.close()
 			completed.claim.Release()
-			if firstErr == nil {
+			if quicRaceErrorReplaces(firstErr, completed.err) {
 				firstErr = completed.err
 			}
 			if attempts.retries(completed.index) {
