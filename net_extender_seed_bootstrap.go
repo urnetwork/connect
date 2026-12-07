@@ -812,5 +812,12 @@ func (self *extenderSeedBootstrapPass) classifyFetchError(
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
 		return ExtenderSeedMirrorOutcomeDial, true
 	}
+	// an alert the mirror sent, such as the handshake_failure of a mirror
+	// that shares no suite with the pass: crypto/tls reports it as a "remote
+	// error", and tls.AlertError is only an alert of the client's own. Another
+	// attempt gets the same answer
+	if errors.As(err, &opErr) && opErr.Op == "remote error" {
+		return ExtenderSeedMirrorOutcomeTls, false
+	}
 	return ExtenderSeedMirrorOutcomeFetch, true
 }
