@@ -273,25 +273,22 @@ func (self *h3PathHold) carryingWithLock(
 	return false, time.Time{}, provenTime
 }
 
-// Whether another carrier carries at now for the QUIC hold
-// (quic_unanswered_hold.go), by the rule of a held mode: for a key, another
-// mode on the key's ip family (otherCarrierWithLock); for nil, which the api's
-// alt dialers ask with, any carrier of any mode and family. Also returns when
-// that may change by time alone, zero for not by time: when the carrying ends
-// unless a carrier comes up, or while none carries, when a carrier that is up
-// proves itself. And a channel that closes when a carrier comes up or ends. A
-// network change, which forgets every carrier, closes none: the wait it ends
-// is woken by its transport's kick, which follows the strategy's change.
-func (self *h3PathHold) carrierState(key *h3PathHoldKey, now time.Time) (carrying bool, changeTime time.Time, changed chan struct{}) {
+// Whether a carrier whose key `counts` carries at now, by the rule of a held
+// mode (carryingWithLock), for the QUIC hold (quic_unanswered_hold.go). Also
+// returns when that may change by time alone, zero for not by time: when the
+// carrying ends unless a carrier comes up, or while none carries, when a
+// carrier that is up proves itself. And a channel that closes when a carrier
+// comes up or ends. A network change, which forgets every carrier, closes
+// none: the wait it ends is woken by its transport's kick, which follows the
+// strategy's change.
+func (self *h3PathHold) carrierState(counts func(carrierKey h3PathHoldKey) bool, now time.Time) (carrying bool, changeTime time.Time, changed chan struct{}) {
 	if self == nil {
 		return false, time.Time{}, nil
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	_, changed = self.carriersChange.Get()
-	carrying, carryingEndTime, provenTime := self.carryingWithLock(func(carrierKey h3PathHoldKey) bool {
-		return key == nil || (carrierKey.ipFamily == key.ipFamily && carrierKey.mode != key.mode)
-	}, now)
+	carrying, carryingEndTime, provenTime := self.carryingWithLock(counts, now)
 	if carrying {
 		return true, carryingEndTime, changed
 	}

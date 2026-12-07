@@ -138,9 +138,10 @@ func newQuicHoldTestStrategy(ctx context.Context, adjust func(settings *ClientSt
 	return NewClientStrategy(ctx, settings)
 }
 
-// The modes of a test transport: its QUIC mode first, and h1 beside it.
+// The modes of a test transport: h1 first, as by default, so that an h1
+// carrier lets the hold refuse the paths of its QUIC mode, ranked second.
 func quicHoldTestModes(mode TransportMode) map[TransportMode]int {
-	return map[TransportMode]int{mode: 1, TransportModeH1: 2}
+	return map[TransportMode]int{TransportModeH1: 1, mode: 2}
 }
 
 // Notes an h1 connection of the strategy's network that has carried for an

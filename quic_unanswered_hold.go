@@ -30,16 +30,21 @@ package connect
 //
 // A held path is refused only while another carrier carries, by the rule of the
 // h3 path hold (transport_h3_path_hold.go), from the carriers the strategy's
-// transports report there: for a platform transport's mode, a connection of
-// another mode on the transport's pinned family that has been up for
+// transports report there: a connection that has been up for
 // CarrierProvenTimeout, or that ended with its peer still heard within
-// CarrierRecentTimeout; for the api's alt dialers, a connection of any mode.
-// While nothing else carries, carriers start on a held path as they did before
-// the hold, so on a network where QUIC, plain or as dns, is all that gives any
-// service, the hold takes none of it away. The hold itself is still counted,
-// so it applies once another carrier carries, and the end of what carries
-// wakes every wait on the hold at once. A transport set to one mode, which the
-// network cannot hold (h3PathHoldApplies), is never refused.
+// CarrierRecentTimeout, of another mode that the asking transport ranks at
+// least as high as the held path's mode, on the transport's pinned family. A
+// mode the transport ranks lower carries it only until the better one works,
+// so it holds nothing: on a network that passes only dns, direct H3 goes on
+// trying while the dns carrier carries, and takes over the day udp 443 opens.
+// The api's alt dialers rank their h3 as H3 and their whodis as H3Dns, by the
+// default ranking, on any family. While nothing else carries, carriers start
+// on a held path as they did before the hold, so on a network where QUIC,
+// plain or as dns, is all that gives any service, the hold takes none of it
+// away. The hold itself is still counted, so it applies once another carrier
+// carries, and the end of what carries wakes every wait on the hold at once.
+// A transport set to one mode, which the network cannot hold
+// (h3PathHoldApplies), is never refused.
 //
 // The hold is a client strategy's, shared by every carrier dialed with it: the
 // window transports and the provider's standby share the device's strategy,
@@ -132,15 +137,35 @@ type quicPathState struct {
 }
 
 // Who asks the hold about a path, which decides the carriers that let the hold
-// refuse it (h3PathHold.carrierState). The zero value is the api's alt
-// dialers', for which a carrier of any mode counts.
+// refuse it (h3PathHold.carrierState). The zero value counts none, so it is
+// never refused: a transport set to one mode, which the network cannot hold
+// (h3PathHoldApplies).
 type quicHoldAsker struct {
-	// a platform transport's mode and pinned family, for which a carrier of
-	// another mode on that family counts; nil for the alt dialers
-	key *h3PathHoldKey
-	// never refused: a transport set to one mode, which the network cannot
-	// hold (h3PathHoldApplies)
-	exempt bool
+	// whether the carrier of a key lets the hold refuse the asker's paths
+	counts func(carrierKey h3PathHoldKey) bool
+}
+
+// The asker of a path of `mode`: a carrier counts while it is of another mode
+// that `rank` places at least as high, on `ipFamily`, or on any family with
+// `anyFamily`.
+func newQuicHoldAsker(mode TransportMode, ipFamily int, anyFamily bool, rank func(mode TransportMode) int) quicHoldAsker {
+	return quicHoldAsker{
+		counts: func(carrierKey h3PathHoldKey) bool {
+			return carrierKey.mode != mode &&
+				(anyFamily || carrierKey.ipFamily == ipFamily) &&
+				rank(carrierKey.mode) <= rank(mode)
+		},
+	}
+}
+
+// The asker of the api's alt dialers: alt h3 ranks as H3 and alt whodis as
+// H3Dns, by the default ranking, on any family.
+func quicAltHoldAsker(whodis bool) quicHoldAsker {
+	mode := TransportModeH3
+	if whodis {
+		mode = TransportModeH3Dns
+	}
+	return newQuicHoldAsker(mode, 0, true, modePreference)
 }
 
 // The paths of one client strategy and what their handshakes showed on the
@@ -195,10 +220,10 @@ func (self *quicUnansweredHold) notifyChangedWithLock() {
 // time; and a channel that closes when it changes otherwise, nil for never.
 // Called without the hold's lock: the carriers are their own state.
 func (self *quicUnansweredHold) carrying(asker quicHoldAsker, now time.Time) (carrying bool, changeTime time.Time, changed chan struct{}) {
-	if asker.exempt || self.carriers == nil {
+	if asker.counts == nil || self.carriers == nil {
 		return false, time.Time{}, nil
 	}
-	return self.carriers.carrierState(asker.key, now)
+	return self.carriers.carrierState(asker.counts, now)
 }
 
 // What a wait on the hold waits for, read with the hold's state.
@@ -592,14 +617,15 @@ func (self *PlatformTransport) h3Relayed() bool {
 		self.clientStrategy.H3ExtenderConfig() != nil
 }
 
-// How the transport asks the strategy's QUIC hold about a path of the mode: by
-// the mode and the transport's pinned family, for which a carrier of another
-// mode on that family lets the hold refuse the path, as it lets the network
-// hold the mode (transport_h3_path_hold.go). A transport the network cannot
-// hold, one set to a single mode, is exempt.
+// How the transport asks the strategy's QUIC hold about a path of the mode: a
+// carrier of another mode that the transport ranks at least as high, on the
+// transport's pinned family, lets the hold refuse the path. A transport the
+// network cannot hold, one set to a single mode, asks as the zero asker.
 func (self *PlatformTransport) quicHoldAsker(mode TransportMode) quicHoldAsker {
-	key := self.h3PathHoldKey(mode)
-	return quicHoldAsker{key: &key, exempt: !self.h3PathHoldApplies(mode)}
+	if !self.h3PathHoldApplies(mode) {
+		return quicHoldAsker{}
+	}
+	return newQuicHoldAsker(mode, self.ipFamily, false, self.modePreference)
 }
 
 // Asks the strategy's QUIC hold whether an attempt of the mode to udpAddr may

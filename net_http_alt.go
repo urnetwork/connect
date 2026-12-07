@@ -191,10 +191,9 @@ func (self *ClientStrategy) dialAltQuic(
 			retryTimeout: quicConfig.HandshakeIdleTimeout,
 		}
 	}
-	// a candidate whose path the QUIC hold refuses takes no claim; the alt
-	// dialers ask as the zero asker, for which a carrier of any mode counts
+	// a candidate whose path the QUIC hold refuses takes no claim
 	if hold := self.quicHold(); hold != nil {
-		schedule.quicHold = &quicRaceHold{hold: hold, dns: whodis}
+		schedule.quicHold = &quicRaceHold{hold: hold, dns: whodis, asker: quicAltHoldAsker(whodis)}
 	}
 	var attempt *h3DialAttempt
 	if len(candidates) == 1 && source == nil && !whodis {
@@ -228,16 +227,17 @@ func (self *ClientStrategy) dialAltQuic(
 // One alt attempt to udpAddr under the strategy's QUIC hold
 // (quic_unanswered_hold.go): errQuicHeld, with no socket, while the hold
 // refuses its path, which it does only while a carrier of the strategy's
-// transports carries, and otherwise `dial` with a quic config that counts the
-// attempt's packets, whose outcome it reports. Dial, not DialEarly, so a
-// returned connection has completed its handshake.
+// transports that ranks at least as high carries (quicAltHoldAsker), and
+// otherwise `dial` with a quic config that counts the attempt's packets, whose
+// outcome it reports. Dial, not DialEarly, so a returned connection has
+// completed its handshake.
 func (self *ClientStrategy) dialAltQuicUnderHold(
 	whodis bool,
 	udpAddr *net.UDPAddr,
 	quicConfig *quic.Config,
 	dial func(attemptQuicConfig *quic.Config) (*h3DialAttempt, error),
 ) (*h3DialAttempt, error) {
-	ticket, admitted := self.quicHold().admit(newQuicPath(udpAddr, whodis), quicHoldAsker{}, nil)
+	ticket, admitted := self.quicHold().admit(newQuicPath(udpAddr, whodis), quicAltHoldAsker(whodis), nil)
 	if !admitted {
 		return nil, errQuicHeld
 	}

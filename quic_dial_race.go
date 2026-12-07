@@ -76,8 +76,7 @@ type quicDialRaceSchedule struct {
 }
 
 // The QUIC hold a race checks its candidates against, whether their packets
-// travel as dns, the dial's refusals, nil for none, and who asks, the zero
-// asker for the api's alt dialers.
+// travel as dns, the dial's refusals, nil for none, and who asks.
 type quicRaceHold struct {
 	hold     *quicUnansweredHold
 	dns      bool

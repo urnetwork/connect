@@ -103,6 +103,11 @@ func (self *quicHoldTestClock) Advance(duration time.Duration) {
 	self.now = self.now.Add(duration)
 }
 
+// An asker for which every carrier counts, so that the tests of the paths and
+// their probes judge the paths alone, beside the carrier that
+// newTestingQuicUnansweredHold notes.
+var testingQuicHoldAsker = quicHoldAsker{counts: func(h3PathHoldKey) bool { return true }}
+
 // A hold on its own clock beside which another carrier carries throughout: an
 // h1 connection up since an hour before the clock starts, which counts for
 // every asker but h1's own mode.
@@ -124,7 +129,7 @@ func newTestingQuicUnansweredHold(unansweredMax int, probeTimeout time.Duration,
 // refuses it.
 func admitAndReport(t *testing.T, hold *quicUnansweredHold, path quicPath, outcome quicHandshakeOutcome) {
 	t.Helper()
-	ticket, admitted := hold.admit(path, quicHoldAsker{}, nil)
+	ticket, admitted := hold.admit(path, testingQuicHoldAsker, nil)
 	if !admitted {
 		t.Fatalf("%s refused", path)
 	}
@@ -146,25 +151,25 @@ func TestQuicUnansweredHoldHoldsAPathAfterUnansweredHandshakes(t *testing.T) {
 	admitAndReport(t, hold, plain4, quicHandshakeAnswered)
 	admitAndReport(t, hold, plain4, quicHandshakeUnanswered)
 	admitAndReport(t, hold, plain4, quicHandshakeUnanswered)
-	if hold.refuses(plain4, quicHoldAsker{}, nil) {
+	if hold.refuses(plain4, testingQuicHoldAsker, nil) {
 		t.Fatal("held after two unanswered handshakes since an answer, with three needed")
 	}
 	admitAndReport(t, hold, plain4, quicHandshakeUnanswered)
-	if !hold.refuses(plain4, quicHoldAsker{}, nil) {
+	if !hold.refuses(plain4, testingQuicHoldAsker, nil) {
 		t.Fatal("not held after three unanswered handshakes in a row")
 	}
-	if _, admitted := hold.admit(plain4, quicHoldAsker{}, nil); admitted {
+	if _, admitted := hold.admit(plain4, testingQuicHoldAsker, nil); admitted {
 		t.Fatal("a held path admitted an attempt before its probe")
 	}
 	for _, path := range []quicPath{dns4, plain6, other4} {
-		if hold.refuses(path, quicHoldAsker{}, nil) {
+		if hold.refuses(path, testingQuicHoldAsker, nil) {
 			t.Fatalf("%s held by another path's handshakes", path)
 		}
 	}
-	if admissible, wait := hold.waitState([]quicPath{plain4}, quicHoldAsker{}); admissible || wait.untilProbe != time.Minute {
+	if admissible, wait := hold.waitState([]quicPath{plain4}, testingQuicHoldAsker); admissible || wait.untilProbe != time.Minute {
 		t.Fatalf("wait state of the held path = %t %s, want held for a minute", admissible, wait.untilProbe)
 	}
-	if admissible, _ := hold.waitState([]quicPath{plain4, plain6}, quicHoldAsker{}); !admissible {
+	if admissible, _ := hold.waitState([]quicPath{plain4, plain6}, testingQuicHoldAsker); !admissible {
 		t.Fatal("a dial with one path open was not admissible")
 	}
 	if lines := captureLoggerLinesWith(log, "[quic]ipv4 udp/443 quic held after 3 unanswered handshakes"); len(lines) != 1 {
@@ -176,15 +181,15 @@ func TestQuicUnansweredHoldHoldsAPathAfterUnansweredHandshakes(t *testing.T) {
 	for range 10 {
 		admitAndReport(t, never, plain4, quicHandshakeUnanswered)
 	}
-	if never.refuses(plain4, quicHoldAsker{}, nil) {
+	if never.refuses(plain4, testingQuicHoldAsker, nil) {
 		t.Fatal("a hold with no count held a path")
 	}
 	// a nil hold admits everything
 	var none *quicUnansweredHold
-	if ticket, admitted := none.admit(plain4, quicHoldAsker{}, nil); !admitted || ticket != nil {
+	if ticket, admitted := none.admit(plain4, testingQuicHoldAsker, nil); !admitted || ticket != nil {
 		t.Fatal("a nil hold refused or ticketed an attempt")
 	}
-	if none.refuses(plain4, quicHoldAsker{}, nil) {
+	if none.refuses(plain4, testingQuicHoldAsker, nil) {
 		t.Fatal("a nil hold refused a path")
 	}
 	none.networkChanged()
@@ -199,43 +204,43 @@ func TestQuicUnansweredHoldLetsOneProbeThroughAndDoublesTheWait(t *testing.T) {
 	admitAndReport(t, hold, path, quicHandshakeUnanswered)
 
 	for _, expected := range []time.Duration{2 * time.Minute, 3 * time.Minute, 3 * time.Minute} {
-		if _, admitted := hold.admit(path, quicHoldAsker{}, nil); admitted {
+		if _, admitted := hold.admit(path, testingQuicHoldAsker, nil); admitted {
 			t.Fatal("admitted before the probe was due")
 		}
-		_, wait := hold.waitState([]quicPath{path}, quicHoldAsker{})
+		_, wait := hold.waitState([]quicPath{path}, testingQuicHoldAsker)
 		clock.Advance(wait.untilProbe)
-		probe, admitted := hold.admit(path, quicHoldAsker{}, nil)
+		probe, admitted := hold.admit(path, testingQuicHoldAsker, nil)
 		if !admitted || !probe.probe {
 			t.Fatal("the due probe was refused")
 		}
-		if _, admitted := hold.admit(path, quicHoldAsker{}, nil); admitted {
+		if _, admitted := hold.admit(path, testingQuicHoldAsker, nil); admitted {
 			t.Fatal("a second attempt started beside the probe")
 		}
 		probe.report(quicHandshakeUnanswered)
-		if _, wait := hold.waitState([]quicPath{path}, quicHoldAsker{}); wait.untilProbe != expected {
+		if _, wait := hold.waitState([]quicPath{path}, testingQuicHoldAsker); wait.untilProbe != expected {
 			t.Fatalf("wait after an unanswered probe = %s, want %s", wait.untilProbe, expected)
 		}
 	}
 
 	// a probe that says nothing hands the probe to the next attempt at once
 	clock.Advance(3 * time.Minute)
-	probe, _ := hold.admit(path, quicHoldAsker{}, nil)
+	probe, _ := hold.admit(path, testingQuicHoldAsker, nil)
 	probe.report(quicHandshakeInconclusive)
-	next, admitted := hold.admit(path, quicHoldAsker{}, nil)
+	next, admitted := hold.admit(path, testingQuicHoldAsker, nil)
 	if !admitted || !next.probe {
 		t.Fatal("an inconclusive probe kept the probe")
 	}
 
 	// an answered probe ends the hold and forgets the doubling
 	next.report(quicHandshakeAnswered)
-	if hold.refuses(path, quicHoldAsker{}, nil) {
+	if hold.refuses(path, testingQuicHoldAsker, nil) {
 		t.Fatal("still held after an answered probe")
 	}
 	if lines := captureLoggerLinesWith(log, "[quic]ipv4 udp/53 dns answered: carriers start on it again"); len(lines) != 1 {
 		t.Fatalf("answer lines = %q, want one", lines)
 	}
 	admitAndReport(t, hold, path, quicHandshakeUnanswered)
-	_, wait := hold.waitState([]quicPath{path}, quicHoldAsker{})
+	_, wait := hold.waitState([]quicPath{path}, testingQuicHoldAsker)
 	untilProbe := wait.untilProbe
 	if untilProbe != time.Minute {
 		t.Fatalf("wait of a new hold = %s, want the base", untilProbe)
@@ -246,10 +251,10 @@ func TestQuicUnansweredHoldLetsOneProbeThroughAndDoublesTheWait(t *testing.T) {
 	late := &quicHoldTicket{hold: hold, path: path}
 	late.report(quicHandshakeUnanswered)
 	late.report(quicHandshakeAnswered)
-	if !hold.refuses(path, quicHoldAsker{}, nil) {
+	if !hold.refuses(path, testingQuicHoldAsker, nil) {
 		t.Fatal("a second report of a ticket counted")
 	}
-	if _, after := hold.waitState([]quicPath{path}, quicHoldAsker{}); after.untilProbe != untilProbe {
+	if _, after := hold.waitState([]quicPath{path}, testingQuicHoldAsker); after.untilProbe != untilProbe {
 		t.Fatalf("an attempt from before the hold moved the probe from %s to %s", untilProbe, after.untilProbe)
 	}
 }
@@ -265,12 +270,12 @@ func TestQuicUnansweredHoldForgetsEveryPathOnANetworkChange(t *testing.T) {
 	admitAndReport(t, hold, held, quicHandshakeUnanswered)
 	admitAndReport(t, hold, held, quicHandshakeUnanswered)
 	admitAndReport(t, hold, counted, quicHandshakeUnanswered)
-	stale, _ := hold.admit(counted, quicHoldAsker{}, nil)
+	stale, _ := hold.admit(counted, testingQuicHoldAsker, nil)
 	refusals := &quicDialRefusals{}
-	if _, admitted := hold.admit(held, quicHoldAsker{}, refusals); admitted {
+	if _, admitted := hold.admit(held, testingQuicHoldAsker, refusals); admitted {
 		t.Fatal("a held path admitted an attempt")
 	}
-	_, wait := hold.waitState([]quicPath{held}, quicHoldAsker{})
+	_, wait := hold.waitState([]quicPath{held}, testingQuicHoldAsker)
 	changed := wait.changed
 
 	hold.networkChanged()
@@ -279,15 +284,15 @@ func TestQuicUnansweredHoldForgetsEveryPathOnANetworkChange(t *testing.T) {
 		t.Fatal("a network change woke a waiter ahead of its transport's kick")
 	default:
 	}
-	if now, _ := hold.refusalWaitState(refusals, quicHoldAsker{}); !now {
+	if now, _ := hold.refusalWaitState(refusals, testingQuicHoldAsker); !now {
 		t.Fatal("a dial refused before the network change waited on its refusals")
 	}
-	if hold.refuses(held, quicHoldAsker{}, nil) {
+	if hold.refuses(held, testingQuicHoldAsker, nil) {
 		t.Fatal("held across a network change")
 	}
 	stale.report(quicHandshakeUnanswered)
 	admitAndReport(t, hold, counted, quicHandshakeUnanswered)
-	if hold.refuses(counted, quicHoldAsker{}, nil) {
+	if hold.refuses(counted, testingQuicHoldAsker, nil) {
 		t.Fatal("an old network's count, or its late attempt, counted on the new one")
 	}
 }
@@ -303,40 +308,40 @@ func TestQuicUnansweredHoldRefusalWaitMissesNoChange(t *testing.T) {
 	waiting := quicPath{ipFamily: 4, port: 53, dns: true}
 	admitAndReport(t, hold, probing, quicHandshakeUnanswered)
 	clock.Advance(time.Minute)
-	probe, _ := hold.admit(probing, quicHoldAsker{}, nil)
+	probe, _ := hold.admit(probing, testingQuicHoldAsker, nil)
 	admitAndReport(t, hold, waiting, quicHandshakeUnanswered)
 
 	// refused while the probe is out: wait for its report
 	refusals := &quicDialRefusals{}
-	if _, admitted := hold.admit(probing, quicHoldAsker{}, refusals); admitted {
+	if _, admitted := hold.admit(probing, testingQuicHoldAsker, refusals); admitted {
 		t.Fatal("admitted beside the probe")
 	}
-	now, wait := hold.refusalWaitState(refusals, quicHoldAsker{})
+	now, wait := hold.refusalWaitState(refusals, testingQuicHoldAsker)
 	if now || wait.untilProbe != 0 || wait.changed == nil {
 		t.Fatalf("refusal wait while the probe is out = %t %s", now, wait.untilProbe)
 	}
 	// the report lands before the dial waits: the wait sees it
 	refusals = &quicDialRefusals{}
-	hold.admit(probing, quicHoldAsker{}, refusals)
+	hold.admit(probing, testingQuicHoldAsker, refusals)
 	probe.report(quicHandshakeUnanswered)
-	if now, _ := hold.refusalWaitState(refusals, quicHoldAsker{}); !now {
+	if now, _ := hold.refusalWaitState(refusals, testingQuicHoldAsker); !now {
 		t.Fatal("a probe's report between the refusal and the wait was missed")
 	}
 
 	// refused before a probe is due: wait for the soonest refused probe, and
 	// dial at once once it is due
 	refusals = &quicDialRefusals{}
-	hold.refuses(waiting, quicHoldAsker{}, refusals)
-	hold.refuses(probing, quicHoldAsker{}, refusals)
-	if now, wait := hold.refusalWaitState(refusals, quicHoldAsker{}); now || wait.untilProbe != time.Minute {
+	hold.refuses(waiting, testingQuicHoldAsker, refusals)
+	hold.refuses(probing, testingQuicHoldAsker, refusals)
+	if now, wait := hold.refusalWaitState(refusals, testingQuicHoldAsker); now || wait.untilProbe != time.Minute {
 		t.Fatalf("refusal wait = %t %s, want the dns path's probe in a minute", now, wait.untilProbe)
 	}
 	clock.Advance(time.Minute)
-	if now, _ := hold.refusalWaitState(refusals, quicHoldAsker{}); !now {
+	if now, _ := hold.refusalWaitState(refusals, testingQuicHoldAsker); !now {
 		t.Fatal("a refused path's due probe did not end the wait")
 	}
 	// a dial that recorded no refusal has nothing to wait for
-	if now, _ := hold.refusalWaitState(&quicDialRefusals{}, quicHoldAsker{}); !now {
+	if now, _ := hold.refusalWaitState(&quicDialRefusals{}, testingQuicHoldAsker); !now {
 		t.Fatal("a dial with no refusal waited")
 	}
 }
@@ -350,40 +355,40 @@ func TestQuicUnansweredHoldIdleOnlyWithNoCarrierToStartOrOut(t *testing.T) {
 	dns4053 := quicPath{ipFamily: 4, port: 4053, dns: true}
 	paths := []quicPath{dns53, dns4053}
 	admitAndReport(t, hold, dns53, quicHandshakeUnanswered)
-	if idle, _ := hold.idleState(paths, quicHoldAsker{}); idle {
+	if idle, _ := hold.idleState(paths, testingQuicHoldAsker); idle {
 		t.Fatal("idle with a path not held")
 	}
 	admitAndReport(t, hold, dns4053, quicHandshakeUnanswered)
-	if idle, _ := hold.idleState(paths, quicHoldAsker{}); !idle {
+	if idle, _ := hold.idleState(paths, testingQuicHoldAsker); !idle {
 		t.Fatal("not idle with every path held")
 	}
 
 	// both probes due: not idle; both out: not idle; one reports, the other
 	// still out: not idle
 	clock.Advance(time.Minute)
-	if idle, _ := hold.idleState(paths, quicHoldAsker{}); idle {
+	if idle, _ := hold.idleState(paths, testingQuicHoldAsker); idle {
 		t.Fatal("idle with probes due")
 	}
-	probe53, _ := hold.admit(dns53, quicHoldAsker{}, nil)
-	probe4053, _ := hold.admit(dns4053, quicHoldAsker{}, nil)
-	if idle, _ := hold.idleState(paths, quicHoldAsker{}); idle {
+	probe53, _ := hold.admit(dns53, testingQuicHoldAsker, nil)
+	probe4053, _ := hold.admit(dns4053, testingQuicHoldAsker, nil)
+	if idle, _ := hold.idleState(paths, testingQuicHoldAsker); idle {
 		t.Fatal("idle with probes out")
 	}
-	_, wait := hold.idleState(paths, quicHoldAsker{})
+	_, wait := hold.idleState(paths, testingQuicHoldAsker)
 	probe53.report(quicHandshakeUnanswered)
 	select {
 	case <-wait.changed:
 	default:
 		t.Fatal("a probe's report was no change")
 	}
-	if idle, _ := hold.idleState(paths, quicHoldAsker{}); idle {
+	if idle, _ := hold.idleState(paths, testingQuicHoldAsker); idle {
 		t.Fatal("idle with a probe still out")
 	}
 	probe4053.report(quicHandshakeUnanswered)
-	if idle, _ := hold.idleState(paths, quicHoldAsker{}); !idle {
+	if idle, _ := hold.idleState(paths, testingQuicHoldAsker); !idle {
 		t.Fatal("not idle once every probe reported unanswered")
 	}
-	if idle, wait := hold.idleState(nil, quicHoldAsker{}); idle || wait.changed != nil || wait.carriersChanged != nil {
+	if idle, wait := hold.idleState(nil, testingQuicHoldAsker); idle || wait.changed != nil || wait.carriersChanged != nil {
 		t.Fatal("no paths were idle")
 	}
 }
@@ -391,17 +396,22 @@ func TestQuicUnansweredHoldIdleOnlyWithNoCarrierToStartOrOut(t *testing.T) {
 // A held path is refused only while another carrier carries, for a plain path
 // and a dns path alike. With nothing else carrying, every attempt starts, none
 // of them a probe, and nothing waits or is idle. Neither the mode's own
-// carrier, another family's, nor one up for less than CarrierProvenTimeout
-// carries; a proven one does, until it stops, which wakes what waits at once;
+// carrier, another family's, one of a mode the transport ranks lower, nor one
+// up for less than CarrierProvenTimeout carries; a proven one of a mode it
+// ranks at least as high does, until it stops, which wakes what waits at once;
 // one that ended with its peer heard carries for CarrierRecentTimeout. The alt
-// dialers count a carrier of any mode, and an exempt asker is never refused.
+// dialers count a carrier of any family, and the zero asker is never refused.
 func TestQuicUnansweredHoldRefusesAPathOnlyWhileAnotherCarrierCarries(t *testing.T) {
 	for _, c := range []struct {
 		path quicPath
 		mode TransportMode
+		// a mode ranked below `mode`, whose carrier holds nothing
+		lower TransportMode
+		// a mode ranked above `mode`, whose carrier carries
+		higher TransportMode
 	}{
-		{path: quicPath{ipFamily: 4, port: 443}, mode: TransportModeH3},
-		{path: quicPath{ipFamily: 4, port: 53, dns: true}, mode: TransportModeH3Dns},
+		{path: quicPath{ipFamily: 4, port: 443}, mode: TransportModeH3, lower: TransportModeH3Dns, higher: TransportModeH1},
+		{path: quicPath{ipFamily: 4, port: 53, dns: true}, mode: TransportModeH3Dns, lower: TransportModeH3DnsPump, higher: TransportModeH3},
 	} {
 		settings := DefaultH3PathHoldSettings()
 		carriers := newH3PathHold(*settings)
@@ -413,7 +423,8 @@ func TestQuicUnansweredHoldRefusesAPathOnlyWhileAnotherCarrierCarries(t *testing
 			QuicUnansweredProbeMaxTimeout: time.Hour,
 		}, &captureLogger{enabled: true}, carriers)
 		hold.now = clock.Now
-		asker := quicHoldAsker{key: &h3PathHoldKey{mode: c.mode}}
+		// a transport of the default ranking, unpinned
+		asker := newQuicHoldAsker(c.mode, 0, false, modePreference)
 		paths := []quicPath{c.path}
 
 		for range 4 {
@@ -436,12 +447,14 @@ func TestQuicUnansweredHoldRefusesAPathOnlyWhileAnotherCarrierCarries(t *testing
 			t.Fatalf("%s: idle with nothing else carrying", c.path)
 		}
 
-		// the mode's own carrier and another family's carry nothing for it,
-		// nor does one that has just come up, though it is a change
+		// the mode's own carrier, another family's and a lower mode's carry
+		// nothing for it, nor does one that has just come up, though it is a
+		// change
 		carriers.noteCarrierUp(h3PathHoldKey{mode: c.mode}, generation, clock.Now().Add(-time.Hour))
-		carriers.noteCarrierUp(h3PathHoldKey{mode: TransportModeH1, ipFamily: 6}, generation, clock.Now().Add(-time.Hour))
+		carriers.noteCarrierUp(h3PathHoldKey{mode: c.higher, ipFamily: 6}, generation, clock.Now().Add(-time.Hour))
+		carriers.noteCarrierUp(h3PathHoldKey{mode: c.lower}, generation, clock.Now().Add(-time.Hour))
 		_, wait := hold.idleState(paths, asker)
-		token := carriers.noteCarrierUp(h3PathHoldKey{mode: TransportModeH1}, generation, clock.Now())
+		token := carriers.noteCarrierUp(h3PathHoldKey{mode: c.higher}, generation, clock.Now())
 		select {
 		case <-wait.carriersChanged:
 		default:
@@ -457,7 +470,7 @@ func TestQuicUnansweredHoldRefusesAPathOnlyWhileAnotherCarrierCarries(t *testing
 		// proven, it carries: refused until the probe, which waits
 		clock.Advance(settings.CarrierProvenTimeout)
 		if !hold.refuses(c.path, asker, nil) {
-			t.Fatalf("%s: not refused beside a proven carrier", c.path)
+			t.Fatalf("%s: not refused beside a proven %s carrier", c.path, c.higher)
 		}
 		if _, admitted := hold.admit(c.path, asker, nil); admitted {
 			t.Fatalf("%s: admitted beside a proven carrier before the probe", c.path)
@@ -489,7 +502,7 @@ func TestQuicUnansweredHoldRefusesAPathOnlyWhileAnotherCarrierCarries(t *testing
 
 		// one that ended with its peer heard carries for CarrierRecentTimeout,
 		// and the wait times its end
-		recentToken := carriers.noteCarrierUp(h3PathHoldKey{mode: TransportModeH1}, generation, clock.Now())
+		recentToken := carriers.noteCarrierUp(h3PathHoldKey{mode: c.higher}, generation, clock.Now())
 		carriers.noteCarrierDown(recentToken, true, clock.Now())
 		if admissible, wait := hold.waitState(paths, asker); admissible || wait.untilCarriers != settings.CarrierRecentTimeout {
 			t.Fatalf("%s: wait state %t, carriers change in %s, want held until the recent carrier ends in %s", c.path, admissible, wait.untilCarriers, settings.CarrierRecentTimeout)
@@ -499,13 +512,13 @@ func TestQuicUnansweredHoldRefusesAPathOnlyWhileAnotherCarrierCarries(t *testing
 			t.Fatalf("%s: refused past the recent carrier", c.path)
 		}
 
-		// the alt dialers count the mode's own carrier, which is up; an exempt
-		// asker is never refused
-		if !hold.refuses(c.path, quicHoldAsker{}, nil) {
+		// the alt dialers count the higher mode's carrier of another family,
+		// which is up; the zero asker is never refused
+		if !hold.refuses(c.path, quicAltHoldAsker(c.path.dns), nil) {
 			t.Fatalf("%s: the alt dialers were not refused beside a carrier", c.path)
 		}
-		if hold.refuses(c.path, quicHoldAsker{key: asker.key, exempt: true}, nil) {
-			t.Fatalf("%s: an exempt asker was refused", c.path)
+		if hold.refuses(c.path, quicHoldAsker{}, nil) {
+			t.Fatalf("%s: the zero asker was refused", c.path)
 		}
 	}
 }
@@ -553,7 +566,7 @@ func TestQuicRacesSkipAHeldCandidateWithoutAClaim(t *testing.T) {
 		held := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443}
 		admitAndReport(t, hold, newQuicPath(held, false), quicHandshakeUnanswered)
 		schedule := testingDirectRaceSchedule
-		schedule.quicHold = &quicRaceHold{hold: hold}
+		schedule.quicHold = &quicRaceHold{hold: hold, asker: testingQuicHoldAsker}
 
 		budget := NewPlatformTransportBudget(mib(3), 1)
 		inner := budget.register(platformTransportBudgetH3Explicit, mib(3), true)
