@@ -2269,6 +2269,29 @@ paths:
       summary: Remove Network Client
       description: |
         Remove a client from the network.
+
+        On Community, where the network's authorization log is held by its
+        local store, a sidecar removes a device by `signed` in place of
+        `client_id`: its own `Signed` `SidecarRevoke` or `MemberRevoke`, or
+        an `AuthorityProposal` carrying one, as its bytes were signed. The
+        caller is the signer's own client: untagged, not ephemeral, bound to
+        the signing sidecar, whose identity key the statement must verify
+        under. The subject is a sidecar or a member of the caller's network,
+        and must be the caller's own member's unless the caller's member is
+        an Owner, Admin or IT admin. The subject's clients are removed at
+        once and its identity revoked; a `MemberRevoke` revokes each of the
+        member's devices and leaves the membership. An unpairing is refused,
+        the sidecar's own `unpair` being its route. The server keeps the
+        admin event alone, never the statement, and a retry of the same
+        bytes removes nothing twice.
+
+        A signed removal's refusal answers 200 with `error.code`:
+        `bad_request` (`client_id` beside `signed`), `not_local` (the
+        network's log is not held by its local store), `caller_refused`,
+        `signed_invalid`, `unpaired`, `no_subject` or `forbidden`; the
+        caller does not send it again. 503 while the network's log cannot
+        be read, which the caller retries, as it does any 5xx, 408, 429 or
+        lost answer.
       operationId: removeNetworkClient
       security:
         - BearerAuth: []
@@ -2285,6 +2308,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RemoveNetworkClientResult"
+        "503":
+          description: The network's log cannot be read, for a signed removal; the caller retries.
 
   /network/remove-clients:
     post:
@@ -16787,7 +16812,9 @@ paths:
         tagged key's client has no owner and the creator sponsors it.
 
         Before the network's first authorization base, a tagged or ephemeral
-        key's enrollment is refused with 403 `no_genesis`. An ephemeral key's
+        key's enrollment is refused with 403 `no_genesis`; on Community,
+        where the network's log is held by its local store, the server holds
+        no log to wait on, and none is. An ephemeral key's
         client is removed 35 minutes after its last poll and its last
         disconnect, or at once by `POST /sidecar/close` with the `close`
         capability this answer returns once.
@@ -16799,16 +16826,20 @@ paths:
         checks against the key (its network, its pre-approval and its
         ephemeral flag) and appends to the log, verified at the log's tip,
         before the client is made; then `approval_state` is `approved`. A
-        retry carrying the same admission finds it in the log again.
+        retry carrying the same admission finds it in the log again. On
+        Community the server holds no log to append it to, and an
+        enrollment carrying `admission` is refused with 409 `local_store`
+        before the key's use is spent; the device enrolls without it and
+        its admission goes to the local store.
 
         A refusal answers `{"error", "code"}`: 400 `bad_request` (the
         admission malformed or not fitting the key too), 401
         `auth_key_invalid` (unknown, expired or spent, said alike), 403
         `not_preview`, `no_genesis`, `admission_refused` (the log refuses
-        the admission at its tip) or `refused`, and 429 `rate_limited` with
-        Retry-After or `refused` at the network's client limit or the log's
-        append limit. A network at its `sidecar_clients` limit, or an
-        admission past its `config_admissions` limit, answers a
+        the admission at its tip) or `refused`, 409 `local_store`, and 429
+        `rate_limited` with Retry-After or `refused` at the network's client
+        limit or the log's append limit. A network at its `sidecar_clients`
+        limit, or an admission past its `config_admissions` limit, answers a
         `QuotaRefusal`, 402 when a higher tier lifts it. 503 while
         enrollment or the network's log is unavailable.
       operationId: networkEnroll
@@ -16838,6 +16869,8 @@ paths:
                 $ref: "#/components/schemas/QuotaRefusal"
         "403":
           description: not_preview, no_genesis, admission_refused or refused.
+        "409":
+          description: local_store -- an admission for a network whose log is held by its local store (Community).
         "429":
           description: rate_limited, with Retry-After, or the network's client, `sidecar_clients` or `config_admissions` limit, or the log's append limit.
         "503":
@@ -17511,8 +17544,11 @@ paths:
         verbatim in base64. api carries the log and decides nothing: the
         gate checks every entry's chain from its own pin. The route accepts
         only these services' bearers. EVS and GKM read the store directly.
-        A network with no log answers an empty page. 503 while the log cannot
-        be read.
+        A network with no log answers an empty page. A network whose log is
+        held by its local store, Community's, a downgrade's grace included,
+        answers 409 `local_store`, never cached: the gate treats it as a
+        network with no config repo. 503 while the log, or whether it is
+        local, cannot be read.
       operationId: internalGateProjection
       security:
         - InternalGateAuth: []
@@ -17545,6 +17581,12 @@ paths:
             Refused before anything was read: api holds no verify file, the
             bearer is none it holds, or the route does not take the bearer's
             service. The body is the plain text "Forbidden.".
+        "409":
+          description: The network's log is held by its local store (`local_store`), with Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
         "503":
           description: The log cannot be read.
 
@@ -17556,7 +17598,9 @@ paths:
       description: |
         The `ProjectionRows` bytes a base of the network names by their
         SHA-256, verbatim, which the gate holds to that hash. The same
-        bearers as the projection route. 503 while the rows cannot be read.
+        bearers as the projection route, and the same 409 `local_store` for
+        a network whose log is held by its local store. 503 while the rows
+        cannot be read.
       operationId: internalGateRows
       security:
         - InternalGateAuth: []
@@ -17591,6 +17635,12 @@ paths:
             service. The body is the plain text "Forbidden.".
         "404":
           description: The store holds no rows of the network by that hash.
+        "409":
+          description: The network's log is held by its local store (`local_store`), with Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
         "503":
           description: The rows cannot be read.
 
@@ -26695,11 +26745,16 @@ components:
 
     RemoveNetworkClientArgs:
       type: object
-      required:
-        - client_id
+      description: One of `client_id` and `signed`.
       properties:
         client_id:
           description: udid
+          type: string
+        signed:
+          description: |
+            On Community, the signer's `Signed` `SidecarRevoke`,
+            `MemberRevoke` or `AuthorityProposal` carrying one, base64, as
+            its bytes were signed, in place of `client_id`.
           type: string
 
     RemoveNetworkClientResult:
@@ -26712,6 +26767,12 @@ components:
             - message
           properties:
             message:
+              type: string
+            code:
+              description: |
+                A signed removal's refusal: bad_request, not_local,
+                caller_refused, signed_invalid, unpaired, no_subject or
+                forbidden. None for `client_id`'s.
               type: string
 
     NetworkClientsResult:
