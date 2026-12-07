@@ -3529,6 +3529,16 @@ paths:
         exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.",
         and no providers. A credential that does not verify is a 401, and an
         `exit_class` other than `residential` is a 400 that says so.
+
+        A request with `carrier` keeps only discovered providers whose exit
+        the egress probe saw on that mobile carrier's network within the
+        last day; it needs no credential. The answer echoes the `carrier` it
+        applied, so a client tells a server that predates the filter, which
+        ignores it, by the missing echo. The answer never says which carrier,
+        ASN or address any one provider has: a provider named by `client_id`
+        is answered without the filter, and a carrier is matched only where
+        `/network/find-provider-carriers` lists it, with at least 5 such
+        providers.
       operationId: networkFindProviders2
       security: []
       requestBody:
@@ -17485,6 +17495,24 @@ components:
           oneOf:
             - title: ExitClassResidential
               const: residential
+        carrier:
+          description: |
+            Optional. A mobile carrier's `carrier_id`, as
+            `/network/find-provider-carriers` lists it for the request's
+            location; opaque to the client (today `as` and the carrier's
+            autonomous system number). Keeps only discovered providers whose
+            exit address the platform's egress probe saw, within the last 24
+            hours, on that carrier's mobile network, in every draw of the
+            request: the Speed and Online providers a short bucket borrows
+            included. The carrier must be listed for one of the request's
+            targets (its `location_id` and `location_group_id` specs, or the
+            countries a `best_available` spec draws from), with at least 5
+            such providers there; otherwise no discovered provider matches. A
+            provider named by `client_id` is answered without the filter, so
+            the answer never says whether one provider is on a carrier. Not a
+            UR Pro feature, and it reads no credential. A malformed id is a
+            400. The answer echoes it in `carrier`.
+          type: string
         select:
           description: |
             Selector mode. Absent or null is legacy mode: exactly the answer
@@ -17720,6 +17748,12 @@ components:
             The api answers it over http only; in-process callers never see
             it.
           type: boolean
+        carrier:
+          description: |
+            The request's `carrier`, echoed by a server that applied it. Its
+            absence from the answer to a request with `carrier` marks a server
+            that predates the filter, whose providers are not filtered.
+          type: string
         error:
           description: |
             A refused request, answered with HTTP 200 and no providers, as
