@@ -2115,6 +2115,10 @@ type RemoteUserNatMultiClient struct {
 	// Executing timer callbacks can own race replies after the flow ledger
 	// has surrendered them. Pending timers own no detached packets.
 	raceCompletions *lifecycleAdmission
+	// The parent lock tracks flows claimed by Close until their pooled replies
+	// are returned. A pending affinity reservation can still name these flows.
+	closingFlowUpdates  map[*multiClientChannelUpdate]bool
+	closeFlowDrainsDone chan struct{}
 	// flowReaperWake drives one parent-level idle-flow reaper. A buffered edge
 	// is sufficient: activity can only move an existing deadline later, while
 	// creating a flow is the only operation that can introduce an earlier one.
@@ -11695,6 +11699,8 @@ func (self *RemoteUserNatMultiClient) RemoveProvider(egressClientId Id) bool {
 	return removed
 }
 
+// Cancels the client and releases local state. Concurrent callers that need
+// to wait for flows already detached by another caller use CloseAndWait.
 func (self *RemoteUserNatMultiClient) Close() {
 	if self.raceCompletions != nil {
 		self.raceCompletions.close()
@@ -11703,42 +11709,25 @@ func (self *RemoteUserNatMultiClient) Close() {
 	self.cancel()
 	self.egressIpv4Fragments.close()
 
-	// detach retired owner references: later deliveries observe nil and stop
-	// retaining/calling the retired owner (typically an UpgradeMux), and the
-	// routing snapshot drops the app's lookup so Close releases everything it
-	// borrowed
+	// Detach the retired receive owner early so later deliveries see nil.
 	self.SetReceivePacketCallback(nil)
 	self.SetReceivePacketsCallback(nil)
-	self.SetServerNameLookup(nil)
-
-	// release the server-name-learned subscription so the lookup does not retain
-	// this (now-closing) multi-client
-	var serverNamesLearnedUnsub func()
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		serverNamesLearnedUnsub = self.serverNamesLearnedUnsub
-		self.serverNamesLearnedUnsub = nil
-	}()
-	if serverNamesLearnedUnsub != nil {
-		serverNamesLearnedUnsub()
-	}
-
-	for _, window := range self.windows {
-		window.Close()
-	}
 
 	var removedUpdates []*multiClientChannelUpdate
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 
-		seen := map[*multiClientChannelUpdate]bool{}
 		appendUpdate := func(update *multiClientChannelUpdate) {
-			if update != nil && !seen[update] {
-				seen[update] = true
-				removedUpdates = append(removedUpdates, update)
+			if update == nil || self.closingFlowUpdates[update] {
+				return
 			}
+			if self.closingFlowUpdates == nil {
+				self.closingFlowUpdates = map[*multiClientChannelUpdate]bool{}
+				self.closeFlowDrainsDone = make(chan struct{})
+			}
+			self.closingFlowUpdates[update] = true
+			removedUpdates = append(removedUpdates, update)
 		}
 		for update := range self.flowUpdates {
 			appendUpdate(update)
@@ -11767,23 +11756,65 @@ func (self *RemoteUserNatMultiClient) Close() {
 		clear(self.dnsAddressExitHints)
 	}()
 
-	// close updates outside the parent lock: update.Close() takes the per-flow
-	// stateLock (clearRaceWithLock), and keeping it off the parent lock means
-	// the per-flow stateLock never nests under the parent lock anywhere.
-	for _, update := range removedUpdates {
-		update.Close()
+	if len(removedUpdates) != 0 {
+		func() {
+			defer func() {
+				self.stateLock.Lock()
+				defer self.stateLock.Unlock()
+				for _, update := range removedUpdates {
+					delete(self.closingFlowUpdates, update)
+				}
+				if len(self.closingFlowUpdates) == 0 {
+					close(self.closeFlowDrainsDone)
+					self.closingFlowUpdates = nil
+					self.closeFlowDrainsDone = nil
+				}
+			}()
+			// Each update takes its own lock to return its race replies.
+			for _, update := range removedUpdates {
+				update.Close()
+			}
+		}()
+	}
+
+	// Finish our flow drain before cleanup calls outside owners. A lookup's
+	// unsubscribe can call CloseAndWait on this client.
+	self.SetServerNameLookup(nil)
+	var serverNamesLearnedUnsub func()
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		serverNamesLearnedUnsub = self.serverNamesLearnedUnsub
+		self.serverNamesLearnedUnsub = nil
+	}()
+	if serverNamesLearnedUnsub != nil {
+		serverNamesLearnedUnsub()
+	}
+
+	for _, window := range self.windows {
+		window.Close()
 	}
 
 	self.localUserNat.Close()
 	self.localUserNatUnsub()
 }
 
-// Joins the local packet dispatcher, the flow reaper, and asynchronous race
-// reply owners. Generated network clients remain owned by their generator.
+// Joins detached flow drains, the local packet dispatcher, the flow reaper,
+// and asynchronous race reply owners. The generator owns its network clients.
 // An owned receive callback must use nonjoining Close and let a separate
 // owner wait, otherwise it could wait for itself.
 func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 	self.Close()
+	closeFlowDrainsDone := func() <-chan struct{} {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		return self.closeFlowDrainsDone
+	}()
+	if closeFlowDrainsDone != nil {
+		if err := waitForLifecycleDone(ctx, closeFlowDrainsDone, "multi-client detached flow drains"); err != nil {
+			return err
+		}
+	}
 	if self.flowReaperDone != nil {
 		if err := waitForLifecycleDone(ctx, self.flowReaperDone, "multi-client flow reaper"); err != nil {
 			return err
@@ -18169,20 +18200,21 @@ type multiClientEventBucket struct {
 	createTime time.Time
 	eventTime  time.Time
 
-	sendAckCount        int
-	sendAckByteCount    ByteCount
-	sendNackCount       int
-	sendNackByteCount   ByteCount
-	sendSynCount        int
-	receiveAckCount     int
-	receiveAckByteCount ByteCount
-	receiveSynCount     int
-	sendAckTime         time.Time
-	sendNackTime        time.Time
-	sendSynTime         time.Time
-	errs                []error
-	ip4Paths            map[Ip4Path]bool
-	ip6Paths            map[Ip6Path]bool
+	sendAckCount             int
+	sendAckByteCount         ByteCount
+	sendNackCount            int
+	sendNackByteCount        ByteCount
+	sendSynCount             int
+	receiveAckCount          int
+	receiveAckByteCount      ByteCount
+	probeReceiveAckByteCount ByteCount
+	receiveSynCount          int
+	sendAckTime              time.Time
+	sendNackTime             time.Time
+	sendSynTime              time.Time
+	errs                     []error
+	ip4Paths                 map[Ip4Path]bool
+	ip6Paths                 map[Ip6Path]bool
 
 	receiveAckDestinationUses map[receiveAckDestination]*receiveAckDestinationUse
 	terminalResetOffered      bool
@@ -18207,19 +18239,20 @@ type clientWindowStats struct {
 	// exit silence across the surviving stats buckets.
 	receiveAckDestinationCount int
 
-	sendAckCount        int
-	sendAckByteCount    ByteCount
-	sendNackCount       int
-	sendNackByteCount   ByteCount
-	sendSynCount        int
-	receiveAckCount     int
-	receiveAckByteCount ByteCount
-	receiveSynCount     int
-	ackByteCount        ByteCount
-	windowDuration      time.Duration
-	firstSendAckTime    time.Time
-	firstSendNackTime   time.Time
-	firstSendSynTime    time.Time
+	sendAckCount             int
+	sendAckByteCount         ByteCount
+	sendNackCount            int
+	sendNackByteCount        ByteCount
+	sendSynCount             int
+	receiveAckCount          int
+	receiveAckByteCount      ByteCount
+	probeReceiveAckByteCount ByteCount
+	receiveSynCount          int
+	ackByteCount             ByteCount
+	windowDuration           time.Duration
+	firstSendAckTime         time.Time
+	firstSendNackTime        time.Time
+	firstSendSynTime         time.Time
 	// The no-receive-ACK clock in mature buckets with a response-eligible offer.
 	firstReceiveAckOfferTime time.Time
 	// A snapshot of the lifetime outstanding-send clock, not a rolling
@@ -22667,7 +22700,9 @@ func (self *multiClientChannel) addSendSyn(synCount int) {
 	eventBucket.sendSynCount += synCount
 }
 
-func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount) {
+// Accounts for ordered delivery, including probe replies. Probe bytes also
+// get a subtotal so receive-only probe traffic cannot mark an idle exit unhealthy.
+func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount, probeReceipt ...bool) {
 	// the lift is decided under the lock and LOGGED outside it: the house rule
 	// here is that no lock is ever held across logging, and a logger is host
 	// code that can do anything (a file write, an ipc hop) while this channel's
@@ -22701,6 +22736,10 @@ func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount) {
 		eventBucket := self.eventBucket()
 		eventBucket.receiveAckCount += 1
 		eventBucket.receiveAckByteCount += ackByteCount
+		if 0 < len(probeReceipt) && probeReceipt[0] {
+			self.packetStats.probeReceiveAckByteCount += ackByteCount
+			eventBucket.probeReceiveAckByteCount += ackByteCount
+		}
 	}()
 
 	// once per lifted episode, never per packet
@@ -22855,6 +22894,7 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 		self.packetStats.sendSynCount -= eventBucket.sendSynCount
 		self.packetStats.receiveAckCount -= eventBucket.receiveAckCount
 		self.packetStats.receiveAckByteCount -= eventBucket.receiveAckByteCount
+		self.packetStats.probeReceiveAckByteCount -= eventBucket.probeReceiveAckByteCount
 		self.packetStats.receiveSynCount -= eventBucket.receiveSynCount
 
 		for _, use := range eventBucket.receiveAckDestinationUses {
@@ -23061,6 +23101,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		sendNackByteCount:          self.packetStats.sendNackByteCount,
 		receiveAckCount:            self.packetStats.receiveAckCount,
 		receiveAckByteCount:        self.packetStats.receiveAckByteCount,
+		probeReceiveAckByteCount:   self.packetStats.probeReceiveAckByteCount,
 		receiveSynCount:            self.packetStats.receiveSynCount,
 		windowDuration:             windowDuration,
 		firstSendAckTime:           firstSendAckTime,
@@ -23097,7 +23138,10 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		}
 
 		effectiveSendByteCount, effectiveReceiveByteCount := stats.EffectiveByteCount()
-		healthy := (0 < effectiveSendByteCount) == (0 < effectiveReceiveByteCount)
+		// Probe sends bypass window accounting. Their replies prove return
+		// delivery but cannot create an application traffic imbalance alone.
+		healthy := (0 < effectiveSendByteCount) == (0 < effectiveReceiveByteCount) ||
+			(effectiveSendByteCount == 0 && effectiveReceiveByteCount == stats.probeReceiveAckByteCount)
 		if healthy {
 			if self.lastUnhealthyTime.IsZero() {
 				self.lastUnhealthyTime = eventTime
@@ -23304,9 +23348,10 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 					if result.packet != nil {
 						ipPath, parseErr := ParseIpPath(result.packet)
 						if parseErr == nil && ipPath.Protocol == IpProtocolUdp {
+							probeReceipt := probeIngressPath(ipPath)
 							for _, fragment := range result.fragments {
 								if progress {
-									self.addReceiveAck(ByteCount(len(fragment)))
+									self.addReceiveAck(ByteCount(len(fragment)), probeReceipt)
 								}
 								if batch {
 									batchIpPaths = append(batchIpPaths, ipPath)
@@ -23338,7 +23383,7 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 						ipPath.receiveReliableToken = peer.reliableReceiveToken
 					}
 					if progress {
-						self.addReceiveAck(ByteCount(len(packet)))
+						self.addReceiveAck(ByteCount(len(packet)), probeIngressPath(ipPath))
 						if ipPath.Syn {
 							self.addReceiveSyn(1)
 						}

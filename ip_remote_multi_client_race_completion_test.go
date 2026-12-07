@@ -6,6 +6,7 @@ import (
 	"net"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -268,5 +269,228 @@ func TestMultiClientCloseJoinsQueuedRaceReplyCustody(t *testing.T) {
 		parent.deliverRaceCommitPackets(nil, nil, []*receivePacket{{Packet: first}, {Packet: second}})
 		<-entered
 		assertRaceCustodyJoins(t, parent, release, first, second)
+	})
+}
+
+// Leaves a real pooled receive copy in a flow's undecided race.
+func bufferMultiClientCloseRaceReply(t *testing.T, parent *RemoteUserNatMultiClient) (*multiClientChannelUpdate, []byte) {
+	t.Helper()
+	update, race := startRaceCompletionTestRace(parent.ctx, parent, 40000)
+	var client *multiClientChannel
+	for candidate := range race.clientStates {
+		client = candidate
+		break
+	}
+	client.ctx = parent.ctx
+	parent.clientReceivePacketResolve(client, TransferPath{}, protocol.ProvideMode_Network,
+		update.ipPath, make([]byte, 1500), tcpControlObservation{})
+	packets := race.clientStates[client].packets
+	if len(packets) != 1 || !packets[0].Pooled || MessagePoolPacketRootByteCount(packets[0].Packet) != 2048 {
+		parent.Close()
+		t.Fatal("the receive did not leave one pooled reply held by the race")
+	}
+	return update, packets[0].Packet
+}
+
+// An ordinary close can own a detached flow that a concurrent waiter cannot
+// see in the routing maps. The flow still owns the reply held by its race.
+func TestMultiClientCloseJoinsBufferedRaceReplyDuringConcurrentClose(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		parent := newRaceCustodyTestParent(t.Context(), nil)
+		update, packet := bufferMultiClientCloseRaceReply(t, parent)
+		detached, release, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		cancel := update.cancel
+		update.cancel = func() {
+			cancel()
+			close(detached)
+			<-release
+		}
+		go func() {
+			defer close(closed)
+			parent.Close()
+		}()
+		<-detached
+		defer func() { <-closed }()
+		assertRaceCustodyJoins(t, parent, release, packet)
+	})
+}
+
+// A pending SYN offer retains both generations in its reservation after Close
+// removes routing ownership. Another Close must leave the detached drain to
+// its current owner so a canceled waiter can stop waiting.
+func TestMultiClientCloseJoinsPendingAffinityTransitionWithContext(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		parent := newRaceCustodyTestParent(t.Context(), nil)
+		defer parent.Close()
+		old, client := affinityTimeTestDonor(t, parent, 4)
+		client.stateLock.Lock()
+		client.healthy = false
+		client.stateLock.Unlock()
+
+		reserved := make(chan *multiClientAffinityTransition, 1)
+		releaseOffer, offered := make(chan struct{}), make(chan bool, 1)
+		parent.beforePacketGroupGateForTest = func(_ *multiClientChannelUpdate, _ *multiClientChannel, group *parsedPacketGroup) {
+			reserved <- group.affinityTransition.Load()
+			<-releaseOffer
+		}
+		go func() {
+			packet := reraceTcpPacket(old.ipPath, tcpFlagSyn, old.ipPath.SequenceNumber+1, 0, nil)
+			offered <- parent.SendPacket(TransferPath{}, protocol.ProvideMode_Network, packet, 0)
+		}()
+		defer func() {
+			close(releaseOffer)
+			if <-offered {
+				t.Error("retired SYN offer was admitted")
+			}
+			parent.stateLock.Lock()
+			defer parent.stateLock.Unlock()
+			if parent.affinityTransitions[old] != nil {
+				t.Error("the refused SYN offer retained its reservation after returning")
+			}
+		}()
+		synctest.Wait()
+		var transition *multiClientAffinityTransition
+		select {
+		case transition = <-reserved:
+		default:
+		}
+		if transition == nil || transition.previous != old || transition.admitted.Load() {
+			t.Fatal("the SYN offer did not hold an uncommitted renewal reservation")
+		}
+
+		detached, releaseDrain, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var closeCalls atomic.Int32
+		cancel := old.cancel
+		old.cancel = func() {
+			cancel()
+			if closeCalls.Add(1) == 1 {
+				close(detached)
+			}
+			<-releaseDrain
+		}
+		go func() {
+			defer close(closed)
+			parent.Close()
+		}()
+		<-detached
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		cancelWait()
+		joined := make(chan error, 1)
+		go func() { joined <- parent.CloseAndWait(waitCtx) }()
+		synctest.Wait()
+		callsWhileDraining := closeCalls.Load()
+		reservationKept := func() bool {
+			parent.stateLock.Lock()
+			defer parent.stateLock.Unlock()
+			return parent.affinityTransitions[old] == transition && parent.affinityUpdateWithLock(old.ipPath) == nil
+		}()
+		var err error
+		returned := false
+		select {
+		case err = <-joined:
+			returned = true
+		default:
+		}
+		close(releaseDrain)
+		<-closed
+		if !returned {
+			err = <-joined
+		}
+		if !returned || !errors.Is(err, context.Canceled) || callsWhileDraining != 1 {
+			t.Errorf("canceled waiter reentered the drain: returned before release=%t close calls=%d err=%v", returned, callsWhileDraining, err)
+		}
+		if !reservationKept {
+			t.Error("shutdown removed the SYN offer's reservation or retained its old route")
+		}
+	})
+}
+
+// Runs an external owner's unsubscribe on the closing caller.
+type closeRaceCustodyServerNameLookup struct {
+	unsubscribe func()
+}
+
+// The fixture only exercises subscription ownership.
+func (self *closeRaceCustodyServerNameLookup) ServerNames(string) []string {
+	return nil
+}
+
+// The caller borrows the lookup and owns this unsubscribe.
+func (self *closeRaceCustodyServerNameLookup) AddServerNamesLearnedCallback(ServerNamesLearnedFunction) func() {
+	return self.unsubscribe
+}
+
+// The external unsubscribe can join the canceled client before it returns.
+// The caller must retire its flow custody before invoking it.
+func TestMultiClientCloseReleasesRaceReplyBeforeReentrantUnsubscribe(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		parent := newRaceCustodyTestParent(t.Context(), nil)
+		_, packet := bufferMultiClientCloseRaceReply(t, parent)
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		defer cancelWait()
+		entered, closed := make(chan struct{}), make(chan struct{})
+		joined := make(chan error, 1)
+		var pooledOnEntry bool
+		parent.SetServerNameLookup(&closeRaceCustodyServerNameLookup{unsubscribe: func() {
+			pooledOnEntry, _ = MessagePoolCheck(packet)
+			close(entered)
+			joined <- parent.CloseAndWait(waitCtx)
+		}})
+		go func() {
+			defer close(closed)
+			parent.Close()
+		}()
+		<-entered
+		synctest.Wait()
+		select {
+		case err := <-joined:
+			if err != nil {
+				t.Errorf("join from unsubscribe failed: %v", err)
+			}
+		default:
+			cancelWait()
+			t.Errorf("unsubscribe could not join its client before returning: %v", <-joined)
+		}
+		<-closed
+		if pooledOnEntry {
+			t.Error("external cleanup started while the closing caller still owned a pooled race reply")
+		}
+	})
+}
+
+// Later close calls still detach lookup subscriptions and both receive
+// handlers supplied after an earlier caller cleared those references.
+func TestMultiClientRepeatedCloseDetachesLateOwnerReferences(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent := newRaceCustodyTestParent(t.Context(), nil)
+		entered, release, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		parent.SetServerNameLookup(&closeRaceCustodyServerNameLookup{unsubscribe: func() {
+			close(entered)
+			<-release
+		}})
+		go func() {
+			defer close(closed)
+			parent.Close()
+		}()
+		<-entered
+
+		attachAndClose := func(when string) {
+			lookup := &closeDetachesServerNameLookup{}
+			parent.SetServerNameLookup(lookup)
+			parent.SetReceivePacketCallback(func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {})
+			parent.SetReceivePacketsCallback(func(TransferPath, protocol.ProvideMode, *IpPath, [][]byte) {})
+			parent.Close()
+			if !lookup.unsubscribed.Load() || parent.config.Load().serverNameLookup != nil ||
+				parent.receivePacketCallback.Load() != nil || parent.receivePacketsCallback.Load() != nil {
+				t.Errorf("repeated close retained owner references attached %s", when)
+			}
+		}
+		attachAndClose("during the first close")
+		close(release)
+		<-closed
+		attachAndClose("after the first close")
 	})
 }
