@@ -1634,6 +1634,109 @@ paths:
         '405':
           description: Not a `GET`.
 
+  /auth/x/start:
+    get:
+      x-status: planned
+      tags: [Authentication]
+      summary: Start Sign in with X in the browser
+      description: |
+        Every app (and ur.io) signs in with X through the browser, as with
+        Microsoft: it opens this endpoint with a fresh `state` and `nonce` per
+        attempt, and the endpoint answers `302` to X's authorize page
+        (`x.com/i/oauth2/authorize`) with the server's X client, the
+        authorization code flow with PKCE (`S256`),
+        `scope=tweet.read users.read users.email` and `redirect_uri` =
+        `GET /auth/x/callback`. The client id lives only on the server.
+
+        `state` picks where the result returns exactly as for
+        `GET /auth/microsoft/start`. X round-trips only `state`, so the
+        server sends X `<state>~<nonce>`; the PKCE verifier is derived from
+        it on the server, so nothing is stored. Without a configured X
+        client, or for a malformed `nonce`, the answer goes straight back to
+        the app with `error` (`not_configured`, `invalid_request`).
+      operationId: authXStart
+      security: []
+      parameters:
+        - in: query
+          name: state
+          required: true
+          schema:
+            type: string
+          description: The attempt's state, at most 400 characters of the base64url alphabet, `.`, `-` and `_`.
+        - in: query
+          name: nonce
+          required: true
+          schema:
+            type: string
+          description: The attempt's nonce, 16 to 64 characters of the same alphabet. The server's identity token carries it as its `nonce` claim.
+      responses:
+        '302':
+          description: Redirect to X's authorize page, or back to the app with `error`.
+        '400':
+          description: A missing or malformed `state`.
+        '405':
+          description: Not a `GET`.
+
+  /auth/x/callback:
+    get:
+      x-status: planned
+      tags: [Authentication]
+      summary: Sign in with X return
+      description: |
+        X redirects the browser here with the authorization code of an
+        attempt `GET /auth/x/start` began. This endpoint redeems it at X's
+        token endpoint (HTTP Basic with the server's client id and secret,
+        and the PKCE verifier), reads the account (`GET /2/users/me`: id,
+        handle, display name and confirmed email), and answers `302` to where
+        the attempt's `platform` returns:
+
+        ```
+        <scheme>://oauth/x?state=…&id_token=…
+        <scheme>://oauth/x?state=…&error=…
+        https://ur.io/auth/x/callback#state=…&id_token=…
+        ```
+
+        X's OAuth 2.0 issues no identity token, so `id_token` is the
+        server's own: a JWT (HS256 under a server key) naming the X account
+        (`sub`, `username`, `name`, `email`) with the attempt's `nonce`,
+        valid for 10 minutes. The app checks `state` and `nonce`, then signs
+        in with it through `POST /auth/login` (`auth_jwt_type: x`), signs up
+        with it through `POST /auth/network-create`, or adds it with
+        `POST /auth/add-auth`. The email X confirmed is the account identity,
+        as for the other providers; an X account without a confirmed email
+        is answered with an `error` that says so.
+      operationId: authXCallback
+      security: []
+      parameters:
+        - in: query
+          name: state
+          required: true
+          schema:
+            type: string
+          description: The `<state>~<nonce>` the start sent, echoed by X untouched.
+        - in: query
+          name: code
+          schema:
+            type: string
+          description: X's authorization code (valid for 30 seconds), redeemed here.
+        - in: query
+          name: error
+          schema:
+            type: string
+          description: X's error, e.g. `access_denied`.
+      responses:
+        '302':
+          description: Redirect to the attempt's return url.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: 'urnetwork://oauth/x?state=eyJwbGF0Zm9ybSI6IndpbmRvd3MiLCJ0b2tlbiI6IjEyMyJ9&id_token=eyJ...'
+        '400':
+          description: A missing or malformed `state`.
+        '405':
+          description: Not a `GET`.
+
   /auth/sign-in-methods:
     get:
       tags: [Authentication]
@@ -14252,6 +14355,7 @@ components:
             - apple
             - google
             - microsoft
+            - x
         wallet_auth:
           $ref: "#/components/schemas/WalletAuthArgs"
         seedphrase:
@@ -14302,6 +14406,15 @@ components:
       properties:
         user_name:
           type: string
+        network_name:
+          description: |
+            A new account signing in with X: the network name its sign-up
+            starts with, the X handle without "@" normalized to the network
+            name rules (lowercase letters, digits and dashes), or with the
+            smallest numeric suffix that is free. A sign-up with X that sends
+            no `network_name`, or the handle's own name after it was taken,
+            is named the same way. Absent for every other result.
+          type: string
         user_auth:
           description: email or phone number
           type: string
@@ -14317,6 +14430,7 @@ components:
               - apple
               - google
               - microsoft
+              - x
               - solana
               - bittensor
               - seedphrase
@@ -14332,6 +14446,7 @@ components:
                 - apple
                 - google
                 - microsoft
+                - x
             code:
               description: |
                 A stable code for a refusal that has one, so a client can pick
@@ -14595,6 +14710,7 @@ components:
             - apple
             - google
             - microsoft
+            - x
         password:
           type: string
         network_name:
@@ -20460,6 +20576,7 @@ components:
             - apple
             - google
             - microsoft
+            - x
         password:
           type: string
         wallet_auth:
@@ -20500,6 +20617,7 @@ components:
             - apple
             - google
             - microsoft
+            - x
             - solana
             - bittensor
             - seedphrase

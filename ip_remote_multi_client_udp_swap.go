@@ -27,15 +27,15 @@ package connect
 //     takes a candidate that carries udp ahead of the rest while the
 //     shortfall is open, and keeps the slot for one while it can still finish
 //     (windowExpandPassPlan.udpShortfall). The victim returns to service once
-//     the shortfall closes and the window is within its ceiling. Two limits
+//     the shortfall closes and the window is within its ceiling. One limit
 //     the family swap does not have: the victim is always flowless, so the
-//     swap never moves or cuts a flow, and the user's Fixed IP (stickyExit)
-//     never swaps, since its stable egress ip is the point. And one
-//     deviation: a non-strict window warns its victim and admits one exit in
-//     its place, where the family swap admits one over target, since the
-//     capacity collapse that sheds an exit above the ceiling orders exits by
-//     ip family and weight, not protocol, and could otherwise shed the new
-//     exit.
+//     swap never moves or cuts a flow. Like the family swap, it never runs
+//     in the user's Fixed IP (stickyExit), since its stable egress ip is the
+//     point. And one deviation: a non-strict window warns its victim and
+//     admits one exit in its place, where the family swap admits one over
+//     target, since the capacity collapse that sheds an exit above the
+//     ceiling orders exits by ip family and weight, not protocol, and could
+//     otherwise shed the new exit.
 //
 //   - The single-exit preference. A window sized to one exit (a single-exit
 //     fixed profile, the user's Fixed IP, or any window whose target is one)

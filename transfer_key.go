@@ -19,6 +19,15 @@ import (
 // unauthenticated public-key lookup API. The private half stays in
 // this process — it never leaves.
 //
+// The control goes through the client's out-of-band control when that is the
+// platform api (`ApiOutOfBandControl`), whose response is the registration's
+// outcome: a refused registration is sent again with backoff, and only an
+// accepted one publishes the key (`Published`). The platform acknowledges an
+// in-band control when it queues it, before the registration runs, so the
+// in-band control is used only by a client with no api control, whose
+// acknowledgment says the platform received the key, not that it registered
+// it.
+//
 // `ClientSettings.SkipClientKeyPublication` keeps the public half local
 // too, for a client whose key nothing reads. Any reader outranks it: a
 // required registration, a close-report domain whose signed originals
@@ -81,6 +90,10 @@ type ClientKeyManager struct {
 	registrationSync    *ControlSyncOob
 	registrationUpdates *MonitorValue[clientKeyRegistrationGeneration]
 	registrationReady   *MonitorValue[bool]
+	// The native publication's processed path: set when the client requires
+	// no processed registration and its out-of-band control is the platform
+	// api. Nil sends the native publication in band (controlSync).
+	publicationSync *ControlSyncOob
 
 	// The native publication of a client that requires no processed
 	// registration (Published). Each key the manager holds is a generation,
@@ -88,7 +101,9 @@ type ClientKeyManager struct {
 	// ClientKey control that carried a generation sets `published` while that
 	// generation is still current, and a rotation clears it, so an
 	// acknowledgment of a replaced key, or of the first key of an a-b-a
-	// rotation, records nothing. Guarded by stateLock.
+	// rotation, records nothing. Through publicationSync the acknowledgment
+	// is the platform's accepted registration; in band it is the platform's
+	// receipt. Guarded by stateLock.
 	publicationGeneration uint64
 	published             *MonitorValue[bool]
 
@@ -177,6 +192,10 @@ func NewClientKeyManager(ctx context.Context, client *Client) (*ClientKeyManager
 		m.registrationSync = NewControlSyncOob(managerCtx, client, "client-key-registration")
 		m.registrationUpdates = NewMonitorValue(clientKeyRegistrationGeneration{publicKey: [ed25519.PublicKeySize]byte(pub), generation: 1})
 		m.registrationReady = NewMonitorValue(false)
+	} else if control, ok := client.ClientOob().(*ApiOutOfBandControl); ok && control != nil && !skipPublication {
+		// the api's response is the registration's outcome, where an in-band
+		// acknowledgment is only the platform's receipt
+		m.publicationSync = NewControlSyncOob(managerCtx, client, "client-key")
 	}
 	// Publish the public identity key once the client is fully wired.
 	// `publishClientKey` waits on `client.ReadyNotify()` internally;
@@ -306,6 +325,9 @@ func (self *ClientKeyManager) Close() {
 	if self.registrationSync != nil {
 		self.registrationSync.Close()
 	}
+	if self.publicationSync != nil {
+		self.publicationSync.Close()
+	}
 }
 
 // closeAndWait joins every admitted publisher and its control retry workers,
@@ -328,6 +350,11 @@ func (self *ClientKeyManager) closeAndWait(ctx context.Context) error {
 	}
 	if self.registrationSync != nil {
 		if err := self.registrationSync.closeAndWait(ctx); err != nil {
+			result = errors.Join(result, err)
+		}
+	}
+	if self.publicationSync != nil {
+		if err := self.publicationSync.closeAndWait(ctx); err != nil {
 			result = errors.Join(result, err)
 		}
 	}
@@ -383,8 +410,11 @@ func VerifyCertChainSignature(peerPub ed25519.PublicKey, chain [][]byte, sig []b
 
 // publishClientKey sends a `ClientKey` control message to the platform
 // with this client's public key. Idempotent on the platform side —
-// every call replaces the stored key for this client. Uses
-// `ControlSync` so the publish retries until acked.
+// every call replaces the stored key for this client. With an api control
+// (publicationSync) it is sent out of band, retried with backoff until the
+// platform accepts the registration; otherwise it uses `ControlSync`, which
+// retries until the platform acknowledges receiving it. A newer send, a
+// rotation's, replaces an older one still retrying.
 //
 // Started as a goroutine from `NewClientKeyManager`'s caller. Waits
 // on the client's `ReadyNotify()` before its first send so the
@@ -425,16 +455,22 @@ func (self *ClientKeyManager) publishClientKey() {
 		self.client.log.Errorf("[key]%s could not build ClientKey frame: %s\n", self.client.ClientTag(), err)
 		return
 	}
-	self.controlSync.Send(frame, nil, func(err error) {
+	acknowledged := func(err error) {
 		if err == nil {
 			self.publicationAcknowledged(generation)
 		}
-	})
+	}
+	if self.publicationSync != nil {
+		self.publicationSync.Send(frame, acknowledged)
+		return
+	}
+	self.controlSync.Send(frame, nil, acknowledged)
 }
 
 // Records the platform's acknowledgment of the ClientKey control that carried
-// one generation of the key. A generation a rotation has replaced records
-// nothing.
+// one generation of the key: its accepted registration through an api
+// control, else its receipt in band. A generation a rotation has replaced
+// records nothing.
 func (self *ClientKeyManager) publicationAcknowledged(generation uint64) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -447,7 +483,10 @@ func (self *ClientKeyManager) publicationAcknowledged(generation uint64) {
 // Published reports whether the platform holds the current public key: its
 // processed registration where the client requires one (Registered), and
 // otherwise the platform's acknowledgment of the ClientKey control that
-// published it. After a rotation it reads false until the new key is
+// published it, which through an api control is the platform's accepted
+// registration. A refused registration never reads true. A client with no
+// api control publishes in band, where the acknowledgment is only the
+// platform's receipt. After a rotation it reads false until the new key is
 // acknowledged in turn. A skipped publication never reads true, and neither
 // does a closed manager.
 func (self *ClientKeyManager) Published() bool {
