@@ -108,6 +108,8 @@ func (self *ipv6AdmissionGenerator) RemoveClientArgs(args *MultiClientGeneratorC
 
 // A full fixed-speed window and a mobile-style fixed-cap quality window use
 // their actual resize need, probe before removing, then replace within the cap.
+// The fixed profile holds two exits: a fixed window of one is the user's Fixed
+// IP, which never swaps (TestStickyExitKeepsItsExitWhenDualstackAppears).
 func TestResizeRecoversRequestedIpv6AtStrictCapacity(t *testing.T) {
 	for _, fixedProfile := range []bool{false, true} {
 		fixture := newMultiClientExpandLifecycleFixture(t)
@@ -122,12 +124,12 @@ func TestResizeRecoversRequestedIpv6AtStrictCapacity(t *testing.T) {
 		window.settings.StrictWindowSizeHardMax = true
 		count := 5
 		if fixedProfile {
-			count = 1
+			count = 2
 		}
 		size := WindowSizeSettings{WindowSizeMin: count, WindowSizeMax: count, WindowSizeHardMax: count}
 		window.settings.WindowSizes[WindowTypeQuality] = size
 		if fixedProfile {
-			size.FixedWindowSize = 1
+			size.FixedWindowSize = count
 			window.windowType = WindowTypeSpeed
 			window.performanceProfile = &PerformanceProfile{WindowType: WindowTypeSpeed, WindowSize: size}
 		}

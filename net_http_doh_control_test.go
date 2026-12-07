@@ -263,7 +263,8 @@ func TestRegionalControlDohUrls(t *testing.T) {
 			}
 		}
 	}
-	for _, countryCode := range []string{"us", "", "ru"} {
+	// ru has presets too (TestRuBootstrapDohPresetsAreNamedV4); ir has none
+	for _, countryCode := range []string{"us", "", "ir"} {
 		if dohUrlsIpv4, dohUrlsIpv6 := RegionalControlDohUrls(countryCode); 0 < len(dohUrlsIpv4)+len(dohUrlsIpv6) {
 			t.Fatalf("%q = %v %v, expected no preset", countryCode, dohUrlsIpv4, dohUrlsIpv6)
 		}

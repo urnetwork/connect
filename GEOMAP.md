@@ -1965,6 +1965,25 @@ country gate.
 `force_minimum` keeps its meaning as the caller's blanket override;
 backfill is the default behaviour beneath it.
 
+**Online fallback** (owner decision 2026-12-06). A Quality or Speed request
+ranks its answer, native providers first, then borrowed ones, then the
+online bucket; it does not promise that every provider passed its bucket's
+bar, and it does not answer empty while the target has an online member that
+passes the request's filters. Without `force_minimum` that was already so:
+the online bucket is the last band, in its own order. A `force_minimum`
+request borrows nothing, so its answer used to be empty whenever its forced
+pool was; now a forced request whose forced pool answers nothing (for a
+selector request, one capability pool of it) is answered from the online
+bucket as an online request is: the target's online members, every one
+equally likely, at twice `BackfillTierOffset`. The fallback reads the
+request's own capability classes, so a tcp request never gets a dualproto
+provider this way, and every exclusion, liveness lease, network-only rule,
+IP family and capability filter holds as for the online bucket. A target
+with no online member still answers nothing, and the location fallback
+climbs from it as before; a target whose online members answer is not
+climbed past. The server counts these answers under the selection reason
+`online_fallback`.
+
 **Counts.** The number an app shows when a user picks a location is the
 set past the exclusions and the gate — the supply a user can actually use — not the quality set; the online bucket counts, because a provider real
 traffic proves is supply.

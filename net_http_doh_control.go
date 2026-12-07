@@ -145,7 +145,7 @@ func ParseControlDohUrl(dohUrl string) (string, netip.Addr, error) {
 // among the lead servers. The seed decays like any score, so after the first
 // minutes the servers that actually answer lead.
 //
-// In an ingress country with regional presets (cn) those are queried as well, ahead of
+// In an ingress country with regional presets (cn, ru) those are queried as well, ahead of
 // the lists and as lead servers (`DohSettings.RegionalRemoteDoh`), whether or not any
 // are named.
 //
