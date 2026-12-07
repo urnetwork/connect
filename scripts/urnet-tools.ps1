@@ -738,27 +738,118 @@ function Invoke-Uninstall {
     Write-Host "URnetwork is uninstalled"
 }
 
-# Invoke-Installer downloads the installer from where this install came from
-# and runs it in a child PowerShell, which keeps every setting.
+# Get-CheckingProvider returns the installed provider when it has
+# "check-release" (older ones don't). It checks both release signatures, also
+# ML-DSA-87, which PowerShell can't. Only its exact answer counts: an older
+# program may exit 0 on a command it doesn't know.
+function Get-CheckingProvider {
+    if (-not (Test-Path -LiteralPath $BinaryPath)) {
+        return $null
+    }
+    $ErrorActionPreference = "Continue"
+    try {
+        $Answer = & $BinaryPath check-release --probe 2>$null
+        if ("$Answer".Trim() -eq "check-release 1") {
+            return $BinaryPath
+        }
+    }
+    catch {
+    }
+    return $null
+}
+
+# Get-SignedInstaller downloads the latest release's copy of the installer
+# (Provider_Install_Win32-<version>.ps1, listed in the release's signed
+# SHA256SUMS) to Path and has the installed provider check it. It returns
+# "checked", "refused", "unsigned" (the release has no signed SHA256SUMS),
+# "none" (the release has no copy) or "nochecker" (the copy is downloaded, but
+# no provider here can check it).
+function Get-SignedInstaller {
+    param([String]$Path)
+    $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "urnet-tools" }
+    $ReleaseInfo = Invoke-RestMethod -Uri "$GithubURLBase/releases/latest" -Headers $Headers -UseBasicParsing
+    $Version = "$($ReleaseInfo.tag_name)" -replace "^v", ""
+    $Name = "Provider_Install_Win32-$Version.ps1"
+    $Copy = @($ReleaseInfo.assets | Where-Object { $_.name -ceq $Name }) | Select-Object -First 1
+    if (-not $Copy) {
+        return "none"
+    }
+    $ProgressPreference = "SilentlyContinue"
+    Invoke-WebRequest -Uri $Copy.browser_download_url -OutFile $Path -UseBasicParsing
+    $Provider = Get-CheckingProvider
+    if (-not $Provider) {
+        return "nochecker"
+    }
+    $Arguments = @("check-release", "--release=$Version", "--name=$Name", "--file=$Path")
+    foreach ($Pair in @(@("SHA256SUMS", "--sums"), @("SHA256SUMS.sig", "--sig"), @("SHA256SUMS.sigs", "--sigs"))) {
+        $Asset = @($ReleaseInfo.assets | Where-Object { $_.name -ceq $Pair[0] }) | Select-Object -First 1
+        if ($Asset) {
+            $FilePath = "$Path.$($Pair[0])"
+            Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $FilePath -UseBasicParsing
+            $Arguments += "$($Pair[1])=$FilePath"
+        }
+        elseif ($Pair[0] -eq "SHA256SUMS") {
+            return "unsigned"
+        }
+    }
+    $ErrorActionPreference = "Continue"
+    $null = & $Provider @Arguments 2>&1
+    switch ($LASTEXITCODE) {
+        0 { return "checked" }
+        3 { return "unsigned" }
+    }
+    return "refused"
+}
+
+# Invoke-Installer runs the installer in a child PowerShell, which keeps every
+# setting. By default the installer is the latest release's copy, and it runs
+# only when the installed provider's signature check passes. Staged: while the
+# installed provider is too old to check, the copy runs unchecked this once,
+# with a warning; the provider it installs checks the next one. An address
+# set by hand (a fork or a test) is used as before, with a warning.
 function Invoke-Installer {
     param([String[]]$Arguments)
     $BaseUrl = Get-ScriptsBaseUrl
     $TempScriptPath = Join-Path ([IO.Path]::GetTempPath()) -ChildPath "urnetwork-installer-$PID.ps1"
-    Write-Host "Downloading the installer from $BaseUrl"
+    $Signed = ""
     try {
-        $ProgressPreference = "SilentlyContinue"
-        Invoke-WebRequest -Uri "$BaseUrl/Provider_Install_Win32.ps1" -OutFile $TempScriptPath -UseBasicParsing
+        if ($BaseUrl -eq $DefaultScriptsBaseUrl) {
+            Write-Host "Downloading the installer from the latest release"
+            $Signed = Get-SignedInstaller -Path $TempScriptPath
+            if ($Signed -eq "none" -and -not (Get-CheckingProvider)) {
+                Write-Host "Warning: the release has no signed installer; taking the one at $BaseUrl unchecked this once"
+                $ProgressPreference = "SilentlyContinue"
+                Invoke-WebRequest -Uri "$BaseUrl/Provider_Install_Win32.ps1" -OutFile $TempScriptPath -UseBasicParsing
+                $Signed = "nochecker"
+            }
+        }
+        else {
+            Write-Host "Warning: the installer at $BaseUrl is not signed; using it as set"
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -Uri "$BaseUrl/Provider_Install_Win32.ps1" -OutFile $TempScriptPath -UseBasicParsing
+            $Signed = "set"
+        }
     }
     catch {
+        Remove-Item -Path "$TempScriptPath*" -Force -ErrorAction SilentlyContinue
         throw "Couldn't download the installer ($($_.Exception.Message))"
+    }
+    switch ($Signed) {
+        "checked" { Write-Host "Checked the installer against the release's signatures" }
+        "nochecker" { Write-Host "Warning: nothing here can check the release's installer; running it unchecked this once" }
+        "set" { }
+        default {
+            Remove-Item -Path "$TempScriptPath*" -Force -ErrorAction SilentlyContinue
+            throw "The release's installer didn't pass the signature check ($Signed); nothing was changed"
+        }
     }
 
     # Run nothing that isn't a complete installer script.
     $Errors = $null
     $null = [System.Management.Automation.Language.Parser]::ParseFile($TempScriptPath, [ref]$null, [ref]$Errors)
     if ($Errors.Count -gt 0 -or (Get-Content -LiteralPath $TempScriptPath -Raw) -notmatch "Provider_Install_Win32") {
-        Remove-Item -LiteralPath $TempScriptPath -Force -ErrorAction SilentlyContinue
-        throw "The installer downloaded from $BaseUrl isn't a valid script; nothing was changed"
+        Remove-Item -Path "$TempScriptPath*" -Force -ErrorAction SilentlyContinue
+        throw "The downloaded installer isn't a valid script; nothing was changed"
     }
 
     try {
@@ -770,7 +861,7 @@ function Invoke-Installer {
         return ($LASTEXITCODE -eq 0)
     }
     finally {
-        Remove-Item -LiteralPath $TempScriptPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path "$TempScriptPath*" -Force -ErrorAction SilentlyContinue
     }
 }
 

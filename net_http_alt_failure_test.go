@@ -14,7 +14,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -321,6 +323,105 @@ func TestAltH3StalledResponseDropsItsConnection(t *testing.T) {
 			t.Fatalf("the request after it: %d, %d bytes after %s, err %v", status, len(body), took, err)
 		}
 	})
+}
+
+// A request context that reports its deadline but ends only when the test ends
+// it. A real context ends on a timer goroutine of its own, so the stream read
+// deadline set to the same instant can end a stalled read before or after it;
+// this one lets a test put either first.
+type altOrderedDeadlineContext struct {
+	deadline  time.Time
+	done      chan struct{}
+	stateLock sync.Mutex
+	err       error
+}
+
+func newAltOrderedDeadlineContext(deadline time.Time) *altOrderedDeadlineContext {
+	return &altOrderedDeadlineContext{deadline: deadline, done: make(chan struct{})}
+}
+
+func (self *altOrderedDeadlineContext) Deadline() (time.Time, bool) { return self.deadline, true }
+func (self *altOrderedDeadlineContext) Done() <-chan struct{}       { return self.done }
+func (self *altOrderedDeadlineContext) Value(any) any               { return nil }
+
+func (self *altOrderedDeadlineContext) Err() error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.err
+}
+
+// Ends the context as its deadline timer would. Later calls do nothing.
+func (self *altOrderedDeadlineContext) expire() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.err == nil {
+		self.err = context.DeadlineExceeded
+		close(self.done)
+	}
+}
+
+// A stalled response drops its connection whichever ends its read first: the
+// stream read deadline, which RoundTrip sets to the request deadline's instant,
+// or the request context's deadline timer, which runs on a goroutine of its
+// own. The request context here ends when the test ends it, so each order is
+// forced instead of left to the scheduler.
+func TestAltH3StalledResponseDropsItsConnectionInEitherDeadlineOrder(t *testing.T) {
+	large := strings.Repeat("x", 64*1024)
+	for _, contextFirst := range []bool{false, true} {
+		altFailureTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// the headers cross alone, in a datagram any path carries, before
+			// the body fills the largest datagrams the path took
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			time.Sleep(h3FailureLatency)
+			io.WriteString(w, large)
+		}), func(t *testing.T, network *h3FakeNetwork, api *altFailureApi, client *http.Client) {
+			for range 20 {
+				if status, body, _, err := altFailureGet(client, 10*time.Second); err != nil || status != http.StatusOK || len(body) != len(large) {
+					t.Fatalf("context first %t: request on the whole path: %d, %d bytes, err %v", contextFirst, status, len(body), err)
+				}
+				time.Sleep(time.Second)
+			}
+			if fromPlatform, _ := network.maxByteCounts(); fromPlatform < 1400 {
+				t.Fatalf("context first %t: the platform's largest datagram was %d, its path MTU discovery did not run", contextFirst, fromPlatform)
+			}
+			stalled := client.Transport.(*altQuicBoundedTransport).connection(altFailureApiHost + ":443")
+			if stalled == nil {
+				t.Fatalf("context first %t: no pooled connection", contextFirst)
+			}
+			network.setRule(func(packet h3FakePacket) bool { return packet.byteCount <= 1250 })
+
+			timeout := 5 * time.Second
+			ctx := newAltOrderedDeadlineContext(time.Now().Add(timeout))
+			if contextFirst {
+				// the context's timer runs just before the stream's deadline
+				time.AfterFunc(timeout-time.Millisecond, ctx.expire)
+			}
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+altFailureApiHost+"/hello", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := client.Do(request)
+			if err != nil {
+				t.Fatalf("context first %t: the headers did not cross: %v", contextFirst, err)
+			}
+			_, err = io.ReadAll(response.Body)
+			// the deadline that ended the read is the one this order put first
+			if contextFirst && !errors.Is(err, context.DeadlineExceeded) ||
+				!contextFirst && (!errors.Is(err, os.ErrDeadlineExceeded) || ctx.Err() != nil) {
+				t.Fatalf("context first %t: the stalled read ended with %v", contextFirst, err)
+			}
+			response.Body.Close()
+			// the context's timer, late when the stream's deadline came first
+			ctx.expire()
+			if stalled.Context().Err() == nil {
+				t.Fatalf("context first %t: the stalled connection stayed open", contextFirst)
+			}
+			if status, body, took, err := altFailureGet(client, 5*time.Second); err != nil || status != http.StatusOK || len(body) != len(large) {
+				t.Fatalf("context first %t: the request after it: %d, %d bytes after %s, err %v", contextFirst, status, len(body), took, err)
+			}
+		})
+	}
 }
 
 // A crash in the middle of an exchange costs that request, at its deadline,

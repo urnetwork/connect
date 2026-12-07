@@ -16,12 +16,15 @@ package connect
 //
 // Go's tls replaces its chain verification only all at once
 // (`tls.Config.InsecureSkipVerify` with `tls.Config.VerifyConnection`), and the
-// callback learns the server name only from sni, which is empty for a server
-// named by its address, as the default DoH servers are. So the client's
-// transport makes its tls dials itself (`http.Transport.DialTLSContext`), as
-// net/http makes them (`Transport.dial` and `persistConn.addTLS`: the same
-// configuration, server name, handshake timeout and close on failure), with a
-// configuration of its own for each dial, which knows the name.
+// callback learns the server name only from sni, which is empty for a
+// handshake by address: the nameless retry of a named handshake, or a server
+// addressed by an ip that no known operator serves (net_http_doh_tls_name.go).
+// The client's transport makes its tls dials itself (`httpClientWithDialer`),
+// each handshake with a configuration of its own that carries the handshake's
+// server name, and the verifier verifies each handshake for that name
+// (`dohTlsChainVerifier.configureDial`): the operator's name for a named
+// handshake, the address for a nameless one, as Go's tls verifies them. A
+// verification remembered under one name never answers another.
 //
 // With its verification skipped, Go's tls also skips its checks of a stored
 // session before it offers it for resumption (`Conn.loadSession`): that the
@@ -37,9 +40,13 @@ package connect
 // Unchanged: Go's tls checks key possession (the server's signature, the rsa
 // key transport, the Finished macs) after this, on every handshake, and a
 // refusal is the same `*tls.CertificateVerificationError` with the same x509
-// error, after the same alert. Changed: a connection reports no
-// `tls.ConnectionState.VerifiedChains`, as Go reports a skipped verification.
-// Nothing in the DoH clients reads them.
+// error, after the same alert, so the dial's choice of a nameless retry
+// (never after a certificate refusal) is the same too. Changed: a connection
+// reports no `tls.ConnectionState.VerifiedChains`, as Go reports a skipped
+// verification; nothing in the DoH clients reads them. And Go's tls checks
+// the leaf's key type (one it supports; ML-DSA only over tls 1.3) before this
+// verification rather than after it, so a leaf it refuses for its key type is
+// refused for that even where its chain would also fail.
 //
 // Served are the clients whose configuration Go itself would verify (no
 // verification callback, not skipped, no ech, not in fips 140 mode) with the
@@ -62,13 +69,10 @@ package connect
 
 import (
 	"container/list"
-	"context"
 	"crypto/fips140"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"net"
-	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -187,92 +191,35 @@ func newDohTlsChainVerifier(cache *tlsVerifiedChainCache, config *tls.Config, se
 	}
 }
 
-// The DialTLSContext of the client's transport: the tcp dial over dialContext
-// and the tls handshake as net/http makes them for transport (net/http
-// transport.go `Transport.dial` and `persistConn.addTLS`), with a configuration
-// for each dial that verifies through the cache. The handshake timeout runs as
-// net/http runs it, on a timer that closes the connection, and its error reads
-// as net/http's (`dohTlsHandshakeTimeoutError`).
-func (self *dohTlsChainVerifier) dialTlsContext(transport *http.Transport, dialContext DialContextFunction) func(ctx context.Context, network string, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
-		plainConn, err := dialContext(ctx, network, addr)
-		if plainConn == nil && err == nil {
-			err = errors.New("net/http: Transport.DialContext hook returned (nil, nil)")
-		}
-		if err != nil {
-			return nil, err
-		}
-		serverName, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			plainConn.Close()
-			return nil, err
-		}
-		// read at the dial, as net/http reads it: the transport settles its
-		// application protocols at its first request
-		config := transport.TLSClientConfig.Clone()
-		if config.ServerName == "" {
-			config.ServerName = serverName
-		}
-		dial := &dohTlsDial{
-			verifier:   self,
-			serverName: config.ServerName,
-			time:       config.Time,
-		}
-		// the dial verifies the chain in place of Go's tls, and checks a
-		// stored session before Go offers it
-		config.InsecureSkipVerify = true
-		config.VerifyConnection = dial.verifyConnection
-		config.ClientSessionCache = dial
-		tlsConn := tls.Client(plainConn, config)
-		// net/http's timer, rather than a context deadline: the timeout closes
-		// the connection and its error is net/http's
-		errc := make(chan error, 2)
-		var timer *time.Timer
-		if timeout := transport.TLSHandshakeTimeout; timeout != 0 {
-			timer = time.AfterFunc(timeout, func() {
-				errc <- dohTlsHandshakeTimeoutError{}
-			})
-		}
-		go func() {
-			err := tlsConn.HandshakeContext(ctx)
-			if timer != nil {
-				timer.Stop()
-			}
-			errc <- err
-		}()
-		if err := <-errc; err != nil {
-			plainConn.Close()
-			if err == (dohTlsHandshakeTimeoutError{}) {
-				// the handshake returns once its connection is closed
-				<-errc
-			}
-			return nil, err
-		}
-		return tlsConn, nil
+// Makes config, the configuration of one tls handshake of the client, verify
+// the server's chain through the cache, in place of Go's tls, for the server
+// name the handshake carries (`tls.Config.ServerName`), and check a stored
+// session before Go offers it (`dohTlsDial`). config is a clone of the
+// client's configuration, made for this handshake alone, with its server
+// name: `httpClientWithDialer` makes one for each handshake, named or not
+// (net_http_doh_tls_name.go). A configuration without a server name is left
+// as it is: Go's tls refuses it, as it refuses every dial it verifies without
+// one, and no remembered verification may answer for no name.
+func (self *dohTlsChainVerifier) configureDial(config *tls.Config) {
+	if config.ServerName == "" {
+		return
 	}
+	dial := &dohTlsDial{
+		verifier:   self,
+		serverName: config.ServerName,
+		time:       config.Time,
+	}
+	config.InsecureSkipVerify = true
+	config.VerifyConnection = dial.verifyConnection
+	config.ClientSessionCache = dial
 }
 
-// net/http's tls handshake timeout error (transport.go
-// `tlsHandshakeTimeoutError`, unexported): the same text, a timeout and
-// temporary.
-type dohTlsHandshakeTimeoutError struct{}
-
-func (self dohTlsHandshakeTimeoutError) Timeout() bool {
-	return true
-}
-
-func (self dohTlsHandshakeTimeoutError) Temporary() bool {
-	return true
-}
-
-func (self dohTlsHandshakeTimeoutError) Error() string {
-	return "net/http: TLS handshake timeout"
-}
-
-// One tls dial of a DoH client: its configuration's session cache, which runs
-// Go's checks of a stored session before Go offers it, and its chain
-// verification (`tls.Config.VerifyConnection`). Get and verifyConnection run
-// on the handshake's goroutine; Put may run later, on the connection's reader.
+// One tls handshake of a DoH client's dial, under one server name (a dial
+// that retries without a name makes two): its configuration's session cache,
+// which runs Go's checks of a stored session before Go offers it, and its
+// chain verification (`tls.Config.VerifyConnection`). Get and
+// verifyConnection run on the handshake's goroutine; Put may run later, on
+// the connection's reader.
 type dohTlsDial struct {
 	verifier   *dohTlsChainVerifier
 	serverName string

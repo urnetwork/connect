@@ -243,6 +243,11 @@ type ConnectSettings struct {
 	// and alt dialers, DoH and the streaming post keep their own hellos.
 	TlsClientHelloFingerprint string
 
+	// Holds the dials to its hosts, the platform's own servers, to a hybrid key
+	// exchange (net_key_exchange.go). Nil, the default, holds none: the owner of
+	// a network space sets it for the names of a platform that has the hybrid.
+	KeyExchangePolicy *KeyExchangePolicy
+
 	ProxySettings *ProxySettings
 	Resolver      *net.Resolver
 

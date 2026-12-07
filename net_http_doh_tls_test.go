@@ -3,11 +3,13 @@ package connect
 // net_http_doh_tls_test.go — the DoH clients' tls dials through the
 // verified-chain cache (net_http_doh_tls.go), against Go's own verification.
 // Each verdict case runs the same dials through a client whose chain Go's tls
-// verifies, as net/http dials it, and through a client that verifies through
-// the cache, and compares every step: the verdict, the error, and whether the
-// handshake resumed. The cases cross the synthetic pki of the chain cache tests
-// (net_tls_chain_cache_test.go) with names, certificates, roots, tls versions,
-// clocks and a server that renews its certificate.
+// verifies and through a client that verifies through the cache, each
+// handshake made as `httpClientWithDialer` makes it (a clone of the client's
+// configuration with the handshake's server name), and compares every step:
+// the verdict, the error, and whether the handshake resumed. The cases cross
+// the synthetic pki of the chain cache tests (net_tls_chain_cache_test.go)
+// with names, certificates, roots, tls versions, clocks and a server that
+// renews its certificate.
 
 import (
 	"context"
@@ -135,13 +137,15 @@ func testDohTlsChangedByte(certificate tls.Certificate) tls.Certificate {
 	}
 }
 
-// One DoH client's tls dials to a server: either Go's own, as net/http makes
-// them (`persistConn.addTLS`: the template's clone with the server name), or
-// through the verified-chain cache (`dohTlsChainVerifier.dialTlsContext`).
+// One DoH client's tls dials to a server, each handshake made as
+// `httpClientWithDialer` makes it: a clone of the template with the
+// handshake's server name, verified through the verified-chain cache where the
+// client has a verifier (`dohTlsChainVerifier.configureDial`), and by Go's tls
+// where it has none.
 type testDohTlsClient struct {
 	template *tls.Config
-	// nil for Go's own dials
-	dialTls func(ctx context.Context, network string, addr string) (net.Conn, error)
+	// nil for Go's own verification
+	verifier *dohTlsChainVerifier
 }
 
 // A client of server with Go's own verification: the template with its own
@@ -157,9 +161,9 @@ func newTestDohTlsGoClient(rootPool *x509.CertPool, clock *testTlsChainClock) *t
 	}
 }
 
-// A client of server that verifies through cache, as `httpClientWithDialer`
-// builds it for a served client.
-func newTestDohTlsCachedClient(t testing.TB, cache *tlsVerifiedChainCache, rootPool *x509.CertPool, clock *testTlsChainClock, server *testDohTlsServer) (*testDohTlsClient, *dohTlsChainVerifier) {
+// A client that verifies through cache, as `httpClientWithDialer` builds it
+// for a served client.
+func newTestDohTlsCachedClient(t testing.TB, cache *tlsVerifiedChainCache, rootPool *x509.CertPool, clock *testTlsChainClock) (*testDohTlsClient, *dohTlsChainVerifier) {
 	t.Helper()
 	template := &tls.Config{
 		RootCAs:    rootPool,
@@ -171,16 +175,9 @@ func newTestDohTlsCachedClient(t testing.TB, cache *tlsVerifiedChainCache, rootP
 		t.Fatal("the cache does not serve the client")
 	}
 	template.ClientSessionCache = verifier.sessions
-	transport := &http.Transport{
-		TLSClientConfig:     template,
-		TLSHandshakeTimeout: 30 * time.Second,
-	}
-	dialContext := func(ctx context.Context, network string, addr string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp4", server.address)
-	}
 	return &testDohTlsClient{
 		template: template,
-		dialTls:  verifier.dialTlsContext(transport, dialContext),
+		verifier: verifier,
 	}, verifier
 }
 
@@ -201,27 +198,21 @@ func (self *testDohTlsClient) dial(t testing.TB, server *testDohTlsServer, serve
 func (self *testDohTlsClient) dialOnce(server *testDohTlsServer, serverName string) (state tls.ConnectionState, handshakeErr error, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	var tlsConn *tls.Conn
-	if self.dialTls == nil {
-		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", server.address)
-		if err != nil {
-			return tls.ConnectionState{}, nil, err
-		}
-		config := self.template.Clone()
-		if config.ServerName == "" {
-			config.ServerName = serverName
-		}
-		tlsConn = tls.Client(conn, config)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			conn.Close()
-			return tls.ConnectionState{}, err, nil
-		}
-	} else {
-		conn, err := self.dialTls(ctx, "tcp", net.JoinHostPort(serverName, "443"))
-		if err != nil {
-			return tls.ConnectionState{}, err, nil
-		}
-		tlsConn = conn.(*tls.Conn)
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", server.address)
+	if err != nil {
+		return tls.ConnectionState{}, nil, err
+	}
+	config := self.template.Clone()
+	if config.ServerName == "" {
+		config.ServerName = serverName
+	}
+	if self.verifier != nil {
+		self.verifier.configureDial(config)
+	}
+	tlsConn := tls.Client(conn, config)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return tls.ConnectionState{}, err, nil
 	}
 	defer tlsConn.Close()
 	tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
@@ -342,7 +333,7 @@ func TestDohTlsVerdictsMatchGoTls(t *testing.T) {
 						description := fmt.Sprintf("version %x, %s pki, %s leaf, %s dialed as %s, renewed %t", maxVersion, pkiName, leaf.name, name.certified, name.dialed, renew)
 						server := newTestDohTlsServer(t, leaf.certificate(pkis[pkiName], name.certified), maxVersion)
 						goClient := newTestDohTlsGoClient(clientRootPool, clock)
-						cachedClient, _ := newTestDohTlsCachedClient(t, cache, clientRootPool, clock, server)
+						cachedClient, _ := newTestDohTlsCachedClient(t, cache, clientRootPool, clock)
 						step := func(stepName string) {
 							goState, goErr := goClient.dial(t, server, name.dialed)
 							cachedState, cachedErr := cachedClient.dial(t, server, name.dialed)
@@ -380,7 +371,7 @@ func TestDohTlsResumesWhereGoResumes(t *testing.T) {
 		server := newTestDohTlsServer(t, newTestDohTlsLeaf(t, pki, testDohTlsServerIp, now.Add(-time.Hour), now.Add(time.Hour)), maxVersion)
 		cache := newTestTlsChainCache(clock, pki.rootPool)
 		goClient := newTestDohTlsGoClient(pki.rootPool, clock)
-		cachedClient, _ := newTestDohTlsCachedClient(t, cache, pki.rootPool, clock, server)
+		cachedClient, _ := newTestDohTlsCachedClient(t, cache, pki.rootPool, clock)
 		for _, resumed := range []bool{false, true, true} {
 			goState, goErr := goClient.dial(t, server, testDohTlsServerIp)
 			cachedState, cachedErr := cachedClient.dial(t, server, testDohTlsServerIp)
@@ -406,7 +397,7 @@ func TestDohTlsDropsASessionWhoseChainEnded(t *testing.T) {
 	rootPool.AddCert(renewalPki.root)
 	server := newTestDohTlsServer(t, newTestDohTlsLeaf(t, shortPki, testDohTlsServerIp, now.Add(-time.Hour), now.Add(2*time.Hour)), 0)
 	cache := newTestTlsChainCache(clock, rootPool)
-	cachedClient, verifier := newTestDohTlsCachedClient(t, cache, rootPool, clock, server)
+	cachedClient, verifier := newTestDohTlsCachedClient(t, cache, rootPool, clock)
 	if _, err := cachedClient.dial(t, server, testDohTlsServerIp); err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +429,7 @@ func TestDohTlsSecondFullHandshakeReusesTheVerification(t *testing.T) {
 	// two clients, as two owners or two one-shot queries: no shared ticket, so
 	// both handshakes are full
 	for range 2 {
-		cachedClient, _ := newTestDohTlsCachedClient(t, cache, pki.rootPool, clock, server)
+		cachedClient, _ := newTestDohTlsCachedClient(t, cache, pki.rootPool, clock)
 		state, err := cachedClient.dial(t, server, testDohTlsServerIp)
 		if err != nil || state.DidResume {
 			t.Fatalf("err = %v, resumed = %t", err, state.DidResume)
@@ -463,13 +454,10 @@ func TestDohTlsClientVerifiesThroughTheCache(t *testing.T) {
 	settings.DnsResolverSettings = remoteDohResolverSettings(4, url)
 	settings.DnsResolverSettings.TlsConfig = &tls.Config{RootCAs: rootPool}
 
-	httpClient := httpClientWithDialer(settings, settings.DialContext)
+	httpClient := httpClientWithDialer(settings, settings.DialContext, &dohTlsNameCounts{})
 	transport := httpClient.Transport.(*http.Transport)
-	if transport.DialTLSContext == nil {
-		t.Fatal("the client does not verify through the cache")
-	}
 	if _, ok := transport.TLSClientConfig.ClientSessionCache.(*dohTlsSessionStore); !ok {
-		t.Fatalf("the client keeps its tickets in %T", transport.TLSClientConfig.ClientSessionCache)
+		t.Fatalf("the client keeps its tickets in %T, not the chain verifier's store", transport.TLSClientConfig.ClientSessionCache)
 	}
 	if transport.TLSClientConfig.InsecureSkipVerify || transport.TLSClientConfig.VerifyConnection != nil {
 		t.Fatal("the client's own configuration skips verification")
@@ -501,69 +489,6 @@ func TestDohTlsClientVerifiesThroughTheCache(t *testing.T) {
 	}
 	if GetDohTlsHandshakeStats().RefusedCount == after.RefusedCount {
 		t.Fatal("the refusal was not counted")
-	}
-}
-
-// The tls dial the transport makes itself times out as net/http's own: a
-// server that accepts and never answers the hello fails a request after the
-// transport's handshake timeout, with the same error text, and a timeout.
-func TestDohTlsHandshakeTimeoutMatchesNetHttp(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var connections sync.WaitGroup
-	held := make(chan struct{})
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			connections.Add(1)
-			go func() {
-				defer connections.Done()
-				defer conn.Close()
-				<-held
-			}()
-		}
-	}()
-	defer func() {
-		listener.Close()
-		close(held)
-		connections.Wait()
-	}()
-	clock := newTestTlsChainClock(time.Now())
-	rootPool := x509.NewCertPool()
-	cache := newTestTlsChainCache(clock, rootPool)
-	request := func(served bool) error {
-		dialContext := func(ctx context.Context, network string, addr string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "tcp4", listener.Addr().String())
-		}
-		transport := &http.Transport{
-			DialContext:         dialContext,
-			TLSHandshakeTimeout: 200 * time.Millisecond,
-			TLSClientConfig:     &tls.Config{RootCAs: rootPool},
-		}
-		if served {
-			verifier := newDohTlsChainVerifier(cache, transport.TLSClientConfig, DefaultDohSettings().TlsSessionCacheCapacity, runtime.GOOS)
-			transport.TLSClientConfig.ClientSessionCache = verifier.sessions
-			transport.DialTLSContext = verifier.dialTlsContext(transport, dialContext)
-		}
-		defer transport.CloseIdleConnections()
-		_, err := (&http.Client{Transport: transport}).Get("https://" + testDohTlsServerIp + "/dns-query")
-		return err
-	}
-	goErr := request(false)
-	cachedErr := request(true)
-	if goErr == nil || cachedErr == nil || goErr.Error() != cachedErr.Error() {
-		t.Fatalf("cached err = %v, go err = %v", cachedErr, goErr)
-	}
-	for _, err := range []error{goErr, cachedErr} {
-		var netErr net.Error
-		if !errors.As(err, &netErr) || !netErr.Timeout() {
-			t.Fatalf("err = %v, want a timeout", err)
-		}
 	}
 }
 
@@ -610,16 +535,34 @@ func TestDohTlsChainVerifierServesOnlyGoVerifiedConfigs(t *testing.T) {
 		t.Fatal("a cache that remembers nothing serves a client")
 	}
 
-	// httpClientWithDialer leaves an unserved client as it was
+	// a handshake without a server name is left to Go's tls, which refuses
+	// it, and no remembered verification answers for no name
+	verifier := newDohTlsChainVerifier(cache, &tls.Config{RootCAs: registered}, DefaultDohSettings().TlsSessionCacheCapacity, "linux")
+	nameless := &tls.Config{RootCAs: registered, ClientSessionCache: verifier.sessions}
+	verifier.configureDial(nameless)
+	if nameless.InsecureSkipVerify || nameless.VerifyConnection != nil || nameless.ClientSessionCache != tls.ClientSessionCache(verifier.sessions) {
+		t.Fatal("a handshake without a server name skips Go's verification")
+	}
+	named := &tls.Config{RootCAs: registered, ServerName: testTlsChainServerName, ClientSessionCache: verifier.sessions}
+	verifier.configureDial(named)
+	if !named.InsecureSkipVerify || named.VerifyConnection == nil {
+		t.Fatal("a named handshake does not verify through the cache")
+	}
+	if dial, ok := named.ClientSessionCache.(*dohTlsDial); !ok || dial.serverName != testTlsChainServerName {
+		t.Fatalf("a named handshake keeps its tickets in %T", named.ClientSessionCache)
+	}
+
+	// httpClientWithDialer leaves an unserved client's tickets in a plain lru,
+	// and its handshakes to Go's verification
 	unserved := DefaultDohSettings()
 	unserved.DnsResolverSettings = remoteDohResolverSettings(4, "https://"+testDohTlsServerIp+"/dns-query")
 	unserved.DnsResolverSettings.TlsConfig = &tls.Config{RootCAs: x509.NewCertPool()}
-	transport := httpClientWithDialer(unserved, unserved.DialContext).Transport.(*http.Transport)
-	if transport.DialTLSContext != nil {
-		t.Fatal("an unserved client dials tls itself")
-	}
+	transport := httpClientWithDialer(unserved, unserved.DialContext, &dohTlsNameCounts{}).Transport.(*http.Transport)
 	if _, ok := transport.TLSClientConfig.ClientSessionCache.(*dohTlsSessionStore); ok {
 		t.Fatal("an unserved client keeps its tickets in the chain verifier's store")
+	}
+	if transport.TLSClientConfig.ClientSessionCache == nil || transport.TLSClientConfig.InsecureSkipVerify || transport.TLSClientConfig.VerifyConnection != nil {
+		t.Fatal("an unserved client's configuration changed")
 	}
 }
 
@@ -736,7 +679,7 @@ func TestDohTlsConcurrentDials(t *testing.T) {
 	pki := newTestTlsChainPki(t, now, true)
 	server := newTestDohTlsServer(t, newTestDohTlsLeaf(t, pki, testDohTlsServerIp, now.Add(-time.Hour), now.Add(time.Hour)), 0)
 	cache := newTestTlsChainCache(clock, pki.rootPool)
-	cachedClient, verifier := newTestDohTlsCachedClient(t, cache, pki.rootPool, clock, server)
+	cachedClient, verifier := newTestDohTlsCachedClient(t, cache, pki.rootPool, clock)
 	var dials sync.WaitGroup
 	errs := make(chan error, 32)
 	for range 32 {
@@ -784,7 +727,7 @@ func benchmarkDohTlsHandshake(b *testing.B, reuse bool) {
 	server := newTestDohTlsServer(b, newTestDohTlsLeaf(b, pki, testDohTlsServerIp, now.Add(-time.Hour), now.Add(time.Hour)), 0)
 	var client *testDohTlsClient
 	if reuse {
-		client, _ = newTestDohTlsCachedClient(b, newTestTlsChainCache(clock, pki.rootPool), pki.rootPool, clock, server)
+		client, _ = newTestDohTlsCachedClient(b, newTestTlsChainCache(clock, pki.rootPool), pki.rootPool, clock)
 	} else {
 		client = newTestDohTlsGoClient(pki.rootPool, clock)
 	}

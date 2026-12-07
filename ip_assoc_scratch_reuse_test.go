@@ -58,16 +58,33 @@ func TestIpAssocScratchRetainsRawInputAcrossNameMerge(t *testing.T) {
 	}
 }
 
-func TestIpAssocScratchRetainsRawInputAcrossHistoryCoalescing(t *testing.T) {
+// The history stays coalesced between passes, and the newest block's raw input keeps its
+// room. Neither is allocated again by the next pass, which reads every pair again.
+func TestIpAssocScratchRetainsCoalescedHistoryAndNewestRawInput(t *testing.T) {
 	const entities, blocks = 40, 8
-	const rawPairs = entities * (entities - 1) / 2 * blocks
+	const blockPairs = entities * (entities - 1) / 2
 	assoc := testingIpAssocScratchMatrix(entities, blocks, false)
 	assoc.updateClusters()
-	if got := len(assoc.scratch.pairs); got != rawPairs/blocks {
-		t.Fatalf("coalesced pairs = %d, want %d", got, rawPairs/blocks)
+	if got := len(assoc.scratch.nodePairs); got != blockPairs {
+		t.Fatalf("coalesced pairs = %d, want %d", got, blockPairs)
 	}
-	if cap(assoc.scratch.pairs) < rawPairs {
-		t.Fatalf("history still needs %d raw pairs; retained only %d", rawPairs, cap(assoc.scratch.pairs))
+	if got := cap(assoc.scratch.nodePairs); 2*blockPairs < got {
+		t.Fatalf("the coalesced history of %d pairs holds room for %d, as if raw", blockPairs, got)
+	}
+	if got := cap(assoc.scratch.pairs); got < blockPairs {
+		t.Fatalf("the newest block still needs %d raw pairs; retained only %d", blockPairs, got)
+	}
+	all, raw := &assoc.scratch.nodePairs[0], &assoc.scratch.pairs[0]
+	for i := range assoc.blocks[blocks-1].counts {
+		assoc.blocks[blocks-1].counts[i] += 1
+	}
+	assoc.dirty = true
+	assoc.updateClusters()
+	if got := len(assoc.scratch.pairs); got != blockPairs {
+		t.Fatalf("the next pass read %d pairs, want all %d", got, blockPairs)
+	}
+	if &assoc.scratch.nodePairs[0] != all || &assoc.scratch.pairs[0] != raw {
+		t.Fatal("the next pass allocated its pairs again")
 	}
 }
 
@@ -183,7 +200,12 @@ func BenchmarkIpAssocScratchRepeatedInput(b *testing.B) {
 			assoc.updateClusters()
 			b.ReportAllocs()
 			b.ResetTimer()
+			newest := assoc.blocks[len(assoc.blocks)-1]
 			for range b.N {
+				// every entity was active, so every pair is input again
+				for i := range newest.counts {
+					newest.counts[i] += 1
+				}
 				assoc.dirty = true
 				assoc.updateClusters()
 			}

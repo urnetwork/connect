@@ -854,6 +854,32 @@ message ClientKey {
     // operator-selected domain. A configured provider sends the same digest
     // used by its original signed close reports on every key rotation.
     bytes history_domain_hash = 2;
+    // Optional post-quantum identity key beside the Ed25519 key, bound to it
+    // and to the client id (`client_post_quantum_key.go`). A platform that
+    // does not know the field ignores it and keeps the Ed25519 key as before.
+    ClientPostQuantumKey post_quantum_key = 3;
+}
+
+
+enum ClientPostQuantumKeyKind {
+    ClientPostQuantumKeyNone = 0;
+    // ML-DSA-87 (FIPS 204)
+    ClientPostQuantumKeyMlDsa87 = 1;
+}
+
+
+// A client's post-quantum identity key. Its private half is derived from the
+// client's Ed25519 seed, so it never needs storage of its own. Both keys sign
+// one binding statement that names the client id and both public keys: the
+// Ed25519 signature says the current identity accepts the new key, and the
+// post-quantum signature proves the client holds it.
+message ClientPostQuantumKey {
+    ClientPostQuantumKeyKind kind = 1;
+    bytes public_key = 2;
+    // the Ed25519 key's signature of the binding statement
+    bytes ed25519_binding_signature = 3;
+    // the post-quantum key's signature of the binding statement
+    bytes post_quantum_binding_signature = 4;
 }
 
 

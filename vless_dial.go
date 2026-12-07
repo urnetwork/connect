@@ -151,7 +151,7 @@ func newVlessDialTlsContext(
 			tlsConn.Close()
 			return nil, err
 		}
-		return tlsConn, nil
+		return connectSettings.KeyExchangePolicy.checkConn(innerTlsConfig.ServerName, tlsConn)
 	}
 }
 

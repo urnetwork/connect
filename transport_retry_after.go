@@ -24,7 +24,10 @@ package connect
 //     route, before the transport's wait;
 //   - for a 0x1001 close, a draw uniform in [5 s, 30 s), so the clients behind
 //     one address that the cap refused together come back apart, and not
-//     before the five seconds an alt reconnect already took to come round.
+//     before the five seconds an alt reconnect already took to come round;
+//   - for a refusal of the key exchange (net_key_exchange.go), a draw uniform in
+//     [30 s, 60 s): the same route will most likely be refused again, and the
+//     refusal reaches every client of a release at once.
 //
 // Either is a floor under the runner's ordinary wait (dialRetryAfter), which
 // still applies, as do the pacing and the admission before the next dial; a
@@ -54,6 +57,12 @@ const (
 	quicConnectionCapRetryJitter     = 25 * time.Second
 )
 
+// The wait after a refused key exchange, so [30 s, 60 s).
+const (
+	keyExchangeRetryMinTimeout = 30 * time.Second
+	keyExchangeRetryJitter     = 30 * time.Second
+)
+
 // A 429's Retry-After, in either form RFC 9110 allows, at most
 // PlatformRetryAfterMaxTimeout, and zero when there is none, it doesn't
 // parse, or it has passed.
@@ -63,9 +72,9 @@ func platformRetryAfter(header http.Header, now time.Time) time.Duration {
 
 // The least wait the error of a refused dial asks of the next dial: the
 // longest Retry-After of the 429 refusals among its causes, or for a QUIC
-// close with quicConnectionCapCloseCode from the platform, the minimum and a
-// jitter draw; zero for every other error. A non-nil draw replaces the jitter
-// draw, held to its range, for tests.
+// close with quicConnectionCapCloseCode from the platform and for a refused key
+// exchange, the minimum and a jitter draw; zero for every other error. A non-nil
+// draw replaces the jitter draw, held to its range, for tests.
 func platformDialRefusalWait(err error, draw func(maxJitter time.Duration) time.Duration) time.Duration {
 	if err == nil {
 		return 0
@@ -78,6 +87,9 @@ func platformDialRefusalWait(err error, draw func(maxJitter time.Duration) time.
 	}
 	if quicConnectionCapClosed(err) {
 		wait = max(wait, quicConnectionCapRetryMinTimeout+uniformJitter(quicConnectionCapRetryJitter, draw))
+	}
+	if keyExchangeRefused(err) {
+		wait = max(wait, keyExchangeRetryMinTimeout+uniformJitter(keyExchangeRetryJitter, draw))
 	}
 	return wait
 }
