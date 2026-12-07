@@ -8,10 +8,11 @@ package connect
 // same server without a name, verified against the address, inside the
 // handshake timer, and the connection that answers reports which way it was
 // made. A certificate that does not verify for the name is never retried
-// without it. The servers are local tls servers that act on each ClientHello
-// by its server name (testDohNameServer); the resolvers are walked from the
-// lists connect ships, and only documentation addresses and .example names
-// appear here.
+// without it. Each of these holds as well where the DoH verified-chain cache
+// verifies the chains (net_http_doh_tls.go). The servers are local tls
+// servers that act on each ClientHello by its server name
+// (testDohNameServer); the resolvers are walked from the lists connect ships,
+// and only documentation addresses and .example names appear here.
 
 import (
 	"context"
@@ -59,29 +60,40 @@ func testDohFallbackLookup(t *testing.T, dohUrl string, settings *DohSettings) (
 
 // A server that resets every handshake without a name, as the provider
 // fleets' egress has since 2026-12-02, is reached under the name, once,
-// and the answer's route reports the name.
+// and the answer's route reports the name. The same with the chains verified
+// through the DoH verified-chain cache (net_http_doh_tls.go).
 func TestDohDialReachesByNameAServerThatResetsNamelessHandshakes(t *testing.T) {
-	for _, dohUrl := range testShippedIpAddressedDohUrls(t) {
-		server := newTestDohNameServer(t)
-		server.actOnHellos(func(helloName string) testDohHelloAction {
-			if helloName == "" {
-				return testDohHelloReset
+	for _, cached := range []bool{false, true} {
+		for _, dohUrl := range testShippedIpAddressedDohUrls(t) {
+			server := newTestDohNameServer(t)
+			if cached {
+				server.verifyThroughTheDohChainCache(t)
 			}
-			return testDohHelloServe
-		})
-		addrs, route, counts := testDohFallbackLookup(t, dohUrl, server.dohSettings(dohUrl))
-		if len(addrs) == 0 {
-			t.Errorf("%s: no answer from a server that resets only nameless handshakes (hellos %q)", dohUrl, server.recordedHelloNames())
-			continue
-		}
-		if helloNames := server.recordedHelloNames(); slices.Contains(helloNames, "") || len(helloNames) == 0 || !testIsTlsHostName(helloNames[0]) {
-			t.Errorf("%s: handshake server names %q, want the operator's name alone", dohUrl, helloNames)
-		}
-		if route == nil || !route.Tls || !testIsTlsHostName(route.TlsServerName) {
-			t.Errorf("%s: the answer's route %+v, want the operator's name as its tls server name", dohUrl, route)
-		}
-		if counts.named.Load() == 0 || counts.namelessRetries.Load() != 0 {
-			t.Errorf("%s: named %d, nameless retries %d, want named handshakes and no retry", dohUrl, counts.named.Load(), counts.namelessRetries.Load())
+			server.actOnHellos(func(helloName string) testDohHelloAction {
+				if helloName == "" {
+					return testDohHelloReset
+				}
+				return testDohHelloServe
+			})
+			before := GetDohTlsHandshakeStats()
+			addrs, route, counts := testDohFallbackLookup(t, dohUrl, server.dohSettings(dohUrl))
+			after := GetDohTlsHandshakeStats()
+			if len(addrs) == 0 {
+				t.Errorf("cached %t %s: no answer from a server that resets only nameless handshakes (hellos %q)", cached, dohUrl, server.recordedHelloNames())
+				continue
+			}
+			if helloNames := server.recordedHelloNames(); slices.Contains(helloNames, "") || len(helloNames) == 0 || !testIsTlsHostName(helloNames[0]) {
+				t.Errorf("cached %t %s: handshake server names %q, want the operator's name alone", cached, dohUrl, helloNames)
+			}
+			if route == nil || !route.Tls || !testIsTlsHostName(route.TlsServerName) {
+				t.Errorf("cached %t %s: the answer's route %+v, want the operator's name as its tls server name", cached, dohUrl, route)
+			}
+			if counts.named.Load() == 0 || counts.namelessRetries.Load() != 0 {
+				t.Errorf("cached %t %s: named %d, nameless retries %d, want named handshakes and no retry", cached, dohUrl, counts.named.Load(), counts.namelessRetries.Load())
+			}
+			if cached && after.FullCount == before.FullCount {
+				t.Errorf("cached %t %s: stats moved from %+v to %+v, want handshakes the cache verified", cached, dohUrl, before, after)
+			}
 		}
 	}
 }
@@ -89,32 +101,44 @@ func TestDohDialReachesByNameAServerThatResetsNamelessHandshakes(t *testing.T) {
 // A server whose network ends every named handshake before the server's
 // hello, by a reset, an end of stream or a plaintext block page, as a censor
 // of a DoH name does, is reached by one retry without a name, verified
-// against the address; the answer's route and the counts say so.
+// against the address; the answer's route and the counts say so. The same
+// with the chains verified through the DoH verified-chain cache
+// (net_http_doh_tls.go), which verifies the retry against the address too.
 func TestDohDialRetriesWithoutANameAServerThatEndsNamedHandshakes(t *testing.T) {
-	for _, action := range []testDohHelloAction{testDohHelloReset, testDohHelloEnd, testDohHelloGarbage} {
-		for _, dohUrl := range testShippedIpAddressedDohUrls(t) {
-			server := newTestDohNameServer(t)
-			server.certifyAddrOnly(testDohUrlAddr(dohUrl))
-			server.actOnHellos(func(helloName string) testDohHelloAction {
-				if helloName != "" {
-					return action
+	for _, cached := range []bool{false, true} {
+		for _, action := range []testDohHelloAction{testDohHelloReset, testDohHelloEnd, testDohHelloGarbage} {
+			for _, dohUrl := range testShippedIpAddressedDohUrls(t) {
+				server := newTestDohNameServer(t)
+				if cached {
+					server.verifyThroughTheDohChainCache(t)
 				}
-				return testDohHelloServe
-			})
-			addrs, route, counts := testDohFallbackLookup(t, dohUrl, server.dohSettings(dohUrl))
-			helloNames := server.recordedHelloNames()
-			if len(addrs) == 0 {
-				t.Errorf("action %d %s: no answer by the nameless retry (hellos %q)", action, dohUrl, helloNames)
-				continue
-			}
-			if len(helloNames) != 2 || !testIsTlsHostName(helloNames[0]) || helloNames[1] != "" {
-				t.Errorf("action %d %s: handshake server names %q, want the operator's name, then none", action, dohUrl, helloNames)
-			}
-			if route == nil || !route.Tls || route.TlsServerName != "" {
-				t.Errorf("action %d %s: the answer's route %+v, want no tls server name", action, dohUrl, route)
-			}
-			if counts.named.Load() != 0 || counts.namelessRetries.Load() != 1 || counts.nameless.Load() != 1 {
-				t.Errorf("action %d %s: named %d, nameless retries %d, nameless %d, want 0, 1, 1", action, dohUrl, counts.named.Load(), counts.namelessRetries.Load(), counts.nameless.Load())
+				server.certifyAddrOnly(testDohUrlAddr(dohUrl))
+				server.actOnHellos(func(helloName string) testDohHelloAction {
+					if helloName != "" {
+						return action
+					}
+					return testDohHelloServe
+				})
+				before := GetDohTlsHandshakeStats()
+				addrs, route, counts := testDohFallbackLookup(t, dohUrl, server.dohSettings(dohUrl))
+				after := GetDohTlsHandshakeStats()
+				helloNames := server.recordedHelloNames()
+				if len(addrs) == 0 {
+					t.Errorf("cached %t action %d %s: no answer by the nameless retry (hellos %q)", cached, action, dohUrl, helloNames)
+					continue
+				}
+				if len(helloNames) != 2 || !testIsTlsHostName(helloNames[0]) || helloNames[1] != "" {
+					t.Errorf("cached %t action %d %s: handshake server names %q, want the operator's name, then none", cached, action, dohUrl, helloNames)
+				}
+				if route == nil || !route.Tls || route.TlsServerName != "" {
+					t.Errorf("cached %t action %d %s: the answer's route %+v, want no tls server name", cached, action, dohUrl, route)
+				}
+				if counts.named.Load() != 0 || counts.namelessRetries.Load() != 1 || counts.nameless.Load() != 1 {
+					t.Errorf("cached %t action %d %s: named %d, nameless retries %d, nameless %d, want 0, 1, 1", cached, action, dohUrl, counts.named.Load(), counts.namelessRetries.Load(), counts.nameless.Load())
+				}
+				if cached && after.FullCount == before.FullCount {
+					t.Errorf("cached %t action %d %s: stats moved from %+v to %+v, want a retry the cache verified", cached, action, dohUrl, before, after)
+				}
 			}
 		}
 	}
@@ -122,26 +146,38 @@ func TestDohDialRetriesWithoutANameAServerThatEndsNamedHandshakes(t *testing.T) 
 
 // A certificate that does not verify for the operator's name is never
 // retried without the name, even where the address certificate would verify:
-// the server answered under the name, and its failure is its own.
+// the server answered under the name, and its failure is its own. The same
+// with the chains verified through the DoH verified-chain cache
+// (net_http_doh_tls.go), whose refusal is Go's certificate refusal.
 func TestDohDialNeverRetriesANameCertificateMismatchWithoutAName(t *testing.T) {
-	for _, dohUrl := range testShippedIpAddressedDohUrls(t) {
-		server := newTestDohNameServer(t)
-		server.certifyAddrOnly(testDohUrlAddr(dohUrl))
-		server.actOnHellos(func(helloName string) testDohHelloAction {
-			if helloName != "" {
-				return testDohHelloWrongName
+	for _, cached := range []bool{false, true} {
+		for _, dohUrl := range testShippedIpAddressedDohUrls(t) {
+			server := newTestDohNameServer(t)
+			if cached {
+				server.verifyThroughTheDohChainCache(t)
 			}
-			return testDohHelloServe
-		})
-		addrs, _, counts := testDohFallbackLookup(t, dohUrl, server.dohSettings(dohUrl))
-		if len(addrs) != 0 {
-			t.Errorf("%s: answered %v after a certificate for another name", dohUrl, addrs)
-		}
-		if helloNames := server.recordedHelloNames(); len(helloNames) == 0 || slices.Contains(helloNames, "") {
-			t.Errorf("%s: handshake server names %q, want named handshakes only", dohUrl, helloNames)
-		}
-		if counts.namelessRetries.Load() != 0 {
-			t.Errorf("%s: %d nameless retries after a certificate mismatch, want none", dohUrl, counts.namelessRetries.Load())
+			server.certifyAddrOnly(testDohUrlAddr(dohUrl))
+			server.actOnHellos(func(helloName string) testDohHelloAction {
+				if helloName != "" {
+					return testDohHelloWrongName
+				}
+				return testDohHelloServe
+			})
+			before := GetDohTlsHandshakeStats()
+			addrs, _, counts := testDohFallbackLookup(t, dohUrl, server.dohSettings(dohUrl))
+			after := GetDohTlsHandshakeStats()
+			if len(addrs) != 0 {
+				t.Errorf("cached %t %s: answered %v after a certificate for another name", cached, dohUrl, addrs)
+			}
+			if helloNames := server.recordedHelloNames(); len(helloNames) == 0 || slices.Contains(helloNames, "") {
+				t.Errorf("cached %t %s: handshake server names %q, want named handshakes only", cached, dohUrl, helloNames)
+			}
+			if counts.namelessRetries.Load() != 0 {
+				t.Errorf("cached %t %s: %d nameless retries after a certificate mismatch, want none", cached, dohUrl, counts.namelessRetries.Load())
+			}
+			if cached && after.RefusedCount == before.RefusedCount {
+				t.Errorf("cached %t %s: stats moved from %+v to %+v, want refusals the cache made", cached, dohUrl, before, after)
+			}
 		}
 	}
 }

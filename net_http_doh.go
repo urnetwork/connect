@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -63,9 +64,6 @@ const (
 	// dnsLookupReserveByteCount is the dns memory target reservation for one plain-dns LookupIP
 	// (small udp/tcp exchanges via net.Resolver, no doh response body)
 	dnsLookupReserveByteCount = 4 * 1024
-	// dohTlsSessionCacheCapacity bounds a DoH client's TLS session ticket cache; a ticket or
-	// two per configured server is plenty (see httpClientWithDialer).
-	dohTlsSessionCacheCapacity = 16
 	// dohSeedMaxScore clamps a persisted per-server score on seed (see serverStats.seed): high
 	// enough to make the last session's fastest server the clear first pick, low enough that a
 	// few live successes on another server can overturn a stale ordering.
@@ -138,6 +136,8 @@ func DefaultDohSettings() *DohSettings {
 		// idle, at a ping every 30s
 		Http2ReadIdleTimeout: 30 * time.Second,
 		Http2PingTimeout:     15 * time.Second,
+		// a ticket or two per configured server
+		TlsSessionCacheCapacity: 16,
 		// the dns flag day size: a response that fits one UDP/53 answer
 		// (maxForwardedDnsResponse), about three address entries in memory
 		CacheMaxResponseBytes: 1232,
@@ -369,6 +369,11 @@ type DohSettings struct {
 	// uses the HTTP/2 package's default.
 	Http2ReadIdleTimeout time.Duration
 	Http2PingTimeout     time.Duration
+	// The TLS session tickets each DoH client (one per dial path) keeps, at
+	// most, so a re-dial resumes instead of paying a full handshake. 16: a
+	// ticket or two per configured server is plenty. Less than one is the tls
+	// package's default capacity, 64 (`tls.NewLRUClientSessionCache`).
+	TlsSessionCacheCapacity int
 	// RemoteIpv6Unroutable, when set and true, reports that the remote path
 	// cannot carry ipv6 now: the remote DoH and plain dns servers of ipv6 are
 	// left out of every query until it reports false again. The UpgradeMux
@@ -557,12 +562,16 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 
 // httpClientWithDialer builds a DoH HTTP client over the given dialer. Remote DoH
 // uses the tun dialer (settings.DialContext); local DoH uses the host dialer.
-// sessionCache holds TLS session tickets so a re-dial resumes instead of paying a
-// full handshake; the owner passes a distinct cache per dial path (see NewDohCache).
+// The client keeps TLS session tickets of its own (DohSettings.TlsSessionCacheCapacity)
+// so a re-dial resumes instead of paying a full handshake: each call makes a
+// distinct cache, one per dial path (see NewDohCache).
 // Every https dial makes its own tls handshake, under the name the server's
 // operator serves DoH under (DohTlsServerName): net/http would hand an ip
-// addressed server no name at all, and verify it against the address.
-func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, sessionCache tls.ClientSessionCache, tlsNameCounts *dohTlsNameCounts) *http.Client {
+// addressed server no name at all, and verify it against the address. Where
+// the DoH verified-chain cache serves the client's tls configuration, each
+// handshake verifies the server's chain through it, for the name that
+// handshake carries (net_http_doh_tls.go).
+func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, tlsNameCounts *dohTlsNameCounts) *http.Client {
 	tr := &http.Transport{
 		// plain http urls only: every https dial is DialTLSContext's, below
 		DialContext: dialContext,
@@ -586,8 +595,14 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	} else {
 		tlsConfig = &tls.Config{}
 	}
+	var chainVerifier *dohTlsChainVerifier
 	if tlsConfig.ClientSessionCache == nil {
-		tlsConfig.ClientSessionCache = sessionCache
+		chainVerifier = newDohTlsChainVerifier(processDohTlsVerifiedChainCache, tlsConfig, settings.TlsSessionCacheCapacity, runtime.GOOS)
+		if chainVerifier != nil {
+			tlsConfig.ClientSessionCache = chainVerifier.sessions
+		} else {
+			tlsConfig.ClientSessionCache = tls.NewLRUClientSessionCache(settings.TlsSessionCacheCapacity)
+		}
 	}
 	tr.TLSClientConfig = tlsConfig
 	// most doh providers discontinued http1.1 late 2025, and some (Quad9, DNS4EU)
@@ -618,6 +633,11 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// before the server's hello, with no certificate seen, the same address is
 	// dialed once more without a name, its certificate verified against the
 	// address, inside what is left of TlsTimeout (net_http_doh_tls_name.go).
+	//
+	// Where the DoH verified-chain cache serves the client, each of these
+	// handshakes, named or not, verifies the server's chain through the cache
+	// for the server name that handshake carries, as Go's tls would verify it
+	// (net_http_doh_tls.go).
 	log := loggerOrDefault(settings.Log)
 	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(address)
@@ -635,6 +655,9 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 		handshake := func(attemptCtx context.Context, conn net.Conn, serverName string) (*tls.Conn, bool, error) {
 			config := tr.TLSClientConfig.Clone()
 			config.ServerName = serverName
+			if chainVerifier != nil {
+				chainVerifier.configureDial(config)
+			}
 			watch := &dohServerHelloWatch{Conn: conn}
 			tlsConn := tls.Client(watch, config)
 			if err := tlsConn.HandshakeContext(attemptCtx); err != nil {
@@ -1154,8 +1177,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// one count of the named handshakes and their nameless retries for both
 	// paths (net_http_doh_tls_name.go)
 	tlsNameCounts := &dohTlsNameCounts{}
-	httpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, onRemotePinned, wrapDohDial(settings.Log, dohRemoteDialPath(settings), remoteDialContext))), tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity), tlsNameCounts)
-	localHttpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, nil, wrapDohDial(settings.Log, dohPathHost, netDialer.DialContext))), tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity), tlsNameCounts)
+	httpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, onRemotePinned, wrapDohDial(settings.Log, dohRemoteDialPath(settings), remoteDialContext))), tlsNameCounts)
+	localHttpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, nil, wrapDohDial(settings.Log, dohPathHost, netDialer.DialContext))), tlsNameCounts)
 	// one in-flight-request semaphore and one stats table shared across the remote + local clients,
 	// so the cap bounds the cache's total concurrent DoH requests
 	httpConcurrency := maxConcurrentHttpRequests(settings)
@@ -2304,7 +2327,6 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 			nil,
 			wrapDohDial(settings.Log, dohRemoteDialPath(settings), settings.DialContext),
 		)),
-		tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity),
 		&dohTlsNameCounts{},
 	)
 	leadDohUrls := dohLeadUrls(settings)
@@ -2346,7 +2368,6 @@ func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *D
 			nil,
 			wrapDohDial(settings.Log, dohRemoteDialPath(settings), settings.DialContext),
 		)),
-		tls.NewLRUClientSessionCache(dohTlsSessionCacheCapacity),
 		&dohTlsNameCounts{},
 	)
 	result := dohQueryWithClient(

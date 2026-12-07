@@ -16,6 +16,8 @@ Already migrated (2026-08-08, with the fail-closed encryption work):
 `contractWaitLogThreshold` → `SendBufferSettings.ContractWaitLogThreshold`;
 the new Required-gate poll interval was introduced directly as
 `EncryptionSettings.RequiredCipherPollInterval` (never shipped as a const).
+And (2026-12-07, with the DoH verified-chain cache):
+`dohTlsSessionCacheCapacity` → `DohSettings.TlsSessionCacheCapacity`.
 
 ---
 
@@ -95,7 +97,7 @@ constructor like most settings do, so the default lives in exactly one place.
 | `webSocketWriteBatchMaxByteCount` | net_websocket_batch.go | platform-transport settings |
 | `clientTlsSessionCacheCapacity`, `tlsClientSessionCacheCapacity` | net_tls.go | connect/net settings (also: two near-duplicate names — unify) |
 | `reconnectFastPathLimit`, `reconnectFastPathMaxDelay` | net_http.go | client-strategy settings |
-| `dohServerWeightFloor`, `maxDohResponseBytes`, `dohStaleServeBound`, `dohQueryReserveByteCount`, `dnsLookupReserveByteCount`, `dohTlsSessionCacheCapacity`, `dohSeedMaxScore`, `dohWarmDomain` | net_http_doh.go | DoH settings |
+| `dohServerWeightFloor`, `maxDohResponseBytes`, `dohStaleServeBound`, `dohQueryReserveByteCount`, `dnsLookupReserveByteCount`, `dohSeedMaxScore`, `dohWarmDomain` | net_http_doh.go | DoH settings |
 | `firstLoadMaxFlows`, `firstLoadMaxDnsQueries`, `firstLoadWindow`, `firstLoadFlowExpiration`, `firstLoadLogQueueSize` | net_first_load.go | first-load observability settings |
 | `providerUdpIdleTimeout`, `providerUdpFlowByteCount`, `providerTcpFlowByteCount`, `providerIcmpFlowByteCount`, `providerIcmpTargetDivisor`, `providerMin*Limit` | ip.go | egress/provider settings |
 | `providerP2pPriorityRefreshInterval`, `lruEvictionSampleSize` | ip.go | egress/provider settings |
