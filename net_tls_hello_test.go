@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -599,6 +600,75 @@ func testTlsConnectionState(t *testing.T, conn net.Conn) tls.ConnectionState {
 	return stater.ConnectionState()
 }
 
+// With a configuration of a tls 1.3 floor, such as an embedder's own, every
+// dialer refuses a server that speaks tls 1.2 at most, for the api and the
+// websocket alike, with a protocol version error and no request reaching the
+// server, while each hello stays Chrome's: it still lists tls 1.2
+// (assertTestChromeClientHello). Before the change such a configuration fell
+// back to Go's hello. The default configuration keeps Go's floor, tls 1.2,
+// and the platform's own names are held to tls 1.3 by the key exchange policy
+// (TestDialersHoldThePolicysHostsToTls13).
+func TestChromeClientHelloCarriesATls13Floor(t *testing.T) {
+	requestCount := atomic.Int64{}
+	handler := testTlsHelloHandler()
+	server := newTestTlsHelloServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
+		handler.ServeHTTP(w, r)
+	}), func(config *tls.Config) {
+		config.MaxVersion = tls.VersionTLS12
+	})
+	settings := server.clientStrategySettings(t)
+	if settings.TlsConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("the default configuration's oldest version is %04x, want tls 1.2", settings.TlsConfig.MinVersion)
+	}
+	settings.TlsConfig.MinVersion = tls.VersionTLS13
+	dialCount := 0
+	for _, testDialer := range testTlsHelloDialers {
+		dialer := testDialer.clientDialer(settings)
+		client := dialer.HttpClient()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+server.authority()+"/", nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		response, err := client.Do(request)
+		if err == nil {
+			response.Body.Close()
+			cancel()
+			t.Fatalf("%s: the api request completed over %04x", testDialer.description, response.TLS.Version)
+		}
+		if !strings.Contains(err.Error(), "protocol version") {
+			t.Errorf("%s: the api request failed with %v, want a protocol version refusal", testDialer.description, err)
+		}
+		client.CloseIdleConnections()
+		connection, response, err := dialer.WsDialer(dialer.settings).DialContext(ctx, "wss://"+server.authority()+"/ws", nil)
+		cancel()
+		if response != nil && response.Body != nil {
+			response.Body.Close()
+		}
+		if err == nil {
+			connection.Close()
+			t.Fatalf("%s: the websocket completed", testDialer.description)
+		}
+		dialCount += 2
+	}
+	if count := requestCount.Load(); count != 0 {
+		t.Fatalf("%d requests reached the server", count)
+	}
+	hellos := server.capturedHellos()
+	if len(hellos) < dialCount {
+		t.Fatalf("captured %d hellos, want at least %d", len(hellos), dialCount)
+	}
+	for _, captured := range hellos {
+		hello := parseTestClientHello(t, captured.message)
+		if !slices.Contains(hello.supportedVersions, tls.VersionTLS12) || !slices.Contains(hello.supportedVersions, tls.VersionTLS13) {
+			t.Fatalf("a hello lists versions %04x, want Chrome's tls 1.3 and 1.2", hello.supportedVersions)
+		}
+	}
+	assertTestDefaultClientHello(t, parseTestClientHello(t, hellos[0].message), clientHttpNextProtos)
+}
+
 // The hello is the newest Chrome profile of the vendored uTLS. An upgrade that
 // moves Auto past it fails here, so the profile, and these tests' picture of
 // it, moves only deliberately.
@@ -975,9 +1045,12 @@ func TestChromeClientHelloAppliesOnlyWhereItCarriesTheConfig(t *testing.T) {
 		{description: "groups", fingerprint: "", config: withConfig(webSocketConfig, func(config *tls.Config) {
 			config.CurvePreferences = []tls.CurveID{tls.X25519}
 		}), readsTlsConnectionState: true, want: false},
+		{description: "tls 1.2 minimum", fingerprint: "", config: withConfig(webSocketConfig, func(config *tls.Config) {
+			config.MinVersion = tls.VersionTLS12
+		}), readsTlsConnectionState: true, want: true},
 		{description: "tls 1.3 minimum", fingerprint: "", config: withConfig(webSocketConfig, func(config *tls.Config) {
 			config.MinVersion = tls.VersionTLS13
-		}), readsTlsConnectionState: true, want: false},
+		}), readsTlsConnectionState: true, want: true},
 		{description: "tls 1.2 maximum", fingerprint: "", config: withConfig(webSocketConfig, func(config *tls.Config) {
 			config.MaxVersion = tls.VersionTLS12
 		}), readsTlsConnectionState: true, want: false},

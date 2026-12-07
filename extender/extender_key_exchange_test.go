@@ -23,11 +23,17 @@ import (
 // groups, and returns what the server was asked.
 func dialExtenderKeyExchange(t *testing.T, groups []tls.CurveID, policyHost string) (conn net.Conn, policy *connect.KeyExchangePolicy, requestCount *atomic.Int64, err error) {
 	t.Helper()
+	return dialExtenderKeyExchangeTo(t, &tls.Config{CurvePreferences: groups}, policyHost)
+}
+
+// As dialExtenderKeyExchange, to an https server of destinationTlsConfig.
+func dialExtenderKeyExchangeTo(t *testing.T, destinationTlsConfig *tls.Config, policyHost string) (conn net.Conn, policy *connect.KeyExchangePolicy, requestCount *atomic.Int64, err error) {
+	t.Helper()
 	requestCount = &atomic.Int64{}
 	destination := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount.Add(1)
 	}))
-	destination.TLS = &tls.Config{CurvePreferences: groups}
+	destination.TLS = destinationTlsConfig
 	destination.StartTLS()
 	t.Cleanup(destination.Close)
 
@@ -117,6 +123,26 @@ func TestExtenderInnerTlsRefusesAPlainKeyExchange(t *testing.T) {
 	}
 
 	conn, _, _, err = dialExtenderKeyExchange(t, []tls.CurveID{tls.X25519}, "other.example")
+	if err != nil {
+		t.Fatalf("not held: %v", err)
+	}
+	conn.Close()
+}
+
+// A platform of TLS 1.2 behind an extender is refused for its version, counted
+// as such, before a request reaches it; one that is not held is dialed. Before
+// the change the extender's inner tls judged it by its group alone.
+func TestExtenderInnerTlsHoldsThePolicysHostsToTls13(t *testing.T) {
+	conn, policy, requestCount, err := dialExtenderKeyExchangeTo(t, &tls.Config{MaxVersion: tls.VersionTLS12}, "example.com")
+	var keyExchangeErr *connect.KeyExchangeError
+	if !errors.As(err, &keyExchangeErr) || keyExchangeErr.Version != tls.VersionTLS12 || conn != nil {
+		t.Fatalf("held: dialed %t, err = %v, want the TLS 1.2 refusal", conn != nil, err)
+	}
+	if stats := policy.Stats(); stats.OldVersionRefusedCount != 1 || stats.PlainRefusedCount != 0 || requestCount.Load() != 0 {
+		t.Errorf("held: stats %+v, %d requests", stats, requestCount.Load())
+	}
+
+	conn, _, _, err = dialExtenderKeyExchangeTo(t, &tls.Config{MaxVersion: tls.VersionTLS12}, "other.example")
 	if err != nil {
 		t.Fatalf("not held: %v", err)
 	}

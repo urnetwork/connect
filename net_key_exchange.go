@@ -28,6 +28,13 @@ package connect
 // their others. It is no timeout, so it says nothing about an address family,
 // about ech or about the network.
 //
+// The policy holds its hosts to TLS 1.3 as well: a connection to one of them
+// that settled on an older version is closed the same way, fallback or not.
+// TLS 1.2 has no hybrid key exchange, and every server of the platform speaks
+// TLS 1.3, its fronts and the nginx way back alike. Every other host keeps
+// Go's floor, TLS 1.2 (DefaultTlsConfig): a host of another operator or
+// company may not speak TLS 1.3.
+//
 // The policy never locks a client out. Once its hosts have answered with nothing
 // but plain key exchanges for PlainFallbackTimeout, it allows them, and counts
 // each, until any dial is hybrid again. An observer cannot bring that about: the
@@ -104,16 +111,23 @@ func keyExchangeRefusedResponse(statusCode int, header http.Header) bool {
 		header.Get(HeaderCloseCode) == strconv.Itoa(KeyExchangeCloseCode)
 }
 
-// KeyExchangeError is a dial refused for its key exchange. It is
+// KeyExchangeError is a dial refused for its key exchange, or for a tls version
+// older than 1.3, which has no post-quantum key exchange. It is
 // ErrKeyExchangeNotPostQuantum.
 type KeyExchangeError struct {
 	ServerName string
 	// the group the server chose; 0 when the handshake had none
 	Group tls.CurveID
+	// the version the server chose, when the dial was refused for it; 0 when
+	// it was refused for its group
+	Version uint16
 }
 
 // See error.
 func (self *KeyExchangeError) Error() string {
+	if self.Version != 0 {
+		return fmt.Sprintf("%s: %s (%s, %s)", ErrKeyExchangeNotPostQuantum, self.ServerName, tls.VersionName(self.Version), KeyExchangeName(self.Group))
+	}
 	return fmt.Sprintf("%s: %s (%s)", ErrKeyExchangeNotPostQuantum, self.ServerName, KeyExchangeName(self.Group))
 }
 
@@ -156,6 +170,8 @@ type KeyExchangeStats struct {
 	HybridCount uint64
 	// connections closed for a plain key exchange
 	PlainRefusedCount uint64
+	// connections closed for a tls version older than 1.3, fallback or not
+	OldVersionRefusedCount uint64
 	// plain key exchanges let through after PlainFallbackTimeout
 	PlainAllowedCount uint64
 	// dials the platform refused for their key exchange
@@ -261,17 +277,35 @@ type tlsStateConn interface {
 	ConnectionState() tls.ConnectionState
 }
 
-// checkConn judges a dialed connection to host, closing a refused one. A
-// connection whose tls state is not to be had is refused too.
+// checkState judges a completed tls handshake with host by its version, then
+// by its group (Check). A version older than TLS 1.3 is refused whatever the
+// fallback: every server of the platform speaks TLS 1.3, so only a server
+// that is not the platform's answers with one. A state without a version, of
+// a connection whose state is not to be had, is judged by its group alone.
+func (self *KeyExchangePolicy) checkState(host string, state tls.ConnectionState) error {
+	if !self.Applies(host) {
+		return nil
+	}
+	if state.Version != 0 && state.Version < tls.VersionTLS13 {
+		self.stateLock.Lock()
+		self.stats.OldVersionRefusedCount += 1
+		self.stateLock.Unlock()
+		return &KeyExchangeError{ServerName: host, Group: state.CurveID, Version: state.Version}
+	}
+	return self.Check(host, state.CurveID)
+}
+
+// checkConn judges a dialed connection to host (checkState), closing a refused
+// one. A connection whose tls state is not to be had is refused too.
 func (self *KeyExchangePolicy) checkConn(host string, conn net.Conn) (net.Conn, error) {
 	if !self.Applies(host) {
 		return conn, nil
 	}
-	group := tls.CurveID(0)
+	state := tls.ConnectionState{}
 	if stateConn, ok := conn.(tlsStateConn); ok {
-		group = stateConn.ConnectionState().CurveID
+		state = stateConn.ConnectionState()
 	}
-	if err := self.Check(host, group); err != nil {
+	if err := self.checkState(host, state); err != nil {
 		conn.Close()
 		return nil, err
 	}
