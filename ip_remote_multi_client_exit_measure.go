@@ -12,7 +12,9 @@ package connect
 // The pass never judges an exit: a lost ping is counted, not convicted, and
 // nothing about the window changes. Exits are measured a few at a time
 // (ExitMeasureSettings.Concurrency), each with its pings in sequence, so a
-// pass adds at most that many small messages in flight.
+// pass adds at most that many small messages in flight. An observer hears each
+// exit as its pings start and as its measurement completes
+// (MeasureExitsObserved), for a view that shows the pass as it goes.
 
 import (
 	"context"
@@ -61,13 +63,36 @@ type ExitMeasurement struct {
 	GoodputBytesPerSecond float64
 }
 
+// What a measurement of the exits reports as it goes. Each function is
+// called on the measuring goroutine of the exit, with no lock held, and may be
+// nil.
+type ExitMeasureObserver struct {
+	// the exit's pings start
+	Started func(providerClientId Id)
+	// the exit's measurement completed, as MeasureExits returns it
+	Measured func(measurement *ExitMeasurement)
+}
+
 // Measures every exit in the windows once (see the file comment) and returns
 // one measurement per exit, ordered by provider client id. Blocks until every
 // exit's pings are answered, lost or ctx is done; an exit ctx interrupts
 // reports the round trips it completed.
 func (self *RemoteUserNatMultiClient) MeasureExits(ctx context.Context, settings *ExitMeasureSettings) []*ExitMeasurement {
+	return self.MeasureExitsObserved(ctx, settings, nil)
+}
+
+// MeasureExits with an observer of each exit's start and measurement. A nil
+// observer observes nothing.
+func (self *RemoteUserNatMultiClient) MeasureExitsObserved(
+	ctx context.Context,
+	settings *ExitMeasureSettings,
+	observer *ExitMeasureObserver,
+) []*ExitMeasurement {
 	if self == nil {
 		return nil
+	}
+	if observer == nil {
+		observer = &ExitMeasureObserver{}
 	}
 	if settings == nil {
 		settings = DefaultExitMeasureSettings()
@@ -96,10 +121,19 @@ func (self *RemoteUserNatMultiClient) MeasureExits(ctx context.Context, settings
 			case sem <- struct{}{}:
 			case <-ctx.Done():
 				measurements[i] = self.exitMeasurement(client, nil, settings.SampleCount)
+				if observer.Measured != nil {
+					observer.Measured(measurements[i])
+				}
 				return
 			}
 			defer func() { <-sem }()
+			if observer.Started != nil {
+				observer.Started(client.providerClientId())
+			}
 			measurements[i] = self.exitMeasurement(client, self.measureExitRoundTrips(ctx, client, settings), settings.SampleCount)
+			if observer.Measured != nil {
+				observer.Measured(measurements[i])
+			}
 		})
 	}
 	wait.Wait()
