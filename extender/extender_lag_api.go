@@ -348,7 +348,9 @@ func newExtenderLagApi(
 	self.settings.NetworkHosts = slices.Clone(self.settings.NetworkHosts)
 	self.budget = newLagApiBudget(self.settings.DailyBudgetBytes)
 	self.tlsConfig = &tls.Config{
-		MinVersion: tls.VersionTLS12,
+		// every browser lag.dev serves speaks TLS 1.3, and TLS 1.2 can only
+		// settle on a plain key exchange
+		MinVersion: tls.VersionTLS13,
 		// http/1.1 alone, so a browser opens a connection per stream rather
 		// than multiplexing one (M1)
 		NextProtos:     []string{"http/1.1"},
