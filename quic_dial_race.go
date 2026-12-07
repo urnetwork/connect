@@ -76,18 +76,20 @@ type quicDialRaceSchedule struct {
 }
 
 // The QUIC hold a race checks its candidates against, whether their packets
-// travel as dns, and the dial's refusals, nil for none.
+// travel as dns, the dial's refusals, nil for none, and who asks, the zero
+// asker for the api's alt dialers.
 type quicRaceHold struct {
 	hold     *quicUnansweredHold
 	dns      bool
 	refusals *quicDialRefusals
+	asker    quicHoldAsker
 }
 
 // Whether the schedule's QUIC hold refuses the candidate now. It takes no
 // probe.
 func (self quicDialRaceSchedule) quicRefuses(udpAddr *net.UDPAddr) bool {
 	return self.quicHold != nil &&
-		self.quicHold.hold.refuses(newQuicPath(udpAddr, self.quicHold.dns), self.quicHold.refusals)
+		self.quicHold.hold.refuses(newQuicPath(udpAddr, self.quicHold.dns), self.quicHold.asker, self.quicHold.refusals)
 }
 
 // The cause a race cancels a stalled attempt with, which its dial returns: a

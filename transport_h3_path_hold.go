@@ -123,6 +123,11 @@ type h3PathHold struct {
 	// network change, a healthy connection, a carrier that ends. A transport
 	// that waits out a hold reads it. Changed under stateLock, with that state.
 	holdChange *MonitorValue[uint64]
+	// changes whenever a carrier comes up or ends, and on nothing else: what a
+	// wait on the QUIC hold (quic_unanswered_hold.go) reads, which a network
+	// change wakes through its transport's kick instead. Changed under
+	// stateLock, with that state.
+	carriersChange *MonitorValue[uint64]
 
 	stateLock sync.Mutex
 	// counts network changes: a connection counts only on the network it was
@@ -140,6 +145,7 @@ func newH3PathHold(settings H3PathHoldSettings) *h3PathHold {
 	return &h3PathHold{
 		settings:        settings,
 		holdChange:      NewMonitorValue[uint64](0),
+		carriersChange:  NewMonitorValue[uint64](0),
 		keyStates:       map[h3PathHoldKey]*h3PathHoldState{},
 		liveCarriers:    map[uint64]h3PathCarrier{},
 		carriedEndTimes: map[h3PathHoldKey]time.Time{},
@@ -160,6 +166,10 @@ func (self *h3PathHold) notifyChangedWithLock() {
 	self.holdChange.Update(func(change uint64) uint64 { return change + 1 })
 }
 
+func (self *h3PathHold) notifyCarriersChangedWithLock() {
+	self.carriersChange.Update(func(change uint64) uint64 { return change + 1 })
+}
+
 // Forgets what the old network showed.
 func (self *h3PathHold) networkChanged() {
 	if self == nil {
@@ -175,7 +185,9 @@ func (self *h3PathHold) networkChanged() {
 }
 
 // A connection of the key is up from now, dialed on the network of generation.
-// Returns the token to end it with, 0 for one that counts for nothing.
+// Returns the token to end it with, 0 for one that counts for nothing. It
+// carries once it has been up for CarrierProvenTimeout, so a wait on the QUIC
+// hold learns of it now and times its proof (carrierState).
 func (self *h3PathHold) noteCarrierUp(key h3PathHoldKey, generation uint64, now time.Time) uint64 {
 	if self == nil {
 		return 0
@@ -187,6 +199,7 @@ func (self *h3PathHold) noteCarrierUp(key h3PathHoldKey, generation uint64, now 
 	}
 	self.nextCarrierToken += 1
 	self.liveCarriers[self.nextCarrierToken] = h3PathCarrier{key: key, upTime: now}
+	self.notifyCarriersChangedWithLock()
 	return self.nextCarrierToken
 }
 
@@ -210,21 +223,41 @@ func (self *h3PathHold) noteCarrierDown(token uint64, peerHeard bool, now time.T
 		}
 	}
 	self.notifyChangedWithLock()
+	self.notifyCarriersChangedWithLock()
 }
 
 // Whether a mode other than the key's carries on its ip family at now, and
 // when that ends unless a carrier comes up, zero for not by time alone.
 func (self *h3PathHold) otherCarrierWithLock(key h3PathHoldKey, now time.Time) (carrying bool, carryingEndTime time.Time) {
+	carrying, carryingEndTime, _ = self.carryingWithLock(func(carrierKey h3PathHoldKey) bool {
+		return carrierKey.ipFamily == key.ipFamily && carrierKey.mode != key.mode
+	}, now)
+	return carrying, carryingEndTime
+}
+
+// Whether a connection whose key `counts` carries at now: one up for
+// CarrierProvenTimeout, or one that ended with its peer still heard within
+// CarrierRecentTimeout. Also returns when the carrying ends unless a carrier
+// comes up, zero for not by time alone, and while none carries, when the
+// first of them that is up but younger proves itself, zero for none.
+func (self *h3PathHold) carryingWithLock(
+	counts func(carrierKey h3PathHoldKey) bool,
+	now time.Time,
+) (carrying bool, carryingEndTime time.Time, provenTime time.Time) {
 	for _, carrier := range self.liveCarriers {
-		if carrier.key.ipFamily != key.ipFamily || carrier.key.mode == key.mode {
+		if !counts(carrier.key) {
 			continue
 		}
-		if self.settings.CarrierProvenTimeout <= now.Sub(carrier.upTime) {
-			return true, time.Time{}
+		carrierProvenTime := carrier.upTime.Add(self.settings.CarrierProvenTimeout)
+		if !now.Before(carrierProvenTime) {
+			return true, time.Time{}, time.Time{}
+		}
+		if provenTime.IsZero() || carrierProvenTime.Before(provenTime) {
+			provenTime = carrierProvenTime
 		}
 	}
 	for carrierKey, endTime := range self.carriedEndTimes {
-		if carrierKey.ipFamily != key.ipFamily || carrierKey.mode == key.mode {
+		if !counts(carrierKey) {
 			continue
 		}
 		if recentEndTime := endTime.Add(self.settings.CarrierRecentTimeout); now.Before(recentEndTime) {
@@ -234,7 +267,35 @@ func (self *h3PathHold) otherCarrierWithLock(key h3PathHoldKey, now time.Time) (
 			}
 		}
 	}
-	return carrying, carryingEndTime
+	if carrying {
+		return true, carryingEndTime, time.Time{}
+	}
+	return false, time.Time{}, provenTime
+}
+
+// Whether another carrier carries at now for the QUIC hold
+// (quic_unanswered_hold.go), by the rule of a held mode: for a key, another
+// mode on the key's ip family (otherCarrierWithLock); for nil, which the api's
+// alt dialers ask with, any carrier of any mode and family. Also returns when
+// that may change by time alone, zero for not by time: when the carrying ends
+// unless a carrier comes up, or while none carries, when a carrier that is up
+// proves itself. And a channel that closes when a carrier comes up or ends. A
+// network change, which forgets every carrier, closes none: the wait it ends
+// is woken by its transport's kick, which follows the strategy's change.
+func (self *h3PathHold) carrierState(key *h3PathHoldKey, now time.Time) (carrying bool, changeTime time.Time, changed chan struct{}) {
+	if self == nil {
+		return false, time.Time{}, nil
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	_, changed = self.carriersChange.Get()
+	carrying, carryingEndTime, provenTime := self.carryingWithLock(func(carrierKey h3PathHoldKey) bool {
+		return key == nil || (carrierKey.ipFamily == key.ipFamily && carrierKey.mode != key.mode)
+	}, now)
+	if carrying {
+		return true, carryingEndTime, changed
+	}
+	return false, provenTime, changed
 }
 
 // Until when the key's mode is held, zero when it may dial at now: it is held

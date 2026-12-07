@@ -22,11 +22,24 @@ package connect
 //
 // After `ClientStrategySettings.QuicUnansweredHandshakeCount` unanswered
 // handshakes of a path in a row, with none answered between them, the path is
-// held: no carrier starts on it, until one probe is let through after
-// `QuicUnansweredProbeTimeout`. An unanswered probe doubles the wait, up to
-// `QuicUnansweredProbeMaxTimeout`. An answer, from a probe or from any attempt
-// that started before the hold, ends the hold, and a network change forgets
-// every path.
+// held: while another carrier carries, no carrier starts on it, until one probe
+// is let through after `QuicUnansweredProbeTimeout`. An unanswered probe
+// doubles the wait, up to `QuicUnansweredProbeMaxTimeout`. An answer, from a
+// probe or from any attempt that started before the hold, ends the hold, and a
+// network change forgets every path.
+//
+// A held path is refused only while another carrier carries, by the rule of the
+// h3 path hold (transport_h3_path_hold.go), from the carriers the strategy's
+// transports report there: for a platform transport's mode, a connection of
+// another mode on the transport's pinned family that has been up for
+// CarrierProvenTimeout, or that ended with its peer still heard within
+// CarrierRecentTimeout; for the api's alt dialers, a connection of any mode.
+// While nothing else carries, carriers start on a held path as they did before
+// the hold, so on a network where QUIC, plain or as dns, is all that gives any
+// service, the hold takes none of it away. The hold itself is still counted,
+// so it applies once another carrier carries, and the end of what carries
+// wakes every wait on the hold at once. A transport set to one mode, which the
+// network cannot hold (h3PathHoldApplies), is never refused.
 //
 // The hold is a client strategy's, shared by every carrier dialed with it: the
 // window transports and the provider's standby share the device's strategy,
@@ -41,7 +54,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -119,6 +131,18 @@ type quicPathState struct {
 	probing bool
 }
 
+// Who asks the hold about a path, which decides the carriers that let the hold
+// refuse it (h3PathHold.carrierState). The zero value is the api's alt
+// dialers', for which a carrier of any mode counts.
+type quicHoldAsker struct {
+	// a platform transport's mode and pinned family, for which a carrier of
+	// another mode on that family counts; nil for the alt dialers
+	key *h3PathHoldKey
+	// never refused: a transport set to one mode, which the network cannot
+	// hold (h3PathHoldApplies)
+	exempt bool
+}
+
 // The paths of one client strategy and what their handshakes showed on the
 // current network (see the file header).
 type quicUnansweredHold struct {
@@ -128,6 +152,10 @@ type quicUnansweredHold struct {
 	log      Logger
 	// time.Now outside tests
 	now func() time.Time
+	// the carriers the strategy's transports report (its h3 path hold): a held
+	// path is refused only while another of them carries. Nil carries nothing,
+	// so nothing is refused.
+	carriers *h3PathHold
 
 	stateLock sync.Mutex
 	// advances on every network change, so an attempt that started on an
@@ -143,12 +171,14 @@ type quicUnansweredHold struct {
 	changeGeneration uint64
 }
 
-// A hold with no path held, which reads its strategy's settings.
-func newQuicUnansweredHold(settings *ClientStrategySettings, log Logger) *quicUnansweredHold {
+// A hold with no path held, which reads its strategy's settings and refuses a
+// held path only while another of `carriers` carries.
+func newQuicUnansweredHold(settings *ClientStrategySettings, log Logger, carriers *h3PathHold) *quicUnansweredHold {
 	return &quicUnansweredHold{
 		settings: settings,
 		log:      log,
 		now:      time.Now,
+		carriers: carriers,
 		paths:    map[quicPath]*quicPathState{},
 		monitor:  NewMonitor(),
 	}
@@ -158,6 +188,59 @@ func newQuicUnansweredHold(settings *ClientStrategySettings, log Logger) *quicUn
 func (self *quicUnansweredHold) notifyChangedWithLock() {
 	self.changeGeneration += 1
 	self.monitor.NotifyAll()
+}
+
+// Whether another carrier carries for the asker at now, so that a held path
+// may be refused to it; when that may change by time alone, zero for not by
+// time; and a channel that closes when it changes otherwise, nil for never.
+// Called without the hold's lock: the carriers are their own state.
+func (self *quicUnansweredHold) carrying(asker quicHoldAsker, now time.Time) (carrying bool, changeTime time.Time, changed chan struct{}) {
+	if asker.exempt || self.carriers == nil {
+		return false, time.Time{}, nil
+	}
+	return self.carriers.carrierState(asker.key, now)
+}
+
+// What a wait on the hold waits for, read with the hold's state.
+type quicHoldWaitState struct {
+	// until the soonest of the paths lets a probe through, zero when a probe
+	// that is out has to report first
+	untilProbe time.Duration
+	// until whether another carrier carries may change by time alone, zero
+	// for not by time
+	untilCarriers time.Duration
+	// close on the hold's next change, and on the carriers' next change; nil
+	// for none
+	changed         chan struct{}
+	carriersChanged chan struct{}
+}
+
+// The wait for either of two waits, `self` read before `later`: the sooner of
+// each timer, and the channels of the earlier read, which close on any change
+// after it.
+func (self quicHoldWaitState) join(later quicHoldWaitState) quicHoldWaitState {
+	sooner := func(a time.Duration, b time.Duration) time.Duration {
+		if a <= 0 {
+			return b
+		}
+		if b <= 0 {
+			return a
+		}
+		return min(a, b)
+	}
+	joined := quicHoldWaitState{
+		untilProbe:      sooner(self.untilProbe, later.untilProbe),
+		untilCarriers:   sooner(self.untilCarriers, later.untilCarriers),
+		changed:         self.changed,
+		carriersChanged: self.carriersChanged,
+	}
+	if joined.changed == nil {
+		joined.changed = later.changed
+	}
+	if joined.carriersChanged == nil {
+		joined.carriersChanged = later.carriersChanged
+	}
+	return joined
 }
 
 // One attempt the hold admitted, which reports its outcome once.
@@ -208,18 +291,21 @@ func quicDialRefusalsFromContext(ctx context.Context) *quicDialRefusals {
 	return refusals
 }
 
-// Whether an attempt on `path` may start now, and its ticket, which must
-// report the attempt's outcome. A held path admits one probe once its wait is
-// over. A refusal is recorded in `refusals`, which may be nil. A nil hold
-// admits every attempt, with a nil ticket.
-func (self *quicUnansweredHold) admit(path quicPath, refusals *quicDialRefusals) (*quicHoldTicket, bool) {
+// Whether an attempt of the asker on `path` may start now, and its ticket,
+// which must report the attempt's outcome. A held path refuses the attempt
+// only while another carrier carries for the asker, and then admits one probe
+// once its wait is over; while nothing else carries, the attempt starts as one
+// on a path that is not held. A refusal is recorded in `refusals`, which may be
+// nil. A nil hold admits every attempt, with a nil ticket.
+func (self *quicUnansweredHold) admit(path quicPath, asker quicHoldAsker, refusals *quicDialRefusals) (*quicHoldTicket, bool) {
 	if self == nil {
 		return nil, true
 	}
+	carrying, _, _ := self.carrying(asker, self.now())
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	probe := false
-	if state := self.paths[path]; state != nil && state.held {
+	if state := self.paths[path]; state != nil && state.held && carrying {
 		if !self.probeDueWithLock(state) {
 			refusals.recordWithLock(self, state)
 			return nil, false
@@ -251,10 +337,13 @@ func (self *quicUnansweredHold) holding() bool {
 	return false
 }
 
-// Whether an attempt on `path` would be refused now, recorded in `refusals`,
-// which may be nil. It takes no probe.
-func (self *quicUnansweredHold) refuses(path quicPath, refusals *quicDialRefusals) bool {
+// Whether an attempt of the asker on `path` would be refused now, recorded in
+// `refusals`, which may be nil. It takes no probe.
+func (self *quicUnansweredHold) refuses(path quicPath, asker quicHoldAsker, refusals *quicDialRefusals) bool {
 	if self == nil {
+		return false
+	}
+	if carrying, _, _ := self.carrying(asker, self.now()); !carrying {
 		return false
 	}
 	self.stateLock.Lock()
@@ -273,77 +362,106 @@ func (self *quicUnansweredHold) probeDueWithLock(state *quicPathState) bool {
 	return !state.probing && !self.now().Before(state.probeTime)
 }
 
-// Whether an attempt on one of `paths` would be admitted now, and while none
-// would, how long until the soonest of them lets a probe through (zero when a
-// probe that is out has to report first); with the channel that closes on the
-// hold's next change, taken with the read. No paths are always admissible, and
-// have no channel.
-func (self *quicUnansweredHold) waitState(paths []quicPath) (admissible bool, untilProbe time.Duration, changed chan struct{}) {
-	if self == nil || len(paths) == 0 {
-		return true, 0, nil
+// The wait on the carriers that goes with a read of them at now, whose change
+// time, when it has one, is after now (carrierState).
+func (self *quicUnansweredHold) carriersWait(changeTime time.Time, changed chan struct{}, now time.Time) quicHoldWaitState {
+	wait := quicHoldWaitState{carriersChanged: changed}
+	if !changeTime.IsZero() {
+		wait.untilCarriers = changeTime.Sub(now)
 	}
+	return wait
+}
+
+// Whether an attempt of the asker on one of `paths` would be admitted now, and
+// while none would, what to wait for: the soonest of them letting a probe
+// through, a change of the hold, and the carriers changing so that nothing
+// else carries any more. While nothing else carries, every path is admissible.
+// No paths are always admissible, and have nothing to wait for.
+func (self *quicUnansweredHold) waitState(paths []quicPath, asker quicHoldAsker) (admissible bool, wait quicHoldWaitState) {
+	if self == nil || len(paths) == 0 {
+		return true, quicHoldWaitState{}
+	}
+	now := self.now()
+	carrying, carriersChangeTime, carriersChanged := self.carrying(asker, now)
+	if !carrying {
+		return true, quicHoldWaitState{}
+	}
+	wait = self.carriersWait(carriersChangeTime, carriersChanged, now)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	changed = self.monitor.NotifyChannel()
-	now := self.now()
+	wait.changed = self.monitor.NotifyChannel()
 	for _, path := range paths {
 		state := self.paths[path]
 		if state == nil || !state.held || self.probeDueWithLock(state) {
-			return true, 0, changed
+			return true, quicHoldWaitState{}
 		}
 		if !state.probing {
-			if until := state.probeTime.Sub(now); untilProbe <= 0 || until < untilProbe {
-				untilProbe = until
+			if until := state.probeTime.Sub(now); wait.untilProbe <= 0 || until < wait.untilProbe {
+				wait.untilProbe = until
 			}
 		}
 	}
-	return false, untilProbe, changed
+	return false, wait
 }
 
-// Whether no carrier can start on any of `paths` and none is out: each is held,
-// with no probe out and none due; with the channel that closes on the hold's
-// next change, taken with the read. No paths are never idle.
-func (self *quicUnansweredHold) idleState(paths []quicPath) (idle bool, changed chan struct{}) {
+// Whether no carrier of the asker can start on any of `paths` and none is out:
+// another carrier carries for the asker, and each path is held, with no probe
+// out and none due; with what to wait for before it may change: a change of
+// the hold, and the carriers changing, by time or otherwise. No paths are
+// never idle, and have nothing to wait for.
+func (self *quicUnansweredHold) idleState(paths []quicPath, asker quicHoldAsker) (idle bool, wait quicHoldWaitState) {
 	if self == nil || len(paths) == 0 {
-		return false, nil
+		return false, quicHoldWaitState{}
 	}
+	now := self.now()
+	carrying, carriersChangeTime, carriersChanged := self.carrying(asker, now)
+	wait = self.carriersWait(carriersChangeTime, carriersChanged, now)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	changed = self.monitor.NotifyChannel()
+	wait.changed = self.monitor.NotifyChannel()
+	if !carrying {
+		return false, wait
+	}
 	for _, path := range paths {
 		state := self.paths[path]
 		if state == nil || !state.held || state.probing || self.probeDueWithLock(state) {
-			return false, changed
+			return false, wait
 		}
 	}
-	return true, changed
+	return true, wait
 }
 
-// For a dial whose every candidate the hold refused: whether to dial again at
-// once, because the hold changed since the first refusal or a refused path's
-// probe is due, and otherwise how long until a refused path's probe (zero when
-// the probes that are out have to report first) and the channel that closes
-// on the hold's next change.
-func (self *quicUnansweredHold) refusalWaitState(refusals *quicDialRefusals) (now bool, untilProbe time.Duration, changed chan struct{}) {
+// For a dial of the asker whose every candidate the hold refused: whether to
+// dial again at once, because the hold changed since the first refusal, a
+// refused path's probe is due or nothing else carries any more, and otherwise
+// what to wait for: a refused path's probe (none while the probes that are out
+// have to report first), a change of the hold, and the carriers changing.
+func (self *quicUnansweredHold) refusalWaitState(refusals *quicDialRefusals, asker quicHoldAsker) (now bool, wait quicHoldWaitState) {
 	if self == nil || refusals == nil {
-		return true, 0, nil
+		return true, quicHoldWaitState{}
 	}
+	nowTime := self.now()
+	carrying, carriersChangeTime, carriersChanged := self.carrying(asker, nowTime)
+	if !carrying {
+		return true, quicHoldWaitState{}
+	}
+	wait = self.carriersWait(carriersChangeTime, carriersChanged, nowTime)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	changed = self.monitor.NotifyChannel()
+	wait.changed = self.monitor.NotifyChannel()
 	refusals.stateLock.Lock()
 	defer refusals.stateLock.Unlock()
 	if !refusals.refused || refusals.changeGeneration != self.changeGeneration {
-		return true, 0, nil
+		return true, quicHoldWaitState{}
 	}
 	if refusals.probeTime.IsZero() {
-		return false, 0, changed
+		return false, wait
 	}
-	untilProbe = refusals.probeTime.Sub(self.now())
-	if untilProbe <= 0 {
-		return true, 0, nil
+	wait.untilProbe = refusals.probeTime.Sub(nowTime)
+	if wait.untilProbe <= 0 {
+		return true, quicHoldWaitState{}
 	}
-	return false, untilProbe, changed
+	return false, wait
 }
 
 // Reports the attempt's outcome. Only the first report of a ticket counts.
@@ -403,7 +521,7 @@ func (self *quicUnansweredHold) report(ticket *quicHoldTicket, outcome quicHands
 			state.probeTime = self.now().Add(state.hold)
 			self.notifyChangedWithLock()
 			logLine = fmt.Sprintf(
-				"[quic]%s held after %d unanswered handshakes on this network: no carrier starts on it until a probe in %s, an answer or a network change",
+				"[quic]%s held after %d unanswered handshakes on this network: while another carrier carries, no carrier starts on it until a probe in %s, an answer or a network change",
 				ticket.path, unansweredMax, state.hold,
 			)
 		default:
@@ -474,6 +592,16 @@ func (self *PlatformTransport) h3Relayed() bool {
 		self.clientStrategy.H3ExtenderConfig() != nil
 }
 
+// How the transport asks the strategy's QUIC hold about a path of the mode: by
+// the mode and the transport's pinned family, for which a carrier of another
+// mode on that family lets the hold refuse the path, as it lets the network
+// hold the mode (transport_h3_path_hold.go). A transport the network cannot
+// hold, one set to a single mode, is exempt.
+func (self *PlatformTransport) quicHoldAsker(mode TransportMode) quicHoldAsker {
+	key := self.h3PathHoldKey(mode)
+	return quicHoldAsker{key: &key, exempt: !self.h3PathHoldApplies(mode)}
+}
+
 // Asks the strategy's QUIC hold whether an attempt of the mode to udpAddr may
 // start, recording a refusal in the dial's refusals (quicDialRefusalsFromContext).
 // A relayed dial is always admitted, with no ticket.
@@ -483,6 +611,7 @@ func (self *PlatformTransport) quicHoldAdmit(ctx context.Context, ptMode Transpo
 	}
 	return self.clientStrategy.quicHold().admit(
 		newQuicPath(udpAddr, isH3DnsTransportMode(ptMode)),
+		self.quicHoldAsker(ptMode),
 		quicDialRefusalsFromContext(ctx),
 	)
 }
@@ -495,7 +624,12 @@ func (self *PlatformTransport) quicRaceHold(ptMode TransportMode, refusals *quic
 	if hold == nil || self.h3Relayed() {
 		return nil
 	}
-	return &quicRaceHold{hold: hold, dns: isH3DnsTransportMode(ptMode), refusals: refusals}
+	return &quicRaceHold{
+		hold:     hold,
+		dns:      isH3DnsTransportMode(ptMode),
+		refusals: refusals,
+		asker:    self.quicHoldAsker(ptMode),
+	}
 }
 
 // The paths one dial of the mode may start carriers on: the pinned family, or
@@ -538,15 +672,21 @@ func (self *PlatformTransport) quicDialPaths(ptMode TransportMode, serverName st
 	return paths
 }
 
+// The paths of one dial of a mode, and how the transport asks the hold about
+// them.
+type quicModePaths struct {
+	asker quicHoldAsker
+	paths []quicPath
+}
+
 // Waits while the strategy's QUIC hold would refuse every path of one dial of
-// the mode: until one would be admitted, which an answer, a probe coming due or
-// a network change brings. With `refusals`, the dial's every candidate was just
-// refused, and it waits once, from the refusals' record, for a refused path's
-// probe or any change of the hold since the first refusal, since its
-// candidates may lie outside the mode's paths. The wait for a probe is a
-// pre-dial wait (pacingAfter). Returns dialWaitElapsed to dial,
-// dialWaitKicked after a network change kick past `kickGeneration`,
-// dialWaitHeld when the transport is held and dialWaitClosed when ctx ends.
+// the mode: until one would be admitted, which an answer, a probe coming due,
+// nothing else carrying any more or a network change brings. With `refusals`,
+// the dial's every candidate was just refused, and it waits once, from the
+// refusals' record, for a refused path's probe, any change of the hold since
+// the first refusal or a change of the carriers, since its candidates may lie
+// outside the mode's paths. The wait for a probe is a pre-dial wait
+// (pacingAfter). Returns as waitQuicHoldState does.
 func (self *PlatformTransport) waitQuicHold(
 	ctx context.Context,
 	ptMode TransportMode,
@@ -560,25 +700,28 @@ func (self *PlatformTransport) waitQuicHold(
 		// a hold that forms from here on refuses the dial's attempts itself
 		return dialWaitElapsed
 	}
-	var paths []quicPath
-	if !refused {
-		paths = self.quicDialPaths(ptMode, serverName)
+	asker := self.quicHoldAsker(ptMode)
+	if refused {
+		return self.waitQuicHoldState(ctx, func() (bool, quicHoldWaitState) {
+			return hold.refusalWaitState(refusals, asker)
+		}, true, kickGeneration)
 	}
-	return self.waitQuicHoldPaths(ctx, hold, paths, refusals, kickGeneration)
+	paths := self.quicDialPaths(ptMode, serverName)
+	return self.waitQuicHoldState(ctx, func() (bool, quicHoldWaitState) {
+		return hold.waitState(paths, asker)
+	}, false, kickGeneration)
 }
 
-// The paths of one dial of each mode of an h3 mode group.
-func (self *PlatformTransport) quicGroupPaths(modes []TransportMode) []quicPath {
+// The paths of one dial of each mode of an h3 mode group that has any.
+func (self *PlatformTransport) quicGroupPaths(modes []TransportMode) []quicModePaths {
 	serverName, _ := connectHost(self.platformUrl)
-	paths := []quicPath{}
+	modePaths := []quicModePaths{}
 	for _, mode := range modes {
-		for _, path := range self.quicDialPaths(mode, serverName) {
-			if !slices.Contains(paths, path) {
-				paths = append(paths, path)
-			}
+		if paths := self.quicDialPaths(mode, serverName); 0 < len(paths) {
+			modePaths = append(modePaths, quicModePaths{asker: self.quicHoldAsker(mode), paths: paths})
 		}
 	}
-	return paths
+	return modePaths
 }
 
 // For an Auto h3 mode group about to take its optional lease: waits while the
@@ -590,70 +733,90 @@ func (self *PlatformTransport) waitQuicHoldModes(ctx context.Context, modes []Tr
 	if hold == nil || !hold.holding() {
 		return dialWaitElapsed
 	}
-	return self.waitQuicHoldPaths(ctx, hold, self.quicGroupPaths(modes), nil, self.kickGeneration.Load())
+	modePaths := self.quicGroupPaths(modes)
+	return self.waitQuicHoldState(ctx, func() (bool, quicHoldWaitState) {
+		wait := quicHoldWaitState{}
+		for _, mode := range modePaths {
+			admissible, modeWait := hold.waitState(mode.paths, mode.asker)
+			if admissible {
+				return true, quicHoldWaitState{}
+			}
+			wait = wait.join(modeWait)
+		}
+		return len(modePaths) == 0, wait
+	}, false, self.kickGeneration.Load())
 }
 
 // For an Auto h3 mode group that holds its optional lease: a channel that
 // closes once the strategy's QUIC hold leaves the group idle, every path of
-// every mode held with no probe out and none due, when the group stops as for
-// a hold and yields its lease. A probe out keeps the lease until it reports,
-// which is a change. It is watched from a goroutine that ends with ctx. Nil
-// when the hold does not apply.
+// every mode held with no probe out and none due while another carrier
+// carries, when the group stops as for a hold and yields its lease. A probe
+// out keeps the lease until it reports, which is a change. It is watched from
+// a goroutine that ends with ctx. Nil when the hold does not apply.
 func (self *PlatformTransport) quicHeldModes(ctx context.Context, modes []TransportMode) <-chan struct{} {
 	hold := self.clientStrategy.quicHold()
 	if hold == nil {
 		return nil
 	}
-	paths := self.quicGroupPaths(modes)
-	if len(paths) == 0 {
+	modePaths := self.quicGroupPaths(modes)
+	if len(modePaths) == 0 {
 		return nil
 	}
 	held := make(chan struct{})
 	go HandleError(func() {
 		for {
-			idle, changed := hold.idleState(paths)
+			idle := true
+			wait := quicHoldWaitState{}
+			for _, mode := range modePaths {
+				modeIdle, modeWait := hold.idleState(mode.paths, mode.asker)
+				idle = idle && modeIdle
+				wait = wait.join(modeWait)
+			}
 			if idle {
 				close(held)
 				return
 			}
+			var carriers <-chan time.Time
+			if 0 < wait.untilCarriers {
+				carriers = time.After(wait.untilCarriers)
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-changed:
+			case <-wait.changed:
+			case <-wait.carriersChanged:
+			case <-carriers:
 			}
 		}
 	})
 	return held
 }
 
-// The wait of waitQuicHold over `paths`, or from `refusals` when set.
-func (self *PlatformTransport) waitQuicHoldPaths(
+// Waits until `state` says to dial, reading it again after each change of the
+// hold or of the carriers, each probe coming due and each time the carriers
+// may change by time alone; or, with `once`, dials after the first of them.
+// The wait for a probe is a pre-dial wait (pacingAfter). Returns
+// dialWaitElapsed to dial, dialWaitKicked after a network change kick past
+// `kickGeneration`, dialWaitHeld when the transport is held and
+// dialWaitClosed when ctx ends.
+func (self *PlatformTransport) waitQuicHoldState(
 	ctx context.Context,
-	hold *quicUnansweredHold,
-	paths []quicPath,
-	refusals *quicDialRefusals,
+	state func() (dial bool, wait quicHoldWaitState),
+	once bool,
 	kickGeneration uint64,
 ) dialWait {
-	refused := refusals != nil
 	for {
-		var untilProbe time.Duration
-		var changed chan struct{}
-		if refused {
-			var now bool
-			now, untilProbe, changed = hold.refusalWaitState(refusals)
-			if now {
-				return dialWaitElapsed
-			}
-		} else {
-			var admissible bool
-			admissible, untilProbe, changed = hold.waitState(paths)
-			if admissible {
-				return dialWaitElapsed
-			}
+		dial, wait := state()
+		if dial {
+			return dialWaitElapsed
 		}
 		var probe <-chan time.Time
-		if 0 < untilProbe {
-			probe = self.pacingAfter(untilProbe)
+		if 0 < wait.untilProbe {
+			probe = self.pacingAfter(wait.untilProbe)
+		}
+		var carriers <-chan time.Time
+		if 0 < wait.untilCarriers {
+			carriers = time.After(wait.untilCarriers)
 		}
 		kick := self.kickedSince(kickGeneration)
 		if self.kicked(kickGeneration) {
@@ -670,10 +833,12 @@ func (self *PlatformTransport) waitQuicHoldPaths(
 				return dialWaitKicked
 			}
 			return dialWaitHeld
-		case <-changed:
+		case <-wait.changed:
+		case <-wait.carriersChanged:
 		case <-probe:
+		case <-carriers:
 		}
-		if refused {
+		if once {
 			return dialWaitElapsed
 		}
 	}

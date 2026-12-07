@@ -244,9 +244,9 @@ type ClientStrategySettings struct {
 
 	// The QUIC handshakes of one path to the platform's ingress (a family, a
 	// port, plain or dns) that may go unanswered in a row on one network, with
-	// none answered between them, before the path is held: the platform
-	// transports' h3 carriers and the alt dialers start no carrier on it until
-	// a probe (quic_unanswered_hold.go). Four: about one round of a device's
+	// none answered between them, before the path is held: while another
+	// carrier carries, the platform transports' h3 carriers and the alt
+	// dialers start no carrier on it until a probe (quic_unanswered_hold.go). Four: about one round of a device's
 	// transports' dials, so one lost handshake does not hold a path, while a
 	// network that drops QUIC stops spending the carrier budget, which the tcp
 	// and extender carriers need, within seconds. Non-positive never holds a
@@ -773,6 +773,9 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 
 	strategyCtx, strategyCancel := context.WithCancel(ctx)
 	log := loggerOrDefault(settings.Log)
+	// the QUIC hold refuses a held path only while another of the carriers
+	// that the path hold counts carries
+	h3PathHold := newH3PathHold(settings.H3PathHold)
 	clientStrategy := &ClientStrategy{
 		ctx:                 strategyCtx,
 		cancel:              strategyCancel,
@@ -783,12 +786,12 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		dialers:             dialers,
 		extenderIpSecrets:   map[netip.Addr]string{},
 		dohSettings:         settings.DohSettings,
-		quicUnansweredHold:  newQuicUnansweredHold(settings, log),
+		quicUnansweredHold:  newQuicUnansweredHold(settings, log, h3PathHold),
 
 		alwaysUseExtenders:          NewMonitorValue(false),
 		extenderUnreachable:         NewMonitorValue(false),
 		alwaysUseExtendersListeners: NewCallbackList[func()](),
-		h3PathHold:                  newH3PathHold(settings.H3PathHold),
+		h3PathHold:                  h3PathHold,
 	}
 	if settings.ExtenderDirectoryReadOnly && settings.ExtenderDirectory != nil {
 		clientStrategy.extenderEvidence = newClientStrategyExtenderEvidence(settings.ExtenderDirectory)
