@@ -390,30 +390,51 @@ func (self *tlsChainVerification) verifyConnection(state utls.ConnectionState) e
 	if self.time != nil {
 		now = self.time()
 	}
-	key := newTlsVerifiedChainKey(self.rootPoolIdentity, self.serverName, certificates)
-	if chains, ok := self.cache.chains(key, now); ok {
+	chains, _, err := self.cache.verifyChain(self.rootPoolIdentity, self.rootPool, self.serverName, now, certificates)
+	if err != nil {
+		return &utls.CertificateVerificationError{UnverifiedCertificates: certificates, Err: err}
+	}
+	self.verifiedChains = chains
+	return nil
+}
+
+// Verifies the presented certificates, leaf first, for serverName against
+// rootPool at now, the dial's clock: from a remembered verification of exactly
+// these certificates, this name and this root pool where one is valid at now
+// and the leaf holds the name, and otherwise in full as the tls stacks verify
+// (`x509.Certificate.Verify` with the rest of the certificates as
+// intermediates), remembering a success. cached says which. The error is
+// x509's, for the caller to wrap in its tls stack's error type. certificates
+// must not be empty.
+func (self *tlsVerifiedChainCache) verifyChain(
+	rootPoolIdentity uint64,
+	rootPool *x509.CertPool,
+	serverName string,
+	now time.Time,
+	certificates []*x509.Certificate,
+) (chains [][]*x509.Certificate, cached bool, err error) {
+	key := newTlsVerifiedChainKey(rootPoolIdentity, serverName, certificates)
+	if chains, ok := self.chains(key, now); ok {
 		// the key binds the name, so a sound entry always holds it; it is
 		// checked on every handshake regardless
-		if err := certificates[0].VerifyHostname(self.serverName); err != nil {
-			return &utls.CertificateVerificationError{UnverifiedCertificates: certificates, Err: err}
+		if err := certificates[0].VerifyHostname(serverName); err != nil {
+			return nil, true, err
 		}
-		self.verifiedChains = chains
-		return nil
+		return chains, true, nil
 	}
 	options := x509.VerifyOptions{
-		Roots:         self.rootPool,
+		Roots:         rootPool,
 		CurrentTime:   now,
-		DNSName:       self.serverName,
+		DNSName:       serverName,
 		Intermediates: x509.NewCertPool(),
 	}
 	for _, certificate := range certificates[1:] {
 		options.Intermediates.AddCert(certificate)
 	}
-	chains, err := certificates[0].Verify(options)
+	chains, err = certificates[0].Verify(options)
 	if err != nil {
-		return &utls.CertificateVerificationError{UnverifiedCertificates: certificates, Err: err}
+		return nil, false, err
 	}
-	self.cache.store(key, chains)
-	self.verifiedChains = chains
-	return nil
+	self.store(key, chains)
+	return chains, false, nil
 }
