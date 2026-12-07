@@ -178,6 +178,13 @@ func resolveUDPAddrWithResolver(ctx context.Context, addr string, resolver *net.
 	if len(addrs) == 0 {
 		return nil, fmt.Errorf("resolve %s: no addresses", host)
 	}
+	// the picks below take the first address of the family they want, so the
+	// order is drawn for this answer, as a resolved stream dial's is
+	// (orderResolvedDialAddrs): the clients of a name that answers several
+	// addresses of a family spread over all of them
+	dialAddrRandomFromContext(ctx).Shuffle(len(addrs), func(i int, j int) {
+		addrs[i], addrs[j] = addrs[j], addrs[i]
+	})
 	pick := pickControlIPAddr(addrs)
 	if bound {
 		index4, index6 := EgressInterfaceIndex()

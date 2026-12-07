@@ -22,8 +22,11 @@ const internalDohDialFallbackDelay = DefaultDialFallbackDelay
 // passes only IP literals to the underlying dialer. TLS remains outside this
 // layer, where it still sees the original hostname.
 type internalDohResolver struct {
-	domains  []string
-	nextAddr atomic.Uint64
+	domains []string
+	// The rotation of resolveUDPAddr's picks. The first pick draws where it
+	// starts, so the clients of one answer start on different addresses.
+	nextAddrStart sync.Once
+	nextAddr      atomic.Uint64
 
 	// Guards the cache, which `ClientStrategy.SetInternalDohSettings` replaces
 	// on a running strategy, and closed.
@@ -265,6 +268,15 @@ func (self *internalDohResolver) resolveUDPAddr(ctx context.Context, address str
 	if err != nil {
 		return nil, err
 	}
+	// Successive picks rotate through the family's addresses in their stable
+	// order, so a dial that fails is followed by one to the next address. The
+	// rotation starts at an address drawn at the first pick: started at the
+	// lowest, every client's first dial of a name that answers several
+	// addresses would go to the same one.
+	addrs = orderDialAddrs(addrs)
+	self.nextAddrStart.Do(func() {
+		self.nextAddr.Store(dialAddrRandomFromContext(ctx).Uint64())
+	})
 	index := int((self.nextAddr.Add(1) - 1) % uint64(len(addrs)))
 	addr := addrs[index]
 	return &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: port, Zone: addr.Zone()}, nil
