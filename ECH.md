@@ -2,12 +2,15 @@
 
 Status: designed and built 2026-11-28 (owner decision on connect#36 and
 connect#33: "Build ECH first"). The client side (connect `ech.go`,
-`net_ech.go`; sdk `ech.go`) is on main and inert: no app holds a config list
-until the edge has keys and says so. The edge side (server `nginx/ech.go`, the
-front's TLS configs, `echctl`), the dashboards (server
-`grafana/dashboards/lbalt.json`) and the alerts (warp
-`grafana/alerting/ech.yml`) are on branches `feat/ech-1128`. Nothing is
-deployed, and no DNS record or vault file exists yet (§8).
+`net_ech.go`; sdk `ech.go`) is on main since app 11.28 and inert: no app
+holds a config list until the edge has keys and says so. The edge side
+(server `nginx/ech.go`, the front's TLS configs, `echctl`), the dashboards
+(server `grafana/dashboards/lbalt.json`), the alerts (warp
+`grafana/alerting/ech.yml`) and the DNS records (warp `warpctl dns`, §4) are
+on branches `feat/ech-1128`, brought up to main on 2026-12-07 for the next
+roll (owner, 2026-12-07: "Yes, next roll"). The public name is `cdn.ww.dev`
+(owner, 2026-11-29). Nothing is deployed, and no DNS record or vault file
+exists yet (§8).
 
 The decision, in short:
 
@@ -53,6 +56,15 @@ forwards every other fronted name as HTTP/1.1. nginx (warp `lb/`, OpenSSL 3.0
 from Ubuntu 24.04, no ECH) no longer serves these interfaces, and stays the
 rollback (D18). So ECH is a Go server feature here: Go 1.27.4's
 `tls.Config.EncryptedClientHelloKeys`.
+
+**Which names get ECH.** The keys sit on the front's base TLS configs, TCP
+and QUIC (whodis included), which open a hello before `GetConfigForClient`
+picks the config of the name inside. So every name the front serves gets
+ECH: `api`, `connect`, `gossip`, the family names, and the `alt.*` names,
+which the alt dialers dial with the api name inside. Every lb interface that
+is in the lb set runs this front (lb_alt); the transparent ones are not in
+the lb set, and no app name resolves to them. No other front needs ECH: an
+interface moved back to nginx is the rollback, and serves none (§6).
 
 **Certificates.** The front loads every served name's pair once at start by
 warpctl's `findLatestTls` rule over the vault's `tls/<version>/<name>/`
@@ -123,27 +135,47 @@ it: `vault/<env>/ech/<name>.pem` (leaf, then issuer) and `.key`, else the
 pair the tls/ tree holds for the name by `findLatestTls`, such as a
 `star.ww.dev` wildcard. The ech/ pair is outside tls/ so nothing else can pick
 it up. A public name may not be a name the route table serves exactly; the
-front refuses to start then.
+front refuses to start then. The vault (2026-12-07) holds no `star.ww.dev`
+pair, and the `ww.dev` pair `findLatestTls` falls back to is issued for the
+served ww.dev hosts, so `cdn.ww.dev` gets its own pair in ech/ (§8 step 1).
+A key file whose public name no pair covers fails connect's start, so
+`echctl check` runs before every delivery.
 
 **Tool.** `echctl` (server `echctl/`), run by the owner on their vault
-checkout. It never prints a private key.
+checkout. It never prints a private key. A file or pair it creates is
+created create-only (O_EXCL), mode 0600, in a folder made 0700; an edit of
+an existing file goes through a private temporary file and a rename.
 
 - `generate --file --public-name [--maximum-name-length]`: adds a key,
-  accepted only, creating the file if needed.
-- `publish --file --config-id`: advertises that key alone.
-- `retire --file --config-id`: removes an accepted-only key.
+  accepted only, creating the file if there is none.
+- `certificate --file --public-name --from`: copies the public name's pair
+  beside the file, from a folder holding `<name>.pem` (leaf, then chain) and
+  `.key`, or the tls tree `warpctl certs issue --names` writes
+  (`all/tls.pending`), taking the pair valid longest; a renewal replaces the
+  copy only with a pair valid longer.
+- `check --vault --env`: loads the env's key file and certificates exactly
+  as a front starts from them, and reports what would fail connect's start.
+- `publish --file (--config-id | --newest)`: advertises that key alone.
+- `retire --file (--config-id | --older | --all)`: removes an accepted-only
+  key, or every one older than the advertised key, or, the rollback, every
+  key, keeping the public names.
 - `status`, `records`, `bundle`, `probe` (§8).
 
-**Rotation**, monthly (EchKeyRotationOverdue warns at 45 days):
+**Rotation**, monthly, by the owner (EchKeyRotationOverdue warns when the
+newest key is 45 days old; EchCertificateExpiring 21 days before the public
+name's certificate lapses). Each step is a vault commit, a delivery of
+`ech/` to the edges and a connect roll, so a step rides the next roll:
 
-1. `generate` the new key (accepted only), deliver the vault, deploy connect.
+1. `generate` the new key (accepted only), `check`, deliver, roll connect.
    Every block now accepts both keys; clients still use the old one.
-2. `publish` the new key, deliver, deploy. Blocks advertise the new key: api
+2. `publish --newest`, deliver, roll. Blocks advertise the new key: api
    responses carry it, and a client whose config a block can't open is
    rejected with it as retry configs. The old key is still accepted, so no
-   client pays a retry during the overlap.
-3. After the overlap, a week, `retire` the old key, deliver, deploy. A client
-   that still holds it pays one rejection and retry, then holds the new list.
+   client pays a retry during the overlap. Then `warpctl dns sync` moves the
+   HTTPS records to it (§4).
+3. After the overlap, a week, `retire --older`, deliver, roll. A client that
+   still holds the old key pays one rejection and retry, then holds the new
+   list.
 
 A rolling deploy is safe at every step: a block advertises only keys every
 block already accepts (step 1 came first), and a stale or mixed list costs at
@@ -167,8 +199,8 @@ censor still sees:
 - whatever the client leaks elsewhere: plain DNS for the edge names when DoH
   fails (`BootstrapPlainDnsReserve`), and the inner name to an extender.
 
-**Recommendation for the owner, not decided:** a dedicated label under
-ww.dev rather than the apex. The apex is already in a served certificate and
+**Decided (owner, 2026-11-29): `cdn.ww.dev`.** The recommendation was a
+dedicated label under ww.dev rather than the apex. The apex is already in a served certificate and
 may be a fronted name; a dedicated name can be changed, or moved to another
 domain, without touching anything else; and its certificate can be issued and
 renewed alone. A plain label is better than one that says `ech`. It needs no
@@ -185,14 +217,20 @@ also lets it be replaced alone if it is blocked.
 
 ## 4. Distribution
 
-- **DNS HTTPS records** (`echctl records`): `api`, `connect` and
-  `gossip.bringyour.com` (and the family names, if wanted) get
-  `HTTPS 1 . ech="<advertised list>"` in Route 53, TTL 300. Browsers and other
-  standard clients use them: ur.io's api calls from Chrome or Firefox with
-  secure DNS get ECH from these alone. warpctl's Route 53 reconcile manages
-  only A, AAAA and CNAME, so it leaves them alone. Our apps do not read DNS
-  for configs: where it matters DoH is filtered, and an unauthenticated
-  record adds nothing the next two channels don't give.
+- **DNS HTTPS records** (warp `warpctl dns`): each name in services.yml
+  `dns.ech_names`, here `api`, `connect` and `gossip.bringyour.com`, gets
+  `HTTPS 1 . ech="<advertised list>"` beside its address records in Route
+  53, at the dns ttl. The list is that of the keys the vault's ech/ech.yml
+  advertises, which `warpctl dns plan|sync` reads, so run them after each
+  publish has reached every block. A name must resolve to the lb set, and
+  only while every lb set member is lb_alt: a browser that read the record
+  and reached nginx, which has no ECH, would fail its handshake. While
+  nothing is advertised no name carries one, and a sync removes the records:
+  the rollback. Browsers and other standard clients use them: ur.io's api
+  calls from Chrome or Firefox with secure DNS get ECH from these alone. Our
+  apps do not read DNS for configs: where it matters DoH is filtered, and an
+  unauthenticated record adds nothing the next two channels don't give.
+  (`echctl records` prints the same records by hand.)
 - **The edge's own header**: every response of an api name carries the
   advertised list in `X-UR-Ech-Config-List` (server
   `nginx/response_headers.go`), so a client learns the edge's current list
@@ -290,21 +328,34 @@ left.
 (45 days), EchCertificateExpiring (21 days), EchKeysUneven (blocks disagree
 for 3 hours).
 
-**Canary order**: keys accepted only on the beta block, then every block;
-probe each edge address with `echctl probe`; publish on beta, then every
-block; then the DNS records; the client releases are already inert on main.
+**Canary order**: keys accepted only on every block (the code and the keys
+ride one connect roll, beta first); probe each edge address with `echctl
+probe`; publish, which rides the next connect roll; then the DNS records;
+the client releases are already inert on main.
+
+**Is it working**: before the DNS records exist, only our apps (and probes)
+can offer a key the edge advertises, since they learn it from the api
+header. So once the publish roll is done, a rising
+`sum(rate(urnetwork_front_ech_handshakes_total{result="accepted"}[10m]))`,
+the lb_alt dashboard's ECH share, is apps on 11.28 or later using ECH. The
+app's own counts (`EchConfigStore.Stats()`) are only logged, when a judgment
+changes.
 
 **Rollback**:
 
 - Keep `ech/ech.yml` and the public names' certificates on the edge for as
-  long as any client may hold a config. Empty `keys:` instead: every block
+  long as any client may hold a config. Empty `keys:` instead (`echctl
+  retire --all`): every block
   then rejects ECH with no retry configs, which each client takes as the
-  edge's word, clears its list and dials as before. Remove the DNS records.
+  edge's word, clears its list and dials as before. `warpctl dns sync` then
+  removes the HTTPS records, since nothing is advertised; run it first, so
+  no browser reads a record for a key the edge no longer holds.
 - Reverting connect to a release without ECH also works, more slowly: such a
   front answers the public name with the default certificate, which clients
   fail to verify, and each judges ECH blocked after three failures. The same
   holds for an interface moved back to nginx (`lb_alt: false`), whose
-  OpenSSL has no ECH.
+  OpenSSL has no ECH; the next `warpctl dns sync` drops the HTTPS records
+  then, since a member is not lb_alt.
 - There is no client switch: the edge's word is the switch (no hidden
   settings).
 
@@ -332,77 +383,86 @@ the bundle's precedence. server (`nginx/ech_test.go`, `echctl/main_test.go`):
 the key file's checks, TCP and QUIC acceptance through the front's configs,
 rejection under the public name with retry configs, the overlap, a file with
 no keys, a front without the file, the header, the counter, the vault
-layout, the public name conflict, and every echctl command including a probe.
+layout, the public name conflict, and every echctl command including a probe,
+the create-only first write, the certificate copy, the check and a rotation
+by `--newest` and `--older`. server `connect/front_ech_test.go` starts the
+real front as a block does, from a vault in the layout echctl writes, and
+dials it: ECH with the vault key reaches the inner name over tcp and quic; a
+client without ECH is served and learns the list from an api response; a
+stale or unknown config gets the retry configs, and the retry is served.
 warp (`grafana/ech_alerts_test.go`): the rules' shape and promtool
-evaluations.
+evaluations; (`warpctl/dns_ech_test.go`): the HTTPS records of the dns
+ech_names, from the advertised keys only, refused for a name the edge can't
+serve, compared in one spelling, removed once nothing is advertised.
 
 ## 8. Owner steps
 
-Placeholders: `PUBLIC_NAME` is the ww.dev name chosen (§3); `VAULT` is the
-vault checkout; run echctl from a server checkout that has
-`feat/ech-1128` merged (`go run ./echctl ...`).
+Run echctl from a server checkout that has `feat/ech-1128` (`go run
+./echctl ...`) and warpctl from a warp checkout that has it, against the
+vault checkout `~/urnetwork/vault`. echctl never prints a private key. A
+vault change is pushed only once the committed copy is checked encrypted
+(git-crypt), and reaches the edges as one folder, `main/ech/` to
+`/srv/warp/main/vault/ech/` (the container's `/srv/warp/vault/ech/`), by an
+ad hoc ansible copy, never by `run-edges.sh`, which restarts every unit.
+Keys and certificates load when connect starts, so each change of them
+rides a connect roll.
 
-1. **Certificate for PUBLIC_NAME.** If the vault's tls/ tree has a pair
-   covering it (a `star.ww.dev` pair; CT shows a `*.ww.dev` certificate
-   issued 2026-10-12), nothing to do: the front uses it. Otherwise issue one
-   for this name alone, never with `warpctl certs issue` (it reissues every
-   certificate, bringyour.com's and so the JWT key included):
-
-   ```
-   docker run --rm -e CF_DNS_API_TOKEN=<the ww.dev token> -v "$PWD/lego:/.lego" \
-     goacme/lego:v4.35.2 --accept-tos --key-type ec256 --dns cloudflare \
-     --email admin@ww.dev --dns.resolvers 1.1.1.1:53 --dns.propagation-wait 20s \
-     --domains PUBLIC_NAME run
-   cat lego/certificates/PUBLIC_NAME.crt lego/certificates/PUBLIC_NAME.issuer.crt > VAULT/main/ech/PUBLIC_NAME.pem
-   cp lego/certificates/PUBLIC_NAME.key VAULT/main/ech/PUBLIC_NAME.key
-   ```
-
-   Renew it every 30 days with the other certificates (EchCertificateExpiring
-   warns at 21 days left).
-2. **ww.dev at the registrar and Cloudflare.** The registration (Squarespace)
+1. **Keys**, accepted only, and the public name's certificate:
+   `go run ./echctl generate --file=$HOME/urnetwork/vault/main/ech/ech.yml
+   --public-name=cdn.ww.dev` creates the file; `warpctl certs issue main
+   --names=cdn.ww.dev` issues a certificate for that name alone into
+   `all/tls.pending` (dns-01 on ww.dev's Cloudflare zone; no other
+   certificate is reissued); `go run ./echctl certificate
+   --file=$HOME/urnetwork/vault/main/ech/ech.yml --public-name=cdn.ww.dev
+   --from=$HOME/urnetwork/vault/all/tls.pending` copies it beside the key
+   file; then remove the `tls.pending` copy, so its key lives in ech/ alone.
+2. **Check**: `go run ./echctl check --vault=$HOME/urnetwork/vault
+   --env=main` must end `ok: a front of main starts with 1 keys, 0
+   advertised`. Anything else would fail connect's start: stop.
+3. **Commit and push** `main/ech/ech.yml`, `cdn.ww.dev.pem` and
+   `cdn.ww.dev.key`, pushing only if `git cat-file blob HEAD:<file>` starts
+   with `\0GITCRYPT` for each.
+4. **Deliver** `main/ech/` to every edge with `ansible.builtin.copy`
+   (`owner=root group=root mode=0700 directory_mode=0700`, as
+   playbook-edges installs the vault; checksums after; never `--diff`),
+   before the connect roll that brings the code.
+5. **Roll connect** with server `feat/ech-1128` merged: beta, then g1 to g4.
+   Each block logs `[front]ech: 1 keys, 0 advertised, for public names
+   cdn.ww.dev`, and `urnetwork_front_ech_keys{retry="false"}` is 1
+   everywhere. Probe each edge address: `go run ./echctl probe
+   --file=$HOME/urnetwork/vault/main/ech/ech.yml --address=<address>:443
+   --server-name=api.bringyour.com`, and with `--quic`: both print
+   `accepted: ech true`. Clients see nothing yet: nothing is advertised.
+6. **Publish**: `go run ./echctl publish --file=... --newest`, check, commit
+   and push as in steps 2 and 3, deliver as in step 4, and let the next
+   connect roll carry it. Check `curl -sD- -o /dev/null
+   https://api.bringyour.com/clock` shows `X-UR-Ech-Config-List`, and the
+   ECH share rises (§6 "Is it working").
+7. **DNS HTTPS records**: add `ech_names: [api.bringyour.com,
+   connect.bringyour.com, gossip.bringyour.com]` under services.yml `dns`,
+   then `warpctl dns plan main`, which must show only `+ HTTPS` changes for
+   those names, then `warpctl dns sync main`. Check `dig +short
+   api.bringyour.com TYPE65 @1.1.1.1`. Re-run the sync after every publish.
+8. **Alerts**: merge warp `feat/ech-1128` and deploy grafana, with the
+   version guard (never over a newer build).
+9. **ww.dev at the registrar and Cloudflare.** The registration (Squarespace)
    runs to 2027-02-17: confirm it renews automatically, since the public
    name's certificate can't be renewed once it lapses. At Cloudflare: no A,
-   AAAA or HTTPS record for PUBLIC_NAME and nothing proxied under it (clients
-   reach the edge by the edge names' addresses); optionally
-   `CAA 0 issue "letsencrypt.org"` at the apex. The zone is signed at
-   Cloudflare but the registry holds no DS record; adding one is optional and
-   not needed for ECH.
-3. **Keys**: `go run ./echctl generate --file=VAULT/main/ech/ech.yml
-   --public-name=PUBLIC_NAME`; commit the vault (git-crypt).
-4. **Deliver and deploy, accepted only**: deliver `VAULT/main/ech/` to
-   `/srv/warp/vault/ech/` on every edge that runs connect blocks, the
-   single-file way (checksum first; no `run-edges.sh` restart of every unit),
-   merge server `feat/ech-1128`, and deploy connect: beta, then g1 to g4.
-   Check each block logs `[front]ech: 1 keys, 0 advertised` and
-   `urnetwork_front_ech_keys{retry="false"}` is 1 everywhere. Probe each edge
-   address: `go run ./echctl probe --file=VAULT/main/ech/ech.yml
-   --address=<interface address>:443 --server-name=api.bringyour.com`, and
-   with `--quic`: both print `accepted: ech true`.
-5. **Publish**: `go run ./echctl publish --file=VAULT/main/ech/ech.yml
-   --config-id=<id>`; commit, deliver, deploy connect (beta first). Check
-   `curl -sD- -o /dev/null https://api.bringyour.com/clock` shows
-   `X-UR-Ech-Config-List`, and the ECH share panel starts to rise.
-6. **DNS HTTPS records (Route 53, bringyour.com)**: `go run ./echctl records
-   --file=VAULT/main/ech/ech.yml --host=api.bringyour.com
-   --host=connect.bringyour.com --host=gossip.bringyour.com > ech-records.txt`,
-   then apply the printed change batch:
-   `aws route53 change-resource-record-sets --hosted-zone-id <bringyour.com
-   zone> --change-batch file://<the batch>` (the console's record types
-   should list HTTPS; if the zone refuses the type, skip this step: the apps
-   don't need it). Check `dig +short api.bringyour.com TYPE65 @1.1.1.1`.
-   Re-run after every publish.
-7. **Alerts**: merge warp `feat/ech-1128` and deploy grafana, with the
-   version guard (never over a newer build).
-8. **Clients**: connect and sdk are on main; the nightly ships them. Later,
-   optionally, build the list in: `go run ./echctl bundle
-   --file=VAULT/main/ech/ech.yml --space-host=bringyour.com` into sdk
-   `bundledEchConfigLists`, re-run at each rotation's publish.
-9. **Watch** the lb_alt ECH panels and the four alerts: the ECH share should
-   rise over days as clients make api calls; rejections should stay near zero
-   outside a publish; a network where ECH is blocked shows as today's
-   handshakes, not as errors.
-10. **Roll back** as in §6: `keys: []` with the file and certificates kept,
-    deliver, deploy connect; then remove the DNS records.
+   AAAA or HTTPS record for cdn.ww.dev and nothing proxied under it
+   (clients reach the edge by the edge names' addresses); optionally
+   `CAA 0 issue "letsencrypt.org"` at the apex.
+10. **Clients**: connect and sdk are on main; the nightly ships them. Later,
+    optionally, build the list in: `go run ./echctl bundle --file=...
+    --space-host=bringyour.com` into sdk `bundledEchConfigLists`, re-run at
+    each rotation's publish.
+11. **Watch** the lb_alt ECH panels and the four alerts: the ECH share should
+    rise over days as clients make api calls; rejections should stay near
+    zero outside a publish; a network where ECH is blocked shows as today's
+    handshakes, not as errors.
+12. **Roll back** as in §6: `go run ./echctl retire --file=...
+    --all` (`keys: []`, the file and certificates kept), check, commit and
+    push, then `warpctl dns sync main` (the records go), deliver, roll
+    connect.
 
 ## 9. Not done here
 
