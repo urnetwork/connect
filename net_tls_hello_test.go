@@ -600,12 +600,15 @@ func testTlsConnectionState(t *testing.T, conn net.Conn) tls.ConnectionState {
 	return stater.ConnectionState()
 }
 
-// With the default configuration, which takes tls 1.3 only, every dialer
-// refuses a server that speaks tls 1.2 at most, for the api and the websocket
-// alike, with a protocol version error and no request reaching the server,
-// while each hello stays Chrome's: it still lists tls 1.2 (assertTestChromeClientHello).
-// Before the change these dials completed over tls 1.2.
-func TestChromeClientHelloRefusesTls12ByDefault(t *testing.T) {
+// With a configuration of a tls 1.3 floor, such as an embedder's own, every
+// dialer refuses a server that speaks tls 1.2 at most, for the api and the
+// websocket alike, with a protocol version error and no request reaching the
+// server, while each hello stays Chrome's: it still lists tls 1.2
+// (assertTestChromeClientHello). Before the change such a configuration fell
+// back to Go's hello. The default configuration keeps Go's floor, tls 1.2,
+// and the platform's own names are held to tls 1.3 by the key exchange policy
+// (TestDialersHoldThePolicysHostsToTls13).
+func TestChromeClientHelloCarriesATls13Floor(t *testing.T) {
 	requestCount := atomic.Int64{}
 	handler := testTlsHelloHandler()
 	server := newTestTlsHelloServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -615,9 +618,10 @@ func TestChromeClientHelloRefusesTls12ByDefault(t *testing.T) {
 		config.MaxVersion = tls.VersionTLS12
 	})
 	settings := server.clientStrategySettings(t)
-	if settings.TlsConfig.MinVersion != tls.VersionTLS13 {
-		t.Fatalf("the default configuration's oldest version is %04x, want tls 1.3", settings.TlsConfig.MinVersion)
+	if settings.TlsConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("the default configuration's oldest version is %04x, want tls 1.2", settings.TlsConfig.MinVersion)
 	}
+	settings.TlsConfig.MinVersion = tls.VersionTLS13
 	dialCount := 0
 	for _, testDialer := range testTlsHelloDialers {
 		dialer := testDialer.clientDialer(settings)
@@ -909,17 +913,14 @@ func TestChromeClientHelloRecoversWhenServerStartsHelloRetry(t *testing.T) {
 	}
 }
 
-// On a dial path whose configuration still allows tls 1.2, such as an
-// embedder's own, a server that speaks tls 1.2 at most completes the Chrome
-// hello over one of the profile's tls 1.2 suites, negotiates h2 for the api and
-// http/1.1 for the websocket, and resumes a later dial from its session ticket.
+// A server that speaks tls 1.2 at most completes the Chrome hello over one of
+// the profile's tls 1.2 suites, negotiates h2 for the api and http/1.1 for the
+// websocket, and resumes a later dial from its session ticket.
 func TestChromeClientHelloNegotiatesTls12(t *testing.T) {
 	server := newTestTlsHelloServer(t, testTlsHelloHandler(), func(config *tls.Config) {
 		config.MaxVersion = tls.VersionTLS12
 	})
-	settings := server.clientStrategySettings(t)
-	settings.TlsConfig.MinVersion = tls.VersionTLS12
-	dialer := testTlsHelloDialers[0].clientDialer(settings)
+	dialer := testTlsHelloDialers[0].clientDialer(server.clientStrategySettings(t))
 	client := dialer.HttpClient()
 
 	first := testTlsHelloApiRequest(t, client, server.authority())

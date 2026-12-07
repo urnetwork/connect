@@ -6,11 +6,14 @@ package connect
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -154,6 +157,186 @@ func TestKeyExchangePolicyNeverLocksOut(t *testing.T) {
 	}
 	var none *KeyExchangePolicy
 	none.notePlatformRefusal()
+}
+
+// The policy holds its hosts to TLS 1.3 as well, whatever the fallback: a TLS
+// 1.2 answer is refused even once plain key exchanges are allowed, is counted on
+// its own, and starts no fallback minute; another host's TLS 1.2 is nothing to
+// it. Before the change a TLS 1.2 answer was judged by its group alone, and let
+// through once the fallback had opened.
+func TestKeyExchangePolicyHoldsItsHostsToTls13(t *testing.T) {
+	policy, advance := newTestKeyExchangePolicy("api.platform.example")
+	tls12 := tls.ConnectionState{Version: tls.VersionTLS12, CurveID: tls.X25519}
+	tls13Plain := tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.X25519}
+
+	if policy.checkState("api.platform.example", tls12) == nil {
+		t.Fatal("a TLS 1.2 answer was allowed")
+	}
+	// a TLS 1.2 answer starts no fallback minute
+	advance(time.Hour)
+	if policy.checkState("api.platform.example", tls13Plain) == nil {
+		t.Fatal("a TLS 1.2 answer an hour before opened the fallback")
+	}
+	// the fallback opens for plain TLS 1.3 answers, never for TLS 1.2
+	advance(2 * time.Minute)
+	if err := policy.checkState("api.platform.example", tls13Plain); err != nil {
+		t.Fatalf("a plain TLS 1.3 answer after the fallback minute: %v", err)
+	}
+	err := policy.checkState("api.platform.example", tls12)
+	var keyExchangeErr *KeyExchangeError
+	if !errors.Is(err, ErrKeyExchangeNotPostQuantum) || !errors.As(err, &keyExchangeErr) || keyExchangeErr.Version != tls.VersionTLS12 {
+		t.Fatalf("a TLS 1.2 answer with the fallback open: %T %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "TLS 1.2") {
+		t.Errorf("the refusal %q doesn't name the version", err)
+	}
+	if isPathTimeout(err) {
+		t.Error("the refusal reads as a timeout, which would blame the network path")
+	}
+	if stats := policy.Stats(); stats.OldVersionRefusedCount != 2 || stats.PlainRefusedCount != 1 || stats.PlainAllowedCount != 1 {
+		t.Errorf("stats = %+v", stats)
+	}
+
+	// another host's TLS 1.2, and no policy's, is let through
+	if err := policy.checkState("other.example", tls12); err != nil {
+		t.Errorf("another host: %v", err)
+	}
+	var none *KeyExchangePolicy
+	if err := none.checkState("api.platform.example", tls12); err != nil {
+		t.Errorf("no policy: %v", err)
+	}
+	// a state without a version is judged by its group alone, as before
+	if err := policy.checkState("api.platform.example", tls.ConnectionState{CurveID: tls.X25519MLKEM768}); err != nil {
+		t.Errorf("a hybrid state without a version: %v", err)
+	}
+}
+
+// A tls server of TLS 1.2 at most, and how many requests reached it.
+func newTestTls12Server(t *testing.T) *testPlainServer {
+	t.Helper()
+	tls12Server := &testPlainServer{}
+	tls12Server.testTlsHelloServer = newTestTlsHelloServer(
+		t,
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tls12Server.stateLock.Lock()
+			tls12Server.requestCount += 1
+			tls12Server.stateLock.Unlock()
+			_, _ = io.WriteString(w, "ok")
+		}),
+		func(config *tls.Config) {
+			config.MaxVersion = tls.VersionTLS12
+		},
+	)
+	return tls12Server
+}
+
+// A policy of host whose fallback is open: plain TLS 1.3 answers are let
+// through.
+func newTestOpenKeyExchangePolicy(t *testing.T, host string) *KeyExchangePolicy {
+	t.Helper()
+	policy, advance := newTestKeyExchangePolicy(host)
+	_ = policy.Check(host, tls.X25519)
+	advance(2 * time.Minute)
+	if err := policy.Check(host, tls.X25519); err != nil {
+		t.Fatalf("the fallback is not open: %v", err)
+	}
+	return policy
+}
+
+// Every normal and resilient dialer, with the Chrome hello and with Go's,
+// refuses a TLS 1.2 server under a name of the policy, the platform's own,
+// before a request goes out, even with the policy's fallback open; under a
+// name that is not the policy's the same dialers complete TLS 1.2, as a host
+// of another operator or company may need. Before the change the held name's
+// TLS 1.2 went through once the fallback had opened.
+func TestDialersHoldThePolicysHostsToTls13(t *testing.T) {
+	for _, fingerprint := range []string{TlsClientHelloFingerprintChrome, TlsClientHelloFingerprintGo} {
+		for _, dialerKind := range testTlsHelloDialers {
+			name := fmt.Sprintf("%s %s", fingerprint, dialerKind.description)
+			tls12Server := newTestTls12Server(t)
+			settings := tls12Server.clientStrategySettings(t)
+			settings.TlsClientHelloFingerprint = fingerprint
+			policy := newTestOpenKeyExchangePolicy(t, testTlsHelloServerName)
+			settings.KeyExchangePolicy = policy
+			dialer := dialerKind.clientDialer(settings)
+
+			for pathName, dial := range map[string]DialTlsContextFunction{
+				"websocket": dialer.dialTlsContext,
+				"api":       dialer.httpDialTlsContext,
+			} {
+				conn, err := dial(t.Context(), "tcp", tls12Server.authority())
+				var keyExchangeErr *KeyExchangeError
+				if !errors.As(err, &keyExchangeErr) || keyExchangeErr.Version != tls.VersionTLS12 {
+					t.Errorf("%s %s: err = %v, want the TLS 1.2 refusal", name, pathName, err)
+				}
+				if conn != nil {
+					t.Errorf("%s %s: the refusal returned a connection", name, pathName)
+					conn.Close()
+				}
+			}
+			if count := tls12Server.requests(); count != 0 {
+				t.Errorf("%s: %d requests reached the TLS 1.2 server", name, count)
+			}
+			if stats := policy.Stats(); stats.OldVersionRefusedCount != 2 {
+				t.Errorf("%s: stats = %+v", name, stats)
+			}
+
+			// another name of the same server is not held
+			settings.KeyExchangePolicy = newTestOpenKeyExchangePolicy(t, "other.example")
+			conn, err := dialerKind.clientDialer(settings).dialTlsContext(t.Context(), "tcp", tls12Server.authority())
+			if err != nil {
+				t.Errorf("%s: a TLS 1.2 server that is not held is refused: %v", name, err)
+				continue
+			}
+			if state := testTlsConnectionState(t, conn); state.Version != tls.VersionTLS12 {
+				t.Errorf("%s: the connection is of %#x, want TLS 1.2", name, state.Version)
+			}
+			conn.Close()
+		}
+	}
+}
+
+// The tls inside a VLESS stream is held to TLS 1.3 under a name of the policy,
+// even with its fallback open, and not under another name. Before the change
+// it went through once the fallback had opened.
+func TestVlessInnerTlsHoldsThePolicysHostsToTls13(t *testing.T) {
+	destinationServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	destinationServer.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	destinationServer.StartTLS()
+	t.Cleanup(destinationServer.Close)
+	rootCas := x509.NewCertPool()
+	rootCas.AddCert(destinationServer.Certificate())
+	destination := &testVlessDestination{
+		server:    destinationServer,
+		tlsConfig: &tls.Config{RootCAs: rootCas},
+	}
+	server := newTestVlessServer(t, VlessSecurityNone, VlessNetworkTcp)
+	host, _, err := net.SplitHostPort(destinationServer.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := func(policyHost string) (net.Conn, error) {
+		connectSettings := testVlessConnectSettings(destination)
+		connectSettings.KeyExchangePolicy = newTestOpenKeyExchangePolicy(t, policyHost)
+		dialTls := newVlessDialTlsContext(connectSettings, server.config(VlessFlowNone), []string{"http/1.1"})
+		return dialTls(t.Context(), "tcp", destinationServer.Listener.Addr().String())
+	}
+
+	conn, err := dial(host)
+	var keyExchangeErr *KeyExchangeError
+	if !errors.As(err, &keyExchangeErr) || keyExchangeErr.Version != tls.VersionTLS12 {
+		t.Errorf("held: err = %v, want the TLS 1.2 refusal", err)
+	}
+	if conn != nil {
+		conn.Close()
+	}
+	conn, err = dial("other.example")
+	if err != nil {
+		t.Fatalf("not held: %v", err)
+	}
+	conn.Close()
 }
 
 // A tls server that settles on a plain key exchange, and how many requests

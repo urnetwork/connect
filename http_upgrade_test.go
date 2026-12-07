@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -723,29 +722,4 @@ func TestDialH1MessagesTLSValidationAndHTTP1ALPN(t *testing.T) {
 		t.Fatal("H1 dial modified shared TLS configuration")
 	}
 	h1UpgradeTestEcho(t, conn)
-}
-
-// An upgrade dial given no tls configuration offers tls 1.3 only, as every dial
-// to the platform's own servers: a server that speaks nothing newer than tls
-// 1.2 is refused for its version, at its first answer, before its certificate
-// is read. Before the change the dial took tls 1.2 and failed only on the
-// certificate.
-func TestDialFramedUpgradeWithoutATlsConfigTakesTls13Only(t *testing.T) {
-	resetH1UpgradeTestState(t)
-	observation := &h1UpgradeObservedRequests{}
-	server := httptest.NewUnstartedServer(h1UpgradeTestEchoServer(H1FramerProtocol, observation, 101))
-	server.TLS = &tls.Config{NextProtos: []string{"http/1.1"}, MaxVersion: tls.VersionTLS12}
-	server.Config.ErrorLog = log.New(io.Discard, "", 0)
-	server.StartTLS()
-	defer server.Close()
-	address := "wss" + strings.TrimPrefix(server.URL, "https")
-	dialer := &websocket.Dialer{HandshakeTimeout: 3 * time.Second}
-	conn, err := DialFramedUpgrade(context.Background(), address, http.Header{}, dialer, H1FramerProtocol)
-	if err == nil {
-		conn.Close()
-		t.Fatal("the upgrade dial completed over tls 1.2")
-	}
-	if !strings.Contains(err.Error(), "protocol version") {
-		t.Fatalf("the dial failed with %v, want a protocol version refusal", err)
-	}
 }

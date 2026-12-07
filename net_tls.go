@@ -177,11 +177,10 @@ func DefaultTlsConfig() (*tls.Config, error) {
 
 	tlsConfig := &tls.Config{
 		RootCAs: certPool,
-		// the platform's servers all speak TLS 1.3, and TLS 1.2 can only
-		// settle on a plain key exchange, never the hybrid. The Chrome hello
-		// still lists TLS 1.2, as Chrome does, and refuses a server that picks
-		// it (setChromeClientHelloMinVersion)
-		MinVersion: tls.VersionTLS13,
+		// Go's floor for any host: a host of another operator or company may
+		// not speak TLS 1.3. The platform's own names are held to TLS 1.3 by
+		// the space's KeyExchangePolicy (net_key_exchange.go)
+		MinVersion: tls.VersionTLS12,
 		// Session resumption across re-dials (C4). Without a cache every
 		// reconnect pays a full handshake -- an extra round trip plus the
 		// certificate exchange -- exactly when latency matters most (a
