@@ -2160,3 +2160,380 @@ func TestNackDemotionReportsThePeerSessionLost(t *testing.T) {
 		t.Fatalf("a nack inside the restart cooldown reported %d lost sessions in all, want 1", len(got))
 	}
 }
+
+// One delivery with the session epoch its Peer named (C25).
+type sessionEpochDelivery struct {
+	content string
+	epoch   Id
+	ok      bool
+}
+
+// Records the content and Peer.SessionEpoch of every SimpleMessage delivered.
+func recordSessionEpochs(t *testing.T, client *Client) <-chan sessionEpochDelivery {
+	t.Helper()
+	deliveries := make(chan sessionEpochDelivery, 64)
+	client.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, peer Peer) {
+		for _, frame := range frames {
+			m, err := FromFrame(frame)
+			if err != nil {
+				continue
+			}
+			if sm, ok := m.(*protocol.SimpleMessage); ok {
+				epoch, epochOk := peer.SessionEpoch()
+				select {
+				case deliveries <- sessionEpochDelivery{content: sm.Content, epoch: epoch, ok: epochOk}:
+				default:
+					t.Error("session epoch collector overflow")
+				}
+			}
+		}
+	})
+	return deliveries
+}
+
+func requireSessionEpoch(t *testing.T, deliveries <-chan sessionEpochDelivery, content string) Id {
+	t.Helper()
+	select {
+	case d := <-deliveries:
+		if d.content != content || !d.ok {
+			t.Fatalf("delivered %+v, want %q with an epoch", d, content)
+		}
+		return d.epoch
+	case <-time.After(60 * time.Second):
+		t.Fatalf("%q was not delivered", content)
+		return Id{}
+	}
+}
+
+const testExporterLabel = "urnetwork-sidecar-v1 session"
+
+// C25: both ends of a session compute one exporter, named by the epoch the
+// receiver's Peer carries; another label, context or session gives another.
+func TestSessionExporterMatchesAcrossTheSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	a, b, aId, bId, _, _ := requiredGatePair(ctx, EncryptionModeRequired, EncryptionModeRequired, exposeVerifiedPeerClientKey, true)
+	defer a.Cancel()
+	defer b.Cancel()
+	atB := recordSessionEpochs(t, b)
+	atA := recordSessionEpochs(t, a)
+
+	sendAndAwaitAck(t, a, bId, "a to b")
+	abEpoch := requireSessionEpoch(t, atB, "a to b")
+
+	aExporter, aEpoch, err := a.SessionExporter(bId, testExporterLabel, nil, 32)
+	AssertEqual(t, nil, err)
+	AssertEqual(t, abEpoch, aEpoch)
+	AssertEqual(t, 32, len(aExporter))
+	bExporter, err := b.SessionExporterForEpoch(aId, abEpoch, testExporterLabel, nil, 32)
+	AssertEqual(t, nil, err)
+	if !bytes.Equal(aExporter, bExporter) {
+		t.Fatal("the two ends of one session computed different exporters")
+	}
+
+	otherLabel, _, err := a.SessionExporter(bId, "another label", nil, 32)
+	AssertEqual(t, nil, err)
+	if bytes.Equal(aExporter, otherLabel) {
+		t.Fatal("another label gave the same exporter")
+	}
+	otherContext, _, err := a.SessionExporter(bId, testExporterLabel, []byte("context"), 32)
+	AssertEqual(t, nil, err)
+	if bytes.Equal(aExporter, otherContext) {
+		t.Fatal("another context gave the same exporter")
+	}
+
+	// the reverse direction rides b's own session, another epoch
+	sendAndAwaitAck(t, b, aId, "b to a")
+	baEpoch := requireSessionEpoch(t, atA, "b to a")
+	if baEpoch == abEpoch {
+		t.Fatal("two sessions share an epoch")
+	}
+	baAtA, err := a.SessionExporterForEpoch(bId, baEpoch, testExporterLabel, nil, 32)
+	AssertEqual(t, nil, err)
+	baAtB, epochAtB, err := b.SessionExporter(aId, testExporterLabel, nil, 32)
+	AssertEqual(t, nil, err)
+	AssertEqual(t, baEpoch, epochAtB)
+	if !bytes.Equal(baAtA, baAtB) {
+		t.Fatal("the two ends of the reverse session computed different exporters")
+	}
+	if bytes.Equal(baAtA, aExporter) {
+		t.Fatal("two sessions gave the same exporter")
+	}
+
+	// an epoch no session holds, and connect's own labels, give nothing
+	_, err = a.SessionExporterForEpoch(bId, NewId(), testExporterLabel, nil, 32)
+	AssertEqual(t, true, errors.Is(err, ErrSessionExporterUnavailable))
+	_, err = a.SessionExporterForEpoch(bId, Id{}, testExporterLabel, nil, 32)
+	AssertEqual(t, true, errors.Is(err, ErrSessionExporterUnavailable))
+	for _, label := range []string{sequenceTlsKeyLabel, sequenceTlsIdentityProofLabel} {
+		if _, _, err := a.SessionExporter(bId, label, nil, 32); err == nil {
+			t.Fatalf("exporter under connect's own label %q", label)
+		}
+	}
+	_, _, err = a.SessionExporter(NewId(), testExporterLabel, nil, 32)
+	AssertEqual(t, true, errors.Is(err, ErrSessionExporterUnavailable))
+}
+
+// Peer carries no epoch where it carries no key: a client that does not expose
+// the verified key.
+func TestSessionEpochFollowsTheVerifiedKey(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	a, b, _, bId, _, _ := requiredGatePair(ctx, EncryptionModeRequired, EncryptionModeRequired, nil, true)
+	defer a.Cancel()
+	defer b.Cancel()
+	deliveries := make(chan bool, 8)
+	b.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, peer Peer) {
+		_, ok := peer.SessionEpoch()
+		deliveries <- ok
+	})
+	sendAndAwaitAck(t, a, bId, "unexposed")
+	select {
+	case ok := <-deliveries:
+		AssertEqual(t, false, ok)
+	case <-time.After(60 * time.Second):
+		t.Fatal("not delivered")
+	}
+	// the exporter does not depend on the Peer setting
+	_, _, err := a.SessionExporter(bId, testExporterLabel, nil, 32)
+	AssertEqual(t, nil, err)
+}
+
+// A peer that restarts under its client id holds a new session: a new epoch
+// on both ends, and a new exporter.
+func TestSessionEpochChangesWhenThePeerRestarts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
+	defer cancel()
+	aId := NewId()
+	bId := NewId()
+	aSend := make(chan []byte)
+	bSend := make(chan []byte)
+	_, bReceive := newConditioner(ctx, aSend)
+	_, aReceive := newConditioner(ctx, bSend)
+	provideModes := map[protocol.ProvideMode]bool{protocol.ProvideMode_Network: true}
+	makeSettings := func() *ClientSettings {
+		s := DefaultClientSettingsWithBufferSize(64)
+		s.SendBufferSettings.AckTimeout = 60 * time.Second
+		s.SendBufferSettings.IdleTimeout = 60 * time.Second
+		s.SendBufferSettings.MinResendInterval = 10 * time.Millisecond
+		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
+		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
+		s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
+		s.ContractManagerSettings.LegacyCreateContract = false
+		s.EncryptionSettings.Mode = EncryptionModeRequired
+		s.EncryptionSettings.TlsTimeout = 30 * time.Second
+		s.EncryptionSettings.EncryptionControlUseCompanion = true
+		s.EncryptionSettings.ExposeVerifiedPeerClientKey = true
+		return s
+	}
+	var a, b *Client
+	var bLock sync.Mutex
+	currentB := func() *Client {
+		bLock.Lock()
+		defer bLock.Unlock()
+		return b
+	}
+	aOob := &grantingClientOob{
+		sourceId: aId,
+		settings: DefaultContractManagerSettings(),
+		destSecretKey: func(Id) ([]byte, bool) {
+			return currentB().ContractManager().GetProvideSecretKey(protocol.ProvideMode_Network)
+		},
+		destClientPublicKey: func(Id) []byte { return currentB().ClientKeyManager().PublicKey() },
+	}
+	bOob := &grantingClientOob{
+		sourceId: bId,
+		settings: DefaultContractManagerSettings(),
+		destSecretKey: func(Id) ([]byte, bool) {
+			return a.ContractManager().GetProvideSecretKey(protocol.ProvideMode_Network)
+		},
+		destClientPublicKey: func(Id) []byte { return a.ClientKeyManager().PublicKey() },
+	}
+	a = NewClient(ctx, aId, aOob, makeSettings())
+	defer a.Cancel()
+	a.RouteManager().UpdateTransport(newDataGatewayTransport(), []Route{aSend})
+	a.RouteManager().UpdateTransport(NewReceiveGatewayTransport(), []Route{aReceive})
+	blackholeControlId(ctx, a.RouteManager())
+	a.ContractManager().SetProvideModes(provideModes)
+	var bProvideSecretKey []byte
+	bSeed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(bSeed); err != nil {
+		t.Fatal(err)
+	}
+	startB := func() (*Client, <-chan sessionEpochDelivery) {
+		// a restart under the kept identity (§6.9): the same client key
+		bSettings := makeSettings()
+		bSettings.ClientKeySeed = bSeed
+		next := NewClient(ctx, bId, bOob, bSettings)
+		blackholeControlId(ctx, next.RouteManager())
+		// and the provide keys it saved, as a restart loads them
+		if bProvideSecretKey != nil {
+			next.ContractManager().LoadProvideSecretKeys(map[protocol.ProvideMode][]byte{
+				protocol.ProvideMode_Network: bProvideSecretKey,
+			})
+		}
+		next.ContractManager().SetProvideModes(provideModes)
+		if key, ok := next.ContractManager().GetProvideSecretKey(protocol.ProvideMode_Network); ok {
+			bProvideSecretKey = key
+		}
+		deliveries := recordSessionEpochs(t, next)
+		bLock.Lock()
+		b = next
+		bLock.Unlock()
+		next.RouteManager().UpdateTransport(newDataGatewayTransport(), []Route{bSend})
+		next.RouteManager().UpdateTransport(NewReceiveGatewayTransport(), []Route{bReceive})
+		return next, deliveries
+	}
+
+	b1, atB1 := startB()
+	sendAndAwaitAck(t, a, bId, "before")
+	before := requireSessionEpoch(t, atB1, "before")
+	beforeExporter, epoch, err := a.SessionExporter(bId, testExporterLabel, nil, 32)
+	AssertEqual(t, nil, err)
+	AssertEqual(t, before, epoch)
+	b1.Cancel()
+
+	_, atB2 := startB()
+	sendAndAwaitAck(t, a, bId, "after")
+	after := requireSessionEpoch(t, atB2, "after")
+	if after == before {
+		t.Fatal("the restarted peer's session kept the epoch")
+	}
+	afterExporter, epoch, err := a.SessionExporter(bId, testExporterLabel, nil, 32)
+	AssertEqual(t, nil, err)
+	AssertEqual(t, after, epoch)
+	if bytes.Equal(beforeExporter, afterExporter) {
+		t.Fatal("the restarted peer's session kept the exporter")
+	}
+	bExporter, err := currentB().SessionExporterForEpoch(aId, after, testExporterLabel, nil, 32)
+	AssertEqual(t, nil, err)
+	if !bytes.Equal(afterExporter, bExporter) {
+		t.Fatal("the new session's ends disagree")
+	}
+}
+
+// C24: the setting is the groups both roles offer and accept, and Required
+// still keeps only its post-quantum ones.
+func TestKeyExchangeGroupsSetTheSessionCurves(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for _, c := range []struct {
+		mode   EncryptionMode
+		groups []tls.CurveID
+		want   []tls.CurveID
+		serves bool
+	}{
+		{EncryptionModeRequired, nil, []tls.CurveID{tls.X25519MLKEM768}, true},
+		{EncryptionModeOpportunistic, nil, DefaultSequencePostQuantumCurves, true},
+		{EncryptionModeRequired, []tls.CurveID{tls.X25519MLKEM768}, []tls.CurveID{tls.X25519MLKEM768}, true},
+		{EncryptionModeOpportunistic, []tls.CurveID{tls.X25519}, []tls.CurveID{tls.X25519}, false},
+		{EncryptionModeRequired, []tls.CurveID{tls.X25519}, nil, false},
+	} {
+		settings := DefaultClientSettings()
+		settings.EncryptionSettings.Mode = c.mode
+		settings.EncryptionSettings.KeyExchangeGroups = c.groups
+		client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+		manager := client.EncryptionSessionManager()
+		for _, role := range []sequenceTlsRole{sequenceTlsRoleClient, sequenceTlsRoleServer} {
+			config := func() *tls.Config {
+				manager.stateLock.Lock()
+				defer manager.stateLock.Unlock()
+				return manager.sessionTlsConfigWithLock(role)
+			}()
+			if c.want == nil {
+				if config != nil {
+					t.Fatalf("%v %v %s: a config with no post-quantum group under Required", c.mode, c.groups, role)
+				}
+				continue
+			}
+			if config == nil || !slices.Equal(config.CurvePreferences, c.want) {
+				t.Fatalf("%v %v %s: curves %v, want %v", c.mode, c.groups, role, config, c.want)
+			}
+		}
+		AssertEqual(t, c.serves, manager.ServesPostQuantumEncryption())
+		client.Cancel()
+	}
+}
+
+// C24: a client limited to X25519MLKEM768 gets no session with a peer that
+// offers X25519 alone, and its Required sends refuse as for any session it
+// cannot establish; the same client seals with a peer on connect's defaults.
+func TestKeyExchangeGroupsRefuseAPeerWithoutTheHybrid(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		bGroup []tls.CurveID
+		seals  bool
+	}{
+		{"x25519 alone", []tls.CurveID{tls.X25519}, false},
+		{"defaults", nil, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+			defer cancel()
+			calls := 0
+			mutate := func(s *ClientSettings) {
+				calls += 1
+				if calls == 1 {
+					s.EncryptionSettings.KeyExchangeGroups = []tls.CurveID{tls.X25519MLKEM768}
+				} else {
+					s.EncryptionSettings.KeyExchangeGroups = c.bGroup
+				}
+			}
+			a, b, _, bId, _, receivesB := requiredGatePair(ctx, EncryptionModeRequired, EncryptionModeOpportunistic, mutate, true)
+			defer a.Cancel()
+			defer b.Cancel()
+
+			events := make(chan *EncryptionEvent, 64)
+			unsub := a.EncryptionSessionManager().AddEncryptionEventCallback(func(event *EncryptionEvent) {
+				if event.PeerId == bId {
+					select {
+					case events <- event:
+					default:
+					}
+				}
+			})
+			defer unsub()
+
+			go a.SendWithTimeout(requiredGateFrame(t, "held"), bId, func(error) {}, -1)
+			want := EncryptionEventEstablishFailed
+			if c.seals {
+				want = EncryptionEventSealed
+			}
+			for done := false; !done; {
+				select {
+				case event := <-events:
+					if event.Type == EncryptionEventSealed && !c.seals {
+						t.Fatal("sealed with a peer that has no hybrid group")
+					}
+					done = event.Type == want
+				case <-ctx.Done():
+					t.Fatalf("no %v event", want)
+				}
+			}
+			if c.seals {
+				select {
+				case got := <-receivesB:
+					AssertEqual(t, "held", got)
+				case <-ctx.Done():
+					t.Fatal("not delivered")
+				}
+				for _, state := range a.EncryptionSessionManager().PeerEncryptionStates() {
+					if state.PeerId == bId && state.Sealed {
+						AssertEqual(t, tls.X25519MLKEM768, state.KeyExchange)
+					}
+				}
+				return
+			}
+			success, err := a.SendWithTimeoutDetailed(requiredGateFrame(t, "refused"), bId, func(error) {}, 0)
+			AssertEqual(t, false, success)
+			AssertEqual(t, true, errors.Is(err, ErrEncryptionRequiredNotEstablished))
+			_, _, err = a.SessionExporter(bId, testExporterLabel, nil, 32)
+			AssertEqual(t, true, errors.Is(err, ErrSessionExporterUnavailable))
+			for _, state := range a.EncryptionSessionManager().PeerEncryptionStates() {
+				if state.PeerId == bId && state.Sealed {
+					t.Fatal("a sealed session with a peer that has no hybrid group")
+				}
+			}
+		})
+	}
+}

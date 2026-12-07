@@ -669,6 +669,10 @@ type Peer struct {
 	// read through `VerifiedClientPublicKey`. Nil for anything else. Shared
 	// with the session, so it is never handed out or written.
 	verifiedClientKey *[ed25519.PublicKeySize]byte
+	// The epoch (C25) of that session's verified cipher, set with
+	// verifiedClientKey; read through `SessionEpoch`. Shared with the epoch,
+	// so a retained frame holds a pointer, never a copy, and it is never written.
+	sessionEpoch *Id
 	// The contract these frames arrived under; zero for a no-contract source.
 	// A provider keeps its egress hook's principal per contract by it
 	// (`EgressHook.VerifyPrincipal`), so a callback never mixes two contracts.
@@ -692,6 +696,22 @@ func (self Peer) VerifiedClientPublicKey() (key [ed25519.PublicKeySize]byte, ok 
 		return key, false
 	}
 	return *self.verifiedClientKey, true
+}
+
+// The epoch of the session whose verified key `VerifiedClientPublicKey`
+// reports (C25): the handshake generation both ends name alike, so
+// `Client.SessionExporterForEpoch` with it gives the exporter the sender
+// computed for this session. A restart or re-handshake of the session gives a
+// new epoch. Absent exactly when the key is, and for a session whose epoch has
+// no wire identity. The epoch is the session's established one at delivery,
+// so a frame sealed under the prior epoch in a rekey's overlap names the new
+// one; a check over it fails, and the caller treats the change as the end of
+// its state for the old epoch.
+func (self Peer) SessionEpoch() (epoch Id, ok bool) {
+	if self.sessionEpoch == nil {
+		return epoch, false
+	}
+	return *self.sessionEpoch, true
 }
 
 // ReceiveFunction is invoked inline and must not block. A handoff uses a
@@ -19991,13 +20011,13 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 // verified its peer, key history admits it, and its manager still holds it as
 // current (peerEncryptionSession.currentVerifiedClientKey). Nothing per Pack
 // carries the key, so a decoded Pack owner keeps main's size.
-func (self *ReceiveSequence) verifiedClientKeyFor(item *receiveItem) *[ed25519.PublicKeySize]byte {
+func (self *ReceiveSequence) verifiedClientKeyFor(item *receiveItem) (*[ed25519.PublicKeySize]byte, *Id) {
 	session := self.session
 	if item.unwrapped || session == nil || session.manager == nil ||
 		!session.manager.settings.ExposeVerifiedPeerClientKey {
-		return nil
+		return nil, nil
 	}
-	return session.currentVerifiedClientKey()
+	return session.currentVerifiedSession()
 }
 
 // Extracts a platform-authenticated local stream without changing the
@@ -20037,7 +20057,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 		self.frameDelivered = true
 	}
 	var peer Peer
-	verifiedClientKey := self.verifiedClientKeyFor(item)
+	verifiedClientKey, sessionEpoch := self.verifiedClientKeyFor(item)
 
 	if item.contractId != nil {
 		receiveContract := self.openReceiveContracts[*item.contractId]
@@ -20053,6 +20073,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 			TransferKey:       self.transferKey,
 			TransportType:     item.transportType,
 			verifiedClientKey: verifiedClientKey,
+			sessionEpoch:      sessionEpoch,
 			contractId:        receiveContract.contractId,
 			aheadOfGap:        item.aheadOfGap,
 		}
@@ -20063,6 +20084,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 			TransferKey:       self.transferKey,
 			TransportType:     item.transportType,
 			verifiedClientKey: verifiedClientKey,
+			sessionEpoch:      sessionEpoch,
 			aheadOfGap:        item.aheadOfGap,
 		}
 	}
@@ -20131,6 +20153,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 			a.TransportType == b.TransportType &&
 			a.aheadOfGap == b.aheadOfGap &&
 			a.verifiedClientKey == b.verifiedClientKey &&
+			a.sessionEpoch == b.sessionEpoch &&
 			a.contractId == b.contractId &&
 			slices.Equal(a.Roles, b.Roles) &&
 			bytes.Equal(a.WindowDelegation, b.WindowDelegation)
