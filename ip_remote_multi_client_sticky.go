@@ -147,6 +147,16 @@ func (self *multiClientWindow) enumerateStickyRedial(
 		// a fixed destination set already names its providers
 		return
 	}
+	// a fixed exit the window moved off goes first, ahead of the exit it
+	// lost since (ip_remote_multi_client_sticky_backup.go)
+	primary, primaryOk, err := self.enumerateStickyPrimary(destination, excludeDestinations, rankMode)
+	if err != nil {
+		self.stickyRedial.Remember(destination, stats)
+		return enumeratedDestination{}, false, err
+	}
+	if primaryOk {
+		return primary, true, nil
+	}
 	clientIdGenerator, capable := self.generator.(MultiClientGeneratorWithClientId)
 	if !capable {
 		return
@@ -175,6 +185,8 @@ func (self *multiClientWindow) enumerateStickyRedial(
 				"provider", destination.Tail(),
 				"action", "dial",
 			))
+			// a primary the window moved off is back
+			self.stickyPrimary.ForgetDestination(destination)
 			return enumeratedDestination{
 				destination:  destination,
 				stats:        relabelledStats(stats, candidateStats, answer.selectorMode),
@@ -187,5 +199,10 @@ func (self *multiClientWindow) enumerateStickyRedial(
 		"provider", destination.Tail(),
 		"action", "unavailable",
 	))
+	// the fixed exit is offline: Fixed IP's backup, before discovery
+	// (ip_remote_multi_client_sticky_backup.go)
+	if backup, ok := self.enumerateStickyBackup(destination, stats, excludeDestinations, rankMode); ok {
+		return backup, true, nil
+	}
 	return enumeratedDestination{}, false, nil
 }
