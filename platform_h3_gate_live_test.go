@@ -55,6 +55,18 @@ type gateLiveTestView struct {
 // gate its own once runH3 has closed it. The old gate ended the dial at once,
 // and then the connection before direct H3's dial.
 func TestPlatformH3GateKeepsARunningDnsDialAndConnection(t *testing.T) {
+	testPlatformH3GateLive(t, false)
+}
+
+// Replays the first route publication between the live-state observation and
+// its consumer while the original DNS carrier stays connected.
+func TestPlatformH3GateSurvivesFirstDnsRoutePublication(t *testing.T) {
+	testPlatformH3GateLive(t, true)
+}
+
+// Runs the real loopback handshake, gate and route registration, optionally
+// holding first publication until the alongside lease has sampled its state.
+func testPlatformH3GateLive(t *testing.T, forceFirstRegistration bool) {
 	old := MemoryBudget()
 	defer SetMemoryBudget(old)
 	SetMemoryBudget(mib(32))
@@ -162,10 +174,38 @@ func TestPlatformH3GateKeepsARunningDnsDialAndConnection(t *testing.T) {
 		t.Fatal("a waiting better mode ended the h3dns dial in its handshake")
 	}
 
+	var direct *platformH3GateTestLease
+	isConnected := transport.IsConnected
+	observedFirstRegistration := false
+	if forceFirstRegistration {
+		// The gate grants the alongside lease before route publication takes
+		// this lock. Hold it while the DNS handshake is still blocked so
+		// the first read observes the real carrier before registration.
+		routeManager.transportUpdateLock.Lock()
+		releasePublication := sync.OnceFunc(routeManager.transportUpdateLock.Unlock)
+		defer releasePublication()
+		isConnected = func() bool {
+			connected := transport.IsConnected()
+			if observedFirstRegistration {
+				return connected
+			}
+			if connected || transport.EverConnected() || dial.ctx.Err() != nil || direct.ctx.Err() != nil {
+				t.Fatal("first DNS publication control did not start with a live unregistered carrier")
+			}
+			releasePublication()
+			waitGateLiveTestRegistration(t, ctx, dial.ctx, transport, serverErrors, transport.IsConnected)
+			if !transport.IsConnected() || !transport.EverConnected() || dial.ctx.Err() != nil || direct.ctx.Err() != nil {
+				t.Fatal("first DNS publication control lost the original carrier or alongside lease")
+			}
+			observedFirstRegistration = true
+			t.Log("H3 DNS first publication witnessed: live_before=false ever_before=false live_after=true ever_after=true same_dial_live=true")
+			return connected
+		}
+	}
+
 	// the handshake and the auth complete; runH3 reports the connection, and
 	// direct H3 dials beside it, which leaves it alone
 	releaseReadsOnce()
-	var direct *platformH3GateTestLease
 	select {
 	case direct = <-directAcquired:
 	case err := <-serverErrors:
@@ -173,10 +213,16 @@ func TestPlatformH3GateKeepsARunningDnsDialAndConnection(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("direct H3 never dialed beside the connected h3dns carrier")
 	}
+	defer direct.release()
+
+	// The gate grants the waiting lease after handshake and auth, while
+	// DNS route registration runs afterward. Observe that registration
+	// before exercising the alongside lease or simulating its success.
+	waitGateLiveTestRegistration(t, ctx, dial.ctx, transport, serverErrors, isConnected)
 	if dial.ctx.Err() != nil {
 		t.Fatal("direct H3 ended the connected h3dns carrier for its dial")
 	}
-	if !transport.IsConnected() && transport.EverConnected() {
+	if !isConnected() {
 		t.Fatal("the h3dns connection was lost beside direct H3's dial")
 	}
 
@@ -193,5 +239,38 @@ func TestPlatformH3GateKeepsARunningDnsDialAndConnection(t *testing.T) {
 			t.Errorf("the gate after the takeover: active=%+v beside=%+v", gate.active, gate.beside)
 		}
 	}()
-	direct.release()
+	if forceFirstRegistration {
+		if !observedFirstRegistration {
+			t.Fatal("first DNS publication control did not observe registration")
+		}
+		t.Log("H3 DNS first publication control completed direct takeover")
+	}
+}
+
+// Waits for the original DNS dial to register. Subscribe before sampling so
+// a notification concurrent with the read cannot be missed.
+func waitGateLiveTestRegistration(
+	t *testing.T,
+	ctx context.Context,
+	dialCtx context.Context,
+	transport *PlatformTransport,
+	serverErrors <-chan error,
+	isConnected func() bool,
+) {
+	t.Helper()
+	for {
+		connected := transport.ConnectedNotify()
+		if isConnected() {
+			return
+		}
+		select {
+		case <-connected:
+		case <-dialCtx.Done():
+			t.Fatal("the h3dns carrier ended before registering its routes")
+		case err := <-serverErrors:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal("the h3dns carrier did not register its routes")
+		}
+	}
 }
