@@ -1114,10 +1114,12 @@ func (self *PlatformTransport) noteKick() {
 // resolveControlUDPAddrs is the multi-address form of resolveControlUDPAddr.
 // It applies the same protected-domain, custom-resolver and egress-bound
 // policy, then returns every usable address for the requested family, or for
-// both families interleaved v6 first when ipFamily is 0. The process-wide Force
-// and demotion narrow a family-agnostic request exactly as controlDialNetwork
-// does for a stream dial; a pinned request bypasses a demotion and errors on
-// a contradicting Force.
+// both families interleaved v6 first when ipFamily is 0. The addresses of a
+// family come in an order drawn for this answer, as a resolved stream dial's
+// do (orderResolvedDialAddrs). The process-wide Force and demotion narrow a
+// family-agnostic request exactly as controlDialNetwork does for a stream
+// dial; a pinned request bypasses a demotion and errors on a contradicting
+// Force.
 func (self *ClientStrategy) resolveControlUDPAddrs(ctx context.Context, address string, ipFamily int) ([]*net.UDPAddr, error) {
 	host, portStr, err := net.SplitHostPort(address)
 	if err != nil {
@@ -1192,6 +1194,13 @@ func (self *ClientStrategy) resolveControlUDPAddrs(ctx context.Context, address 
 			}
 			addrs = append(addrs, addr)
 		}
+		// the resolver's order is the answer's or a sort of it, so it is
+		// drawn for this answer, as the internal DoH answer above already is
+		// (orderResolvedDialAddrs); orderControlIPAddrs keeps it within each
+		// family
+		dialAddrRandomFromContext(ctx).Shuffle(len(addrs), func(i int, j int) {
+			addrs[i], addrs[j] = addrs[j], addrs[i]
+		})
 	}
 
 	// the network may have been narrowed by the pin, a Force or a demotion
@@ -1226,7 +1235,8 @@ func ipAddrFamily(addr net.IPAddr) int {
 }
 
 // orderControlIPAddrs dedupes and interleaves the families v6 first, so a
-// dead family costs one stagger and never the whole attempt.
+// dead family costs one stagger and never the whole attempt. Each family keeps
+// the order it came in.
 func orderControlIPAddrs(addrs []net.IPAddr) []net.IPAddr {
 	ipv4 := []net.IPAddr{}
 	ipv6 := []net.IPAddr{}
