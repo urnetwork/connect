@@ -149,14 +149,16 @@ an existing file goes through a private temporary file and a rename.
 - `generate --file --public-name [--maximum-name-length]`: adds a key,
   accepted only, creating the file if there is none.
 - `certificate --file --public-name --from`: copies the public name's pair
-  beside the file, from lego's folder or the tls tree `warpctl certs issue
-  --names` writes (`all/tls.pending`), taking the pair valid longest; a
-  renewal replaces the copy only with a pair valid longer.
+  beside the file, from a folder holding `<name>.pem` (leaf, then chain) and
+  `.key`, or the tls tree `warpctl certs issue --names` writes
+  (`all/tls.pending`), taking the pair valid longest; a renewal replaces the
+  copy only with a pair valid longer.
 - `check --vault --env`: loads the env's key file and certificates exactly
   as a front starts from them, and reports what would fail connect's start.
 - `publish --file (--config-id | --newest)`: advertises that key alone.
-- `retire --file (--config-id | --older)`: removes an accepted-only key, or
-  every one older than the advertised key.
+- `retire --file (--config-id | --older | --all)`: removes an accepted-only
+  key, or every one older than the advertised key, or, the rollback, every
+  key, keeping the public names.
 - `status`, `records`, `bundle`, `probe` (§8).
 
 **Rotation**, monthly, by the owner (EchKeyRotationOverdue warns when the
@@ -342,7 +344,8 @@ changes.
 **Rollback**:
 
 - Keep `ech/ech.yml` and the public names' certificates on the edge for as
-  long as any client may hold a config. Empty `keys:` instead: every block
+  long as any client may hold a config. Empty `keys:` instead (`echctl
+  retire --all`): every block
   then rejects ECH with no retry configs, which each client takes as the
   edge's word, clears its list and dials as before. `warpctl dns sync` then
   removes the HTTPS records, since nothing is advertised; run it first, so
@@ -420,8 +423,9 @@ rides a connect roll.
    `cdn.ww.dev.key`, pushing only if `git cat-file blob HEAD:<file>` starts
    with `\0GITCRYPT` for each.
 4. **Deliver** `main/ech/` to every edge with `ansible.builtin.copy`
-   (`owner=root group=root mode=0600 directory_mode=0700`, checksums after;
-   never `--diff`), before the connect roll that brings the code.
+   (`owner=root group=root mode=0700 directory_mode=0700`, as
+   playbook-edges installs the vault; checksums after; never `--diff`),
+   before the connect roll that brings the code.
 5. **Roll connect** with server `feat/ech-1128` merged: beta, then g1 to g4.
    Each block logs `[front]ech: 1 keys, 0 advertised, for public names
    cdn.ww.dev`, and `urnetwork_front_ech_keys{retry="false"}` is 1
@@ -455,8 +459,10 @@ rides a connect roll.
     rise over days as clients make api calls; rejections should stay near
     zero outside a publish; a network where ECH is blocked shows as today's
     handshakes, not as errors.
-12. **Roll back** as in §6: `keys: []` with the file and certificates kept,
-    then `warpctl dns sync main` (the records go), deliver, roll connect.
+12. **Roll back** as in §6: `go run ./echctl retire --file=...
+    --all` (`keys: []`, the file and certificates kept), check, commit and
+    push, then `warpctl dns sync main` (the records go), deliver, roll
+    connect.
 
 ## 9. Not done here
 
