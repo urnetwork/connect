@@ -296,6 +296,38 @@ func TestDialersHoldThePolicysHostsToTls13(t *testing.T) {
 	}
 }
 
+// A held name whose server still offers TLS 1.2 beside TLS 1.3, as the
+// platform's api and hosted proxies do for now, is reached over TLS 1.3 by
+// every dialer with either hello, and nothing is refused: the client offers
+// TLS 1.3 and the server picks the newest version both speak. So the policy
+// can't refuse a server of the platform's that keeps TLS 1.2 for older
+// clients.
+func TestDialersReachAHeldServerThatStillOffersTls12OverTls13(t *testing.T) {
+	for _, fingerprint := range []string{TlsClientHelloFingerprintChrome, TlsClientHelloFingerprintGo} {
+		for _, dialerKind := range testTlsHelloDialers {
+			name := fmt.Sprintf("%s %s", fingerprint, dialerKind.description)
+			// the server's default floor, TLS 1.2, beside TLS 1.3
+			server := newTestPlainServer(t, tls.X25519MLKEM768, tls.X25519)
+			settings := server.clientStrategySettings(t)
+			settings.TlsClientHelloFingerprint = fingerprint
+			policy := newTestOpenKeyExchangePolicy(t, testTlsHelloServerName)
+			settings.KeyExchangePolicy = policy
+			conn, err := dialerKind.clientDialer(settings).dialTlsContext(t.Context(), "tcp", server.authority())
+			if err != nil {
+				t.Errorf("%s: a held server that still offers TLS 1.2 is refused: %v", name, err)
+				continue
+			}
+			if state := testTlsConnectionState(t, conn); state.Version != tls.VersionTLS13 {
+				t.Errorf("%s: the connection is of %#x, want TLS 1.3", name, state.Version)
+			}
+			conn.Close()
+			if stats := policy.Stats(); stats.OldVersionRefusedCount != 0 {
+				t.Errorf("%s: stats = %+v", name, stats)
+			}
+		}
+	}
+}
+
 // The tls inside a VLESS stream is held to TLS 1.3 under a name of the policy,
 // even with its fallback open, and not under another name. Before the change
 // it went through once the fallback had opened.
