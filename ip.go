@@ -21,6 +21,8 @@ import (
 
 	// "google.golang.org/protobuf/proto"
 
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+
 	"github.com/urnetwork/connect/protocol"
 )
 
@@ -2543,15 +2545,15 @@ func checksumFinish(sum uint32) uint16 {
 	return ^uint16(sum)
 }
 
-// computes the transport checksum with the ipv4 or ipv6 pseudo header.
-// the two pseudo headers sum identically for transport lengths that fit
-// in 16 bits.
+// Computes the transport checksum with the ipv4 or ipv6 pseudo header.
+// Use the word-at-a-time sum for the segment, starting from the folded
+// pseudo-header sum. Complement only after adding the segment.
 func transportChecksum(ipProtocol ipProtocolNumber, packetSourceIp net.IP, packetDestinationIp net.IP, transport []byte) uint16 {
 	sum := checksumAdd(0, packetSourceIp)
 	sum = checksumAdd(sum, packetDestinationIp)
 	sum += uint32(ipProtocol)
 	sum += uint32(len(transport))
-	return checksumFinish(checksumAdd(sum, transport))
+	return ^checksum.Checksum(transport, ^checksumFinish(sum))
 }
 
 // writes an ipv4 header with no options.

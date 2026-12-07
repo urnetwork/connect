@@ -1155,3 +1155,300 @@ func TestProbeRegistrationAvoidsCollisions(t *testing.T) {
 		t.Errorf("%d flow(s) survived unregistration", n)
 	}
 }
+
+// A completed probe provides receive and connect evidence for an otherwise
+// idle exit, without creating an imbalance in its application traffic.
+func TestProbeReceiptKeepsIdleWindowHealthy(t *testing.T) {
+	parent, client, forwarded := probeTestParent(t)
+	client.clientReceivePacketCallback = parent.clientReceivePacket
+
+	// Prepare a mature, empty stats window without waiting for bucket aging.
+	// The two most recent buckets are omitted from the duration measurement.
+	client.settings.StatsWindowDuration = time.Hour
+	client.settings.StatsWindowBucketDuration = time.Second
+	now := time.Now()
+	for index := 0; index < 3; index++ {
+		bucket := newMultiClientEventBucket()
+		bucket.createTime = now.Add(time.Duration(index-3) * time.Second)
+		bucket.eventTime = bucket.createTime.Add(500 * time.Millisecond)
+		client.eventBuckets = append(client.eventBuckets, bucket)
+		client.eventBucketSerial++
+	}
+	before, err := client.WindowStats()
+	if err != nil || !before.healthy || before.windowDuration < time.Millisecond {
+		t.Fatalf("empty mature window is not healthy: stats=%+v err=%v", before, err)
+	}
+
+	probe, ok := parent.registerProbeFlow(client, probeHostTarget("idle-provider-health.example", net.IPv4(192, 0, 2, 34)))
+	if !ok {
+		t.Fatal("could not register probe")
+	}
+	defer parent.unregisterProbeFlows([]*probeFlow{probe})
+	packet, ok := probePacket(probe.ipPath, probe.target, probe.synSequence)
+	if !ok || !client.sendProbe(&parsedPacket{packet: packet, ipPath: probe.ipPath}, 0) {
+		MessagePoolReturn(packet)
+		t.Fatal("probe send was refused")
+	}
+	probe.sent.Store(true)
+
+	_, reply := probeTestSynAck(t, probe.ipPath, 0x5150)
+	frame := RequireToFrameWithDefaultProtocolVersion(&protocol.IpPacketFromProvider{
+		IpPacket: &protocol.IpPacket{PacketBytes: reply},
+	})
+	client.clientReceive(TransferPath{}, []*protocol.Frame{frame}, Peer{ProvideMode: protocol.ProvideMode_Public})
+	select {
+	case <-probe.done:
+	default:
+		t.Fatal("receive path did not complete the registered probe")
+	}
+	if !probe.answered.Load() || len(*forwarded) != 0 || len(client.connectSuccessTimes) != 1 {
+		t.Fatalf("probe proof did not reach its owner: answered=%t forwarded=%d connectSuccesses=%d",
+			probe.answered.Load(), len(*forwarded), len(client.connectSuccessTimes))
+	}
+	after, err := client.WindowStats()
+	if err != nil || after.sendAckByteCount != 0 || after.receiveAckByteCount != ByteCount(len(reply)) ||
+		after.receiveAckCount != 1 || after.receiveSynCount != 1 || client.lastReceiveAckTime.IsZero() {
+		t.Fatalf("ordered probe receive evidence changed: stats=%+v err=%v", after, err)
+	}
+	if !after.healthy {
+		t.Fatal("PROBE_RECEIPT_MARKS_IDLE_WINDOW_UNHEALTHY: an ordered probe answer made an idle exit unhealthy")
+	}
+}
+
+// Makes an empty window measurable without waiting for its oldest bucket.
+func seedProbeTestStatsWindow(client *multiClientChannel, now time.Time) {
+	for index := 0; index < 3; index++ {
+		bucket := newMultiClientEventBucket()
+		bucket.createTime = now.Add(time.Duration(index-3) * time.Second)
+		bucket.eventTime = bucket.createTime.Add(500 * time.Millisecond)
+		client.eventBuckets = append(client.eventBuckets, bucket)
+		client.eventBucketSerial++
+	}
+}
+
+// Delivers an ordered packet through channel accounting and dispatch.
+func receiveProbeTestWindowPacket(client *multiClientChannel, packet []byte) {
+	frame := RequireToFrameWithDefaultProtocolVersion(&protocol.IpPacketFromProvider{
+		IpPacket: &protocol.IpPacket{PacketBytes: packet},
+	})
+	client.clientReceive(TransferPath{}, []*protocol.Frame{frame}, Peer{ProvideMode: protocol.ProvideMode_Public})
+}
+
+// Completes a probe through the production receive path and returns its IP size.
+func receiveProbeTestWindowSynAck(t *testing.T, parent *RemoteUserNatMultiClient, client *multiClientChannel) ByteCount {
+	t.Helper()
+
+	probe, ok := parent.registerProbeFlow(client, probeHostTarget("window-health.example", net.IPv4(192, 0, 2, 34)))
+	if !ok {
+		t.Fatal("could not register probe")
+	}
+	defer parent.unregisterProbeFlows([]*probeFlow{probe})
+	packet, ok := probePacket(probe.ipPath, probe.target, probe.synSequence)
+	if !ok || !client.sendProbe(&parsedPacket{packet: packet, ipPath: probe.ipPath}, 0) {
+		MessagePoolReturn(packet)
+		t.Fatal("probe send was refused")
+	}
+	probe.sent.Store(true)
+
+	_, reply := probeTestSynAck(t, probe.ipPath, 0x5150)
+	receiveProbeTestWindowPacket(client, reply)
+	if !probe.answered.Load() {
+		t.Fatal("ordered receive did not answer the probe")
+	}
+	return ByteCount(len(reply))
+}
+
+// An ordered probe reply supplies the receive evidence that restores health
+// for a window with ordinary sends.
+func TestProbeReceiptStillAcquitsOrdinarySendOnlyWindow(t *testing.T) {
+	parent, client, forwarded := probeTestParent(t)
+	client.args.ReceivePackets = parent.clientReceivePackets
+	client.settings.StatsWindowDuration = time.Hour
+	client.settings.StatsWindowBucketDuration = time.Second
+	seedProbeTestStatsWindow(client, time.Now())
+	ipPath := &IpPath{
+		Version: 4, Protocol: IpProtocolTcp,
+		SourceIp: net.IPv4(192, 0, 2, 10), SourcePort: 40123,
+		DestinationIp: net.IPv4(198, 51, 100, 40), DestinationPort: 443,
+	}
+	client.addSend(73, ipPath)
+	client.addSendAck(73)
+	stats, err := client.WindowStats()
+	if err != nil || stats.windowDuration < time.Millisecond || stats.healthy || stats.sendAckByteCount != 73 {
+		t.Fatalf("ordinary send-only traffic lost its imbalance: stats=%+v err=%v", stats, err)
+	}
+
+	replyByteCount := receiveProbeTestWindowSynAck(t, parent, client)
+	stats, err = client.WindowStats()
+	if err != nil || !stats.healthy || stats.receiveAckByteCount != replyByteCount || len(*forwarded) != 0 {
+		t.Fatalf("ordered probe reply lost receive credit or reached the application: stats=%+v err=%v forwarded=%d",
+			stats, err, len(*forwarded))
+	}
+}
+
+// The probe subtotal expires with its buckets and cannot hide ordinary
+// receive-only traffic of the same size.
+func TestProbeReceiptExpiresWithoutHidingOrdinaryReceiveOnlyTraffic(t *testing.T) {
+	parent, client, _ := probeTestParent(t)
+	client.clientReceivePacketCallback = parent.clientReceivePacket
+	client.settings.StatsWindowDuration = time.Hour
+	client.settings.StatsWindowBucketDuration = time.Second
+	seedProbeTestStatsWindow(client, time.Now())
+	replyByteCount := receiveProbeTestWindowSynAck(t, parent, client)
+	ordinaryPacket := ipOosTcpPacket(&IpPath{
+		Version: 4, Protocol: IpProtocolTcp,
+		SourceIp: net.IPv4(198, 51, 100, 40), SourcePort: 443,
+		DestinationIp: net.IPv4(192, 0, 2, 10), DestinationPort: probeSourcePortMin,
+	}, tcpFlagAck, nil)
+	ordinaryByteCount := ByteCount(len(ordinaryPacket))
+	if ordinaryByteCount != replyByteCount {
+		t.Fatalf("ordinary receive bytes %d differ from probe reply bytes %d", ordinaryByteCount, replyByteCount)
+	}
+	receiveProbeTestWindowPacket(client, ordinaryPacket)
+	stats, err := client.WindowStats()
+	if err != nil || stats.windowDuration < time.Millisecond || stats.healthy ||
+		stats.sendAckByteCount != 0 || stats.receiveAckByteCount != replyByteCount+ordinaryByteCount {
+		t.Fatalf("ordinary receive was hidden in a mixed window: stats=%+v err=%v", stats, err)
+	}
+
+	now := time.Now()
+	for index, bucket := range client.eventBuckets {
+		bucket.createTime = now.Add(-2*client.settings.StatsWindowDuration + time.Duration(index)*time.Second)
+		bucket.eventTime = bucket.createTime
+	}
+	seedProbeTestStatsWindow(client, now)
+	receiveProbeTestWindowPacket(client, ordinaryPacket)
+	stats, err = client.WindowStats()
+	if err != nil || stats.windowDuration < time.Millisecond || stats.healthy || stats.receiveAckByteCount != ordinaryByteCount {
+		t.Fatalf("retired probe bytes affected ordinary receive: stats=%+v err=%v", stats, err)
+	}
+}
+
+// A fragmented ipv4 probe reply goes through the scalar receive callback.
+func TestProbeIpv4FragmentReceiptKeepsIdleWindowHealthy(t *testing.T) {
+	testProbeFragmentReceipt(t, net.IPv4(192, 0, 2, 53).To4(), net.IPv4(198, 51, 100, 10).To4(), false)
+}
+
+// A fragmented ipv6 probe reply goes through the batch receive callback.
+func TestProbeIpv6FragmentReceiptKeepsIdleWindowHealthy(t *testing.T) {
+	testProbeFragmentReceipt(t, net.ParseIP("2001:db8:1::53"), net.ParseIP("2001:db8:2::10"), true)
+}
+
+// The reassembled path identifies the probe while its individual fragments
+// supply the wire-byte count. An ordinary return on the same port stays visible.
+func testProbeFragmentReceipt(t *testing.T, resolverIp, ordinaryIp net.IP, batch bool) {
+	t.Helper()
+	assertMessagePoolOwnership(t)
+	parent, client, _ := probeTestParent(t)
+	defer client.ingressIpv4Fragments.close()
+	client.settings.StatsWindowDuration = time.Hour
+	client.settings.StatsWindowBucketDuration = time.Second
+	seedProbeTestStatsWindow(client, time.Now())
+
+	forwarded := 0
+	parent.SetReceivePacketCallback(func(_ TransferPath, _ protocol.ProvideMode, _ *IpPath, _ []byte) {
+		forwarded++
+	})
+	client.clientReceivePacketCallback = parent.clientReceivePacket
+	if batch {
+		parent.SetReceivePacketsCallback(func(_ TransferPath, _ protocol.ProvideMode, _ *IpPath, packets [][]byte) {
+			forwarded += len(packets)
+		})
+		client.args.ReceivePackets = parent.clientReceivePackets
+	}
+
+	target := probeResolverTarget(resolverIp, "fragmented-reply.example")
+	probe, ok := parent.registerProbeFlow(client, target)
+	if !ok {
+		t.Fatal("could not register dns probe")
+	}
+	defer parent.unregisterProbeFlows([]*probeFlow{probe})
+	query, ok := probePacket(probe.ipPath, target, probe.synSequence)
+	if !ok || !client.sendProbe(&parsedPacket{packet: query, ipPath: probe.ipPath}, 0) {
+		MessagePoolReturn(query)
+		t.Fatal("could not send dns probe")
+	}
+	probe.sent.Store(true)
+
+	records := make([]dnsTestRecord, 96)
+	for i := range records {
+		records[i] = dnsTestARecord(net.IPv4(203, 0, 113, byte(i+1)))
+	}
+	answer := dnsTestAnswer(t, uint16(probe.synSequence), target.QueryName, 0x8180, records)
+	split := func(egress *IpPath) [][]byte {
+		t.Helper()
+		stream := &StreamState{
+			ipVersion: egress.Version, sourceIp: egress.SourceIp, sourcePort: uint16(egress.SourcePort),
+			destinationIp: egress.DestinationIp, destinationPort: uint16(egress.DestinationPort),
+		}
+		fragments, err := stream.DataPackets(answer, len(answer), 1280)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			for _, fragment := range fragments {
+				MessagePoolReturn(fragment)
+			}
+		})
+		if len(fragments) != 2 || !isIpFragmentPacket(fragments[0]) || !isIpFragmentPacket(fragments[1]) {
+			t.Fatalf("wanted a two-fragment response, got %d packets", len(fragments))
+		}
+		if egress.Version == 4 {
+			head := fragments[0]
+			sourceIp, destinationIp := net.IP(head[12:16]), net.IP(head[16:20])
+			sourcePort := int(binary.BigEndian.Uint16(head[20:22]))
+			destinationPort := int(binary.BigEndian.Uint16(head[22:24]))
+			if !sourceIp.Equal(egress.DestinationIp) || !destinationIp.Equal(egress.SourceIp) ||
+				sourcePort != egress.DestinationPort || destinationPort != egress.SourcePort {
+				t.Fatalf("fragment wire tuple %s:%d to %s:%d differs from expected return path %s to %s",
+					sourceIp, sourcePort, destinationIp, destinationPort, egress.DestinationHostPort(), egress.SourceHostPort())
+			}
+		}
+		return fragments
+	}
+	receive := func(packet []byte) {
+		t.Helper()
+		frame, err := ipPacketFromProviderFrame(packet, client.settings.ProtocolVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !frame.Raw {
+			defer MessagePoolReturn(frame.MessageBytes)
+		}
+		client.clientReceive(TransferPath{}, []*protocol.Frame{frame}, Peer{ProvideMode: protocol.ProvideMode_Public})
+	}
+
+	fragments := split(probe.ipPath)
+	receive(fragments[1])
+	incomplete, err := client.WindowStats()
+	if err != nil || incomplete.windowDuration < time.Millisecond || !incomplete.healthy ||
+		incomplete.receiveAckCount != 0 || incomplete.receiveAckByteCount != 0 || probe.answered.Load() || forwarded != 0 {
+		t.Fatalf("incomplete dns response changed the idle window: stats=%+v answered=%t forwarded=%d err=%v",
+			incomplete, probe.answered.Load(), forwarded, err)
+	}
+	receive(fragments[0])
+	complete, err := client.WindowStats()
+	probeBytes := ByteCount(len(fragments[0]) + len(fragments[1]))
+	if err != nil || complete.sendAckByteCount != 0 || complete.receiveAckCount != len(fragments) ||
+		complete.receiveAckByteCount != probeBytes || !probe.answered.Load() || forwarded != 0 {
+		t.Fatalf("complete dns response lost its wire accounting or probe owner: stats=%+v answered=%t forwarded=%d err=%v",
+			complete, probe.answered.Load(), forwarded, err)
+	}
+
+	ordinaryPath := *probe.ipPath
+	ordinaryPath.SourceIp = ordinaryIp
+	ordinary := split(&ordinaryPath)
+	for _, fragment := range ordinary {
+		receive(fragment)
+	}
+	mixed, err := client.WindowStats()
+	ordinaryBytes := ByteCount(len(ordinary[0]) + len(ordinary[1]))
+	if err != nil || mixed.healthy || mixed.sendAckByteCount != 0 || mixed.receiveAckCount != len(fragments)+len(ordinary) ||
+		mixed.receiveAckByteCount != probeBytes+ordinaryBytes || forwarded != len(ordinary) {
+		t.Fatalf("ordinary fragmented receive-only traffic lost its imbalance or delivery: stats=%+v forwarded=%d err=%v",
+			mixed, forwarded, err)
+	}
+	if !complete.healthy {
+		t.Fatal("fragmented probe reply made an idle exit unhealthy")
+	}
+}
