@@ -407,6 +407,10 @@ type ApiMultiClientGenerator struct {
 	// what the answers say about them (ip_remote_multi_client_api_exit_filter.go).
 	exitFilter apiExitFilter
 
+	// While set, the generator gives no destination at all
+	// (ip_remote_multi_client_api_hold.go).
+	destinationHold atomic.Bool
+
 	// The platform's override of the strict window handover, as the latest
 	// discovery answer carried it (StrictWindowHandoverOverride).
 	strictWindowHandoverOverride strictWindowHandoverOverride
@@ -898,6 +902,9 @@ func (self *ApiMultiClientGenerator) NextDestinationsContext(ctx context.Context
 // answer too. A destination the caller excludes (`excludeDestinations`, the
 // window's own) is only skipped: its restored identity stays pending.
 func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+	if self.destinationHold.Load() {
+		return map[MultiHopId]DestinationStats{}, false, nil
+	}
 	excludeClientIds := self.ExcludeClientIds()
 	excludeDestinationsIds := [][]Id{}
 	for _, excludeDestination := range excludeDestinations {
@@ -1133,6 +1140,9 @@ func (self *ApiMultiClientGenerator) NextDestinationsForClientIdWithCapabilities
 // (nextDestinationsContext), so no route with an excluded hop is returned.
 func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, excludeDestinations []MultiHopId, rankMode string, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
 	destinations := map[MultiHopId]DestinationStats{}
+	if self.destinationHold.Load() {
+		return destinations, false, nil
+	}
 	excludeClientIds := self.ExcludeClientIds()
 	if slices.Contains(excludeClientIds, clientId) {
 		return destinations, false, nil
