@@ -9,10 +9,10 @@ package connect
 // handshake timer, and the connection that answers reports which way it was
 // made. A certificate that does not verify for the name is never retried
 // without it. Each of these holds as well where the DoH verified-chain cache
-// verifies the chains (net_http_doh_tls.go). The servers are local tls servers that act on each ClientHello
-// by its server name (testDohNameServer); the resolvers are walked from the
-// lists connect ships, and only documentation addresses and .example names
-// appear here.
+// verifies the chains (net_http_doh_tls.go). The servers are local tls
+// servers that act on each ClientHello by its server name
+// (testDohNameServer); the resolvers are walked from the lists connect ships,
+// and only documentation addresses and .example names appear here.
 
 import (
 	"context"
