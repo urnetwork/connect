@@ -74,12 +74,15 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		GetRetryMaxTimeout:          1000 * time.Millisecond,
 		GetPreferredRouteHedgeDelay: time.Second,
 
+		HttpRateLimitSettings: DefaultHttpRateLimitSettings(),
+
 		MinNextConnectDelay: 100 * time.Millisecond,
 		MaxNextConnectDelay: 1000 * time.Millisecond,
 
 		ReconnectFastPathLimit:    4,
 		ReconnectFastPathMaxDelay: 250 * time.Millisecond,
 		KickReconnectLimit:        12,
+		H3PathHold:                *DefaultH3PathHoldSettings(),
 
 		Http2SendPingTimeout: 10 * time.Second,
 		Http2PingTimeout:     5 * time.Second,
@@ -294,7 +297,9 @@ type ClientStrategySettings struct {
 	GetRetryCount       int
 	GetRetryStatusCodes []int
 	// the jittered pause before a retry, uniform in
-	// [GetRetryMinTimeout, GetRetryMaxTimeout)
+	// [GetRetryMinTimeout, GetRetryMaxTimeout), and at least the status's
+	// Retry-After. A status whose Retry-After is longer than
+	// GetRetryMaxTimeout is not retried.
 	GetRetryMinTimeout time.Duration
 	GetRetryMaxTimeout time.Duration
 
@@ -332,6 +337,10 @@ type ClientStrategySettings struct {
 	// in transports per device. Callers past the cap take the ordinary
 	// reconnect path (NextReconnectTime). Non-positive removes the cap.
 	KickReconnectLimit int
+	// How the platform transports on the strategy hold a QUIC carrier mode on
+	// a network that ends its connections right after their handshake
+	// (transport_h3_path_hold.go).
+	H3PathHold H3PathHoldSettings
 
 	// PlatformApiHosts are the hosts of the platform's own api, normalized
 	// (PlatformApiHostNames). The Date of a response from one of them whose tls
@@ -347,6 +356,12 @@ type ClientStrategySettings struct {
 	// the hello ping, and websocket dials. Intended for test/simulation
 	// environments, e.g. presenting a forwarded-for address to a local server.
 	ExtraHeaders http.Header
+
+	// HttpRateLimitSettings tunes the limit that the requests with one
+	// credential to one route share after the server refused one of them for
+	// its rate, a 429 (net_http_rate_limit.go). The limit is the process's,
+	// whichever strategy sends the request. Nil takes the defaults.
+	HttpRateLimitSettings *HttpRateLimitSettings
 
 	// EchConfigStore, when set, is the space's ECH state (net_ech.go, ECH.md):
 	// the normal and resilient dialers dial its edge names with ECH while it
@@ -452,6 +467,10 @@ type ClientStrategy struct {
 	// there is one, a dial that fails beside it says nothing about the backend
 	// (PlatformTransport.noteDialFailure).
 	platformConnectionCount atomic.Int64
+	// What the transports on this strategy learned of the current network's
+	// QUIC carriers (transport_h3_path_hold.go). Set at construction; a bare
+	// test strategy has none, which holds nothing.
+	h3PathHold *h3PathHold
 
 	// Delivery evidence scales static route weights and controls serial
 	// preference. NetworkChanged advances a private path generation; hosts
@@ -482,6 +501,7 @@ func newNormalDialTlsContext(
 	tlsConfig := newClientTlsConfig(settings.TlsConfig, nextProtos)
 	// the Chrome hello, or Go's (net_tls_hello.go)
 	tlsHandshaker := newClientTlsHandshaker(settings.TlsClientHelloFingerprint, tlsConfig)
+	tlsHandshaker.keyExchangePolicy = settings.KeyExchangePolicy
 	// an edge name is dialed with ECH while the store plans it (net_ech.go)
 	echConfigStore := settings.EchConfigStore
 	// Every dial takes the explicit path below, including the mobile shape
@@ -549,7 +569,13 @@ func newNormalDialTlsContext(
 			// an unsplittable address fails in the handshake, as before
 			serverName, _, _ = net.SplitHostPort(addr)
 		}
-		return echConfigStore.dialTls(ctx, serverName, dial)
+		conn, err := echConfigStore.dialTls(ctx, serverName, dial)
+		if err != nil {
+			return nil, err
+		}
+		// after the ECH store's account of the dial: a refused key exchange is
+		// no failure of ECH
+		return settings.KeyExchangePolicy.checkConn(serverName, conn)
 	}
 }
 
@@ -728,6 +754,7 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		alwaysUseExtenders:          NewMonitorValue(false),
 		extenderUnreachable:         NewMonitorValue(false),
 		alwaysUseExtendersListeners: NewCallbackList[func()](),
+		h3PathHold:                  newH3PathHold(settings.H3PathHold),
 	}
 	if settings.ExtenderDirectoryReadOnly && settings.ExtenderDirectory != nil {
 		clientStrategy.extenderEvidence = newClientStrategyExtenderEvidence(settings.ExtenderDirectory)
@@ -834,6 +861,9 @@ func (self *ClientStrategy) networkChanged() {
 		self.findProvidersNetworkGeneration++
 		self.currentNetworkId = deriveNetworkId("network-change", fmt.Sprint(self.networkGeneration))
 	}()
+	// the new network holds no mode yet: a transport waiting out a hold dials
+	// at once, as the kicks of the others do
+	self.h3PathHold.networkChanged()
 	self.CloseIdleConnections()
 }
 
@@ -4259,6 +4289,13 @@ func httpPostWithStrategyRaw(
 		return nil, err
 	}
 
+	// after a refusal of the credential on this route, wait for its turn
+	rateLimitSettings := clientStrategy.settings.HttpRateLimitSettings
+	rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, request.Method, request.URL)
+	if err != nil {
+		return nil, err
+	}
+
 	r, err := clientStrategy.httpSerial(request, helloRequest, requestTimeout)
 	if err != nil {
 		return nil, err
@@ -4267,12 +4304,16 @@ func httpPostWithStrategyRaw(
 	if http.StatusOK != r.response.StatusCode {
 		// the response body is the error message. Typed so a caller can act on the
 		// status -- notably 402, whose body carries x402 payment terms.
-		return nil, &HttpStatusError{
+		statusErr := &HttpStatusError{
 			StatusCode: r.response.StatusCode,
 			Status:     r.response.Status,
 			Body:       r.bodyBytes,
+			RetryAfter: httpResponseRetryAfter(rateLimitSettings, r.response.Header),
 		}
+		processHttpRateLimits.record(rateLimitTicket, rateLimitSettings, statusErr)
+		return nil, statusErr
 	}
+	processHttpRateLimits.record(rateLimitTicket, rateLimitSettings, nil)
 
 	return r.bodyBytes, nil
 }
@@ -4291,6 +4332,11 @@ type HttpStatusError struct {
 	StatusCode int
 	Status     string
 	Body       []byte
+	// The wait the response's Retry-After asked for, from when it arrived,
+	// held to HttpRateLimitSettings.MaxRetryAfter; zero when it had none, or
+	// none readable. A 429 holds the next request with the same credential to
+	// the same route at least this long (net_http_rate_limit.go).
+	RetryAfter time.Duration
 }
 
 func (self *HttpStatusError) Error() string {
@@ -4411,14 +4457,17 @@ func HttpGetWithStrategyRaw(
 		return request, nil
 	}
 
+	rateLimitSettings := settings.HttpRateLimitSettings
 	var statusError *HttpStatusError
 	for attempt := 0; attempt <= max(0, settings.GetRetryCount); attempt += 1 {
 		if 0 < attempt {
-			// jittered pause before the retry
+			// jittered pause before the retry, and no sooner than the status's
+			// Retry-After
 			retryTimeout := settings.GetRetryMinTimeout
 			if settings.GetRetryMinTimeout < settings.GetRetryMaxTimeout {
 				retryTimeout += time.Duration(mathrand.Int64N(int64(settings.GetRetryMaxTimeout - settings.GetRetryMinTimeout)))
 			}
+			retryTimeout = max(retryTimeout, statusError.RetryAfter)
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -4431,12 +4480,19 @@ func HttpGetWithStrategyRaw(
 			return nil, err
 		}
 
+		// after a refusal of the credential on this route, wait for its turn
+		rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, request.Method, request.URL)
+		if err != nil {
+			return nil, err
+		}
+
 		r, err := clientStrategy.HttpParallel(request)
 		if err != nil {
 			return nil, err
 		}
 
 		if http.StatusOK == r.response.StatusCode {
+			processHttpRateLimits.record(rateLimitTicket, rateLimitSettings, nil)
 			return r.bodyBytes, nil
 		}
 
@@ -4446,8 +4502,15 @@ func HttpGetWithStrategyRaw(
 			StatusCode: r.response.StatusCode,
 			Status:     r.response.Status,
 			Body:       r.bodyBytes,
+			RetryAfter: httpResponseRetryAfter(rateLimitSettings, r.response.Header),
 		}
+		processHttpRateLimits.record(rateLimitTicket, rateLimitSettings, statusError)
 		if !slices.Contains(settings.GetRetryStatusCodes, r.response.StatusCode) {
+			return nil, statusError
+		}
+		if settings.GetRetryMaxTimeout < statusError.RetryAfter {
+			// the server asked for a longer wait than this quick retry of a
+			// gateway's blip is for: its answer stands
 			return nil, statusError
 		}
 		// a transient gateway status; pause and retry
@@ -4575,6 +4638,7 @@ func httpPostStreamRaw(
 			StatusCode: res.StatusCode,
 			Status:     res.Status,
 			Body:       bodyBytes,
+			RetryAfter: httpResponseRetryAfter(nil, res.Header),
 		}
 	}
 

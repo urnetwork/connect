@@ -389,6 +389,9 @@ func newExtenderDialTlsContext(
 		if err != nil {
 			return nil, err
 		}
+		if err := connectSettings.KeyExchangePolicy.Check(innerTlsConfig.ServerName, tlsServerConn.ConnectionState().CurveID); err != nil {
+			return nil, err
+		}
 		innerSuccess = true
 
 		return tlsServerConn, nil

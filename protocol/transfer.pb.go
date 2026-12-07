@@ -358,6 +358,53 @@ func (EncryptedControlType) EnumDescriptor() ([]byte, []int) {
 	return file_transfer_proto_rawDescGZIP(), []int{4}
 }
 
+type ClientPostQuantumKeyKind int32
+
+const (
+	ClientPostQuantumKeyKind_ClientPostQuantumKeyNone ClientPostQuantumKeyKind = 0
+	// ML-DSA-87 (FIPS 204)
+	ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87 ClientPostQuantumKeyKind = 1
+)
+
+// Enum value maps for ClientPostQuantumKeyKind.
+var (
+	ClientPostQuantumKeyKind_name = map[int32]string{
+		0: "ClientPostQuantumKeyNone",
+		1: "ClientPostQuantumKeyMlDsa87",
+	}
+	ClientPostQuantumKeyKind_value = map[string]int32{
+		"ClientPostQuantumKeyNone":    0,
+		"ClientPostQuantumKeyMlDsa87": 1,
+	}
+)
+
+func (x ClientPostQuantumKeyKind) Enum() *ClientPostQuantumKeyKind {
+	p := new(ClientPostQuantumKeyKind)
+	*p = x
+	return p
+}
+
+func (x ClientPostQuantumKeyKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ClientPostQuantumKeyKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_transfer_proto_enumTypes[5].Descriptor()
+}
+
+func (ClientPostQuantumKeyKind) Type() protoreflect.EnumType {
+	return &file_transfer_proto_enumTypes[5]
+}
+
+func (x ClientPostQuantumKeyKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ClientPostQuantumKeyKind.Descriptor instead.
+func (ClientPostQuantumKeyKind) EnumDescriptor() ([]byte, []int) {
+	return file_transfer_proto_rawDescGZIP(), []int{5}
+}
+
 type ResidentMoveKind int32
 
 const (
@@ -394,11 +441,11 @@ func (x ResidentMoveKind) String() string {
 }
 
 func (ResidentMoveKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_transfer_proto_enumTypes[5].Descriptor()
+	return file_transfer_proto_enumTypes[6].Descriptor()
 }
 
 func (ResidentMoveKind) Type() protoreflect.EnumType {
-	return &file_transfer_proto_enumTypes[5]
+	return &file_transfer_proto_enumTypes[6]
 }
 
 func (x ResidentMoveKind) Number() protoreflect.EnumNumber {
@@ -407,7 +454,7 @@ func (x ResidentMoveKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResidentMoveKind.Descriptor instead.
 func (ResidentMoveKind) EnumDescriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{5}
+	return file_transfer_proto_rawDescGZIP(), []int{6}
 }
 
 type ResidentMoveOutcome int32
@@ -440,11 +487,11 @@ func (x ResidentMoveOutcome) String() string {
 }
 
 func (ResidentMoveOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_transfer_proto_enumTypes[6].Descriptor()
+	return file_transfer_proto_enumTypes[7].Descriptor()
 }
 
 func (ResidentMoveOutcome) Type() protoreflect.EnumType {
-	return &file_transfer_proto_enumTypes[6]
+	return &file_transfer_proto_enumTypes[7]
 }
 
 func (x ResidentMoveOutcome) Number() protoreflect.EnumNumber {
@@ -453,7 +500,7 @@ func (x ResidentMoveOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResidentMoveOutcome.Descriptor instead.
 func (ResidentMoveOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{6}
+	return file_transfer_proto_rawDescGZIP(), []int{7}
 }
 
 type ResidentMoveReason int32
@@ -519,11 +566,11 @@ func (x ResidentMoveReason) String() string {
 }
 
 func (ResidentMoveReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_transfer_proto_enumTypes[7].Descriptor()
+	return file_transfer_proto_enumTypes[8].Descriptor()
 }
 
 func (ResidentMoveReason) Type() protoreflect.EnumType {
-	return &file_transfer_proto_enumTypes[7]
+	return &file_transfer_proto_enumTypes[8]
 }
 
 func (x ResidentMoveReason) Number() protoreflect.EnumNumber {
@@ -532,7 +579,7 @@ func (x ResidentMoveReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResidentMoveReason.Descriptor instead.
 func (ResidentMoveReason) EnumDescriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{7}
+	return file_transfer_proto_rawDescGZIP(), []int{8}
 }
 
 type TransferPath struct {
@@ -3198,8 +3245,12 @@ type ClientKey struct {
 	// operator-selected domain. A configured provider sends the same digest
 	// used by its original signed close reports on every key rotation.
 	HistoryDomainHash []byte `protobuf:"bytes,2,opt,name=history_domain_hash,json=historyDomainHash,proto3" json:"history_domain_hash,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Optional post-quantum identity key beside the Ed25519 key, bound to it
+	// and to the client id (`client_post_quantum_key.go`). A platform that
+	// does not know the field ignores it and keeps the Ed25519 key as before.
+	PostQuantumKey *ClientPostQuantumKey `protobuf:"bytes,3,opt,name=post_quantum_key,json=postQuantumKey,proto3" json:"post_quantum_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ClientKey) Reset() {
@@ -3242,6 +3293,88 @@ func (x *ClientKey) GetPublicKey() []byte {
 func (x *ClientKey) GetHistoryDomainHash() []byte {
 	if x != nil {
 		return x.HistoryDomainHash
+	}
+	return nil
+}
+
+func (x *ClientKey) GetPostQuantumKey() *ClientPostQuantumKey {
+	if x != nil {
+		return x.PostQuantumKey
+	}
+	return nil
+}
+
+// A client's post-quantum identity key. Its private half is derived from the
+// client's Ed25519 seed, so it never needs storage of its own. Both keys sign
+// one binding statement that names the client id and both public keys: the
+// Ed25519 signature says the current identity accepts the new key, and the
+// post-quantum signature proves the client holds it.
+type ClientPostQuantumKey struct {
+	state     protoimpl.MessageState   `protogen:"open.v1"`
+	Kind      ClientPostQuantumKeyKind `protobuf:"varint,1,opt,name=kind,proto3,enum=bringyour.ClientPostQuantumKeyKind" json:"kind,omitempty"`
+	PublicKey []byte                   `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	// the Ed25519 key's signature of the binding statement
+	Ed25519BindingSignature []byte `protobuf:"bytes,3,opt,name=ed25519_binding_signature,json=ed25519BindingSignature,proto3" json:"ed25519_binding_signature,omitempty"`
+	// the post-quantum key's signature of the binding statement
+	PostQuantumBindingSignature []byte `protobuf:"bytes,4,opt,name=post_quantum_binding_signature,json=postQuantumBindingSignature,proto3" json:"post_quantum_binding_signature,omitempty"`
+	unknownFields               protoimpl.UnknownFields
+	sizeCache                   protoimpl.SizeCache
+}
+
+func (x *ClientPostQuantumKey) Reset() {
+	*x = ClientPostQuantumKey{}
+	mi := &file_transfer_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClientPostQuantumKey) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClientPostQuantumKey) ProtoMessage() {}
+
+func (x *ClientPostQuantumKey) ProtoReflect() protoreflect.Message {
+	mi := &file_transfer_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClientPostQuantumKey.ProtoReflect.Descriptor instead.
+func (*ClientPostQuantumKey) Descriptor() ([]byte, []int) {
+	return file_transfer_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *ClientPostQuantumKey) GetKind() ClientPostQuantumKeyKind {
+	if x != nil {
+		return x.Kind
+	}
+	return ClientPostQuantumKeyKind_ClientPostQuantumKeyNone
+}
+
+func (x *ClientPostQuantumKey) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
+}
+
+func (x *ClientPostQuantumKey) GetEd25519BindingSignature() []byte {
+	if x != nil {
+		return x.Ed25519BindingSignature
+	}
+	return nil
+}
+
+func (x *ClientPostQuantumKey) GetPostQuantumBindingSignature() []byte {
+	if x != nil {
+		return x.PostQuantumBindingSignature
 	}
 	return nil
 }
@@ -3300,7 +3433,7 @@ type EncryptedControl struct {
 
 func (x *EncryptedControl) Reset() {
 	*x = EncryptedControl{}
-	mi := &file_transfer_proto_msgTypes[31]
+	mi := &file_transfer_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3312,7 +3445,7 @@ func (x *EncryptedControl) String() string {
 func (*EncryptedControl) ProtoMessage() {}
 
 func (x *EncryptedControl) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[31]
+	mi := &file_transfer_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3325,7 +3458,7 @@ func (x *EncryptedControl) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncryptedControl.ProtoReflect.Descriptor instead.
 func (*EncryptedControl) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{31}
+	return file_transfer_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *EncryptedControl) GetControlType() EncryptedControlType {
@@ -3398,7 +3531,7 @@ type ResidentMigrate struct {
 
 func (x *ResidentMigrate) Reset() {
 	*x = ResidentMigrate{}
-	mi := &file_transfer_proto_msgTypes[32]
+	mi := &file_transfer_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3410,7 +3543,7 @@ func (x *ResidentMigrate) String() string {
 func (*ResidentMigrate) ProtoMessage() {}
 
 func (x *ResidentMigrate) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[32]
+	mi := &file_transfer_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3423,7 +3556,7 @@ func (x *ResidentMigrate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResidentMigrate.ProtoReflect.Descriptor instead.
 func (*ResidentMigrate) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{32}
+	return file_transfer_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ResidentMigrate) GetMigrateTime() uint64 {
@@ -3478,7 +3611,7 @@ type ResidentMoveTarget struct {
 
 func (x *ResidentMoveTarget) Reset() {
 	*x = ResidentMoveTarget{}
-	mi := &file_transfer_proto_msgTypes[33]
+	mi := &file_transfer_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3490,7 +3623,7 @@ func (x *ResidentMoveTarget) String() string {
 func (*ResidentMoveTarget) ProtoMessage() {}
 
 func (x *ResidentMoveTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[33]
+	mi := &file_transfer_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3503,7 +3636,7 @@ func (x *ResidentMoveTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResidentMoveTarget.ProtoReflect.Descriptor instead.
 func (*ResidentMoveTarget) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{33}
+	return file_transfer_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ResidentMoveTarget) GetIp() []byte {
@@ -3531,7 +3664,7 @@ type ResidentMoveResult struct {
 
 func (x *ResidentMoveResult) Reset() {
 	*x = ResidentMoveResult{}
-	mi := &file_transfer_proto_msgTypes[34]
+	mi := &file_transfer_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3543,7 +3676,7 @@ func (x *ResidentMoveResult) String() string {
 func (*ResidentMoveResult) ProtoMessage() {}
 
 func (x *ResidentMoveResult) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[34]
+	mi := &file_transfer_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3556,7 +3689,7 @@ func (x *ResidentMoveResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResidentMoveResult.ProtoReflect.Descriptor instead.
 func (*ResidentMoveResult) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{34}
+	return file_transfer_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ResidentMoveResult) GetMoveId() []byte {
@@ -3605,7 +3738,7 @@ type NetworkSessionsChanged struct {
 
 func (x *NetworkSessionsChanged) Reset() {
 	*x = NetworkSessionsChanged{}
-	mi := &file_transfer_proto_msgTypes[35]
+	mi := &file_transfer_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3617,7 +3750,7 @@ func (x *NetworkSessionsChanged) String() string {
 func (*NetworkSessionsChanged) ProtoMessage() {}
 
 func (x *NetworkSessionsChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[35]
+	mi := &file_transfer_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3630,7 +3763,7 @@ func (x *NetworkSessionsChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkSessionsChanged.ProtoReflect.Descriptor instead.
 func (*NetworkSessionsChanged) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{35}
+	return file_transfer_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *NetworkSessionsChanged) GetGeneration() string {
@@ -3664,7 +3797,7 @@ type StreamAuthorization struct {
 
 func (x *StreamAuthorization) Reset() {
 	*x = StreamAuthorization{}
-	mi := &file_transfer_proto_msgTypes[36]
+	mi := &file_transfer_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3676,7 +3809,7 @@ func (x *StreamAuthorization) String() string {
 func (*StreamAuthorization) ProtoMessage() {}
 
 func (x *StreamAuthorization) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[36]
+	mi := &file_transfer_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3689,7 +3822,7 @@ func (x *StreamAuthorization) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamAuthorization.ProtoReflect.Descriptor instead.
 func (*StreamAuthorization) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{36}
+	return file_transfer_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *StreamAuthorization) GetStreamId() []byte {
@@ -3989,11 +4122,18 @@ const file_transfer_proto_rawDesc = "" +
 	"\vProvidePing\"\x90\x01\n" +
 	"\fEncryptedKey\x126\n" +
 	"\x17provide_tls_certificate\x18\x01 \x03(\fR\x15provideTlsCertificate\x12H\n" +
-	"!client_key_signed_tls_certificate\x18\x02 \x01(\fR\x1dclientKeySignedTlsCertificate\"Z\n" +
+	"!client_key_signed_tls_certificate\x18\x02 \x01(\fR\x1dclientKeySignedTlsCertificate\"\xa5\x01\n" +
 	"\tClientKey\x12\x1d\n" +
 	"\n" +
 	"public_key\x18\x01 \x01(\fR\tpublicKey\x12.\n" +
-	"\x13history_domain_hash\x18\x02 \x01(\fR\x11historyDomainHash\"\xf7\x01\n" +
+	"\x13history_domain_hash\x18\x02 \x01(\fR\x11historyDomainHash\x12I\n" +
+	"\x10post_quantum_key\x18\x03 \x01(\v2\x1f.bringyour.ClientPostQuantumKeyR\x0epostQuantumKey\"\xef\x01\n" +
+	"\x14ClientPostQuantumKey\x127\n" +
+	"\x04kind\x18\x01 \x01(\x0e2#.bringyour.ClientPostQuantumKeyKindR\x04kind\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x02 \x01(\fR\tpublicKey\x12:\n" +
+	"\x19ed25519_binding_signature\x18\x03 \x01(\fR\x17ed25519BindingSignature\x12C\n" +
+	"\x1epost_quantum_binding_signature\x18\x04 \x01(\fR\x1bpostQuantumBindingSignature\"\xf7\x01\n" +
 	"\x10EncryptedControl\x12B\n" +
 	"\fcontrol_type\x18\x01 \x01(\x0e2\x1f.bringyour.EncryptedControlTypeR\vcontrolType\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12:\n" +
@@ -4061,7 +4201,10 @@ const file_transfer_proto_rawDesc = "" +
 	"\x14EncryptedControlNone\x10\x00\x12\x1d\n" +
 	"\x19EncryptedControlHandshake\x10\x01\x12!\n" +
 	"\x1dEncryptedControlIdentityProof\x10\x02\x12#\n" +
-	"\x1fEncryptedControlUnknownWrapNack\x10\x03*k\n" +
+	"\x1fEncryptedControlUnknownWrapNack\x10\x03*Y\n" +
+	"\x18ClientPostQuantumKeyKind\x12\x1c\n" +
+	"\x18ClientPostQuantumKeyNone\x10\x00\x12\x1f\n" +
+	"\x1bClientPostQuantumKeyMlDsa87\x10\x01*k\n" +
 	"\x10ResidentMoveKind\x12\x19\n" +
 	"\x15ResidentMoveKindDrain\x10\x00\x12\x1c\n" +
 	"\x18ResidentMoveKindAdvisory\x10\x01\x12\x1e\n" +
@@ -4097,93 +4240,97 @@ func file_transfer_proto_rawDescGZIP() []byte {
 	return file_transfer_proto_rawDescData
 }
 
-var file_transfer_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
-var file_transfer_proto_msgTypes = make([]protoimpl.MessageInfo, 37)
+var file_transfer_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
+var file_transfer_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
 var file_transfer_proto_goTypes = []any{
 	(SequenceRole)(0),              // 0: bringyour.SequenceRole
 	(ProvideMode)(0),               // 1: bringyour.ProvideMode
 	(SignalType)(0),                // 2: bringyour.SignalType
 	(ContractError)(0),             // 3: bringyour.ContractError
 	(EncryptedControlType)(0),      // 4: bringyour.EncryptedControlType
-	(ResidentMoveKind)(0),          // 5: bringyour.ResidentMoveKind
-	(ResidentMoveOutcome)(0),       // 6: bringyour.ResidentMoveOutcome
-	(ResidentMoveReason)(0),        // 7: bringyour.ResidentMoveReason
-	(*TransferPath)(nil),           // 8: bringyour.TransferPath
-	(*TransferFrame)(nil),          // 9: bringyour.TransferFrame
-	(*FilteredTransferFrame)(nil),  // 10: bringyour.FilteredTransferFrame
-	(*Pack)(nil),                   // 11: bringyour.Pack
-	(*FilteredPack)(nil),           // 12: bringyour.FilteredPack
-	(*Ack)(nil),                    // 13: bringyour.Ack
-	(*Tag)(nil),                    // 14: bringyour.Tag
-	(*Auth)(nil),                   // 15: bringyour.Auth
-	(*Provide)(nil),                // 16: bringyour.Provide
-	(*ProvideKey)(nil),             // 17: bringyour.ProvideKey
-	(*StreamOpen)(nil),             // 18: bringyour.StreamOpen
-	(*StreamClose)(nil),            // 19: bringyour.StreamClose
-	(*StreamReset)(nil),            // 20: bringyour.StreamReset
-	(*CloseSequences)(nil),         // 21: bringyour.CloseSequences
-	(*ContractsNoRecord)(nil),      // 22: bringyour.ContractsNoRecord
-	(*ObservedAddresses)(nil),      // 23: bringyour.ObservedAddresses
-	(*NetworkPeer)(nil),            // 24: bringyour.NetworkPeer
-	(*NetworkPeersReset)(nil),      // 25: bringyour.NetworkPeersReset
-	(*NetworkPeersUpdate)(nil),     // 26: bringyour.NetworkPeersUpdate
-	(*ExchangeSignals)(nil),        // 27: bringyour.ExchangeSignals
-	(*ExchangeSignal)(nil),         // 28: bringyour.ExchangeSignal
-	(*CreateContract)(nil),         // 29: bringyour.CreateContract
-	(*CreateContractResult)(nil),   // 30: bringyour.CreateContractResult
-	(*Contract)(nil),               // 31: bringyour.Contract
-	(*StoredContract)(nil),         // 32: bringyour.StoredContract
-	(*CloseContract)(nil),          // 33: bringyour.CloseContract
-	(*PeerAudit)(nil),              // 34: bringyour.PeerAudit
-	(*ControlPing)(nil),            // 35: bringyour.ControlPing
-	(*ProvidePing)(nil),            // 36: bringyour.ProvidePing
-	(*EncryptedKey)(nil),           // 37: bringyour.EncryptedKey
-	(*ClientKey)(nil),              // 38: bringyour.ClientKey
-	(*EncryptedControl)(nil),       // 39: bringyour.EncryptedControl
-	(*ResidentMigrate)(nil),        // 40: bringyour.ResidentMigrate
-	(*ResidentMoveTarget)(nil),     // 41: bringyour.ResidentMoveTarget
-	(*ResidentMoveResult)(nil),     // 42: bringyour.ResidentMoveResult
-	(*NetworkSessionsChanged)(nil), // 43: bringyour.NetworkSessionsChanged
-	(*StreamAuthorization)(nil),    // 44: bringyour.StreamAuthorization
-	(*Frame)(nil),                  // 45: bringyour.Frame
-	(MessageType)(0),               // 46: bringyour.MessageType
+	(ClientPostQuantumKeyKind)(0),  // 5: bringyour.ClientPostQuantumKeyKind
+	(ResidentMoveKind)(0),          // 6: bringyour.ResidentMoveKind
+	(ResidentMoveOutcome)(0),       // 7: bringyour.ResidentMoveOutcome
+	(ResidentMoveReason)(0),        // 8: bringyour.ResidentMoveReason
+	(*TransferPath)(nil),           // 9: bringyour.TransferPath
+	(*TransferFrame)(nil),          // 10: bringyour.TransferFrame
+	(*FilteredTransferFrame)(nil),  // 11: bringyour.FilteredTransferFrame
+	(*Pack)(nil),                   // 12: bringyour.Pack
+	(*FilteredPack)(nil),           // 13: bringyour.FilteredPack
+	(*Ack)(nil),                    // 14: bringyour.Ack
+	(*Tag)(nil),                    // 15: bringyour.Tag
+	(*Auth)(nil),                   // 16: bringyour.Auth
+	(*Provide)(nil),                // 17: bringyour.Provide
+	(*ProvideKey)(nil),             // 18: bringyour.ProvideKey
+	(*StreamOpen)(nil),             // 19: bringyour.StreamOpen
+	(*StreamClose)(nil),            // 20: bringyour.StreamClose
+	(*StreamReset)(nil),            // 21: bringyour.StreamReset
+	(*CloseSequences)(nil),         // 22: bringyour.CloseSequences
+	(*ContractsNoRecord)(nil),      // 23: bringyour.ContractsNoRecord
+	(*ObservedAddresses)(nil),      // 24: bringyour.ObservedAddresses
+	(*NetworkPeer)(nil),            // 25: bringyour.NetworkPeer
+	(*NetworkPeersReset)(nil),      // 26: bringyour.NetworkPeersReset
+	(*NetworkPeersUpdate)(nil),     // 27: bringyour.NetworkPeersUpdate
+	(*ExchangeSignals)(nil),        // 28: bringyour.ExchangeSignals
+	(*ExchangeSignal)(nil),         // 29: bringyour.ExchangeSignal
+	(*CreateContract)(nil),         // 30: bringyour.CreateContract
+	(*CreateContractResult)(nil),   // 31: bringyour.CreateContractResult
+	(*Contract)(nil),               // 32: bringyour.Contract
+	(*StoredContract)(nil),         // 33: bringyour.StoredContract
+	(*CloseContract)(nil),          // 34: bringyour.CloseContract
+	(*PeerAudit)(nil),              // 35: bringyour.PeerAudit
+	(*ControlPing)(nil),            // 36: bringyour.ControlPing
+	(*ProvidePing)(nil),            // 37: bringyour.ProvidePing
+	(*EncryptedKey)(nil),           // 38: bringyour.EncryptedKey
+	(*ClientKey)(nil),              // 39: bringyour.ClientKey
+	(*ClientPostQuantumKey)(nil),   // 40: bringyour.ClientPostQuantumKey
+	(*EncryptedControl)(nil),       // 41: bringyour.EncryptedControl
+	(*ResidentMigrate)(nil),        // 42: bringyour.ResidentMigrate
+	(*ResidentMoveTarget)(nil),     // 43: bringyour.ResidentMoveTarget
+	(*ResidentMoveResult)(nil),     // 44: bringyour.ResidentMoveResult
+	(*NetworkSessionsChanged)(nil), // 45: bringyour.NetworkSessionsChanged
+	(*StreamAuthorization)(nil),    // 46: bringyour.StreamAuthorization
+	(*Frame)(nil),                  // 47: bringyour.Frame
+	(MessageType)(0),               // 48: bringyour.MessageType
 }
 var file_transfer_proto_depIdxs = []int32{
-	8,  // 0: bringyour.TransferFrame.transfer_path:type_name -> bringyour.TransferPath
-	45, // 1: bringyour.TransferFrame.frame:type_name -> bringyour.Frame
-	46, // 2: bringyour.TransferFrame.message_type:type_name -> bringyour.MessageType
-	11, // 3: bringyour.TransferFrame.pack:type_name -> bringyour.Pack
-	13, // 4: bringyour.TransferFrame.ack:type_name -> bringyour.Ack
+	9,  // 0: bringyour.TransferFrame.transfer_path:type_name -> bringyour.TransferPath
+	47, // 1: bringyour.TransferFrame.frame:type_name -> bringyour.Frame
+	48, // 2: bringyour.TransferFrame.message_type:type_name -> bringyour.MessageType
+	12, // 3: bringyour.TransferFrame.pack:type_name -> bringyour.Pack
+	14, // 4: bringyour.TransferFrame.ack:type_name -> bringyour.Ack
 	0,  // 5: bringyour.TransferFrame.session_role:type_name -> bringyour.SequenceRole
-	8,  // 6: bringyour.FilteredTransferFrame.transfer_path:type_name -> bringyour.TransferPath
-	45, // 7: bringyour.Pack.frames:type_name -> bringyour.Frame
-	45, // 8: bringyour.Pack.contract_frame:type_name -> bringyour.Frame
-	14, // 9: bringyour.Pack.tag:type_name -> bringyour.Tag
-	45, // 10: bringyour.FilteredPack.contract_frame:type_name -> bringyour.Frame
-	14, // 11: bringyour.Ack.tag:type_name -> bringyour.Tag
-	17, // 12: bringyour.Provide.keys:type_name -> bringyour.ProvideKey
+	9,  // 6: bringyour.FilteredTransferFrame.transfer_path:type_name -> bringyour.TransferPath
+	47, // 7: bringyour.Pack.frames:type_name -> bringyour.Frame
+	47, // 8: bringyour.Pack.contract_frame:type_name -> bringyour.Frame
+	15, // 9: bringyour.Pack.tag:type_name -> bringyour.Tag
+	47, // 10: bringyour.FilteredPack.contract_frame:type_name -> bringyour.Frame
+	15, // 11: bringyour.Ack.tag:type_name -> bringyour.Tag
+	18, // 12: bringyour.Provide.keys:type_name -> bringyour.ProvideKey
 	1,  // 13: bringyour.ProvideKey.mode:type_name -> bringyour.ProvideMode
-	18, // 14: bringyour.StreamReset.streams:type_name -> bringyour.StreamOpen
+	19, // 14: bringyour.StreamReset.streams:type_name -> bringyour.StreamOpen
 	1,  // 15: bringyour.NetworkPeer.provide_modes:type_name -> bringyour.ProvideMode
-	24, // 16: bringyour.NetworkPeersUpdate.peers:type_name -> bringyour.NetworkPeer
-	28, // 17: bringyour.ExchangeSignals.signals:type_name -> bringyour.ExchangeSignal
+	25, // 16: bringyour.NetworkPeersUpdate.peers:type_name -> bringyour.NetworkPeer
+	29, // 17: bringyour.ExchangeSignals.signals:type_name -> bringyour.ExchangeSignal
 	2,  // 18: bringyour.ExchangeSignal.signal_type:type_name -> bringyour.SignalType
 	0,  // 19: bringyour.CreateContract.sender_role:type_name -> bringyour.SequenceRole
 	3,  // 20: bringyour.CreateContractResult.error:type_name -> bringyour.ContractError
-	31, // 21: bringyour.CreateContractResult.contract:type_name -> bringyour.Contract
-	29, // 22: bringyour.CreateContractResult.create_contract:type_name -> bringyour.CreateContract
+	32, // 21: bringyour.CreateContractResult.contract:type_name -> bringyour.Contract
+	30, // 22: bringyour.CreateContractResult.create_contract:type_name -> bringyour.CreateContract
 	1,  // 23: bringyour.Contract.provide_mode:type_name -> bringyour.ProvideMode
-	4,  // 24: bringyour.EncryptedControl.control_type:type_name -> bringyour.EncryptedControlType
-	0,  // 25: bringyour.EncryptedControl.session_role:type_name -> bringyour.SequenceRole
-	5,  // 26: bringyour.ResidentMigrate.kind:type_name -> bringyour.ResidentMoveKind
-	41, // 27: bringyour.ResidentMigrate.targets:type_name -> bringyour.ResidentMoveTarget
-	6,  // 28: bringyour.ResidentMoveResult.outcome:type_name -> bringyour.ResidentMoveOutcome
-	7,  // 29: bringyour.ResidentMoveResult.reason:type_name -> bringyour.ResidentMoveReason
-	30, // [30:30] is the sub-list for method output_type
-	30, // [30:30] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	40, // 24: bringyour.ClientKey.post_quantum_key:type_name -> bringyour.ClientPostQuantumKey
+	5,  // 25: bringyour.ClientPostQuantumKey.kind:type_name -> bringyour.ClientPostQuantumKeyKind
+	4,  // 26: bringyour.EncryptedControl.control_type:type_name -> bringyour.EncryptedControlType
+	0,  // 27: bringyour.EncryptedControl.session_role:type_name -> bringyour.SequenceRole
+	6,  // 28: bringyour.ResidentMigrate.kind:type_name -> bringyour.ResidentMoveKind
+	43, // 29: bringyour.ResidentMigrate.targets:type_name -> bringyour.ResidentMoveTarget
+	7,  // 30: bringyour.ResidentMoveResult.outcome:type_name -> bringyour.ResidentMoveOutcome
+	8,  // 31: bringyour.ResidentMoveResult.reason:type_name -> bringyour.ResidentMoveReason
+	32, // [32:32] is the sub-list for method output_type
+	32, // [32:32] is the sub-list for method input_type
+	32, // [32:32] is the sub-list for extension type_name
+	32, // [32:32] is the sub-list for extension extendee
+	0,  // [0:32] is the sub-list for field type_name
 }
 
 func init() { file_transfer_proto_init() }
@@ -4204,14 +4351,14 @@ func file_transfer_proto_init() {
 	file_transfer_proto_msgTypes[22].OneofWrappers = []any{}
 	file_transfer_proto_msgTypes[23].OneofWrappers = []any{}
 	file_transfer_proto_msgTypes[24].OneofWrappers = []any{}
-	file_transfer_proto_msgTypes[31].OneofWrappers = []any{}
+	file_transfer_proto_msgTypes[32].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transfer_proto_rawDesc), len(file_transfer_proto_rawDesc)),
-			NumEnums:      8,
-			NumMessages:   37,
+			NumEnums:      9,
+			NumMessages:   38,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

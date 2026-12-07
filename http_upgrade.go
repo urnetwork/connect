@@ -52,6 +52,9 @@ type HTTPUpgradeError struct {
 	// for every other status. A transport's next dial waits at least this
 	// long (transport_retry_after.go).
 	RetryAfter time.Duration
+	// The platform refused the connection for its tls key exchange
+	// (net_key_exchange.go). Terminal.
+	KeyExchange bool
 }
 
 // The refusal of an upgrade answered with status. A 429's Retry-After, read
@@ -65,6 +68,12 @@ func newHTTPUpgradeRejection(statusCode int, header http.Header, terminal bool) 
 	if statusCode == http.StatusTooManyRequests {
 		rejection.RetryAfter = platformRetryAfter(header, time.Now())
 		rejection.Terminal = rejection.Terminal || 0 < rejection.RetryAfter
+	}
+	if keyExchangeRefusedResponse(statusCode, header) {
+		// an answer about the connection's tls, so neither a fresh
+		// negotiation nor another round at once would change it
+		rejection.KeyExchange = true
+		rejection.Terminal = true
 	}
 	return rejection
 }
@@ -474,9 +483,11 @@ func dialH1MessagesWithinDeadline(ctx context.Context, address string, header ht
 	}
 	ws, response, err := dialH1WebSocket(ctx, address, header, dialer)
 	if err != nil {
-		if response != nil && response.StatusCode == http.StatusTooManyRequests {
-			// the limit and its Retry-After, as a framed upgrade's refusal
-			// carries them, for the transport's next dial
+		if response != nil && (response.StatusCode == http.StatusTooManyRequests ||
+			keyExchangeRefusedResponse(response.StatusCode, response.Header)) {
+			// the limit and its Retry-After, or the refusal of the key
+			// exchange, as a framed upgrade's refusal carries them, for the
+			// transport's next dial
 			err = errors.Join(err, newHTTPUpgradeRejection(response.StatusCode, response.Header, false))
 		}
 		if response != nil && response.Body != nil {

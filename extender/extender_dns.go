@@ -99,14 +99,19 @@ func newExtenderDnsForwarder(server *ExtenderServer, packetConn net.PacketConn) 
 	return self
 }
 
-// One worker, which owns a query until its answer is written.
+// One worker, which owns a query until its answer is written. The source's
+// in-flight slot is released once the answer is ready, before it is written:
+// a client that asks again as soon as it reads an answer, as a stub resolver
+// asks AAAA after A, is never refused as still in flight (A6).
 func (self *extenderDnsForwarder) run() {
 	for {
 		select {
 		case <-self.ctx.Done():
 			return
 		case query := <-self.queries:
-			self.resolveQuery(query)
+			if answerBytes := self.resolveQuery(query); answerBytes != nil {
+				self.writeAnswer(query, answerBytes)
+			}
 		}
 	}
 }
@@ -204,27 +209,27 @@ func (self *extenderDnsForwarder) pruneSourceStatesWithLock(now time.Time) {
 	}
 }
 
-// Resolves one admitted query and writes its answer on the carrier socket.
-func (self *extenderDnsForwarder) resolveQuery(query *extenderDnsQuery) {
+// Resolves one admitted query into its answer, or nil when it gets none, and
+// releases the source's in-flight slot on return, a panic included.
+func (self *extenderDnsForwarder) resolveQuery(query *extenderDnsQuery) []byte {
 	defer self.release(query.source)
 
 	var parser dnsmessage.Parser
 	header, err := parser.Start(query.queryBytes)
 	if err != nil {
 		self.server.reportError("dns query", err)
-		return
+		return nil
 	}
 	question, err := parser.Question()
 	if err != nil {
 		self.server.reportError("dns query", err)
-		return
+		return nil
 	}
 	edns := connect.DnsQueryHasOpt(&parser)
 
 	if question.Type == dnsmessage.TypeALL {
 		// ANY is a reflection amplifier and answers nothing useful (A6)
-		self.answerStatus(query, header, question, dnsmessage.RCodeRefused, false)
-		return
+		return self.statusAnswer(header, question, dnsmessage.RCodeRefused, false)
 	}
 
 	// the resolver asks with the name in lower case; the answer gets the
@@ -232,7 +237,7 @@ func (self *extenderDnsForwarder) resolveQuery(query *extenderDnsQuery) {
 	name := strings.TrimSuffix(question.Name.String(), ".")
 	if name == "" {
 		self.server.reportError("dns query", extenderFixedError("the query has no name"))
-		return
+		return nil
 	}
 
 	forwardCtx := self.ctx
@@ -249,7 +254,7 @@ func (self *extenderDnsForwarder) resolveQuery(query *extenderDnsQuery) {
 		// a resolver that did not answer is silence here too; the client
 		// retries or moves to another resolver
 		self.server.reportError("dns query", extenderFixedError("the query did not resolve"))
-		return
+		return nil
 	}
 	// the upstream answer carries the id and the lower case name of the query
 	// the cache made, and an OPT record, since every DoH query asks with one.
@@ -260,29 +265,27 @@ func (self *extenderDnsForwarder) resolveQuery(query *extenderDnsQuery) {
 	answerBytes, ok := connect.DnsResponseForQuery(responseBytes, header.ID, question, edns)
 	if !ok {
 		self.server.reportError("dns query", extenderFixedError("the answer is not for the query"))
-		return
+		return nil
 	}
 
 	maxByteCount := self.server.settings.DnsMaxResponseByteCount
 	if 0 < maxByteCount && maxByteCount < len(answerBytes) {
 		// over what the datagram may carry: answer the header with TC set and
 		// no sections, which is what tells the client to ask again over tcp
-		self.answerStatus(query, header, question, dnsmessage.RCodeSuccess, true)
-		return
+		return self.statusAnswer(header, question, dnsmessage.RCodeSuccess, true)
 	}
 
-	self.writeAnswer(query, answerBytes)
+	return answerBytes
 }
 
-// Answers one query with a status and no sections: the ANY refusal and the
-// truncation of an oversized answer (A6).
-func (self *extenderDnsForwarder) answerStatus(
-	query *extenderDnsQuery,
+// The answer of one query with a status and no sections, or nil when it cannot
+// be built: the ANY refusal and the truncation of an oversized answer (A6).
+func (self *extenderDnsForwarder) statusAnswer(
 	header dnsmessage.Header,
 	question dnsmessage.Question,
 	rcode dnsmessage.RCode,
 	truncated bool,
-) {
+) []byte {
 	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{
 		ID:                 header.ID,
 		Response:           true,
@@ -295,18 +298,18 @@ func (self *extenderDnsForwarder) answerStatus(
 	builder.EnableCompression()
 	if err := builder.StartQuestions(); err != nil {
 		self.server.reportError("dns answer", err)
-		return
+		return nil
 	}
 	if err := builder.Question(question); err != nil {
 		self.server.reportError("dns answer", err)
-		return
+		return nil
 	}
 	answerBytes, err := builder.Finish()
 	if err != nil {
 		self.server.reportError("dns answer", err)
-		return
+		return nil
 	}
-	self.writeAnswer(query, answerBytes)
+	return answerBytes
 }
 
 // Writes one answer on the carrier socket, which the translation reads from

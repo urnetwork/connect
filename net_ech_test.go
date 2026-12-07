@@ -130,6 +130,8 @@ type testEchEdge struct {
 	// whether the edge holds a certificate for the public name, so a
 	// rejection is authenticated
 	publicNameCertificate bool
+	// the key exchange groups the edge accepts; none for Go's own
+	groups []tls.CurveID
 }
 
 // Starts a local https edge for testTlsHelloServerName that captures every
@@ -151,6 +153,7 @@ func newTestEchServer(t *testing.T, handler http.Handler, edge testEchEdge) *tes
 	server.TLS = &tls.Config{
 		NextProtos:               []string{"h2", "http/1.1"},
 		EncryptedClientHelloKeys: edge.keys,
+		CurvePreferences:         edge.groups,
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if hello.ServerName == testEchPublicName && edge.publicNameCertificate {
 				certificate := certificates[testEchPublicName]

@@ -205,12 +205,16 @@ type chromeTlsConn struct {
 	// these are the chains the cache verified or reused
 	chainCacheVerified bool
 	verifiedChains     [][]*x509.Certificate
+	// the key exchange group the server chose; 0 for a tls 1.2 handshake. uTLS
+	// keeps it only in the handshake's own state.
+	keyExchange tls.CurveID
 }
 
 // The handshake's state in crypto/tls's type (`tlsConnectionState`), with
 // the verified chains wherever they were verified.
 func (self *chromeTlsConn) ConnectionState() tls.ConnectionState {
 	state := tlsConnectionState(self.UConn.ConnectionState())
+	state.CurveID = self.keyExchange
 	if self.chainCacheVerified {
 		state.VerifiedChains = self.verifiedChains
 	}
@@ -292,6 +296,11 @@ type clientTlsHandshaker struct {
 	// verifies the Chrome hello's chains where it serves the dial; nil for Go's
 	// hello, which verifies as crypto/tls does
 	chainCache *tlsVerifiedChainCache
+	// counts how far the Chrome hello gets to the policy's hosts
+	// (net_key_exchange.go); nil counts nothing
+	keyExchangePolicy *KeyExchangePolicy
+	// the path's dialer cuts the hello into pieces
+	fragmented bool
 }
 
 // The handshaker of a dial path with config, presenting the hello the
@@ -348,7 +357,9 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 			}
 		}
 	}
-	if err := uconn.HandshakeContext(ctx); err != nil {
+	err = uconn.HandshakeContext(ctx)
+	self.keyExchangePolicy.noteHello(ctx, config.ServerName, self.fragmented, uconn.HandshakeState.ServerHello != nil, err)
+	if err != nil {
 		uconn.Close()
 		// crypto/tls's type where it has one, so a refused certificate or a
 		// peer that does not speak tls reads the same whichever hello was sent
@@ -369,16 +380,19 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 	}
 	// a server that settled on a group the hello shared no key for asked for a
 	// retry; the session key is the server name (uTLS keys tickets by it)
-	if serverHello := uconn.HandshakeState.ServerHello; serverHello != nil && serverHello.ServerShare.Group != 0 &&
-		!slices.Contains(keyShareGroups, serverHello.ServerShare.Group) {
-		self.chromeSessionCache.markHelloRetry(config.ServerName)
+	keyExchange := tls.CurveID(0)
+	if serverHello := uconn.HandshakeState.ServerHello; serverHello != nil && serverHello.ServerShare.Group != 0 {
+		keyExchange = tls.CurveID(serverHello.ServerShare.Group)
+		if !slices.Contains(keyShareGroups, serverHello.ServerShare.Group) {
+			self.chromeSessionCache.markHelloRetry(config.ServerName)
+		}
 	}
 	// only the handshake reads the hello's extensions and its key share
 	// private keys; release them, as crypto/tls does, rather than keep about
 	// 10 KiB and ephemeral keys for the life of the connection
 	uconn.Extensions = nil
 	uconn.HandshakeState.State13.KeyShareKeys = nil
-	chromeConn := &chromeTlsConn{UConn: uconn}
+	chromeConn := &chromeTlsConn{UConn: uconn, keyExchange: keyExchange}
 	if chainVerification != nil {
 		chromeConn.chainCacheVerified = true
 		chromeConn.verifiedChains = chainVerification.verifiedChains
