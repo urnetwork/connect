@@ -8860,6 +8860,8 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					return
 				}
 			}
+			// Close drains race owners under stateLock. Registration checks
+			// cancellation under that lock before acquiring any new owner.
 			switch len(orderedClients) {
 			case 0:
 				return
@@ -8874,6 +8876,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				func() {
 					update.stateLock.Lock()
 					defer update.stateLock.Unlock()
+					if update.IsDone() {
+						return
+					}
 					if client := update.client.Load(); client != nil {
 						committedClient = client
 						return
@@ -9053,6 +9058,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				func() {
 					update.stateLock.Lock()
 					defer update.stateLock.Unlock()
+					if update.IsDone() {
+						return
+					}
 					if client := update.client.Load(); client != nil {
 						committedClient = client
 						return
