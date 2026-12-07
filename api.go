@@ -417,6 +417,27 @@ type FindProviders2Args struct {
 	// as before the field, is legacy mode: exactly the answer an older client
 	// gets. An older server ignores it and does not echo it.
 	Select *FindProvidersSelect `json:"select,omitempty"`
+	// "residential" keeps only providers whose exit address, as the
+	// platform's egress probe saw it within the last day, and whose
+	// connection address both classify as a consumer access ISP, in every
+	// draw, providers named by a `ClientId` spec included. A UR Pro feature:
+	// the server answers it for the network of the request's credential, and
+	// a caller not on UR Pro, or a request without a credential, gets
+	// `FindProviders2Result.Error` with `UpgradeRequired` and no providers.
+	// Any other value is a 400. Empty keeps the class-blind answer.
+	ExitClass string `json:"exit_class,omitempty"`
+	// A mobile carrier's id, as /network/find-provider-carriers lists it for the
+	// request's location; opaque to the client. Keeps only discovered
+	// providers whose exit the platform's egress probe saw, within the last
+	// day, on that carrier's mobile network, in every draw. The carrier must
+	// be listed for one of the request's targets (its location and location
+	// group specs, or the countries a best-available spec draws from), or no
+	// discovered provider matches. A provider named by a `ClientId` spec is
+	// answered without the filter: the server never says whether one
+	// provider is on a carrier. Not a UR Pro feature. A malformed id is a
+	// 400. A server that applied it echoes it in `FindProviders2Result.Carrier`;
+	// an older server ignores it. Empty keeps the carrier-blind answer.
+	Carrier string `json:"carrier,omitempty"`
 }
 
 type FindProviders2Result struct {
@@ -430,6 +451,22 @@ type FindProviders2Result struct {
 	// in selector mode, so its absence from the answer to a request that
 	// carried `Select` marks a server that predates selector mode.
 	Select *FindProvidersSelect `json:"select,omitempty"`
+	// The request's `Carrier`, echoed by a server that applied it. Its
+	// absence from the answer to a request that carried `Carrier` marks a
+	// server that predates the filter, whose providers are not filtered.
+	Carrier string `json:"carrier,omitempty"`
+	// A refused request, answered with HTTP 200 and no providers, as
+	// auth-client answers its refusals. Today only `ExitClass` is refused
+	// this way. nil otherwise.
+	Error *FindProviders2Error `json:"error,omitempty"`
+}
+
+// A refused find-providers2 request: the flag a client acts on, and a
+// message to show.
+type FindProviders2Error struct {
+	// the request asked for a UR Pro feature and its caller is not on UR Pro
+	UpgradeRequired bool   `json:"upgrade_required,omitempty"`
+	Message         string `json:"message"`
 }
 
 type FindProvidersProvider struct {
