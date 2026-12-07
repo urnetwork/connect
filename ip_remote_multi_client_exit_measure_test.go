@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -150,5 +151,69 @@ func TestExitsReportTheScorersLatency(t *testing.T) {
 		if exit.GoodputBytesPerSecond != 0 {
 			t.Fatalf("goodput with no traffic: %+v", exit)
 		}
+	}
+}
+
+// The observer hears each exit start and then its measurement, the same one
+// the pass returns.
+func TestMeasureExitsObservedReportsEachExit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	settings := DefaultMultiClientSettings()
+	settings.Log = NewNoopLogger()
+	quality := capabilityTestWindow(ctx, nil, settings, WindowTypeQuality)
+	answering := familyTestChannel(t, ctx, settings, IpFamilyV4Only)
+	answering.measureSendForTest = func(timeout time.Duration, ackCallback func(error)) (bool, error) {
+		ackCallback(nil)
+		return true, nil
+	}
+	refusing := familyTestChannel(t, ctx, settings, IpFamilyV4Only)
+	refusing.measureSendForTest = func(time.Duration, func(error)) (bool, error) {
+		return false, nil
+	}
+	quality.clients[answering.ClientId()] = answering
+	quality.clients[refusing.ClientId()] = refusing
+	parent := capabilityTestParent(ctx, cancel, nil, settings, map[WindowType]*multiClientWindow{
+		WindowTypeQuality: quality,
+	})
+
+	var stateLock sync.Mutex
+	events := map[Id][]string{}
+	observed := map[Id]*ExitMeasurement{}
+	observer := &ExitMeasureObserver{
+		Started: func(providerClientId Id) {
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			events[providerClientId] = append(events[providerClientId], "started")
+		},
+		Measured: func(measurement *ExitMeasurement) {
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			events[measurement.ProviderClientId] = append(events[measurement.ProviderClientId], "measured")
+			observed[measurement.ProviderClientId] = measurement
+		},
+	}
+	measureSettings := DefaultExitMeasureSettings()
+	measureSettings.SampleCount = 2
+	measureSettings.SampleTimeout = 50 * time.Millisecond
+	measurements := parent.MeasureExitsObserved(ctx, measureSettings, observer)
+	if len(measurements) != 2 {
+		t.Fatalf("%d measurements", len(measurements))
+	}
+	stateLock.Lock()
+	defer stateLock.Unlock()
+	for _, measurement := range measurements {
+		if got := events[measurement.ProviderClientId]; !slices.Equal(got, []string{"started", "measured"}) {
+			t.Fatalf("events %v", got)
+		}
+		if observed[measurement.ProviderClientId] != measurement {
+			t.Fatal("the observer heard another measurement than the pass returned")
+		}
+	}
+	if answered := observed[answering.Destination().Tail()]; answered == nil || answered.SampleCount != 2 {
+		t.Fatalf("answering: %+v", answered)
+	}
+	if refused := observed[refusing.Destination().Tail()]; refused == nil || refused.SampleCount != 0 || refused.LostCount != 2 {
+		t.Fatalf("refusing: %+v", refused)
 	}
 }
