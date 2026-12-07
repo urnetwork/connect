@@ -17997,6 +17997,61 @@ paths:
         "503":
           description: Wakes are not enabled, or the network's state is not available; see Retry-After.
 
+  /sidecar/hint:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Hint sleeping subscribers of a store the caller holds
+      description: |
+        A sidecar that holds one of its network's local stores asks for the
+        subscribers it cannot reach itself, a phone whose app sleeps among
+        them, to be told that a repo changed. For each item the server
+        writes the hint to that sidecar's current client as the hosted
+        storage service would, which wakes the app if it holds a wake
+        token. A hint names a repo and the store's push sequence for it
+        and carries no hint bytes: no ref, chain or push id reaches the
+        server, and an item with any other field is refused.
+
+        `hints` holds 1 to 64 items. `topic` is `evs:` and the repo id in
+        its 36-character form, `version` a decimal above 0 with no sign
+        and no leading zero, within 64 bits, and `kind` is
+        `EVS_HEAD_CHANGED`. A body in any other form is refused with 400
+        and nothing is written.
+
+        The caller must be a sidecar's client. Each `sidecar_id` must be a
+        sidecar of the caller's network; an item naming any other answers
+        403 in its own result, which says nothing of that sidecar, while
+        the rest of the call goes on. A network's callers may ask for 600
+        items a minute, every item of a call counting; past that the whole
+        call answers 429 with `retry_after_ms`, and nothing is counted or
+        written. 503 with Retry-After while wakes are not enabled.
+      operationId: sidecarHint
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SidecarHintArgs"
+      responses:
+        "200":
+          description: OK. One result an item, in the order asked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SidecarHintResult"
+        "400":
+          description: No item, more than 64, or an item in a form the route does not take.
+        "401":
+          description: The caller is not a client, or its client is removed.
+        "403":
+          description: The caller is no sidecar's client.
+        "429":
+          description: Past the network's 600 items a minute. The body gives `retry_after_ms`, and Retry-After the same in whole seconds.
+        "503":
+          description: Wakes are not enabled, or the network's clients or the limit are not available; see Retry-After.
+
   /sidecar/close:
     post:
       x-internal: true
@@ -40213,6 +40268,59 @@ components:
     SidecarWakeResult:
       type: object
       properties: {}
+
+    SidecarHintArgs:
+      type: object
+      required:
+        - hints
+      properties:
+        hints:
+          description: 1 to 64 items.
+          type: array
+          items:
+            $ref: "#/components/schemas/SidecarHintItem"
+
+    SidecarHintItem:
+      type: object
+      required:
+        - sidecar_id
+        - topic
+        - version
+        - kind
+      properties:
+        sidecar_id:
+          description: udid. The sidecar to hint, one of the caller's network.
+          type: string
+        topic:
+          description: "`evs:` and the repo id in its 36-character form."
+          type: string
+        version:
+          description: The store's push sequence for the repo, a decimal above 0 with no sign and no leading zero, within 64 bits.
+          type: string
+        kind:
+          description: "`EVS_HEAD_CHANGED`."
+          type: string
+
+    SidecarHintResult:
+      type: object
+      required:
+        - results
+      properties:
+        results:
+          description: One result an item, in the order asked.
+          type: array
+          items:
+            $ref: "#/components/schemas/SidecarHintItemResult"
+
+    SidecarHintItemResult:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          description: 200 when the hint was written; 403 when `sidecar_id` is no sidecar of the caller's network; 503 when the hint was not written.
+          type: integer
+          format: int32
 
     SidecarSyncCoreResult:
       type: object
