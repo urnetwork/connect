@@ -10,6 +10,14 @@ package connect
 // the synthetic pki of the chain cache tests (net_tls_chain_cache_test.go)
 // with names, certificates, roots, tls versions, clocks and a server that
 // renews its certificate.
+//
+// Where the cache meets the server names of the DoH dials
+// (net_http_doh_tls_name.go), the real dials of `httpClientWithDialer`, with
+// their roots registered with the process cache and without, run side by
+// side for every ip addressed DoH url connect ships: the same handshakes
+// under the same names, the same nameless retries, and the same answers and
+// refusals, with a verification remembered under one name never answering
+// another.
 
 import (
 	"context"
@@ -23,6 +31,7 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"slices"
 	"sync"
@@ -707,6 +716,412 @@ func TestDohTlsConcurrentDials(t *testing.T) {
 	}
 }
 
+// A tls server of one DoH url for the dials under each server name: it
+// answers a ClientHello that carries a server name with the named
+// certificate, and one without a name with the nameless one, where nil resets
+// the connection before any ServerHello, as a censor of the name, or a filter
+// of handshakes without one, does. It records the name of every ClientHello
+// ("" for none), keeps one ticket key, and writes one byte after each
+// handshake, so a client's read takes in a tls 1.3 ticket. Safe for
+// concurrent use.
+type testDohTlsFixedServer struct {
+	address string
+
+	stateLock  sync.Mutex
+	named      *tls.Certificate
+	nameless   *tls.Certificate
+	helloNames []string
+}
+
+func newTestDohTlsFixedServer(t testing.TB) *testDohTlsFixedServer {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &testDohTlsFixedServer{
+		address: listener.Addr().String(),
+	}
+	config := &tls.Config{
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			certificate := func() *tls.Certificate {
+				server.stateLock.Lock()
+				defer server.stateLock.Unlock()
+				server.helloNames = append(server.helloNames, hello.ServerName)
+				if hello.ServerName == "" {
+					return server.nameless
+				}
+				return server.named
+			}()
+			if certificate == nil {
+				if tcpConn, ok := hello.Conn.(*net.TCPConn); ok {
+					tcpConn.SetLinger(0)
+				}
+				hello.Conn.Close()
+				return nil, errors.New("reset")
+			}
+			// the ticket keys stay the listener config's
+			return &tls.Config{
+				Certificates: []tls.Certificate{*certificate},
+				NextProtos:   []string{"h2", "http/1.1"},
+			}, nil
+		},
+	}
+	var connections sync.WaitGroup
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			connections.Add(1)
+			go func() {
+				defer connections.Done()
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(30 * time.Second))
+				tlsConn := tls.Server(conn, config)
+				if err := tlsConn.Handshake(); err != nil {
+					return
+				}
+				if _, err := tlsConn.Write([]byte{1}); err != nil {
+					return
+				}
+				io.Copy(io.Discard, tlsConn)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		listener.Close()
+		connections.Wait()
+	})
+	return server
+}
+
+// From the next handshake on, answers a ClientHello with a name with named
+// and one without with nameless; nil resets it.
+func (self *testDohTlsFixedServer) present(named *tls.Certificate, nameless *tls.Certificate) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.named = named
+	self.nameless = nameless
+}
+
+// The names the ClientHellos carried since the last call, "" for none.
+func (self *testDohTlsFixedServer) takeHelloNames() []string {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	helloNames := self.helloNames
+	self.helloNames = nil
+	return helloNames
+}
+
+// The transport of a DoH client as `httpClientWithDialer` builds it, with the
+// default settings and the roots of rootPool, whose tcp dials all reach
+// server, with the client's counts of named handshakes and nameless retries.
+// A pool registered with the process cache makes a client whose chains the
+// cache verifies; any other, one whose chains Go's tls verifies.
+func newTestDohTlsClientTransport(t testing.TB, server *testDohTlsFixedServer, rootPool *x509.CertPool, sessionTicketsDisabled bool) (*http.Transport, *dohTlsNameCounts) {
+	t.Helper()
+	settings := DefaultDohSettings()
+	settings.Log = NewNoopLogger()
+	settings.DnsResolverSettings = &DnsResolverSettings{
+		TlsConfig: &tls.Config{
+			RootCAs:                rootPool,
+			SessionTicketsDisabled: sessionTicketsDisabled,
+		},
+	}
+	tlsNameCounts := &dohTlsNameCounts{}
+	dialContext := func(ctx context.Context, network string, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", server.address)
+	}
+	transport := httpClientWithDialer(settings, dialContext, tlsNameCounts).Transport.(*http.Transport)
+	t.Cleanup(transport.CloseIdleConnections)
+	return transport, tlsNameCounts
+}
+
+// Dials the DoH server at addr as the transport dials one for a request, and
+// reads the server's byte: the connection's state, or the dial's error.
+func testDohTlsClientDial(t testing.TB, transport *http.Transport, addr netip.Addr) (tls.ConnectionState, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := transport.DialTLSContext(ctx, "tcp", net.JoinHostPort(addr.String(), "443"))
+	if err != nil {
+		return tls.ConnectionState{}, err
+	}
+	defer conn.Close()
+	tlsConn := conn.(*tls.Conn)
+	tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
+	var b [1]byte
+	if _, err := io.ReadFull(tlsConn, b[:]); err != nil {
+		t.Fatalf("read after the handshake: %v", err)
+	}
+	return tlsConn.ConnectionState(), nil
+}
+
+// Fails unless a dial whose chains the cache verified ended as the same dial
+// whose chains Go's tls verified: both answered, over connections with the
+// same server name, version, resumption and certificates, the cache's with no
+// verified chains (Go reports none for a verification it skipped) and Go's
+// with some; or both failed, a certificate refusal with the same x509 error
+// on both. A failure without a certificate (a reset) names the connection's
+// local port, so only its kind is compared.
+func assertTestDohTlsSameDial(t *testing.T, description string, cachedState tls.ConnectionState, cachedErr error, goState tls.ConnectionState, goErr error) {
+	t.Helper()
+	if (cachedErr == nil) != (goErr == nil) {
+		t.Fatalf("%s: cached err = %v, go err = %v", description, cachedErr, goErr)
+	}
+	if cachedErr != nil {
+		var cachedVerificationErr *tls.CertificateVerificationError
+		var goVerificationErr *tls.CertificateVerificationError
+		if errors.As(cachedErr, &cachedVerificationErr) != errors.As(goErr, &goVerificationErr) {
+			t.Fatalf("%s: cached err = %v, go err = %v, one a certificate refusal and the other not", description, cachedErr, goErr)
+		}
+		if cachedVerificationErr != nil && (fmt.Sprintf("%T", cachedVerificationErr.Err) != fmt.Sprintf("%T", goVerificationErr.Err) || cachedVerificationErr.Err.Error() != goVerificationErr.Err.Error()) {
+			t.Fatalf("%s: cached refusal %v (%T), go refusal %v (%T)", description, cachedVerificationErr.Err, cachedVerificationErr.Err, goVerificationErr.Err, goVerificationErr.Err)
+		}
+		return
+	}
+	if cachedState.ServerName != goState.ServerName || cachedState.Version != goState.Version || cachedState.DidResume != goState.DidResume {
+		t.Fatalf("%s: cached name %q version %x resumed %t, go name %q version %x resumed %t", description, cachedState.ServerName, cachedState.Version, cachedState.DidResume, goState.ServerName, goState.Version, goState.DidResume)
+	}
+	if !slices.EqualFunc(cachedState.PeerCertificates, goState.PeerCertificates, func(a *x509.Certificate, b *x509.Certificate) bool {
+		return a.Equal(b)
+	}) {
+		t.Fatalf("%s: the clients saw different certificates", description)
+	}
+	if len(cachedState.VerifiedChains) != 0 || len(goState.VerifiedChains) == 0 {
+		t.Fatalf("%s: cached chains %d, go chains %d, want the cache to verify the one and Go the other", description, len(cachedState.VerifiedChains), len(goState.VerifiedChains))
+	}
+}
+
+// Fails unless two clients counted the same named handshakes and nameless
+// retries.
+func assertTestDohTlsSameNameCounts(t *testing.T, description string, cachedCounts *dohTlsNameCounts, goCounts *dohTlsNameCounts) {
+	t.Helper()
+	cached := [3]uint64{cachedCounts.named.Load(), cachedCounts.namelessRetries.Load(), cachedCounts.nameless.Load()}
+	want := [3]uint64{goCounts.named.Load(), goCounts.namelessRetries.Load(), goCounts.nameless.Load()}
+	if cached != want {
+		t.Fatalf("%s: cached named, nameless retries, nameless %v, go %v", description, cached, want)
+	}
+}
+
+// Where the cache meets the server names of the DoH dials
+// (net_http_doh_tls_name.go): for every ip addressed DoH url connect ships,
+// the real dial of a client whose chains the cache verifies and of one whose
+// chains Go's tls verifies, side by side, each step with new clients (so every
+// handshake is full): the same handshakes under the same names, the same
+// nameless retries, and the same answers and refusals. The name's certificate
+// answers under the name, the second time from the cache; reset under the
+// name, the retry without a name refuses the name's certificate though the
+// cache holds its verification under the name, and accepts the address's; the
+// address's certificate, remembered under the address, is refused under the
+// name and never retried. A cache that verified a retry under the operator's
+// name, or keyed a verification without the name, would accept one of these.
+func TestDohTlsCachedDialsVerifyEachHandshakeUnderItsName(t *testing.T) {
+	now := time.Now()
+	pki := newTestTlsChainPki(t, now, false)
+	cachedRoots := pki.rootPool
+	processDohTlsVerifiedChainCache.addRootPool(cachedRoots)
+	defer processDohTlsVerifiedChainCache.testingRemoveRootPool(cachedRoots)
+	// the same roots in a pool the cache does not know: Go verifies its dials
+	goRoots := pki.rootPool.Clone()
+
+	for _, dohUrl := range testShippedIpAddressedDohUrls(t) {
+		addr := testDohUrlAddr(dohUrl)
+		name, ok := DohTlsServerName(addr.String())
+		if !ok {
+			t.Fatalf("%s: no operator name", dohUrl)
+		}
+		nameLeaf := newTestDohTlsLeaf(t, pki, name, now.Add(-time.Hour), now.Add(time.Hour))
+		addrLeaf := newTestDohTlsLeaf(t, pki, addr.String(), now.Add(-time.Hour), now.Add(time.Hour))
+		server := newTestDohTlsFixedServer(t)
+		for _, step := range []struct {
+			description string
+			named       *tls.Certificate
+			nameless    *tls.Certificate
+			// the server names of the handshakes, in order
+			wantHelloNames []string
+			// whether the dial answers, and then the server name of its
+			// connection; else whether it is a certificate refusal
+			wantAnswer     bool
+			wantServerName string
+			wantRefusal    bool
+			// a full handshake the cache answered from a verification
+			// remembered by an earlier step
+			wantCacheHit bool
+		}{
+			{
+				description:    "the name's certificate",
+				named:          &nameLeaf,
+				nameless:       &addrLeaf,
+				wantHelloNames: []string{name},
+				wantAnswer:     true,
+				wantServerName: name,
+			},
+			{
+				description:    "the name's certificate again",
+				named:          &nameLeaf,
+				nameless:       &addrLeaf,
+				wantHelloNames: []string{name},
+				wantAnswer:     true,
+				wantServerName: name,
+				wantCacheHit:   true,
+			},
+			{
+				description:    "a reset under the name, then the name's certificate without a name",
+				nameless:       &nameLeaf,
+				wantHelloNames: []string{name, ""},
+				wantRefusal:    true,
+			},
+			{
+				description:    "a reset under the name, then the address's certificate without a name",
+				nameless:       &addrLeaf,
+				wantHelloNames: []string{name, ""},
+				wantAnswer:     true,
+			},
+			{
+				description:    "the address's certificate under the name",
+				named:          &addrLeaf,
+				nameless:       &addrLeaf,
+				wantHelloNames: []string{name},
+				wantRefusal:    true,
+			},
+			{
+				description:    "a reset under the name and without a name",
+				wantHelloNames: []string{name, ""},
+			},
+		} {
+			description := dohUrl + ", " + step.description
+			server.present(step.named, step.nameless)
+
+			goTransport, goCounts := newTestDohTlsClientTransport(t, server, goRoots, false)
+			goState, goErr := testDohTlsClientDial(t, goTransport, addr)
+			if helloNames := server.takeHelloNames(); !slices.Equal(helloNames, step.wantHelloNames) {
+				t.Fatalf("%s: go handshake server names %q, want %q", description, helloNames, step.wantHelloNames)
+			}
+			cachedTransport, cachedCounts := newTestDohTlsClientTransport(t, server, cachedRoots, false)
+			if _, ok := cachedTransport.TLSClientConfig.ClientSessionCache.(*dohTlsSessionStore); !ok {
+				t.Fatalf("%s: the cache does not verify the client", description)
+			}
+			before := GetDohTlsHandshakeStats()
+			cachedState, cachedErr := testDohTlsClientDial(t, cachedTransport, addr)
+			after := GetDohTlsHandshakeStats()
+			if helloNames := server.takeHelloNames(); !slices.Equal(helloNames, step.wantHelloNames) {
+				t.Fatalf("%s: cached handshake server names %q, want %q", description, helloNames, step.wantHelloNames)
+			}
+
+			assertTestDohTlsSameDial(t, description, cachedState, cachedErr, goState, goErr)
+			assertTestDohTlsSameNameCounts(t, description, cachedCounts, goCounts)
+			if (cachedErr == nil) != step.wantAnswer {
+				t.Fatalf("%s: err = %v, want an answer %t", description, cachedErr, step.wantAnswer)
+			}
+			if cachedErr == nil && (cachedState.ServerName != step.wantServerName || cachedState.DidResume) {
+				t.Fatalf("%s: server name %q resumed %t, want %q in a full handshake", description, cachedState.ServerName, cachedState.DidResume, step.wantServerName)
+			}
+			var verificationErr *tls.CertificateVerificationError
+			if cachedErr != nil && errors.As(cachedErr, &verificationErr) != step.wantRefusal {
+				t.Fatalf("%s: err = %v, want a certificate refusal %t", description, cachedErr, step.wantRefusal)
+			}
+			if step.wantCacheHit && after.CacheHitCount == before.CacheHitCount {
+				t.Fatalf("%s: stats moved from %+v to %+v, want a full handshake the cache answered", description, before, after)
+			}
+			if step.wantRefusal && after.RefusedCount == before.RefusedCount {
+				t.Fatalf("%s: stats moved from %+v to %+v, want the refusal counted", description, before, after)
+			}
+		}
+	}
+}
+
+// One client's sessions are kept by the server name of each handshake, as
+// Go keeps them: the name's ticket is never offered to the nameless retry,
+// which makes a full handshake; a ticket offered to a handshake that then
+// failed (the named handshake the censor reset) is dropped, as Go drops it
+// (RFC 5077, section 3.2); and each name resumes its own ticket. The same
+// steps through a client whose chains Go's tls verifies, side by side, for
+// every ip addressed DoH url connect ships.
+func TestDohTlsCachedDialsResumeOnlyUnderTheirOwnName(t *testing.T) {
+	now := time.Now()
+	pki := newTestTlsChainPki(t, now, false)
+	cachedRoots := pki.rootPool
+	processDohTlsVerifiedChainCache.addRootPool(cachedRoots)
+	defer processDohTlsVerifiedChainCache.testingRemoveRootPool(cachedRoots)
+	goRoots := pki.rootPool.Clone()
+
+	for _, dohUrl := range testShippedIpAddressedDohUrls(t) {
+		addr := testDohUrlAddr(dohUrl)
+		name, _ := DohTlsServerName(addr.String())
+		nameLeaf := newTestDohTlsLeaf(t, pki, name, now.Add(-time.Hour), now.Add(time.Hour))
+		addrLeaf := newTestDohTlsLeaf(t, pki, addr.String(), now.Add(-time.Hour), now.Add(time.Hour))
+		server := newTestDohTlsFixedServer(t)
+		goTransport, goCounts := newTestDohTlsClientTransport(t, server, goRoots, false)
+		cachedTransport, cachedCounts := newTestDohTlsClientTransport(t, server, cachedRoots, false)
+		for _, step := range []struct {
+			description    string
+			named          *tls.Certificate
+			wantHelloNames []string
+			wantServerName string
+			wantResumed    bool
+		}{
+			{
+				description:    "under the name",
+				named:          &nameLeaf,
+				wantHelloNames: []string{name},
+				wantServerName: name,
+			},
+			{
+				description:    "reset under the name with its ticket offered, then without a name",
+				wantHelloNames: []string{name, ""},
+			},
+			{
+				description:    "reset under the name, then without a name again",
+				wantHelloNames: []string{name, ""},
+				wantResumed:    true,
+			},
+			{
+				description:    "under the name again, its ticket dropped",
+				named:          &nameLeaf,
+				wantHelloNames: []string{name},
+				wantServerName: name,
+			},
+			{
+				description:    "under the name once more",
+				named:          &nameLeaf,
+				wantHelloNames: []string{name},
+				wantServerName: name,
+				wantResumed:    true,
+			},
+		} {
+			description := dohUrl + ", " + step.description
+			server.present(step.named, &addrLeaf)
+			goState, goErr := testDohTlsClientDial(t, goTransport, addr)
+			if helloNames := server.takeHelloNames(); !slices.Equal(helloNames, step.wantHelloNames) {
+				t.Fatalf("%s: go handshake server names %q, want %q", description, helloNames, step.wantHelloNames)
+			}
+			cachedState, cachedErr := testDohTlsClientDial(t, cachedTransport, addr)
+			if helloNames := server.takeHelloNames(); !slices.Equal(helloNames, step.wantHelloNames) {
+				t.Fatalf("%s: cached handshake server names %q, want %q", description, helloNames, step.wantHelloNames)
+			}
+			assertTestDohTlsSameDial(t, description, cachedState, cachedErr, goState, goErr)
+			assertTestDohTlsSameNameCounts(t, description, cachedCounts, goCounts)
+			if cachedErr != nil || cachedState.ServerName != step.wantServerName || cachedState.DidResume != step.wantResumed {
+				t.Fatalf("%s: err = %v, server name %q, resumed %t, want %q, resumed %t", description, cachedErr, cachedState.ServerName, cachedState.DidResume, step.wantServerName, step.wantResumed)
+			}
+		}
+	}
+}
+
+// Registers the server's test authority with the process DoH verified-chain
+// cache until the test ends, so the DoH clients of its settings verify every
+// chain through the cache (`newDohTlsChainVerifier`).
+func (self *testDohNameServer) verifyThroughTheDohChainCache(t *testing.T) {
+	t.Helper()
+	processDohTlsVerifiedChainCache.addRootPool(self.rootCas)
+	t.Cleanup(func() {
+		processDohTlsVerifiedChainCache.testingRemoveRootPool(self.rootCas)
+	})
+}
+
 // Full DoH-style handshakes over loopback (no resumption), client and server in
 // this process, with Go's chain verification and with the verification reused
 // from the cache. The chain is the platform's shape (P-256 leaf, P-384
@@ -742,6 +1157,57 @@ func benchmarkDohTlsHandshake(b *testing.B, reuse bool) {
 		if err != nil || state.DidResume {
 			b.Fatalf("err = %v, resumed = %t", err, state.DidResume)
 		}
+	}
+}
+
+// Full handshakes through the DoH client's own dial, as `httpClientWithDialer`
+// builds it with the default settings and a request dials the first default
+// server: the operator's name in the hello, the chain of the platform's shape
+// (as above) for that name, tickets disabled so every dial is a full
+// handshake, client and server over loopback in this process. Go's chain
+// verification against the cache's.
+func BenchmarkDohTlsClientDialGoVerified(b *testing.B) {
+	benchmarkDohTlsClientDial(b, false)
+}
+
+func BenchmarkDohTlsClientDialChainReused(b *testing.B) {
+	benchmarkDohTlsClientDial(b, true)
+}
+
+func benchmarkDohTlsClientDial(b *testing.B, cached bool) {
+	now := time.Now()
+	pki := newTestTlsChainPki(b, now, true)
+	rootPool := pki.rootPool
+	if cached {
+		processDohTlsVerifiedChainCache.addRootPool(rootPool)
+		defer processDohTlsVerifiedChainCache.testingRemoveRootPool(rootPool)
+	} else {
+		// the same roots in a pool the cache does not know
+		rootPool = rootPool.Clone()
+	}
+	addr := testDohUrlAddr(DefaultDnsResolverSettings().RemoteDohUrlsIpv4[0])
+	name, ok := DohTlsServerName(addr.String())
+	if !ok {
+		b.Fatalf("%s: no operator name", addr)
+	}
+	leaf := newTestDohTlsLeaf(b, pki, name, now.Add(-time.Hour), now.Add(time.Hour))
+	server := newTestDohTlsFixedServer(b)
+	server.present(&leaf, &leaf)
+	transport, _ := newTestDohTlsClientTransport(b, server, rootPool, true)
+	if _, ok := transport.TLSClientConfig.ClientSessionCache.(*dohTlsSessionStore); ok != cached {
+		b.Fatalf("the cache verifies the client %t, want %t", ok, cached)
+	}
+	if _, err := testDohTlsClientDial(b, transport, addr); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		state, err := testDohTlsClientDial(b, transport, addr)
+		if err != nil || state.DidResume || state.ServerName != name {
+			b.Fatalf("err = %v, resumed = %t, server name %q", err, state.DidResume, state.ServerName)
+		}
+		server.takeHelloNames()
 	}
 }
 
