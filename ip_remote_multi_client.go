@@ -18196,20 +18196,21 @@ type multiClientEventBucket struct {
 	createTime time.Time
 	eventTime  time.Time
 
-	sendAckCount        int
-	sendAckByteCount    ByteCount
-	sendNackCount       int
-	sendNackByteCount   ByteCount
-	sendSynCount        int
-	receiveAckCount     int
-	receiveAckByteCount ByteCount
-	receiveSynCount     int
-	sendAckTime         time.Time
-	sendNackTime        time.Time
-	sendSynTime         time.Time
-	errs                []error
-	ip4Paths            map[Ip4Path]bool
-	ip6Paths            map[Ip6Path]bool
+	sendAckCount             int
+	sendAckByteCount         ByteCount
+	sendNackCount            int
+	sendNackByteCount        ByteCount
+	sendSynCount             int
+	receiveAckCount          int
+	receiveAckByteCount      ByteCount
+	probeReceiveAckByteCount ByteCount
+	receiveSynCount          int
+	sendAckTime              time.Time
+	sendNackTime             time.Time
+	sendSynTime              time.Time
+	errs                     []error
+	ip4Paths                 map[Ip4Path]bool
+	ip6Paths                 map[Ip6Path]bool
 
 	receiveAckDestinationUses map[receiveAckDestination]*receiveAckDestinationUse
 	terminalResetOffered      bool
@@ -18234,19 +18235,20 @@ type clientWindowStats struct {
 	// exit silence across the surviving stats buckets.
 	receiveAckDestinationCount int
 
-	sendAckCount        int
-	sendAckByteCount    ByteCount
-	sendNackCount       int
-	sendNackByteCount   ByteCount
-	sendSynCount        int
-	receiveAckCount     int
-	receiveAckByteCount ByteCount
-	receiveSynCount     int
-	ackByteCount        ByteCount
-	windowDuration      time.Duration
-	firstSendAckTime    time.Time
-	firstSendNackTime   time.Time
-	firstSendSynTime    time.Time
+	sendAckCount             int
+	sendAckByteCount         ByteCount
+	sendNackCount            int
+	sendNackByteCount        ByteCount
+	sendSynCount             int
+	receiveAckCount          int
+	receiveAckByteCount      ByteCount
+	probeReceiveAckByteCount ByteCount
+	receiveSynCount          int
+	ackByteCount             ByteCount
+	windowDuration           time.Duration
+	firstSendAckTime         time.Time
+	firstSendNackTime        time.Time
+	firstSendSynTime         time.Time
 	// The no-receive-ACK clock in mature buckets with a response-eligible offer.
 	firstReceiveAckOfferTime time.Time
 	// A snapshot of the lifetime outstanding-send clock, not a rolling
@@ -22694,7 +22696,9 @@ func (self *multiClientChannel) addSendSyn(synCount int) {
 	eventBucket.sendSynCount += synCount
 }
 
-func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount) {
+// Accounts for ordered delivery, including probe replies. Probe bytes also
+// get a subtotal so receive-only probe traffic cannot mark an idle exit unhealthy.
+func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount, probeReceipt ...bool) {
 	// the lift is decided under the lock and LOGGED outside it: the house rule
 	// here is that no lock is ever held across logging, and a logger is host
 	// code that can do anything (a file write, an ipc hop) while this channel's
@@ -22728,6 +22732,10 @@ func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount) {
 		eventBucket := self.eventBucket()
 		eventBucket.receiveAckCount += 1
 		eventBucket.receiveAckByteCount += ackByteCount
+		if 0 < len(probeReceipt) && probeReceipt[0] {
+			self.packetStats.probeReceiveAckByteCount += ackByteCount
+			eventBucket.probeReceiveAckByteCount += ackByteCount
+		}
 	}()
 
 	// once per lifted episode, never per packet
@@ -22882,6 +22890,7 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 		self.packetStats.sendSynCount -= eventBucket.sendSynCount
 		self.packetStats.receiveAckCount -= eventBucket.receiveAckCount
 		self.packetStats.receiveAckByteCount -= eventBucket.receiveAckByteCount
+		self.packetStats.probeReceiveAckByteCount -= eventBucket.probeReceiveAckByteCount
 		self.packetStats.receiveSynCount -= eventBucket.receiveSynCount
 
 		for _, use := range eventBucket.receiveAckDestinationUses {
@@ -23088,6 +23097,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		sendNackByteCount:          self.packetStats.sendNackByteCount,
 		receiveAckCount:            self.packetStats.receiveAckCount,
 		receiveAckByteCount:        self.packetStats.receiveAckByteCount,
+		probeReceiveAckByteCount:   self.packetStats.probeReceiveAckByteCount,
 		receiveSynCount:            self.packetStats.receiveSynCount,
 		windowDuration:             windowDuration,
 		firstSendAckTime:           firstSendAckTime,
@@ -23124,7 +23134,10 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		}
 
 		effectiveSendByteCount, effectiveReceiveByteCount := stats.EffectiveByteCount()
-		healthy := (0 < effectiveSendByteCount) == (0 < effectiveReceiveByteCount)
+		// Probe sends bypass window accounting. Their replies prove return
+		// delivery but cannot create an application traffic imbalance alone.
+		healthy := (0 < effectiveSendByteCount) == (0 < effectiveReceiveByteCount) ||
+			(effectiveSendByteCount == 0 && effectiveReceiveByteCount == stats.probeReceiveAckByteCount)
 		if healthy {
 			if self.lastUnhealthyTime.IsZero() {
 				self.lastUnhealthyTime = eventTime
@@ -23331,9 +23344,10 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 					if result.packet != nil {
 						ipPath, parseErr := ParseIpPath(result.packet)
 						if parseErr == nil && ipPath.Protocol == IpProtocolUdp {
+							probeReceipt := probeIngressPath(ipPath)
 							for _, fragment := range result.fragments {
 								if progress {
-									self.addReceiveAck(ByteCount(len(fragment)))
+									self.addReceiveAck(ByteCount(len(fragment)), probeReceipt)
 								}
 								if batch {
 									batchIpPaths = append(batchIpPaths, ipPath)
@@ -23365,7 +23379,7 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 						ipPath.receiveReliableToken = peer.reliableReceiveToken
 					}
 					if progress {
-						self.addReceiveAck(ByteCount(len(packet)))
+						self.addReceiveAck(ByteCount(len(packet)), probeIngressPath(ipPath))
 						if ipPath.Syn {
 							self.addReceiveSyn(1)
 						}
