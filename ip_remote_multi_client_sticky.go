@@ -9,6 +9,10 @@ package connect
 //     second selectable exit, and new flows could leave on its ip,
 //   - never drains its exit on the lifetime clock (lifetimeDrainDue), which
 //     also skips the drain's quic migration,
+//   - never gives its exit's slot to a candidate of another capability: no
+//     family swap for ipv6 (ip_remote_multi_client_family.go) and no udp swap
+//     (udpSwapShortfall). A v6-capable exit is still asked for first when the
+//     window forms or replaces a lost exit,
 //   - dials the same provider again when its exit is lost to transport loss
 //     rather than to a verdict (stickyRedial), so a provider that is still
 //     online comes back with the same egress ip.
