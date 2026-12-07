@@ -337,6 +337,9 @@ func (self *ApiMultiClientGenerator) NextDestinationsForSpecs(
 	excludeDestinations []MultiHopId,
 	rankMode string,
 ) (map[MultiHopId]DestinationStats, error) {
+	if self.destinationHold.Load() {
+		return map[MultiHopId]DestinationStats{}, nil
+	}
 	excludeDestinationsIds := [][]Id{}
 	for _, excludeDestination := range excludeDestinations {
 		excludeDestinationsIds = append(excludeDestinationsIds, excludeDestination.Ids())
