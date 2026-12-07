@@ -117,6 +117,9 @@ func withBorrowedMessage(message []byte, borrow func(message []byte)) {
 // pool root. Returning such a buffer to the pool is itself a mistake, so
 // flagging it is the right answer.
 func TestMain(m *testing.M) {
+	// no read of the interface table is shared across synctest bubbles
+	// (testingControlFamilyProbeSettings)
+	swapControlFamilyProbeSettings(testingControlFamilyProbeSettings())
 	code := m.Run()
 	violationCount := MessagePoolViolationCount()
 	expectedCount := expectedMessagePoolViolationCount.Load()

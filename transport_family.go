@@ -1383,8 +1383,10 @@ func (self *PlatformTransport) openH3PacketConn(
 // definitively, and the first confirmed handshake wins. Losers are cancelled
 // and closed, including any that complete after the winner. The returned
 // error when nothing wins is the first candidate's error, which names the
-// preferred family's failure. Nothing here refuses a launch, so a whodis
-// schedule differs only by its longer stagger (quic_dial_race.go).
+// preferred family's failure, unless the QUIC hold refused that candidate and
+// a later one was dialed (quicRaceErrorReplaces). Nothing here refuses a
+// launch, so a whodis schedule differs only by its longer stagger
+// (quic_dial_race.go); the dial asks the QUIC hold itself (dialH3).
 func raceH3Dial(
 	ctx context.Context,
 	candidates []*net.UDPAddr,
@@ -1453,7 +1455,7 @@ func raceH3DialProgressive(
 				finish(pending)
 				return result.attempt, nil
 			}
-			if firstErr == nil {
+			if quicRaceErrorReplaces(firstErr, result.err) {
 				firstErr = result.err
 			}
 			if launched < len(candidates) {
@@ -2300,6 +2302,11 @@ func (self *PlatformTransport) h3DialRaceSchedule(ptMode TransportMode, handshak
 // a race needs: DialEarly may return as soon as cached 0-RTT parameters exist,
 // before the peer has answered, and a blackholed family must not win on that.
 // The returned attempt owns its socket, transport and connection.
+//
+// An address whose path the strategy's QUIC hold refuses is not dialed: the
+// dial returns errQuicHeld before it takes a claim or opens a socket. Every
+// attempt the hold admits reports what its handshake showed
+// (quic_unanswered_hold.go).
 func (self *PlatformTransport) dialH3(
 	ctx context.Context,
 	ptMode TransportMode,
@@ -2311,6 +2318,18 @@ func (self *PlatformTransport) dialH3(
 	slowMultiple int,
 	confirm bool,
 ) (*h3DialAttempt, error) {
+	quicTicket, admitted := self.quicHoldAdmit(ctx, ptMode, udpAddr)
+	if !admitted {
+		return nil, errQuicHeld
+	}
+	// a return before the handshake's outcome is known says nothing; once the
+	// dial has a connection, the handshake's watcher reports instead
+	quicReportHandedOver := false
+	defer func() {
+		if !quicReportHandedOver {
+			quicTicket.report(quicHandshakeInconclusive)
+		}
+	}()
 	var translationClaim *platformTransportBudgetReservation
 	if ptMode == TransportModeH3Dns || ptMode == TransportModeH3DnsPump {
 		var err error
@@ -2404,6 +2423,7 @@ func (self *PlatformTransport) dialH3(
 	}
 	if err != nil {
 		handshakeAttempt.finish(false)
+		quicTicket.report(handshakeAttempt.outcome())
 		if handshakeAttempt.sentWithoutResponse() {
 			self.log.Infof(
 				"[c]h3 handshake no response mode=%s sent_packets=%d pto=%d err=%s\n",
@@ -2422,21 +2442,25 @@ func (self *PlatformTransport) dialH3(
 	// the attempt open until QUIC confirms the handshake or the connection
 	// dies; otherwise an Initial blackhole after a 0-RTT dial is falsely
 	// counted as a success and never reaches the no-response signal.
-	if handshakeAttempt != nil {
+	if handshakeAttempt != nil || quicTicket != nil {
+		quicReportHandedOver = true
 		go func() {
 			handshakeComplete := conn.HandshakeComplete()
 			select {
 			case <-handshakeComplete:
 				handshakeAttempt.finish(true)
+				quicTicket.report(quicHandshakeAnswered)
 			case <-conn.Context().Done():
 				// If both channels closed together, handshake completion wins.
 				select {
 				case <-handshakeComplete:
 					handshakeAttempt.finish(true)
+					quicTicket.report(quicHandshakeAnswered)
 					return
 				default:
 				}
 				handshakeAttempt.finish(false)
+				quicTicket.report(handshakeAttempt.outcome())
 				if handshakeAttempt.sentWithoutResponse() {
 					self.log.Infof(
 						"[c]h3 handshake no response mode=%s sent_packets=%d pto=%d err=%s\n",
