@@ -412,7 +412,7 @@ type DohSettings struct {
 	// ahead of the remote DoH servers, as lead servers (NamedRemoteDohUrls).
 	// Only the control-name
 	// settings (`ControlDohSettings`) turn it on: in a country that blocks the
-	// default servers (cn) the space's own names still resolve, and the
+	// default servers (cn, ru) the space's own names still resolve, and the
 	// regional servers see only those names, as any bootstrap DoH server
 	// does. Undisclosed, or a country without presets, queries the remote
 	// servers as listed.
