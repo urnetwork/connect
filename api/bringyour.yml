@@ -3167,6 +3167,145 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /network/client-exit:
+    get:
+      tags: [Network]
+      summary: Get this device's unique exit
+      description: |
+        The unique exit of the calling device: one provider whose exit IP no
+        other device and no unique-exit proxy of the network holds while this
+        device holds it (UR Pro). The address itself is never shown; the
+        device connects through `exit.provider_client_id`, a client-id
+        location, and sees its IP there.
+
+        Call it with the device's own client token. While unique IP is on,
+        the device reads it every `exit.poll_seconds` (15) and pins its
+        connection to `exit.provider_client_id`. The platform keeps the exit
+        honest by the provider's liveness, its verdicts and the egress probe:
+        in `auto` mode an exit that fails is moved to a new unique exit after
+        a two-minute grace (an offline provider) or at once (a verdict, an
+        address another of the network's exits holds, or an `exit_class`
+        the exit no longer passes), and `exit.provider_client_id` changes;
+        in `manual` mode it is held, `exit.state` `replacing`, until
+        `/network/client-exit/rotate`. `exit.state` `no_supply` is an exit
+        that failed with no other unique exit to move to: the device keeps
+        it while the platform retries.
+
+        `exit` is absent when the device has no unique exit. A network not on
+        UR Pro answers 200 with `error.upgrade_required` and no exit; the
+        device then drops the pin and calls `/network/client-exit/release`.
+        A credential without a client (the network's own token or an API
+        key) is a 400.
+      operationId: networkGetClientExit
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientExitResult"
+    post:
+      tags: [Network]
+      summary: Set this device's unique exit
+      description: |
+        Gives the calling device a unique exit (UR Pro), drawn from
+        `location_id` (a country, region or city) or `location_group_id`, or
+        with neither from best available: the caller's country where
+        best-available discovery draws from it first, and the US otherwise,
+        fixed when the exit is set. The exit is unique within the network:
+        no other device and no unique-exit proxy of the network holds its IP
+        (the exact IPv4 address, or the IPv6 /64) at the same time, and a
+        provider carries at most 3 unique exits across all networks.
+
+        A device that already holds an exit for the same location and
+        `exit_class` gets it back unchanged, with `replace` updated; another
+        location or `exit_class` moves it to a new unique exit there. Each
+        new exit counts toward the device's limit of one every 10 seconds
+        and 200 a day; over it the answer is 200 with `error.rate_limited`,
+        and the device keeps its exit. Without a unique exit where it asked,
+        the answer is 200 with `error.no_unique_supply`, and a device that
+        held one keeps it.
+
+        A network not on UR Pro answers 200 with `error.upgrade_required`.
+        A credential without a client is a 400, as is a `location_id` with a
+        `location_group_id`, an unknown `exit_class`, or a `replace` other
+        than `auto` or `manual`.
+      operationId: networkSetClientExit
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClientExitArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientExitResult"
+
+  /network/client-exit/rotate:
+    post:
+      tags: [Network]
+      summary: Rotate this device's unique exit
+      description: |
+        Moves the calling device's unique exit to a new one in its location,
+        with its `exit_class`, and not one the device left in the last 24
+        hours. A device may rotate once a minute and 60 times a day; over
+        that the answer is 200 with `error.rate_limited`. Without another
+        unique exit it answers 200 with `error.no_unique_supply` and the
+        device keeps its exit. A device without a unique exit answers 200
+        with `error.message` "This device has no unique exit." A network not
+        on UR Pro answers 200 with `error.upgrade_required`, and a credential
+        without a client is a 400.
+      operationId: networkRotateClientExit
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClientExitRotateArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientExitResult"
+
+  /network/client-exit/release:
+    post:
+      tags: [Network]
+      summary: Release this device's unique exit
+      description: |
+        Ends the calling device's unique exit: unique IP is off, and the exit
+        IP is free for the network's other devices and proxies. Allowed
+        without UR Pro. A device without a unique exit answers the same. The
+        answer has no `exit`. A credential without a client is a 400.
+      operationId: networkReleaseClientExit
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClientExitReleaseArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientExitResult"
+
   /network/proxy/wg-config:
     post:
       tags: [Network]
@@ -3500,6 +3639,46 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/FindLocationsResult"
+
+  /network/find-provider-carriers:
+    post:
+      tags: [Network]
+      summary: Network Find Provider Carriers
+      description: |
+        The mobile carriers a location's providers exit through, for the
+        `/network/find-providers2` `carrier` filter: one `location_id` (a
+        country, region or city) or one `location_group_id`, or neither for
+        best available, which lists the caller's country where best-available
+        discovery draws from it first, and the US otherwise. Both is a 400.
+
+        A provider counts for a carrier when it is connected, provides
+        publicly, and the egress probe saw its exit address, within the last
+        24 hours, on the carrier's mobile network: the address's autonomous
+        system, from GeoLite2 ASN, originates only routes that bgp.tools tags
+        as a mobile network. The answer is aggregate only: a carrier is listed
+        for a location only with at least 5 such providers there, and no
+        answer names a provider's carrier, ASN or address. Each process reads
+        the counts at most every 5 minutes.
+
+        Public: it reads no credential.
+
+        This product includes GeoLite2 data created by MaxMind, available
+        from https://www.maxmind.com.
+      operationId: networkFindProviderCarriers
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FindProviderCarriersArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FindProviderCarriersResult"
 
   /network/find-providers2:
     post:
@@ -16836,7 +17015,9 @@ components:
               exit:
                 description: |
                   Set for a unique-exit proxy (`proxy_config.unique_exit`):
-                  its current exit.
+                  its current exit. Set too for a device with a unique exit
+                  of its own (`/network/client-exit`), in the device's
+                  `replace_mode`.
                 $ref: "#/components/schemas/ProxyExit"
               pro_features:
                 description: |
@@ -17229,6 +17410,176 @@ components:
           properties:
             message:
               type: string
+
+    ClientExitArgs:
+      type: object
+      required: []
+      properties:
+        location_id:
+          description: udid of a country, region or city
+          type: string
+        location_group_id:
+          description: udid
+          type: string
+        exit_class:
+          description: |
+            Optional. `residential` keeps the exit on a provider whose exit
+            address and connection address both classify as a consumer
+            access ISP (see `/network/find-providers2` `exit_class`); an exit
+            that stops passing is moved (`auto`) or held (`manual`).
+          type: string
+          oneOf:
+            - title: ClientExitClassResidential
+              const: residential
+        replace:
+          description: |
+            `auto`, the default, moves a failed exit to a new unique exit.
+            `manual` holds it until `/network/client-exit/rotate`.
+          type: string
+          enum: [auto, manual]
+          default: auto
+
+    ClientExitRotateArgs:
+      type: object
+      required: []
+      properties: {}
+
+    ClientExitReleaseArgs:
+      type: object
+      required: []
+      properties: {}
+
+    ClientExitResult:
+      type: object
+      required: []
+      properties:
+        exit:
+          $ref: "#/components/schemas/ClientExit"
+        error:
+          $ref: "#/components/schemas/ClientExitError"
+
+    ClientExit:
+      description: |
+        A device's unique exit. There is deliberately no address, ASN or
+        carrier: the device sees its IP through the exit.
+      type: object
+      required:
+        - exit_id
+        - provider_client_id
+        - exit_since
+        - state
+        - replace_mode
+        - poll_seconds
+      properties:
+        exit_id:
+          description: Opaque udid, stable while the device keeps the exit.
+          type: string
+        provider_client_id:
+          description: |
+            udid of the provider the device connects through: pin the
+            connection to this client-id location.
+          type: string
+        country_code:
+          description: lowercase iso 3166-1 alpha-2
+          type: string
+        region:
+          type: string
+        city:
+          type: string
+        exit_since:
+          type: string
+          format: date-time
+        state:
+          description: |
+            `assigned`, `replacing` (the exit failed, and is held in
+            `manual` mode, over the replacement cap in `auto`), or
+            `no_supply` (the exit failed with no other unique exit to move
+            to). The device keeps its pin in every state.
+          type: string
+          enum: [assigned, replacing, no_supply]
+        state_reason:
+          description: |
+            Why the exit is `replacing` or `no_supply`: `offline`,
+            `unreachable`, `verdict`, `collision`, `exit_class`, `cap`,
+            `manual` or `no_supply`.
+          type: string
+        replace_mode:
+          type: string
+          enum: [auto, manual]
+        exit_class:
+          description: The device's `exit_class`; absent for any.
+          type: string
+        location_id:
+          description: udid of the location the exit is drawn from, best available resolved to its country.
+          type: string
+        location_group_id:
+          description: udid of the location group the exit is drawn from.
+          type: string
+        poll_seconds:
+          description: How often the device reads its exit while unique IP is on.
+          type: integer
+
+    ClientExitError:
+      type: object
+      required:
+        - message
+      properties:
+        message:
+          type: string
+        upgrade_required:
+          description: The network is not on UR Pro.
+          type: boolean
+        no_unique_supply:
+          description: No unique exit is available where the device asked.
+          type: boolean
+        rate_limited:
+          description: The device set or rotated its exit too often.
+          type: boolean
+
+    FindProviderCarriersArgs:
+      type: object
+      required: []
+      properties:
+        location_id:
+          description: udid of a country, region or city
+          type: string
+        location_group_id:
+          description: udid
+          type: string
+
+    FindProviderCarriersResult:
+      type: object
+      required:
+        - carriers
+      properties:
+        carriers:
+          description: Most providers first.
+          type: array
+          items:
+            $ref: "#/components/schemas/ProviderCarrier"
+
+    ProviderCarrier:
+      description: |
+        A mobile carrier of a location, aggregate only.
+      type: object
+      required:
+        - carrier_id
+        - name
+        - provider_count
+      properties:
+        carrier_id:
+          description: |
+            The value of the `/network/find-providers2` `carrier` filter.
+            Opaque to the client (today `as` and the carrier's autonomous
+            system number).
+          type: string
+        name:
+          description: The carrier's organization, as GeoLite2 ASN names it.
+          type: string
+        provider_count:
+          description: The providers on the carrier's mobile network there, at least 5.
+          type: integer
+          minimum: 5
 
     FindLocationsArgs:
       type: object
