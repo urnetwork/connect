@@ -2372,6 +2372,9 @@ type RemoteUserNatMultiClient struct {
 	// the parent stateLock.
 	appPinClients        map[string]*multiClientChannel
 	blockActionCollector *blockActionCollector
+	// the destinations pinned to one exit (ip_remote_multi_client_exit_pin.go),
+	// by address. Guarded by the parent stateLock.
+	destinationExitPins map[netip.Addr]*destinationExitPin
 	// immutable snapshot of the compiled ignore host values,
 	// swapped by `SetBlockActionIgnoreHosts`
 	blockActionIgnoreState atomic.Pointer[blockActionIgnoreState]
@@ -6098,6 +6101,15 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.settings.DestinationAffinity {
 				affinityIpPaths = self.affinityIpPathsWithLock(ipPath)
 			}
+			// a destination pinned to one exit joins no group and adopts no
+			// donor: its race field is that exit alone
+			// (ip_remote_multi_client_exit_pin.go)
+			if providerClientId, exitPinned := self.destinationExitPinWithLock(ipPath); exitPinned {
+				update.exitPinned = true
+				update.exitPinProviderClientId = providerClientId
+				affinityIpPaths = nil
+				pin = flowPin{}
+			}
 			// the G-4b pin. A pinned app's flows join ONE app-scoped
 			// affinity group INSTEAD of their domain groups, so the app's
 			// api session and every one of its cdn destinations converge on
@@ -6112,7 +6124,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// follow window (see inheritAffinityClient4WithLock).
 			update.pinned = pin.pinned()
 			update.pinAppId = pin.appId
-			hardAffinity := update.pinned || self.reliabilitySettings().AffinityMaxTime > 0
+			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
 			if pin.appId != "" {
 				affinityIpPaths = []*IpPath{{ServerName: appAffinityName(pin.appId)}}
 			}
@@ -6223,10 +6235,17 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.settings.DestinationAffinity {
 				affinityIpPaths = self.affinityIpPathsWithLock(ipPath)
 			}
+			// see the v4 twin for the destination exit pin
+			if providerClientId, exitPinned := self.destinationExitPinWithLock(ipPath); exitPinned {
+				update.exitPinned = true
+				update.exitPinProviderClientId = providerClientId
+				affinityIpPaths = nil
+				pin = flowPin{}
+			}
 			// see the v4 twin for the pin rationale
 			update.pinned = pin.pinned()
 			update.pinAppId = pin.appId
-			hardAffinity := update.pinned || self.reliabilitySettings().AffinityMaxTime > 0
+			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
 			if pin.appId != "" {
 				affinityIpPaths = []*IpPath{{ServerName: appAffinityName(pin.appId)}}
 			}
@@ -9284,6 +9303,12 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			if self.groupRaceCandidatesForTest != nil {
 				return self.groupRaceCandidatesForTest(sendPacketGroup)
 			}
+			// a destination pinned to one exit races that exit alone, and
+			// nothing while its provider has none
+			// (ip_remote_multi_client_exit_pin.go)
+			if update.exitPinned {
+				return self.pinnedExitField(update.exitPinProviderClientId, flowNeedOf(ipPath))
+			}
 			// Data, UDP, pinned and already-established traffic retain their
 			// original field without another health walk.
 			preferHealthyWindows := ipPath.Protocol == IpProtocolTcp && ipPath.Syn && !ipPath.Ack &&
@@ -11909,6 +11934,12 @@ type multiClientChannelUpdate struct {
 	// the cross-version convergence work for an app's FIRST flow of each ip
 	// version (review finding, 2026-08-03).
 	pinAppId string
+	// exitPinned marks a flow to a destination pinned to one exit
+	// (ip_remote_multi_client_exit_pin.go): it races the exit of the provider
+	// exitPinProviderClientId alone. Written once at creation under the
+	// parent stateLock, read by the send path that created it.
+	exitPinned              bool
+	exitPinProviderClientId Id
 	// Whether the process counters (WindowClientStats) have counted this flow
 	// under the window of its first exit, so a re-raced flow counts once.
 	// Guarded by the parent stateLock, which bindClientFlow holds.
