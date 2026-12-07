@@ -3294,7 +3294,10 @@ paths:
       tags: [Preferences]
       summary: Preferences Get
       description: |
-        Get account preferences.
+        Get account preferences. `product_updates_email` says where product
+        updates go: the email login, or for a network with no email login
+        the address it gave with the tick, mailed only once confirmed. An api
+        before it sends none, and the tick is the plain one.
       operationId: preferencesGet
       security:
         - BearerAuth: []
@@ -3305,6 +3308,32 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PreferencesGetResult"
+
+  /preferences/confirm-email:
+    post:
+      tags: [Preferences]
+      summary: Preferences Confirm Email
+      description: |
+        The button of the page the product-updates confirmation email links
+        to (double opt-in). The token from the link is the proof, so no sign-in
+        is needed. Only the latest link of an address works, for 14 days; the
+        address is mailed only from its confirmation on. A second click reads
+        as confirmed.
+      operationId: preferencesConfirmEmail
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PreferencesConfirmEmailArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreferencesConfirmEmailResult"
 
   /feedback/send-feedback:
     post:
@@ -16922,11 +16951,50 @@ components:
       properties:
         product_updates:
           type: boolean
+        product_updates_email:
+          type: string
+          description: |
+            For a network with no email login, the address product updates
+            go to, sent with the tick turned on and its consent. It is
+            mailed nothing until its confirmation link is used.
+        consent:
+          $ref: "#/components/schemas/ProductUpdatesConsent"
+
+    ProductUpdatesConsent:
+      type: object
+      description: What the person agreed to, recorded with the address.
+      required:
+        - text_version
+      properties:
+        text_version:
+          type: string
+          description: The exact consent words shown (product_updates_email_1).
+        platform:
+          type: string
+        app_version:
+          type: string
+        locale:
+          type: string
+        surface:
+          type: string
+          description: settings, or prompt when Settings was opened from the one-time prompt.
 
     PreferencesSetResult:
       type: object
       required: []
-      properties: {}
+      properties:
+        preferences:
+          $ref: "#/components/schemas/PreferencesGetResult"
+        error:
+          type: object
+          required:
+            - code
+          properties:
+            code:
+              type: string
+              description: empty, invalid, consent_required, rate_limited or email_login.
+            message:
+              type: string
 
     PreferencesGetResult:
       type: object
@@ -16935,6 +17003,44 @@ components:
       properties:
         product_updates:
           type: boolean
+        product_updates_email:
+          $ref: "#/components/schemas/ProductUpdatesEmailState"
+
+    ProductUpdatesEmailState:
+      type: object
+      required:
+        - email_login
+        - confirmed
+      properties:
+        email_login:
+          type: boolean
+          description: The network signs in with an email, where product updates go.
+        email:
+          type: string
+          description: The live address on file of a network with no email login.
+        confirmed:
+          type: boolean
+        confirm_sent_at:
+          type: string
+          format: date-time
+          description: The last confirmation email of an address still waiting.
+
+    PreferencesConfirmEmailArgs:
+      type: object
+      required:
+        - token
+      properties:
+        token:
+          type: string
+
+    PreferencesConfirmEmailResult:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: [confirmed, expired, invalid]
 
     FeedbackSendArgs:
       type: object
