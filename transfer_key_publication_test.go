@@ -96,7 +96,8 @@ func routedClientKey(t *testing.T, transferFrameBytes []byte) *protocol.ClientKe
 }
 
 // Answers every processed ClientKey registration at once and hands its key to
-// the test. Only the processed path posts here; native publication is routed.
+// the test. A client with this api control posts its key here, natively or
+// through required registration; only a client without one routes it.
 func newClientKeyPublicationRegistrationEndpoint(t *testing.T) (*httptest.Server, <-chan []byte) {
 	t.Helper()
 	keys := make(chan []byte, 8)
@@ -223,7 +224,9 @@ func TestClientKeyPublicationSkippedSendsNoClientKeyFrame(t *testing.T) {
 // A skip that meets a reader of the key is ignored, not refused: the client
 // keeps its key manager and publishes its actual key, natively or through
 // processed registration, as it would without the skip. A misapplied skip
-// costs one registration, never the reader's traffic or signatures.
+// costs one registration, never the reader's traffic or signatures. With the
+// api control the native publication is processed there too, and the key
+// reads published once the platform accepted it.
 func TestClientKeyPublicationSkipYieldsToEveryKeyReader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -261,7 +264,7 @@ func TestClientKeyPublicationSkipYieldsToEveryKeyReader(t *testing.T) {
 				t.Errorf("close publication control: %v", err)
 			}
 		})
-		client, route, reached, release := newClientKeyPublicationFixture(t, ctx, settings, control)
+		client, _, reached, release := newClientKeyPublicationFixture(t, ctx, settings, control)
 		manager := client.ClientKeyManager()
 		if manager == nil {
 			t.Errorf("a skip with %s left the client without a key manager", c.reader)
@@ -270,32 +273,22 @@ func TestClientKeyPublicationSkipYieldsToEveryKeyReader(t *testing.T) {
 		waitCloseWaitBarrier(t, ctx, reached, "client key publisher")
 		close(release)
 		publicKey := manager.PublicKey()
-		if c.registration {
-			select {
-			case key := <-registeredKeys:
-				if !bytes.Equal(key, publicKey) {
-					t.Fatalf("a skip with %s registered another key", c.reader)
-				}
-			case <-ctx.Done():
-				t.Fatalf("a skip with %s registered no key", c.reader)
+		select {
+		case key := <-registeredKeys:
+			if !bytes.Equal(key, publicKey) {
+				t.Fatalf("a skip with %s registered another key", c.reader)
 			}
+		case <-ctx.Done():
+			t.Fatalf("a skip with %s registered no key", c.reader)
+		}
+		if c.registration {
 			if err := manager.WaitForRegistration(ctx); err != nil {
 				t.Fatalf("a skip with %s left registration unready: %v", c.reader, err)
 			}
 			continue
 		}
-		for published := false; !published; {
-			select {
-			case message := <-route:
-				if clientKey := routedClientKey(t, message); clientKey != nil {
-					if !bytes.Equal(clientKey.PublicKey, publicKey) {
-						t.Fatalf("a skip with %s published another key", c.reader)
-					}
-					published = true
-				}
-			case <-ctx.Done():
-				t.Fatalf("a skip with %s published no key", c.reader)
-			}
+		if err := manager.WaitForPublication(ctx); err != nil {
+			t.Fatalf("a skip with %s left its key unpublished: %v", c.reader, err)
 		}
 	}
 }

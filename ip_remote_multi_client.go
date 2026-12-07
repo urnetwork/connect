@@ -15648,8 +15648,12 @@ func (self *multiClientWindow) resize() {
 			len(clients)+len(warnedClients) <= windowSize.WindowSizeHardMax
 		// a family swap is an expansion by another name (it asks the
 		// enumerator for a candidate and admits it), so it waits out a
-		// degraded backend the same way
-		if !degraded && 0 < ipv6Shortfall && targetWindowSize <= len(clients) &&
+		// degraded backend the same way. The user's Fixed IP (stickyExit)
+		// never swaps: it gives up a working exit, and with it the session's
+		// egress ip. Its shortfall stays published, so discovery still asks
+		// for a v6-capable exit first when the window forms or replaces a
+		// lost one.
+		if !degraded && 0 < ipv6Shortfall && !stickyExit && targetWindowSize <= len(clients) &&
 			!self.ipv6Starved(startTime) && !self.hasFamilySwapVictim() {
 			victim, flowless := self.selectFamilySwapVictim(clients, weights)
 			// a strict window cannot admit past its ceiling while a drained

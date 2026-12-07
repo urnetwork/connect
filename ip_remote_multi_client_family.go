@@ -377,8 +377,9 @@ func (self *multiClientWindow) hasFamilySwapVictim() bool {
 // healthy exits that cannot carry v6, a flowless one first -- it can be
 // removed at once -- else the one carrying the least traffic, which is
 // drain-warned. Lowest weight wins within each class. nil when none
-// qualifies. Must be called with no lock held: the flow count takes the
-// parent stateLock inside.
+// qualifies. The resize pass never asks in the user's Fixed IP (stickyExit):
+// its one exit is the session's egress ip. Must be called with no lock held:
+// the flow count takes the parent stateLock inside.
 func (self *multiClientWindow) selectFamilySwapVictim(
 	clients []*multiClientChannel,
 	weights map[*multiClientChannel]float32,

@@ -18,9 +18,9 @@ package connect
 // the certificate against that name (DohTlsServerName, which
 // httpClientWithDialer's tls dial applies).
 //
-// A censor that blocks a well known DoH name (as in ir, ru, tm, and cn beyond
-// its regional presets) can do the opposite: let a handshake without a name
-// through and stop one with the name. So a named handshake that ends before
+// A censor that blocks a well known DoH name (as in ir, tm, and cn and ru
+// beyond their regional presets) can do the opposite: let a handshake without
+// a name through and stop one with the name. So a named handshake that ends before
 // the server's hello, by a reset, an end of stream, a refusal or its share of
 // the handshake timer (DohSettings.NamedTlsTimeout), and with no certificate
 // seen, is retried once on the same server without a name and verified
@@ -81,6 +81,10 @@ var dohOperatorTlsNames = []*dohOperatorTlsName{
 	{tlsServerName: "dns.alidns.com", addrs: []string{"223.5.5.5", "223.6.6.6"}},
 	// DNSPod, a cn bootstrap preset
 	{tlsServerName: "doh.pub", addrs: []string{"1.12.12.12", "120.53.53.53"}},
+	// Yandex.DNS's unfiltered service, a ru bootstrap preset at its v4
+	// addresses. Its v6 addresses answer under the name too, but its
+	// certificate names none of them (2026-12-07).
+	{tlsServerName: "common.dot.dns.yandex.net", addrs: []string{"77.88.8.8", "77.88.8.1", "2a02:6b8::feed:ff", "2a02:6b8:0:1::feed:ff"}},
 }
 
 // By address, unmapped, the name its operator serves DoH under
