@@ -565,6 +565,16 @@ type EncryptionSettings struct {
 	// Required (never expose application data in plaintext to/from a peer for
 	// which a session is expected). See EncryptionMode.
 	Mode EncryptionMode
+	// KeyExchangeGroups, when non-empty, are the TLS key-exchange groups this
+	// client's per-peer sessions offer and accept, in preference order, in both
+	// roles, in place of the configured list (connect's own,
+	// `DefaultSequencePostQuantumCurves`, where nothing else sets one).
+	// `EncryptionModeRequired` still keeps only the post-quantum groups of it.
+	// A peer that offers or accepts none of them gets no session; a Required
+	// client reports that as it reports any session it cannot establish
+	// (`ErrEncryptionRequiredNotEstablished`). Empty, the default, changes
+	// nothing.
+	KeyExchangeGroups []tls.CurveID
 	// OpportunisticEstablishHold, when positive under
 	// EncryptionModeOpportunistic, holds application sends to a peer for up to
 	// this long while the peer's session first establishes, so a peer that
@@ -1111,6 +1121,14 @@ type tlsHandshakeEpoch struct {
 	// identities (defeats active MITM that splits the TLS session). Set once on
 	// successful handshake completion; nil before that.
 	tlsExporter []byte
+	// exportKeyingMaterial is the completed connection's RFC 8446 section 7.5
+	// exporter, set with tlsExporter; `Client.SessionExporter` reads it once
+	// the epoch is established and its peer verified.
+	exportKeyingMaterial func(label string, context []byte, length int) ([]byte, error)
+	// sharedEpochId is epochId as Peer carries it (`Peer.SessionEpoch`):
+	// allocated once the epoch serves verified frames, then shared with every
+	// Peer and never written, so a retained frame holds a pointer, not a copy.
+	sharedEpochId *Id
 	// identityProofSent flips true after we've sent our identity proof over the
 	// wire, so we don't double-send if the handshake or the peer-key-arrival
 	// path tries to trigger it again.
@@ -2109,6 +2127,7 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 			if err == nil {
 				// The cipher becomes eligible only after the peer proves its identity.
 				e.derivedTlsCipher, e.tlsExporter = record, proof
+				e.exportKeyingMaterial = state.ExportKeyingMaterial
 				e.negotiatedCurveId, negotiatedCurveId = state.CurveID, state.CurveID
 			}
 		}
@@ -4435,6 +4454,9 @@ func (self *EncryptionSessionManager) sessionTlsConfigWithLock(role sequenceTlsR
 			config = self.serverTlsConfig.Clone()
 		}
 	}
+	if config != nil && 0 < len(self.settings.KeyExchangeGroups) {
+		config.CurvePreferences = slices.Clone(self.settings.KeyExchangeGroups)
+	}
 	if config != nil && self.settings.Mode == EncryptionModeRequired {
 		curves := config.CurvePreferences
 		if len(curves) == 0 {
@@ -4560,6 +4582,10 @@ func (self *EncryptionSessionManager) ServesPostQuantumEncryption() bool {
 	}
 	// an empty list is the crypto/tls default, which leads with the hybrid
 	curves := self.serverTlsConfig.CurvePreferences
+	if 0 < len(self.settings.KeyExchangeGroups) {
+		// the sessions' own list (sessionTlsConfigWithLock)
+		curves = self.settings.KeyExchangeGroups
+	}
 	return len(curves) == 0 || slices.Contains(curves, tls.X25519MLKEM768)
 }
 
@@ -5010,11 +5036,119 @@ func (self *peerEncryptionSession) verifiedClientKey() *[ed25519.PublicKeySize]b
 // manager replaced while a sequence still holds it answers nil, so a frame is
 // attributed to the key its own session proved or to none.
 func (self *peerEncryptionSession) currentVerifiedClientKey() *[ed25519.PublicKeySize]byte {
-	key := self.verifiedClientKey()
-	if key == nil || self.manager == nil || self.manager.Lookup(self.peerId, self.role, self.companion) != self {
-		return nil
-	}
+	key, _ := self.currentVerifiedSession()
 	return key
+}
+
+// `currentVerifiedClientKey` with the epoch (C25) the session's verified
+// cipher belongs to, read together, so a Peer never pairs a key with another
+// session's epoch. The epoch is nil when the key is, and when the epoch has no
+// wire identity (a responder to an initiator that named none). Both values are
+// shared and must not be written.
+func (self *peerEncryptionSession) currentVerifiedSession() (*[ed25519.PublicKeySize]byte, *Id) {
+	key, epoch := self.verifiedSession()
+	if key == nil || self.manager == nil || self.manager.Lookup(self.peerId, self.role, self.companion) != self {
+		return nil, nil
+	}
+	return key, epoch
+}
+
+// `verifiedClientKey` with the established epoch's shared id.
+func (self *peerEncryptionSession) verifiedSession() (*[ed25519.PublicKeySize]byte, *Id) {
+	key := self.verifiedClientKey()
+	if key == nil {
+		return nil, nil
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	e := self.establishedEpoch
+	if e == nil || !e.peerIdentityVerified || e.epochId == (Id{}) {
+		return key, nil
+	}
+	if e.sharedEpochId == nil {
+		epochId := e.epochId
+		e.sharedEpochId = &epochId
+	}
+	return key, e.sharedEpochId
+}
+
+// ErrSessionExporterUnavailable: no established, identity-verified session
+// with the peer (for the epoch asked for) that this client admits traffic on.
+var ErrSessionExporterUnavailable = errors.New("no established encryption session with the peer")
+
+// The labels connect derives its own session secrets under. An exporter under
+// either would hand out the record key or the identity proof's input.
+func isSequenceInternalExporterLabel(label string) bool {
+	return label == sequenceTlsKeyLabel || label == sequenceTlsIdentityProofLabel
+}
+
+// The RFC 8446 section 7.5 exporter of this session's established epoch, and
+// that epoch's id, when the epoch has verified its peer and the session admits
+// application traffic. A zero `epoch` accepts the established epoch; a
+// non-zero one must name it.
+func (self *peerEncryptionSession) sessionExporter(epoch Id, label string, context []byte, byteCount int) ([]byte, Id, bool, error) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.keyHistoryAdmitsApplicationWithLock() {
+		return nil, Id{}, false, nil
+	}
+	e := self.establishedEpoch
+	if e == nil || !e.peerIdentityVerified || e.identityFailed || e.exportKeyingMaterial == nil ||
+		e.epochId == (Id{}) || (epoch != (Id{}) && e.epochId != epoch) {
+		return nil, Id{}, false, nil
+	}
+	exporter, err := e.exportKeyingMaterial(label, context, byteCount)
+	if err != nil {
+		return nil, Id{}, true, err
+	}
+	return exporter, e.epochId, true, nil
+}
+
+// SessionExporter returns TLS 1.3's exporter (RFC 8446 section 7.5) of the
+// established per-peer session with `clientId`, `byteCount` bytes under
+// `label` and `context`, with the epoch it belongs to (C25). Both ends of a
+// session compute the same value; another session, another epoch of it, or
+// another label or context gives another. The session is the first of the
+// peer's established, identity-verified sessions, client role first, then
+// non-companion first: the one this client's own sends to the peer seal under.
+// A caller checking a frame it received uses `SessionExporterForEpoch` with
+// that frame's `Peer.SessionEpoch` instead. Connect's own labels are refused.
+// Returns `ErrSessionExporterUnavailable` when no such session exists.
+func (self *Client) SessionExporter(clientId Id, label string, context []byte, byteCount int) ([]byte, Id, error) {
+	return self.sessionExporter(clientId, Id{}, label, context, byteCount)
+}
+
+// SessionExporterForEpoch is `SessionExporter` for the session whose
+// established epoch is `epoch`, as `Peer.SessionEpoch` names it: the session
+// that opened a received frame. A zero epoch is refused.
+func (self *Client) SessionExporterForEpoch(clientId Id, epoch Id, label string, context []byte, byteCount int) ([]byte, error) {
+	if epoch == (Id{}) {
+		return nil, ErrSessionExporterUnavailable
+	}
+	exporter, _, err := self.sessionExporter(clientId, epoch, label, context, byteCount)
+	return exporter, err
+}
+
+func (self *Client) sessionExporter(clientId Id, epoch Id, label string, context []byte, byteCount int) ([]byte, Id, error) {
+	if isSequenceInternalExporterLabel(label) {
+		return nil, Id{}, fmt.Errorf("exporter label %q is reserved", label)
+	}
+	if byteCount <= 0 {
+		return nil, Id{}, fmt.Errorf("exporter byte count %d is not positive", byteCount)
+	}
+	if self.encryptionSessionManager == nil {
+		return nil, Id{}, ErrSessionExporterUnavailable
+	}
+	for _, session := range self.encryptionSessionManager.sessionsForPeer(clientId) {
+		exporter, epochId, ok, err := session.sessionExporter(epoch, label, context, byteCount)
+		if err != nil {
+			return nil, Id{}, err
+		}
+		if ok {
+			return exporter, epochId, nil
+		}
+	}
+	return nil, Id{}, ErrSessionExporterUnavailable
 }
 
 // PeerIdentities returns the peers with an established, identity-verified

@@ -15036,7 +15036,9 @@ paths:
         once it has had no answer for 10 minutes. The ladder route then carries
         the old generations, and the wraps routes the first wraps. A repo
         re-seeded as deleted takes this route and the ladder's, in re-seed mode,
-        and no other gkm write. Needs `admin`.
+        and no other gkm write. A repo arriving under a store migration takes
+        this route, the ladder's and its members' recovery wraps, as its group's
+        copy lands before its activation. Needs `admin`.
       operationId: gkmRepoForm
       security:
         - ServiceTokenAuth: []
@@ -15094,6 +15096,77 @@ paths:
             past the form's: a later resend finds the 409 with the marker that
             took over, once it stands. No body. The same request goes again
             after `Retry-After`.
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/GkmRetryAfter"
+
+  /gkm/repos/{repo_id}/migrate:
+    servers:
+      - url: https://gkm.bringyour.com
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Copy one of a migrating repo's gkm objects
+      description: |
+        A store migration's copy of one of the repo's gkm objects into the
+        destination, one object a call, byte for byte as the source stores it,
+        never re-signed or re-sealed: the body is the object's bytes, and `key`
+        names it. Needs `admin`, only while the repo is arriving under the
+        migration. Create-once: an object the key already holds with equal bytes
+        answers 200 as the first call did. The keys it takes are the repo's own:
+        its GroupForms; the owner marker of a group one of its forms names, whose
+        body names this repo; that group's other objects once its marker does;
+        and members' recovery wraps of such a group. A sidecar's KeyPackages,
+        ReaderKey and welcomes are no repo's, and each device's upkeep publishes
+        them again.
+      operationId: gkmRepoMigrate
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: key
+          in: query
+          required: true
+          description: The object's key as the source stores it, one of the repo's own.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Stored, or held already with equal bytes.
+        "400":
+          description: The key names no object of the repo a migration copies, the body is empty, or an owner marker does not parse.
+        "403":
+          description: |
+            Out of scope, the repo is not arriving, or the object's group is not yet
+            the repo's by one of its forms and the group's owner marker, so the call
+            goes again once those are copied.
+        "409":
+          description: Other bytes stand at the key, which the body carries; the destination's copy is left as it is.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "429":
+          description: Past a rate, or queued out by the write budget.
+        "503":
+          description: |
+            gkm cannot answer now: its gate is closed to the token's network or
+            to writes, it is draining, the write budget cannot admit the write,
+            or it cannot yet check the token or tell what its verified
+            authorization state or the store holds. No body. The same request
+            goes again after `Retry-After`.
           headers:
             Retry-After:
               $ref: "#/components/headers/GkmRetryAfter"
@@ -15516,7 +15589,8 @@ paths:
         order, each the old group's byte for byte. Open to every re-form, a site
         loss's, a stalled group's or an IANA renumbering's, but only while the
         newest GroupForm names the group and before its epoch 1 exists. A repo
-        re-seeded as deleted takes it in re-seed mode, as it takes the form. gkm
+        re-seeded as deleted takes it in re-seed mode, as it takes the form, and
+        a repo arriving under a store migration takes it as it takes the form. gkm
         checks the order, each parent commitment and that no generation passes
         the form's, and skips a claim's time and signer checks. The group takes
         no commit, wrap or claim until the form's generation is here. Equal
@@ -15848,8 +15922,9 @@ paths:
       summary: Re-wrap after a rebind
       description: |
         A `GkmRecoveryWrap`, from that member's device re-wrapping after a rebind,
-        under `r`, `rw` or `admin` of the group's repo. A rotator stages through
-        the recovery-wraps route.
+        under `r`, `rw` or `admin` of the group's repo, which is active, or
+        arriving under a store migration whose copy carries its group. A rotator
+        stages through the recovery-wraps route.
       operationId: gkmRecoveryWrapUpload
       security:
         - ServiceTokenAuth: []
@@ -20598,6 +20673,17 @@ paths:
         the same sidecar continues on the cluster it placed and answers as the
         first did. No body. URLs carry only ids: display names are sealed.
 
+        With `migration`, a store migration's destination places the repo
+        `arriving` under that migration instead, its id, kind and owner kept, in a
+        merge only once the driver has filed its `RepoCreate` here. An arriving
+        repo takes the migration's routes alone: `/migrate`, `/objects`,
+        `/activate`, its admin's segment uploads, and gkm's copy of its group.
+        Every other route refuses it as a `keying` repo's, until `/activate` turns
+        it active once its group and history have landed. A `moved` tombstone this
+        store keeps of the repo turns `arriving` again under a new migration, and
+        the whole history copies again. A retry under the same migration answers
+        200.
+
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 429 or 503 carries `Retry-After`, and a 503 is retried with the
         same request.
@@ -20606,11 +20692,22 @@ paths:
         - ServiceTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/EvsRepoId"
+        - name: migration
+          in: query
+          required: false
+          description: |
+            A store migration's id, 16 random bytes as 32 lowercase hex digits:
+            the repo is placed `arriving` under it.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
       responses:
         "200":
           description: The repo is placed and created, with no body.
         "400":
-          description: "`INVALID`: the id is not 32 lowercase hex digits."
+          description: |
+            `INVALID`: the id is not 32 lowercase hex digits, or `migration` is
+            given twice, is not 32 lowercase hex digits or is all zeros.
           content:
             application/x-protobuf:
               schema:
@@ -20632,7 +20729,11 @@ paths:
         "409":
           description: |
             `STATEMENT_MISSING`: the projection holds no `RepoCreate` for this id. Or
-            another sidecar placed this id first, which carries no code yet.
+            another sidecar placed this id first, which carries no code yet. With
+            `migration`, `REPO_PLACED` for a repo this store holds in any state but
+            a `moved` tombstone of another migration or this migration's arrival:
+            the same-id rule moves into a repo the store holds only what it lacks,
+            through the write queue, never by a placement.
           content:
             application/x-protobuf:
               schema:
@@ -20657,10 +20758,10 @@ paths:
       tags: [Other]
       summary: Read a repo's record
       description: |
-        Needs `r`. The repo's server-held record while it is `keying` or `active`: its
-        kind and owner, its network, its object format, its sealed display name and
-        its state. It holds no content and no names. Every answer but a 200 is an
-        `EvsRefusalReply`.
+        Needs `r`. The repo's server-held record while it is `keying`, `active` or
+        `moving` at a store migration's cut-over: its kind and owner, its network,
+        its object format, its sealed display name and its state. It holds no
+        content and no names. Every answer but a 200 is an `EvsRefusalReply`.
       operationId: evsRepoGet
       security:
         - ServiceTokenAuth: []
@@ -20680,7 +20781,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "409":
-          description: "`REPO_DELETED` while the repo is deleted; `SHREDDING` once it is shredding or shredded."
+          description: |
+            `REPO_DELETED` while the repo is deleted; `SHREDDING` once it is shredding
+            or shredded; `REPO_KEYING` while it is arriving under a store migration;
+            `MOVED` once it has moved to another store, with `moved_to` naming that
+            store's mode.
           content:
             application/x-protobuf:
               schema:
@@ -20726,9 +20831,11 @@ paths:
         "409":
           description: |
             `STATEMENT_MISSING`: the projection holds no such `RepoDelete`.
-            `REPO_KEYING` before activation; `REPO_DELETED` for a newer delete
-            without `now` while deleted; `SHREDDING` for a repo shredding or
-            shredded under another deletion.
+            `REPO_KEYING` before activation, an arriving repo's included;
+            `REPO_DELETED` for a newer delete without `now` while deleted;
+            `SHREDDING` for a repo shredding or shredded under another deletion;
+            `MOVING` at a store migration's cut-over, refusing nothing; `MOVED`
+            once the repo has moved to another store, with `moved_to`.
           content:
             application/x-protobuf:
               schema:
@@ -20769,7 +20876,9 @@ paths:
           description: |
             `SHREDDING`, the repo is past deleted; `STATEMENT_MISSING`, the
             projection holds no `RepoRestore` of the deletion the repo shows;
-            `REPO_KEYING` before activation.
+            `REPO_KEYING` before activation, an arriving repo's included; `MOVING`
+            at a store migration's cut-over; `MOVED` once the repo has moved to
+            another store, with `moved_to`.
           content:
             application/x-protobuf:
               schema:
@@ -20795,10 +20904,12 @@ paths:
       tags: [Other]
       summary: Activate a repo whose group has formed
       description: |
-        Needs `admin`. No body. Takes a `keying` repo to `active` once its gkm group
-        has formed: evs reads the repo's newest `GroupForm` and the group's first
-        generation, then swaps the repo's record. An `active` repo answers 200, so a
-        retry is harmless; a repo past `active` answers that state's refusal.
+        Needs `admin`. No body. Takes a `keying` repo, or one `arriving` under a
+        store migration once its group and history have landed, to `active` once
+        its gkm group has formed: evs reads the repo's newest `GroupForm` and the
+        group's first generation, then swaps the repo's record, an arrival's
+        migration id cleared. An `active` repo answers 200, so a retry is
+        harmless; a repo past `active` answers that state's refusal.
       operationId: evsRepoActivate
       security:
         - ServiceTokenAuth: []
@@ -20810,8 +20921,9 @@ paths:
         "409":
           description: |
             `GROUP_NOT_READY`: the group has no `GroupForm` or no first generation yet.
-            Or the refusal of the state the repo is in past `active`: `REPO_DELETED`
-            or `SHREDDING`.
+            Or the refusal of the state the repo is in past `active`: `REPO_DELETED`,
+            `SHREDDING`, `MOVING` at a store migration's cut-over, or `MOVED` with
+            `moved_to`.
           content:
             application/x-protobuf:
               schema:
@@ -20911,7 +21023,10 @@ paths:
             `SHREDDING` for a repo whose `RepoDelete` carries `now` or is past the
             7-day restore window, or that is shredding or shredded; `REPO_DELETED` for
             a repo deleted under another deletion than the unrestored `RepoDelete`
-            the projection ends in; `REPO_KEYING` before activation. A push or seal
+            the projection ends in; `REPO_KEYING` before activation, and for a repo
+            arriving under a store migration, which takes its history at
+            `/migrate`; `MOVING` at a migration's cut-over; `MOVED` with `moved_to`
+            once the repo has moved to another store. A push or seal
             gets the push route's 409s, never recorded: `PARTS_MISSING` for a part
             place that holds no part of the statement or whose batch minute is over 24
             hours old, `SEGMENT_GONE` for a segment evs does not hold yet,
@@ -20953,6 +21068,316 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvsRefusalReply"
 
+  /evs/v1/repos/{repo_id}/migrate:
+    servers:
+      - url: https://evs.bringyour.com
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Take a migrating repo's history
+      description: |
+        Needs `admin`. A store migration's destination takes the history of a repo
+        it placed `arriving` under the migration (`PUT` with `migration`), one
+        `EvsMigrateRequest` a call, as `/reseed` takes `EvsReseedRequest`: a
+        one-part push with its `payload`, one part of a push in parts, that push's
+        seal naming the places its part calls answered, one slot, or one Signed
+        `EvsReseed` the source kept, each the source's bytes as stored and never
+        re-signed, in the source's version order with slots last. evs runs the
+        re-seed mode's checks with the quota gate kept: the storage limit and the
+        cluster's cohort limit judge each push as the push route's do, and the
+        repo's segments upload under the limit as any upload does. It is taken
+        whatever the deployment's re-seed mode, which a migration never opens.
+        A merge's Signed `EvsMoved` (`moved`) is not taken yet and answers 400,
+        refusing nothing.
+
+        No refusal is recorded, so the driver sends a call again once what it
+        lacked is there; a retry of a committed push answers its version. Every
+        answer but a 200 is an `EvsRefusalReply`, whose code fixes the status; a
+        429 or 503 carries `Retry-After`.
+      operationId: evsRepoMigrate
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/EvsRepoId"
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema:
+              $ref: "#/components/schemas/EvsMigrateRequest"
+      responses:
+        "200":
+          description: |
+            An `EvsPushReply`, as `/reseed` answers: a push's or seal's version, the
+            original one when it stands committed already; a part's `place`, or its
+            push's version once that push stands committed; the version a kept
+            `EvsReseed` names; and an empty one for a slot, stored, or left with no
+            key and so not stored.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsPushReply"
+        "400":
+          description: |
+            `INVALID`: a body past 2 MiB or out of shape, two forms in one call, a
+            push in parts sent whole or more than one part a call, a statement,
+            payload, part or slot that does not parse, a statement of another repo,
+            a signature that does not verify at the statement's own auth pin, or a
+            merge's `EvsMoved`.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The token does not verify for `evs`, or a revocation voids it.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "402":
+          description: |
+            `QUOTA_PAYMENT`: a push adding payload at the storage limit or spent,
+            with terms when a purchase lifts the limit. Nothing is refused.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: |
+            `SCOPE`: not a sidecar's token or below `admin`, a repo of another
+            network, or a statement whose signer the refs table refuses at the
+            statement's own auth pin; or `QUOTA_LIMIT` at a limit no purchase lifts.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: |
+            `NOT_FOUND`: the repo is not placed, or this store holds it active and
+            no arrival of it, so the same-id rule moves into it only what it lacks,
+            through the write queue.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "409":
+          description: |
+            The repo's state outside `arriving`: `REPO_KEYING` while keying,
+            `REPO_DELETED`, `SHREDDING`, `MOVING`, or `MOVED` with `moved_to`. A push
+            or seal gets the re-seed mode's 409s, never recorded: `PARTS_MISSING`
+            for a part place that holds no part of the statement or whose batch
+            minute is over 24 hours old, `SEGMENT_GONE` for a segment evs does not
+            hold yet, `BASE_STALE` and `PUSH_ID_REUSED` among them; a part only
+            `PUSH_ID_REUSED`; and any of them `FORMAT_UNSUPPORTED` with
+            `needs_format` for format 2 at a format-1 instance. A slot gets
+            `SLOT_UNKNOWN` while no copied version names it and `SLOT_STALE` when
+            another object stands at its id; an `EvsReseed` gets `BASE_STALE` unless
+            it names the ref's current head.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "412":
+          description: |
+            `GATE_CLOSED` for a pin below the head's or off evs's chain, and the push
+            route's path-epoch 412s, never recorded.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "429":
+          description: |
+            `BUSY`, `FOLD_BEHIND`, `WAIT` while another push's seal lease is live, a
+            quota's or the write budget's `RESOURCE_EXHAUSTED`, with
+            `retry_after_ms`. Nothing is refused.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: |
+            Unavailable, with `Retry-After`: evs's gate is closed to the network, its
+            clock is unsure, a statement's auth pin is above evs's state, a store did
+            not answer, or a push's outcome is unknown (`outcome`), which the same
+            call settles.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "507":
+          description: "`CLUSTER_FULL`: the repo's metadata cluster stands at its cohort limit."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+
+  /evs/v1/repos/{repo_id}/objects:
+    servers:
+      - url: https://evs.bringyour.com
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: List a repo's objects for a migration's verify
+      description: |
+        Needs `admin`. A page of the repo's objects, at most 1,000, ascending by
+        logical key in the mirror layout's names, each with its size and the
+        SHA-256 of its bytes as served, which a store migration's engine compares
+        between the source and the destination: `pmap/` for path map parts,
+        `reseed/` for a ref's kept Signed `EvsReseed`, `seg/` for segments,
+        `slot/` for slot objects and `stmt/` for each ref's statements by
+        version, the Signed `EvsPush` as the read routes serve it. Batch records
+        (`rec/`) are not listed: a re-seed or a migration stores a push's record
+        anew, so its bytes differ between stores, and the copy's own checks
+        verify them. `after` takes the previous page's `after`.
+
+        Served for a repo that is active, `moving` at the cut-over or `moved`
+        until its frees end, and for one `arriving` in the destination, whose
+        copy is listed before its activation. Every answer but a 200 is an
+        `EvsRefusalReply`, whose code fixes the status; a 503 carries
+        `Retry-After`.
+      operationId: evsRepoObjects
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/EvsRepoId"
+        - name: after
+          in: query
+          required: false
+          description: The previous page's `after`, the last key it served; none for the first page.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The page, and its `after` unless it is the last.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsObjectsReply"
+        "400":
+          description: "`INVALID`: `after` names no listed family, or a statement key out of its form."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The token does not verify for `evs`, or a revocation voids it.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: "`SCOPE`: not a sidecar's token, or below `admin`."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: "`NOT_FOUND`: the repo is not placed, or its record is not written."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "409":
+          description: "`REPO_KEYING` while the repo is keying; `REPO_DELETED` while it is deleted; `SHREDDING` once it is shredding or shredded."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: Unavailable, with `Retry-After`. A store did not answer, or a statement could not be read as the read routes serve it.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+
+  /evs/v1/repos/{repo_id}/move:
+    servers:
+      - url: https://evs.bringyour.com
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Cut a migrating repo over, complete or abort its move
+      description: |
+        Needs `admin`. A store migration's source moves the repo's record by one
+        `EvsMoveRequest`: `to` `MOVING` is the cut-over from active, after which
+        pushes answer 409 `MOVING`, refusing nothing, while reads are served as
+        before; `MOVED`, with `moved_to` naming the destination's mode (hosted,
+        network or island), is the completion once the destination answers the
+        repo active, after which every route answers 409 `MOVED` naming that
+        mode, and the source frees the repo's objects as a shred's phases 1 to 6
+        do, keys first, a preservation hold stopping them as it stops a shred,
+        `moved` staying as the store's tombstone; `ACTIVE` is an abort back from
+        `MOVING` under the same migration. A retry that finds its own target state
+        answers 200. No body in the answer.
+
+        Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
+        status; a 429 or 503 carries `Retry-After`.
+      operationId: evsRepoMove
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/EvsRepoId"
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema:
+              $ref: "#/components/schemas/EvsMoveRequest"
+      responses:
+        "200":
+          description: The repo stands in the state asked, with no body.
+        "400":
+          description: |
+            `INVALID`: a body out of shape, no migration id, a `to` other than
+            `MOVING`, `MOVED` or `ACTIVE`, or `moved_to` missing for `MOVED` or
+            given for the others.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The token does not verify for `evs`, or a revocation voids it.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: "`SCOPE`: not a sidecar's token, or below `admin`."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: "`NOT_FOUND`: the repo is not placed, or its record is not written."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "409":
+          description: |
+            A state no cut takes: `MOVED` with `moved_to` once the repo has moved,
+            final; `REPO_KEYING` while keying or arriving; `REPO_DELETED`;
+            `SHREDDING`.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "429":
+          description: |
+            `BUSY`: the repo is moving under another migration, a completion comes
+            with no cut-over before it, or the record changed under every attempt.
+            Nothing is refused.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: Unavailable, with `Retry-After`. evs's clock is unsure, or a store did not answer.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+
   /evs/v1/repos/{repo_id}/segments/{segment_id}:
     servers:
       - url: https://evs.bringyour.com
@@ -20965,8 +21390,10 @@ paths:
         with their length, beginning with the 32-byte public header that names this
         repo. The id in the path is the SHA-256 of every byte, and bytes that are not
         that id are stored nowhere. Needs `rw` or `deposit`, and `admin` for a closure
-        upload. The receipt in the answer goes back in the push, which adopts the
-        segment only within 24 hours of its upload.
+        upload. A repo arriving under a store migration takes its admin's uploads
+        alone, never a closure's, under the storage limit as any upload. The
+        receipt in the answer goes back in the push, which adopts the segment only
+        within 24 hours of its upload.
 
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 429 or 503 carries `Retry-After`.
@@ -21044,7 +21471,9 @@ paths:
             `SEGMENT_STALE`: stored over 23 hours ago, so the client re-seals;
             `STATEMENT_MISSING`: the projection holds no `RepoCreate`; or
             `FORMAT_UNSUPPORTED` with `needs_format` for a format 2 header. Format 2
-            adds `VERSIONING` for a kind-5 header naming another push.
+            adds `VERSIONING` for a kind-5 header naming another push. The repo's
+            state: `REPO_KEYING` for an arriving repo but to its admin, `MOVING` at
+            a store migration's cut-over, `MOVED` with `moved_to` once it has moved.
           content:
             application/x-protobuf:
               schema:
@@ -21147,7 +21576,12 @@ paths:
             `SLOT_STALE`, `PARTS_MISSING`, `VERSIONING`, `DIRECTORY_FULL`,
             `NOTHING_TO_ERASE`, `INDEX_EPOCH`, `SHREDDING`, `DROPPED`, `DROP_KIND`,
             `DROP_PATH`, `DROP_CONSENT`, `DROP_BOUNDARY`, `DROP_LIST`, `DROP_STATE`,
-            or non-fast-forward, each with the push id.
+            or non-fast-forward, each with the push id. A store migration's states,
+            never recorded: `MOVING` at the cut-over, which refuses nothing, so the
+            device's write queue keeps the statement for the destination, or for
+            this store again after an abort; `MOVED` once the repo has moved, final,
+            with `moved_to` naming the destination's mode; and `REPO_KEYING` while
+            the repo is arriving, which takes the migration's routes alone.
           content:
             application/x-protobuf:
               schema:
@@ -21270,7 +21704,8 @@ paths:
             `PUSH_ID_REUSED` for a push id under another statement, a refusal the
             head records for this push again with `recorded: true`, or the push
             route's other 409s for the part's own entries, such as `TIME_STALE`,
-            `REPO_KEYING`, `REPO_DELETED`, `SHREDDING`, `REF_MODE`,
+            `REPO_KEYING` (an arriving repo's too), `REPO_DELETED`, `SHREDDING`,
+            `MOVING`, `MOVED` with `moved_to`, `REF_MODE`,
             `FORMAT_UNSUPPORTED` with `needs_format`, `VERSIONING`, `INDEX_EPOCH`,
             `PATH_CONFLICT`, `DIRECTORY_FULL`, `SEGMENT_GONE`, `SLOT_UNKNOWN` and
             `DROPPED`, each with the push id.
@@ -21434,7 +21869,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "409":
-          description: "`MAP_PARTS`: another part already stands under this map's key."
+          description: |
+            `MAP_PARTS`: another part already stands under this map's key. Or the
+            repo's state: `REPO_KEYING` before activation, an arriving repo's
+            included, `REPO_DELETED`, `SHREDDING`, `MOVING` at a store migration's
+            cut-over, or `MOVED` with `moved_to`.
           content:
             application/x-protobuf:
               schema:
@@ -21464,6 +21903,15 @@ paths:
       responses:
         "200":
           description: The block is set, with no body.
+        "409":
+          description: |
+            The repo's state: `REPO_KEYING` before activation, an arriving repo's
+            included, `REPO_DELETED`, `SHREDDING`, `MOVING` at a store migration's
+            cut-over, or `MOVED` with `moved_to`.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "412":
           description: "`PATH_EPOCH`: nothing is due on the ref; or `EPOCH_SOURCES_FULL` for a batched epoch while two sources stand."
           content:
@@ -21566,7 +22014,10 @@ paths:
         "409":
           description: |
             `REPO_DELETED` while the repo is deleted, `SHREDDING` once it is shredding
-            or shredded, before anything is read. `FORMAT_UNSUPPORTED` with
+            or shredded, `REPO_KEYING` while it is arriving under a store migration,
+            and `MOVED` with `moved_to` once it has moved to another store, before
+            anything is read; a repo `moving` at a migration's cut-over is read as
+            before. `FORMAT_UNSUPPORTED` with
             `needs_format: 2` for a batch or record of a format past this instance's.
           content:
             application/x-protobuf:
@@ -21654,7 +22105,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "409":
-          description: "`REPO_DELETED` while the repo is deleted; `SHREDDING` once it is shredding or shredded."
+          description: |
+            `REPO_DELETED` while the repo is deleted; `SHREDDING` once it is shredding
+            or shredded; `REPO_KEYING` while it is arriving under a store migration;
+            `MOVED` once it has moved to another store, with `moved_to`. A repo
+            `moving` at a migration's cut-over is read as before.
           content:
             application/x-protobuf:
               schema:
@@ -21746,7 +22201,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "409":
-          description: "`REPO_DELETED` while the repo is deleted; `SHREDDING` once it is shredding or shredded."
+          description: |
+            `REPO_DELETED` while the repo is deleted; `SHREDDING` once it is shredding
+            or shredded; `REPO_KEYING` while it is arriving under a store migration;
+            `MOVED` once it has moved to another store, with `moved_to`. A repo
+            `moving` at a migration's cut-over is read as before.
           content:
             application/x-protobuf:
               schema:
@@ -21896,6 +22355,136 @@ paths:
             application/x-protobuf:
               schema:
                 $ref: "#/components/schemas/EvsDropsReply"
+
+  /evs/v1/store/objects:
+    servers:
+      - url: https://evs.bringyour.com
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: List a local store's objects
+      description: |
+        A local store's alone: a page of the store's objects, at most 1,000,
+        ascending by key as stored, each with its size and SHA-256, by which a
+        device whose store another holds exports it, reading each object's bytes
+        at `/evs/v1/store/object/{key}`. For an Owner's consented device, which
+        the store's holder judges from the store's Owner and consent rows; a
+        holder that supplies no such judgment refuses every caller `SCOPE`. The
+        hosted store answers 404 `NOT_FOUND`, as a route it does not take. The
+        bytes are ciphertext and sealed names as their writers made them.
+        `after` takes the previous page's `after`. Every answer but a 200 is an
+        `EvsRefusalReply`, whose code fixes the status; a 503 carries
+        `Retry-After`.
+      operationId: evsStoreObjects
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: The previous page's `after`, the last key it served; none for the first page.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The page, and its `after` unless it is the last.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsStoreObjectsReply"
+        "400":
+          description: "`INVALID`: `after` is no key: an empty, `.` or `..` segment, or more than 1,024 bytes."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The token does not verify for `evs`, or a revocation voids it.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: "`SCOPE`: not an Owner's consented device."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: "`NOT_FOUND`: not a local store."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: Unavailable, with `Retry-After`. A store, or the holder's judgment of the caller, did not answer.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+
+  /evs/v1/store/object/{key}:
+    servers:
+      - url: https://evs.bringyour.com
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: Read one of a local store's objects
+      description: |
+        A local store's alone, for an Owner's consented device as the store's
+        list is: one object's bytes as stored, streamed with their length, by
+        its key as the list names it. A body that ends short of its length is a
+        read that failed after the answer began. The hosted store answers 404
+        `NOT_FOUND`. Every answer but a 200 is an `EvsRefusalReply`, whose code
+        fixes the status; a 503 carries `Retry-After`.
+      operationId: evsStoreObject
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - name: key
+          in: path
+          required: true
+          description: The object's key as stored, its `/` separators kept, as the store's list names it.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The object's bytes.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: "`INVALID`: no key: an empty, `.` or `..` segment, or more than 1,024 bytes."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The token does not verify for `evs`, or a revocation voids it.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: "`SCOPE`: not an Owner's consented device."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: "`NOT_FOUND`: the store holds no object at the key, or it is not a local store."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: Unavailable, with `Retry-After`. A store, or the holder's judgment of the caller, did not answer.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
 
   /evs/v1/subscriptions:
     servers:
@@ -42540,7 +43129,8 @@ components:
         sidecar protocol/evs.proto's `EvsRefusalReply`, the body of every evs answer
         but a 200: its code, which fixes the status, the push id where there is one,
         and as the code needs `recorded`, `retry_after_ms`, `paths`, `outcome`,
-        `needs_format`, `quota` and `deposit_head`.
+        `needs_format`, `quota`, `deposit_head` and `moved_to`, the mode of the
+        store a `MOVED` repo moved to (hosted, network or island).
       type: string
       format: binary
 
@@ -42594,6 +43184,42 @@ components:
       type: string
       format: binary
 
+    EvsMigrateRequest:
+      description: |
+        sidecar protocol/evs.proto's `EvsMigrateRequest`, one form a call, its
+        fields 1 to 7 as `EvsReseedRequest`'s: a source's Signed `EvsPush` as
+        stored with a one-part push's `payload`; with `part_number` and `parts`,
+        one part of a push in parts; with `part_places`, that push's seal; with
+        `slot_id` and `slot`, one slot; `statement` alone, a Signed `EvsReseed`;
+        or `moved` alone, a merge's Signed `EvsMoved` for one ref.
+      type: string
+      format: binary
+
+    EvsObjectsReply:
+      description: |
+        sidecar protocol/evs.proto's `EvsObjectsReply`: at most 1,000 of a repo's
+        objects, each an `EvsListedObject` of its logical key, size and SHA-256,
+        and `after`, where the next page starts, empty on the last page.
+      type: string
+      format: binary
+
+    EvsMoveRequest:
+      description: |
+        sidecar protocol/evs.proto's `EvsMoveRequest`: the migration's id, the
+        state `to`, `MOVING`, `MOVED` or `ACTIVE`, and for `MOVED` alone
+        `moved_to`, the destination's mode.
+      type: string
+      format: binary
+
+    EvsStoreObjectsReply:
+      description: |
+        sidecar protocol/evs.proto's `EvsStoreObjectsReply`: at most 1,000 of a
+        local store's objects, each an `EvsListedObject` of its key as stored,
+        size and SHA-256, and `after`, where the next page starts, empty on the
+        last page.
+      type: string
+      format: binary
+
     EvsReadRequest:
       description: |
         sidecar protocol/evs.proto's `EvsReadRequest`: a ref, the caller's pin,
@@ -42641,7 +43267,9 @@ components:
       description: |
         sidecar protocol/evs.proto's `EvsRepoObject`, `repo/<repo>` as evs holds it: the
         repo id, kind and owner, its state and when it began, a deletion's id and
-        signer, the object format, the sealed display name and the network.
+        signer, the object format, the sealed display name and the network; and
+        while a store migration moves it, `arriving`, `moving` or `moved`, the
+        migration's id, with `moved_to`, the destination's mode, once moved.
       type: string
       format: binary
 
