@@ -9,8 +9,8 @@ package connect
 //   - a destination the safety rules drop (here the port policy) stays blocked
 //     under an allow override, a catch-all allow, the local security bypass and
 //     a local route override, and nothing reaches the local nat;
-//   - SMTP's port 25, which a client otherwise always routes locally, is
-//     blocked and refused with a reset, to a public or a private address;
+//   - SMTP's port 25 to every destination class, and the sweep over ports,
+//     protocols, destinations and rules, are in ip_never_route_locally_test.go;
 //   - a client that keeps its local route (the default) routes the same
 //     allowed drop and port 25 locally, as before, so the test harness does
 //     reach the local nat when a rule routes there.
@@ -32,9 +32,8 @@ var (
 	// tcp/22 is a privileged port the port policy drops (cfaaDropPort)
 	neverLocalTestDroppedIp   = net.ParseIP("203.0.113.22")
 	neverLocalTestDroppedPort = 22
-	// smtp to a public and to a private address
-	neverLocalTestSmtpPublicIp  = net.ParseIP("198.51.100.25")
-	neverLocalTestSmtpPrivateIp = net.ParseIP("10.0.0.25")
+	// smtp to a public address
+	neverLocalTestSmtpPublicIp = net.ParseIP("198.51.100.25")
 	// udp/80 is dropped by the port policy too, for the fragment gate
 	neverLocalTestDroppedUdpIp   = net.ParseIP("203.0.113.80")
 	neverLocalTestDroppedUdpPort = 80
@@ -118,26 +117,6 @@ func requireNeverLocalTestDial(t *testing.T, localDials <-chan string, address s
 		case <-deadline:
 			t.Fatalf("the local nat did not dial %s", address)
 		}
-	}
-}
-
-// Takes the next packet delivered back to the tunnel, which must be a TCP
-// reset from the destination to the source.
-func requireNeverLocalTestReset(t *testing.T, received <-chan []byte, destinationIp net.IP, destinationPort int) {
-	t.Helper()
-	select {
-	case packet := <-received:
-		ipPath, err := ParseIpPath(packet)
-		if err != nil {
-			t.Fatalf("delivered packet: %v", err)
-		}
-		if ipPath.Protocol != IpProtocolTcp || !ipPath.Rst ||
-			!ipPath.SourceIp.Equal(destinationIp) || ipPath.SourcePort != destinationPort ||
-			!ipPath.DestinationIp.Equal(neverLocalTestSourceIp) {
-			t.Fatalf("delivered %+v, want a tcp reset from %s:%d", ipPath, destinationIp, destinationPort)
-		}
-	default:
-		t.Fatalf("no reset was delivered for %s:%d", destinationIp, destinationPort)
 	}
 }
 
@@ -252,47 +231,6 @@ func TestMultiClientNeverRouteLocallyKeepsAllowedFragmentedDropBlocked(t *testin
 	if stats.BlockEgressPacketCount != 2 || stats.LocalEgressPacketCount != 0 || stats.RemoteEgressPacketCount != 0 {
 		t.Fatalf("block %d local %d remote %d, want the two fragments blocked", stats.BlockEgressPacketCount, stats.LocalEgressPacketCount, stats.RemoteEgressPacketCount)
 	}
-	select {
-	case dialed := <-client.localDials:
-		t.Fatalf("the local nat dialed %s", dialed)
-	default:
-	}
-}
-
-func TestMultiClientNeverRouteLocallyBlocksSmtpWithReset(t *testing.T) {
-	client := newNeverLocalTestClient(t, true)
-	multi := client.multi
-	// an allow and the bypass change nothing for port 25
-	multi.SetLocalSecurityBypass(true)
-	multi.SetBlockActionOverrides([]*BlockActionOverride{{
-		OverrideId:    NewId(),
-		Hosts:         []string{"0.0.0.0/0", "::/0"},
-		BlockOverride: &BlockOverride{Block: false},
-	}})
-
-	for i, destinationIp := range []net.IP{neverLocalTestSmtpPublicIp, neverLocalTestSmtpPrivateIp} {
-		if client.send(neverLocalTestSyn(destinationIp, smtpLocalPort)) {
-			t.Fatalf("smtp to %s was taken", destinationIp)
-		}
-		stats := multi.PacketStats()
-		if stats.BlockEgressPacketCount != int64(i+1) || stats.LocalEgressPacketCount != 0 {
-			t.Fatalf("smtp to %s: block %d local %d, want blocked", destinationIp, stats.BlockEgressPacketCount, stats.LocalEgressPacketCount)
-		}
-		requireNeverLocalTestReset(t, client.received, destinationIp, smtpLocalPort)
-	}
-
-	// the batch entry hands smtp to the same ordered per-packet path
-	if sent := multi.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network, [][]byte{
-		MessagePoolCopy(neverLocalTestSyn(neverLocalTestSmtpPublicIp, smtpLocalPort)),
-	}, 0); sent != 0 {
-		t.Fatalf("the batch entry took %d smtp packets", sent)
-	}
-	stats := multi.PacketStats()
-	if stats.BlockEgressPacketCount != 3 || stats.LocalEgressPacketCount != 0 {
-		t.Fatalf("batch smtp: block %d local %d, want blocked", stats.BlockEgressPacketCount, stats.LocalEgressPacketCount)
-	}
-	requireNeverLocalTestReset(t, client.received, neverLocalTestSmtpPublicIp, smtpLocalPort)
-
 	select {
 	case dialed := <-client.localDials:
 		t.Fatalf("the local nat dialed %s", dialed)

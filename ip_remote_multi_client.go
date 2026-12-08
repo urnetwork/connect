@@ -716,6 +716,8 @@ type MultiClientSettings struct {
 	// of the internal local user nat, which carries what this client routes
 	// locally: the local route, an un-blocked destination, and SMTP. Nil dials
 	// from the host. Tests keep a locally routed packet in the process with it.
+	// A client with no local route (NeverRouteLocally) dials nothing: its local
+	// nat has no egress (LocalUserNatSettings.NoEgress), and this is not used.
 	LocalDialContextSettings *DialContextSettings
 
 	SequenceBufferSize int
@@ -1385,8 +1387,10 @@ type MultiClientSettings struct {
 	// policy drops it: the local security bypass, a local route override and
 	// an allow override never move a safety drop onto the local route
 	// (blockActionApply), and SMTP's port 25, which is otherwise always routed
-	// locally (sendSmtpLocal), is blocked and refused with a reset. False keeps
-	// the local route of a client on the user's own device.
+	// locally (sendSmtpLocal), is blocked and refused with a reset. Its local
+	// nat has no egress either (LocalUserNatSettings.NoEgress), so no path that
+	// reaches the nat sends from the server. False keeps the local route of a
+	// client on the user's own device.
 	NeverRouteLocally bool
 
 	// used when reconnect scale is not set in a custom performance profile
@@ -3222,6 +3226,9 @@ func NewRemoteUserNatMultiClient(
 		localUserNatSettings.UdpBufferSettings.DialContextSettings = settings.LocalDialContextSettings
 		localUserNatSettings.TcpBufferSettings.DialContextSettings = settings.LocalDialContextSettings
 	}
+	// a client with no local route has a local nat with no egress, so no
+	// path that reaches the nat sends from this host
+	localUserNatSettings.NoEgress = settings.NeverRouteLocally
 	localUserNat := NewLocalUserNat(cancelCtx, "multi local", localUserNatSettings)
 
 	multiClient := &RemoteUserNatMultiClient{
