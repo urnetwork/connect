@@ -154,17 +154,19 @@ func TestStickyVerdictBackupNeedsABackupAndAVerdict(t *testing.T) {
 	}
 }
 
-// A profile change or a shuffle forgets a verdict loss, as it forgets a
-// re-dial: the backup is only wanted in place of an exit lost under it, and a
-// shuffle asks for new exits.
+// A profile change other than a new backup, or a shuffle, forgets a verdict
+// loss, as it forgets a re-dial: the backup is only wanted in place of an exit
+// lost under the window's profile, and a shuffle asks for new exits.
 func TestStickyVerdictLossForgottenOnProfileChangeAndShuffle(t *testing.T) {
 	err := errors.New("send stalled: no ack progress")
-	for _, forget := range []func(window *multiClientWindow){
-		func(window *multiClientWindow) {
-			otherBackupId := NewId()
-			window.SetPerformanceProfile(stickyBackupTestProfile(&ProviderSpec{ClientId: &otherBackupId}))
+	for _, forget := range []func(window *multiClientWindow, backupId Id){
+		func(window *multiClientWindow, backupId Id) {
+			// Web's Fixed IP in place of Streaming's, with the same backup
+			quality := fixedIpTestProfile(WindowTypeQuality)
+			quality.FixedIpBackup = &ProviderSpec{ClientId: &backupId}
+			window.SetPerformanceProfile(quality)
 		},
-		func(window *multiClientWindow) {
+		func(window *multiClientWindow, backupId Id) {
 			window.shuffle()
 		},
 	} {
@@ -178,7 +180,7 @@ func TestStickyVerdictLossForgottenOnProfileChangeAndShuffle(t *testing.T) {
 		window := stickyRedialTestWindow(generator, stickyBackupTestProfile(&ProviderSpec{ClientId: &backupId}))
 		window.settings.StickyPrimaryRecheckInterval = 0
 		stickyBackupTestRemove(window, stickyTestLostChannel(err), err)
-		forget(window)
+		forget(window, backupId)
 		ordered, enumerateErr := window.enumerateDestinations(nil, false)
 		if enumerateErr != nil {
 			t.Fatal(enumerateErr)

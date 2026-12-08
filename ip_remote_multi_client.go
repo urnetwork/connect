@@ -349,6 +349,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		CPingTimeout:             30 * time.Second,
 		// a minute between asks for Fixed IP's fixed exit while on its backup
 		StickyPrimaryRecheckInterval: 60 * time.Second,
+		// the providers of a backup place tried before discovery
+		StickyBackupPlaceTryCount: 3,
 		// the rest between continuous pings. decoupled from `CPingTimeout` (the
 		// ack wait) so a dead idle client is detected within
 		// ~CPingRestTimeout+CPingTimeout instead of ~2x CPingTimeout
@@ -901,7 +903,13 @@ type MultiClientSettings struct {
 	// the fixed exit back soon after it returns at one small request a minute.
 	// Non-positive never asks: the window stays on what it holds.
 	StickyPrimaryRecheckInterval time.Duration
-	AckTimeout                   time.Duration
+	// How many providers of a place or collection that is Fixed IP's backup
+	// the window tries, one after another and lowest id first, before it falls
+	// back to discovery (ip_remote_multi_client_sticky_backup.go). Each try is
+	// evaluated alone, as a re-dial is. 3 (owner, 2026-12-08: "Try others
+	// there first"). Below 1 tries one.
+	StickyBackupPlaceTryCount int
+	AckTimeout                time.Duration
 	// BlackholeTimeout is the fallback no-send-ACK liveness interval for a
 	// generator without MultiClientGeneratorReadTimeout. The API generator
 	// uses its effective per-client transport ReadTimeout instead, so a
@@ -13769,6 +13777,14 @@ type multiClientWindow struct {
 	// round to replace with Fixed IP's backup and never ask for
 	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
 	stickyBackupLoss stickyRedial
+	// The exit a sticky window last dialed as Fixed IP's backup, which a new
+	// backup replaces while the window holds it, the backup a new backup
+	// retired, for the next round to replace with the new one, and the tries
+	// of a backup place (ip_remote_multi_client_sticky_backup.go). Each its
+	// own lock inside.
+	stickyBackupHeld   stickyBackupHeld
+	stickyBackupSwitch stickyRedial
+	stickyPlaceTries   stickyPlaceTries
 
 	// --- recent exits (see ip_remote_multi_client_recent_exits.go) ---
 
@@ -14437,6 +14453,7 @@ func (self *multiClientWindow) peerIdentityChanged() {
 // admitted after it, running post-quantum and direct mode as they were.
 func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *PerformanceProfile) {
 	retire := false
+	backupChange := false
 	forgottenCount := func() int {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -14448,16 +14465,24 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 		if retire {
 			self.profileGeneration += 1
 		}
+		backupChange = stickyBackupChange(self.performanceProfile, performanceProfile)
 		self.performanceProfile = performanceProfile
 		// sized under the old profile: the limited window waits for this
 		// window's next pass rather than size itself from it
 		self.publishedSizing = windowSizing{}
-		// a lost exit is only wanted back under the profile it was lost in,
-		// and so is a fixed exit the window moved off, and the backup is
-		// only wanted in place of an exit lost under it
-		self.stickyRedial.Forget()
-		self.stickyPrimary.Forget()
-		self.stickyBackupLoss.Forget()
+		// the tries of a backup place are only wanted for that place
+		self.stickyPlaceTries.Forget()
+		if !backupChange {
+			// a lost exit is only wanted back under the profile it was lost
+			// in, and so is a fixed exit the window moved off, and the backup
+			// is only wanted in place of an exit lost under it. A new backup
+			// alone keeps all of it (switchStickyBackup)
+			self.stickyRedial.Forget()
+			self.stickyPrimary.Forget()
+			self.stickyBackupLoss.Forget()
+			self.stickyBackupHeld.Forget()
+			self.stickyBackupSwitch.Forget()
+		}
 		forgottenCount := self.recentExits.Forget()
 		if self.resizeMonitor != nil {
 			self.resizeMonitor.NotifyAll()
@@ -14466,6 +14491,10 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 	}()
 	// logged with no lock held
 	self.logRecentExitsForgotten(forgottenCount, "profile_change")
+	if backupChange {
+		// with no lock held: it cancels the backup the window holds
+		self.switchStickyBackup()
+	}
 	if !retire {
 		return
 	}
@@ -17754,6 +17783,9 @@ func (self *multiClientWindow) shuffle() {
 	self.stickyRedial.Forget()
 	self.stickyPrimary.Forget()
 	self.stickyBackupLoss.Forget()
+	self.stickyBackupHeld.Forget()
+	self.stickyBackupSwitch.Forget()
+	self.stickyPlaceTries.Forget()
 	self.logRecentExitsForgotten(self.recentExits.Forget(), "shuffle")
 	for _, client := range self.unorderedClients() {
 		client.Cancel()

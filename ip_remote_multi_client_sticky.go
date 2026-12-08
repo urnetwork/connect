@@ -156,14 +156,23 @@ func (self *multiClientWindow) rememberStickyRedial(client *multiClientChannel, 
 // the window held is dialed with the stats it was discovered with: a named
 // answer carries no location or address family, and the egress is the provider
 // either way. With no lost exit held, an exit lost to a verdict is replaced
-// by Fixed IP's backup (enumerateStickyBackupLoss).
+// by Fixed IP's backup (enumerateStickyBackupLoss), so is a backup a new one
+// retired (enumerateStickyBackupSwitch), and a backup place whose last try
+// failed tries its next provider (enumerateStickyPlaceTries).
 func (self *multiClientWindow) enumerateStickyRedial(
 	excludeDestinations []MultiHopId,
 	rankMode string,
 ) (redial enumeratedDestination, ok bool, err error) {
 	destination, stats, pending := self.stickyRedial.Take()
 	if !pending {
-		return self.enumerateStickyBackupLoss(excludeDestinations, rankMode)
+		if redial, ok, err = self.enumerateStickyBackupLoss(excludeDestinations, rankMode); ok || err != nil {
+			return
+		}
+		if redial, ok, err = self.enumerateStickyBackupSwitch(excludeDestinations, rankMode); ok || err != nil {
+			return
+		}
+		redial, ok = self.enumerateStickyPlaceTries(excludeDestinations, rankMode)
+		return redial, ok, nil
 	}
 	if !self.stickyExit() {
 		return
