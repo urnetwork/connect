@@ -58,7 +58,9 @@ func TestWindowCarrierSettingsDefaults(t *testing.T) {
 
 // The S21 shape: the 11 member carriers go to speed's 2 first, then 9 to
 // quality, whose minimum falls to its share, and none are left for the
-// limited window. Without the provider's carriers quality takes its 10 and the
+// limited window. That is the owner's choice (2026-12-08, "Keep it"): on a
+// phone of 48 MiB and up that provides, the limited window gets only the
+// leftover, none, and the reserve stays 2. Without the provider's carriers quality takes its 10 and the
 // limited window the 2 left.
 func TestWindowCarrierAllocationS21Shape(t *testing.T) {
 	priority := []WindowType{WindowTypeSpeed, WindowTypeQuality}
