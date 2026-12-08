@@ -17108,6 +17108,56 @@ paths:
         "404":
           description: No binding names that client in the caller's network.
 
+  /sidecar/signing-key/{hash}:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: A signing key by its hash
+      description: |
+        The whole signing key that some admission, binding or base of the
+        caller's network names, found by its hash: SHA-256 of
+        "urnetwork-sidecar-v1/signing-key", a zero byte and the key. Under
+        the double signature a key is 1,984 bytes, the Ed25519 key followed
+        by the ML-DSA-65 key. Only the caller's own network is searched. The
+        server is not trusted for it: the caller checks that the bytes hash
+        to what it asked for. A found key never changes, so the answer may be
+        cached for a year. A hash the network names no key by is 404.
+      operationId: sidecarSigningKey
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: hash
+          in: path
+          required: true
+          description: The key's hash, 64 hex digits.
+          schema:
+            type: string
+            pattern: "^[0-9a-fA-F]{64}$"
+      responses:
+        "200":
+          description: OK.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: "private, max-age=31536000, immutable"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [signing_key]
+                properties:
+                  signing_key:
+                    type: string
+                    format: byte
+                    description: The key's bytes, in standard base64.
+        "400":
+          description: The hash is not 64 hex digits.
+        "404":
+          description: The caller's network names no key by that hash.
+        "503":
+          description: The network's keys cannot be read now; ask again later.
+
   /sidecar/sync/poll:
     get:
       x-internal: true
@@ -25495,7 +25545,8 @@ components:
             which inherit the mark, reach only `GET /auth/refresh`,
             `POST /network/auth-client` and `POST /network/remove-client` for
             its own children, `GET /network/config/projection`,
-            `GET /sidecar/identity` (both forms), `GET /sidecar/sync/poll`,
+            `GET /sidecar/identity` (both forms),
+            `GET /sidecar/signing-key/{hash}`, `GET /sidecar/sync/poll`,
             `GET /key/{id}` and `POST /connect/control`: every other route
             answers 403 "A sidecar token cannot call this route.". Its token
             exchange (`POST /oauth/token`) grants the network config repo's
