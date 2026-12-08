@@ -45,7 +45,7 @@ func TestBlockActionApplyBlocker(t *testing.T) {
 		{SecurityPolicyResultDrop, true, false, nil, false, true},
 	}
 	for i, c := range cases {
-		block, local := blockActionApply(c.r, c.bypass, c.blockerBlock, c.match)
+		block, local := blockActionApply(c.r, c.bypass, false, c.blockerBlock, c.match)
 		AssertEqual(t, c.block, block)
 		AssertEqual(t, c.local, local)
 		if c.block != block || c.local != local {

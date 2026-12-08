@@ -217,11 +217,73 @@ func TestBlockActionApply(t *testing.T) {
 		{SecurityPolicyResultIncident, false, localTrue, true, false},
 	}
 	for i, c := range cases {
-		block, local := blockActionApply(c.r, c.bypass, false, c.match)
+		block, local := blockActionApply(c.r, c.bypass, false, false, c.match)
 		AssertEqual(t, c.block, block)
 		AssertEqual(t, c.local, local)
 		if c.block != block || c.local != local {
 			t.Logf("case %d failed: %+v", i, c)
+		}
+	}
+}
+
+// A client with no local route (a hosted device, NeverRouteLocally) takes none
+// of the local routes of TestBlockActionApply: what would route locally egresses
+// to a provider when allow-classified, and stays blocked when drop-classified,
+// so neither the bypass nor an override un-blocks a safety drop. Every other
+// decision is the same as with a local route.
+func TestBlockActionApplyNeverLocal(t *testing.T) {
+	blockTrue := &blockActionMatch{blockOverride: &BlockOverride{Block: true}}
+	blockFalse := &blockActionMatch{blockOverride: &BlockOverride{Block: false}}
+	localTrue := &blockActionMatch{routeOverride: &RouteOverride{Local: true}}
+	localFalse := &blockActionMatch{routeOverride: &RouteOverride{Local: false}}
+	blockFalseLocalTrue := &blockActionMatch{
+		blockOverride: &BlockOverride{Block: false},
+		routeOverride: &RouteOverride{Local: true},
+	}
+	blockFalseLocalFalse := &blockActionMatch{
+		blockOverride: &BlockOverride{Block: false},
+		routeOverride: &RouteOverride{Local: false},
+	}
+
+	type applyCase struct {
+		r            SecurityPolicyResult
+		bypass       bool
+		blockerBlock bool
+		match        *blockActionMatch
+		block        bool
+		local        bool
+	}
+	cases := []applyCase{
+		// a safety drop stays blocked, with the bypass on too
+		{SecurityPolicyResultDrop, false, false, nil, true, false},
+		{SecurityPolicyResultDrop, true, false, nil, true, false},
+		// an allow override does not un-block a safety drop
+		{SecurityPolicyResultDrop, false, false, blockFalse, true, false},
+		{SecurityPolicyResultDrop, true, false, blockFalse, true, false},
+		{SecurityPolicyResultDrop, false, false, blockFalseLocalFalse, true, false},
+		{SecurityPolicyResultDrop, false, false, blockFalseLocalTrue, true, false},
+		{SecurityPolicyResultDrop, false, true, blockFalse, true, false},
+		// nor does a route override
+		{SecurityPolicyResultDrop, true, false, localFalse, true, false},
+		{SecurityPolicyResultDrop, false, false, localTrue, true, false},
+		// a local route override on allowed traffic egresses to a provider
+		{SecurityPolicyResultAllow, false, false, localTrue, false, false},
+		{SecurityPolicyResultAllow, false, false, blockFalseLocalTrue, false, false},
+		// unchanged: allowed traffic egresses, blocks and incidents block, and
+		// an un-blocked blocker match egresses to a provider
+		{SecurityPolicyResultAllow, false, false, nil, false, false},
+		{SecurityPolicyResultAllow, true, false, nil, false, false},
+		{SecurityPolicyResultAllow, false, false, blockTrue, true, false},
+		{SecurityPolicyResultDrop, true, false, blockTrue, true, false},
+		{SecurityPolicyResultAllow, false, true, nil, true, false},
+		{SecurityPolicyResultAllow, false, true, blockFalse, false, false},
+		{SecurityPolicyResultIncident, true, false, blockFalse, true, false},
+		{SecurityPolicyResultIncident, false, false, localTrue, true, false},
+	}
+	for i, c := range cases {
+		block, local := blockActionApply(c.r, c.bypass, true, c.blockerBlock, c.match)
+		if c.block != block || c.local != local {
+			t.Errorf("case %d %+v: block %t local %t, want block %t local %t", i, c, block, local, c.block, c.local)
 		}
 	}
 }
