@@ -83,6 +83,7 @@ The reason is that logic left in the apps gets reimplemented four times. The cop
 
 - A view controller implements `ViewController` (`Start`, `Stop`, `Close`) and opens from `ViewControllerManager` in `sdk/view_controller.go`, like the existing ones. It is exported to the apps through gomobile and cgo.
 - A new rule goes into the screen's view controller, with its tests in the sdk, and lands before the apps change. An app never derives a rule from the snapshot, such as "running with no latency yet, so show a spinner"; add a field to the snapshot instead.
+- Snapshots exposed to the apps carry a `Version` that increases on every change, because gomobile's generated equals ignores list contents: without it, an app that keeps the value it holds when the next one is equal (Android's Compose state, Kotlin's state flows) drops a change in a list alone (`sdk/snapshot_versions.go`; the guard is `sdk/binding_equality_guard_test.go`).
 - Formatting with an app's own strings, and following its platform's UI conventions, stay in the app. That is not duplication.
 - Flow logic that is not a screen, such as sign-in, claims and purchases, follows the same rule: its decisions, state and error choices live in the sdk.
 
