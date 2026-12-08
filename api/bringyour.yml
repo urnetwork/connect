@@ -942,6 +942,58 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /account/networks:
+    get:
+      tags: [Network]
+      summary: List the networks the signed-in person may switch to
+      description: |
+        The networks the signed-in person signs in to now, for the apps'
+        network switcher: each personal network the person owns and each team
+        it holds a live membership of, neither still waiting for an admin
+        after a first IdP sign-in nor past the deadline by which its IdP must
+        sign it in again. These are the networks `POST /auth/network-switch`
+        accepts. Each carries its `network_id` and `network_name`, the
+        person's `role` there (a personal network's owner is its `owner`) and
+        the network's `tier`. A network converted into a team in place is
+        listed once, the person its first Owner. Nothing about anyone else is
+        answered: no member, email, client or count. The server keeps nothing
+        new for this read.
+
+        The answer is the same from each of the person's networks. At most
+        1,000 networks are listed; `more` says the person signs in to others.
+
+        Only a person's own network sign-in reads it. A client JWT, a
+        sidecar's included, is refused 403 before the handler. A device's or
+        a guest's JWT, an API key, a JWT made from an API key's auth code, an
+        admin token and a network OAuth client's token are refused too, an
+        API key 403 with the plain text message "A person's network sign-in
+        is required."
+      operationId: accountNetworks
+      security:
+        - NetworkJwtAuth: []
+      parameters:
+        - name: X-UR-Intended-Network-Id
+          in: header
+          description: The network the client is signed in to. A credential for a different network is refused.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The person's networks.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountNetworksResult"
+        "401":
+          description: The network JWT is missing, invalid or revoked.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "412":
+          description: The intended network does not match the bearer credential.
+        "503":
+          description: Authentication or storage is unavailable.
+
   /auth/network-refresh:
     post:
       tags: [Authentication]
@@ -19131,6 +19183,75 @@ paths:
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
           description: Teams are not available.
+
+  /network/team-settings:
+    get:
+      tags: [Network]
+      summary: Read a team's sign-in, directory sync, domains and seats
+      description: |
+        What the caller's team network's Owners and Admins see of how people
+        come into the team and what it pays for:
+
+        - `idp`: the team's OpenID Connect identity providers, each its
+          `idp_id`, `issuer`, `client_id` and `client_auth`
+          (`private_key_jwt` or `client_secret`), never a client secret, and
+          `sso_required`, whether the team refuses every sign-in but its
+          provider's. `connected` says the team has at least one.
+        - `scim`: `enabled` while the team holds a SCIM bearer. The bearer is
+          answered once, by `POST /network/scim-token`, and never again; the
+          server keeps only its SHA-256 and answers neither.
+        - `domains`: every domain the team added, in name order, verified or
+          waiting to verify, each with the TXT record that proves it, as
+          `POST /network/domain-add` answers it.
+        - `seats`: `paid`, the seats the team's live subscription includes,
+          0 while none is live, and `used`, the seats the server bills now:
+          members with a device signed in within 30 days, Auditors and
+          Billing admins aside.
+
+        The server keeps nothing new for this read, and the answer names no
+        person. At most 100 identity providers and 100 domains are listed;
+        `idp.more` and `more_domains` say others follow.
+
+        The team's Owners and Admins read it, each with a person's own
+        sign-in. A member's credential of another role is refused 403 by the
+        role gate (`RolePermissionRefused`). Any other caller, a member still
+        waiting for an admin after its first IdP sign-in, an API key, a JWT
+        made from an API key's auth code, an admin token and a network OAuth
+        client's token among them, is refused 403 with a plain text message.
+        A network outside the team tier, a personal network among them, is
+        refused 402 with a `QuotaRefusal` whose `limit_key` is `team` and
+        whose `upgrade` is set. 503 while teams are not available.
+      operationId: networkTeamSettings
+      security:
+        - NetworkJwtAuth: []
+      parameters:
+        - name: X-UR-Intended-Network-Id
+          in: header
+          description: The network the client is signed in to. A credential for a different network is refused.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The team's settings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamSettingsResult"
+        "401":
+          description: The network JWT is missing, invalid or revoked.
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "412":
+          description: The intended network does not match the bearer credential.
+        "503":
+          description: Teams, authentication or storage are unavailable.
 
   /network/member-invite:
     post:
@@ -42212,6 +42333,130 @@ components:
         more:
           description: Members follow the last one.
           type: boolean
+
+    AccountNetworksResult:
+      type: object
+      required:
+        - networks
+      properties:
+        networks:
+          type: array
+          items:
+            $ref: "#/components/schemas/AccountNetwork"
+        more:
+          description: The person signs in to more networks than one answer lists.
+          type: boolean
+
+    AccountNetwork:
+      type: object
+      required:
+        - network_id
+        - network_name
+        - role
+        - tier
+      properties:
+        network_id:
+          description: udid
+          type: string
+        network_name:
+          type: string
+        role:
+          description: The person's role in the network. A personal network's owner is its `owner`.
+          type: string
+          enum: [owner, admin, network_admin, it_admin, billing_admin, auditor, member]
+        tier:
+          type: string
+          enum: [free, pro, team]
+
+    NetworkTeamSettingsResult:
+      type: object
+      required:
+        - idp
+        - scim
+        - domains
+        - seats
+      properties:
+        idp:
+          $ref: "#/components/schemas/NetworkTeamIdpState"
+        scim:
+          $ref: "#/components/schemas/NetworkTeamScimState"
+        domains:
+          description: Every domain the team added, in name order, verified or waiting to verify.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkDomain"
+        more_domains:
+          description: Domains follow the last one listed.
+          type: boolean
+        seats:
+          $ref: "#/components/schemas/NetworkTeamSeats"
+
+    NetworkTeamIdpState:
+      type: object
+      required:
+        - connected
+        - sso_required
+        - providers
+      properties:
+        connected:
+          description: The team has at least one identity provider.
+          type: boolean
+        sso_required:
+          description: The team refuses every sign-in but its identity provider's.
+          type: boolean
+        providers:
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkTeamIdpProvider"
+        more:
+          description: Identity providers follow the last one listed.
+          type: boolean
+
+    NetworkTeamIdpProvider:
+      type: object
+      required:
+        - idp_id
+        - issuer
+        - client_id
+        - client_auth
+      properties:
+        idp_id:
+          description: udid
+          type: string
+        issuer:
+          description: The provider's OpenID Connect issuer.
+          type: string
+        client_id:
+          description: The client the team registered at its provider, an identifier and no secret.
+          type: string
+        client_auth:
+          description: How the server authenticates at the provider's token endpoint. A client secret is never answered.
+          type: string
+          enum: [private_key_jwt, client_secret]
+
+    NetworkTeamScimState:
+      type: object
+      required:
+        - enabled
+      properties:
+        enabled:
+          description: The team holds a SCIM bearer, which its identity provider calls `/scim/v2/<network_id>/` with. The bearer is never answered here.
+          type: boolean
+
+    NetworkTeamSeats:
+      type: object
+      required:
+        - paid
+        - used
+      properties:
+        paid:
+          description: The seats the team's live subscription includes, 0 while none is live.
+          type: integer
+          format: int64
+        used:
+          description: The seats the server bills now, members with a device signed in within 30 days, Auditors and Billing admins aside.
+          type: integer
+          format: int64
 
     NetworkConfigDeltaArgs:
       type: object
