@@ -62,6 +62,7 @@ func DefaultApiMultiClientGeneratorSettings() *ApiMultiClientGeneratorSettings {
 		ReuseFixedDestinationIdentities: true,
 		DiscoveryIdentityParkMaxCount:   4,
 		DiscoveryIdentityParkMaxAge:     5 * time.Minute,
+		DestinationLocationMaxCount:     256,
 
 		// the platform acks a committed secret within a round trip or two; a
 		// slow api must not leave a setup hanging past an ordinary ping wait
@@ -136,6 +137,11 @@ type ApiMultiClientGeneratorSettings struct {
 	// Non-positive retires every discovery identity, as before. Captured at
 	// construction. See ip_remote_multi_client_identity_reuse.go.
 	DiscoveryIdentityParkMaxCount int
+	// DestinationLocationMaxCount bounds the discovered locations the generator
+	// keeps by destination, for the window identities recorded for them
+	// (WindowClientIdentity.Location); the oldest go first. A window asks for
+	// a few destinations at a time, so 256 covers every one it may dial.
+	DestinationLocationMaxCount int
 	// DiscoveryIdentityParkMaxAge retires a parked discovery identity that no
 	// candidate took in time, so an idle window holds no stale credentials.
 	// Five minutes is far inside the platform's idle reaping. Non-positive
@@ -411,6 +417,10 @@ type ApiMultiClientGenerator struct {
 	// (ip_remote_multi_client_api_hold.go).
 	destinationHold atomic.Bool
 
+	// The locations discovery answered by destination, for the identities
+	// recorded for them (ip_remote_multi_client_api_location.go).
+	destinationLocations *destinationLocations
+
 	// The platform's override of the strict window handover, as the latest
 	// discovery answer carried it (StrictWindowHandoverOverride).
 	strictWindowHandoverOverride strictWindowHandoverOverride
@@ -542,6 +552,7 @@ func NewApiMultiClientGenerator(
 		platformTransportPolicyVer:     1,
 		api:                            api,
 		identityState:                  newWindowIdentityState(generatorCtx, nil),
+		destinationLocations:           newDestinationLocations(settings.DestinationLocationMaxCount),
 		transports:                     map[*Client]*apiWindowClientTransport{},
 		transportIdle:                  transportIdle,
 	}
@@ -997,8 +1008,10 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			}
 		}
 	}
-	// the hops the confirmation answered modern; nil until it succeeds
+	// the hops the confirmation answered modern, and their locations; nil
+	// until it succeeds
 	var modernClientIds map[Id]bool
+	var confirmedLocations map[Id]*ProviderLocation
 	var confirmErr error
 	confirmDone := make(chan struct{})
 	if 0 < len(confirmClientIds) {
@@ -1024,11 +1037,16 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 					return nil, err
 				}
 				answeredClientIds := map[Id]bool{}
+				answeredLocations := map[Id]*ProviderLocation{}
 				for _, provider := range result.Providers {
 					if provider != nil {
 						answeredClientIds[provider.ClientId] = true
+						if provider.Location != nil {
+							answeredLocations[provider.ClientId] = provider.Location
+						}
 					}
 				}
+				confirmedLocations = answeredLocations
 				return answeredClientIds, nil
 			}, func(err error) (map[Id]bool, error) {
 				return nil, err
@@ -1065,7 +1083,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			continue
 		}
 		if !requireModern {
-			destinations[destination] = DestinationStats{}
+			destinations[destination] = DestinationStats{Location: self.undiscoveredLocation(destination, nil)}
 			continue
 		}
 		if modernClientIds == nil {
@@ -1081,7 +1099,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			}
 		}
 		if modern {
-			destinations[destination] = DestinationStats{}
+			destinations[destination] = DestinationStats{Location: self.undiscoveredLocation(destination, confirmedLocations)}
 		} else {
 			// a destination with no restored identity forgets nothing
 			self.identityState.ForgetRestored(destination)
@@ -1113,6 +1131,8 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		return nil, false, confirmErr
 	}
 
+	// for the identities recorded for them (ip_remote_multi_client_api_location.go)
+	self.destinationLocations.putAll(destinations)
 	return destinations, selectorMode, nil
 }
 
@@ -1172,6 +1192,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, ex
 			delete(destinations, destination)
 		}
 	}
+	self.destinationLocations.putAll(destinations)
 	return destinations, selectorMode, nil
 }
 
@@ -1515,6 +1536,7 @@ func (self *ApiMultiClientGenerator) newClientArgsForDestinationContext(ctx cont
 		ByJwt:       args.ClientAuth.ByJwt,
 		InstanceId:  args.ClientAuth.InstanceId,
 		Destination: destination,
+		Location:    self.destinationLocations.get(destination),
 	})
 	return args, nil
 }

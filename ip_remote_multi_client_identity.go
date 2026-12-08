@@ -30,6 +30,11 @@ type WindowClientIdentity struct {
 	InstanceId Id
 	// Destination is the provider destination this identity dials.
 	Destination MultiHopId
+	// Location is the destination provider's location as discovery last
+	// answered it when the identity was recorded, so a restored identity's
+	// provider shows where it is without discovery. nil when unknown: a fixed
+	// destination, or an identity stored before locations were kept.
+	Location *ProviderLocation
 }
 
 // MultiClientIdentityStore persists the live window identities across a
@@ -302,6 +307,19 @@ func (self *windowIdentityState) RestoredDestinationsContext(ctx context.Context
 		destinations = append(destinations, destination)
 	}
 	return destinations, nil
+}
+
+// The saved location of a restored identity for the destination, nil when
+// none pending reuse has one.
+func (self *windowIdentityState) RestoredLocation(destination MultiHopId) *ProviderLocation {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	for _, identity := range self.restored[destination] {
+		if identity != nil && identity.Location != nil {
+			return identity.Location
+		}
+	}
+	return nil
 }
 
 // TakeRestored consumes one restored identity for a destination, if any.

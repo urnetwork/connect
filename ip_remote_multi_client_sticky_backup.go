@@ -362,5 +362,6 @@ func (self *ApiMultiClientGenerator) NextDestinationsForSpecs(
 			delete(destinations, destination)
 		}
 	}
+	self.destinationLocations.putAll(destinations)
 	return destinations, nil
 }
