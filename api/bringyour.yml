@@ -2275,8 +2275,20 @@ paths:
         disabled). `request` is the network's request, `offer` the owner's
         offer once approved, `grant` the pack once active, and `accepted_at`
         the latest acceptance of the Embed terms; each is null until it
-        exists. Data amounts are bytes, stated in decimal units (1 TB is
-        10^12 bytes).
+        exists. While `declined`, `request_again_at` is when the network may
+        request again (30 days after the decline); it is null otherwise.
+        While active, `grant.client_limit` and `grant.active_clients` are
+        authoritative, and the top-level `client_limit` and
+        `active_client_count` mirror them. `grant.end_time` is exclusive: the
+        pack runs until, not through, that instant. Data amounts are bytes,
+        stated in decimal units (1 TB is 10^12 bytes).
+
+        Every self-serve refusal carries a stable `error.code` beside
+        `error.message` (the message is for people and may change):
+        `not_sign_in_token`, `not_network_token`, `invalid_field` (with
+        `error.field`, the request field), `decline_cooldown`,
+        `already_approved`, `already_active`, `pack_ended`, `not_approved` and
+        `terms_outdated`.
 
         Only the network's root JWT (or an API key) may read it; a
         client-scoped JWT is refused.
@@ -2304,13 +2316,22 @@ paths:
         website, the use case, and the expected monthly users and data
         (bytes). Anyone can request; the URnetwork team approves. While the
         request is pending the network can call this again to edit it; the
-        request keeps its time. The first request notifies URnetwork support
+        request keeps its time. Each new request notifies URnetwork support
         once.
 
-        Refused with `error.message` when a field is out of its bounds (the
-        app name up to 128 characters, the website up to 256, the use case up
-        to 4000, the users from 1 to 1,000,000,000, the data from 0 to 10^18
-        bytes), and once the request is decided or Embed is active.
+        A declined network may request again from `request_again_at`, 30 days
+        after the decline: the new request starts fresh and pending, and the
+        declined one is kept in the history.
+
+        It answers the same body as `GET /network/embed`, refusals included,
+        so the page need not read again. Refused, with `error.code`, when a
+        field is out of its bounds (`invalid_field`, `error.field` naming it:
+        the app name up to 128 characters, the website up to 256, the use case
+        up to 4000, the users from 1 to 1,000,000,000, the data from 0 to
+        10^18 bytes), before `request_again_at` (`decline_cooldown`), while
+        the offer waits for its acceptance (`already_approved`), while Embed
+        is active (`already_active`), and after the pack ended
+        (`pack_ended`).
 
         Only the network's sign-in token (a network JWT) may request; an API
         key and a client-scoped JWT are refused.
@@ -2325,11 +2346,11 @@ paths:
               $ref: "#/components/schemas/NetworkEmbedRequestArgs"
       responses:
         "200":
-          description: The request is stored (`status` is `requested`), or refused (`error`).
+          description: The network's Embed state after the request (`status` is `requested` when it was stored), with `error` when it was refused.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/NetworkEmbedRequestResult"
+                $ref: "#/components/schemas/NetworkEmbedResult"
         "401":
           description: Missing or invalid bearer token.
         "403":
@@ -2350,8 +2371,10 @@ paths:
         `terms_version` must be the version the offer names (`offer.terms_version`
         of `GET /network/embed`). The acceptance is recorded with the version,
         the SHA-256 of the exact `terms_markdown` served, the user and the
-        address. Refused with `error.message` unless the status is `approved`
-        and the version matches; a refusal changes nothing.
+        address. It answers the same body as `GET /network/embed`, refusals
+        included. Refused, with `error.code`, unless the status is `approved`
+        (`not_approved`; `already_active` while Embed is active) and the
+        version matches (`terms_outdated`); a refusal changes nothing.
 
         Only the network's sign-in token (a network JWT) may accept; an API
         key and a client-scoped JWT are refused.
@@ -2366,11 +2389,11 @@ paths:
               $ref: "#/components/schemas/NetworkEmbedAcceptArgs"
       responses:
         "200":
-          description: The pack started (`status` is `active`, with `grant`), or the acceptance was refused (`error`).
+          description: The network's Embed state after the acceptance (`status` is `active`, with `grant`, when the pack started), with `error` when it was refused.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/NetworkEmbedAcceptResult"
+                $ref: "#/components/schemas/NetworkEmbedResult"
         "401":
           description: Missing or invalid bearer token.
         "403":
@@ -16004,12 +16027,33 @@ components:
           description: The latest acceptance of the Embed terms, or null.
           type: [string, "null"]
           format: date-time
+        request_again_at:
+          description: While `declined`, when the network may request again (30 days after the decline); null otherwise.
+          type: [string, "null"]
+          format: date-time
         error:
           type: object
           required:
             - message
           properties:
             message:
+              description: For people; it may change.
+              type: string
+            code:
+              description: The refusal's stable code, on the self-serve refusals.
+              type: string
+              enum:
+                - not_sign_in_token
+                - not_network_token
+                - invalid_field
+                - decline_cooldown
+                - already_approved
+                - already_active
+                - pack_ended
+                - not_approved
+                - terms_outdated
+            field:
+              description: For `invalid_field`, the request field refused (`app_name`, `website`, `use_case`, `expected_monthly_users` or `expected_monthly_bytes`).
               type: string
 
     NetworkEmbedRequest:
@@ -16056,6 +16100,10 @@ components:
           type: string
 
     NetworkEmbedGrant:
+      description: |
+        The starter pack. While active, `client_limit` and `active_clients`
+        are authoritative; the top-level `client_limit` and
+        `active_client_count` mirror them.
       type: object
       required: [start_time, end_time, client_limit, monthly_bytes, used_bytes_this_month, active_clients]
       properties:
@@ -16063,10 +16111,11 @@ components:
           type: string
           format: date-time
         end_time:
-          description: The term's end, the start of a UTC month.
+          description: The term's end, exclusive (the pack runs until this instant), the start of a UTC month.
           type: string
           format: date-time
         client_limit:
+          description: The pack's client allowance; authoritative while active.
           type: integer
         monthly_bytes:
           type: integer
@@ -16076,7 +16125,7 @@ components:
           type: integer
           format: int64
         active_clients:
-          description: The network's active top-level clients that count toward `client_limit`.
+          description: The network's active top-level clients that count toward `client_limit`; authoritative while active.
           type: integer
 
     NetworkEmbedRequestArgs:
@@ -16104,44 +16153,12 @@ components:
           minimum: 0
           maximum: 1000000000000000000
 
-    NetworkEmbedRequestResult:
-      type: object
-      required: []
-      properties:
-        status:
-          description: "`requested` when the request is stored."
-          type: string
-        error:
-          type: object
-          required:
-            - message
-          properties:
-            message:
-              type: string
-
     NetworkEmbedAcceptArgs:
       type: object
       required: [terms_version]
       properties:
         terms_version:
           type: string
-
-    NetworkEmbedAcceptResult:
-      type: object
-      required: []
-      properties:
-        status:
-          description: "`active` when the pack started."
-          type: string
-        grant:
-          $ref: "#/components/schemas/NetworkEmbedGrant"
-        error:
-          type: object
-          required:
-            - message
-          properties:
-            message:
-              type: string
 
     ExtenderReleaseArgs:
       type: object
