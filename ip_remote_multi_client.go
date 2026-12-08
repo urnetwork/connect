@@ -19666,13 +19666,19 @@ func (self *multiClientChannel) hasOutstandingSends() bool {
 // client is non-empty. An empty set means the channel's own carrier is down:
 // nothing it sends can leave the device and nothing can arrive, so its
 // silence proves nothing about the provider. A bare fixture channel has no
-// client, which reads as up -- absence of a client is not evidence of a down
-// carrier, and the pre-gate behavior is what those fixtures assert.
+// client, or a client with no route manager (evidenceTestChannel), which reads
+// as up -- absence of a client is not evidence of a down carrier, and the
+// pre-gate behavior is what those fixtures assert. Every first error reads
+// this (addError), so it must hold for every fixture shape.
 func (self *multiClientChannel) hasActiveTransport() bool {
 	if self.client == nil {
 		return true
 	}
-	return self.client.RouteManager().HasActiveTransport()
+	routeManager := self.client.RouteManager()
+	if routeManager == nil {
+		return true
+	}
+	return routeManager.HasActiveTransport()
 }
 
 // hasActiveUnreliableSendTransport distinguishes an explicitly lossy carrier
@@ -19684,7 +19690,11 @@ func (self *multiClientChannel) hasActiveUnreliableSendTransport() bool {
 	if self.client == nil {
 		return false
 	}
-	return self.client.RouteManager().HasActiveUnreliableSendTransport()
+	routeManager := self.client.RouteManager()
+	if routeManager == nil {
+		return false
+	}
+	return routeManager.HasActiveUnreliableSendTransport()
 }
 
 func (self *multiClientChannel) noSendAckTimeout() time.Duration {

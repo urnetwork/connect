@@ -298,3 +298,17 @@ func TestIdentityRestoreKeepsAnExitEndedInAnOutageOfOurs(t *testing.T) {
 		}
 	})
 }
+
+// A channel whose client has no route manager, as the bare evidence fixtures
+// build one, reads its carrier as up: its end is no outage of ours, and
+// recording the end touches no route manager that is not there.
+func TestChannelEndedWithoutARouteManagerIsNotOurOutage(t *testing.T) {
+	channel := evidenceTestChannel(t.Context(), DefaultMultiClientSettings())
+	channel.addError(errors.New("send stalled: no ack progress"))
+	if channel.endedInOurOutage() {
+		t.Fatal("a channel without a route manager ended in an outage of ours")
+	}
+	if channel.hasActiveUnreliableSendTransport() {
+		t.Fatal("a channel without a route manager has a lossy carrier")
+	}
+}
