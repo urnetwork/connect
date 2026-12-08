@@ -269,7 +269,7 @@ func TestEvaluationEpochCancellationDoesNotBecomeProviderFailure(t *testing.T) {
 	if !errors.Is(evaluationCtx.Err(), context.Canceled) {
 		t.Fatalf("replaced evaluation epoch error=%v, want context canceled", evaluationCtx.Err())
 	}
-	if window.recordEvaluationPingFailure(evaluationCtx, args, context.Canceled) {
+	if window.recordEvaluationPingFailure(evaluationCtx, args, nil, context.Canceled) {
 		t.Fatal("rebuild-owned ping cancellation was recorded as provider failure")
 	}
 	if got := window.failures.counts(time.Now())[windowFailureProvider]; got != 0 {
@@ -319,7 +319,7 @@ func TestEvaluationPingFailurePreservesLiveAndNonmatchingErrors(t *testing.T) {
 				Destination:                    RequireMultiHopId(NewId()),
 			}
 
-			if !window.recordEvaluationPingFailure(evaluationCtx, args, test.err) {
+			if !window.recordEvaluationPingFailure(evaluationCtx, args, nil, test.err) {
 				t.Fatal("genuine provider error was suppressed")
 			}
 			if got := window.failures.counts(time.Now())[windowFailureProvider]; got != 1 {
