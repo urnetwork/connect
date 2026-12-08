@@ -12891,9 +12891,12 @@ paths:
       summary: Stripe prices for the caller's tier
       description: |
         The Stripe price ids (and USD amounts) of the caller's regional tier,
-        the publishable key, and the welcome-offer coupon id when the
-        caller's offer is redeemable -- for clients that build their own
-        Stripe flow (the Windows/Linux Payment Element).
+        the publishable key, the welcome-offer coupon id when the caller's
+        offer is redeemable, and `yearly_trial_days`: the free trial the
+        yearly plan's subscription starts with, the number Checkout and the
+        payment sheet start it with (0 for none; the monthly plan has none).
+        For clients that build their own Stripe flow and for the plan cards
+        of every Stripe-billed app, which promise that trial.
       operationId: stripePrices
       security:
         - BearerAuth: []
@@ -12921,6 +12924,7 @@ paths:
                     yearly_usd: 40
                     monthly_usd: 5
                     publishable_key: pk_test_123
+                    yearly_trial_days: 14
                     onboarding_coupon_id: onboarding25
                     offer_eligible: true
                     error: null
@@ -19958,6 +19962,12 @@ components:
           type: number
         publishable_key:
           type: string
+        yearly_trial_days:
+          type: integer
+          description: |
+            the free trial the yearly plan's subscription starts with, in
+            days, as Checkout and the payment sheet start it; 0 is no trial.
+            The monthly plan has none.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
@@ -20692,6 +20702,16 @@ components:
           properties:
             message:
               type: string
+            code:
+              type: string
+              description: |
+                A stable code for a refusal a client words itself, beside
+                the message, which an older client reads: `already_redeemed`
+                (the code is already redeemed, by this network or another),
+                `gift_own_gift` (a discounted gift pack's year on the account
+                that bought the pack) and `gift_welcome_offer` (one on an
+                account that got the welcome offer). Absent for the other
+                refusals, which the message words.
 
     SubscriptionCreatePaymentIdArgs:
       type: object
