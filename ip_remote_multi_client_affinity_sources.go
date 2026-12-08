@@ -183,7 +183,8 @@ func (self *multiClientChannelUpdate) sendAffinityControl(client *multiClientCha
 	shared := MessagePoolShareReadOnly(packet)
 	group := &parsedPacketGroup{
 		ipPath: path, byteCount: ByteCount(len(shared)), collapseAdmission: admission,
-		packets: []parsedPacket{{packet: shared, ipPath: path, payload: payload, collapseAdmission: admission}},
+		measurement: self.exitPinned,
+		packets:     []parsedPacket{{packet: shared, ipPath: path, payload: payload, collapseAdmission: admission}},
 	}
 	if len(openings) == 1 {
 		group.nativeRaceReset = openings[0]

@@ -89,6 +89,13 @@ func (self *RemoteUserNatMultiClient) reserveAffinityTransition(
 	next.affinitySources.renewal = true
 	previous.stateLock.Unlock()
 	next.pinned, next.pinAppId = pin.pinned(), pin.appId
+	// a new generation starts after any destination exit pin, as a new flow
+	// does, and keeps to that exit alone (ip_remote_multi_client_exit_pin.go)
+	if providerClientId, exitPinned := self.destinationExitPinWithLock(path); exitPinned {
+		next.exitPinned = true
+		next.exitPinProviderClientId = providerClientId
+		next.pinned, next.pinAppId = false, ""
+	}
 	transition := &multiClientAffinityTransition{
 		parent: self, previous: previous, next: next, deadline: deadline,
 	}
