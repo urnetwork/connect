@@ -19,7 +19,9 @@ package connect
 // unbounded by carriers, as before. Under a capacity:
 //
 //   - The members of all windows hold at most the capacity minus
-//     WindowCarrierCandidateReserve, so a candidate can always be evaluated.
+//     WindowCarrierCandidateReserve, so a candidate can always be evaluated,
+//     and at least one carrier, so a capacity at or below the reserve still
+//     lets the windows reach Connected.
 //   - The windows of WindowCarrierPriority, in its order, take their minimums
 //     first and then grow toward their hard max, each from what the ones before
 //     it leave: a window's minimum and hard max are capped to its share, so a
@@ -72,10 +74,11 @@ type windowCarrierAllocation struct {
 }
 
 // The shares of capacity carriers among the windows, given each window's
-// state: the member carriers (capacity minus reserve) go to the active
-// listed windows in priority order, minimums first and then growth toward
-// each hard max, and what the listed windows' members or minimums leave is
-// the unlisted windows'. Pure, so it is tested directly.
+// state: the member carriers (capacity minus reserve, at least one of a
+// positive capacity) go to the active listed windows in priority order,
+// minimums first and then growth toward each hard max, and what the listed
+// windows' members or minimums leave is the unlisted windows'. Pure, so it is
+// tested directly.
 func allocateWindowCarriers(
 	capacity int,
 	reserve int,
@@ -86,7 +89,7 @@ func allocateWindowCarriers(
 		minimum: map[WindowType]int{},
 		maximum: map[WindowType]int{},
 	}
-	memberCarriers := max(0, capacity-max(0, reserve))
+	memberCarriers := max(min(max(0, capacity), 1), capacity-max(0, reserve))
 	listed := []WindowType{}
 	for _, windowType := range priority {
 		if state, ok := states[windowType]; ok && state.active && !slices.Contains(listed, windowType) {
@@ -460,4 +463,13 @@ func (self *RemoteUserNatMultiClient) SetWindowCarrierCapacity(capacity int) {
 	if self.carrierPolicy != nil {
 		self.carrierPolicy.setCapacity(capacity)
 	}
+}
+
+// WindowCarrierCapacity is how many platform carriers the windows may hold
+// together now (SetWindowCarrierCapacity); 0 is unbounded.
+func (self *RemoteUserNatMultiClient) WindowCarrierCapacity() int {
+	if self.carrierPolicy == nil {
+		return 0
+	}
+	return self.carrierPolicy.capacitySnapshot()
 }

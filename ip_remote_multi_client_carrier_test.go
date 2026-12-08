@@ -79,6 +79,20 @@ func TestWindowCarrierAllocationS21Shape(t *testing.T) {
 			allocation.minimum[WindowTypeQuality], allocation.maximum[WindowTypeQuality], allocation.leftover)
 	}
 
+	// a capacity at or below the reserve still gives a member its carrier:
+	// speed's, so the windows can reach Connected
+	for _, capacity := range []int{1, 2} {
+		allocation = allocateWindowCarriers(capacity, carrierTestReserve, priority, carrierTestStates(0, 0, 0))
+		if allocation.minimum[WindowTypeSpeed] != 1 || allocation.maximum[WindowTypeSpeed] != 1 ||
+			allocation.maximum[WindowTypeQuality] != 0 || allocation.leftover != 0 {
+			t.Errorf("capacity %d: shares min=%v max=%v leftover=%d, want speed's one member carrier and nothing else",
+				capacity, allocation.minimum, allocation.maximum, allocation.leftover)
+		}
+	}
+	if allocation = allocateWindowCarriers(0, carrierTestReserve, priority, carrierTestStates(0, 0, 0)); allocation.maximum[WindowTypeSpeed] != 0 {
+		t.Errorf("capacity 0: speed share %d, want none", allocation.maximum[WindowTypeSpeed])
+	}
+
 	// an inactive window (a fixed window profile picked the other) takes no share
 	states := carrierTestStates(0, 0, 0)
 	states[WindowTypeSpeed] = windowCarrierState{active: false, minSize: 2, hardMax: 2}
@@ -229,6 +243,16 @@ func TestWindowCarrierWithoutCapacityIsUnbounded(t *testing.T) {
 	policy.setCapacity(carrierTestCapacity)
 	if _, granted := policy.tryAcquire(WindowTypeSpeed); granted {
 		t.Fatal("a capacity set after 20 grants granted a 21st beyond it")
+	}
+
+	// the multi client reports what its owner set
+	multiClient := &RemoteUserNatMultiClient{carrierPolicy: newWindowCarrierPolicy(carrierTestSettings(carrierTestCapacity))}
+	if multiClient.WindowCarrierCapacity() != carrierTestCapacity {
+		t.Fatalf("capacity %d, want %d", multiClient.WindowCarrierCapacity(), carrierTestCapacity)
+	}
+	multiClient.SetWindowCarrierCapacity(0)
+	if multiClient.WindowCarrierCapacity() != 0 || (&RemoteUserNatMultiClient{}).WindowCarrierCapacity() != 0 {
+		t.Fatal("a removed capacity, or a multi client with no policy, reports a bound")
 	}
 }
 
