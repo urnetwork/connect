@@ -17737,6 +17737,10 @@ func (self *multiClientWindow) removeProvider(egressClientId Id) bool {
 	removed := false
 	for _, client := range self.unorderedClients() {
 		if client.Destination().Tail() == egressClientId {
+			// the user removed the provider: its identity leaves the restore
+			// snapshot now, not at its asynchronous retirement, so a restart
+			// that outruns the retirement does not dial it again
+			self.forgetRemovedIdentityRestore(client)
 			client.Cancel()
 			removed = true
 		}
