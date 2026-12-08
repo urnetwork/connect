@@ -22,10 +22,16 @@ package connect
 // The backup is an exit asked for by name, through lookupClientId, as the
 // fixed exit is asked for, or a place or collection found through a discovery
 // of that spec (MultiClientGeneratorWithSpecs). It is evaluated alone, as a
-// re-dial is, so a faster candidate cannot take its slot. A backup the platform
-// does not answer, or one that is the lost exit itself, falls back to
-// discovery in the same round. A user's removal of the fixed exit is neither
-// loss: it is a cancellation, and discovery replaces the exit as before.
+// re-dial is, so a faster candidate cannot take its slot. Of a place the window
+// tries one provider at a time, lowest id first, never the lost exit and never
+// one the generator excludes (a provider the user removed), and moves on to
+// the next one each round its last try did not reach the window, up to
+// MultiClientSettings.StickyBackupPlaceTryCount (owner, 2026-12-08: "Try
+// others there first"; stickyPlaceTries). A backup the platform does not
+// answer, a place out of tries, or a backup that is the lost exit itself falls
+// back to discovery in the same round. A user's removal of the fixed exit is
+// neither loss: it is a cancellation, and discovery replaces the exit from the
+// same destination as before (owner, 2026-12-08: "Keep: pick another exit").
 //
 // After an outage of ours the window remembers the fixed exit as its primary
 // while it holds any other exit, the backup or what discovery found when the
@@ -35,16 +41,28 @@ package connect
 // primary again, as a re-dial. A lost exit of a window on its backup is asked
 // for by name as before; the primary goes first.
 //
-// After a verdict the window keeps the backup: the verdict is evidence against
-// the provider, and returning to a provider the platform still answers but
-// that carries nothing would trade the backup for the same verdict again at
-// every recheck. A profile change or a shuffle forgets the primary, and stops
-// the wait for it, and forgets a pending verdict loss too.
+// After a verdict the window stays on the backup (owner, 2026-12-08: "after a
+// verdict, stay on the backup"): the verdict is evidence against the provider,
+// and returning to a provider the platform still answers but that carries
+// nothing would trade the backup for the same verdict again at every recheck.
 //
-// Threading: the primary has its own small lock and never takes the window
+// A new backup while the window holds the backup it dialed switches to the new
+// one at once, and the fixed exit's way back carries over unchanged (owner,
+// 2026-12-08: "a backup change while on the backup switches to the new backup
+// now, and the fixed exit's return rule (outage or verdict) carries over
+// unchanged"; switchStickyBackup): after an outage of ours the fixed exit is
+// still waited for and goes first, after a verdict it is not. The switch is no
+// loss, so the new backup may be the provider the window left (a place that
+// holds it). A backup cleared, a new backup that names the exit the window
+// holds, or a new backup while the window holds any other exit changes nothing
+// the window holds. Any other profile change, or a shuffle, forgets the
+// primary and stops the wait for it, and forgets a pending verdict loss or
+// switch and the backup the window holds too.
+//
+// Threading: the primary, the verdict loss, the switch, the backup held and
+// the place tries each have their own small lock and never take the window
 // lock; the watch runs on its own goroutine for the window's lifetime at most,
-// one at a time, and makes its by-name requests with no lock held. The verdict
-// loss is a stickyRedial, with its own lock.
+// one at a time, and makes its by-name requests with no lock held.
 
 import (
 	"slices"
@@ -134,6 +152,180 @@ func (self *stickyPrimary) endWatch() {
 	self.watching = false
 }
 
+// The exit a sticky window last dialed as Fixed IP's backup, which it may hold
+// since. The zero value is none. Safe for concurrent use.
+type stickyBackupHeld struct {
+	stateLock   sync.Mutex
+	destination MultiHopId
+	stats       DestinationStats
+	set         bool
+}
+
+func (self *stickyBackupHeld) Remember(destination MultiHopId, stats DestinationStats) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.destination = destination
+	self.stats = stats
+	self.set = true
+}
+
+func (self *stickyBackupHeld) Get() (destination MultiHopId, stats DestinationStats, ok bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.destination, self.stats, self.set
+}
+
+func (self *stickyBackupHeld) Forget() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.destination = MultiHopId{}
+	self.stats = DestinationStats{}
+	self.set = false
+}
+
+// The tries of a place or collection that is Fixed IP's backup: the exit they
+// stand in for, under its log key, the exits never to try, and the providers
+// of the place dialed so far, in order. The zero value is none. Safe for
+// concurrent use.
+type stickyPlaceTries struct {
+	stateLock  sync.Mutex
+	subjectKey string
+	subject    MultiHopId
+	avoid      []MultiHopId
+	tried      []MultiHopId
+}
+
+// Starts over, with no try yet.
+func (self *stickyPlaceTries) Start(subjectKey string, subject MultiHopId, avoid []MultiHopId) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.subjectKey = subjectKey
+	self.subject = subject
+	self.avoid = slices.Clone(avoid)
+	self.tried = []MultiHopId{}
+}
+
+func (self *stickyPlaceTries) Add(destination MultiHopId) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.tried != nil {
+		self.tried = append(self.tried, destination)
+	}
+}
+
+// The tries so far; ok is false with none under way.
+func (self *stickyPlaceTries) Get() (subjectKey string, subject MultiHopId, avoid []MultiHopId, tried []MultiHopId, ok bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if len(self.tried) == 0 {
+		return
+	}
+	return self.subjectKey, self.subject, slices.Clone(self.avoid), slices.Clone(self.tried), true
+}
+
+func (self *stickyPlaceTries) Forget() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.subjectKey = ""
+	self.subject = MultiHopId{}
+	self.avoid = nil
+	self.tried = nil
+}
+
+// Whether a profile change is a new backup and nothing else: the user's Fixed
+// IP in both, with the same window and the same direct and post-quantum
+// choices.
+func stickyBackupChange(previous *PerformanceProfile, next *PerformanceProfile) bool {
+	if !stickyExitProfile(previous) || !stickyExitProfile(next) {
+		return false
+	}
+	return previous.WindowType == next.WindowType &&
+		previous.WindowSize == next.WindowSize &&
+		previous.AllowDirect == next.AllowDirect &&
+		previous.PostQuantumEncryption == next.PostQuantumEncryption &&
+		!providerSpecsEqual(previous.FixedIpBackup, next.FixedIpBackup)
+}
+
+// After a new backup: when the window holds the backup it dialed, it retires
+// it and the next round asks for the new one in its place
+// (enumerateStickyBackupSwitch), so a fixed exit still waited for goes first. A
+// cleared backup, a new backup that names the exit the window holds, or a
+// window that holds any other exit keeps what it holds. Called with no lock
+// held.
+func (self *multiClientWindow) switchStickyBackup() {
+	held, heldStats, ok := self.stickyBackupHeld.Get()
+	spec := self.stickyBackup()
+	if !ok || spec == nil {
+		return
+	}
+	if spec.ClientId != nil && RequireMultiHopId(*spec.ClientId) == held {
+		// already on the new backup
+		return
+	}
+	heldClients := []*multiClientChannel{}
+	for _, client := range self.unorderedClients() {
+		if !client.IsDone() && client.Destination() == held {
+			heldClients = append(heldClients, client)
+		}
+	}
+	if len(heldClients) == 0 {
+		return
+	}
+	self.stickyBackupHeld.Forget()
+	self.stickyBackupSwitch.Remember(held, heldStats)
+	loggerOrDefault(self.log).Infof("%s\n", relEvent(
+		"sticky_backup",
+		"held", held.Tail(),
+		"action", "switch",
+	))
+	for _, client := range heldClients {
+		client.Cancel()
+	}
+	if self.resizeMonitor != nil {
+		self.resizeMonitor.NotifyAll()
+	}
+}
+
+// The round after a new backup retired the backup the window held
+// (switchStickyBackup): a fixed exit still waited for goes first, as for any
+// loss of a window on its backup, then the new backup, which may even be the
+// provider the window left (a place that holds it). ok reports a round of
+// that one destination.
+func (self *multiClientWindow) enumerateStickyBackupSwitch(
+	excludeDestinations []MultiHopId,
+	rankMode string,
+) (backup enumeratedDestination, ok bool, err error) {
+	switched, switchedStats, pending := self.stickyBackupSwitch.Take()
+	if !pending || !self.stickyExit() {
+		return
+	}
+	if _, fixed := self.generator.FixedDestinationSize(); fixed {
+		// a fixed destination set already names its providers
+		return
+	}
+	primary, primaryOk, err := self.enumerateStickyPrimary(switched, excludeDestinations, rankMode)
+	if err != nil {
+		self.stickyBackupSwitch.Remember(switched, switchedStats)
+		return enumeratedDestination{}, false, err
+	}
+	if primaryOk {
+		return primary, true, nil
+	}
+	spec := self.stickyBackup()
+	if spec == nil {
+		return
+	}
+	backup, ok = self.lookupStickyBackup(spec, "switched", switched, nil, excludeDestinations, rankMode)
+	return backup, ok, nil
+}
+
+// The fixed exit is back: no backup is held, tried or switched to from here.
+func (self *multiClientWindow) forgetStickyBackupHeld() {
+	self.stickyBackupHeld.Forget()
+	self.stickyPlaceTries.Forget()
+	self.stickyBackupSwitch.Forget()
+}
+
 // The backup the window's profile names, nil for none or a window that is not
 // sticky.
 func (self *multiClientWindow) stickyBackup() *ProviderSpec {
@@ -160,6 +352,7 @@ func (self *multiClientWindow) enumerateStickyPrimary(
 	primary, ok, err = self.lookupStickyDestination(destination, stats, excludeDestinations, rankMode)
 	if ok {
 		self.stickyPrimary.Forget()
+		self.forgetStickyBackupHeld()
 	}
 	return
 }
@@ -217,7 +410,7 @@ func (self *multiClientWindow) enumerateStickyBackup(
 	}
 	self.stickyPrimary.Remember(lost, lostStats)
 	self.watchStickyPrimary()
-	return self.lookupStickyBackup(spec, lost, "primary", excludeDestinations, rankMode)
+	return self.lookupStickyBackup(spec, "primary", lost, []MultiHopId{lost}, excludeDestinations, rankMode)
 }
 
 // Records an exit the resize pass removes from a sticky window whose profile
@@ -272,76 +465,144 @@ func (self *multiClientWindow) enumerateStickyBackupLoss(
 	if spec == nil {
 		return
 	}
-	backup, ok = self.lookupStickyBackup(spec, lost, "lost", excludeDestinations, rankMode)
+	backup, ok = self.lookupStickyBackup(spec, "lost", lost, []MultiHopId{lost}, excludeDestinations, rankMode)
 	return backup, ok, nil
 }
 
-// Asks for the backup spec names in place of the lost exit: an exit by name,
-// or one exit of a place or collection, never the lost exit itself. ok reports
-// a round of that one destination. lostKey names the lost exit in the log.
+// Asks for the backup spec names in place of subject, the exit the window
+// lost or left: an exit by name, or the first try of a place or collection
+// (lookupStickyPlace), never an exit of avoid. ok reports a round of that one
+// destination, which the window then holds as its backup (stickyBackupHeld).
+// subjectKey names subject in the log.
 func (self *multiClientWindow) lookupStickyBackup(
 	spec *ProviderSpec,
-	lost MultiHopId,
-	lostKey string,
+	subjectKey string,
+	subject MultiHopId,
+	avoid []MultiHopId,
 	excludeDestinations []MultiHopId,
 	rankMode string,
 ) (backup enumeratedDestination, ok bool) {
-	logBackup := func(action string) {
-		loggerOrDefault(self.log).Infof("%s\n", relEvent(
-			"sticky_backup",
-			lostKey, lost.Tail(),
-			"action", action,
-		))
-	}
+	// a place tried for an earlier loss is not tried for this one
+	self.stickyPlaceTries.Forget()
 	if spec.ClientId != nil {
 		backupDestination := RequireMultiHopId(*spec.ClientId)
-		if backupDestination == lost {
+		if slices.Contains(avoid, backupDestination) {
 			return
 		}
 		backup, ok, _ = self.lookupStickyDestination(backupDestination, DestinationStats{}, excludeDestinations, rankMode)
 		if ok {
-			logBackup("dial")
+			self.stickyBackupHeld.Remember(backup.destination, backup.stats)
+			self.logStickyBackup(subjectKey, subject, "dial")
 		} else {
-			logBackup("unavailable")
+			self.logStickyBackup(subjectKey, subject, "unavailable")
 		}
 		return
 	}
+	self.stickyPlaceTries.Start(subjectKey, subject, avoid)
+	return self.lookupStickyPlace(spec, subjectKey, subject, avoid, nil, excludeDestinations, rankMode)
+}
+
+// One try of a place or collection backup: the lowest id of its providers the
+// platform answers, but those of avoid, the tried ones and the round's
+// exclusions, all excluded from the request too. The generator leaves out a
+// provider it excludes (one the user removed), so such a provider is never a
+// try. ok reports a round of that one destination, which is then a try
+// (stickyPlaceTries) and the window's backup.
+func (self *multiClientWindow) lookupStickyPlace(
+	spec *ProviderSpec,
+	subjectKey string,
+	subject MultiHopId,
+	avoid []MultiHopId,
+	tried []MultiHopId,
+	excludeDestinations []MultiHopId,
+	rankMode string,
+) (backup enumeratedDestination, ok bool) {
 	specsGenerator, capable := self.generator.(MultiClientGeneratorWithSpecs)
 	if !capable {
 		return
 	}
+	requestExcludeDestinations := slices.Concat(excludeDestinations, avoid, tried)
 	destinations, err := windowGeneratorCall(
 		self.ctx,
 		self.settings.WindowGeneratorTimeout,
 		func() (map[MultiHopId]DestinationStats, error) {
-			return specsGenerator.NextDestinationsForSpecs([]*ProviderSpec{spec}, 1, excludeDestinations, rankMode)
+			return specsGenerator.NextDestinationsForSpecs([]*ProviderSpec{spec}, 1, requestExcludeDestinations, rankMode)
 		},
 		nil,
 	)
 	if err != nil || len(destinations) == 0 {
-		logBackup("unavailable")
+		self.logStickyBackup(subjectKey, subject, "unavailable")
 		return
 	}
-	// one exit of the place, the same one for the same answer
+	// one exit of the place at a time, the same one for the same answer
 	candidates := []MultiHopId{}
 	for destination := range destinations {
-		if destination != lost && !slices.Contains(excludeDestinations, destination) {
+		if !slices.Contains(requestExcludeDestinations, destination) {
 			candidates = append(candidates, destination)
 		}
 	}
 	if len(candidates) == 0 {
-		logBackup("unavailable")
+		self.logStickyBackup(subjectKey, subject, "unavailable")
 		return
 	}
 	slices.SortFunc(candidates, func(a MultiHopId, b MultiHopId) int {
 		return a.Tail().Cmp(b.Tail())
 	})
-	logBackup("dial")
+	self.stickyPlaceTries.Add(candidates[0])
+	self.stickyBackupHeld.Remember(candidates[0], destinations[candidates[0]])
+	self.logStickyBackup(subjectKey, subject, "dial")
 	return enumeratedDestination{
 		destination:  candidates[0],
 		stats:        destinations[candidates[0]],
 		stickyRedial: true,
 	}, true
+}
+
+// Runs ahead of a discovery round with neither a lost exit, a verdict loss nor
+// a switch pending: while a place backup's last try did not reach the window
+// (its evaluation failed), the round tries the place's next provider, up to
+// MultiClientSettings.StickyBackupPlaceTryCount tries, and then leaves the
+// round to discovery. A last try in the window ends the tries. ok reports a
+// round of that one destination.
+func (self *multiClientWindow) enumerateStickyPlaceTries(
+	excludeDestinations []MultiHopId,
+	rankMode string,
+) (backup enumeratedDestination, ok bool) {
+	subjectKey, subject, avoid, tried, pending := self.stickyPlaceTries.Get()
+	if !pending {
+		return
+	}
+	last := tried[len(tried)-1]
+	if slices.ContainsFunc(self.unorderedClients(), func(client *multiClientChannel) bool {
+		return !client.IsDone() && client.Destination() == last
+	}) {
+		self.stickyPlaceTries.Forget()
+		return
+	}
+	spec := self.stickyBackup()
+	if spec == nil || spec.ClientId != nil {
+		self.stickyPlaceTries.Forget()
+		return
+	}
+	if max(1, self.settings.StickyBackupPlaceTryCount) <= len(tried) {
+		self.stickyPlaceTries.Forget()
+		self.logStickyBackup(subjectKey, subject, "tried")
+		return
+	}
+	backup, ok = self.lookupStickyPlace(spec, subjectKey, subject, avoid, tried, excludeDestinations, rankMode)
+	if !ok {
+		self.stickyPlaceTries.Forget()
+	}
+	return
+}
+
+// One line per backup decision, for the exit named under subjectKey.
+func (self *multiClientWindow) logStickyBackup(subjectKey string, subject MultiHopId, action string) {
+	loggerOrDefault(self.log).Infof("%s\n", relEvent(
+		"sticky_backup",
+		subjectKey, subject.Tail(),
+		"action", action,
+	))
 }
 
 // Starts the wait for the primary, unless one runs: every
@@ -399,6 +660,7 @@ func (self *multiClientWindow) checkStickyPrimary(generation uint64) bool {
 		"primary", destination.Tail(),
 		"action", "return",
 	))
+	self.forgetStickyBackupHeld()
 	self.stickyRedial.Remember(destination, stats)
 	for _, client := range clients {
 		if client.Destination() != destination {
