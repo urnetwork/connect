@@ -123,14 +123,15 @@ func (self *multiClientWindow) strictAdmissionCapacity(windowSizeHardMax int) in
 	return self.strictAdmissionCapacityWithLock(windowSizeHardMax)
 }
 
-// The window size resize and selection read, under the same lock.
+// The window size resize and selection read, under the same lock, within
+// the window's carrier share (ip_remote_multi_client_carrier.go).
 //
 // must be called with stateLock
 func (self *multiClientWindow) windowSizeWithLock() WindowSizeSettings {
 	if _, profileWindowSize, ok := self.performanceProfile.FixedWindow(); ok {
-		return profileWindowSize
+		return self.carrierCappedWindowSizeWithLock(profileWindowSize)
 	}
-	return self.defaultWindowSizeWithLock()
+	return self.carrierCappedWindowSizeWithLock(self.defaultWindowSizeWithLock())
 }
 
 // Whether the enumerator may list or mint for this window now. A strict
