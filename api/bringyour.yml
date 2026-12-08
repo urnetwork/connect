@@ -186,7 +186,8 @@ tags:
       - the routing-verification protocol with its public statistics and
         proofs (`/verify`)
       - the new-user onboarding program and product events (`/onboarding`,
-        `/client/events`)
+        `/client/events`), and the crash reports users agree to send
+        (`/client/crash-reports`)
       - the OAuth 2.1 / OpenID Connect authorization server (`/.well-known`,
         `/oauth`). Its issuer is a separate hostname that the load balancer
         routes to this same service, so these paths answer on either host;
@@ -12566,6 +12567,114 @@ paths:
               schema:
                 type: string
 
+  /client/crash-reports:
+    post:
+      tags: [Other]
+      summary: Store the crash and hang reports a user agreed to send
+      description: |
+        Store the crash and hang reports the app kept on the device, sent only
+        when the user answered Send to its crash report dialog (sdk
+        `CrashReportViewController`; owner 2026-12-08: "Store the recent crash
+        reports by default, and then on next start if there are any stored,
+        ask the user if they want to send."). The sdk sends one report per
+        call; at most 10 per call are accepted.
+
+        Each report is re-checked against an allow list (CrashReport) and
+        stored as the allow list re-encodes it: every field not listed is
+        dropped, a value that is not one of its kind is left out, and the call
+        stacks are cut to their bounds (`truncated`). Nothing of the caller is
+        stored with it: no network, user, client or device id, and no
+        address. A report is kept 30 days, once per day per `report_id` (a
+        retried upload is stored once). While the server's crash report
+        storage is off, the reports are accepted and dropped.
+
+        The apps call it with their client token (a client JWT, from `POST
+        /network/auth-client`); any credential is accepted.
+
+        A report the server refuses (a `report_id` that is not 32 lower case
+        hex digits, an unknown `platform`, `source` or `kind`, or a report
+        larger than 256 KiB as stored) refuses the whole call with a 400, and
+        the refusal is final: the client forgets the report and does not send
+        it again. Budgeted per caller address (30 calls an hour): over budget
+        the response is 429 with a Retry-After header. On a 429, a 503 or no
+        answer the client tries the report three times, 15 s apart, and then
+        again at its next start, without asking the user again.
+      operationId: clientCrashReportsSend
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClientCrashReportsSendArgs"
+            examples:
+              crash:
+                summary: One crash, its attributed thread's top frames
+                value:
+                  reports:
+                    - report_id: 0123456789abcdef0123456789abcdef
+                      platform: ios
+                      source: metrickit
+                      kind: crash
+                      day: "2026-12-07"
+                      app_version: 2026.12.8
+                      app_build: "1119217940"
+                      os_version: iPhone OS 26.2 (23C55)
+                      device_type: iPhone14,5
+                      architecture: arm64e
+                      bundle_id: network.ur
+                      exception_type: 1
+                      exception_code: "0x0"
+                      signal: 11
+                      call_stack_per_thread: true
+                      call_stacks:
+                        - thread_attributed: true
+                          frames:
+                            - binary_name: libsystem_kernel.dylib
+                              binary_uuid: 5D2B8A8B-1B2C-3D4E-5F60-718293A4B5C6
+                              offset: 2048
+                              sub_frames:
+                                - binary_name: URnetwork
+                                  binary_uuid: 3983C40F-EE4F-3AC1-B771-E83A79D9521E
+                                  offset: 7733064
+      responses:
+        "200":
+          description: The reports taken (stored, or dropped while storage is off).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientCrashReportsSendResult"
+              examples:
+                stored:
+                  summary: One report stored
+                  value:
+                    accepted: 1
+        "400":
+          description: |
+            A report the server refuses, more than 10 reports, or a malformed
+            body. Final: the client forgets the report.
+        "401":
+          description: Missing or invalid bearer token.
+        "429":
+          description: |
+            Too many crash report calls from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            written by the shared error path, which sends the message as
+            `text/plain`. Read `Retry-After` for the wait.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+          content:
+            text/plain:
+              schema:
+                type: string
+        "503":
+          description: |
+            Crash report storage is unavailable. Not final: the client tries
+            the report again.
+
   /onboarding/click:
     post:
       tags: [Other]
@@ -19764,6 +19873,143 @@ components:
                 type: integer
               message:
                 type: string
+
+    ClientCrashReportsSendArgs:
+      type: object
+      required:
+        - reports
+      properties:
+        reports:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/CrashReport"
+
+    ClientCrashReportsSendResult:
+      type: object
+      required:
+        - accepted
+      properties:
+        accepted:
+          type: integer
+          description: the reports taken (stored, or dropped while storage is off)
+
+    CrashReport:
+      type: object
+      description: |
+        One crash or hang report as the sdk keeps it on the device and sends
+        it, and as the server stores it. The allow list: nothing else of a
+        platform's report is read or stored. Values are checked by kind and
+        bounded; one that is not a value of its kind is left out. Never a
+        time finer than the day, a memory address, a path, an id of the user,
+        the network, the client or the device, the region, or free text
+        without a bound.
+      required:
+        - report_id
+        - platform
+        - source
+        - kind
+      properties:
+        report_id:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+          description: random, given when the device keeps the report
+        platform:
+          type: string
+          enum: [ios, macos, android, windows, linux]
+        source:
+          type: string
+          enum: [metrickit]
+        kind:
+          type: string
+          enum: [crash, hang]
+        day:
+          type: string
+          format: date
+          description: the day it happened, utc
+        app_version:
+          type: string
+        app_build:
+          type: string
+        os_version:
+          type: string
+        device_type:
+          type: string
+          description: the device's model, such as iPhone14,5 or Mac14,3
+        architecture:
+          type: string
+        bundle_id:
+          type: string
+          description: the bundle id of the process that ended
+        exception_type:
+          type: integer
+          description: the mach exception type
+        exception_code:
+          type: string
+          description: the mach exception code, `0x` and at most 8 lower case hex digits (a wider one can hold an address and is left out)
+        signal:
+          type: integer
+        exception_name:
+          type: string
+          description: an uncaught objective-c exception's name, never its message
+        exception_class:
+          type: string
+        termination_reason:
+          type: string
+          description: the system's termination reason, sanitized on the device (paths, ids and addresses replaced)
+        hang_duration:
+          type: string
+          description: a hang's duration with its unit, such as "3.5 sec"
+        call_stack_per_thread:
+          type: boolean
+          description: true for a crash (one stack per thread), false for a hang (the main thread's samples as a tree)
+        call_stacks:
+          type: array
+          description: |
+            At most 64 call stacks, 4096 frames in all and frames 512 deep are
+            stored; the rest are cut and the report marked `truncated`.
+          items:
+            $ref: "#/components/schemas/CrashReportCallStack"
+        truncated:
+          type: boolean
+          description: call stacks or frames past the bounds were left out
+
+    CrashReportCallStack:
+      type: object
+      required:
+        - thread_attributed
+        - frames
+      properties:
+        thread_attributed:
+          type: boolean
+          description: the thread the system attributes the crash or hang to
+        frames:
+          type: array
+          items:
+            $ref: "#/components/schemas/CrashReportFrame"
+
+    CrashReportFrame:
+      type: object
+      required:
+        - offset
+      properties:
+        binary_name:
+          type: string
+          description: the binary's name, never a path
+        binary_uuid:
+          type: string
+          description: the binary's uuid, stored upper case with dashes; with the offset it symbolicates the frame
+        offset:
+          type: integer
+          minimum: 0
+          description: the frame's offset into its binary's text segment
+        sample_count:
+          type: integer
+        sub_frames:
+          type: array
+          description: the frame's caller (a crash) or callees sampled under it (a hang)
+          items:
+            $ref: "#/components/schemas/CrashReportFrame"
 
     OnboardingClickArgs:
       type: object
