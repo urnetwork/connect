@@ -1762,6 +1762,23 @@ func (self *ApiMultiClientGenerator) ClientReadTimeout(client *Client) (time.Dur
 	return state.settings.ReadTimeout, true
 }
 
+// ClientMayHaveConnected implements MultiClientGeneratorCarrierWitness:
+// whether a platform transport of the client may have registered, and so
+// carried it to a provider. False only for a client this generator still
+// tracks whose every transport generation so far never registered, as one
+// waiting for a slot of its carrier budget never does: the same proof a
+// discovery identity's reuse rests on (RemoveClientWithArgs). A client it does
+// not track may have connected.
+func (self *ApiMultiClientGenerator) ClientMayHaveConnected(client *Client) bool {
+	self.transportLock.Lock()
+	defer self.transportLock.Unlock()
+	state := self.transports[client]
+	if state == nil {
+		return true
+	}
+	return state.replacedMayHaveConnected || windowTransportMayHaveConnected(state.current)
+}
+
 func (self *ApiMultiClientGenerator) NewClient(
 	ctx context.Context,
 	args *MultiClientGeneratorClientArgs,

@@ -2266,6 +2266,18 @@ paths:
         exactly what that limit counts: the network's active top-level
         clients, not counting provider installs.
 
+        Self-serve Embed adds where the network is: `status` is `none`,
+        `requested` (a request is pending; `POST /network/embed/request`
+        edits it), `approved` (`offer` holds the offered pack and its terms;
+        `POST /network/embed/accept` starts it), `declined`, `active` (Embed
+        is on; `grant` holds the starter pack's term, allowance and this
+        month's use) or `ended` (the pack's term ended or Embed was
+        disabled). `request` is the network's request, `offer` the owner's
+        offer once approved, `grant` the pack once active, and `accepted_at`
+        the latest acceptance of the Embed terms; each is null until it
+        exists. Data amounts are bytes, stated in decimal units (1 TB is
+        10^12 bytes).
+
         Only the network's root JWT (or an API key) may read it; a
         client-scoped JWT is refused.
       operationId: getNetworkEmbed
@@ -2278,6 +2290,87 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkEmbedResult"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /network/embed/request:
+    post:
+      tags: [Network]
+      summary: Request an Embed starter pack
+      description: |
+        Ask for an Embed starter pack for the caller's network: the app, its
+        website, the use case, and the expected monthly users and data
+        (bytes). Anyone can request; the URnetwork team approves. While the
+        request is pending the network can call this again to edit it; the
+        request keeps its time. The first request notifies URnetwork support
+        once.
+
+        Refused with `error.message` when a field is out of its bounds (the
+        app name up to 128 characters, the website up to 256, the use case up
+        to 4000, the users from 1 to 1,000,000,000, the data from 0 to 10^18
+        bytes), and once the request is decided or Embed is active.
+
+        Only the network's sign-in token (a network JWT) may request; an API
+        key and a client-scoped JWT are refused.
+      operationId: requestNetworkEmbed
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkEmbedRequestArgs"
+      responses:
+        "200":
+          description: The request is stored (`status` is `requested`), or refused (`error`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkEmbedRequestResult"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /network/embed/accept:
+    post:
+      tags: [Network]
+      summary: Accept the offered Embed terms
+      description: |
+        Accept the Embed terms of the network's approved offer, which starts
+        the starter pack: Embed is enabled, the offer's client allowance and
+        monthly data are set, and this month's data is granted at once; each
+        later month is granted at its start. The term holds at least the
+        offer's months in full: it ends at the first start of a UTC month on
+        or after the acceptance plus the months.
+
+        `terms_version` must be the version the offer names (`offer.terms_version`
+        of `GET /network/embed`). The acceptance is recorded with the version,
+        the SHA-256 of the exact `terms_markdown` served, the user and the
+        address. Refused with `error.message` unless the status is `approved`
+        and the version matches; a refusal changes nothing.
+
+        Only the network's sign-in token (a network JWT) may accept; an API
+        key and a client-scoped JWT are refused.
+      operationId: acceptNetworkEmbedTerms
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkEmbedAcceptArgs"
+      responses:
+        "200":
+          description: The pack started (`status` is `active`, with `grant`), or the acceptance was refused (`error`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkEmbedAcceptResult"
         "401":
           description: Missing or invalid bearer token.
         "403":
@@ -15888,6 +15981,160 @@ components:
         active_client_count:
           description: The network's active top-level clients that count toward `client_limit` (provider installs do not).
           type: integer
+        status:
+          description: Where the network is in self-serve Embed.
+          type: string
+          enum: [none, requested, approved, declined, active, ended]
+        request:
+          description: The network's request, or null.
+          oneOf:
+            - $ref: "#/components/schemas/NetworkEmbedRequest"
+            - type: "null"
+        offer:
+          description: The offered pack and its terms once approved, or null.
+          oneOf:
+            - $ref: "#/components/schemas/NetworkEmbedOffer"
+            - type: "null"
+        grant:
+          description: The starter pack once active (and once ended), or null.
+          oneOf:
+            - $ref: "#/components/schemas/NetworkEmbedGrant"
+            - type: "null"
+        accepted_at:
+          description: The latest acceptance of the Embed terms, or null.
+          type: [string, "null"]
+          format: date-time
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+
+    NetworkEmbedRequest:
+      type: object
+      required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes, requested_at]
+      properties:
+        app_name:
+          type: string
+        website:
+          type: string
+        use_case:
+          type: string
+        expected_monthly_users:
+          type: integer
+          format: int64
+        expected_monthly_bytes:
+          description: Bytes a month.
+          type: integer
+          format: int64
+        requested_at:
+          description: When the network first asked; an edit keeps it.
+          type: string
+          format: date-time
+
+    NetworkEmbedOffer:
+      type: object
+      required: [client_limit, monthly_bytes, months, terms_version, terms_markdown]
+      properties:
+        client_limit:
+          description: The client allowance the pack sets (monthly active users).
+          type: integer
+        monthly_bytes:
+          description: The data granted at the start of each UTC month, in bytes (decimal units; 10 TB is 10000000000000).
+          type: integer
+          format: int64
+        months:
+          description: The term; it holds at least this many full months from the acceptance.
+          type: integer
+        terms_version:
+          description: The version of the terms to accept (`POST /network/embed/accept`).
+          type: string
+        terms_markdown:
+          description: The exact terms, in Markdown. The acceptance records their SHA-256.
+          type: string
+
+    NetworkEmbedGrant:
+      type: object
+      required: [start_time, end_time, client_limit, monthly_bytes, used_bytes_this_month, active_clients]
+      properties:
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          description: The term's end, the start of a UTC month.
+          type: string
+          format: date-time
+        client_limit:
+          type: integer
+        monthly_bytes:
+          type: integer
+          format: int64
+        used_bytes_this_month:
+          description: What this month's grant has spent, in bytes. The network's daily free data is spent before it each day.
+          type: integer
+          format: int64
+        active_clients:
+          description: The network's active top-level clients that count toward `client_limit`.
+          type: integer
+
+    NetworkEmbedRequestArgs:
+      type: object
+      required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes]
+      properties:
+        app_name:
+          type: string
+          maxLength: 128
+        website:
+          type: string
+          maxLength: 256
+        use_case:
+          type: string
+          maxLength: 4000
+        expected_monthly_users:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000000000
+        expected_monthly_bytes:
+          description: Bytes a month.
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 1000000000000000000
+
+    NetworkEmbedRequestResult:
+      type: object
+      required: []
+      properties:
+        status:
+          description: "`requested` when the request is stored."
+          type: string
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+
+    NetworkEmbedAcceptArgs:
+      type: object
+      required: [terms_version]
+      properties:
+        terms_version:
+          type: string
+
+    NetworkEmbedAcceptResult:
+      type: object
+      required: []
+      properties:
+        status:
+          description: "`active` when the pack started."
+          type: string
+        grant:
+          $ref: "#/components/schemas/NetworkEmbedGrant"
         error:
           type: object
           required:

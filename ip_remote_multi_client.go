@@ -16265,6 +16265,7 @@ func (self *multiClientWindow) expand(
 	type pendingPingFailure struct {
 		fail            func(bool, initialPingOutcome) bool
 		args            *multiClientChannelArgs
+		client          *multiClientChannel
 		evaluationCtx   context.Context
 		startedAt       time.Time
 		effectiveBudget time.Duration
@@ -16661,6 +16662,8 @@ func (self *multiClientWindow) expand(
 		var observedBudgetMax time.Duration
 		for _, pendingFailure := range pendingPingFailures {
 			localContract := pendingFailure.args.providerEvaluation.localContractUnavailable()
+			// read before fail cancels the client and its generator forgets it
+			localCarrier := !localContract && self.candidateCarrierNeverRegistered(pendingFailure.client)
 			deadlineOwned := evaluationBudgetDeadlineOwned(
 				passDeadlineExpired,
 				self.ctx,
@@ -16670,11 +16673,15 @@ func (self *multiClientWindow) expand(
 			if deadlineOwned {
 				pingOutcome = initialPingExpired
 			}
-			if !pendingFailure.fail(!localContract && deadlineOwned, pingOutcome) || !deadlineOwned {
+			if !pendingFailure.fail(!localContract && !localCarrier && deadlineOwned, pingOutcome) || !deadlineOwned {
 				continue
 			}
 			if localContract {
 				self.recordLocalContractFailure(pendingFailure.args)
+				continue
+			}
+			if localCarrier {
+				self.recordLocalCarrierFailure(pendingFailure.args)
 				continue
 			}
 			deadlineFailureCount += 1
@@ -17029,6 +17036,7 @@ requestCandidates:
 				pendingPingFailures = append(pendingPingFailures, pendingPingFailure{
 					fail:            fail,
 					args:            args,
+					client:          client,
 					evaluationCtx:   evaluationCtx,
 					startedAt:       pingStartedAt,
 					effectiveBudget: self.settings.PingTimeout,
@@ -17090,11 +17098,20 @@ requestCandidates:
 							return
 						}
 						localContract := args.providerEvaluation.localContractUnavailable()
-						if !fail(!localContract, initialPingExpired) {
+						// A client whose carrier never registered sent the
+						// provider nothing in the whole budget: its frames
+						// waited for a route (candidateCarrierNeverRegistered).
+						// Read before fail cancels it.
+						localCarrier := !localContract && self.candidateCarrierNeverRegistered(client)
+						if !fail(!localContract && !localCarrier, initialPingExpired) {
 							return
 						}
 						if localContract {
 							self.recordLocalContractFailure(args)
+							return
+						}
+						if localCarrier {
+							self.recordLocalCarrierFailure(args)
 							return
 						}
 						// unconditional (V0), was V(2): the unanswered
@@ -17242,7 +17259,7 @@ requestCandidates:
 								}
 								pingCancel()
 							} else {
-								providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, err)
+								providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, err)
 								fail(providerFailure, initialPingError)
 							}
 						},
@@ -17260,10 +17277,11 @@ requestCandidates:
 						return
 					}
 					if err != nil {
-						providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, err)
+						providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, err)
 						fail(providerFailure, initialPingError)
 					} else if !success {
-						fail(!args.providerEvaluation.localContractUnavailable(), initialPingError)
+						fail(!args.providerEvaluation.localContractUnavailable() &&
+							!self.candidateCarrierNeverRegistered(client), initialPingError)
 					}
 				})
 			}
@@ -17395,11 +17413,14 @@ func isEvaluationContextCancellation(evaluationCtx context.Context, err error) b
 }
 
 // recordEvaluationPingFailure keeps the provider-failure reason free of
-// cancellations caused by rebuildWindow replacing the evaluation epoch. The
-// caller still performs ordinary candidate cleanup on both branches.
+// cancellations caused by rebuildWindow replacing the evaluation epoch, and of
+// local waits: a contract still being acquired, or a carrier that never
+// registered (candidateCarrierNeverRegistered). The caller still performs
+// ordinary candidate cleanup on both branches.
 func (self *multiClientWindow) recordEvaluationPingFailure(
 	evaluationCtx context.Context,
 	args *multiClientChannelArgs,
+	client *multiClientChannel,
 	err error,
 ) bool {
 	if isEvaluationContextCancellation(evaluationCtx, err) {
@@ -17407,6 +17428,10 @@ func (self *multiClientWindow) recordEvaluationPingFailure(
 	}
 	if evaluationCtx.Err() == nil && args.providerEvaluation.localContractUnavailable() {
 		self.recordLocalContractFailure(args)
+		return false
+	}
+	if evaluationCtx.Err() == nil && self.candidateCarrierNeverRegistered(client) {
+		self.recordLocalCarrierFailure(args)
 		return false
 	}
 	// unconditional (V0), was V(1): a ping-ack error is an
