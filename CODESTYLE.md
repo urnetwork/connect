@@ -75,6 +75,17 @@ name is exported to cross a boundary, not as decoration; collapsing a subpackage
 into its parent is a good moment to shrink the public surface back to what callers
 actually use.
 
+## SDK
+
+**Each complex screen has one sdk view controller, and the apps only draw it.** The view controller owns the screen's state, rules and actions. It subscribes to the sources the screen needs, makes the screen's API calls, and decides what the screen shows: which indicator, which button state, which error. It exposes one snapshot of that state, one coalesced change listener, and the actions. Android, Apple, Windows and Linux draw the snapshot with their own strings and call the actions. Each app keeps only what is truly its own, such as the secret store, transports and privacy controls (owner decision, 2026-12-08).
+
+The reason is that logic left in the apps gets reimplemented four times. The copies drift apart, and every fix has to be made four times.
+
+- A view controller implements `ViewController` (`Start`, `Stop`, `Close`) and opens from `ViewControllerManager` in `sdk/view_controller.go`, like the existing ones. It is exported to the apps through gomobile and cgo.
+- A new rule goes into the screen's view controller, with its tests in the sdk, and lands before the apps change. An app never derives a rule from the snapshot, such as "running with no latency yet, so show a spinner"; add a field to the snapshot instead.
+- Formatting with an app's own strings, and following its platform's UI conventions, stay in the app. That is not duplication.
+- Flow logic that is not a screen, such as sign-in, claims and purchases, follows the same rule: its decisions, state and error choices live in the sdk.
+
 ## Comments
 
 - Prefer short inline comments (`// ...` inside a function), 1–2 lines per point unless more is truly needed.
