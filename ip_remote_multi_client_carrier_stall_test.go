@@ -393,8 +393,8 @@ func carrierStallState(multiClient *RemoteUserNatMultiClient, generator *carrier
 // needs 10, speed 2). Under it (capacity 13, reserve 2, speed then quality),
 // speed takes its 2 and quality its share of 9, which is its minimum under the
 // carriers, and Connected holds; the limited window takes only what they
-// leave, none, and 2 carriers stay free for candidates. No candidate waits for
-// a carrier. When the provider stops, the 3 carriers return: quality takes its
+// leave, none (the owner's choice, 2026-12-08: "Keep it"), and 2 carriers
+// stay free for candidates. No candidate waits for a carrier. When the provider stops, the 3 carriers return: quality takes its
 // 10 and the limited window the 2 left. When it starts again, the limited
 // window gives its 2 up and quality returns to 9.
 func TestWindowCarriersS21Shape(t *testing.T) {

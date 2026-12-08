@@ -8674,6 +8674,8 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 		timeout = affinityTimeout
 		defer update.releaseCollapseClaims()
 		sentUpdate = update
+		// a flow pinned to one exit is a measurement (see parsedPacketGroup)
+		sendPacketGroup.measurement = update.exitPinned
 		var protocolEpoch uint64
 		if batchAdmission != nil && batchAdmission.partitionProtocol {
 			update.stateLock.Lock()
@@ -11143,6 +11145,11 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 	if self.probeDialFailure(sourceClient, egressIpPath) {
 		return false
 	}
+	// A measurement's failed connect feeds nothing either (see
+	// measurementDialFailure).
+	if self.measurementDialFailure(sourceClient, egressIpPath, signaled) {
+		return false
+	}
 
 	// Only a signal that arrived counts and stamps. The silence inference
 	// fires on the send path because nothing came back, so it is neither an
@@ -13236,7 +13243,13 @@ type parsedPacketGroup struct {
 	affinitySourceState        uint8
 	affinitySynReuse           bool
 	// Compacted race copies retain the original owned path allocation.
-	retainedIpPathCount     uint32
+	retainedIpPathCount uint32
+	// measurement is a group of a flow pinned to one exit, a measurement
+	// like a provider probe (ip_remote_multi_client_exit_pin.go): its sends
+	// record no outstanding, SYN, destination or receive-ACK evidence, its
+	// failures record nothing, and a peer acknowledgement of it counts as
+	// delivery. Copied from the flow's exitPinned, which never changes.
+	measurement             bool
 	synRetry                *tcpSynRetryRequest
 	nativeAckRetry          *tcpNativeAckRetryAttempt
 	nativeAckRetrySelection *multiClientAffinitySelection
@@ -20990,6 +21003,7 @@ func sendMultiClientGroupRaceAttempt(
 		admissionObservations: sendPacketGroup.admissionObservations,
 		collapseAdmission:     sendPacketGroup.collapseAdmission,
 		synRetry:              sendPacketGroup.synRetry,
+		measurement:           sendPacketGroup.measurement,
 	}
 	sharedGroup.affinityTransition.Store(sendPacketGroup.affinityTransition.Load())
 	sharedGroup.affinitySynReuse = sendPacketGroup.affinitySynReuse
@@ -21082,7 +21096,9 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 					MessagePoolReturn(builtFrame.MessageBytes)
 				}
 			}
-			self.addError(err)
+			if !sendPacketGroup.measurement {
+				self.addError(err)
+			}
 			sendPacketGroup.completionSelection = nil
 			return false, err
 		}
@@ -21450,6 +21466,10 @@ func (self *multiClientChannel) observePacketGroupTransferCompletion(
 	}
 	if err == nil {
 		self.addSendGroupCompletion(sendPacketGroup, ack)
+		return
+	}
+	if sendPacketGroup.measurement {
+		// a measurement's failure is no evidence against the provider
 		return
 	}
 	if localUnwritten || errors.Is(err, errNativeAckRetrySuperseded) || errors.Is(err, errNativeSynOpeningSuperseded) {
@@ -22762,6 +22782,13 @@ func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPat
 // Records one offered group in the existing channel-lock section while
 // retaining packet-accurate health and event accounting.
 func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup) *connectSynOffer {
+	if sendPacketGroup.measurement {
+		// a measurement books nothing: no outstanding send for the stall and
+		// no-send-ack clocks, no SYN for no-receive-syn, no destination for
+		// the corroboration bars, no receive-ACK clock (as sendProbe)
+		sendPacketGroup.receiveAckOffer = receiveAckOffer{}
+		return nil
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -22862,6 +22889,10 @@ func (self *multiClientChannel) addSendAbandoned(packetByteCount ByteCount, send
 
 // Retracts one refused logical group's exact packet and byte accounting.
 func (self *multiClientChannel) addSendAbandonedGroup(sendPacketGroup *parsedPacketGroup) {
+	if sendPacketGroup.measurement {
+		// addSendGroup booked nothing to retract
+		return
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -22948,14 +22979,20 @@ func (self *multiClientChannel) addSendGroupCompletion(sendPacketGroup *parsedPa
 	defer self.stateLock.Unlock()
 
 	packetCount := len(sendPacketGroup.packets)
-	self.packetStats.sendNackCount -= packetCount
-	self.packetStats.sendNackByteCount -= sendPacketGroup.byteCount
+	if !sendPacketGroup.measurement {
+		self.packetStats.sendNackCount -= packetCount
+		self.packetStats.sendNackByteCount -= sendPacketGroup.byteCount
+	}
 	self.packetStats.sendAckCount += packetCount
 	self.packetStats.sendAckByteCount += sendPacketGroup.byteCount
 	if peerAck {
 		self.lastSendAckTime = time.Now()
-		self.pendingSendTime = self.lastSendAckTime
-		self.pendingSendGeneration++
+		// a measurement was never outstanding: its acknowledgement restarts
+		// the stall clock only of sends still outstanding
+		if !sendPacketGroup.measurement || 0 < self.packetStats.sendNackCount {
+			self.pendingSendTime = self.lastSendAckTime
+			self.pendingSendGeneration++
+		}
 	} else if self.packetStats.sendNackCount <= 0 {
 		self.pendingSendTime = time.Time{}
 		self.pendingSendGeneration++
