@@ -359,6 +359,12 @@ func TestHeartbeatContentFromFixture(t *testing.T) {
 		GroupsFollowed:            6,
 		GroupsScattered:           1,
 	}
+	// the verdict removals: three silent and one signaled single-destination
+	// unanswered connect, two silent ones across three or more destinations,
+	// and one silent no-receive-ack across three or more
+	metrics.VerdictRemovals[VerdictRemovalNoReceiveSyn][0] = [2]uint64{3, 1}
+	metrics.VerdictRemovals[VerdictRemovalNoReceiveSyn][2] = [2]uint64{2, 0}
+	metrics.VerdictRemovals[VerdictRemovalNoReceiveAck][2] = [2]uint64{1, 0}
 
 	// three exits' worth of telemetry: two with a completed RTT sample, one
 	// (still forming, no acks yet) with none -- the NaN it reports per
@@ -394,7 +400,8 @@ func TestHeartbeatContentFromFixture(t *testing.T) {
 
 	line := relHeartbeatLine(state, 125*time.Second)
 	want := "[rel] event=heartbeat exits=3 proven=2 quarantined=1 warned=2 flows=6 " +
-		"tiers=0/3 goodput=300 rtt=30/2 held=7/2 fate=0 deferred=1 rebinds=9/3 probes=40/38 follow=6/1 pins=2/1 removals=5 uptime=125"
+		"tiers=0/3 goodput=300 rtt=30/2 held=7/2 fate=0 deferred=1 rebinds=9/3 probes=40/38 follow=6/1 pins=2/1 removals=5 " +
+		"vsend=0/0,0/0,0/0 vack=0/0,0/0,1/0 vsyn=3/1,0/0,2/0 uptime=125"
 	AssertEqual(t, line, want)
 }
 
@@ -467,6 +474,9 @@ func TestHeartbeatSignatureSuppression(t *testing.T) {
 		"goodput":     func(s *heartbeatState) { s.goodputBps += 1 },
 		"rtt":         func(s *heartbeatState) { s.rttMillis += 1 },
 		"rttMeasured": func(s *heartbeatState) { s.rttMeasured += 1 },
+		"verdictRemovals": func(s *heartbeatState) {
+			s.verdictRemovals[VerdictRemovalNoReceiveSyn][0][1] += 1
+		},
 	} {
 		changed := first
 		mutate(&changed)

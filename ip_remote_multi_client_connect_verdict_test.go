@@ -33,6 +33,9 @@ func TestConnectVerdictRequiresCurrentEvidence(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			settings := DefaultMultiClientSettings()
+			// one connect's evidence: this pins which evidence is current,
+			// not the destination bar (TestNoReceiveSynNeedsTwoDestinations)
+			settings.MinBlackholeDestinations = 1
 			settings.BlackholeConnectComparativeTimeout = 0
 			settings.BlackholePollInterval = settings.BlackholeConnectTimeout / 2
 			settings.SharedFateMinExits = 0

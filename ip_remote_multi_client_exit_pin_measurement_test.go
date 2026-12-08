@@ -189,7 +189,8 @@ func TestMeasurementAnswerCountsAsDelivery(t *testing.T) {
 
 // The user's traffic still convicts a dead exit while the speed check
 // measures it: the exit answers nothing of the user's, refuses the synthetic
-// range, and is removed for the user's unanswered connects as before.
+// range, and is removed for the user's unanswered connects to two
+// destinations as before.
 func TestMeasurementLeavesRealTrafficEvidence(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
@@ -209,10 +210,14 @@ func TestMeasurementLeavesRealTrafficEvidence(t *testing.T) {
 		}
 		speed := measurementTestPath(41003, 1)
 		unpin := measurementTestPin(h, speed, "b")
+		// the user's connects to two destinations: one destination's silence
+		// convicts no exit (TestNoReceiveSynSparesAWorkingExitForOneDestination)
 		real := reraceFlow(4, 0, 42003)
+		other := reraceFlow(4, 1, 42004)
 		h.syn(real)
-		if len(b.syns(real)) != 1 {
-			t.Fatalf("the user's connect did not race the dead best-tier exit: %d SYNs reached it", len(b.syns(real)))
+		h.syn(other)
+		if len(b.syns(real)) != 1 || len(b.syns(other)) != 1 {
+			t.Fatalf("the user's connects did not race the dead best-tier exit: %d and %d SYNs reached it", len(b.syns(real)), len(b.syns(other)))
 		}
 		measurementTestAbandonedConnect(h, speed)
 		unpin()

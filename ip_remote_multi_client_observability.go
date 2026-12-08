@@ -500,6 +500,9 @@ type heartbeatState struct {
 	removals        uint64
 	groupsFollowed  uint64
 	groupsScattered uint64
+	// the blackhole verdicts that removed an exit, by reason, destinations
+	// and signal (ReliabilityMetricsSnapshot.VerdictRemovals)
+	verdictRemovals VerdictRemovalCounts
 	// pinnedApps is how many pinned apps currently have a placement, and
 	// pinnedExits how many distinct exits hold them. pinned/exits equal and
 	// both non-zero is the healthy shape (each app on one exit); a jump in
@@ -596,6 +599,7 @@ func heartbeatStateFrom(exits []*ExitInfo, metrics *ReliabilityMetricsSnapshot, 
 		state.removals = metrics.ExitLossEvents
 		state.groupsFollowed = metrics.GroupsFollowed
 		state.groupsScattered = metrics.GroupsScattered
+		state.verdictRemovals = metrics.VerdictRemovals
 	}
 	if 0 < len(telemetry) {
 		var goodputSum float64
@@ -654,7 +658,27 @@ func relHeartbeatLine(state heartbeatState, uptime time.Duration) string {
 		// never engaged.
 		"pins", pair(state.pinnedApps, state.pinnedExits),
 		"removals", state.removals,
+		// the exits blackhole verdicts removed, one token per verdict: for one
+		// (or no), two, and three or more distinct destinations of the
+		// evidence, silent/signaled -- whether the provider signaled a dial
+		// failure on the exit meanwhile. vsyn=3/1,0/0,0/0 is four removals for
+		// single-destination unanswered connects, one of them refused
+		"vsend", relVerdictRemovals(state.verdictRemovals, VerdictRemovalNoSendAck),
+		"vack", relVerdictRemovals(state.verdictRemovals, VerdictRemovalNoReceiveAck),
+		"vsyn", relVerdictRemovals(state.verdictRemovals, VerdictRemovalNoReceiveSyn),
 		"uptime", int64(uptime/time.Second),
+	)
+}
+
+// One verdict's removal counts for the heartbeat: silent/signaled for one,
+// two, and three or more destinations, comma separated.
+func relVerdictRemovals(counts VerdictRemovalCounts, reason VerdictRemovalReason) string {
+	buckets := counts[reason]
+	return fmt.Sprintf(
+		"%d/%d,%d/%d,%d/%d",
+		buckets[0][0], buckets[0][1],
+		buckets[1][0], buckets[1][1],
+		buckets[2][0], buckets[2][1],
 	)
 }
 

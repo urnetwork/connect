@@ -1597,19 +1597,20 @@ type MultiClientSettings struct {
 	// selection on the static Tier, the A/B comparison point.
 	EffectiveTierSelection bool
 
-	// MinBlackholeDestinations is how many distinct send destinations the
-	// stats window must contain before the no-receive-ack blackhole verdict
-	// is admissible. That verdict convicts an exit because sends are
-	// acknowledged and nothing comes back -- but with traffic to a single
-	// destination, "nothing comes back" is precisely what one dead or
+	// MinBlackholeDestinations is how many distinct destinations the silence
+	// verdicts need before they are admissible: the stats window's sends for
+	// the no-receive-ack verdict, and the connect attempt's unanswered
+	// connects for the no-receive-syn verdict. Those verdicts convict an exit
+	// because nothing comes back -- but with traffic to a single destination,
+	// "nothing comes back" is precisely what one dead, refusing or
 	// silently-dropping website looks like, and removing the exit destroys
-	// every flow pinned to it to punish a destination's silence. Requiring
-	// at least 2 distinct destinations makes the verdict corroborated: two
-	// unrelated destinations both silent through the same exit is evidence
-	// about the exit. 0 or 1 restores the single-destination behavior, the
-	// A/B comparison point. Only the no-receive-ack branch is gated; the
-	// no-send-ack verdict is about the provider itself (nothing is
-	// acknowledged at all) and stays as fast as it was.
+	// every flow pinned to it to punish a destination's silence (the connect
+	// itself already re-races onto another exit). Requiring at least 2
+	// distinct destinations makes the verdict corroborated: two unrelated
+	// destinations both silent through the same exit is evidence about the
+	// exit. 0 or 1 restores the single-destination behavior, the A/B
+	// comparison point. The no-send-ack verdict is about the provider itself
+	// (nothing is acknowledged at all) and stays as fast as it was.
 	MinBlackholeDestinations int
 
 	// BlackholeLoadCorroboration widens that corroboration with load: the
@@ -11150,6 +11151,11 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 	if self.measurementDialFailure(sourceClient, egressIpPath, signaled) {
 		return false
 	}
+	if signaled && sourceClient != nil {
+		// the provider answered the exit's connect with a refusal: the
+		// removal counters tell a refused exit from a silent one
+		sourceClient.noteDialFailureSignal()
+	}
 
 	// Only a signal that arrived counts and stamps. The silence inference
 	// fires on the send path because nothing came back, so it is neither an
@@ -18549,6 +18555,9 @@ type clientWindowStats struct {
 	// it commits. The receive stamp also survives rolling-bucket coalescing.
 	connectSynEpoch       uint64
 	connectReceiveAckTime time.Time
+	// The distinct destinations of the current connect attempt's unanswered
+	// connects, up to three, over the whole attempt rather than the window.
+	connectSynDestinationCount int
 
 	estimatedByteCountPerSecond ByteCount
 	// FIXME firstStatDuration
@@ -18894,6 +18903,14 @@ type multiClientChannel struct {
 	// offer. Overflow preserves strict opaque evidence in the scalar clock.
 	connectSynCompleted      [nativeConnectedRaceResetMaxCount]*connectSynOffer
 	connectSynAnswersPending atomic.Bool
+	// The distinct destinations of the current connect attempt's evidence
+	// (noteConnectSynDestinationWithLock), up to three: the no-receive-syn bar
+	// reads two, the removal counters three or more. Guarded by stateLock.
+	connectSynDestinations     [verdictRemovalDestinationBucketCount]uint64
+	connectSynDestinationCount int
+	// When the provider last signaled a dial failure on this exit (unix
+	// nanos), for the removal counters' signaled or silent.
+	dialFailureSignalTime atomic.Int64
 
 	// The same destination can be eligible in several retained event buckets.
 	// Entries exist only while at least one such bucket supplies evidence.
@@ -21610,6 +21627,14 @@ type blackholeGates struct {
 	// insufficient, not inadmissible, exactly like a disabled receiveTimeout.
 	// Fed from MinBlackholeDestinations by detectBlackhole.
 	minReceiveAckDestinations int
+	// minConnectDestinations is the same bar for the no-receive-syn verdict:
+	// the unanswered connects of the attempt must reach at least this many
+	// distinct destinations (windowStats.connectSynDestinationCount). One
+	// destination that drops, refuses or is slow to answer a connect is a
+	// destination's trouble, not the exit's; the connect itself re-races at
+	// once. 0 or 1 = no bar, the pre-change behavior every bare fixture keeps.
+	// Fed from MinBlackholeDestinations by detectBlackhole.
+	minConnectDestinations int
 }
 
 // unansweredConnectSince is the clock the no-receive-syn branch matures on:
@@ -21871,7 +21896,11 @@ func blackholeReasonFromStats(
 		// is reserved for an exit that has established nothing at all.
 		if connectTimeout <= now.Sub(receiveClockStart(unansweredSince)) &&
 			windowStats.receiveSynCount <= 0 &&
-			windowStats.receiveAckCount <= 0 {
+			windowStats.receiveAckCount <= 0 &&
+			// the corroboration bar, as no-receive-ack's: deliberately not
+			// a "held" verdict -- insufficient evidence, not inadmissible
+			(gates.minConnectDestinations <= 1 ||
+				gates.minConnectDestinations <= windowStats.connectSynDestinationCount) {
 			return verdict(blackholeNoReceiveSyn, true)
 		}
 	}
@@ -22117,23 +22146,64 @@ func transportDownExpired(
 // can go stale while the loop reads other owners, so verify its channel-local
 // evidence in the same critical section as the action.
 func (self *multiClientChannel) commitBlackholeVerdict(reason blackholeReason, stats *clientWindowStats, err error) bool {
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
+	committed, removed := func() (bool, bool) {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
 
-	if reason == blackholeNoReceiveSyn {
-		self.refreshConnectSynAnswersWithLock()
-		if self.endErr != nil || self.connectSynEpoch != stats.connectSynEpoch ||
-			!self.lastReceiveAckTime.Equal(stats.connectReceiveAckTime) ||
-			self.packetStats.receiveAckCount > 0 || self.packetStats.receiveSynCount > 0 ||
-			!self.packetStats.firstUnansweredSendSynTime.Equal(stats.firstUnansweredSendSynTime) {
-			return false
+		if reason == blackholeNoReceiveSyn {
+			self.refreshConnectSynAnswersWithLock()
+			if self.endErr != nil || self.connectSynEpoch != stats.connectSynEpoch ||
+				!self.lastReceiveAckTime.Equal(stats.connectReceiveAckTime) ||
+				self.packetStats.receiveAckCount > 0 || self.packetStats.receiveSynCount > 0 ||
+				!self.packetStats.firstUnansweredSendSynTime.Equal(stats.firstUnansweredSendSynTime) {
+				return false, false
+			}
 		}
+		if err == nil {
+			return self.setQuarantinedWithLock(reason), false
+		}
+		// endErr is first-write-wins: only the verdict that ends the channel
+		// removes it
+		removed := self.endErr == nil
+		self.addErrorWithLock(err)
+		return true, removed
+	}()
+	if removed {
+		self.countVerdictRemoval(reason, stats)
 	}
-	if err == nil {
-		return self.setQuarantinedWithLock(reason)
+	return committed
+}
+
+// Counts the exit's removal by the verdict (VerdictRemovalCounts): the
+// distinct destinations of the verdict's evidence, and whether the provider
+// signaled a dial failure on the exit since that evidence began.
+func (self *multiClientChannel) countVerdictRemoval(reason blackholeReason, stats *clientWindowStats) {
+	var removalReason VerdictRemovalReason
+	var destinations int
+	var since time.Time
+	switch reason {
+	case blackholeNoSendAck:
+		removalReason, destinations, since = VerdictRemovalNoSendAck, stats.sendDestinationCount, unacknowledgedSendSince(stats)
+	case blackholeNoReceiveAck:
+		removalReason, destinations, since = VerdictRemovalNoReceiveAck, stats.receiveAckDestinationCount, receiveAckOfferSince(stats)
+	case blackholeNoReceiveSyn:
+		removalReason, destinations, since = VerdictRemovalNoReceiveSyn, stats.connectSynDestinationCount, unansweredConnectSince(stats)
+	default:
+		return
 	}
-	self.addErrorWithLock(err)
-	return true
+	if since.IsZero() {
+		// no clock: the stats window is the evidence
+		since = time.Now().Add(-stats.windowDuration)
+	}
+	signalTime := self.dialFailureSignalTime.Load()
+	signaled := signalTime != 0 && !time.Unix(0, signalTime).Before(since)
+	self.metrics().verdictRemoval(removalReason, destinations, signaled)
+}
+
+// Notes a provider's dial-failure signal on this exit, for the removal
+// counters. Never per packet: only for a signal.
+func (self *multiClientChannel) noteDialFailureSignal() {
+	self.dialFailureSignalTime.Store(time.Now().UnixNano())
 }
 
 func (self *multiClientChannel) detectBlackhole() {
@@ -22285,6 +22355,9 @@ func (self *multiClientChannel) detectBlackhole() {
 						flowCount,
 						self.reliabilitySettings().BlackholeLoadCorroboration,
 					),
+					// the connect bar is flat: an exit that established
+					// nothing carries no load to scale it by
+					minConnectDestinations: self.reliabilitySettings().MinBlackholeDestinations,
 				},
 			)
 			blackhole := reason != blackholeNone
@@ -22762,7 +22835,7 @@ func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPat
 
 	var synOffer *connectSynOffer
 	if ipPath.Syn {
-		synOffer = self.newConnectSynOfferWithLock()
+		synOffer = self.newConnectSynOfferWithLock(connectSynDestinationKey(ipPath))
 		self.packetStats.sendSynCount += 1
 		if eventBucket.sendSynCount == 0 {
 			eventBucket.sendSynTime = time.Now()
@@ -22826,7 +22899,7 @@ func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup)
 	}
 	var synOffer *connectSynOffer
 	if 0 < synCount {
-		synOffer = self.newConnectSynOfferWithLock()
+		synOffer = self.newConnectSynOfferWithLock(connectSynDestinationKey(sendPacketGroup.ipPath))
 		self.packetStats.sendSynCount += synCount
 		if eventBucket.sendSynCount == 0 {
 			eventBucket.sendSynTime = time.Now()
@@ -23445,6 +23518,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		connectProgressKnown:       true,
 		connectSynEpoch:            self.connectSynEpoch,
 		connectReceiveAckTime:      self.lastReceiveAckTime,
+		connectSynDestinationCount: self.connectSynDestinationCount,
 		bucketCount:                len(eventBuckets),
 	}
 	if 0 < len(eventBuckets) || !self.firstEventTime.IsZero() {
