@@ -310,13 +310,15 @@ func (self *windowIdentityState) RestoredDestinationsContext(ctx context.Context
 }
 
 // The saved location of a restored identity for the destination, nil when
-// none pending reuse has one.
+// none pending reuse has one. It names only the places the platform knows: an
+// earlier version saved the location as answered
+// (provider_location_places.go).
 func (self *windowIdentityState) RestoredLocation(destination MultiHopId) *ProviderLocation {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	for _, identity := range self.restored[destination] {
 		if identity != nil && identity.Location != nil {
-			return identity.Location
+			return identity.Location.withoutRepeatedPlaces()
 		}
 	}
 	return nil

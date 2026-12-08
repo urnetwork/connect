@@ -1042,7 +1042,9 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 					if provider != nil {
 						answeredClientIds[provider.ClientId] = true
 						if provider.Location != nil {
-							answeredLocations[provider.ClientId] = provider.Location
+							// only the places the platform knows
+							// (provider_location_places.go)
+							answeredLocations[provider.ClientId] = provider.Location.withoutRepeatedPlaces()
 						}
 					}
 				}
@@ -1351,12 +1353,14 @@ func addProviderDestinations(destinations map[MultiHopId]DestinationStats, provi
 				}
 				overflowStep = max(0, provider.OverflowStep)
 			}
+			// the location names only the places the platform knows
+			// (provider_location_places.go)
 			destinations[destination] = DestinationStats{
 				EstimatedBytesPerSecond: provider.EstimatedBytesPerSecond,
 				Tier:                    provider.Tier,
 				NetworkOnly:             provider.NetworkOnly,
 				ReputationFailures:      normalizeProviderReputationFailures(provider.ReputationFailedNames),
-				Location:                provider.Location,
+				Location:                provider.Location.withoutRepeatedPlaces(),
 				LocationMatch:           LocationMatch(provider.Match).Normalize(),
 				IpFamily:                ipFamily,
 				Capabilities:            capabilities,
