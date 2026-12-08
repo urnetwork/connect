@@ -8,13 +8,15 @@ import (
 )
 
 // The sticky test generator with discovery for specs: a place's exits while it
-// has some, recorded.
+// has some, but those it excludes, as the api generator leaves out a provider
+// the user removed, recorded.
 type stickyBackupTestGenerator struct {
 	stickyRedialTestGenerator
 
-	specsLock         sync.Mutex
-	placeDestinations map[MultiHopId]DestinationStats
-	specsRequests     [][]*ProviderSpec
+	specsLock            sync.Mutex
+	placeDestinations    map[MultiHopId]DestinationStats
+	excludedDestinations map[MultiHopId]bool
+	specsRequests        [][]*ProviderSpec
 }
 
 func (self *stickyBackupTestGenerator) NextDestinationsForSpecs(specs []*ProviderSpec, count int, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
@@ -23,7 +25,9 @@ func (self *stickyBackupTestGenerator) NextDestinationsForSpecs(specs []*Provide
 	self.specsRequests = append(self.specsRequests, specs)
 	destinations := map[MultiHopId]DestinationStats{}
 	for destination, stats := range self.placeDestinations {
-		destinations[destination] = stats
+		if !self.excludedDestinations[destination] {
+			destinations[destination] = stats
+		}
 	}
 	return destinations, nil
 }
@@ -204,8 +208,9 @@ func TestStickyBackupOnlyForAnOfflineFixedExit(t *testing.T) {
 	}
 }
 
-// A profile change or a shuffle forgets the fixed exit the window moved off,
-// and a new backup is a profile change.
+// A profile change or a shuffle forgets the fixed exit the window moved off. A
+// new backup is a profile change, but one that keeps the fixed exit's way back
+// (ip_remote_multi_client_sticky_backup_switch_test.go).
 func TestStickyPrimaryForgottenOnProfileChangeAndShuffle(t *testing.T) {
 	backupId := NewId()
 	otherBackupId := NewId()
@@ -220,6 +225,13 @@ func TestStickyPrimaryForgottenOnProfileChangeAndShuffle(t *testing.T) {
 		t.Fatal("the same backup is a profile change")
 	}
 	window.SetPerformanceProfile(stickyBackupTestProfile(&ProviderSpec{ClientId: &otherBackupId}))
+	if _, _, _, remembered := window.stickyPrimary.Get(); !remembered {
+		t.Fatal("a new backup forgot the fixed exit")
+	}
+	// Streaming's Fixed IP in place of Web's is a profile change of the window
+	quality := fixedIpTestProfile(WindowTypeQuality)
+	quality.FixedIpBackup = &ProviderSpec{ClientId: &otherBackupId}
+	window.SetPerformanceProfile(quality)
 	if _, _, _, remembered := window.stickyPrimary.Get(); remembered {
 		t.Fatal("a profile change kept the fixed exit")
 	}
