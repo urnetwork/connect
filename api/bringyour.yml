@@ -24900,7 +24900,8 @@ components:
               description: |
                 base64 encoded 32-byte SHA-256 of the tag
                 `urnetwork-client-post-quantum-key-hash-v1`, a zero byte,
-                the kind's number (1 for ML-DSA-87) and the public key.
+                the kind's number as one byte (1 for ML-DSA-87) and the public
+                key.
               type: string
 
     GetClientKeyHistoryResult:
