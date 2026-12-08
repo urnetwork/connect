@@ -959,8 +959,10 @@ paths:
         answered: no member, email, client or count. The server keeps nothing
         new for this read.
 
-        The answer is the same from each of the person's networks. At most
-        1,000 networks are listed; `more` says the person signs in to others.
+        The answer is the same from each of the person's networks. The
+        person's personal networks come first, then its teams, each in
+        `network_id` order. At most 1,000 networks are listed; `more` says the
+        person signs in to others, which come after the last one listed.
 
         Only a person's own network sign-in reads it. A client JWT, a
         sidecar's included, is refused 403 before the handler. A device's or
