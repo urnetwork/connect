@@ -89,6 +89,36 @@ func TestProviderDialControlRefusesNonPublicAndLocalAddresses(t *testing.T) {
 	}
 }
 
+// The control judges a remote client's dial with the same snapshot as the
+// packet path: the host's own addresses, a /28 static block and the /56
+// around the host's IPv6 address are refused, while a neighbor and the
+// gateway on the host's shared /24, the first address past the block, and a
+// host inside a /40 interface prefix but outside the /56 are dialed.
+func TestProviderDialControlAdmitsInterfaceSubnetNeighbors(t *testing.T) {
+	networks, _ := newTestProviderLocalNetworks(t, newTestProviderLocalRead(t, "203.0.113.10/24", "198.51.100.20/28", "2001:20:0:1234::10/40"))
+	control := testProviderDialControl(networks)
+
+	for _, address := range []string{
+		"203.0.113.10:443",
+		"198.51.100.16:443",
+		"198.51.100.31:443",
+		"[2001:20:0:1234::10]:443",
+		"[2001:20:0:12ab::5]:443",
+	} {
+		assertProviderDialRefused(t, control("tcp", address, nil), address, SecurityPolicyReasonProviderLocal)
+	}
+	for _, address := range []string{
+		"203.0.113.11:443",
+		"203.0.113.1:443",
+		"198.51.100.32:443",
+		"[2001:20:0:5678::1]:443",
+	} {
+		if err := control("tcp", address, nil); err != nil {
+			t.Errorf("%s: refused: %v", address, err)
+		}
+	}
+}
+
 // With no successful read of this host's addresses, every otherwise public
 // address is refused as provider-local-unknown; the rules that need no read
 // still give their own reasons.

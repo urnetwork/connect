@@ -27,7 +27,6 @@ package connect
 // SetPerformanceProfile alike.
 
 import (
-	"errors"
 	"sync"
 	"time"
 )
@@ -57,12 +56,13 @@ func lifetimeDrainDue(stats *clientWindowStats, now time.Time, stickyExit bool) 
 	return !stickyExit && !stats.removeTime.IsZero() && stats.removeTime.Before(now)
 }
 
-// The exit a sticky window lost to transport loss: the window's own route to
-// the provider stayed down for the whole migration grace
-// (errTransportDownTimeout), which says nothing against the provider. The next
-// discovery round asks the platform for that provider first (see
-// enumerateStickyRedial). A verdict against the provider (blackhole, send
-// stall, sustained unhealthy) is never remembered: those exits are replaced by
+// The exit a sticky window lost to an outage of ours (lostToOurOutage): the
+// window's own route to the provider went down, which says nothing against the
+// provider. The next discovery round asks the platform for that provider first
+// (see enumerateStickyRedial). A verdict against the provider (blackhole, send
+// stall, sustained unhealthy) is never remembered for a re-dial: those exits
+// are replaced by Fixed IP's backup when the profile names one
+// (stickyBackupLoss, ip_remote_multi_client_sticky_backup.go), else by
 // discovery as before.
 //
 // One pending exit at most. The zero value is ready, so bare test windows
@@ -109,11 +109,32 @@ func (self *stickyRedial) Forget() {
 	self.pending = false
 }
 
+// Reports whether a window client was lost to an outage of ours rather than
+// to evidence against its provider: its route set stayed empty for the whole
+// migration grace (errTransportDownTimeout), or it ended while its route set
+// was empty. The second is what most outages of ours end as: a send into the
+// outage outlives the window client's send-ack lifetime
+// (MultiClientSettings.AckTimeout: 12 s on an app device, 30 s by default),
+// which closes the send sequence ("Send sequence closed.") and ends the
+// channel well before the grace (60 s) can. Nothing the channel sent could
+// leave the device, so that says nothing against the provider either. A
+// cancellation (the user's removal, a drain, a shuffle, a close) is neither.
+func lostToOurOutage(client *multiClientChannel, err error) bool {
+	switch windowRemovalCauseOf(err) {
+	case windowRemovalTransportDown:
+		return true
+	case windowRemovalVerdict:
+		return client.endedInOurOutage()
+	default:
+		return false
+	}
+}
+
 // Records an exit the resize pass removes, when the window is sticky and the
-// removal is transport loss rather than a verdict. Reports whether it was
-// remembered.
+// removal is an outage of ours (lostToOurOutage) rather than a verdict.
+// Reports whether it was remembered.
 func (self *multiClientWindow) rememberStickyRedial(client *multiClientChannel, err error, stickyExit bool) bool {
-	if !stickyExit || !errors.Is(err, errTransportDownTimeout) || client.args == nil {
+	if !stickyExit || !lostToOurOutage(client, err) || client.args == nil {
 		return false
 	}
 	self.stickyRedial.Remember(client.args.Destination, client.args.DestinationStats)
@@ -134,18 +155,41 @@ func (self *multiClientWindow) rememberStickyRedial(client *multiClientChannel, 
 // pending for the enumerator's retry, which repeats the round. The destination
 // the window held is dialed with the stats it was discovered with: a named
 // answer carries no location or address family, and the egress is the provider
-// either way.
+// either way. With no lost exit held, an exit lost to a verdict is replaced
+// by Fixed IP's backup (enumerateStickyBackupLoss), so is a backup a new one
+// retired (enumerateStickyBackupSwitch), and a backup place whose last try
+// failed tries its next provider (enumerateStickyPlaceTries).
 func (self *multiClientWindow) enumerateStickyRedial(
 	excludeDestinations []MultiHopId,
 	rankMode string,
 ) (redial enumeratedDestination, ok bool, err error) {
 	destination, stats, pending := self.stickyRedial.Take()
-	if !pending || !self.stickyExit() {
+	if !pending {
+		if redial, ok, err = self.enumerateStickyBackupLoss(excludeDestinations, rankMode); ok || err != nil {
+			return
+		}
+		if redial, ok, err = self.enumerateStickyBackupSwitch(excludeDestinations, rankMode); ok || err != nil {
+			return
+		}
+		redial, ok = self.enumerateStickyPlaceTries(excludeDestinations, rankMode)
+		return redial, ok, nil
+	}
+	if !self.stickyExit() {
 		return
 	}
 	if _, fixed := self.generator.FixedDestinationSize(); fixed {
 		// a fixed destination set already names its providers
 		return
+	}
+	// a fixed exit the window moved off goes first, ahead of the exit it
+	// lost since (ip_remote_multi_client_sticky_backup.go)
+	primary, primaryOk, err := self.enumerateStickyPrimary(destination, excludeDestinations, rankMode)
+	if err != nil {
+		self.stickyRedial.Remember(destination, stats)
+		return enumeratedDestination{}, false, err
+	}
+	if primaryOk {
+		return primary, true, nil
 	}
 	clientIdGenerator, capable := self.generator.(MultiClientGeneratorWithClientId)
 	if !capable {
@@ -175,6 +219,8 @@ func (self *multiClientWindow) enumerateStickyRedial(
 				"provider", destination.Tail(),
 				"action", "dial",
 			))
+			// a primary the window moved off is back
+			self.stickyPrimary.ForgetDestination(destination)
 			return enumeratedDestination{
 				destination:  destination,
 				stats:        relabelledStats(stats, candidateStats, answer.selectorMode),
@@ -187,5 +233,10 @@ func (self *multiClientWindow) enumerateStickyRedial(
 		"provider", destination.Tail(),
 		"action", "unavailable",
 	))
+	// the fixed exit is offline: Fixed IP's backup, before discovery
+	// (ip_remote_multi_client_sticky_backup.go)
+	if backup, ok := self.enumerateStickyBackup(destination, stats, excludeDestinations, rankMode); ok {
+		return backup, true, nil
+	}
 	return enumeratedDestination{}, false, nil
 }

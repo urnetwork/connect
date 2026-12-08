@@ -2266,6 +2266,30 @@ paths:
         exactly what that limit counts: the network's active top-level
         clients, not counting provider installs.
 
+        Self-serve Embed adds where the network is: `status` is `none`,
+        `requested` (a request is pending; `POST /network/embed/request`
+        edits it), `approved` (`offer` holds the offered pack and its terms;
+        `POST /network/embed/accept` starts it), `declined`, `active` (Embed
+        is on; `grant` holds the starter pack's term, allowance and this
+        month's use) or `ended` (the pack's term ended or Embed was
+        disabled). `request` is the network's request, `offer` the owner's
+        offer once approved, `grant` the pack once active, and `accepted_at`
+        the latest acceptance of the Embed terms; each is null until it
+        exists. While `declined`, `request_again_at` is when the network may
+        request again (30 days after the decline); it is null otherwise.
+        While active, `grant.client_limit` and `grant.active_clients` are
+        authoritative, and the top-level `client_limit` and
+        `active_client_count` mirror them. `grant.end_time` is exclusive: the
+        pack runs until, not through, that instant. Data amounts are bytes,
+        stated in decimal units (1 TB is 10^12 bytes).
+
+        Every self-serve refusal carries a stable `error.code` beside
+        `error.message` (the message is for people and may change):
+        `not_sign_in_token`, `not_network_token`, `invalid_field` (with
+        `error.field`, the request field), `decline_cooldown`,
+        `already_approved`, `already_active`, `pack_ended`, `not_approved` and
+        `terms_outdated`.
+
         Only the network's root JWT (or an API key) may read it; a
         client-scoped JWT is refused.
       operationId: getNetworkEmbed
@@ -2274,6 +2298,98 @@ paths:
       responses:
         "200":
           description: The network's Embed state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkEmbedResult"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /network/embed/request:
+    post:
+      tags: [Network]
+      summary: Request an Embed starter pack
+      description: |
+        Ask for an Embed starter pack for the caller's network: the app, its
+        website, the use case, and the expected monthly users and data
+        (bytes). Anyone can request; the URnetwork team approves. While the
+        request is pending the network can call this again to edit it; the
+        request keeps its time. Each new request notifies URnetwork support
+        once.
+
+        A declined network may request again from `request_again_at`, 30 days
+        after the decline: the new request starts fresh and pending, and the
+        declined one is kept in the history.
+
+        It answers the same body as `GET /network/embed`, refusals included,
+        so the page need not read again. Refused, with `error.code`, when a
+        field is out of its bounds (`invalid_field`, `error.field` naming it:
+        the app name up to 128 characters, the website up to 256, the use case
+        up to 4000, the users from 1 to 1,000,000,000, the data from 0 to
+        10^18 bytes), before `request_again_at` (`decline_cooldown`), while
+        the offer waits for its acceptance (`already_approved`), while Embed
+        is active (`already_active`), and after the pack ended
+        (`pack_ended`).
+
+        Only the network's sign-in token (a network JWT) may request; an API
+        key and a client-scoped JWT are refused.
+      operationId: requestNetworkEmbed
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkEmbedRequestArgs"
+      responses:
+        "200":
+          description: The network's Embed state after the request (`status` is `requested` when it was stored), with `error` when it was refused.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkEmbedResult"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /network/embed/accept:
+    post:
+      tags: [Network]
+      summary: Accept the offered Embed terms
+      description: |
+        Accept the Embed terms of the network's approved offer, which starts
+        the starter pack: Embed is enabled, the offer's client allowance and
+        monthly data are set, and this month's data is granted at once; each
+        later month is granted at its start. The term holds at least the
+        offer's months in full: it ends at the first start of a UTC month on
+        or after the acceptance plus the months.
+
+        `terms_version` must be the version the offer names (`offer.terms_version`
+        of `GET /network/embed`). The acceptance is recorded with the version,
+        the SHA-256 of the exact `terms_markdown` served, the user and the
+        address. It answers the same body as `GET /network/embed`, refusals
+        included. Refused, with `error.code`, unless the status is `approved`
+        (`not_approved`; `already_active` while Embed is active) and the
+        version matches (`terms_outdated`); a refusal changes nothing.
+
+        Only the network's sign-in token (a network JWT) may accept; an API
+        key and a client-scoped JWT are refused.
+      operationId: acceptNetworkEmbedTerms
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkEmbedAcceptArgs"
+      responses:
+        "200":
+          description: The network's Embed state after the acceptance (`status` is `active`, with `grant`, when the pack started), with `error` when it was refused.
           content:
             application/json:
               schema:
@@ -3167,6 +3283,145 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /network/client-exit:
+    get:
+      tags: [Network]
+      summary: Get this device's unique exit
+      description: |
+        The unique exit of the calling device: one provider whose exit IP no
+        other device and no unique-exit proxy of the network holds while this
+        device holds it (UR Pro). The address itself is never shown; the
+        device connects through `exit.provider_client_id`, a client-id
+        location, and sees its IP there.
+
+        Call it with the device's own client token. While unique IP is on,
+        the device reads it every `exit.poll_seconds` (15) and pins its
+        connection to `exit.provider_client_id`. The platform keeps the exit
+        honest by the provider's liveness, its verdicts and the egress probe:
+        in `auto` mode an exit that fails is moved to a new unique exit after
+        a two-minute grace (an offline provider) or at once (a verdict, an
+        address another of the network's exits holds, or an `exit_class`
+        the exit no longer passes), and `exit.provider_client_id` changes;
+        in `manual` mode it is held, `exit.state` `replacing`, until
+        `/network/client-exit/rotate`. `exit.state` `no_supply` is an exit
+        that failed with no other unique exit to move to: the device keeps
+        it while the platform retries.
+
+        `exit` is absent when the device has no unique exit. A network not on
+        UR Pro answers 200 with `error.upgrade_required` and no exit; the
+        device then drops the pin and calls `/network/client-exit/release`.
+        A credential without a client (the network's own token or an API
+        key) is a 400.
+      operationId: networkGetClientExit
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientExitResult"
+    post:
+      tags: [Network]
+      summary: Set this device's unique exit
+      description: |
+        Gives the calling device a unique exit (UR Pro), drawn from
+        `location_id` (a country, region or city) or `location_group_id`, or
+        with neither from best available: the caller's country where
+        best-available discovery draws from it first, and the US otherwise,
+        fixed when the exit is set. The exit is unique within the network:
+        no other device and no unique-exit proxy of the network holds its IP
+        (the exact IPv4 address, or the IPv6 /64) at the same time, and a
+        provider carries at most 3 unique exits across all networks.
+
+        A device that already holds an exit for the same location and
+        `exit_class` gets it back unchanged, with `replace` updated; another
+        location or `exit_class` moves it to a new unique exit there. Each
+        new exit counts toward the device's limit of one every 10 seconds
+        and 200 a day; over it the answer is 200 with `error.rate_limited`,
+        and the device keeps its exit. Without a unique exit where it asked,
+        the answer is 200 with `error.no_unique_supply`, and a device that
+        held one keeps it.
+
+        A network not on UR Pro answers 200 with `error.upgrade_required`.
+        A credential without a client is a 400, as is a `location_id` with a
+        `location_group_id`, an unknown `exit_class`, or a `replace` other
+        than `auto` or `manual`.
+      operationId: networkSetClientExit
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClientExitArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientExitResult"
+
+  /network/client-exit/rotate:
+    post:
+      tags: [Network]
+      summary: Rotate this device's unique exit
+      description: |
+        Moves the calling device's unique exit to a new one in its location,
+        with its `exit_class`, and not one the device left in the last 24
+        hours. A device may rotate once a minute and 60 times a day; over
+        that the answer is 200 with `error.rate_limited`. Without another
+        unique exit it answers 200 with `error.no_unique_supply` and the
+        device keeps its exit. A device without a unique exit answers 200
+        with `error.message` "This device has no unique exit." A network not
+        on UR Pro answers 200 with `error.upgrade_required`, and a credential
+        without a client is a 400.
+      operationId: networkRotateClientExit
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClientExitRotateArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientExitResult"
+
+  /network/client-exit/release:
+    post:
+      tags: [Network]
+      summary: Release this device's unique exit
+      description: |
+        Ends the calling device's unique exit: unique IP is off, and the exit
+        IP is free for the network's other devices and proxies. Allowed
+        without UR Pro. A device without a unique exit answers the same. The
+        answer has no `exit`. A credential without a client is a 400.
+      operationId: networkReleaseClientExit
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClientExitReleaseArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientExitResult"
+
   /network/proxy/wg-config:
     post:
       tags: [Network]
@@ -3501,6 +3756,46 @@ paths:
               schema:
                 $ref: "#/components/schemas/FindLocationsResult"
 
+  /network/find-provider-carriers:
+    post:
+      tags: [Network]
+      summary: Network Find Provider Carriers
+      description: |
+        The mobile carriers a location's providers exit through, for the
+        `/network/find-providers2` `carrier` filter: one `location_id` (a
+        country, region or city) or one `location_group_id`, or neither for
+        best available, which lists the caller's country where best-available
+        discovery draws from it first, and the US otherwise. Both is a 400.
+
+        A provider counts for a carrier when it is connected, provides
+        publicly, and the egress probe saw its exit address, within the last
+        24 hours, on the carrier's mobile network: the address's autonomous
+        system, from GeoLite2 ASN, originates only routes that bgp.tools tags
+        as a mobile network. The answer is aggregate only: a carrier is listed
+        for a location only with at least 5 such providers there, and no
+        answer names a provider's carrier, ASN or address. Each process reads
+        the counts at most every 5 minutes.
+
+        Public: it reads no credential.
+
+        This product includes GeoLite2 data created by MaxMind, available
+        from https://www.maxmind.com.
+      operationId: networkFindProviderCarriers
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FindProviderCarriersArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FindProviderCarriersResult"
+
   /network/find-providers2:
     post:
       tags: [Network]
@@ -3529,6 +3824,16 @@ paths:
         exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.",
         and no providers. A credential that does not verify is a 401, and an
         `exit_class` other than `residential` is a 400 that says so.
+
+        A request with `carrier` keeps only discovered providers whose exit
+        the egress probe saw on that mobile carrier's network within the
+        last day; it needs no credential. The answer echoes the `carrier` it
+        applied, so a client tells a server that predates the filter, which
+        ignores it, by the missing echo. The answer never says which carrier,
+        ASN or address any one provider has: a provider named by `client_id`
+        is answered without the filter, and a carrier is matched only where
+        `/network/find-provider-carriers` lists it, with at least 5 such
+        providers.
       operationId: networkFindProviders2
       security: []
       requestBody:
@@ -15699,13 +16004,161 @@ components:
         active_client_count:
           description: The network's active top-level clients that count toward `client_limit` (provider installs do not).
           type: integer
+        status:
+          description: Where the network is in self-serve Embed.
+          type: string
+          enum: [none, requested, approved, declined, active, ended]
+        request:
+          description: The network's request, or null.
+          oneOf:
+            - $ref: "#/components/schemas/NetworkEmbedRequest"
+            - type: "null"
+        offer:
+          description: The offered pack and its terms once approved, or null.
+          oneOf:
+            - $ref: "#/components/schemas/NetworkEmbedOffer"
+            - type: "null"
+        grant:
+          description: The starter pack once active (and once ended), or null.
+          oneOf:
+            - $ref: "#/components/schemas/NetworkEmbedGrant"
+            - type: "null"
+        accepted_at:
+          description: The latest acceptance of the Embed terms, or null.
+          type: [string, "null"]
+          format: date-time
+        request_again_at:
+          description: While `declined`, when the network may request again (30 days after the decline); null otherwise.
+          type: [string, "null"]
+          format: date-time
         error:
           type: object
           required:
             - message
           properties:
             message:
+              description: For people; it may change.
               type: string
+            code:
+              description: The refusal's stable code, on the self-serve refusals.
+              type: string
+              enum:
+                - not_sign_in_token
+                - not_network_token
+                - invalid_field
+                - decline_cooldown
+                - already_approved
+                - already_active
+                - pack_ended
+                - not_approved
+                - terms_outdated
+            field:
+              description: For `invalid_field`, the request field refused (`app_name`, `website`, `use_case`, `expected_monthly_users` or `expected_monthly_bytes`).
+              type: string
+
+    NetworkEmbedRequest:
+      type: object
+      required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes, requested_at]
+      properties:
+        app_name:
+          type: string
+        website:
+          type: string
+        use_case:
+          type: string
+        expected_monthly_users:
+          type: integer
+          format: int64
+        expected_monthly_bytes:
+          description: Bytes a month.
+          type: integer
+          format: int64
+        requested_at:
+          description: When the network first asked; an edit keeps it.
+          type: string
+          format: date-time
+
+    NetworkEmbedOffer:
+      type: object
+      required: [client_limit, monthly_bytes, months, terms_version, terms_markdown]
+      properties:
+        client_limit:
+          description: The client allowance the pack sets (monthly active users).
+          type: integer
+        monthly_bytes:
+          description: The data granted at the start of each UTC month, in bytes (decimal units; 10 TB is 10000000000000).
+          type: integer
+          format: int64
+        months:
+          description: The term; it holds at least this many full months from the acceptance.
+          type: integer
+        terms_version:
+          description: The version of the terms to accept (`POST /network/embed/accept`).
+          type: string
+        terms_markdown:
+          description: The exact terms, in Markdown. The acceptance records their SHA-256.
+          type: string
+
+    NetworkEmbedGrant:
+      description: |
+        The starter pack. While active, `client_limit` and `active_clients`
+        are authoritative; the top-level `client_limit` and
+        `active_client_count` mirror them.
+      type: object
+      required: [start_time, end_time, client_limit, monthly_bytes, used_bytes_this_month, active_clients]
+      properties:
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          description: The term's end, exclusive (the pack runs until this instant), the start of a UTC month.
+          type: string
+          format: date-time
+        client_limit:
+          description: The pack's client allowance; authoritative while active.
+          type: integer
+        monthly_bytes:
+          type: integer
+          format: int64
+        used_bytes_this_month:
+          description: What this month's grant has spent, in bytes. The network's daily free data is spent before it each day.
+          type: integer
+          format: int64
+        active_clients:
+          description: The network's active top-level clients that count toward `client_limit`; authoritative while active.
+          type: integer
+
+    NetworkEmbedRequestArgs:
+      type: object
+      required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes]
+      properties:
+        app_name:
+          type: string
+          maxLength: 128
+        website:
+          type: string
+          maxLength: 256
+        use_case:
+          type: string
+          maxLength: 4000
+        expected_monthly_users:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000000000
+        expected_monthly_bytes:
+          description: Bytes a month.
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 1000000000000000000
+
+    NetworkEmbedAcceptArgs:
+      type: object
+      required: [terms_version]
+      properties:
+        terms_version:
+          type: string
 
     ExtenderReleaseArgs:
       type: object
@@ -16826,7 +17279,9 @@ components:
               exit:
                 description: |
                   Set for a unique-exit proxy (`proxy_config.unique_exit`):
-                  its current exit.
+                  its current exit. Set too for a device with a unique exit
+                  of its own (`/network/client-exit`), in the device's
+                  `replace_mode`.
                 $ref: "#/components/schemas/ProxyExit"
               pro_features:
                 description: |
@@ -17220,6 +17675,176 @@ components:
             message:
               type: string
 
+    ClientExitArgs:
+      type: object
+      required: []
+      properties:
+        location_id:
+          description: udid of a country, region or city
+          type: string
+        location_group_id:
+          description: udid
+          type: string
+        exit_class:
+          description: |
+            Optional. `residential` keeps the exit on a provider whose exit
+            address and connection address both classify as a consumer
+            access ISP (see `/network/find-providers2` `exit_class`); an exit
+            that stops passing is moved (`auto`) or held (`manual`).
+          type: string
+          oneOf:
+            - title: ClientExitClassResidential
+              const: residential
+        replace:
+          description: |
+            `auto`, the default, moves a failed exit to a new unique exit.
+            `manual` holds it until `/network/client-exit/rotate`.
+          type: string
+          enum: [auto, manual]
+          default: auto
+
+    ClientExitRotateArgs:
+      type: object
+      required: []
+      properties: {}
+
+    ClientExitReleaseArgs:
+      type: object
+      required: []
+      properties: {}
+
+    ClientExitResult:
+      type: object
+      required: []
+      properties:
+        exit:
+          $ref: "#/components/schemas/ClientExit"
+        error:
+          $ref: "#/components/schemas/ClientExitError"
+
+    ClientExit:
+      description: |
+        A device's unique exit. There is deliberately no address, ASN or
+        carrier: the device sees its IP through the exit.
+      type: object
+      required:
+        - exit_id
+        - provider_client_id
+        - exit_since
+        - state
+        - replace_mode
+        - poll_seconds
+      properties:
+        exit_id:
+          description: Opaque udid, stable while the device keeps the exit.
+          type: string
+        provider_client_id:
+          description: |
+            udid of the provider the device connects through: pin the
+            connection to this client-id location.
+          type: string
+        country_code:
+          description: lowercase iso 3166-1 alpha-2
+          type: string
+        region:
+          type: string
+        city:
+          type: string
+        exit_since:
+          type: string
+          format: date-time
+        state:
+          description: |
+            `assigned`, `replacing` (the exit failed, and is held in
+            `manual` mode, over the replacement cap in `auto`), or
+            `no_supply` (the exit failed with no other unique exit to move
+            to). The device keeps its pin in every state.
+          type: string
+          enum: [assigned, replacing, no_supply]
+        state_reason:
+          description: |
+            Why the exit is `replacing` or `no_supply`: `offline`,
+            `unreachable`, `verdict`, `collision`, `exit_class`, `cap`,
+            `manual` or `no_supply`.
+          type: string
+        replace_mode:
+          type: string
+          enum: [auto, manual]
+        exit_class:
+          description: The device's `exit_class`; absent for any.
+          type: string
+        location_id:
+          description: udid of the location the exit is drawn from, best available resolved to its country.
+          type: string
+        location_group_id:
+          description: udid of the location group the exit is drawn from.
+          type: string
+        poll_seconds:
+          description: How often the device reads its exit while unique IP is on.
+          type: integer
+
+    ClientExitError:
+      type: object
+      required:
+        - message
+      properties:
+        message:
+          type: string
+        upgrade_required:
+          description: The network is not on UR Pro.
+          type: boolean
+        no_unique_supply:
+          description: No unique exit is available where the device asked.
+          type: boolean
+        rate_limited:
+          description: The device set or rotated its exit too often.
+          type: boolean
+
+    FindProviderCarriersArgs:
+      type: object
+      required: []
+      properties:
+        location_id:
+          description: udid of a country, region or city
+          type: string
+        location_group_id:
+          description: udid
+          type: string
+
+    FindProviderCarriersResult:
+      type: object
+      required:
+        - carriers
+      properties:
+        carriers:
+          description: Most providers first.
+          type: array
+          items:
+            $ref: "#/components/schemas/ProviderCarrier"
+
+    ProviderCarrier:
+      description: |
+        A mobile carrier of a location, aggregate only.
+      type: object
+      required:
+        - carrier_id
+        - name
+        - provider_count
+      properties:
+        carrier_id:
+          description: |
+            The value of the `/network/find-providers2` `carrier` filter.
+            Opaque to the client (today `as` and the carrier's autonomous
+            system number).
+          type: string
+        name:
+          description: The carrier's organization, as GeoLite2 ASN names it.
+          type: string
+        provider_count:
+          description: The providers on the carrier's mobile network there, at least 5.
+          type: integer
+          minimum: 5
+
     FindLocationsArgs:
       type: object
       required: []
@@ -17485,6 +18110,24 @@ components:
           oneOf:
             - title: ExitClassResidential
               const: residential
+        carrier:
+          description: |
+            Optional. A mobile carrier's `carrier_id`, as
+            `/network/find-provider-carriers` lists it for the request's
+            location; opaque to the client (today `as` and the carrier's
+            autonomous system number). Keeps only discovered providers whose
+            exit address the platform's egress probe saw, within the last 24
+            hours, on that carrier's mobile network, in every draw of the
+            request: the Speed and Online providers a short bucket borrows
+            included. The carrier must be listed for one of the request's
+            targets (its `location_id` and `location_group_id` specs, or the
+            countries a `best_available` spec draws from), with at least 5
+            such providers there; otherwise no discovered provider matches. A
+            provider named by `client_id` is answered without the filter, so
+            the answer never says whether one provider is on a carrier. Not a
+            UR Pro feature, and it reads no credential. A malformed id is a
+            400. The answer echoes it in `carrier`.
+          type: string
         select:
           description: |
             Selector mode. Absent or null is legacy mode: exactly the answer
@@ -17720,6 +18363,12 @@ components:
             The api answers it over http only; in-process callers never see
             it.
           type: boolean
+        carrier:
+          description: |
+            The request's `carrier`, echoed by a server that applied it. Its
+            absence from the answer to a request with `carrier` marks a server
+            that predates the filter, whose providers are not filtered.
+          type: string
         error:
           description: |
             A refused request, answered with HTTP 200 and no providers, as
@@ -24515,7 +25164,8 @@ components:
               description: |
                 base64 encoded 32-byte SHA-256 of the tag
                 `urnetwork-client-post-quantum-key-hash-v1`, a zero byte,
-                the kind's number (1 for ML-DSA-87) and the public key.
+                the kind's number as one byte (1 for ML-DSA-87) and the public
+                key.
               type: string
 
     GetClientKeyHistoryResult:

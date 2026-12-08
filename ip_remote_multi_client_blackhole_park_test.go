@@ -394,6 +394,9 @@ func testUnansweredConnectVerdictAge(t *testing.T, rebase bool) {
 		channel.settings.BlackholeConnectTimeout = connectTimeout
 		reliabilitySettings := ReliabilitySettingsFrom(channel.settings)
 		reliabilitySettings.BlackholeConnectComparativeTimeout = 0
+		// one connect's evidence: this pins the connect clock past the
+		// window, not the destination bar (TestNoReceiveSynNeedsTwoDestinations)
+		reliabilitySettings.MinBlackholeDestinations = 1
 		channel.reliabilitySettingsFunc = func() *ReliabilitySettings {
 			return reliabilitySettings
 		}

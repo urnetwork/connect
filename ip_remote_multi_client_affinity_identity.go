@@ -44,6 +44,7 @@ func (self *ApiMultiClientGenerator) NewClientArgsForFreshDestinationContext(
 	if !self.identityState.recordFreshAffinityIdentity(&WindowClientIdentity{
 		ClientId: args.ClientId, ByJwt: args.ClientAuth.ByJwt,
 		InstanceId: args.ClientAuth.InstanceId, Destination: destination,
+		Location: self.destinationLocations.get(destination),
 	}) {
 		return nil, errAffinityIdentityReused
 	}

@@ -12,12 +12,15 @@ import (
 // channel links admitted, unresolved offers until terminal completion. Except
 // for the source's atomic materialization bit, fields use channel stateLock.
 type connectSynOffer struct {
-	started  time.Time
-	epoch    uint64
-	previous *connectSynOffer
-	next     *connectSynOffer
-	linked   bool
-	finished bool
+	started time.Time
+	epoch   uint64
+	// The connect's destination (connectSynDestinationKey), counted among the
+	// attempt's distinct destinations once the offer is evidence. 0 for none.
+	destination uint64
+	previous    *connectSynOffer
+	next        *connectSynOffer
+	linked      bool
+	finished    bool
 	// Source range disposition precedes its chunk's terminal callback. A
 	// successful SYN prefix must survive a different chunk's local expiry.
 	materialized  atomic.Bool
@@ -65,8 +68,56 @@ func packetGroupTransferUnwritten(err error) bool {
 
 // Created in the existing send-accounting lock, only for SYN-bearing input.
 // An offer captures the receive epoch, not an admitted operation's clock.
-func (self *multiClientChannel) newConnectSynOfferWithLock() *connectSynOffer {
-	return &connectSynOffer{epoch: self.connectSynEpoch}
+func (self *multiClientChannel) newConnectSynOfferWithLock(destination uint64) *connectSynOffer {
+	return &connectSynOffer{epoch: self.connectSynEpoch, destination: destination}
+}
+
+// One scalar for a connect's destination address and port, 0 for none: the
+// no-receive-syn verdict counts the distinct destinations of a connect
+// attempt (connectSynDestinationCount) without keeping an address. A
+// collision only counts two destinations as one, which holds a verdict, never
+// fires one. FNV-1a over the address bytes and the port, with no allocation.
+func connectSynDestinationKey(path *IpPath) uint64 {
+	if path == nil || len(path.DestinationIp) == 0 {
+		return 0
+	}
+	key := uint64(14695981039346656037)
+	destinationIp := path.DestinationIp
+	if ip4 := destinationIp.To4(); ip4 != nil {
+		destinationIp = ip4
+	}
+	for _, b := range destinationIp {
+		key ^= uint64(b)
+		key *= 1099511628211
+	}
+	key ^= uint64(uint16(path.DestinationPort))
+	key *= 1099511628211
+	return max(key, 1)
+}
+
+// Counts the offer's destination among the distinct destinations of the
+// current connect attempt, up to the most any bar or counter reads. Must be
+// called with stateLock, when the offer becomes evidence.
+func (self *multiClientChannel) noteConnectSynDestinationWithLock(offer *connectSynOffer) {
+	if offer.destination == 0 {
+		return
+	}
+	count := self.connectSynDestinationCount
+	for _, destination := range self.connectSynDestinations[:count] {
+		if destination == offer.destination {
+			return
+		}
+	}
+	if count < len(self.connectSynDestinations) {
+		self.connectSynDestinations[count] = offer.destination
+		self.connectSynDestinationCount = count + 1
+	}
+}
+
+// Ends the connect attempt's destination count. Must be called with stateLock.
+func (self *multiClientChannel) clearConnectSynDestinationsWithLock() {
+	self.connectSynDestinations = [len(self.connectSynDestinations)]uint64{}
+	self.connectSynDestinationCount = 0
 }
 
 // A successful return admits unresolved evidence. A callback can already have
@@ -109,6 +160,7 @@ func (self *multiClientChannel) observeConnectSynAdmission(offer *connectSynOffe
 	self.connectSynPending = offer
 	offer.linked = true
 	self.recordConnectSynTimeWithLock(offer.started)
+	self.noteConnectSynDestinationWithLock(offer)
 }
 
 // Definite local refusal/expiry removes only this offer. Success, materialized
@@ -144,6 +196,7 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 		offer.previous, offer.next, offer.linked = nil, nil, false
 	}
 	if retain && !offer.orderedAnswer.Load() {
+		self.noteConnectSynDestinationWithLock(offer)
 		if offer.orderedReturnEligible {
 			for index, completed := range self.connectSynCompleted {
 				if completed == nil || completed.orderedAnswer.Load() {
@@ -192,6 +245,7 @@ func (self *multiClientChannel) clearConnectSynWithLock() {
 	self.connectSynConfirmedTime = time.Time{}
 	clear(self.connectSynCompleted[:])
 	self.packetStats.firstUnansweredSendSynTime = time.Time{}
+	self.clearConnectSynDestinationsWithLock()
 }
 
 // Applies any exact answers published by flow or send-sequence owners before
@@ -225,6 +279,10 @@ func (self *multiClientChannel) recomputeConnectSynWithLock() {
 		}
 	}
 	self.packetStats.firstUnansweredSendSynTime = first
+	if first.IsZero() {
+		// no unanswered evidence is left: the attempt is over
+		self.clearConnectSynDestinationsWithLock()
+	}
 }
 
 // A loan of the already-owned SYN token to its exact flow selection. The

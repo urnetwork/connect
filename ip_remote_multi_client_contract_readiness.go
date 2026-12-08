@@ -78,6 +78,46 @@ func (self *multiClientWindow) recordLocalContractFailure(args *multiClientChann
 	self.recordEvaluationFailure(windowFailurePlatform, nil)
 }
 
+// MultiClientGeneratorCarrierWitness is an optional generator capability:
+// whether a client the generator built may have reached a provider. The API
+// generator answers from the client's platform transports
+// (ApiMultiClientGenerator.ClientMayHaveConnected). A generator without it is
+// taken to have reached one.
+type MultiClientGeneratorCarrierWitness interface {
+	ClientMayHaveConnected(client *Client) bool
+}
+
+// Whether a candidate provably sent its provider nothing: its generator
+// reports that no platform transport of its client ever registered, and the
+// client has no route now. Its frames, contract heads included, waited for a
+// carrier that never came, as a phone's do while every carrier its budget
+// holds is taken, so an unanswered evaluation is local, not evidence of a
+// silent provider. A bare channel, a generator without the capability and a
+// client the generator no longer tracks may each have reached it. Takes the
+// generator's and the route manager's locks; call with no window lock held.
+func (self *multiClientWindow) candidateCarrierNeverRegistered(client *multiClientChannel) bool {
+	if client == nil || client.client == nil {
+		return false
+	}
+	witness, ok := self.generator.(MultiClientGeneratorCarrierWitness)
+	if !ok || witness.ClientMayHaveConnected(client.client) {
+		return false
+	}
+	return !client.client.RouteManager().HasActiveTransport()
+}
+
+// A caller has already established that the candidate's carrier never
+// registered (candidateCarrierNeverRegistered). Its provider is not cooled off
+// or counted, and the platform is not counted either: the platform answered
+// the candidate's setup and contract, and a platform-unreachable diagnosis
+// would offer every app's "Can't reach URnetwork" prompt for a local wait.
+func (self *multiClientWindow) recordLocalCarrierFailure(args *multiClientChannelArgs) {
+	if ok, suppressed := self.pingFailThrottle.Allow(time.Now()); ok {
+		self.log.Infof("[multi]evaluation carrier never registered [%s]%s\n",
+			args.ClientId, suppressedSuffix(suppressed))
+	}
+}
+
 // True during a local acquisition wait or after its failure, before any attempted
 // provider write. A probe can stop before the later ping timer classifies a wait.
 // This declines measurement; it never pronounces a provider good. The immutable

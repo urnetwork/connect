@@ -18,8 +18,11 @@ package connect
 // when the loss says nothing against the provider. It is classified before the
 // removal and held only after it (rememberRecentExit), so a round never finds
 // a fresh entry's exit still in the window.
-//   - Transport loss (errTransportDownTimeout): the exit's own route set stayed
-//     empty for the whole migration grace. A local fact, remembered always.
+//   - Transport loss (lostToOurOutage): the exit's own route set stayed empty
+//     for the whole migration grace (errTransportDownTimeout), or the exit
+//     ended while its route set was empty, which a send into the outage does
+//     once the send-ack lifetime closes its sequence, well before the grace.
+//     A local fact, remembered always.
 //   - A blackhole verdict collected in the dark, judged at the removal: the
 //     tunnel-wide uplink gate is holding (an open uplink-stale epoch inside its
 //     hold cap, or the scheduler-pause recovery hold), and nothing has arrived
@@ -311,11 +314,12 @@ func (self *multiClientWindow) recentExitGenerator() (MultiClientGeneratorWithCl
 	return clientIdGenerator, capable
 }
 
-// Classifies one removal for the memory: transport loss always, a blackhole
-// verdict only when it was collected in the dark, anything else never. See the
-// file header for why.
-func (self *multiClientWindow) recentExitLossReason(err error, stats *clientWindowStats, now time.Time) (reason string, ok bool) {
-	if errors.Is(err, errTransportDownTimeout) {
+// Classifies one removal for the memory: transport loss always (an outage of
+// ours, lostToOurOutage, whatever ended the channel while its route set was
+// empty), a blackhole verdict only when it was collected in the dark, anything
+// else never. See the file header for why.
+func (self *multiClientWindow) recentExitLossReason(client *multiClientChannel, err error, stats *clientWindowStats, now time.Time) (reason string, ok bool) {
+	if lostToOurOutage(client, err) {
 		return recentExitTransportLoss, true
 	}
 	if blackholeVerdictErr(err) && stats != nil && self.recentExitVerdictInTheDark(blackholeEvidenceSince(stats), now) {
@@ -361,7 +365,7 @@ func (self *multiClientWindow) classifyRecentExit(
 		return recentExit{}, 0, false
 	}
 	now := time.Now()
-	reason, ok := self.recentExitLossReason(err, stats, now)
+	reason, ok := self.recentExitLossReason(client, err, stats, now)
 	if !ok {
 		return recentExit{}, 0, false
 	}
