@@ -334,7 +334,14 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// 32-MiB memory tier (iOS, hosted proxies) until the owner decides.
 		LimitedWindowSizeFraction: 1.0,
 		LimitedWindowSizeMax:      0,
-		SendRetryTimeout:          2000 * time.Millisecond,
+		// no carrier bound until the owner counts its carriers
+		// (ip_remote_multi_client_carrier.go); two carriers stay free for
+		// candidates, and speed's small minimum, the cheapest way to
+		// Connected, comes before quality's, both before the limited window
+		WindowCarrierCapacity:         0,
+		WindowCarrierCandidateReserve: 2,
+		WindowCarrierPriority:         []WindowType{WindowTypeSpeed, WindowTypeQuality},
+		SendRetryTimeout:              2000 * time.Millisecond,
 		// Fallback rescan for time-expiring filters; a newly published offer
 		// wakes the empty-window send immediately.
 		FormationPollTimeout:          200 * time.Millisecond,
@@ -769,6 +776,24 @@ type MultiClientSettings struct {
 	// whose memory gate fails holds one limited client). Non-positive: no cap
 	// beyond the fraction's. Default 0.
 	LimitedWindowSizeMax int
+	// How many platform carriers the windows may hold together, members and
+	// candidates (ip_remote_multi_client_carrier.go): what the owner's carrier
+	// budget leaves the windows beside its other carriers, such as its
+	// provider's. RemoteUserNatMultiClient.SetWindowCarrierCapacity changes it
+	// at runtime. Non-positive: the windows are not bounded by carriers.
+	// Default 0.
+	WindowCarrierCapacity int
+	// Under a WindowCarrierCapacity, the carriers no window's members may
+	// hold, so a candidate can always be evaluated. Default 2: a replacement
+	// for each of speed's two exits, and a window replacing one exit evaluates
+	// beside the exit it replaces. Non-positive keeps none.
+	WindowCarrierCandidateReserve int
+	// Under a WindowCarrierCapacity, the order in which the windows take their
+	// minimums and then grow, and in which a window below its minimum takes a
+	// free carrier ahead of the ones after it. A window not listed (the
+	// limited window) holds only what the listed ones leave and gives up its
+	// excess exits when they need them. Default speed then quality.
+	WindowCarrierPriority []WindowType
 	// StrictWindowSizeHardMax makes WindowSizeHardMax an admission ceiling as
 	// well as a resize target. When a flow-carrying warned client cannot yet be
 	// collapsed, a new identity is declined instead of temporarily growing the
@@ -2182,6 +2207,8 @@ type RemoteUserNatMultiClient struct {
 
 	windows map[WindowType]*multiClientWindow
 	monitor MultiClientMonitor
+	// the platform carriers the windows share (ip_remote_multi_client_carrier.go)
+	carrierPolicy *windowCarrierPolicy
 
 	securityPolicyStats *SecurityPolicyStatsCollector
 	securityPolicy      SecurityPolicy
@@ -3316,6 +3343,9 @@ func NewRemoteUserNatMultiClient(
 
 	multiClient.SetReceivePacketCallback(receivePacketCallback)
 
+	// one carrier share for every window, set before their goroutines start
+	multiClient.carrierPolicy = newWindowCarrierPolicy(settings)
+
 	multiClient.windows[WindowTypeQuality] = newMultiClientWindow(
 		cancelCtx,
 		cancel,
@@ -3343,6 +3373,7 @@ func NewRemoteUserNatMultiClient(
 		multiClient.clientAdded,
 		multiClient.migrateClientFlows,
 		multiClient.userSentSince,
+		multiClient.carrierPolicy,
 	)
 	if _, fixed := generator.FixedDestinationSize(); !fixed {
 		multiClient.windows[WindowTypeSpeed] = newMultiClientWindow(
@@ -3372,6 +3403,7 @@ func NewRemoteUserNatMultiClient(
 			multiClient.clientAdded,
 			multiClient.migrateClientFlows,
 			multiClient.userSentSince,
+			multiClient.carrierPolicy,
 		)
 
 		// the limited window (server FP2-PROTOCOL.md §7.4). A fixed
@@ -3406,6 +3438,7 @@ func NewRemoteUserNatMultiClient(
 				multiClient.clientAdded,
 				multiClient.migrateClientFlows,
 				multiClient.userSentSince,
+				multiClient.carrierPolicy,
 			)
 		}
 	}
@@ -13426,6 +13459,12 @@ type multiClientWindow struct {
 	log                   Logger
 	providerEvaluation    providerEvaluationState
 	ackRouteWriteFailures ackRouteWriteFailureOwner
+	// the carriers the parent's windows share (ip_remote_multi_client_carrier.go);
+	// nil is unbounded
+	carrierPolicy *windowCarrierPolicy
+	// candidates a pass could not build because no carrier was granted, which
+	// leave the expansion backoff alone
+	expandCarrierRefusedCount atomic.Uint64
 
 	// Consecutive platform rate limits across ALL expanders in this window.
 	// Shared deliberately: the herd is the problem, so the backoff has to be a
@@ -13810,9 +13849,14 @@ func newMultiClientWindow(
 	// pass; nil in bare fixtures
 	clientMigrateFunc func(client *multiClientChannel, cause string) (rebound int, replacements int, remaining int),
 	userSentSinceFunc func(since time.Time) bool,
+	// the carriers the parent's windows share, set before the window's
+	// goroutines start; nil in bare fixtures, which are not bounded by
+	// carriers
+	carrierPolicy *windowCarrierPolicy,
 ) *multiClientWindow {
 	window := &multiClientWindow{
 		ctx:                          ctx,
+		carrierPolicy:                carrierPolicy,
 		transportDelayStats:          transportDelayStats,
 		clientAddCallback:            clientAddCallback,
 		clientMigrateFunc:            clientMigrateFunc,
@@ -13861,6 +13905,11 @@ func newMultiClientWindow(
 	window.evalEpochCtx, window.evalEpochCancel = context.WithCancel(ctx)
 	// the enumerator's first round can list before the first resize pass
 	window.initRequestSizing()
+	if carrierPolicy != nil {
+		carrierPolicy.addWindow(windowType, func() {
+			window.resizeMonitor.NotifyAll()
+		})
+	}
 
 	go HandleError(window.randomEnumerateClientArgs, cancel)
 	go HandleError(window.resize, cancel)
@@ -15157,6 +15206,10 @@ func (self *multiClientWindow) resize() {
 				stickyExit = stickyExitProfile(self.performanceProfile)
 			}()
 		}
+		// the carriers this window may hold (ip_remote_multi_client_carrier.go):
+		// its sizing is published as it is, and the pass sizes under its share
+		configuredHardMax := windowSize.WindowSizeHardMax
+		windowSize = self.carrierWindowSize(windowSize, fixedWindowType)
 
 		startTime := time.Now()
 
@@ -15552,7 +15605,9 @@ func (self *multiClientWindow) resize() {
 		// (ip_remote_multi_client_exit_stall.go)
 		self.noteIdentityRestore(time.Now(), slices.Concat(clients, warnedClients))
 
-		collapseLowestWeighted := func(targetWindowSize int) {
+		// carrierCollapse is a collapse to the window's carrier share
+		// (ip_remote_multi_client_carrier.go), below its hard max
+		collapseLowestWeighted := func(targetWindowSize int, carrierCollapse bool) {
 
 			n := (len(warnedClients) + len(clients)) - targetWindowSize
 
@@ -15566,7 +15621,15 @@ func (self *multiClientWindow) resize() {
 						})
 
 						for _, client := range cs[len(cs)-m : len(cs)] {
-							if self.settings.StatsWindowGraceperiod <= durations[client] && weights[client] <= 0 {
+							age := durations[client]
+							if carrierCollapse && !client.createTime.IsZero() {
+								// a member that never carried traffic has
+								// no stats age, and would never pass the
+								// grace period: its age is its lifetime, so
+								// the window can give its carrier up
+								age = max(age, time.Since(client.createTime))
+							}
+							if self.settings.StatsWindowGraceperiod <= age && weights[client] <= 0 {
 								// capacity collapse must not destroy live
 								// flows: a zero 30s effective weight cannot
 								// tell an idle-but-open session (an ssh
@@ -15995,6 +16058,7 @@ func (self *multiClientWindow) resize() {
 			}
 			passProfileGeneration := self.currentProfileGeneration()
 			passCandidateCount := self.expandCandidateCount.Load()
+			passCarrierRefusedCount := self.expandCarrierRefusedCount.Load()
 			addedCount = self.expand(
 				windowSize,
 				len(clients),
@@ -16014,11 +16078,15 @@ func (self *multiClientWindow) resize() {
 			}
 			// a pass a profile change ended says nothing of the providers: it
 			// neither starts the expansion backoff nor clears it, and neither
-			// does a pass whose mints were all refused
+			// does a pass whose mints were all refused, nor one that built no
+			// candidate because no carrier was free for it
+			// (ip_remote_multi_client_carrier.go)
+			carrierStarved := self.expandCandidateCount.Load() == passCandidateCount &&
+				self.expandCarrierRefusedCount.Load() != passCarrierRefusedCount
 			if !fixedDestination && self.currentProfileGeneration() == passProfileGeneration {
 				if 0 < addedCount && (refresh.owner == nil || refresh.update.receivedInbound.Load()) {
 					self.noteDiscoveryExpandAdmitted()
-				} else if !self.expandPassOnlyRefusedMints(passCandidateCount) {
+				} else if !carrierStarved && !self.expandPassOnlyRefusedMints(passCandidateCount) {
 					self.noteDiscoveryExpandUnproductive(time.Now(), expandPass.serviceRefresh)
 				}
 			}
@@ -16036,17 +16104,30 @@ func (self *multiClientWindow) resize() {
 		if refresh.owner != nil {
 			self.finishServiceRefresh(refresh.owner)
 		}
-		if 0 < windowSize.WindowSizeHardMax && windowSize.WindowSizeHardMax < len(clients)+len(warnedClients)+addedCount {
+		// the capacity collapse sheds what exceeds the hard max, or the
+		// window's carrier share when that is less, to none when the share is
+		// none: how the limited window gives its exits up to the windows ahead
+		// of it (ip_remote_multi_client_carrier.go)
+		collapseCeiling, collapseBounded := windowSize.WindowSizeHardMax, 0 < windowSize.WindowSizeHardMax
+		carrierCollapse := false
+		if carrierCeiling, carrierBounded := self.carrierMemberCeiling(); carrierBounded {
+			if !collapseBounded || carrierCeiling < collapseCeiling {
+				collapseCeiling, collapseBounded = carrierCeiling, true
+			}
+			// the share, not the configured hard max, bounds the window
+			carrierCollapse = configuredHardMax <= 0 || carrierCeiling < configuredHardMax
+		}
+		if collapseBounded && collapseCeiling < len(clients)+len(warnedClients)+addedCount {
 			self.monitor.addWindowExpandEvent(
 				minSatisfied(self.hardMinimumClientCount(fixedDestination)),
-				windowSize.WindowSizeHardMax,
+				collapseCeiling,
 				self.ipv6Available(),
 				self.udpAvailable(),
 				inactive,
 			)
-			collapseLowestWeighted(max(0, windowSize.WindowSizeHardMax-addedCount))
+			collapseLowestWeighted(max(0, collapseCeiling-addedCount), carrierCollapse)
 			if self.log.V(1).Enabled() {
-				self.log.Infof("[multi]window collapse -%d ->%d\n", (len(clients)+len(warnedClients)+addedCount)-windowSize.WindowSizeHardMax, windowSize.WindowSizeHardMax)
+				self.log.Infof("[multi]window collapse -%d ->%d\n", (len(clients)+len(warnedClients)+addedCount)-collapseCeiling, collapseCeiling)
 			}
 		} else {
 			publishedTargetSize := len(clients) + len(warnedClients) + addedCount
@@ -16730,12 +16811,34 @@ func (self *multiClientWindow) expand(
 		defer self.endDiscoveryAcquisition(evaluationOwner)
 	}
 
+	// A candidate starts only with a carrier (ip_remote_multi_client_carrier.go):
+	// the pass holds one grant for the candidate it builds next and hands it to
+	// that candidate's channel, which releases it when the channel ends. A grant
+	// the pass took but did not hand on is released when the pass returns.
+	var pendingCarrierRelease func()
+	defer func() {
+		if pendingCarrierRelease != nil {
+			pendingCarrierRelease()
+		}
+	}()
+
 requestCandidates:
 	for i := 0; i < requestCount; i += 1 {
 		timeout := requestEndTime.Sub(time.Now())
 		if timeout < 0 {
 			self.log.V(1).Infof("[multi]expand window timeout\n")
 			break
+		}
+		if pendingCarrierRelease == nil {
+			release, granted := self.acquireCandidateCarrier()
+			if !granted {
+				// No carrier is free for this window now. The pass builds no
+				// more, which is not evidence against any provider, and the
+				// window passes again when a carrier frees.
+				self.expandCarrierRefusedCount.Add(1)
+				break requestCandidates
+			}
+			pendingCarrierRelease = release
 		}
 
 		self.beginDiscoveryDemandSlot(evaluationOwner)
@@ -16898,6 +17001,9 @@ requestCandidates:
 			}
 			// the pass tries a provider (see expandPassOnlyRefusedMints)
 			self.expandCandidateCount.Add(1)
+			// the candidate's carrier rides with its channel from here
+			args.carrierRelease = pendingCarrierRelease
+			pendingCarrierRelease = nil
 			client, err := newMultiClientChannel(
 				evaluationCtx,
 				args,
@@ -16931,6 +17037,10 @@ requestCandidates:
 				// every new client adds the multi client as a subscriber; the
 				// subscription ends with the client
 				client.client.AddTransportDelayStatsCallback(self.transportDelayStats)
+			}
+			if err != nil && args.carrierRelease != nil {
+				// no channel holds the candidate's carrier
+				args.carrierRelease()
 			}
 			if err != nil {
 				providerFailure := self.recordChannelCreationFailure(evaluationCtx, args, err)
@@ -18206,6 +18316,10 @@ type multiClientChannelArgs struct {
 	deferredClientArgs bool
 	// The window starts periodic pings once the evaluation owns an admitted slot.
 	deferPeriodicPing bool
+	// Releases the carrier the window was granted for this candidate
+	// (ip_remote_multi_client_carrier.go), once its channel ends; nil for a
+	// candidate built without one. May be called more than once.
+	carrierRelease func()
 
 	Destination MultiHopId
 	DestinationStats
@@ -19047,6 +19161,10 @@ func newMultiClientChannel(
 			// this path and the final contract-close controls retain valid auth.
 			generator.RemoveClientWithArgs(client, &args.MultiClientGeneratorClientArgs)
 			client.Cancel()
+			// its transport is retired: the window may grant its carrier again
+			if args.carrierRelease != nil {
+				args.carrierRelease()
+			}
 			// Fire the contract-close events for this client's still-open
 			// contracts while the stats listener is still attached, or a removed
 			// peer's contracts linger open forever in the contract-details UI.
