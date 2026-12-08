@@ -30,15 +30,20 @@ package connect
 //     takes a free carrier ahead of every window after it.
 //   - A window not listed (the limited window) holds, members and candidates,
 //     only what the listed windows leave: the member carriers minus each listed
-//     window's members or minimum, whichever is more. When a listed window falls
-//     below its minimum the leftover shrinks, and the unlisted window's capacity
-//     collapse gives up its excess exits: idle ones at once, and ones carrying
-//     flows past the collapse deadline, as every capacity collapse does.
+//     window's members or minimum, whichever is more, so a listed window's
+//     minimum stays its own while it is below it. When the capacity drops, or a
+//     listed window grows past its minimum, the leftover shrinks, and the
+//     unlisted window's capacity collapse gives up its excess exits: idle ones
+//     at once (one that never carried traffic too, once its age passes the
+//     grace period), and ones carrying flows past the collapse deadline, as
+//     every capacity collapse does.
 //   - A candidate's client is built only once its window holds a carrier for it
 //     (acquireCandidateCarrier), so its transport never waits for one and its
 //     evaluation clock starts after the carrier is assigned. A pass that gets
 //     no carrier builds nothing and leaves the expansion backoff alone, and the
-//     window passes again when a carrier frees.
+//     window passes again when a carrier frees. No carrier is granted until
+//     every window has published its sizing in its first pass, so none takes
+//     a carrier that another's share needs before that one has sized itself.
 //
 // The policy does not reserve the budget itself: the capacity is the owner's
 // count of what the budget leaves the windows, and the budget still gates
