@@ -16,6 +16,9 @@ package connect
 //     answer carries each provider's location: that location, fresher than a
 //     saved one, is the destination's. A fixed destination without one stays
 //     unknown, as before.
+//
+// Each names only the places the platform knows: not a region or city that
+// repeats the country (provider_location_places.go).
 
 import (
 	"sync"
