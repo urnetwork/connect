@@ -41531,6 +41531,28 @@ components:
             Local pre-checks refuse on a limit only while it is true; absent
             reads false.
           type: boolean
+        grace_kind:
+          description: |
+            A fall to Community inside its grace (§20.7; owner decision 816):
+            `lapse` (a payment lapsed: 90 days, its mail deposits landing within
+            the paid limit) or `chosen` (a chosen downgrade: 30 days). The
+            hosted store is read-only meanwhile, and paying or upgrading
+            restores everything. Absent outside a grace.
+          type: string
+          enum: [lapse, chosen]
+        grace_end_time:
+          description: |
+            When the hosted copies are deleted, from which an Owner's devices
+            count the days left; present only with `grace_kind`.
+          type: string
+          format: date-time
+        stored_byte_count:
+          description: |
+            The network's hosted stored-byte count, the room the storage
+            wizard shows for a hosted destination; never a local store's bytes.
+            Absent when zero.
+          type: integer
+          format: int64
     DnsRecordUpsert:
       type: object
       required: [name, type, values]
@@ -41979,6 +42001,40 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/InternalGateNetworkRefusal"
+        grace:
+          description: |
+            The networks in a downgrade's grace, whatever
+            `enforce_sidecar_limits` says (§20.7; owner decision 816): their
+            hosted stores are read-only. Absent from an older answer, which
+            reads as none.
+          type: array
+          items:
+            $ref: "#/components/schemas/InternalGateNetworkGrace"
+    InternalGateNetworkGrace:
+      description: |
+        A network in its grace. `refusal` is the refusal for anything that adds
+        payload: `storage`, limit 0, the hosted count, upgrade true.
+        `mail_refusal` is a mail deposit's: absent for a lapse while the hosted
+        count is under the paid limit it fell from, that limit's refusal past
+        it, and the same as `refusal` for a chosen downgrade.
+      type: object
+      required: [network_id, end_time, refusal]
+      properties:
+        network_id:
+          type: string
+          format: uuid
+        kind:
+          description: "`lapse` or `chosen`; absent while the market has not given the reason, read as a lapse."
+          type: string
+          enum: [lapse, chosen]
+        end_time:
+          description: When the hosted copies are deleted.
+          type: string
+          format: date-time
+        refusal:
+          $ref: "#/components/schemas/QuotaRefusal"
+        mail_refusal:
+          $ref: "#/components/schemas/QuotaRefusal"
     InternalGateBalance:
       type: object
       required: [balance_id, credit_byte_count, credit, end_time]
