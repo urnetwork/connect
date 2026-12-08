@@ -169,10 +169,10 @@ func TestStickyFixedExitReturnsFromTheBackup(t *testing.T) {
 	}
 }
 
-// Only an offline fixed exit moves to the backup: with nothing lost to
-// transport loss (a verdict, or the window forming) the round discovers as
-// before, and with no backup in the profile an offline fixed exit discovers as
-// before too.
+// Only a lost fixed exit moves to the backup: with nothing lost (the window
+// forming) the round discovers as before, and with no backup in the profile an
+// offline fixed exit discovers as before too. A fixed exit lost to a verdict
+// is ip_remote_multi_client_sticky_backup_verdict_test.go.
 func TestStickyBackupOnlyForAnOfflineFixedExit(t *testing.T) {
 	backupId := NewId()
 	other := RequireMultiHopId(NewId())

@@ -3740,7 +3740,12 @@ func performanceProfilesEqual(a *PerformanceProfile, b *PerformanceProfile) bool
 	if aWindowType == WindowTypeAuto {
 		return true
 	}
-	return a.WindowSize == b.WindowSize && providerSpecsEqual(a.FixedIpBackup, b.FixedIpBackup)
+	if a.WindowSize != b.WindowSize {
+		return false
+	}
+	// the backup applies only to the user's Fixed IP (stickyBackup): another
+	// backup on any other window changes nothing it does
+	return !stickyExitProfile(a) || providerSpecsEqual(a.FixedIpBackup, b.FixedIpBackup)
 }
 
 // Whether two specs name the same target. Both nil is equal.
@@ -13760,6 +13765,10 @@ type multiClientWindow struct {
 	// on to discovery, while it was offline: asked for until it is back
 	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
 	stickyPrimary stickyPrimary
+	// The exit a sticky window lost to a verdict, for the next discovery
+	// round to replace with Fixed IP's backup and never ask for
+	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
+	stickyBackupLoss stickyRedial
 
 	// --- recent exits (see ip_remote_multi_client_recent_exits.go) ---
 
@@ -14444,9 +14453,11 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 		// window's next pass rather than size itself from it
 		self.publishedSizing = windowSizing{}
 		// a lost exit is only wanted back under the profile it was lost in,
-		// and so is a fixed exit the window moved off
+		// and so is a fixed exit the window moved off, and the backup is
+		// only wanted in place of an exit lost under it
 		self.stickyRedial.Forget()
 		self.stickyPrimary.Forget()
+		self.stickyBackupLoss.Forget()
 		forgottenCount := self.recentExits.Forget()
 		if self.resizeMonitor != nil {
 			self.resizeMonitor.NotifyAll()
@@ -15073,10 +15084,13 @@ func (self *windowErrorRemoval) begin() {
 			"flows", window.flowCount(self.client),
 		),
 	)
-	// the user's Fixed IP lost its exit to transport loss, not to a verdict
-	// against the provider: ask for the same provider first (see
-	// stickyRedial)
-	window.rememberStickyRedial(self.client, self.err, self.stickyExit)
+	// the user's Fixed IP lost its exit to an outage of ours, not to a
+	// verdict against the provider: ask for the same provider first (see
+	// stickyRedial). Lost to a verdict, the exit is replaced by Fixed IP's
+	// backup when the profile names one (stickyBackupLoss)
+	if !window.rememberStickyRedial(self.client, self.err, self.stickyExit) {
+		window.rememberStickyBackupLoss(self.client, self.err, self.stickyExit)
+	}
 	// a restart must not restore an exit removed with a verdict, even when
 	// it outruns the identity's asynchronous retirement
 	window.forgetIdentityRestore(self.client, self.err)
@@ -17736,9 +17750,10 @@ func (self *multiClientWindow) pruneVerdictRemovalTimesWithLock(now time.Time, b
 
 func (self *multiClientWindow) shuffle() {
 	// a shuffle asks for new exits, so a lost exit is not dialed again, nor
-	// a fixed exit the window moved off
+	// a fixed exit the window moved off, nor a backup in place of either
 	self.stickyRedial.Forget()
 	self.stickyPrimary.Forget()
+	self.stickyBackupLoss.Forget()
 	self.logRecentExitsForgotten(self.recentExits.Forget(), "shuffle")
 	for _, client := range self.unorderedClients() {
 		client.Cancel()
@@ -18607,6 +18622,10 @@ type multiClientChannel struct {
 	maxEffectiveByteCountPerSecond     ByteCount
 	maxEffectiveByteCountPerSecondTime time.Time
 	firstEventTime                     time.Time
+
+	// Whether endErr came while the channel's route set was empty: whatever
+	// ended it then, an outage of ours (lostToOurOutage).
+	endErrRouteSetEmpty bool
 
 	healthy              bool
 	lastHealthyTime      time.Time
@@ -22939,10 +22958,26 @@ func (self *multiClientChannel) addSourceToEventBucketWithLock(eventBucket *mult
 	}
 }
 
+// Also notes whether the channel's route set was empty when the error that
+// ends it came (endedInOurOutage).
 func (self *multiClientChannel) addError(err error) {
+	// read with no channel lock held: the route manager takes its own
+	routeSetEmpty := !self.hasActiveTransport()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	if self.endErr == nil {
+		self.endErrRouteSetEmpty = routeSetEmpty
+	}
 	self.addErrorWithLock(err)
+}
+
+// Reports whether the channel ended while its route set was empty: nothing it
+// sent could leave the device then, so what ended it says nothing against the
+// provider.
+func (self *multiClientChannel) endedInOurOutage() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.endErr != nil && self.endErrRouteSetEmpty
 }
 
 // Commits the existing error and event accounting under the channel lock.

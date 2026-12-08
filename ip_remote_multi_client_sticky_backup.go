@@ -4,31 +4,47 @@ package connect
 // advanced provider settings): the exit or place a sticky window falls back to
 // while its fixed exit is offline, and the way back once it returns.
 //
-// The fixed exit goes offline when the window loses it to transport loss: the
-// next round asks for it by name first (enumerateStickyRedial). When the
-// platform does not answer it and the profile names a backup
-// (PerformanceProfile.FixedIpBackup), the same round asks for the backup
-// before plain discovery: an exit by name, through lookupClientId, as the
-// fixed exit is asked for; a place or collection through a discovery of that
-// spec (MultiClientGeneratorWithSpecs). The backup is evaluated alone, as a
-// re-dial is, so a faster candidate cannot take its slot.
+// The window loses its fixed exit in one of two ways:
 //
-// From then on the window remembers the fixed exit as its primary while it
-// holds any other exit, the backup or what discovery found when the backup was
-// not there either, and asks for the primary by name every
+//   - To an outage of ours (lostToOurOutage): the next round asks for the
+//     fixed exit by name first (enumerateStickyRedial). When the platform does
+//     not answer it, the exit is offline, and when the profile names a backup
+//     (PerformanceProfile.FixedIpBackup) the same round asks for the backup
+//     before plain discovery.
+//   - To a verdict against the provider (blackhole, send stall, a send the
+//     provider never acknowledged within the send-ack lifetime, sustained
+//     unhealthy): the provider stopped carrying the window's traffic, which is
+//     what an exit that went offline looks like from here (the setting's own
+//     words in the apps: "Used only if the fixed exit goes offline"). The next
+//     round asks for the backup before plain discovery, and never for the
+//     lost exit (stickyBackupLoss, enumerateStickyBackupLoss).
+//
+// The backup is an exit asked for by name, through lookupClientId, as the
+// fixed exit is asked for, or a place or collection found through a discovery
+// of that spec (MultiClientGeneratorWithSpecs). It is evaluated alone, as a
+// re-dial is, so a faster candidate cannot take its slot. A backup the platform
+// does not answer, or one that is the lost exit itself, falls back to
+// discovery in the same round. A user's removal of the fixed exit is neither
+// loss: it is a cancellation, and discovery replaces the exit as before.
+//
+// After an outage of ours the window remembers the fixed exit as its primary
+// while it holds any other exit, the backup or what discovery found when the
+// backup was not there either, and asks for the primary by name every
 // MultiClientSettings.StickyPrimaryRecheckInterval. Once the platform answers
 // it, the window retires the exit it holds and the next round dials the
 // primary again, as a re-dial. A lost exit of a window on its backup is asked
 // for by name as before; the primary goes first.
 //
-// Only an offline fixed exit is waited for: a verdict against it (blackhole,
-// send stall, sustained unhealthy) is evidence against the provider, and is
-// replaced by discovery as before. A profile change or a shuffle forgets the
-// primary, and stops the wait for it.
+// After a verdict the window keeps the backup: the verdict is evidence against
+// the provider, and returning to a provider the platform still answers but
+// that carries nothing would trade the backup for the same verdict again at
+// every recheck. A profile change or a shuffle forgets the primary, and stops
+// the wait for it, and forgets a pending verdict loss too.
 //
 // Threading: the primary has its own small lock and never takes the window
 // lock; the watch runs on its own goroutine for the window's lifetime at most,
-// one at a time, and makes its by-name requests with no lock held.
+// one at a time, and makes its by-name requests with no lock held. The verdict
+// loss is a stickyRedial, with its own lock.
 
 import (
 	"slices"
@@ -201,11 +217,79 @@ func (self *multiClientWindow) enumerateStickyBackup(
 	}
 	self.stickyPrimary.Remember(lost, lostStats)
 	self.watchStickyPrimary()
+	return self.lookupStickyBackup(spec, lost, "primary", excludeDestinations, rankMode)
+}
 
+// Records an exit the resize pass removes from a sticky window whose profile
+// names a backup, when the removal is a verdict against the provider rather
+// than an outage of ours or a cancellation: the next round asks for the backup
+// in its place (enumerateStickyBackupLoss). Reports whether it was remembered.
+func (self *multiClientWindow) rememberStickyBackupLoss(client *multiClientChannel, err error, stickyExit bool) bool {
+	if !stickyExit || client.args == nil ||
+		windowRemovalCauseOf(err) != windowRemovalVerdict || lostToOurOutage(client, err) ||
+		self.stickyBackup() == nil {
+		return false
+	}
+	self.stickyBackupLoss.Remember(client.args.Destination, client.args.DestinationStats)
+	loggerOrDefault(self.log).Infof("%s\n", relEvent(
+		"sticky_backup",
+		"exit", client.ClientId(),
+		"lost", client.args.Destination.Tail(),
+		"action", "remember",
+	))
+	return true
+}
+
+// Runs ahead of a discovery round with no lost exit to re-dial: when the
+// window holds an exit lost to a verdict (stickyBackupLoss), the round asks for
+// a fixed exit the window moved off first, as a re-dial does, then for the
+// profile's backup, never for the lost exit, and the window does not wait for
+// the lost exit to return. ok reports a round of that one destination. A
+// platform that cannot be reached for the moved-off exit keeps the loss for
+// the enumerator's retry; a backup the platform does not answer falls back to
+// discovery in the same round.
+func (self *multiClientWindow) enumerateStickyBackupLoss(
+	excludeDestinations []MultiHopId,
+	rankMode string,
+) (backup enumeratedDestination, ok bool, err error) {
+	lost, lostStats, pending := self.stickyBackupLoss.Take()
+	if !pending || !self.stickyExit() {
+		return
+	}
+	if _, fixed := self.generator.FixedDestinationSize(); fixed {
+		// a fixed destination set already names its providers
+		return
+	}
+	primary, primaryOk, err := self.enumerateStickyPrimary(lost, excludeDestinations, rankMode)
+	if err != nil {
+		self.stickyBackupLoss.Remember(lost, lostStats)
+		return enumeratedDestination{}, false, err
+	}
+	if primaryOk {
+		return primary, true, nil
+	}
+	spec := self.stickyBackup()
+	if spec == nil {
+		return
+	}
+	backup, ok = self.lookupStickyBackup(spec, lost, "lost", excludeDestinations, rankMode)
+	return backup, ok, nil
+}
+
+// Asks for the backup spec names in place of the lost exit: an exit by name,
+// or one exit of a place or collection, never the lost exit itself. ok reports
+// a round of that one destination. lostKey names the lost exit in the log.
+func (self *multiClientWindow) lookupStickyBackup(
+	spec *ProviderSpec,
+	lost MultiHopId,
+	lostKey string,
+	excludeDestinations []MultiHopId,
+	rankMode string,
+) (backup enumeratedDestination, ok bool) {
 	logBackup := func(action string) {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"sticky_backup",
-			"primary", lost.Tail(),
+			lostKey, lost.Tail(),
 			"action", action,
 		))
 	}
