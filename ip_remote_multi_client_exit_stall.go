@@ -250,7 +250,17 @@ func (self *multiClientWindow) noteIdentityRestore(now time.Time, clients []*mul
 // retirement, which a kill can outrun. A cancellation or a transport loss says
 // nothing against the exit and changes nothing. Called with no lock held.
 func (self *multiClientWindow) forgetIdentityRestore(client *multiClientChannel, err error) {
-	if client == nil || client.args == nil || windowRemovalCauseOf(err) != windowRemovalVerdict {
+	if windowRemovalCauseOf(err) != windowRemovalVerdict {
+		return
+	}
+	self.forgetRemovedIdentityRestore(client)
+}
+
+// Leaves a client's identity out of the restore snapshot at once: the window
+// removes it with a verdict, or the user removed its provider
+// (RemoteUserNatMultiClient.RemoveProvider). Called with no lock held.
+func (self *multiClientWindow) forgetRemovedIdentityRestore(client *multiClientChannel) {
+	if client == nil || client.args == nil {
 		return
 	}
 	restore, ok := self.generator.(multiClientGeneratorIdentityRestore)
