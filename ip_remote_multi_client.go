@@ -555,6 +555,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		UdpCollapsePrevention:   false,
 		UdpTransferNoAck:        true,
 		EnableIcmp:              false,
+		NeverRouteLocally:       false,
 		DegradedMode:            &atomic.Bool{},
 		DegradedLivenessScale:   3.0,
 		RemovalReceiveQueueSize: 256,
@@ -1375,6 +1376,18 @@ type MultiClientSettings struct {
 	// (provide mode Network) forces direct mode on; otherwise the
 	// profile's own `AllowDirect` applies.
 	OverrideAllowDirect *bool
+
+	// NeverRouteLocally, when true, gives this client no local route. A client
+	// that a server runs for a user elsewhere (a hosted device) sets it: its
+	// local route would leave from the server's own address and network, not
+	// from the user's device. Whatever a rule would route locally goes to a
+	// provider when the security policy allows it and stays blocked when the
+	// policy drops it: the local security bypass, a local route override and
+	// an allow override never move a safety drop onto the local route
+	// (blockActionApply), and SMTP's port 25, which is otherwise always routed
+	// locally (sendSmtpLocal), is blocked and refused with a reset. False keeps
+	// the local route of a client on the user's own device.
+	NeverRouteLocally bool
 
 	// used when reconnect scale is not set in a custom performance profile
 	DefaultReconnectScale float64
@@ -7293,34 +7306,47 @@ func (self *RemoteUserNatMultiClient) smtpBlockActionParts(
 // sendSmtpLocal routes TCP/25 directly regardless of localSecurityBypass. The
 // forced Drop+local combination is deliberate: block and blocker overrides
 // still work, but a route override cannot move port 25 onto a provider.
+//
+// A client with no local route (MultiClientSettings.NeverRouteLocally) has no
+// route for port 25 at all: every packet is blocked, whatever the overrides
+// say, and refused at once with a reset, as plaintext SMTP is.
 func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
 	ipPath *IpPath,
 	packet []byte,
 ) bool {
+	neverLocal := self.settings.NeverRouteLocally
 	decision, match, blockerBlock := self.smtpBlockActionParts(ipPath)
 	block, local := blockActionApply(
 		SecurityPolicyResultDrop,
 		true,
+		neverLocal,
 		blockerBlock,
 		match,
 	)
 	byteCount := ByteCount(len(packet))
 	if decision != nil && self.blockActionCollector.hasCallbacks() {
 		reason := BlockActionReasonSecuritySmtp
-		if match != nil && (match.blockOverride != nil || match.routeOverride != nil) {
+		reportMatch := match
+		if neverLocal {
+			// the smtp rule decided, not an override (see rejectSmtpPacket)
+			reportMatch = nil
+		} else if match != nil && (match.blockOverride != nil || match.routeOverride != nil) {
 			reason = BlockActionReasonOverride
 		} else if blockerBlock {
 			reason = BlockActionReasonBlocker
 		}
-		self.blockActionCollector.add(decision, block, local, match, reason, byteCount)
+		self.blockActionCollector.add(decision, block, local, reportMatch, reason, byteCount)
 		self.eventEpochChange()
 	}
 	if block {
 		self.packetStatsCounters.blockEgressPacketCount.Add(1)
 		self.packetStatsCounters.blockEgressByteCount.Add(int64(byteCount))
 		self.eventEpochChange()
+		if neverLocal {
+			deliverTcpPolicyReset(self.deliverReceivePacket, source, provideMode, ipPath, packet)
+		}
 		return false
 	}
 	if !local || self.localUserNat == nil {
@@ -7372,7 +7398,10 @@ func (self *RemoteUserNatMultiClient) rejectSmtpPacket(
 //     the bypass promises, or blocked and rejected at once with it off.
 //
 // An incident is never hinted and is never routed locally. Nothing changes on
-// providers; the reject goes only to the local app.
+// providers; the reject goes only to the local app. A client with no local
+// route (MultiClientSettings.NeverRouteLocally) blocks what the bypass or an
+// override would route locally (blockActionApply rule 5), so its hinted
+// destinations are blocked and rejected at once.
 func (self *RemoteUserNatMultiClient) securityRoute(
 	r SecurityPolicyResult,
 	decision securityDecision,
@@ -7390,13 +7419,14 @@ func (self *RemoteUserNatMultiClient) securityRoute(
 		reason = SecurityPolicyReasonDropEncrypted
 		hinted = true
 	}
-	block, local = blockActionApply(r, localSecurityBypass, blockerBlock, match)
+	neverLocal := self.settings.NeverRouteLocally
+	block, local = blockActionApply(r, localSecurityBypass, neverLocal, blockerBlock, match)
 	switch {
 	case !hinted && decision.decidedNow &&
 		r == SecurityPolicyResultDrop &&
 		decision.reason == SecurityPolicyReasonDropEncrypted:
 		self.policyLocalHints.add(ipPath)
-		allowBlock, allowLocal := blockActionApply(SecurityPolicyResultAllow, localSecurityBypass, blockerBlock, match)
+		allowBlock, allowLocal := blockActionApply(SecurityPolicyResultAllow, localSecurityBypass, neverLocal, blockerBlock, match)
 		if !allowBlock && !allowLocal {
 			// the flow's earlier packets went to a provider
 			block = true
