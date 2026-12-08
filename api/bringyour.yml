@@ -12588,12 +12588,17 @@ paths:
         retried upload is stored once). While the server's crash report
         storage is off, the reports are accepted and dropped.
 
-        A report the server refuses (no `report_id`, an unknown `platform`,
-        `source` or `kind`, or a report larger than 256 KiB) refuses the whole
-        call with a 400, and the refusal is final: the client forgets the
-        report and does not send it again. Budgeted per caller address (30
-        calls an hour): over budget the response is 429 with a Retry-After
-        header, and the client tries the report again at its next start.
+        The apps call it with their client token (a client JWT, from `POST
+        /network/auth-client`); any credential is accepted.
+
+        A report the server refuses (a `report_id` that is not 32 lower case
+        hex digits, an unknown `platform`, `source` or `kind`, or a report
+        larger than 256 KiB as stored) refuses the whole call with a 400, and
+        the refusal is final: the client forgets the report and does not send
+        it again. Budgeted per caller address (30 calls an hour): over budget
+        the response is 429 with a Retry-After header. On a 429, a 503 or no
+        answer the client tries the report three times, 15 s apart, and then
+        again at its next start, without asking the user again.
       operationId: clientCrashReportsSend
       security:
         - BearerAuth: []
@@ -12666,7 +12671,9 @@ paths:
               schema:
                 type: string
         "503":
-          description: Crash report storage is unavailable; the client tries again at its next start.
+          description: |
+            Crash report storage is unavailable. Not final: the client tries
+            the report again.
 
   /onboarding/click:
     post:
@@ -19902,8 +19909,6 @@ components:
         - platform
         - source
         - kind
-        - call_stack_per_thread
-        - call_stacks
       properties:
         report_id:
           type: string
@@ -19941,7 +19946,7 @@ components:
           description: the mach exception type
         exception_code:
           type: string
-          description: the mach exception code in hex, only when it fits 32 bits
+          description: the mach exception code, `0x` and at most 8 lower case hex digits (a wider one can hold an address and is left out)
         signal:
           type: integer
         exception_name:
@@ -19960,7 +19965,9 @@ components:
           description: true for a crash (one stack per thread), false for a hang (the main thread's samples as a tree)
         call_stacks:
           type: array
-          maxItems: 64
+          description: |
+            At most 64 call stacks, 4096 frames in all and frames 512 deep are
+            stored; the rest are cut and the report marked `truncated`.
           items:
             $ref: "#/components/schemas/CrashReportCallStack"
         truncated:
@@ -19991,10 +19998,10 @@ components:
           description: the binary's name, never a path
         binary_uuid:
           type: string
-          description: the binary's uuid, which with the offset symbolicates the frame
+          description: the binary's uuid, stored upper case with dashes; with the offset it symbolicates the frame
         offset:
           type: integer
-          format: int64
+          minimum: 0
           description: the frame's offset into its binary's text segment
         sample_count:
           type: integer
