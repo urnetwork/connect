@@ -1162,7 +1162,12 @@ document is authoritative, and its §2.6 file list is current.
 2. **Public and provider-local checks.** The classifier handles special-use
    addresses and IPv4-mapped IPv6. Provider policy also excludes interface,
    on-link, delegated-prefix, observed public and service-anycast destinations.
-   Direct provider NAT dials recheck current policy at socket creation. The
+   Since rules generation 6 the provider-local guard covers the provider's own
+   addresses and links, not their neighbors: an IPv4 interface subnet only
+   when it is `/28` or narrower, the `/56` around each IPv6 address with an
+   interface prefix kept only down to `/48`, and each refusal a drop rather
+   than an abuse incident. Every checkpoint reads the same snapshot. Direct
+   provider NAT dials recheck current policy at socket creation. The
    simulator terminates its speed-test range in memory.
    [Address classes](../ip_security_public.go) · [Socket guard](../ip_security_dial.go) · [Feed and policy tests](../security/provider_exclusions_test.go)
 3. CFAA endpoint reputation: a generated, sorted, disjoint blocklist plus a
@@ -1471,7 +1476,7 @@ is described.
 | L20 | Manual extenders without a key have an unauthenticated outer TLS; VLESS links may set `allowInsecure` (the inner platform TLS stays pinned in both cases) | By design | §5.4 |
 | L21 | Contract byte limits use an unchecked `uint64→int64` conversion and a float32 product | Open — review requested | §5.3 |
 | L22 | WebRTC DTLS fingerprints arrive in platform-relayed signals; no binding to client identity keys | By design (operator trust) | §5.4 |
-| L23 | The provider denies the five reported IPv4 special-use blocks, their mapped spellings and service-anycast exceptions. An offline regression compares feed subtraction with effective provider dial policy, including analogous IPv6 classes. | URN-01-001 and URN-01-002 corrected | §5.5, `docs/IP_SECURITY.md` |
+| L23 | The provider denies the five reported IPv4 special-use blocks, their mapped spellings and service-anycast exceptions. An offline regression compares feed subtraction with effective provider dial policy, including analogous IPv6 classes. Rules generation 6 limits the provider-local guard to the provider's own addresses and links: an IPv4 interface subnet only at `/28` or narrower, an IPv6 interface prefix only down to `/48` around the `/56`, refusals as drops. A public IPv4 LAN wider than `/28` is a documented limit. | URN-01-001 and URN-01-002 corrected; generation 6 narrowing recorded | §5.5, `docs/IP_SECURITY.md` §2.2.2 |
 
 ## 10. Reproducing the evidence
 

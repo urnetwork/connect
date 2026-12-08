@@ -86,7 +86,7 @@ For each egress packet, in order:
 2. **Public-unicast** — destination not globally reachable (§2.2.1) →
    **Incident** (`not-public`), except TCP to the synthetic speed server.
 3. **Provider-local** — provider role only (§2.2.2): destination is the provider
-   host, on one of its links or a service anycast address → **Incident**
+   host, on one of its links or a service anycast address → **Drop**
    (`provider-local`); no read of the host's addresses has succeeded yet →
    **Drop** (`provider-local-unknown`).
 4. **CFAA layer** — `cfaa.inspect(destIp, destPort, proto, version)`:
@@ -139,12 +139,17 @@ Two decisions depart from the column:
 
 - **The IPv4 documentation blocks stay public** (`192.0.2.0/24`,
   `198.51.100.0/24`, `203.0.113.0/24`). No network routes them, so a public
-  relationship reaches nothing through them except a network numbered from them,
-  and on a provider such a network is one of its links, which the provider-local
-  guard refuses. Android's escape-mode tun numbers itself from `192.0.2.0/24`,
-  and the tests use these blocks as their public destinations, as CODESTYLE.md
-  requires; blocking them would move hundreds of tests to real addresses. The
-  IPv6 documentation blocks are not public (`2001:db8::/32` never was).
+  relationship reaches nothing through them except a network numbered from them.
+  On a provider the guard refuses its own addresses there and its link when the
+  link is `/28` or narrower, as for any public address (§2.2.2); a wider link
+  numbered from them is reachable like a wider public IPv4 LAN, a documented
+  limit. Android's escape-mode tun numbers itself `192.0.2.1/32` from
+  `192.0.2.0/24`, and the tests use these blocks as their public destinations,
+  as CODESTYLE.md requires; blocking them would move hundreds of tests to real
+  addresses. The IPv6 documentation blocks are not public (`2001:db8::/32`
+  never was), so the tests' public IPv6 addresses come from ORCHIDv2
+  (`2001:20::/28`) and DRIP (`2001:30::/28`), reserved blocks the registry
+  marks globally reachable.
 - **TCP to the benchmarking blocks passes this step** (`isSyntheticSpeedDestination`):
   every NAT serves it in memory at the synthetic speed server
   (`ip_synthetic_speed.go`) and never dials it; with the server disabled the flow
@@ -159,23 +164,61 @@ address in the dialer's control callback. A custom dialer receives a checked num
 destination. An approved Network flow retains its private-network access. The synthetic
 speed TCP service terminates inside the NAT.
 
+Provider rule generation 6 narrows the guard to what is the provider's own, not
+what is next to it: an IPv4 interface subnet only when it is `/28` or narrower,
+an IPv6 interface prefix wider than the `/56` only down to `/48`, and every
+refusal a drop rather than an incident. Every checkpoint reads the same
+process snapshot, so the packet path, the socket-time rechecks above, the
+extender's dials (§2.2.4) and the ICE candidates (§2.2.3) apply the same rule.
 
 In the provider role (`DefaultProviderSecurityPolicy` and the memory-bounded
 provider policy, `ip_security_local.go`), a destination that passes the public
 rule is still refused when it is this host or on one of its links:
 
+| Source of the address | Local |
+|---|---|
+| Public IPv4 address on any interface, up or down | the address (`/32`) |
+| Its interface prefix, when `/28` or narrower | the whole prefix |
+| Its interface prefix, when wider than `/28` | nothing more |
+| Public IPv6 address on any interface, up or down | the `/56` around it, never narrower than its `/64` |
+| Its interface prefix, when `/48` to `/55` | the whole prefix, as reported |
+| Its interface prefix, when wider than `/48` | nothing more than the `/56` |
+| Observed IPv4 address | the address (`/32`) |
+| Observed IPv6 address | the `/56` around it |
+| Service anycast (PCP, TURN, SRP) | the address, before the first read too |
+| IPv4-mapped form of any local IPv4 address | local |
+
 - **Interface addresses.** Every public address on every interface, up or down
-  (physical, tun/utun, tailscale, docker, wireguard and the rest), with the
-  interface prefix it is configured with. A non-public interface address adds
-  nothing: its link is inside a block §2.2.1 already refuses, and leaving it out
-  keeps a bogus wide mask on such an interface from making public space local. A
-  non-canonical mask counts as its leading ones (the widest prefix it could mean);
-  an absent mask as the address alone.
-- **The IPv6 local prefix.** Around every IPv6 address, at least the prefix of
+  (physical, tun/utun, tailscale, docker, wireguard and the rest). A non-public
+  interface address adds nothing: its link is inside a block §2.2.1 already
+  refuses, and leaving it out keeps a bogus wide mask on such an interface from
+  making public space local. A non-canonical mask counts as its leading ones (the
+  widest prefix it could mean); an absent mask as the address alone.
+- **The IPv4 subnet.** The interface prefix of a public IPv4 address is local
+  whole only when it is at least `Ipv4InterfacePrefixMinBits` long
+  (`providerLocalNetworksSettings`, default `/28`, at most 16 addresses): a
+  static block one operator holds, or a point-to-point uplink whose far end is
+  the ISP's router. A host has a public IPv4 address on its own interface with a
+  wider subnet only on a shared segment, a hosting provider's or an ISP's
+  customer segment behind a modem in bridge mode, whose other addresses are other
+  customers' hosts and their gateway, or under an overlay or bogus mask that
+  would make a large part of the internet local. Refusing such a subnet refused
+  unrelated public destinations, so a wider subnet adds only the address. Homes
+  and cloud networks put a private address on the interface, which §2.2.1
+  already covers, and their public address arrives as an observed address.
+- **The IPv6 local prefix.** Around every IPv6 address, the prefix of
   `ProviderLocalSecurityPolicySettings.Ipv6PrefixBits`, even when the interface
-  reports a `/128` (DHCPv6). The default is `/56`, the prefix a household is
-  commonly delegated, so the router's other subnets are local too; values outside
-  1 to 64 mean 64. A wider interface prefix is kept as reported.
+  reports a `/128` (DHCPv6). The default is `/56`, the prefix a household or a
+  cloud network is commonly delegated, so the router's other subnets and the
+  network's other subnets, which reach and often trust each other, are local
+  too; values outside 1 to 64 mean 64. An interface prefix wider than that is
+  kept as reported down to `Ipv6InterfacePrefixMinBits` (default `/48`, a site's
+  allocation); a wider one, an ISP's prefix on a tunnel or a bogus mask, adds
+  only the `/56`. Where a provider is delegated a single `/64` the `/56` also
+  covers neighbors; a dual-stack destination there still works over IPv4.
+- **Down and tunnel interfaces.** No rule of their own: their addresses are this
+  host's, and the two widths bound what their prefixes add, as for any
+  interface.
 - **Observed addresses.** The addresses the platform sees this host connecting
   from: an IPv4 one is local as itself (`/32`), an IPv6 one as the IPv6 local
   prefix around it. Behind a NAT that is the router's public address, which a
@@ -201,15 +244,29 @@ rule is still refused when it is this host or on one of its links:
   provider host, allocate relays on that network's TURN server from inside it,
   or publish services on the provider's links through its registrar. They and
   their IPv4-mapped forms are local wherever the provider is, before the first
-  read too (an incident then, not the drop below). The registries' other
-  anycast, AS112 and AMT relays, are global services and stay public. Since
-  rules generation 4.
+  read too (with the reason `provider-local` then, not `provider-local-unknown`).
+  The registries' other anycast, AS112 and AMT relays, are global services and
+  stay public. Since rules generation 4.
 - **Mapped addresses.** An IPv4-mapped IPv6 destination of a local IPv4 address
   is local.
 
-A refused destination is an **Incident** with the reason `provider-local`. The
-client role has no guard, and `ProvideMode_Network` bypasses it with the rest of
-the public rules.
+A refused destination is a **Drop** with the reason `provider-local`, not an
+incident (since rules generation 6): a consumer cannot know a provider's
+addresses, links or the network in front of it, and an incident reports its
+source for abuse (`Client.ReportAbuse`, sent when `ClientSettings.SendPeerAudits`
+is set). The reason is still counted in the policy's statistics. The client role
+has no guard, and `ProvideMode_Network` bypasses it with the rest of the public
+rules.
+
+**Limits.** The guard covers the provider's own addresses and links, not every
+host that trusts the provider's address. A public IPv4 LAN wider than `/28` (some
+campus and enterprise networks number their LAN from public space) is reachable
+through a provider on it beyond the provider's own address, as is an overlay
+network numbered from a public block wider than the caps. A service anywhere that
+allowlists the provider host's public address is reachable through it; a provider
+host's address should not be trusted by other services. An off-prefix gateway and
+a NAT or container-host address the platform has yet to observe stay outside the
+snapshot.
 
 **The snapshot.** The addresses are one snapshot per process behind an atomic
 pointer, shared by every provider policy: the host and its links are the same
@@ -228,11 +285,12 @@ the IPv6 addresses; it never blocks, reads interfaces or allocates.
 
 **Before the first read.** With no snapshot the guard fails closed: every
 otherwise public destination is a **Drop** with the reason
-`provider-local-unknown`. A drop and not an incident, because the consumer did
-nothing wrong and an incident reports it for abuse once per packet. Because a
-provider policy reads synchronously, a provider is in that state only while the
-platform refuses the read, which the loop retries every interval and after every
-network change. A failed later read keeps the last snapshot.
+`provider-local-unknown`, which reports no one: the consumer did nothing wrong.
+Because a provider policy reads synchronously, a provider is in that state only
+while the platform refuses the read, which the loop retries every interval and
+after every network change. Failing open there would let a consumer reach the
+host's own public addresses and LAN for as long as the read fails. A failed
+later read keeps the last snapshot.
 
 #### 2.2.3 Peer-to-peer candidates
 
@@ -344,7 +402,9 @@ on its first packet and after every block:
   hand-maintained tables (the special-purpose registry tables of §2.2.1
   included); a change made only in detector code must be raised by hand.
   Generation 3 added the registry tables and the provider-local guard,
-  generation 4 the guard's service anycast addresses.
+  generation 4 the guard's service anycast addresses, generation 5 the
+  socket-time recheck, and generation 6 the guard's interface-prefix caps and
+  its refusals as drops.
 - **Feed-generated tables**, the CFAA blocklists (§3.3) and the Meta prefixes
   of the WhatsApp exception (§4.4.1a), are regenerated by every release build
   and identified only by `security_policy_hash`, which digests them. They are
@@ -1074,7 +1134,11 @@ discovery by leaving discovery v4 enabled, which is admitted (§4.4.2).
   address is on no interface. Both are covered only by the observed addresses
   (`SetProviderObservedAddresses`). A default gateway outside every on-link
   prefix (a `/32` address with an on-link route) is not covered, nor is a home's
-  other IPv4 subnets beyond the RFC 1918 and CGNAT blocks.
+  other IPv4 subnets beyond the RFC 1918 and CGNAT blocks. Since rules
+  generation 6 an IPv4 interface subnet wider than `/28` adds only the host's
+  address, so a public IPv4 LAN wider than that (some campus and enterprise
+  networks) and the gateway of a shared hosting segment are not covered, and
+  neither is a route through a tunnel to a public block (§2.2.2 limits).
 - **IPv6 reputation coverage is feed-limited.** Both families now have a reputation
   table, but public feeds carry far fewer IPv6 entries than IPv4 (currently ~200 v6
   ranges vs. ~64k v4), so IPv6 destinations lean more on the port policy in practice.
@@ -1122,32 +1186,43 @@ discovery by leaving discovery v4 enabled, which is admitted (§4.4.2).
   synthetic speed server, zero allocation (`ip_security_public_test.go`); the
   IPv6 hygiene list (`ip_ipv6_hygiene_test.go`). The provider-local guard
   (`ip_security_local_test.go`), every test over an injected address read and
-  clock: what the snapshot covers (interface prefixes, the `/56`, a wider
-  prefix, mapped addresses, nothing from non-public interfaces), mask parsing,
+  clock: what the snapshot covers (interface addresses, the `/56`, a wider
+  prefix, mapped addresses, nothing from non-public interfaces), an IPv4
+  interface subnet only when `/28` or narrower (a shared `/24`, the `/28` against
+  `/27` boundary, a point-to-point `/31`), an IPv6 interface prefix kept only
+  down to `/48` (the `/48` against `/47` boundary), a `/8` or `/0` IPv4 mask and
+  a `/16` or `/0` IPv6 mask adding only the address or its `/56`, mask parsing,
   a read on the interval and after `NetworkChanged` honoring an added and a
   removed address, failing closed before the first read, keeping the last
   snapshot after a failed read, observed addresses, the refresh loop idling
   without guards and the process loop staying out of a provider's synctest
   bubble, zero allocation, every provider construction path installing the
   guard, the client role allowing what the guard refuses, and the
-  `provider-local` reason. The root cause
+  `provider-local` reason on a drop. The root cause
   (`ip_security_provider_local_root_cause_test.go`): on a host with a global
-  IPv6 `/64` and a public IPv4 address, the host, its router, its `/64`, its
-  IPv4 address and a CGNAT address are incidents for every relationship but a
-  same-network one, through each provider entry. The real entry point
-  (`ip_provider_local_test.go`): `RemoteUserNatProvider.ClientReceive` never
-  hands a frame to the provider's own addresses or an observed address to the
-  exit NAT, and still egresses a public destination. Service anycast
+  IPv6 `/64` and a public IPv4 address, the host, its router, its `/64` and its
+  IPv4 address are drops and a CGNAT address an incident for every
+  relationship but a same-network one, through each provider entry. The real
+  entry point (`ip_provider_local_test.go`): `RemoteUserNatProvider.ClientReceive`
+  never hands a frame to the provider's own addresses or an observed address to
+  the exit NAT, and still egresses a public destination; with audits on, its
+  provider-local and anycast drops send no abuse audit while a not-public
+  incident sends one; a neighbor and the gateway on a shared `/24`, the address
+  past a `/28` block and a host outside the `/56` in a `/40` interface prefix
+  reach the exit and are dialed. Service anycast
   (`ip_security_provider_anycast_test.go`): each service's request (PCP MAP,
   TURN Allocate, an SRP update), TCP and an echo to every service anycast
-  address and the mapped forms of the IPv4 ones are provider-local incidents
+  address and the mapped forms of the IPv4 ones are provider-local drops
   through each provider entry and at `ClientReceive`, before the first read
   too, and refused as ICE candidates, while AS112 and AMT anycast and the
   client role are unchanged. The dial control (`ip_security_dial_test.go`):
   every class of address it receives, failing closed before the first read,
-  and as the control of `ConnectSettings` and of a datagram dialer, names that
-  resolve to loopback, a private address, an observed address, the router or
-  PCP anycast refused before any socket connects.
+  the same subnet neighbors admitted as at `ClientReceive`, and as the control
+  of `ConnectSettings` and of a datagram dialer, names that resolve to
+  loopback, a private address, an observed address, the router or PCP anycast
+  refused before any socket connects. The socket-time recheck
+  (`ip_security_nat_dial_test.go`): an adopted NAT's TCP, UDP and ICMP egress
+  refuse the host's own address and reach a neighbor on its `/24`.
   `TestSyntheticSpeedRangeIsNeverDialed`: the NAT never dials the benchmarking
   blocks.
 - **CFAA:** `TestCfaaPortClassification` (full port table), `TestCfaaBlockedIps` (IP

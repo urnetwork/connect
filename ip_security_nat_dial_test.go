@@ -123,7 +123,9 @@ func TestProviderNatRechecksNumericDestinationAtDial(t *testing.T) {
 }
 
 // Adopting a generic NAT for the provider role must protect its ordinary
-// sockets and the platform-specific ICMP egress factory. No fixture opens a socket.
+// sockets and the platform-specific ICMP egress factory: the host's own
+// address reaches none of them. A neighbor on the host's /24 is not the
+// host's, and reaches all three. No fixture opens a socket.
 func TestAdoptedProviderNatGuardsAllEgressFactories(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -154,7 +156,6 @@ func TestAdoptedProviderNatGuardsAllEgressFactories(t *testing.T) {
 			c.CloseAndWait(context.Background())
 			nat.CloseAndWait(context.Background())
 		}()
-		dest := "192.0.2.9"
 		send := func(wire []byte) {
 			if !nat.SendPacket(SourceId(NewId()), protocol.ProvideMode_Public, wire, 0) {
 				MessagePoolReturn(wire)
@@ -162,12 +163,19 @@ func TestAdoptedProviderNatGuardsAllEgressFactories(t *testing.T) {
 			}
 			synctest.Wait()
 		}
-		for _, p := range []IpProtocol{IpProtocolTcp, IpProtocolUdp} {
-			send(providerEgressTestPacket(&IpPath{Version: 4, Protocol: p, SourceIp: net.IPv4(198, 51, 100, 9).To4(), SourcePort: 43000, DestinationIp: net.ParseIP(dest).To4(), DestinationPort: 443}, 64))
+		sendAll := func(dest string, sourcePort int) {
+			for _, p := range []IpProtocol{IpProtocolTcp, IpProtocolUdp} {
+				send(providerEgressTestPacket(&IpPath{Version: 4, Protocol: p, SourceIp: net.IPv4(198, 51, 100, 9).To4(), SourcePort: sourcePort, DestinationIp: net.ParseIP(dest).To4(), DestinationPort: 443}, 64))
+			}
+			send(MessagePoolCopy(testingIcmp4EchoPacket("198.51.100.9", dest, sourcePort, 1, []byte("echo"))))
 		}
-		send(MessagePoolCopy(testingIcmp4EchoPacket("198.51.100.9", dest, 7, 1, []byte("echo"))))
+		sendAll("192.0.2.8", 43000)
 		if calls != 0 {
-			t.Errorf("adopted provider invoked %d destination factories", calls)
+			t.Errorf("adopted provider invoked %d destination factories for its own address", calls)
+		}
+		sendAll("192.0.2.9", 43001)
+		if calls != 3 {
+			t.Errorf("adopted provider invoked %d destination factories for a neighbor, want all 3", calls)
 		}
 	})
 }

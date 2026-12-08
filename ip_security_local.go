@@ -5,20 +5,35 @@ package connect
 // on one of its links, reaches the provider's own services and LAN however
 // public its address looks: the host's global IPv6 address and the rest of
 // its delegated prefix, the router at <prefix>::1, a public IPv4 address bound
-// to an interface and the subnet around it. In the provider role such a
-// destination is not public: its packets are incidents with the reason
-// provider-local. The client role (the device's own egress) has no guard, and
-// a same-network relationship (ProvideMode_Network) bypasses it with the rest
-// of the public rules, so a user's own devices still reach their own LAN.
+// to an interface. In the provider role such a destination is not public: its
+// packets are dropped with the reason provider-local. The client role (the
+// device's own egress) has no guard, and a same-network relationship
+// (ProvideMode_Network) bypasses it with the rest of the public rules, so a
+// user's own devices still reach their own LAN.
 //
+// The guard covers what is the provider's own, not what is merely next to it.
 // What is local:
 //   - every public address on every interface, up or down (physical,
-//     tun/utun, tailscale, docker, wireguard and the rest), with the interface
-//     prefix it is configured with;
-//   - around each IPv6 one, at least the prefix of
-//     ProviderLocalSecurityPolicySettings.Ipv6PrefixBits (default /56, a
-//     household's delegated prefix), even when the interface reports a /128
-//     (DHCPv6);
+//     tun/utun, tailscale, docker, wireguard and the rest);
+//   - the IPv4 subnet of such an address, only when its interface prefix is
+//     at least providerLocalNetworksSettings.Ipv4InterfacePrefixMinBits long
+//     (/28, at most 16 addresses): a static block one operator holds, or a
+//     point-to-point uplink whose far end is the ISP's router. A host has a
+//     public IPv4 address on its own interface with a wider subnet only on a
+//     shared segment (a hosting provider's, or an ISP's customer segment
+//     behind a modem in bridge mode), whose other addresses are other
+//     customers', or under an overlay or bogus mask that would make a large
+//     part of the internet local. Homes and cloud networks put a private
+//     address on the interface and arrive as an observed address below;
+//   - around each IPv6 one, the prefix of
+//     ProviderLocalSecurityPolicySettings.Ipv6PrefixBits (default /56, the
+//     prefix a household or a cloud network is commonly delegated, whose
+//     subnets reach and often trust each other), never narrower than its /64,
+//     even when the interface reports a /128 (DHCPv6). An interface prefix
+//     wider than that is kept as reported, down to
+//     providerLocalNetworksSettings.Ipv6InterfacePrefixMinBits (/48, a site's
+//     allocation); a wider one (an ISP's prefix on a tunnel, a bogus mask)
+//     adds only the width above;
 //   - every address the platform observes this host connecting from
 //     (SetProviderObservedAddresses): an IPv4 one as itself, an IPv6 one as
 //     the IPv6 prefix above. Behind a NAT that is the router's public address,
@@ -26,6 +41,10 @@ package connect
 //     container it is the host's;
 //   - the service anycast addresses (providerLocalAnycastAddrs), which the
 //     network in front of this host answers, snapshot or not.
+//
+// The two widths bound what any interface adds, so a down or tunnel interface
+// needs no rule of its own: its addresses are this host's, and its prefix is
+// local only as far as any interface's is.
 //
 // A non-public interface address (RFC 1918, CGNAT, ULA, link-local, ...)
 // contributes nothing: its link is inside a block the public rule already
@@ -45,8 +64,10 @@ package connect
 //
 // Before the first read succeeds there is no snapshot, and the guard fails
 // closed: every otherwise public destination is a drop with the reason
-// provider-local-unknown. A drop and not an incident, because the consumer
-// did nothing wrong and an incident reports it for abuse once per packet.
+// provider-local-unknown. Every refusal of the guard is a drop and not an
+// incident: neither this host's own addresses nor a failed read of them is
+// the consumer's doing, and an incident reports its source for abuse
+// (Client.ReportAbuse, sent when ClientSettings.SendPeerAudits is set).
 // Because a guard reads synchronously, a provider is in that state only while
 // the platform refuses the read, which the refresh loop retries every
 // interval and after every network change. A failed later read keeps the last
@@ -109,12 +130,14 @@ func isProviderLocalAnycastAddr(addr netip.Addr) bool {
 type ProviderLocalSecurityPolicySettings struct {
 	// Ipv6PrefixBits is the width, in bits, of the local prefix around each
 	// of this host's IPv6 addresses and each observed IPv6 address. An
-	// interface prefix wider than this is kept as the interface reports it.
-	// The default, 56, covers the /56 a household is commonly delegated, so
-	// the router's other subnets are local, not only the provider's own /64.
-	// Values outside 1 to 64 mean 64, the narrowest width that still covers
-	// a whole subnet, so a /128 (DHCPv6) never narrows the guard to the
-	// address itself.
+	// interface prefix wider than this is kept as the interface reports it,
+	// down to the snapshot's Ipv6InterfacePrefixMinBits (/48); a wider one
+	// gives only this width around the address. The default, 56, covers the
+	// /56 a household or a cloud network is commonly delegated, so the
+	// router's other subnets and the network's other subnets are local, not
+	// only the provider's own /64. Values outside 1 to 64 mean 64, the
+	// narrowest width that still covers a whole subnet, so a /128 (DHCPv6)
+	// never narrows the guard to the address itself.
 	Ipv6PrefixBits int
 }
 
@@ -151,13 +174,31 @@ type providerLocalNetworksSettings struct {
 	// has a few transports, each seen from one public address per family.
 	// Non-positive keeps none.
 	MaxObservedAddressCount int
+	// The length, in bits, from which the interface prefix of a public IPv4
+	// interface address is local whole; a shorter prefix adds only the
+	// address. 28, at most 16 addresses: a static block one operator holds,
+	// or a point-to-point uplink whose far end is the ISP's router. A wider
+	// public subnet on an interface is a shared segment, whose other
+	// addresses are other customers', or an overlay or bogus mask.
+	// Non-positive keeps every prefix whole; above 32 keeps only the
+	// addresses.
+	Ipv4InterfacePrefixMinBits int
+	// The length, in bits, from which an IPv6 interface prefix wider than the
+	// guard's width (ProviderLocalSecurityPolicySettings.Ipv6PrefixBits) is
+	// local as reported; a shorter prefix adds only that width around the
+	// address. 48, a site's allocation: a wider prefix on an interface is an
+	// ISP's, on a tunnel, or a bogus mask. Non-positive keeps every prefix as
+	// reported; 64 or more widens no interface past the guard's width.
+	Ipv6InterfacePrefixMinBits int
 }
 
 func defaultProviderLocalNetworksSettings() *providerLocalNetworksSettings {
 	return &providerLocalNetworksSettings{
-		RefreshInterval:         30 * time.Second,
-		NetworkChangeDelay:      1 * time.Second,
-		MaxObservedAddressCount: 16,
+		RefreshInterval:            30 * time.Second,
+		NetworkChangeDelay:         1 * time.Second,
+		MaxObservedAddressCount:    16,
+		Ipv4InterfacePrefixMinBits: 28,
+		Ipv6InterfacePrefixMinBits: 48,
 	}
 }
 
@@ -352,7 +393,7 @@ func (self *providerLocalNetworks) refresh() {
 	defer self.stateLock.Unlock()
 	self.read = true
 	self.interfaceAddresses = interfaceAddresses
-	self.snapshot.Store(newProviderLocalSnapshot(self.interfaceAddresses, self.observedAddresses))
+	self.snapshot.Store(newProviderLocalSnapshot(self.settings, self.interfaceAddresses, self.observedAddresses))
 }
 
 // setObservedAddresses validates and keeps the observed addresses, then
@@ -379,7 +420,7 @@ func (self *providerLocalNetworks) setObservedAddresses(addrs []netip.Addr) {
 	}
 	self.observedAddresses = observedAddresses
 	if self.read {
-		self.snapshot.Store(newProviderLocalSnapshot(self.interfaceAddresses, self.observedAddresses))
+		self.snapshot.Store(newProviderLocalSnapshot(self.settings, self.interfaceAddresses, self.observedAddresses))
 	}
 }
 
@@ -434,8 +475,8 @@ type providerLocalAddress struct {
 
 // providerLocalAddressOf reads an interface address. A mask the platform did
 // not report keeps only the address. A non-canonical mask keeps its leading
-// ones, the widest prefix the mask could describe, so it never makes the
-// link smaller than it is.
+// ones, the widest prefix the mask could describe. How much of the prefix is
+// local is the snapshot's decision (newProviderLocalSnapshot).
 func providerLocalAddressOf(netAddress net.Addr) (providerLocalAddress, bool) {
 	var ip net.IP
 	var mask net.IPMask
@@ -524,10 +565,12 @@ type providerLocalSnapshot struct {
 	// sorted, disjoint and not adjacent
 	ipv4Ranges []providerLocalIpv4Range
 	// the upper 64 bits of each IPv6 anchor whose prefix is /64 or narrower
-	// (every address of a /64 or longer interface prefix, every observed
-	// address), sorted and distinct. The guard widens each to its IPv6 width.
+	// (every address of a /64 or longer interface prefix, or of one wider
+	// than the cap, and every observed address), sorted and distinct. The
+	// guard widens each to its IPv6 width.
 	ipv6Subnets []uint64
-	// the IPv6 interface prefixes wider than /64, masked
+	// the IPv6 interface prefixes wider than /64 and within the cap
+	// (providerLocalNetworksSettings.Ipv6InterfacePrefixMinBits), masked
 	ipv6Prefixes []providerLocalIpv6Prefix
 }
 
@@ -543,8 +586,12 @@ type providerLocalIpv6Prefix struct {
 }
 
 // newProviderLocalSnapshot builds the tables from the public interface
-// addresses and the observed addresses.
-func newProviderLocalSnapshot(interfaceAddresses []providerLocalAddress, observedAddresses []netip.Addr) *providerLocalSnapshot {
+// addresses and the observed addresses. An interface's prefix counts only
+// within the settings' caps: an IPv4 prefix whole when it is narrow enough,
+// otherwise the address alone; an IPv6 prefix wider than /64 as reported when
+// it is narrow enough, otherwise the address's subnet, which the guard widens
+// to its width.
+func newProviderLocalSnapshot(settings *providerLocalNetworksSettings, interfaceAddresses []providerLocalAddress, observedAddresses []netip.Addr) *providerLocalSnapshot {
 	snapshot := &providerLocalSnapshot{}
 	var ipv4Ranges []providerLocalIpv4Range
 	addIpv4 := func(addr netip.Addr, prefixBits int) {
@@ -566,8 +613,14 @@ func newProviderLocalSnapshot(interfaceAddresses []providerLocalAddress, observe
 		}
 		prefixBits := min(max(0, address.bits), address.addr.BitLen())
 		if address.addr.Is4() {
+			if prefixBits < settings.Ipv4InterfacePrefixMinBits {
+				// a shared segment or a bogus mask: the address alone
+				prefixBits = address.addr.BitLen()
+			}
 			addIpv4(address.addr, prefixBits)
-		} else if ipv6SubnetBits <= prefixBits {
+		} else if ipv6SubnetBits <= prefixBits || prefixBits < settings.Ipv6InterfacePrefixMinBits {
+			// a /64 or narrower prefix, or one wider than a site's: the
+			// address's own subnet
 			snapshot.ipv6Subnets = append(snapshot.ipv6Subnets, ipv6Upper(address.addr))
 		} else {
 			snapshot.ipv6Prefixes = append(snapshot.ipv6Prefixes, providerLocalIpv6Prefix{
