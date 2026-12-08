@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -154,8 +155,8 @@ func TestExitsReportTheScorersLatency(t *testing.T) {
 	}
 }
 
-// The observer hears each exit start and then its measurement, the same one
-// the pass returns.
+// The observer hears each exit start, each of its pings done, answered or not,
+// and then its measurement, the same one the pass returns.
 func TestMeasureExitsObservedReportsEachExit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -192,6 +193,11 @@ func TestMeasureExitsObservedReportsEachExit(t *testing.T) {
 			events[measurement.ProviderClientId] = append(events[measurement.ProviderClientId], "measured")
 			observed[measurement.ProviderClientId] = measurement
 		},
+		Sampled: func(providerClientId Id, doneCount int, sampleCount int) {
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			events[providerClientId] = append(events[providerClientId], fmt.Sprintf("%d/%d", doneCount, sampleCount))
+		},
 	}
 	measureSettings := DefaultExitMeasureSettings()
 	measureSettings.SampleCount = 2
@@ -203,7 +209,7 @@ func TestMeasureExitsObservedReportsEachExit(t *testing.T) {
 	stateLock.Lock()
 	defer stateLock.Unlock()
 	for _, measurement := range measurements {
-		if got := events[measurement.ProviderClientId]; !slices.Equal(got, []string{"started", "measured"}) {
+		if got := events[measurement.ProviderClientId]; !slices.Equal(got, []string{"started", "1/2", "2/2", "measured"}) {
 			t.Fatalf("events %v", got)
 		}
 		if observed[measurement.ProviderClientId] != measurement {

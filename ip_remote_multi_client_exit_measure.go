@@ -71,6 +71,9 @@ type ExitMeasureObserver struct {
 	Started func(providerClientId Id)
 	// the exit's measurement completed, as MeasureExits returns it
 	Measured func(measurement *ExitMeasurement)
+	// one more of the exit's pings is done, answered or not: doneCount of
+	// sampleCount
+	Sampled func(providerClientId Id, doneCount int, sampleCount int)
 }
 
 // Measures every exit in the windows once (see the file comment) and returns
@@ -130,7 +133,14 @@ func (self *RemoteUserNatMultiClient) MeasureExitsObserved(
 			if observer.Started != nil {
 				observer.Started(client.providerClientId())
 			}
-			measurements[i] = self.exitMeasurement(client, self.measureExitRoundTrips(ctx, client, settings), settings.SampleCount)
+			var sampled func(doneCount int)
+			if observer.Sampled != nil {
+				providerClientId := client.providerClientId()
+				sampled = func(doneCount int) {
+					observer.Sampled(providerClientId, doneCount, settings.SampleCount)
+				}
+			}
+			measurements[i] = self.exitMeasurement(client, self.measureExitRoundTrips(ctx, client, settings, sampled), settings.SampleCount)
 			if observer.Measured != nil {
 				observer.Measured(measurements[i])
 			}
@@ -150,10 +160,12 @@ func (self *RemoteUserNatMultiClient) MeasureExitsObserved(
 
 // The exit's round trips: sampleCount pings in sequence, each timed to its
 // receipt. A ping that is refused, fails or outlasts SampleTimeout is left out.
+// sampled, when set, hears the count of pings done after each one.
 func (self *RemoteUserNatMultiClient) measureExitRoundTrips(
 	ctx context.Context,
 	client *multiClientChannel,
 	settings *ExitMeasureSettings,
+	sampled func(doneCount int),
 ) []time.Duration {
 	send := client.measureSendForTest
 	if send == nil {
@@ -162,39 +174,57 @@ func (self *RemoteUserNatMultiClient) measureExitRoundTrips(
 		}
 	}
 	roundTrips := []time.Duration{}
-	for range max(0, settings.SampleCount) {
+	for i := range max(0, settings.SampleCount) {
 		if ctx.Err() != nil {
 			break
 		}
-		// one buffered result: a receipt after the wait gave up finishes
-		// without a goroutine waiting on it
-		done := make(chan error, 1)
-		startTime := time.Now()
-		ackCallback := func(err error) {
-			select {
-			case done <- err:
-			default:
-			}
-		}
-		if success, err := send(settings.SampleTimeout, ackCallback); !success || err != nil {
-			continue
-		}
-		var timeout <-chan time.Time
-		if 0 < settings.SampleTimeout {
-			timeout = time.After(settings.SampleTimeout)
-		}
-		select {
-		case err := <-done:
-			if err == nil {
-				roundTrips = append(roundTrips, time.Since(startTime))
-			}
-		case <-timeout:
-		case <-ctx.Done():
-		case <-client.ctx.Done():
+		if !self.measureExitRoundTrip(ctx, client, settings, send, &roundTrips) {
 			return roundTrips
+		}
+		if sampled != nil {
+			sampled(i + 1)
 		}
 	}
 	return roundTrips
+}
+
+// One timed ping of the exit, its round trip added when answered. Returns
+// false when the exit ended.
+func (self *RemoteUserNatMultiClient) measureExitRoundTrip(
+	ctx context.Context,
+	client *multiClientChannel,
+	settings *ExitMeasureSettings,
+	send func(timeout time.Duration, ackCallback func(error)) (bool, error),
+	roundTrips *[]time.Duration,
+) bool {
+	// one buffered result: a receipt after the wait gave up finishes without
+	// a goroutine waiting on it
+	done := make(chan error, 1)
+	startTime := time.Now()
+	ackCallback := func(err error) {
+		select {
+		case done <- err:
+		default:
+		}
+	}
+	if success, err := send(settings.SampleTimeout, ackCallback); !success || err != nil {
+		return true
+	}
+	var timeout <-chan time.Time
+	if 0 < settings.SampleTimeout {
+		timeout = time.After(settings.SampleTimeout)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			*roundTrips = append(*roundTrips, time.Since(startTime))
+		}
+	case <-timeout:
+	case <-ctx.Done():
+	case <-client.ctx.Done():
+		return false
+	}
+	return true
 }
 
 // The measurement of the exit's round trips, with its goodput.
