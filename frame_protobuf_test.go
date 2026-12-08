@@ -1623,7 +1623,8 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	// that now allocates only for that wire form. The ceiling is unchanged.
 	// The ACK's optional fixed-bounded predecessor field adds one generated
 	// byte-slice descriptor. Both the 704-byte cap and pool count stay fixed.
-	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
+	// Queued opening feedback adds only the optional generated message pointer.
+	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
 		t.Fatalf("decoded TransferFrame owner=%d expected=%d, header-inclusive limit704, fixed pool256", size, want)
 	}
 	t.Logf(

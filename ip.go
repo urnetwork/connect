@@ -4723,6 +4723,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	var orphanDestinationIp net.IP
 	handledTerminalControl := false
 	var connectedRaceReset uint32
+	var queuedOpeningCancellation *queuedOpeningCancellation
 	obsoleteGeneration := false
 	initSequence := func() *TcpSequence {
 		self.mutex.Lock()
@@ -4738,6 +4739,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			if tcp.rst {
 				if sequence.connectedRace != nil && sequence.ctx.Err() == nil {
 					connectedRaceReset = sequence.connectedRace.cancelByReset(self.ctx, terminalOwner, tcp)
+					if connectedRaceReset == 0 {
+						queuedOpeningCancellation = sequence.connectedRace.cancelQueuedOpening(self.ctx, terminalOwner, tcp)
+					}
 				}
 				// drop the packet
 				sequence.Cancel()
@@ -4892,6 +4896,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 				sequence.connectedRace = &providerRaceOpening{
 					source: receipt.queue.sequence.ctx.Done(), ordinal: receipt.ack.sequenceNumber, cancel: sequence.cancel,
 				}
+				if receipt.queuedOpeningFeedback {
+					sequence.connectedRace.generation = NewId()
+				}
 				sequence.cancel = sequence.connectedRace.cancelNormally
 			}
 		}
@@ -4935,10 +4942,11 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return sequence
 	}
 	finishNoSequence := func() (bool, error) {
-		if connectedRaceReset != 0 {
+		if connectedRaceReset != 0 || queuedOpeningCancellation != nil {
 			receipt := terminalOwner.connectedRaceReceipt()
 			receipt.queue.mutex.Lock()
 			receipt.ack.connectedRaceReset = connectedRaceReset
+			receipt.ack.setQueuedOpeningCancellation(queuedOpeningCancellation)
 			receipt.queue.mutex.Unlock()
 		}
 		if obsoleteGeneration {
@@ -5068,6 +5076,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	}
 	if accepted && credit != nil {
 		*credit = natMemoryReservation{}
+	}
+	if accepted && tcp.syn && terminalOwner != nil {
+		terminalOwner.publishQueuedOpeningOwned(sequence)
 	}
 	return accepted, err
 }
@@ -5840,6 +5851,11 @@ func (self *TcpSequence) Run() {
 	var err error
 	var egressDial *providerEgressDial
 	var dialDuration time.Duration
+	if opening := self.connectedRace; opening != nil && opening.generation != (Id{}) &&
+		!opening.dialStage.CompareAndSwap(queuedOpeningPending, queuedOpeningDialing) {
+		MessagePoolReturn(packet)
+		return
+	}
 	synthetic := isSyntheticSpeedIp(self.IpPath().DestinationIp)
 	if synthetic {
 		// benchmark-range destination: terminate at the in-memory synthetic

@@ -23294,6 +23294,8 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 
 	for _, frame := range frames {
 		switch frame.MessageType {
+		case protocol.MessageType_TransferQueuedOpeningOwned:
+			self.observeQueuedOpeningOwned(source, frame, peer)
 		case protocol.MessageType_IpIpProviderDiagnostics:
 			message, err := FromFrame(frame)
 			if err != nil {

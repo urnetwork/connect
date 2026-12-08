@@ -22,6 +22,10 @@ type nativeRaceOpening struct {
 	winner       *multiClientAffinitySelection
 	epoch        uint64
 	resetOrdinal uint64
+	// Guarded by the flow lock while the race is open. Winner selection
+	// removes the race before any later observation can update these fields.
+	ownedGeneration   Id
+	ownershipConflict bool
 }
 
 type nativeAbandonedCandidate struct {
@@ -88,6 +92,10 @@ type providerRaceOpening struct {
 	connected  atomic.Bool
 	cancelOnce sync.Once
 	cancel     context.CancelFunc
+	// A nonzero generation opts into the separate pre-dial evidence.
+	generation         Id
+	ownershipPublished atomic.Bool
+	dialStage          atomic.Uint32
 }
 
 func (owner *providerReliablePacket) connectedRaceReceipt() *receiveDeliveryReceipt {
@@ -102,7 +110,12 @@ func (owner *providerReliablePacket) connectedRaceReceipt() *receiveDeliveryRece
 }
 
 func (opening *providerRaceOpening) cancelNormally() {
-	opening.cancelOnce.Do(opening.cancel)
+	opening.cancelOnce.Do(func() {
+		if opening.generation != (Id{}) {
+			opening.dialStage.CompareAndSwap(queuedOpeningPending, queuedOpeningCanceled)
+		}
+		opening.cancel()
+	})
 }
 
 func (opening *providerRaceOpening) cancelByReset(parent context.Context, owner *providerReliablePacket, tcp *parsedTcp) uint32 {
@@ -135,6 +148,7 @@ const nativeConnectedRaceResetPredecessorBytes = 4 * nativeConnectedRaceResetPre
 type nativeConnectedRaceResetPredecessors struct {
 	outcomes [nativeConnectedRaceResetPredecessorMax]uint32
 	count    uint8
+	queued   *queuedOpeningCancellation
 }
 
 func (self *nativeConnectedRaceResetPredecessors) values() []uint32 {
@@ -177,10 +191,38 @@ func (ack *sequenceAck) allowsConnectedRaceReset() bool {
 	return !ack.selective && !ack.contractMissing && !ack.deliveredImmediately && !ack.immediateSequenceNumberSet
 }
 
+func (self *sequenceAck) queuedOpeningCancellation() *queuedOpeningCancellation {
+	if self.connectedRaceResetPredecessors == nil {
+		return nil
+	}
+	return self.connectedRaceResetPredecessors.queued
+}
+
+func (self *sequenceAck) hasRaceResetFeedback() bool {
+	return self.connectedRaceReset != 0 || self.queuedOpeningCancellation() != nil
+}
+
+func (self *sequenceAck) setQueuedOpeningCancellation(result *queuedOpeningCancellation) {
+	if result == nil {
+		return
+	}
+	var feedback nativeConnectedRaceResetPredecessors
+	if self.connectedRaceResetPredecessors != nil {
+		feedback = *self.connectedRaceResetPredecessors
+	}
+	feedback.queued = result
+	self.connectedRaceResetPredecessors = &feedback
+}
+
 // Preserve distinct reset results in one ordinary cumulative prefix; writing
 // a later cumulative ACK may retire the old source items before any separate
 // feedback reaches them. Distances are always rebased against the real head.
 func (ack *sequenceAck) inheritConnectedRaceReset(previous sequenceAck) {
+	if ack.queuedOpeningCancellation() == nil && previous.queuedOpeningCancellation() != nil &&
+		previous.allowsConnectedRaceReset() && ack.allowsConnectedRaceReset() &&
+		previous.sequenceNumber <= ack.sequenceNumber {
+		ack.setQueuedOpeningCancellation(previous.queuedOpeningCancellation())
+	}
 	if uint16(previous.connectedRaceReset) == 0 || !previous.allowsConnectedRaceReset() ||
 		!ack.allowsConnectedRaceReset() || ack.sequenceNumber < previous.sequenceNumber {
 		return
@@ -226,10 +268,11 @@ func (ack *sequenceAck) inheritConnectedRaceReset(previous sequenceAck) {
 	if ack.connectedRaceReset == retained[0] && slices.Equal(ack.connectedRaceResetPredecessors.values(), retained[1:count]) {
 		return
 	}
+	queued := ack.queuedOpeningCancellation()
 	ack.connectedRaceReset = retained[0]
 	ack.connectedRaceResetPredecessors = nil
-	if count > 1 {
-		predecessors := &nativeConnectedRaceResetPredecessors{count: uint8(count - 1)}
+	if count > 1 || queued != nil {
+		predecessors := &nativeConnectedRaceResetPredecessors{count: uint8(count - 1), queued: queued}
 		copy(predecessors.outcomes[:], retained[1:count])
 		ack.connectedRaceResetPredecessors = predecessors
 	}

@@ -248,7 +248,7 @@ func (self *sequenceAckWindow) Restore(acks []sequenceAck) {
 			}
 			ack = newer
 		}
-		if self.hasHeadAck && ack.connectedRaceReset != 0 && !ack.selective && !ack.contractMissing {
+		if self.hasHeadAck && ack.hasRaceResetFeedback() && !ack.selective && !ack.contractMissing {
 			self.headAck.inheritConnectedRaceReset(ack)
 		}
 		if ack.contractMissing {
@@ -260,7 +260,7 @@ func (self *sequenceAckWindow) Restore(acks []sequenceAck) {
 }
 
 func (self *sequenceAckWindow) consumeHeadConnectedRaceResetWithLock() {
-	if self.headAck.connectedRaceReset != 0 {
+	if self.headAck.hasRaceResetFeedback() {
 		self.emittedHeadConnectedRaceReset = self.headAck.connectedRaceReset
 		self.emittedHeadConnectedRaceResetPredecessors = self.headAck.connectedRaceResetPredecessors
 		self.headAck.connectedRaceReset = 0
@@ -318,7 +318,7 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 			// single plaintext pack anywhere under the head keeps the
 			// ack plaintext. Selective acks at or below the new head are
 			// already dropped by the Snapshot pass.
-			if self.hasHeadAck && self.headAck.connectedRaceReset != 0 {
+			if self.hasHeadAck && self.headAck.hasRaceResetFeedback() {
 				ack.inheritConnectedRaceReset(self.headAck)
 			}
 			if self.hasHeadAck && self.headAck.unwrapped {
@@ -380,7 +380,7 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 		}
 		// Control results can arrive behind a newer cumulative ACK. Preserve
 		// their exact reset ordinal while that newer head is still pending.
-		if self.ackUpdateCount != 0 && ack.connectedRaceReset != 0 &&
+		if self.ackUpdateCount != 0 && ack.hasRaceResetFeedback() &&
 			!ack.contractMissing && !ack.deliveredImmediately && !ack.immediateSequenceNumberSet {
 			self.headAck.inheritConnectedRaceReset(ack)
 		}
@@ -388,9 +388,19 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 		// ACK was lost. Repeat its optional reset result without restoring
 		// delivery credit or attaching it to unrelated later progress.
 		if !ack.selective && !ack.contractMissing && ack.sequenceNumber == self.headAck.sequenceNumber &&
-			ack.messageId == self.headAck.messageId && self.headAck.connectedRaceReset == 0 {
-			self.headAck.connectedRaceReset = self.emittedHeadConnectedRaceReset
-			self.headAck.connectedRaceResetPredecessors = self.emittedHeadConnectedRaceResetPredecessors
+			ack.messageId == self.headAck.messageId {
+			head := &self.headAck
+			result := head.queuedOpeningCancellation()
+			if head.connectedRaceReset == 0 {
+				head.connectedRaceReset = self.emittedHeadConnectedRaceReset
+				head.connectedRaceResetPredecessors = self.emittedHeadConnectedRaceResetPredecessors
+			}
+			if result == nil && self.emittedHeadConnectedRaceResetPredecessors != nil {
+				result = self.emittedHeadConnectedRaceResetPredecessors.queued
+			}
+			if result != head.queuedOpeningCancellation() {
+				head.setQueuedOpeningCancellation(result)
+			}
 		}
 		// past the head
 		// resend the head — fold this late ack's plaintext bit into the

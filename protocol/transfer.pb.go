@@ -867,9 +867,12 @@ type Pack struct {
 	// Solicits a connected-owner outcome for a reliable singleton native race
 	// opening or its generated reset. It changes neither application delivery
 	// nor ordinary acknowledgement. Older receivers ignore this field.
-	ConnectRace   bool `protobuf:"varint,15,opt,name=connect_race,json=connectRace,proto3" json:"connect_race,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ConnectRace bool `protobuf:"varint,15,opt,name=connect_race,json=connectRace,proto3" json:"connect_race,omitempty"`
+	// On the original singleton opening, permits a separate ownership
+	// notification and a typed pre-dial cancellation receipt.
+	QueuedOpeningFeedback bool `protobuf:"varint,16,opt,name=queued_opening_feedback,json=queuedOpeningFeedback,proto3" json:"queued_opening_feedback,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *Pack) Reset() {
@@ -1007,6 +1010,75 @@ func (x *Pack) GetConnectRace() bool {
 	return false
 }
 
+func (x *Pack) GetQueuedOpeningFeedback() bool {
+	if x != nil {
+		return x.QueuedOpeningFeedback
+	}
+	return false
+}
+
+// Identifies a provider's accepted original opening in its authenticated
+// receive sequence. It conveys no delivery or connection success.
+type QueuedOpeningOwned struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SequenceId     []byte                 `protobuf:"bytes,1,opt,name=sequence_id,json=sequenceId,proto3" json:"sequence_id,omitempty"`
+	OpeningOrdinal uint64                 `protobuf:"varint,2,opt,name=opening_ordinal,json=openingOrdinal,proto3" json:"opening_ordinal,omitempty"`
+	GenerationId   []byte                 `protobuf:"bytes,3,opt,name=generation_id,json=generationId,proto3" json:"generation_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *QueuedOpeningOwned) Reset() {
+	*x = QueuedOpeningOwned{}
+	mi := &file_transfer_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueuedOpeningOwned) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueuedOpeningOwned) ProtoMessage() {}
+
+func (x *QueuedOpeningOwned) ProtoReflect() protoreflect.Message {
+	mi := &file_transfer_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueuedOpeningOwned.ProtoReflect.Descriptor instead.
+func (*QueuedOpeningOwned) Descriptor() ([]byte, []int) {
+	return file_transfer_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *QueuedOpeningOwned) GetSequenceId() []byte {
+	if x != nil {
+		return x.SequenceId
+	}
+	return nil
+}
+
+func (x *QueuedOpeningOwned) GetOpeningOrdinal() uint64 {
+	if x != nil {
+		return x.OpeningOrdinal
+	}
+	return 0
+}
+
+func (x *QueuedOpeningOwned) GetGenerationId() []byte {
+	if x != nil {
+		return x.GenerationId
+	}
+	return nil
+}
+
 // used for deep message inspection
 type FilteredPack struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1017,7 +1089,7 @@ type FilteredPack struct {
 
 func (x *FilteredPack) Reset() {
 	*x = FilteredPack{}
-	mi := &file_transfer_proto_msgTypes[4]
+	mi := &file_transfer_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1029,7 +1101,7 @@ func (x *FilteredPack) String() string {
 func (*FilteredPack) ProtoMessage() {}
 
 func (x *FilteredPack) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[4]
+	mi := &file_transfer_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1042,7 +1114,7 @@ func (x *FilteredPack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FilteredPack.ProtoReflect.Descriptor instead.
 func (*FilteredPack) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{4}
+	return file_transfer_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *FilteredPack) GetContractFrame() *Frame {
@@ -1191,13 +1263,16 @@ type Ack struct {
 	// Only a delivery ACK carried by a verified physical platform receive
 	// lane can complete enrollment.
 	StreamForwardingAcceptance []byte `protobuf:"bytes,15,opt,name=stream_forwarding_acceptance,json=streamForwardingAcceptance,proto3,oneof" json:"stream_forwarding_acceptance,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// Optional confirmation for an opted-in, queued generation canceled by
+	// its own reset before the dial-start transition.
+	QueuedOpeningCancellation *QueuedOpeningCancellation `protobuf:"bytes,18,opt,name=queued_opening_cancellation,json=queuedOpeningCancellation,proto3,oneof" json:"queued_opening_cancellation,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *Ack) Reset() {
 	*x = Ack{}
-	mi := &file_transfer_proto_msgTypes[5]
+	mi := &file_transfer_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1209,7 +1284,7 @@ func (x *Ack) String() string {
 func (*Ack) ProtoMessage() {}
 
 func (x *Ack) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[5]
+	mi := &file_transfer_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1222,7 +1297,7 @@ func (x *Ack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ack.ProtoReflect.Descriptor instead.
 func (*Ack) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{5}
+	return file_transfer_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Ack) GetMessageId() []byte {
@@ -1344,6 +1419,75 @@ func (x *Ack) GetStreamForwardingAcceptance() []byte {
 	return nil
 }
 
+func (x *Ack) GetQueuedOpeningCancellation() *QueuedOpeningCancellation {
+	if x != nil {
+		return x.QueuedOpeningCancellation
+	}
+	return nil
+}
+
+// Absolute ordinals in the acknowledged sequence and the same provider
+// generation that published its ownership before winner selection.
+type QueuedOpeningCancellation struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	OpeningOrdinal uint64                 `protobuf:"varint,1,opt,name=opening_ordinal,json=openingOrdinal,proto3" json:"opening_ordinal,omitempty"`
+	ResetOrdinal   uint64                 `protobuf:"varint,2,opt,name=reset_ordinal,json=resetOrdinal,proto3" json:"reset_ordinal,omitempty"`
+	GenerationId   []byte                 `protobuf:"bytes,3,opt,name=generation_id,json=generationId,proto3" json:"generation_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *QueuedOpeningCancellation) Reset() {
+	*x = QueuedOpeningCancellation{}
+	mi := &file_transfer_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueuedOpeningCancellation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueuedOpeningCancellation) ProtoMessage() {}
+
+func (x *QueuedOpeningCancellation) ProtoReflect() protoreflect.Message {
+	mi := &file_transfer_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueuedOpeningCancellation.ProtoReflect.Descriptor instead.
+func (*QueuedOpeningCancellation) Descriptor() ([]byte, []int) {
+	return file_transfer_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *QueuedOpeningCancellation) GetOpeningOrdinal() uint64 {
+	if x != nil {
+		return x.OpeningOrdinal
+	}
+	return 0
+}
+
+func (x *QueuedOpeningCancellation) GetResetOrdinal() uint64 {
+	if x != nil {
+		return x.ResetOrdinal
+	}
+	return 0
+}
+
+func (x *QueuedOpeningCancellation) GetGenerationId() []byte {
+	if x != nil {
+		return x.GenerationId
+	}
+	return nil
+}
+
 type Tag struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SendTime      uint64                 `protobuf:"varint,1,opt,name=send_time,json=sendTime,proto3" json:"send_time,omitempty"`
@@ -1353,7 +1497,7 @@ type Tag struct {
 
 func (x *Tag) Reset() {
 	*x = Tag{}
-	mi := &file_transfer_proto_msgTypes[6]
+	mi := &file_transfer_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1365,7 +1509,7 @@ func (x *Tag) String() string {
 func (*Tag) ProtoMessage() {}
 
 func (x *Tag) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[6]
+	mi := &file_transfer_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1378,7 +1522,7 @@ func (x *Tag) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Tag.ProtoReflect.Descriptor instead.
 func (*Tag) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{6}
+	return file_transfer_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Tag) GetSendTime() uint64 {
@@ -1444,7 +1588,7 @@ type Auth struct {
 
 func (x *Auth) Reset() {
 	*x = Auth{}
-	mi := &file_transfer_proto_msgTypes[7]
+	mi := &file_transfer_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1456,7 +1600,7 @@ func (x *Auth) String() string {
 func (*Auth) ProtoMessage() {}
 
 func (x *Auth) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[7]
+	mi := &file_transfer_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1469,7 +1613,7 @@ func (x *Auth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Auth.ProtoReflect.Descriptor instead.
 func (*Auth) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{7}
+	return file_transfer_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Auth) GetByJwt() string {
@@ -1571,7 +1715,7 @@ type Provide struct {
 
 func (x *Provide) Reset() {
 	*x = Provide{}
-	mi := &file_transfer_proto_msgTypes[8]
+	mi := &file_transfer_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1583,7 +1727,7 @@ func (x *Provide) String() string {
 func (*Provide) ProtoMessage() {}
 
 func (x *Provide) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[8]
+	mi := &file_transfer_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1596,7 +1740,7 @@ func (x *Provide) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Provide.ProtoReflect.Descriptor instead.
 func (*Provide) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{8}
+	return file_transfer_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *Provide) GetKeys() []*ProvideKey {
@@ -1624,7 +1768,7 @@ type ProvideKey struct {
 
 func (x *ProvideKey) Reset() {
 	*x = ProvideKey{}
-	mi := &file_transfer_proto_msgTypes[9]
+	mi := &file_transfer_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1636,7 +1780,7 @@ func (x *ProvideKey) String() string {
 func (*ProvideKey) ProtoMessage() {}
 
 func (x *ProvideKey) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[9]
+	mi := &file_transfer_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1649,7 +1793,7 @@ func (x *ProvideKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProvideKey.ProtoReflect.Descriptor instead.
 func (*ProvideKey) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{9}
+	return file_transfer_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ProvideKey) GetMode() ProvideMode {
@@ -1689,7 +1833,7 @@ type StreamOpen struct {
 
 func (x *StreamOpen) Reset() {
 	*x = StreamOpen{}
-	mi := &file_transfer_proto_msgTypes[10]
+	mi := &file_transfer_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1701,7 +1845,7 @@ func (x *StreamOpen) String() string {
 func (*StreamOpen) ProtoMessage() {}
 
 func (x *StreamOpen) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[10]
+	mi := &file_transfer_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1714,7 +1858,7 @@ func (x *StreamOpen) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamOpen.ProtoReflect.Descriptor instead.
 func (*StreamOpen) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{10}
+	return file_transfer_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *StreamOpen) GetAuthorizationGeneration() []byte {
@@ -1779,7 +1923,7 @@ type StreamClose struct {
 
 func (x *StreamClose) Reset() {
 	*x = StreamClose{}
-	mi := &file_transfer_proto_msgTypes[11]
+	mi := &file_transfer_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1791,7 +1935,7 @@ func (x *StreamClose) String() string {
 func (*StreamClose) ProtoMessage() {}
 
 func (x *StreamClose) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[11]
+	mi := &file_transfer_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1804,7 +1948,7 @@ func (x *StreamClose) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamClose.ProtoReflect.Descriptor instead.
 func (*StreamClose) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{11}
+	return file_transfer_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *StreamClose) GetAuthorizationGeneration() []byte {
@@ -1830,7 +1974,7 @@ type StreamReset struct {
 
 func (x *StreamReset) Reset() {
 	*x = StreamReset{}
-	mi := &file_transfer_proto_msgTypes[12]
+	mi := &file_transfer_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1842,7 +1986,7 @@ func (x *StreamReset) String() string {
 func (*StreamReset) ProtoMessage() {}
 
 func (x *StreamReset) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[12]
+	mi := &file_transfer_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1855,7 +1999,7 @@ func (x *StreamReset) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamReset.ProtoReflect.Descriptor instead.
 func (*StreamReset) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{12}
+	return file_transfer_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *StreamReset) GetStreams() []*StreamOpen {
@@ -1887,7 +2031,7 @@ type CloseSequences struct {
 
 func (x *CloseSequences) Reset() {
 	*x = CloseSequences{}
-	mi := &file_transfer_proto_msgTypes[13]
+	mi := &file_transfer_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1899,7 +2043,7 @@ func (x *CloseSequences) String() string {
 func (*CloseSequences) ProtoMessage() {}
 
 func (x *CloseSequences) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[13]
+	mi := &file_transfer_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1912,7 +2056,7 @@ func (x *CloseSequences) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseSequences.ProtoReflect.Descriptor instead.
 func (*CloseSequences) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{13}
+	return file_transfer_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *CloseSequences) GetContractIds() [][]byte {
@@ -1945,7 +2089,7 @@ type ContractsNoRecord struct {
 
 func (x *ContractsNoRecord) Reset() {
 	*x = ContractsNoRecord{}
-	mi := &file_transfer_proto_msgTypes[14]
+	mi := &file_transfer_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1957,7 +2101,7 @@ func (x *ContractsNoRecord) String() string {
 func (*ContractsNoRecord) ProtoMessage() {}
 
 func (x *ContractsNoRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[14]
+	mi := &file_transfer_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1970,7 +2114,7 @@ func (x *ContractsNoRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ContractsNoRecord.ProtoReflect.Descriptor instead.
 func (*ContractsNoRecord) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{14}
+	return file_transfer_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ContractsNoRecord) GetContractIds() [][]byte {
@@ -1996,7 +2140,7 @@ type ObservedAddresses struct {
 
 func (x *ObservedAddresses) Reset() {
 	*x = ObservedAddresses{}
-	mi := &file_transfer_proto_msgTypes[15]
+	mi := &file_transfer_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2008,7 +2152,7 @@ func (x *ObservedAddresses) String() string {
 func (*ObservedAddresses) ProtoMessage() {}
 
 func (x *ObservedAddresses) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[15]
+	mi := &file_transfer_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2021,7 +2165,7 @@ func (x *ObservedAddresses) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ObservedAddresses.ProtoReflect.Descriptor instead.
 func (*ObservedAddresses) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{15}
+	return file_transfer_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ObservedAddresses) GetAddresses() [][]byte {
@@ -2055,7 +2199,7 @@ type NetworkPeer struct {
 
 func (x *NetworkPeer) Reset() {
 	*x = NetworkPeer{}
-	mi := &file_transfer_proto_msgTypes[16]
+	mi := &file_transfer_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2067,7 +2211,7 @@ func (x *NetworkPeer) String() string {
 func (*NetworkPeer) ProtoMessage() {}
 
 func (x *NetworkPeer) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[16]
+	mi := &file_transfer_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2080,7 +2224,7 @@ func (x *NetworkPeer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkPeer.ProtoReflect.Descriptor instead.
 func (*NetworkPeer) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{16}
+	return file_transfer_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *NetworkPeer) GetClientId() []byte {
@@ -2143,7 +2287,7 @@ type NetworkPeersReset struct {
 
 func (x *NetworkPeersReset) Reset() {
 	*x = NetworkPeersReset{}
-	mi := &file_transfer_proto_msgTypes[17]
+	mi := &file_transfer_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2155,7 +2299,7 @@ func (x *NetworkPeersReset) String() string {
 func (*NetworkPeersReset) ProtoMessage() {}
 
 func (x *NetworkPeersReset) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[17]
+	mi := &file_transfer_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2168,7 +2312,7 @@ func (x *NetworkPeersReset) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkPeersReset.ProtoReflect.Descriptor instead.
 func (*NetworkPeersReset) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{17}
+	return file_transfer_proto_rawDescGZIP(), []int{19}
 }
 
 // control message. Upserts peers (and disconnect markers) into the
@@ -2182,7 +2326,7 @@ type NetworkPeersUpdate struct {
 
 func (x *NetworkPeersUpdate) Reset() {
 	*x = NetworkPeersUpdate{}
-	mi := &file_transfer_proto_msgTypes[18]
+	mi := &file_transfer_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2194,7 +2338,7 @@ func (x *NetworkPeersUpdate) String() string {
 func (*NetworkPeersUpdate) ProtoMessage() {}
 
 func (x *NetworkPeersUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[18]
+	mi := &file_transfer_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2207,7 +2351,7 @@ func (x *NetworkPeersUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkPeersUpdate.ProtoReflect.Descriptor instead.
 func (*NetworkPeersUpdate) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{18}
+	return file_transfer_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *NetworkPeersUpdate) GetPeers() []*NetworkPeer {
@@ -2247,7 +2391,7 @@ type ExchangeSignals struct {
 
 func (x *ExchangeSignals) Reset() {
 	*x = ExchangeSignals{}
-	mi := &file_transfer_proto_msgTypes[19]
+	mi := &file_transfer_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2259,7 +2403,7 @@ func (x *ExchangeSignals) String() string {
 func (*ExchangeSignals) ProtoMessage() {}
 
 func (x *ExchangeSignals) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[19]
+	mi := &file_transfer_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2272,7 +2416,7 @@ func (x *ExchangeSignals) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExchangeSignals.ProtoReflect.Descriptor instead.
 func (*ExchangeSignals) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{19}
+	return file_transfer_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ExchangeSignals) GetStreamId() []byte {
@@ -2331,7 +2475,7 @@ type ExchangeSignal struct {
 
 func (x *ExchangeSignal) Reset() {
 	*x = ExchangeSignal{}
-	mi := &file_transfer_proto_msgTypes[20]
+	mi := &file_transfer_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2343,7 +2487,7 @@ func (x *ExchangeSignal) String() string {
 func (*ExchangeSignal) ProtoMessage() {}
 
 func (x *ExchangeSignal) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[20]
+	mi := &file_transfer_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2356,7 +2500,7 @@ func (x *ExchangeSignal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExchangeSignal.ProtoReflect.Descriptor instead.
 func (*ExchangeSignal) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{20}
+	return file_transfer_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ExchangeSignal) GetSignalType() SignalType {
@@ -2409,7 +2553,7 @@ type CreateContract struct {
 
 func (x *CreateContract) Reset() {
 	*x = CreateContract{}
-	mi := &file_transfer_proto_msgTypes[21]
+	mi := &file_transfer_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2421,7 +2565,7 @@ func (x *CreateContract) String() string {
 func (*CreateContract) ProtoMessage() {}
 
 func (x *CreateContract) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[21]
+	mi := &file_transfer_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2434,7 +2578,7 @@ func (x *CreateContract) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateContract.ProtoReflect.Descriptor instead.
 func (*CreateContract) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{21}
+	return file_transfer_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *CreateContract) GetDestinationId() []byte {
@@ -2507,7 +2651,7 @@ type CreateContractResult struct {
 
 func (x *CreateContractResult) Reset() {
 	*x = CreateContractResult{}
-	mi := &file_transfer_proto_msgTypes[22]
+	mi := &file_transfer_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2519,7 +2663,7 @@ func (x *CreateContractResult) String() string {
 func (*CreateContractResult) ProtoMessage() {}
 
 func (x *CreateContractResult) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[22]
+	mi := &file_transfer_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2532,7 +2676,7 @@ func (x *CreateContractResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateContractResult.ProtoReflect.Descriptor instead.
 func (*CreateContractResult) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{22}
+	return file_transfer_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *CreateContractResult) GetError() ContractError {
@@ -2596,7 +2740,7 @@ type Contract struct {
 
 func (x *Contract) Reset() {
 	*x = Contract{}
-	mi := &file_transfer_proto_msgTypes[23]
+	mi := &file_transfer_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2608,7 +2752,7 @@ func (x *Contract) String() string {
 func (*Contract) ProtoMessage() {}
 
 func (x *Contract) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[23]
+	mi := &file_transfer_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2621,7 +2765,7 @@ func (x *Contract) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Contract.ProtoReflect.Descriptor instead.
 func (*Contract) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{23}
+	return file_transfer_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *Contract) GetStoredContractBytes() []byte {
@@ -2726,7 +2870,7 @@ type StoredContract struct {
 
 func (x *StoredContract) Reset() {
 	*x = StoredContract{}
-	mi := &file_transfer_proto_msgTypes[24]
+	mi := &file_transfer_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2738,7 +2882,7 @@ func (x *StoredContract) String() string {
 func (*StoredContract) ProtoMessage() {}
 
 func (x *StoredContract) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[24]
+	mi := &file_transfer_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2751,7 +2895,7 @@ func (x *StoredContract) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoredContract.ProtoReflect.Descriptor instead.
 func (*StoredContract) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{24}
+	return file_transfer_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *StoredContract) GetContractId() []byte {
@@ -2865,7 +3009,7 @@ type CloseContract struct {
 
 func (x *CloseContract) Reset() {
 	*x = CloseContract{}
-	mi := &file_transfer_proto_msgTypes[25]
+	mi := &file_transfer_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2877,7 +3021,7 @@ func (x *CloseContract) String() string {
 func (*CloseContract) ProtoMessage() {}
 
 func (x *CloseContract) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[25]
+	mi := &file_transfer_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2890,7 +3034,7 @@ func (x *CloseContract) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseContract.ProtoReflect.Descriptor instead.
 func (*CloseContract) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{25}
+	return file_transfer_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *CloseContract) GetContractId() []byte {
@@ -2968,7 +3112,7 @@ type PeerAudit struct {
 
 func (x *PeerAudit) Reset() {
 	*x = PeerAudit{}
-	mi := &file_transfer_proto_msgTypes[26]
+	mi := &file_transfer_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2980,7 +3124,7 @@ func (x *PeerAudit) String() string {
 func (*PeerAudit) ProtoMessage() {}
 
 func (x *PeerAudit) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[26]
+	mi := &file_transfer_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2993,7 +3137,7 @@ func (x *PeerAudit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PeerAudit.ProtoReflect.Descriptor instead.
 func (*PeerAudit) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{26}
+	return file_transfer_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *PeerAudit) GetPeerId() []byte {
@@ -3095,7 +3239,7 @@ type ControlPing struct {
 
 func (x *ControlPing) Reset() {
 	*x = ControlPing{}
-	mi := &file_transfer_proto_msgTypes[27]
+	mi := &file_transfer_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3107,7 +3251,7 @@ func (x *ControlPing) String() string {
 func (*ControlPing) ProtoMessage() {}
 
 func (x *ControlPing) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[27]
+	mi := &file_transfer_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3120,7 +3264,7 @@ func (x *ControlPing) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlPing.ProtoReflect.Descriptor instead.
 func (*ControlPing) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{27}
+	return file_transfer_proto_rawDescGZIP(), []int{29}
 }
 
 type ProvidePing struct {
@@ -3131,7 +3275,7 @@ type ProvidePing struct {
 
 func (x *ProvidePing) Reset() {
 	*x = ProvidePing{}
-	mi := &file_transfer_proto_msgTypes[28]
+	mi := &file_transfer_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3143,7 +3287,7 @@ func (x *ProvidePing) String() string {
 func (*ProvidePing) ProtoMessage() {}
 
 func (x *ProvidePing) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[28]
+	mi := &file_transfer_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3156,7 +3300,7 @@ func (x *ProvidePing) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProvidePing.ProtoReflect.Descriptor instead.
 func (*ProvidePing) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{28}
+	return file_transfer_proto_rawDescGZIP(), []int{30}
 }
 
 // EncryptedKey publishes this client's public TLS certificate to the
@@ -3186,7 +3330,7 @@ type EncryptedKey struct {
 
 func (x *EncryptedKey) Reset() {
 	*x = EncryptedKey{}
-	mi := &file_transfer_proto_msgTypes[29]
+	mi := &file_transfer_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3198,7 +3342,7 @@ func (x *EncryptedKey) String() string {
 func (*EncryptedKey) ProtoMessage() {}
 
 func (x *EncryptedKey) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[29]
+	mi := &file_transfer_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3211,7 +3355,7 @@ func (x *EncryptedKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncryptedKey.ProtoReflect.Descriptor instead.
 func (*EncryptedKey) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{29}
+	return file_transfer_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *EncryptedKey) GetProvideTlsCertificate() [][]byte {
@@ -3255,7 +3399,7 @@ type ClientKey struct {
 
 func (x *ClientKey) Reset() {
 	*x = ClientKey{}
-	mi := &file_transfer_proto_msgTypes[30]
+	mi := &file_transfer_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3267,7 +3411,7 @@ func (x *ClientKey) String() string {
 func (*ClientKey) ProtoMessage() {}
 
 func (x *ClientKey) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[30]
+	mi := &file_transfer_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3280,7 +3424,7 @@ func (x *ClientKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClientKey.ProtoReflect.Descriptor instead.
 func (*ClientKey) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{30}
+	return file_transfer_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ClientKey) GetPublicKey() []byte {
@@ -3323,7 +3467,7 @@ type ClientPostQuantumKey struct {
 
 func (x *ClientPostQuantumKey) Reset() {
 	*x = ClientPostQuantumKey{}
-	mi := &file_transfer_proto_msgTypes[31]
+	mi := &file_transfer_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3335,7 +3479,7 @@ func (x *ClientPostQuantumKey) String() string {
 func (*ClientPostQuantumKey) ProtoMessage() {}
 
 func (x *ClientPostQuantumKey) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[31]
+	mi := &file_transfer_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3348,7 +3492,7 @@ func (x *ClientPostQuantumKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClientPostQuantumKey.ProtoReflect.Descriptor instead.
 func (*ClientPostQuantumKey) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{31}
+	return file_transfer_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ClientPostQuantumKey) GetKind() ClientPostQuantumKeyKind {
@@ -3433,7 +3577,7 @@ type EncryptedControl struct {
 
 func (x *EncryptedControl) Reset() {
 	*x = EncryptedControl{}
-	mi := &file_transfer_proto_msgTypes[32]
+	mi := &file_transfer_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3445,7 +3589,7 @@ func (x *EncryptedControl) String() string {
 func (*EncryptedControl) ProtoMessage() {}
 
 func (x *EncryptedControl) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[32]
+	mi := &file_transfer_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3458,7 +3602,7 @@ func (x *EncryptedControl) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EncryptedControl.ProtoReflect.Descriptor instead.
 func (*EncryptedControl) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{32}
+	return file_transfer_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *EncryptedControl) GetControlType() EncryptedControlType {
@@ -3531,7 +3675,7 @@ type ResidentMigrate struct {
 
 func (x *ResidentMigrate) Reset() {
 	*x = ResidentMigrate{}
-	mi := &file_transfer_proto_msgTypes[33]
+	mi := &file_transfer_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3543,7 +3687,7 @@ func (x *ResidentMigrate) String() string {
 func (*ResidentMigrate) ProtoMessage() {}
 
 func (x *ResidentMigrate) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[33]
+	mi := &file_transfer_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3556,7 +3700,7 @@ func (x *ResidentMigrate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResidentMigrate.ProtoReflect.Descriptor instead.
 func (*ResidentMigrate) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{33}
+	return file_transfer_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ResidentMigrate) GetMigrateTime() uint64 {
@@ -3611,7 +3755,7 @@ type ResidentMoveTarget struct {
 
 func (x *ResidentMoveTarget) Reset() {
 	*x = ResidentMoveTarget{}
-	mi := &file_transfer_proto_msgTypes[34]
+	mi := &file_transfer_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3623,7 +3767,7 @@ func (x *ResidentMoveTarget) String() string {
 func (*ResidentMoveTarget) ProtoMessage() {}
 
 func (x *ResidentMoveTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[34]
+	mi := &file_transfer_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3636,7 +3780,7 @@ func (x *ResidentMoveTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResidentMoveTarget.ProtoReflect.Descriptor instead.
 func (*ResidentMoveTarget) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{34}
+	return file_transfer_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ResidentMoveTarget) GetIp() []byte {
@@ -3664,7 +3808,7 @@ type ResidentMoveResult struct {
 
 func (x *ResidentMoveResult) Reset() {
 	*x = ResidentMoveResult{}
-	mi := &file_transfer_proto_msgTypes[35]
+	mi := &file_transfer_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3676,7 +3820,7 @@ func (x *ResidentMoveResult) String() string {
 func (*ResidentMoveResult) ProtoMessage() {}
 
 func (x *ResidentMoveResult) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[35]
+	mi := &file_transfer_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3689,7 +3833,7 @@ func (x *ResidentMoveResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResidentMoveResult.ProtoReflect.Descriptor instead.
 func (*ResidentMoveResult) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{35}
+	return file_transfer_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ResidentMoveResult) GetMoveId() []byte {
@@ -3738,7 +3882,7 @@ type NetworkSessionsChanged struct {
 
 func (x *NetworkSessionsChanged) Reset() {
 	*x = NetworkSessionsChanged{}
-	mi := &file_transfer_proto_msgTypes[36]
+	mi := &file_transfer_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3750,7 +3894,7 @@ func (x *NetworkSessionsChanged) String() string {
 func (*NetworkSessionsChanged) ProtoMessage() {}
 
 func (x *NetworkSessionsChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[36]
+	mi := &file_transfer_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3763,7 +3907,7 @@ func (x *NetworkSessionsChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkSessionsChanged.ProtoReflect.Descriptor instead.
 func (*NetworkSessionsChanged) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{36}
+	return file_transfer_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *NetworkSessionsChanged) GetGeneration() string {
@@ -3797,7 +3941,7 @@ type StreamAuthorization struct {
 
 func (x *StreamAuthorization) Reset() {
 	*x = StreamAuthorization{}
-	mi := &file_transfer_proto_msgTypes[37]
+	mi := &file_transfer_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3809,7 +3953,7 @@ func (x *StreamAuthorization) String() string {
 func (*StreamAuthorization) ProtoMessage() {}
 
 func (x *StreamAuthorization) ProtoReflect() protoreflect.Message {
-	mi := &file_transfer_proto_msgTypes[37]
+	mi := &file_transfer_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3822,7 +3966,7 @@ func (x *StreamAuthorization) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamAuthorization.ProtoReflect.Descriptor instead.
 func (*StreamAuthorization) Descriptor() ([]byte, []int) {
-	return file_transfer_proto_rawDescGZIP(), []int{37}
+	return file_transfer_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *StreamAuthorization) GetStreamId() []byte {
@@ -3905,7 +4049,7 @@ const file_transfer_proto_rawDesc = "" +
 	"\r_session_roleB\x14\n" +
 	"\x12_session_companion\"U\n" +
 	"\x15FilteredTransferFrame\x12<\n" +
-	"\rtransfer_path\x18\x01 \x01(\v2\x17.bringyour.TransferPathR\ftransferPath\"\xe7\x04\n" +
+	"\rtransfer_path\x18\x01 \x01(\v2\x17.bringyour.TransferPathR\ftransferPath\"\x9f\x05\n" +
 	"\x04Pack\x12\x1d\n" +
 	"\n" +
 	"message_id\x18\x01 \x01(\fR\tmessageId\x12\x1f\n" +
@@ -3925,13 +4069,19 @@ const file_transfer_proto_rawDesc = "" +
 	"\flogical_lane\x18\f \x01(\rR\vlogicalLane\x12%\n" +
 	"\x0econtract_ahead\x18\r \x01(\bR\rcontractAhead\x12/\n" +
 	"\x13deliver_immediately\x18\x0e \x01(\bR\x12deliverImmediately\x12!\n" +
-	"\fconnect_race\x18\x0f \x01(\bR\vconnectRaceB\x11\n" +
+	"\fconnect_race\x18\x0f \x01(\bR\vconnectRace\x126\n" +
+	"\x17queued_opening_feedback\x18\x10 \x01(\bR\x15queuedOpeningFeedbackB\x11\n" +
 	"\x0f_contract_frameB\x06\n" +
 	"\x04_tagB\x0e\n" +
-	"\f_contract_id\"_\n" +
+	"\f_contract_id\"\x83\x01\n" +
+	"\x12QueuedOpeningOwned\x12\x1f\n" +
+	"\vsequence_id\x18\x01 \x01(\fR\n" +
+	"sequenceId\x12'\n" +
+	"\x0fopening_ordinal\x18\x02 \x01(\x04R\x0eopeningOrdinal\x12#\n" +
+	"\rgeneration_id\x18\x03 \x01(\fR\fgenerationId\"_\n" +
 	"\fFilteredPack\x12<\n" +
 	"\x0econtract_frame\x18\a \x01(\v2\x10.bringyour.FrameH\x00R\rcontractFrame\x88\x01\x01B\x11\n" +
-	"\x0f_contract_frame\"\xc7\b\n" +
+	"\x0f_contract_frame\"\xd2\t\n" +
 	"\x03Ack\x12\x1d\n" +
 	"\n" +
 	"message_id\x18\x01 \x01(\fR\tmessageId\x12\x1f\n" +
@@ -3952,14 +4102,20 @@ const file_transfer_proto_rawDesc = "" +
 	"\x14connected_race_reset\x18\x10 \x01(\rR\x12connectedRaceReset\x12I\n" +
 	"!connected_race_reset_predecessors\x18\x11 \x01(\fR\x1econnectedRaceResetPredecessors\x12?\n" +
 	"\x19immediate_sequence_number\x18\x0e \x01(\x04H\x05R\x17immediateSequenceNumber\x88\x01\x01\x12E\n" +
-	"\x1cstream_forwarding_acceptance\x18\x0f \x01(\fH\x06R\x1astreamForwardingAcceptance\x88\x01\x01B\x06\n" +
+	"\x1cstream_forwarding_acceptance\x18\x0f \x01(\fH\x06R\x1astreamForwardingAcceptance\x88\x01\x01\x12i\n" +
+	"\x1bqueued_opening_cancellation\x18\x12 \x01(\v2$.bringyour.QueuedOpeningCancellationH\aR\x19queuedOpeningCancellation\x88\x01\x01B\x06\n" +
 	"\x04_tagB\x16\n" +
 	"\x14_missing_contract_idB\x1c\n" +
 	"\x1a_receive_window_byte_countB\x1e\n" +
 	"\x1c_ack_compress_timeout_microsB\x1c\n" +
 	"\x1a_receiver_ack_delay_microsB\x1c\n" +
 	"\x1a_immediate_sequence_numberB\x1f\n" +
-	"\x1d_stream_forwarding_acceptance\"\"\n" +
+	"\x1d_stream_forwarding_acceptanceB\x1e\n" +
+	"\x1c_queued_opening_cancellation\"\x8e\x01\n" +
+	"\x19QueuedOpeningCancellation\x12'\n" +
+	"\x0fopening_ordinal\x18\x01 \x01(\x04R\x0eopeningOrdinal\x12#\n" +
+	"\rreset_ordinal\x18\x02 \x01(\x04R\fresetOrdinal\x12#\n" +
+	"\rgeneration_id\x18\x03 \x01(\fR\fgenerationId\"\"\n" +
 	"\x03Tag\x12\x1b\n" +
 	"\tsend_time\x18\x01 \x01(\x04R\bsendTime\"\x9c\x04\n" +
 	"\x04Auth\x12\x15\n" +
@@ -4241,96 +4397,99 @@ func file_transfer_proto_rawDescGZIP() []byte {
 }
 
 var file_transfer_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
-var file_transfer_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
+var file_transfer_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_transfer_proto_goTypes = []any{
-	(SequenceRole)(0),              // 0: bringyour.SequenceRole
-	(ProvideMode)(0),               // 1: bringyour.ProvideMode
-	(SignalType)(0),                // 2: bringyour.SignalType
-	(ContractError)(0),             // 3: bringyour.ContractError
-	(EncryptedControlType)(0),      // 4: bringyour.EncryptedControlType
-	(ClientPostQuantumKeyKind)(0),  // 5: bringyour.ClientPostQuantumKeyKind
-	(ResidentMoveKind)(0),          // 6: bringyour.ResidentMoveKind
-	(ResidentMoveOutcome)(0),       // 7: bringyour.ResidentMoveOutcome
-	(ResidentMoveReason)(0),        // 8: bringyour.ResidentMoveReason
-	(*TransferPath)(nil),           // 9: bringyour.TransferPath
-	(*TransferFrame)(nil),          // 10: bringyour.TransferFrame
-	(*FilteredTransferFrame)(nil),  // 11: bringyour.FilteredTransferFrame
-	(*Pack)(nil),                   // 12: bringyour.Pack
-	(*FilteredPack)(nil),           // 13: bringyour.FilteredPack
-	(*Ack)(nil),                    // 14: bringyour.Ack
-	(*Tag)(nil),                    // 15: bringyour.Tag
-	(*Auth)(nil),                   // 16: bringyour.Auth
-	(*Provide)(nil),                // 17: bringyour.Provide
-	(*ProvideKey)(nil),             // 18: bringyour.ProvideKey
-	(*StreamOpen)(nil),             // 19: bringyour.StreamOpen
-	(*StreamClose)(nil),            // 20: bringyour.StreamClose
-	(*StreamReset)(nil),            // 21: bringyour.StreamReset
-	(*CloseSequences)(nil),         // 22: bringyour.CloseSequences
-	(*ContractsNoRecord)(nil),      // 23: bringyour.ContractsNoRecord
-	(*ObservedAddresses)(nil),      // 24: bringyour.ObservedAddresses
-	(*NetworkPeer)(nil),            // 25: bringyour.NetworkPeer
-	(*NetworkPeersReset)(nil),      // 26: bringyour.NetworkPeersReset
-	(*NetworkPeersUpdate)(nil),     // 27: bringyour.NetworkPeersUpdate
-	(*ExchangeSignals)(nil),        // 28: bringyour.ExchangeSignals
-	(*ExchangeSignal)(nil),         // 29: bringyour.ExchangeSignal
-	(*CreateContract)(nil),         // 30: bringyour.CreateContract
-	(*CreateContractResult)(nil),   // 31: bringyour.CreateContractResult
-	(*Contract)(nil),               // 32: bringyour.Contract
-	(*StoredContract)(nil),         // 33: bringyour.StoredContract
-	(*CloseContract)(nil),          // 34: bringyour.CloseContract
-	(*PeerAudit)(nil),              // 35: bringyour.PeerAudit
-	(*ControlPing)(nil),            // 36: bringyour.ControlPing
-	(*ProvidePing)(nil),            // 37: bringyour.ProvidePing
-	(*EncryptedKey)(nil),           // 38: bringyour.EncryptedKey
-	(*ClientKey)(nil),              // 39: bringyour.ClientKey
-	(*ClientPostQuantumKey)(nil),   // 40: bringyour.ClientPostQuantumKey
-	(*EncryptedControl)(nil),       // 41: bringyour.EncryptedControl
-	(*ResidentMigrate)(nil),        // 42: bringyour.ResidentMigrate
-	(*ResidentMoveTarget)(nil),     // 43: bringyour.ResidentMoveTarget
-	(*ResidentMoveResult)(nil),     // 44: bringyour.ResidentMoveResult
-	(*NetworkSessionsChanged)(nil), // 45: bringyour.NetworkSessionsChanged
-	(*StreamAuthorization)(nil),    // 46: bringyour.StreamAuthorization
-	(*Frame)(nil),                  // 47: bringyour.Frame
-	(MessageType)(0),               // 48: bringyour.MessageType
+	(SequenceRole)(0),                 // 0: bringyour.SequenceRole
+	(ProvideMode)(0),                  // 1: bringyour.ProvideMode
+	(SignalType)(0),                   // 2: bringyour.SignalType
+	(ContractError)(0),                // 3: bringyour.ContractError
+	(EncryptedControlType)(0),         // 4: bringyour.EncryptedControlType
+	(ClientPostQuantumKeyKind)(0),     // 5: bringyour.ClientPostQuantumKeyKind
+	(ResidentMoveKind)(0),             // 6: bringyour.ResidentMoveKind
+	(ResidentMoveOutcome)(0),          // 7: bringyour.ResidentMoveOutcome
+	(ResidentMoveReason)(0),           // 8: bringyour.ResidentMoveReason
+	(*TransferPath)(nil),              // 9: bringyour.TransferPath
+	(*TransferFrame)(nil),             // 10: bringyour.TransferFrame
+	(*FilteredTransferFrame)(nil),     // 11: bringyour.FilteredTransferFrame
+	(*Pack)(nil),                      // 12: bringyour.Pack
+	(*QueuedOpeningOwned)(nil),        // 13: bringyour.QueuedOpeningOwned
+	(*FilteredPack)(nil),              // 14: bringyour.FilteredPack
+	(*Ack)(nil),                       // 15: bringyour.Ack
+	(*QueuedOpeningCancellation)(nil), // 16: bringyour.QueuedOpeningCancellation
+	(*Tag)(nil),                       // 17: bringyour.Tag
+	(*Auth)(nil),                      // 18: bringyour.Auth
+	(*Provide)(nil),                   // 19: bringyour.Provide
+	(*ProvideKey)(nil),                // 20: bringyour.ProvideKey
+	(*StreamOpen)(nil),                // 21: bringyour.StreamOpen
+	(*StreamClose)(nil),               // 22: bringyour.StreamClose
+	(*StreamReset)(nil),               // 23: bringyour.StreamReset
+	(*CloseSequences)(nil),            // 24: bringyour.CloseSequences
+	(*ContractsNoRecord)(nil),         // 25: bringyour.ContractsNoRecord
+	(*ObservedAddresses)(nil),         // 26: bringyour.ObservedAddresses
+	(*NetworkPeer)(nil),               // 27: bringyour.NetworkPeer
+	(*NetworkPeersReset)(nil),         // 28: bringyour.NetworkPeersReset
+	(*NetworkPeersUpdate)(nil),        // 29: bringyour.NetworkPeersUpdate
+	(*ExchangeSignals)(nil),           // 30: bringyour.ExchangeSignals
+	(*ExchangeSignal)(nil),            // 31: bringyour.ExchangeSignal
+	(*CreateContract)(nil),            // 32: bringyour.CreateContract
+	(*CreateContractResult)(nil),      // 33: bringyour.CreateContractResult
+	(*Contract)(nil),                  // 34: bringyour.Contract
+	(*StoredContract)(nil),            // 35: bringyour.StoredContract
+	(*CloseContract)(nil),             // 36: bringyour.CloseContract
+	(*PeerAudit)(nil),                 // 37: bringyour.PeerAudit
+	(*ControlPing)(nil),               // 38: bringyour.ControlPing
+	(*ProvidePing)(nil),               // 39: bringyour.ProvidePing
+	(*EncryptedKey)(nil),              // 40: bringyour.EncryptedKey
+	(*ClientKey)(nil),                 // 41: bringyour.ClientKey
+	(*ClientPostQuantumKey)(nil),      // 42: bringyour.ClientPostQuantumKey
+	(*EncryptedControl)(nil),          // 43: bringyour.EncryptedControl
+	(*ResidentMigrate)(nil),           // 44: bringyour.ResidentMigrate
+	(*ResidentMoveTarget)(nil),        // 45: bringyour.ResidentMoveTarget
+	(*ResidentMoveResult)(nil),        // 46: bringyour.ResidentMoveResult
+	(*NetworkSessionsChanged)(nil),    // 47: bringyour.NetworkSessionsChanged
+	(*StreamAuthorization)(nil),       // 48: bringyour.StreamAuthorization
+	(*Frame)(nil),                     // 49: bringyour.Frame
+	(MessageType)(0),                  // 50: bringyour.MessageType
 }
 var file_transfer_proto_depIdxs = []int32{
 	9,  // 0: bringyour.TransferFrame.transfer_path:type_name -> bringyour.TransferPath
-	47, // 1: bringyour.TransferFrame.frame:type_name -> bringyour.Frame
-	48, // 2: bringyour.TransferFrame.message_type:type_name -> bringyour.MessageType
+	49, // 1: bringyour.TransferFrame.frame:type_name -> bringyour.Frame
+	50, // 2: bringyour.TransferFrame.message_type:type_name -> bringyour.MessageType
 	12, // 3: bringyour.TransferFrame.pack:type_name -> bringyour.Pack
-	14, // 4: bringyour.TransferFrame.ack:type_name -> bringyour.Ack
+	15, // 4: bringyour.TransferFrame.ack:type_name -> bringyour.Ack
 	0,  // 5: bringyour.TransferFrame.session_role:type_name -> bringyour.SequenceRole
 	9,  // 6: bringyour.FilteredTransferFrame.transfer_path:type_name -> bringyour.TransferPath
-	47, // 7: bringyour.Pack.frames:type_name -> bringyour.Frame
-	47, // 8: bringyour.Pack.contract_frame:type_name -> bringyour.Frame
-	15, // 9: bringyour.Pack.tag:type_name -> bringyour.Tag
-	47, // 10: bringyour.FilteredPack.contract_frame:type_name -> bringyour.Frame
-	15, // 11: bringyour.Ack.tag:type_name -> bringyour.Tag
-	18, // 12: bringyour.Provide.keys:type_name -> bringyour.ProvideKey
-	1,  // 13: bringyour.ProvideKey.mode:type_name -> bringyour.ProvideMode
-	19, // 14: bringyour.StreamReset.streams:type_name -> bringyour.StreamOpen
-	1,  // 15: bringyour.NetworkPeer.provide_modes:type_name -> bringyour.ProvideMode
-	25, // 16: bringyour.NetworkPeersUpdate.peers:type_name -> bringyour.NetworkPeer
-	29, // 17: bringyour.ExchangeSignals.signals:type_name -> bringyour.ExchangeSignal
-	2,  // 18: bringyour.ExchangeSignal.signal_type:type_name -> bringyour.SignalType
-	0,  // 19: bringyour.CreateContract.sender_role:type_name -> bringyour.SequenceRole
-	3,  // 20: bringyour.CreateContractResult.error:type_name -> bringyour.ContractError
-	32, // 21: bringyour.CreateContractResult.contract:type_name -> bringyour.Contract
-	30, // 22: bringyour.CreateContractResult.create_contract:type_name -> bringyour.CreateContract
-	1,  // 23: bringyour.Contract.provide_mode:type_name -> bringyour.ProvideMode
-	40, // 24: bringyour.ClientKey.post_quantum_key:type_name -> bringyour.ClientPostQuantumKey
-	5,  // 25: bringyour.ClientPostQuantumKey.kind:type_name -> bringyour.ClientPostQuantumKeyKind
-	4,  // 26: bringyour.EncryptedControl.control_type:type_name -> bringyour.EncryptedControlType
-	0,  // 27: bringyour.EncryptedControl.session_role:type_name -> bringyour.SequenceRole
-	6,  // 28: bringyour.ResidentMigrate.kind:type_name -> bringyour.ResidentMoveKind
-	43, // 29: bringyour.ResidentMigrate.targets:type_name -> bringyour.ResidentMoveTarget
-	7,  // 30: bringyour.ResidentMoveResult.outcome:type_name -> bringyour.ResidentMoveOutcome
-	8,  // 31: bringyour.ResidentMoveResult.reason:type_name -> bringyour.ResidentMoveReason
-	32, // [32:32] is the sub-list for method output_type
-	32, // [32:32] is the sub-list for method input_type
-	32, // [32:32] is the sub-list for extension type_name
-	32, // [32:32] is the sub-list for extension extendee
-	0,  // [0:32] is the sub-list for field type_name
+	49, // 7: bringyour.Pack.frames:type_name -> bringyour.Frame
+	49, // 8: bringyour.Pack.contract_frame:type_name -> bringyour.Frame
+	17, // 9: bringyour.Pack.tag:type_name -> bringyour.Tag
+	49, // 10: bringyour.FilteredPack.contract_frame:type_name -> bringyour.Frame
+	17, // 11: bringyour.Ack.tag:type_name -> bringyour.Tag
+	16, // 12: bringyour.Ack.queued_opening_cancellation:type_name -> bringyour.QueuedOpeningCancellation
+	20, // 13: bringyour.Provide.keys:type_name -> bringyour.ProvideKey
+	1,  // 14: bringyour.ProvideKey.mode:type_name -> bringyour.ProvideMode
+	21, // 15: bringyour.StreamReset.streams:type_name -> bringyour.StreamOpen
+	1,  // 16: bringyour.NetworkPeer.provide_modes:type_name -> bringyour.ProvideMode
+	27, // 17: bringyour.NetworkPeersUpdate.peers:type_name -> bringyour.NetworkPeer
+	31, // 18: bringyour.ExchangeSignals.signals:type_name -> bringyour.ExchangeSignal
+	2,  // 19: bringyour.ExchangeSignal.signal_type:type_name -> bringyour.SignalType
+	0,  // 20: bringyour.CreateContract.sender_role:type_name -> bringyour.SequenceRole
+	3,  // 21: bringyour.CreateContractResult.error:type_name -> bringyour.ContractError
+	34, // 22: bringyour.CreateContractResult.contract:type_name -> bringyour.Contract
+	32, // 23: bringyour.CreateContractResult.create_contract:type_name -> bringyour.CreateContract
+	1,  // 24: bringyour.Contract.provide_mode:type_name -> bringyour.ProvideMode
+	42, // 25: bringyour.ClientKey.post_quantum_key:type_name -> bringyour.ClientPostQuantumKey
+	5,  // 26: bringyour.ClientPostQuantumKey.kind:type_name -> bringyour.ClientPostQuantumKeyKind
+	4,  // 27: bringyour.EncryptedControl.control_type:type_name -> bringyour.EncryptedControlType
+	0,  // 28: bringyour.EncryptedControl.session_role:type_name -> bringyour.SequenceRole
+	6,  // 29: bringyour.ResidentMigrate.kind:type_name -> bringyour.ResidentMoveKind
+	45, // 30: bringyour.ResidentMigrate.targets:type_name -> bringyour.ResidentMoveTarget
+	7,  // 31: bringyour.ResidentMoveResult.outcome:type_name -> bringyour.ResidentMoveOutcome
+	8,  // 32: bringyour.ResidentMoveResult.reason:type_name -> bringyour.ResidentMoveReason
+	33, // [33:33] is the sub-list for method output_type
+	33, // [33:33] is the sub-list for method input_type
+	33, // [33:33] is the sub-list for extension type_name
+	33, // [33:33] is the sub-list for extension extendee
+	0,  // [0:33] is the sub-list for field type_name
 }
 
 func init() { file_transfer_proto_init() }
@@ -4342,23 +4501,23 @@ func file_transfer_proto_init() {
 	file_transfer_proto_msgTypes[0].OneofWrappers = []any{}
 	file_transfer_proto_msgTypes[1].OneofWrappers = []any{}
 	file_transfer_proto_msgTypes[3].OneofWrappers = []any{}
-	file_transfer_proto_msgTypes[4].OneofWrappers = []any{}
 	file_transfer_proto_msgTypes[5].OneofWrappers = []any{}
-	file_transfer_proto_msgTypes[10].OneofWrappers = []any{}
-	file_transfer_proto_msgTypes[16].OneofWrappers = []any{}
-	file_transfer_proto_msgTypes[20].OneofWrappers = []any{}
-	file_transfer_proto_msgTypes[21].OneofWrappers = []any{}
+	file_transfer_proto_msgTypes[6].OneofWrappers = []any{}
+	file_transfer_proto_msgTypes[12].OneofWrappers = []any{}
+	file_transfer_proto_msgTypes[18].OneofWrappers = []any{}
 	file_transfer_proto_msgTypes[22].OneofWrappers = []any{}
 	file_transfer_proto_msgTypes[23].OneofWrappers = []any{}
 	file_transfer_proto_msgTypes[24].OneofWrappers = []any{}
-	file_transfer_proto_msgTypes[32].OneofWrappers = []any{}
+	file_transfer_proto_msgTypes[25].OneofWrappers = []any{}
+	file_transfer_proto_msgTypes[26].OneofWrappers = []any{}
+	file_transfer_proto_msgTypes[34].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transfer_proto_rawDesc), len(file_transfer_proto_rawDesc)),
 			NumEnums:      9,
-			NumMessages:   38,
+			NumMessages:   40,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

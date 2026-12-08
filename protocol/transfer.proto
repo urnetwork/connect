@@ -154,6 +154,18 @@ message Pack {
     // opening or its generated reset. It changes neither application delivery
     // nor ordinary acknowledgement. Older receivers ignore this field.
     bool connect_race = 15;
+
+    // On the original singleton opening, permits a separate ownership
+    // notification and a typed pre-dial cancellation receipt.
+    bool queued_opening_feedback = 16;
+}
+
+// Identifies a provider's accepted original opening in its authenticated
+// receive sequence. It conveys no delivery or connection success.
+message QueuedOpeningOwned {
+    bytes sequence_id = 1;
+    uint64 opening_ordinal = 2;
+    bytes generation_id = 3;
 }
 
 
@@ -315,6 +327,18 @@ message Ack {
     // Only a delivery ACK carried by a verified physical platform receive
     // lane can complete enrollment.
     optional bytes stream_forwarding_acceptance = 15;
+
+    // Optional confirmation for an opted-in, queued generation canceled by
+    // its own reset before the dial-start transition.
+    optional QueuedOpeningCancellation queued_opening_cancellation = 18;
+}
+
+// Absolute ordinals in the acknowledged sequence and the same provider
+// generation that published its ownership before winner selection.
+message QueuedOpeningCancellation {
+    uint64 opening_ordinal = 1;
+    uint64 reset_ordinal = 2;
+    bytes generation_id = 3;
 }
 
 

@@ -5083,7 +5083,7 @@ func (self *Client) run() {
 				switch frame.GetMessageType() {
 				case protocol.MessageType_TransferAck:
 					ack = &protocol.Ack{}
-					if err := ProtoUnmarshal(frame.GetMessageBytes(), ack); err != nil {
+					if err := decodeLegacyAck(frame.GetMessageBytes(), ack); err != nil {
 						// bad protobuf
 						updatePeerAudit(source, func(a *PeerAudit) {
 							a.badMessage(ByteCount(len(transferFrameBytes)))
@@ -8615,6 +8615,7 @@ type ackFeedbackDetails struct {
 	// The items a receiver removed from its hold after acknowledging them.
 	sequenceNumbers                []uint64
 	connectedRaceResetPredecessors *nativeConnectedRaceResetPredecessors
+	queuedOpeningCancellation      *queuedOpeningCancellation
 }
 
 type receiveAckHandoffResult uint8
@@ -8678,11 +8679,17 @@ func receiveAckMessageFromProtocol(ack *protocol.Ack) (receiveAckMessage, error)
 		receiveAck.contractMissing = true
 	}
 	var predecessors *nativeConnectedRaceResetPredecessors
+	var queuedCancellation *queuedOpeningCancellation
 	if !receiveAck.selective && !receiveAck.contractMissing && !receiveAck.deliveredImmediately && !receiveAck.immediateSequenceNumberSet {
 		predecessors = nativeConnectedRaceResetPredecessorsFromWire(ack.ConnectedRaceReset, ack.ConnectedRaceResetPredecessors)
+		queuedCancellation = queuedOpeningCancellationFromProtocol(ack.QueuedOpeningCancellation)
 	}
-	if len(ack.EvictedSequenceNumbers) != 0 || predecessors != nil {
-		receiveAck.details = &ackFeedbackDetails{sequenceNumbers: ack.EvictedSequenceNumbers, connectedRaceResetPredecessors: predecessors}
+	if len(ack.EvictedSequenceNumbers) != 0 || predecessors != nil || queuedCancellation != nil {
+		receiveAck.details = &ackFeedbackDetails{
+			sequenceNumbers:                ack.EvictedSequenceNumbers,
+			connectedRaceResetPredecessors: predecessors,
+			queuedOpeningCancellation:      queuedCancellation,
+		}
 	}
 	return receiveAck, nil
 }
@@ -8883,6 +8890,7 @@ func (self *SendSequence) coalesceReceivedAck(
 	}
 	if ack.details != nil {
 		sequenceAck.connectedRaceResetPredecessors = ack.details.connectedRaceResetPredecessors
+		sequenceAck.setQueuedOpeningCancellation(ack.details.queuedOpeningCancellation)
 	}
 	if ack.contractMissing {
 		sequenceAck.contractMissing = true
@@ -12819,6 +12827,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 	}
 	var head bool
 	var connectRace bool
+	var queuedOpeningFeedback bool
 	var sequenceNumber uint64
 	if ack {
 		// An announcement is never a head: a head carries the current
@@ -12863,6 +12872,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 				assign()
 				if disposition.start == 0 && disposition.end == 1 && len(sendFrames) == 1 && !item.deliverImmediately {
 					connectRace = group.noteConnectedRaceOpeningWithLock(self, sequenceNumber)
+					queuedOpeningFeedback = connectRace
 				}
 				return true
 			}()
@@ -12981,17 +12991,18 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 		// frame_protobuf_test.go), without the intermediate Pack/TransferFrame/Tag/
 		// TransferPath structs, the Id.Bytes() escapes, or reflection.
 		spf := sendPackFrame{
-			path:               path,
-			messageId:          messageId,
-			sequenceId:         self.sequenceId,
-			sequenceNumber:     sequenceNumber,
-			head:               head,
-			nack:               !ack,
-			deliverImmediately: ack && item.deliverImmediately,
-			connectRace:        connectRace,
-			frames:             sendFrames,
-			contractFrame:      contractFrame,
-			tagSendTime:        uint64(sendTime.UnixMilli()),
+			path:                  path,
+			messageId:             messageId,
+			sequenceId:            self.sequenceId,
+			sequenceNumber:        sequenceNumber,
+			head:                  head,
+			nack:                  !ack,
+			deliverImmediately:    ack && item.deliverImmediately,
+			connectRace:           connectRace,
+			queuedOpeningFeedback: queuedOpeningFeedback,
+			frames:                sendFrames,
+			contractFrame:         contractFrame,
+			tagSendTime:           uint64(sendTime.UnixMilli()),
 		}
 		if contractId != nil && (!ack || compactContractHead || item.deliverImmediately) {
 			spf.contractId = contractId
@@ -13019,20 +13030,21 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 		// does not also force the v2 coalescer's fixed frame array onto the heap.
 		legacyFrames := slices.Clone(sendFrames)
 		pack := &protocol.Pack{
-			MessageId:          messageId.Bytes(),
-			SequenceId:         self.sequenceId.Bytes(),
-			SequenceNumber:     sequenceNumber,
-			Head:               head,
-			Frames:             legacyFrames,
-			ContractFrame:      contractFrame,
-			Nack:               !ack,
-			Tag:                self.rttWindow.openTag(sendTime),
-			ForceStream:        self.forceStream,
-			CompanionContract:  self.companionContract,
-			LogicalLane:        self.logicalLane,
-			ContractAhead:      (aheadContract != nil),
-			DeliverImmediately: ack && item.deliverImmediately,
-			ConnectRace:        connectRace,
+			MessageId:             messageId.Bytes(),
+			SequenceId:            self.sequenceId.Bytes(),
+			SequenceNumber:        sequenceNumber,
+			Head:                  head,
+			Frames:                legacyFrames,
+			ContractFrame:         contractFrame,
+			Nack:                  !ack,
+			Tag:                   self.rttWindow.openTag(sendTime),
+			ForceStream:           self.forceStream,
+			CompanionContract:     self.companionContract,
+			LogicalLane:           self.logicalLane,
+			ContractAhead:         (aheadContract != nil),
+			DeliverImmediately:    ack && item.deliverImmediately,
+			ConnectRace:           connectRace,
+			QueuedOpeningFeedback: queuedOpeningFeedback,
 		}
 		if contractId != nil && (!ack || compactContractHead || item.deliverImmediately) {
 			pack.ContractId = contractId.Bytes()
@@ -14674,6 +14686,14 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			apply(receipt.connectedRaceReset)
 			for _, outcome := range receipt.connectedRaceResetPredecessors.values() {
 				apply(outcome)
+			}
+		}
+	}
+	if len(immediateBoundary) == 1 {
+		receipt := immediateBoundary[0]
+		if result := receipt.queuedOpeningCancellation(); result != nil && result.resetOrdinal <= ackSequenceNumber {
+			if reset := self.resendQueue.GetBySequenceNumber(result.resetOrdinal); reset != nil {
+				self.applyQueuedOpeningCancellation(reset, receipt, ackSequenceNumber)
 			}
 		}
 	}
@@ -17787,9 +17807,11 @@ func (self *ReceiveSequence) Run() {
 			}
 
 			connectedRaceReset := sendAck.connectedRaceReset
+			queuedCancellation := sendAck.queuedOpeningCancellation().protocol()
 			var resetPredecessors []byte
 			if !sendAck.allowsConnectedRaceReset() {
 				connectedRaceReset = 0
+				queuedCancellation = nil
 			} else if connectedRaceReset != 0 && sendAck.connectedRaceResetPredecessors != nil {
 				var resetBuffer [nativeConnectedRaceResetPredecessorBytes]byte
 				resetPredecessors = sendAck.connectedRaceResetPredecessors.appendWire(resetBuffer[:0])
@@ -17825,6 +17847,12 @@ func (self *ReceiveSequence) Run() {
 				if sendAck.contractMissing {
 					saf.missingContractId = &sendAck.missingContractId
 				}
+				if queuedCancellation != nil {
+					saf.queuedOpeningCancellation, _ = proto.Marshal(queuedCancellation)
+					if !nativeConnectedRaceAckFits(path, saf.size(), len(evictedSequenceNumbers)) {
+						saf.queuedOpeningCancellation = nil
+					}
+				}
 				for saf.connectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, saf.size(), len(evictedSequenceNumbers)) {
 					if n := len(saf.connectedRaceResetPredecessors); n != 0 {
 						saf.connectedRaceResetPredecessors = saf.connectedRaceResetPredecessors[:n-4]
@@ -17847,6 +17875,7 @@ func (self *ReceiveSequence) Run() {
 					ConnectedRaceReset:         connectedRaceReset,
 				}
 				ack.ConnectedRaceResetPredecessors = resetPredecessors
+				ack.QueuedOpeningCancellation = queuedCancellation
 				if sendAck.immediateSequenceNumberSet {
 					ordinal := sendAck.immediateSequenceNumber
 					ack.ImmediateSequenceNumber = &ordinal
@@ -17871,6 +17900,12 @@ func (self *ReceiveSequence) Run() {
 						MessageType:  protocol.MessageType_TransferAck,
 						MessageBytes: ackBytes,
 					},
+				}
+				if ack.QueuedOpeningCancellation != nil && !nativeConnectedRaceAckFits(path, proto.Size(transferFrame), len(evictedSequenceNumbers)) {
+					MessagePoolReturn(ackBytes)
+					ack.QueuedOpeningCancellation = nil
+					ackBytes, _ = ProtoMarshal(ack)
+					transferFrame.Frame.MessageBytes = ackBytes
 				}
 				for ack.ConnectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, proto.Size(transferFrame), len(evictedSequenceNumbers)) {
 					MessagePoolReturn(ackBytes)
@@ -18804,25 +18839,26 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			queueByteCount:   queueByteCount,
 		},
 
-		contractId:         contractId,
-		receiveTime:        receiveTime,
-		receivedAtNanos:    receivePack.receivedAtNanos,
-		frames:             receivePack.Pack.Frames,
-		contractFrame:      receivePack.Pack.ContractFrame,
-		contractAhead:      receivePack.Pack.ContractAhead,
-		noBudget:           noBudget,
-		deliverImmediately: receivePack.Pack.DeliverImmediately,
-		connectRace:        receivePack.Pack.ConnectRace,
-		receiveCallback:    receivePack.ReceiveCallback,
-		head:               receivePack.Pack.Head,
-		ack:                !receivePack.Pack.Nack,
-		tagSendTime:        receivePack.Pack.GetTag().GetSendTime(),
-		tagSet:             receivePack.Pack.Tag != nil,
-		inUse:              receivePack.decodedOwner != nil,
-		decodedOwner:       receivePack.decodedOwner,
-		transferFrameBytes: receivePack.TransferFrameBytes,
-		transportType:      receivePack.TransportType,
-		unwrapped:          receivePack.Unwrapped,
+		contractId:            contractId,
+		receiveTime:           receiveTime,
+		receivedAtNanos:       receivePack.receivedAtNanos,
+		frames:                receivePack.Pack.Frames,
+		contractFrame:         receivePack.Pack.ContractFrame,
+		contractAhead:         receivePack.Pack.ContractAhead,
+		noBudget:              noBudget,
+		deliverImmediately:    receivePack.Pack.DeliverImmediately,
+		connectRace:           receivePack.Pack.ConnectRace,
+		queuedOpeningFeedback: receivePack.Pack.QueuedOpeningFeedback,
+		receiveCallback:       receivePack.ReceiveCallback,
+		head:                  receivePack.Pack.Head,
+		ack:                   !receivePack.Pack.Nack,
+		tagSendTime:           receivePack.Pack.GetTag().GetSendTime(),
+		tagSet:                receivePack.Pack.Tag != nil,
+		inUse:                 receivePack.decodedOwner != nil,
+		decodedOwner:          receivePack.decodedOwner,
+		transferFrameBytes:    receivePack.TransferFrameBytes,
+		transportType:         receivePack.TransportType,
+		unwrapped:             receivePack.Unwrapped,
 	}
 	if paidBudget != nil {
 		paidBudget.admissionRoot().admissionLock.Unlock()
@@ -19352,24 +19388,25 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 			messageByteCount: receivePack.MessageByteCount,
 			queueByteCount:   queueByteCount,
 		},
-		contractId:         contractId,
-		receiveTime:        receiveTime,
-		receivedAtNanos:    receivePack.receivedAtNanos,
-		frames:             receivePack.Pack.Frames,
-		contractFrame:      receivePack.Pack.ContractFrame,
-		contractAhead:      receivePack.Pack.ContractAhead,
-		noBudget:           noBudget,
-		deliverImmediately: receivePack.Pack.DeliverImmediately,
-		connectRace:        receivePack.Pack.ConnectRace,
-		receiveCallback:    receivePack.ReceiveCallback,
-		head:               receivePack.Pack.Head,
-		ack:                !receivePack.Pack.Nack,
-		tagSendTime:        receivePack.Pack.GetTag().GetSendTime(),
-		tagSet:             receivePack.Pack.Tag != nil,
-		inUse:              receivePack.decodedOwner != nil,
-		decodedOwner:       receivePack.decodedOwner,
-		transferFrameBytes: receivePack.TransferFrameBytes,
-		transportType:      receivePack.TransportType,
+		contractId:            contractId,
+		receiveTime:           receiveTime,
+		receivedAtNanos:       receivePack.receivedAtNanos,
+		frames:                receivePack.Pack.Frames,
+		contractFrame:         receivePack.Pack.ContractFrame,
+		contractAhead:         receivePack.Pack.ContractAhead,
+		noBudget:              noBudget,
+		deliverImmediately:    receivePack.Pack.DeliverImmediately,
+		connectRace:           receivePack.Pack.ConnectRace,
+		queuedOpeningFeedback: receivePack.Pack.QueuedOpeningFeedback,
+		receiveCallback:       receivePack.ReceiveCallback,
+		head:                  receivePack.Pack.Head,
+		ack:                   !receivePack.Pack.Nack,
+		tagSendTime:           receivePack.Pack.GetTag().GetSendTime(),
+		tagSet:                receivePack.Pack.Tag != nil,
+		inUse:                 receivePack.decodedOwner != nil,
+		decodedOwner:          receivePack.decodedOwner,
+		transferFrameBytes:    receivePack.TransferFrameBytes,
+		transportType:         receivePack.TransportType,
 		// nack items send no ack, so `unwrapped` was historically unused here;
 		// the EncryptionModeRequired receive gate in `receiveHead` now reads it
 		// to refuse plaintext application frames on this path too
@@ -20117,10 +20154,11 @@ type receiveItem struct {
 	// The contract frame announces a successor rather than opening it
 	// (THROUGHPUTFIX §39.1): it is verified and stored, and the sequence does
 	// not switch to it.
-	contractAhead      bool
-	noBudget           bool
-	deliverImmediately bool
-	connectRace        bool
+	contractAhead         bool
+	noBudget              bool
+	deliverImmediately    bool
+	connectRace           bool
+	queuedOpeningFeedback bool
 	// Immediate delivery handed this item over ahead of an undelivered
 	// earlier ordinal; see Peer.aheadOfGap.
 	aheadOfGap bool

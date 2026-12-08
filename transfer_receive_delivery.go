@@ -42,24 +42,25 @@ type receiveDeliveryQueue struct {
 }
 
 type receiveDeliveryReceipt struct {
-	queue               *receiveDeliveryQueue
-	item                *receiveItem
-	ack                 sequenceAck
-	bytes               ByteCount
-	messageBytes        ByteCount
-	pending             int
-	required            bool
-	claimed             bool
-	sealed              bool
-	secured             bool
-	failed              bool
-	immediateHistory    *receiveImmediateHistory
-	immediateRange      *receiveImmediateRange
-	immediateToken      uint64
-	control             bool
-	controlReserve      bool
-	connectRace         bool
-	firstSequenceNumber uint64
+	queue                 *receiveDeliveryQueue
+	item                  *receiveItem
+	ack                   sequenceAck
+	bytes                 ByteCount
+	messageBytes          ByteCount
+	pending               int
+	required              bool
+	claimed               bool
+	sealed                bool
+	secured               bool
+	failed                bool
+	immediateHistory      *receiveImmediateHistory
+	immediateRange        *receiveImmediateRange
+	immediateToken        uint64
+	control               bool
+	controlReserve        bool
+	connectRace           bool
+	queuedOpeningFeedback bool
+	firstSequenceNumber   uint64
 }
 
 // Two small control owners permit one applied update to compact with its
@@ -193,6 +194,7 @@ func (q *receiveDeliveryQueue) appendLocked(item *receiveItem, required bool, ad
 		return nil, false
 	}
 	r := &receiveDeliveryReceipt{queue: q, item: item, bytes: bytes, messageBytes: item.messageByteCount,
+		queuedOpeningFeedback: item.queuedOpeningFeedback,
 		connectRace: item.connectRace && item.ack && !item.deliverImmediately &&
 			len(item.frames) == 1 && item.frames[0] != nil && item.frames[0].MessageType == protocol.MessageType_IpIpPacketToProvider,
 		required: required, control: control, controlReserve: controlReserve, firstSequenceNumber: item.sequenceNumber, ack: sequenceAck{
@@ -382,7 +384,7 @@ func (q *receiveDeliveryQueue) advanceLocked(changed *receiveDeliveryReceipt) []
 			index++
 			continue
 		}
-		if previous.ack.connectedRaceReset != 0 {
+		if previous.ack.hasRaceResetFeedback() {
 			current.ack.inheritConnectedRaceReset(previous.ack)
 		}
 		current.firstSequenceNumber = previous.firstSequenceNumber

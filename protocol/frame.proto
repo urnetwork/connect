@@ -109,6 +109,9 @@ enum MessageType {
     // reported. An older platform drops the unknown message type, which leaves
     // the contract to its expiry sweep, as a silent party does.
     TransferContractsNoRecord = 38;
+
+    // Optional custody feedback for an explicitly opted-in native TCP opening.
+    TransferQueuedOpeningOwned = 39;
     // ── URmessage (beta/message). Block 1000-1099 reserved so parallel beta
     // branches do not collide. Every operation lives in a oneof inside
     // MessageServerRequest/Response/Push, NOT as its own MessageType.

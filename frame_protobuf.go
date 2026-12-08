@@ -168,9 +168,10 @@ type sendPackFrame struct {
 	// successor rather than opening it (THROUGHPUTFIX §39.1). Emitted only
 	// when true, and only to a receiver that advertised the capability, so a
 	// legacy peer's wire is unchanged.
-	contractAhead      bool
-	connectRace        bool
-	deliverImmediately bool
+	contractAhead         bool
+	connectRace           bool
+	queuedOpeningFeedback bool
+	deliverImmediately    bool
 }
 
 // sizePack returns the encoded size of the Pack submessage body.
@@ -222,6 +223,9 @@ func (m *sendPackFrame) sizePack() int {
 	}
 	if m.connectRace {
 		n += protoSizeTag(15) + 1
+	}
+	if m.queuedOpeningFeedback {
+		n += protoSizeTag(16) + 1
 	}
 	return n
 }
@@ -287,6 +291,10 @@ func (m *sendPackFrame) appendPack(b []byte) []byte {
 	}
 	if m.connectRace {
 		b = protoAppendTag(b, 15, protoWireVarint)
+		b = append(b, 1)
+	}
+	if m.queuedOpeningFeedback {
+		b = protoAppendTag(b, 16, protoWireVarint)
 		b = append(b, 1)
 	}
 	return b
@@ -388,6 +396,7 @@ type sendAckFrame struct {
 	streamForwardingAcceptance []byte
 
 	connectedRaceResetPredecessors []byte
+	queuedOpeningCancellation      []byte
 }
 
 func (m *sendAckFrame) sizeAck() int {
@@ -444,6 +453,9 @@ func (m *sendAckFrame) sizeAck() int {
 	}
 	if count := len(m.connectedRaceResetPredecessors); count != 0 {
 		n += protoSizeTag(17) + protowire.SizeBytes(count)
+	}
+	if count := len(m.queuedOpeningCancellation); count != 0 {
+		n += protoSizeTag(18) + protowire.SizeBytes(count)
 	}
 	return n
 }
@@ -520,6 +532,10 @@ func (m *sendAckFrame) appendAck(b []byte) []byte {
 	if len(m.connectedRaceResetPredecessors) != 0 {
 		b = protoAppendTag(b, 17, protoWireBytes)
 		b = protowire.AppendBytes(b, m.connectedRaceResetPredecessors)
+	}
+	if len(m.queuedOpeningCancellation) != 0 {
+		b = protoAppendTag(b, 18, protoWireBytes)
+		b = protowire.AppendBytes(b, m.queuedOpeningCancellation)
 	}
 	return b
 }
@@ -867,6 +883,7 @@ type decodedTransferFrame struct {
 	ackTag                     protocol.Tag
 	sessionRole                protocol.SequenceRole
 	companion                  bool
+	queuedCancellationSeen     bool
 }
 
 // decodedTransferFrame itself contains pointer-bearing protobuf views into its
@@ -1303,13 +1320,17 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 				return nil, false
 			}
 			pack.Tag = tg
-		case 15:
+		case 15, 16:
 			value, n := consumeConnectRaceField(num, typ, b)
 			if n < 0 {
 				return nil, false
 			}
 			b = b[n:]
-			pack.ConnectRace = value == 1
+			if num == 15 {
+				pack.ConnectRace = value == 1
+			} else {
+				pack.QueuedOpeningFeedback = value == 1
+			}
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -1462,13 +1483,17 @@ func decodePackOwned(b []byte, prepaid ...*decodedPackOwner) (owner *decodedPack
 				return nil, false
 			}
 			pack.Tag = &owner.tag
-		case 15:
+		case 15, 16:
 			value, n := consumeConnectRaceField(num, typ, b)
 			if n < 0 {
 				return nil, false
 			}
 			b = b[n:]
-			pack.ConnectRace = value == 1
+			if num == 15 {
+				pack.ConnectRace = value == 1
+			} else {
+				pack.QueuedOpeningFeedback = value == 1
+			}
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -1493,11 +1518,70 @@ func consumeConnectedRaceResetPredecessors(typ protowire.Type, b []byte) ([]byte
 	return value, n
 }
 
+// An invalid optional result does not interfere with ordinary ACK handling.
+func consumeQueuedOpeningCancellation(num protowire.Number, typ protowire.Type, b []byte, seen *bool) (*protocol.QueuedOpeningCancellation, int) {
+	repeated := *seen
+	*seen = true
+	if typ != protowire.BytesType {
+		return nil, protowire.ConsumeFieldValue(num, typ, b)
+	}
+	payload, n := protowire.ConsumeBytes(b)
+	if n < 0 || repeated || len(payload) > queuedOpeningFeedbackMaxBytes {
+		return nil, n
+	}
+	message := &protocol.QueuedOpeningCancellation{}
+	if ProtoUnmarshal(payload, message) != nil {
+		return nil, n
+	}
+	return message, n
+}
+
+// Check the optional nested result before the generated decoder materializes
+// it. The generated decoder still owns the ACK's ordinary fields.
+func decodeLegacyAck(body []byte, ack *protocol.Ack) error {
+	var seen bool
+	var result *protocol.QueuedOpeningCancellation
+	var ordinary []byte
+	for remaining := body; len(remaining) != 0; {
+		number, wireType, tagLength := protowire.ConsumeTag(remaining)
+		if tagLength < 0 {
+			return protowire.ParseError(tagLength)
+		}
+		field := remaining[tagLength:]
+		var valueLength int
+		if number == 18 {
+			if !seen {
+				ordinary = append(ordinary, body[:len(body)-len(remaining)]...)
+			}
+			result, valueLength = consumeQueuedOpeningCancellation(number, wireType, field, &seen)
+		} else {
+			valueLength = protowire.ConsumeFieldValue(number, wireType, field)
+		}
+		if valueLength < 0 {
+			return protowire.ParseError(valueLength)
+		}
+		fieldLength := tagLength + valueLength
+		if seen && number != 18 {
+			ordinary = append(ordinary, remaining[:fieldLength]...)
+		}
+		remaining = remaining[fieldLength:]
+	}
+	if seen {
+		body = ordinary
+	}
+	if err := ProtoUnmarshal(body, ack); err != nil {
+		return err
+	}
+	ack.QueuedOpeningCancellation = result
+	return nil
+}
+
 func decodeAck(b []byte) (*protocol.Ack, bool) {
 	ack := &protocol.Ack{}
 	var recordSeen bool
 	var record []byte
 	var resetPredecessors []byte
+	var queuedCancellationSeen bool
 	for 0 < len(b) {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -1670,6 +1754,13 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 			if typ == protowire.BytesType {
 				resetPredecessors = value
 			}
+		case 18:
+			value, n := consumeQueuedOpeningCancellation(num, typ, b, &queuedCancellationSeen)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			ack.QueuedOpeningCancellation = value
 		case 15:
 			value, vn := consumeStreamForwardingRecord(b, typ, streamForwardingAnswerByteCount)
 			if vn < 0 {
@@ -1877,6 +1968,13 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 			if typ == protowire.BytesType {
 				resetPredecessors, resetPredecessorsSeen = value, true
 			}
+		case 18:
+			value, n := consumeQueuedOpeningCancellation(num, typ, b, &decoded.queuedCancellationSeen)
+			if n < 0 {
+				return false
+			}
+			b = b[n:]
+			ack.QueuedOpeningCancellation = value
 		case 15:
 			value, vn := consumeStreamForwardingRecord(b, typ, streamForwardingAnswerByteCount)
 			if vn < 0 {
