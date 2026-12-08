@@ -267,14 +267,16 @@ TURN anycast addresses), `198.18.0.0/15` and `240.0.0.0/4`. TCP to the
 benchmarking blocks is the synthetic speed server, which every NAT serves in
 memory and never dials. In the provider role a public destination is also
 refused when it is the provider host or on one of its links
-(docs/IP_SECURITY.md §2.2.2): every public interface address with its
-interface prefix, at least the `/56` around every IPv6 address
-(`ProviderLocalSecurityPolicySettings.Ipv6PrefixBits`) even when the
-interface reports a `/128`, the addresses the platform observes the host
-connecting from, the service anycast addresses the network in front of the
-host answers (PCP `192.0.0.9` and `2001:1::1`, TURN `192.0.0.10` and
-`2001:1::2`, DNS-SD service registration `2001:1::3`), and the v4-mapped form
-of a local IPv4 address.
+(docs/IP_SECURITY.md §2.2.2): every public interface address, the interface
+subnet of a public IPv4 one only when it is `/28` or narrower, the `/56`
+around every IPv6 address (`ProviderLocalSecurityPolicySettings.Ipv6PrefixBits`),
+never narrower than its `/64`, even when the interface reports a `/128`, an
+IPv6 interface prefix wider than that only down to `/48`, the addresses the
+platform observes the host connecting from, the service anycast addresses the
+network in front of the host answers (PCP `192.0.0.9` and `2001:1::1`, TURN
+`192.0.0.10` and `2001:1::2`, DNS-SD service registration `2001:1::3`), and
+the v4-mapped form of a local IPv4 address. Such a refusal is a drop, not an
+incident (rules generation 6).
 
 C5. DoH. Populate `RemoteDohUrlsIpv6`, `RemoteDnsIpv6` and `LocalDnsIpv6`
 with the v6 endpoints of the existing operators; `DefaultDohSettings().
