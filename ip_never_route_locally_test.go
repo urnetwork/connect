@@ -136,7 +136,7 @@ type neverLocalSweepClient struct {
 
 // A multi client with the client role's default security policy and an empty
 // generator. The configured local dialer is the spy.
-func newNeverLocalSweepClient(t *testing.T, neverLocal bool) *neverLocalSweepClient {
+func newNeverLocalSweepClient(t *testing.T, neverLocal bool, configure ...func(*MultiClientSettings)) *neverLocalSweepClient {
 	t.Helper()
 	client := &neverLocalSweepClient{
 		dials:    make(chan string, 1024),
@@ -159,6 +159,9 @@ func newNeverLocalSweepClient(t *testing.T, neverLocal bool) *neverLocalSweepCli
 			}
 			return nil, errors.New("the test dials nothing")
 		},
+	}
+	for _, apply := range configure {
+		apply(settings)
 	}
 	client.multi = NewRemoteUserNatMultiClient(
 		context.Background(),
@@ -562,5 +565,80 @@ func TestLocalUserNatNoEgressOpensNoEchoSocket(t *testing.T) {
 	}
 	if count := runEchoFlow(natIcmpSettings(false)); count != 1 {
 		t.Fatalf("a nat with egress asked for an echo socket %d times, expected once", count)
+	}
+}
+
+// The first port 25 packet a client with no local route refuses calls
+// NeverLocalSmtpAttempt once, with nothing of the packet. Later port 25
+// packets, to any destination and through either entry, are blocked as before
+// and call nothing more.
+func TestMultiClientNeverRouteLocallySmtpAttemptCallsOnce(t *testing.T) {
+	attemptCount := atomic.Int64{}
+	client := newNeverLocalSweepClient(t, true, func(settings *MultiClientSettings) {
+		settings.NeverLocalSmtpAttempt = func() {
+			attemptCount.Add(1)
+		}
+	})
+
+	sourcePort := 49000
+	for i, destination := range neverLocalSweepDestinations {
+		for _, batch := range []bool{false, true} {
+			sourcePort += 1
+			localCount, blockCount := client.send(neverLocalSweepPacket(IpProtocolTcp, destination.ip, smtpLocalPort, sourcePort, true, nil), batch)
+			if localCount != 0 || blockCount != 1 {
+				t.Fatalf("smtp %d to %s: local %d block %d, want blocked", i, destination.name, localCount, blockCount)
+			}
+			if count := attemptCount.Load(); count != 1 {
+				t.Fatalf("smtp %d to %s: the attempt was called %d times, want once", i, destination.name, count)
+			}
+		}
+	}
+	client.requireNoDial(t)
+}
+
+// Nothing but port 25 over tcp calls NeverLocalSmtpAttempt: blocked and allowed
+// flows of every other port, and udp to port 25, call nothing.
+func TestMultiClientNeverRouteLocallyOtherTrafficCallsNoSmtpAttempt(t *testing.T) {
+	attemptCount := atomic.Int64{}
+	client := newNeverLocalSweepClient(t, true, func(settings *MultiClientSettings) {
+		settings.NeverLocalSmtpAttempt = func() {
+			attemptCount.Add(1)
+		}
+	})
+	client.multi.SetBlockActionOverrides(neverLocalSweepOverrideSets[len(neverLocalSweepOverrideSets)-1].overrides(nil))
+
+	sourcePort := 50000
+	for _, destination := range neverLocalSweepDestinations {
+		for _, port := range neverLocalSweepPorts {
+			sourcePort += 1
+			if port != smtpLocalPort {
+				client.send(neverLocalSweepPacket(IpProtocolTcp, destination.ip, port, sourcePort, true, nil), false)
+			}
+			client.send(neverLocalSweepPacket(IpProtocolUdp, destination.ip, port, sourcePort, false, []byte("hello")), false)
+		}
+	}
+	if count := attemptCount.Load(); count != 0 {
+		t.Fatalf("other traffic called the smtp attempt %d times", count)
+	}
+}
+
+// A client that keeps its local route routes port 25 locally and never calls
+// NeverLocalSmtpAttempt.
+func TestMultiClientLocalRouteSmtpCallsNoAttempt(t *testing.T) {
+	attemptCount := atomic.Int64{}
+	client := newNeverLocalSweepClient(t, false, func(settings *MultiClientSettings) {
+		settings.NeverLocalSmtpAttempt = func() {
+			attemptCount.Add(1)
+		}
+	})
+	sourcePort := 51000
+	for _, destination := range neverLocalSweepDestinations {
+		sourcePort += 1
+		if localCount, _ := client.send(neverLocalSweepPacket(IpProtocolTcp, destination.ip, smtpLocalPort, sourcePort, true, nil), false); localCount != 1 {
+			t.Fatalf("smtp to %s was not routed locally", destination.name)
+		}
+	}
+	if count := attemptCount.Load(); count != 0 {
+		t.Fatalf("a client with a local route called the smtp attempt %d times", count)
 	}
 }

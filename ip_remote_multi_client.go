@@ -1392,6 +1392,11 @@ type MultiClientSettings struct {
 	// reaches the nat sends from the server. False keeps the local route of a
 	// client on the user's own device.
 	NeverRouteLocally bool
+	// NeverLocalSmtpAttempt, when set on a client with no local route, is called
+	// once per client, the first time it refuses a packet to SMTP's port 25. The
+	// call carries nothing of the packet: no address, port or content. It runs
+	// on the send path and must not block. Nil calls nothing.
+	NeverLocalSmtpAttempt func()
 
 	// used when reconnect scale is not set in a custom performance profile
 	DefaultReconnectScale float64
@@ -2115,6 +2120,9 @@ type RemoteUserNatMultiClient struct {
 	// Redundant TCP packets are deliberately refused before admission. Count
 	// packets, not send calls, so singular and grouped sends reconcile alike.
 	tcpCollapseDropCount atomic.Uint64
+	// set once this client with no local route refused port 25
+	// (MultiClientSettings.NeverLocalSmtpAttempt)
+	neverLocalSmtpAttempted atomic.Bool
 	// Native ready-only offers can refuse unavailable routes or admission
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
@@ -7316,7 +7324,8 @@ func (self *RemoteUserNatMultiClient) smtpBlockActionParts(
 //
 // A client with no local route (MultiClientSettings.NeverRouteLocally) has no
 // route for port 25 at all: every packet is blocked, whatever the overrides
-// say, and refused at once with a reset, as plaintext SMTP is.
+// say, and refused at once with a reset, as plaintext SMTP is. The first one
+// calls MultiClientSettings.NeverLocalSmtpAttempt, with nothing of the packet.
 func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
@@ -7353,6 +7362,7 @@ func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 		self.eventEpochChange()
 		if neverLocal {
 			deliverTcpPolicyReset(self.deliverReceivePacket, source, provideMode, ipPath, packet)
+			self.neverLocalSmtpAttempt()
 		}
 		return false
 	}
@@ -7366,6 +7376,16 @@ func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 		self.eventEpochChange()
 	}
 	return success
+}
+
+// Calls MultiClientSettings.NeverLocalSmtpAttempt the first time only. The
+// call passes nothing of the refused packet.
+func (self *RemoteUserNatMultiClient) neverLocalSmtpAttempt() {
+	attempt := self.settings.NeverLocalSmtpAttempt
+	if attempt == nil || !self.neverLocalSmtpAttempted.CompareAndSwap(false, true) {
+		return
+	}
+	HandleError(attempt)
 }
 
 func (self *RemoteUserNatMultiClient) rejectSmtpPacket(
