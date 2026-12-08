@@ -190,7 +190,7 @@ func TestNativeConnectedRaceCumulativePrefixRetiresBothExactOpenings(t *testing.
 			makeOffer := func(at time.Time) *connectSynOffer {
 				channel.packetTransferNowForTest = func() time.Time { return at }
 				channel.stateLock.Lock()
-				offer := channel.newConnectSynOfferWithLock()
+				offer := channel.newConnectSynOfferWithLock(0)
 				channel.stateLock.Unlock()
 				offer.orderedReturnEligible = true
 				offer.materialized.Store(true)
