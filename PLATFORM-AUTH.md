@@ -146,7 +146,7 @@ too busy to sign), `malformed`, `unknown_certificate`, `unpinned_root`,
 feedback log upload like the key exchange's), and the counts since the last
 report ride on the next proof request (`X-UR-Platform-Auth-Report`, or in the
 QUIC request). The front counts them as
-`urnetwork_connect_platform_auth_client_outcomes_total` by outcome, transport,
+`urnetwork_connect_platform_auth_client_outcomes_total` by outcome,
 release and platform. Nothing is refused.
 
 **Refusal.** Built into the same code and on by default, but held by a
@@ -160,55 +160,79 @@ no remote switch and no setting that turns it off.
 
 ## 7. The issuer
 
-One issuing job holds the root (owner decision D4). Every day it makes a fresh
-ML-DSA-87 key for each front host, certifies it for 72 hours, and stores it for
-the fronts. A front loads its host's newest key in date, so the daily keys
-overlap by two days and a missed day is not an outage.
+One issuing job holds the root (owner decision D4). Every day, in a 30-minute
+window from 00:20 UTC, it makes a fresh ML-DSA-87 key for each front host,
+certifies it for 72 hours (backdated an hour, for clocks a little behind),
+and stores it for the fronts. A front loads its host's newest key in date, so
+the daily keys overlap by two days and a missed day is not an outage.
 
-**Where it runs: its own unit**, the `platformauth` service, with one block on
-one host. The root is the service's one scoped secret (warpctl `secret_files`),
-delivered to that host only and kept out of the vault tree every edge gets.
-The taskworker was not chosen: every taskworker block mounts the whole vault on
-every taskworker host, and warpctl mounts a service's scoped secrets into every
-block of it, so the root would sit on all of them.
+**Where it runs: its own unit, not the taskworker.** The job is one run of
+`taskworker platform-auth-issue` (server platformauth), started by a daily
+timer on one host, in the taskworker's image, with the root bind-mounted into
+that run alone from a root-only path outside the vault tree the services
+mount. A daily run issues only in its window and only once a day, so a timer
+that fires twice issues once.
+- Not a taskworker task: every taskworker block mounts the whole vault on
+  every taskworker host, so the root would sit on all of them, readable by
+  every service there.
+- Not a warp service with the root as a scoped secret (warpctl
+  `secret_files`): warpctl resolves those from the vault tree, which every
+  other service on the host mounts too.
+- The one-shot run reuses an image already on the host, so it needs no new
+  image or build step.
+
+The owner can also issue by hand (`platformauthctl issue --manual`), to
+bootstrap or to replace a key; that issue is labeled manual.
 
 **How the keys reach the fronts.** The issuer stores each key's certificate and
 its private seed, the seed sealed with AES-256-GCM under a key derived from a
-wrapping secret in vault (`platform_auth.yml`) and the host's name, with the
-certificate hash as associated data. Each front process reads its host's newest
-key every 10 minutes and at start, never on a connection's path. So a database
-copy alone yields no server key, and no front ever holds the root.
+wrapping secret in the vault (`platform_auth.yml`) and the host's name, with
+the certificate hash as associated data (`platform_auth_server_key`, one row a
+key, never changed: the issue log). Each front process reads its host's newest
+key in date every 10 minutes and at start, never on a connection's path, and
+checks that the seed opens for its host and makes the certificate's key. So a
+database copy alone yields no server key, and no front ever holds the root.
+
+Only the connect processes hold server keys: they end the platform's TLS (the
+front's TCP 443, its QUIC and DNS-carried QUIC, and connect's own QUIC
+listeners). The api sits behind the front and never sees TLS, and extenders
+relay the inner TLS without ending it. A connection whose TLS a front behind
+nginx ended gets no proof; the client counts it unavailable.
 
 The hosts are the edge inventory's (the hosts whose interfaces clients reach).
-An issue for any other host is refused.
 
 **The alert.** Every issue is a row of the issue log, with its host, its issuer
-and whether the daily schedule made it. A taskworker task reads the log every
-10 minutes and exports what the alerts read:
-- any issue outside the daily schedule (a manual issue, or one outside its
-  window) alerts at once;
-- a front host whose newest key expires within 24 hours alerts (a missed
-  issue);
-- a stopped watch alerts.
+and its schedule. A taskworker task reads the log every 10 minutes and exports
+what the rules read (grafana/alerting/platform-auth.yml in the warp repo):
+- `PlatformAuthUnscheduledIssue` pages on any issue in the last 6 hours the
+  daily schedule did not make: a manual issue, or one outside its window;
+- `PlatformAuthKeyEnding` warns when a front host's newest key ends within a
+  day: a missed issue;
+- `PlatformAuthWatchStopped` warns when the watch has not run for an hour.
 
-A front also exports whether it holds a key in date, and when it expires.
+A front also exports when its key ends, and its proofs by transport and
+result.
 
 ## 8. Cost per connection
 
-Only connections of PQ-on clients pay.
+Only connections of PQ-on clients pay, and each pays once.
 - Server: one ML-DSA-87 signature per connection, made when the client first
-  asks and kept with the connection, so a connection never signs twice. A
-  bounded number of signatures run at once; past that the proof is skipped and
-  the client counts `unavailable`.
+  asks and kept with the connection. At most a quarter of a process's cores
+  sign at once; past a 100 ms wait for one, the proof is skipped and the client
+  counts `unavailable`. On an M1 Max under heavy load (a load average of about
+  150) one signature took 2.6 ms and one verification 0.5 ms; both are a few
+  times less on an idle core (`urnetwork_connect_platform_auth_sign_seconds`
+  measures the fronts).
 - Client: one ML-DSA-87 verification per connection, and one more per new
   certificate (verified certificates are cached by hash).
-- Bytes: about 11.9 KB the first time a client meets a front's certificate of
-  the day, then about 4.7 KB.
+- Bytes: a proof with its certificate is 11,997 bytes, 16.0 KB in base64 in a
+  header; after the first contact with a front's certificate of the day it is
+  4,663 bytes, 6.2 KB in a header. On QUIC it travels unencoded.
 
 ## 9. Rollout and undo
 
-1. The root and spare are made in vault, the wrapping secret is added, and the
-   issuer unit runs (owner steps).
+1. The root and spare are made in vault, the wrapping secret is added, the
+   apps pin the root and spare, and the issuer's timer runs (owner steps).
 2. The fronts serve proofs (server release).
 3. PQ-on apps check and count, log only (app release).
 4. After two weeks with 0 failures and 0 unavailable, and the owner's go, a
