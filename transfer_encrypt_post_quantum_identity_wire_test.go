@@ -296,3 +296,53 @@ func TestRequiredSessionRekeyProvesPostQuantumIdentityAgain(t *testing.T) {
 		AssertEqual(t, uint64(2), p.clients[0].EncryptionSessionManager().PeerIdentityModeStats().HybridCount)
 	})
 }
+
+// The deployed pairing: a post-quantum client (Required) and a provider that
+// seals Opportunistic. The provider never asks and never checks a post-quantum
+// proof, but answers the client's request with its own, and the client seals
+// hybrid. The provider seals classically, as before.
+func TestRequiredClientSealsHybridWithAnOpportunisticProvider(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		ids := [2]Id{NewId(), NewId()}
+		listings := tlsWirePostQuantumListings(t, ids)
+		p := newTlsWirePair(t, ids, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			listings(side, settings)
+			if side == 1 {
+				settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
+			}
+		})
+		defer p.close()
+		var providerAsked bool
+		var providerProofs int
+		p.setWirePolicy(func(side int, wire []byte) bool {
+			if side != 1 {
+				return true
+			}
+			for _, ec := range tlsWireControls(wire) {
+				providerAsked = providerAsked || ec.PostQuantumIdentityRequested
+				if ec.ControlType == protocol.EncryptedControlType_EncryptedControlIdentityProof && ec.PostQuantumIdentityProof != nil {
+					providerProofs += 1
+				}
+			}
+			return true
+		})
+		receipt := p.send("to the provider")
+		if err := p.waitResult("application receipt", receipt); err != nil || !slices.Equal(p.deliveries(1), []string{"to the provider"}) {
+			t.Fatalf("ack=%v deliveries=%v", err, p.deliveries(1))
+		}
+		p.await("both sides sealed", func() bool {
+			client, _ := tlsWireVerifiedIdentity(p, 0, sequenceTlsRoleClient)
+			provider, _ := tlsWireVerifiedIdentity(p, 1, sequenceTlsRoleServer)
+			return client != nil && provider != nil
+		})
+		client, _ := tlsWireVerifiedIdentity(p, 0, sequenceTlsRoleClient)
+		provider, _ := tlsWireVerifiedIdentity(p, 1, sequenceTlsRoleServer)
+		AssertEqual(t, client.IdentityMode, PeerIdentityModeHybrid)
+		AssertEqual(t, provider.IdentityMode, PeerIdentityModeClassical)
+		p.wireLock.Lock()
+		defer p.wireLock.Unlock()
+		if providerAsked || providerProofs == 0 {
+			t.Fatalf("the provider asked=%t, sent %d post-quantum proofs", providerAsked, providerProofs)
+		}
+	})
+}

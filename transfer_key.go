@@ -93,9 +93,10 @@ type ClientKeyManager struct {
 	historyDomainHash [32]byte
 	// The settings' skip, unless the constructor found a reader of the key.
 	skipPublication bool
-	// The publications leave out the post-quantum key: the settings skip it, or
-	// the client's encryption sessions are off, so no peer checks it.
-	skipPostQuantumPublication bool
+	// The publications carry the post-quantum key: the client's encryption
+	// sessions are on and its settings do not skip it. The zero value carries
+	// none, so a manager built without the constructor keeps the legacy bytes.
+	publishPostQuantumKey bool
 
 	controlSync         *ControlSync
 	registrationSync    *ControlSyncOob
@@ -192,9 +193,9 @@ func NewClientKeyManager(ctx context.Context, client *Client) (*ClientKeyManager
 		workers:     newLifecycleAdmission(),
 
 		skipPublication: skipPublication,
-		skipPostQuantumPublication: client.settings.SkipPostQuantumKeyPublication ||
-			client.settings.EncryptionSettings == nil ||
-			client.settings.EncryptionSettings.Mode == EncryptionModeOff,
+		publishPostQuantumKey: !client.settings.SkipPostQuantumKeyPublication &&
+			client.settings.EncryptionSettings != nil &&
+			client.settings.EncryptionSettings.Mode != EncryptionModeOff,
 
 		publicationGeneration: 1,
 		published:             NewMonitorValue(false),
@@ -557,7 +558,7 @@ func (self *ClientKeyManager) clientKeyMessage(publicKey []byte) *protocol.Clien
 	if self.historyDomainHash != ([32]byte{}) {
 		message.HistoryDomainHash = bytes.Clone(self.historyDomainHash[:])
 	}
-	if !self.skipPostQuantumPublication {
+	if self.publishPostQuantumKey {
 		_, postQuantumKey, currentPublicKey, err := self.postQuantumKeys()
 		switch {
 		case err != nil:
@@ -581,7 +582,7 @@ func (self *ClientKeyManager) postQuantumKeys() (*mldsa.PrivateKey, *protocol.Cl
 	if postQuantumPrivateKey != nil && postQuantumKey != nil {
 		return postQuantumPrivateKey, postQuantumKey, publicKey, nil
 	}
-	if len(privateKey) != ed25519.PrivateKeySize {
+	if len(privateKey) != ed25519.PrivateKeySize || self.client == nil {
 		return nil, nil, nil, errors.New("no client key")
 	}
 	kind := protocol.ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87
