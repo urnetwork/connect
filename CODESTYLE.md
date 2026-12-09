@@ -96,6 +96,7 @@ The reason is that logic left in the apps gets reimplemented four times. The cop
 ## Bug fixes
 
 - Every bug fix in every repository must include a deterministic regression test that exercises its root cause.
+- This applies to product bugs. A fix to a test, a fixture or the test harness itself (a flaky test, a fixture race, test isolation, a harness teardown) needs no regression test of its own: do not write meta tests. Validate such a fix by comparing failure rates before and after under the conditions that exposed it (owner decision, 2026-12-09).
 - When a bug is found, look for adjacent and similar issues before considering the fix complete. A bug represents a flaw in the reasoning that produced it, and the same flaw may be applied elsewhere — check the surrounding code, sibling call sites, and other copies of the same pattern.
 
 ## Commits
@@ -238,7 +239,7 @@ from a different-language reproduction without cross-validating it in Go.
   retaining the production literal. Sanitize any production capture before it
   becomes a fixture; keep necessary raw incident evidence outside the source
   repository under its restricted evidence policy.
-- **Deterministic reproduction is a completion gate.** A bug fix is not complete until a regression test deterministically reproduces the pre-fix failure and verifies the corrected behavior. Use explicit barriers, hooks, or state transitions to force the relevant ordering; do not make sleeps, short negative timeouts, queue-length polling, or scheduler luck the primary proof. Race, ownership, stale-generation, and topology bugs each need a test at the layer where the broken behavior is observable so the same issue cannot silently return through another path.
+- **Deterministic reproduction is a completion gate.** A product bug fix is not complete until a regression test deterministically reproduces the pre-fix failure and verifies the corrected behavior. Use explicit barriers, hooks, or state transitions to force the relevant ordering; do not make sleeps, short negative timeouts, queue-length polling, or scheduler luck the primary proof. Race, ownership, stale-generation, and topology bugs each need a test at the layer where the broken behavior is observable so the same issue cannot silently return through another path.
 - **Exercise the composed path.** For cross-layer bugs, use public entry points with the relevant admission, duplicate suppression, acknowledgement and downstream-refusal policies enabled. Test a canceled child with shared parents and healthy siblings still running.
 - **Qualify one aggregate test candidate.** When several candidate fixes are ready to evaluate, combine all changes expected to improve the result into one candidate. Run full correctness and performance qualification on that combined candidate. Use focused tests to reproduce each failure and verify its fix. Test a fix in isolation or try a different combination only when needed to diagnose a specific failure or interaction.
 - **Overload tests must prove isolation and recovery.** Saturate the actual receive boundary while a healthy sibling remains active. Verify immediate refusal, unchanged shared lifetime, exact retry/deduplication, counted no-ACK loss, no false delivery ACK and balanced buffer ownership. Retain fatal-error and explicit-shutdown controls.
