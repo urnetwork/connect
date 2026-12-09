@@ -216,7 +216,7 @@ func TestStrategyMessagePayloadKeepsAttemptNetwork(t *testing.T) {
 		t.Cleanup(func() { releasePeer(); server.Close() })
 		strategy, dialer := newDeliveryTestStrategy(t, nil)
 		strategy.SetNetworkId("synthetic-network-a")
-		conn, info, err := strategy.H1DialContextWithDialer(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil, 65535, framed, nil)
+		conn, info, err := strategy.H1DialContextWithDialer(testingWithoutH1UpgradeProbe(t.Context()), "ws"+strings.TrimPrefix(server.URL, "http"), nil, 65535, framed, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -316,7 +316,7 @@ func TestStrategyAuthenticationRefusalStaysNeutral(t *testing.T) {
 				t.Fatal("WebSocket refusal was accepted")
 			}
 		case "h1":
-			_, _, err := strategy.H1DialContextWithDialer(t.Context(), address, nil, 65535, true, nil)
+			_, _, err := strategy.H1DialContextWithDialer(testingWithoutH1UpgradeProbe(t.Context()), address, nil, 65535, true, nil)
 			if err == nil {
 				t.Fatal("H1 refusal was accepted")
 			}
