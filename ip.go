@@ -776,6 +776,14 @@ type LocalUserNatSettings struct {
 	// support keep working
 	IcmpBufferSettings *IcmpBufferSettings
 
+	// NoEgress, when true, gives the nat no egress from this host: every tcp
+	// and udp dial is refused with ErrNatNoEgress, whatever dialer or proxy
+	// the buffer settings name, and no icmp echo socket opens. A client with
+	// no local route (MultiClientSettings.NeverRouteLocally) builds its local
+	// nat this way, so nothing it routes there leaves from this host. False
+	// keeps the buffer settings' egress.
+	NoEgress bool
+
 	// Log, when set, is used by the local user nat and its udp/tcp/icmp
 	// buffers and sequences (used for a buffer whose settings `Log` is nil,
 	// via a private copy — the caller's settings are never mutated).
@@ -784,6 +792,19 @@ type LocalUserNatSettings struct {
 	// Tests observe the terminal dispatch-to-flow join edge. Nil is a
 	// production no-op.
 	beforeFlowWorkersWaitForTest func()
+}
+
+// ErrNatNoEgress is the error of every dial of a nat with no egress
+// (LocalUserNatSettings.NoEgress).
+var ErrNatNoEgress = errors.New("the local nat has no egress from this host")
+
+// noEgressDialContextSettings refuse every dial with ErrNatNoEgress.
+func noEgressDialContextSettings() *DialContextSettings {
+	return &DialContextSettings{
+		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
+			return nil, ErrNatNoEgress
+		},
+	}
 }
 
 // Forwards packets using user-space sockets. Transfer is expected to remain
@@ -930,6 +951,18 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 			icmpCopied := *copied.IcmpBufferSettings
 			icmpCopied.proxiedEgress = true
 			copied.IcmpBufferSettings = &icmpCopied
+		}
+		// a nat with no egress refuses every tcp and udp dial, through no
+		// proxy either, and opens no icmp echo socket
+		if copied.NoEgress {
+			noEgress := noEgressDialContextSettings()
+			udpNoEgress, tcpNoEgress := *copied.UdpBufferSettings, *copied.TcpBufferSettings
+			udpNoEgress.ProxySettings, tcpNoEgress.ProxySettings = nil, nil
+			udpNoEgress.DialContextSettings, tcpNoEgress.DialContextSettings = noEgress, noEgress
+			copied.UdpBufferSettings, copied.TcpBufferSettings = &udpNoEgress, &tcpNoEgress
+			icmpNoEgress := *copied.IcmpBufferSettings
+			icmpNoEgress.noEgress = true
+			copied.IcmpBufferSettings = &icmpNoEgress
 		}
 		settings = &copied
 	}

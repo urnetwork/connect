@@ -83,6 +83,7 @@ The reason is that logic left in the apps gets reimplemented four times. The cop
 
 - A view controller implements `ViewController` (`Start`, `Stop`, `Close`) and opens from `ViewControllerManager` in `sdk/view_controller.go`, like the existing ones. It is exported to the apps through gomobile and cgo.
 - A new rule goes into the screen's view controller, with its tests in the sdk, and lands before the apps change. An app never derives a rule from the snapshot, such as "running with no latency yet, so show a spinner"; add a field to the snapshot instead.
+- Snapshots exposed to the apps carry a `Version` that increases on every change, because gomobile's generated equals ignores list contents: without it, an app that keeps the value it holds when the next one is equal (Android's Compose state, Kotlin's state flows) drops a change in a list alone (`sdk/snapshot_versions.go`; the guard is `sdk/binding_equality_guard_test.go`).
 - Formatting with an app's own strings, and following its platform's UI conventions, stay in the app. That is not duplication.
 - Flow logic that is not a screen, such as sign-in, claims and purchases, follows the same rule: its decisions, state and error choices live in the sdk.
 
@@ -132,6 +133,12 @@ A routing key is a value that decides *which* instance of something a message be
 - Asynchronous work supporting packet flow may query PostgreSQL, including work triggered by a packet, provided packet delivery does not wait for it and it holds no packet-needed lock during I/O. Key lookup, multihop route setup, contract creation, acknowledged close, and settlement keep that independent owner. Snapshot shared state under its lock, then release the lock before durable I/O.
 - One-time proxy-device configuration and identity setup may query PostgreSQL after the proxy id signature and authenticated peer are verified. Coalesce construction by proxy id, bound failed retries, and reuse the live device; ordinary packets must not repeat setup queries.
 - A packet-path performance fix needs a deterministic regression at the real receive/forward entry point. Use a PostgreSQL acquisition tripwire for the entire inline path, and hold independent setup or control I/O at a barrier to prove established delivery still progresses. Verify healthy reuse, cold/missing/error behavior, admission boundaries, cancellation, and payload ownership. Include actual constructor wiring and a stale compatibility setting so a mocked authorization helper cannot hide an enabled source path; document the setup, control, and explicit repair boundaries.
+
+## Hosted devices
+
+**A hosted device never sends its own traffic from the host.** A hosted device (sdk `HostedIncompatible`, connect `MultiClientSettings.NeverRouteLocally`) runs on a server for a user elsewhere, so its local route would leave from the server's own address and network. No port, protocol, destination, override or setting routes its traffic locally, and its multi client's local nat has no egress (`LocalUserNatSettings.NoEgress`): every flow is blocked or offered to the provider network.
+
+- `TestMultiClientNeverRouteLocallyHasNoLocalTraffic` (connect) guards this. A change to a route, a security rule or the local nat keeps it passing, and a new way to reach the local route adds its case to the sweep.
 
 ## Receive callbacks and reliable-carrier backpressure
 

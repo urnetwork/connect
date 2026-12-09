@@ -78,6 +78,7 @@ func TestPlatformTransportH1ConnectionStatsNegotiationAndFallback(t *testing.T) 
 			stats := &H1ConnectionStats{}
 			settings := testingPlatformTransportSettings()
 			settings.EnableH1Plus = true
+			settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 			settings.H1ConnectionStats = stats
 			settings.ReconnectTimeout = time.Millisecond
 			transport := NewPlatformTransportWithTargetMode(ctx, strategy, NewRouteManager(ctx, "h1-stats"),

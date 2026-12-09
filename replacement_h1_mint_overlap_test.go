@@ -444,6 +444,7 @@ func TestReplacementH1MintInheritsTheListingSocket(t *testing.T) {
 		}
 		settings := generator.newPlatformTransportSettings()
 		settings.h1Preparation = preparation
+		settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 		transport := NewPlatformTransportWithTargetMode(ctx, strategy, NewRouteManager(ctx, "replacement-listing"), generator.platformUrl, args.ClientAuth, TransportModeH1, settings)
 		defer func() { cancel(); transport.Close() }()
 		select {

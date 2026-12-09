@@ -56,7 +56,7 @@ func TestH1FramedTcpDialMarkerStopsAtWebSocketFallbackAndOrdinaryHttp(t *testing
 	headers := http.Header{"Authorization": {"Bearer synthetic-test"}}
 	stats := &H1PlusStats{}
 	for range 2 {
-		conn, _, err := strategy.H1DialContextWithDialer(ctx, address, headers, 65535, true, stats)
+		conn, _, err := strategy.H1DialContextWithDialer(testingWithoutH1UpgradeProbe(ctx), address, headers, 65535, true, stats)
 		if err != nil {
 			t.Fatal(err)
 		}

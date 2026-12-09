@@ -599,7 +599,12 @@ func (self *blockActionMatch) merge(override *BlockActionOverride) {
 //  4. drop-classified traffic never egresses to a provider: un-blocking it
 //     routes it locally. an un-blocked blocker match (allow-classified)
 //     egresses remotely as normal
-func blockActionApply(r SecurityPolicyResult, localSecurityBypass bool, blockerBlock bool, match *blockActionMatch) (block bool, local bool) {
+//  5. a client with no local route (neverLocal, a hosted device's
+//     MultiClientSettings.NeverRouteLocally) takes none of the local routes
+//     above: allow-classified traffic egresses to a provider, and
+//     drop-classified traffic stays blocked, so neither the bypass nor an
+//     override un-blocks a safety drop there
+func blockActionApply(r SecurityPolicyResult, localSecurityBypass bool, neverLocal bool, blockerBlock bool, match *blockActionMatch) (block bool, local bool) {
 	switch r {
 	case SecurityPolicyResultAllow:
 	case SecurityPolicyResultDrop:
@@ -632,6 +637,15 @@ func blockActionApply(r SecurityPolicyResult, localSecurityBypass bool, blockerB
 		}
 		if block {
 			local = false
+		}
+	}
+
+	if neverLocal && local {
+		// no local route: allow-classified traffic egresses to a provider, and
+		// drop-classified traffic, which never egresses to one, stays blocked
+		local = false
+		if r == SecurityPolicyResultDrop {
+			block = true
 		}
 	}
 	return

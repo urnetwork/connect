@@ -786,12 +786,15 @@ func (self *PlatformTransport) routeHoldAfter(hold time.Duration) <-chan time.Ti
 	return time.After(hold)
 }
 
-// dialContext tags a dial with the transport's settings, with the pinned family
-// so the strategy's tls dial helper narrows the network before resolution, and
-// with the attempt observer that classifies each dialer attempt's typed error
-// (see noteDialError).
+// Tags a dial with the transport's settings and its h1+ upgrade settings
+// (H1UpgradeSettings), with the pinned family so the strategy's tls dial
+// helper narrows the network before resolution, and with the attempt observer
+// that classifies each dialer attempt's typed error (see noteDialError).
 func (self *PlatformTransport) dialContext(ctx context.Context) context.Context {
 	ctx = context.WithValue(ctx, extenderTransportSettingsContextKey{}, self.settings)
+	if self.settings != nil {
+		ctx = withH1UpgradeSettings(ctx, self.settings.H1Upgrade)
+	}
 	if !self.pinned() {
 		return ctx
 	}

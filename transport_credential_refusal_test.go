@@ -354,6 +354,7 @@ func TestPlatformTransportH1RefusalHoldsTheRefusedCredential(t *testing.T) {
 			platform := newTestingCredentialRefusalPlatform(t, TransportCloseReasonCredentialRejected)
 			settings := testingPlatformTransportSettings()
 			settings.EnableH1Plus = carrier.framed
+			settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 			settings.V2H1Auth = !carrier.frameAuth
 			owner := newTestingCredentialRefusalOwner(settings)
 			transport := newTestingCredentialRefusalTransport(t, ctx, platform.url, settings, TransportModeH1)

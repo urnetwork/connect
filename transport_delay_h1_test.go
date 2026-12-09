@@ -161,7 +161,7 @@ func testTransportDelayH1Dial(t *testing.T, server *httptest.Server, carrier str
 	var conn H1MessageConn
 	switch carrier {
 	case testTransportDelayH1CarrierH1Plus:
-		raw, err := DialFramedUpgrade(ctx, address, header, dialer, H1FramerProtocol)
+		raw, err := DialFramedUpgrade(testingWithoutH1UpgradeProbe(ctx), address, header, dialer, H1FramerProtocol)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -710,6 +710,7 @@ func TestTransportDelayH1PlatformTransport(t *testing.T) {
 			resetH1UpgradeTestState(t)
 			settings := testingPlatformTransportSettings()
 			settings.EnableH1Plus = platform.enableH1Plus
+			settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 			settings.TransportDelay = platform.transportDelay
 			// the client's pings keep its writer busy across intervals
 			settings.PingTimeout = 20 * time.Millisecond
