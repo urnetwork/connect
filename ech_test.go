@@ -16,6 +16,45 @@ import (
 	"github.com/urnetwork/quic-go"
 )
 
+// The configs of generated keys, the edge's keys, are of the hybrid kem
+// MLKEM768-X25519 (0x647a) with its 1,216 byte encapsulation key, whatever
+// their id and public name, and Go's client can use each.
+func TestEchGeneratedConfigsUseTheHybridKem(t *testing.T) {
+	for _, c := range []struct {
+		configId   uint8
+		publicName string
+	}{
+		{configId: 0, publicName: "public.ech-test.example"},
+		{configId: 7, publicName: "cdn.ech-test.example"},
+		{configId: 255, publicName: "a.b.ech-test.example"},
+	} {
+		config, privateKey, err := GenerateEchKey(c.configId, c.publicName, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := ParseEchConfig(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.KemId != testEchKemMlkem768X25519 || len(parsed.PublicKey) != testEchMlkem768X25519PublicKeyByteCount {
+			t.Fatalf("config %d: kem %#04x with a %d byte public key, want MLKEM768-X25519 (%#04x) with %d bytes", c.configId, parsed.KemId, len(parsed.PublicKey), testEchKemMlkem768X25519, testEchMlkem768X25519PublicKeyByteCount)
+		}
+		if err := parsed.Usable(); err != nil {
+			t.Fatalf("config %d: %s", c.configId, err)
+		}
+		if err := EchKeyMatchesConfig(parsed, privateKey); err != nil {
+			t.Fatalf("config %d: %s", c.configId, err)
+		}
+		configList, err := MarshalEchConfigList([][]byte{config})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if configs, err := ParseEchConfigList(configList); err != nil || len(configs) != 1 || configs[0].KemId != testEchKemMlkem768X25519 {
+			t.Fatalf("config %d: the list parsed to %+v, %v", c.configId, configs, err)
+		}
+	}
+}
+
 // A generated key's config parses back to what it was built from, its
 // private key matches it, and a list of it is usable by a Go client.
 func TestEchGeneratedKeyRoundTrips(t *testing.T) {
@@ -27,8 +66,8 @@ func TestEchGeneratedKeyRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parsed.ConfigId != 42 || parsed.KemId != EchKemX25519HkdfSha256 || parsed.PublicName != "public.ech-test.example" ||
-		parsed.MaximumNameLength != 32 || len(parsed.PublicKey) != 32 || !slices.Equal(parsed.Raw, config) {
+	if parsed.ConfigId != 42 || parsed.KemId != testEchKemMlkem768X25519 || parsed.PublicName != "public.ech-test.example" ||
+		parsed.MaximumNameLength != 32 || len(parsed.PublicKey) != testEchMlkem768X25519PublicKeyByteCount || !slices.Equal(parsed.Raw, config) {
 		t.Fatalf("parsed config %+v", parsed)
 	}
 	wantCipherSuites := []EchCipherSuite{
@@ -258,10 +297,13 @@ func TestEchQuicTlsConfigOffersTheListAndKeepsRetryConfigs(t *testing.T) {
 	}
 }
 
-// A quic dial to an edge that holds the key handshakes with ECH accepted
-// through the store's config, and presents the public name outside.
+// A quic dial to an edge that holds the key, of the hybrid kem as the edge's
+// keys are, handshakes with ECH accepted through the store's config, and
+// presents the public name outside. The hybrid's hello spans more initial
+// packets than an X25519 one.
 func TestEchQuicHandshakeAccepted(t *testing.T) {
 	key := newTestEchKey(t, 3)
+	assertTestEchHybridKey(t, key)
 	rootCertPool, certificates := newTestEchCertificates(t, testTlsHelloServerName, testEchPublicName)
 	serverNames := make(chan string, 4)
 	serverTlsConfig := &tls.Config{

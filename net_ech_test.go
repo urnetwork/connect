@@ -7,6 +7,7 @@ package connect
 // blocked judgment, and the config list an edge response carries.
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -887,6 +888,191 @@ func TestEchStoreTakesConfigListFromVerifiedEdgeResponse(t *testing.T) {
 		}
 		if c.want && state.Source != EchConfigSourceEdge {
 			t.Fatalf("%s: source %q, want edge", c.description, state.Source)
+		}
+	}
+}
+
+// Wire values of the hybrid kem the edge's keys use, spelled out so the
+// tests pin them rather than read them back from the code under test.
+const (
+	// the ECH extension's type in a client hello (RFC 9849 §5)
+	testTlsExtensionEncryptedClientHello = 0xfe0d
+	// the hpke kem id of MLKEM768-X25519
+	testEchKemMlkem768X25519 = 0x647a
+	// its encapsulation key: ML-KEM-768's, 1,184 bytes, and an X25519 point
+	testEchMlkem768X25519PublicKeyByteCount = 1216
+	// its encapsulation: the ML-KEM-768 ciphertext, 1,088 bytes, and an
+	// X25519 point
+	testEchMlkem768X25519EncByteCount = 1120
+	// an X25519 encapsulation, the size of the Chrome hello's grease
+	testEchX25519EncByteCount = 32
+)
+
+// Fails unless key is of the hybrid kem, as the edge's keys are.
+func assertTestEchHybridKey(t *testing.T, key *testEchKey) {
+	t.Helper()
+	config, err := ParseEchConfig(key.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.KemId != testEchKemMlkem768X25519 || len(config.PublicKey) != testEchMlkem768X25519PublicKeyByteCount {
+		t.Fatalf("the key's kem is %#04x with a %d byte public key, want MLKEM768-X25519 (%#04x) with %d bytes", config.KemId, len(config.PublicKey), testEchKemMlkem768X25519, testEchMlkem768X25519PublicKeyByteCount)
+	}
+}
+
+// The ECH extension of a client hello (RFC 9849 §5).
+type testEchHelloExtension struct {
+	present bool
+	// 0 for an outer hello's, 1 for an inner hello's
+	helloType uint8
+	kdfId     uint16
+	aeadId    uint16
+	configId  uint8
+	enc       []byte
+	payload   []byte
+}
+
+// The ECH extension of a client hello message, present false for none. A
+// malformed hello or extension fails the test.
+func parseTestEchHelloExtension(t *testing.T, message []byte) testEchHelloExtension {
+	t.Helper()
+	input := cryptobyte.String(message)
+	var messageType uint8
+	var body, sessionId, cipherSuites, compressionMethods, extensions cryptobyte.String
+	if !input.ReadUint8(&messageType) || messageType != 1 || !input.ReadUint24LengthPrefixed(&body) ||
+		!body.Skip(2+32) ||
+		!body.ReadUint8LengthPrefixed(&sessionId) ||
+		!body.ReadUint16LengthPrefixed(&cipherSuites) ||
+		!body.ReadUint8LengthPrefixed(&compressionMethods) ||
+		!body.ReadUint16LengthPrefixed(&extensions) {
+		t.Fatal("malformed client hello")
+	}
+	for !extensions.Empty() {
+		var extensionType uint16
+		var data cryptobyte.String
+		if !extensions.ReadUint16(&extensionType) || !extensions.ReadUint16LengthPrefixed(&data) {
+			t.Fatal("malformed client hello extension")
+		}
+		if extensionType != testTlsExtensionEncryptedClientHello {
+			continue
+		}
+		extension := testEchHelloExtension{present: true}
+		if !data.ReadUint8(&extension.helloType) {
+			t.Fatal("malformed ech extension")
+		}
+		if extension.helloType != 0 {
+			return extension
+		}
+		var enc, payload cryptobyte.String
+		if !data.ReadUint16(&extension.kdfId) || !data.ReadUint16(&extension.aeadId) || !data.ReadUint8(&extension.configId) ||
+			!data.ReadUint16LengthPrefixed(&enc) || !data.ReadUint16LengthPrefixed(&payload) || !data.Empty() {
+			t.Fatal("malformed outer ech extension")
+		}
+		extension.enc = []byte(enc)
+		extension.payload = []byte(payload)
+		return extension
+	}
+	return testEchHelloExtension{}
+}
+
+// A dial with the hybrid key's config, as echctl generates the edge's keys,
+// is accepted by an edge that holds it: the edge serves the edge name inside,
+// and the hello that crossed the wire carries only the public name in the
+// clear and an MLKEM768-X25519 encapsulation, so a recording of it hides the
+// edge name unless ML-KEM-768 falls too. The edge name appears nowhere in it.
+func TestEchHybridKemDialAcceptedAndHidesTheEdgeName(t *testing.T) {
+	key := newTestEchKey(t, 21)
+	assertTestEchHybridKey(t, key)
+	server := newTestEchServer(t, testEchHandler(), testEchEdge{
+		keys:                  []tls.EncryptedClientHelloKey{key.serverKey(true)},
+		publicNameCertificate: true,
+	})
+	settings := server.clientStrategySettings(t)
+	settings.EchConfigStore = newTestEchStore(t, testEchConfigList(t, key))
+	dialer := testTlsHelloDialers[0].echClientDialer(settings)
+	client := dialer.HttpClient()
+	response := testTlsHelloApiRequest(t, client, server.authority())
+	client.CloseIdleConnections()
+	if !response.TLS.ECHAccepted || response.Header.Get("X-Test-Ech-Accepted") != "true" || response.Header.Get("X-Test-Server-Name") != testTlsHelloServerName {
+		t.Fatalf("ech %t, the edge saw ech %q for %q, want accepted for the edge name", response.TLS.ECHAccepted, response.Header.Get("X-Test-Ech-Accepted"), response.Header.Get("X-Test-Server-Name"))
+	}
+
+	hellos := server.capturedHellos()
+	if len(hellos) != 1 {
+		t.Fatalf("%d hellos, want 1", len(hellos))
+	}
+	if serverName := parseTestClientHello(t, hellos[0].message).serverName; serverName != testEchPublicName {
+		t.Fatalf("the hello presented %q, want the public name", serverName)
+	}
+	extension := parseTestEchHelloExtension(t, hellos[0].message)
+	if !extension.present || extension.helloType != 0 || extension.configId != 21 || extension.kdfId != EchKdfHkdfSha256 || extension.aeadId != EchAeadAes128Gcm {
+		t.Fatalf("ech extension %+v, want an outer one for config 21 with HKDF-SHA256 and AES-128-GCM", extension)
+	}
+	if len(extension.enc) != testEchMlkem768X25519EncByteCount {
+		t.Fatalf("encapsulation of %d bytes, want the hybrid's %d", len(extension.enc), testEchMlkem768X25519EncByteCount)
+	}
+	if bytes.Contains(hellos[0].message, []byte(testTlsHelloServerName)) {
+		t.Fatal("the edge name is in the hello in the clear")
+	}
+	if stats := settings.EchConfigStore.Stats(); stats.AcceptedCount != 1 || stats.RetryCount != 0 || stats.FailureCount != 0 {
+		t.Fatalf("stats %+v, want one acceptance", stats)
+	}
+}
+
+// A client that can't use the hybrid key is served by an edge that holds only
+// it, advertised, as it was before ECH: Go's hello with no ECH, which an app
+// before the ECH client and any client without a list send, and the Chrome
+// hello, whose ECH extension is grease with an X25519-sized encapsulation, as
+// a browser with no config it can use sends. Each handshake completes for the
+// edge name in the clear, without ECH, and is served.
+func TestEchHybridEdgeServesClientsWithoutEch(t *testing.T) {
+	key := newTestEchKey(t, 22)
+	assertTestEchHybridKey(t, key)
+	server := newTestEchServer(t, testEchHandler(), testEchEdge{
+		keys:                  []tls.EncryptedClientHelloKey{key.serverKey(true)},
+		publicNameCertificate: true,
+	})
+
+	// Go's hello, without ECH
+	goConfig := &tls.Config{
+		ServerName: testTlsHelloServerName,
+		RootCAs:    server.rootCertPool,
+		NextProtos: []string{"http/1.1"},
+	}
+	goConn, err := (&tls.Dialer{Config: goConfig}).DialContext(t.Context(), "tcp", server.server.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Go's hello without ech: %s", err)
+	}
+	goState := goConn.(*tls.Conn).ConnectionState()
+	goConn.Close()
+	if goState.ECHAccepted || goState.ServerName != testTlsHelloServerName {
+		t.Fatalf("Go's hello: ech %t for %q, want a handshake without ech for the edge name", goState.ECHAccepted, goState.ServerName)
+	}
+
+	// the Chrome hello, over the strategy's dialer without a store
+	settings := server.clientStrategySettings(t)
+	dialer := testTlsHelloDialers[0].echClientDialer(settings)
+	conn := testTlsHelloWebSocket(t, dialer, server.authority())
+	if state := testTlsConnectionState(t, conn); state.ECHAccepted || state.ServerName != testTlsHelloServerName {
+		t.Fatalf("the Chrome hello: ech %t for %q, want a handshake without ech for the edge name", state.ECHAccepted, state.ServerName)
+	}
+
+	hellos := server.capturedHellos()
+	if len(hellos) != 2 {
+		t.Fatalf("%d hellos, want 2", len(hellos))
+	}
+	if extension := parseTestEchHelloExtension(t, hellos[0].message); extension.present {
+		t.Fatalf("Go's hello without a list carries ech %+v", extension)
+	}
+	chromeHello := parseTestClientHello(t, hellos[1].message)
+	assertTestChromeClientHello(t, chromeHello, clientWebSocketNextProtos)
+	extension := parseTestEchHelloExtension(t, hellos[1].message)
+	if !extension.present || extension.helloType != 0 || len(extension.enc) != testEchX25519EncByteCount {
+		t.Fatalf("the Chrome hello's ech extension %+v, want outer grease with an X25519 encapsulation", extension)
+	}
+	for i, hello := range hellos {
+		if serverName := parseTestClientHello(t, hello.message).serverName; serverName != testTlsHelloServerName {
+			t.Fatalf("hello %d presented %q, want the edge name in the clear", i, serverName)
 		}
 	}
 }
