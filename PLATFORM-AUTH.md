@@ -116,6 +116,11 @@ so a PQ-on client makes no extra request and waits no extra round trip:
 The client checks the proof against the exporter of the connection the answer
 came on.
 
+Our DNS-carried QUIC (the connect transport over UDP 53 and 4053) is the
+QUIC case above. The DoH resolvers the apps ask for names are other
+operators' (Cloudflare, Quad9, DNS.SB): no key of ours can prove them, and
+what post quantum asks of them is G4's (a hybrid key exchange, D3).
+
 **Refusal (later).** A PQ-on client then sends no credential before the check
 passes. Over TCP it first asks `GET /platform-auth` on the new connection,
 before the request or upgrade that carries the credential; an api connection
