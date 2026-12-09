@@ -35,12 +35,22 @@ package connect
 // Go's floor, TLS 1.2 (DefaultTlsConfig): a host of another operator or
 // company may not speak TLS 1.3.
 //
-// The policy never locks a client out. Once its hosts have answered with nothing
-// but plain key exchanges for PlainFallbackTimeout, it allows them, and counts
-// each, until any dial is hybrid again. An observer cannot bring that about: the
-// server chooses the group inside the authenticated handshake, so a plain answer
-// comes only from a holder of the platform's certificate. A platform that loses
-// its hybrid front can, and its clients keep working.
+// The policy never locks a client out whose post quantum setting is off. Once
+// its hosts have answered with nothing but plain key exchanges for
+// PlainFallbackTimeout, it allows them, and counts each, until any dial is
+// hybrid again. An observer cannot bring that about: the server chooses the
+// group inside the authenticated handshake, so a plain answer comes only from a
+// holder of the platform's certificate. A platform that loses its hybrid front
+// can, and its clients keep working.
+//
+// A client whose post quantum setting is on (SetPostQuantumRequired) is post
+// quantum end to end, so it never takes that fallback (owner, 2026-12-09, D2):
+// a plain key exchange is refused however long the plain answers last, and the
+// transports go on retrying, as they do after any refused route. The setting is
+// read at each check, so a change holds from the next dial. A connection that
+// an earlier fallback let through is not closed by it. Each refusal the fallback
+// would have let through is counted on its own (PlainRequiredRefusedCount). The
+// DoH lookups of a client follow the same setting (net_http_doh_key_exchange.go).
 //
 // Networks that drop large hellos are counted, not guessed at: a hello that got
 // no answer at all after the tcp connect, apart for the direct dials and for the
@@ -65,6 +75,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -160,7 +171,8 @@ type KeyExchangeSettings struct {
 	// How long after the first plain answer, with no hybrid one since, plain key
 	// exchanges are allowed. One minute: every route of a client is tried in it,
 	// so a hybrid one among them is found, and a client of a platform without
-	// any is back after a minute. Non-positive never allows them.
+	// any is back after a minute. Non-positive never allows them, and neither
+	// does a policy whose post quantum setting is on (SetPostQuantumRequired).
 	PlainFallbackTimeout time.Duration
 }
 
@@ -170,6 +182,10 @@ type KeyExchangeStats struct {
 	HybridCount uint64
 	// connections closed for a plain key exchange
 	PlainRefusedCount uint64
+	// of those, the ones closed only because post-quantum is required
+	// (SetPostQuantumRequired): past PlainFallbackTimeout, which would have
+	// allowed them
+	PlainRequiredRefusedCount uint64
 	// connections closed for a tls version older than 1.3, fallback or not
 	OldVersionRefusedCount uint64
 	// plain key exchanges let through after PlainFallbackTimeout
@@ -193,6 +209,8 @@ type KeyExchangePolicy struct {
 	hosts map[string]bool
 	// the clock of the fallback; time.Now outside tests
 	now func() time.Time
+	// the client's post quantum setting (SetPostQuantumRequired)
+	postQuantumRequired atomic.Bool
 
 	stateLock sync.Mutex
 	// when the first plain answer since the last hybrid one came; zero while
@@ -214,6 +232,29 @@ func NewKeyExchangePolicy(hosts []string, settings *KeyExchangeSettings) *KeyExc
 		hosts:    normalizedHosts,
 		now:      time.Now,
 	}
+}
+
+// SetPostQuantumRequired sets the client's post quantum setting. While it is
+// on, a plain key exchange with a held host is refused however long the plain
+// answers have lasted: PlainFallbackTimeout never allows one. Off, the
+// fallback is as before. The next check reads it, so the next dial holds to
+// it; nothing is redialed for it. A nil policy holds no host, and ignores it.
+// The DoH lookups of a client strategy follow it too (PostQuantumRequired).
+func (self *KeyExchangePolicy) SetPostQuantumRequired(required bool) {
+	if self == nil {
+		return
+	}
+	self.postQuantumRequired.Store(required)
+}
+
+// PostQuantumRequired reports the client's post quantum setting
+// (SetPostQuantumRequired); false for a nil policy. A client strategy's DoH
+// settings read it on each lookup (DohSettings.PostQuantumRequired).
+func (self *KeyExchangePolicy) PostQuantumRequired() bool {
+	if self == nil {
+		return false
+	}
+	return self.postQuantumRequired.Load()
 }
 
 // Applies reports whether the policy holds the host.
@@ -251,11 +292,16 @@ func (self *KeyExchangePolicy) Check(host string, group tls.CurveID) error {
 	if self.plainSince.IsZero() {
 		self.plainSince = now
 	}
-	if 0 < self.settings.PlainFallbackTimeout && self.settings.PlainFallbackTimeout <= now.Sub(self.plainSince) {
+	fallback := 0 < self.settings.PlainFallbackTimeout && self.settings.PlainFallbackTimeout <= now.Sub(self.plainSince)
+	if fallback && !self.postQuantumRequired.Load() {
 		self.stats.PlainAllowedCount += 1
 		return nil
 	}
 	self.stats.PlainRefusedCount += 1
+	if fallback {
+		// refused only because post-quantum is required
+		self.stats.PlainRequiredRefusedCount += 1
+	}
 	return &KeyExchangeError{ServerName: host, Group: group}
 }
 

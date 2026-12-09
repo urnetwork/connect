@@ -463,7 +463,7 @@ func TestDohTlsClientVerifiesThroughTheCache(t *testing.T) {
 	settings.DnsResolverSettings = remoteDohResolverSettings(4, url)
 	settings.DnsResolverSettings.TlsConfig = &tls.Config{RootCAs: rootPool}
 
-	httpClient := httpClientWithDialer(settings, settings.DialContext, &dohTlsNameCounts{})
+	httpClient := httpClientWithDialer(settings, settings.DialContext, &dohTlsNameCounts{}, nil)
 	transport := httpClient.Transport.(*http.Transport)
 	if _, ok := transport.TLSClientConfig.ClientSessionCache.(*dohTlsSessionStore); !ok {
 		t.Fatalf("the client keeps its tickets in %T, not the chain verifier's store", transport.TLSClientConfig.ClientSessionCache)
@@ -566,7 +566,7 @@ func TestDohTlsChainVerifierServesOnlyGoVerifiedConfigs(t *testing.T) {
 	unserved := DefaultDohSettings()
 	unserved.DnsResolverSettings = remoteDohResolverSettings(4, "https://"+testDohTlsServerIp+"/dns-query")
 	unserved.DnsResolverSettings.TlsConfig = &tls.Config{RootCAs: x509.NewCertPool()}
-	transport := httpClientWithDialer(unserved, unserved.DialContext, &dohTlsNameCounts{}).Transport.(*http.Transport)
+	transport := httpClientWithDialer(unserved, unserved.DialContext, &dohTlsNameCounts{}, nil).Transport.(*http.Transport)
 	if _, ok := transport.TLSClientConfig.ClientSessionCache.(*dohTlsSessionStore); ok {
 		t.Fatal("an unserved client keeps its tickets in the chain verifier's store")
 	}
@@ -834,7 +834,7 @@ func newTestDohTlsClientTransport(t testing.TB, server *testDohTlsFixedServer, r
 	dialContext := func(ctx context.Context, network string, address string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp4", server.address)
 	}
-	transport := httpClientWithDialer(settings, dialContext, tlsNameCounts).Transport.(*http.Transport)
+	transport := httpClientWithDialer(settings, dialContext, tlsNameCounts, nil).Transport.(*http.Transport)
 	t.Cleanup(transport.CloseIdleConnections)
 	return transport, tlsNameCounts
 }

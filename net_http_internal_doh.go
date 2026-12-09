@@ -63,7 +63,9 @@ func clientStrategySettingsWithInternalDoh(settings *ClientStrategySettings) (*C
 	// asked once, above the resolver
 	baseConnectSettings.DialPreference = nil
 	resolver := &internalDohResolver{
-		cache:   NewDohCache(internalDohSettings(settings.DohSettings, domains)),
+		// settings without DoH settings take the defaults, which follow the
+		// policy's post quantum setting too (net_http_doh_key_exchange.go)
+		cache:   NewDohCache(keyExchangePolicyDohSettings(internalDohSettings(settings.DohSettings, domains), settings.KeyExchangePolicy)),
 		domains: domains,
 	}
 	// the wrapper replaces the stream dial only: an injected packet endpoint
