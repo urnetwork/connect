@@ -66,11 +66,16 @@ type platformAuthHttpAttempt struct {
 	conn      net.Conn
 }
 
-// Arms an api attempt: the request asks for a proof, and the connection it is
-// sent on is recorded. The request and its header are copies, so the caller's
-// are never written. Nil when the policy does not check the request's host.
-func (self *PlatformAuthPolicy) armHttpRequest(request *http.Request) (*http.Request, *platformAuthHttpAttempt) {
+// Arms an api attempt through dialer: the request asks for a proof, and the
+// connection it is sent on is recorded. The request and its header are
+// copies, so the caller's are never written. Nil when the policy does not
+// check the request's host, or for an alt dialer's http3 (httpClientFactory),
+// whose connection net/http does not report.
+func (self *PlatformAuthPolicy) armHttpRequest(request *http.Request, dialer *clientDialer) (*http.Request, *platformAuthHttpAttempt) {
 	if request == nil || request.URL == nil || request.URL.Scheme != "https" {
+		return request, nil
+	}
+	if dialer != nil && dialer.httpClientFactory != nil {
 		return request, nil
 	}
 	serverName := request.URL.Hostname()

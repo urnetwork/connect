@@ -2724,7 +2724,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 			return causes.track(&evalResult{err: errClientDialerRetired})
 		}
 		// a PQ-on client asks the platform to prove itself (platform_auth.go)
-		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest)
+		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		platformAuthAttempt.observe(response, err)
@@ -2929,7 +2929,7 @@ func (self *ClientStrategy) httpSerial(
 		}
 		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
 		// a PQ-on client asks the platform to prove itself (platform_auth.go)
-		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest)
+		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		contractDial.disarm()
@@ -2970,7 +2970,7 @@ func (self *ClientStrategy) httpSerial(
 			return causes.track(&evalResult{err: errClientDialerRetired})
 		}
 		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
-		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest)
+		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		contractDial.disarm()

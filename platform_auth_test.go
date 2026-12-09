@@ -214,7 +214,7 @@ func platformAuthTestApiRequest(t *testing.T, policy *PlatformAuthPolicy, client
 	if err != nil {
 		t.Fatal(err)
 	}
-	armed, attempt := policy.armHttpRequest(request)
+	armed, attempt := policy.armHttpRequest(request, nil)
 	if attempt == nil {
 		t.Fatal("a PQ-on client's api request was not armed")
 	}
@@ -337,7 +337,7 @@ func TestPlatformAuthPostQuantumOffNeverAsks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	armed, attempt := policy.armHttpRequest(request)
+	armed, attempt := policy.armHttpRequest(request, nil)
 	if attempt != nil || armed != request || armed.Header.Get(PlatformAuthRequestHeader) != "" {
 		t.Fatal("a PQ-off client's api request asked")
 	}
@@ -350,11 +350,16 @@ func TestPlatformAuthPostQuantumOffNeverAsks(t *testing.T) {
 	// a host the policy does not hold is never asked either
 	policy.SetPostQuantum(true)
 	other, _ := http.NewRequest(http.MethodGet, "https://other.example/", nil)
-	if _, attempt := policy.armHttpRequest(other); attempt != nil {
+	if _, attempt := policy.armHttpRequest(other, nil); attempt != nil {
 		t.Fatal("a request to another host asked")
 	}
+	// an alt dialer's http3 is not asked of: net/http reports no connection
+	altDialer := &clientDialer{httpClientFactory: func() *http.Client { return nil }}
+	if _, attempt := policy.armHttpRequest(request, altDialer); attempt != nil {
+		t.Fatal("an alt dialer's request asked")
+	}
 	var nilPolicy *PlatformAuthPolicy
-	if _, attempt := nilPolicy.armHttpRequest(request); attempt != nil {
+	if _, attempt := nilPolicy.armHttpRequest(request, nil); attempt != nil {
 		t.Fatal("a nil policy asked")
 	}
 }
