@@ -40,10 +40,20 @@ type testEchKey struct {
 	privateKey []byte
 }
 
-// A new test edge key for the public name.
+// A new test edge key for the public name, as the edge's keys are made.
 func newTestEchKey(t *testing.T, configId uint8) *testEchKey {
 	t.Helper()
 	config, privateKey, err := GenerateEchKey(configId, testEchPublicName, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testEchKey{config: config, privateKey: privateKey}
+}
+
+// A new test edge key for the public name, of kemId.
+func newTestEchKeyWithKem(t *testing.T, kemId uint16, configId uint8) *testEchKey {
+	t.Helper()
+	config, privateKey, err := GenerateEchKeyWithKem(kemId, configId, testEchPublicName, 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1011,6 +1021,7 @@ func TestEchHybridKemDialAcceptedAndHidesTheEdgeName(t *testing.T) {
 	if len(extension.enc) != testEchMlkem768X25519EncByteCount {
 		t.Fatalf("encapsulation of %d bytes, want the hybrid's %d", len(extension.enc), testEchMlkem768X25519EncByteCount)
 	}
+	t.Logf("the hello is %d bytes, its encapsulation %d and its encrypted inner hello %d", len(hellos[0].message), len(extension.enc), len(extension.payload))
 	if bytes.Contains(hellos[0].message, []byte(testTlsHelloServerName)) {
 		t.Fatal("the edge name is in the hello in the clear")
 	}
@@ -1074,5 +1085,63 @@ func TestEchHybridEdgeServesClientsWithoutEch(t *testing.T) {
 		if serverName := parseTestClientHello(t, hello.message).serverName; serverName != testTlsHelloServerName {
 			t.Fatalf("hello %d presented %q, want the edge name in the clear", i, serverName)
 		}
+	}
+}
+
+// A change of the edge's kem, from X25519 to the hybrid or back, is a
+// rotation like any other. While the edge holds both keys, the new one
+// advertised, a client with either config is accepted at once. Once the old
+// kem's key is retired, a client still holding its config is rejected with
+// the new key's config as retry configs, its retry is accepted, and its
+// store keeps the new list. No hello presents the edge name.
+func TestEchKemSwitchIsARotation(t *testing.T) {
+	x25519Key := newTestEchKeyWithKem(t, EchKemX25519HkdfSha256, 23)
+	hybridKey := newTestEchKey(t, 24)
+	assertTestEchHybridKey(t, hybridKey)
+	for _, c := range []struct {
+		description string
+		oldKey      *testEchKey
+		newKey      *testEchKey
+	}{
+		{description: "x25519 to the hybrid", oldKey: x25519Key, newKey: hybridKey},
+		{description: "the hybrid back to x25519", oldKey: hybridKey, newKey: x25519Key},
+	} {
+		dial := func(server *testTlsHelloServer, key *testEchKey) *EchConfigStore {
+			t.Helper()
+			settings := server.clientStrategySettings(t)
+			settings.EchConfigStore = newTestEchStore(t, testEchConfigList(t, key))
+			client := testTlsHelloDialers[0].echClientDialer(settings).HttpClient()
+			response := testTlsHelloApiRequest(t, client, server.authority())
+			client.CloseIdleConnections()
+			if !response.TLS.ECHAccepted || response.Header.Get("X-Test-Server-Name") != testTlsHelloServerName {
+				t.Fatalf("%s: ech %t for %q, want accepted for the edge name", c.description, response.TLS.ECHAccepted, response.Header.Get("X-Test-Server-Name"))
+			}
+			return settings.EchConfigStore
+		}
+
+		overlap := newTestEchServer(t, testEchHandler(), testEchEdge{
+			keys:                  []tls.EncryptedClientHelloKey{c.newKey.serverKey(true), c.oldKey.serverKey(false)},
+			publicNameCertificate: true,
+		})
+		for _, key := range []*testEchKey{c.oldKey, c.newKey} {
+			store := dial(overlap, key)
+			if stats := store.Stats(); stats.AcceptedCount != 1 || stats.RetryCount != 0 {
+				t.Fatalf("%s: in the overlap %+v, want an acceptance at once", c.description, stats)
+			}
+		}
+		assertTestEchHellosHideEdgeName(t, overlap, 2)
+
+		retired := newTestEchServer(t, testEchHandler(), testEchEdge{
+			keys:                  []tls.EncryptedClientHelloKey{c.newKey.serverKey(true)},
+			publicNameCertificate: true,
+		})
+		store := dial(retired, c.oldKey)
+		if stats := store.Stats(); stats.AcceptedCount != 1 || stats.RetryCount != 1 || stats.RejectedCount != 0 {
+			t.Fatalf("%s: after the retirement %+v, want one retry and an acceptance", c.description, stats)
+		}
+		if state := store.State(); !slices.Equal(state.ConfigList, testEchConfigList(t, c.newKey)) || state.Source != EchConfigSourceEdge {
+			t.Fatalf("%s: the store holds %x from %q, want the new key's list from the edge", c.description, state.ConfigList, state.Source)
+		}
+		assertTestEchHellosHideEdgeName(t, retired, 2)
 	}
 }

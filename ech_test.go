@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +52,46 @@ func TestEchGeneratedConfigsUseTheHybridKem(t *testing.T) {
 		}
 		if configs, err := ParseEchConfigList(configList); err != nil || len(configs) != 1 || configs[0].KemId != testEchKemMlkem768X25519 {
 			t.Fatalf("config %d: the list parsed to %+v, %v", c.configId, configs, err)
+		}
+	}
+}
+
+// GenerateEchKeyWithKem makes keys of the hybrid kem, GenerateEchKey's, and
+// of X25519, the way back, each usable by a Go client and matching its
+// private key. Every other kem is refused: the edge's keys are one of the
+// two.
+func TestEchGenerateKeyWithKemKeepsX25519ForTheWayBack(t *testing.T) {
+	if EchKemMlkem768X25519 != testEchKemMlkem768X25519 {
+		t.Fatalf("EchKemMlkem768X25519 = %#04x, want %#04x", EchKemMlkem768X25519, testEchKemMlkem768X25519)
+	}
+	for _, c := range []struct {
+		kemId              uint16
+		publicKeyByteCount int
+	}{
+		{kemId: EchKemMlkem768X25519, publicKeyByteCount: testEchMlkem768X25519PublicKeyByteCount},
+		{kemId: EchKemX25519HkdfSha256, publicKeyByteCount: 32},
+	} {
+		config, privateKey, err := GenerateEchKeyWithKem(c.kemId, 9, "public.ech-test.example", 32)
+		if err != nil {
+			t.Fatalf("kem %#04x: %s", c.kemId, err)
+		}
+		parsed, err := ParseEchConfig(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.KemId != c.kemId || len(parsed.PublicKey) != c.publicKeyByteCount || parsed.ConfigId != 9 {
+			t.Fatalf("kem %#04x: config %d of kem %#04x with a %d byte public key", c.kemId, parsed.ConfigId, parsed.KemId, len(parsed.PublicKey))
+		}
+		if err := parsed.Usable(); err != nil {
+			t.Fatalf("kem %#04x: %s", c.kemId, err)
+		}
+		if err := EchKeyMatchesConfig(parsed, privateKey); err != nil {
+			t.Fatalf("kem %#04x: %s", c.kemId, err)
+		}
+	}
+	for _, kemId := range []uint16{0x0010, 0x0011, 0x0012, 0x0021, 0x0041, 0x0042, 0x0050, 0x0051} {
+		if _, _, err := GenerateEchKeyWithKem(kemId, 9, "public.ech-test.example", 32); err == nil {
+			t.Fatalf("kem %#04x made an edge key", kemId)
 		}
 	}
 }
@@ -146,8 +187,10 @@ func TestEchConfigListKeepsOnlyUsableConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exportOnly.PublicKey = parsedUsable.PublicKey
-	mandatoryExtension.PublicKey = parsedUsable.PublicKey
+	// the generated key's kem and public key, so each is unusable for its one
+	// stated reason
+	exportOnly.KemId, exportOnly.PublicKey = parsedUsable.KemId, parsedUsable.PublicKey
+	mandatoryExtension.KemId, mandatoryExtension.PublicKey = parsedUsable.KemId, parsedUsable.PublicKey
 	marshal := func(config *EchConfig) []byte {
 		b, err := config.Marshal()
 		if err != nil {
@@ -165,6 +208,17 @@ func TestEchConfigListKeepsOnlyUsableConfigs(t *testing.T) {
 	configs, err := ParseEchConfigList(configList)
 	if err != nil || len(configs) != 1 || configs[0].ConfigId != 1 {
 		t.Fatalf("configs %+v, %v, want only the usable one", configs, err)
+	}
+	for _, c := range []struct {
+		config *EchConfig
+		reason string
+	}{
+		{config: exportOnly, reason: "no supported cipher suite"},
+		{config: mandatoryExtension, reason: "mandatory extension"},
+	} {
+		if err := c.config.Usable(); err == nil || !strings.Contains(err.Error(), c.reason) {
+			t.Fatalf("config %d: %v, want %q", c.config.ConfigId, err, c.reason)
+		}
 	}
 
 	unusableList, err := MarshalEchConfigList([][]byte{marshal(unsupportedKem), marshal(mandatoryExtension)})
