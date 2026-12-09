@@ -1396,14 +1396,18 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 	default:
 		return false
 	}
+	// the servers a lookup would ask now, held to the hybrid while the owner
+	// requires post-quantum (dohClient.keyExchangePass), warmed as it would
+	// ask them
+	pass, servers := client.keyExchangePass(dohUrls, &dohPlainRefusals{})
 	// the first serverCount, of both ip families when the order holds both
 	// (fanOutServers); all for zero
-	ordered := client.fanOutServers(client.launchOrder(dohUrls), serverCount)
+	ordered := client.fanOutServers(client.launchOrder(servers), serverCount)
 	if len(ordered) == 0 {
 		return false
 	}
 
-	queryCtx, queryCancel := context.WithTimeout(ctx, settings.RequestTimeout)
+	queryCtx, queryCancel := context.WithTimeout(pass.context(ctx), settings.RequestTimeout)
 	defer queryCancel()
 
 	var successCount atomic.Int32
@@ -2999,14 +3003,7 @@ func waitDohLaunchStagger(
 // behind such defaults would wait for a slot until its lookup failed: with the
 // internal resolver's four slots, whenever two default pairs were drawn ahead
 // of it (DNS defaults v3 follow-up, 2026-11-09).
-//
-// While the owner requires post-quantum, a server refused for a plain key
-// exchange within DohServerPlainHoldoff is left out (serverStats.recordPlain):
-// a lookup whose every server is left out asks none.
 func (self *dohClient) launchOrder(dohUrls []string) []string {
-	if self.postQuantumRequiredNow() {
-		dohUrls = self.withoutPlainServers(dohUrls)
-	}
 	ordered := self.stats.order(dohUrls)
 	if len(self.leadDohUrls) == 0 {
 		return ordered
@@ -3100,8 +3097,24 @@ func (self *dohClient) releaseRequest(primary bool, follower bool) {
 // in-flight requests and skips the redundant fan-out entirely when an early server wins. The
 // fan-out ends at RequestTimeout, or at the owner's shorter cap (DohSettings.DohRequestCap): a
 // fan-out the cap ends unanswered reports Capped. A server whose request ends unanswered at a
-// deadline is demoted (DohSettings.DohServerStallDemotion).
+// deadline is demoted (DohSettings.DohServerStallDemotion). While the owner requires
+// post-quantum the fan-out runs in passes (dohKeyExchangePasses).
 func (self *dohClient) queryResult(
+	ctx context.Context,
+	dohUrls []string,
+	recordType string,
+	settings *DohSettings,
+	domains ...string,
+) *dohQueryResult {
+	return dohKeyExchangePasses(ctx, self, dohUrls, func(pass *dohKeyExchangePass, servers []string) (*dohQueryResult, bool) {
+		result := self.queryResultPass(pass.context(ctx), servers, recordType, settings, domains...)
+		return result, 0 < len(result.AddrTtls) || 0 < len(result.Txts) || result.Miss
+	})
+}
+
+// One fan-out of queryResult over dohUrls, the servers of one pass, whose
+// key exchange ctx carries (dohKeyExchangePass).
+func (self *dohClient) queryResultPass(
 	ctx context.Context,
 	dohUrls []string,
 	recordType string,
@@ -3469,8 +3482,8 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	}
 	request.Header.Set("Accept", "application/dns-message")
 
-	// the post-quantum client while the owner requires it
-	httpClient, err := self.requestHttpClient()
+	// the post-quantum client while the pass, or the owner, requires it
+	httpClient, err := self.requestHttpClient(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}
@@ -3483,9 +3496,10 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 			err = urlError.Err
 		}
 		if errors.Is(err, ErrKeyExchangeNotPostQuantum) {
-			// recorded before the fan-out hears of it, so its next launch
-			// order leaves the server out
+			// recorded before the fan-out hears of it, so the lookup's next
+			// pass, and the next lookups, leave the server out
 			self.stats.recordPlain(dohUrl)
+			dohKeyExchangePassOf(ctx).refusals.add(dohUrl)
 		}
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}
@@ -3523,8 +3537,18 @@ type dohForwardResult struct {
 // (see queryResult). This is
 // important for browsers: Chromium commonly waits for HTTPS before opening an
 // origin, so serially waiting for one slow DoH server multiplied its delay
-// across an entire parallel first-load fan-out.
+// across an entire parallel first-load fan-out. While the owner requires
+// post-quantum the fan-out runs in passes (dohKeyExchangePasses).
 func (self *dohClient) forwardRaw(ctx context.Context, dohUrls []string, qType dnsmessage.Type, settings *DohSettings, domain string) dohForwardResult {
+	return dohKeyExchangePasses(ctx, self, dohUrls, func(pass *dohKeyExchangePass, servers []string) (dohForwardResult, bool) {
+		result := self.forwardRawPass(pass.context(ctx), servers, qType, settings, domain)
+		return result, result.usable
+	})
+}
+
+// One fan-out of forwardRaw over dohUrls, the servers of one pass, whose key
+// exchange ctx carries (dohKeyExchangePass).
+func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qType dnsmessage.Type, settings *DohSettings, domain string) dohForwardResult {
 	if len(dohUrls) == 0 || settings.RequestTimeout <= 0 {
 		return dohForwardResult{}
 	}

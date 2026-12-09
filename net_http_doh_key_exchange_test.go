@@ -3,12 +3,14 @@ package connect
 // The DoH lookups of a client whose post quantum setting is on
 // (DohSettings.PostQuantumRequired, owner 2026-12-09 D3): a resolver that
 // settles on a plain key exchange is refused before a query reaches it, and
-// left out of the next fan-outs, while a hybrid one answers; with the setting
-// off the plain resolver answers as before; a lookup made with the setting on
-// is never carried by a connection pooled while it was off. The servers are
-// local tls servers whose groups each test picks, and every fan-out takes one
-// server, in an order the test forces, so each step is decided before the
-// next begins. Only .example names and documentation addresses appear.
+// left out of the lookup's next pass and of the next lookups, while a hybrid
+// one answers; a list none of whose resolvers offers the hybrid is carried
+// plain rather than not at all, and counted; with the setting off the plain
+// resolver answers as before; a lookup made with the setting on is never
+// carried by a connection pooled while it was off. The servers are local tls
+// servers whose groups each test picks, and every fan-out takes one server, in
+// an order the test forces, so each step is decided before the next begins.
+// Only .example names and documentation addresses appear.
 
 import (
 	"context"
@@ -25,6 +27,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -99,9 +103,10 @@ func (self *testDohKeyExchangeServer) seen() (int, []tls.CurveID) {
 	return self.helloCount, slices.Clone(self.requestGroups)
 }
 
-// A plain and a hybrid DoH server, and a cache over both, host dialed, that
-// asks one server per lookup, the plain one first while it is in the order,
-// and requires post-quantum while required reports true (nil: no setting).
+// A plain DoH server and a second one, hybrid unless the test configures it
+// otherwise, and a cache over both, host dialed, that asks one server per
+// fan-out, the plain one first while it is in the order, and requires
+// post-quantum while required reports true (nil: no setting).
 type testDohKeyExchangeHarness struct {
 	plain  *testDohKeyExchangeServer
 	hybrid *testDohKeyExchangeServer
@@ -110,11 +115,16 @@ type testDohKeyExchangeHarness struct {
 
 func newTestDohKeyExchangeHarness(t *testing.T, plainConfigure func(config *tls.Config), required func() bool) *testDohKeyExchangeHarness {
 	t.Helper()
+	return newTestDohKeyExchangeHarnessWithSecond(t, plainConfigure, func(config *tls.Config) {
+		config.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	}, required)
+}
+
+func newTestDohKeyExchangeHarnessWithSecond(t *testing.T, plainConfigure func(config *tls.Config), secondConfigure func(config *tls.Config), required func() bool) *testDohKeyExchangeHarness {
+	t.Helper()
 	rootCas, certificate := newTestTlsHelloCertificates(t, testDohKeyExchangeServerName)
 	plain := newTestDohKeyExchangeServer(t, certificate, testDocAddr(4, 31), plainConfigure)
-	hybrid := newTestDohKeyExchangeServer(t, certificate, testDocAddr(4, 32), func(config *tls.Config) {
-		config.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
-	})
+	hybrid := newTestDohKeyExchangeServer(t, certificate, testDocAddr(4, 32), secondConfigure)
 	settings := DefaultDohSettings()
 	settings.Log = NewNoopLogger()
 	settings.RequestTimeout = 10 * time.Second
@@ -163,37 +173,79 @@ var testDohPlainServers = []struct {
 	{name: "tls 1.2", configure: func(config *tls.Config) { config.MaxVersion = tls.VersionTLS12 }},
 }
 
-// With the setting on, the first lookup dials the plain resolver, which is
-// refused after its handshake: no query reaches it, and the refusal is
-// counted under the host path. The next lookup leaves it out and the hybrid
-// resolver answers, over X25519MLKEM768, and the plain one is not dialed again.
+// With the setting on, the first lookup's first pass dials the plain
+// resolver, which is refused after its handshake: no query reaches it, and
+// the refusal is counted under the host path; its next pass asks the hybrid
+// resolver, which answers over X25519MLKEM768. The next lookups, an address
+// lookup and a raw forward, leave the plain resolver out: it is not dialed
+// again, and the hybrid one answers over its pooled connection.
 func TestDohPostQuantumSkipsAPlainResolver(t *testing.T) {
 	for _, c := range testDohPlainServers {
 		harness := newTestDohKeyExchangeHarness(t, c.configure, func() bool { return true })
 		before := GetDohKeyExchangeStats()
 
-		if addrs := harness.lookup(t, "first.example"); len(addrs) != 0 {
-			t.Errorf("%s: the plain resolver's lookup answered %v", c.name, addrs)
+		if addrs := harness.lookup(t, "first.example"); !slices.Equal(addrs, []netip.Addr{harness.hybrid.record}) {
+			t.Errorf("%s: the first lookup answered %v, want the hybrid resolver's %s", c.name, addrs, harness.hybrid.record)
 		}
 		plainHellos, plainGroups := harness.plain.seen()
 		if plainHellos != 1 || len(plainGroups) != 0 {
 			t.Errorf("%s: the plain resolver got %d hellos and requests over %v, want one hello and no request", c.name, plainHellos, plainGroups)
 		}
 		after := GetDohKeyExchangeStats()
-		if after.HostRefusedCount != before.HostRefusedCount+1 {
-			t.Errorf("%s: stats moved from %+v to %+v, want one host refusal", c.name, before, after)
+		if after.HostRefusedCount != before.HostRefusedCount+1 || after.HostPlainLookupCount != before.HostPlainLookupCount {
+			t.Errorf("%s: stats moved from %+v to %+v, want one host refusal and no plain lookup", c.name, before, after)
 		}
 
 		addrs := harness.lookup(t, "second.example")
 		if !slices.Equal(addrs, []netip.Addr{harness.hybrid.record}) {
 			t.Errorf("%s: the next lookup answered %v, want the hybrid resolver's %s", c.name, addrs, harness.hybrid.record)
 		}
-		if hybridHellos, hybridGroups := harness.hybrid.seen(); hybridHellos != 1 || !slices.Equal(hybridGroups, []tls.CurveID{tls.X25519MLKEM768}) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		response, usable := harness.cache.Forward(ctx, dnsmessage.TypeA, "raw.example")
+		cancel()
+		if _, ok := parseDohWire(response, dnsmessage.TypeA).AddrTtls[harness.hybrid.record]; !usable || !ok {
+			t.Errorf("%s: the raw forward answered usable %t %x, want the hybrid resolver's", c.name, usable, response)
+		}
+		if hybridHellos, hybridGroups := harness.hybrid.seen(); hybridHellos != 1 || !slices.Equal(hybridGroups, []tls.CurveID{tls.X25519MLKEM768, tls.X25519MLKEM768, tls.X25519MLKEM768}) {
 			t.Errorf("%s: the hybrid resolver got %d hellos and requests over %v", c.name, hybridHellos, hybridGroups)
 		}
 		if plainHellos, plainGroups := harness.plain.seen(); plainHellos != 1 || len(plainGroups) != 0 {
 			t.Errorf("%s: the plain resolver, left out, got %d hellos and requests over %v", c.name, plainHellos, plainGroups)
 		}
+	}
+}
+
+// With the setting on and no resolver of the list offering the hybrid, a
+// lookup is carried plain rather than not at all: its held passes refuse each
+// resolver once, then a plain pass answers, and the lookup is counted. The
+// next lookup goes plain at once, over the pooled connection, with no held
+// pass, and is counted too.
+func TestDohPostQuantumCarriesPlainWhenNoResolverOffersTheHybrid(t *testing.T) {
+	harness := newTestDohKeyExchangeHarnessWithSecond(t, testDohPlainServers[0].configure, testDohPlainServers[1].configure, func() bool { return true })
+	before := GetDohKeyExchangeStats()
+
+	if addrs := harness.lookup(t, "first.example"); !slices.Equal(addrs, []netip.Addr{harness.plain.record}) {
+		t.Errorf("the first lookup answered %v, want the first plain resolver's %s", addrs, harness.plain.record)
+	}
+	// one refused handshake each, then the plain pass's handshake with the first
+	firstHellos, firstGroups := harness.plain.seen()
+	secondHellos, secondGroups := harness.hybrid.seen()
+	if firstHellos != 2 || !slices.Equal(firstGroups, []tls.CurveID{tls.CurveP384}) || secondHellos != 1 || len(secondGroups) != 0 {
+		t.Errorf("the first resolver got %d hellos and requests over %v, the second %d and %v", firstHellos, firstGroups, secondHellos, secondGroups)
+	}
+	after := GetDohKeyExchangeStats()
+	if after.HostRefusedCount != before.HostRefusedCount+2 || after.HostPlainLookupCount != before.HostPlainLookupCount+1 {
+		t.Errorf("stats moved from %+v to %+v, want two host refusals and one plain lookup", before, after)
+	}
+
+	if addrs := harness.lookup(t, "second.example"); !slices.Equal(addrs, []netip.Addr{harness.plain.record}) {
+		t.Errorf("the next lookup answered %v, want the first plain resolver's %s", addrs, harness.plain.record)
+	}
+	if firstHellos, firstGroups := harness.plain.seen(); firstHellos != 2 || len(firstGroups) != 2 {
+		t.Errorf("the next lookup: the first resolver got %d hellos and requests over %v, want its pooled connection", firstHellos, firstGroups)
+	}
+	if final := GetDohKeyExchangeStats(); final.HostRefusedCount != after.HostRefusedCount || final.HostPlainLookupCount != after.HostPlainLookupCount+1 {
+		t.Errorf("stats moved from %+v to %+v, want no refusal and one more plain lookup", after, final)
 	}
 }
 
@@ -242,8 +294,8 @@ func TestDohPostQuantumNeverCarriesALookupOnAPlainPooledConnection(t *testing.T)
 	}
 
 	required.Store(true)
-	if addrs := harness.lookup(t, "on.example"); len(addrs) != 0 {
-		t.Errorf("on: the plain resolver's lookup answered %v", addrs)
+	if addrs := harness.lookup(t, "on.example"); !slices.Equal(addrs, []netip.Addr{harness.hybrid.record}) {
+		t.Errorf("on: answered %v, want the hybrid resolver's", addrs)
 	}
 	if plainHellos, plainGroups := harness.plain.seen(); plainHellos != 2 || len(plainGroups) != 1 {
 		t.Errorf("on: the plain resolver got %d hellos and requests over %v, want a second hello and no new request", plainHellos, plainGroups)
@@ -280,7 +332,7 @@ func TestDohPostQuantumRefusesACallersClient(t *testing.T) {
 		t.Errorf("the hybrid resolver got %d hellos", hybridHellos)
 	}
 	client := &dohClient{httpClient: httpClient, postQuantumRequired: func() bool { return true }}
-	if _, err := client.requestHttpClient(); !errors.Is(err, errDohKeyExchangeUnheldClient) {
+	if _, err := client.requestHttpClient(context.Background()); !errors.Is(err, errDohKeyExchangeUnheldClient) {
 		t.Errorf("err = %v", err)
 	}
 }

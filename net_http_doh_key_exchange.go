@@ -16,11 +16,18 @@ package connect
 // The resolver that answered plain is left out of the fan-outs for
 // DohServerPlainHoldoff, so a lookup does not pay a refused handshake each time,
 // and is dialed again after that, so a resolver that adds the hybrid comes back
-// by itself. A lookup whose every resolver is left out asks none: it fails as
-// a lookup whose resolvers are unreachable fails. The tunnel's resolver has no
-// plaintext path to fall to (DefaultUpgradeMuxSettings); the control names keep
-// their bootstrap fallback, the space's own names alone, after every encrypted
-// resolver failed (DohSettings.BootstrapPlainDnsDomains).
+// by itself. A lookup runs in passes (dohKeyExchangePasses): a pass whose
+// resolvers were refused for a plain key exchange, with no answer, is followed
+// at once by a pass over the resolvers left, so the first lookup after the
+// setting turned on is answered by a hybrid resolver of the list if it has one.
+//
+// A list none of whose resolvers offers the hybrid (on 2026-12-09: Quad9,
+// DNS.SB, DNS4EU, ControlD, OpenDNS, Yandex and DNSPod, which settle on P-384,
+// or tls 1.2) carries its lookups plain rather than not at all, each counted
+// under its dial path and logged: a user who chose such a resolver, a family or
+// malware filter above all, which has no failover by design, would otherwise
+// have no names at all. Whether such a list should fail instead is the owner's
+// to decide; the count says how often it happens.
 //
 // Each dial path of a cache has two http clients (newDohHttpClients): the one
 // every lookup used before, which accepts any key exchange, and one that holds
@@ -36,6 +43,7 @@ package connect
 // the same setting (net_key_exchange.go, KeyExchangePolicy.SetPostQuantumRequired).
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"net/http"
@@ -47,8 +55,8 @@ import (
 // DohKeyExchangeStats counts, since the process started, the DoH connections
 // closed because their key exchange had no post-quantum part while
 // post-quantum was required (DohSettings.PostQuantumRequired), and the lookups
-// that had no resolver left to ask because each had answered so, by the path
-// of the dial.
+// carried plain because none of their resolvers offered the hybrid, by the
+// path of the dial.
 type DohKeyExchangeStats struct {
 	// dialed from this host: the control names' resolvers, and the tunnel's
 	// fallback during its connect
@@ -59,28 +67,29 @@ type DohKeyExchangeStats struct {
 	CallerRefusedCount uint64
 	// dialed by a path not known
 	UnknownRefusedCount uint64
-	// the lookups, by the same paths, whose every resolver was left out
-	HostNoServerCount    uint64
-	TunNoServerCount     uint64
-	CallerNoServerCount  uint64
-	UnknownNoServerCount uint64
+	// the lookups, by the same paths, carried plain because none of their
+	// resolvers offered the hybrid
+	HostPlainLookupCount    uint64
+	TunPlainLookupCount     uint64
+	CallerPlainLookupCount  uint64
+	UnknownPlainLookupCount uint64
 }
 
 // By dial path, process wide like the resolver counts (net_http_doh_observation.go).
 var dohKeyExchangeRefusedCounts [dohPathCount]atomic.Uint64
-var dohKeyExchangeNoServerCounts [dohPathCount]atomic.Uint64
+var dohKeyExchangePlainLookupCounts [dohPathCount]atomic.Uint64
 
 // GetDohKeyExchangeStats returns the DoH key exchange counts.
 func GetDohKeyExchangeStats() DohKeyExchangeStats {
 	return DohKeyExchangeStats{
-		HostRefusedCount:     dohKeyExchangeRefusedCounts[dohPathHost].Load(),
-		TunRefusedCount:      dohKeyExchangeRefusedCounts[dohPathTun].Load(),
-		CallerRefusedCount:   dohKeyExchangeRefusedCounts[dohPathCaller].Load(),
-		UnknownRefusedCount:  dohKeyExchangeRefusedCounts[dohPathUnknown].Load(),
-		HostNoServerCount:    dohKeyExchangeNoServerCounts[dohPathHost].Load(),
-		TunNoServerCount:     dohKeyExchangeNoServerCounts[dohPathTun].Load(),
-		CallerNoServerCount:  dohKeyExchangeNoServerCounts[dohPathCaller].Load(),
-		UnknownNoServerCount: dohKeyExchangeNoServerCounts[dohPathUnknown].Load(),
+		HostRefusedCount:        dohKeyExchangeRefusedCounts[dohPathHost].Load(),
+		TunRefusedCount:         dohKeyExchangeRefusedCounts[dohPathTun].Load(),
+		CallerRefusedCount:      dohKeyExchangeRefusedCounts[dohPathCaller].Load(),
+		UnknownRefusedCount:     dohKeyExchangeRefusedCounts[dohPathUnknown].Load(),
+		HostPlainLookupCount:    dohKeyExchangePlainLookupCounts[dohPathHost].Load(),
+		TunPlainLookupCount:     dohKeyExchangePlainLookupCounts[dohPathTun].Load(),
+		CallerPlainLookupCount:  dohKeyExchangePlainLookupCounts[dohPathCaller].Load(),
+		UnknownPlainLookupCount: dohKeyExchangePlainLookupCounts[dohPathUnknown].Load(),
 	}
 }
 
@@ -184,10 +193,16 @@ func (self *dohClient) postQuantumRequiredNow() bool {
 }
 
 // The http client a request goes out on now: the post-quantum one while the
-// owner requires it, else the other. A caller's client, which has no
-// post-quantum one, carries no request while it is required.
-func (self *dohClient) requestHttpClient() (*http.Client, error) {
-	if !self.postQuantumRequiredNow() {
+// pass of its lookup holds to the hybrid (dohKeyExchangePass), or, for a
+// request outside a pass, while the owner requires it; else the other. A
+// caller's client, which has no post-quantum one, carries no request that must
+// hold.
+func (self *dohClient) requestHttpClient(ctx context.Context) (*http.Client, error) {
+	postQuantum := self.postQuantumRequiredNow()
+	if pass := dohKeyExchangePassOf(ctx); pass != nil {
+		postQuantum = pass.postQuantum
+	}
+	if !postQuantum {
 		return self.httpClient, nil
 	}
 	if self.postQuantumHttpClient == nil {
@@ -196,20 +211,122 @@ func (self *dohClient) requestHttpClient() (*http.Client, error) {
 	return self.postQuantumHttpClient.get(), nil
 }
 
-// The servers of dohUrls that no plain answer holds off (serverStats.recordPlain),
-// in order. A lookup left with none is counted and logged.
-func (self *dohClient) withoutPlainServers(dohUrls []string) []string {
-	kept := self.stats.withoutPlain(dohUrls, time.Now())
-	if 0 < len(dohUrls) && len(kept) == 0 {
-		dohKeyExchangeNoServerCounts[self.path].Add(1)
-		if emit, suppressed := controlDialThrottle("doh key exchange none|" + self.path.String()).Allow(time.Now()); emit {
-			loggerOrDefault(self.log).Infof(
-				"[doh]%s: post quantum is on and each of the lookup's %d resolvers answered with a plain key exchange; none is asked (%d suppressed)\n",
-				self.path, len(dohUrls), suppressed,
-			)
+// One pass of a lookup (dohKeyExchangePasses): whether its requests hold to
+// the hybrid, and the servers the lookup's passes so far refused for a plain
+// key exchange.
+type dohKeyExchangePass struct {
+	postQuantum bool
+	refusals    *dohPlainRefusals
+}
+
+type dohKeyExchangePassKey struct{}
+
+// ctx, carrying the pass to the requests of its fan-out.
+func (self *dohKeyExchangePass) context(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dohKeyExchangePassKey{}, self)
+}
+
+// The pass ctx carries, nil outside one.
+func dohKeyExchangePassOf(ctx context.Context) *dohKeyExchangePass {
+	pass, _ := ctx.Value(dohKeyExchangePassKey{}).(*dohKeyExchangePass)
+	return pass
+}
+
+// The servers of one lookup refused for a plain key exchange. Safe for
+// concurrent use; a nil set holds none and takes none.
+type dohPlainRefusals struct {
+	stateLock sync.Mutex
+	dohUrls   map[string]bool
+}
+
+func (self *dohPlainRefusals) add(dohUrl string) {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.dohUrls == nil {
+		self.dohUrls = map[string]bool{}
+	}
+	self.dohUrls[dohUrl] = true
+}
+
+func (self *dohPlainRefusals) count() int {
+	if self == nil {
+		return 0
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return len(self.dohUrls)
+}
+
+// dohUrls without the refused, in order.
+func (self *dohPlainRefusals) without(dohUrls []string) []string {
+	if self == nil {
+		return dohUrls
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if len(self.dohUrls) == 0 {
+		return dohUrls
+	}
+	kept := make([]string, 0, len(dohUrls))
+	for _, dohUrl := range dohUrls {
+		if !self.dohUrls[dohUrl] {
+			kept = append(kept, dohUrl)
 		}
 	}
 	return kept
+}
+
+// The next pass of a lookup over dohUrls, and the servers it asks. While the
+// owner requires post-quantum, the pass holds to the hybrid and asks the
+// servers that neither a plain answer holds off (serverStats.recordPlain) nor
+// an earlier pass of the lookup refused. When none is left, none of the list
+// offers the hybrid, and the pass carries the lookup plain over all of them,
+// counted and logged, rather than not at all (net_http_doh_key_exchange.go).
+// Otherwise the pass asks all of them, as before.
+func (self *dohClient) keyExchangePass(dohUrls []string, refusals *dohPlainRefusals) (*dohKeyExchangePass, []string) {
+	if !self.postQuantumRequiredNow() {
+		return &dohKeyExchangePass{refusals: refusals}, dohUrls
+	}
+	servers := refusals.without(self.stats.withoutPlain(dohUrls, time.Now()))
+	if len(servers) == 0 && 0 < len(dohUrls) {
+		dohKeyExchangePlainLookupCounts[self.path].Add(1)
+		if emit, suppressed := controlDialThrottle("doh key exchange plain|" + self.path.String()).Allow(time.Now()); emit {
+			loggerOrDefault(self.log).Infof(
+				"[doh]%s: post quantum is on and none of the lookup's %d resolvers offers the hybrid; carried plain (%d suppressed)\n",
+				self.path, len(dohUrls), suppressed,
+			)
+		}
+		return &dohKeyExchangePass{refusals: refusals}, dohUrls
+	}
+	return &dohKeyExchangePass{postQuantum: true, refusals: refusals}, servers
+}
+
+// Runs a lookup over dohUrls in passes (dohClient.keyExchangePass), and
+// returns the result of the last. A pass held to the hybrid that ends
+// unanswered after it refused servers for a plain key exchange is followed at
+// once by the next, over the servers left, or plain over all of them when none
+// is left. Every pass that is followed refused at least one server the next
+// leaves out, so the passes end, at the latest with the plain one. A pass that
+// is answered, that is not held, that refused nothing, or whose ctx ended, is
+// the last. pass returns its result and whether it was answered.
+func dohKeyExchangePasses[T any](
+	ctx context.Context,
+	client *dohClient,
+	dohUrls []string,
+	pass func(keyExchangePass *dohKeyExchangePass, servers []string) (T, bool),
+) T {
+	refusals := &dohPlainRefusals{}
+	for {
+		keyExchangePass, servers := client.keyExchangePass(dohUrls, refusals)
+		refusalCount := refusals.count()
+		result, answered := pass(keyExchangePass, servers)
+		if answered || !keyExchangePass.postQuantum || refusals.count() == refusalCount || ctx.Err() != nil {
+			return result
+		}
+	}
 }
 
 // Releases the idle pooled connections of both http clients.
