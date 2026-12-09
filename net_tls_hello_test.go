@@ -1346,7 +1346,7 @@ func TestFramedUpgradeOverChromeWebSocketDial(t *testing.T) {
 	header := http.Header{"Authorization": []string{"Bearer synthetic-test"}}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	conn, err := DialH1Messages(ctx, "wss://"+server.authority()+"/", header, dialer.WsDialer(settings), H1FramerProtocol, 65535, true, nil)
+	conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(ctx), "wss://"+server.authority()+"/", header, dialer.WsDialer(settings), H1FramerProtocol, 65535, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
