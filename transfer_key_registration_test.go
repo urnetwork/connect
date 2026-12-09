@@ -21,10 +21,12 @@ import (
 
 // Owns one actual pending Http request and its bounded response bytes.
 type clientKeyRegistrationHttpAttempt struct {
-	key      []byte
-	domain   []byte
-	response chan string
-	done     chan struct{}
+	key    []byte
+	domain []byte
+	// the post-quantum key published beside key, nil when none
+	postQuantumKey *protocol.ClientPostQuantumKey
+	response       chan string
+	done           chan struct{}
 }
 
 // Construction uses the real ApiOutOfBandControl. The existing private

@@ -18386,6 +18386,19 @@ components:
             connections require end-to-end encryption sets it; unset keeps
             the capability-blind answer.
           type: boolean
+        require_post_quantum_identity:
+          description: |
+            Keep only providers the platform lists with a post-quantum
+            identity key (the `post_quantum_key` of `/key/{clientId}`),
+            providers named by `client_id` included, and say so in
+            `post_quantum_identity_strict`. A client that forces strict
+            post-quantum identity sets it. A `require_modern_provider`
+            request is answered the same way once strict post-quantum
+            identity has started on the platform: that happens by itself
+            when 80% of the providers with a proven post-quantum seal list a
+            post-quantum key. A strict answer can hold fewer providers than
+            `count`.
+          type: boolean
         strict:
           description: |
             Answer the requested targets only. Unset, as a client before the
@@ -18666,6 +18679,15 @@ components:
             which the override can never turn on. Absent overrides nothing.
             The api answers it over http only; in-process callers never see
             it.
+          type: boolean
+        post_quantum_identity_strict:
+          description: |
+            The answer holds only providers listed with a post-quantum
+            identity key: the request set `require_post_quantum_identity`, or
+            it set `require_modern_provider` after strict post-quantum
+            identity started on the platform. A client then requires a
+            post-quantum identity proof from every peer of the window
+            clients it makes next. Absent otherwise.
           type: boolean
         carrier:
           description: |

@@ -807,7 +807,9 @@ enum EncryptedControlType {
     // out-of-band, not from the platform-authored contract). A valid
     // proof binds the negotiated TLS session keys to the sender's
     // long-lived identity, defeating an active MITM whose substituted
-    // TLS cert would produce a different exporter on each leg.
+    // TLS cert would produce a different exporter on each leg. When the
+    // peer asked, `post_quantum_identity_proof` carries the same binding
+    // under the sender's post-quantum identity key (PQ-IDENTITY.md).
     EncryptedControlIdentityProof = 2;
     // Undecryptable-wrap feedback (changes 2026-08): the receiver of a wrapped
     // frame that no local session/epoch can open sends this (no payload,
@@ -954,6 +956,33 @@ message EncryptedControl {
     // generation, and reset toward a newer one, instead of misjudging it.
     // Unset (legacy peers) keeps the pre-epoch behavior for that control.
     optional bytes epoch_id = 5;
+    // Set by a session that checks its peer's post-quantum identity
+    // (`EncryptionModeRequired`, connect PQ-IDENTITY.md §3.2) on every control
+    // it sends, the handshake bytes included, so the peer knows to attach its
+    // post-quantum proof before it sends its first identity proof. Not
+    // authenticated: stripping it fails the epoch, adding it costs bandwidth.
+    // Older peers ignore it.
+    bool post_quantum_identity_requested = 6;
+    // For `EncryptedControlIdentityProof`, sent when the peer asked
+    // (`post_quantum_identity_requested`): the sender's post-quantum identity
+    // key and its signature over the proof statement, beside the unchanged
+    // Ed25519 `payload`. Older peers ignore it.
+    PostQuantumIdentityProof post_quantum_identity_proof = 7;
+}
+
+
+// A peer's post-quantum identity proof (connect PQ-IDENTITY.md §3.3). The
+// verifier compares the key's hash (`ClientPostQuantumKeyHash`) with the hash
+// the platform lists beside the peer's Ed25519 key, then checks the signature.
+// The statement is fixed width: the tag
+// `urnetwork-sequence-post-quantum-identity-proof-v1`, a zero byte, the kind,
+// the signer's session role, the signer's and the verifier's client ids, the
+// epoch id (zero when unnamed) and the 32-byte TLS exporter the Ed25519 proof
+// signs. The ML-DSA context is the same tag.
+message PostQuantumIdentityProof {
+    ClientPostQuantumKeyKind kind = 1;
+    bytes public_key = 2;
+    bytes signature = 3;
 }
 
 
