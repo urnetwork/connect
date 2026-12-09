@@ -4263,7 +4263,7 @@ func (self *PlatformTransport) runH3(
 			// its own, opened before the auth stream; in log mode the answer
 			// is read beside the auth, and a refusing client waits for it
 			// first (platform_auth_transport.go)
-			if err := self.clientStrategy.PlatformAuthPolicy().checkQuic(attemptCtx, serverName, conn); err != nil {
+			if err := self.clientStrategy.PlatformAuthPolicy().checkQuic(attemptCtx, serverName, conn, auth.ClientInfo.Json()); err != nil {
 				return nil, err
 			}
 

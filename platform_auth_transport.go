@@ -394,7 +394,8 @@ func httpUpgradeAnswered(err error) bool {
 // reads the server's proof from a stream the server opens. In log mode it
 // runs beside the auth and returns nil at once; refusing, it runs before the
 // auth and returns the refusal. Nil when the policy does not check the host.
-func (self *PlatformAuthPolicy) checkQuic(ctx context.Context, serverName string, conn *quic.Conn) error {
+// clientInfo labels the report the request carries (ClientInfo.Json).
+func (self *PlatformAuthPolicy) checkQuic(ctx context.Context, serverName string, conn *quic.Conn, clientInfo string) error {
 	if self == nil {
 		return nil
 	}
@@ -403,7 +404,7 @@ func (self *PlatformAuthPolicy) checkQuic(ctx context.Context, serverName string
 		return nil
 	}
 	if self.refuses() {
-		return self.runQuicCheck(ctx, serverName, service, conn)
+		return self.runQuicCheck(ctx, serverName, service, conn, clientInfo)
 	}
 	go func() {
 		defer func() {
@@ -412,14 +413,14 @@ func (self *PlatformAuthPolicy) checkQuic(ctx context.Context, serverName string
 		}()
 		checkCtx, cancel := context.WithTimeout(conn.Context(), self.settings.QuicProofTimeout)
 		defer cancel()
-		self.runQuicCheck(checkCtx, serverName, service, conn)
+		self.runQuicCheck(checkCtx, serverName, service, conn, clientInfo)
 	}()
 	return nil
 }
 
 // The QUIC check itself. A connection that ends, or a ctx that ends because
 // the connection is gone, counts nothing: it says nothing about the server.
-func (self *PlatformAuthPolicy) runQuicCheck(ctx context.Context, serverName string, service string, conn *quic.Conn) error {
+func (self *PlatformAuthPolicy) runQuicCheck(ctx context.Context, serverName string, service string, conn *quic.Conn, clientInfo string) error {
 	select {
 	case <-conn.HandshakeComplete():
 	case <-conn.Context().Done():
@@ -432,9 +433,13 @@ func (self *PlatformAuthPolicy) runQuicCheck(ctx context.Context, serverName str
 		return self.note(serverName, PlatformAuthOutcomeExporterUnavailable)
 	}
 	report := self.takeReport()
+	if protocol.PlatformAuthRequestMaxClientInfoSize < len(clientInfo) {
+		clientInfo = ""
+	}
 	encodedRequest, err := (&protocol.PlatformAuthRequest{
 		HeldCertificateHashPrefixes: self.heldCertificateHashPrefixes(),
 		Report:                      report,
+		ClientInfo:                  []byte(clientInfo),
 	}).Encode()
 	if err != nil {
 		self.returnReport(report)

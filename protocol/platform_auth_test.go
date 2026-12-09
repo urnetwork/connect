@@ -376,6 +376,7 @@ func TestPlatformAuthRequestAndResponseEncoding(t *testing.T) {
 	request := &PlatformAuthRequest{
 		HeldCertificateHashPrefixes: [][PlatformCertificateHashPrefixSize]byte{{0x01}, {0x02}},
 		Report:                      map[string]uint32{"verified": 3, "proof_signature": 1},
+		ClientInfo:                  []byte(`{"v":1,"device_type":"android","app_version":"2026.12.9"}`),
 	}
 	encoded, err := request.Encode()
 	if err != nil {
@@ -385,7 +386,7 @@ func TestPlatformAuthRequestAndResponseEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.HeldCertificateHashPrefixes) != 2 || parsed.HeldCertificateHashPrefixes[1][0] != 0x02 || parsed.Report["verified"] != 3 || parsed.Report["proof_signature"] != 1 {
+	if len(parsed.HeldCertificateHashPrefixes) != 2 || parsed.HeldCertificateHashPrefixes[1][0] != 0x02 || parsed.Report["verified"] != 3 || parsed.Report["proof_signature"] != 1 || !bytes.Equal(parsed.ClientInfo, request.ClientInfo) {
 		t.Fatalf("request = %+v", parsed)
 	}
 	if _, err := ParsePlatformAuthRequest(append(encoded, 0)); err == nil {

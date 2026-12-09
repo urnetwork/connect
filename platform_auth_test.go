@@ -344,7 +344,7 @@ func TestPlatformAuthPostQuantumOffNeverAsks(t *testing.T) {
 	if policy.h1Check("wss://"+platformAuthTestConnectHost+"/") != nil {
 		t.Fatal("a PQ-off client's upgrade asked")
 	}
-	if err := policy.checkQuic(context.Background(), platformAuthTestConnectHost, nil); err != nil {
+	if err := policy.checkQuic(context.Background(), platformAuthTestConnectHost, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	// a host the policy does not hold is never asked either
@@ -703,7 +703,7 @@ func TestPlatformAuthQuicProof(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = policy.checkQuic(context.Background(), platformAuthTestConnectHost, conn)
+		err = policy.checkQuic(context.Background(), platformAuthTestConnectHost, conn, `{"v":1,"device_type":"android","app_version":"2026.12.9"}`)
 		if c.refuse && c.outcome != PlatformAuthOutcomeVerified {
 			if !errors.Is(err, ErrPlatformAuthRefused) {
 				t.Fatalf("relay %t refuse %t: err = %v, want a refusal", c.relay, c.refuse, err)

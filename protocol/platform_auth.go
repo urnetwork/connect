@@ -677,17 +677,24 @@ func ParsePlatformAuthProof(encoded []byte) (*PlatformAuthProof, error) {
 }
 
 // A proof request a client sends on its own QUIC stream: the certificates it
-// holds, by hash prefix, and its outcome counts since its last report.
+// holds, by hash prefix, its outcome counts since its last report, and its
+// client info (the json of the X-UR-ClientInfo header), which labels the
+// report.
 type PlatformAuthRequest struct {
 	HeldCertificateHashPrefixes [][PlatformCertificateHashPrefixSize]byte
 	// outcome name -> count
-	Report map[string]uint32
+	Report     map[string]uint32
+	ClientInfo []byte
 }
 
+// The most client info a request carries.
+const PlatformAuthRequestMaxClientInfoSize = 512
+
 // tag, zero byte, held count, each prefix, report count, then each outcome
-// as a 1-byte length, its name and a 4-byte count, in name order.
+// as a 1-byte length, its name and a 4-byte count, in name order, then the
+// client info with a 2-byte length.
 func (self *PlatformAuthRequest) Encode() ([]byte, error) {
-	if PlatformAuthMaxHeldCertificateCount < len(self.HeldCertificateHashPrefixes) || platformAuthReportMaxNameCount < len(self.Report) {
+	if PlatformAuthMaxHeldCertificateCount < len(self.HeldCertificateHashPrefixes) || platformAuthReportMaxNameCount < len(self.Report) || PlatformAuthRequestMaxClientInfoSize < len(self.ClientInfo) {
 		return nil, errors.New("request part out of range")
 	}
 	names := []string{}
@@ -711,6 +718,8 @@ func (self *PlatformAuthRequest) Encode() ([]byte, error) {
 		data = append(data, name...)
 		data = binary.BigEndian.AppendUint32(data, self.Report[name])
 	}
+	data = binary.BigEndian.AppendUint16(data, uint16(len(self.ClientInfo)))
+	data = append(data, self.ClientInfo...)
 	return data, nil
 }
 
@@ -748,6 +757,11 @@ func ParsePlatformAuthRequest(encoded []byte) (*PlatformAuthRequest, error) {
 		}
 		request.Report[name] = count
 	}
+	clientInfoLength := int(reader.readUint16())
+	if PlatformAuthRequestMaxClientInfoSize < clientInfoLength {
+		return nil, newPlatformAuthError(PlatformAuthReasonMalformed, "client info of %d bytes", clientInfoLength)
+	}
+	request.ClientInfo = bytes.Clone(reader.read(clientInfoLength))
 	if reader.failed || reader.offset != len(encoded) {
 		return nil, newPlatformAuthError(PlatformAuthReasonMalformed, "request truncated or overlong")
 	}
