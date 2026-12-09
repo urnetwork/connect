@@ -221,6 +221,14 @@ func (self *chromeTlsConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
+// The keying material exporter of the connection (RFC 8446 §7.5), which its
+// crypto/tls form (ConnectionState) cannot carry: from uTLS's own state. An
+// error before the handshake completes, and for a TLS 1.2 connection.
+func (self *chromeTlsConn) ExportKeyingMaterial(label string, context []byte, length int) ([]byte, error) {
+	state := self.UConn.ConnectionState()
+	return platformAuthExportWith(state.HandshakeComplete, label, context, length, state.ExportKeyingMaterial)
+}
+
 // The Chrome hello's session cache of one dial path: a bounded cache of the
 // servers' tickets that keeps none for a server that answered a first contact
 // with a hello retry. uTLS fails a dial whose hello offered a ticket when the
@@ -386,6 +394,16 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 		if !slices.Contains(keyShareGroups, serverHello.ServerShare.Group) {
 			self.chromeSessionCache.markHelloRetry(config.ServerName)
 		}
+	}
+	// TLS 1.3 has no renegotiation, but the Chrome hello's renegotiation_info
+	// extension leaves the config's Renegotiation set, and uTLS then withholds
+	// the keying material exporter, as crypto/tls does. The platform's
+	// post-quantum check signs the exporter (platform_auth.go), so a TLS 1.3
+	// connection's own config is set back to never. Nothing on the wire
+	// changes: no renegotiation can happen in TLS 1.3, and this config is the
+	// dial's alone.
+	if uconn.ConnectionState().Version == utls.VersionTLS13 {
+		chromeConfig.Renegotiation = utls.RenegotiateNever
 	}
 	// only the handshake reads the hello's extensions and its key share
 	// private keys; release them, as crypto/tls does, rather than keep about
