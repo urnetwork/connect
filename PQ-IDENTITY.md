@@ -166,11 +166,11 @@ default-on code with no configuration knob. The platform measures and decides:
 - **The count.** The provider dashboard counts them, and the listed ones among
   them, every refresh, once for the fleet every 5 minutes.
 - **The metrics.** It publishes the counts
-  (`urnetwork_stats_provider_post_quantum_identity{state}`) and the share
-  (`urnetwork_stats_provider_post_quantum_identity_share`), so it can be
+  (`urnetwork_stats_post_quantum_identity_providers{state}`) and the share
+  (`urnetwork_stats_post_quantum_identity_share`), so it can be
   watched as it climbs.
 - **The latch.** The first refresh at or above 80% sets a latch, which also
-  shows as `urnetwork_stats_provider_post_quantum_identity_strict`. It has no
+  shows as `urnetwork_stats_post_quantum_identity_strict`. It has no
   expiry. From then on strict holds, even if a provider release later stops
   publishing its key.
 
