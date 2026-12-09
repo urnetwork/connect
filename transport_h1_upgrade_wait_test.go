@@ -209,7 +209,10 @@ func TestPlatformTransportH1UpgradeDefaultsGiveUpASlowAnswer(t *testing.T) {
 		const answerDelay = 10 * time.Second
 		platform := newTestingH1UpgradeWaitPlatform(t, answerDelay)
 		transport, stats := newTestingH1UpgradeWaitTransport(t, platform, DefaultH1UpgradeSettings())
-		time.Sleep(answerDelay + time.Second)
+		if !waitPlatformTransportConnected(transport, time.Minute) {
+			t.Fatal("the transport did not connect")
+		}
+		// the platform's handlers have recorded the dials once the bubble is idle
 		synctest.Wait()
 
 		dials := platform.snapshot()
@@ -221,9 +224,6 @@ func TestPlatformTransportH1UpgradeDefaultsGiveUpASlowAnswer(t *testing.T) {
 		}
 		if !dials[0].answerTime.IsZero() || dials[1].answerTime.IsZero() {
 			t.Fatalf("dials %+v, want the WebSocket answered and the h1+ socket closed before its answer", dials)
-		}
-		if !transport.IsConnected() {
-			t.Fatal("the transport did not connect over WebSocket")
 		}
 		if snapshot := stats.Snapshot(); snapshot.Accepted != 0 || snapshot.Fallbacks != 1 || snapshot.FallbackIO != 1 || snapshot.WebSocketSelected != 1 {
 			t.Fatalf("stats %+v, want one fallback to WebSocket for the unanswered h1+ upgrade", snapshot)
@@ -242,7 +242,10 @@ func TestPlatformTransportH1UpgradeWithoutProbeWaitsOutASlowAnswer(t *testing.T)
 		const answerDelay = 10 * time.Second
 		platform := newTestingH1UpgradeWaitPlatform(t, answerDelay)
 		transport, stats := newTestingH1UpgradeWaitTransport(t, platform, testingH1UpgradeWithoutProbe())
-		time.Sleep(answerDelay + time.Second)
+		if !waitPlatformTransportConnected(transport, time.Minute) {
+			t.Fatal("the transport did not connect")
+		}
+		// the platform's handlers have recorded the dials once the bubble is idle
 		synctest.Wait()
 
 		dials := platform.snapshot()
@@ -254,9 +257,6 @@ func TestPlatformTransportH1UpgradeWithoutProbeWaitsOutASlowAnswer(t *testing.T)
 		}
 		if wait := dials[0].answerTime.Sub(dials[0].requestTime); wait != answerDelay {
 			t.Fatalf("h1+ answered after %s, want %s", wait, answerDelay)
-		}
-		if !transport.IsConnected() {
-			t.Fatal("the transport did not connect over h1+")
 		}
 		if snapshot := stats.Snapshot(); snapshot.Accepted != 1 || snapshot.Fallbacks != 0 || snapshot.WebSocketSelected != 0 {
 			t.Fatalf("stats %+v, want one h1+ selection", snapshot)

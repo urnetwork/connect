@@ -597,9 +597,9 @@ type PlatformTransportSettings struct {
 	// default settings; false opts out to ordinary WebSocket.
 	EnableH1Plus bool
 	H1PlusStats  *H1PlusStats
-	// H1Upgrade bounds each h1+ upgrade of this transport's dials, and so how
-	// long a dial waits for the platform's answer before it falls back to
-	// WebSocket (H1UpgradeSettings). Nil uses DefaultH1UpgradeSettings.
+	// Bounds each h1+ upgrade of this transport's dials, and so how long a
+	// dial waits for the platform's answer before it falls back to WebSocket
+	// (H1UpgradeSettings). Nil uses DefaultH1UpgradeSettings.
 	H1Upgrade *H1UpgradeSettings
 	// H1ConnectionStats reports the currently negotiated H1 carriers. Unlike
 	// H1PlusStats, these are live gauges, scoped by the owner of this collector.

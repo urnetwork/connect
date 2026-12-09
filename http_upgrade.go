@@ -27,11 +27,11 @@ const (
 	h1UpgradeMaxHeaderBytes = 32 * 1024
 )
 
-// H1UpgradeSettings bounds a client's h1+ upgrade (DialFramedUpgrade): the tcp
-// and tls of its socket, then its wait for the platform's answer. A platform
-// that has not answered when the wait ends is taken to be one without h1+, and
-// the dial falls back to WebSocket on a new socket (DialH1Messages). The dial's
-// own deadline bounds both. A platform transport's dials carry its own
+// Bounds a client's h1+ upgrade (DialFramedUpgrade): the tcp and tls of its
+// socket, then its wait for the platform's answer. A platform that has not
+// answered when the wait ends is taken to be one without h1+, and the dial
+// falls back to WebSocket on a new socket (DialH1Messages). The dial's own
+// deadline bounds both. A platform transport's dials carry its own
 // (PlatformTransportSettings.H1Upgrade) in their context; a dial whose context
 // carries none uses the defaults.
 type H1UpgradeSettings struct {

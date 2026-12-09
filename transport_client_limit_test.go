@@ -435,6 +435,8 @@ type testingClientLimitPlatform struct {
 	closed chan struct{}
 	// how long the platform holds back its first h1+ answer, zero for none
 	h1PlusHold time.Duration
+	// set when the platform takes its first h1+ upgrade to hold, so it holds
+	// only that one
 	h1PlusHeld atomic.Bool
 	// set when the client gave the held h1+ upgrade up before its answer
 	h1PlusAnsweredAfterAbandon atomic.Bool
@@ -444,18 +446,14 @@ type testingClientLimitPlatform struct {
 // the test ends.
 func newTestingClientLimitPlatform(t *testing.T) *testingClientLimitPlatform {
 	t.Helper()
-	return newTestingClientLimitPlatformWithH1PlusHold(t, 0)
+	return newTestingClientLimitPlatformAnsweringH1PlusLate(t, 0)
 }
 
-// A platform too loaded to answer the first h1+ upgrade at once, as a test's
-// platform on a loaded machine: the answer waits until the client gives the
-// upgrade up, or until hold has passed, and is sent then anyway.
-func newTestingClientLimitPlatformAnsweringH1PlusLate(t *testing.T, hold time.Duration) *testingClientLimitPlatform {
-	t.Helper()
-	return newTestingClientLimitPlatformWithH1PlusHold(t, hold)
-}
-
-func newTestingClientLimitPlatformWithH1PlusHold(t *testing.T, h1PlusHold time.Duration) *testingClientLimitPlatform {
+// The platform, too loaded to answer the first h1+ upgrade at once, as a
+// test's platform on a loaded machine: that answer waits until the client gives
+// the upgrade up, or until h1PlusHold has passed, and is sent then anyway. Zero
+// holds no answer back.
+func newTestingClientLimitPlatformAnsweringH1PlusLate(t *testing.T, h1PlusHold time.Duration) *testingClientLimitPlatform {
 	t.Helper()
 	platform := &testingClientLimitPlatform{
 		connections: make(chan testingClientLimitConnection, 64),
@@ -601,6 +599,24 @@ func waitClientLimitParked(t *testing.T, parked chan struct{}, platformAcceptCou
 	}
 }
 
+// Whether the transport registers its routes within timeout. It waits on the
+// transport's connected notify, subscribed before each read, rather than
+// polling; in a synctest bubble the timeout is virtual.
+func waitPlatformTransportConnected(transport *PlatformTransport, timeout time.Duration) bool {
+	expired := time.After(timeout)
+	for {
+		notify := transport.ConnectedNotify()
+		if transport.IsConnected() {
+			return true
+		}
+		select {
+		case <-notify:
+		case <-expired:
+			return false
+		}
+	}
+}
+
 // The h1 client limit close -- the close control on WebSocket and on h1+ --
 // holds the transport's dials for at least the timeout. No dial happens while
 // it holds; when it ends the transport dials again, still declaring intent.
@@ -622,7 +638,7 @@ func TestPlatformTransportH1ClientLimitCloseHoldsDials(t *testing.T) {
 			if first.provideIntent != ProvideIntentDeclared {
 				t.Fatalf("h1+ = %t: %s = %q, want %q", framed, HeaderProvideIntent, first.provideIntent, ProvideIntentDeclared)
 			}
-			if !waitForCondition(10*time.Second, transport.IsConnected) {
+			if !waitPlatformTransportConnected(transport, 10*time.Second) {
 				t.Fatalf("h1+ = %t: the transport never registered its routes", framed)
 			}
 
@@ -655,7 +671,7 @@ func TestPlatformTransportH1ClientLimitCloseHoldsDials(t *testing.T) {
 			if second.provideIntent != ProvideIntentDeclared {
 				t.Fatalf("h1+ = %t: the redial declared %q, want %q", framed, second.provideIntent, ProvideIntentDeclared)
 			}
-			if !waitForCondition(10*time.Second, transport.IsConnected) {
+			if !waitPlatformTransportConnected(transport, 10*time.Second) {
 				t.Fatalf("h1+ = %t: the redial never registered its routes", framed)
 			}
 			if state := transport.State(); state != PlatformTransportStateConnected {
@@ -694,7 +710,7 @@ func TestPlatformTransportH1ClientLimitCloseHoldsDialsThroughASlowH1PlusAnswer(t
 	if !first.framed {
 		t.Fatal("the platform's first connection is not h1+")
 	}
-	if !waitForCondition(10*time.Second, transport.IsConnected) {
+	if !waitPlatformTransportConnected(transport, 10*time.Second) {
 		t.Fatal("the transport never registered its routes")
 	}
 	first.closeForClientLimit(TransportCloseReasonClientLimitExceeded)
@@ -918,7 +934,7 @@ func TestPlatformTransportClientLimitHoldClosesSharingTransports(t *testing.T) {
 	first := platform.nextConnection(t)
 	secondTransport, secondParked := newTestingClientLimitTransport(t, ctx, platform.url, backoff, false, true)
 	second := platform.nextConnection(t)
-	if !waitForCondition(10*time.Second, secondTransport.IsConnected) {
+	if !waitPlatformTransportConnected(secondTransport, 10*time.Second) {
 		t.Fatal("the second transport never registered its routes")
 	}
 
@@ -1139,7 +1155,7 @@ func TestPlatformTransportH3ClientLimitCloseHoldsDials(t *testing.T) {
 			}
 			if !closeBeforeEcho {
 				conn := platform.nextConnection(t)
-				if !waitForCondition(10*time.Second, transport.IsConnected) {
+				if !waitPlatformTransportConnected(transport, 10*time.Second) {
 					t.Fatal("the h3 connection never registered its routes")
 				}
 				conn.CloseWithError(ClientLimitCloseCode, ClientLimitCloseText)
