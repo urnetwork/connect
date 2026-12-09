@@ -132,7 +132,7 @@ tags:
       API keys, payout and account wallets, points, payments, redeemed
       balance codes, subnet epochs, referrals and the network name.
   - name: Preferences
-    description: The account's preferences, such as product update emails.
+    description: The account's preferences, such as product update emails and the epoch earnings email.
   - name: Feedback
     description: Send feedback about URnetwork.
   - name: Connect protocol
@@ -3590,6 +3590,149 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PreferencesConfirmEmailResult"
+
+  /preferences/epoch-earnings-email:
+    get:
+      tags: [Preferences]
+      summary: Preferences Epoch Earnings Email
+      description: |
+        Whether the epoch earnings email, the summary sent after each
+        finalized epoch to a network that earned, goes to the network's email
+        login. It is on until the address turns it off, here or with the
+        email's one-click unsubscribe link: both record the same opt-out.
+        `email_login` is false for a network whose admin does not sign in with
+        an email. Such a network gets no earnings email, and the setting does
+        not apply to it.
+      operationId: preferencesEpochEarningsEmail
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreferencesEpochEarningsEmailResult"
+
+  /preferences/set-epoch-earnings-email:
+    post:
+      tags: [Preferences]
+      summary: Preferences Set Epoch Earnings Email
+      description: |
+        Turn the epoch earnings email on or off for the network's email login.
+        Off records the address's opt-out, as the email's one-click
+        unsubscribe link does. On removes it, so the next earnings email goes
+        out again. A network with no email login is refused with
+        `no_email_login`, and nothing changes. The result is the setting after
+        the change. No email is sent for a change, so it has no limit of its
+        own.
+      operationId: preferencesSetEpochEarningsEmail
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PreferencesSetEpochEarningsEmailArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreferencesSetEpochEarningsEmailResult"
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
+
+  /email/unsubscribe/{token}:
+    get:
+      tags: [Other]
+      x-internal: true
+      summary: Email Unsubscribe Page
+      description: |
+        The page an email's one-click unsubscribe link (RFC 8058) opens in a
+        browser. It changes nothing: its button makes the POST, so a link
+        scanner that opens the link unsubscribes no one. Only the account
+        emails a recipient can stop carry the link: an offer, which product
+        updates cover, and the epoch earnings email.
+      operationId: emailUnsubscribePage
+      security: []
+      parameters:
+        - in: path
+          name: token
+          schema:
+            type: string
+          required: true
+          description: |
+            The link's token. It names the stream and the network, and is
+            signed for the address the email went to.
+      responses:
+        "200":
+          description: A page that asks to confirm, with the button that unsubscribes.
+          content:
+            text/html:
+              schema:
+                type: string
+        "400":
+          description: The link is not valid.
+          content:
+            text/html:
+              schema:
+                type: string
+    post:
+      tags: [Other]
+      x-internal: true
+      summary: Email Unsubscribe
+      description: |
+        One-click unsubscribe (RFC 8058). A mailbox provider's unsubscribe
+        button, or the page's, posts `List-Unsubscribe=One-Click` to the link
+        with no sign-in. The token is the credential: it verifies only for the
+        stream and the network it names and the address the email went to,
+        and the opt-out is recorded at once. `product_updates` turns product
+        updates off. `epoch_earnings` stops the epoch earnings email, which the
+        account can turn back on with POST
+        /preferences/set-epoch-earnings-email.
+      operationId: emailUnsubscribe
+      security: []
+      parameters:
+        - in: path
+          name: token
+          schema:
+            type: string
+          required: true
+          description: |
+            The link's token. It names the stream and the network, and is
+            signed for the address the email went to.
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                List-Unsubscribe:
+                  type: string
+                  enum: [One-Click]
+      responses:
+        "200":
+          description: The opt-out is recorded; a short page says so.
+          content:
+            text/html:
+              schema:
+                type: string
+        "400":
+          description: The link is not valid, and nothing changed.
+          content:
+            text/html:
+              schema:
+                type: string
+        "503":
+          description: The opt-out could not be recorded just now; try the link again.
+          content:
+            text/html:
+              schema:
+                type: string
 
   /feedback/send-feedback:
     post:
@@ -17609,6 +17752,54 @@ components:
         status:
           type: string
           enum: [confirmed, expired, invalid]
+
+    PreferencesEpochEarningsEmailResult:
+      type: object
+      required:
+        - email_login
+        - epoch_earnings_email
+      properties:
+        email_login:
+          type: boolean
+          description: |
+            The network's admin signs in with an email, where the earnings
+            email goes. Without one no earnings email is sent, and the setting
+            does not apply.
+        epoch_earnings_email:
+          type: boolean
+          description: The earnings email goes to the email login; false once the address turned it off.
+
+    PreferencesSetEpochEarningsEmailArgs:
+      type: object
+      required:
+        - epoch_earnings_email
+      properties:
+        epoch_earnings_email:
+          type: boolean
+          description: True turns the earnings email on, false turns it off.
+
+    PreferencesSetEpochEarningsEmailResult:
+      type: object
+      required:
+        - email_login
+        - epoch_earnings_email
+      properties:
+        email_login:
+          type: boolean
+          description: The network's admin signs in with an email, where the earnings email goes.
+        epoch_earnings_email:
+          type: boolean
+          description: The earnings email goes to the email login, after the change.
+        error:
+          type: object
+          required:
+            - code
+          properties:
+            code:
+              type: string
+              description: no_email_login, when the network has no email login and nothing changed.
+            message:
+              type: string
 
     FeedbackSendArgs:
       type: object
