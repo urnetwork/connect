@@ -619,6 +619,13 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		copied.DohSettings = builtInDohServerSettings(settings.DohSettings)
 		settings = &copied
 	}
+	// the DoH lookups follow the post quantum setting of the policy that holds
+	// the platform dials (net_http_doh_key_exchange.go)
+	if dohSettings := keyExchangePolicyDohSettings(settings.DohSettings, settings.KeyExchangePolicy); dohSettings != settings.DohSettings {
+		copied := *settings
+		copied.DohSettings = dohSettings
+		settings = &copied
+	}
 	baseSettings := *settings
 	settings, internalDohResolver := clientStrategySettingsWithInternalDoh(settings)
 
@@ -1229,6 +1236,8 @@ func (self *ClientStrategy) SetInternalDohSettings(dohSettings *DohSettings) {
 	if self.settings.DisableCustomDohServers {
 		dohSettings = builtInDohServerSettings(dohSettings)
 	}
+	// the lookups follow the policy's post quantum setting, as at construction
+	dohSettings = keyExchangePolicyDohSettings(dohSettings, self.settings.KeyExchangePolicy)
 	replacedCache := func() *DohCache {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()

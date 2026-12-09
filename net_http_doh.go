@@ -127,6 +127,11 @@ func DefaultDohSettings() *DohSettings {
 		// closed well inside it, so the server's next fan-out dials anew, and
 		// a server whose path recovers is soon tried first again
 		DohServerStallDemotion: 30 * time.Second,
+		// a resolver's key exchange is its operator's configuration, which
+		// changes rarely: one refused handshake per plain server every ten
+		// minutes finds the day it adds the hybrid, at no cost to a lookup
+		// in between
+		DohServerPlainHoldoff: 10 * time.Minute,
 		// half of the tunnel resolver's 8s handshake timer (DnsUpgradeSettings.
 		// DohTlsTimeout): a named handshake through a working path has the
 		// server's hello in well under a second, so one that has not after
@@ -350,6 +355,21 @@ type DohSettings struct {
 	// fan-out that ends because another server answered demotes nothing.
 	// Zero or negative never demotes.
 	DohServerStallDemotion time.Duration
+	// PostQuantumRequired, when set and true, holds every DoH connection to a
+	// key exchange with a post-quantum part: the client's post quantum setting
+	// is on (net_http_doh_key_exchange.go). A connection that settled on any
+	// other is closed after its handshake, before the query is sent on it,
+	// and its server is left out of the fan-outs for DohServerPlainHoldoff. A
+	// lookup is never carried by a connection made while it was off. Read
+	// at each request, so a change holds from the next lookup. nil, or false,
+	// accepts any key exchange, as before.
+	PostQuantumRequired func() bool
+	// How long a server whose connection was refused for a plain key exchange
+	// (PostQuantumRequired) is left out of the fan-outs. Its first request
+	// after that dials it again, so a server that adds the hybrid comes back
+	// by itself. Zero or negative leaves it in, to be dialed and refused by
+	// each fan-out.
+	DohServerPlainHoldoff time.Duration
 	// How long, of TlsTimeout, the handshake under an operator's name may run
 	// before the dial of that server's address retries without a name
 	// (DohTlsServerName): a named handshake that has not had the server's
@@ -570,8 +590,11 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 // addressed server no name at all, and verify it against the address. Where
 // the DoH verified-chain cache serves the client's tls configuration, each
 // handshake verifies the server's chain through it, for the name that
-// handshake carries (net_http_doh_tls.go).
-func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, tlsNameCounts *dohTlsNameCounts) *http.Client {
+// handshake carries (net_http_doh_tls.go). A client made with a key exchange
+// hold closes every connection whose key exchange has no post-quantum part
+// after its handshake, before a request goes out on it
+// (net_http_doh_key_exchange.go); nil holds none.
+func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, tlsNameCounts *dohTlsNameCounts, keyExchangeHold *dohKeyExchangeHold) *http.Client {
 	tr := &http.Transport{
 		// plain http urls only: every https dial is DialTLSContext's, below
 		DialContext: dialContext,
@@ -663,6 +686,12 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			if err := tlsConn.HandshakeContext(attemptCtx); err != nil {
 				conn.Close()
 				return nil, watch.serverHello(), err
+			}
+			// the server answered, so a refusal here is never retried without
+			// a name
+			if err := keyExchangeHold.check(log, host, tlsConn.ConnectionState()); err != nil {
+				tlsConn.Close()
+				return nil, true, err
 			}
 			return tlsConn, true, nil
 		}
@@ -1177,8 +1206,11 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// one count of the named handshakes and their nameless retries for both
 	// paths (net_http_doh_tls_name.go)
 	tlsNameCounts := &dohTlsNameCounts{}
-	httpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, onRemotePinned, wrapDohDial(settings.Log, dohRemoteDialPath(settings), remoteDialContext))), tlsNameCounts)
-	localHttpClient := httpClientWithDialer(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, nil, wrapDohDial(settings.Log, dohPathHost, netDialer.DialContext))), tlsNameCounts)
+	// each path's lookups go out on its post-quantum client while the owner
+	// requires it (net_http_doh_key_exchange.go)
+	remoteDialPath := dohRemoteDialPath(settings)
+	httpClient, postQuantumHttpClient := newDohHttpClients(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, onRemotePinned, wrapDohDial(settings.Log, remoteDialPath, remoteDialContext))), tlsNameCounts, remoteDialPath)
+	localHttpClient, localPostQuantumHttpClient := newDohHttpClients(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, nil, wrapDohDial(settings.Log, dohPathHost, netDialer.DialContext))), tlsNameCounts, dohPathHost)
 	// one in-flight-request semaphore and one stats table shared across the remote + local clients,
 	// so the cap bounds the cache's total concurrent DoH requests
 	httpConcurrency := maxConcurrentHttpRequests(settings)
@@ -1191,6 +1223,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	activeQueries := &atomic.Int64{}
 	stats := newServerStats()
 	stats.stallDemotion = settings.DohServerStallDemotion
+	stats.plainHoldoff = settings.DohServerPlainHoldoff
 	// seed the fan-out order from the last session's per-server scores (if the owner
 	// persisted any), so the first queries pick the known-fastest server instead of
 	// spending the first minutes re-learning the ordering
@@ -1223,8 +1256,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
 
 	return &DohCache{
-		remoteClient:          &dohClient{httpClient: httpClient, httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
-		localClient:           &dohClient{httpClient: localHttpClient, httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
+		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
+		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
 		remoteResolver:        remoteResolver,
 		localResolver:         localResolver,
 		bootstrapLookupIP:     newBootstrapPlainDnsLookup(settings, lifecycle, netDialer),
@@ -1306,8 +1339,8 @@ func newDohFollowerSem(httpConcurrency int, leadReserve int, leadDohUrls map[str
 // connections while keeping the cache usable. Network changes and memory
 // pressure use this operation before a later query or warm re-dials.
 func (self *DohCache) CloseIdleConnections() {
-	self.remoteClient.httpClient.CloseIdleConnections()
-	self.localClient.httpClient.CloseIdleConnections()
+	self.remoteClient.closeIdleConnections()
+	self.localClient.closeIdleConnections()
 }
 
 // Close permanently retires the cache. It cancels and joins both HTTP
@@ -1363,14 +1396,18 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 	default:
 		return false
 	}
+	// the servers a lookup would ask now, held to the hybrid while the owner
+	// requires post-quantum (dohClient.keyExchangePass), warmed as it would
+	// ask them
+	pass, servers := client.keyExchangePass(dohUrls, &dohPlainRefusals{})
 	// the first serverCount, of both ip families when the order holds both
 	// (fanOutServers); all for zero
-	ordered := client.fanOutServers(client.launchOrder(dohUrls), serverCount)
+	ordered := client.fanOutServers(client.launchOrder(servers), serverCount)
 	if len(ordered) == 0 {
 		return false
 	}
 
-	queryCtx, queryCancel := context.WithTimeout(ctx, settings.RequestTimeout)
+	queryCtx, queryCancel := context.WithTimeout(pass.context(ctx), settings.RequestTimeout)
 	defer queryCancel()
 
 	var successCount atomic.Int32
@@ -2320,7 +2357,7 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 	callerCtx := ctx
 	ctx, observation := newDohResolverObservation(ctx, dohRemoteDialPath(settings), dohScopeOneShot)
 	lifecycle := newDohCacheLifecycle()
-	httpClient := httpClientWithDialer(
+	httpClient, postQuantumHttpClient := newDohHttpClients(
 		settings,
 		lifecycle.dialContext(dohPinnedDialContext(
 			dohPinnedHostAddrs(settings.DnsResolverSettings),
@@ -2328,26 +2365,31 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 			wrapDohDial(settings.Log, dohRemoteDialPath(settings), settings.DialContext),
 		)),
 		&dohTlsNameCounts{},
+		dohRemoteDialPath(settings),
 	)
 	leadDohUrls := dohLeadUrls(settings)
 	c := &dohClient{
-		httpClient:    httpClient,
-		httpSem:       make(chan struct{}, maxConcurrentHttpRequests(settings)),
-		primarySem:    newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
-		followerSem:   newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
-		activeQueries: &atomic.Int64{},
-		stats:         nil,
-		memoryTarget:  settings.MemoryTarget,
-		lifecycle:     lifecycle,
-		siblings:      dohServerSiblings(settings.DnsResolverSettings),
-		leadDohUrls:   leadDohUrls,
+		httpClient:            httpClient,
+		postQuantumHttpClient: postQuantumHttpClient,
+		postQuantumRequired:   settings.PostQuantumRequired,
+		path:                  dohRemoteDialPath(settings),
+		log:                   loggerOrDefault(settings.Log),
+		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
+		primarySem:            newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
+		followerSem:           newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
+		activeQueries:         &atomic.Int64{},
+		stats:                 nil,
+		memoryTarget:          settings.MemoryTarget,
+		lifecycle:             lifecycle,
+		siblings:              dohServerSiblings(settings.DnsResolverSettings),
+		leadDohUrls:           leadDohUrls,
 	}
 	// both families' servers: a txt answer has no family of its own
 	result := c.queryResult(ctx, remoteDohUrls(settings, 0), "TXT", settings, name)
 	txts := result.Txts
 	observation.finish(settings.Log, dohFinalResolverOutcome(callerCtx, 0 < len(txts), result.Miss, false))
 	lifecycle.shutdown()
-	httpClient.CloseIdleConnections()
+	c.closeIdleConnections()
 	return txts
 }
 
@@ -2361,7 +2403,7 @@ func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *D
 	// resulting h2 connection, leaking that connection until the 15-minute
 	// idle timeout.
 	lifecycle := newDohCacheLifecycle()
-	httpClient := httpClientWithDialer(
+	httpClient, postQuantumHttpClient := newDohHttpClients(
 		settings,
 		lifecycle.dialContext(dohPinnedDialContext(
 			dohPinnedHostAddrs(settings.DnsResolverSettings),
@@ -2369,10 +2411,12 @@ func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *D
 			wrapDohDial(settings.Log, dohRemoteDialPath(settings), settings.DialContext),
 		)),
 		&dohTlsNameCounts{},
+		dohRemoteDialPath(settings),
 	)
 	result := dohQueryWithClient(
 		ctx,
 		httpClient,
+		postQuantumHttpClient,
 		ipVersion,
 		recordType,
 		settings,
@@ -2381,6 +2425,7 @@ func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *D
 	)
 	lifecycle.shutdown()
 	httpClient.CloseIdleConnections()
+	postQuantumHttpClient.closeIdleConnections()
 	return result
 }
 
@@ -2392,9 +2437,12 @@ func DohQueryWithClient(
 	settings *DohSettings,
 	domains ...string,
 ) map[netip.Addr]int {
+	// a caller's client has no post-quantum hold, so while the settings
+	// require post-quantum it carries no lookup (dohClient.requestHttpClient)
 	return dohQueryWithClient(
 		ctx,
 		httpClient,
+		nil,
 		ipVersion,
 		recordType,
 		settings,
@@ -2403,9 +2451,12 @@ func DohQueryWithClient(
 	)
 }
 
+// postQuantumHttpClient is the client a lookup goes out on while the settings
+// require post-quantum (newDohHttpClients), nil for none.
 func dohQueryWithClient(
 	ctx context.Context,
 	httpClient *http.Client,
+	postQuantumHttpClient *dohLazyHttpClient,
 	ipVersion int,
 	recordType string,
 	settings *DohSettings,
@@ -2423,16 +2474,20 @@ func dohQueryWithClient(
 	// (nil stats -> uniform-random fan-out order within the lead and the other servers)
 	leadDohUrls := dohLeadUrls(settings)
 	c := &dohClient{
-		httpClient:    httpClient,
-		httpSem:       make(chan struct{}, maxConcurrentHttpRequests(settings)),
-		primarySem:    newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
-		followerSem:   newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
-		activeQueries: &atomic.Int64{},
-		stats:         nil,
-		memoryTarget:  settings.MemoryTarget,
-		lifecycle:     lifecycle,
-		siblings:      dohServerSiblings(settings.DnsResolverSettings),
-		leadDohUrls:   leadDohUrls,
+		httpClient:            httpClient,
+		postQuantumHttpClient: postQuantumHttpClient,
+		postQuantumRequired:   settings.PostQuantumRequired,
+		path:                  path,
+		log:                   loggerOrDefault(settings.Log),
+		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
+		primarySem:            newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
+		followerSem:           newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
+		activeQueries:         &atomic.Int64{},
+		stats:                 nil,
+		memoryTarget:          settings.MemoryTarget,
+		lifecycle:             lifecycle,
+		siblings:              dohServerSiblings(settings.DnsResolverSettings),
+		leadDohUrls:           leadDohUrls,
 	}
 	result := c.queryResult(ctx, remoteDohUrls(settings, ipVersion), recordType, settings, domains...)
 	observation.finish(settings.Log, dohFinalResolverOutcome(callerCtx, 0 < len(result.AddrTtls), result.Miss, false))
@@ -2524,12 +2579,26 @@ func newDohQueryResult() *dohQueryResult {
 	}
 }
 
-// dohClient issues RFC 8484 wire-format queries over one HTTP client. httpSem hard-caps concurrent
-// in-flight requests (shared across a DohCache's remote + local clients); stats biases the fan-out
-// order toward recently-successful servers. stats may be nil (one-shot queries: uniform-random
-// order, no recording).
+// dohClient issues RFC 8484 wire-format queries over one HTTP client, or, while the owner requires
+// post-quantum, over its post-quantum one (net_http_doh_key_exchange.go). httpSem hard-caps
+// concurrent in-flight requests (shared across a DohCache's remote + local clients); stats biases
+// the fan-out order toward recently-successful servers. stats may be nil (one-shot queries:
+// uniform-random order, no recording).
 type dohClient struct {
 	httpClient *http.Client
+	// the client the lookups go out on while postQuantumRequired reports
+	// true, which holds its connections to a post-quantum key exchange, made
+	// at its first use (newDohHttpClients). nil without postQuantumRequired,
+	// and for a caller's client, which then carries no lookup while it
+	// reports true.
+	postQuantumHttpClient *dohLazyHttpClient
+	// the owner's post quantum setting (DohSettings.PostQuantumRequired);
+	// nil is off
+	postQuantumRequired func() bool
+	// the path the client dials over, which its refusals are counted under
+	path dohDialPath
+	// the owner's logger (DohSettings.Log)
+	log        Logger
 	httpSem    chan struct{}
 	primarySem chan struct{}
 	// the share of httpSem the servers outside the lead tier may hold, all
@@ -3028,8 +3097,24 @@ func (self *dohClient) releaseRequest(primary bool, follower bool) {
 // in-flight requests and skips the redundant fan-out entirely when an early server wins. The
 // fan-out ends at RequestTimeout, or at the owner's shorter cap (DohSettings.DohRequestCap): a
 // fan-out the cap ends unanswered reports Capped. A server whose request ends unanswered at a
-// deadline is demoted (DohSettings.DohServerStallDemotion).
+// deadline is demoted (DohSettings.DohServerStallDemotion). While the owner requires
+// post-quantum the fan-out runs in passes (dohKeyExchangePasses).
 func (self *dohClient) queryResult(
+	ctx context.Context,
+	dohUrls []string,
+	recordType string,
+	settings *DohSettings,
+	domains ...string,
+) *dohQueryResult {
+	return dohKeyExchangePasses(ctx, self, dohUrls, func(pass *dohKeyExchangePass, servers []string) (*dohQueryResult, bool) {
+		result := self.queryResultPass(pass.context(ctx), servers, recordType, settings, domains...)
+		return result, 0 < len(result.AddrTtls) || 0 < len(result.Txts) || result.Miss
+	})
+}
+
+// One fan-out of queryResult over dohUrls, the servers of one pass, whose
+// key exchange ctx carries (dohKeyExchangePass).
+func (self *dohClient) queryResultPass(
 	ctx context.Context,
 	dohUrls []string,
 	recordType string,
@@ -3397,13 +3482,24 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	}
 	request.Header.Set("Accept", "application/dns-message")
 
-	response, err := self.httpClient.Do(request)
+	// the post-quantum client while the pass, or the owner, requires it
+	httpClient, err := self.requestHttpClient(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
+	}
+	response, err := httpClient.Do(request)
 	if err != nil {
 		// url.Error includes the full request URL, whose dns query parameter
 		// encodes the hostname. Retain only its underlying transport error.
 		var urlError *url.Error
 		if errors.As(err, &urlError) {
 			err = urlError.Err
+		}
+		if errors.Is(err, ErrKeyExchangeNotPostQuantum) {
+			// recorded before the fan-out hears of it, so the lookup's next
+			// pass, and the next lookups, leave the server out
+			self.stats.recordPlain(dohUrl)
+			dohKeyExchangePassOf(ctx).refusals.add(dohUrl)
 		}
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}
@@ -3441,8 +3537,18 @@ type dohForwardResult struct {
 // (see queryResult). This is
 // important for browsers: Chromium commonly waits for HTTPS before opening an
 // origin, so serially waiting for one slow DoH server multiplied its delay
-// across an entire parallel first-load fan-out.
+// across an entire parallel first-load fan-out. While the owner requires
+// post-quantum the fan-out runs in passes (dohKeyExchangePasses).
 func (self *dohClient) forwardRaw(ctx context.Context, dohUrls []string, qType dnsmessage.Type, settings *DohSettings, domain string) dohForwardResult {
+	return dohKeyExchangePasses(ctx, self, dohUrls, func(pass *dohKeyExchangePass, servers []string) (dohForwardResult, bool) {
+		result := self.forwardRawPass(pass.context(ctx), servers, qType, settings, domain)
+		return result, result.usable
+	})
+}
+
+// One fan-out of forwardRaw over dohUrls, the servers of one pass, whose key
+// exchange ctx carries (dohKeyExchangePass).
+func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qType dnsmessage.Type, settings *DohSettings, domain string) dohForwardResult {
 	if len(dohUrls) == 0 || settings.RequestTimeout <= 0 {
 		return dohForwardResult{}
 	}
@@ -4079,6 +4185,13 @@ type serverStats struct {
 	// how long a stall demotes its server (DohSettings.DohServerStallDemotion);
 	// zero or negative never demotes
 	stallDemotion time.Duration
+	// the last refusal of each server for a plain key exchange still held
+	// off, by url (recordPlain). Guarded by lock.
+	plainTimes map[string]time.Time
+	// how long such a refusal leaves its server out of the fan-outs while
+	// post-quantum is required (DohSettings.DohServerPlainHoldoff); zero or
+	// negative never leaves it out
+	plainHoldoff time.Duration
 	// Stands in for the uniform draw in [0, 1) of each server's key in the
 	// weighted order (orderAt), by url, so a test can force an order. nil
 	// draws from math/rand. Guarded by lock.
@@ -4089,6 +4202,7 @@ func newServerStats() *serverStats {
 	return &serverStats{
 		byUrl:      map[string]*serverStat{},
 		stallTimes: map[string]time.Time{},
+		plainTimes: map[string]time.Time{},
 	}
 }
 
@@ -4199,6 +4313,54 @@ func (self *serverStats) stalled(url string, now time.Time) bool {
 func (self *serverStats) stalledLocked(url string, now time.Time) bool {
 	stallTime, ok := self.stallTimes[url]
 	return ok && now.Sub(stallTime) < self.stallDemotion
+}
+
+// recordPlain leaves a server whose connection was refused for a plain key
+// exchange out of the fan-outs while post-quantum is required, for
+// plainHoldoff (DohSettings.DohServerPlainHoldoff). An answer does not end
+// it: only a connection held to the hybrid proves the server has one, and no
+// such connection is made to it meanwhile.
+func (self *serverStats) recordPlain(url string) {
+	self.recordPlainAt(url, time.Now())
+}
+
+func (self *serverStats) recordPlainAt(url string, now time.Time) {
+	if self == nil || self.plainHoldoff <= 0 {
+		return
+	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	if self.plainTimes == nil {
+		self.plainTimes = map[string]time.Time{}
+	}
+	self.plainTimes[url] = now
+	// bounded by the configured servers, but drop the expired anyway
+	for plainUrl, plainTime := range self.plainTimes {
+		if self.plainHoldoff <= now.Sub(plainTime) {
+			delete(self.plainTimes, plainUrl)
+		}
+	}
+}
+
+// The servers of urls, in order, that no refusal for a plain key exchange
+// holds off now (recordPlain). A nil *serverStats holds none off.
+func (self *serverStats) withoutPlain(urls []string, now time.Time) []string {
+	if self == nil {
+		return urls
+	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	if len(self.plainTimes) == 0 {
+		return urls
+	}
+	kept := make([]string, 0, len(urls))
+	for _, url := range urls {
+		plainTime, ok := self.plainTimes[url]
+		if !ok || self.plainHoldoff <= now.Sub(plainTime) {
+			kept = append(kept, url)
+		}
+	}
+	return kept
 }
 
 // seed pre-loads each server's windows with a persisted score (clamped to dohSeedMaxScore),
