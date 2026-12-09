@@ -253,6 +253,13 @@ func (self *PlatformAuthPolicy) service(host string) (string, bool) {
 	return service, ok
 }
 
+// Whether the policy checks a host's connections now: a PQ-on client and one
+// of its hosts.
+func (self *PlatformAuthPolicy) Applies(host string) bool {
+	_, ok := self.service(host)
+	return ok
+}
+
 // Whether a failed check refuses its connection: a PQ-on client whose release
 // is at or after RefuseFromRelease.
 func (self *PlatformAuthPolicy) refuses() bool {
