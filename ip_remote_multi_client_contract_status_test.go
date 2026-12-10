@@ -4,6 +4,8 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -154,6 +156,68 @@ func TestContractReliabilityFailureIsScopedToItsDestination(t *testing.T) {
 	if warning, err := contractStatusClientState(client); warning || err != nil {
 		t.Fatalf("another destination changed channel health: warning=%t err=%v", warning, err)
 	}
+}
+
+// A window client is the paying side of its relationship with its exit. A
+// companion request it makes toward the exit (a network quality hint, a
+// subprotocol answer or a passive p2p signal on the reply lane of the exit's
+// return traffic) has for its origin a contract the exit holds open toward the
+// window, and the platform answers Reliability when there is none. That answer
+// says nothing about the window's own forward lane to the exit, so the window
+// keeps the exit: before, it excluded the exit and retired its client on it.
+// The same answer to a forward request still retires the exit.
+func TestCompanionReliabilityAnswerLeavesWindowExitInPlace(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+	synctest.Test(t, func(t *testing.T) {
+		oob := &contractRetryOob{
+			clientId: NewId(),
+			answer:   func(int) contractRetryAnswer { return contractRetryReliability },
+		}
+		client := newContractRetryTestClient(t, oob, contractRetryTestSettings())
+		exitId := NewId()
+		window, channel := newContractStatusWindowFixture(exitId)
+		generator := &contractStatusTestGenerator{}
+		window.generator = generator
+		// as newMultiClientChannel registers the window's status callback
+		removeStatusCallback := client.ContractManager().addContractStatusDispatchCallback(func(status *ContractStatus) {
+			window.contractStatusFromClient(channel, status)
+		})
+		defer removeStatusCallback()
+		wake := window.resizeMonitor.NotifyChannel()
+
+		sendCompanionRefusalMessage(t, client, exitId)
+		// past the companion sequence's contract budget, every ask answered
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if companionCount, _ := oob.requestCounts(exitId); companionCount == 0 {
+			t.Fatal("the companion message asked for no contract")
+		}
+		if warning, err := contractStatusClientState(channel); warning || err != nil {
+			t.Fatalf("a companion request's reliability answer retired the exit: warning=%t err=%v", warning, err)
+		}
+		if excluded := generator.excludedClientIds(); 0 < len(excluded) {
+			t.Fatalf("a companion request's reliability answer excluded %v", excluded)
+		}
+		select {
+		case <-wake:
+			t.Fatal("a companion request's reliability answer woke resize")
+		default:
+		}
+
+		sendContractRetryMessage(t, client, exitId)
+		synctest.Wait()
+		if _, regularCount := oob.requestCounts(exitId); regularCount == 0 {
+			t.Fatal("the forward message asked for no contract")
+		}
+		if warning, err := contractStatusClientState(channel); !warning || !errors.Is(err, errContractReliability) {
+			t.Fatalf("a forward request's reliability answer left the exit: warning=%t err=%v", warning, err)
+		}
+		if excluded := generator.excludedClientIds(); len(excluded) != 1 || excluded[0] != exitId {
+			t.Fatalf("exclusions = %v, want only the exit", excluded)
+		}
+	})
 }
 
 // A terminal discovery destination must be excluded before resize is woken,

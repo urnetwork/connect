@@ -14531,8 +14531,17 @@ func contractStatusMatchesClient(client *multiClientChannel, status *ContractSta
 // ordinary resize path to remove it, migrate eligible flows, and backfill the
 // window. Other contract errors are account, policy, setup, or trust results;
 // they remain observable but cannot poison provider selection.
+//
+// Only an answer to a forward request says that. A window client is the paying
+// side toward its destination, and its companion requests there (a network
+// quality hint, a subprotocol answer, a passive p2p signal) chain on a contract
+// the destination holds open toward the window. Reliability to one of them says
+// the destination had none open, or the destination is gone, which the
+// forward lane's own next answer reports. So it stays observable and leaves
+// the destination in place. Before, a window excluded a healthy exit on it.
 func (self *multiClientWindow) contractStatusFromClient(client *multiClientChannel, status *ContractStatus) {
 	if contractStatusMatchesClient(client, status) &&
+		!status.Key.CompanionContract &&
 		status.Error != nil &&
 		*status.Error == protocol.ContractError_Reliability {
 		client.contractReliabilityOnce.Do(func() {
