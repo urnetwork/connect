@@ -58,6 +58,12 @@ shift 3
 exec env URNETWORK_NETWORK_TEST_LOCK_HELD=1 "$@"
 `, 0o700)
 	fixture.write(t, "../bin/make", "#!/bin/sh\nexit 0\n", 0o700)
+	// the js tests' runner: node, and the helper that runs a js test binary
+	// under it (tools/go_js_wasm_exec_fetch.sh), which records that it ran
+	fixture.write(t, "../bin/node", "#!/bin/sh\nexit 0\n", 0o700)
+	fixture.write(t, "tools/go_js_wasm_exec_fetch.sh", `#!/bin/sh
+printf 'js-exec\n' >>"$CONNECT_TEST_FIXTURE_TRACE"
+`, 0o700)
 	fixture.write(t, "../bin/go", `#!/bin/sh
 if [ "$1" = test ]; then
   if [ "$PWD" = "$CONNECT_TEST_FIXTURE_ROOT" ]; then package=.; else package="${PWD#"$CONNECT_TEST_FIXTURE_ROOT"/}"; fi
@@ -163,7 +169,8 @@ func TestTestScriptPackageDiscoveryHonorsGoBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("package discovery failed: %v\n%s", err, output)
 	}
-	expected := []string{"go-test:.", "go-test:.", "go-test:.", "go-test:.", "go-test:child", "go-test:external", "go-test:raceonly"}
+	// the js-only package runs once, for js, through the js tests' helper
+	expected := []string{"go-test:.", "go-test:.", "go-test:.", "go-test:wasmonly", "js-exec", "go-test:.", "go-test:child", "go-test:external", "go-test:raceonly"}
 	if !slices.Equal(trace, expected) {
 		t.Fatalf("package commands = %q, want %q", trace, expected)
 	}
