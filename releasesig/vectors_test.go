@@ -351,16 +351,26 @@ func TestBuiltInPolicy(t *testing.T) {
 		t.Fatal("demanding ML-DSA-87 needs the daily and the spare key built in")
 	}
 	// both are demanded no sooner than four weeks after release A
-	date := func(s string) time.Time {
-		v, err := parseVersion(s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return time.Date(int(v.parts[0]), time.Month(v.parts[1]), int(v.parts[2]), 0, 0, 0, 0, time.UTC)
-	}
-	if gap := date(DefaultPolicy.RequireBothFrom).Sub(date(releaseA)); gap < 28*24*time.Hour {
+	if gap := versionDate(t, DefaultPolicy.RequireBothFrom).Sub(versionDate(t, releaseA)); gap < 28*24*time.Hour {
 		t.Fatalf("RequireBothFrom %s is %s after release A %s, under four weeks", DefaultPolicy.RequireBothFrom, gap, releaseA)
 	}
+}
+
+// versionDate is the date of a release version (yyyy.m.d, with a build
+// number or not).
+func versionDate(t *testing.T, s string) time.Time {
+	t.Helper()
+	v, err := parseVersion(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return time.Date(int(v.parts[0]), time.Month(v.parts[1]), int(v.parts[2]), 0, 0, 0, 0, time.UTC)
+}
+
+// dateVersion is the release version of a date, unpadded as warpctl writes
+// it.
+func dateVersion(date time.Time) string {
+	return fmt.Sprintf("%d.%d.%d", date.Year(), int(date.Month()), date.Day())
 }
 
 // builtInPolicyRelease is a release of version whose SHA256SUMS names one
@@ -417,19 +427,22 @@ func TestBuiltInPolicyDemandsEd25519(t *testing.T) {
 // day before is not. The date is the release's version, build number or not.
 func TestBuiltInPolicyDemandsBothFromItsDate(t *testing.T) {
 	keys := newVectorKeys()
+	from := DefaultPolicy.RequireBothFrom
+	dayBefore := dateVersion(versionDate(t, from).AddDate(0, 0, -1))
+	later := dateVersion(versionDate(t, from).AddDate(0, 1, 0))
 	for _, c := range []struct {
 		version string
 		ml      bool
 		// the state applied; State0 means refused
 		wantState State
 	}{
-		{version: "2027.1.6-1130000000", ml: false, wantState: State1},
-		{version: "2027.1.7", ml: false, wantState: State0},
-		{version: "2027.1.7-1130100000", ml: false, wantState: State0},
-		{version: "2027.2.1-1133000000", ml: false, wantState: State0},
-		{version: "2027.1.6-1130000000", ml: true, wantState: State1},
-		{version: "2027.1.7-1130100000", ml: true, wantState: State2},
-		{version: "2028.1.1-1160000000", ml: true, wantState: State2},
+		{version: dayBefore + "-1130000000", ml: false, wantState: State1},
+		{version: from, ml: false, wantState: State0},
+		{version: from + "-1130100000", ml: false, wantState: State0},
+		{version: later + "-1133000000", ml: false, wantState: State0},
+		{version: dayBefore + "-1130000000", ml: true, wantState: State1},
+		{version: from + "-1130100000", ml: true, wantState: State2},
+		{version: later + "-1133000000", ml: true, wantState: State2},
 	} {
 		release, file := builtInPolicyRelease(keys, c.version, true, c.ml)
 		verdict, err := Check(DefaultPolicy, keys.trusted(), release, file)
