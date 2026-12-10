@@ -76,10 +76,11 @@ package connect
 //
 // Cost: per TCP, UDP or echo packet, one lock, one map lookup, and a 2 byte
 // rewrite with an incremental checksum repair, with no allocation once its
-// flow is open. Per flow, 272 bytes of heap measured at the cap, whatever its
-// protocol: the flow (80 bytes) and an entry in each of the two maps. A full
-// table holds 4.25 MiB at the default cap of 16,384 flows, and about 1.06 MiB
-// at the 4,096 the sdk sets for its low-memory devices.
+// flow is open. Per flow, 288 bytes of heap measured at the cap, whatever its
+// protocol: the flow (88 bytes, in a 96-byte allocation) and an entry in each
+// of the two maps. A full table holds 4.5 MiB at the default cap of 16,384
+// flows, and about 1.13 MiB at the 4,096 the sdk sets for its low-memory
+// devices.
 
 import (
 	cryptorand "crypto/rand"
@@ -216,8 +217,11 @@ type tunnelNatPortFlow struct {
 	key tunnelNatPortKey
 	// the flow's entry, its index in its family's list, and its port
 	entry uint8
-	port  uint16
 	ipv4  bool
+	port  uint16
+	// IPv4: the counter the flow numbers its datagrams without DF by, behind
+	// its own keyed permutation (nextIpv4Id), both drawn when the flow opens
+	ipv4IdNext uint16
 	// TCP: the connection's timestamp offset (ip_tunnel_scrub.go), drawn when
 	// the flow opens
 	timestampOffset uint32
@@ -227,8 +231,68 @@ type tunnelNatPortFlow struct {
 	finIn  bool
 	reset  bool
 	// a reply has come
-	replied    bool
+	replied bool
+	// IPv4: the key of the flow's permutation of its ids
+	ipv4IdKey  uint64
 	activeTime time.Time
+}
+
+// The rounds of a flow's permutation of its IPv4 ids.
+const tunnelNatIpv4IdRoundCount = 8
+
+// A key and a starting counter for a flow's IPv4 ids, from crypto/rand.
+func newTunnelNatIpv4Ids() (key uint64, next uint16) {
+	var b [10]byte
+	// crypto/rand never fails (go 1.24)
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return binary.BigEndian.Uint64(b[0:8]), binary.BigEndian.Uint16(b[8:10])
+}
+
+// A keyed permutation of the 16-bit ids: a Feistel network over the two
+// bytes, whose round keys come from key, mixed as the fragment generator mixes
+// (fragmentIdMix).
+func tunnelNatIpv4IdPermute(key uint64, value uint16) uint16 {
+	left, right := uint64(value>>8), uint64(value&0xff)
+	for round := range tunnelNatIpv4IdRoundCount {
+		roundKey := key + uint64(round)*0x9e3779b97f4a7c15
+		left, right = right, left^(fragmentIdMix(roundKey^right)&0xff)
+	}
+	return uint16(left<<8 | right)
+}
+
+// The id of the flow's next IPv4 datagram without DF: its counter through its
+// permutation. The counter moves on, past the one value the permutation takes
+// to zero, so each of 65,535 ids comes once a cycle: unique within the flow,
+// as reassembly needs, and, by the flow's own key and start, unrelated to any
+// other flow's.
+func (self *tunnelNatPortFlow) nextIpv4Id() uint16 {
+	for {
+		id := tunnelNatIpv4IdPermute(self.ipv4IdKey, self.ipv4IdNext)
+		self.ipv4IdNext += 1
+		if id != 0 {
+			return id
+		}
+	}
+}
+
+// What a packet takes from its flow as it leaves.
+type tunnelNatPortLeave struct {
+	entry netip.Addr
+	port  uint16
+	// TCP: the connection's timestamp offset
+	timestampOffset uint32
+	// IPv4: the id of a datagram without DF, the next of its flow's; 0 for a
+	// packet that needs none
+	ipv4Id uint16
+}
+
+// Whether an IPv4 packet is a datagram without DF, which takes an id from its
+// flow: not a fragment, and not atomic.
+func tunnelNatIpv4NeedsId(packet []byte) bool {
+	flags := binary.BigEndian.Uint16(packet[6:8])
+	return flags&(ipv4FlagDontFragment|ipv4FlagsMoreFragmentsOffset) == 0
 }
 
 func (self *tunnelNatPortFlow) returnKey() tunnelNatPortReturnKey {
@@ -523,11 +587,12 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time, tcp bool) bool {
 // The flow that one segment, datagram or ping the device sends belongs to,
 // opening it when it is new: the first datagram or ping of a tuple, or a SYN
 // without ACK, on a tuple with no live flow or with a flow another ISN opened.
-// flags and seq are a TCP segment's. Returns the flow's entry and port and a
-// TCP flow's timestamp offset. False drops the packet: a TCP segment other
-// than an opening SYN with no flow, which reports noConnection unless it is a
-// reset, or a new flow with no room or no pair free.
-func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags byte, seq uint32, now time.Time) (entry netip.Addr, port uint16, timestampOffset uint32, ok bool, noConnection bool) {
+// flags and seq are a TCP segment's, and needIpv4Id says the packet is an
+// IPv4 datagram without DF. Returns what the packet takes from the flow. False
+// drops the packet: a TCP segment other than an opening SYN with no flow,
+// which reports noConnection unless it is a reset, or a new flow with no room
+// or no pair free.
+func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags byte, seq uint32, needIpv4Id bool, now time.Time) (leave tunnelNatPortLeave, ok bool, noConnection bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -540,14 +605,14 @@ func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags by
 	}
 	if flow == nil {
 		if tcp && !opening {
-			return netip.Addr{}, 0, 0, false, flags&tcpFlagRst == 0
+			return tunnelNatPortLeave{}, false, flags&tcpFlagRst == 0
 		}
 		if !self.makeRoomWithLock(now, tcp) {
-			return netip.Addr{}, 0, 0, false, false
+			return tunnelNatPortLeave{}, false, false
 		}
 		entryIndex, port, ok := self.allocateWithLock(key.protocol, key.remote.addr)
 		if !ok {
-			return netip.Addr{}, 0, 0, false, false
+			return tunnelNatPortLeave{}, false, false
 		}
 		flow = &tunnelNatPortFlow{
 			key:   key,
@@ -559,10 +624,21 @@ func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags by
 			flow.timestampOffset = newTcpTimestampOffset()
 			flow.synSeq = seq
 		}
+		if ipv4 {
+			flow.ipv4IdKey, flow.ipv4IdNext = newTunnelNatIpv4Ids()
+		}
 		self.addWithLock(flow)
 	}
 	self.observeWithLock(flow, flags, true, now)
-	return flow.entryAddr(), flow.port, flow.timestampOffset, true, false
+	leave = tunnelNatPortLeave{
+		entry:           flow.entryAddr(),
+		port:            flow.port,
+		timestampOffset: flow.timestampOffset,
+	}
+	if needIpv4Id {
+		leave.ipv4Id = flow.nextIpv4Id()
+	}
+	return leave, true, false
 }
 
 // The live flow of key, without touching it. Callers hold stateLock.
@@ -816,17 +892,20 @@ func tunnelNatPortSetQuoted(icmp []byte, quoteHeaders *tunnelNatPortHeaders, quo
 // about a flow the nat does not hold, whose quote would show the device's
 // port, or a fragment, which leaves by TunnelNat.egressFragments), it is
 // truncated, or no pair is free. noConnection reports a TCP segment, not a
-// reset, of no connection the nat holds. Rewrites in place.
-func (self *tunnelNatPorts) egress(packet []byte, now time.Time) (entry netip.Addr, timestampOffset uint32, ok bool, noConnection bool) {
+// reset, of no connection the nat holds. reassembled says the packet is a
+// datagram the fragment gate reassembled, whose fragments take an IPv4 id
+// whatever its flags. Rewrites in place.
+func (self *tunnelNatPorts) egress(packet []byte, reassembled bool, now time.Time) (leave tunnelNatPortLeave, ok bool, noConnection bool) {
 	headers, ok := tunnelNatPortParse(packet, false)
 	if !ok || headers.laterFragment || isIpFragmentPacket(packet) {
-		return netip.Addr{}, 0, false, false
+		return tunnelNatPortLeave{}, false, false
 	}
 	transport := headers.transport(packet)
+	needIpv4Id := headers.ipv4 && (reassembled || tunnelNatIpv4NeedsId(packet))
 	switch headers.protocol {
 	case ipProtocolNumberTcp, ipProtocolNumberUdp:
 		if !tunnelNatPortHeaderWhole(headers.protocol, transport) {
-			return netip.Addr{}, 0, false, false
+			return tunnelNatPortLeave{}, false, false
 		}
 		var flags byte
 		var seq uint32
@@ -839,52 +918,53 @@ func (self *tunnelNatPorts) egress(packet []byte, now time.Time) (entry netip.Ad
 			local:    tunnelNatPortEndpointOf(headers.source(packet), transport[0:2]),
 			remote:   tunnelNatPortEndpointOf(headers.destination(packet), transport[2:4]),
 		}
-		entry, port, timestampOffset, ok, noConnection := self.egressFlow(key, headers.ipv4, flags, seq, now)
+		leave, ok, noConnection := self.egressFlow(key, headers.ipv4, flags, seq, needIpv4Id, now)
 		if !ok {
-			return netip.Addr{}, 0, false, noConnection
+			return tunnelNatPortLeave{}, false, noConnection
 		}
-		tunnelNatPortSet(headers.protocol, headers.ipv4, transport, 0, port)
-		return entry, timestampOffset, true, false
+		tunnelNatPortSet(headers.protocol, headers.ipv4, transport, 0, leave.port)
+		return leave, true, false
 	case ipProtocolNumberIcmp4, ipProtocolNumberIcmp6:
 		if (headers.protocol == ipProtocolNumberIcmp4) != headers.ipv4 {
-			return netip.Addr{}, 0, false, false
+			return tunnelNatPortLeave{}, false, false
 		}
 		if request, _ := tunnelNatEchoTypes(headers.ipv4); 0 < len(transport) && transport[0] == request {
 			if !tunnelNatPortHeaderWhole(headers.protocol, transport) {
-				return netip.Addr{}, 0, false, false
+				return tunnelNatPortLeave{}, false, false
 			}
 			key := tunnelNatPortKey{
 				protocol: headers.protocol,
 				local:    tunnelNatPortEndpointOf(headers.source(packet), transport[4:6]),
 				remote:   tunnelNatPortEndpointOf(headers.destination(packet), nil),
 			}
-			entry, identifier, _, ok, _ := self.egressFlow(key, headers.ipv4, 0, 0, now)
+			leave, ok, _ := self.egressFlow(key, headers.ipv4, 0, 0, needIpv4Id, now)
 			if !ok {
-				return netip.Addr{}, 0, false, false
+				return tunnelNatPortLeave{}, false, false
 			}
-			tunnelNatPortSet(headers.protocol, headers.ipv4, transport, 4, identifier)
-			return entry, 0, true, false
+			tunnelNatPortSet(headers.protocol, headers.ipv4, transport, 4, leave.port)
+			return leave, true, false
 		}
-		entry, ok := self.egressQuote(&headers, packet, now)
-		return entry, 0, ok, false
+		leave, ok := self.egressQuote(&headers, packet, needIpv4Id, now)
+		return leave, ok, false
 	}
-	return netip.Addr{}, 0, false, false
+	return tunnelNatPortLeave{}, false, false
 }
 
 // An ICMP or ICMPv6 error the device sends quotes a packet it received, from
 // the remote to its own address and port, or a reply to its ping: the quote's
-// port or identifier becomes the flow's, and the flow's entry is returned.
-// False drops the message: it is no error, or it quotes no flow the nat holds,
-// or too little of one to name it.
-func (self *tunnelNatPorts) egressQuote(headers *tunnelNatPortHeaders, packet []byte, now time.Time) (netip.Addr, bool) {
+// port or identifier becomes the flow's, and what the error takes from the
+// flow is returned: the flow's entry, and when needIpv4Id the next of its
+// IPv4 ids. False drops the message: it is no error, or it quotes no flow the
+// nat holds, or too little of one to name it.
+func (self *tunnelNatPorts) egressQuote(headers *tunnelNatPortHeaders, packet []byte, needIpv4Id bool, now time.Time) (tunnelNatPortLeave, bool) {
 	quote, quoteHeaders, isError, ok := tunnelNatPortIcmpErrorQuote(headers, packet)
 	if !isError || !ok || quoteHeaders.laterFragment {
-		return netip.Addr{}, false
+		return tunnelNatPortLeave{}, false
 	}
 	transport := quoteHeaders.transport(quote)
 	sourceAt, destinationAt, end, ok := tunnelNatPortFields(quoteHeaders.protocol, quoteHeaders.ipv4, transport)
 	if !ok || len(transport) < end {
-		return netip.Addr{}, false
+		return tunnelNatPortLeave{}, false
 	}
 	key := tunnelNatPortKey{
 		protocol: quoteHeaders.protocol,
@@ -896,18 +976,20 @@ func (self *tunnelNatPorts) egressQuote(headers *tunnelNatPortHeaders, packet []
 	}
 	self.stateLock.Lock()
 	flow, ok := self.peekEgressWithLock(key, now)
-	var entry netip.Addr
-	var port uint16
+	var leave tunnelNatPortLeave
 	if ok {
-		entry = flow.entryAddr()
-		port = flow.port
+		leave.entry = flow.entryAddr()
+		leave.port = flow.port
+		if needIpv4Id {
+			leave.ipv4Id = flow.nextIpv4Id()
+		}
 	}
 	self.stateLock.Unlock()
 	if !ok {
-		return netip.Addr{}, false
+		return tunnelNatPortLeave{}, false
 	}
-	tunnelNatPortSetQuoted(headers.transport(packet), &quoteHeaders, quote, destinationAt, port)
-	return entry, true
+	tunnelNatPortSetQuoted(headers.transport(packet), &quoteHeaders, quote, destinationAt, leave.port)
+	return leave, true
 }
 
 // Restores the destination port of a TCP or UDP packet to an entry, the

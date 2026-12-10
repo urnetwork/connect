@@ -481,7 +481,8 @@ func TestTunnelNatIpv6ExtensionHeadersAndFragments(t *testing.T) {
 // An IPv4 datagram larger than one fragment leaves with its flow: every
 // fragment from the flow's address, the first, which carries the udp header,
 // with the flow's port and a checksum over the whole datagram, and all with
-// the identification the fragment gate gave them. A later fragment's payload,
+// one identification, the next of the flow's, not the one the gate gave
+// them. A later fragment's payload,
 // bytes that read as a udp header if mistaken for one, never changes. A lone
 // fragment through Egress or Return is dropped, and on return each fragment
 // comes back by its datagram's path, in either direction.
@@ -505,7 +506,11 @@ func TestTunnelNatIpv4Fragments(t *testing.T) {
 		if port < tunnelNatTestPortFirst {
 			t.Fatalf("the first fragment left from port %d, outside the dynamic range", port)
 		}
-		wantFirst, wantLater := tunnelNatTestIpv4Fragments(t, tunnelNatTestPacketWithPorts(t, "udp", entry, port, remote, 53, payload), 1024, gateId)
+		id := binary.BigEndian.Uint16(first[4:6])
+		if id == 0 || binary.BigEndian.Uint16(later[4:6]) != id {
+			t.Fatalf("the fragments left with ids %#x and %#x, want one nonzero id", id, binary.BigEndian.Uint16(later[4:6]))
+		}
+		wantFirst, wantLater := tunnelNatTestIpv4Fragments(t, tunnelNatTestPacketWithPorts(t, "udp", entry, port, remote, 53, payload), 1024, id)
 		assertTunnelNatPacket(t, first, wantFirst, "first fragment out")
 		assertTunnelNatPacket(t, later, wantLater, "later fragment out")
 		// the datagram's reassembled form names the flow too

@@ -31,10 +31,12 @@ package connect
 //     it.
 //   - The IPv4 identification of an unfragmented datagram: zero when DF is
 //     set, since no one may read the id of an atomic datagram (RFC 6864).
-//     Without DF, the datagram gets the next id from the fragment generator,
-//     which is nonzero and unique across a full cycle, so the datagram stays
-//     safe to fragment. Fragments keep the id that the reassembler gave their
-//     group (ip_fragment.go), which comes from the same generator.
+//     Without DF, the datagram gets the next id of its flow's own keyed
+//     permutation (tunnel_nat_ports.go): a counter from a random start, behind
+//     a Feistel network with a random key, both drawn when the flow opens. The
+//     ids are nonzero and unique within the flow across a full cycle, so its
+//     datagrams stay safe to fragment, and unrelated to any other flow's. The
+//     fragments of a datagram share one id, the next of their flow's.
 //   - The IPv6 flow label: zero, meaning unlabeled (RFC 6437). No hop inside
 //     the tunnel balances on it, and the provider re-originates the flow.
 //   - The identification of an IPv6 atomic fragment, a Fragment header with
@@ -68,8 +70,8 @@ func newTcpTimestampOffset() uint32 {
 // Scrubs one packet that the device sends, in place, after the NAT rewrote
 // it: the IPv4 identification or the IPv6 flow label, and when the packet is
 // a TCP segment, each TSval it carries, by its flow's timestamp offset.
-func tunnelScrubEgress(packet []byte, timestampOffset uint32) {
-	tcp, ok := tunnelScrubTcp(packet, true)
+func tunnelScrubEgress(packet []byte, timestampOffset uint32, ipv4Id uint16) {
+	tcp, ok := tunnelScrubTcp(packet, true, ipv4Id)
 	if !ok {
 		return
 	}
@@ -85,7 +87,7 @@ func tunnelScrubEgress(packet []byte, timestampOffset uint32) {
 // timestamp offset. TSecr holds an echo only when ACK is set (RFC 7323
 // section 3.2), and zero is how a stack says it has nothing to echo.
 func tunnelScrubIngress(packet []byte, timestampOffset uint32) {
-	tcp, ok := tunnelScrubTcp(packet, false)
+	tcp, ok := tunnelScrubTcp(packet, false, 0)
 	if !ok || tcp[13]&tcpFlagAck == 0 {
 		return
 	}
@@ -100,7 +102,7 @@ func tunnelScrubIngress(packet []byte, timestampOffset uint32) {
 // The TCP segment of an unfragmented packet. On egress it also scrubs the IP
 // header of any packet: the IPv4 identification, or the IPv6 flow label and an
 // atomic fragment's identification.
-func tunnelScrubTcp(packet []byte, egress bool) (tcp []byte, ok bool) {
+func tunnelScrubTcp(packet []byte, egress bool, ipv4Id uint16) (tcp []byte, ok bool) {
 	if len(packet) == 0 {
 		return
 	}
@@ -120,7 +122,7 @@ func tunnelScrubTcp(packet []byte, egress bool) (tcp []byte, ok bool) {
 			return
 		}
 		if egress {
-			scrubIpv4Identification(packet[:headerByteCount], flags)
+			scrubIpv4Identification(packet[:headerByteCount], flags, ipv4Id)
 		}
 		if ipProtocolNumber(packet[9]) != ipProtocolNumberTcp {
 			return
@@ -167,18 +169,24 @@ func tunnelScrubTcp(packet []byte, egress bool) (tcp []byte, ok bool) {
 }
 
 // Rewrites the identification of an unfragmented IPv4 datagram and repairs
-// the header checksum. `header` is the IPv4 header with its options.
-func scrubIpv4Identification(header []byte, flags uint16) {
-	var identification uint16
-	if flags&ipv4FlagDontFragment == 0 {
-		identification = nextIpv4FragmentIdentification()
+// the header checksum: zero under DF, else id, the next of the datagram's
+// flow's. `header` is the IPv4 header with its options.
+func scrubIpv4Identification(header []byte, flags uint16, id uint16) {
+	if flags&ipv4FlagDontFragment != 0 {
+		id = 0
 	}
-	if identification == binary.BigEndian.Uint16(header[4:6]) {
+	setIpv4Identification(header, id)
+}
+
+// Sets an IPv4 header's identification and repairs its checksum. `header` is
+// the IPv4 header with its options.
+func setIpv4Identification(header []byte, id uint16) {
+	if id == binary.BigEndian.Uint16(header[4:6]) {
 		return
 	}
 	var old [2]byte
 	copy(old[:], header[4:6])
-	binary.BigEndian.PutUint16(header[4:6], identification)
+	binary.BigEndian.PutUint16(header[4:6], id)
 	binary.BigEndian.PutUint16(header[10:12], incrementalChecksum(binary.BigEndian.Uint16(header[10:12]), old[:], header[4:6]))
 }
 
