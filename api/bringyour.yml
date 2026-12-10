@@ -21691,8 +21691,9 @@ paths:
         in `EvsRepoObject.migration_source_cut`. A retry under the standing
         migration returns that same identity. After an abort, a new cut gets a
         fresh identity even when it reuses the migration ID. Only the matching
-        cut can be aborted or released. A `MOVED` retry acknowledges that exact
-        release and destination mode.
+        cut can be aborted or released. An abort sent to an already active repo
+        returns that state without changing it. A `MOVED` retry acknowledges the
+        exact release and destination mode.
       operationId: evsProtectedSourceMove
       security:
         - ServiceTokenAuth: []
