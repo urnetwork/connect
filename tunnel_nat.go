@@ -191,13 +191,36 @@ type TunnelNat struct {
 	mappedDropCount atomic.Uint64
 }
 
+// TunnelNatMaxFlowCount is the most flows a TunnelNat holds, by default and at
+// most (tunnel_nat_ports.go): 4.5 MiB at 288 bytes a flow.
+const TunnelNatMaxFlowCount = tunnelNatPortMaxFlowCount
+
+// NewTunnelNat returns a TunnelNat that holds up to TunnelNatMaxFlowCount
+// flows.
 func NewTunnelNat() *TunnelNat {
+	return NewTunnelNatWithMaxFlowCount(TunnelNatMaxFlowCount)
+}
+
+// NewTunnelNatWithMaxFlowCount returns a TunnelNat that holds up to
+// maxFlowCount flows, for a host that bounds a device's memory below the
+// default: a full table evicts as one at the default does, a sixteenth of its
+// cap, the cheapest first. A count that is not positive, or is above
+// TunnelNatMaxFlowCount, takes TunnelNatMaxFlowCount.
+func NewTunnelNatWithMaxFlowCount(maxFlowCount int) *TunnelNat {
 	self := &TunnelNat{
 		localMappings: map[netip.Addr]int{},
-		ports:         newTunnelNatPorts(),
+		ports:         newTunnelNatPorts(maxFlowCount),
 	}
 	self.held.Store(&tunnelNatHeld{})
 	return self
+}
+
+// MaxFlowCount returns the most flows the nat holds.
+func (self *TunnelNat) MaxFlowCount() int {
+	if self == nil {
+		return 0
+	}
+	return self.ports.maxFlowCount
 }
 
 // Map holds each local address until unmap, so that what it sends leaves from
@@ -366,19 +389,44 @@ func tunnelNatRewriteDestination(packet []byte, local netip.Addr) bool {
 //
 // Rewrites in place.
 func (self *TunnelNat) Egress(packet []byte) bool {
+	return self.egress(packet) == tunnelNatEgressLeft
+}
+
+// What egress made of a packet the device sends.
+type tunnelNatEgressResult int
+
+const (
+	// it leaves, rewritten
+	tunnelNatEgressLeft tunnelNatEgressResult = iota
+	// it is dropped (see Egress)
+	tunnelNatEgressDropped
+	// it is dropped, a TCP segment, not a reset, of no connection the nat
+	// holds, such as a connection idle past its flow's life sends: its socket
+	// is owed the reset a provider that holds no such connection sends (ip.go
+	// tcpRstForOrphan), so that it fails at once rather than retransmitting
+	// into silence (PROXYDRAIN1.md section 3.5)
+	tunnelNatEgressNoConnection
+)
+
+// Egress, saying why a packet is dropped where its sender is owed an answer.
+// Rewrites in place.
+func (self *TunnelNat) egress(packet []byte) tunnelNatEgressResult {
 	if self == nil {
-		return true
+		return tunnelNatEgressLeft
 	}
 	if _, ok := self.heldFamily(packet); !ok {
-		return false
+		return tunnelNatEgressDropped
 	}
-	entry, timestampOffset, ok := self.ports.egress(packet, time.Now())
-	if !ok || !tunnelNatRewriteSource(packet, entry) {
+	leave, ok, noConnection := self.ports.egress(packet, false, time.Now())
+	if !ok || !tunnelNatRewriteSource(packet, leave.entry) {
 		self.mappedDropCount.Add(1)
-		return false
+		if noConnection {
+			return tunnelNatEgressNoConnection
+		}
+		return tunnelNatEgressDropped
 	}
-	tunnelScrubEgress(packet, timestampOffset)
-	return true
+	tunnelScrubEgress(packet, leave.timestampOffset, leave.ipv4Id)
+	return tunnelNatEgressLeft
 }
 
 // admitFragment reports whether the nat holds the source of a fragment the
@@ -398,10 +446,11 @@ func (self *TunnelNat) admitFragment(packet []byte) bool {
 // reassembled is the datagram the multi client's fragment gate reassembled
 // from them; it is rewritten too. Every fragment leaves from the flow's
 // address, the first with the flow's port, so the provider reassembles them as
-// one datagram. They keep the identification the gate drew for them, a keyed
-// permutation of its counter in each family (ip_fragment.go), so the device's
-// own never shows, and an IPv6 fragment's flow label is cleared. Reports false
-// to drop them all. Rewrites in place.
+// one datagram. An IPv4 datagram's fragments take one id, the next of their
+// flow's (tunnel_nat_ports.go), and an IPv6 datagram's keep the one the gate
+// drew for them (ip_ipv6_fragment.go), so the device's own never shows; an
+// IPv6 fragment's flow label is cleared. Reports false to drop them all.
+// Rewrites in place.
 func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) bool {
 	if self == nil {
 		return true
@@ -415,22 +464,26 @@ func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) b
 			return false
 		}
 	}
-	entry, _, ok := self.ports.egress(reassembled, time.Now())
+	leave, ok, _ := self.ports.egress(reassembled, true, time.Now())
 	if !ok {
 		self.mappedDropCount.Add(1)
 		return false
 	}
 	port, ok := tunnelNatPacketSourcePort(reassembled)
-	if !ok || !tunnelNatRewriteSource(reassembled, entry) {
+	if !ok || !tunnelNatRewriteSource(reassembled, leave.entry) {
 		self.mappedDropCount.Add(1)
 		return false
 	}
 	for _, fragment := range fragments {
-		if !tunnelNatSetFragmentPort(fragment, true, uint16(port)) || !tunnelNatRewriteSource(fragment, entry) {
+		if !tunnelNatSetFragmentPort(fragment, true, uint16(port)) || !tunnelNatRewriteSource(fragment, leave.entry) {
 			self.mappedDropCount.Add(1)
 			return false
 		}
-		tunnelScrubEgress(fragment, 0)
+		if fragment[0]>>4 == 4 {
+			// one id for the datagram, the next of its flow's
+			setIpv4Identification(fragment[:int(fragment[0]&0x0f)*4], leave.ipv4Id)
+		}
+		tunnelScrubEgress(fragment, 0, 0)
 	}
 	return true
 }

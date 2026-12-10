@@ -576,14 +576,16 @@ func TestTunnelScrubForgetsEndedAndIdleConnections(t *testing.T) {
 	})
 }
 
-// A full flow table evicts a sixteenth of its cap, the unanswered connections
-// that were least recently active first, and stays bounded; a connection
-// active since keeps its offset, and an evicted one's next segment is dropped.
+// A full flow table, here its share for TCP connections, evicts a sixteenth of
+// its cap, the unanswered connections that were least recently active first,
+// and stays bounded; a connection active since keeps its offset, and an
+// evicted one's next segment is dropped.
 func TestTunnelScrubBoundsItsFlowTable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tunnelNat := tunnelScrubTestNat(t)
+		share := tunnelNat.ports.tcpMaxFlowCount()
 		offsets := map[uint16]uint32{}
-		for i := range tunnelNatPortMaxFlowCount {
+		for i := range share {
 			port := uint16(1 + i)
 			out := tunnelScrubTestEgress(t, tunnelNat, tunnelScrubTestSegment{
 				version: 4, localPort: port, remotePort: 443,
@@ -600,14 +602,14 @@ func TestTunnelScrubBoundsItsFlowTable(t *testing.T) {
 		tunnelNat.ports.stateLock.Lock()
 		n := len(tunnelNat.ports.flows)
 		tunnelNat.ports.stateLock.Unlock()
-		if want := tunnelNatPortMaxFlowCount - tunnelNatPortMaxFlowCount/16 + 1; n != want {
-			t.Fatalf("%d flows after a full table took one more, not %d", n, want)
+		if want := share - tunnelNatPortMaxFlowCount/16 + 1; n != want {
+			t.Fatalf("%d flows after a full tcp share took one more, not %d", n, want)
 		}
 		newest := tunnelScrubTestEgress(t, tunnelNat, tunnelScrubTestSegment{
-			version: 4, localPort: uint16(tunnelNatPortMaxFlowCount), remotePort: 443,
+			version: 4, localPort: uint16(share), remotePort: 443,
 			flags: tcpFlagAck, seq: 2, ack: 1, options: tunnelScrubTestTimestamp(20, 1), dontFragment: true,
 		})
-		if value, _ := tunnelScrubTestTimestamps(t, newest); value-20 != offsets[uint16(tunnelNatPortMaxFlowCount)] {
+		if value, _ := tunnelScrubTestTimestamps(t, newest); value-20 != offsets[uint16(share)] {
 			t.Fatalf("the most recently active connection lost its offset")
 		}
 		oldest := tunnelScrubTestSegment{

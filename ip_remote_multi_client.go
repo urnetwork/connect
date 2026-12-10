@@ -7634,7 +7634,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		// the completed datagram is later rejected by security policy.
 		return true
 	}
-	if !self.tunnelNatEgress(packet) {
+	if !self.tunnelNatEgress(source, provideMode, packet) {
 		return false
 	}
 	self.stampUserSend()
@@ -8136,7 +8136,7 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 		len(group.payloads) != len(group.packets) {
 		return false
 	}
-	if !self.tunnelNatEgressGroup(group) {
+	if !self.tunnelNatEgressGroup(source, provideMode, group) {
 		return false
 	}
 
