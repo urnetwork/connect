@@ -117,7 +117,7 @@ func TestDialH1MessagesHonorsA429RetryAfterWithoutFallback(t *testing.T) {
 	defer server.Close()
 	address := "ws" + strings.TrimPrefix(server.URL, "http")
 	stats := &H1PlusStats{}
-	conn, err := DialH1Messages(context.Background(), address, http.Header{"Authorization": []string{"Bearer synthetic-test"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, stats)
+	conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), address, http.Header{"Authorization": []string{"Bearer synthetic-test"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, stats)
 	if conn != nil || err == nil {
 		t.Fatalf("conn %v, err %v: want the refusal", conn, err)
 	}
@@ -197,7 +197,7 @@ func TestH1DialContextWithDialerEndsTheDialOnA429RetryAfter(t *testing.T) {
 			defer strategy.Close()
 
 			start := time.Now()
-			conn, _, err := strategy.H1DialContextWithDialer(ctx, platform.url, http.Header{}, 65535, true, nil)
+			conn, _, err := strategy.H1DialContextWithDialer(testingWithoutH1UpgradeProbe(ctx), platform.url, http.Header{}, 65535, true, nil)
 			if conn != nil {
 				conn.Close()
 				t.Fatalf("Retry-After %q: dialed", c.retryAfter)
@@ -386,6 +386,7 @@ func TestPlatformTransportH1WaitsOutA429RetryAfter(t *testing.T) {
 			platform := newTestingRetryAfterPlatform(t, "2")
 			settings := testingPlatformTransportSettings()
 			settings.EnableH1Plus = carrier.framed
+			settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 			newTestingCredentialRefusalTransport(t, ctx, platform.url, settings, TransportModeH1)
 
 			first, ok := platform.nextUpgrade(t, 15*time.Second)
@@ -411,6 +412,7 @@ func TestPlatformTransportH1WaitsOutA429RetryAfter(t *testing.T) {
 	platform := newTestingRetryAfterPlatform(t, "")
 	settings := testingPlatformTransportSettings()
 	settings.EnableH1Plus = true
+	settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 	newTestingCredentialRefusalTransport(t, ctx, platform.url, settings, TransportModeH1)
 	first, ok := platform.nextUpgrade(t, 15*time.Second)
 	if !ok || !first.framed {

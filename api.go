@@ -406,6 +406,17 @@ type FindProviders2Args struct {
 	// `PostQuantumEncryption` set, the request is the capability-blind
 	// discovery of an older client. An older server ignores it.
 	RequireModernProvider bool `json:"require_modern_provider,omitempty"`
+	// Keeps only providers the platform lists with a post-quantum identity key
+	// (`/key/<client_id>` `post_quantum_key`, PQ-IDENTITY.md §3.6), providers
+	// named by a `ClientId` spec included, whatever the platform's own strict
+	// rule says. Sent beside `RequireModernProvider` by a window generator whose
+	// settings force strict post-quantum mode
+	// (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`).
+	// The platform answers `RequireModernProvider` requests the same way once
+	// its strict rule starts (`FindProviders2Result.PostQuantumIdentityStrict`).
+	// An older server ignores it, and the window clients still refuse unlisted
+	// peers.
+	RequirePostQuantumIdentity bool `json:"require_post_quantum_identity,omitempty"`
 	// Asks for the requested targets only. Unset, as before the field, a city
 	// or region target the platform holds no admitted provider for is
 	// answered from its region, then its country, and each provider found
@@ -457,6 +468,14 @@ type FindProviders2Result struct {
 	// leaves it to the host's setting, and absent, as from an older server,
 	// overrides nothing. See MultiClientGeneratorWithStrictWindowHandoverOverride.
 	WindowStrictHandover *bool `json:"window_strict_handover,omitempty"`
+	// The platform holds this answer to strict post-quantum identity
+	// (PQ-IDENTITY.md §3.6): it kept only providers it lists with a
+	// post-quantum identity key, because the request asked
+	// (`RequirePostQuantumIdentity`) or because the platform's own rule for
+	// post-quantum requests says strict mode has started. A window client made
+	// after such an answer refuses every peer without a post-quantum identity.
+	// Absent, as from an older server, it starts nothing.
+	PostQuantumIdentityStrict bool `json:"post_quantum_identity_strict,omitempty"`
 	// The selectors the server applied, its defaults filled in. Present only
 	// in selector mode, so its absence from the answer to a request that
 	// carried `Select` marks a server that predates selector mode.
@@ -845,6 +864,18 @@ type GetClientKeyArgs struct {
 
 type GetClientKeyResult struct {
 	PublicKey []byte `json:"public_key"`
+	// The post-quantum identity key the client published beside PublicKey, by
+	// its hash; nil when it published none (H6, PQ-IDENTITY.md). An older
+	// platform leaves it out.
+	PostQuantumKey *GetClientPostQuantumKeyResult `json:"post_quantum_key,omitempty"`
+}
+
+// The post-quantum key in a key lookup answer.
+type GetClientPostQuantumKeyResult struct {
+	// the kind's name, "ml-dsa-87"
+	Kind string `json:"kind"`
+	// `protocol.ClientPostQuantumKeyHash` of the key, 32 bytes
+	Hash []byte `json:"hash"`
 }
 
 // GetClientKeyHistoryResult is the response of the unauthenticated

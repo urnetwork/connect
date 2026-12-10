@@ -951,7 +951,7 @@ func TestH1DialEndsOnARefusedKeyExchange(t *testing.T) {
 		settings.RequestTimeout = 5 * time.Second
 		strategy := NewClientStrategy(ctx, settings)
 		start := time.Now()
-		conn, _, err := strategy.H1DialContextWithDialer(ctx, "ws"+server.URL[len("http"):], http.Header{}, 65535, framed, nil)
+		conn, _, err := strategy.H1DialContextWithDialer(testingWithoutH1UpgradeProbe(ctx), "ws"+server.URL[len("http"):], http.Header{}, 65535, framed, nil)
 		if conn != nil {
 			conn.Close()
 			t.Errorf("framed %t: dialed", framed)

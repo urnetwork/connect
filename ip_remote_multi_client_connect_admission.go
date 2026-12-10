@@ -25,6 +25,10 @@ type connectSynOffer struct {
 	// successful SYN prefix must survive a different chunk's local expiry.
 	materialized  atomic.Bool
 	orderedAnswer atomic.Bool
+	// The native race opening recorded for this offer at its original
+	// ordinal (noteConnectedRaceOpeningWithLock), nil for none. The provider's
+	// queued-opening ownership can arrive after the race that held it is gone.
+	raceOpening atomic.Pointer[nativeRaceOpening]
 	// Immutable when the group starts. The remaining scalars belong to its
 	// exact flow's stateLock, separate from the channel's admission lock.
 	orderedReturnEligible bool
@@ -99,25 +103,82 @@ func connectSynDestinationKey(path *IpPath) uint64 {
 // current connect attempt, up to the most any bar or counter reads. Must be
 // called with stateLock, when the offer becomes evidence.
 func (self *multiClientChannel) noteConnectSynDestinationWithLock(offer *connectSynOffer) {
-	if offer.destination == 0 {
+	addConnectSynDestination(&self.connectSynDestinations, &self.connectSynDestinationCount, offer.destination)
+}
+
+func addConnectSynDestination(destinations *[verdictRemovalDestinationBucketCount]uint64, count *int, destination uint64) {
+	if destination == 0 {
 		return
 	}
-	count := self.connectSynDestinationCount
-	for _, destination := range self.connectSynDestinations[:count] {
-		if destination == offer.destination {
+	for _, counted := range destinations[:*count] {
+		if counted == destination {
 			return
 		}
 	}
-	if count < len(self.connectSynDestinations) {
-		self.connectSynDestinations[count] = offer.destination
-		self.connectSynDestinationCount = count + 1
+	if *count < len(destinations) {
+		destinations[*count] = destination
+		*count += 1
 	}
+}
+
+// Rebuilds the attempt's distinct destinations from the evidence that is
+// still unanswered: the opaque completed clock, which keeps every destination
+// folded into it, and each tracked offer without an ordered answer. A connect
+// the exit answered individually, or one proven unwritten, is not silence
+// through the exit, so its destination no longer holds the bar for the
+// others. Bounded by the tracked offers; runs only when evidence is answered
+// or retracted, never per packet. Must be called with stateLock.
+func (self *multiClientChannel) rebuildConnectSynDestinationsWithLock() {
+	self.connectSynDestinations = self.connectSynOpaqueDestinations
+	self.connectSynDestinationCount = self.connectSynOpaqueDestinationCount
+	for _, offer := range self.connectSynCompleted {
+		if offer != nil && !offer.orderedAnswer.Load() {
+			self.noteConnectSynDestinationWithLock(offer)
+		}
+	}
+	for offer := self.connectSynPending; offer != nil; offer = offer.next {
+		if self.connectSynDestinationCount == len(self.connectSynDestinations) {
+			return
+		}
+		if !offer.orderedAnswer.Load() {
+			self.noteConnectSynDestinationWithLock(offer)
+		}
+	}
+}
+
+// The native opening of an unanswered materialized offer this channel still
+// holds as evidence, by the opening's source sequence and original ordinal.
+// Bounded by the tracked offers, and read only for the provider's ownership
+// frame. Must be called with stateLock.
+func (self *multiClientChannel) trackedRaceOpeningWithLock(source <-chan struct{}, ordinal uint64) *nativeRaceOpening {
+	match := func(offer *connectSynOffer) *nativeRaceOpening {
+		if offer == nil || offer.orderedAnswer.Load() || !offer.materialized.Load() {
+			return nil
+		}
+		if opening := offer.raceOpening.Load(); opening != nil && opening.source == source && opening.ordinal == ordinal {
+			return opening
+		}
+		return nil
+	}
+	for _, offer := range self.connectSynCompleted {
+		if opening := match(offer); opening != nil {
+			return opening
+		}
+	}
+	for offer := self.connectSynPending; offer != nil; offer = offer.next {
+		if opening := match(offer); opening != nil {
+			return opening
+		}
+	}
+	return nil
 }
 
 // Ends the connect attempt's destination count. Must be called with stateLock.
 func (self *multiClientChannel) clearConnectSynDestinationsWithLock() {
 	self.connectSynDestinations = [len(self.connectSynDestinations)]uint64{}
 	self.connectSynDestinationCount = 0
+	self.connectSynOpaqueDestinations = [len(self.connectSynOpaqueDestinations)]uint64{}
+	self.connectSynOpaqueDestinationCount = 0
 }
 
 // A successful return admits unresolved evidence. A callback can already have
@@ -184,6 +245,8 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 		offer.started = self.packetTransferNow()
 	}
 	wasEarliest := self.packetStats.firstUnansweredSendSynTime.Equal(offer.started)
+	// a linked offer counted its destination at admission
+	wasLinked := offer.linked
 	if offer.linked {
 		if offer.previous == nil {
 			self.connectSynPending = offer.next
@@ -206,9 +269,13 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 				}
 			}
 		}
+		addConnectSynDestination(&self.connectSynOpaqueDestinations, &self.connectSynOpaqueDestinationCount, offer.destination)
 		self.confirmConnectSynWithLock(offer.started)
 	} else if wasEarliest {
 		self.recomputeConnectSynWithLock()
+	} else if wasLinked {
+		// retracted or already answered: its destination is not silence
+		self.rebuildConnectSynDestinationsWithLock()
 	}
 }
 
@@ -282,6 +349,8 @@ func (self *multiClientChannel) recomputeConnectSynWithLock() {
 	if first.IsZero() {
 		// no unanswered evidence is left: the attempt is over
 		self.clearConnectSynDestinationsWithLock()
+	} else {
+		self.rebuildConnectSynDestinationsWithLock()
 	}
 }
 

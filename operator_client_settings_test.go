@@ -251,9 +251,10 @@ func TestOperatorClientSettingsCopiesExactlyTheNestedSettingsItOwns(t *testing.T
 			}
 			copied := got.Elem().Interface()
 			if encryptionSettings, ok := copied.(EncryptionSettings); ok {
-				// the two fetchers are the only fields set here
+				// the three fetchers are the only fields set here
 				encryptionSettings.NewPeerClientPublicKeyFetcher = nil
 				encryptionSettings.NewPeerClientKeyHistoryFetcher = nil
+				encryptionSettings.NewPeerClientKeyListingFetcher = nil
 				copied = encryptionSettings
 			}
 			if !reflect.DeepEqual(copied, supplied.Elem().Interface()) {

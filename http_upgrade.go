@@ -25,8 +25,57 @@ const (
 	H1FramerProtocol        = "urnetwork-framer/1"
 	H1FramerXlProtocol      = "urnetwork-framerxl/1"
 	h1UpgradeMaxHeaderBytes = 32 * 1024
-	h1UpgradeTimeout        = 5 * time.Second
 )
+
+// Bounds a client's h1+ upgrade (DialFramedUpgrade): the tcp and tls of its
+// socket, then its wait for the platform's answer. A platform that has not
+// answered when the wait ends is taken to be one without h1+, and the dial
+// falls back to WebSocket on a new socket (DialH1Messages). The dial's own
+// deadline bounds both. A platform transport's dials carry its own
+// (PlatformTransportSettings.H1Upgrade) in their context; a dial whose context
+// carries none uses the defaults.
+type H1UpgradeSettings struct {
+	// Bounds the upgrade, its tcp and tls and its wait for the answer, as does
+	// the dialer's handshake timeout; the wait also takes at most half that
+	// handshake timeout and half the time left to the dial's deadline. That
+	// makes the upgrade a capability probe: a platform that ignores it still
+	// leaves the fallback the rest of the dial. Five seconds, the strategy's
+	// handshake timeout, which with the strategy's defaults is a 2.5 s wait.
+	// Non-positive takes no probe: the dial's own deadline alone bounds the
+	// upgrade, and a slow answer never makes it fall back. A test that needs an
+	// h1+ connection on a loaded machine sets that, since there the probe can
+	// give up on an answer its platform is slow to send, and leave the
+	// platform a socket the client no longer reads.
+	Timeout time.Duration
+}
+
+// The capability probe the upgrade has always had. A new instance on every call.
+func DefaultH1UpgradeSettings() *H1UpgradeSettings {
+	return &H1UpgradeSettings{
+		Timeout: 5 * time.Second,
+	}
+}
+
+// Carries a dial's h1+ upgrade settings (withH1UpgradeSettings).
+type h1UpgradeSettingsContextKey struct{}
+
+// The h1+ upgrade settings of the dials made with the returned context. Nil
+// leaves ctx as it is, so its dials keep the settings ctx already carries, or
+// the defaults.
+func withH1UpgradeSettings(ctx context.Context, settings *H1UpgradeSettings) context.Context {
+	if settings == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, h1UpgradeSettingsContextKey{}, settings)
+}
+
+// The h1+ upgrade settings ctx carries, or the defaults.
+func h1UpgradeSettingsFromContext(ctx context.Context) *H1UpgradeSettings {
+	if settings, _ := ctx.Value(h1UpgradeSettingsContextKey{}).(*H1UpgradeSettings); settings != nil {
+		return settings
+	}
+	return DefaultH1UpgradeSettings()
+}
 
 // A framed platform upgrade can ask the literal TUN dial for a faster
 // second TCP attempt. TLS and HTTP still run only on the selected socket.
@@ -141,7 +190,10 @@ func headerSize(header http.Header) int {
 
 // AcceptFramedUpgrade MUST be called only after the endpoint's authentication,
 // revocation, membership and admission checks. It preserves bytes prefetched by
-// net/http and clears its deadlines after a bounded 101 write.
+// net/http and clears its deadlines after a bounded 101 write: timeout, at most
+// the default h1+ upgrade bound (H1UpgradeSettings.Timeout), since a client
+// with the default settings waits no longer for the answer. Non-positive is
+// that bound.
 func AcceptFramedUpgrade(w http.ResponseWriter, r *http.Request, protocol string, timeout time.Duration) (net.Conn, error) {
 	return AcceptFramedUpgradeWithHeader(w, r, protocol, timeout, nil)
 }
@@ -174,8 +226,8 @@ func AcceptFramedUpgradeWithHeader(w http.ResponseWriter, r *http.Request, proto
 	if err != nil {
 		return nil, err
 	}
-	if timeout <= 0 || h1UpgradeTimeout < timeout {
-		timeout = h1UpgradeTimeout
+	if maxTimeout := DefaultH1UpgradeSettings().Timeout; timeout <= 0 || maxTimeout < timeout {
+		timeout = maxTimeout
 	}
 	if err = conn.SetWriteDeadline(time.Now().Add(timeout)); err == nil {
 		_, err = fmt.Fprintf(buffered, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\n%s\r\n", protocol, extraLines.String())
@@ -201,6 +253,8 @@ type httpUpgradeConn struct {
 	reader *bufio.Reader
 	// the Sec-WebSocket-Protocol the server's 101 selected, if any
 	subprotocol string
+	// the platform's proof the 101 carried, if any (PlatformAuthProofHeader)
+	platformAuthProof string
 }
 
 func (c *httpUpgradeConn) Read(p []byte) (int, error) {
@@ -239,6 +293,7 @@ func (r *upgradeHeaderReader) Read(p []byte) (int, error) {
 // DialFramedUpgrade uses the same native H1 socket/TLS dial boundary as Gorilla.
 // It never follows redirects, sends application bytes, or converts a failed
 // upgrade socket into another carrier. Rejected connections are always closed.
+// The h1+ upgrade settings ctx carries bound it (H1UpgradeSettings).
 func DialFramedUpgrade(ctx context.Context, address string, header http.Header, dialer *websocket.Dialer, protocol string) (_ net.Conn, resultErr error) {
 	if !H1PlusAvailable() || !supportedFramedProtocol(protocol) {
 		return nil, &HTTPUpgradeError{Reason: "unavailable"}
@@ -267,23 +322,35 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	if headerSize(header)+len(u.RequestURI())+len(u.Host)+128 > h1UpgradeMaxHeaderBytes {
 		return nil, &HTTPUpgradeError{Reason: "headers-too-large", Terminal: true}
 	}
-	timeout := h1UpgradeTimeout
-	if 0 < dialer.HandshakeTimeout {
-		timeout = min(timeout, dialer.HandshakeTimeout)
+	// The capability probe (H1UpgradeSettings.Timeout) bounds the attempt and
+	// its wait for the answer. Without it the dial's own deadline alone does.
+	upgrade := h1UpgradeSettingsFromContext(ctx)
+	probe := 0 < upgrade.Timeout
+	var attemptCtx context.Context
+	var cancel context.CancelFunc
+	// the probe's bound of the wait for the answer, after tcp and tls
+	var responseTimeout time.Duration
+	if probe {
+		timeout := upgrade.Timeout
+		if 0 < dialer.HandshakeTimeout {
+			timeout = min(timeout, dialer.HandshakeTimeout)
+		}
+		// TCP/TLS and the upgrade together need the native handshake budget. In
+		// particular, halving it before TCP/TLS prevents three healthy 1s RTTs
+		// from fitting in the default 5s handshake timeout. Keep the shorter
+		// capability-probe budget for the HTTP exchange AFTER TCP/TLS instead,
+		// so a low-RTT peer that ignores custom upgrades still falls back quickly.
+		responseTimeout = timeout
+		if 0 < dialer.HandshakeTimeout {
+			responseTimeout = min(responseTimeout, dialer.HandshakeTimeout/2)
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			responseTimeout = min(responseTimeout, time.Until(deadline)/2)
+		}
+		attemptCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		attemptCtx, cancel = context.WithCancel(ctx)
 	}
-	// TCP/TLS and the upgrade together need the native handshake budget. In
-	// particular, halving it before TCP/TLS prevents three healthy 1s RTTs
-	// from fitting in the default 5s handshake timeout. Keep the shorter
-	// capability-probe budget for the HTTP exchange AFTER TCP/TLS instead,
-	// so a low-RTT peer that ignores custom upgrades still falls back quickly.
-	responseTimeout := timeout
-	if 0 < dialer.HandshakeTimeout {
-		responseTimeout = min(responseTimeout, dialer.HandshakeTimeout/2)
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		responseTimeout = min(responseTimeout, time.Until(deadline)/2)
-	}
-	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	hostPort := u.Host
 	if u.Port() == "" {
@@ -337,7 +404,13 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	if secure && protocol == H1FramerProtocol {
 		defer limitH1UpgradeBackoff(conn)()
 	}
-	responseCtx, responseCancel := context.WithTimeout(attemptCtx, responseTimeout)
+	var responseCtx context.Context
+	var responseCancel context.CancelFunc
+	if probe {
+		responseCtx, responseCancel = context.WithTimeout(attemptCtx, responseTimeout)
+	} else {
+		responseCtx, responseCancel = context.WithCancel(attemptCtx)
+	}
 	defer responseCancel()
 	// Cancellation and failed negotiation share one owned close. Its original
 	// failure joins the result after the cancellation callback has completed.
@@ -434,7 +507,12 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	}
 	limited.remaining = -1
 	success = true
-	return &httpUpgradeConn{Conn: conn, reader: buffered, subprotocol: response.Header.Get("Sec-WebSocket-Protocol")}, nil
+	return &httpUpgradeConn{
+		Conn:              conn,
+		reader:            buffered,
+		subprotocol:       response.Header.Get("Sec-WebSocket-Protocol"),
+		platformAuthProof: response.Header.Get(PlatformAuthProofHeader),
+	}, nil
 }
 
 // DialH1Messages tries the authenticated custom carrier once and falls back to
@@ -451,14 +529,16 @@ func DialH1Messages(ctx context.Context, address string, header http.Header, dia
 		ctx, cancel = context.WithTimeout(ctx, dialer.HandshakeTimeout)
 		defer cancel()
 	}
-	return dialH1MessagesWithinDeadline(ctx, address, header, dialer, protocol, maximum, enabled, stats)
+	return dialH1MessagesWithinDeadline(ctx, address, header, dialer, protocol, maximum, enabled, stats, nil)
 }
 
 // The strategy already owns the total request/preferred-route deadline. Do
 // not shrink it to one handshake's budget: a supported provider takes one
 // handshake, but an old provider needs a full new WS handshake after rejection.
 // Each native handshake remains bounded and neither can outlive ctx.
-func dialH1MessagesWithinDeadline(ctx context.Context, address string, header http.Header, dialer *websocket.Dialer, protocol string, maximum int, enabled bool, stats *H1PlusStats) (H1MessageConn, error) {
+// platformAuth, when set, checks the proof the 101 carries against the
+// upgraded connection (platform_auth_transport.go); its header asked for it.
+func dialH1MessagesWithinDeadline(ctx context.Context, address string, header http.Header, dialer *websocket.Dialer, protocol string, maximum int, enabled bool, stats *H1PlusStats, platformAuth *platformAuthH1Check) (H1MessageConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -468,6 +548,9 @@ func dialH1MessagesWithinDeadline(ctx context.Context, address string, header ht
 		conn, err := DialFramedUpgrade(ctx, address, header, dialer, protocol)
 		RecordH1PlusSelection(stats, time.Since(start), err)
 		if err == nil {
+			if upgraded, ok := conn.(*httpUpgradeConn); ok {
+				platformAuth.observe(conn, upgraded.platformAuthProof)
+			}
 			framed, frameErr := NewFramedMessageConn(conn, protocol, maximum, stats)
 			if frameErr != nil {
 				return nil, errors.Join(frameErr, conn.Close())
@@ -500,6 +583,9 @@ func dialH1MessagesWithinDeadline(ctx context.Context, address string, header ht
 	ws.SetReadLimit(int64(maximum))
 	if stats != nil {
 		stats.webSocketSelected.Add(1)
+	}
+	if platformAuth != nil && response != nil {
+		platformAuth.observe(ws.UnderlyingConn(), response.Header.Get(PlatformAuthProofHeader))
 	}
 	return ws, nil
 }

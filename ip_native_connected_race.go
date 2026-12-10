@@ -22,10 +22,15 @@ type nativeRaceOpening struct {
 	winner       *multiClientAffinitySelection
 	epoch        uint64
 	resetOrdinal uint64
-	// Guarded by the flow lock while the race is open. Winner selection
-	// removes the race before any later observation can update these fields.
-	ownedGeneration   Id
-	ownershipConflict bool
+	// The provider's queued-opening evidence (ip_native_queued_opening.go):
+	// its ownership of the queued TCP generation, a reverse frame, and its
+	// pre-dial cancellation, carried by the reset's ACK, arrive in either
+	// order and on either side of winner selection. A leaf lock: nothing else
+	// is acquired while it is held.
+	feedbackLock       sync.Mutex
+	ownedGeneration    Id
+	ownershipConflict  bool
+	canceledGeneration Id
 }
 
 type nativeAbandonedCandidate struct {
@@ -54,10 +59,14 @@ func (group *parsedPacketGroup) noteConnectedRaceOpeningWithLock(source *SendSeq
 		state.collapseControl.synOrder == 0 || state.collapseControl.synOrder != group.collapseOrder() {
 		return false
 	}
-	state.connectedOpening = &nativeRaceOpening{
+	opening := &nativeRaceOpening{
 		source: source.ctx.Done(), ordinal: ordinal, serial: request.openingSerial,
 		isn: update.dialFailedSyn, offer: group.connectSynOffer,
 	}
+	state.connectedOpening = opening
+	// a late loser's ownership arrives after the race is gone: the offer,
+	// while the channel still holds it, keeps the way back to its opening
+	group.connectSynOffer.raceOpening.Store(opening)
 	return true
 }
 

@@ -619,6 +619,13 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		copied.DohSettings = builtInDohServerSettings(settings.DohSettings)
 		settings = &copied
 	}
+	// the DoH lookups follow the post quantum setting of the policy that holds
+	// the platform dials (net_http_doh_key_exchange.go)
+	if dohSettings := keyExchangePolicyDohSettings(settings.DohSettings, settings.KeyExchangePolicy); dohSettings != settings.DohSettings {
+		copied := *settings
+		copied.DohSettings = dohSettings
+		settings = &copied
+	}
 	baseSettings := *settings
 	settings, internalDohResolver := clientStrategySettingsWithInternalDoh(settings)
 
@@ -1229,6 +1236,8 @@ func (self *ClientStrategy) SetInternalDohSettings(dohSettings *DohSettings) {
 	if self.settings.DisableCustomDohServers {
 		dohSettings = builtInDohServerSettings(dohSettings)
 	}
+	// the lookups follow the policy's post quantum setting, as at construction
+	dohSettings = keyExchangePolicyDohSettings(dohSettings, self.settings.KeyExchangePolicy)
 	replacedCache := func() *DohCache {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -2723,8 +2732,11 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 			}
 			return causes.track(&evalResult{err: errClientDialerRetired})
 		}
+		// a PQ-on client asks the platform to prove itself (platform_auth.go)
+		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
+		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
@@ -2925,9 +2937,12 @@ func (self *ClientStrategy) httpSerial(
 			attemptRequest = attemptRequest.WithContext(WithHttpRedirectsDisabled(attemptRequest.Context()))
 		}
 		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
+		// a PQ-on client asks the platform to prove itself (platform_auth.go)
+		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		contractDial.disarm()
+		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
@@ -2964,9 +2979,11 @@ func (self *ClientStrategy) httpSerial(
 			return causes.track(&evalResult{err: errClientDialerRetired})
 		}
 		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
+		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		contractDial.disarm()
+		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
@@ -3117,6 +3134,9 @@ func (self *ClientStrategy) H1DialContextWithDialer(ctx context.Context, address
 		self.applyExtraHeaders(requestHeader)
 	}
 	causes := newHttpRequestCauses(ctx)
+	// a PQ-on client's upgrade asks the platform to prove itself, and the
+	// 101 proves (platform_auth_transport.go)
+	platformAuth := self.PlatformAuthPolicy().h1Check(address)
 	eval := func(handleCtx context.Context, dialer *clientDialer) *evalResult {
 		info := self.dialerInfo(dialer)
 		// a strict move dials its target direct: a relay resolves the
@@ -3126,9 +3146,16 @@ func (self *ClientStrategy) H1DialContextWithDialer(ctx context.Context, address
 		if override != nil && override.strict && dialer.relays() {
 			return causes.track(&evalResult{dialerInfo: info, err: errResidentMoveRelay})
 		}
+		// the report rides one attempt, taken here
+		attemptHeader, platformAuthReport := platformAuth.attemptHeader(requestHeader)
 		conn, overrideIp, err := override.dialH1(handleCtx, func(dialCtx context.Context) (H1MessageConn, error) {
-			return dialH1MessagesWithinDeadline(dialCtx, address, requestHeader, dialer.WsDialer(self.settings), H1FramerProtocol, maximum, enabled, stats)
+			return dialH1MessagesWithinDeadline(dialCtx, address, attemptHeader, dialer.WsDialer(self.settings), H1FramerProtocol, maximum, enabled, stats, platformAuth)
 		})
+		if err != nil && !httpUpgradeAnswered(err) {
+			// the platform never read the upgrade: the report waits for the
+			// next one
+			platformAuth.attemptFailed(platformAuthReport)
+		}
 		if err == nil && info != nil {
 			info.overrideIp = overrideIp
 		}
@@ -3882,6 +3909,11 @@ func (self *clientDialer) newHttpClientWithLock(
 	dialTlsContext := self.httpDialTlsContext
 	if dialTlsContext == nil {
 		dialTlsContext = self.dialTlsContext
+	} else {
+		// a refusing PQ-on client checks a new connection before net/http
+		// sends a byte on it, over this dialer's http/1.1 dial
+		// (platform_auth_transport.go)
+		dialTlsContext = self.settings.PlatformAuthPolicy.wrapHttpDialTls(dialTlsContext, self.dialTlsContext)
 	}
 	// control-dial evidence: while an egress interface is forced (the
 	// windows service/app providing a tunnel), each api dial logs its
@@ -3974,6 +4006,12 @@ func (self *clientDialer) WsDialer(settings *ClientStrategySettings) *websocket.
 				address string,
 			) (net.Conn, error) {
 				conn, err := dialTlsContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				// a refusing PQ-on client checks the connection before the
+				// upgrade that carries its credential (platform_auth_transport.go)
+				conn, err = settings.PlatformAuthPolicy.checkH1Dial(ctx, address, conn)
 				if err != nil {
 					return nil, err
 				}
