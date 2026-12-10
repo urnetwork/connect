@@ -409,8 +409,9 @@ type FindProviders2Args struct {
 	// Keeps only providers the platform lists with a post-quantum identity key
 	// (`/key/<client_id>` `post_quantum_key`, PQ-IDENTITY.md §3.6), providers
 	// named by a `ClientId` spec included, whatever the platform's own strict
-	// rule says. Sent beside `RequireModernProvider` by a client whose settings
-	// force strict post-quantum mode (`EncryptionSettings.RequirePostQuantumIdentity`).
+	// rule says. Sent beside `RequireModernProvider` by a window generator whose
+	// settings force strict post-quantum mode
+	// (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`).
 	// The platform answers `RequireModernProvider` requests the same way once
 	// its strict rule starts (`FindProviders2Result.PostQuantumIdentityStrict`).
 	// An older server ignores it, and the window clients still refuse unlisted

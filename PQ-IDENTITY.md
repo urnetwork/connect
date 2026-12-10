@@ -183,11 +183,18 @@ providers only, and says so: `FindProviders2Result.post_quantum_identity_strict`
   without a post-quantum identity, named and restored destinations included.
 - A later answer without the word turns it off again for new window clients.
 
-**Forcing it.** `EncryptionSettings.RequirePostQuantumIdentity` also forces
-strict from the client. Its code default is off. When it is on, discovery
-sends `FindProviders2Args.RequirePostQuantumIdentity`, and the platform
-filters that request whatever the latch says. Tests use it; a release could
-too.
+**Forcing it.** `ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`
+forces strict from the client. Its code default is off. When it is on, every
+Required window client runs strict, and post-quantum discovery sends
+`FindProviders2Args.RequirePostQuantumIdentity`, which the platform filters
+whatever the latch says. Tests use it; a release could too. On one client's
+own settings, `EncryptionSettings.RequirePostQuantumIdentity` makes that client
+strict and changes no discovery.
+
+The generator reads this switch from its own settings, never from the window
+clients' settings factory. Its post-quantum switch can be called under a lock
+that factory takes: the sdk's device does so, and it deadlocked every
+post-quantum connect before the fix.
 
 **The edges.** Tests pin the decision at both edges of the threshold: 79 of 100
 and 7,999 of 10,000 start nothing; 80 of 100 and 8,000 of 10,000 start strict.
