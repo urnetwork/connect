@@ -114,6 +114,9 @@ class SpecTest(unittest.TestCase):
             "/evs/v1/repos/{repo_id}/restore": {"post"},
             "/evs/v1/repos/{repo_id}/activate": {"post"},
             "/evs/v1/repos/{repo_id}/reseed": {"post"},
+            "/evs/v1/repos/{repo_id}/migrate": {"post"},
+            "/evs/v1/repos/{repo_id}/objects": {"get"},
+            "/evs/v1/repos/{repo_id}/move": {"post"},
             "/evs/v1/repos/{repo_id}/segments/{segment_id}": {"put"},
             "/evs/v1/repos/{repo_id}/push": {"post"},
             "/evs/v1/repos/{repo_id}/push/{push_id}/{part}": {"post"},
@@ -127,6 +130,8 @@ class SpecTest(unittest.TestCase):
             "/evs/v1/repos/{repo_id}/drops/preview": {"post"},
             "/evs/v1/repos/{repo_id}/drops/preview/{preview_id}": {"get"},
             "/evs/v1/repos/{repo_id}/drops": {"get"},
+            "/evs/v1/store/objects": {"get"},
+            "/evs/v1/store/object/{key}": {"get"},
             "/evs/v1/subscriptions": {"post", "get", "delete"},
         }
         methods = {"get", "put", "post", "delete", "patch"}
@@ -213,14 +218,16 @@ class SpecTest(unittest.TestCase):
         )
 
     def test_socket_routes_are_documented_with_their_credentials(self):
-        # sidecar DESIGN.md §9.15's routes. The three protected routes take
-        # a sockets service token. GET /socket/keys is public.
+        # sidecar DESIGN.md §9.15's routes. The four protected routes take
+        # a sockets service token, POST /socket/listeners, the listeners list
+        # (§9.6; D-SOCK-21, D-SOCK-22), among them. GET /socket/keys is public.
         # sockets serves them on one host of its own, never api's, so each
         # stays planned and out of the public api until it does.
         expected = {
             ("/socket/registrations", "post"): [{"ServiceTokenAuth": []}],
             ("/socket/find", "post"): [{"ServiceTokenAuth": []}],
             ("/socket/list", "get"): [{"ServiceTokenAuth": []}],
+            ("/socket/listeners", "post"): [{"ServiceTokenAuth": []}],
             ("/socket/keys", "get"): [],
         }
         methods = {"get", "put", "post", "delete", "patch"}
@@ -265,6 +272,12 @@ class SpecTest(unittest.TestCase):
             "SocketFindResult": {"primary", "backup", "error"},
             "SocketListName": {"name", "name_token", "sealed_name"},
             "SocketListResult": {"names", "next_cursor", "error"},
+            "SocketListenersArgs": {"name", "name_token", "cursor"},
+            "SocketListenersEntry": {
+                "listener_client_id", "sidecar_id", "listen_id", "protocol", "version", "alpn",
+                "app_mode", "store_genesis", "serving", "draining", "claim",
+            },
+            "SocketListenersResult": {"listeners", "cursor", "error"},
             "SocketKeysResult": {"keys"},
         }
         for name, want in fields.items():
@@ -599,6 +612,7 @@ class GkmRoutesTest(unittest.TestCase):
         "/gkm/groups/{group_id}": {"get"},
         "/gkm/repos/{repo_id}/forms": {"get", "post"},
         "/gkm/repos/{repo_id}/drop-key": {"get"},
+        "/gkm/repos/{repo_id}/migrate": {"post"},
         "/gkm/groups/{group_id}/epochs": {"get"},
         "/gkm/groups/{group_id}/epochs/{n}": {"post"},
         "/gkm/groups/{group_id}/gen": {"get"},
