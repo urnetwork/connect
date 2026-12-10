@@ -15184,6 +15184,7 @@ paths:
         uses `stream_key`, `migration`, `sha256` and Content-Length together.
         The holder checks the exact arrival and body digest and accepts only
         the GroupForm sequences bound by the frozen source's inventory.
+        EVS activation verifies the completed GroupForm inventory digest.
         A sidecar's KeyPackages, ReaderKey and welcomes are no repo's, and each
         device's upkeep publishes them again.
       operationId: gkmRepoMigrate
@@ -15237,7 +15238,9 @@ paths:
             the repo's by one of its forms and the group's owner marker, so the call
             goes again once those are copied.
         "409":
-          description: Other bytes stand at the key, which the body carries; the destination's copy is left as it is.
+          description: >
+            Other bytes stand at the key. The buffered form returns the existing
+            bytes. A streamed object conflict may leave the reply body empty.
           content:
             application/octet-stream:
               schema:
@@ -15637,9 +15640,9 @@ paths:
         - name: migration
           in: query
           description: >
-            The migration id when its GroupForm signer with admin delivers a
-            carried generation's recovery wrap to a current reading member of
-            the active destination.
+            The migration id when its GroupForm signer with admin delivers
+            recovery wraps for the form's exact carried generation to current
+            reading members of the active destination.
           schema:
             type: string
             pattern: "^[0-9a-f]{32}$"
@@ -15663,8 +15666,10 @@ paths:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: The request or the migration id is malformed.
         "403":
-          description: Out of scope.
+          description: Out of scope, including a migration wrap for a different generation.
         "429":
           description: Past a rate.
         "503":
@@ -21457,7 +21462,10 @@ paths:
         - $ref: "#/components/parameters/EvsRepoId"
         - name: migration
           in: query
-          description: The exact arrival's id. Required for cross-log replay, whole arrivals and streamed map parts.
+          description: >
+            The exact arrival's id. Required for cross-log history replay,
+            whole arrivals and streamed map parts. A standalone cross-log
+            EvsMoved may supply the migration id in the signed witness alone.
           schema:
             type: string
             pattern: "^[0-9a-f]{32}$"
@@ -21496,7 +21504,7 @@ paths:
             minimum: 1
         - name: map_stage
           in: query
-          description: The staging id shared by the signed map parts and their PATH_EPOCH replay.
+          description: The nonzero staging id shared by the signed map parts and their PATH_EPOCH replay.
           schema:
             type: string
             pattern: "^[0-9a-f]{32}$"
@@ -21506,6 +21514,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 1024
         - name: part_sha256
           in: query
           description: SHA-256 of the streamed map part, in hex.
@@ -21598,7 +21607,8 @@ paths:
             another object stands at its id; a witness gets `BASE_STALE` if it
             disagrees with the required head or a previously staged witness.
             A missing prior witness or unbound whole arrival may also refuse
-            the replay.
+            the replay. `MAP_SOURCE` means different bytes stand at the
+            staged map part's key.
           content:
             application/x-protobuf:
               schema:
@@ -22427,8 +22437,10 @@ paths:
         is one framed stream that the caller verifies against its pins: the head,
         from evs's cache where its rules allow and never for `fresh`, every
         statement after the pin or `behind` with the first missing version, each
-        path, then the objects. A single-ref read whose history has a signed
-        `EvsMoved` includes it with the head, including for a fresh reader.
+        path, then the objects. A single-ref read includes the ref's signed
+        `EvsMoved` when the holder can read it, including for a fresh reader.
+        The marker can be missing from a successful reply when its own read
+        fails. Readers still require authenticated proof for the history.
         An ordinary `EvsReseed` accompanies a head below the reader's pin.
         A streams read stays within 4 MiB, answering `more` with the next
         version of each ref past it. On a fresh single-ref read
