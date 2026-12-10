@@ -5513,7 +5513,7 @@ func newTcpSequenceWithTransferKey(
 		max(initialWindowSize, tcpBufferSettings.MinWindowSize),
 		tcpBufferSettings.MaxWindowSize,
 	)
-	timestampOffset := mathrand.Uint32()
+	timestampOffset := newTcpTimestampOffset()
 
 	sequence := &TcpSequence{
 		memory:            memory,

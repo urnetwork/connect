@@ -1437,6 +1437,11 @@ type MultiClientSettings struct {
 	// call carries nothing of the packet: no address, port or content. It runs
 	// on the send path and must not block. Nil calls nothing.
 	NeverLocalSmtpAttempt func()
+	// TunnelNat is the device's tunnel nat (tunnel_nat.go), shared by every
+	// multi client the device builds: packets from its mapped tuns leave from
+	// their entries, and returns are restored before delivery
+	// (ip_remote_multi_client_tunnel_nat.go). Nil passes packets as they are.
+	TunnelNat *TunnelNat
 
 	// used when reconnect scale is not set in a custom performance profile
 	DefaultReconnectScale float64
@@ -7599,8 +7604,13 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 	timeout time.Duration,
 	nativeIngress bool,
 ) bool {
-	self.stampUserSend()
 	if isIpFragmentPacket(packet) {
+		// a fragment leaves with its datagram, from the datagram's flow
+		// (tunnelNatEgressFragments)
+		if !self.tunnelNat().admitFragment(packet) {
+			return false
+		}
+		self.stampUserSend()
 		result := self.egressIpv4Fragments.processOwned(
 			source,
 			TransferKey{},
@@ -7608,7 +7618,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 			packet,
 		)
 		if result.packet != nil {
-			if self.sendReassembledUdpFragmentsWithPolicy(
+			if self.tunnelNatEgressFragments(result.packet, result.fragments) && self.sendReassembledUdpFragmentsWithPolicy(
 				source,
 				provideMode,
 				result.packet,
@@ -7624,6 +7634,10 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		// the completed datagram is later rejected by security policy.
 		return true
 	}
+	if !self.tunnelNatEgress(packet) {
+		return false
+	}
+	self.stampUserSend()
 
 	relationship := egressRelationship(provideMode, self.provideMode)
 
@@ -8120,6 +8134,9 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 	if group == nil || group.ipPath == nil || len(group.packets) == 0 ||
 		len(group.ipPaths) != len(group.packets) ||
 		len(group.payloads) != len(group.packets) {
+		return false
+	}
+	if !self.tunnelNatEgressGroup(group) {
 		return false
 	}
 
@@ -10602,6 +10619,10 @@ func (self *RemoteUserNatMultiClient) deliverReceivePacket(
 	ipPath *IpPath,
 	packet []byte,
 ) {
+	ipPath, delivered := self.tunnelNatIngress(ipPath, packet)
+	if !delivered {
+		return
+	}
 	if holder := self.receivePacketCallback.Load(); holder != nil {
 		// Deliberate device-TUN exception from CODESTYLE.md. This is the final
 		// synchronous injection boundary; Transfer does not ACK the borrowed
@@ -10693,7 +10714,9 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		// The batch may span flows: the advisory per-flow ipPath is nil. This
 		// is the batched form of the documented synchronous device-TUN
 		// exception in deliverReceivePacket.
-		holder.callback(source, provideMode, nil, batchPackets)
+		if batchPackets = self.tunnelNatIngressPackets(batchPackets); 0 < len(batchPackets) {
+			holder.callback(source, provideMode, nil, batchPackets)
+		}
 		for _, pending := range batchControls {
 			if pending.update.observeTcpControl(pending.control, true) {
 				completeLater(pending.update)
@@ -10780,7 +10803,9 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 				self.clearDestinationServiceFailure(sourceClient, update.ipPath)
 				self.logSmtpProviderOutcome(update.ipPath, sourceClient, "connected")
 			}
-			batchPackets = append(batchPackets, packet)
+			if self.tunnelNatIngressFragment(ipPath, packet) {
+				batchPackets = append(batchPackets, packet)
+			}
 			if tcpControl.valid {
 				batchControls = append(batchControls, pendingIngressTcpControl{update: update, control: tcpControl})
 			}
@@ -13716,6 +13741,9 @@ type multiClientWindow struct {
 	stateLock          sync.Mutex
 	clients            map[Id]*multiClientChannel
 	performanceProfile *PerformanceProfile
+	// the destinations of the candidates the window is evaluating, each with
+	// its number of candidates (windowCandidateName)
+	candidateDestinations map[MultiHopId]int
 	// Counts the profile changes the window's clients cannot carry
 	// (performanceProfileRetiresClients), changed with performanceProfile under
 	// stateLock. A listing is made under one generation, and a pass plans and
@@ -16652,6 +16680,8 @@ func (self *multiClientWindow) expand(
 				// above and here can never leak an uncancelled channel
 				replacedClient = self.clients[clientId]
 				self.clients[clientId] = client
+				// named from here as an exit the window holds
+				args.candidateName.releaseWithLock()
 				self.installExtenderIpsGenerationWithLock(client)
 				if self.resizeMonitor != nil {
 					self.resizeMonitor.NotifyAll()
@@ -16878,6 +16908,18 @@ func (self *multiClientWindow) expand(
 		}
 	}
 
+	// Every candidate the pass takes is named in the window list until it is
+	// admitted or dropped (windowCandidateName). Each admission or drop below
+	// ends its name, and the pass end ends any left: registered before the
+	// cleanup below, this runs after it, when every candidate is admitted or
+	// dropped.
+	passCandidateNames := []*windowCandidateName{}
+	defer func() {
+		for _, name := range passCandidateNames {
+			name.release()
+		}
+	}()
+
 	// the surplus MUST be released on every terminal exit path -- including the
 	// pass safety deadline -- so the cleanup is a defer, not a tail.
 	// Registered after the returnPingSuccess defer above (LIFO), so an
@@ -16980,6 +17022,12 @@ func (self *multiClientWindow) expand(
 		}
 	}()
 
+	// The name of the candidate the pass received last, until it builds the
+	// candidate's channel, which then carries the name (windowCandidateName).
+	// A candidate dropped unbuilt for the next one loses its name at
+	// awaitCandidate; one dropped as the pass ends, at the pass end.
+	var unbuiltName *windowCandidateName
+
 requestCandidates:
 	for i := 0; i < requestCount; i += 1 {
 		timeout := requestEndTime.Sub(time.Now())
@@ -17003,6 +17051,9 @@ requestCandidates:
 		self.generatorMonitor.NotifyAll()
 		requestExpired := time.After(timeout)
 	awaitCandidate:
+		// a candidate received and dropped unbuilt is no longer named
+		unbuiltName.release()
+		unbuiltName = nil
 		resizeChanged := self.resizeMonitor.NotifyChannel()
 		if pass.serviceRefresh == nil {
 			self.requestReadyServiceRefresh()
@@ -17039,6 +17090,10 @@ requestCandidates:
 			if !ok {
 				return
 			}
+			if args.candidateName != nil {
+				passCandidateNames = append(passCandidateNames, args.candidateName)
+			}
+			unbuiltName = args.candidateName
 			if !self.serviceRefreshLive(pass.serviceRefresh) {
 				if !args.deferredClientArgs {
 					self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
@@ -17070,6 +17125,7 @@ requestCandidates:
 				if !args.deferredClientArgs {
 					self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
 				}
+				args.candidateName.release()
 				self.log.V(2).Infof("[multi]expand window timeout before candidate evaluation\n")
 				break requestCandidates
 			}
@@ -17159,9 +17215,11 @@ requestCandidates:
 			}
 			// the pass tries a provider (see expandPassOnlyRefusedMints)
 			self.expandCandidateCount.Add(1)
-			// the candidate's carrier rides with its channel from here
+			// the candidate's carrier rides with its channel from here, as
+			// does its name
 			args.carrierRelease = pendingCarrierRelease
 			pendingCarrierRelease = nil
+			unbuiltName = nil
 			client, err := newMultiClientChannel(
 				evaluationCtx,
 				args,
@@ -17199,6 +17257,10 @@ requestCandidates:
 			if err != nil && args.carrierRelease != nil {
 				// no channel holds the candidate's carrier
 				args.carrierRelease()
+			}
+			if err != nil {
+				// nor its name: the candidate is dropped
+				args.candidateName.release()
 			}
 			if err != nil {
 				providerFailure := self.recordChannelCreationFailure(evaluationCtx, args, err)
@@ -18482,6 +18544,10 @@ type multiClientChannelArgs struct {
 	// (ip_remote_multi_client_carrier.go), once its channel ends; nil for a
 	// candidate built without one. May be called more than once.
 	carrierRelease func()
+	// The window's naming of this candidate in its window list
+	// (windowCandidateName), from its hand-out until it is admitted or
+	// dropped; nil for a candidate the window does not name.
+	candidateName *windowCandidateName
 
 	Destination MultiHopId
 	DestinationStats
@@ -19344,6 +19410,9 @@ func newMultiClientChannel(
 			if args.carrierRelease != nil {
 				args.carrierRelease()
 			}
+			// a dropped candidate is no longer named in its window's list; an
+			// admitted one's name ended at its admission (windowCandidateName)
+			args.candidateName.release()
 			// Fire the contract-close events for this client's still-open
 			// contracts while the stats listener is still attached, or a removed
 			// peer's contracts linger open forever in the contract-details UI.

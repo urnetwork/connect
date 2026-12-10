@@ -694,13 +694,13 @@ message StoredContract {
     // ulid
     optional bytes stream_id = 5;
 
-    // relative priority
-    // 0 (missing) is least priority
-    // any positive priority value is 100% more than 0
-    // generally only positive priority data will matter for the community payouts,
-    // and priority will scale the payout amount,
-    // so it is in a provider's interest to prioritize data with positive priority
-    optional uint32 priority = 6;
+    // 6 was `priority`, the payer's paid status, for the old idea that paid
+    // traffic earned the provider more and should be prioritized. That no
+    // longer holds, and no contract carries it. A platform from before still
+    // writes it; a reader ignores it, and a missing value means no priority.
+    // Never reuse the number or the name.
+    reserved 6;
+    reserved "priority";
 
     // PEM-encoded X.509 certificate chain (leaf first) committed by the
     // destination at provide time. Each entry is one PEM block. Sealed into

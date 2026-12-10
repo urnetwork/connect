@@ -438,6 +438,16 @@ type FindProviders2Args struct {
 	// 400. A server that applied it echoes it in `FindProviders2Result.Carrier`;
 	// an older server ignores it. Empty keeps the carrier-blind answer.
 	Carrier string `json:"carrier,omitempty"`
+	// The destinations of the exits the asking window holds, followed, within
+	// one discovery round, by those the round's earlier requests were answered
+	// and the remembered exits the round asks for by client id
+	// (ip_remote_multi_client_window_destinations.go). The platform answers at
+	// most one exit of a party that pays out to one wallet across these and
+	// the answer, so colluding exits need as many parties as the window has
+	// slots; `ExcludeDestinations` still carries them, for an older server, and
+	// no longer counts as the window. Absent, as from an older client, each
+	// answer is limited on its own. An older server ignores it.
+	WindowDestinations [][]Id `json:"window_destinations,omitempty"`
 }
 
 type FindProviders2Result struct {

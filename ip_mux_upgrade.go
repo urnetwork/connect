@@ -3563,6 +3563,13 @@ func (self *UpgradeMux) AddPacketsReceiver(receiver ReceivePacketsFunction) func
 	return self.mux.AddPacketsReceiver(receiver)
 }
 
+// LocalAddresses are the addresses of the mux's internal tun, the source of
+// its own upstream connections, for the device's tunnel nat (tunnel_nat.go).
+// Callers must not mutate it.
+func (self *UpgradeMux) LocalAddresses() []netip.Addr {
+	return self.mux.Tun().LocalAddresses()
+}
+
 // SetUpstream wires the wrapped upstream send (the remote UserNat).
 func (self *UpgradeMux) SetUpstream(upstream IpMuxSend) {
 	self.upstreamMultiClient.Store(nil)
