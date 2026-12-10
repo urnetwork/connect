@@ -389,19 +389,44 @@ func tunnelNatRewriteDestination(packet []byte, local netip.Addr) bool {
 //
 // Rewrites in place.
 func (self *TunnelNat) Egress(packet []byte) bool {
+	return self.egress(packet) == tunnelNatEgressLeft
+}
+
+// What egress made of a packet the device sends.
+type tunnelNatEgressResult int
+
+const (
+	// it leaves, rewritten
+	tunnelNatEgressLeft tunnelNatEgressResult = iota
+	// it is dropped (see Egress)
+	tunnelNatEgressDropped
+	// it is dropped, a TCP segment, not a reset, of no connection the nat
+	// holds, such as a connection idle past its flow's life sends: its socket
+	// is owed the reset a provider that holds no such connection sends (ip.go
+	// tcpRstForOrphan), so that it fails at once rather than retransmitting
+	// into silence (PROXYDRAIN1.md section 3.5)
+	tunnelNatEgressNoConnection
+)
+
+// Egress, saying why a packet is dropped where its sender is owed an answer.
+// Rewrites in place.
+func (self *TunnelNat) egress(packet []byte) tunnelNatEgressResult {
 	if self == nil {
-		return true
+		return tunnelNatEgressLeft
 	}
 	if _, ok := self.heldFamily(packet); !ok {
-		return false
+		return tunnelNatEgressDropped
 	}
-	entry, timestampOffset, ok := self.ports.egress(packet, time.Now())
+	entry, timestampOffset, ok, noConnection := self.ports.egress(packet, time.Now())
 	if !ok || !tunnelNatRewriteSource(packet, entry) {
 		self.mappedDropCount.Add(1)
-		return false
+		if noConnection {
+			return tunnelNatEgressNoConnection
+		}
+		return tunnelNatEgressDropped
 	}
 	tunnelScrubEgress(packet, timestampOffset)
-	return true
+	return tunnelNatEgressLeft
 }
 
 // admitFragment reports whether the nat holds the source of a fragment the
@@ -438,7 +463,7 @@ func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) b
 			return false
 		}
 	}
-	entry, _, ok := self.ports.egress(reassembled, time.Now())
+	entry, _, ok, _ := self.ports.egress(reassembled, time.Now())
 	if !ok {
 		self.mappedDropCount.Add(1)
 		return false

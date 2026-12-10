@@ -1,5 +1,9 @@
 package connect
 
+import (
+	"github.com/urnetwork/connect/protocol"
+)
+
 // The tunnel nat (tunnel_nat.go) at the multi client, the boundary every
 // provider-bound packet of a device crosses. MultiClientSettings.TunnelNat is
 // the device's, shared by every multi client it builds.
@@ -50,8 +54,30 @@ func (self *RemoteUserNatMultiClient) tunnelNat() *TunnelNat {
 }
 
 // Egress for one packet the caller owns; false drops it (see TunnelNat.Egress).
-func (self *RemoteUserNatMultiClient) tunnelNatEgress(packet []byte) bool {
-	return self.tunnelNat().Egress(packet)
+// A TCP segment of a connection the nat no longer holds is answered with a
+// reset to its socket (tunnelNatResetNoConnection).
+func (self *RemoteUserNatMultiClient) tunnelNatEgress(source TransferPath, provideMode protocol.ProvideMode, packet []byte) bool {
+	switch self.tunnelNat().egress(packet) {
+	case tunnelNatEgressLeft:
+		return true
+	case tunnelNatEgressNoConnection:
+		self.tunnelNatResetNoConnection(source, provideMode, packet)
+	}
+	return false
+}
+
+// Delivers to the device the reset a provider sends for a segment of a
+// connection it does not hold (ip.go tcpRstForOrphan, PROXYDRAIN1.md section
+// 3.5): from the segment's remote to its socket, which fails at once rather
+// than retransmitting into silence, as a connection idle past its flow's life
+// would. The segment is the device's own, untouched by the nat, and stays the
+// caller's.
+func (self *RemoteUserNatMultiClient) tunnelNatResetNoConnection(source TransferPath, provideMode protocol.ProvideMode, packet []byte) {
+	ipPath, err := ParseIpPath(packet)
+	if err != nil {
+		return
+	}
+	deliverTcpPolicyReset(self.deliverReceivePacket, source, provideMode, ipPath, packet)
 }
 
 // Egress for a parsed group the caller owns. The member paths alias their
@@ -59,14 +85,21 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgress(packet []byte) bool {
 // fields of their own: each takes its rewritten packet's port, the flow's
 // (tunnel_nat_ports.go), so the multi client keys the flow as its provider
 // replies to it. The group's canonical path owns its addresses and is rewritten
-// in place. False refuses the whole group.
-func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(group *ipPacketGroup) bool {
+// in place. False refuses the whole group; a group of a connection the nat no
+// longer holds is answered with a reset to its socket, as tunnelNatEgress
+// answers one segment.
+func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(source TransferPath, provideMode protocol.ProvideMode, group *ipPacketGroup) bool {
 	tunnelNat := self.tunnelNat()
 	if tunnelNat == nil {
 		return true
 	}
 	for index, packet := range group.packets {
-		if !tunnelNat.Egress(packet) {
+		switch tunnelNat.egress(packet) {
+		case tunnelNatEgressLeft:
+		case tunnelNatEgressNoConnection:
+			self.tunnelNatResetNoConnection(source, provideMode, packet)
+			return false
+		default:
 			return false
 		}
 		tunnelNat.egressPathInPlace(&group.ipPaths[index])

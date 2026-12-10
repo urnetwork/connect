@@ -525,9 +525,9 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time, tcp bool) bool {
 // without ACK, on a tuple with no live flow or with a flow another ISN opened.
 // flags and seq are a TCP segment's. Returns the flow's entry and port and a
 // TCP flow's timestamp offset. False drops the packet: a TCP segment other
-// than an opening SYN with no flow, or a new flow with no room or no pair
-// free.
-func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags byte, seq uint32, now time.Time) (entry netip.Addr, port uint16, timestampOffset uint32, ok bool) {
+// than an opening SYN with no flow, which reports noConnection unless it is a
+// reset, or a new flow with no room or no pair free.
+func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags byte, seq uint32, now time.Time) (entry netip.Addr, port uint16, timestampOffset uint32, ok bool, noConnection bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -540,14 +540,14 @@ func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags by
 	}
 	if flow == nil {
 		if tcp && !opening {
-			return netip.Addr{}, 0, 0, false
+			return netip.Addr{}, 0, 0, false, flags&tcpFlagRst == 0
 		}
 		if !self.makeRoomWithLock(now, tcp) {
-			return netip.Addr{}, 0, 0, false
+			return netip.Addr{}, 0, 0, false, false
 		}
 		entryIndex, port, ok := self.allocateWithLock(key.protocol, key.remote.addr)
 		if !ok {
-			return netip.Addr{}, 0, 0, false
+			return netip.Addr{}, 0, 0, false, false
 		}
 		flow = &tunnelNatPortFlow{
 			key:   key,
@@ -562,7 +562,7 @@ func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags by
 		self.addWithLock(flow)
 	}
 	self.observeWithLock(flow, flags, true, now)
-	return flow.entryAddr(), flow.port, flow.timestampOffset, true
+	return flow.entryAddr(), flow.port, flow.timestampOffset, true, false
 }
 
 // The live flow of key, without touching it. Callers hold stateLock.
@@ -815,17 +815,18 @@ func tunnelNatPortSetQuoted(icmp []byte, quoteHeaders *tunnelNatPortHeaders, quo
 // with no ports, an ICMP message that is neither a ping nor an error, an error
 // about a flow the nat does not hold, whose quote would show the device's
 // port, or a fragment, which leaves by TunnelNat.egressFragments), it is
-// truncated, or no pair is free. Rewrites in place.
-func (self *tunnelNatPorts) egress(packet []byte, now time.Time) (entry netip.Addr, timestampOffset uint32, ok bool) {
+// truncated, or no pair is free. noConnection reports a TCP segment, not a
+// reset, of no connection the nat holds. Rewrites in place.
+func (self *tunnelNatPorts) egress(packet []byte, now time.Time) (entry netip.Addr, timestampOffset uint32, ok bool, noConnection bool) {
 	headers, ok := tunnelNatPortParse(packet, false)
 	if !ok || headers.laterFragment || isIpFragmentPacket(packet) {
-		return netip.Addr{}, 0, false
+		return netip.Addr{}, 0, false, false
 	}
 	transport := headers.transport(packet)
 	switch headers.protocol {
 	case ipProtocolNumberTcp, ipProtocolNumberUdp:
 		if !tunnelNatPortHeaderWhole(headers.protocol, transport) {
-			return netip.Addr{}, 0, false
+			return netip.Addr{}, 0, false, false
 		}
 		var flags byte
 		var seq uint32
@@ -838,36 +839,36 @@ func (self *tunnelNatPorts) egress(packet []byte, now time.Time) (entry netip.Ad
 			local:    tunnelNatPortEndpointOf(headers.source(packet), transport[0:2]),
 			remote:   tunnelNatPortEndpointOf(headers.destination(packet), transport[2:4]),
 		}
-		entry, port, timestampOffset, ok := self.egressFlow(key, headers.ipv4, flags, seq, now)
+		entry, port, timestampOffset, ok, noConnection := self.egressFlow(key, headers.ipv4, flags, seq, now)
 		if !ok {
-			return netip.Addr{}, 0, false
+			return netip.Addr{}, 0, false, noConnection
 		}
 		tunnelNatPortSet(headers.protocol, headers.ipv4, transport, 0, port)
-		return entry, timestampOffset, true
+		return entry, timestampOffset, true, false
 	case ipProtocolNumberIcmp4, ipProtocolNumberIcmp6:
 		if (headers.protocol == ipProtocolNumberIcmp4) != headers.ipv4 {
-			return netip.Addr{}, 0, false
+			return netip.Addr{}, 0, false, false
 		}
 		if request, _ := tunnelNatEchoTypes(headers.ipv4); 0 < len(transport) && transport[0] == request {
 			if !tunnelNatPortHeaderWhole(headers.protocol, transport) {
-				return netip.Addr{}, 0, false
+				return netip.Addr{}, 0, false, false
 			}
 			key := tunnelNatPortKey{
 				protocol: headers.protocol,
 				local:    tunnelNatPortEndpointOf(headers.source(packet), transport[4:6]),
 				remote:   tunnelNatPortEndpointOf(headers.destination(packet), nil),
 			}
-			entry, identifier, _, ok := self.egressFlow(key, headers.ipv4, 0, 0, now)
+			entry, identifier, _, ok, _ := self.egressFlow(key, headers.ipv4, 0, 0, now)
 			if !ok {
-				return netip.Addr{}, 0, false
+				return netip.Addr{}, 0, false, false
 			}
 			tunnelNatPortSet(headers.protocol, headers.ipv4, transport, 4, identifier)
-			return entry, 0, true
+			return entry, 0, true, false
 		}
 		entry, ok := self.egressQuote(&headers, packet, now)
-		return entry, 0, ok
+		return entry, 0, ok, false
 	}
-	return netip.Addr{}, 0, false
+	return netip.Addr{}, 0, false, false
 }
 
 // An ICMP or ICMPv6 error the device sends quotes a packet it received, from

@@ -16,6 +16,7 @@ import (
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
+	"github.com/urnetwork/connect/protocol"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	gvisoripv4 "gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -897,7 +898,7 @@ func TestTunnelNatEgressGroupGivesEveryPathItsFlowsPort(t *testing.T) {
 				t.Fatalf("%s: %d groups, want one", kind, len(groups))
 			}
 			group := groups[0]
-			if !multi.tunnelNatEgressGroup(group) {
+			if !multi.tunnelNatEgressGroup(TransferPath{}, protocol.ProvideMode_Network, group) {
 				t.Fatalf("%s (ipv6 %t): the group was refused", kind, ipv6)
 			}
 			entry := tunnelNatTestLeftAddr(t, group.packets[0])
