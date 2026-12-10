@@ -191,6 +191,11 @@ func altRequestFitsHeaders(request *http.Request) bool {
 }
 
 func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return self.roundTripWithAdmission(request, nil)
+}
+
+// A mutation can check its scope on the ready stream before emitting headers.
+func (self *altQuicBoundedTransport) roundTripWithAdmission(request *http.Request, admit func(context.Context) error) (*http.Response, error) {
 	var validation error
 	switch {
 	case request.URL == nil || request.ContentLength > altMaxUploadBytes:
@@ -265,15 +270,29 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 	} else {
 		headerRequest.Body = nil
 	}
-	if err := stream.SendRequestHeader(headerRequest); err != nil {
+	var admissionErr error
+	if admit != nil {
+		admissionErr = admit(ctx)
+	}
+	headerErr := admissionErr
+	if headerErr == nil {
+		headerErr = stream.SendRequestHeader(headerRequest)
+	}
+	if headerErr != nil {
 		stopRequest()
 		body.Close()
-		entry.conn.CloseWithError(0, "alt request header failed")
+		reason := "alt request header failed"
+		if admissionErr != nil {
+			// The request owns the only active slot. End its unsent stream and
+			// any remaining send roots before retiring the writer.
+			reason = "alt request admission refused"
+		}
+		entry.conn.CloseWithError(0, reason)
 		self.releaseConnection(entry)
 		flight.retireWriter(writer)
 		cancel()
 		<-self.slot
-		return nil, err
+		return nil, headerErr
 	}
 	uploadDone := make(chan struct{})
 	var uploadErr error // published by closing uploadDone

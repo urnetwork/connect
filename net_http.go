@@ -1655,21 +1655,33 @@ func preferredHttpAttemptContext(
 	ctx context.Context,
 	remainingAttemptCount int,
 ) (context.Context, context.CancelFunc) {
+	attemptCtx, attemptTimer, attemptCancel := httpAttemptContextWithDialBudget(ctx, remainingAttemptCount)
+	if attemptTimer != nil {
+		attemptCtx = httptrace.WithClientTrace(attemptCtx, &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					attemptTimer.Stop()
+				}
+			},
+		})
+	}
+	return attemptCtx, attemptCancel
+}
+
+// A route has a share of the remaining time to make progress. The caller can
+// stop the share timer when delivery becomes possible.
+func httpAttemptContextWithDialBudget(
+	ctx context.Context,
+	remainingAttemptCount int,
+) (context.Context, *time.Timer, context.CancelFunc) {
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	deadline, ok := ctx.Deadline()
 	if !ok || remainingAttemptCount <= 0 {
-		return context.WithCancel(ctx)
+		return attemptCtx, nil, attemptCancel
 	}
-	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	attemptTimeout := time.Until(deadline) / time.Duration(remainingAttemptCount+1)
 	attemptTimer := time.AfterFunc(max(time.Duration(0), attemptTimeout), attemptCancel)
-	attemptCtx = httptrace.WithClientTrace(attemptCtx, &httptrace.ClientTrace{
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				attemptTimer.Stop()
-			}
-		},
-	})
-	return attemptCtx, func() {
+	return attemptCtx, attemptTimer, func() {
 		attemptTimer.Stop()
 		attemptCancel()
 	}
