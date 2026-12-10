@@ -3512,7 +3512,8 @@ paths:
         The server accepts exactly the profile's settings: TLS 1.3,
         tls-crypt-v2, AES-256-GCM with keys from the TLS keying material
         exporter, ECDSA P-256 certificates, no compression, and the key
-        exchange X25519MLKEM768 or X25519. The tunnel ends on URnetwork's
+        exchange X25519MLKEM768 (hybrid post-quantum) first, or X25519 from
+        a client without it. The tunnel ends on URnetwork's
         proxy host, which translates it into the network's own protocol, so
         it has no sealed session.
 
