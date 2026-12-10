@@ -15125,6 +15125,45 @@ paths:
             Retry-After:
               $ref: "#/components/headers/GkmRetryAfter"
 
+  /gkm/repos/{repo_id}/forms/latest:
+    servers:
+      - url: https://gkm.bringyour.com
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: Read the latest GroupForm for a frozen source
+      description: |
+        Reads the newest stored `Signed` GroupForm directly from the repository's
+        cluster. During migration, the source's write fence keeps the form and
+        its generation ladder stable while the mover verifies them. Needs `r`,
+        `rw` or `admin` on this repository.
+      operationId: gkmRepoLatestMigrationForm
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The newest signed GroupForm.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "403":
+          description: Out of scope.
+        "404":
+          description: The repository or its GroupForm is missing.
+        "503":
+          description: The newest group has an unfinished re-form, or the source cannot answer now.
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/GkmRetryAfter"
+
   /gkm/repos/{repo_id}/migrate:
     servers:
       - url: https://gkm.bringyour.com
