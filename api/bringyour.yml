@@ -17120,8 +17120,9 @@ paths:
       summary: The sidecar a client is bound to
       description: |
         The identity that a client of any generation in the caller's network is
-        bound to, with that client's binding and its `tagged` flag when the
-        client's owner row is available. A client with no binding is 404.
+        bound to, with that client's binding. The client's own network also
+        receives its `tagged` flag when the owner row is available. A client
+        with no binding is 404.
       operationId: sidecarIdentityByClient
       security:
         - BearerAuth: []
@@ -42506,7 +42507,7 @@ components:
           description: "`active` or `revoked`, as the server holds it: never authority."
           type: string
         tagged:
-          description: The tag mark of the client in a by-client lookup, when its owner row is available.
+          description: The client's tag mark in a same-network lookup by client id, when its owner row is available.
           type: boolean
         binding:
           description: The current binding, a marshalled `SignedSidecarIdentityBinding`, base64.
