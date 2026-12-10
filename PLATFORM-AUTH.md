@@ -1,8 +1,11 @@
-# Post-quantum authentication of the platform's servers (G2)
+# Post-quantum authentication of the platform's servers (G2), key history (G6) and extender directory (G8)
 
 Date: 2026-12-09. Status: wave 1, log mode. The certificate format, the proof,
 the front's signer and the client's check are built; the client counts what it
 finds and refuses nothing.
+
+2026-12-10: the same roots now also certify the key-history signer (G6, §11)
+and the extender directory signer (G8, §12), in log mode the same way.
 
 ## 1. The gap
 
@@ -34,6 +37,8 @@ and the servers never send one unasked.
 | Root | ML-DSA-87 | vault, online, read only by the issuer (section 7) | until rotated |
 | Spare root | ML-DSA-87 | vault, locked with a passphrase only the owner holds (like the release spares) | until used |
 | Server key | ML-DSA-87 | one per front host, made by the issuer every day | 72 hours |
+| Key-history signer | ML-DSA-87 | one, made by the issuer every day beside the server keys (§11) | 72 hours |
+| Extender directory signer | ML-DSA-87 | one, made by the issuer every day beside the server keys (§12) | 72 hours |
 
 The apps pin the root and the spare (`DefaultPlatformAuthRoots`). Moving to the
 spare needs no app release: the issuer signs with it, and every app already
@@ -67,9 +72,11 @@ kind and the public key. A certificate hash is SHA-256 over
 `urnetwork-platform-certificate-hash-v1`, a zero byte and the whole
 certificate. A certificate is 7,332 bytes with the names `api` and `connect`.
 
-A server certificate names the services `api` and `connect`, and lives at most
-7 days by rule: a client refuses one that claims longer, so a certificate
-issued by mistake cannot outlive the week.
+A server certificate names the services `api` and `connect`. A signer's
+certificate names its purpose (`key-history`, `extender-directory`). Every
+certificate, whatever its purpose, lives at most 7 days by rule: a client
+refuses one that claims longer, so a certificate issued by mistake cannot
+outlive the week.
 
 ## 4. The proof
 
@@ -168,7 +175,9 @@ no remote switch and no setting that turns it off.
 One issuing job holds the root (owner decision D4). Every day, in a 30-minute
 window from 00:20 UTC, it makes a fresh ML-DSA-87 key for each front host,
 certifies it for 72 hours (backdated an hour, for clocks a little behind),
-and stores it for the fronts. A front loads its host's newest key in date, so
+and stores it for the fronts. The same run makes the day's key-history signer
+and extender directory signer the same way (§11, §12), each recorded under its
+purpose's name in place of a host. A front loads its host's newest key in date, so
 the daily keys overlap by two days and a missed day is not an outage.
 
 **Where it runs: its own unit, not the taskworker.** The job is one run of
@@ -260,3 +269,152 @@ connect, deterministic, each failing before the change:
 server: the front's proof verifies against the client's exporter on h1, h2
 and h3; the issuer issues only for inventory hosts, and a wrapped key opens
 only for its own host and certificate; the watch counts an unscheduled issue.
+
+## 11. The key history (G6)
+
+**The gap.** A PQ-on client checks each peer's identity key against the
+peer's signed key registration history (`/key/<client_id>/history`,
+transfer_key_history.go): generations hash-chained by SHA-256, each signed by
+the operator's on-chain root signer with secp256k1. A broken secp256k1 would
+let someone else sign a history.
+
+**The signature.** The platform's key-history signer, certified by the pinned
+roots for purpose 2, attests the history's head. Since every generation names
+the SHA-256 of the one before it, one attestation of the head covers the whole
+chain. The attestation is made for each answer that asks for it, so nothing is
+stored and no generation changes: a PQ-off client, a validator and the
+evidence store see the same bytes as before.
+
+| Field | Bytes |
+|---|---|
+| tag | `urnetwork-key-history-attestation-v1`, then a zero byte |
+| certificate hash | 32: the signer's certificate |
+| domain digest | 32: the history's deployment domain |
+| client id | 16 |
+| generation | 8, big-endian: the head's |
+| head hash | 32: SHA-256 over the head's canonical bytes, the content hash the chain links on |
+
+The signature is ML-DSA-87 by the signer, with the tag as its context.
+
+**On the wire.** A PQ-on client adds `post_quantum=v1` to the history read,
+and `have=` with the hash prefixes of the signer certificates it holds. The
+answer gains `post_quantum`: the certificate (left out when the client holds
+it), its hash and the signature. A client that does not ask gets the answer
+as before.
+
+**The check.** A Required session (PQ on) checks the attestation once per
+resolution, after the classical chain verified and named the contract's key,
+against the pinned roots: the certificate's issuer, signature, purpose and
+dates, then the signature over its own reading of the head. Outcomes are
+`history_` and then `verified`, `unavailable` (no attestation: an older
+platform, no signer key in date, a busy signer), `malformed`,
+`unknown_certificate`, `unpinned_root`, `certificate_signature`, `expired`,
+`not_yet_valid`, `purpose` or `signature`. A history with no generations (the
+unsigned tier) has nothing to attest and counts nothing.
+
+**Log mode.** The outcome is counted with the connections' (§6) and reported
+on a later proof request; the front counts it in
+`urnetwork_connect_platform_auth_client_outcomes_total`. The session goes on
+as before whatever the outcome.
+
+**Refusal.** Built in and on by default, held by a release:
+`PlatformKeyHistoryRefuseFromRelease`, compiled in, empty now. From the
+release the owner sets it to, a PQ-on session treats any outcome but
+`verified` as a failed history and rejects the peer, as it does a history
+that does not verify. PQ-off clients never check. No remote switch.
+
+**Cost.** The api signs once per answer that asks: about 100 history reads a
+second fleet-wide today, one ML-DSA-87 signature each (about a millisecond of
+a core), under the same bound as the fronts (a quarter of the cores, 100 ms
+wait, else no attestation). An answer grows by 4,627 bytes of signature (6.2
+KB in base64), and by the 7.3 KB certificate (9.8 KB in base64) the first time
+a client meets a signer certificate (each day's).
+
+## 12. The extender directory (G8)
+
+**The gap.** Directory records and revocations are signed by an Ed25519 root
+the apps carry (extender_record.go). Who can sign records decides which
+extenders a client dials. Content is not at stake (the inner TLS to the
+platform is checked by §6), but availability and camouflage are.
+
+**The signature.** Each record and revocation the operator signs also carries
+a proof by the extender directory signer, certified by the pinned roots for
+purpose 3, over the same body bytes the root signs:
+
+| Field | Bytes |
+|---|---|
+| tag | `urnetwork-extender-directory-proof-v1`, then a zero byte |
+| certificate hash | 32: the signer's certificate |
+| kind | 1: 1 record, 2 revocation |
+| body | the serialized body, as the root signs it |
+
+The signature is ML-DSA-87 by the signer, with the tag as its context. The
+proof travels in `ExtenderRecord.PostQuantumProof` and
+`ExtenderRevocation.PostQuantumProof` (version byte, certificate hash, then
+the signature with a 2-byte length: 4,662 bytes). A reader that predates the
+field skips it, and the root signature still covers the body alone.
+
+**Which channels carry it.** The records the operator hands out over the api
+(activation, release) and gossips carry it, so the mesh holds it. An extender's
+feed sends it only to a client that asks (`ExtenderFeedRequest.PostQuantum`,
+set by a PQ-on client), so a PQ-off client's feed is as before. The dns TXT
+sets and the seed bundles carry none: their size is bounded and shared by every
+client, and a proof would crowd out most of their records.
+
+**The certificates.** A PQ-on client's hello adds `post_quantum=v1` and
+`have=`; the answer gains `extender_directory_certificates`, the signer's
+certificates in date (a record lives a day and each day's key is certified for
+72 hours) less those the client holds. The client verifies each under its
+pinned roots once and holds it by hash.
+
+**The check.** A PQ-on client's directory checks the proof of each record or
+revocation it is about to apply, newer than what it holds: the certificate the
+proof names must be held and verified, in date, and the signature must verify
+over the body. Outcomes are `directory_` and then the same list as §11.
+Records that arrive by dns or a seed bundle count `unavailable`; a record that
+arrives before the first hello brought the certificates counts
+`unknown_certificate`.
+
+**Log mode, refusal.** As §11, with its own gate,
+`PlatformExtenderDirectoryRefuseFromRelease`. From that release a PQ-on
+client refuses a record or revocation whose proof does not verify. Before the
+owner sets it, the dns sets and the seed bundles either carry proofs or PQ-on
+clients go without them; the `directory_unavailable` count shows how much that
+is.
+
+**Cost.** The operator signs once per record or revocation it issues (about
+30,000 records a day gossiped, about a minute of a core a day). Each record
+grows by 4.7 KB wherever it carries the proof: up to about 140 MB a day for a
+mesh member that hears every record, and about 4.7 KB per record a PQ-on
+client takes from a feed. PQ-off feed clients, the dns sets and the seeds pay
+nothing.
+
+## 13. Keys of §11 and §12: where they live and how they are issued
+
+Owner decision D5: the pinned roots certify one key-history signer and one
+directory signer, online, and the apps pin only the roots. Each is issued like
+a front's server key: the daily issuer run makes a fresh one, certifies it for
+72 hours, and records it in `platform_auth_server_key` under the purpose's name
+(`key-history`, `extender-directory`), its seed sealed under the vault's
+wrapping secret (`platform_auth.yml`) for that name. So the vault holds what
+makes them (the root) and what opens them (the wrapping secret), and a copy of
+the database alone yields no key. A leaked signer key is good for at most 72
+hours, with no step for anyone.
+
+The api (key history, directory) and the taskworker (directory) read the
+newest key of each purpose every 10 minutes, as a front reads its own. A
+missed issue alerts as a front's does (the same run issues all), and an issue
+outside the schedule pages as any does.
+
+Owner steps: none beyond G2's. The root ceremony, the wrapping secret, the
+issuer's timer and pinning the root and spare (platform_auth_roots.go) make
+§11 and §12 work too; until the roots are pinned, PQ-on clients count every
+signer `unpinned_root`.
+
+Tests (connect, server), each failing before the change: a valid attestation
+and a valid proof pass; a missing, bad, expired or unknown one is counted in
+log mode and the answer used as before; a signer no pinned root certified is
+counted `unpinned_root`; with a gate set a PQ-on client refuses; a PQ-off
+client checks, asks and counts nothing; a feed sends proofs only to a client
+that asks; the server's attestation and proofs verify at the client; golden
+vectors pin both statements.

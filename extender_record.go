@@ -375,3 +375,47 @@ func ExtenderNetworkHostAllowed(networkHost string, allowedNetworkHosts ...strin
 	}
 	return false
 }
+
+// A record as a channel that does not carry the operator's post-quantum proof
+// sends it (G8): the dns sets and the seed bundles, whose size is bounded and
+// shared by every client, and a feed to a client that did not ask. The root
+// signature covers only the body, so the copy verifies as the record does. A
+// record without a proof is returned as it is.
+func ExtenderRecordWithoutPostQuantumProof(record *protocol.ExtenderRecord) *protocol.ExtenderRecord {
+	if record == nil || len(record.PostQuantumProof) == 0 {
+		return record
+	}
+	return &protocol.ExtenderRecord{
+		Body:          record.Body,
+		RootSignature: record.RootSignature,
+		RootKeyId:     record.RootKeyId,
+	}
+}
+
+// As ExtenderRecordWithoutPostQuantumProof, for a revocation.
+func ExtenderRevocationWithoutPostQuantumProof(revocation *protocol.ExtenderRevocation) *protocol.ExtenderRevocation {
+	if revocation == nil || len(revocation.PostQuantumProof) == 0 {
+		return revocation
+	}
+	return &protocol.ExtenderRevocation{
+		Body:          revocation.Body,
+		RootSignature: revocation.RootSignature,
+		RootKeyId:     revocation.RootKeyId,
+	}
+}
+
+// As ExtenderRecordWithoutPostQuantumProof, for a gossip message of either.
+func ExtenderGossipMessageWithoutPostQuantumProof(message *protocol.ExtenderGossipMessage) *protocol.ExtenderGossipMessage {
+	switch {
+	case message.GetRecord() != nil && 0 < len(message.GetRecord().PostQuantumProof):
+		return &protocol.ExtenderGossipMessage{
+			Message: &protocol.ExtenderGossipMessage_Record{Record: ExtenderRecordWithoutPostQuantumProof(message.GetRecord())},
+		}
+	case message.GetRevocation() != nil && 0 < len(message.GetRevocation().PostQuantumProof):
+		return &protocol.ExtenderGossipMessage{
+			Message: &protocol.ExtenderGossipMessage_Revocation{Revocation: ExtenderRevocationWithoutPostQuantumProof(message.GetRevocation())},
+		}
+	default:
+		return message
+	}
+}
