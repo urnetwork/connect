@@ -21124,6 +21124,8 @@ paths:
         group's first generation, then swaps the repo's record, an arrival's
         migration id cleared. An `active` repo answers 200, so a retry is
         harmless; a repo past `active` answers that state's refusal.
+        Cross-log arrivals use `POST /evs/v1/repos/{repo_id}/activate/migration`
+        with the mover's expected inventory digest.
       operationId: evsRepoActivate
       security:
         - ServiceTokenAuth: []
@@ -21166,7 +21168,7 @@ paths:
         description: The migration's 16-byte identifier in hex.
         schema:
           type: string
-          pattern: '^[0-9a-fA-F]{32}$'
+          pattern: '^[0-9a-f]{32}$'
       - name: expect
         in: query
         required: true
@@ -21183,7 +21185,7 @@ paths:
         boundary and verifies the carried group. Seals incoming history and
         checks the exact inventory again before recording the receipt and
         publishing the active repo together. An already active repo answers
-        200 when its receipt matches.
+        200 when its receipt matches and the original proof objects still verify.
       operationId: evsMergeActivate
       security:
         - ServiceTokenAuth: []
@@ -21192,8 +21194,12 @@ paths:
           description: The named arrival is active with the expected receipt. No body.
         "400":
           description: An invalid migration identifier or digest.
+        "401":
+          description: The service token did not authenticate.
         "403":
           description: Out of scope.
+        "404":
+          description: No repository stands at the requested placement.
         "409":
           description: The arrival, ref inventory, signed boundary or carried group does not match.
           content:
@@ -21209,8 +21215,9 @@ paths:
       tags: [Other]
       summary: Check the active destination before freeing a migrated source
       description: |
-        Needs `admin`. Reads the repository's current lifecycle record directly
-        from the holder and checks the exact committed activation receipt.
+        Needs `admin`. Reads the current lifecycle record and checks the
+        committed receipt against the retained boundaries, ref history,
+        original GroupForm and carried ladder.
       operationId: evsMergeActivationReceipt
       security:
         - ServiceTokenAuth: []
@@ -21219,8 +21226,12 @@ paths:
           description: The named arrival is active with the expected receipt. No body.
         "400":
           description: An invalid migration identifier or digest.
+        "401":
+          description: The service token did not authenticate.
         "403":
           description: Out of scope.
+        "404":
+          description: No repository stands at the requested placement.
         "409":
           description: The active repository does not hold this activation receipt.
           content:
