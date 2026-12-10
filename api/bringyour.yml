@@ -2269,6 +2269,29 @@ paths:
       summary: Remove Network Client
       description: |
         Remove a client from the network.
+
+        On Community, where the network's authorization log is held by its
+        local store, a sidecar removes a device by `signed` in place of
+        `client_id`: its own `Signed` `SidecarRevoke` or `MemberRevoke`, or
+        an `AuthorityProposal` carrying one, as its bytes were signed. The
+        caller is the signer's own client: untagged, not ephemeral, bound to
+        the signing sidecar, whose identity key the statement must verify
+        under. The subject is a sidecar or a member of the caller's network,
+        and must be the caller's own member's unless the caller's member is
+        an Owner, Admin or IT admin. The subject's clients are removed at
+        once and its identity revoked; a `MemberRevoke` revokes each of the
+        member's devices and leaves the membership. An unpairing is refused,
+        the sidecar's own `unpair` being its route. The server keeps the
+        admin event alone, never the statement, and a retry of the same
+        bytes removes nothing twice.
+
+        A signed removal's refusal answers 200 with `error.code`:
+        `bad_request` (`client_id` beside `signed`), `not_local` (the
+        network's log is not held by its local store), `caller_refused`,
+        `signed_invalid`, `unpaired`, `no_subject` or `forbidden`; the
+        caller does not send it again. 503 while the network's log cannot
+        be read, which the caller retries, as it does any 5xx, 408, 429 or
+        lost answer.
       operationId: removeNetworkClient
       security:
         - BearerAuth: []
@@ -2285,6 +2308,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RemoveNetworkClientResult"
+        "503":
+          description: The network's log cannot be read, for a signed removal; the caller retries.
 
   /network/remove-clients:
     post:
@@ -16862,7 +16887,9 @@ paths:
         tagged key's client has no owner and the creator sponsors it.
 
         Before the network's first authorization base, a tagged or ephemeral
-        key's enrollment is refused with 403 `no_genesis`. An ephemeral key's
+        key's enrollment is refused with 403 `no_genesis`; on Community,
+        where the network's log is held by its local store, the server holds
+        no log to wait on, and none is. An ephemeral key's
         client is removed 35 minutes after its last poll and its last
         disconnect, or at once by `POST /sidecar/close` with the `close`
         capability this answer returns once.
@@ -16874,16 +16901,20 @@ paths:
         checks against the key (its network, its pre-approval and its
         ephemeral flag) and appends to the log, verified at the log's tip,
         before the client is made; then `approval_state` is `approved`. A
-        retry carrying the same admission finds it in the log again.
+        retry carrying the same admission finds it in the log again. On
+        Community the server holds no log to append it to, and an
+        enrollment carrying `admission` is refused with 409 `local_store`
+        before the key's use is spent; the device enrolls without it and
+        its admission goes to the local store.
 
         A refusal answers `{"error", "code"}`: 400 `bad_request` (the
         admission malformed or not fitting the key too), 401
         `auth_key_invalid` (unknown, expired or spent, said alike), 403
         `not_preview`, `no_genesis`, `admission_refused` (the log refuses
-        the admission at its tip) or `refused`, and 429 `rate_limited` with
-        Retry-After or `refused` at the network's client limit or the log's
-        append limit. A network at its `sidecar_clients` limit, or an
-        admission past its `config_admissions` limit, answers a
+        the admission at its tip) or `refused`, 409 `local_store`, and 429
+        `rate_limited` with Retry-After or `refused` at the network's client
+        limit or the log's append limit. A network at its `sidecar_clients`
+        limit, or an admission past its `config_admissions` limit, answers a
         `QuotaRefusal`, 402 when a higher tier lifts it. 503 while
         enrollment or the network's log is unavailable.
       operationId: networkEnroll
@@ -16913,6 +16944,8 @@ paths:
                 $ref: "#/components/schemas/QuotaRefusal"
         "403":
           description: not_preview, no_genesis, admission_refused or refused.
+        "409":
+          description: local_store -- an admission for a network whose log is held by its local store (Community).
         "429":
           description: rate_limited, with Retry-After, or the network's client, `sidecar_clients` or `config_admissions` limit, or the log's append limit.
         "503":
@@ -17087,8 +17120,9 @@ paths:
       summary: The sidecar a client is bound to
       description: |
         The identity that a client of any generation in the caller's network is
-        bound to, with that client's binding. Never a user id. A client with no
-        binding is 404.
+        bound to, with that client's binding. The client's own network also
+        receives its `tagged` flag when the owner row is available. A client
+        with no binding is 404.
       operationId: sidecarIdentityByClient
       security:
         - BearerAuth: []
@@ -17636,8 +17670,11 @@ paths:
         verbatim in base64. api carries the log and decides nothing: the
         gate checks every entry's chain from its own pin. The route accepts
         only these services' bearers. EVS and GKM read the store directly.
-        A network with no log answers an empty page. 503 while the log cannot
-        be read.
+        A network with no log answers an empty page. A network whose log is
+        held by its local store, Community's, a downgrade's grace included,
+        answers 409 `local_store`, never cached: the gate treats it as a
+        network with no config repo. 503 while the log, or whether it is
+        local, cannot be read.
       operationId: internalGateProjection
       security:
         - InternalGateAuth: []
@@ -17670,6 +17707,12 @@ paths:
             Refused before anything was read: api holds no verify file, the
             bearer is none it holds, or the route does not take the bearer's
             service. The body is the plain text "Forbidden.".
+        "409":
+          description: The network's log is held by its local store (`local_store`), with Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
         "503":
           description: The log cannot be read.
 
@@ -17681,7 +17724,9 @@ paths:
       description: |
         The `ProjectionRows` bytes a base of the network names by their
         SHA-256, verbatim, which the gate holds to that hash. The same
-        bearers as the projection route. 503 while the rows cannot be read.
+        bearers as the projection route, and the same 409 `local_store` for
+        a network whose log is held by its local store. 503 while the rows
+        cannot be read.
       operationId: internalGateRows
       security:
         - InternalGateAuth: []
@@ -17716,6 +17761,12 @@ paths:
             service. The body is the plain text "Forbidden.".
         "404":
           description: The store holds no rows of the network by that hash.
+        "409":
+          description: The network's log is held by its local store (`local_store`), with Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
         "503":
           description: The rows cannot be read.
 
@@ -18121,6 +18172,61 @@ paths:
           description: The device was summoned within the hour.
         "503":
           description: Wakes are not enabled, or the network's state is not available; see Retry-After.
+
+  /sidecar/hint:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Hint sleeping subscribers of a store the caller holds
+      description: |
+        A sidecar that holds one of its network's local stores asks for the
+        subscribers it cannot reach itself, a phone whose app sleeps among
+        them, to be told that a repo changed. For each item the server
+        writes the hint to that sidecar's current client as the hosted
+        storage service would, which wakes the app if it holds a wake
+        token. A hint names a repo and the store's push sequence for it
+        and carries no hint bytes: no ref, chain or push id reaches the
+        server, and an item with any other field is refused.
+
+        `hints` holds 1 to 64 items. `topic` is `evs:` and the repo id in
+        its 36-character form, `version` a decimal above 0 with no sign
+        and no leading zero, within 64 bits, and `kind` is
+        `EVS_HEAD_CHANGED`. A body in any other form is refused with 400
+        and nothing is written.
+
+        The caller must be a sidecar's client. Each `sidecar_id` must be a
+        sidecar of the caller's network; an item naming any other answers
+        403 in its own result, which says nothing of that sidecar, while
+        the rest of the call goes on. A network's callers may ask for 600
+        items a minute, every item of a call counting; past that the whole
+        call answers 429 with `retry_after_ms`, and nothing is counted or
+        written. 503 with Retry-After while wakes are not enabled.
+      operationId: sidecarHint
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SidecarHintArgs"
+      responses:
+        "200":
+          description: OK. One result an item, in the order asked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SidecarHintResult"
+        "400":
+          description: No item, more than 64, or an item in a form the route does not take.
+        "401":
+          description: The caller is not a client, or its client is removed.
+        "403":
+          description: The caller is no sidecar's client.
+        "429":
+          description: Past the network's 600 items a minute. The body gives `retry_after_ms`, and Retry-After the same in whole seconds.
+        "503":
+          description: Wakes are not enabled, or the network's clients or the limit are not available; see Retry-After.
 
   /sidecar/close:
     post:
@@ -20386,20 +20492,23 @@ paths:
       tags: [Network]
       summary: Hand a local store's authorization log to the hosted store
       description: |
-        An upgrade's first migration, or a renewal's hand-back inside a
+        An upgrade's first migration, or a hand-back after payment in a
         downgrade's grace, uploads the log a Community network's local store
         holds. With no entry 0 at the server the body carries the Signed
         Genesis, the entries from the retention point, the rows of their bases
         and every config push from version 1: the run is checked as a new
         device and as a site-loss upload, by descent from C_0, and its Genesis
         must name the uploading device, an untagged sidecar of the network's
-        owner. With entry 0 only a renewal inside a grace is taken: the
-        entries past the server's tip, verified on its own log at its pin; an
-        empty continuation reopens the log at its tip. The caller is an
+        owner. A payment within a grace records the hosted log's frozen
+        pin and restores paid access. The server can resume appending
+        after it accepts the holder's continuation from that pin, or an
+        Owner device's empty continuation carrying the exact verified
+        `pin`. The caller is an
         untagged, lasting top-level client whose sidecar the run admits
         standing at its tip, neither read_only nor paired. The entries are
-        written at their own positions, a retry giving one adoption, and the
-        gates reload. A second adoption is refused 409 `config_adopted`. A
+        written at their own positions, and the gates reload. Retry a
+        hand-back with the same body to obtain its adopted pin. A different
+        adoption after the claim is refused 409 `config_adopted`. A
         Community network answers 409 `local_store`.
       operationId: networkConfigAdopt
       security:
@@ -20426,7 +20535,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkConfigRefusal"
         "409":
-          description: A second adoption outside a grace (`config_adopted`), or a Community network (`local_store`).
+          description: An adoption without an eligible hand-back or a second hand-back (`config_adopted`), or a Community network (`local_store`).
           content:
             application/json:
               schema:
@@ -27383,11 +27492,16 @@ components:
 
     RemoveNetworkClientArgs:
       type: object
-      required:
-        - client_id
+      description: One of `client_id` and `signed`.
       properties:
         client_id:
           description: udid
+          type: string
+        signed:
+          description: |
+            On Community, the signer's `Signed` `SidecarRevoke`,
+            `MemberRevoke` or `AuthorityProposal` carrying one, base64, as
+            its bytes were signed, in place of `client_id`.
           type: string
 
     RemoveNetworkClientResult:
@@ -27400,6 +27514,12 @@ components:
             - message
           properties:
             message:
+              type: string
+            code:
+              description: |
+                A signed removal's refusal: bad_request, not_local,
+                caller_refused, signed_invalid, unpaired, no_subject or
+                forbidden. None for `client_id`'s.
               type: string
 
     NetworkClientsResult:
@@ -40968,6 +41088,59 @@ components:
       type: object
       properties: {}
 
+    SidecarHintArgs:
+      type: object
+      required:
+        - hints
+      properties:
+        hints:
+          description: 1 to 64 items.
+          type: array
+          items:
+            $ref: "#/components/schemas/SidecarHintItem"
+
+    SidecarHintItem:
+      type: object
+      required:
+        - sidecar_id
+        - topic
+        - version
+        - kind
+      properties:
+        sidecar_id:
+          description: udid. The sidecar to hint, one of the caller's network.
+          type: string
+        topic:
+          description: "`evs:` and the repo id in its 36-character form."
+          type: string
+        version:
+          description: The store's push sequence for the repo, a decimal above 0 with no sign and no leading zero, within 64 bits.
+          type: string
+        kind:
+          description: "`EVS_HEAD_CHANGED`."
+          type: string
+
+    SidecarHintResult:
+      type: object
+      required:
+        - results
+      properties:
+        results:
+          description: One result an item, in the order asked.
+          type: array
+          items:
+            $ref: "#/components/schemas/SidecarHintItemResult"
+
+    SidecarHintItemResult:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          description: 200 when the hint was written; 403 when `sidecar_id` is no sidecar of the caller's network; 503 when the hint was not written.
+          type: integer
+          format: int32
+
     SidecarSyncCoreResult:
       type: object
       required:
@@ -42441,6 +42614,9 @@ components:
         status:
           description: "`active` or `revoked`, as the server holds it: never authority."
           type: string
+        tagged:
+          description: The client's tag mark in a same-network lookup by client id, when its owner row is available.
+          type: boolean
         binding:
           description: The current binding, a marshalled `SignedSidecarIdentityBinding`, base64.
           type: string
@@ -43029,6 +43205,9 @@ components:
         - entries
         - rows
       properties:
+        pin:
+          description: The Owner device's verified hosted pin, required for an empty renewal hand-back.
+          $ref: "#/components/schemas/NetworkConfigPinResult"
         genesis:
           description: The network's marshalled `Signed` `Genesis`, verbatim, for an upgrade's first migration, base64.
           type: string
