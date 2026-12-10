@@ -191,13 +191,36 @@ type TunnelNat struct {
 	mappedDropCount atomic.Uint64
 }
 
+// TunnelNatMaxFlowCount is the most flows a TunnelNat holds, by default and at
+// most (tunnel_nat_ports.go): 4.25 MiB at 272 bytes a flow.
+const TunnelNatMaxFlowCount = tunnelNatPortMaxFlowCount
+
+// NewTunnelNat returns a TunnelNat that holds up to TunnelNatMaxFlowCount
+// flows.
 func NewTunnelNat() *TunnelNat {
+	return NewTunnelNatWithMaxFlowCount(TunnelNatMaxFlowCount)
+}
+
+// NewTunnelNatWithMaxFlowCount returns a TunnelNat that holds up to
+// maxFlowCount flows, for a host that bounds a device's memory below the
+// default: a full table evicts as one at the default does, a sixteenth of its
+// cap, the cheapest first. A count that is not positive, or is above
+// TunnelNatMaxFlowCount, takes TunnelNatMaxFlowCount.
+func NewTunnelNatWithMaxFlowCount(maxFlowCount int) *TunnelNat {
 	self := &TunnelNat{
 		localMappings: map[netip.Addr]int{},
-		ports:         newTunnelNatPorts(),
+		ports:         newTunnelNatPorts(maxFlowCount),
 	}
 	self.held.Store(&tunnelNatHeld{})
 	return self
+}
+
+// MaxFlowCount returns the most flows the nat holds.
+func (self *TunnelNat) MaxFlowCount() int {
+	if self == nil {
+		return 0
+	}
+	return self.ports.maxFlowCount
 }
 
 // Map holds each local address until unmap, so that what it sends leaves from

@@ -50,7 +50,8 @@ package connect
 // tunnelNatPortDrawCount draws a scan from a random pair takes the first free
 // one, and a flow that finds none is dropped. A device holds at most
 // tunnelNatPortMaxFlowCount flows, an eighth of the pairs toward any one
-// remote, so a draw collides with at most that chance.
+// remote, so a draw collides with at most that chance; a host may set a lower
+// cap for a device with little memory (NewTunnelNatWithMaxFlowCount).
 //
 // A reply is restored by its address, its port and its remote, and a packet to
 // a listed address that no live flow holds is dropped, as is an echo request
@@ -62,8 +63,8 @@ package connect
 // flow, and is dropped. The paths the multi client hands out follow the
 // mapping as well (TunnelNat.EgressPath, ReturnPath).
 //
-// A full table first drops its expired flows, then evicts a sixteenth of the
-// cap by count, the cheapest to lose first: closed TCP connections, then the
+// A full table, at its cap, first drops its expired flows, then evicts a
+// sixteenth of the cap by count, the cheapest to lose first: closed TCP connections, then the
 // least recently active of the UDP flows, pings, unanswered SYNs and TCP
 // connections idle past the provider's reaper. A live TCP connection is never
 // evicted; a table full of them refuses the new flow.
@@ -72,7 +73,8 @@ package connect
 // rewrite with an incremental checksum repair, with no allocation once its
 // flow is open. Per flow, 272 bytes of heap measured at the cap, whatever its
 // protocol: the flow (80 bytes) and an entry in each of the two maps. A full
-// table holds 4.25 MiB.
+// table holds 4.25 MiB at the default cap of 16,384 flows, and about 1.06 MiB
+// at the 4,096 the sdk sets for its low-memory devices.
 
 import (
 	cryptorand "crypto/rand"
@@ -108,9 +110,9 @@ const (
 	tunnelNatPortDnsAnsweredTimeout = 30 * time.Second
 	// how often a new flow drops the expired ones, at most
 	tunnelNatPortSweepInterval = 30 * time.Second
-	// Bounds a device's flows. A full table drops its expired flows first, and
-	// then the least recently active sixteenth. An evicted flow that is still
-	// open gets a new port on its next packet.
+	// Bounds a device's flows by default, and at most. A full table drops its
+	// expired flows first, and then the cheapest sixteenth. An evicted flow
+	// that is still open gets a new address and port on its next packet.
 	tunnelNatPortMaxFlowCount = 16 * 1024
 )
 
@@ -305,16 +307,24 @@ type tunnelNatPorts struct {
 	stateLock sync.Mutex
 	flows     map[tunnelNatPortKey]*tunnelNatPortFlow
 	returns   map[tunnelNatPortReturnKey]*tunnelNatPortFlow
-	sweepTime time.Time
+	// the most flows the table holds, at most tunnelNatPortMaxFlowCount
+	maxFlowCount int
+	sweepTime    time.Time
 	// the source of every draw: crypto/rand, which a test may replace
 	random io.Reader
 }
 
-func newTunnelNatPorts() *tunnelNatPorts {
+// A table that holds at most maxFlowCount flows: a positive count no larger
+// than tunnelNatPortMaxFlowCount, which any other count takes.
+func newTunnelNatPorts(maxFlowCount int) *tunnelNatPorts {
+	if maxFlowCount <= 0 || tunnelNatPortMaxFlowCount < maxFlowCount {
+		maxFlowCount = tunnelNatPortMaxFlowCount
+	}
 	return &tunnelNatPorts{
-		flows:   map[tunnelNatPortKey]*tunnelNatPortFlow{},
-		returns: map[tunnelNatPortReturnKey]*tunnelNatPortFlow{},
-		random:  cryptorand.Reader,
+		flows:        map[tunnelNatPortKey]*tunnelNatPortFlow{},
+		returns:      map[tunnelNatPortReturnKey]*tunnelNatPortFlow{},
+		maxFlowCount: maxFlowCount,
+		random:       cryptorand.Reader,
 	}
 }
 
@@ -387,7 +397,7 @@ func (self *tunnelNatPorts) removeWithLock(flow *tunnelNatPortFlow) {
 // sixteenth of the cap by count (see the file comment). False when the table
 // is full of live TCP connections.
 func (self *tunnelNatPorts) makeRoomWithLock(now time.Time) bool {
-	if tunnelNatPortSweepInterval <= now.Sub(self.sweepTime) || tunnelNatPortMaxFlowCount <= len(self.flows) {
+	if tunnelNatPortSweepInterval <= now.Sub(self.sweepTime) || self.maxFlowCount <= len(self.flows) {
 		self.sweepTime = now
 		for _, flow := range self.flows {
 			if flow.expired(now) {
@@ -395,7 +405,7 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time) bool {
 			}
 		}
 	}
-	if len(self.flows) < tunnelNatPortMaxFlowCount {
+	if len(self.flows) < self.maxFlowCount {
 		return true
 	}
 	type candidate struct {
@@ -414,10 +424,10 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time) bool {
 		}
 		return a.flow.activeTime.Compare(b.flow.activeTime)
 	})
-	for _, candidate := range candidates[:min(len(candidates), tunnelNatPortMaxFlowCount/16)] {
+	for _, candidate := range candidates[:min(len(candidates), max(1, self.maxFlowCount/16))] {
 		self.removeWithLock(candidate.flow)
 	}
-	return len(self.flows) < tunnelNatPortMaxFlowCount
+	return len(self.flows) < self.maxFlowCount
 }
 
 // The flow that one segment, datagram or ping the device sends belongs to,
