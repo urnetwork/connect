@@ -170,18 +170,36 @@ The provider TCP sequence's pure-acknowledgement worker is also per flow. It may
 
 A client can send one API request more than once. The HTTP strategy resends a written request on another route when its socket goes silent, and callers retry after errors and timeouts. So every API operation must be safe to repeat. Make it safe on the server, with a client idempotency key where the request has no natural key, and never rely on a client not resending (owner decision, 2026-12-10).
 
+There are two layers, and they do different jobs:
+- **The model keeps integrity.** Transactions and constraints keep every invariant, however many identical requests arrive.
+- **The key makes a retry's answer repeatable.** A retry of one operation gets that operation's answer instead of running it again.
+
+The hard question is when an operation has failed. After that point, a user who tries again starts a new operation, with a new key (owner guidance, 2026-12-10).
+
 - **Classify every non-GET route.** A route is one of three kinds:
   - naturally idempotent: a repeat changes nothing;
   - idempotent through a natural key it already carries, such as a request id, report id, registration id or purchase token;
   - keyed.
 
   A route is keyed if a repeat has any effect: a second email or SMS, a minted client, code, key or secret, a charge or credit, spent quota or budget, or another third-party call. A new route declares its kind in the same change.
-- **One key per logical operation.**
-  - **Created:** the client creates the key when the operation starts.
-  - **Reused:** the same key goes on every transport resend, and on the caller's retries while the outcome is unknown: no answer, a transport error, or an in-progress answer.
-  - **Retired:** any definitive answer retires the key, success or refusal, including an answer the client discards.
+- **One key per logical operation, and the app decides where an operation starts.** Don't infer an operation from its URL and body.
+  - **Created:** the key is created when the operation starts. A user's choice to try again starts a new operation, with a new key, even when the request is identical.
+  - **Reused:** the same key goes on every transport resend, and on the automatic retries inside the operation while the outcome is unknown: no answer, a transport error, or an in-progress answer.
+  - **Retired:** the operation's end retires the key. That is a definitive answer, success or refusal (including an answer the client discards), or the failure below.
 
-  Two requests in flight never share a key, and a new operation never reuses one. The client keeps a key no longer than the server keeps its record.
+  Two requests in flight never share a key, and a new operation never reuses one.
+- **Decide when an operation has failed.** Every operation has a deadline, and the deadline ends before the server's record of the key expires.
+  - **Definitive answers:** a success or a final refusal ends the operation.
+  - **Unknown outcome:** retry with the same key until the deadline.
+  - **At the deadline:** the operation has failed with an unknown outcome. The client reports the failure and retires the key. Don't retry on a timer after that: only a new operation, such as the user trying again, sends the request again.
+
+  The first copy may still have run, so the model must make that second operation safe.
+- **The model keeps its integrity under duplicates.** Two identical requests, sent together or one after the other, with the same key, different keys or no key at all, must never break an invariant.
+  - **How:** enforce invariants in the model with transactions, unique constraints, row locks and compare-and-set, not with the key.
+  - **Not:** a check-then-insert that two requests can both pass.
+  - **Declare the second effect:** each route states what a second operation does, for example "a second code voids the first", or "a second purchase is a second order", and that effect must leave every invariant intact.
+
+  A route whose model a duplicate can break is a bug, keyed or not.
 - **The server deduplicates by caller and key.** Scope the record to the authenticated principal, not the token, so a resend under a refreshed token still matches. A route that reads no credential scopes it to the route. Bind the record to a fingerprint of the request: a different request under the same key is never run under that key, and never answered with another request's result.
   - **After the first copy finished:** a repeat gets the first answer.
   - **While the first copy still runs:** a repeat waits briefly, then gets an in-progress answer telling the client to retry later. It never runs a second time.
@@ -203,7 +221,10 @@ A client can send one API request more than once. The HTTP strategy resends a wr
 - **Test the repeat.**
   - **Root-cause test for a keyed route:** sends the same request with the same key again after the first copy ran, and asserts one effect and the first answer.
   - **Also test** a copy that arrives while the first is still running, and a different request under the same key.
-  - **Client tests:** a retry carries the same key, and a new operation carries a new one.
+  - **Model test:** two identical requests with different keys, and two with no key sent together, leave every invariant intact.
+  - **Client tests:**
+    - a retry carries the same key, and a new operation, such as the user trying again, carries a new one;
+    - an operation whose outcome is still unknown at its deadline is reported as failed, and isn't retried after it.
 
 ## Tunables live in settings
 
