@@ -83,7 +83,7 @@ func TestTunnelNatNumbersEachFlowsDatagramsOnItsOwn(t *testing.T) {
 	payload := bytes.Repeat([]byte{0x5a}, 1400)
 	whole := tunnelNatTestDatagramWithoutDf(t, local, localPorts[0], remote, 0x4321, payload)
 	first, later := tunnelNatTestIpv4Fragments(t, whole, 1024, 0x4321)
-	if !tunnelNat.egressFragments(whole, [][]byte{first, later}) {
+	if tunnelNat.egressFragments(whole, [][]byte{first, later}) != tunnelNatEgressLeft {
 		t.Fatal("the fragments were refused")
 	}
 	id := binary.BigEndian.Uint16(first[4:6])

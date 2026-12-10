@@ -451,7 +451,7 @@ func TestTunnelNatIpv6ExtensionHeadersAndFragments(t *testing.T) {
 		if tunnelNat.Egress(append([]byte{}, first...)) || tunnelNat.Egress(append([]byte{}, later...)) {
 			t.Fatalf("a lone fragment from %s left", local)
 		}
-		if !tunnelNat.egressFragments(whole, [][]byte{first, later}) {
+		if tunnelNat.egressFragments(whole, [][]byte{first, later}) != tunnelNatEgressLeft {
 			t.Fatalf("fragments from %s: egress refused", local)
 		}
 		wantFirst, wantLater := tunnelNatTestIpv6Fragments(tunnelNatTestPacketWithPorts(t, "udp", entry, port, remote, 53, payload), 1024)
@@ -497,7 +497,7 @@ func TestTunnelNatIpv4Fragments(t *testing.T) {
 		if tunnelNat.Egress(append([]byte{}, first...)) || tunnelNat.Egress(append([]byte{}, later...)) {
 			t.Fatalf("a lone fragment from %s left", local)
 		}
-		if !tunnelNat.egressFragments(whole, [][]byte{first, later}) {
+		if tunnelNat.egressFragments(whole, [][]byte{first, later}) != tunnelNatEgressLeft {
 			t.Fatalf("fragments from %s: egress refused", local)
 		}
 		entry := tunnelNatTestLeftAddr(t, first)

@@ -449,35 +449,41 @@ func (self *TunnelNat) admitFragment(packet []byte) bool {
 // one datagram. An IPv4 datagram's fragments take one id, the next of their
 // flow's (tunnel_nat_ports.go), and an IPv6 datagram's keep the one the gate
 // drew for them (ip_ipv6_fragment.go), so the device's own never shows; an
-// IPv6 fragment's flow label is cleared. Reports false to drop them all.
-// Rewrites in place.
-func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) bool {
+// IPv6 fragment's flow label is cleared. Anything but tunnelNatEgressLeft
+// drops them all; as egress reports for a whole segment,
+// tunnelNatEgressNoConnection reports a TCP segment, not a reset, of no
+// connection the nat holds, whose socket is owed a reset, and leaves the
+// datagram and its fragments as they were. Rewrites in place.
+func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) tunnelNatEgressResult {
 	if self == nil {
-		return true
+		return tunnelNatEgressLeft
 	}
 	if _, ok := self.heldFamily(reassembled); !ok {
-		return false
+		return tunnelNatEgressDropped
 	}
 	for _, fragment := range fragments {
 		if len(fragment) == 0 || fragment[0]>>4 != reassembled[0]>>4 {
 			self.mappedDropCount.Add(1)
-			return false
+			return tunnelNatEgressDropped
 		}
 	}
-	leave, ok, _ := self.ports.egress(reassembled, true, time.Now())
+	leave, ok, noConnection := self.ports.egress(reassembled, true, time.Now())
 	if !ok {
 		self.mappedDropCount.Add(1)
-		return false
+		if noConnection {
+			return tunnelNatEgressNoConnection
+		}
+		return tunnelNatEgressDropped
 	}
 	port, ok := tunnelNatPacketSourcePort(reassembled)
 	if !ok || !tunnelNatRewriteSource(reassembled, leave.entry) {
 		self.mappedDropCount.Add(1)
-		return false
+		return tunnelNatEgressDropped
 	}
 	for _, fragment := range fragments {
 		if !tunnelNatSetFragmentPort(fragment, true, uint16(port)) || !tunnelNatRewriteSource(fragment, leave.entry) {
 			self.mappedDropCount.Add(1)
-			return false
+			return tunnelNatEgressDropped
 		}
 		if fragment[0]>>4 == 4 {
 			// one id for the datagram, the next of its flow's
@@ -485,7 +491,7 @@ func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) b
 		}
 		tunnelScrubEgress(fragment, 0, 0)
 	}
-	return true
+	return tunnelNatEgressLeft
 }
 
 // MappedSourceDropCount returns how many packets Egress dropped from a held

@@ -113,9 +113,17 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(source TransferPath, 
 
 // Egress for the fragments of one datagram the fragment gate completed, which
 // the caller owns, with the reassembled datagram; false drops them all (see
-// TunnelNat.egressFragments).
-func (self *RemoteUserNatMultiClient) tunnelNatEgressFragments(reassembled []byte, fragments [][]byte) bool {
-	return self.tunnelNat().egressFragments(reassembled, fragments)
+// TunnelNat.egressFragments). A TCP segment of a connection the nat no longer
+// holds, fragmented, is answered with a reset to its socket, as
+// tunnelNatEgress answers a whole one.
+func (self *RemoteUserNatMultiClient) tunnelNatEgressFragments(source TransferPath, provideMode protocol.ProvideMode, reassembled []byte, fragments [][]byte) bool {
+	switch self.tunnelNat().egressFragments(reassembled, fragments) {
+	case tunnelNatEgressLeft:
+		return true
+	case tunnelNatEgressNoConnection:
+		self.tunnelNatResetNoConnection(source, provideMode, reassembled)
+	}
+	return false
 }
 
 // Ingress for one borrowed packet, restored in place, with its delivered path
