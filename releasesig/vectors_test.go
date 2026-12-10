@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // testdata/vectors.json is the one set of cases every implementation of these
@@ -330,13 +331,17 @@ func TestRenderParseRoundTrip(t *testing.T) {
 	}
 }
 
+// releaseA is the date of release A, the first release signed with both keys
+// (the 2026.12.10 build, owner 2026-12-10).
+const releaseA = "2026.12.10"
+
 // TestBuiltInPolicy holds what updaters built from this code demand.
 func TestBuiltInPolicy(t *testing.T) {
-	if DefaultPolicy.State != State0 {
-		t.Fatalf("state %d: moving to State2 is a release of its own (design H4, section 4)", DefaultPolicy.State)
+	if DefaultPolicy.State != State1 {
+		t.Fatalf("state %d: from release A+1 updaters demand Ed25519 (State1); moving to State2 is a release of its own (design H4, section 4)", DefaultPolicy.State)
 	}
-	if DefaultPolicy.RequireBothFrom != "" {
-		t.Fatal("RequireBothFrom is set only after release A, the first release that checks ML-DSA-87")
+	if DefaultPolicy.RequireBothFrom != "2027.1.7" {
+		t.Fatalf("RequireBothFrom %q: release A+1 demands both signatures from release A's date plus 28 days, 2027.1.7", DefaultPolicy.RequireBothFrom)
 	}
 	if len(ReleaseKeys.Ed25519) == 0 || base64.StdEncoding.EncodeToString(ReleaseKeys.Ed25519[0]) != "Qm4V/UTZcuIRMFJuAzDhxf2CK6ycwxF0HFOcFhXBIYQ=" {
 		t.Fatal("the Ed25519 key older updaters know must stay built in, first")
@@ -345,9 +350,97 @@ func TestBuiltInPolicy(t *testing.T) {
 	if (DefaultPolicy.RequireBothFrom != "" || DefaultPolicy.State >= State2) && len(ReleaseKeys.MlDsa87) < 2 {
 		t.Fatal("demanding ML-DSA-87 needs the daily and the spare key built in")
 	}
-	if DefaultPolicy.RequireBothFrom != "" {
-		if _, err := parseVersion(DefaultPolicy.RequireBothFrom); err != nil {
+	// both are demanded no sooner than four weeks after release A
+	date := func(s string) time.Time {
+		v, err := parseVersion(s)
+		if err != nil {
 			t.Fatal(err)
+		}
+		return time.Date(int(v.parts[0]), time.Month(v.parts[1]), int(v.parts[2]), 0, 0, 0, 0, time.UTC)
+	}
+	if gap := date(DefaultPolicy.RequireBothFrom).Sub(date(releaseA)); gap < 28*24*time.Hour {
+		t.Fatalf("RequireBothFrom %s is %s after release A %s, under four weeks", DefaultPolicy.RequireBothFrom, gap, releaseA)
+	}
+}
+
+// builtInPolicyRelease is a release of version whose SHA256SUMS names one
+// file, signed by the vector keys: Ed25519 (.sig and a .sigs line) when ed,
+// the daily ML-DSA-87 key when ml.
+func builtInPolicyRelease(keys vectorKeys, version string, ed bool, ml bool) (Release, string) {
+	file := "urnetwork-provider-" + version + "-linux-amd64.tar.gz"
+	sums := []byte(sumLine("linux build", file))
+	release := Release{Version: version, Sha256Sums: sums}
+	var lines []SigLine
+	if ed {
+		release.Sig = sigFile(keys.ed, sums)
+		lines = append(lines, edLine(keys.ed, sums))
+	}
+	if ml {
+		lines = append(lines, mlLine(keys.daily, sums, ReleaseContext))
+	}
+	if lines != nil {
+		release.Sigs = RenderSigs(lines)
+	}
+	return release, file
+}
+
+// The built-in policy demands a good Ed25519 signature (State1): a release
+// without one is refused, even with a good ML-DSA-87 signature, where State0
+// let it through. With one it installs, and a missing ML-DSA-87 signature is
+// only logged until RequireBothFrom.
+func TestBuiltInPolicyDemandsEd25519(t *testing.T) {
+	keys := newVectorKeys()
+	const version = "2026.12.24-1121000000"
+	unsigned, file := builtInPolicyRelease(keys, version, false, false)
+	mlOnly, _ := builtInPolicyRelease(keys, version, false, true)
+	for name, release := range map[string]Release{
+		"no signatures at all":       unsigned,
+		"no files at all":            {Version: version},
+		"ml-dsa-87 only, no ed25519": mlOnly,
+	} {
+		if verdict, err := Check(DefaultPolicy, keys.trusted(), release, file); err == nil {
+			t.Errorf("%s: accepted (state %d, sha256 %q)", name, verdict.State, verdict.Sha256)
+		} else if !strings.Contains(err.Error(), "Ed25519 signature of SHA256SUMS is missing") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	edOnly, _ := builtInPolicyRelease(keys, version, true, false)
+	verdict, err := Check(DefaultPolicy, keys.trusted(), edOnly, file)
+	if err != nil || verdict.State != State1 || verdict.Sha256 != fmt.Sprintf("%x", sha256Of("linux build")) ||
+		!strings.Contains(strings.Join(verdict.Log, "\n"), "ed25519 good, ml-dsa-87 missing (state 1)") {
+		t.Fatalf("ed25519 alone, before RequireBothFrom: %+v %v", verdict, err)
+	}
+}
+
+// From RequireBothFrom on, the built-in policy demands both signatures: a
+// release of that date or later without ML-DSA-87 is refused, and one of the
+// day before is not. The date is the release's version, build number or not.
+func TestBuiltInPolicyDemandsBothFromItsDate(t *testing.T) {
+	keys := newVectorKeys()
+	for _, c := range []struct {
+		version string
+		ml      bool
+		// the state applied; State0 means refused
+		wantState State
+	}{
+		{version: "2027.1.6-1130000000", ml: false, wantState: State1},
+		{version: "2027.1.7", ml: false, wantState: State0},
+		{version: "2027.1.7-1130100000", ml: false, wantState: State0},
+		{version: "2027.2.1-1133000000", ml: false, wantState: State0},
+		{version: "2027.1.6-1130000000", ml: true, wantState: State1},
+		{version: "2027.1.7-1130100000", ml: true, wantState: State2},
+		{version: "2028.1.1-1160000000", ml: true, wantState: State2},
+	} {
+		release, file := builtInPolicyRelease(keys, c.version, true, c.ml)
+		verdict, err := Check(DefaultPolicy, keys.trusted(), release, file)
+		if c.wantState == State0 {
+			if err == nil || !strings.Contains(err.Error(), "both signatures are demanded: ed25519 good, ml-dsa-87 missing") {
+				t.Errorf("%s without ml-dsa-87: %+v %v", c.version, verdict, err)
+			}
+			continue
+		}
+		if err != nil || verdict.State != c.wantState || verdict.Sha256 != fmt.Sprintf("%x", sha256Of("linux build")) {
+			t.Errorf("%s, ml-dsa-87 %v: %+v %v, want state %d", c.version, c.ml, verdict, err, c.wantState)
 		}
 	}
 }
