@@ -20436,7 +20436,7 @@ paths:
       tags: [Network]
       summary: Hand a local store's authorization log to the hosted store
       description: |
-        An upgrade's first migration, or a renewal's hand-back inside a
+        An upgrade's first migration, or a hand-back after payment in a
         downgrade's grace, uploads the log a Community network's local store
         holds. With no entry 0 at the server the body carries the Signed
         Genesis, the entries from the retention point, the rows of their bases
