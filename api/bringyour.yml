@@ -20443,13 +20443,16 @@ paths:
         and every config push from version 1: the run is checked as a new
         device and as a site-loss upload, by descent from C_0, and its Genesis
         must name the uploading device, an untagged sidecar of the network's
-        owner. With entry 0 only a renewal inside a grace is taken: the
-        entries past the server's tip, verified on its own log at its pin; an
-        empty continuation reopens the log at its tip. The caller is an
+        owner. A payment within a grace records the hosted log's frozen
+        pin and restores paid access. The server can resume appending
+        after it accepts the holder's continuation from that pin, or an
+        Owner device's empty continuation carrying the exact verified
+        `pin`. The caller is an
         untagged, lasting top-level client whose sidecar the run admits
         standing at its tip, neither read_only nor paired. The entries are
-        written at their own positions, a retry giving one adoption, and the
-        gates reload. A second adoption is refused 409 `config_adopted`. A
+        written at their own positions, and the gates reload. Retry a
+        hand-back with the same body to obtain its adopted pin. A different
+        adoption after the claim is refused 409 `config_adopted`. A
         Community network answers 409 `local_store`.
       operationId: networkConfigAdopt
       security:
@@ -20476,7 +20479,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkConfigRefusal"
         "409":
-          description: A second adoption outside a grace (`config_adopted`), or a Community network (`local_store`).
+          description: An adoption without an eligible hand-back or a second hand-back (`config_adopted`), or a Community network (`local_store`).
           content:
             application/json:
               schema:
@@ -43090,6 +43093,9 @@ components:
         - entries
         - rows
       properties:
+        pin:
+          description: The Owner device's verified hosted pin, required for an empty renewal hand-back.
+          $ref: "#/components/schemas/NetworkConfigPinResult"
         genesis:
           description: The network's marshalled `Signed` `Genesis`, verbatim, for an upgrade's first migration, base64.
           type: string
