@@ -21609,6 +21609,7 @@ paths:
         `moved` staying as the store's tombstone; `ACTIVE` is an abort back from
         `MOVING` under the same migration. A retry that finds its own target state
         answers 200. No body in the answer.
+        Cross-log migrations use the protected source cut route.
 
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 429 or 503 carries `Retry-After`.
@@ -21677,6 +21678,64 @@ paths:
             application/x-protobuf:
               schema:
                 $ref: "#/components/schemas/EvsRefusalReply"
+
+  /evs/v1/repos/{repo_id}/move/migration:
+    servers:
+      - url: https://evs.bringyour.com
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Move the source under an exact cross-log cut identity
+      description: |
+        Needs `admin`. A new `MOVING` cut has a holder-issued identity, returned
+        in `EvsRepoObject.migration_source_cut`. A retry under the standing
+        migration returns that same identity. After an abort, a new cut gets a
+        fresh identity even when it reuses the migration ID. Only the matching
+        cut can be aborted or released. A `MOVED` retry acknowledges that exact
+        release and destination mode.
+      operationId: evsProtectedSourceMove
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/EvsRepoId"
+        - name: cut
+          in: query
+          required: false
+          description: The issued cut identity. Required for an abort or release.
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{32}$'
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema:
+              $ref: "#/components/schemas/EvsMoveRequest"
+      responses:
+        "200":
+          description: The source stands in the requested state and acknowledges the cut.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRepoObject"
+        "400":
+          description: An invalid request or cut identity.
+        "401":
+          description: The service token did not authenticate.
+        "403":
+          description: Out of scope.
+        "404":
+          description: The source is not placed.
+        "409":
+          description: The source cut or destination mode differs, or the repo is in another lifecycle state.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "429":
+          description: The source repo is busy.
+        "503":
+          description: The source cannot answer now.
 
   /evs/v1/repos/{repo_id}/segments/{segment_id}:
     servers:
