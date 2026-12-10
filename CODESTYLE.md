@@ -166,6 +166,45 @@ The provider TCP sequence's pure-acknowledgement worker is also per flow. It may
 - **Queued work keeps its owner's lifetime.** Until explicit ownership transfer, preserve the operation's deadline and cancellation across capacity waits. Retiring that owner must withdraw waiting work while shared parents remain live. A later write timeout does not bound earlier admission.
 - **Capacity changes need total-cost accounting.** Include descriptor arrays, retained roots, child budgets and native resources. Increase queue depth only with a draining consumer and measured performance benefit, keeping latency, fairness and total memory within declared bounds.
 
+## Idempotent API requests
+
+A client can send one API request more than once. The HTTP strategy resends a written request on another route when its socket goes silent, and callers retry after errors and timeouts. So every API operation must be safe to repeat. Make it safe on the server, with a client idempotency key where the request has no natural key, and never rely on a client not resending (owner decision, 2026-12-10).
+
+- **Classify every non-GET route.** A route is one of three kinds:
+  - naturally idempotent: a repeat changes nothing;
+  - idempotent through a natural key it already carries, such as a request id, report id, registration id or purchase token;
+  - keyed.
+
+  A route is keyed if a repeat has any effect: a second email or SMS, a minted client, code, key or secret, a charge or credit, spent quota or budget, or another third-party call. A new route declares its kind in the same change.
+- **One key per logical operation.**
+  - **Created:** the client creates the key when the operation starts.
+  - **Reused:** the same key goes on every transport resend, and on the caller's retries while the outcome is unknown: no answer, a transport error, or an in-progress answer.
+  - **Retired:** any definitive answer retires the key, success or refusal, including an answer the client discards.
+
+  Two requests in flight never share a key, and a new operation never reuses one. The client keeps a key no longer than the server keeps its record.
+- **The server deduplicates by caller and key.** Scope the record to the authenticated principal, not the token, so a resend under a refreshed token still matches. A route that reads no credential scopes it to the route. Bind the record to a fingerprint of the request: a different request under the same key is never run under that key, and never answered with another request's result.
+  - **After the first copy finished:** a repeat gets the first answer.
+  - **While the first copy still runs:** a repeat waits briefly, then gets an in-progress answer telling the client to retry later. It never runs a second time.
+- **Record final answers, and give back the key when a retry must run.** Record successes and final refusals. Release the key on a server error or a panic, so that a retry runs again. That means a committed effect must never be answered with a server error:
+  - finish post-commit work under a bounded context detached from the request (`context.WithoutCancel` with a deadline);
+  - when the effect is a single database transaction, record the answer in that transaction.
+- **Choose storage by what a duplicate costs.**
+  - **Money:** record durably, in PostgreSQL in or alongside the handler's transaction, and fail closed when the store is unavailable.
+  - **Cheaper effects:** use Redis and fail open: the request runs unrecorded, as before keys existed.
+
+  Stored answers can hold credentials. Seal them, keep them only as long as the retry window needs, and never log idempotency keys or the headers that carry them.
+- **Pass keys on to third parties.** A handler that calls a provider with idempotency support, such as Stripe or Circle, derives that provider's key from the request's key, one per object it creates. A provider without such support, such as email, SMS or Slack, can repeat a send that timed out after the provider accepted it; make the recorded answer cover a send that failed or timed out.
+- **Carry the key on every path to the operation.** When an operation reaches the server by more than one path, put the key in the message itself and deduplicate in the controller or model, where every path passes. For example, contract creation arrives as frames over HTTP control, hosted local control, the resident and the taskworker. This is the routing-key rule "every delivery path must carry the key", applied to requests.
+- **Resend keyed requests; don't block resends.** Don't add client logic that refuses to resend a written request to protect a route that isn't idempotent: make the route idempotent instead. Once the server deduplicates a route, clients may resend its keyed requests, or hedge them on another route.
+- **Header.**
+  - Clients send the key in `X-UR-Idempotency-Key`.
+  - Servers also accept the standard `Idempotency-Key`.
+  - Go's net/http replays a request that carries `Idempotency-Key` after an ambiguous write. That is only safe against a server that deduplicates.
+- **Test the repeat.**
+  - **Root-cause test for a keyed route:** sends the same request with the same key again after the first copy ran, and asserts one effect and the first answer.
+  - **Also test** a copy that arrives while the first is still running, and a different request under the same key.
+  - **Client tests:** a retry carries the same key, and a new operation carries a new one.
+
 ## Tunables live in settings
 
 - **Struct methods read settings objects.** Encode settings used by a struct's methods in its settings object, rather than global constants. Each settings type must have a `Default*Settings()` constructor that returns a new instance on every call, with no shared mutable settings or nested state.
