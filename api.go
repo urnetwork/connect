@@ -409,8 +409,9 @@ type FindProviders2Args struct {
 	// Keeps only providers the platform lists with a post-quantum identity key
 	// (`/key/<client_id>` `post_quantum_key`, PQ-IDENTITY.md §3.6), providers
 	// named by a `ClientId` spec included, whatever the platform's own strict
-	// rule says. Sent beside `RequireModernProvider` by a client whose settings
-	// force strict post-quantum mode (`EncryptionSettings.RequirePostQuantumIdentity`).
+	// rule says. Sent beside `RequireModernProvider` by a window generator whose
+	// settings force strict post-quantum mode
+	// (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`).
 	// The platform answers `RequireModernProvider` requests the same way once
 	// its strict rule starts (`FindProviders2Result.PostQuantumIdentityStrict`).
 	// An older server ignores it, and the window clients still refuse unlisted
@@ -878,6 +879,12 @@ type GetClientPostQuantumKeyResult struct {
 // See `transfer_key_history_session.go` and DESIGNNOTES3 §5.3.
 type GetClientKeyHistoryResult struct {
 	History [][]byte `json:"history"`
+	// The platform's post-quantum attestation of the history's head (G6,
+	// PLATFORM-AUTH.md §11), when the request asked for one
+	// (PlatformAuthPolicy.SignatureRequestQuery) and the platform made one.
+	// An older platform, or one without a key-history signer in date, leaves
+	// it out.
+	PostQuantum *ClientKeyHistoryPostQuantum `json:"post_quantum,omitempty"`
 }
 
 // GetClientKey fetches a peer client's long-lived public identity key

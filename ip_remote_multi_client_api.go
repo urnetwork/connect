@@ -115,6 +115,15 @@ func cloneUniqueApiExcludeClientIds(clientIds []Id) []Id {
 }
 
 type ApiMultiClientGeneratorSettings struct {
+	// Forces strict post-quantum identity (connect PQ-IDENTITY.md §3.6) for the
+	// window clients of a post-quantum profile: every Required window client
+	// refuses each peer without a post-quantum identity, and every
+	// post-quantum discovery request asks for listed providers only
+	// (`FindProviders2Args.RequirePostQuantumIdentity`). Off by default: the
+	// platform starts strict by itself once 80% of the seal-proven providers
+	// list a post-quantum key (owner decision D8), and its discovery answers say
+	// so (`FindProviders2Result.PostQuantumIdentityStrict`).
+	RequirePostQuantumIdentity bool
 	// ControlTelemetryProbe marks only this generator's OOB control POSTs.
 	// Captured at construction; telemetry only, untrusted by the server.
 	ControlTelemetryProbe bool
@@ -410,9 +419,9 @@ type ApiMultiClientGenerator struct {
 	postQuantumEncryption atomic.Bool
 	// While set, with postQuantumEncryption, every such request also asks only
 	// for providers the platform lists with a post-quantum identity key
-	// (`FindProviders2Args.RequirePostQuantumIdentity`): the window clients'
-	// settings are in strict post-quantum mode
-	// (`EncryptionSettings.RequirePostQuantumIdentity`, PQ-IDENTITY.md §3.6).
+	// (`FindProviders2Args.RequirePostQuantumIdentity`): the generator's
+	// settings force strict post-quantum identity
+	// (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`, PQ-IDENTITY.md §3.6).
 	postQuantumIdentity atomic.Bool
 	// The platform's word, from the latest answer to a post-quantum request,
 	// that strict post-quantum identity has started
@@ -809,20 +818,17 @@ func (self *ApiMultiClientGenerator) SelectorMode() (selectorMode bool, known bo
 // identity the platform does not confirm is forgotten
 // (nextDestinationsContext). Unset, they are returned with no request.
 //
-// When the window clients' settings are in strict post-quantum mode
-// (`EncryptionSettings.RequirePostQuantumIdentity`), each such request also
-// asks only for providers the platform lists with a post-quantum identity key
-// (`FindProviders2Args.RequirePostQuantumIdentity`): a window client in strict
-// mode refuses any other.
+// When the generator's settings force strict post-quantum identity
+// (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`), each such
+// request also asks only for providers the platform lists with a post-quantum
+// identity key (`FindProviders2Args.RequirePostQuantumIdentity`).
+//
+// It reads nothing but the generator's own settings. Its caller may hold a
+// lock the client settings factory takes: the sdk's device builds its multi
+// client under its state lock, and that factory takes the same lock, so
+// calling the factory here deadlocked every post-quantum connect.
 func (self *ApiMultiClientGenerator) SetPostQuantumEncryption(postQuantumEncryption bool) {
-	postQuantumIdentity := false
-	if postQuantumEncryption {
-		// read once here, on a profile change, rather than per request
-		if clientSettings := self.clientSettingsGenerator(); clientSettings != nil && clientSettings.EncryptionSettings != nil {
-			postQuantumIdentity = clientSettings.EncryptionSettings.RequirePostQuantumIdentity
-		}
-	}
-	self.postQuantumIdentity.Store(postQuantumIdentity)
+	self.postQuantumIdentity.Store(postQuantumEncryption && self.requiresPostQuantumIdentity())
 	self.postQuantumEncryption.Store(postQuantumEncryption)
 }
 
@@ -1782,15 +1788,21 @@ func (self *ApiMultiClientGenerator) NewClientSettings() *ClientSettings {
 	return self.clientSettingsGenerator()
 }
 
+// Whether the generator's settings force strict post-quantum identity.
+func (self *ApiMultiClientGenerator) requiresPostQuantumIdentity() bool {
+	return self.settings != nil && self.settings.RequirePostQuantumIdentity
+}
+
 // The encryption settings a new window client runs with. Strict post-quantum
-// identity (PQ-IDENTITY.md §3.6) is the settings' switch, or the platform's
-// word on its latest answer to a post-quantum request: the rule for when strict
-// starts is the platform's to apply. A Required window client made before the
-// word keeps checking every listed provider; other modes never check. The
-// settings passed in are never modified.
+// identity (PQ-IDENTITY.md §3.6) is the client settings' switch, the
+// generator settings' switch, or the platform's word on its latest answer to a
+// post-quantum request: the rule for when strict starts is the platform's to
+// apply. A Required window client made before the word keeps checking every
+// listed provider; other modes never check. The settings passed in are never
+// modified.
 func (self *ApiMultiClientGenerator) windowClientEncryptionSettings(encryption *EncryptionSettings) *EncryptionSettings {
-	if encryption == nil || encryption.Mode != EncryptionModeRequired ||
-		encryption.RequirePostQuantumIdentity || !self.platformPostQuantumIdentity.Load() {
+	if encryption == nil || encryption.Mode != EncryptionModeRequired || encryption.RequirePostQuantumIdentity ||
+		!(self.requiresPostQuantumIdentity() || self.platformPostQuantumIdentity.Load()) {
 		return encryption
 	}
 	// a copy: a generator may share the settings it hands out

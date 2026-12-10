@@ -61,9 +61,10 @@ const (
 	PlatformCertificateMaxNameCount  = 8
 	PlatformCertificateMaxNameLength = 32
 
-	// A server certificate lives at most this long, by rule: a certificate
-	// issued by mistake cannot outlive the week.
-	PlatformServerCertificateMaxValidity = 7 * 24 * time.Hour
+	// A certificate lives at most this long, by rule, whatever its purpose: a
+	// certificate issued by mistake cannot outlive the week. The issuer
+	// certifies every online key for 72 hours a day at a time.
+	PlatformCertificateMaxValidity = 7 * 24 * time.Hour
 
 	// The version byte of a proof on the wire.
 	PlatformAuthProofVersion = 1
@@ -487,9 +488,9 @@ func (self *VerifiedPlatformCertificate) Encoded() []byte {
 
 // Checks an encoded certificate under the pinned roots for a purpose, at now,
 // allowing clockSkew either way: the issuer must be pinned, its signature
-// must verify, the purpose must be the one expected, a server certificate
-// must live at most PlatformServerCertificateMaxValidity, and now must be in
-// the certificate's dates.
+// must verify, the purpose must be the one expected, the certificate must
+// live at most PlatformCertificateMaxValidity, whatever its purpose, and now
+// must be in its dates.
 func (self *PlatformRoots) VerifyCertificate(
 	encoded []byte,
 	purpose PlatformKeyPurpose,
@@ -507,7 +508,11 @@ func (self *PlatformRoots) VerifyCertificate(
 }
 
 // VerifyCertificate without the dates, which a cached certificate checks on
-// each use.
+// each use (CheckTime).
+func (self *PlatformRoots) VerifyCertificateSignature(encoded []byte, purpose PlatformKeyPurpose) (*VerifiedPlatformCertificate, error) {
+	return self.verifyCertificateSignature(encoded, purpose)
+}
+
 func (self *PlatformRoots) verifyCertificateSignature(encoded []byte, purpose PlatformKeyPurpose) (*VerifiedPlatformCertificate, error) {
 	certificate, signed, signature, err := ParsePlatformCertificate(encoded)
 	if err != nil {
@@ -530,8 +535,8 @@ func (self *PlatformRoots) verifyCertificateSignature(encoded []byte, purpose Pl
 	if certificate.Purpose != purpose {
 		return nil, newPlatformAuthError(PlatformAuthReasonPurpose, "purpose %s, not %s", PlatformKeyPurposeName(certificate.Purpose), PlatformKeyPurposeName(purpose))
 	}
-	if purpose == PlatformKeyPurposeServer && PlatformServerCertificateMaxValidity < certificate.NotAfter.Sub(certificate.NotBefore) {
-		return nil, newPlatformAuthError(PlatformAuthReasonPurpose, "server certificate lives %s", certificate.NotAfter.Sub(certificate.NotBefore))
+	if PlatformCertificateMaxValidity < certificate.NotAfter.Sub(certificate.NotBefore) {
+		return nil, newPlatformAuthError(PlatformAuthReasonPurpose, "%s certificate lives %s", PlatformKeyPurposeName(purpose), certificate.NotAfter.Sub(certificate.NotBefore))
 	}
 	parameters, _ := platformKeyParameters(certificate.KeyKind)
 	publicKey, err := mldsa.NewPublicKey(parameters, certificate.PublicKey)

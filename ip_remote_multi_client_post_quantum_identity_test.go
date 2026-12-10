@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -13,6 +14,7 @@ func newPostQuantumIdentityGenerator(
 	t *testing.T,
 	clientSettings func() *ClientSettings,
 	answer func(*FindProviders2Args) *FindProviders2Result,
+	configure ...func(*ApiMultiClientGeneratorSettings),
 ) (*ApiMultiClientGenerator, func() []*FindProviders2Args) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -31,6 +33,9 @@ func newPostQuantumIdentityGenerator(
 		stateLock.Unlock()
 		return answer(args), nil
 	})
+	for _, c := range configure {
+		c(generatorSettings)
+	}
 	generator := NewApiMultiClientGenerator(
 		ctx,
 		[]*ProviderSpec{{BestAvailable: true}},
@@ -106,17 +111,15 @@ func TestWindowClientsFollowThePlatformStrictPostQuantumIdentity(t *testing.T) {
 	AssertEqual(t, generator.windowClientEncryptionSettings(required), required)
 }
 
-// The code-level switch: window clients whose settings are strict make every
-// post-quantum discovery ask for listed providers only, and only while
-// post-quantum encryption is on.
+// The code-level switch: a generator whose settings force strict post-quantum
+// identity makes every post-quantum discovery ask for listed providers only,
+// and only while post-quantum encryption is on, and makes every Required window
+// client strict.
 func TestStrictSettingsAskDiscoveryForListedProviders(t *testing.T) {
-	strictClientSettings := func() *ClientSettings {
-		settings := DefaultClientSettings()
-		settings.EncryptionSettings.RequirePostQuantumIdentity = true
-		return settings
-	}
-	generator, takeRequests := newPostQuantumIdentityGenerator(t, strictClientSettings, func(*FindProviders2Args) *FindProviders2Result {
+	generator, takeRequests := newPostQuantumIdentityGenerator(t, DefaultClientSettings, func(*FindProviders2Args) *FindProviders2Result {
 		return &FindProviders2Result{}
+	}, func(settings *ApiMultiClientGeneratorSettings) {
+		settings.RequirePostQuantumIdentity = true
 	})
 	ctx := context.Background()
 	_, err := generator.NextDestinationsContext(ctx, 1, nil, "quality")
@@ -135,10 +138,47 @@ func TestStrictSettingsAskDiscoveryForListedProviders(t *testing.T) {
 		AssertEqual(t, request.RequireModernProvider, true)
 		AssertEqual(t, request.RequirePostQuantumIdentity, true)
 	}
+	required := DefaultEncryptionSettings()
+	required.Mode = EncryptionModeRequired
+	if strict := generator.windowClientEncryptionSettings(required); strict == required || !strict.RequirePostQuantumIdentity {
+		t.Fatal("a Required window client of a strict generator is not strict")
+	}
 	generator.SetPostQuantumEncryption(false)
 	_, err = generator.NextDestinationsContext(ctx, 1, nil, "quality")
 	AssertEqual(t, err, nil)
 	for _, request := range takeRequests() {
 		AssertEqual(t, request.RequirePostQuantumIdentity, false)
+	}
+}
+
+// The root cause of the post-quantum connect deadlock: SetPostQuantumEncryption
+// called the client settings factory, and its caller may hold a lock that
+// factory takes. The sdk's device builds its multi client under its state lock,
+// and its factory takes the same lock, so every post-quantum connect hung.
+// Setting post-quantum encryption either way must not call the factory, here a
+// factory that takes the lock the caller holds, as the device's does.
+func TestSetPostQuantumEncryptionCallsNoClientSettingsFactory(t *testing.T) {
+	var stateLock sync.Mutex
+	var calls atomic.Int32
+	factory := func() *ClientSettings {
+		calls.Add(1)
+		// the device's factory: never reached while the caller holds the lock
+		if stateLock.TryLock() {
+			stateLock.Unlock()
+		}
+		return DefaultClientSettings()
+	}
+	generator, _ := newPostQuantumIdentityGenerator(t, factory, func(*FindProviders2Args) *FindProviders2Result {
+		return &FindProviders2Result{}
+	})
+	for _, postQuantumEncryption := range []bool{true, false, true} {
+		func() {
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			generator.SetPostQuantumEncryption(postQuantumEncryption)
+		}()
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("SetPostQuantumEncryption called the client settings factory %d times", n)
 	}
 }

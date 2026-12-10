@@ -639,6 +639,23 @@ type EncryptionSettings struct {
 	// of substitution (DESIGNNOTES3 §5.3).
 	NewPeerClientKeyHistoryFetcher func(peerId Id) func(ctx context.Context) ([][]byte, error)
 
+	// NewPeerClientKeyHistoryResultFetcher, when non-nil, resolves the same
+	// signed history as `NewPeerClientKeyHistoryFetcher`, as the whole answer
+	// of `/key/<peer_id>/history`: the history and, for a PQ-on client that
+	// asked for it, the platform's post-quantum attestation of its head (G6,
+	// PLATFORM-AUTH.md §11). Same factory shape and the same error contract.
+	// Used in place of `NewPeerClientKeyHistoryFetcher` when both are set.
+	NewPeerClientKeyHistoryResultFetcher func(peerId Id) func(ctx context.Context) (*GetClientKeyHistoryResult, error)
+
+	// PlatformAuthPolicy, when non-nil, checks the post-quantum attestation of
+	// each signed history a Required session verifies, for a PQ-on client
+	// (G6): it holds the pinned roots that certify the key-history signer,
+	// whether the client is PQ-on, and the counts it reports. It is the
+	// client strategy's policy (`ClientStrategy.PlatformAuthPolicy`). Nil
+	// checks nothing. In log mode a failed attestation is counted and the
+	// session goes on as before; see `PlatformKeyHistoryRefuseFromRelease`.
+	PlatformAuthPolicy *PlatformAuthPolicy
+
 	// RequirePostQuantumIdentity is strict post-quantum identity
 	// (PQ-IDENTITY.md §3.6), the end state for post-quantum clients: under
 	// EncryptionModeRequired every peer must prove the post-quantum identity
@@ -651,7 +668,9 @@ type EncryptionSettings struct {
 	// of the seal-proven providers list a post-quantum key (owner decision D8),
 	// its discovery answers say so (`FindProviders2Result.PostQuantumIdentityStrict`)
 	// and the window generator sets this on every Required window client it
-	// makes afterwards. Set here, it forces strict from the client.
+	// makes afterwards. Set here, it makes this client strict; the window
+	// generator's own switch (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`)
+	// also asks discovery for listed providers only.
 	RequirePostQuantumIdentity bool
 
 	// NewPeerClientKeyListingFetcher, when non-nil, reads a peer's identity
@@ -1202,6 +1221,9 @@ type peerEncryptionSession struct {
 	// history. Minted per session from the settings factory, like
 	// `peerClientPublicKeyFetcher`.
 	peerClientKeyHistoryFetcher func(ctx context.Context) ([][]byte, error)
+	// The same history as the whole answer, with its post-quantum attestation
+	// (G6); used in place of peerClientKeyHistoryFetcher when set.
+	peerClientKeyHistoryResultFetcher func(ctx context.Context) (*GetClientKeyHistoryResult, error)
 	// keyHistoryState gates `Cipher()` when the session is required to
 	// corroborate the contract-supplied identity key against signed evidence.
 	// See `resolvePeerClientKeyHistory`.
@@ -1267,7 +1289,9 @@ func newPeerEncryptionSession(
 	if settings != nil && settings.NewPeerClientPublicKeyFetcher != nil {
 		s.peerClientPublicKeyFetcher = settings.NewPeerClientPublicKeyFetcher(peerId)
 	}
-	if settings != nil && settings.NewPeerClientKeyHistoryFetcher != nil {
+	if settings != nil && settings.NewPeerClientKeyHistoryResultFetcher != nil {
+		s.peerClientKeyHistoryResultFetcher = settings.NewPeerClientKeyHistoryResultFetcher(peerId)
+	} else if settings != nil && settings.NewPeerClientKeyHistoryFetcher != nil {
 		s.peerClientKeyHistoryFetcher = settings.NewPeerClientKeyHistoryFetcher(peerId)
 	}
 	if settings != nil && settings.NewPeerClientKeyListingFetcher != nil {
