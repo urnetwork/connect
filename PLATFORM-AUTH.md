@@ -327,8 +327,8 @@ that does not verify. PQ-off clients never check. No remote switch.
 second fleet-wide today, one ML-DSA-87 signature each (about a millisecond of
 a core), under the same bound as the fronts (a quarter of the cores, 100 ms
 wait, else no attestation). An answer grows by 4,627 bytes of signature (6.2
-KB in base64), and by 7.3 KB more the first time a client meets a signer
-certificate (each day's).
+KB in base64), and by the 7.3 KB certificate (9.8 KB in base64) the first time
+a client meets a signer certificate (each day's).
 
 ## 12. The extender directory (G8)
 
@@ -371,8 +371,9 @@ pinned roots once and holds it by hash.
 revocation it is about to apply, newer than what it holds: the certificate the
 proof names must be held and verified, in date, and the signature must verify
 over the body. Outcomes are `directory_` and then the same list as §11.
-Records that arrive by dns or a seed bundle count `unavailable`, as do records
-that arrive before the first hello's certificates (`unknown_certificate`).
+Records that arrive by dns or a seed bundle count `unavailable`; a record that
+arrives before the first hello brought the certificates counts
+`unknown_certificate`.
 
 **Log mode, refusal.** As §11, with its own gate,
 `PlatformExtenderDirectoryRefuseFromRelease`. From that release a PQ-on
@@ -382,7 +383,7 @@ clients go without them; the `directory_unavailable` count shows how much that
 is.
 
 **Cost.** The operator signs once per record or revocation it issues (about
-30,000 records a day gossiped, a few seconds of a core a day). Each record
+30,000 records a day gossiped, about a minute of a core a day). Each record
 grows by 4.7 KB wherever it carries the proof: up to about 140 MB a day for a
 mesh member that hears every record, and about 4.7 KB per record a PQ-on
 client takes from a feed. PQ-off feed clients, the dns sets and the seeds pay
