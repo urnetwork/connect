@@ -20935,7 +20935,7 @@ paths:
         These arrivals stay hidden until their group and history have landed.
         Cross-log arrivals require `/activate/migration` with the expected
         inventory digest. The other arrivals use `/activate`. A matching
-        placement retry answers 200.
+        placement retry answers 200 while the same arrival stands.
 
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 429 or 503 carries `Retry-After`, and a 503 is retried with the
@@ -21541,11 +21541,11 @@ paths:
                 $ref: "#/components/schemas/EvsPushReply"
         "400":
           description: |
-            `INVALID`: a body past 2 MiB or out of shape, two forms in one call, a
-            push in parts sent whole or more than one part a call, a statement,
-            payload, part or slot that does not parse, a statement of another
-            repo, a supplied digest that differs, or a witness that fails its
-            signature, pin or arrival checks.
+            `INVALID`: a protobuf request past the re-seed body limit, a
+            streamed map part outside its size or digest bounds, or an invalid
+            form. Only one push, part, seal, slot or witness can be filed in
+            one call. An invalid statement or a witness that fails its
+            signature, pin or arrival checks is also refused.
           content:
             application/x-protobuf:
               schema:
