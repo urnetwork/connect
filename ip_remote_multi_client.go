@@ -19006,6 +19006,11 @@ type multiClientChannel struct {
 	// reads two, the removal counters three or more. Guarded by stateLock.
 	connectSynDestinations     [verdictRemovalDestinationBucketCount]uint64
 	connectSynDestinationCount int
+	// The destinations folded into connectSynConfirmedTime, which no
+	// individual answer can retire; they stay with the attempt when an answer
+	// or retraction rebuilds the count above. Guarded by stateLock.
+	connectSynOpaqueDestinations     [verdictRemovalDestinationBucketCount]uint64
+	connectSynOpaqueDestinationCount int
 	// When the provider last signaled a dial failure on this exit (unix
 	// nanos), for the removal counters' signaled or silent.
 	dialFailureSignalTime atomic.Int64
@@ -22250,10 +22255,14 @@ func (self *multiClientChannel) commitBlackholeVerdict(reason blackholeReason, s
 
 		if reason == blackholeNoReceiveSyn {
 			self.refreshConnectSynAnswersWithLock()
+			// an exact answer since the sample can retire a later offer's
+			// destination without moving the oldest clock: fewer unanswered
+			// destinations may no longer meet the bar the pass judged
 			if self.endErr != nil || self.connectSynEpoch != stats.connectSynEpoch ||
 				!self.lastReceiveAckTime.Equal(stats.connectReceiveAckTime) ||
 				self.packetStats.receiveAckCount > 0 || self.packetStats.receiveSynCount > 0 ||
-				!self.packetStats.firstUnansweredSendSynTime.Equal(stats.firstUnansweredSendSynTime) {
+				!self.packetStats.firstUnansweredSendSynTime.Equal(stats.firstUnansweredSendSynTime) ||
+				self.connectSynDestinationCount < stats.connectSynDestinationCount {
 				return false, false
 			}
 		}

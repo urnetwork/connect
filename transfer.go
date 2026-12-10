@@ -1777,6 +1777,17 @@ type ClientSettings struct {
 	// anyway. The zero value publishes.
 	SkipClientKeyPublication bool
 
+	// Publish the Ed25519 key without the post-quantum identity key beside it
+	// (`ClientKey.post_quantum_key`, PQ-IDENTITY.md §3.1). For a client no peer
+	// asks to prove a post-quantum identity, such as a window client, whose
+	// providers verify it with Ed25519 only: it saves the 7.3 KB binding and its
+	// ML-DSA signing on every registration. The platform then lists no
+	// post-quantum key for the client, so a peer that checks post-quantum
+	// identity reads it as classical, or refuses it in strict mode. A client
+	// whose encryption sessions are off never publishes the key. The zero value
+	// publishes.
+	SkipPostQuantumKeyPublication bool
+
 	// Keep the platform's ObservedAddresses out of the process's provider-local
 	// guard (transfer_observed_addresses.go): the address the platform sees
 	// this client's transports at is not this host's, as for a client whose
@@ -5242,6 +5253,9 @@ func (self *Client) run() {
 							}
 							controlEpochId = parsed
 						}
+						// every delivery path records the peer's request for
+						// this side's post-quantum identity proof
+						session.observePostQuantumIdentityRequest(ec)
 						switch ec.ControlType {
 						case protocol.EncryptedControlType_EncryptedControlHandshake:
 							session.optimisticallyDeliverHandshakeForEpoch(ec.Payload, controlEpochId)
@@ -5262,8 +5276,11 @@ func (self *Client) run() {
 							// finally verified against this epoch's exporter,
 							// fails, and terminally tombstones a session the peer
 							// is still encrypting into (a permanent stall).
+							// The post-quantum proof rides with it for the same
+							// reason: a proof without it, in the one slot, fails a
+							// peer the platform lists with a post-quantum key.
 							if session.currentEpoch() != nil {
-								session.receivePeerIdentityProofForEpoch(ec.Payload, controlEpochId)
+								session.receivePeerIdentityProofControlForEpoch(ec.Payload, ec.GetPostQuantumIdentityProof(), controlEpochId)
 							}
 						}
 					}

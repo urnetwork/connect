@@ -505,6 +505,11 @@ type PeerEncryptionState struct {
 	// session (e.g. `tls.X25519MLKEM768`), 0 when unsealed or unknown. Lets a
 	// caller distinguish post-quantum from classical-sealed sessions.
 	KeyExchange tls.CurveID
+	// IdentityMode is how the sealed sessions verified the peer's identity,
+	// the weakest of them: hybrid when every one checked the post-quantum key
+	// the platform lists for the peer (PQ-IDENTITY.md), classical when one
+	// checked Ed25519 alone, none when unsealed.
+	IdentityMode PeerIdentityMode
 	// FailureReason is the most recent establishment failure across the
 	// peer's sessions, "" if none.
 	FailureReason string
@@ -634,6 +639,42 @@ type EncryptionSettings struct {
 	// of substitution (DESIGNNOTES3 §5.3).
 	NewPeerClientKeyHistoryFetcher func(peerId Id) func(ctx context.Context) ([][]byte, error)
 
+	// RequirePostQuantumIdentity is strict post-quantum identity
+	// (PQ-IDENTITY.md §3.6), the end state for post-quantum clients: under
+	// EncryptionModeRequired every peer must prove the post-quantum identity
+	// key the platform lists for it, and a peer the platform lists with none
+	// fails closed. Off, a Required session still checks every listed peer and
+	// refuses its downgrade, and seals classically only with a peer listed
+	// without a key. No effect in the other modes.
+	//
+	// Off by default, because the platform starts strict by itself: once 80%
+	// of the seal-proven providers list a post-quantum key (owner decision D8),
+	// its discovery answers say so (`FindProviders2Result.PostQuantumIdentityStrict`)
+	// and the window generator sets this on every Required window client it
+	// makes afterwards. Set here, it forces strict from the client.
+	RequirePostQuantumIdentity bool
+
+	// NewPeerClientKeyListingFetcher, when non-nil, reads a peer's identity
+	// keys as the platform lists them (`/key/<peer_id>`: the Ed25519 key and
+	// the hash of the post-quantum key beside it). Same per-session factory
+	// shape as `NewPeerClientPublicKeyFetcher`. Under EncryptionModeRequired a
+	// session seals only once it holds the listing for the Ed25519 key it
+	// committed (PQ-IDENTITY.md §3.4). An error is an availability failure,
+	// retried with backoff within the establishment timeout and never read as
+	// "no key". Nil reads every peer as listing no post-quantum key.
+	NewPeerClientKeyListingFetcher func(peerId Id) func(ctx context.Context) (*PeerClientKeyListing, error)
+	// Peer listings a manager keeps, so a client's sessions with one peer share
+	// one read. Nonpositive keeps none.
+	PeerClientKeyListingCacheMaxCount int
+	// How long a kept listing answers. Nonpositive keeps none.
+	PeerClientKeyListingCacheTtl time.Duration
+	// The wait before a session reads a peer's listing again after an error,
+	// or after a listing that names another Ed25519 key, while an epoch waits
+	// on it. Each later wait doubles, up to PeerClientKeyListingRetryMaxInterval.
+	// Nonpositive reads again only when the next epoch starts.
+	PeerClientKeyListingRetryInterval    time.Duration
+	PeerClientKeyListingRetryMaxInterval time.Duration
+
 	// TrustedClientKeySigners pins which (domain, signer) pairs may sign a
 	// registration. Empty leaves only the per-peer pin below, which means
 	// first contact with an unknown peer establishes rather than checks.
@@ -757,6 +798,19 @@ func DefaultEncryptionSettings() *EncryptionSettings {
 		// not to be a tight fit.
 		MaxClientKeyHistoryGenerations:   64,
 		MaxClientKeyPinAdmissionAttempts: 4,
+		// Post-quantum identity (PQ-IDENTITY.md): strict is off here because
+		// the platform starts it (owner decision D8). A window client has one
+		// peer, so the cache
+		// mostly shares one read across that peer's two to four sessions; the
+		// bound covers a client with many peers. The listing changes only when
+		// a peer publishes again, so ten minutes keeps rekeys and new sessions
+		// off the api. A failed read retries from 1 s, doubling to 16 s, well
+		// inside the 60 s establishment timeout.
+		RequirePostQuantumIdentity:           false,
+		PeerClientKeyListingCacheMaxCount:    256,
+		PeerClientKeyListingCacheTtl:         10 * time.Minute,
+		PeerClientKeyListingRetryInterval:    1 * time.Second,
+		PeerClientKeyListingRetryMaxInterval: 16 * time.Second,
 		// Undecryptable-wrap nack pacing (see EncryptedControlUnknownWrapNack
 		// in the proto): the emit interval bounds nack traffic against a
 		// sealing burst (one per interval per session, not per frame); the
@@ -919,6 +973,16 @@ type tlsHandshakeEpoch struct {
 	// `maybeVerifyPendingPeerIdentityProof` drains this when both pieces become
 	// available.
 	pendingPeerIdentityProof []byte
+	// pendingPeerPostQuantumIdentityProof is the post-quantum proof that rode
+	// with `pendingPeerIdentityProof`, kept only by a session that checks it
+	// (PQ-IDENTITY.md §3.4). The two share the one pending slot.
+	pendingPeerPostQuantumIdentityProof *protocol.PostQuantumIdentityProof
+	// postQuantumIdentityProof is this side's post-quantum proof for the
+	// epoch, made once when the peer asked and reused by the resends.
+	postQuantumIdentityProof *protocol.PostQuantumIdentityProof
+	// identityMode is how the peer's identity proof verified, set when
+	// peerIdentityVerified is.
+	identityMode PeerIdentityMode
 	// peerIdentityVerified flips true after we've verified a peer identity
 	// proof against `peerClientPublicKey` over `tlsExporter`. `Cipher()`
 	// returns nil until this is true: an unverified session is treated as
@@ -1144,6 +1208,20 @@ type peerEncryptionSession struct {
 	keyHistoryState         clientKeyHistoryState
 	keyHistoryFetchInFlight bool
 	nextKeyHistoryFetchTime time.Time
+
+	// Post-quantum identity (PQ-IDENTITY.md; transfer_encrypt_post_quantum_identity.go).
+	// The peer asked for this client's post-quantum proof on some control.
+	// Sticky: a peer's mode does not change within a session.
+	peerRequestedPostQuantumIdentity atomic.Bool
+	// Minted per session from `NewPeerClientKeyListingFetcher`, like
+	// `peerClientPublicKeyFetcher`; nil when none is configured.
+	peerClientKeyListingFetcher func(ctx context.Context) (*PeerClientKeyListing, error)
+	// The platform's listing of the peer's keys, the post-quantum key the
+	// peer's proofs verified under, and the read pacing. Guarded by stateLock.
+	peerClientKeyListing              *PeerClientKeyListing
+	verifiedPeerPostQuantumKey        *protocol.VerifiedClientPostQuantumKey
+	peerClientKeyListingFetchInFlight bool
+	nextPeerClientKeyListingFetchTime time.Time
 }
 
 func newPeerEncryptionSession(
@@ -1191,6 +1269,9 @@ func newPeerEncryptionSession(
 	}
 	if settings != nil && settings.NewPeerClientKeyHistoryFetcher != nil {
 		s.peerClientKeyHistoryFetcher = settings.NewPeerClientKeyHistoryFetcher(peerId)
+	}
+	if settings != nil && settings.NewPeerClientKeyListingFetcher != nil {
+		s.peerClientKeyListingFetcher = settings.NewPeerClientKeyListingFetcher(peerId)
 	}
 	return s
 }
@@ -1491,6 +1572,9 @@ func (self *peerEncryptionSession) buildAndStartEpochWithLock() {
 	}
 	self.epoch = e
 	self.notifyRequiredCipherChangedWithLock()
+	// a session that checks post-quantum identity reads the peer's listing
+	// while TLS runs, so it is usually in hand when the peer's proof arrives
+	self.startPeerClientKeyListingFetchWithLock()
 
 	// drain TLS outbox → outbound EncryptedControl
 	self.startWorker("TLS outbox", func() { self.outboxLoop(e) }, recoverWorker)
@@ -1718,6 +1802,9 @@ func (self *peerEncryptionSession) sendEncryptedControl(
 		if epochId := self.epochIdOf(e); epochId != (Id{}) {
 			ec.EpochId = epochId.Bytes()
 		}
+		// every control of a session that checks post-quantum identity asks
+		// for the peer's proof, the handshake bytes first of all
+		self.stampPostQuantumIdentityRequest(ec)
 		// Carry the EC on this session's (peer, companion, role) send sequence,
 		// keeping the session it drives referenced for the handshake. The
 		// carrier rides `carrierCompanion`'s contract, decoupled from the
@@ -1900,18 +1987,21 @@ func (self *peerEncryptionSession) sendIdentityProofOnce(e *tlsHandshakeEpoch) {
 		}
 		return
 	}
-	if self.client.log.V(1).Enabled() {
-		self.client.log.Infof(
-			"[tls]%s sendIdentityProofOnce: signing %d-byte exporter, sending %d-byte proof\n",
-			self.logTag, len(exporter), len(payload),
-		)
-	}
-	self.sendEncryptedControl(e, &protocol.EncryptedControl{
+	ec := &protocol.EncryptedControl{
 		ControlType: protocol.EncryptedControlType_EncryptedControlIdentityProof,
 		Payload:     payload,
 		SessionRole: self.role.toProtobuf(),
 		Companion:   self.companion,
-	}, nil)
+	}
+	// the peer's request rode its handshake controls, so it is known here
+	self.attachPostQuantumIdentityProof(e, ec)
+	if self.client.log.V(1).Enabled() {
+		self.client.log.Infof(
+			"[tls]%s sendIdentityProofOnce: signing %d-byte exporter, sending %d-byte proof (post-quantum %t)\n",
+			self.logTag, len(exporter), len(payload), ec.PostQuantumIdentityProof != nil,
+		)
+	}
+	self.sendEncryptedControl(e, ec, nil)
 }
 
 // resendIdentityProofForEstablishment re-sends the local identity proof on
@@ -1970,12 +2060,15 @@ func (self *peerEncryptionSession) resendIdentityProofForEstablishment(e *tlsHan
 		if self.client.log.V(1).Enabled() {
 			self.client.log.Infof("[tls]%s resend identity proof\n", self.logTag)
 		}
-		self.sendEncryptedControl(e, &protocol.EncryptedControl{
+		ec := &protocol.EncryptedControl{
 			ControlType: protocol.EncryptedControlType_EncryptedControlIdentityProof,
 			Payload:     payload,
 			SessionRole: self.role.toProtobuf(),
 			Companion:   self.companion,
-		}, nil)
+		}
+		// a resend carries the same post-quantum proof as the first send
+		self.attachPostQuantumIdentityProof(e, ec)
+		self.sendEncryptedControl(e, ec, nil)
 	}
 }
 
@@ -1987,31 +2080,68 @@ func (self *peerEncryptionSession) resendIdentityProofForEstablishment(e *tlsHan
 // `completeHandshake`, `DeliverEncryptedControl(IdentityProof, ...)`, and
 // `SetPeerClientPublicKey`. Operates on the given epoch (the proof binds that
 // epoch's exporter); a nil epoch is a no-op.
+//
+// A session that checks post-quantum identity (`EncryptionModeRequired`) also
+// needs the platform's listing for the committed peer key, read while TLS runs
+// and waited for here; then the post-quantum half decides as in PQ-IDENTITY.md
+// §3.4. A post-quantum failure fails the epoch exactly as a bad Ed25519 proof
+// does. Verification runs outside stateLock, and the first decision applied to
+// an epoch is final.
 func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHandshakeEpoch) {
 	if e == nil {
 		return
 	}
-	payload, exporter, peerPub, ready, skipReason := func() ([]byte, []byte, ed25519.PublicKey, bool, string) {
+	// what one verification reads, snapshotted under the lock
+	type verifyInput struct {
+		payload           []byte
+		exporter          []byte
+		peerPub           ed25519.PublicKey
+		epochId           Id
+		checksPostQuantum bool
+		listed            *PeerClientPostQuantumKeyListing
+		postQuantumProof  *protocol.PostQuantumIdentityProof
+		verifiedKey       *protocol.VerifiedClientPostQuantumKey
+	}
+	input, ready, skipReason := func() (verifyInput, bool, string) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		if e.peerIdentityVerified {
-			return nil, nil, nil, false, "already verified"
+			return verifyInput{}, false, "already verified"
 		}
 		if e.identityFailed {
-			return nil, nil, nil, false, "identity already marked failed"
+			return verifyInput{}, false, "identity already marked failed"
 		}
 		if len(e.pendingPeerIdentityProof) == 0 {
-			return nil, nil, nil, false, "no peer identity proof received yet"
+			return verifyInput{}, false, "no peer identity proof received yet"
 		}
 		if len(e.tlsExporter) == 0 {
-			return nil, nil, nil, false, "tls exporter not derived (handshake not done)"
+			return verifyInput{}, false, "tls exporter not derived (handshake not done)"
 		}
 		if len(self.peerClientPublicKey) != ed25519.PublicKeySize {
-			return nil, nil, nil, false, "peer client public key not yet known"
+			return verifyInput{}, false, "peer client public key not yet known"
 		}
 		// Snapshot under the lock; verification (ed25519 check) is
 		// cheap but we don't want to hold the lock across it.
-		return e.pendingPeerIdentityProof, e.tlsExporter, self.peerClientPublicKey, true, ""
+		input := verifyInput{
+			payload:  e.pendingPeerIdentityProof,
+			exporter: e.tlsExporter,
+			peerPub:  self.peerClientPublicKey,
+			epochId:  e.epochId,
+		}
+		if self.checksPostQuantumIdentity() {
+			listed, ok := self.peerPostQuantumKeyListingWithLock(self.peerClientPublicKey)
+			if !ok {
+				// no answer for the committed key yet: wait for it, never
+				// seal classically for want of one
+				self.startPeerClientKeyListingFetchWithLock()
+				return verifyInput{}, false, "post-quantum key listing not yet known"
+			}
+			input.checksPostQuantum = true
+			input.listed = listed
+			input.postQuantumProof = e.pendingPeerPostQuantumIdentityProof
+			input.verifiedKey = self.verifiedPeerPostQuantumKey
+		}
+		return input, true, ""
 	}()
 	if !ready {
 		if skipReason == "peer client public key not yet known" {
@@ -2025,17 +2155,48 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 		}
 		return
 	}
-	ok := VerifyClientKeySignature(peerPub, exporter, payload)
+	ok := VerifyClientKeySignature(input.peerPub, input.exporter, input.payload)
+	failureReason := "peer identity proof verification failed"
+	identityMode := PeerIdentityModeClassical
+	var postQuantum peerPostQuantumIdentityDecision
+	if ok && input.checksPostQuantum {
+		postQuantum = decidePeerPostQuantumIdentity(
+			input.listed,
+			self.settings.RequirePostQuantumIdentity,
+			input.postQuantumProof,
+			input.verifiedKey,
+			self.role.complement().toProtobuf(),
+			self.peerId,
+			self.client.ClientId(),
+			input.epochId,
+			input.exporter,
+		)
+		if postQuantum.failure != "" {
+			ok = false
+			failureReason = postQuantum.failure
+		} else {
+			identityMode = postQuantum.mode
+		}
+	}
 	logFailure := false
 	// set under the lock when e is promoted, for the capability evidence below
 	sealed := false
 	sealedCurveId := tls.CurveID(0)
-	identityFailed := func() bool {
+	applied, identityFailed := func() (bool, bool) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
+		if e.peerIdentityVerified || e.identityFailed {
+			// a concurrent verification of the same proof decided first
+			return false, false
+		}
 		e.pendingPeerIdentityProof = nil
+		e.pendingPeerPostQuantumIdentityProof = nil
 		if ok {
 			e.peerIdentityVerified = true
+			e.identityMode = identityMode
+			if postQuantum.verifiedKey != nil {
+				self.verifiedPeerPostQuantumKey = postQuantum.verifiedKey
+			}
 			// Promote e to the established epoch only if it is still the
 			// current one. A newer epoch (a restart that superseded e) must
 			// win; establishing a stale epoch would serve an outdated cipher.
@@ -2047,28 +2208,37 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 			if e.establishmentDone != nil && !isClosed(e.establishmentDone) {
 				close(e.establishmentDone)
 			}
-			return false
+			return true, false
 		} else {
 			e.identityFailed = true
 			e.identityFailedTerminal = true
 			if e.establishmentDone != nil && !isClosed(e.establishmentDone) {
 				close(e.establishmentDone)
 			}
+			if postQuantum.proofMissing {
+				// the peer may have gone back to a release without the key:
+				// the next epoch reads a fresh listing
+				self.dropPeerClientKeyListingWithLock()
+			}
 			if self.epoch == e {
 				self.recordInitialHandshakeFailureWithLock(time.Now())
-				logFailure = self.shouldLogEstablishmentFailureWithLock(
-					"peer identity proof verification failed",
-				)
+				logFailure = self.shouldLogEstablishmentFailureWithLock(failureReason)
 			}
-			self.lastEstablishFailureReason = "peer identity proof verification failed"
-			return true
+			self.lastEstablishFailureReason = failureReason
+			return true, true
 		}
 	}()
+	if !applied {
+		return
+	}
 	self.notifyIdleStateChanged()
 	if ok {
+		if self.manager != nil {
+			self.manager.recordIdentityMode(identityMode)
+		}
 		// always-on: one line per established session, the on-device signal
 		// that the e2e identity chain completed for this peer
-		self.client.log.Infof("[tls]%s peer identity proof verified — cipher is now usable\n", self.logTag)
+		self.client.log.Infof("[tls]%s peer identity proof verified (identity %s) — cipher is now usable\n", self.logTag, identityMode)
 		if sealed && self.role == sequenceTlsRoleClient {
 			// capability evidence for a session this client initiated, as the
 			// handshake's is, recorded before the callbacks below so a Sealed
@@ -2080,6 +2250,9 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 		self.manager.peerIdentityChanged()
 		self.manager.notifySessionSealed(self)
 	} else {
+		if postQuantum.failure != "" && self.manager != nil {
+			self.manager.recordPostQuantumIdentityFailure()
+		}
 		if identityFailed {
 			if e.cancel != nil {
 				e.cancel()
@@ -2091,14 +2264,14 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 				self.manager.encryptionEvent(&EncryptionEvent{
 					PeerId: self.peerId,
 					Type:   EncryptionEventIdentityFailed,
-					Reason: "peer identity proof verification failed",
+					Reason: failureReason,
 				})
 			}
 		}
 		if logFailure {
 			self.client.log.Errorf(
-				"[tls]%s peer identity proof FAILED (peer key %d bytes, exporter %d bytes, sig %d bytes) — session left unauthenticated\n",
-				self.logTag, len(peerPub), len(exporter), len(payload),
+				"[tls]%s peer identity proof FAILED: %s (peer key %d bytes, exporter %d bytes, sig %d bytes) — session left unauthenticated\n",
+				self.logTag, failureReason, len(input.peerPub), len(input.exporter), len(input.payload),
 			)
 		}
 	}
@@ -2260,6 +2433,9 @@ func (self *peerEncryptionSession) PeerClientPublicKey() ed25519.PublicKey {
 //     (sticky), permanently keeping the cipher hidden so the session stays
 //     plaintext.
 func (self *peerEncryptionSession) DeliverEncryptedControl(ec *protocol.EncryptedControl) {
+	// before the handshake bytes reach TLS, so this side's first identity
+	// proof already answers the request
+	self.observePostQuantumIdentityRequest(ec)
 	// epoch_id is the control's generation (see the proto). Unset means a
 	// pre-epoch peer, which keeps the legacy behavior for that control.
 	var epochId Id
@@ -2281,7 +2457,7 @@ func (self *peerEncryptionSession) DeliverEncryptedControl(ec *protocol.Encrypte
 				self.logTag, len(ec.Payload),
 			)
 		}
-		self.receivePeerIdentityProofForEpoch(ec.Payload, epochId)
+		self.receivePeerIdentityProofControlForEpoch(ec.Payload, ec.GetPostQuantumIdentityProof(), epochId)
 	case protocol.EncryptedControlType_EncryptedControlUnknownWrapNack:
 		// epochId here is the epoch the PEER can read (unset = none), not
 		// this control's generation — see the proto doc
@@ -2374,6 +2550,20 @@ func (self *peerEncryptionSession) receivePeerIdentityProof(payload []byte) {
 // reset an existing handshake, or consume its pending-proof slot. ClientHello
 // owns responder convergence; the client owns its locally minted generations.
 func (self *peerEncryptionSession) receivePeerIdentityProofForEpoch(payload []byte, epochId Id) {
+	self.receivePeerIdentityProofControlForEpoch(payload, nil, epochId)
+}
+
+// The identity proof of one control, with the post-quantum proof that rode
+// beside its Ed25519 payload, if any. Both wire delivery paths, the in-order
+// one and the receive loop's optimistic one, carry the post-quantum proof:
+// one that dropped it would fill the single pending slot with a proof that
+// fails a listed peer. A session that does not check post-quantum identity
+// ignores it.
+func (self *peerEncryptionSession) receivePeerIdentityProofControlForEpoch(
+	payload []byte,
+	postQuantumProof *protocol.PostQuantumIdentityProof,
+	epochId Id,
+) {
 	// The proof binds the current epoch's exporter; ensure an epoch exists to
 	// buffer it against (a proof can race ahead of our handshake completing).
 	self.startEpoch()
@@ -2421,6 +2611,14 @@ func (self *peerEncryptionSession) receivePeerIdentityProofForEpoch(payload []by
 			return false, true, fmt.Sprintf("malformed sig length %d (expected %d)", len(payload), ed25519.SignatureSize)
 		}
 		e.pendingPeerIdentityProof = append([]byte(nil), payload...)
+		if postQuantumProof != nil && self.checksPostQuantumIdentity() {
+			// copied: the control's bytes may belong to a receive buffer
+			e.pendingPeerPostQuantumIdentityProof = &protocol.PostQuantumIdentityProof{
+				Kind:      postQuantumProof.Kind,
+				PublicKey: bytes.Clone(postQuantumProof.PublicKey),
+				Signature: bytes.Clone(postQuantumProof.Signature),
+			}
+		}
 		return true, false, ""
 	}()
 	if !stored {
@@ -2627,6 +2825,7 @@ func (self *peerEncryptionSession) encryptionStateSnapshot() (
 	sealed bool,
 	establishing bool,
 	keyExchange tls.CurveID,
+	identityMode PeerIdentityMode,
 	failureReason string,
 ) {
 	self.stateLock.Lock()
@@ -2634,6 +2833,11 @@ func (self *peerEncryptionSession) encryptionStateSnapshot() (
 	if self.establishedEpoch != nil && self.establishedEpoch.peerIdentityVerified {
 		sealed = true
 		keyExchange = self.establishedEpoch.negotiatedCurveId
+		identityMode = self.establishedEpoch.identityMode
+		if identityMode == PeerIdentityModeNone {
+			// an epoch verified before identity modes existed checked Ed25519
+			identityMode = PeerIdentityModeClassical
+		}
 	}
 	establishing = self.handshakeInFlightLocked()
 	failureReason = self.lastEstablishFailureReason
@@ -3301,6 +3505,15 @@ type EncryptionSessionManager struct {
 	peerIdentityChangeCallbacks *CallbackList[func()]
 	encryptionEventCallbacks    *CallbackList[func(*EncryptionEvent)]
 
+	// the platform's listings of peers' keys, shared by this client's
+	// sessions (PQ-IDENTITY.md §3.5); its lock is a leaf
+	peerClientKeyListings peerClientKeyListingCache
+	// verified epochs by identity mode, and epochs failed for post-quantum
+	// identity (PeerIdentityModeStats)
+	identityModeHybridCount        atomic.Uint64
+	identityModeClassicalCount     atomic.Uint64
+	postQuantumIdentityFailedCount atomic.Uint64
+
 	stateLock sync.Mutex
 	closed    bool
 	sessions  map[sessionKey]*peerEncryptionSession
@@ -3956,11 +4169,26 @@ type PeerIdentity struct {
 	PeerId Id
 	// the peer's long-lived Ed25519 public identity key
 	PublicKey []byte
+	// how the session verified it: hybrid when it also checked the
+	// post-quantum key the platform lists for the peer (PQ-IDENTITY.md)
+	IdentityMode PeerIdentityMode
+	// the platform-listed hash of the post-quantum key the peer proved
+	// (`protocol.ClientPostQuantumKeyHash`); nil unless hybrid
+	PostQuantumKeyHash []byte
 }
 
 // verifiedPeerIdentity returns the peer identity key when this session has an
 // established cipher whose epoch completed the peer identity proof.
 func (self *peerEncryptionSession) verifiedPeerIdentity() (ed25519.PublicKey, bool) {
+	identity, ok := self.verifiedPeerIdentityDetail()
+	if !ok {
+		return nil, false
+	}
+	return identity.PublicKey, true
+}
+
+// verifiedPeerIdentity, with how the established epoch verified it.
+func (self *peerEncryptionSession) verifiedPeerIdentityDetail() (*PeerIdentity, bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.establishedEpoch == nil || !self.establishedEpoch.peerIdentityVerified {
@@ -3969,7 +4197,19 @@ func (self *peerEncryptionSession) verifiedPeerIdentity() (ed25519.PublicKey, bo
 	if len(self.peerClientPublicKey) == 0 {
 		return nil, false
 	}
-	return append(ed25519.PublicKey(nil), self.peerClientPublicKey...), true
+	identity := &PeerIdentity{
+		PeerId:       self.peerId,
+		PublicKey:    append(ed25519.PublicKey(nil), self.peerClientPublicKey...),
+		IdentityMode: self.establishedEpoch.identityMode,
+	}
+	if identity.IdentityMode == PeerIdentityModeNone {
+		identity.IdentityMode = PeerIdentityModeClassical
+	}
+	if identity.IdentityMode == PeerIdentityModeHybrid && self.verifiedPeerPostQuantumKey != nil {
+		hash := self.verifiedPeerPostQuantumKey.Hash()
+		identity.PostQuantumKeyHash = hash[:]
+	}
+	return identity, true
 }
 
 // PeerIdentities returns the peers with an established, identity-verified
@@ -3989,14 +4229,14 @@ func (self *EncryptionSessionManager) PeerIdentities() []*PeerIdentity {
 	}()
 	byPeer := map[Id]*PeerIdentity{}
 	for _, session := range sessions {
-		if _, ok := byPeer[session.peerId]; ok {
+		identity, ok := session.verifiedPeerIdentityDetail()
+		if !ok {
 			continue
 		}
-		if publicKey, ok := session.verifiedPeerIdentity(); ok {
-			byPeer[session.peerId] = &PeerIdentity{
-				PeerId:    session.peerId,
-				PublicKey: publicKey,
-			}
+		// the weakest verified session speaks for the peer, as in
+		// PeerEncryptionStates
+		if prior, ok := byPeer[session.peerId]; !ok || identity.IdentityMode < prior.IdentityMode {
+			byPeer[session.peerId] = identity
 		}
 	}
 	out := make([]*PeerIdentity, 0, len(byPeer))
@@ -4090,7 +4330,7 @@ func (self *EncryptionSessionManager) PeerEncryptionStates() []*PeerEncryptionSt
 	}()
 	byPeer := map[Id]*PeerEncryptionState{}
 	for _, session := range sessions {
-		sealed, establishing, keyExchange, failureReason := session.encryptionStateSnapshot()
+		sealed, establishing, keyExchange, identityMode, failureReason := session.encryptionStateSnapshot()
 		state, ok := byPeer[session.peerId]
 		if !ok {
 			state = &PeerEncryptionState{
@@ -4102,6 +4342,10 @@ func (self *EncryptionSessionManager) PeerEncryptionStates() []*PeerEncryptionSt
 		state.Establishing = state.Establishing || establishing
 		if state.KeyExchange == 0 && sealed {
 			state.KeyExchange = keyExchange
+		}
+		// the weakest sealed session speaks for the peer
+		if sealed && (state.IdentityMode == PeerIdentityModeNone || identityMode < state.IdentityMode) {
+			state.IdentityMode = identityMode
 		}
 		if state.FailureReason == "" {
 			state.FailureReason = failureReason
@@ -4426,6 +4670,7 @@ func (self *peerEncryptionSession) sendUnknownWrapNack() {
 	if knownEpochId != (Id{}) {
 		ec.EpochId = knownEpochId.Bytes()
 	}
+	self.stampPostQuantumIdentityRequest(ec)
 	if self.unknownWrapNackForTest != nil {
 		self.unknownWrapNackForTest(ec)
 	}

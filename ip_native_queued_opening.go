@@ -82,8 +82,13 @@ func (self *providerReliablePacket) publishQueuedOpeningOwned(sequence *TcpSeque
 	}, self.source.SourceId, func(error) {}, 0, options, key, Ctx(provider.ctx))
 }
 
-// Uses the current live send item as the only lookup owner. It releases queue
-// locks before reading the race under the flow lock used by winner selection.
+// While the race is open, the live send item and the race state are the
+// lookup owners; queue locks are released before reading the race under the
+// flow lock used by winner selection. A loser's SYN that reached a congested
+// provider late publishes ownership after this client chose the winner, or
+// after the cumulative ACK that retired the original and carried the
+// cancellation; then the opening is found through the unanswered offer the
+// channel still holds.
 func (self *multiClientChannel) observeQueuedOpeningOwned(source TransferPath, frame *protocol.Frame, peer Peer) {
 	if self.client == nil || !self.isConnectSynReturnSource(source) || peer.aheadOfGap ||
 		frame.Raw || len(frame.MessageBytes) > queuedOpeningFeedbackMaxBytes {
@@ -105,32 +110,93 @@ func (self *multiClientChannel) observeQueuedOpeningOwned(source TransferPath, f
 	if sequence == nil || sequence.destination != source.SourceId || sequence.ctx.Err() != nil {
 		return
 	}
-	group := sequence.queuedOpeningGroup(message.OpeningOrdinal)
-	if group == nil || group.completionClient != self || group.synRetry == nil || group.synRetry.update == nil {
-		return
+	if group := sequence.queuedOpeningGroup(message.OpeningOrdinal); group != nil {
+		if group.completionClient != self || group.synRetry == nil || group.synRetry.update == nil {
+			return
+		}
+		if self.observeQueuedOpeningOwnedInRace(group, sequence, message.OpeningOrdinal, generation) {
+			return
+		}
 	}
+	self.stateLock.Lock()
+	opening := self.trackedRaceOpeningWithLock(sequence.ctx.Done(), message.OpeningOrdinal)
+	self.stateLock.Unlock()
+	if opening != nil {
+		opening.noteQueuedOpeningOwned(self, generation)
+	}
+}
+
+// Decides the observation while a live race holds this channel's opening.
+// Returns false when no live race does: winner selection removed it, or a
+// later race of the flow has no opening here.
+func (self *multiClientChannel) observeQueuedOpeningOwnedInRace(group *parsedPacketGroup, sequence *SendSequence, ordinal uint64, generation Id) bool {
 	update := group.synRetry.update
 	update.stateLock.Lock()
 	defer update.stateLock.Unlock()
-	if update.race == nil || update.IsDone() || update.sourceReset.Load() {
-		return
+	if update.race == nil {
+		return false
+	}
+	if update.IsDone() || update.sourceReset.Load() {
+		return true
 	}
 	state := update.race.clientStates[self]
 	if state == nil || state.connectedOpening == nil {
-		return
+		return false
 	}
 	opening := state.connectedOpening
 	if opening.offer == nil || opening.offer != group.connectSynOffer || opening.source != sequence.ctx.Done() ||
-		opening.ordinal != message.OpeningOrdinal || opening.serial != update.synOpeningSerial ||
-		!opening.offer.materialized.Load() || opening.ownershipConflict {
+		opening.ordinal != ordinal || opening.serial != update.synOpeningSerial ||
+		!opening.offer.materialized.Load() {
+		return true
+	}
+	opening.noteQueuedOpeningOwned(self, generation)
+	return true
+}
+
+// Records the provider's ownership of the opening's queued generation. A
+// cancellation of that same generation that arrived first answers now.
+func (self *nativeRaceOpening) noteQueuedOpeningOwned(client *multiClientChannel, generation Id) {
+	self.feedbackLock.Lock()
+	defer self.feedbackLock.Unlock()
+	if self.ownershipConflict {
 		return
 	}
-	if opening.ownedGeneration == (Id{}) {
-		opening.ownedGeneration = generation
-	} else if opening.ownedGeneration != generation {
-		opening.ownedGeneration = Id{}
-		opening.ownershipConflict = true
+	if self.ownedGeneration == (Id{}) {
+		self.ownedGeneration = generation
+	} else if self.ownedGeneration != generation {
+		self.ownedGeneration = Id{}
+		self.ownershipConflict = true
+		return
 	}
+	if self.canceledGeneration == generation {
+		self.answerQueuedOpening(client)
+	}
+}
+
+// Records an exact pre-dial cancellation, answered once the provider's
+// ownership of the same generation is known, in whichever order they arrive.
+func (self *nativeRaceOpening) noteQueuedOpeningCanceled(client *multiClientChannel, generation Id) {
+	self.feedbackLock.Lock()
+	defer self.feedbackLock.Unlock()
+	if self.ownershipConflict {
+		return
+	}
+	if self.canceledGeneration == (Id{}) {
+		self.canceledGeneration = generation
+	} else if self.canceledGeneration != generation {
+		self.canceledGeneration = Id{}
+		self.ownershipConflict = true
+		return
+	}
+	if self.ownedGeneration == generation {
+		self.answerQueuedOpening(client)
+	}
+}
+
+// Must be called with feedbackLock.
+func (self *nativeRaceOpening) answerQueuedOpening(client *multiClientChannel) {
+	self.offer.orderedAnswer.Store(true)
+	client.connectSynAnswersPending.Store(true)
 }
 
 // Copies a group pointer before the pooled send item can retire.
@@ -195,10 +261,9 @@ func (self *SendSequence) applyQueuedOpeningCancellation(item *sendItem, ack seq
 	}
 	opening := group.nativeRaceReset
 	if opening.source != self.ctx.Done() || opening.resetOrdinal != result.resetOrdinal ||
-		opening.ordinal != result.openingOrdinal || opening.ownedGeneration != result.generation ||
-		!opening.offer.materialized.Load() {
+		opening.ordinal != result.openingOrdinal || !opening.offer.materialized.Load() {
 		return
 	}
-	opening.offer.orderedAnswer.Store(true)
-	group.completionClient.connectSynAnswersPending.Store(true)
+	// the ownership frame travels separately and may still be in flight
+	opening.noteQueuedOpeningCanceled(group.completionClient, result.generation)
 }

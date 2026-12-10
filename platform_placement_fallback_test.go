@@ -606,6 +606,7 @@ func TestPlatformTransportPlacementFramedUpgradeReachesTheFallback(t *testing.T)
 		placement := newTestFallbackPlacement(testMoveTargetIpv4, testMoveTargetIpv4Other)
 		settings := testingPlatformTransportSettings()
 		settings.EnableH1Plus = true
+		settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 		settings.H1MaxMessageByteCount = 60 * 1024
 		settings.Placement = placement
 		settings.ResidentMoveTracker = NewResidentMoveTracker()
@@ -712,7 +713,7 @@ func TestPlatformTransportPlacementRefusedCredentialAsksTheFallback(t *testing.T
 			targetIps:   []netip.Addr{testMoveTargetIpv4},
 			fallbackIps: []netip.Addr{testMoveTargetIpv4Other},
 		}
-		conn, info, err := strategy.H1DialContextWithDialer(withMoveDialOverride(ctx, override), "wss://"+c.host, http.Header{}, 60*1024, true, nil)
+		conn, info, err := strategy.H1DialContextWithDialer(testingWithoutH1UpgradeProbe(withMoveDialOverride(ctx, override)), "wss://"+c.host, http.Header{}, 60*1024, true, nil)
 		if conn != nil {
 			conn.Close()
 		}

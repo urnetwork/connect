@@ -132,7 +132,7 @@ tags:
       API keys, payout and account wallets, points, payments, redeemed
       balance codes, subnet epochs, referrals and the network name.
   - name: Preferences
-    description: The account's preferences, such as product update emails.
+    description: The account's preferences, such as product update emails and the epoch earnings email.
   - name: Feedback
     description: Send feedback about URnetwork.
   - name: Connect protocol
@@ -3212,11 +3212,11 @@ paths:
         shape as `/network/clients` otherwise: resident status, connections,
         provide status.
 
-        A WireGuard config with a shared secret is shown only in the answer
-        that makes it. Its `wg_config` here has the public fields and
-        `has_preshared_key`; `client_private_key` and `config` are empty and
-        `preshared_key` is absent. To download a config again, make a new
-        one with `/network/proxy/wg-config`.
+        A WireGuard config with a shared secret, as every new config has,
+        is shown only in the answer that makes it. Its `wg_config` here has
+        the public fields and `has_preshared_key`; `client_private_key` and
+        `config` are empty and `preshared_key` is absent. To download a
+        config again, make a new one with `/network/proxy/wg-config`.
 
         SOCKS and WireGuard are part of Pro. Each proxy's `pro_features` lists
         the Pro-only features it holds credentials for (`socks_proxy` for a
@@ -3461,8 +3461,8 @@ paths:
         The config used until now keeps working for 30 days, or until the
         next new config, whichever comes first. `revoke_previous` ends it at
         once, for a lost device or a leaked file. A config without a shared
-        secret, from before they existed or from a create that did not ask
-        for one, is replaced the same way.
+        secret, made before every new config had one, is replaced the same
+        way.
 
         A proxy gets at most one new config a minute and 20 a day; over that,
         the call answers 200 with `error.rate_limited`. When the proxy's host
@@ -3590,6 +3590,149 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PreferencesConfirmEmailResult"
+
+  /preferences/epoch-earnings-email:
+    get:
+      tags: [Preferences]
+      summary: Preferences Epoch Earnings Email
+      description: |
+        Whether the epoch earnings email, the summary sent after each
+        finalized epoch to a network that earned, goes to the network's email
+        login. It is on until the address turns it off, here or with the
+        email's one-click unsubscribe link: both record the same opt-out.
+        `email_login` is false for a network whose admin does not sign in with
+        an email. Such a network gets no earnings email, and the setting does
+        not apply to it.
+      operationId: preferencesEpochEarningsEmail
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreferencesEpochEarningsEmailResult"
+
+  /preferences/set-epoch-earnings-email:
+    post:
+      tags: [Preferences]
+      summary: Preferences Set Epoch Earnings Email
+      description: |
+        Turn the epoch earnings email on or off for the network's email login.
+        Off records the address's opt-out, as the email's one-click
+        unsubscribe link does. On removes it, so the next earnings email goes
+        out again. A network with no email login is refused with
+        `no_email_login`, and nothing changes. The result is the setting after
+        the change. No email is sent for a change, so it has no limit of its
+        own.
+      operationId: preferencesSetEpochEarningsEmail
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PreferencesSetEpochEarningsEmailArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreferencesSetEpochEarningsEmailResult"
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
+
+  /email/unsubscribe/{token}:
+    get:
+      tags: [Other]
+      x-internal: true
+      summary: Email Unsubscribe Page
+      description: |
+        The page an email's one-click unsubscribe link (RFC 8058) opens in a
+        browser. It changes nothing: its button makes the POST, so a link
+        scanner that opens the link unsubscribes no one. Only the account
+        emails a recipient can stop carry the link: an offer, which product
+        updates cover, and the epoch earnings email.
+      operationId: emailUnsubscribePage
+      security: []
+      parameters:
+        - in: path
+          name: token
+          schema:
+            type: string
+          required: true
+          description: |
+            The link's token. It names the stream and the network, and is
+            signed for the address the email went to.
+      responses:
+        "200":
+          description: A page that asks to confirm, with the button that unsubscribes.
+          content:
+            text/html:
+              schema:
+                type: string
+        "400":
+          description: The link is not valid.
+          content:
+            text/html:
+              schema:
+                type: string
+    post:
+      tags: [Other]
+      x-internal: true
+      summary: Email Unsubscribe
+      description: |
+        One-click unsubscribe (RFC 8058). A mailbox provider's unsubscribe
+        button, or the page's, posts `List-Unsubscribe=One-Click` to the link
+        with no sign-in. The token is the credential: it verifies only for the
+        stream and the network it names and the address the email went to,
+        and the opt-out is recorded at once. `product_updates` turns product
+        updates off. `epoch_earnings` stops the epoch earnings email, which the
+        account can turn back on with POST
+        /preferences/set-epoch-earnings-email.
+      operationId: emailUnsubscribe
+      security: []
+      parameters:
+        - in: path
+          name: token
+          schema:
+            type: string
+          required: true
+          description: |
+            The link's token. It names the stream and the network, and is
+            signed for the address the email went to.
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                List-Unsubscribe:
+                  type: string
+                  enum: [One-Click]
+      responses:
+        "200":
+          description: The opt-out is recorded; a short page says so.
+          content:
+            text/html:
+              schema:
+                type: string
+        "400":
+          description: The link is not valid, and nothing changed.
+          content:
+            text/html:
+              schema:
+                type: string
+        "503":
+          description: The opt-out could not be recorded just now; try the link again.
+          content:
+            text/html:
+              schema:
+                type: string
 
   /feedback/send-feedback:
     post:
@@ -15501,18 +15644,28 @@ components:
                 If the client supports ECH, this is not needed, since the HTTP proxy URL will itself be the auth.
               type: boolean
             enable_wg:
-              description: Optional. |
-                If enabled, a WireGuard configuration will be created for the proxy.
+              description: |
+                Optional. If enabled, a WireGuard configuration will be
+                created for the proxy. It always has a shared secret
+                (WireGuard's preshared key), and it is shown only in this
+                answer: see `wg_preshared_key`.
               type: boolean
             wg_preshared_key:
               description: |
-                Optional, with `enable_wg`. Give the WireGuard config a shared
-                secret (WireGuard's preshared key), which keeps recorded
-                traffic closed even if its key exchange is broken later.
-                Recommended: use `wg_config.config` as it is, since it holds
-                the secret. The config is then shown only in this answer. If
-                no proxy host can set a secret, the create is refused with
-                `wg_preshared_key_unavailable`. Default false.
+                Optional, with `enable_wg`, and not needed: every new
+                WireGuard config has a shared secret (WireGuard's preshared
+                key), whether this is set or not. The secret keeps recorded
+                traffic closed even if the key exchange is broken later. Use
+                `wg_config.config` as it is, since it holds the secret.
+
+                The config is shown only in this answer, at creation. We keep
+                neither its private key nor a readable copy of its secret, so
+                `/network/proxies` lists it with `has_preshared_key` and
+                without the file. To get a config again, make a new one with
+                `/network/proxy/wg-config`; the one used until then keeps
+                working for 30 days. If no proxy host can set a secret, the
+                create is refused with `wg_preshared_key_unavailable`; a
+                config is never made without the secret instead.
               type: boolean
             unique_exit:
               description: |
@@ -15906,10 +16059,10 @@ components:
               type: boolean
             wg_preshared_key_unavailable:
               description: |
-                A create that needs a WireGuard shared secret
-                (`proxy_config.wg_preshared_key`) found no proxy host that can
-                set one right now. Nothing was created, and neither the proxy
-                cap nor the create rate was spent: try again later.
+                A create with WireGuard (`proxy_config.enable_wg`), whose
+                config always has a shared secret, found no proxy host that
+                can set one right now. Nothing was created, and neither the
+                proxy cap nor the create rate was spent: try again later.
               type: boolean
             message:
               type: string
@@ -17610,6 +17763,54 @@ components:
           type: string
           enum: [confirmed, expired, invalid]
 
+    PreferencesEpochEarningsEmailResult:
+      type: object
+      required:
+        - email_login
+        - epoch_earnings_email
+      properties:
+        email_login:
+          type: boolean
+          description: |
+            The network's admin signs in with an email, where the earnings
+            email goes. Without one no earnings email is sent, and the setting
+            does not apply.
+        epoch_earnings_email:
+          type: boolean
+          description: The earnings email goes to the email login; false once the address turned it off.
+
+    PreferencesSetEpochEarningsEmailArgs:
+      type: object
+      required:
+        - epoch_earnings_email
+      properties:
+        epoch_earnings_email:
+          type: boolean
+          description: True turns the earnings email on, false turns it off.
+
+    PreferencesSetEpochEarningsEmailResult:
+      type: object
+      required:
+        - email_login
+        - epoch_earnings_email
+      properties:
+        email_login:
+          type: boolean
+          description: The network's admin signs in with an email, where the earnings email goes.
+        epoch_earnings_email:
+          type: boolean
+          description: The earnings email goes to the email login, after the change.
+        error:
+          type: object
+          required:
+            - code
+          properties:
+            code:
+              type: string
+              description: no_email_login, when the network has no email login and nothing changed.
+            message:
+              type: string
+
     FeedbackSendArgs:
       type: object
       required: []
@@ -18195,6 +18396,19 @@ components:
             connections require end-to-end encryption sets it; unset keeps
             the capability-blind answer.
           type: boolean
+        require_post_quantum_identity:
+          description: |
+            Keep only providers the platform lists with a post-quantum
+            identity key (the `post_quantum_key` of `/key/{clientId}`),
+            providers named by `client_id` included, and say so in
+            `post_quantum_identity_strict`. A client that forces strict
+            post-quantum identity sets it. A `require_modern_provider`
+            request is answered the same way once strict post-quantum
+            identity has started on the platform: that happens by itself
+            when 80% of the providers with a proven post-quantum seal list a
+            post-quantum key. A strict answer can hold fewer providers than
+            `count`.
+          type: boolean
         strict:
           description: |
             Answer the requested targets only. Unset, as a client before the
@@ -18475,6 +18689,15 @@ components:
             which the override can never turn on. Absent overrides nothing.
             The api answers it over http only; in-process callers never see
             it.
+          type: boolean
+        post_quantum_identity_strict:
+          description: |
+            The answer holds only providers listed with a post-quantum
+            identity key: the request set `require_post_quantum_identity`, or
+            it set `require_modern_provider` after strict post-quantum
+            identity started on the platform. A client then requires a
+            post-quantum identity proof from every peer of the window
+            clients it makes next. Absent otherwise.
           type: boolean
         carrier:
           description: |

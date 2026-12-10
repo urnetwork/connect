@@ -45,8 +45,12 @@ import (
 //     the signed registration history that `EncryptionModeRequired` enforces
 //     (DESIGNNOTES3). A failed fetch returns its error: the session treats that
 //     as an availability failure, never as evidence of substitution.
+//   - `NewPeerClientKeyListingFetcher` reads `<apiUrl>/key/<peer_id>` for the
+//     post-quantum key the platform lists beside the Ed25519 key, which
+//     `EncryptionModeRequired` checks (PQ-IDENTITY.md). A failed read returns
+//     its error: the session retries it and never reads it as "no key".
 //
-// Both are unauthenticated GETs through `clientStrategy`, made only when a
+// All are unauthenticated GETs through `clientStrategy`, made only when a
 // session runs the fetcher.
 //
 // The core sdk's private `newDeviceClientSettings` (device_local_provider.go)
@@ -163,5 +167,38 @@ func NewOperatorClientSettings(
 		}
 	}
 
+	// Install the post-quantum identity listing when none is configured. Under
+	// `EncryptionModeRequired` a session seals only once it holds the
+	// platform's listing for the peer's Ed25519 key, and then checks the
+	// post-quantum key listed beside it (PQ-IDENTITY.md). A failed read returns
+	// its error, which the session retries and never reads as "no key".
+	if clientSettings.EncryptionSettings != nil &&
+		clientSettings.EncryptionSettings.NewPeerClientKeyListingFetcher == nil {
+		clientSettings.EncryptionSettings.NewPeerClientKeyListingFetcher = NewApiPeerClientKeyListingFetcher(apiUrl, clientStrategy)
+	}
+
 	return &clientSettings
+}
+
+// A `NewPeerClientKeyListingFetcher` that reads `<apiUrl>/key/<peer_id>`, an
+// unauthenticated GET through clientStrategy, made only when a session runs it.
+func NewApiPeerClientKeyListingFetcher(apiUrl string, clientStrategy *ClientStrategy) func(peerId Id) func(context.Context) (*PeerClientKeyListing, error) {
+	return func(peerId Id) func(context.Context) (*PeerClientKeyListing, error) {
+		url := fmt.Sprintf("%s/key/%s", apiUrl, peerId)
+		return func(fetchCtx context.Context) (*PeerClientKeyListing, error) {
+			r, err := HttpGetWithStrategy(
+				fetchCtx,
+				clientStrategy,
+				url,
+				"",
+				&GetClientKeyResult{},
+				NewNoopApiCallback[*GetClientKeyResult](),
+			)
+			if err != nil {
+				// an availability failure, never "no key"
+				return nil, err
+			}
+			return NewPeerClientKeyListing(r)
+		}
+	}
 }

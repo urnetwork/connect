@@ -597,6 +597,10 @@ type PlatformTransportSettings struct {
 	// default settings; false opts out to ordinary WebSocket.
 	EnableH1Plus bool
 	H1PlusStats  *H1PlusStats
+	// Bounds each h1+ upgrade of this transport's dials, and so how long a
+	// dial waits for the platform's answer before it falls back to WebSocket
+	// (H1UpgradeSettings). Nil uses DefaultH1UpgradeSettings.
+	H1Upgrade *H1UpgradeSettings
 	// H1ConnectionStats reports the currently negotiated H1 carriers. Unlike
 	// H1PlusStats, these are live gauges, scoped by the owner of this collector.
 	H1ConnectionStats *H1ConnectionStats
@@ -1026,6 +1030,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		V2H1Auth: true,
 		// H1+ is opt-out (H1PLUS.md)
 		EnableH1Plus: true,
+		H1Upgrade:    DefaultH1UpgradeSettings(),
 		// the platform transport must carry the per-peer encryption handshake,
 		// so its framer max is the connect runtime minimum message length
 		FramerSettings:                            DefaultFramerSettings(int(DefaultClientSettings().MinimumMessageLenLimit())),
@@ -4252,6 +4257,14 @@ func (self *PlatformTransport) runH3(
 				if err := keyExchangePolicy.Check(serverName, conn.ConnectionState().TLS.CurveID); err != nil {
 					return nil, err
 				}
+			}
+
+			// a PQ-on client asks the platform to prove itself on a stream of
+			// its own, opened before the auth stream; in log mode the answer
+			// is read beside the auth, and a refusing client waits for it
+			// first (platform_auth_transport.go)
+			if err := self.clientStrategy.PlatformAuthPolicy().checkQuic(attemptCtx, serverName, conn, auth.ClientInfo.Json()); err != nil {
+				return nil, err
 			}
 
 			stream, err := conn.OpenStreamSync(attemptCtx)
