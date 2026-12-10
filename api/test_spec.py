@@ -389,6 +389,65 @@ class SpecTest(unittest.TestCase):
         self.assertIn("Residential-only exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.", description)
         self.assertIn("A credential that does not verify is a 401", description)
 
+    def test_find_providers2_answers_every_request_from_modern_providers(self):
+        # server d2665177b (model.FindProviders2ForLookup): the platform sets
+        # require_modern_provider on every lookup it answers, whatever the
+        # request sent, so an unset field no longer keeps the
+        # capability-blind answer the spec described. A named device of the
+        # caller's own network is answered without the requirement only on a
+        # lookup that has a caller (model readFindProviders2NamedModern): a
+        # hosted proxy's, or an exit_class request, the one request the http
+        # route authenticates. Strict post-quantum identity still reads the
+        # request's own field (findProviders2RequestedModernProvider).
+        schemas = self.spec["components"]["schemas"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        find = description(self.spec["paths"]["/network/find-providers2"]["post"])
+        self.assertIn(
+            "Every request is answered from modern providers only, in every "
+            "draw, whether or not it sets `require_modern_provider`",
+            find,
+        )
+        args = schemas["FindProviders2Args"]["properties"]
+        modern = description(args["require_modern_provider"])
+        self.assertIn(
+            "The platform applies this to every request it answers, whether or "
+            "not the request sets it: unset, the answer is the same modern "
+            "providers, never a capability-blind one.",
+            modern,
+        )
+        self.assertIn(
+            "is answered without the requirement on a request answered for a "
+            "caller: a hosted proxy's discovery, or a request with "
+            "`exit_class` and an `Authorization` header.",
+            modern,
+        )
+        self.assertIn(
+            "unset, the answer is still modern providers only, never "
+            "capability-blind.",
+            description(args["post_quantum_encryption"]),
+        )
+        self.assertIn(
+            "The platform's own requirement of modern providers on every "
+            "request does not count",
+            description(args["require_post_quantum_identity"]),
+        )
+        for name in ("post_quantum_encryption", "require_modern_provider"):
+            with self.subTest(field=name):
+                self.assertNotIn("keeps the capability-blind answer", description(args[name]))
+        locations = description(schemas["FindLocationsArgs"]["properties"]["require_modern_provider"])
+        self.assertIn(
+            "the providers `/network/find-providers2` draws from: it answers "
+            "every request from modern providers only",
+            locations,
+        )
+        self.assertIn(
+            "it answers every request from modern providers only",
+            description(self.spec["paths"]["/network/find-provider-locations"]["post"]),
+        )
+
     def test_local_references_resolve(self):
         def visit(value):
             if isinstance(value, dict):
