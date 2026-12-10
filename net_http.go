@@ -2730,9 +2730,9 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
-				self.log.Infof("[net]http parallel %s %s = %s\n", request.Method, request.URL, err)
+				self.log.Infof("[net]http parallel %s %s = %s\n", request.Method, logRequestUrl(request.URL), logRequestErr(err))
 			} else {
-				self.log.Infof("[net]http parallel %s %s = %s\n", request.Method, request.URL, response.Status)
+				self.log.Infof("[net]http parallel %s %s = %s\n", request.Method, logRequestUrl(request.URL), response.Status)
 			}
 		}
 
@@ -2934,9 +2934,9 @@ func (self *ClientStrategy) httpSerial(
 		authProgress.responseHeaders(response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
-				self.log.Infof("[net]http serial %s %s = %s\n", request.Method, request.URL, err)
+				self.log.Infof("[net]http serial %s %s = %s\n", request.Method, logRequestUrl(request.URL), logRequestErr(err))
 			} else {
-				self.log.Infof("[net]http serial %s %s = %s\n", request.Method, request.URL, response.Status)
+				self.log.Infof("[net]http serial %s %s = %s\n", request.Method, logRequestUrl(request.URL), response.Status)
 			}
 		}
 
@@ -2972,9 +2972,9 @@ func (self *ClientStrategy) httpSerial(
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
-				self.log.Infof("[net]http serial hello %s %s = %s\n", helloRequest.Method, helloRequest.URL, err)
+				self.log.Infof("[net]http serial hello %s %s = %s\n", helloRequest.Method, logRequestUrl(helloRequest.URL), logRequestErr(err))
 			} else {
-				self.log.Infof("[net]http serial hello %s %s = %s\n", helloRequest.Method, helloRequest.URL, response.Status)
+				self.log.Infof("[net]http serial hello %s %s = %s\n", helloRequest.Method, logRequestUrl(helloRequest.URL), response.Status)
 			}
 		}
 
@@ -3070,9 +3070,9 @@ func (self *ClientStrategy) WsDialContextWithDialer(ctx context.Context, url str
 		refused := response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden)
 		if self.log.V(2).Enabled() {
 			if err != nil {
-				self.log.Infof("[net]ws dial %s = %s\n", url, err)
+				self.log.Infof("[net]ws dial %s = %s\n", logRequestUrlText(url), logRequestErr(err))
 			} else {
-				self.log.Infof("[net]ws dial %s = %s\n", url, response.Status)
+				self.log.Infof("[net]ws dial %s = %s\n", logRequestUrlText(url), response.Status)
 			}
 		}
 

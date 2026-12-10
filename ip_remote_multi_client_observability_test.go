@@ -74,21 +74,29 @@ func TestRelEventEscaping(t *testing.T) {
 	AssertEqual(t, line, `[rel] event=busy_probe exit=a1b2c3d4 detail="probe timed out after 1.5s" bar=3000`)
 }
 
-// The exit key is the join column across every line in a capture. It must be
-// the id's tail, must be stable, and must not panic on a zero id.
+// The exit key is the join column across every line in a capture. It is the
+// whole id, which every log boundary hashes whole (log_id_scrub.go), is
+// stable, and does not panic on a zero id.
 func TestRelExitId(t *testing.T) {
 	clientId, err := ParseId("01234567-89ab-cdef-0123-456789abcdef")
 	if err != nil {
 		t.Fatal(err)
 	}
-	AssertEqual(t, relExitId(clientId), "89abcdef")
+	AssertEqual(t, relExitId(clientId), "01234567-89ab-cdef-0123-456789abcdef")
 	// the same value the grammar renders for an Id argument
-	AssertEqual(t, relValue(clientId), "89abcdef")
+	AssertEqual(t, relValue(clientId), "01234567-89ab-cdef-0123-456789abcdef")
 
 	// the zero id (a bare fixture channel, or one whose client is gone) is a
 	// value, not a crash
-	zero := relExitId(Id{})
-	AssertEqual(t, len(zero), relExitIdLength)
+	AssertEqual(t, relExitId(Id{}), "00000000-0000-0000-0000-000000000000")
+
+	// a [rel] line leaves a process with no fragment of the id: the boundary
+	// hasher replaces the whole id
+	hasher := testingLogIdHasher()
+	line := relEvent("drop", "provider", clientId)
+	if scrubbed := string(hasher.Scrub([]byte(line), testingLogIdNow)); strings.Contains(scrubbed, "89abcdef") || !strings.Contains(scrubbed, "provider="+hasher.HashId(clientId, testingLogIdNow)) {
+		t.Fatalf("a scrubbed [rel] line kept a fragment of the id: %q", scrubbed)
+	}
 }
 
 // The removal twin's reason token is what makes `grep 'reason=no-receive-ack'`
@@ -582,8 +590,8 @@ func TestActionLinesAreLogged(t *testing.T) {
 	mc.ResetReliabilityMetrics()
 
 	for _, want := range []string{
-		"[rel] event=action name=drop_exit exit=89abcdef",
-		"[rel] event=action name=stall_exit exit=89abcdef stalled=1",
+		"[rel] event=action name=drop_exit exit=01234567-89ab-cdef-0123-456789abcdef",
+		"[rel] event=action name=stall_exit exit=01234567-89ab-cdef-0123-456789abcdef stalled=1",
 		"[rel] event=action name=shuffle",
 		"[rel] event=action name=reset_metrics",
 	} {

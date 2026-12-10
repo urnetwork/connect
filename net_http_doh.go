@@ -1923,13 +1923,11 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	}
 
 	// serveStale is the one place a stale answer leaves this method: it logs (one line per
-	// stale serve, naming the domain — the field signal that failover leaned on the cache) and
-	// counts, so neither can drift from the other. capped carries the failed resolution's cap.
+	// stale serve — the field signal that failover leaned on the cache) and counts, so neither
+	// can drift from the other. capped carries the failed resolution's cap.
 	serveStale := func(capped bool) dohLookupResult {
 		self.staleServeCount.Add(1)
-		// loggerOrDefault: nil-safe against a literally-constructed cache (NewDohCache always
-		// sets log, but a panic in the DNS fallback path is never acceptable)
-		loggerOrDefault(self.log).Infof("[doh]serve stale %s %s (%d addrs)\n", q.RecordType, q.Domain, len(staleAddrs))
+		logStaleServe(self.log, string(q.RecordType), q.Domain, fmt.Sprintf("%d addrs", len(staleAddrs)))
 		return dohLookupResult{addrs: staleAddrs, authoritative: true, stale: true, capped: capped}
 	}
 
@@ -2075,7 +2073,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	}
 	if response, ok := self.staleForward(qType, domain, time.Now()); ok {
 		self.staleServeCount.Add(1)
-		loggerOrDefault(self.log).Infof("[doh]serve stale %s %s (raw)\n", qType, domain)
+		logStaleServe(self.log, fmt.Sprint(qType), domain, "raw")
 		return dohForwardResult{response: response, usable: true, stale: true, capped: capped}
 	}
 	return dohForwardResult{capped: capped}
@@ -4422,4 +4420,18 @@ func Punycode(domain string) (string, error) {
 		idna.Transitional(true),
 		idna.StrictDomainName(false),
 	).ToASCII(name)
+}
+
+// Logs a stale serve. The domain is a site the person looked up, so it is named
+// only at V(1): a device's log at the default level names no looked-up domain
+// (owner, 2026-12-08: "Mask them everywhere"). loggerOrDefault: nil-safe against
+// a literally-constructed cache (NewDohCache always sets log, but a panic in
+// the DNS fallback path is never acceptable).
+func logStaleServe(log Logger, recordType string, domain string, detail string) {
+	log = loggerOrDefault(log)
+	if log.V(1).Enabled() {
+		log.Infof("[doh]serve stale %s %s (%s)\n", recordType, domain, detail)
+	} else {
+		log.Infof("[doh]serve stale %s (%s)\n", recordType, detail)
+	}
 }

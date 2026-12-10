@@ -56,6 +56,11 @@ type extenderHelloResultJson struct {
 
 type ExtenderNetworkClientSettings struct {
 	Log Logger
+	// The domains a default-level line masks, which are every domain but
+	// URnetwork's own: a manual host's failure names the host the person
+	// entered, and the resolver's error can name it again
+	// (logTextWithoutDomain).
+	LogDomain *LogDomainSettings
 
 	// The dns name whose A and AAAA answers bootstrap the directory (F1).
 	// Empty disables the bootstrap, which leaves the client on the stored
@@ -205,6 +210,7 @@ type ExtenderNetworkClientSettings struct {
 
 func DefaultExtenderNetworkClientSettings() *ExtenderNetworkClientSettings {
 	return &ExtenderNetworkClientSettings{
+		LogDomain:              DefaultLogDomainSettings(),
 		Subscribe:              true,
 		SampleCount:            DefaultExtenderFeedSampleCount,
 		MinBackoff:             1 * time.Second,

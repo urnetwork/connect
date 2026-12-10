@@ -12,8 +12,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -443,5 +445,32 @@ func TestWholeWorkActualLifecycleCancellationJoinsPendingHttp(t *testing.T) {
 	}
 	if err := outbox.close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A failed whole-work request names neither the client nor its key: the
+// transport's error quoted the request url, whose query carries the client's id
+// and public key, and the error is logged on the device at error level
+// ("[contract]whole-work evidence pending"). A canceled owner fails the first
+// attempt without dialing, so the test needs no network.
+func TestOriginalWorkCaptureHttpErrorOmitsTheRequestUrl(t *testing.T) {
+	clientIdHex := hex.EncodeToString(NewId().Bytes())
+	publicKeyHex := strings.Repeat("5e", 32)
+	query := url.Values{"client": {clientIdHex}, "key": {publicKeyHex}}
+	endpoint := "http://work-capture.example/provider-work/v1/requests?" + query.Encode()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := originalWorkCaptureHttp(ctx, &http.Client{}, http.MethodGet, endpoint, nil, 1024)
+	if err == nil {
+		t.Fatal("a canceled request succeeded")
+	}
+	for _, raw := range []string{clientIdHex, publicKeyHex, "work-capture.example"} {
+		if strings.Contains(err.Error(), raw) {
+			t.Fatalf("the error names %q: %v", raw, err)
+		}
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("the error lost its cause: %v", err)
 	}
 }
