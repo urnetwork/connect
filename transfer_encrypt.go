@@ -651,7 +651,9 @@ type EncryptionSettings struct {
 	// of the seal-proven providers list a post-quantum key (owner decision D8),
 	// its discovery answers say so (`FindProviders2Result.PostQuantumIdentityStrict`)
 	// and the window generator sets this on every Required window client it
-	// makes afterwards. Set here, it forces strict from the client.
+	// makes afterwards. Set here, it makes this client strict; the window
+	// generator's own switch (`ApiMultiClientGeneratorSettings.RequirePostQuantumIdentity`)
+	// also asks discovery for listed providers only.
 	RequirePostQuantumIdentity bool
 
 	// NewPeerClientKeyListingFetcher, when non-nil, reads a peer's identity
