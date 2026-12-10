@@ -2,7 +2,8 @@ package connect
 
 // Scrubs the header fields that a device's own network stack writes and that
 // providers would otherwise read to link the device's connections: the TCP
-// timestamp clock, the IPv4 identification and the IPv6 flow label.
+// timestamp clock, the IPv4 identification, the IPv6 flow label and an IPv6
+// atomic fragment's identification.
 //
 // The stack that writes them is the OS for the app tun, gVisor for the
 // socket, probe and hosted tunnels, and a WireGuard peer's own OS behind the
@@ -36,6 +37,12 @@ package connect
 //     group (ip_fragment.go), which comes from the same generator.
 //   - The IPv6 flow label: zero, meaning unlabeled (RFC 6437). No hop inside
 //     the tunnel balances on it, and the provider re-originates the flow.
+//   - The identification of an IPv6 atomic fragment, a Fragment header with
+//     offset 0 and no more fragments (RFC 6946), which leaves as a whole
+//     packet: the next id from the IPv6 fragment generator, as every
+//     fragment of a datagram the reassembler completes gets
+//     (ip_ipv6_fragment.go). Stacks number fragments from a counter, so the
+//     stack's id would link a device's datagrams as an IPv4 id would.
 //
 // None of these values comes from a device, client or destination id.
 
@@ -91,7 +98,8 @@ func tunnelScrubIngress(packet []byte, timestampOffset uint32) {
 }
 
 // The TCP segment of an unfragmented packet. On egress it also scrubs the IP
-// header of any packet: the IPv4 identification or the IPv6 flow label.
+// header of any packet: the IPv4 identification, or the IPv6 flow label and an
+// atomic fragment's identification.
 func tunnelScrubTcp(packet []byte, egress bool) (tcp []byte, ok bool) {
 	if len(packet) == 0 {
 		return
@@ -129,7 +137,19 @@ func tunnelScrubTcp(packet []byte, egress bool) (tcp []byte, ok bool) {
 			packet[3] = 0
 		}
 		walk, walkOk := walkIpv6ExtensionHeaders(packet)
-		if !walkOk || walk.fragmented || walk.nextHeader != ipProtocolNumberTcp {
+		if !walkOk {
+			return
+		}
+		if egress && walk.fragmentPresent && !walk.fragmented {
+			// An atomic fragment (offset 0, no more fragments; RFC 6946)
+			// leaves as a whole packet, with the identification its stack
+			// chose. It takes one from the keyed permutation that names every
+			// datagram the fragment gate completes (ip_ipv6_fragment.go), so
+			// the stack's never shows. No checksum covers the Fragment header.
+			at := walk.fragment.headerOffset + 4
+			binary.BigEndian.PutUint32(packet[at:at+4], nextIpv6FragmentIdentification())
+		}
+		if walk.fragmented || walk.nextHeader != ipProtocolNumberTcp {
 			return
 		}
 		tcp = packet[walk.transportOffset:walk.payloadEnd]
