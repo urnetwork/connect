@@ -468,8 +468,8 @@ func TestTunnelNatPortsEndAnsweredDnsQueries(t *testing.T) {
 // A full table evicts a sixteenth of its cap by count, the cheapest to lose
 // first: closed connections, then the least recently active of the UDP flows,
 // pings, unanswered SYNs and connections idle past the provider's reaper. A
-// live connection is never evicted, and a table full of them refuses a new
-// flow.
+// live connection is never evicted, and a TCP share full of them refuses a
+// new connection.
 func TestTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T) {
 	testTunnelNatPortsEvictTheCheapestFlowsFirst(t, TunnelNatMaxFlowCount)
 }
@@ -595,7 +595,8 @@ func testTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T, maxFlowCount int
 			t.Fatalf("after evicting udp flows: %d of the oldest and %d later ones left, want 1 and %d", oldest, later, sixteenth-1)
 		}
 
-		// only live connections: the new flow is refused, and none is evicted
+		// only live connections in the tcp share: the new connection is
+		// refused, and none is evicted
 		for i := range sixteenth - 1 {
 			openLive(liveCount + sixteenth + i)
 		}
@@ -609,14 +610,15 @@ func testTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T, maxFlowCount int
 			}
 		}
 		tunnelNat.ports.stateLock.Unlock()
-		for i := range maxFlowCount - count() {
+		share := maxFlowCount - sixteenth
+		for i := range share - count() {
 			openLive(liveCount + 2*sixteenth - 1 + i)
 		}
 		if tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 65000, remoteOf(7), 443, tcpFlagSyn, 1)) {
 			t.Fatal("a new connection evicted a live one")
 		}
-		if n := count(); n != maxFlowCount {
-			t.Fatalf("%d flows after a refused connection, want a full table of %d", n, maxFlowCount)
+		if n := count(); n != share {
+			t.Fatalf("%d flows after a refused connection, want the tcp share of %d", n, share)
 		}
 		// past the provider's reaper an idle connection may go
 		time.Sleep(tunnelNatPortTcpReapTimeout)

@@ -64,10 +64,15 @@ package connect
 // mapping as well (TunnelNat.EgressPath, ReturnPath).
 //
 // A full table, at its cap, first drops its expired flows, then evicts a
-// sixteenth of the cap by count, the cheapest to lose first: closed TCP connections, then the
-// least recently active of the UDP flows, pings, unanswered SYNs and TCP
-// connections idle past the provider's reaper. A live TCP connection is never
-// evicted; a table full of them refuses the new flow.
+// sixteenth of the cap by count, the cheapest to lose first: closed TCP
+// connections, then the least recently active of the UDP flows, pings,
+// unanswered SYNs and TCP connections idle past the provider's reaper. A live
+// TCP connection is never evicted. TCP connections hold at most fifteen
+// sixteenths of the table, so DNS and the other UDP flows always find room; a
+// connection past that share evicts only connections, the same way, and when
+// every connection is live it is refused. Then each new connection is refused
+// without a scan of the table until a connection closes or leaves, or the
+// least recently active may have idled past the provider's reaper.
 //
 // Cost: per TCP, UDP or echo packet, one lock, one map lookup, and a 2 byte
 // rewrite with an incremental checksum repair, with no allocation once its
@@ -114,6 +119,8 @@ const (
 	// expired flows first, and then the cheapest sixteenth. An evicted flow
 	// that is still open gets a new address and port on its next packet.
 	tunnelNatPortMaxFlowCount = 16 * 1024
+	// the least cap a table takes, so that a sixteenth of it is a flow
+	tunnelNatPortMinFlowCount = 16
 )
 
 // One end of a flow: its address, an IPv4 address in its IPv4-mapped form, and
@@ -309,17 +316,27 @@ type tunnelNatPorts struct {
 	returns   map[tunnelNatPortReturnKey]*tunnelNatPortFlow
 	// the most flows the table holds, at most tunnelNatPortMaxFlowCount
 	maxFlowCount int
-	sweepTime    time.Time
+	// the TCP connections the table holds, at most tcpMaxFlowCount
+	tcpFlowCount int
+	// whether a new connection found every connection of a full TCP share
+	// live: until a connection closes or leaves, or noTcpRoomUntil, when the
+	// least recently active may have idled past the provider's reaper, a new
+	// connection is refused without a scan
+	noTcpRoom      bool
+	noTcpRoomUntil time.Time
+	sweepTime      time.Time
 	// the source of every draw: crypto/rand, which a test may replace
 	random io.Reader
 }
 
 // A table that holds at most maxFlowCount flows: a positive count no larger
-// than tunnelNatPortMaxFlowCount, which any other count takes.
+// than tunnelNatPortMaxFlowCount, which any other count takes, and at least
+// tunnelNatPortMinFlowCount.
 func newTunnelNatPorts(maxFlowCount int) *tunnelNatPorts {
 	if maxFlowCount <= 0 || tunnelNatPortMaxFlowCount < maxFlowCount {
 		maxFlowCount = tunnelNatPortMaxFlowCount
 	}
+	maxFlowCount = max(maxFlowCount, tunnelNatPortMinFlowCount)
 	return &tunnelNatPorts{
 		flows:        map[tunnelNatPortKey]*tunnelNatPortFlow{},
 		returns:      map[tunnelNatPortReturnKey]*tunnelNatPortFlow{},
@@ -390,32 +407,72 @@ func (self *tunnelNatPorts) removeWithLock(flow *tunnelNatPortFlow) {
 	if self.returns[returnKey] == flow {
 		delete(self.returns, returnKey)
 	}
+	if flow.key.protocol == ipProtocolNumberTcp {
+		self.tcpFlowCount -= 1
+		// a connection left, which may make room for another
+		self.noTcpRoom = false
+	}
 }
 
-// Makes room for a new flow: drops the expired flows, at most once a sweep
-// interval and whenever the table is full, and when it is still full evicts a
-// sixteenth of the cap by count (see the file comment). False when the table
-// is full of live TCP connections.
-func (self *tunnelNatPorts) makeRoomWithLock(now time.Time) bool {
-	if tunnelNatPortSweepInterval <= now.Sub(self.sweepTime) || self.maxFlowCount <= len(self.flows) {
-		self.sweepTime = now
-		for _, flow := range self.flows {
-			if flow.expired(now) {
-				self.removeWithLock(flow)
-			}
+// Adds a new flow to the table, which has room for it.
+func (self *tunnelNatPorts) addWithLock(flow *tunnelNatPortFlow) {
+	self.flows[flow.key] = flow
+	self.returns[flow.returnKey()] = flow
+	if flow.key.protocol == ipProtocolNumberTcp {
+		self.tcpFlowCount += 1
+	}
+}
+
+// Records a packet of a flow, sent or received, with a TCP segment's flags. A
+// connection that closes may make room for another.
+func (self *tunnelNatPorts) observeWithLock(flow *tunnelNatPortFlow, flags byte, egress bool, now time.Time) {
+	closed := flow.closed()
+	flow.observe(flags, egress, now)
+	if !closed && flow.closed() {
+		self.noTcpRoom = false
+	}
+}
+
+// The most TCP connections the table holds: fifteen sixteenths of it, so the
+// last sixteenth is DNS's and the other UDP flows'.
+func (self *tunnelNatPorts) tcpMaxFlowCount() int {
+	return self.maxFlowCount - self.maxFlowCount/16
+}
+
+// Whether a new flow, of TCP when tcp, finds the table or its TCP share full.
+func (self *tunnelNatPorts) fullWithLock(tcp bool) (full bool, tcpFull bool) {
+	tcpFull = tcp && self.tcpMaxFlowCount() <= self.tcpFlowCount
+	return tcpFull || self.maxFlowCount <= len(self.flows), tcpFull
+}
+
+// Drops the expired flows.
+func (self *tunnelNatPorts) sweepWithLock(now time.Time) {
+	self.sweepTime = now
+	for _, flow := range self.flows {
+		if flow.expired(now) {
+			self.removeWithLock(flow)
 		}
 	}
-	if len(self.flows) < self.maxFlowCount {
-		return true
-	}
+}
+
+// Evicts a sixteenth of the cap by count, of the TCP connections alone when
+// tcpOnly, the cheapest to lose first (see the file comment). Returns the
+// soonest a connection it could not evict, a live one, may idle past the
+// provider's reaper.
+func (self *tunnelNatPorts) evictWithLock(now time.Time, tcpOnly bool) (nextEvictableTime time.Time) {
 	type candidate struct {
 		flow *tunnelNatPortFlow
 		rank int
 	}
 	candidates := make([]candidate, 0, len(self.flows))
 	for _, flow := range self.flows {
+		if tcpOnly && flow.key.protocol != ipProtocolNumberTcp {
+			continue
+		}
 		if rank, ok := flow.evictionRank(now); ok {
 			candidates = append(candidates, candidate{flow: flow, rank: rank})
+		} else if evictableTime := flow.activeTime.Add(tunnelNatPortTcpReapTimeout); nextEvictableTime.IsZero() || evictableTime.Before(nextEvictableTime) {
+			nextEvictableTime = evictableTime
 		}
 	}
 	slices.SortFunc(candidates, func(a candidate, b candidate) int {
@@ -427,7 +484,40 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time) bool {
 	for _, candidate := range candidates[:min(len(candidates), max(1, self.maxFlowCount/16))] {
 		self.removeWithLock(candidate.flow)
 	}
-	return len(self.flows) < self.maxFlowCount
+	return nextEvictableTime
+}
+
+// Makes room for a new flow, of TCP when tcp: drops the expired flows, at
+// most once a sweep interval and whenever the table or the TCP share is full,
+// and when it is still full evicts a sixteenth of the cap by count (see the
+// file comment). False when the TCP share is full of live connections; a
+// connection refused so is refused without a scan until a connection closes
+// or leaves, or the least recently active may have idled past the provider's
+// reaper.
+func (self *tunnelNatPorts) makeRoomWithLock(now time.Time, tcp bool) bool {
+	full, tcpFull := self.fullWithLock(tcp)
+	if !full {
+		if tunnelNatPortSweepInterval <= now.Sub(self.sweepTime) {
+			self.sweepWithLock(now)
+		}
+		return true
+	}
+	if tcpFull && self.noTcpRoom && now.Before(self.noTcpRoomUntil) {
+		return false
+	}
+	self.sweepWithLock(now)
+	if full, tcpFull = self.fullWithLock(tcp); !full {
+		return true
+	}
+	nextEvictableTime := self.evictWithLock(now, tcpFull)
+	if full, tcpFull = self.fullWithLock(tcp); !full {
+		return true
+	}
+	if tcpFull {
+		self.noTcpRoom = true
+		self.noTcpRoomUntil = nextEvictableTime
+	}
+	return false
 }
 
 // The flow that one segment, datagram or ping the device sends belongs to,
@@ -452,7 +542,7 @@ func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags by
 		if tcp && !opening {
 			return netip.Addr{}, 0, 0, false
 		}
-		if !self.makeRoomWithLock(now) {
+		if !self.makeRoomWithLock(now, tcp) {
 			return netip.Addr{}, 0, 0, false
 		}
 		entryIndex, port, ok := self.allocateWithLock(key.protocol, key.remote.addr)
@@ -469,10 +559,9 @@ func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags by
 			flow.timestampOffset = newTcpTimestampOffset()
 			flow.synSeq = seq
 		}
-		self.flows[key] = flow
-		self.returns[flow.returnKey()] = flow
+		self.addWithLock(flow)
 	}
-	flow.observe(flags, true, now)
+	self.observeWithLock(flow, flags, true, now)
 	return flow.entryAddr(), flow.port, flow.timestampOffset, true
 }
 
@@ -899,7 +988,7 @@ func (self *tunnelNatPorts) restorePort(
 	if !ok {
 		return netip.Addr{}, 0, 0, false
 	}
-	flow.observe(flags, false, now)
+	self.observeWithLock(flow, flags, false, now)
 	return flow.localAddr(), flow.key.local.port, flow.timestampOffset, true
 }
 
