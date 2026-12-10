@@ -11,6 +11,7 @@ package connect
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"syscall/js"
 	"testing"
@@ -111,6 +112,31 @@ func TestHttpPlatformJsReturnsFetchedBody(t *testing.T) {
 	}
 	if string(body) != `{"ok":true}` {
 		t.Fatalf("body = %q", body)
+	}
+}
+
+// The host can refuse a strategy response before its body is consumed. The
+// host transport still receives the request's browser redirect restriction.
+func TestHttpPlatformJsUsesTheHostTransport(t *testing.T) {
+	requireHttpPlatformJsFetch(t)
+	installHttpPlatformJsFakeFetch(t, func(init, resolve, reject js.Value) {
+		reject.Invoke(js.Global().Get("TypeError").New("unexpected default fetch"))
+	})
+	refused := errors.New("response refused by host")
+	settings := DefaultClientStrategySettings()
+	calls := 0
+	settings.BrowserHttpTransport = dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		calls++
+		if request.Method != http.MethodPost || request.URL.String() != httpPlatformJsTestUrl ||
+			request.Header.Get("js.fetch:redirect") != "error" {
+			t.Errorf("unexpected host request: %s %s, redirect %q", request.Method, request.URL, request.Header.Get("js.fetch:redirect"))
+		}
+		return nil, refused
+	})
+	strategy := NewClientStrategy(t.Context(), settings)
+	t.Cleanup(strategy.Close)
+	if _, err := postHttpPlatformJs(t, WithHttpRedirectsDisabled(t.Context()), strategy); !errors.Is(err, refused) || calls != 1 {
+		t.Fatalf("host transport called %d times, error %v", calls, err)
 	}
 }
 
