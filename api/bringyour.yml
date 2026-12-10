@@ -21155,6 +21155,81 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvsRefusalReply"
 
+  /evs/v1/repos/{repo_id}/activate/migration:
+    servers:
+      - url: https://evs.bringyour.com
+    parameters:
+      - $ref: "#/components/parameters/EvsRepoId"
+      - name: migration
+        in: query
+        required: true
+        description: The migration's 16-byte identifier in hex.
+        schema:
+          type: string
+          pattern: '^[0-9a-fA-F]{32}$'
+      - name: expect
+        in: query
+        required: true
+        description: The mover's digest of the migration, frozen source Genesis, ref heads and signed destination GroupForm, in hex.
+        schema:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Activate a verified cross-log arrival
+      description: |
+        Needs `admin`. Checks every nonempty ref against that migration's signed
+        boundary and verifies the carried group. Seals incoming history and
+        checks the exact inventory again before recording the receipt and
+        publishing the active repo together. An already active repo answers
+        200 when its receipt matches.
+      operationId: evsMergeActivate
+      security:
+        - ServiceTokenAuth: []
+      responses:
+        "200":
+          description: The named arrival is active with the expected receipt. No body.
+        "400":
+          description: An invalid migration identifier or digest.
+        "403":
+          description: Out of scope.
+        "409":
+          description: The arrival, ref inventory, signed boundary or carried group does not match.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "429":
+          description: The write budget cannot admit the operation or the repo is busy.
+        "503":
+          description: The holder cannot answer now.
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: Check the active destination before freeing a migrated source
+      description: |
+        Needs `admin`. Reads the repository's current lifecycle record directly
+        from the holder and checks the exact committed activation receipt.
+      operationId: evsMergeActivationReceipt
+      security:
+        - ServiceTokenAuth: []
+      responses:
+        "200":
+          description: The named arrival is active with the expected receipt. No body.
+        "400":
+          description: An invalid migration identifier or digest.
+        "403":
+          description: Out of scope.
+        "409":
+          description: The active repository does not hold this activation receipt.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: The holder cannot answer now.
+
   /evs/v1/repos/{repo_id}/reseed:
     servers:
       - url: https://evs.bringyour.com
