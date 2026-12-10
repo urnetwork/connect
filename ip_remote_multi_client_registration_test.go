@@ -89,7 +89,7 @@ func newGeneratorRegistrationFixtureWithSettings(t *testing.T, ipVersion int, be
 			return
 		}
 		if key, ok := message.(*protocol.ClientKey); ok {
-			attempt := clientKeyRegistrationHttpAttempt{key: key.PublicKey, response: make(chan string, 1), done: make(chan struct{})}
+			attempt := clientKeyRegistrationHttpAttempt{key: key.PublicKey, postQuantumKey: key.PostQuantumKey, response: make(chan string, 1), done: make(chan struct{})}
 			defer close(attempt.done)
 			select {
 			case attempts <- attempt:
@@ -253,6 +253,35 @@ func testApiMultiClientGeneratorWaitsForKeyRegistrationOfRequiredSessions(t *tes
 	callCancel()
 	if client.Ctx().Err() != nil {
 		t.Fatal("completed setup context canceled the long-lived client")
+	}
+}
+
+// A post-quantum window client registers its Ed25519 key alone: its provider
+// checks it with Ed25519 only, so the 7.3 KB post-quantum binding and its
+// signing would only slow the registration its setup waits for
+// (PQ-IDENTITY.md §3.1).
+func TestApiMultiClientGeneratorWindowClientsPublishNoPostQuantumKey(t *testing.T) {
+	_, client, _, callCtx, callCancel, result, attempts := newGeneratorRegistrationFixtureWithSettings(t, 4, nil, func(settings *ClientSettings) {
+		// as newMultiClientChannel leaves a post-quantum window client's settings
+		settings.EncryptionSettings.Mode = EncryptionModeRequired
+	})
+	defer callCancel()
+	waitForGeneratedKeyRegistration(t, callCtx, result)
+	attempt := nextClientKeyRegistrationAttempt(t, attempts)
+	if !bytes.Equal(attempt.key, client.ClientKeyManager().PublicKey()) {
+		t.Fatal("registration did not carry the client's own key")
+	}
+	if attempt.postQuantumKey != nil {
+		t.Fatal("a window client published its post-quantum key")
+	}
+	attempt.response <- `{"pack":"","error":null}`
+	select {
+	case got := <-result:
+		if got.err != nil || got.client != client {
+			t.Fatalf("setup: %v", got.err)
+		}
+	case <-callCtx.Context.Done():
+		t.Fatal(callCtx.Err())
 	}
 }
 
