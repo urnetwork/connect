@@ -49,6 +49,12 @@ import (
 //     post-quantum key the platform lists beside the Ed25519 key, which
 //     `EncryptionModeRequired` checks (PQ-IDENTITY.md). A failed read returns
 //     its error: the session retries it and never reads it as "no key".
+//   - `NewPeerClientKeyHistoryResultFetcher` reads the same history route as
+//     the whole answer, which for a PQ-on client asks for the platform's
+//     post-quantum attestation of the history's head (G6, PLATFORM-AUTH.md
+//     §11); installed only when the caller set neither history fetcher, and
+//     used in place of `NewPeerClientKeyHistoryFetcher`. With it,
+//     `PlatformAuthPolicy` is the strategy's, which checks the attestation.
 //
 // All are unauthenticated GETs through `clientStrategy`, made only when a
 // session runs the fetcher.
@@ -140,6 +146,11 @@ func NewOperatorClientSettings(
 		}
 	}
 
+	// a caller's own history fetcher is kept as the one the sessions use
+	callerHistoryFetcher := clientSettings.EncryptionSettings != nil &&
+		(clientSettings.EncryptionSettings.NewPeerClientKeyHistoryFetcher != nil ||
+			clientSettings.EncryptionSettings.NewPeerClientKeyHistoryResultFetcher != nil)
+
 	// Install the signed-identity resolver when none is configured. Unlike the
 	// cross-check above this one is enforcing under `EncryptionModeRequired`:
 	// it withholds the session cipher until the contract-supplied identity key
@@ -167,6 +178,18 @@ func NewOperatorClientSettings(
 		}
 	}
 
+	// The same resolver as the whole answer, with the post-quantum attestation
+	// of the history's head for a PQ-on client (G6), which the strategy's
+	// policy checks.
+	if clientSettings.EncryptionSettings != nil && !callerHistoryFetcher {
+		clientSettings.EncryptionSettings.NewPeerClientKeyHistoryResultFetcher = NewApiPeerClientKeyHistoryResultFetcher(apiUrl, clientStrategy)
+	}
+	if clientSettings.EncryptionSettings != nil &&
+		clientSettings.EncryptionSettings.PlatformAuthPolicy == nil &&
+		clientStrategy != nil {
+		clientSettings.EncryptionSettings.PlatformAuthPolicy = clientStrategy.PlatformAuthPolicy()
+	}
+
 	// Install the post-quantum identity listing when none is configured. Under
 	// `EncryptionModeRequired` a session seals only once it holds the
 	// platform's listing for the peer's Ed25519 key, and then checks the
@@ -178,6 +201,38 @@ func NewOperatorClientSettings(
 	}
 
 	return &clientSettings
+}
+
+// A `NewPeerClientKeyHistoryResultFetcher` that reads
+// `<apiUrl>/key/<peer_id>/history`, an unauthenticated GET through
+// clientStrategy, made only when a session runs it. A PQ-on client (the
+// strategy's PlatformAuthPolicy) asks for the post-quantum attestation of the
+// history's head, naming the key-history signer certificates it holds; a
+// PQ-off client asks for nothing.
+func NewApiPeerClientKeyHistoryResultFetcher(apiUrl string, clientStrategy *ClientStrategy) func(peerId Id) func(context.Context) (*GetClientKeyHistoryResult, error) {
+	return func(peerId Id) func(context.Context) (*GetClientKeyHistoryResult, error) {
+		return func(fetchCtx context.Context) (*GetClientKeyHistoryResult, error) {
+			url := fmt.Sprintf("%s/key/%s/history", apiUrl, peerId)
+			if clientStrategy != nil {
+				if query := clientStrategy.PlatformAuthPolicy().SignatureRequestQuery(PlatformSignatureCheckKeyHistory); query != "" {
+					url += "?" + query
+				}
+			}
+			r, err := HttpGetWithStrategy(
+				fetchCtx,
+				clientStrategy,
+				url,
+				"",
+				&GetClientKeyHistoryResult{},
+				NewNoopApiCallback[*GetClientKeyHistoryResult](),
+			)
+			if err != nil {
+				// an availability failure, never evidence of substitution
+				return nil, err
+			}
+			return r, nil
+		}
+	}
 }
 
 // A `NewPeerClientKeyListingFetcher` that reads `<apiUrl>/key/<peer_id>`, an

@@ -98,6 +98,7 @@ func newTestKeyHistorySession(
 	t *testing.T,
 	store PeerClientKeyPinStore,
 	history func(ctx context.Context) ([][]byte, error),
+	configures ...func(settings *EncryptionSettings),
 ) (*peerEncryptionSession, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -108,6 +109,9 @@ func newTestKeyHistorySession(
 	settings.EncryptionSettings.MaxClientKeyHistoryGenerations = 8
 	settings.EncryptionSettings.NewPeerClientKeyHistoryFetcher = func(peerId Id) func(context.Context) ([][]byte, error) {
 		return history
+	}
+	for _, configure := range configures {
+		configure(settings.EncryptionSettings)
 	}
 	g1, err := decodeClientKeyRegistration([]byte(goldenClientKeyG1))
 	if err != nil {

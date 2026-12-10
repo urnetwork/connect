@@ -493,6 +493,10 @@ type ExtenderDirectory struct {
 	// and its write, where a reset and its own save can land
 	saveReadHook func()
 
+	// the post-quantum check of what the directory applies (G8,
+	// SetPostQuantumPolicy); nil checks nothing
+	postQuantumPolicy atomic.Pointer[PlatformAuthPolicy]
+
 	stateLock  sync.Mutex
 	rootKeySet *ExtenderRootKeySet
 	// whether candidates carry the webrtc carrier their records list
@@ -844,7 +848,60 @@ func (self *ExtenderDirectory) ApplyRecord(
 		return false, fmt.Errorf("extender record carries no public key")
 	}
 	self.verified()
+	if err := self.checkPostQuantumRecord(record, body); err != nil {
+		return false, err
+	}
 	return self.applyVerifiedRecord(record, body, keySet, resetVersion, source)
+}
+
+// Sets the post-quantum check of the records and revocations the directory
+// applies from now on (G8, PLATFORM-AUTH.md §12): the client strategy's
+// platform-auth policy, which checks the operator's ML-DSA-87 proof beside the
+// root signature for a PQ-on client and counts what it found. Nil checks
+// nothing. The network client sets it from its strategy.
+func (self *ExtenderDirectory) SetPostQuantumPolicy(policy *PlatformAuthPolicy) {
+	self.postQuantumPolicy.Store(policy)
+}
+
+// Checks the post-quantum proof of a record whose root signature verified,
+// when the record would change the directory: a record no newer than the one
+// held for its key is the same record again, or an older one, which the apply
+// drops, so it is not checked or counted again. An error only when the policy
+// refuses (PlatformExtenderDirectoryRefuseFromRelease); in log mode a failure
+// is counted and the record applies as before.
+func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderRecord, body *protocol.ExtenderRecordBody) error {
+	policy := self.postQuantumPolicy.Load()
+	if policy == nil || !policy.PostQuantum() {
+		return nil
+	}
+	held := func() bool {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		keyRecord := self.keyHexRecords[hex.EncodeToString(body.PublicKey)]
+		return keyRecord != nil && keyRecord.recordBody != nil && body.IssueTimeMs <= keyRecord.recordBody.IssueTimeMs
+	}()
+	if held {
+		return nil
+	}
+	return policy.CheckExtenderDirectoryProof(protocol.ExtenderDirectoryKindRecord, record.Body, record.PostQuantumProof)
+}
+
+// As checkPostQuantumRecord, for a revocation.
+func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.ExtenderRevocation, body *protocol.ExtenderRevocationBody) error {
+	policy := self.postQuantumPolicy.Load()
+	if policy == nil || !policy.PostQuantum() {
+		return nil
+	}
+	held := func() bool {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		keyRecord := self.keyHexRecords[hex.EncodeToString(body.PublicKey)]
+		return keyRecord != nil && keyRecord.revocationBody != nil && body.IssueTimeMs <= keyRecord.revocationBody.IssueTimeMs
+	}()
+	if held {
+		return nil
+	}
+	return policy.CheckExtenderDirectoryProof(protocol.ExtenderDirectoryKindRevocation, revocation.Body, revocation.PostQuantumProof)
 }
 
 // Applies one record whose body has been verified under keySet and whose
@@ -986,6 +1043,9 @@ func (self *ExtenderDirectory) ApplyRevocationSource(
 		return false, fmt.Errorf("extender revocation carries no public key")
 	}
 	self.verified()
+	if err := self.checkPostQuantumRevocation(revocation, body); err != nil {
+		return false, err
+	}
 	return self.applyVerifiedRevocation(revocation, body, keySet, resetVersion, source)
 }
 

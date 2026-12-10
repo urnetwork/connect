@@ -568,6 +568,9 @@ func (self *ExtenderDirectory) ApplyReleaseRecord(
 		}
 	}
 	self.verified()
+	if err := self.checkPostQuantumRecord(record, body); err != nil {
+		return false, err
+	}
 	return self.applyVerifiedRecord(record, body, keySet, generation, ExtenderSourceRelease)
 }
 
