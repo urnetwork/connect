@@ -7,6 +7,11 @@ finds and refuses nothing.
 2026-12-10: the same roots now also certify the key-history signer (G6, §11)
 and the extender directory signer (G8, §12), in log mode the same way.
 
+2026-12-10: the owner's key ceremony made the root and its spare, and the apps
+pin both (`platform_auth_roots.go`): the root's key id is
+`313c24b959a8c20ba9fd2f5dcaaa2958d747c79e034fb02cc1e8decc86f61ea7`, the
+spare's `6f9206e7c5fdd9b5d79f7cf418288c163e3173f507680c22e54665022f831ef3`.
+
 ## 1. The gap
 
 A client with "post quantum" on (a PQ-on client) uses a hybrid ML-KEM key
