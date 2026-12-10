@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -493,6 +494,68 @@ func TestSendBufferNetworkQualityPeersPrefersForwardLane(t *testing.T) {
 			t.Fatalf("chose the companion lane over the forward lane: %+v", peer)
 		}
 	}
+}
+
+// A window client hears its exit only on the exit's return lane, a companion
+// contract that answers the window's own forward contract. Once the window's
+// forward lane has gone idle, that return lane was all the window remembered
+// of its exit, and a network quality change sent the hint back on it: a
+// companion contract request toward the exit, whose origin is a contract the
+// exit holds open toward the window. With none open the platform waits for
+// one and answers Reliability (2026-12-09: most of 3,000-4,300 such answers a
+// minute, from window clients toward their exits). An idle window sends its
+// exit no hint and asks for no contract. A peer that reached the client on its
+// own paid lane, as a consumer reaches a provider, is still hinted on the
+// companion reply lane that answers that lane.
+func TestIdleWindowNetworkQualityChangeAsksNoCompanionContract(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+	synctest.Test(t, func(t *testing.T) {
+		oob := &contractRetryOob{
+			clientId: NewId(),
+			answer:   func(int) contractRetryAnswer { return contractRetryReliability },
+		}
+		settings := contractRetryTestSettings()
+		// only this client's own change reaches it
+		settings.SkipNetworkQualityListener = true
+		window := newContractRetryTestClient(t, oob, settings)
+		exitId := NewId()
+		consumerId := NewId()
+		// as the receive sequences hand them over: the exit's return traffic on
+		// its companion lane, the consumer's traffic on its own paid lane
+		window.receive(TransferPath{SourceId: exitId}, nil, Peer{
+			ProvideMode: protocol.ProvideMode_Stream,
+			TransferKey: TransferKey{CompanionContract: true},
+		})
+		window.receive(TransferPath{SourceId: consumerId}, nil, Peer{
+			ProvideMode: protocol.ProvideMode_Stream,
+		})
+		if _, found := window.sendBuffer.networkQualityPeers()[exitId]; found {
+			t.Fatal("the idle window has a live lane to its exit")
+		}
+		applied := make(chan uint64, 1)
+		func() {
+			window.networkQuality.stateLock.Lock()
+			defer window.networkQuality.stateLock.Unlock()
+			window.networkQuality.afterLocalApplyForTest = func(generation uint64) {
+				applied <- generation
+			}
+		}()
+
+		window.NetworkQualityChanged()
+		if generation := <-applied; generation != 1 {
+			t.Fatalf("the change applied generation %d, want 1", generation)
+		}
+		synctest.Wait()
+
+		if companionCount, regularCount := oob.requestCounts(exitId); companionCount != 0 || regularCount != 0 {
+			t.Fatalf("the idle window's hint asked for %d companion and %d regular contracts toward its exit, want none", companionCount, regularCount)
+		}
+		if companionCount, _ := oob.requestCounts(consumerId); companionCount == 0 {
+			t.Fatal("a peer that reached the client on its paid lane got no hint on the companion reply lane")
+		}
+	})
 }
 
 // A client that skips the process-wide network quality listener list never

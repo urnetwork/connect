@@ -3212,11 +3212,11 @@ paths:
         shape as `/network/clients` otherwise: resident status, connections,
         provide status.
 
-        A WireGuard config with a shared secret is shown only in the answer
-        that makes it. Its `wg_config` here has the public fields and
-        `has_preshared_key`; `client_private_key` and `config` are empty and
-        `preshared_key` is absent. To download a config again, make a new
-        one with `/network/proxy/wg-config`.
+        A WireGuard config with a shared secret, as every new config has,
+        is shown only in the answer that makes it. Its `wg_config` here has
+        the public fields and `has_preshared_key`; `client_private_key` and
+        `config` are empty and `preshared_key` is absent. To download a
+        config again, make a new one with `/network/proxy/wg-config`.
 
         SOCKS and WireGuard are part of Pro. Each proxy's `pro_features` lists
         the Pro-only features it holds credentials for (`socks_proxy` for a
@@ -3461,8 +3461,8 @@ paths:
         The config used until now keeps working for 30 days, or until the
         next new config, whichever comes first. `revoke_previous` ends it at
         once, for a lost device or a leaked file. A config without a shared
-        secret, from before they existed or from a create that did not ask
-        for one, is replaced the same way.
+        secret, made before every new config had one, is replaced the same
+        way.
 
         A proxy gets at most one new config a minute and 20 a day; over that,
         the call answers 200 with `error.rate_limited`. When the proxy's host
@@ -3879,11 +3879,11 @@ paths:
         and the tolerance can be tuned in the input.
         Note that a location or group will need to be mapped to an actual provider
         using `/network/find-providers2`.
-        With `require_modern_provider`, the list holds only the supply a
-        `/network/find-providers2` request with `require_modern_provider`
-        draws from (see `FindLocationsArgs`). An empty `query` then lists
-        the locations `/network/provider-locations` lists, without those
-        that have no modern provider.
+        With `require_modern_provider`, the list holds only the supply
+        `/network/find-providers2` draws from: it answers every request from
+        modern providers only (see `FindLocationsArgs`). An empty `query`
+        then lists the locations `/network/provider-locations` lists,
+        without those that have no modern provider.
       operationId: networkFindProviderLocations
       security: []
       requestBody:
@@ -3959,6 +3959,11 @@ paths:
         request may also select protocol `any`: every provider of both
         protocol labels in one pool. A request without `select` gets exactly
         the answer it got before the field.
+
+        Every request is answered from modern providers only, in every draw,
+        whether or not it sets `require_modern_provider`, whose description
+        says what makes a provider modern and the one exception, the caller's
+        own devices.
 
         A request with `exit_class` (UR Pro) is answered for the caller its
         `Authorization` header names: `Bearer` with the network credential,
@@ -15644,18 +15649,28 @@ components:
                 If the client supports ECH, this is not needed, since the HTTP proxy URL will itself be the auth.
               type: boolean
             enable_wg:
-              description: Optional. |
-                If enabled, a WireGuard configuration will be created for the proxy.
+              description: |
+                Optional. If enabled, a WireGuard configuration will be
+                created for the proxy. It always has a shared secret
+                (WireGuard's preshared key), and it is shown only in this
+                answer: see `wg_preshared_key`.
               type: boolean
             wg_preshared_key:
               description: |
-                Optional, with `enable_wg`. Give the WireGuard config a shared
-                secret (WireGuard's preshared key), which keeps recorded
-                traffic closed even if its key exchange is broken later.
-                Recommended: use `wg_config.config` as it is, since it holds
-                the secret. The config is then shown only in this answer. If
-                no proxy host can set a secret, the create is refused with
-                `wg_preshared_key_unavailable`. Default false.
+                Optional, with `enable_wg`, and not needed: every new
+                WireGuard config has a shared secret (WireGuard's preshared
+                key), whether this is set or not. The secret keeps recorded
+                traffic closed even if the key exchange is broken later. Use
+                `wg_config.config` as it is, since it holds the secret.
+
+                The config is shown only in this answer, at creation. We keep
+                neither its private key nor a readable copy of its secret, so
+                `/network/proxies` lists it with `has_preshared_key` and
+                without the file. To get a config again, make a new one with
+                `/network/proxy/wg-config`; the one used until then keeps
+                working for 30 days. If no proxy host can set a secret, the
+                create is refused with `wg_preshared_key_unavailable`; a
+                config is never made without the secret instead.
               type: boolean
             unique_exit:
               description: |
@@ -16049,10 +16064,10 @@ components:
               type: boolean
             wg_preshared_key_unavailable:
               description: |
-                A create that needs a WireGuard shared secret
-                (`proxy_config.wg_preshared_key`) found no proxy host that can
-                set one right now. Nothing was created, and neither the proxy
-                cap nor the create rate was spent: try again later.
+                A create with WireGuard (`proxy_config.enable_wg`), whose
+                config always has a shared secret, found no proxy host that
+                can set one right now. Nothing was created, and neither the
+                proxy cap nor the create rate was spent: try again later.
               type: boolean
             message:
               type: string
@@ -18167,16 +18182,17 @@ components:
           type: string
         require_modern_provider:
           description: |
-            List only modern supply, the providers a
-            `/network/find-providers2` request with `require_modern_provider`
-            draws from. A location the platform's latest score export found
-            no modern provider for is left out, and each listed location's
+            List only modern supply, the providers `/network/find-providers2`
+            draws from: it answers every request from modern providers only,
+            whether or not the request sets `require_modern_provider`. A
+            location the platform's latest score export found no modern
+            provider for is left out, and each listed location's
             `provider_count` and `stable` count its modern providers only. A
             location whose supply was exported before the platform counted
-            modern providers is listed as without the field. A client whose
-            connections require end-to-end encryption sets it, so it is never
-            offered a location it cannot connect to; unset keeps the
-            capability-blind list.
+            modern providers is listed as without the field. A client sets it
+            so it is never offered a location it cannot connect to. Unset, the
+            list is capability-blind: it can hold locations, and count
+            providers, that find-providers2 does not answer.
           type: boolean
 
     FindLocationsResult:
@@ -18363,28 +18379,54 @@ components:
             providers named by `client_id` included. A provider that never
             declared them, as no provider did before the declaration existed,
             is left out. A client whose connections require post-quantum
-            encryption sets it; unset keeps the capability-blind answer.
+            encryption sets it. It narrows the answer every request gets,
+            modern providers only (`require_modern_provider`): unset, the
+            answer is still modern providers only, never capability-blind.
           type: boolean
         require_modern_provider:
           description: |
             Keep only modern providers, in every draw, providers named by
-            `client_id` included, except a named provider in the caller's own
-            network. A provider is modern when the platform's probe measured
-            it negotiating end-to-end post-quantum encryption with resizable
-            transfer windows: a positive post-quantum outcome within the last
-            eight hours, with window evidence from the last seven days (only
-            the evidence of the last seven days while the platform's
-            post-quantum signal is not ready). No provider is modern by its
-            own declaration, whatever provide keys it holds, and a provider
-            holding neither a Public nor a Network key is never modern. A
-            provider named by `client_id` that belongs to the caller's own
-            network, one of the caller's own devices, is answered without the
-            requirement: the probe cannot reach a device that provides only to
-            its network, and the client still requires a sealed end-to-end
-            session with it, so nothing is ever sent to it in plaintext. With
-            `post_quantum_encryption` too, both filters apply. A client whose
-            connections require end-to-end encryption sets it; unset keeps
-            the capability-blind answer.
+            `client_id` included, except the caller's own devices (below).
+            The platform applies this to every request it answers, whether or
+            not the request sets it: unset, the answer is the same modern
+            providers, never a capability-blind one. A provider is modern when
+            the platform's probe measured it negotiating end-to-end
+            post-quantum encryption with resizable transfer windows: a
+            positive post-quantum outcome within the last eight hours, with
+            window evidence from the last seven days (only the evidence of the
+            last seven days while the platform's post-quantum signal is not
+            ready). No provider is modern by its own declaration, whatever
+            provide keys it holds, and a provider holding neither a Public nor
+            a Network key is never modern. A provider named by `client_id`
+            that belongs to the caller's own network, one of the caller's own
+            devices, is answered without the requirement on a request answered
+            for a caller: a hosted proxy's discovery, or a request with
+            `exit_class` and an `Authorization` header. Every other request
+            over http is answered without a caller, so a device it names is
+            answered only when modern. The probe cannot reach a device that
+            provides only to its network, and the client still requires a
+            sealed end-to-end session with it, so nothing is ever sent to it in
+            plaintext. With `post_quantum_encryption` too, both filters apply.
+            A client whose connections require end-to-end encryption sets it,
+            and only a request that sets it itself is answered under strict
+            post-quantum identity once that has started
+            (`require_post_quantum_identity`).
+          type: boolean
+        require_post_quantum_identity:
+          description: |
+            Keep only providers the platform lists with a post-quantum
+            identity key (the `post_quantum_key` of `/key/{clientId}`),
+            providers named by `client_id` included, and say so in
+            `post_quantum_identity_strict`. A client that forces strict
+            post-quantum identity sets it. A request that sets
+            `require_modern_provider` itself is answered the same way once
+            strict post-quantum identity has started on the platform: that
+            happens by itself when 80% of the providers with a proven
+            post-quantum seal list a post-quantum key. The platform's own
+            requirement of modern providers on every request does not count:
+            a request without `require_modern_provider` is answered under
+            strict post-quantum identity only when it sets this field. A
+            strict answer can hold fewer providers than `count`.
           type: boolean
         strict:
           description: |
@@ -18666,6 +18708,15 @@ components:
             which the override can never turn on. Absent overrides nothing.
             The api answers it over http only; in-process callers never see
             it.
+          type: boolean
+        post_quantum_identity_strict:
+          description: |
+            The answer holds only providers listed with a post-quantum
+            identity key: the request set `require_post_quantum_identity`, or
+            it set `require_modern_provider` itself after strict post-quantum
+            identity started on the platform. A client then requires a
+            post-quantum identity proof from every peer of the window
+            clients it makes next. Absent otherwise.
           type: boolean
         carrier:
           description: |

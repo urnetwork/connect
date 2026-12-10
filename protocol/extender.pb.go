@@ -769,9 +769,18 @@ type ExtenderRecord struct {
 	// over "ur-extender-record-v1" || Body
 	RootSignature []byte `protobuf:"bytes,2,opt,name=RootSignature,proto3" json:"RootSignature,omitempty"`
 	// first 8 bytes of sha256 of the signing public key
-	RootKeyId     []byte `protobuf:"bytes,3,opt,name=RootKeyId,proto3" json:"RootKeyId,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RootKeyId []byte `protobuf:"bytes,3,opt,name=RootKeyId,proto3" json:"RootKeyId,omitempty"`
+	// The operator's post-quantum proof of the same Body beside the root
+	// signature (G8, PLATFORM-AUTH.md §12): an ML-DSA-87 signature by the
+	// extender directory signer, whose certificate a pinned platform root
+	// issued (protocol.ExtenderDirectoryProof, about 4.7 KB). Only a client
+	// with post quantum on checks it. The dns sets and the seed bundles carry
+	// none, and a feed sends it only to a client that asks
+	// (ExtenderFeedRequest.PostQuantum). A reader that predates the field
+	// skips it.
+	PostQuantumProof []byte `protobuf:"bytes,4,opt,name=PostQuantumProof,proto3" json:"PostQuantumProof,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ExtenderRecord) Reset() {
@@ -821,6 +830,13 @@ func (x *ExtenderRecord) GetRootSignature() []byte {
 func (x *ExtenderRecord) GetRootKeyId() []byte {
 	if x != nil {
 		return x.RootKeyId
+	}
+	return nil
+}
+
+func (x *ExtenderRecord) GetPostQuantumProof() []byte {
+	if x != nil {
+		return x.PostQuantumProof
 	}
 	return nil
 }
@@ -892,8 +908,11 @@ type ExtenderRevocation struct {
 	// over "ur-extender-revocation-v1" || Body
 	RootSignature []byte `protobuf:"bytes,2,opt,name=RootSignature,proto3" json:"RootSignature,omitempty"`
 	RootKeyId     []byte `protobuf:"bytes,3,opt,name=RootKeyId,proto3" json:"RootKeyId,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// The operator's post-quantum proof of the same Body, as
+	// ExtenderRecord.PostQuantumProof.
+	PostQuantumProof []byte `protobuf:"bytes,4,opt,name=PostQuantumProof,proto3" json:"PostQuantumProof,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ExtenderRevocation) Reset() {
@@ -943,6 +962,13 @@ func (x *ExtenderRevocation) GetRootSignature() []byte {
 func (x *ExtenderRevocation) GetRootKeyId() []byte {
 	if x != nil {
 		return x.RootKeyId
+	}
+	return nil
+}
+
+func (x *ExtenderRevocation) GetPostQuantumProof() []byte {
+	if x != nil {
+		return x.PostQuantumProof
 	}
 	return nil
 }
@@ -1030,9 +1056,14 @@ func (*ExtenderGossipMessage_Record) isExtenderGossipMessage_Message() {}
 func (*ExtenderGossipMessage_Revocation) isExtenderGossipMessage_Message() {}
 
 type ExtenderFeedRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SampleCount   uint32                 `protobuf:"varint,1,opt,name=SampleCount,proto3" json:"SampleCount,omitempty"`
-	Subscribe     bool                   `protobuf:"varint,2,opt,name=Subscribe,proto3" json:"Subscribe,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	SampleCount uint32                 `protobuf:"varint,1,opt,name=SampleCount,proto3" json:"SampleCount,omitempty"`
+	Subscribe   bool                   `protobuf:"varint,2,opt,name=Subscribe,proto3" json:"Subscribe,omitempty"`
+	// The client checks the operator's post-quantum proofs (post quantum on),
+	// so the feed sends records and revocations with them
+	// (ExtenderRecord.PostQuantumProof). Unset, the feed sends them without,
+	// as it always did. A feed that predates the field sends what it holds.
+	PostQuantum   bool `protobuf:"varint,3,opt,name=PostQuantum,proto3" json:"PostQuantum,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1077,6 +1108,13 @@ func (x *ExtenderFeedRequest) GetSampleCount() uint32 {
 func (x *ExtenderFeedRequest) GetSubscribe() bool {
 	if x != nil {
 		return x.Subscribe
+	}
+	return false
+}
+
+func (x *ExtenderFeedRequest) GetPostQuantum() bool {
+	if x != nil {
+		return x.PostQuantum
 	}
 	return false
 }
@@ -1586,28 +1624,31 @@ const file_extender_proto_rawDesc = "" +
 	"\x10RealityPublicKey\x18\x0f \x01(\fR\x10RealityPublicKey\x12$\n" +
 	"\rCanaryChannel\x18\x10 \x01(\tR\rCanaryChannel\x12$\n" +
 	"\rMeasurementId\x18\x11 \x01(\fR\rMeasurementId\x122\n" +
-	"\x14RequiredCapabilities\x18\x12 \x03(\tR\x14RequiredCapabilities\"h\n" +
+	"\x14RequiredCapabilities\x18\x12 \x03(\tR\x14RequiredCapabilities\"\x94\x01\n" +
 	"\x0eExtenderRecord\x12\x12\n" +
 	"\x04Body\x18\x01 \x01(\fR\x04Body\x12$\n" +
 	"\rRootSignature\x18\x02 \x01(\fR\rRootSignature\x12\x1c\n" +
-	"\tRootKeyId\x18\x03 \x01(\fR\tRootKeyId\"z\n" +
+	"\tRootKeyId\x18\x03 \x01(\fR\tRootKeyId\x12*\n" +
+	"\x10PostQuantumProof\x18\x04 \x01(\fR\x10PostQuantumProof\"z\n" +
 	"\x16ExtenderRevocationBody\x12\x1c\n" +
 	"\tPublicKey\x18\x01 \x01(\fR\tPublicKey\x12 \n" +
 	"\vIssueTimeMs\x18\x02 \x01(\x04R\vIssueTimeMs\x12 \n" +
-	"\vNetworkHost\x18\x03 \x01(\tR\vNetworkHost\"l\n" +
+	"\vNetworkHost\x18\x03 \x01(\tR\vNetworkHost\"\x98\x01\n" +
 	"\x12ExtenderRevocation\x12\x12\n" +
 	"\x04Body\x18\x01 \x01(\fR\x04Body\x12$\n" +
 	"\rRootSignature\x18\x02 \x01(\fR\rRootSignature\x12\x1c\n" +
-	"\tRootKeyId\x18\x03 \x01(\fR\tRootKeyId\"\x98\x01\n" +
+	"\tRootKeyId\x18\x03 \x01(\fR\tRootKeyId\x12*\n" +
+	"\x10PostQuantumProof\x18\x04 \x01(\fR\x10PostQuantumProof\"\x98\x01\n" +
 	"\x15ExtenderGossipMessage\x123\n" +
 	"\x06Record\x18\x01 \x01(\v2\x19.bringyour.ExtenderRecordH\x00R\x06Record\x12?\n" +
 	"\n" +
 	"Revocation\x18\x02 \x01(\v2\x1d.bringyour.ExtenderRevocationH\x00R\n" +
 	"RevocationB\t\n" +
-	"\aMessage\"U\n" +
+	"\aMessage\"w\n" +
 	"\x13ExtenderFeedRequest\x12 \n" +
 	"\vSampleCount\x18\x01 \x01(\rR\vSampleCount\x12\x1c\n" +
-	"\tSubscribe\x18\x02 \x01(\bR\tSubscribe\"\xd6\x01\n" +
+	"\tSubscribe\x18\x02 \x01(\bR\tSubscribe\x12 \n" +
+	"\vPostQuantum\x18\x03 \x01(\bR\vPostQuantum\"\xd6\x01\n" +
 	"\x11ExtenderFeedFrame\x123\n" +
 	"\x06Record\x18\x01 \x01(\v2\x19.bringyour.ExtenderRecordH\x00R\x06Record\x12?\n" +
 	"\n" +

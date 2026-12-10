@@ -4259,6 +4259,14 @@ func (self *PlatformTransport) runH3(
 				}
 			}
 
+			// a PQ-on client asks the platform to prove itself on a stream of
+			// its own, opened before the auth stream; in log mode the answer
+			// is read beside the auth, and a refusing client waits for it
+			// first (platform_auth_transport.go)
+			if err := self.clientStrategy.PlatformAuthPolicy().checkQuic(attemptCtx, serverName, conn, auth.ClientInfo.Json()); err != nil {
+				return nil, err
+			}
+
 			stream, err := conn.OpenStreamSync(attemptCtx)
 			if err != nil {
 				self.log.Infof("[c]h3 open stream err = %s\n", err)

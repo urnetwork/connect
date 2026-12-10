@@ -197,6 +197,15 @@ message ExtenderRecord {
     bytes RootSignature = 2;
     // first 8 bytes of sha256 of the signing public key
     bytes RootKeyId = 3;
+    // The operator's post-quantum proof of the same Body beside the root
+    // signature (G8, PLATFORM-AUTH.md §12): an ML-DSA-87 signature by the
+    // extender directory signer, whose certificate a pinned platform root
+    // issued (protocol.ExtenderDirectoryProof, about 4.7 KB). Only a client
+    // with post quantum on checks it. The dns sets and the seed bundles carry
+    // none, and a feed sends it only to a client that asks
+    // (ExtenderFeedRequest.PostQuantum). A reader that predates the field
+    // skips it.
+    bytes PostQuantumProof = 4;
 }
 
 message ExtenderRevocationBody {
@@ -211,6 +220,9 @@ message ExtenderRevocation {
     // over "ur-extender-revocation-v1" || Body
     bytes RootSignature = 2;
     bytes RootKeyId = 3;
+    // The operator's post-quantum proof of the same Body, as
+    // ExtenderRecord.PostQuantumProof.
+    bytes PostQuantumProof = 4;
 }
 
 message ExtenderGossipMessage {
@@ -223,6 +235,11 @@ message ExtenderGossipMessage {
 message ExtenderFeedRequest {
     uint32 SampleCount = 1;
     bool Subscribe = 2;
+    // The client checks the operator's post-quantum proofs (post quantum on),
+    // so the feed sends records and revocations with them
+    // (ExtenderRecord.PostQuantumProof). Unset, the feed sends them without,
+    // as it always did. A feed that predates the field sends what it holds.
+    bool PostQuantum = 3;
 }
 
 message ExtenderFeedFrame {

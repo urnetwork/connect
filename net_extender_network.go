@@ -37,7 +37,7 @@ import (
 // Every clock and every side effect is a settings seam -- `Now`, `ResolveDns`,
 // `Hello` -- so the whole loop is deterministic in tests.
 
-// The hello answer this client reads. Both fields are additive (B4, C7): an
+// The hello answer this client reads. Every field is additive (B4, C7): an
 // operator that has not configured root keys answers with none, which leaves
 // the stored anchor alone, and one that does not serve a gossip identity yet
 // answers with an empty id, which means there is no operator to dial (D3).
@@ -46,12 +46,17 @@ type ExtenderHelloResult struct {
 	RootPublicKeyHexes []string
 	// The operator gossip node's libp2p peer id, empty when it has none (C6).
 	GossipPeerId string
+	// The extender directory signers' certificates in date (G8,
+	// PLATFORM-AUTH.md §12), for a PQ-on client that asked, less those it
+	// said it holds: what the post-quantum proofs of the records name.
+	DirectoryCertificates [][]byte
 }
 
 // The json shape of the hello fields this client reads.
 type extenderHelloResultJson struct {
-	ExtenderRootPublicKeys []string `json:"extender_root_public_keys"`
-	GossipPeerId           string   `json:"gossip_peer_id"`
+	ExtenderRootPublicKeys        []string `json:"extender_root_public_keys"`
+	GossipPeerId                  string   `json:"gossip_peer_id"`
+	ExtenderDirectoryCertificates [][]byte `json:"extender_directory_certificates,omitempty"`
 }
 
 type ExtenderNetworkClientSettings struct {
@@ -447,6 +452,14 @@ func NewExtenderNetworkClient(
 		initialHelloDone:  make(chan struct{}),
 	}
 	directory.SetInitialSamplePending()
+	// a PQ-on client checks the operator's post-quantum proof of each record
+	// and revocation the directory applies (G8): its strategy's policy knows
+	// the pinned roots and whether post quantum is on
+	if clientStrategy != nil {
+		if policy := clientStrategy.PlatformAuthPolicy(); policy != nil {
+			directory.SetPostQuantumPolicy(policy)
+		}
+	}
 	// a path change invalidates the feed connection and the addresses that
 	// were reachable on the old path
 	self.unsubNetworkChange = AddNetworkChangeListener(self.networkChanged)
@@ -843,18 +856,38 @@ func (self *ExtenderNetworkClient) refreshRootKeys() bool {
 		self.log.Infof("[extender]hello root keys installed (%d)\n", keySet.Len())
 		self.wakeMonitor.NotifyAll()
 	}
+	// the directory signers' certificates, which a PQ-on client's policy
+	// verifies under its pinned roots once and holds for the records' proofs
+	if policy := self.directory.postQuantumPolicy.Load(); policy != nil && 0 < len(helloResult.DirectoryCertificates) {
+		policy.HoldSignerCertificates(protocol.PlatformKeyPurposeExtenderDirectory, helloResult.DirectoryCertificates)
+	}
 	self.updateStatus(func(status *ExtenderNetworkClientStatus) {
 		status.GossipPeerId = helloResult.GossipPeerId
 	})
 	return answered
 }
 
+// The url of the hello read: the api's /hello, which for a PQ-on client
+// (policy) asks for the directory signers' certificates, naming those it
+// holds. A PQ-off client asks for nothing.
+func extenderHelloUrl(ctx context.Context, apiUrl string, policy *PlatformAuthPolicy) (string, error) {
+	request, err := HelloRequestFromUrl(ctx, apiUrl, "")
+	if err != nil {
+		return "", err
+	}
+	helloUrl := request.URL.String()
+	if query := policy.SignatureRequestQuery(PlatformSignatureCheckExtenderDirectory); query != "" {
+		helloUrl += "?" + query
+	}
+	return helloUrl, nil
+}
+
 func (self *ExtenderNetworkClient) hello(ctx context.Context) (*ExtenderHelloResult, error) {
-	request, err := HelloRequestFromUrl(ctx, self.settings.ApiUrl, "")
+	helloUrl, err := extenderHelloUrl(ctx, self.settings.ApiUrl, self.directory.postQuantumPolicy.Load())
 	if err != nil {
 		return nil, err
 	}
-	bodyBytes, err := HttpGetWithStrategyRaw(ctx, self.clientStrategy, request.URL.String(), "")
+	bodyBytes, err := HttpGetWithStrategyRaw(ctx, self.clientStrategy, helloUrl, "")
 	if err != nil {
 		return nil, err
 	}
@@ -863,8 +896,9 @@ func (self *ExtenderNetworkClient) hello(ctx context.Context) (*ExtenderHelloRes
 		return nil, err
 	}
 	return &ExtenderHelloResult{
-		RootPublicKeyHexes: helloResultJson.ExtenderRootPublicKeys,
-		GossipPeerId:       helloResultJson.GossipPeerId,
+		RootPublicKeyHexes:    helloResultJson.ExtenderRootPublicKeys,
+		GossipPeerId:          helloResultJson.GossipPeerId,
+		DirectoryCertificates: helloResultJson.ExtenderDirectoryCertificates,
 	}, nil
 }
 
@@ -1265,6 +1299,9 @@ func (self *ExtenderNetworkClient) runFeed(
 		&protocol.ExtenderFeedRequest{
 			SampleCount: uint32(self.settings.SampleCount),
 			Subscribe:   self.settings.Subscribe,
+			// a PQ-on client takes the records with the operator's
+			// post-quantum proofs, which its directory checks (G8)
+			PostQuantum: self.directory.postQuantumPolicy.Load().PostQuantum(),
 		},
 	)
 	if err != nil {
