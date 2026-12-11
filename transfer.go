@@ -5830,12 +5830,12 @@ type SendBufferSettings struct {
 
 	// on ack timeout, no longer attempt to retransmit and notify of ack failure
 	AckTimeout time.Duration
-	// WarmAckTimeout is a shorter send-ack lifetime that ends a window client's
-	// sequence only while its owner's evidence shows the device's link
-	// delivers (transfer_link_evidence.go): an exit silent while the tunnel
-	// receives from others has stopped, and leaves at this bound, counted from
-	// no earlier than the start of that run of traffic. Without that evidence
-	// the sequence keeps AckTimeout. It does not shorten an item an unreliable
+	// A shorter send-ack lifetime that ends a window client's sequence only
+	// while its owner's evidence shows the device's link delivers
+	// (transfer_link_evidence.go): an exit silent while the tunnel receives
+	// from others has stopped, and leaves at this bound, counted from no
+	// earlier than the start of that run of traffic. Without that evidence the
+	// sequence keeps AckTimeout. It does not shorten an item an unreliable
 	// carrier extended (UnreliableAckTimeout). Zero, the default, or a value at
 	// or past AckTimeout leaves only AckTimeout.
 	WarmAckTimeout time.Duration
@@ -15957,12 +15957,12 @@ type ReceiveBufferSettings struct {
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
 	GapTimeout       time.Duration
-	// WarmGapTimeout is a shorter gap timeout that ends a window client's
-	// sequence only while its owner's evidence shows the device's link
-	// delivers (transfer_link_evidence.go): a hole an exit has not repaired
-	// while the tunnel receives from others is the exit's. Without that
-	// evidence the sequence keeps GapTimeout. Zero, the default, or a value at
-	// or past GapTimeout leaves only GapTimeout.
+	// A shorter gap timeout that ends a window client's sequence only while
+	// its owner's evidence shows the device's link delivers
+	// (transfer_link_evidence.go): a hole an exit has not repaired while the
+	// tunnel receives from others is the exit's. Without that evidence the
+	// sequence keeps GapTimeout. Zero, the default, or a value at or past
+	// GapTimeout leaves only GapTimeout.
 	WarmGapTimeout time.Duration
 	IdleTimeout    time.Duration
 	// Physical escrow reserved before acknowledging a retained original. One

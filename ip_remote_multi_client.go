@@ -13697,7 +13697,7 @@ type multiClientWindow struct {
 	// in the dark from one against the provider (classifyRecentExit). nil
 	// (bare fixtures) remembers no verdict.
 	uplinkLastIngressFunc func() time.Time
-	// linkEvidenceFunc is the parent's evidence about the device's link
+	// The parent's evidence about the device's link
 	// (RemoteUserNatMultiClient.linkEvidence), handed to the client of every
 	// channel the window builds for its exit timers. nil (bare fixtures)
 	// leaves them on wall time.
