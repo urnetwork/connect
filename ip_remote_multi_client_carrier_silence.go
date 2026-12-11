@@ -21,8 +21,9 @@ package connect
 // the new connection reads, the exit timers and the verdict clocks count from
 // then, the sequences resend what the dead connection lost, and the flows go
 // on where they stopped. A carrier that stays silent is re-dialed once per
-// silence; an empty route set past the transport-down hold still ends the
-// channel (transportDownExpired).
+// silence, and a silence that spans a suspend of the host only once the
+// connection has had the time to read again after the wake. A silence past the
+// transport-down hold still ends the channel (transportDownExpired).
 
 import (
 	"time"
@@ -38,15 +39,64 @@ func (self *multiClientChannel) carrierSilent(now time.Time) (bool, time.Time) {
 	return self.client.RouteManager().carrierSilent(now)
 }
 
-// Asks the generator to re-dial this channel's carrier once it has been silent
-// since silentSince for CarrierSilenceTimeout, once per silence.
-// redialedSilence is the silence this channel last re-dialed, which it returns
-// updated. Called by the channel's health loop with no lock held.
-func (self *multiClientChannel) redialSilentCarrier(now time.Time, silentSince time.Time, redialedSilence time.Time) time.Time {
-	timeout := self.settings.CarrierSilenceTimeout
-	if timeout <= 0 || self.carrierRedial == nil || silentSince.Equal(redialedSilence) || now.Sub(silentSince) < timeout {
-		return redialedSilence
+// carrierSilenceWatch is a channel health loop's record of its carrier's
+// silences. The zero value watches none.
+type carrierSilenceWatch struct {
+	// the last sign of life of the silence being watched; zero while the
+	// carrier is not silent
+	silentSince time.Time
+	// the loop pass that first found this silence
+	observedAt time.Time
+	// whether the generator was asked to re-dial this silence
+	redialed bool
+	// when the last silence ended (blackholeGates.sendFreshSince)
+	endedAt time.Time
+}
+
+// Updates watch for the health loop's pass at now and returns whether this
+// channel's carrier is silent. Asks the generator, once per silence, to re-dial
+// a carrier silent for CarrierSilenceTimeout, counted from no earlier than
+// freshSince, the multi client's last resume from a suspend or end of an
+// uplink-stale epoch (uplinkGate). The loop must also have watched the silence
+// itself for CarrierSilenceTimeout - CarrierReceiveRunBreak: on the first pass
+// after the host wakes, a connection that was only asleep has read nothing yet,
+// and its silence spans the suspend before the pause detector has rebased
+// freshSince to the resume. A resume is not a path change; re-dialing every
+// connection on every wake is the churn the scheduler pause detector avoids.
+// Called with no lock held.
+func (self *multiClientChannel) watchCarrierSilence(now time.Time, freshSince time.Time, watch *carrierSilenceWatch) bool {
+	silent, silentSince := self.carrierSilent(now)
+	if !silent {
+		if !watch.silentSince.IsZero() {
+			watch.endedAt = now
+		}
+		watch.silentSince = time.Time{}
+		watch.redialed = false
+		return false
 	}
+	if !silentSince.Equal(watch.silentSince) {
+		if !watch.silentSince.IsZero() {
+			// the last silence ended between two passes, and this one
+			// started at its last read
+			watch.endedAt = silentSince
+		}
+		watch.silentSince = silentSince
+		watch.observedAt = now
+		watch.redialed = false
+	}
+	timeout := self.settings.CarrierSilenceTimeout
+	if watch.redialed || timeout <= 0 || self.carrierRedial == nil {
+		return true
+	}
+	silenceStart := silentSince
+	if silenceStart.Before(freshSince) {
+		silenceStart = freshSince
+	}
+	watchTimeout := timeout - self.settings.CarrierReceiveRunBreak
+	if now.Sub(silenceStart) < timeout || now.Sub(watch.observedAt) < watchTimeout {
+		return true
+	}
+	watch.redialed = true
 	redialed := self.carrierRedial.RedialClientCarrier(self.client)
 	self.log.Infof("%s\n", relEvent(
 		"carrier",
@@ -55,5 +105,5 @@ func (self *multiClientChannel) redialSilentCarrier(now time.Time, silentSince t
 		"silence", now.Sub(silentSince),
 		"redial", redialed,
 	))
-	return silentSince
+	return true
 }

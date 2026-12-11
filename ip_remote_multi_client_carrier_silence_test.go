@@ -13,6 +13,7 @@ package connect
 // heartbeats, in synctest time. Every id and address is synthetic.
 
 import (
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -127,6 +128,130 @@ func TestOneExitWindowDeadProviderBehindASilentRebindLeavesAtTheShortLifetimeAft
 		}
 		if !exitStallResetDelivered(harness, tcp) {
 			t.Error("the app got no reset for the tcp flow of the gone exit")
+		}
+	})
+}
+
+// Counts the re-dials a channel asks for.
+type carrierSilenceTestRedial struct {
+	redials atomic.Int64
+}
+
+func (self *carrierSilenceTestRedial) RedialClientCarrier(client *Client) bool {
+	self.redials.Add(1)
+	return true
+}
+
+// A bare window channel at the defaults, over a carrier that is up and has just
+// read, as its health loop sees it.
+func carrierSilenceTestChannel(t *testing.T) (*multiClientChannel, *carrierSilenceTestRedial) {
+	t.Helper()
+	settings := DefaultMultiClientSettings()
+	client := &Client{
+		settings:     DefaultClientSettings(),
+		routeManager: NewRouteManager(t.Context(), "carrier-silence-test"),
+	}
+	client.routeManager.carrierReceiveRunBreak = settings.CarrierReceiveRunBreak
+	client.routeManager.UpdateTransport(NewSendGatewayTransport(), []Route{make(chan []byte)})
+	client.routeManager.noteCarrierReceive()
+	redial := &carrierSilenceTestRedial{}
+	channel := &multiClientChannel{
+		settings:      settings,
+		client:        client,
+		carrierRedial: redial,
+		log:           NewNoopLogger(),
+	}
+	return channel, redial
+}
+
+// Runs the health loop's passes over d and returns how far into it the first
+// re-dial was asked for, or zero.
+func carrierSilenceTestPasses(channel *multiClientChannel, redial *carrierSilenceTestRedial, freshSince time.Time, watch *carrierSilenceWatch, d time.Duration) time.Duration {
+	start := time.Now()
+	redials := redial.redials.Load()
+	for time.Since(start) < d {
+		time.Sleep(channel.settings.BlackholePollInterval)
+		channel.watchCarrierSilence(time.Now(), freshSince, watch)
+		if redials < redial.redials.Load() {
+			return time.Since(start)
+		}
+	}
+	return 0
+}
+
+// The loop re-dials a silence it watches once, at the silence timeout, and the
+// silence's end is where the no-send-ack verdict counts from.
+func TestCarrierSilenceIsRedialedOnceAtTheSilenceTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		channel, redial := carrierSilenceTestChannel(t)
+		settings := channel.settings
+		var watch carrierSilenceWatch
+		redialedAt := carrierSilenceTestPasses(channel, redial, time.Time{}, &watch, 2*settings.CarrierSilenceTimeout)
+		if redialedAt < settings.CarrierSilenceTimeout || settings.CarrierSilenceTimeout+settings.BlackholePollInterval < redialedAt {
+			t.Fatalf("re-dialed %s into the silence, want at %s", redialedAt, settings.CarrierSilenceTimeout)
+		}
+		carrierSilenceTestPasses(channel, redial, time.Time{}, &watch, settings.CarrierSilenceTimeout)
+		if n := redial.redials.Load(); n != 1 {
+			t.Errorf("re-dialed one silence %d times, want once", n)
+		}
+
+		channel.client.routeManager.noteCarrierReceive()
+		now := time.Now()
+		if channel.watchCarrierSilence(now, time.Time{}, &watch) {
+			t.Fatal("the carrier is silent after it read")
+		}
+		if !watch.endedAt.Equal(now) {
+			t.Errorf("the silence ended at %s, want the pass that saw the read", watch.endedAt.Sub(now))
+		}
+	})
+}
+
+// The root cause of a re-dial on every wake: the host sleeps a minute, so the
+// first pass after the wake finds a minute of silence on a connection that was
+// only asleep and has not read yet. Re-dialing it there, and again once the
+// loop has watched the silence for a few passes before the connection's first
+// heartbeats land, is the churn the scheduler pause detector exists to avoid.
+// The loop re-dials no silence it has not watched for the silence timeout's
+// span past the run break, nor one shorter than the silence timeout since the
+// resume.
+func TestCarrierSilenceSpanningASuspendIsNotRedialedWhenTheConnectionReadsAfterTheWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		channel, redial := carrierSilenceTestChannel(t)
+		var watch carrierSilenceWatch
+		// the host sleeps: neither the loop nor the reader runs
+		time.Sleep(time.Minute)
+		if !channel.watchCarrierSilence(time.Now(), time.Time{}, &watch) {
+			t.Fatal("a carrier that read nothing for a minute is not silent")
+		}
+		if n := redial.redials.Load(); n != 0 {
+			t.Fatalf("re-dialed %d times on the first pass after the wake", n)
+		}
+		// the pause detector rebases the multi client to the resume, and the
+		// connection reads its first heartbeats two heartbeats after the wake
+		resume := time.Now()
+		if redialedAt := carrierSilenceTestPasses(channel, redial, resume, &watch, 2*carrierHeartbeatTestInterval); 0 < redialedAt {
+			t.Fatalf("re-dialed %s after the wake, before the connection read again", redialedAt)
+		}
+		channel.client.routeManager.noteCarrierReceive()
+		if channel.watchCarrierSilence(time.Now(), resume, &watch) {
+			t.Error("the carrier is silent after it read")
+		}
+	})
+}
+
+// The guard keeps the recovery: a connection that died while the host slept
+// is re-dialed at the silence timeout after the resume.
+func TestCarrierSilenceSpanningASuspendIsRedialedAtTheSilenceTimeoutAfterTheResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		channel, redial := carrierSilenceTestChannel(t)
+		settings := channel.settings
+		var watch carrierSilenceWatch
+		time.Sleep(time.Minute)
+		channel.watchCarrierSilence(time.Now(), time.Time{}, &watch)
+		resume := time.Now()
+		redialedAt := carrierSilenceTestPasses(channel, redial, resume, &watch, 2*settings.CarrierSilenceTimeout)
+		if redialedAt < settings.CarrierSilenceTimeout || settings.CarrierSilenceTimeout+settings.BlackholePollInterval < redialedAt {
+			t.Errorf("re-dialed %s after the resume, want at %s", redialedAt, settings.CarrierSilenceTimeout)
 		}
 	})
 }

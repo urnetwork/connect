@@ -22489,12 +22489,8 @@ func (self *multiClientChannel) detectBlackhole() {
 	// the tunnel-wide uplink freshSince does.
 	var transportDownSince time.Time
 	var transportFreshSince time.Time
-	// the start of the carrier silence this loop last re-dialed, so each
-	// silence is re-dialed once; whether the last pass found the carrier
-	// silent; and when a silence last ended (blackholeGates.sendFreshSince)
-	var carrierRedialedSilence time.Time
-	var carrierWasSilent bool
-	var carrierFreshSince time.Time
+	// this loop's record of its carrier's silences
+	var carrierSilence carrierSilenceWatch
 
 	// a held verdict is counted once per hold episode, not once per
 	// evaluation pass: the counters answer "how many verdicts did the gates
@@ -22544,14 +22540,9 @@ func (self *multiClientChannel) detectBlackhole() {
 			transportDown := !self.hasActiveTransport()
 			// a carrier black-holed while registered holds the verdicts as an
 			// empty route set does, and is re-dialed before any is judged
-			carrierSilent, carrierSilentSince := self.carrierSilent(now)
-			if carrierSilent {
+			if self.watchCarrierSilence(now, uplinkFreshSince, &carrierSilence) {
 				transportDown = true
-				carrierRedialedSilence = self.redialSilentCarrier(now, carrierSilentSince, carrierRedialedSilence)
-			} else if carrierWasSilent {
-				carrierFreshSince = now
 			}
-			carrierWasSilent = carrierSilent
 			unreliableSendTransport := self.hasActiveUnreliableSendTransport()
 			var enteredTransportDown bool
 			var restoredTransport bool
@@ -22632,7 +22623,7 @@ func (self *multiClientChannel) detectBlackhole() {
 					unreliableSendTransport: unreliableSendTransport,
 					uplinkStale:             uplinkStale,
 					receiveFreshSince:       receiveFreshSince,
-					sendFreshSince:          carrierFreshSince,
+					sendFreshSince:          carrierSilence.endedAt,
 					// the G-6 load scaling: the busier the exit, the broader
 					// the silence must be before the soft verdict is
 					// admissible
