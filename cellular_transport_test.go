@@ -33,8 +33,9 @@ import (
 
 // A platform front a device reaches over a cellular link: its tcp dials cross
 // the link to an h1 front, which refuses as many upgrades as it is set to
-// with 429, with a Retry-After or without, and its udp crosses the link to an
-// h3 front on 443. Safe for concurrent use.
+// with 429, with a Retry-After or without, unless a filter on the path cuts
+// the connections first, and its udp crosses the link to an h3 front on 443.
+// Safe for concurrent use.
 type cellularFront struct {
 	link        *cellularLink
 	network     *carrierTestNetwork
@@ -52,6 +53,9 @@ type cellularFront struct {
 	// their Retry-After
 	refusedUntil      time.Time
 	withoutRetryAfter bool
+	// until when a filter on the path cuts every tcp connection to the front
+	// at its tls hello
+	cutUntil time.Time
 	// the upgrade requests so far
 	upgrades []cellularUpgrade
 }
@@ -97,6 +101,17 @@ func (self *cellularFront) refuseWithoutRetryAfterUntil(until time.Time) {
 	self.withoutRetryAfter = true
 }
 
+// Cuts every tcp connection to the front at its tls hello until the instant,
+// as a filter on the carrier's path that blocks the platform's name in the
+// hello does: the hello crosses, and the connection ends. No upgrade reaches
+// the front, so h1 fails on the network, where a 429 is the platform's answer
+// (transport_retry_after.go).
+func (self *cellularFront) cutHelloUntil(until time.Time) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.cutUntil = until
+}
+
 // The upgrade requests the front read so far.
 func (self *cellularFront) upgradeRequests() []cellularUpgrade {
 	self.stateLock.Lock()
@@ -123,9 +138,21 @@ func (self *cellularFront) dials() []time.Time {
 	return append([]time.Time{}, self.dialStarts...)
 }
 
-// Serves one accepted connection: refuses its upgrade, or hands it to the h1
-// front with the request already read.
+// Serves one accepted connection: ends it at its tls hello while the filter
+// cuts, refuses its upgrade, or hands it to the h1 front with the request
+// already read.
 func (self *cellularFront) serve(rawConn net.Conn) {
+	cut := func() bool {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		return time.Now().Before(self.cutUntil)
+	}()
+	if cut {
+		// the hello's first bytes reach the filter, which ends the connection
+		rawConn.Read(make([]byte, 1))
+		rawConn.Close()
+		return
+	}
 	conn := tls.Server(rawConn, &tls.Config{Certificates: []tls.Certificate{self.certificate.certificate}})
 	head := &bytes.Buffer{}
 	if _, err := http.ReadRequest(bufio.NewReader(io.TeeReader(conn, head))); err != nil {

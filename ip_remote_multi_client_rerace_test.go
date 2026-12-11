@@ -225,6 +225,11 @@ func (self *reraceExit) receive(source TransferPath, frames []*protocol.Frame, p
 		if err != nil {
 			continue
 		}
+		if isIpFragmentPacket(packet) {
+			// the exit answers whole packets; a test reads the fragments of
+			// a datagram from a capture of its own
+			continue
+		}
 		path, payload, err := ParseIpPathWithPayload(packet)
 		if err != nil {
 			self.t.Errorf("%s: unparseable packet from the multi client: %s", self.name, err)

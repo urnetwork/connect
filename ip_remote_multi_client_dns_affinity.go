@@ -21,7 +21,8 @@ type dnsExitHint struct {
 // bindDnsResultToExit joins a successful DoH answer to the provider channel
 // that carried its exact TCP flow. It records no queried name or address in
 // logs; the canonical name is retained only in the same bounded in-memory
-// affinity state that already holds server-name groups.
+// affinity state that already holds server-name groups. dohPath names the
+// upgrade mux tun's own address, which the flow is keyed by on its entry.
 func (self *RemoteUserNatMultiClient) bindDnsResultToExit(
 	dohPath *IpPath,
 	domain string,
@@ -30,6 +31,7 @@ func (self *RemoteUserNatMultiClient) bindDnsResultToExit(
 	if dohPath == nil || domain == "" {
 		return false
 	}
+	dohPath = self.tunnelNatEgressPath(dohPath)
 	if self.reliabilitySettings().AffinityMaxTime <= 0 {
 		// Disabled ordinary affinity retains no unused DNS provider graphs.
 		return false

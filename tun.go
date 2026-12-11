@@ -17,7 +17,6 @@ package connect
 import (
 	// "bytes"
 	"context"
-	cryptorand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,7 +25,6 @@ import (
 	"os"
 	"runtime"
 	// "regexp"
-	mathrand "math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -472,22 +470,6 @@ func ReturnLocalIpv6Address(addr netip.Addr) {
 	defaultLocalIpv6AddressAllocator().ReturnAddr(addr)
 }
 
-// RandomLocalIpv6 returns a native tunnel address in LocalIpv6Prefix with a
-// random 64-bit interface identifier outside the tun allocator's /96, the v6
-// counterpart of RandomLocalIpv4. A unique-local address never overlaps a
-// real network the way a 10/8 lease can, so there is nothing to avoid.
-func RandomLocalIpv6() netip.Addr {
-	addr := LocalIpv6Prefix.Masked().Addr().As16()
-	for {
-		cryptorand.Read(addr[8:])
-		candidate := netip.AddrFrom16(addr)
-		// keep clear of the subnet anycast address and the tun pool
-		if candidate != LocalIpv6Prefix.Masked().Addr() && !localIpv6AllocatorPrefix.Contains(candidate) {
-			return candidate
-		}
-	}
-}
-
 // TakeLocalIpv4Address reserves a process-unique local IPv4 address from the default
 // 169.254.0.0/16 pool shared by Tun and the SDK tunnel address. Return it with
 // ReturnLocalIpv4Address when the address is no longer in use.
@@ -503,21 +485,20 @@ func ReturnLocalIpv4Address(addr netip.Addr) {
 
 // LocalIpv4Networks returns the IPv4 networks currently assigned to the device's
 // interfaces (each masked to its prefix), best-effort. Callers use it to avoid
-// handing out a tunnel address that overlaps a real local subnet. On platforms
-// where interface enumeration is restricted it returns nil, and the caller falls
-// back to an unchecked random address.
+// handing out a tunnel address that overlaps a real local subnet. It reads the
+// interface table as the family probes enumerate it, with anet
+// (controlFamilyInterfacesNow): Go's net.Interfaces fails on Android 11 and
+// later, and a tunnel address chosen without the table lands on a home lan's
+// /24. When the table cannot be read it returns nil, and the caller falls back
+// to an unchecked address.
 func LocalIpv4Networks() []netip.Prefix {
-	ifaces, err := net.Interfaces()
+	interfaces, err := controlFamilyInterfacesNow()
 	if err != nil {
 		return nil
 	}
 	var networks []netip.Prefix
-	for _, iface := range ifaces {
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range addrs {
+	for _, iface := range interfaces {
+		for _, addr := range iface.addrs {
 			ipNet, ok := addr.(*net.IPNet)
 			if !ok {
 				continue
@@ -537,15 +518,32 @@ func LocalIpv4Networks() []netip.Prefix {
 	return networks
 }
 
-// RandomLocalIpv4 returns a tunnel address in 10.0.0.0/8 whose /24 is the
+// The host octet of every tunnel address. It is the same on every device.
+// Providers never read the tunnel address: the device's tunnel nat sends each
+// packet from an entry of its reserved list, hosts 2 to 9 (tunnel_nat.go).
+// Apps can still carry the address inside their payloads (an SDP host
+// candidate where mDNS is off, a SIP contact, an FTP PORT), which no nat
+// rewrites, and there a host drawn per device would mark the device.
+//
+// A lan that holds the tunnel's /24 anyway, one the device joined after the
+// address was chosen, loses its device at this host while the tunnel is up,
+// so the host is one a DHCP server seldom leases. Home gateways lease their
+// pool from one end, most from the start: .2 (the common 10.0.0.0/24 and
+// 10.0.1.0/24 home lans) or .100, some from .10 or .20, a few from the top.
+// Their pools end at .149, .199, .200, .249, .253 or .254. Host 150 is past
+// the .100-.149 pools and some fifty leases or more from either end of every
+// other, where .2 is the first lease of most of them. It is not a network,
+// router or broadcast address (.0, .1, .254, .255).
+const tunnelLocalIpv4Host = 150
+
+// The tunnel address in 10.0.0.0/8: host tunnelLocalIpv4Host of the
 // lexicographically smallest 10.a.b.0/24 that does not overlap any prefix in
-// `avoid` (the device's real local subnets), with the host octet randomized in
-// [2, 254] so it looks like an ordinary DHCP lease (never .0/.1/.255) instead of
-// a fixed value that could fingerprint the network. Preferring the minimum free
-// /24 lands on common subnets such as 10.0.0.0/24 that blend in. If every /24 is
-// excluded (e.g. the device holds all of 10/8), it falls back to 10.0.0.h.
-func RandomLocalIpv4(avoid []netip.Prefix) netip.Addr {
-	h := byte(2 + mathrand.IntN(253)) // 2..254, never .0/.1/.255
+// `avoid` (the device's real local subnets). Preferring the minimum free /24
+// lands on common subnets such as 10.0.0.0/24 that blend in, and only a real
+// local subnet moves it. If every /24 is excluded (e.g. the device holds all
+// of 10/8), it falls back to 10.0.0.0/24.
+func TunnelLocalIpv4(avoid []netip.Prefix) netip.Addr {
+	h := byte(tunnelLocalIpv4Host)
 	for a := 0; a < 256; a++ {
 		for b := 0; b < 256; b++ {
 			subnet := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(a), byte(b), 0}), 24)
@@ -563,6 +561,15 @@ func RandomLocalIpv4(avoid []netip.Prefix) netip.Addr {
 	}
 	return netip.AddrFrom4([4]byte{10, 0, 0, h})
 }
+
+// The IPv6 address of every app's tun (sdk tunnel_address_ipv6.go): host 2 of
+// the first /64 of fd00:7572:6e65::/48, whose hex spells "urne", clear of the
+// subnet-router anycast address (::0) and the address a router usually takes
+// (::1). Like tunnelLocalIpv4Host it is the same on every device: providers
+// read an entry of the tunnel nat's list, in subnet 1 of the same /48
+// (tunnel_nat.go), but an app can carry the address inside its payloads,
+// where a value that varied by device would mark the device.
+var TunnelLocalAddressIpv6 = netip.MustParseAddr("fd00:7572:6e65::2")
 
 type Tun struct {
 	ctx    context.Context

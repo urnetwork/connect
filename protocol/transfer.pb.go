@@ -2857,13 +2857,6 @@ type StoredContract struct {
 	DestinationId []byte `protobuf:"bytes,4,opt,name=destination_id,json=destinationId,proto3,oneof" json:"destination_id,omitempty"`
 	// ulid
 	StreamId []byte `protobuf:"bytes,5,opt,name=stream_id,json=streamId,proto3,oneof" json:"stream_id,omitempty"`
-	// relative priority
-	// 0 (missing) is least priority
-	// any positive priority value is 100% more than 0
-	// generally only positive priority data will matter for the community payouts,
-	// and priority will scale the payout amount,
-	// so it is in a provider's interest to prioritize data with positive priority
-	Priority *uint32 `protobuf:"varint,6,opt,name=priority,proto3,oneof" json:"priority,omitempty"`
 	// PEM-encoded X.509 certificate chain (leaf first) committed by the
 	// destination at provide time. Each entry is one PEM block. Sealed into
 	// the platform-signed contract bytes so the sender can rely on the
@@ -2961,13 +2954,6 @@ func (x *StoredContract) GetStreamId() []byte {
 		return x.StreamId
 	}
 	return nil
-}
-
-func (x *StoredContract) GetPriority() uint32 {
-	if x != nil && x.Priority != nil {
-		return *x.Priority
-	}
-	return 0
 }
 
 func (x *StoredContract) GetProvideTlsCertificate() [][]byte {
@@ -4351,29 +4337,27 @@ const file_transfer_proto_rawDesc = "" +
 	"\x1ddestination_client_public_key\x18\x05 \x01(\fR\x1adestinationClientPublicKey\x12_\n" +
 	"-destination_client_key_signed_tls_certificate\x18\x06 \x01(\fR(destinationClientKeySignedTlsCertificate\x12;\n" +
 	"\x17stream_forwarding_offer\x18\x0f \x01(\fH\x00R\x15streamForwardingOffer\x88\x01\x01B\x1a\n" +
-	"\x18_stream_forwarding_offer\"\x9f\x05\n" +
+	"\x18_stream_forwarding_offer\"\x81\x05\n" +
 	"\x0eStoredContract\x12\x1f\n" +
 	"\vcontract_id\x18\x01 \x01(\fR\n" +
 	"contractId\x12.\n" +
 	"\x13transfer_byte_count\x18\x02 \x01(\x04R\x11transferByteCount\x12 \n" +
 	"\tsource_id\x18\x03 \x01(\fH\x00R\bsourceId\x88\x01\x01\x12*\n" +
 	"\x0edestination_id\x18\x04 \x01(\fH\x01R\rdestinationId\x88\x01\x01\x12 \n" +
-	"\tstream_id\x18\x05 \x01(\fH\x02R\bstreamId\x88\x01\x01\x12\x1f\n" +
-	"\bpriority\x18\x06 \x01(\rH\x03R\bpriority\x88\x01\x01\x126\n" +
+	"\tstream_id\x18\x05 \x01(\fH\x02R\bstreamId\x88\x01\x01\x126\n" +
 	"\x17provide_tls_certificate\x18\a \x03(\fR\x15provideTlsCertificate\x12A\n" +
 	"\x1ddestination_client_public_key\x18\b \x01(\fR\x1adestinationClientPublicKey\x12_\n" +
 	"-destination_client_key_signed_tls_certificate\x18\t \x01(\fR(destinationClientKeySignedTlsCertificate\x12\x14\n" +
 	"\x05roles\x18\n" +
 	" \x03(\tR\x05roles\x12\x1c\n" +
 	"\tprincipal\x18\v \x01(\tR\tprincipal\x12@\n" +
-	"\x1aexpiration_time_unix_milli\x18\f \x01(\x03H\x04R\x17expirationTimeUnixMilli\x88\x01\x01B\f\n" +
+	"\x1aexpiration_time_unix_milli\x18\f \x01(\x03H\x03R\x17expirationTimeUnixMilli\x88\x01\x01B\f\n" +
 	"\n" +
 	"_source_idB\x11\n" +
 	"\x0f_destination_idB\f\n" +
 	"\n" +
-	"_stream_idB\v\n" +
-	"\t_priorityB\x1d\n" +
-	"\x1b_expiration_time_unix_milli\"\x9d\x02\n" +
+	"_stream_idB\x1d\n" +
+	"\x1b_expiration_time_unix_milliJ\x04\b\x06\x10\aR\bpriority\"\x9d\x02\n" +
 	"\rCloseContract\x12\x1f\n" +
 	"\vcontract_id\x18\x01 \x01(\fR\n" +
 	"contractId\x12(\n" +

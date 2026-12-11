@@ -193,8 +193,10 @@ func (self OriginalContractAdmission) facts(ctx context.Context) (OriginalContra
 	if response.Error != nil || response.Contract == nil || response.CreateContract == nil || !proto.Equal(&requested, response.CreateContract) || len(response.Contract.ProtoReflect().GetUnknown()) != 0 {
 		return facts, errors.New("original contract response does not echo its request")
 	}
+	// a contract from an older platform still carries the retired priority,
+	// which is understood and ignored (stored_contract_retired.go)
 	var stored StoredContract
-	if len(response.Contract.StoredContractBytes) > MaximumOriginalWorkContractBytes || proto.Unmarshal(response.Contract.StoredContractBytes, &stored) != nil || len(stored.ProtoReflect().GetUnknown()) != 0 || len(stored.ContractId) != 16 || !bytes.Equal(stored.SourceId, request.ClientId[:]) || !bytes.Equal(stored.DestinationId, requested.DestinationId) || stored.TransferByteCount > math.MaxInt64 || len(stored.StreamId) != 0 && len(stored.StreamId) != 16 {
+	if len(response.Contract.StoredContractBytes) > MaximumOriginalWorkContractBytes || proto.Unmarshal(response.Contract.StoredContractBytes, &stored) != nil || storedContractHasUnsupportedFields(&stored) || len(stored.ContractId) != 16 || !bytes.Equal(stored.SourceId, request.ClientId[:]) || !bytes.Equal(stored.DestinationId, requested.DestinationId) || stored.TransferByteCount > math.MaxInt64 || len(stored.StreamId) != 0 && len(stored.StreamId) != 16 {
 		return facts, errors.New("original contract returned reservation differs")
 	}
 	mode := response.Contract.ProvideMode

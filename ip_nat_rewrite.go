@@ -69,17 +69,21 @@ func incrementalChecksum(checksum uint16, old []byte, new []byte) uint16 {
 // drops on false is correct; a caller that forwards on false would be
 // forwarding a stale checksum.
 func RewriteIpv4Source(packet []byte, source netip.Addr) bool {
-	return rewriteIpv4Addr(packet, ipv4SourceOffset, source)
+	return rewriteIpv4Addr(packet, ipv4SourceOffset, source, 0)
 }
 
 // RewriteIpv4Destination is the return-path counterpart of
 // `RewriteIpv4Source`. For ICMP errors it also restores the quoted packet's
 // source, so the receiving socket can recognize the failed outbound packet.
 func RewriteIpv4Destination(packet []byte, destination netip.Addr) bool {
-	return rewriteIpv4Addr(packet, ipv4DestinationOffset, destination)
+	return rewriteIpv4Addr(packet, ipv4DestinationOffset, destination, ipv4SourceOffset)
 }
 
-func rewriteIpv4Addr(packet []byte, offset int, addr netip.Addr) bool {
+// Rewrites the address at offset. A nonzero quoteOffset names the field of an
+// ICMP error's quoted header that holds the same address and follows it: the
+// quoted source when the destination changes on return, the quoted
+// destination when a sender's source changes (tunnel_nat.go).
+func rewriteIpv4Addr(packet []byte, offset int, addr netip.Addr, quoteOffset int) bool {
 	if len(packet) < Ipv4HeaderSizeWithoutExtensions {
 		return false
 	}
@@ -102,9 +106,9 @@ func rewriteIpv4Addr(packet []byte, offset int, addr netip.Addr) bool {
 	}
 
 	fragmentOffset := binary.BigEndian.Uint16(packet[6:8]) & 0x1fff
-	if offset == ipv4DestinationOffset && fragmentOffset == 0 &&
+	if quoteOffset != 0 && fragmentOffset == 0 &&
 		ipProtocolNumber(packet[9]) == ipProtocolNumberIcmp4 &&
-		!rewriteIpv4IcmpErrorQuote(packet, headerSize, prior[:], next[:]) {
+		!rewriteIpv4IcmpErrorQuote(packet, headerSize, quoteOffset, prior[:], next[:]) {
 		return false
 	}
 
@@ -190,7 +194,8 @@ func rewriteIpv4Addr(packet []byte, offset int, addr netip.Addr) bool {
 // intercept. Their quotation must follow the same NAT mapping as the envelope.
 // Validate before mutating, and only inspect a bounded header prefix: an ICMP
 // quotation need not contain the original payload (or even a TCP checksum).
-func rewriteIpv4IcmpErrorQuote(packet []byte, headerSize int, prior, next []byte) bool {
+// quoteOffset is the quoted header's field that holds prior.
+func rewriteIpv4IcmpErrorQuote(packet []byte, headerSize int, quoteOffset int, prior, next []byte) bool {
 	totalSize := int(binary.BigEndian.Uint16(packet[2:4]))
 	if totalSize < headerSize+8 || len(packet) < totalSize {
 		return false
@@ -210,7 +215,7 @@ func rewriteIpv4IcmpErrorQuote(packet []byte, headerSize int, prior, next []byte
 	if quoteHeaderSize < Ipv4HeaderSizeWithoutExtensions ||
 		len(quote) < quoteHeaderSize+8 || quoteTotalSize < quoteHeaderSize+8 ||
 		binary.BigEndian.Uint16(quote[6:8])&0x1fff != 0 ||
-		!bytes.Equal(quote[ipv4SourceOffset:ipv4SourceOffset+4], prior) {
+		!bytes.Equal(quote[quoteOffset:quoteOffset+4], prior) {
 		return false
 	}
 
@@ -233,7 +238,7 @@ func rewriteIpv4IcmpErrorQuote(packet []byte, headerSize int, prior, next []byte
 	binary.BigEndian.PutUint16(quote[10:12], incrementalChecksum(
 		binary.BigEndian.Uint16(quote[10:12]), prior, next,
 	))
-	copy(quote[ipv4SourceOffset:ipv4SourceOffset+4], next)
+	copy(quote[quoteOffset:quoteOffset+4], next)
 	if checksumOffset >= 0 {
 		checksum := binary.BigEndian.Uint16(quote[checksumOffset : checksumOffset+2])
 		if protocol != ipProtocolNumberUdp || checksum != 0 {

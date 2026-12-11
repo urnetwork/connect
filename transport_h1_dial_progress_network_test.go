@@ -97,6 +97,9 @@ type slowLinkOptions struct {
 	reconnectJitter time.Duration
 	// the link's round trip; zero for slowLinkRoundTrip
 	roundTrip time.Duration
+	// the latest a slow link's round trips extend h1's dial deadline to, from
+	// its start (H1DialMaxTimeout); zero for production's
+	h1DialMaxTimeout time.Duration
 }
 
 // A phone on a slow link: h1's front behind the link's tcp, direct H3 on 443
@@ -150,6 +153,9 @@ func newSlowLinkPath(t *testing.T, ctx context.Context, options slowLinkOptions)
 	})
 	path.settings = newSlowLinkPhoneSettings(path.network, certificate.roots)
 	path.settings.ModePreferences = options.modePreferences
+	if 0 < options.h1DialMaxTimeout {
+		path.settings.H1DialMaxTimeout = options.h1DialMaxTimeout
+	}
 	if 0 < options.reconnectJitter {
 		path.settings.ReconnectJitter = options.reconnectJitter
 		path.settings.reconnectJitterForTest = func(maxJitter time.Duration) time.Duration { return maxJitter }
@@ -398,17 +404,27 @@ func TestSlowLinkPhoneStartsQuicWhereH1IsBlocked(t *testing.T) {
 	})
 }
 
-// At a 1.8 s round trip h1's tcp connects inside its budget, but its tls and
-// upgrade would end at 5.4 s, past the dial's 5 s deadline, where it fails.
-// Direct H3 dials once the tcp connected and its pacing allows, before that
-// deadline, as it dialed 2 s in before, and carries the transport.
+// An h1 dial whose tls and upgrade cannot end before its deadline does not
+// hold the carriers. The deadline scales with the round trip its tcp measured,
+// to at most H1DialMaxTimeout from its start (http_upgrade_deadline.go), so with
+// production's 15 s only a round trip of seconds misses it
+// (TestWaitH1DialProgressStartsTheCarriersAtAStall), and at 1.8 s h1 makes it.
+// Here the round trips extend it no further than the strategy's 5 s handshake
+// timeout, the deadline every dial had before: at a 1.8 s round trip h1's tcp
+// connects inside its budget, but its tls and upgrade would end at 5.4 s, past
+// that deadline, where it fails. Direct H3 dials once the tcp connected and its
+// pacing allows, before that deadline, as it dialed 2 s in before, and carries
+// the transport.
 func TestSlowLinkPhoneStartsQuicWhereH1CannotMakeItsDeadline(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		const roundTrip = 1800 * time.Millisecond
-		path := newSlowLinkPath(t, ctx, slowLinkOptions{roundTrip: roundTrip})
+		path := newSlowLinkPath(t, ctx, slowLinkOptions{
+			roundTrip:        roundTrip,
+			h1DialMaxTimeout: DefaultClientStrategySettings().HandshakeTimeout,
+		})
 		path.transport.watch(30 * time.Second)
 		bound := roundTrip + path.transport.transport.clientStrategy.settings.MaxNextConnectDelay
 		if sentTime, ok := path.firstSentTime(443); !ok || bound < sentTime {
