@@ -343,6 +343,11 @@ func (self *reraceExit) syns(path *IpPath) []reraceExitPacket {
 type reraceGenerator struct {
 	testingEmptyMultiClientGenerator
 
+	// The device's own access link, which every frame between a window
+	// client and its provider crosses (reraceDeviceLink). Nil connects them
+	// directly. Set before the first client is built.
+	link *reraceDeviceLink
+
 	mutex       sync.Mutex
 	exits       []*reraceExit
 	clientExits map[Id]*reraceExit
@@ -464,7 +469,18 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 
 	providerTransportSend := NewSendClientTransport(DestinationId(args.ClientId))
 	providerTransportReceive := NewReceiveGatewayTransport()
-	providerRoute := routeReceive
+	// the device's link, when the test runs one, carries both directions
+	providerReceive := routeSend
+	towardClient := routeReceive
+	var linkCarrier *reraceLinkCarrier
+	if self.link != nil {
+		providerReceive = make(chan []byte)
+		go self.link.relay(ctx, routeSend, providerReceive)
+		towardClient = make(chan []byte)
+		go self.link.relay(ctx, towardClient, routeReceive)
+		linkCarrier = self.link.addCarrier(client, transportSend, routeSend, transportReceive, routeReceive)
+	}
+	providerRoute := towardClient
 	var relay reraceProviderRelay
 	if exit.providerHold != nil {
 		relay = exit.providerHold
@@ -473,9 +489,9 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	}
 	if relay != nil {
 		providerRoute = make(chan []byte)
-		go relay.relay(ctx, providerRoute, routeReceive)
+		go relay.relay(ctx, providerRoute, towardClient)
 	}
-	exit.provider.RouteManager().UpdateTransport(providerTransportReceive, []Route{routeSend})
+	exit.provider.RouteManager().UpdateTransport(providerTransportReceive, []Route{providerReceive})
 	exit.provider.RouteManager().UpdateTransport(providerTransportSend, []Route{providerRoute})
 	exit.provider.ContractManager().AddNoContractPeer(client.ClientId())
 
@@ -483,6 +499,9 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	defer self.mutex.Unlock()
 	self.clients = append(self.clients, client)
 	self.unsubs[args.ClientId] = func() {
+		if linkCarrier != nil {
+			self.link.removeCarrier(linkCarrier)
+		}
 		client.RouteManager().RemoveTransport(transportSend)
 		client.RouteManager().RemoveTransport(transportReceive)
 		exit.provider.RouteManager().RemoveTransport(providerTransportReceive)
@@ -550,6 +569,19 @@ func newReraceHarnessWithGenerator(
 	wrap func(*reraceGenerator) MultiClientGenerator,
 ) *reraceHarness {
 	t.Helper()
+	return newReraceHarnessWithLink(t, specs, configure, wrap, nil)
+}
+
+// newReraceHarnessWithLink is newReraceHarnessWithGenerator with every window
+// client reaching its provider over the device link, nil for direct routes.
+func newReraceHarnessWithLink(
+	t *testing.T,
+	specs []reraceExitSpec,
+	configure func(*MultiClientSettings),
+	wrap func(*reraceGenerator) MultiClientGenerator,
+	link *reraceDeviceLink,
+) *reraceHarness {
+	t.Helper()
 	resetBackendDegraded()
 	// registered first, so it runs last: after the clients below have closed
 	t.Cleanup(resetBackendDegraded)
@@ -557,7 +589,7 @@ func newReraceHarnessWithGenerator(
 	harness := &reraceHarness{
 		t:         t,
 		ctx:       ctx,
-		generator: &reraceGenerator{clientExits: map[Id]*reraceExit{}, unsubs: map[Id]func(){}},
+		generator: &reraceGenerator{link: link, clientExits: map[Id]*reraceExit{}, unsubs: map[Id]func(){}},
 		log:       newRecordingLogger(),
 		source:    SourceId(NewId()),
 		synTimes:  map[string][]time.Time{},

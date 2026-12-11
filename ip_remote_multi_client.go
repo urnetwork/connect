@@ -353,17 +353,30 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// bounded phases; slow platform setup cannot spend the ping interval.
 		WindowClientSetupTimeout: 30 * time.Second,
 		PingTimeout:              30 * time.Second,
-		CPingTimeout:             30 * time.Second,
+		// the idle ping's ack wait, past the 30 s send-ack lifetime
+		// (AckTimeout) by a ping rest. An unanswered ping convicts nothing by
+		// itself; its lifetime does, when it ends the ping's sequence. At 30 s
+		// the wait and the lifetime ran out together and the wait won, since
+		// the lifetime starts at the ping's write, after the wait began: an
+		// idle exit whose provider was gone was never convicted unless
+		// something showed the device's link delivers. A ping still
+		// unanswered here was held by the device's own silence
+		// (transfer_link_evidence.go), and only the ping loop ends.
+		CPingTimeout: 40 * time.Second,
 		// a minute between asks for Fixed IP's fixed exit while on its backup
 		StickyPrimaryRecheckInterval: 60 * time.Second,
 		// the providers of a backup place tried before discovery
 		StickyBackupPlaceTryCount: 3,
 		// the rest between continuous pings. decoupled from `CPingTimeout` (the
 		// ack wait) so a dead idle client is detected within
-		// ~CPingRestTimeout+CPingTimeout instead of ~2x CPingTimeout
+		// ~CPingRestTimeout plus its ping's send-ack lifetime, inside
+		// CPingTimeout, instead of ~2x CPingTimeout
 		CPingRestTimeout: 10 * time.Second,
 		// a lower ack timeout helps cycle through bad providers faster
 		AckTimeout: 30 * time.Second,
+		// no shorter bound while the link delivers; the apps set one (sdk
+		// app_window_exit_timers.go)
+		WarmAckTimeout: 0,
 		// the platform transport's default ReadTimeout
 		// (DefaultPlatformTransportSettings), which the API generator uses per
 		// client instead
@@ -937,7 +950,21 @@ type MultiClientSettings struct {
 	// evaluated alone, as a re-dial is. 3 (owner, 2026-12-08: "Try others
 	// there first"). Below 1 tries one.
 	StickyBackupPlaceTryCount int
-	AckTimeout                time.Duration
+	// The send-ack lifetime of a window client
+	// (SendBufferSettings.AckTimeout): how long an exit may go without
+	// acknowledging anything it was sent before its sequence closes and the
+	// window removes it. A window client never counts the time the device's
+	// own link is silent: while its carrier is down, the tunnel is silent, or
+	// the host just resumed, and before a network change
+	// (transfer_link_evidence.go).
+	AckTimeout time.Duration
+	// The shorter send-ack lifetime of a window client while the device's
+	// link delivers: the tunnel received return traffic within
+	// ReliabilitySettings.UplinkStalenessGate, so an exit that acknowledges
+	// nothing has stopped, and leaves at this bound instead of AckTimeout
+	// (SendBufferSettings.WarmAckTimeout). Zero, the default, or a value at or
+	// past AckTimeout gives every exit AckTimeout.
+	WarmAckTimeout time.Duration
 	// BlackholeTimeout is the fallback no-send-ACK liveness interval for a
 	// generator without MultiClientGeneratorReadTimeout. The API generator
 	// uses its effective per-client transport ReadTimeout instead, so a
@@ -2497,6 +2524,12 @@ type RemoteUserNatMultiClient struct {
 	// uplinkStampCoarseness so a download does not rewrite it per packet. See
 	// stampUplinkIngress and uplinkGate.
 	uplinkLastIngressNanos atomic.Int64
+	// The unix-nano time the current run of ingress began: the first stamp
+	// after a break longer than the uplink freshness bar. The exit timers
+	// count their short bound from it (linkEvidence), so an exit that just
+	// came through a silence of ours is not judged on traffic that resumed a
+	// moment ago. Written beside uplinkLastIngressNanos.
+	uplinkWarmSinceNanos atomic.Int64
 	// The unix-nano time the device last handed the tunnel a user packet,
 	// coarsened to UserSendStampCoarseness. A window whose balance came back
 	// reads it to tell an idle device from one a user is waiting on
@@ -3404,6 +3437,7 @@ func NewRemoteUserNatMultiClient(
 		multiClient.reliabilitySettings,
 		multiClient.uplinkGate,
 		multiClient.uplinkLastIngress,
+		multiClient.linkEvidence,
 		multiClient.reliabilityMetricsRef,
 		multiClient.clientFlowCount,
 		multiClient.providerQualified,
@@ -3434,6 +3468,7 @@ func NewRemoteUserNatMultiClient(
 			multiClient.reliabilitySettings,
 			multiClient.uplinkGate,
 			multiClient.uplinkLastIngress,
+			multiClient.linkEvidence,
 			multiClient.reliabilityMetricsRef,
 			multiClient.clientFlowCount,
 			multiClient.providerQualified,
@@ -3469,6 +3504,7 @@ func NewRemoteUserNatMultiClient(
 				multiClient.reliabilitySettings,
 				multiClient.uplinkGate,
 				multiClient.uplinkLastIngress,
+				multiClient.linkEvidence,
 				multiClient.reliabilityMetricsRef,
 				multiClient.clientFlowCount,
 				multiClient.providerQualified,
@@ -9679,11 +9715,17 @@ const (
 
 // stampUplinkIngress records proof that the local uplink delivers. Called
 // wherever a provider-originated packet is known to have arrived; see the
-// uplinkStampCoarseness comment for why most calls store nothing.
+// uplinkStampCoarseness comment for why most calls store nothing. A stamp
+// after a break longer than the freshness bar starts a new run of ingress
+// (uplinkWarmSinceNanos); the same benign race applies to it.
 func (self *RemoteUserNatMultiClient) stampUplinkIngress() {
 	nowNanos := time.Now().UnixNano()
-	if lastNanos := self.uplinkLastIngressNanos.Load(); nowNanos-lastNanos < int64(uplinkStampCoarseness) {
+	lastNanos := self.uplinkLastIngressNanos.Load()
+	if nowNanos-lastNanos < int64(uplinkStampCoarseness) {
 		return
+	}
+	if lastNanos == 0 || int64(uplinkFreshnessBar(self.reliabilitySettings())) <= nowNanos-lastNanos {
+		self.uplinkWarmSinceNanos.Store(nowNanos)
 	}
 	self.uplinkLastIngressNanos.Store(nowNanos)
 }
@@ -13655,6 +13697,11 @@ type multiClientWindow struct {
 	// in the dark from one against the provider (classifyRecentExit). nil
 	// (bare fixtures) remembers no verdict.
 	uplinkLastIngressFunc func() time.Time
+	// The parent's evidence about the device's link
+	// (RemoteUserNatMultiClient.linkEvidence), handed to the client of every
+	// channel the window builds for its exit timers. nil (bare fixtures)
+	// leaves them on wall time.
+	linkEvidenceFunc linkEvidenceFunction
 	// reliabilityMetricsFunc hands the parent's shared counters to the
 	// channels. nil (bare fixtures) loses the counts, never the traffic --
 	// every counter method tolerates a nil receiver.
@@ -13970,6 +14017,9 @@ func newMultiClientWindow(
 	reliabilitySettingsFunc func() *ReliabilitySettings,
 	uplinkGateFunc func(now time.Time) (stale bool, freshSince time.Time),
 	uplinkLastIngressFunc func() time.Time,
+	// the parent's evidence about the device's link, for the exit timers of
+	// every client the window builds; nil in bare fixtures
+	linkEvidenceFunc linkEvidenceFunction,
 	reliabilityMetricsFunc func() *reliabilityMetrics,
 	flowCountFunc func(*multiClientChannel) int,
 	providerQualifiedFunc func(MultiHopId) bool,
@@ -14020,6 +14070,7 @@ func newMultiClientWindow(
 		reliabilitySettingsFunc:      reliabilitySettingsFunc,
 		uplinkGateFunc:               uplinkGateFunc,
 		uplinkLastIngressFunc:        uplinkLastIngressFunc,
+		linkEvidenceFunc:             linkEvidenceFunc,
 		reliabilityMetricsFunc:       reliabilityMetricsFunc,
 		flowCountFunc:                flowCountFunc,
 		providerQualifiedFunc:        providerQualifiedFunc,
@@ -17145,6 +17196,7 @@ requestCandidates:
 			args.providerPolicyPreference = self.providerPolicyPreference
 			args.sendStallWake = self.sendStallWake
 			args.uplinkLastIngress = self.uplinkLastIngressFunc
+			args.linkEvidence = self.linkEvidenceFunc
 			args.deferPeriodicPing = true
 			args.providerEvaluation = &providerEvaluationAttempt{
 				owner:             &self.providerEvaluation,
@@ -18557,6 +18609,10 @@ type multiClientChannelArgs struct {
 	// The parent's tunnel-wide ingress stamp (uplinkLastIngressFunc on the
 	// channel). nil (directly constructed channels) reads as a cold window.
 	uplinkLastIngress func() time.Time
+	// The parent's evidence about the device's link, which the channel's
+	// client reads for its exit timers (transfer_link_evidence.go). nil
+	// (directly constructed channels) keeps them on wall time.
+	linkEvidence linkEvidenceFunction
 	// The parent's, shared by every channel: armed from this channel's provider
 	// diagnostics, read by effectiveTier. nil (bare fixtures, or disabled)
 	// leaves the channel at its rank.
@@ -19207,6 +19263,9 @@ func newMultiClientChannel(
 		clientSettings.ackRouteWriteFailureOwner = args.ackRouteWriteFailureOwner.load(true)
 	}
 	clientSettings.SendBufferSettings.AckTimeout = settings.AckTimeout
+	clientSettings.SendBufferSettings.WarmAckTimeout = settings.WarmAckTimeout
+	// the exit timers never count the device's own silence against the exit
+	clientSettings.linkEvidence = args.linkEvidence
 	clientSettings.SendBufferSettings.providerEvaluation = args.providerEvaluation
 	// This client is dedicated to the selected destination. Stamp every send
 	// with the authenticated relationship before NewClient can emit its

@@ -43,9 +43,11 @@ func outageTestWire(client *Client, provider *Client) *outageTestRoutes {
 	}
 }
 
-// The send-ack lifetime of an app device's window clients (the sdk's
-// appWindowAckTimeout), which ends a send into an outage of ours well before
-// the transport-down hold.
+// The former send-ack lifetime of an app device's window clients, which ended
+// a send into an outage of ours well before the transport-down hold. A window
+// client now holds its timers through an outage of its own carrier
+// (transfer_link_evidence.go); these bare channels carry no such evidence, and
+// an end in an outage of ours, however it comes, is what they classify.
 const outageTestAppAckTimeout = 12 * time.Second
 
 // A window client of a live channel loses its route to its provider (an

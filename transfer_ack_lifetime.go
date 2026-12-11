@@ -13,9 +13,15 @@ var errWindowPacingAcknowledged = errors.New("paced recovery already acknowledge
 
 // One deadline per retained message; the send worker owns every mutation.
 // Recovery temporarily removes messages from the resend queue, so this index
-// keeps its own membership until delivery or sequence shutdown.
+// keeps its own membership until delivery or sequence shutdown. An entry holds
+// the earliest its lifetime can end; nextAckLifetime judges it there and
+// renews it while it lives.
 type sendAckLifetimes struct {
 	items []sendAckLifetime
+	// The sequence's AckTimeout and WarmAckTimeout, set at construction, for
+	// an entry's earliest end (firstDeadline). Zero warmTimeout has none.
+	timeout     time.Duration
+	warmTimeout time.Duration
 }
 
 // A queued reply can renew expiry before the send loop consumes it. Keep that
@@ -34,9 +40,29 @@ func (self *sendAckLifetimes) update(item *sendItem) {
 	if item.ackLifetimeIndex == 0 {
 		heap.Push(self, item)
 	} else {
-		self.items[item.ackLifetimeIndex-1].at = item.sendTime.Add(item.ackTimeout)
+		self.items[item.ackLifetimeIndex-1].at = self.firstDeadline(item)
 		heap.Fix(self, item.ackLifetimeIndex-1)
 	}
+}
+
+// The earliest an item's lifetime can end: its short bound where one applies
+// (warmAckTimeout), otherwise its own timeout.
+func (self *sendAckLifetimes) firstDeadline(item *sendItem) time.Time {
+	timeout := item.ackTimeout
+	if warmTimeout := warmAckTimeout(item, self.timeout, self.warmTimeout); 0 < warmTimeout && warmTimeout < timeout {
+		timeout = warmTimeout
+	}
+	return item.sendTime.Add(timeout)
+}
+
+// The short send-ack lifetime that applies to an item: warmTimeout, unless an
+// unreliable carrier extended the item past the sequence's timeout, which no
+// short bound shortens again. Zero when none applies.
+func warmAckTimeout(item *sendItem, timeout time.Duration, warmTimeout time.Duration) time.Duration {
+	if warmTimeout <= 0 || timeout < item.ackTimeout {
+		return 0
+	}
+	return warmTimeout
 }
 
 // Removal precedes returning the item to its pool; zero means unindexed.
@@ -72,7 +98,7 @@ func (self *sendAckLifetimes) Swap(i, j int) {
 // New items are indexed before any physical write can expose their identity.
 func (self *sendAckLifetimes) Push(value any) {
 	item := value.(*sendItem)
-	self.items = append(self.items, sendAckLifetime{item: item, at: item.sendTime.Add(item.ackTimeout)})
+	self.items = append(self.items, sendAckLifetime{item: item, at: self.firstDeadline(item)})
 	item.ackLifetimeIndex = len(self.items)
 }
 
@@ -151,25 +177,23 @@ func (self *SendSequence) ackArrivalTime(receivedAtNanos int64) time.Time {
 	return time.Unix(0, receivedAtNanos)
 }
 
-// An advancing cumulative head proves the receiver is alive and the flight is
-// draining in order, so a message still waiting behind it has not been lost to
-// a dead path. Its lifetime runs from the last advance. A head that stops gets
-// no renewal and the sequence expires as before. Zero means no head has advanced.
-func (self *SendSequence) ackProgressDeadline(item *sendItem) time.Time {
-	if self.lastHeadAckTime.IsZero() {
-		return time.Time{}
+// The time this item's lifetime ends, judged at now. An advancing cumulative
+// head proves the receiver is alive and the flight is draining in order, so a
+// message still waiting behind it has not been lost to a dead path: its
+// lifetime runs from the later of its send and the last advance. A head that
+// stops gets no renewal. A window client's lifetime also follows its owner's
+// evidence about the device's link (Client.exitTimerDeadline): it does not
+// end while that link is silent, restarts from the end of the silence, and
+// takes the short bound, WarmAckTimeout, only while the link delivers. A
+// resend capped at an earlier deadline would always be due once the item
+// outlives it.
+func (self *SendSequence) ackLifetimeDeadline(item *sendItem, now time.Time) time.Time {
+	anchor := item.sendTime
+	if anchor.Before(self.lastHeadAckTime) {
+		anchor = self.lastHeadAckTime
 	}
-	return self.lastHeadAckTime.Add(item.ackTimeout)
-}
-
-// The time this item's lifetime ends, counting head progress. A resend capped
-// at the send-time deadline alone would always be due once the item outlives it.
-func (self *SendSequence) ackLifetimeDeadline(item *sendItem) time.Time {
-	deadline := item.sendTime.Add(item.ackTimeout)
-	if progressDeadline := self.ackProgressDeadline(item); deadline.Before(progressDeadline) {
-		return progressDeadline
-	}
-	return deadline
+	warmTimeout := warmAckTimeout(item, self.ackLifetimes.timeout, self.ackLifetimes.warmTimeout)
+	return self.client.exitTimerDeadline(anchor, item.ackTimeout, warmTimeout, now)
 }
 
 // Future deadlines are constant-time reads. At expiry, reconcile only the due
@@ -187,8 +211,8 @@ func (self *SendSequence) nextAckLifetime(now time.Time) (time.Time, error) {
 			self.ackLifetimes.remove(item)
 			continue
 		}
-		if progressDeadline := self.ackProgressDeadline(item); renewedDeadline.Before(progressDeadline) {
-			renewedDeadline = progressDeadline
+		if lifetimeDeadline := self.ackLifetimeDeadline(item, now); renewedDeadline.Before(lifetimeDeadline) {
+			renewedDeadline = lifetimeDeadline
 		}
 		if renewedDeadline.After(deadline) {
 			self.ackLifetimes.items[0].at = renewedDeadline
