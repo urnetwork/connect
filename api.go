@@ -111,11 +111,13 @@ type AuthLoginResultNetwork struct {
 	ByJwt string `json:"by_jwt"`
 }
 
+// One call is one operation: a request whose answer is lost is retried with
+// the call's idempotency key, which mints no second session.
 func (self *BringYourApi) AuthLogin(authLogin *AuthLoginArgs, callback AuthLoginCallback) {
 	go HandleError(func() {
-		HttpPostWithStrategy(
+		HttpPostWithRawFunction(
 			self.ctx,
-			self.clientStrategy,
+			self.idempotentHttpPostRaw(),
 			fmt.Sprintf("%s/auth/login", self.apiUrl),
 			authLogin,
 			self.ByJwt(),
@@ -773,12 +775,14 @@ func (self *BringYourApi) GetClientExitSync() (*ClientExitResult, error) {
 }
 
 // RotateClientExit moves the calling device's unique exit to a new one in
-// its location: once a minute and 60 times a day.
+// its location: once a minute and 60 times a day. One call is one operation:
+// a request whose answer is lost is retried with the call's idempotency key,
+// and is answered with the exit it moved to, spending no second rotation.
 func (self *BringYourApi) RotateClientExit(callback ClientExitCallback) {
 	go HandleError(func() {
-		HttpPostWithStrategy(
+		HttpPostWithRawFunction(
 			self.ctx,
-			self.clientStrategy,
+			self.idempotentHttpPostRaw(),
 			fmt.Sprintf("%s/network/client-exit/rotate", self.apiUrl),
 			&ClientExitRotateArgs{},
 			self.ByJwt(),
@@ -789,9 +793,9 @@ func (self *BringYourApi) RotateClientExit(callback ClientExitCallback) {
 }
 
 func (self *BringYourApi) RotateClientExitSync() (*ClientExitResult, error) {
-	return HttpPostWithStrategy(
+	return HttpPostWithRawFunction(
 		self.ctx,
-		self.clientStrategy,
+		self.idempotentHttpPostRaw(),
 		fmt.Sprintf("%s/network/client-exit/rotate", self.apiUrl),
 		&ClientExitRotateArgs{},
 		self.ByJwt(),
@@ -953,7 +957,11 @@ func (self *BringYourApi) GetClientKeySync(args *GetClientKeyArgs) (*GetClientKe
 type AuthCodeLoginCallback ApiCallback[*AuthCodeLoginResult]
 
 type AuthCodeLoginArgs struct {
-	AuthCode string `json:"auth_code"`
+	// the redemption's id: the server redeems the code once per id, and
+	// answers a repeat of the id with the session the first minted. Nil takes
+	// the call's idempotency key (authCodeLoginOperation).
+	RequestId *Id    `json:"request_id,omitempty"`
+	AuthCode  string `json:"auth_code"`
 }
 
 type AuthCodeLoginResult struct {
@@ -965,11 +973,35 @@ type AuthCodeLoginError struct {
 	Message string `json:"message"`
 }
 
+// A code redemption's body and transport. One call is one operation, whose
+// key is the body's request_id unless the caller set one. The server redeems
+// the code once per request_id and answers a repeat of the id with the
+// session the first minted (server model/auth_code_session.go), so a request
+// whose answer is lost, resent by the transport or retried inside the call,
+// is answered with that session, rather than refused as a used code (a
+// single-use code) or answered with a second session (a code of several
+// uses). A caller that calls again starts a new operation, with a new id.
+func (self *BringYourApi) authCodeLoginOperation(authCodeLogin *AuthCodeLoginArgs) (*AuthCodeLoginArgs, HttpPostRawFunction) {
+	operation := NewIdempotentOperation(self.idempotentOperationSettings)
+	if authCodeLogin != nil && authCodeLogin.RequestId == nil {
+		// a key is a UUID (api_idempotency.go), which an id reads
+		if requestId, err := ParseId(operation.Key()); err == nil {
+			keyed := *authCodeLogin
+			keyed.RequestId = &requestId
+			authCodeLogin = &keyed
+		}
+	}
+	return authCodeLogin, operation.HttpPostRaw(func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
+		return HttpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, requestBodyBytes, byJwt)
+	})
+}
+
 func (self *BringYourApi) AuthCodeLogin(authCodeLogin *AuthCodeLoginArgs, callback AuthCodeLoginCallback) {
 	go HandleError(func() {
-		HttpPostWithStrategy(
+		authCodeLogin, httpPostRaw := self.authCodeLoginOperation(authCodeLogin)
+		HttpPostWithRawFunction(
 			self.ctx,
-			self.clientStrategy,
+			httpPostRaw,
 			fmt.Sprintf("%s/auth/code-login", self.apiUrl),
 			authCodeLogin,
 			self.ByJwt(),
@@ -980,9 +1012,10 @@ func (self *BringYourApi) AuthCodeLogin(authCodeLogin *AuthCodeLoginArgs, callba
 }
 
 func (self *BringYourApi) AuthCodeLoginSync(authCodeLogin *AuthCodeLoginArgs) (*AuthCodeLoginResult, error) {
-	return HttpPostWithStrategy(
+	authCodeLogin, httpPostRaw := self.authCodeLoginOperation(authCodeLogin)
+	return HttpPostWithRawFunction(
 		self.ctx,
-		self.clientStrategy,
+		httpPostRaw,
 		fmt.Sprintf("%s/auth/code-login", self.apiUrl),
 		authCodeLogin,
 		self.ByJwt(),
