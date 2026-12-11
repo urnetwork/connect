@@ -665,8 +665,33 @@ type PlatformTransportSettings struct {
 	// Zero falls back at the first refusal. Negative never falls back: the
 	// transport waits for its h3 claim for as long as it takes.
 	H3BudgetFallbackTimeout time.Duration
-	// it smoothes out the h3 transition to not start/stop h1 if h3 connects in this time
+	// The step between Auto's preference tiers: a lower tier starts this long
+	// after the one above it, at the transport's start and after a network
+	// change. An h3 carrier ranked below h1 instead waits on h1's progress
+	// (transport_h1_dial_progress.go), where this is the least of each of
+	// h1's budgets and a dns carrier's lead behind direct H3. Two seconds.
 	ModeInitialDelay time.Duration
+	// How many round trips h1's tcp may take to connect before an Auto
+	// transport's h3 carriers start (transport_h1_dial_progress.go): of the
+	// round trip of h1's last tcp connection on this network, from the dial's
+	// first tcp attempt. Two: one for the connect and one for a lost SYN's
+	// retransmission. Never less than ModeInitialDelay, which is also the
+	// budget before h1 has measured a round trip. Non-positive takes
+	// ModeInitialDelay alone.
+	H1TcpStallRoundTrips int
+	// How many round trips h1's tls and upgrade may take once its tcp
+	// connected before an Auto transport's h3 carriers start: of that
+	// connection's own round trip. Four: tls and the upgrade take two, and a
+	// hello retry or a lost segment one more each. Never less than
+	// ModeInitialDelay. Non-positive takes ModeInitialDelay alone.
+	H1HandshakeStallRoundTrips int
+	// Caps what the round trips add to either of h1's budgets, so a round trip
+	// measured in a bad moment holds the h3 carriers no longer than this, and
+	// is the most h1's name resolution holds them. Ten seconds, twice the
+	// strategy's handshake timeout, which ends any one h1 attempt first.
+	// Non-positive leaves the round trips uncapped, and the resolution holds
+	// the carriers ModeInitialDelay at most.
+	H1DialStallMaxTimeout time.Duration
 	// H3RaceStagger is the Happy Eyeballs delay between the candidate
 	// addresses of a direct H3 dial (raceH3Dial): the next candidate launches
 	// when the attempts out have neither connected nor failed within it, and
@@ -986,26 +1011,31 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		panic(err)
 	}
 	settings := &PlatformTransportSettings{
-		HttpConnectTimeout:        15 * time.Second,
-		WsHandshakeTimeout:        15 * time.Second,
-		QuicConnectTimeout:        15 * time.Second,
-		QuicHandshakeTimeout:      15 * time.Second,
-		QuicTlsConfig:             tlsConfig,
-		AuthTimeout:               5 * time.Second,
-		ReconnectTimeout:          5 * time.Second,
-		PingTimeout:               5 * time.Second,
-		WriteTimeout:              10 * time.Second,
-		ReadTimeout:               30 * time.Second, // also MultiClientSettings.BlackholeTimeout's default
-		TransportBufferSize:       32,
-		InactiveDrainTimeout:      30 * time.Second,
-		InactiveDrainMaxTimeout:   60 * time.Second,
-		ModeInitialDelay:          2 * time.Second,
-		H3RaceStagger:             250 * time.Millisecond,
-		H3DnsRaceStagger:          1 * time.Second,
-		H3DnsRaceStallTimeout:     2 * time.Second,
-		H3BudgetFallbackTimeout:   2 * time.Second,
-		ModePreferences:           DefaultTransportModePreferences(),
-		PinnedReconnectMaxTimeout: 5 * time.Minute,
+		HttpConnectTimeout:      15 * time.Second,
+		WsHandshakeTimeout:      15 * time.Second,
+		QuicConnectTimeout:      15 * time.Second,
+		QuicHandshakeTimeout:    15 * time.Second,
+		QuicTlsConfig:           tlsConfig,
+		AuthTimeout:             5 * time.Second,
+		ReconnectTimeout:        5 * time.Second,
+		PingTimeout:             5 * time.Second,
+		WriteTimeout:            10 * time.Second,
+		ReadTimeout:             30 * time.Second, // also MultiClientSettings.BlackholeTimeout's default
+		TransportBufferSize:     32,
+		InactiveDrainTimeout:    30 * time.Second,
+		InactiveDrainMaxTimeout: 60 * time.Second,
+		ModeInitialDelay:        2 * time.Second,
+		// at a 1.5 s round trip, 3 s for h1's tcp and 6 s for its tls and
+		// upgrade, where the old fixed 2 s raced QUIC beside every h1 dial
+		H1TcpStallRoundTrips:       2,
+		H1HandshakeStallRoundTrips: 4,
+		H1DialStallMaxTimeout:      10 * time.Second,
+		H3RaceStagger:              250 * time.Millisecond,
+		H3DnsRaceStagger:           1 * time.Second,
+		H3DnsRaceStallTimeout:      2 * time.Second,
+		H3BudgetFallbackTimeout:    2 * time.Second,
+		ModePreferences:            DefaultTransportModePreferences(),
+		PinnedReconnectMaxTimeout:  5 * time.Minute,
 		// a family with no route sleeps 5, 10, 20, 40 minutes, then hourly,
 		// instead of a dial of every mode every few minutes
 		PinnedNoRouteHoldTimeout:    5 * time.Minute,
@@ -1298,12 +1328,10 @@ type PlatformTransport struct {
 	// h1's last dial on this network failed, which lets a dns carrier take the
 	// h3 gate from a blackholed dial (platform_h3_gate.go)
 	h1DialFailed atomic.Bool
-	// when an h1 connection whose peer was heard to the end was last lost, zero
-	// before the first and after a network change, and when h1 last began to
-	// dial, for the dns carriers' hold while h1 dials again (holdAfterH1Loss).
-	// Guarded by stateLock.
-	h1LossTime time.Time
-	h1DialTime time.Time
+	// what h1 does about connecting, which the h3 carriers of an Auto
+	// transport wait on (transport_h1_dial_progress.go). Nil only for a
+	// fixture that skipped the constructor.
+	h1Progress *MonitorValue[h1DialProgress]
 	// Set when the target is an h3 mode with a budget and
 	// H3BudgetFallbackTimeout is not negative: the h1 the transport carries
 	// its client on while the budget cannot admit its h3 claim. Immutable.
@@ -1508,8 +1536,9 @@ func (self *PlatformTransport) Kick() {
 	// before the notify, so the hold watcher's refresh reads the new path's
 	// evidence
 	self.routeHold.reset()
-	// h1 dials the new path at once, and holdAfterKick holds the lower modes
-	self.clearH1Loss()
+	// h1 dials the new path at once, and the lower modes wait on its progress
+	// there (waitH1DialProgress) or hold for their tier (holdAfterKick)
+	self.noteH1NetworkChange()
 	// generation before notify: a runner that fetched the notify channel
 	// first sees it close, and one that fetches it later sees the generation
 	self.lastKickNanos.Store(time.Now().UnixNano())
@@ -1578,10 +1607,12 @@ func (self *PlatformTransport) cancelOnKick(
 // traffic until the preferred mode reconnects and then drains. The runners
 // call it only when they were standing down: a lower mode that was itself
 // carrying traffic (the preferred one does not work on this network)
-// re-dials at once. Returns false when ctx ends, and true when the hold is
-// over or a better mode became active (the caller re-checks stand down).
+// re-dials at once. An h3 carrier ranked below h1 waits on h1's progress on
+// the new path instead (waitH1DialProgress), and holds nothing here. Returns
+// false when ctx ends, and true when the hold is over or a better mode became
+// active (the caller re-checks stand down).
 func (self *PlatformTransport) holdAfterKick(ctx context.Context, mode TransportMode) bool {
-	if self.targetMode != TransportModeAuto {
+	if self.targetMode != TransportModeAuto || self.waitsForH1(mode) {
 		return true
 	}
 	delay := self.modeInitialDelay(mode)
@@ -1605,61 +1636,6 @@ func (self *PlatformTransport) holdAfterKick(ctx context.Context, mode Transport
 		case <-ctx.Done():
 			return false
 		case <-notify:
-		case <-time.After(remaining):
-		}
-	}
-}
-
-// holdAfterH1Loss parks a dns carrier that was standing down while h1 dials
-// again a connection it lost on a path that works, as when a server restarts or
-// drains. The carrier waits for its ModeInitialDelay from h1's dial, exactly as
-// at startup, where h1 first waits out its re-dial spread (ReconnectJitter),
-// and no longer than until h1 fails on this network. Direct H3 takes over at
-// once, so only a transport that H3 cannot carry waits. Without the hold the
-// dns carriers, which connect in about a second, beat the spread whenever the
-// front refused direct H3, and then kept half of the client's messages beside
-// an h1 that worked (2026-12-03).
-//
-// Returns false when ctx ends, and true when the hold is over, a better mode
-// became active (the caller re-checks stand down) or the network changed (the
-// caller holds for the kick).
-func (self *PlatformTransport) holdAfterH1Loss(ctx context.Context, mode TransportMode) bool {
-	if self.targetMode != TransportModeAuto || !isDnsTransportMode(mode) {
-		return true
-	}
-	delay := self.modeInitialDelay(mode)
-	if delay <= 0 {
-		return true
-	}
-	for {
-		// the gate announces h1's dial and its outcome, and the kick monitor a
-		// network change
-		gateNotify := self.h3Gate.changeNotify()
-		kickNotify := self.kickMonitor.NotifyChannel()
-		h1LossTime, h1DialTime := self.h1LossAndDialTimes()
-		if h1LossTime.IsZero() || self.h1Failed() {
-			return true
-		}
-		remaining := delay
-		if h1DialTime.Before(h1LossTime) {
-			// not yet, and at most the spread after the loss
-			remaining += max(0, self.settings.ReconnectJitter) - time.Since(h1LossTime)
-		} else {
-			remaining -= time.Since(h1DialTime)
-		}
-		if remaining <= 0 {
-			return true
-		}
-		standDown, notify := self.standDown(mode)
-		if standDown {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-notify:
-		case <-gateNotify:
-		case <-kickNotify:
 		case <-time.After(remaining):
 		}
 	}
@@ -1694,45 +1670,6 @@ func (self *PlatformTransport) waitH3ExtenderPath(ctx context.Context, mode Tran
 		case <-notify:
 		}
 	}
-}
-
-// Notes the loss of an h1 connection whose peer had been silent for silence.
-// One whose peer was heard until about its end died with the peer, and its path
-// works, unless a hold or a network change closed it, which the caller knows.
-// One whose path went silent is no such loss: an h1 that a filter freezes
-// connects again as readily, so it is no reason for a dns carrier to wait. Call
-// it before the election hears of the loss, which wakes the lower modes.
-func (self *PlatformTransport) noteH1Loss(silence time.Duration) {
-	// a write that a frozen path blocks fails after this long
-	if self.settings.WriteTimeout <= silence {
-		return
-	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	self.h1LossTime = time.Now()
-}
-
-// Forgets a lost h1 connection, for a network change.
-func (self *PlatformTransport) clearH1Loss() {
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	self.h1LossTime = time.Time{}
-}
-
-// Notes that h1 begins to dial.
-func (self *PlatformTransport) noteH1Dial() {
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		self.h1DialTime = time.Now()
-	}()
-	self.h3Gate.notifyChanged()
-}
-
-func (self *PlatformTransport) h1LossAndDialTimes() (h1LossTime time.Time, h1DialTime time.Time) {
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	return self.h1LossTime, self.h1DialTime
 }
 
 // IsConnected reports whether the transport has a connection with routes
@@ -2116,6 +2053,7 @@ func NewPlatformTransportWithTargetMode(
 		mode:                 NewMonitorValue(TransportModeNone),
 		connectedMonitor:     NewMonitor(),
 		kickMonitor:          NewMonitor(),
+		h1Progress:           newH1DialProgress(),
 		extenderIpCounts:     map[netip.Addr]int{},
 		extenderIpsMonitor:   settings.ExtenderIpsMonitor,
 		pingOffset:           wakeupOffset(settings.PingJitter),
@@ -3138,7 +3076,15 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		if prepared != nil {
 			dialCtx = context.WithValue(dialCtx, replacementH1SocketKey{}, prepared)
 		}
-		self.noteH1Dial()
+		// the strategy's dialer reports the dial's tcp attempts, which the h3
+		// carriers wait on (transport_h1_dial_progress.go)
+		h1DialGeneration := self.noteH1DialStart()
+		h1DialObserver := self.h1DialObserver(h1DialGeneration)
+		dialCtx = WithTunDialObserver(dialCtx, h1DialObserver)
+		if prepared != nil {
+			// a replacement's prepared socket is connected already
+			h1DialObserver(TunDialTcpConnected)
+		}
 		var ws H1MessageConn
 		var err error
 		if self.log.V(2).Enabled() {
@@ -3148,6 +3094,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		} else {
 			ws, err = connect(dialCtx)
 		}
+		self.noteH1DialEnd(h1DialGeneration, err == nil)
 		stopDialKickWatch()
 		if prepared != nil {
 			prepared.close()
@@ -3281,11 +3228,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			self.setModeAvailable(TransportModeH1, true)
 			defer func() {
 				silence := time.Since(startTime) - time.Duration(readStartNanos.Load())
-				if !closedByHold.Load() && !self.kicked(kickGeneration) {
-					self.noteH1Loss(silence)
-				}
+				self.noteH1ConnectionEnd(silence, !closedByHold.Load() && !self.kicked(kickGeneration))
 				// heard, and until about the end: a write that a frozen path
-				// blocks fails after WriteTimeout (see noteH1Loss)
+				// blocks fails after WriteTimeout (see noteH1ConnectionEnd)
 				carried := peerHeard.Load() && silence < self.settings.WriteTimeout
 				self.h3PathHold().noteCarrierDown(carrierToken, carried, time.Now())
 				self.setModeAvailable(TransportModeH1, false)
@@ -4006,7 +3951,9 @@ func (self *PlatformTransport) runH3(
 		panic(fmt.Errorf("Bad slow multiple: %d", slowMultiple))
 	}
 
-	if 0 < initialTimeout {
+	// a carrier ranked below h1 waits on h1's progress instead of a fixed head
+	// start, in its first iteration (waitH1DialProgress)
+	if 0 < initialTimeout && !self.waitsForH1(ptMode) {
 		select {
 		case <-ctx.Done():
 			return
@@ -4068,9 +4015,10 @@ func (self *PlatformTransport) runH3(
 			continue
 		}
 		if !hadConnection {
-			// see the h1 loop: only a mode that was standing down holds. A kick
-			// ends the hold of an h1 loss, and has its own
-			if !self.holdAfterH1Loss(ctx, ptMode) || !self.holdAfterKick(ctx, ptMode) {
+			// see the h1 loop: only a mode that was standing down holds. A
+			// carrier ranked below h1 waits on h1's progress, at the start, after
+			// a network change and after a lost h1 connection alike
+			if !self.waitH1DialProgress(ctx, ptMode) || !self.holdAfterKick(ctx, ptMode) {
 				return
 			}
 			if standDown, _ := self.standDown(ptMode); standDown {
