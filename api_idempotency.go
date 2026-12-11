@@ -1,0 +1,370 @@
+package connect
+
+import (
+	"context"
+	cryptorand "crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// A POST to an API route that deduplicates (the server's router/idempotency.go)
+// carries an idempotency key, one per logical operation (CODESTYLE.md,
+// "Idempotent API requests").
+//
+// The app decides where an operation starts: it makes an IdempotentOperation
+// for each action it starts, such as a user's tap or one call of an api
+// method, and never infers an operation from a request's url and body. A user
+// who tries again starts a new operation, with a new key, even when the
+// request is identical.
+//
+// Every request of the operation carries its key. The transport's resends of a
+// written request repeat its headers, and the operation retries the request
+// by itself, with the same key, while its outcome is unknown: no answer, a
+// transport error, or the server's in-progress answer. A definitive answer, a
+// success or a final refusal (one the client discards included), retires the
+// key, and the operation sends nothing more. Every operation has a deadline,
+// IdempotentOperationSettings.Timeout from its start, that ends before the
+// server's record of the key ends. At the deadline the operation has failed
+// with an unknown outcome: it reports ErrIdempotentOperationFailed, its key is
+// retired, and nothing is sent for it again, on a timer or otherwise. Only a
+// new operation sends the request again. Two requests in flight never share a
+// key.
+//
+// A server that does not deduplicate ignores the key, and the request runs as
+// before it. net/http never sees a key it would replay a POST for:
+// UrIdempotencyKeyHeader is not one of the names net/http treats as replayable,
+// and connect's verified route takes requests that carry it.
+
+// The header the URnetwork clients send the key in. The server also takes the
+// IETF draft's Idempotency-Key, which these clients will send once every
+// server deduplicates (it makes net/http replay a POST after an ambiguous
+// write, and keeps a POST off the verified route).
+const UrIdempotencyKeyHeader = "X-UR-Idempotency-Key"
+
+// The JSON codes of the answers the server's record gives a keyed request
+// itself (server router/idempotency.go).
+const (
+	// another copy of the request holds the key: no answer yet
+	idempotencyErrorCodeInProgress = "idempotency_in_progress"
+	// the request ran, and its answer was too large to keep: the answer
+	idempotencyErrorCodeNotRetained = "idempotency_answer_not_retained"
+	// a copy of the request ended without an answer and may have completed:
+	// the outcome stays unknown
+	idempotencyErrorCodeOutcomeUnknown = "idempotency_outcome_unknown"
+)
+
+// The random bytes of a key: 128 bits, written as a UUID, so a route that
+// takes its key in a body field that holds an id reads it as one.
+const idempotencyKeyByteCount = 16
+
+// The operation ended without a definitive answer: its deadline passed while
+// the outcome was unknown, or the server answered that it cannot know it. The
+// request may or may not have taken effect. Report it as failed; a user who
+// tries again starts a new operation.
+var ErrIdempotentOperationFailed = errors.New("the operation failed and may or may not have taken effect")
+
+// The operation ended with a definitive answer and sends nothing more.
+var ErrIdempotentOperationEnded = errors.New("the operation already ended")
+
+// A request of the operation is in flight: two requests never share a key.
+var ErrIdempotentOperationInFlight = errors.New("a request of the operation is in flight")
+
+type idempotencyKeyContextKey struct{}
+
+// Returns ctx whose POSTs carry key. A transport that relays a POST to
+// another process (the sdk's device rpc) carries the key across and puts it
+// back on the relayed request's ctx with this, so the request that reaches
+// the server carries the key its operation chose.
+func WithIdempotencyKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, idempotencyKeyContextKey{}, key)
+}
+
+// The idempotency key the POSTs under ctx carry. A transport other than the
+// strategy's carries it to the request that reaches the server: the sdk's
+// device rpc relays it to the device process, and a hosted device's
+// in-process api (server localclient) runs the route's record of it.
+func IdempotencyKeyFromContext(ctx context.Context) (string, bool) {
+	key, ok := ctx.Value(idempotencyKeyContextKey{}).(string)
+	return key, ok && key != ""
+}
+
+// Sets the key of the POSTs under ctx on header.
+func setIdempotencyKeyHeader(ctx context.Context, header http.Header) {
+	if key, ok := IdempotencyKeyFromContext(ctx); ok {
+		header.Set(UrIdempotencyKeyHeader, key)
+	}
+}
+
+// Where keys come from: crypto/rand. A seam for tests.
+var idempotencyKeyRandom io.Reader = cryptorand.Reader
+
+// A new key: idempotencyKeyByteCount bytes of idempotencyKeyRandom, as a UUID.
+func newIdempotencyKey() string {
+	var key Id
+	if _, err := io.ReadFull(idempotencyKeyRandom, key[:idempotencyKeyByteCount]); err != nil {
+		// crypto/rand does not fail since go 1.24: a failing source crashes
+		// the program
+		panic(err)
+	}
+	return key.String()
+}
+
+// What a request's outcome means for its operation.
+type idempotencyOutcome int
+
+const (
+	// a success or a final refusal: the key's answer, which retires it
+	idempotencyAnswered idempotencyOutcome = iota
+	// an answer the server does not record for the key (a refused credential,
+	// a payment quote, a rate limit, a server error): the request did not
+	// finish, and the caller decides whether the operation tries again
+	idempotencyNotFinal
+	// no answer yet (a transport error, or another copy of the request in
+	// progress): the operation retries with the same key until its deadline
+	idempotencyUnknown
+	// the server cannot tell: a copy of the request ended without an answer
+	idempotencyOutcomeLost
+)
+
+// The outcome of a request whose transport returned err, as the server
+// records answers for a key: a status the server records is an answer, and
+// one it gives back for a retry is not final. An error without a status
+// carries no answer.
+func idempotencyOutcomeOf(err error) idempotencyOutcome {
+	if err == nil {
+		return idempotencyAnswered
+	}
+	var statusError *HttpStatusError
+	if !errors.As(err, &statusError) {
+		return idempotencyUnknown
+	}
+	switch status := statusError.StatusCode; {
+	case status == http.StatusConflict:
+		var refusal struct {
+			Code string `json:"code"`
+		}
+		_ = json.Unmarshal(statusError.Body, &refusal)
+		switch refusal.Code {
+		case idempotencyErrorCodeInProgress:
+			return idempotencyUnknown
+		case idempotencyErrorCodeNotRetained:
+			// it ran, and does not run again under the key
+			return idempotencyAnswered
+		case idempotencyErrorCodeOutcomeUnknown:
+			return idempotencyOutcomeLost
+		}
+		// the handler's own conflict, such as a session limit
+		return idempotencyNotFinal
+	case status < 200:
+		return idempotencyNotFinal
+	case status < 400:
+		return idempotencyAnswered
+	case status == http.StatusUnauthorized, status == http.StatusPaymentRequired, status == http.StatusForbidden,
+		status == http.StatusRequestTimeout, status == http.StatusPreconditionFailed,
+		status == http.StatusTooEarly, status == http.StatusTooManyRequests:
+		return idempotencyNotFinal
+	case status < 500:
+		return idempotencyAnswered
+	default:
+		return idempotencyNotFinal
+	}
+}
+
+// Tunables of an IdempotentOperation.
+type IdempotentOperationSettings struct {
+	// How long an operation runs, its automatic retries included, from its
+	// start. It ends before the server's shortest record of a key: 5 minutes
+	// on the routes whose answer is a credential, 10 minutes on the others,
+	// so no retry outlives the answer it asks for. At its end the operation
+	// has failed. Non-positive ends it at its first outcome that is unknown.
+	Timeout time.Duration
+	// The first wait before an automatic retry, doubled per retry up to
+	// RetryMaxInterval. A longer Retry-After from the server is waited
+	// instead. Non-positive makes no automatic retry: the first outcome that
+	// is unknown fails the operation.
+	RetryInterval time.Duration
+	// The longest wait between automatic retries, unless the server asks for
+	// longer. Non-positive keeps every wait at RetryInterval.
+	RetryMaxInterval time.Duration
+}
+
+// A new instance on every call.
+func DefaultIdempotentOperationSettings() *IdempotentOperationSettings {
+	return &IdempotentOperationSettings{
+		// a fifth of the server's 5 minute record of a credential, and a few
+		// times a request's own budget, so a lost answer gets a few retries
+		Timeout: 1 * time.Minute,
+		// the server answers a copy in progress with Retry-After: 1
+		RetryInterval:    1 * time.Second,
+		RetryMaxInterval: 10 * time.Second,
+	}
+}
+
+// The settings of an operation that is one call through the strategy: it
+// lasts the strategy's request budget (RequestTimeout), as one call did before
+// keys, and retries an outcome that is unknown inside that budget. Without
+// a strategy, the defaults. A new instance on every call.
+func (self *ClientStrategy) IdempotentOperationSettings() *IdempotentOperationSettings {
+	settings := DefaultIdempotentOperationSettings()
+	if self != nil && self.settings != nil {
+		settings.Timeout = self.settings.RequestTimeout
+	}
+	return settings
+}
+
+// One operation the app started (see the file comment). Safe for concurrent
+// use: a second request while one is in flight is refused with
+// ErrIdempotentOperationInFlight.
+type IdempotentOperation struct {
+	settings *IdempotentOperationSettings
+	key      string
+	// the clock the deadline is read from and an automatic retry waits on;
+	// the real one outside tests
+	now   func() time.Time
+	after func(time.Duration) <-chan time.Time
+	// the operation fails when now reaches this
+	deadline time.Time
+
+	stateLock sync.Mutex
+	inFlight  bool
+	// a definitive answer or a failure ended the operation, and retired its
+	// key
+	ended bool
+	// the failure that ended it, nil after an answer
+	endErr error
+}
+
+// Starts an operation now, with a new key.
+func NewIdempotentOperation(settings *IdempotentOperationSettings) *IdempotentOperation {
+	return newIdempotentOperation(settings, time.Now, time.After)
+}
+
+// Starts an operation on the clock now and after: the real one outside tests.
+func newIdempotentOperation(settings *IdempotentOperationSettings, now func() time.Time, after func(time.Duration) <-chan time.Time) *IdempotentOperation {
+	return &IdempotentOperation{
+		settings: settings,
+		key:      newIdempotencyKey(),
+		now:      now,
+		after:    after,
+		deadline: now().Add(settings.Timeout),
+	}
+}
+
+// The operation's key, for a route that takes it in the request itself (a
+// body field) rather than in UrIdempotencyKeyHeader.
+func (self *IdempotentOperation) Key() string {
+	return self.key
+}
+
+// Takes the operation for one request, or answers why it cannot send.
+func (self *IdempotentOperation) begin() error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.ended {
+		if self.endErr != nil {
+			return self.endErr
+		}
+		return ErrIdempotentOperationEnded
+	}
+	if self.inFlight {
+		return ErrIdempotentOperationInFlight
+	}
+	if 0 < self.settings.Timeout && !self.now().Before(self.deadline) {
+		// the deadline passed between requests: it failed then
+		self.ended = true
+		self.endErr = ErrIdempotentOperationFailed
+		return self.endErr
+	}
+	self.inFlight = true
+	return nil
+}
+
+// Ends a request: an answer retires the key, any other end keeps it for the
+// operation's next request.
+func (self *IdempotentOperation) finish(answered bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.inFlight = false
+	if answered {
+		self.ended = true
+	}
+}
+
+// Ends the operation as failed after err, and retires its key.
+func (self *IdempotentOperation) fail(err error) error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.inFlight = false
+	self.ended = true
+	self.endErr = fmt.Errorf("%w: %w", ErrIdempotentOperationFailed, err)
+	return self.endErr
+}
+
+// Sends each request through httpPostRaw with the operation's key, and
+// retries it with the same key while its outcome is unknown, until the
+// deadline (see the file comment). The url and the body are the caller's: the
+// operation never reads them. An answer that is not final (a refused
+// credential, a rate limit, a server error) returns to the caller with the key
+// kept, so the caller's own retry within the operation, such as after a token
+// refresh, carries it. When the caller's ctx ends, the request returns, and
+// the operation keeps its key until its deadline.
+func (self *IdempotentOperation) HttpPostRaw(httpPostRaw HttpPostRawFunction) HttpPostRawFunction {
+	return func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
+		if err := self.begin(); err != nil {
+			return nil, err
+		}
+		retryInterval := self.settings.RetryInterval
+		for {
+			attemptCtx := ctx
+			cancel := func() {}
+			if 0 < self.settings.Timeout {
+				// no request of the operation outlives its deadline
+				attemptCtx, cancel = context.WithTimeout(ctx, self.deadline.Sub(self.now()))
+			}
+			bodyBytes, err := httpPostRaw(WithIdempotencyKey(attemptCtx, self.key), requestUrl, requestBodyBytes, byJwt)
+			cancel()
+			switch idempotencyOutcomeOf(err) {
+			case idempotencyAnswered:
+				self.finish(true)
+				return bodyBytes, err
+			case idempotencyNotFinal:
+				self.finish(false)
+				return nil, err
+			case idempotencyOutcomeLost:
+				return nil, self.fail(err)
+			}
+
+			// unknown: retry with the same key while the deadline allows
+			if ctx.Err() != nil {
+				// the caller ended the request: the key stays the operation's
+				self.finish(false)
+				return nil, err
+			}
+			if retryInterval <= 0 || self.settings.Timeout <= 0 {
+				return nil, self.fail(err)
+			}
+			wait := retryInterval
+			var statusError *HttpStatusError
+			if errors.As(err, &statusError) && wait < statusError.RetryAfter {
+				wait = statusError.RetryAfter
+			}
+			if !self.now().Add(wait).Before(self.deadline) {
+				return nil, self.fail(err)
+			}
+			select {
+			case <-ctx.Done():
+				self.finish(false)
+				return nil, err
+			case <-self.after(wait):
+			}
+			if 0 < self.settings.RetryMaxInterval {
+				retryInterval = min(2*retryInterval, max(retryInterval, self.settings.RetryMaxInterval))
+			}
+		}
+	}
+}

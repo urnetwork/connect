@@ -47,6 +47,8 @@ type testActivatePost struct {
 	args      *ExtenderActivateArgs
 	// the fake clock at the post, which is what the cadence assertions read
 	postTime time.Time
+	// the idempotency key the post carried, "" for none
+	idempotencyKey string
 }
 
 // How the fixture operator answers an activation it does not refuse.
@@ -62,6 +64,10 @@ const (
 	// the signed activation without the family or the address, which leaves
 	// an activation through the plain api url with no family to record
 	testActivateAnswerNoFamily
+	// the answer of an operator whose record of the post's idempotency key is
+	// held by another copy of it: no answer yet (the server's
+	// router/idempotency.go)
+	testActivateAnswerInProgress
 )
 
 // The body of the unavailable answer, which the failed request's error carries.
@@ -109,6 +115,9 @@ type testActivateOperator struct {
 	postCounts   map[int]int
 	// how an activation that is not refused is answered
 	answer testActivateAnswer
+	// how many of the next activations not refused are answered in progress
+	// (testActivateAnswerInProgress), ahead of `answer`
+	inProgressCount int
 	// while set, an activation is answered only once this closes, or its caller goes
 	answerHold chan struct{}
 	// the addresses this extender has activated, by family. One record names
@@ -203,9 +212,13 @@ func (self *testActivateOperator) familyHandler(ipVersion int) http.Handler {
 				refusal = "an activation must offer the tcp carrier"
 			}
 		}
+		if refusal == "" && 0 < self.inProgressCount {
+			self.inProgressCount -= 1
+			answer = testActivateAnswerInProgress
+		}
 		self.stateLock.Unlock()
 		select {
-		case self.posts <- &testActivatePost{ipVersion: ipVersion, args: args, postTime: now}:
+		case self.posts <- &testActivatePost{ipVersion: ipVersion, args: args, postTime: now, idempotencyKey: r.Header.Get(idempotencyTestKeyHeader)}:
 		default:
 		}
 		self.stateLock.Lock()
@@ -236,6 +249,10 @@ func (self *testActivateOperator) familyHandler(ipVersion int) http.Handler {
 			return
 		case testActivateAnswerNull:
 			fmt.Fprint(w, "null")
+			return
+		case testActivateAnswerInProgress:
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":"synthetic","code":"idempotency_in_progress"}`)
 			return
 		}
 		result, err := self.activateResult(ipVersion, args, now)
@@ -371,6 +388,13 @@ func (self *testActivateOperator) setAnswer(answer testActivateAnswer) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.answer = answer
+}
+
+// Answers the next count activations that are not refused in progress.
+func (self *testActivateOperator) setInProgressCount(count int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.inProgressCount = count
 }
 
 // Refuses every activation of one family, ahead of the refusal of every

@@ -4373,6 +4373,9 @@ func httpPostWithStrategyRaw(
 
 	request.Header.Add("Content-Type", "text/json")
 	setClientInfoHeader(ctx, request.Header)
+	// every attempt clones the request, so the transport's resends carry the
+	// operation's key (api_idempotency.go)
+	setIdempotencyKeyHeader(ctx, request.Header)
 	if probeControl {
 		request.Header.Set(ControlProbeTelemetryHeader, "1")
 	}
@@ -4709,6 +4712,10 @@ func httpPostStreamRaw(
 		req.Header.Set("Authorization", "Bearer "+byJwt)
 		setClientInfoHeader(ctx, req.Header)
 	}
+	// the key of the operation the stream is sent for (IdempotentOperation,
+	// api_idempotency.go), as the strategy's POST sends it. The transport
+	// never resends a stream, so the key goes on the operation's own retries
+	setIdempotencyKeyHeader(ctx, req.Header)
 
 	var transport http.RoundTripper = newHttpPostStreamTransport(settings)
 	if direct := platformDirectHttpTransport(); direct != nil {

@@ -8,6 +8,12 @@ option go_package = "github.com/urnetwork/connect/protocol";
 import "frame.proto";
 
 
+// changes 2026-12:
+// 1. request_id added to create contract. A backend that dedupes it answers
+//    a repeated request with the contract its first copy created. A repeat
+//    carries the first copy's content, except used_contract_ids.
+// 2. a create contract result with neither error nor contract answers a
+//    request whose request_id an earlier copy is still creating.
 // changes 2026-03:
 // 1. stream_version added to create contract.
 //    unset (default) disables streams on companion contracts
@@ -617,6 +623,25 @@ message CreateContract {
     // select or alter a route, contract, or encryption session. Presence
     // proves the sender can report the lane; absence remains unknown.
     optional SequenceRole sender_role = 9;
+
+    // ulid. Identity of one operation for one contract need: kept across the
+    // transport's resends of a request and the requester's retries of the
+    // need while their outcome is unknown, until the need gets a contract or
+    // an error, or reaches its deadline, which ends before the backend's
+    // record of the id expires; new for every other request. A backend that
+    // dedupes it keeps, per authenticated client and for a bounded time, the
+    // contract each id created, and answers a repeat with that contract
+    // instead of creating another. Empty keeps legacy semantics, where every
+    // request creates; older backends ignore the field.
+    // A request that repeats an id carries the same content as the id's first
+    // request, every field but `used_contract_ids`, which a retry may update.
+    // A backend that dedupes refuses an id repeated with other content as
+    // `Invalid`, and creates nothing for it.
+    // A second request for the same need under another id, or with none, such
+    // as a new operation after a failed one's deadline, makes a second
+    // contract: each is escrowed on its own, and one left unused expires and
+    // is closed by the backend, which returns its escrow.
+    bytes request_id = 10;
 }
 // the creator knows all the hops on the stream from the enumerated linpaths
 // when evaluating the completed contracts, the send and receive count involving the source_id
@@ -637,6 +662,9 @@ enum ContractError {
 }
 
 
+// A result with neither `error` nor `contract` answers a request whose
+// `request_id` an earlier copy is still creating: the requester asks again
+// with the same `request_id`. Only a request that carries one gets it.
 message CreateContractResult {
     optional ContractError error = 1;
     // the public contract to share with the transfer destination
