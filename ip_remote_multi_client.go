@@ -23599,7 +23599,7 @@ func (self *multiClientChannel) windowStatsWithCoalesce(coalesce bool) (*clientW
 // channel without a client or a destination, and for a client that does not
 // follow peer progress.
 func (self *multiClientChannel) exitArrivedAt() time.Time {
-	if self.client == nil || self.args == nil {
+	if self.client == nil || self.args == nil || self.args.Destination.Len() == 0 {
 		return time.Time{}
 	}
 	return self.client.peerArrivedAt(self.args.Destination.Tail())
