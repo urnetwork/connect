@@ -7421,12 +7421,11 @@ type MultiClientGeneratorTransportMigrator interface {
 	MigrateClientTransport(client *Client, args *MultiClientGeneratorClientArgs, migrateTime time.Time)
 }
 
-// MultiClientGeneratorCarrierRedial is an optional generator capability: it
-// replaces a window client's carrier that has gone silent
-// (MultiClientSettings.CarrierSilenceTimeout) with a new connection, as a
-// network change does. Returns whether a re-dial started. Implementations
-// must return promptly. A generator without it leaves a silent carrier to the
-// transport's own ReadTimeout.
+// An optional generator capability: it replaces a window client's carrier
+// that has gone silent (MultiClientSettings.CarrierSilenceTimeout) with a new
+// connection, as a network change does. Returns whether a re-dial started.
+// Implementations must return promptly. A generator without it leaves a
+// silent carrier to the transport's own ReadTimeout.
 type MultiClientGeneratorCarrierRedial interface {
 	RedialClientCarrier(client *Client) bool
 }
@@ -21863,11 +21862,11 @@ type blackholeGates struct {
 	// failure mode, one held verdict maturing after another during one
 	// continuous silence. Zero means never gated and changes nothing.
 	receiveFreshSince time.Time
-	// sendFreshSince is when this channel's carrier last ended a silence
-	// while registered (ip_remote_multi_client_carrier_silence.go): nothing
-	// sent during it could be answered, and the window re-dialed it, so the
-	// no-send-ack age counts from no earlier. An empty route set does not
-	// move it. Zero changes nothing.
+	// When this channel's carrier last ended a silence while registered
+	// (ip_remote_multi_client_carrier_silence.go): nothing sent during it
+	// could be answered, and the window re-dialed it, so the no-send-ack age
+	// counts from no earlier. An empty route set does not move it. Zero
+	// changes nothing.
 	sendFreshSince time.Time
 	// minReceiveAckDestinations is the corroboration bar for the
 	// no-receive-ack verdict: the window must contain sends toward at least

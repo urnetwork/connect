@@ -39,8 +39,8 @@ func (self *multiClientChannel) carrierSilent(now time.Time) (bool, time.Time) {
 	return self.client.RouteManager().carrierSilent(now)
 }
 
-// carrierSilenceWatch is a channel health loop's record of its carrier's
-// silences. The zero value watches none.
+// A channel health loop's record of its carrier's silences. The zero value
+// watches none.
 type carrierSilenceWatch struct {
 	// the last sign of life of the silence being watched; zero while the
 	// carrier is not silent
