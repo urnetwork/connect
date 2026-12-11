@@ -5177,6 +5177,10 @@ func (self *PlatformTransport) runH3(
 
 					var message []byte
 					if connStream.useH3Datagrams {
+						if delayH3 != nil {
+							// a DATAGRAM already queued gives no delay sample
+							delayH3.beginDatagramRead()
+						}
 						datagram, err := conn.ReceiveDatagram(handleCtx)
 						if err != nil {
 							return
