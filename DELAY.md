@@ -51,6 +51,8 @@ Out of scope:
 | D9 | Plumbing | Every new multi-client window client adds the multi client as a subscriber. The multi client passes samples through unchanged to its own subscriber (DeviceLocal). |
 | D10 | DNS fallback | When the worst reading comes from a DNS-carried transport (`h3dns`, `h3dnspump`), keep the indicator but say URnetwork is using a slower fallback connection, not that the user's internet is slow. The payload carries `Fallback` (§10.4). |
 | D12 | DNS beside the usual transports | A DNS-carried transport measures the device's connection only while the device is on the fallback: DNS carries most of the window's bytes of that direction, or most of the connected window transports (2026-12-03, §10.1). |
+| D13 | Whose delay | Only the user's link. A write group gives no delay sample when something on our side held it: our reader found it already buffered, or the sender wrote it right after a write that blocked, behind its own backlog (2026-12-11, §4.2). Before, our reader's lag and the edge's and load balancer's buffers read as the user's network, on Wi-Fi and cellular alike. |
+| D14 | Evidence on the user's link | A rate alone sets no level. A direction's throughput score counts only beside a standing queue on the link in either direction, except a rate the fallback's carrier set (D10). A slow but steady link reads 0 (2026-12-11, §10.2). |
 
 ## 3. Changes from the original proposal
 
@@ -148,13 +150,41 @@ queue  = owdRaw − base                                   // offset cancels
   1–3 ms per minute, or at most about 30 ms over a 10-minute history. That is
   well under the thresholds in §10.2. RFC 6817 discussion: drift matters only
   when drift × BASE_HISTORY approaches TARGET.
-- **Receiver-limited censoring:** the arrival time is when our reader parsed the
-  frame. If the reader had been blocked handing the previous message onward
-  (receive queue backpressure, already counted by
-  `PlatformTransportReceiveStats.recordQueueBackpressure`), the frame waited in
-  the kernel buffer for a local reason. A group that arrives after a handoff
-  wait longer than `ReceiverLimitedThreshold` (default 5 ms) gives no delay
-  sample, and on the server it echoes 0.
+- **Censoring: the user's link only (D13, 2026-12-11).** The arrival time is
+  when our reader parsed the frame, and the send time is when the sender's
+  physical write began. Everything on our side between the two read as the
+  user's network until 2026-12-11. A write group gives no delay sample, and on
+  the peer it echoes 0, when:
+  - **our reader was held** handing the previous message onward for longer
+    than `ReceiverLimitedThreshold` (default 5 ms): receive queue backpressure,
+    already counted by `PlatformTransportReceiveStats.recordQueueBackpressure`;
+  - **our reader found it already buffered.** Each reader marks the moment it
+    asks its transport for the next message (`beginRead`), and a group counts
+    only if it arrived at least `ReaderIdleThreshold` (default 1 ms) later.
+    Reading what is buffered, in the socket, the TLS layer or the reader's own
+    buffer, takes microseconds; waiting on the network lasts until the next
+    packet. A reader slower than its sender falls behind in steps shorter than
+    any handoff threshold, and every message queued behind one long stall
+    waited too; both read as network queue before.
+  - **the sender wrote it behind its own backlog.** The header's
+    `previousWriteMicros` is at least `BlockedWriteMinDuration` (250 µs): the
+    sender's previous write blocked, so its transport was full and this write
+    queued behind the sender's unsent bytes. On H1 the edge's writes block only
+    once nginx's buffers and both sockets' buffers are full (§11), seconds of
+    data on a slow link. On H3 they block on the congestion window.
+
+  In practice the rules also keep out most of nginx's buffering before the
+  edge's writes block: a backlogged nginx sends full TLS records cut wherever
+  its reads from the edge ended, so a write group's first frame is nearly
+  always already buffered when our reader reaches it. What remains is the
+  queue a message meets that nothing of its own connection is ahead of: the
+  user's link, congested by other traffic, the device's other connections
+  included. The readers mark their reads in `transportDelayWebSocketConn`,
+  `FramedMessageConn.NextReader`, `TransportDelayH3.Read`, the client's H3
+  DATAGRAM pump (`beginDatagramRead`) and both P2P readers. The server's H1
+  and H3 stream readers use the same connect code, so its echo, the up
+  direction, follows once it runs a connect with D13. Its DATAGRAM pump does
+  not mark its reads and keeps every sample.
 
 ### 4.3 Why both signals
 
@@ -163,9 +193,12 @@ and RAN queues even at moderate throughput. A saturated deep-buffer cellular
 uplink can show acceptable throughput with seconds of queue, which is the main
 case for the delay signal. On H1 the delay signal also carries the down
 direction, because nginx terminates TLS: the server's writes block only after
-the load balancer's buffers and both sockets' buffers fill (§11). A thin link
+the load balancer's buffers and both sockets' buffers fill (§11). Since D13
+the delay signal no longer counts those buffers, which hold our own backlog,
+nor the queue a busy connection builds behind its own writes. A thin link
 under light load scores 0 on both signals, which is intended: it is not
-limiting the user (D4).
+limiting the user (D4). Since D14 a thin link scores 0 under any load unless
+a standing queue shows on it (§10.2).
 
 ## 5. Wire format: delay header v1
 
@@ -469,6 +502,7 @@ type TransportDelaySettings struct {
 	BaseHistoryCount         int           // 10
 	BaseHistoryInterval      time.Duration // 1m
 	ReceiverLimitedThreshold time.Duration // 5ms
+	ReaderIdleThreshold      time.Duration // 1ms (D13)
 }
 ```
 
@@ -618,6 +652,31 @@ Anchors:
   shadow trial in §13.
 - **Busy samples only.** A throughput sample exists only when the transport
   limited a busy writer, so an idle one-bar phone reads 0 by design (D4).
+
+**A rate alone sets no level (D14, 2026-12-11).** The levels say the user's
+own link is poor, and the apps' pill says "Poor signal". A throughput score
+counts only beside a standing queue on the link: a queue score above 0 in
+either direction that a second of the fallback's carrier did not set. Without
+one, a direction's quality is its queue score alone, and a slow but steady
+link reads 0 at any rate. The reasons:
+
+- A rate alone cannot tell a weak or congested radio from a plan's rate cap, a
+  slow path between the user and our edge, or our own reader: on H3 the edge's
+  writes block on our flow-control window, and on H1 on nginx's buffers, so a
+  slow reader reads as a slow link.
+- Every bulk transfer is held back by some link. 1 to 1.5 Mbit/s is ordinary
+  on many mobile links, and a link that holds its rate with nothing queued is
+  working.
+- A link that is truly poor queues. Cellular and Wi-Fi buffers are deep and per
+  device, so as the radio's rate falls the user's traffic waits seconds in
+  them ("one bar reads 1" above). The queue signal sees it, and the rate then
+  sets how deep the level is, in both directions.
+- A rate the fallback's carrier set still counts alone: the copy then blames
+  our slower fallback, not the user's network (D10).
+- Connect stalls still raise the level alone (sdk `transport_connect.go`).
+
+The thresholds are unchanged: beside a standing queue, a rate's level edges
+are those of the level table above.
 
 ### 10.3 Quantization and hysteresis
 
@@ -960,8 +1019,13 @@ helper comes from connect (`replace github.com/urnetwork/connect => ../connect`)
    interval minimum), not a gradient, with thresholds in the hundreds of ms.
    Calibrate on cellular before enabling notifications.
 3. **Server socket buffers and nginx can hold seconds of data** while write
-   blocking looks fine. The delay signal covers this, which is the main reason
-   for D1.
+   blocking looks fine. That backlog is ours, not the user's link, so since
+   D13 (2026-12-11) a group behind it gives no delay sample: the edge's writes
+   block once the buffers are full, and before that a backlogged group is
+   nearly always already buffered when our reader reaches it (§4.2). A single
+   bulk transfer on a poor link then shows its slowness only in its rate,
+   which counts beside a standing queue the device's other connections see
+   (D14).
 4. **A connection that starts congested** has too high a base until its queue
    drains once. Reconnects reset the base.
 5. **DNS-carried H3 is slow by nature: decided 2026-10-27 (D10).** While it is
