@@ -34,10 +34,18 @@ func (self *ApiMultiClientGenerator) ProbeBalance(ctx context.Context, destinati
 		transferByteCount = DefaultContractManagerSettings().StandardContractTransferByteCount
 	}
 	streamVersion := uint32(DefaultStreamVersion)
+	// A probe is never retried, but the transport resends its bytes after a
+	// lost answer, and each copy would escrow the standard size of a balance
+	// already in doubt. The id makes the platform answer a resend with the
+	// contract the first copy created, which the probe then closes. A resend
+	// answered that the first copy is still creating, with neither a contract
+	// nor an error, reads as unknown, and that copy's contract is left to the
+	// expiry sweep, as it was before the id.
 	frame, err := ToFrame(&protocol.CreateContract{
 		DestinationId:     destinationId.Bytes(),
 		TransferByteCount: uint64(transferByteCount),
 		StreamVersion:     &streamVersion,
+		RequestId:         NewId().Bytes(),
 	}, DefaultProtocolVersion)
 	if err != nil {
 		return BalanceProbeUnknown

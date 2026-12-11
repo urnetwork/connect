@@ -11915,6 +11915,19 @@ func (self *SendSequence) updateContractForMode(
 			return true
 		}
 
+		// This wait is one operation for its contract need: its requests carry
+		// the need's request id. Once it ends, with a contract, at its
+		// deadline, or with its sequence, the operation is over and its id
+		// with it, so a later wait for the same need is a new operation with a
+		// new id (ContractManagerSettings.CreateContractRequestIdTimeout).
+		needSeqIndex := self.contractSeqIndex
+		needKeys := map[ContractKey]bool{}
+		defer func() {
+			for needKey := range needKeys {
+				self.client.ContractManager().endCreateContractNeed(needKey, needSeqIndex)
+			}
+		}()
+
 		for {
 			if errors.Is(contractErr, errSendPackH1Envelope) {
 				return false
@@ -11947,6 +11960,7 @@ func (self *SendSequence) updateContractForMode(
 			// round-trip clears the degraded state.
 			degraded := self.backendDegraded()
 			if !degraded {
+				needKeys[metadata.key] = true
 				self.client.ContractManager().CreateContract(
 					metadata.key,
 					self.contractSeqIndex,
