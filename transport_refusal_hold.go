@@ -6,10 +6,10 @@ package connect
 // memory budget (sdk transport_connect.go).
 //
 // The platform refuses a dial it will not serve yet, and the runner waits:
-//   - a 429 with Retry-After, or a QUIC connection cap close, from the front's
-//     limits on the device's address, and a refusal of the dial's key
-//     exchange, each of which holds the runner's next dial
-//     (transport_retry_after.go);
+//   - a 429, or a QUIC connection cap close, from the front's limits on the
+//     device's address, and a refusal of the dial's key exchange, each of
+//     which holds the runner's next dial, a 429 without Retry-After by the
+//     runner's ordinary wait (transport_retry_after.go);
 //   - a definitive refusal of the credential, which holds every dial of the
 //     transport until a new credential or the hold's end
 //     (transport_credential_refusal.go).
