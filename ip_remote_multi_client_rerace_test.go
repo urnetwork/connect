@@ -377,8 +377,8 @@ type reraceGenerator struct {
 	linkCarriers map[*Client]*reraceLinkCarrier
 }
 
-// RedialClientCarrier implements MultiClientGeneratorCarrierRedial over the
-// device link (reraceDeviceLink.redial). False without a link.
+// Implements MultiClientGeneratorCarrierRedial over the device link
+// (reraceDeviceLink.redial). False without a link.
 func (self *reraceGenerator) RedialClientCarrier(client *Client) bool {
 	self.mutex.Lock()
 	carrier := self.linkCarriers[client]
