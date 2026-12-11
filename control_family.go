@@ -531,6 +531,21 @@ func controlFamilyInterfaces() ([]controlFamilyInterface, error) {
 	return read.interfaces, read.err
 }
 
+// The interface table, enumerated now through the seam the probes share but
+// without their shared read. For a caller that reads the table once, as a
+// device does to choose its tunnel address as it is built
+// (LocalIpv4Networks): it needs no reuse, and a shared read's channel belongs
+// to the synctest bubble that made it, which a device built in another bubble
+// may not touch.
+func controlFamilyInterfacesNow() ([]controlFamilyInterface, error) {
+	enumerate := func() func() ([]controlFamilyInterface, error) {
+		controlFamilyProbeSource.stateLock.Lock()
+		defer controlFamilyProbeSource.stateLock.Unlock()
+		return controlFamilyProbeSource.interfaces
+	}()
+	return enumerate()
+}
+
 // Drops the shared read, so the next probe reads the table again. Wired to
 // NetworkChanged: the addresses of the old path are no evidence about the new
 // one. A read that is out still answers the probes waiting on it.
@@ -546,7 +561,7 @@ func controlFamilyInterfaceReadClear() {
 // windows app (net.Interfaces names an adapter by its friendly name), plus the
 // ipsec/ppp/wg shapes another vpn on the device may present. Matching by NAME
 // rather than by address range is deliberate:
-// RandomLocalIpv4 (tun.go) hands the tun a 10.a.b.h address chosen precisely
+// TunnelLocalIpv4 (tun.go) hands the tun a 10.a.b.150 address chosen precisely
 // so it does NOT overlap any real local subnet, so it is indistinguishable
 // from an ordinary home-lan lease by range alone. Matching by the
 // FlagPointToPoint bit is not an option either -- cellular interfaces carry it
@@ -576,7 +591,7 @@ var controlFamilyReservedPrefixes = []*net.IPNet{
 // family THAT IS NOT THIS PRODUCT'S OWN TUNNEL.
 //
 // The distinction is the whole guard. The app's tun carries a global-unicast
-// IPv4 address by default -- RandomLocalIpv4's 10.a.b.h (tun.go), or
+// IPv4 address by default -- TunnelLocalIpv4's 10.a.b.150 (tun.go), or
 // 192.0.2.1 in android's escape mode -- and net.IP.IsGlobalUnicast is true for
 // both. An "is there any IsGlobalUnicast IPv4 address" probe therefore answers
 // YES on an IPv6-only iphone with the tunnel up (ios has no CLAT; NAT64/DNS64

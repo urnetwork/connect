@@ -199,10 +199,12 @@ func (self *multiClientWindow) enumerateStickyRedial(
 		self.ctx,
 		self.settings.WindowGeneratorTimeout,
 		func() (capabilityDiscovery, error) {
+			// a sticky window's one exit is the one being replaced
 			return self.lookupClientId(
 				clientIdGenerator,
 				destination.Tail(),
 				excludeDestinations,
+				nil,
 				rankMode,
 			)
 		},

@@ -417,11 +417,11 @@ func (self *multiClientWindow) selectFamilySwapVictim(
 // (requestIpv6Probe): discovery's v6-capable request alone, with neither.
 func (self *multiClientWindow) enumerateDestinations(excludeDestinations []MultiHopId, probeOnly bool) ([]enumeratedDestination, error) {
 	rankMode := self.requestRankMode()
-	discover := func(excludeDestinations []MultiHopId) ([]enumeratedDestination, error) {
-		return self.discoverDestinations(excludeDestinations, probeOnly, rankMode)
+	discover := func(excludeDestinations []MultiHopId, askedDestinations []MultiHopId) ([]enumeratedDestination, error) {
+		return self.discoverDestinations(excludeDestinations, askedDestinations, probeOnly, rankMode)
 	}
 	if probeOnly {
-		return discover(excludeDestinations)
+		return discover(excludeDestinations, nil)
 	}
 
 	redial, ok, err := self.enumerateStickyRedial(excludeDestinations, rankMode)
@@ -445,22 +445,51 @@ func (self *multiClientWindow) enumerateDestinations(excludeDestinations []Multi
 // capability-aware generator: no other has a tcp provider to give. Every call
 // carries the generator deadline, so a hung platform surfaces as an error on
 // the caller's ordinary retry cadence.
-func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiHopId, probeOnly bool, rankMode string) ([]enumeratedDestination, error) {
+//
+// Every request names the window list (the exits the window holds and the
+// candidates it is evaluating), the asked destinations the round looks up by
+// client id, and the exits the round's earlier requests listed as the
+// window's, and excludes the listed ones too
+// (ip_remote_multi_client_window_destinations.go).
+func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiHopId, askedDestinations []MultiHopId, probeOnly bool, rankMode string) ([]enumeratedDestination, error) {
+	windowDestinations := self.windowListDestinations()
+	for _, destination := range askedDestinations {
+		if !slices.Contains(windowDestinations, destination) {
+			windowDestinations = append(windowDestinations, destination)
+		}
+	}
 	if capabilityGenerator, ok := self.generator.(MultiClientGeneratorWithCapabilities); ok {
-		return self.discoverDestinationsWithCapabilities(capabilityGenerator, excludeDestinations, probeOnly, rankMode)
+		return self.discoverDestinationsWithCapabilities(capabilityGenerator, excludeDestinations, windowDestinations, probeOnly, rankMode)
 	}
 	if self.windowType == WindowTypeLimited {
 		return []enumeratedDestination{}, nil
 	}
-	call := func(f func() (map[MultiHopId]DestinationStats, error)) (map[MultiHopId]DestinationStats, error) {
+	ordered := []enumeratedDestination{}
+	windowGenerator, windowDiscovery := windowDiscoveryGenerator(self.generator)
+	// one request of the round, with the round's exclusions and window as
+	// the exits listed so far leave them; a nil family is a plain request
+	call := func(count int, ipFamily *IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
+		requestExcludeDestinations, requestWindowDestinations := discoveryRoundRequest(excludeDestinations, windowDestinations, ordered)
 		return windowGeneratorCall(
 			self.ctx,
 			self.settings.WindowGeneratorTimeout,
-			f,
+			func() (map[MultiHopId]DestinationStats, error) {
+				if windowDiscovery {
+					family := IpFamilyFilterDefault
+					if ipFamily != nil {
+						family = *ipFamily
+					}
+					destinations, _, err := windowGenerator.nextDestinationsForWindow(count, requestExcludeDestinations, requestWindowDestinations, rankMode, family, nil)
+					return destinations, err
+				}
+				if ipFamily == nil {
+					return self.generator.NextDestinations(count, requestExcludeDestinations, rankMode)
+				}
+				return self.generator.(MultiClientGeneratorWithIpFamily).NextDestinationsWithIpFamily(count, requestExcludeDestinations, rankMode, *ipFamily)
+			},
 			nil,
 		)
 	}
-	ordered := []enumeratedDestination{}
 	seen := map[MultiHopId]bool{}
 	appendAll := func(destinations map[MultiHopId]DestinationStats) {
 		for destination, stats := range destinations {
@@ -475,19 +504,12 @@ func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiH
 		}
 	}
 
-	familyGenerator, familyOk := self.generator.(MultiClientGeneratorWithIpFamily)
-	if !familyOk {
+	if _, familyOk := self.generator.(MultiClientGeneratorWithIpFamily); !familyOk {
 		if probeOnly {
 			// a legacy generator has no family to ask for
 			return ordered, nil
 		}
-		destinations, err := call(func() (map[MultiHopId]DestinationStats, error) {
-			return self.generator.NextDestinations(
-				self.settings.WindowExpandBlockCount,
-				excludeDestinations,
-				rankMode,
-			)
-		})
+		destinations, err := call(self.settings.WindowExpandBlockCount, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -495,16 +517,11 @@ func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiH
 		return ordered, nil
 	}
 
+	v6Capable := IpFamilyFilterV6Capable
+	v4Capable := IpFamilyFilterV4Capable
 	now := time.Now()
 	if wanted := self.ipv6FillWanted(now); 0 < wanted {
-		destinations, err := call(func() (map[MultiHopId]DestinationStats, error) {
-			return familyGenerator.NextDestinationsWithIpFamily(
-				wanted,
-				excludeDestinations,
-				rankMode,
-				IpFamilyFilterV6Capable,
-			)
-		})
+		destinations, err := call(wanted, &v6Capable)
 		if err != nil {
 			return nil, err
 		}
@@ -517,14 +534,7 @@ func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiH
 	if probeOnly {
 		return ordered, nil
 	}
-	destinations, err := call(func() (map[MultiHopId]DestinationStats, error) {
-		return familyGenerator.NextDestinationsWithIpFamily(
-			self.settings.WindowExpandBlockCount,
-			excludeDestinations,
-			rankMode,
-			IpFamilyFilterV4Capable,
-		)
-	})
+	destinations, err := call(self.settings.WindowExpandBlockCount, &v4Capable)
 	if err != nil {
 		return nil, err
 	}

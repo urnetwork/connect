@@ -195,7 +195,7 @@ func TestLeadWindowDiscoveryAsksForAUdpProviderFirst(t *testing.T) {
 		now := time.Now()
 		window.setUdpShortfall(window.udpSwapShortfall(now, false, false, false, udpLeadWindow(windowType, nil), 0))
 
-		listed, err := window.discoverDestinations(nil, false, windowType.RankMode())
+		listed, err := window.discoverDestinations(nil, nil, false, windowType.RankMode())
 		if err != nil {
 			t.Fatal(err)
 		}
