@@ -184,16 +184,26 @@ func (self *SendSequence) ackArrivalTime(receivedAtNanos int64) time.Time {
 // stops gets no renewal. A window client's lifetime also follows its owner's
 // evidence about the device's link (Client.exitTimerDeadline): it does not
 // end while that link is silent, restarts from the end of the silence, and
-// takes the short bound, WarmAckTimeout, only while the link delivers. A
-// resend capped at an earlier deadline would always be due once the item
-// outlives it.
+// takes the short bound, WarmAckTimeout, only while the link delivers. Once
+// that lifetime is over, a window client's peer that is still heard from (any
+// frame of it arriving: traffic, an acknowledgement of a later item, a resend)
+// renews it from that arrival: its acknowledgements are late, not lost to a
+// dead path (transfer_peer_progress.go). A resend capped at an earlier
+// deadline would always be due once the item outlives it.
 func (self *SendSequence) ackLifetimeDeadline(item *sendItem, now time.Time) time.Time {
 	anchor := item.sendTime
 	if anchor.Before(self.lastHeadAckTime) {
 		anchor = self.lastHeadAckTime
 	}
 	warmTimeout := warmAckTimeout(item, self.ackLifetimes.timeout, self.ackLifetimes.warmTimeout)
-	return self.client.exitTimerDeadline(anchor, item.ackTimeout, warmTimeout, now)
+	deadline := self.client.exitTimerDeadline(anchor, item.ackTimeout, warmTimeout, now)
+	if now.Before(deadline) {
+		return deadline
+	}
+	if arrived := self.client.peerArrivedAt(self.destination); anchor.Before(arrived) {
+		return self.client.exitTimerDeadline(arrived, item.ackTimeout, warmTimeout, now)
+	}
+	return deadline
 }
 
 // Future deadlines are constant-time reads. At expiry, reconcile only the due
