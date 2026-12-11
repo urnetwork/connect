@@ -339,6 +339,11 @@ const (
 	// transport holds its dials until the hold ends
 	// (transport_client_limit.go)
 	PlatformTransportStateClientLimit
+	// the platform refused the transport's dials, and it waits out the
+	// refusal: a 429 with Retry-After, a QUIC connection cap close, a refused
+	// key exchange or a refused credential. It is not trying to connect
+	// (transport_refusal_hold.go)
+	PlatformTransportStateRefused
 )
 
 func (self PlatformTransportState) String() string {
@@ -355,6 +360,8 @@ func (self PlatformTransportState) String() string {
 		return "idle-policy"
 	case PlatformTransportStateClientLimit:
 		return "client-limit"
+	case PlatformTransportStateRefused:
+		return "refused"
 	default:
 		return "unknown"
 	}
@@ -610,8 +617,8 @@ func (self *PlatformTransport) Enabled() bool {
 
 // State is the coarse lifecycle: the owner's hold and the pinned family's own
 // holds take precedence over connected, which takes precedence over a client
-// limit hold, which takes precedence over connecting. A connection that
-// outlives the close of a sibling connection still reads connected.
+// limit hold, then the wait out of a refusal, then connecting. A connection
+// that outlives the close of a sibling connection still reads connected.
 func (self *PlatformTransport) State() PlatformTransportState {
 	if !self.enabled.Load() {
 		return PlatformTransportStateDisabled
@@ -624,6 +631,9 @@ func (self *PlatformTransport) State() PlatformTransportState {
 	}
 	if clientLimitStatus, _ := self.clientLimitHold(); clientLimitStatus.Exceeded {
 		return PlatformTransportStateClientLimit
+	}
+	if self.runnerPhases.refusedNow() {
+		return PlatformTransportStateRefused
 	}
 	return PlatformTransportStateConnecting
 }
@@ -643,15 +653,18 @@ func (self *PlatformTransport) updateHold() {
 // (transport_client_limit.go), or by a hold on its refused credential
 // (transport_credential_refusal.go). False means the transport is closing.
 func (self *PlatformTransport) waitDialAdmission(ctx context.Context) bool {
-	admitted, _ := self.waitDialAdmissionParked(ctx)
+	admitted, _ := self.waitDialAdmissionParked(ctx, nil)
 	return admitted
 }
 
 // waitDialAdmissionParked is waitDialAdmission that also reports whether the
 // runner parked on a hold. A dial after a park is a fresh start, not a lost
 // connection's re-dial: the hold, not the platform, ended the connection or
-// held back the dial, and holds end per device (see nextDialTime).
-func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context) (admitted bool, parked bool) {
+// held back the dial, and holds end per device (see nextDialTime). The runner,
+// nil for none, reads refused while the hold on its credential parks it
+// (transport_refusal_hold.go), and idle after.
+func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runner *platformRunner) (admitted bool, parked bool) {
+	defer runner.set(platformRunnerIdle)
 	for {
 		held, notify := self.held.Get()
 		if held {
@@ -675,8 +688,13 @@ func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context) (adm
 		if clientLimitStatus.Exceeded && self.settings.clientLimitHoldForTest != nil {
 			self.settings.clientLimitHoldForTest()
 		}
-		if credentialRefused && self.settings.credentialRefusalHoldForTest != nil {
-			self.settings.credentialRefusalHoldForTest()
+		if credentialRefused {
+			runner.set(platformRunnerRefused)
+			if self.settings.credentialRefusalHoldForTest != nil {
+				self.settings.credentialRefusalHoldForTest()
+			}
+		} else {
+			runner.set(platformRunnerIdle)
 		}
 		// a change of any hold re-runs every check
 		select {

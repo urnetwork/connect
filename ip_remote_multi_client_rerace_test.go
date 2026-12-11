@@ -93,6 +93,10 @@ type reraceExitSpec struct {
 	// phone's does while its carrier budget is full or its dial is slow. Zero
 	// registers it with the client.
 	carrierRegisterDelay time.Duration
+	// Optional: the packets the provider answers a tcp data segment with, in
+	// place of its echo, as an origin answers a request with a download. Nil,
+	// or no packets, echoes the segment.
+	respond func(path *IpPath, payload []byte) [][]byte
 }
 
 // Carries one provider's frames to one source client until ctx ends, owning
@@ -183,6 +187,9 @@ type reraceExit struct {
 	// the next this many constructions fail (failEvaluations to start, and
 	// failNextEvaluations later)
 	failNext atomic.Int32
+	// frames from this provider on the device link's downlink, not yet
+	// delivered to the window client (reraceDeviceLink.relay)
+	downlinkQueued atomic.Int64
 }
 
 // The provider's next count channel constructions fail, as its evaluations
@@ -236,6 +243,14 @@ func (self *reraceExit) receive(source TransferPath, frames []*protocol.Frame, p
 		if probeEgressPath(path) {
 			// qualification probes go unanswered, which records nothing
 			continue
+		}
+		if self.respond != nil && path.Protocol == IpProtocolTcp && !path.Syn && 0 < len(payload) {
+			if responses := self.respond(path, payload); 0 < len(responses) {
+				for _, response := range responses {
+					self.sendTo(source.SourceId, response)
+				}
+				continue
+			}
 		}
 		if reply, ok := self.reply(path, payload); ok {
 			self.sendTo(source.SourceId, reply)
@@ -348,9 +363,9 @@ type reraceGenerator struct {
 	testingEmptyMultiClientGenerator
 
 	// The device's own access link, which every frame between a window
-	// client and its provider crosses (reraceDeviceLink, cellularFrameLink).
-	// Nil connects them directly. Set before the first client is built.
-	link reraceLink
+	// client and its provider crosses (reraceDeviceLink). Nil connects them
+	// directly. Set before the first client is built.
+	link *reraceDeviceLink
 
 	mutex       sync.Mutex
 	exits       []*reraceExit
@@ -360,16 +375,22 @@ type reraceGenerator struct {
 	// the clients built for each exit so far, which name each client's
 	// stream on the link
 	exitClientCounts map[*reraceExit]int
+	// each window client's carrier over the device link, when the test runs
+	// one
+	linkCarriers map[*Client]*reraceLinkCarrier
 }
 
-// The device's access link under a rerace harness's window clients. Its
-// relays carry one client's frames each way, named by stream, a label stable
-// across runs; up is from the client toward its provider. A carrier is the
-// client's transports, which a route outage takes out of its route set.
-type reraceLink interface {
-	relay(ctx context.Context, stream string, up bool, in <-chan []byte, out chan<- []byte)
-	addCarrier(client *Client, sendTransport Transport, sendRoute Route, receiveTransport Transport, receiveRoute Route) *reraceLinkCarrier
-	removeCarrier(carrier *reraceLinkCarrier)
+// Implements MultiClientGeneratorCarrierRedial over the device link
+// (reraceDeviceLink.redial). False without a link.
+func (self *reraceGenerator) RedialClientCarrier(client *Client) bool {
+	self.mutex.Lock()
+	carrier := self.linkCarriers[client]
+	self.mutex.Unlock()
+	if carrier == nil {
+		return false
+	}
+	carrier.link.redial(carrier)
+	return true
 }
 
 func (self *reraceGenerator) exitList() []*reraceExit {
@@ -514,11 +535,31 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 			self.exitClientCounts[exit] = ordinal + 1
 			return fmt.Sprintf("%s/%d", exit.name, ordinal)
 		}()
+		linkCarrier = self.link.addCarrier(ctx, client, transportSend, routeSend, transportReceive, routeReceive)
 		providerReceive = make(chan []byte)
-		go self.link.relay(ctx, stream, true, routeSend, providerReceive)
+		go self.link.relay(ctx, routeSend, providerReceive, reraceLinkDirection{
+			stream:  stream,
+			up:      true,
+			loss:    self.link.uplinkLoss,
+			carrier: linkCarrier,
+		})
 		towardClient = make(chan []byte)
-		go self.link.relay(ctx, stream, false, towardClient, routeReceive)
-		linkCarrier = self.link.addCarrier(client, transportSend, routeSend, transportReceive, routeReceive)
+		downlink := reraceLinkDirection{
+			stream:   stream,
+			byteRate: self.link.downlinkByteRate,
+			queued:   &exit.downlinkQueued,
+			carrier:  linkCarrier,
+		}
+		if 0 < self.link.heartbeatInterval {
+			downlink.reads = client.RouteManager()
+		}
+		go self.link.relay(ctx, towardClient, routeReceive, downlink)
+		if 0 < self.link.heartbeatInterval {
+			go self.link.heartbeat(ctx, linkCarrier)
+		}
+		self.mutex.Lock()
+		self.linkCarriers[client] = linkCarrier
+		self.mutex.Unlock()
 	}
 	providerRoute := towardClient
 	var relay reraceProviderRelay
@@ -619,7 +660,7 @@ func newReraceHarnessWithLink(
 	specs []reraceExitSpec,
 	configure func(*MultiClientSettings),
 	wrap func(*reraceGenerator) MultiClientGenerator,
-	link reraceLink,
+	link *reraceDeviceLink,
 ) *reraceHarness {
 	t.Helper()
 	resetBackendDegraded()
@@ -629,7 +670,7 @@ func newReraceHarnessWithLink(
 	harness := &reraceHarness{
 		t:         t,
 		ctx:       ctx,
-		generator: &reraceGenerator{link: link, clientExits: map[Id]*reraceExit{}, unsubs: map[Id]func(){}},
+		generator: &reraceGenerator{link: link, clientExits: map[Id]*reraceExit{}, unsubs: map[Id]func(){}, linkCarriers: map[*Client]*reraceLinkCarrier{}},
 		log:       newRecordingLogger(),
 		source:    SourceId(NewId()),
 		synTimes:  map[string][]time.Time{},

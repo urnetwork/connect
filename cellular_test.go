@@ -72,7 +72,7 @@ func newCellularWindowHarness(
 ) (*reraceHarness, *cellularFrameLink) {
 	t.Helper()
 	link := newCellularFrameLink(newCellularLink(t.Context(), profile, seed))
-	harness := newReraceHarnessWithLink(t, specs, configure, nil, link)
+	harness := newReraceHarnessWithLink(t, specs, configure, nil, link.reraceDeviceLink)
 	return harness, link
 }
 
@@ -505,20 +505,26 @@ func TestCellularTimeToConnectAndFirstByteWithinBudget(t *testing.T) {
 	}
 }
 
-// Pending: the cases of fixes still in flight (cellular-1210), each added
-// here as a TestCellular test over the profiles above in the change that
-// lands its fix on main, and none before:
+// Pending: the cases of the cellular-1210 fixes that landed on main
+// alongside this suite, each to be added here as a TestCellular test over
+// the profiles above. A fix still in flight adds its case in the change that
+// lands it on main, and none before:
 //
-//   - h3 start timing and refusal holds (connect transport): with udp fine,
+//   - h3 start timing and refusal holds (connect b436d104): with udp fine,
 //     an Auto transport on a slow link starts no QUIC dial while its first
-//     h1 dial is inside its budget, and no lower mode carries a message once
-//     h1 is back (code-suspects §2.5);
-//   - a very poor link's long download keeps its exit: no removal with
-//     reason=send while the acknowledgements advance (repro.md §4.4);
-//   - a silent NAT rebind the OS never reports: the transport replaces its
-//     connection before the window's verdict removes the exit and resets its
-//     flows, and heartbeat evidence holds the exit meanwhile (repro.md §4.2,
-//     cellularLink.rebind);
+//     h1 dial is inside its budget, no lower mode carries a message once h1
+//     is back (code-suspects §2.5), and a dial that waits out a refusal reads
+//     PlatformTransportStateRefused (§2.7);
+//   - a very poor link's long download keeps its exit (connect 27a043e6): no
+//     removal with reason=send while the acknowledgements advance (repro.md
+//     §4.4);
+//   - a silent NAT rebind the OS never reports (connect ced2aa7c, 66c20149):
+//     the transport replaces its connection before the window's verdict
+//     removes the exit and resets its flows, and heartbeat evidence holds the
+//     exit meanwhile (repro.md §4.2, cellularLink.rebind). The link model
+//     first needs the platform's heartbeats and the carrier's reads
+//     (RouteManager.noteCarrierReceive): without them no carrier here is
+//     ever silent;
 //
 // Landed on the server (fc3d38534): an app's start behind a carrier NAT's
 // shared address meets no 429 from the platform's control limits

@@ -19,20 +19,24 @@ package connect
 // scheduler pause, the end of a tunnel-wide silence the uplink gate held, and
 // whether, and since when, the tunnel has received return traffic without a
 // break longer than the uplink freshness bar. The client adds its own carrier:
-// while its route set is empty nothing it sends can leave, and a carrier that
-// comes back starts a fresh epoch. With that evidence an exit timer
-// (exitTimerDeadline):
+// while its route set is empty nothing it sends can leave, a carrier that
+// comes back starts a fresh epoch, and a carrier that reads from the platform,
+// its heartbeats included, shows the link delivers even with one exit or an
+// idle tunnel (transfer_route_carrier_receive.go). With that evidence an exit
+// timer (exitTimerDeadline):
 //
-//   - never ends an exit while the link is silent; it is judged again a short
-//     bound later;
+//   - never ends an exit while the link is silent, its own carrier down or
+//     black-holed while registered (it read before and now reads nothing, not
+//     even the platform's heartbeats); it is judged again a short bound later;
 //   - counts from no earlier than the end of the last silence, so time the
 //     link spent silent, between networks or re-dialing, is not counted
 //     against the exit;
 //   - ends an exit at its short bound (SendBufferSettings.WarmAckTimeout,
 //     ReceiveBufferSettings.WarmGapTimeout) only while the link is warm, and
 //     counts that bound from no earlier than the start of the warm run: the
-//     link delivers, from other exits, so this exit's silence is its own, and
-//     a provider that is gone still leaves fast;
+//     link delivers, from other exits or the platform's heartbeats, so this
+//     exit's silence is its own, and a provider that is gone still leaves
+//     fast;
 //   - otherwise gives the exit its full timeout, which outlasts a blackout no
 //     signal reports, at a 1.5 s round trip and an 8 s resend cap.
 //
@@ -102,8 +106,25 @@ func (self *Client) exitTimerDeadline(
 	} else if evidence.freshSince.Before(carrierUpSince) {
 		evidence.freshSince = carrierUpSince
 	}
+	// a carrier that read before and now reads nothing, not even the
+	// platform's heartbeats, is black-holed while registered
+	if silent, _ := self.routeManager.carrierSilent(now); silent {
+		evidence.silent = true
+	}
 	if evidence.silent {
 		return now.Add(shortTimeout)
+	}
+	// the carrier's own reads, the platform's heartbeats included: the link
+	// delivers even with one exit or an idle tunnel, and a run of reads that
+	// ended a silence is a fresh epoch
+	if receiving, receivingSince := self.routeManager.carrierReceiving(now); receiving {
+		if !evidence.warm || receivingSince.Before(evidence.warmSince) {
+			evidence.warmSince = receivingSince
+		}
+		evidence.warm = true
+		if evidence.freshSince.Before(receivingSince) {
+			evidence.freshSince = receivingSince
+		}
 	}
 	if anchor.Before(evidence.freshSince) {
 		anchor = evidence.freshSince

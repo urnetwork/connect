@@ -852,8 +852,9 @@ func (self *cellularLink) datagramShape() carrierTestShape {
 
 // The device's link under a rerace harness's window clients
 // (reraceGenerator.link), as a cellular link: every frame between a window
-// client and its provider crosses it as a chunk of the client's h1 stream to
-// the platform (cellularLink.relayStream), so a loss delays a frame and every
+// client and its provider crosses it (reraceDeviceLink.frames) as a chunk of
+// the client's h1 stream to the platform (cellularLink.relayStream), so a
+// loss delays a frame and every
 // frame behind it rather than dropping it, and a fade holds them until tcp's
 // next retransmission after it. A route outage ends each client's
 // connection: its frames on the link are lost, and its transports leave its
@@ -865,8 +866,10 @@ type cellularFrameLink struct {
 }
 
 func newCellularFrameLink(model *cellularLink) *cellularFrameLink {
+	deviceLink := newReraceDeviceLink(0)
+	deviceLink.frames = model.relayFrames
 	return &cellularFrameLink{
-		reraceDeviceLink: newReraceDeviceLink(0),
+		reraceDeviceLink: deviceLink,
 		model:            model,
 	}
 }
@@ -874,11 +877,6 @@ func newCellularFrameLink(model *cellularLink) *cellularFrameLink {
 // The bytes a frame adds on the stream beyond its own: the tls record and
 // the WebSocket header around it.
 const cellularFrameOverheadByteCount = 30
-
-// Implements reraceLink.
-func (self *cellularFrameLink) relay(ctx context.Context, stream string, up bool, in <-chan []byte, out chan<- []byte) {
-	self.model.relayFrames(ctx, stream, up, in, out)
-}
 
 // Carries a window client's frames as its h1 stream to the platform, up
 // toward the platform (relayStream). Owns each frame until out takes it.
@@ -892,9 +890,11 @@ func (self *cellularLink) relayFrames(ctx context.Context, stream string, up boo
 	})
 }
 
-// A fade: every frame either way is held until it ends; every route stays.
+// A fade: every frame either way is held until it ends, as is a re-dial
+// (reraceDeviceLink.redial); every route stays.
 func (self *cellularFrameLink) setBlackout(blackout bool) {
 	self.model.setBlackout(blackout)
+	self.reraceDeviceLink.setBlackout(blackout)
 }
 
 // A handover's re-dial: every window client's frames on the link are lost and

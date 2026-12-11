@@ -23,10 +23,11 @@ var udpSwapTestHostedSelectors = ProviderSelectors{
 }
 
 // A udp flow without an exit opens the demand of a window that asks for any
-// protocol, for UdpSwapDemandHold, and the window has a udp shortfall of one
-// only while the demand is open and none of its exits carries udp. A window
-// that asks for dualproto, the limited window and a non-positive hold ignore
-// it, and the user's Fixed IP has no shortfall.
+// protocol, for UdpSwapDemandHold, and a window that udp flows do not ask
+// first (speed in auto) has a udp shortfall of one only while the demand is
+// open and none of its exits carries udp. A window that asks for dualproto,
+// the limited window and a non-positive hold ignore it, and the user's Fixed
+// IP has no shortfall.
 func TestUdpDemandOpensOnlyForWindowsThatAskForAnyProtocol(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -34,8 +35,8 @@ func TestUdpDemandOpensOnlyForWindowsThatAskForAnyProtocol(t *testing.T) {
 
 	settings := DefaultMultiClientSettings()
 	settings.NormalWindowSelectors = udpSwapTestHostedSelectors
-	window := capabilityTestWindow(ctx, nil, settings, WindowTypeQuality)
-	if window.udpSwapShortfall(now, false, false, false, 0) != 0 {
+	window := capabilityTestWindow(ctx, nil, settings, WindowTypeSpeed)
+	if window.udpSwapShortfall(now, false, false, false, false, 0) != 0 {
 		t.Fatal("a udp shortfall before any udp flow failed")
 	}
 	wake := window.resizeMonitor.NotifyChannel()
@@ -45,20 +46,20 @@ func TestUdpDemandOpensOnlyForWindowsThatAskForAnyProtocol(t *testing.T) {
 	default:
 		t.Error("opening the udp demand did not wake the resize pass")
 	}
-	if !window.udpDemandOpen(now) || window.udpSwapShortfall(now, false, false, false, 0) != 1 {
+	if !window.udpDemandOpen(now) || window.udpSwapShortfall(now, false, false, false, false, 0) != 1 {
 		t.Fatal("an unroutable udp flow did not open the udp shortfall")
 	}
 	// an exit that carries udp, a fixed destination, an inactive window or
 	// the user's Fixed IP closes it
-	if window.udpSwapShortfall(now, false, false, false, 1) != 0 ||
-		window.udpSwapShortfall(now, true, false, false, 0) != 0 ||
-		window.udpSwapShortfall(now, false, true, false, 0) != 0 ||
-		window.udpSwapShortfall(now, false, false, true, 0) != 0 {
+	if window.udpSwapShortfall(now, false, false, false, false, 1) != 0 ||
+		window.udpSwapShortfall(now, true, false, false, false, 0) != 0 ||
+		window.udpSwapShortfall(now, false, true, false, false, 0) != 0 ||
+		window.udpSwapShortfall(now, false, false, true, false, 0) != 0 {
 		t.Error("a udp shortfall beside an exit that carries udp, a fixed destination, an inactive window or the Fixed IP")
 	}
 	// it lapses UdpSwapDemandHold after the last udp flow without an exit
 	later := now.Add(settings.UdpSwapDemandHold)
-	if window.udpDemandOpen(later) || window.udpSwapShortfall(later, false, false, false, 0) != 0 {
+	if window.udpDemandOpen(later) || window.udpSwapShortfall(later, false, false, false, false, 0) != 0 {
 		t.Error("the udp demand outlived its hold")
 	}
 
@@ -77,8 +78,143 @@ func TestUdpDemandOpensOnlyForWindowsThatAskForAnyProtocol(t *testing.T) {
 		window := capabilityTestWindow(ctx, nil, settings, WindowTypeQuality)
 		configure(settings, window)
 		window.noteUdpDemand(now)
-		if window.udpDemandOpen(now) || window.udpSwapShortfall(now, false, false, false, 0) != 0 {
+		if window.udpDemandOpen(now) || window.udpSwapShortfall(now, false, false, false, false, 0) != 0 {
 			t.Errorf("%s: an unroutable udp flow opened a udp shortfall", name)
+		}
+		lead := udpLeadWindow(window.windowType, nil)
+		if window.udpSwapShortfall(now, false, false, false, lead, 0) != 0 {
+			t.Errorf("%s: a standing udp shortfall", name)
+		}
+	}
+}
+
+// The window a udp flow asks first (selectWindowTypes) is the quality window
+// in auto and the profile's window when the profile fixes one; the limited
+// window never is. When it asks for any protocol it has a udp shortfall of
+// one while none of its exits carries udp, before any udp flow failed, so it
+// holds such an exit from its first fill on. An exit that carries udp, a
+// fixed destination, an inactive window, the user's Fixed IP and a
+// non-positive hold close it, as they close the demand's.
+func TestLeadWindowKeepsAUdpShortfallStanding(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	now := time.Now()
+
+	speed, quality := WindowTypeSpeed, WindowTypeQuality
+	for _, c := range []struct {
+		windowType      WindowType
+		fixedWindowType *WindowType
+		lead            bool
+	}{
+		{windowType: WindowTypeQuality, lead: true},
+		{windowType: WindowTypeSpeed},
+		{windowType: WindowTypeSpeed, fixedWindowType: &speed, lead: true},
+		{windowType: WindowTypeQuality, fixedWindowType: &speed},
+		{windowType: WindowTypeQuality, fixedWindowType: &quality, lead: true},
+		{windowType: WindowTypeLimited},
+	} {
+		if udpLeadWindow(c.windowType, c.fixedWindowType) != c.lead {
+			fixed := "none"
+			if c.fixedWindowType != nil {
+				fixed = c.fixedWindowType.RankMode()
+			}
+			t.Errorf("window %s, fixed %s: lead %t, want %t", c.windowType.RankMode(), fixed, !c.lead, c.lead)
+		}
+	}
+
+	settings := DefaultMultiClientSettings()
+	settings.NormalWindowSelectors = udpSwapTestHostedSelectors
+	window := capabilityTestWindow(ctx, nil, settings, WindowTypeQuality)
+	if window.udpSwapShortfall(now, false, false, false, true, 0) != 1 {
+		t.Fatal("the lead window has no udp shortfall before any udp flow failed")
+	}
+	if window.udpSwapShortfall(now, false, false, false, true, 1) != 0 ||
+		window.udpSwapShortfall(now, true, false, false, true, 0) != 0 ||
+		window.udpSwapShortfall(now, false, true, false, true, 0) != 0 ||
+		window.udpSwapShortfall(now, false, false, true, true, 0) != 0 {
+		t.Error("a standing udp shortfall beside an exit that carries udp, a fixed destination, an inactive window or the Fixed IP")
+	}
+	// the constructor opens it before the first resize pass, so the first
+	// discovery asks for a provider that carries udp first; the speed window
+	// in auto and a Fixed IP open none
+	window.initRequestSizing()
+	if window.udpShortfall != 1 {
+		t.Errorf("the lead window starts with a udp shortfall of %d, want 1", window.udpShortfall)
+	}
+	speedWindow := capabilityTestWindow(ctx, nil, settings, WindowTypeSpeed)
+	speedWindow.initRequestSizing()
+	fixedIpWindow := capabilityTestWindow(ctx, nil, settings, WindowTypeQuality)
+	fixedIpWindow.performanceProfile = &PerformanceProfile{
+		WindowType: WindowTypeQuality,
+		WindowSize: WindowSizeSettings{FixedWindowSize: 1, WindowSizeMin: 1, WindowSizeMax: 1, WindowSizeHardMax: 1},
+	}
+	fixedIpWindow.initRequestSizing()
+	if speedWindow.udpShortfall != 0 || fixedIpWindow.udpShortfall != 0 {
+		t.Errorf("the speed window starts with a udp shortfall of %d and the Fixed IP with %d, want none", speedWindow.udpShortfall, fixedIpWindow.udpShortfall)
+	}
+	settings.UdpSwapDemandHold = 0
+	if window.udpSwapShortfall(now, false, false, false, true, 0) != 0 {
+		t.Error("a standing udp shortfall with the swap turned off")
+	}
+
+	dualproto := DefaultMultiClientSettings()
+	dualprotoWindow := capabilityTestWindow(ctx, nil, dualproto, WindowTypeQuality)
+	if dualprotoWindow.udpSwapShortfall(now, false, false, false, true, 0) != 0 {
+		t.Error("a standing udp shortfall in a window that asks for dualproto")
+	}
+}
+
+// A hosted device's quality window that holds no exit, as when the device
+// opens, asks the platform for one provider that carries udp ahead of its fill
+// by rank, with the shortfall its resize pass computes, and lists that
+// provider first; the speed window asks once, by rank alone. Before, both
+// asked once and an answer of tcp-only providers left udp without an exit
+// until a udp flow had failed.
+func TestLeadWindowDiscoveryAsksForAUdpProviderFirst(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	settings := DefaultMultiClientSettings()
+	settings.NormalWindowSelectors = udpSwapTestHostedSelectors
+	udpProvider := RequireMultiHopId(NewId())
+	for _, windowType := range []WindowType{WindowTypeQuality, WindowTypeSpeed} {
+		generator := newCapabilityTestGenerator(true, func(call capabilityTestCall) map[MultiHopId]DestinationStats {
+			if call.providerSelect.Protocol == ProviderProtocolCapabilityDualproto {
+				return map[MultiHopId]DestinationStats{
+					udpProvider: {IpFamily: capabilityClassB.IpFamily(), Capabilities: capabilityClassB},
+				}
+			}
+			destinations := map[MultiHopId]DestinationStats{}
+			for range 3 {
+				destinations[RequireMultiHopId(NewId())] = DestinationStats{IpFamily: capabilityClassD.IpFamily(), Capabilities: capabilityClassD}
+			}
+			return destinations
+		})
+		generator.mode.observe(true)
+		window := capabilityTestWindow(ctx, generator, settings, windowType)
+		window.setRequestSizing(2, 0)
+		now := time.Now()
+		window.setUdpShortfall(window.udpSwapShortfall(now, false, false, false, udpLeadWindow(windowType, nil), 0))
+
+		listed, err := window.discoverDestinations(nil, false, windowType.RankMode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := generator.recordedCalls()
+		if windowType == WindowTypeQuality {
+			if len(calls) != 2 || calls[0].providerSelect.Protocol != ProviderProtocolCapabilityDualproto ||
+				calls[0].providerSelect.TargetCount != 1 || calls[1].providerSelect.Protocol != ProviderProtocolCapabilityAny {
+				t.Fatalf("quality calls %+v, want one dualproto request for one provider, then the fill by rank", calls)
+			}
+			if len(listed) != 4 || listed[0].destination != udpProvider {
+				t.Errorf("quality listing %+v, want the provider that carries udp first", listed)
+			}
+		} else {
+			if len(calls) != 1 || calls[0].providerSelect.Protocol != ProviderProtocolCapabilityAny {
+				t.Fatalf("speed calls %+v, want one request by rank alone", calls)
+			}
+			if len(listed) != 3 {
+				t.Errorf("speed listing %+v, want the three tcp-only providers", listed)
+			}
 		}
 	}
 }
@@ -157,10 +293,11 @@ func TestUnroutableUdpFlowOpensTheDemandOfItsFirstWindow(t *testing.T) {
 
 // One full window of a hosted device, seeded with tcp-only exits and ready for
 // resize passes behind barriers.
-func udpSwapTestFullWindow(t *testing.T, size WindowSizeSettings, count int, profile *PerformanceProfile) (*multiClientExpandLifecycleFixture, []*multiClientChannel) {
+func udpSwapTestFullWindow(t *testing.T, windowType WindowType, size WindowSizeSettings, count int, profile *PerformanceProfile) (*multiClientExpandLifecycleFixture, []*multiClientChannel) {
 	t.Helper()
 	fixture := newMultiClientExpandLifecycleFixture(t)
 	window := fixture.window
+	window.windowType = windowType
 	first := <-window.clientChannelArgs
 	first.IpFamily, first.Capabilities = IpFamilyV4Only, capabilityClassD
 	generator := newIpv6AdmissionGenerator(fixture, first, fixture, first)
@@ -168,7 +305,7 @@ func udpSwapTestFullWindow(t *testing.T, size WindowSizeSettings, count int, pro
 	window.settings.NormalWindowSelectors = udpSwapTestHostedSelectors
 	window.settings.StandingReserve = false
 	window.settings.StrictWindowSizeHardMax = true
-	window.settings.WindowSizes[WindowTypeQuality] = size
+	window.settings.WindowSizes[windowType] = size
 	window.performanceProfile = profile
 	window.backendDegradedForTest = func() bool { return false }
 	window.clientRemoveCallback = func(*multiClientChannel) {}
@@ -209,24 +346,29 @@ func udpSwapTestResizePass(t *testing.T, fixture *multiClientExpandLifecycleFixt
 	return resizeDone
 }
 
-// A full window that asks for any protocol and holds only flowless tcp-only
-// exits asks for nothing and gives nothing up while none of its udp flows
-// failed, and the user's Fixed IP gives nothing up even after one did: its
-// stable egress ip is the point.
+// A full window that asks for any protocol, holds only flowless tcp-only exits
+// and is not the one udp flows ask first (speed in auto) asks for nothing and
+// gives nothing up while none of its udp flows failed, and the user's Fixed
+// IP gives nothing up even after one did: its stable egress ip is the point.
+// The window udp flows ask first swaps
+// (TestHostedLeadWindowSwapsInAUdpExitBeforeAnyUdpFlow).
 func TestResizeSwapsNothingWithoutAFailedUdpFlowOrForTheFixedIp(t *testing.T) {
 	for name, c := range map[string]struct {
+		windowType    WindowType
 		size          WindowSizeSettings
 		count         int
 		profile       *PerformanceProfile
 		udpFlowFailed bool
 	}{
 		"no failed udp flow": {
-			size:  WindowSizeSettings{WindowSizeMin: 2, WindowSizeMax: 2, WindowSizeHardMax: 2},
-			count: 2,
+			windowType: WindowTypeSpeed,
+			size:       WindowSizeSettings{WindowSizeMin: 2, WindowSizeMax: 2, WindowSizeHardMax: 2},
+			count:      2,
 		},
 		"the Fixed IP": {
-			size:  WindowSizeSettings{FixedWindowSize: 1, WindowSizeMin: 1, WindowSizeMax: 1, WindowSizeHardMax: 1},
-			count: 1,
+			windowType: WindowTypeQuality,
+			size:       WindowSizeSettings{FixedWindowSize: 1, WindowSizeMin: 1, WindowSizeMax: 1, WindowSizeHardMax: 1},
+			count:      1,
 			profile: &PerformanceProfile{
 				WindowType: WindowTypeQuality,
 				WindowSize: WindowSizeSettings{FixedWindowSize: 1, WindowSizeMin: 1, WindowSizeMax: 1, WindowSizeHardMax: 1},
@@ -234,7 +376,7 @@ func TestResizeSwapsNothingWithoutAFailedUdpFlowOrForTheFixedIp(t *testing.T) {
 			udpFlowFailed: true,
 		},
 	} {
-		fixture, previous := udpSwapTestFullWindow(t, c.size, c.count, c.profile)
+		fixture, previous := udpSwapTestFullWindow(t, c.windowType, c.size, c.count, c.profile)
 		window := fixture.window
 		if c.udpFlowFailed {
 			window.noteUdpDemand(time.Now())
@@ -246,6 +388,32 @@ func TestResizeSwapsNothingWithoutAFailedUdpFlowOrForTheFixedIp(t *testing.T) {
 		if len(window.unorderedClients()) != c.count || slices.ContainsFunc(previous, (*multiClientChannel).IsDone) ||
 			slices.ContainsFunc(previous, (*multiClientChannel).isWarning) {
 			t.Errorf("%s: the window gave up an exit", name)
+		}
+		fixture.cancelWindow()
+		fixture.wait(t, "resize join", resizeDone)
+	}
+}
+
+// The window a udp flow asks first, full of tcp-only exits, of a hosted
+// device no one has used for IdleRefillHold, neither probes for an exit that
+// carries udp nor gives one up for it, as it refills nothing; the same window
+// of a device in use probes. Without the hold, a standing udp shortfall in a
+// place with no provider that carries udp would have every idle device's
+// window ask the platform again each time its starved retry ended.
+func TestIdleHostedLeadWindowProbesForNoUdpExit(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		fixture, previous := udpSwapTestFullWindow(t, WindowTypeQuality, WindowSizeSettings{WindowSizeMin: 2, WindowSizeMax: 2, WindowSizeHardMax: 2}, 2, nil)
+		window := fixture.window
+		idleRefillTestHoldWithoutTrim(window.settings)
+		window.idleRefillSince = time.Now().Add(-2 * idleRefillTestHold)
+		window.userSentSinceFunc = func(time.Time) bool { return active }
+		resizeDone := udpSwapTestResizePass(t, fixture)
+		if window.takeUdpProbeRequest() != active {
+			t.Errorf("active %t: probe requested %t", active, !active)
+		}
+		if len(window.unorderedClients()) != 2 || slices.ContainsFunc(previous, (*multiClientChannel).IsDone) ||
+			slices.ContainsFunc(previous, (*multiClientChannel).isWarning) {
+			t.Errorf("active %t: the window gave up an exit before a candidate was ready", active)
 		}
 		fixture.cancelWindow()
 		fixture.wait(t, "resize join", resizeDone)
