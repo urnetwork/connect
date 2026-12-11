@@ -665,14 +665,15 @@ func TestCellularH1DialMakesOneAttemptAndAtMostASpare(t *testing.T) {
 // with Retry-After marked h1 failed, and one without was raced round after
 // round, a stall to the carriers: on poor LTE QUIC connected beside the
 // refused h1 on every seed, 2 to 3 s in, against the same address's limits,
-// and the transport never read refused. Now h1 never reads failed, the
-// transport reads refused within the window, the h3 front accepts no
-// connection on poor LTE, and h1 connects once the window and its wait end.
-// On the very poor link a dial that stalls may still start the carriers, as
-// it would unrefused.
+// and the transport never read refused. Now no refusal marks h1 failed. On
+// poor LTE, whose dials do not stall, the h3 front accepts no connection, the
+// transport reads refused within the window, and h1 connects once the window
+// and its wait end. On the very poor link a dial that stalls may still start
+// the carriers, as it would unrefused, and QUIC may carry the transport.
 func TestCellularRefusedH1DialStartsNoQuic(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	for _, budget := range cellularTransportConnectBudgets() {
+		stallFree := budget.profile.name == cellularPoorLte().name
 		for _, withoutRetryAfter := range []bool{false, true} {
 			for _, seed := range cellularSeeds {
 				resetBackendDegraded()
@@ -699,10 +700,10 @@ func TestCellularRefusedH1DialStartsNoQuic(t *testing.T) {
 					if failed {
 						t.Errorf("%s: a refusal marked h1 failed", name)
 					}
-					if !refused {
+					if stallFree && !refused {
 						t.Errorf("%s: never read refused within the window", name)
 					}
-					if count := front.h3Front.connCount(); count != 0 && budget.profile.name == cellularPoorLte().name {
+					if count := front.h3Front.connCount(); stallFree && count != 0 {
 						t.Errorf("%s: QUIC connected %d times while the platform refused h1", name, count)
 					}
 					// the window, then the refusal's wait, or the backoff of
@@ -710,7 +711,7 @@ func TestCellularRefusedH1DialStartsNoQuic(t *testing.T) {
 					bound := 40*time.Second + budget.limit
 					if connectedAt, ok := cellularFirstConnect(transport, bound); !ok {
 						t.Errorf("%s: not connected within %s after the window", name, bound)
-					} else if connectedAt < 10*time.Second {
+					} else if stallFree && connectedAt < 10*time.Second {
 						t.Errorf("%s: connected at %s, within the window", name, connectedAt)
 					}
 					front.close(t, transport, cancel)
