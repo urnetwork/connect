@@ -16,13 +16,19 @@ func newPendingPrefixScanFixture(t *testing.T) (*SendSequence, *sendItem, *sendI
 	now := tail.sendTime
 	prefix := &sendItem{
 		transferItem: transferItem{messageId: NewId(), sequenceNumber: 0},
-		sendTime: now, resendTime: now.Add(2 * time.Second),
-		ackTimeout: 60 * time.Second, sendCount: 1, expectsAck: true,
+		sendTime:     now,
+		resendTime:   now.Add(2 * time.Second),
+		ackTimeout:   60 * time.Second,
+		sendCount:    1,
+		expectsAck:   true,
 	}
 	current := &sendItem{
 		transferItem: transferItem{messageId: NewId(), sequenceNumber: 3},
-		sendTime: now, resendTime: now.Add(3 * time.Second),
-		ackTimeout: 60 * time.Second, sendCount: 1, expectsAck: true,
+		sendTime:     now,
+		resendTime:   now.Add(3 * time.Second),
+		ackTimeout:   60 * time.Second,
+		sendCount:    1,
+		expectsAck:   true,
 	}
 	tail.ackTimeout = 60 * time.Second
 	sequence.setResendTime(tail, prefix.resendTime.Add(time.Nanosecond))
@@ -41,8 +47,9 @@ func TestWindowPacingPendingPrefixScanPreservesEligibility(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	cases := []struct {
 		name string
-		cumulative, tracked, h1Only, equal, leased, failedInitial, wantSelection bool
 		kind sendRecoveryKind
+
+		cumulative, tracked, h1Only, equal, leased, failedInitial, wantSelection bool
 	}{
 		{name: "ordinary_datagram_progress", cumulative: true, tracked: true},
 		{name: "ordinary_h1_progress", cumulative: true, h1Only: true},
@@ -109,8 +116,11 @@ func TestWindowPacingPendingPrefixScanRechecksAckAndSelection(t *testing.T) {
 		sequence, prefix, tail, current, writer, observations := newPendingPrefixScanFixture(t)
 		next := &sendItem{
 			transferItem: transferItem{messageId: NewId(), sequenceNumber: 2},
-			sendTime: tail.sendTime, resendTime: tail.resendTime,
-			ackTimeout: 60 * time.Second, sendCount: 1, expectsAck: true,
+			sendTime:     tail.sendTime,
+			resendTime:   tail.resendTime,
+			ackTimeout:   60 * time.Second,
+			sendCount:    1,
+			expectsAck:   true,
 		}
 		sequence.sendItems = []*sendItem{prefix, tail, next, current}
 		sequence.addResendItem(next)
@@ -155,4 +165,3 @@ func TestWindowPacingPendingPrefixScanRechecksAckAndSelection(t *testing.T) {
 		}
 	}
 }
-
