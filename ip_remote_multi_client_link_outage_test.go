@@ -16,6 +16,7 @@ package connect
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -31,6 +32,16 @@ import (
 // Safe for concurrent use.
 type reraceDeviceLink struct {
 	delay time.Duration
+	// The rate toward the device in bytes per second, zero for none: each
+	// frame waits in one queue per window client until the frames ahead of it
+	// have been serialized at this rate, as a slow downlink and the edge's
+	// queues ahead of it hold a provider's download. Set before the first
+	// client is built.
+	downlinkByteRate int
+	// Whether a frame from the device is lost as it enters the link, nil for
+	// none, as bursty loss takes every copy of one send. Set before the first
+	// client is built; called from the link's goroutines.
+	uplinkLoss func(frame []byte) bool
 
 	stateLock  sync.Mutex
 	blackout   bool
@@ -145,18 +156,36 @@ func (self *reraceLinkCarrier) setUp(up bool) {
 	}
 }
 
+// One direction of a device link.
+type reraceLinkDirection struct {
+	// serializes the frames at this many bytes per second ahead of the delay,
+	// zero for none
+	byteRate int
+	// counts the frames on the link, nil for none
+	queued *atomic.Int64
+	// whether a frame is lost as it enters the link, nil for none
+	loss func(frame []byte) bool
+}
+
 // Carries frames from in to out after the link's delay, in order, until ctx
 // ends, owning each until out takes it. A frame that enters the link or is
-// still on it while it is black returns to the pool.
-func (self *reraceDeviceLink) relay(ctx context.Context, in <-chan []byte, out chan<- []byte) {
+// still on it while it is black, or that the direction loses, returns to the
+// pool.
+func (self *reraceDeviceLink) relay(ctx context.Context, in <-chan []byte, out chan<- []byte, direction reraceLinkDirection) {
+	byteRate, queued := direction.byteRate, direction.queued
 	type delayedFrame struct {
 		frame []byte
 		due   time.Time
 	}
 	var pending []delayedFrame
+	// when the last frame queued finishes serializing
+	var serializedUntil time.Time
 	drop := func() {
 		for _, delayed := range pending {
 			MessagePoolReturn(delayed.frame)
+		}
+		if queued != nil {
+			queued.Add(-int64(len(pending)))
 		}
 		pending = nil
 	}
@@ -180,13 +209,27 @@ func (self *reraceDeviceLink) relay(ctx context.Context, in <-chan []byte, out c
 		case <-ctx.Done():
 			return
 		case frame := <-in:
-			if blackout, _ := self.snapshot(); blackout {
+			if blackout, _ := self.snapshot(); blackout || direction.loss != nil && direction.loss(frame) {
 				MessagePoolReturn(frame)
 				continue
 			}
-			pending = append(pending, delayedFrame{frame: frame, due: time.Now().Add(self.delay)})
+			sent := time.Now()
+			if 0 < byteRate {
+				if sent.Before(serializedUntil) {
+					sent = serializedUntil
+				}
+				serializedUntil = sent.Add(time.Duration(len(frame)) * time.Second / time.Duration(byteRate))
+				sent = serializedUntil
+			}
+			pending = append(pending, delayedFrame{frame: frame, due: sent.Add(self.delay)})
+			if queued != nil {
+				queued.Add(1)
+			}
 		case send <- next:
 			pending = pending[1:]
+			if queued != nil {
+				queued.Add(-1)
+			}
 		case <-due:
 		case <-changed:
 		}

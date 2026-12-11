@@ -2245,6 +2245,10 @@ type Client struct {
 	// (transfer_window_latency.go).
 	pathLatencyLock sync.Mutex
 	pathLatencies   map[Id]*pathLatencyState
+	// When a frame from each peer last arrived, in unix nanos (an
+	// *atomic.Int64 by peer Id), for a client that follows peer progress
+	// (transfer_peer_progress.go). Written by the receive pump.
+	peerArrivals sync.Map
 
 	clientId  Id
 	clientTag string
@@ -5149,6 +5153,10 @@ func (self *Client) run() {
 				inboundDecodedTransferFrames.put(decodedFrame)
 				continue
 			}
+
+			// the peer is there and its path delivers, an acknowledgement or a
+			// resend included (transfer_peer_progress.go)
+			self.notePeerArrival(source.SourceId)
 
 			if ack != nil {
 				c := func() bool {

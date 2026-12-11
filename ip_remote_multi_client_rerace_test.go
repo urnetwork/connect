@@ -93,6 +93,10 @@ type reraceExitSpec struct {
 	// phone's does while its carrier budget is full or its dial is slow. Zero
 	// registers it with the client.
 	carrierRegisterDelay time.Duration
+	// Optional: the packets the provider answers a tcp data segment with, in
+	// place of its echo, as an origin answers a request with a download. Nil,
+	// or no packets, echoes the segment.
+	respond func(path *IpPath, payload []byte) [][]byte
 }
 
 // Carries one provider's frames to one source client until ctx ends, owning
@@ -183,6 +187,9 @@ type reraceExit struct {
 	// the next this many constructions fail (failEvaluations to start, and
 	// failNextEvaluations later)
 	failNext atomic.Int32
+	// frames from this provider on the device link's downlink, not yet
+	// delivered to the window client (reraceDeviceLink.relay)
+	downlinkQueued atomic.Int64
 }
 
 // The provider's next count channel constructions fail, as its evaluations
@@ -236,6 +243,14 @@ func (self *reraceExit) receive(source TransferPath, frames []*protocol.Frame, p
 		if probeEgressPath(path) {
 			// qualification probes go unanswered, which records nothing
 			continue
+		}
+		if self.respond != nil && path.Protocol == IpProtocolTcp && !path.Syn && 0 < len(payload) {
+			if responses := self.respond(path, payload); 0 < len(responses) {
+				for _, response := range responses {
+					self.sendTo(source.SourceId, response)
+				}
+				continue
+			}
 		}
 		if reply, ok := self.reply(path, payload); ok {
 			self.sendTo(source.SourceId, reply)
@@ -492,9 +507,14 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	var linkCarrier *reraceLinkCarrier
 	if self.link != nil {
 		providerReceive = make(chan []byte)
-		go self.link.relay(ctx, routeSend, providerReceive)
+		go self.link.relay(ctx, routeSend, providerReceive, reraceLinkDirection{
+			loss: self.link.uplinkLoss,
+		})
 		towardClient = make(chan []byte)
-		go self.link.relay(ctx, towardClient, routeReceive)
+		go self.link.relay(ctx, towardClient, routeReceive, reraceLinkDirection{
+			byteRate: self.link.downlinkByteRate,
+			queued:   &exit.downlinkQueued,
+		})
 		linkCarrier = self.link.addCarrier(client, transportSend, routeSend, transportReceive, routeReceive)
 	}
 	providerRoute := towardClient

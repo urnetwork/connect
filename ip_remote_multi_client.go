@@ -18724,6 +18724,12 @@ type clientWindowStats struct {
 	pendingSendTime     time.Time
 	sendProgressKnown   bool
 	peerSendAckInWindow bool
+	// When anything from the exit last arrived: return traffic (addReceiveAck)
+	// or, on the window's client, any frame of the exit, an acknowledgement or
+	// a resend included (transfer_peer_progress.go). A lifetime stamp like
+	// pendingSendTime: an exit that is heard from is there, so the no-send-ack
+	// clock runs from no earlier (blackholeReasonFromStats).
+	receiveProgressTime time.Time
 	// firstUnansweredSendSynTime is the start of the CURRENT unanswered
 	// connect attempt: set when a SYN goes out and no attempt is pending,
 	// left alone by SYN retransmits (the device stack retransmits at 1s, 2s,
@@ -21762,6 +21768,9 @@ const (
 //   - Outstanding sends make no peer-ACK progress for the carrier read
 //     interval. Before that deadline a reliable H1 carrier can still be
 //     recovering TCP loss; one resend is not proof that the provider is gone.
+//     The interval counts from no earlier than the last arrival of anything
+//     from the provider: a provider that is heard from is there, and on a slow
+//     downlink its acknowledgements queue behind its own traffic.
 //   - The provider acknowledges our sends but no destination data comes back.
 //     It is demonstrably alive, and may simply be carrying a flow waiting on a
 //     slow origin. Removing an exit destroys every flow pinned to it, not just
@@ -22050,6 +22059,12 @@ func blackholeReasonFromStats(
 	}
 
 	if pendingSince := unacknowledgedSendSince(windowStats); !pendingSince.IsZero() {
+		// an exit that is heard from is there: on a slow downlink its
+		// acknowledgements of our sends queue behind its own traffic, so the
+		// clock runs from its last arrival (transfer_peer_progress.go)
+		if pendingSince.Before(windowStats.receiveProgressTime) {
+			pendingSince = windowStats.receiveProgressTime
+		}
 		if 0 < blackholeTimeout && blackholeTimeout <= now.Sub(pendingSince) {
 			return verdict(blackholeNoSendAck, false)
 		}
@@ -23579,11 +23594,24 @@ func (self *multiClientChannel) windowStatsWithCoalesce(coalesce bool) (*clientW
 	return stats, err
 }
 
+// When any frame of the exit last arrived at the window's client, an
+// acknowledgement or a resend included (transfer_peer_progress.go). Zero for a
+// channel without a client or a destination, and for a client that does not
+// follow peer progress.
+func (self *multiClientChannel) exitArrivedAt() time.Time {
+	if self.client == nil || self.args == nil || self.args.Destination.Len() == 0 {
+		return time.Time{}
+	}
+	return self.client.peerArrivedAt(self.args.Destination.Tail())
+}
+
 // windowStatsInto is windowStatsWithCoalesce writing into stats, which it
 // overwrites whole. A loop that judges one pass at a time (detectBlackhole,
 // ping) reuses one value instead of allocating one per pass; the caller must
 // not keep the value past its pass.
 func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWindowStats) error {
+	exitArrivalTime := self.exitArrivedAt()
+
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -23697,6 +23725,10 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		}
 	}
 
+	receiveProgressTime := self.lastReceiveAckTime
+	if receiveProgressTime.Before(exitArrivalTime) {
+		receiveProgressTime = exitArrivalTime
+	}
 	*stats = clientWindowStats{
 		log:            log,
 		sourceCount:    maxSourceCount,
@@ -23722,6 +23754,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		pendingSendTime:            self.pendingSendTime,
 		sendProgressKnown:          true,
 		peerSendAckInWindow:        !self.lastSendAckTime.IsZero() && time.Since(self.lastSendAckTime) <= self.settings.StatsWindowDuration,
+		receiveProgressTime:        receiveProgressTime,
 		firstSendSynTime:           firstSendSynTime,
 		firstUnansweredSendSynTime: self.packetStats.firstUnansweredSendSynTime,
 		connectProgressKnown:       true,
