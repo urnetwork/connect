@@ -544,7 +544,7 @@ func TestNormalWindowAsksOnceInSelectorMode(t *testing.T) {
 	window.setRequestSizing(6, 1)
 	window.setIpv6Shortfall(1)
 
-	destinations, err := window.discoverDestinations(nil, false, "quality")
+	destinations, err := window.discoverDestinations(nil, nil, false, "quality")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -560,7 +560,7 @@ func TestNormalWindowAsksOnceInSelectorMode(t *testing.T) {
 	}
 
 	answerDualstack = false
-	if _, err := window.discoverDestinations(nil, false, "quality"); err != nil {
+	if _, err := window.discoverDestinations(nil, nil, false, "quality"); err != nil {
 		t.Fatal(err)
 	}
 	if !window.ipv6Starved(time.Now()) {
@@ -593,7 +593,7 @@ func TestShortfallRequestGoesOnlyToAServerWithoutTheEcho(t *testing.T) {
 	window := capabilityTestWindow(ctx, known, settings, WindowTypeQuality)
 	window.setRequestSizing(6, 1)
 	window.setIpv6Shortfall(1)
-	if _, err := window.discoverDestinations(nil, false, "quality"); err != nil {
+	if _, err := window.discoverDestinations(nil, nil, false, "quality"); err != nil {
 		t.Fatal(err)
 	}
 	if got := filters(known.recordedCalls()); !slices.Equal(got, []IpFamilyFilter{IpFamilyFilterV6Capable, IpFamilyFilterV4Capable}) {
@@ -605,7 +605,7 @@ func TestShortfallRequestGoesOnlyToAServerWithoutTheEcho(t *testing.T) {
 	window = capabilityTestWindow(ctx, first, settings, WindowTypeQuality)
 	window.setRequestSizing(6, 1)
 	window.setIpv6Shortfall(1)
-	if _, err := window.discoverDestinations(nil, false, "quality"); err != nil {
+	if _, err := window.discoverDestinations(nil, nil, false, "quality"); err != nil {
 		t.Fatal(err)
 	}
 	if got := filters(first.recordedCalls()); !slices.Equal(got, []IpFamilyFilter{IpFamilyFilterV4Capable, IpFamilyFilterV6Capable}) {
@@ -617,7 +617,7 @@ func TestShortfallRequestGoesOnlyToAServerWithoutTheEcho(t *testing.T) {
 	none.mode.observe(false)
 	window = capabilityTestWindow(ctx, none, settings, WindowTypeQuality)
 	window.setRequestSizing(6, 1)
-	if _, err := window.discoverDestinations(nil, false, "quality"); err != nil {
+	if _, err := window.discoverDestinations(nil, nil, false, "quality"); err != nil {
 		t.Fatal(err)
 	}
 	if got := filters(none.recordedCalls()); !slices.Equal(got, []IpFamilyFilter{IpFamilyFilterV4Capable}) {
@@ -636,7 +636,7 @@ func TestProbeAsksTheV6CapableRequestAlone(t *testing.T) {
 	window := capabilityTestWindow(ctx, generator, settings, WindowTypeQuality)
 	window.setRequestSizing(6, 1)
 	window.setIpv6Shortfall(1)
-	if _, err := window.discoverDestinations(nil, true, "quality"); err != nil {
+	if _, err := window.discoverDestinations(nil, nil, true, "quality"); err != nil {
 		t.Fatal(err)
 	}
 	calls := generator.recordedCalls()
@@ -660,7 +660,7 @@ func TestLimitedWindowAsksForTcpProviders(t *testing.T) {
 	window := capabilityTestWindow(ctx, generator, settings, WindowTypeLimited)
 	window.setRequestSizing(3, 0)
 
-	destinations, err := window.discoverDestinations(nil, false, window.requestRankMode())
+	destinations, err := window.discoverDestinations(nil, nil, false, window.requestRankMode())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +684,7 @@ func TestLimitedWindowAsksForTcpProviders(t *testing.T) {
 	}
 
 	// a probe never runs for the limited window
-	if probed, _ := window.discoverDestinations(nil, true, "quality"); len(probed) != 0 || len(generator.recordedCalls()) != 1 {
+	if probed, _ := window.discoverDestinations(nil, nil, true, "quality"); len(probed) != 0 || len(generator.recordedCalls()) != 1 {
 		t.Error("a probe asked for the limited window")
 	}
 }
@@ -708,7 +708,7 @@ func TestLimitedWindowFillsNothingWithoutTcpProviders(t *testing.T) {
 	})
 	window := capabilityTestWindow(ctx, older, settings, WindowTypeLimited)
 	window.setRequestSizing(3, 0)
-	if destinations, _ := window.discoverDestinations(nil, false, "quality"); len(destinations) != 0 {
+	if destinations, _ := window.discoverDestinations(nil, nil, false, "quality"); len(destinations) != 0 {
 		t.Errorf("an older server's answer filled %d limited clients", len(destinations))
 	}
 
@@ -720,14 +720,14 @@ func TestLimitedWindowFillsNothingWithoutTcpProviders(t *testing.T) {
 	})
 	window = capabilityTestWindow(ctx, rolling, settings, WindowTypeLimited)
 	window.setRequestSizing(3, 0)
-	if destinations, _ := window.discoverDestinations(nil, false, "quality"); len(destinations) != 0 {
+	if destinations, _ := window.discoverDestinations(nil, nil, false, "quality"); len(destinations) != 0 {
 		t.Errorf("a server before its first export filled %d limited clients", len(destinations))
 	}
 
 	// a generator without labels is never asked for the limited window
 	family := newFamilyTestGenerator(map[IpFamily]int{IpFamilyV4Only: 2})
 	window = capabilityTestWindow(ctx, family, settings, WindowTypeLimited)
-	if destinations, _ := window.discoverDestinations(nil, false, "quality"); len(destinations) != 0 || len(family.recordedCalls()) != 0 {
+	if destinations, _ := window.discoverDestinations(nil, nil, false, "quality"); len(destinations) != 0 || len(family.recordedCalls()) != 0 {
 		t.Error("a generator without labels was asked for the limited window")
 	}
 }

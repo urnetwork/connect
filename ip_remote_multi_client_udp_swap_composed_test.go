@@ -263,7 +263,7 @@ func TestSingleExitHostedWindowListsAUdpProviderFirst(t *testing.T) {
 	listings := 32
 	tcpFirst := 0
 	for range listings {
-		listed, err := window.discoverDestinations(nil, false, window.requestRankMode())
+		listed, err := window.discoverDestinations(nil, nil, false, window.requestRankMode())
 		if err != nil {
 			t.Fatal(err)
 		}
