@@ -1691,6 +1691,12 @@ type ClientSettings struct {
 	// of a window client read (transfer_link_evidence.go). Set by a
 	// multi-client window before construction; nil keeps wall-time timers.
 	linkEvidence linkEvidenceFunction
+	// A gap between a carrier's reads longer than this ends its run of reads,
+	// so the carrier no longer counts as delivering
+	// (transfer_route_carrier_receive.go). Set by a multi-client window before
+	// construction (MultiClientSettings.CarrierReceiveRunBreak); non-positive
+	// leaves the carrier's reads out of the exit timers.
+	carrierReceiveRunBreak time.Duration
 
 	SendBufferSize    int
 	ForwardBufferSize int
@@ -2552,6 +2558,7 @@ func NewClientWithTag(
 	// route/contract/stream/peer and ICE work survive Client.Close, overlap a
 	// subsequent connect, and produce the macOS reconnect CPU/pause pattern.
 	routeManager := NewRouteManagerWithLogger(client.ctx, clientTag, log)
+	routeManager.carrierReceiveRunBreak = settings.carrierReceiveRunBreak
 	contractManager := NewContractManager(client.ctx, client, settings.ContractManagerSettings)
 	webRtcManager := NewWebRtcManager(client.ctx, NewClientSignalSender(client), settings.WebRtcSettings)
 	streamManager := NewStreamManager(client.ctx, client, webRtcManager, settings.StreamManagerSettings)

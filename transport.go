@@ -3852,6 +3852,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					if !peerHeard.Load() {
 						peerHeard.Store(true)
 					}
+					// every read, the platform's heartbeats included, is the
+					// carrier's receive evidence (transfer_route_carrier_receive.go)
+					self.routeManager.noteCarrierReceive()
 					readProgress := h1Progress.event("h1_read", message, true, nil)
 
 					switch messageType {
@@ -4535,6 +4538,9 @@ func (self *PlatformTransport) runH3(
 		// set once a frame or datagram arrived after the auth
 		var peerHeard atomic.Bool
 		notePeerHeard := func() {
+			// every read, the platform's heartbeats included, is the
+			// carrier's receive evidence (transfer_route_carrier_receive.go)
+			self.routeManager.noteCarrierReceive()
 			if !peerHeard.Load() {
 				peerHeard.Store(true)
 			}

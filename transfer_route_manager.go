@@ -502,6 +502,14 @@ type RouteManager struct {
 	// while it is empty (CarrierUpSince). Written in the same critical section
 	// as activeTransport; an atomic so the exit timers read it lock-free.
 	carrierUpSinceNanos atomic.Int64
+	// When a carrier last read anything from the platform, its heartbeats
+	// included, and when its current run of reads began, in unix nanos
+	// (transfer_route_carrier_receive.go). Zero until a carrier reads.
+	carrierReceivedNanos       atomic.Int64
+	carrierReceivingSinceNanos atomic.Int64
+	// A gap between reads longer than this ends a carrier's run of reads
+	// (ClientSettings.carrierReceiveRunBreak). Set at construction.
+	carrierReceiveRunBreak time.Duration
 
 	// Only snapshots with admitted writers enter these indexes. Physical route
 	// teardown joins by transport, while writer close joins by selector; an
