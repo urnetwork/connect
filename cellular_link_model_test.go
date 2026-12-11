@@ -18,8 +18,8 @@ package connect
 // two-way blackout (a fade, every route still registered), a no-route outage
 // (a handover's re-dial, which ends every connection on the link), a silent
 // NAT rebind (every connection made before it black-holed, new ones fine), a
-// radio that sleeps after 5 s idle and wakes in 1-2 s, and udp blocked or
-// throttled.
+// radio that sleeps after 5 s idle and wakes in 1-2 s, udp blocked or
+// throttled, and tcp blocked.
 //
 // The model. Each direction is one FIFO radio queue: a packet waits for the
 // packets before it at the direction's rate, then crosses in half the round
@@ -97,6 +97,15 @@ const (
 	cellularUdpThrottled
 )
 
+// What tcp meets beyond the radio.
+type cellularTcpPolicy int
+
+const (
+	cellularTcpPass cellularTcpPolicy = iota
+	// a carrier that drops every segment: no tcp dial completes
+	cellularTcpBlocked
+)
+
 // A cellular access link's shape. Each value is a test's literal.
 type cellularLinkProfile struct {
 	name string
@@ -123,6 +132,7 @@ type cellularLinkProfile struct {
 	udp      cellularUdpPolicy
 	// the policer's rate for cellularUdpThrottled
 	udpThrottleBitsPerSecond int64
+	tcp                      cellularTcpPolicy
 }
 
 // Poor LTE (cellular-1210 repro.md §3, profile a).
@@ -186,6 +196,15 @@ func (self cellularLinkProfile) withUdp(policy cellularUdpPolicy) cellularLinkPr
 	case cellularUdpThrottled:
 		self.name += ", udp throttled"
 		self.udpThrottleBitsPerSecond = 16 * 1000
+	}
+	return self
+}
+
+// The profile on a carrier that drops tcp.
+func (self cellularLinkProfile) withTcp(policy cellularTcpPolicy) cellularLinkProfile {
+	self.tcp = policy
+	if policy == cellularTcpBlocked {
+		self.name += ", tcp blocked"
 	}
 	return self
 }
@@ -280,12 +299,22 @@ type cellularLink struct {
 	rebindCount int
 	// per udp flow and direction, the datagrams so far
 	datagramCounts map[string]uint64
+	// the datagrams dropped as larger than the MTU, in order
+	oversizeDatagrams []cellularOversizeDatagram
 	// the udp policer's next free instant
 	udpPolicerFreeAt time.Time
 	// closed and replaced at every change of the conditions
 	changed chan struct{}
 	// open streams, which a route outage ends
 	streams map[*cellularStreamConn]bool
+}
+
+// A datagram the link dropped as larger than its MTU.
+type cellularOversizeDatagram struct {
+	droppedAt time.Time
+	direction cellularDirection
+	// on the air, its udp and ip headers included
+	byteCount int
 }
 
 // A link with the profile, drawing from seed. Call inside the bubble; its
@@ -739,9 +768,9 @@ func (self *cellularLink) pumpStream(stream string, direction cellularDirection,
 
 // A tcp dial over the link: the SYN and its SYN-ACK cross first, each sent
 // again after Linux's 1 s initial timeout, doubling, when lost; a dial during
-// a route outage is refused at once, as the host has no route. serve gets the
-// far end, as a front's accepted connection. stream names the connection's
-// draws.
+// a route outage is refused at once, as the host has no route, and a carrier
+// that blocks tcp drops every SYN past the radio. serve gets the far end, as a
+// front's accepted connection. stream names the connection's draws.
 func (self *cellularLink) dialStream(ctx context.Context, stream string, serve func(net.Conn)) (net.Conn, error) {
 	handshakeKey := cellularLabelKey(stream + "/handshake")
 	rebindCount := self.currentRebindCount()
@@ -754,7 +783,7 @@ func (self *cellularLink) dialStream(ctx context.Context, stream string, serve f
 		sentAt := time.Now()
 		if !black {
 			synArrival, lost := self.transmit(cellularUp, 60, cellularSegmentKey(handshakeKey, 0, 0, attempt), sentAt)
-			if !lost {
+			if !lost && self.profile.tcp != cellularTcpBlocked {
 				// the SYN-ACK leaves as the SYN arrives
 				if wait := time.Until(synArrival); 0 < wait {
 					select {
@@ -808,7 +837,8 @@ func (self *cellularLink) dialStream(ctx context.Context, stream string, serve f
 // sends its udp over the link: each datagram crosses the radio from the
 // client's side to the front's or back, and a lost datagram, one larger than
 // the MTU, one the radio's queue cannot hold or one the carrier's udp policy
-// refuses is dropped. The front's addresses are carrierTestFrontAddr's.
+// refuses is dropped. The front's addresses are carrierTestFrontAddr's. The
+// link keeps the oversize drops (oversizeDatagramsBefore).
 func (self *cellularLink) datagramShape() carrierTestShape {
 	return func(packet *simnet.Packet) []time.Duration {
 		direction := cellularUp
@@ -816,10 +846,17 @@ func (self *cellularLink) datagramShape() carrierTestShape {
 			direction = cellularDown
 		}
 		byteCount := len(packet.Data) + cellularUdpHeaderByteCount
+		now := time.Now()
 		if self.profile.mtu < byteCount {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			self.oversizeDatagrams = append(self.oversizeDatagrams, cellularOversizeDatagram{
+				droppedAt: now,
+				direction: direction,
+				byteCount: byteCount,
+			})
 			return nil
 		}
-		now := time.Now()
 		flow := packet.From.String() + ">" + packet.To.String()
 		index, black, policed := func() (uint64, bool, bool) {
 			self.stateLock.Lock()
@@ -848,6 +885,19 @@ func (self *cellularLink) datagramShape() carrierTestShape {
 		}
 		return []time.Duration{arrival.Sub(now)}
 	}
+}
+
+// The datagrams the link dropped as larger than its MTU before the instant.
+func (self *cellularLink) oversizeDatagramsBefore(before time.Time) []cellularOversizeDatagram {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	oversizeDatagrams := []cellularOversizeDatagram{}
+	for _, oversizeDatagram := range self.oversizeDatagrams {
+		if oversizeDatagram.droppedAt.Before(before) {
+			oversizeDatagrams = append(oversizeDatagrams, oversizeDatagram)
+		}
+	}
+	return oversizeDatagrams
 }
 
 // The device's link under a rerace harness's window clients
