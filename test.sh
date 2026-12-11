@@ -70,6 +70,41 @@ GORACE="log_path=profile/race.out halt_on_error=1" go test -timeout 0 -v -race -
 pipeline_status=("${pipestatus[@]}")
 test_pipeline_status "${pipeline_status[1]}" "${pipeline_status[2]}" || exit $?
 
+# Run the js tests next, under node, as a browser runs connect: the test files
+# GOOS=js builds and the host does not (a _js name or a js build constraint),
+# which no host run compiles. go_js_wasm_exec_fetch.sh keeps net/http on fetch,
+# as a browser does, and -race does not build for js. The script's arguments
+# select host tests; the js tests run whole.
+test_files_format='{{range .TestGoFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}'
+host_test_files=(${(f)"$(go list -e -f "$test_files_format" ./...)"}) || exit $?
+js_test_files=(${(f)"$(GOOS=js GOARCH=wasm go list -e -f "$test_files_format" ./...)"}) || exit $?
+typeset -A js_test_dir_names
+for test_file in ${js_test_files:|host_test_files}; do
+    for test_name in ${(f)"$(sed -n 's/^func \(Test[A-Za-z0-9_]*\)([A-Za-z_][A-Za-z0-9_]* \*testing\.T).*/\1/p' "$test_file")"}; do
+        js_test_dir_names[${test_file:h}]+="${js_test_dir_names[${test_file:h}]:+|}$test_name"
+    done
+done
+# connect has js tests, so finding none there means discovery broke; a
+# module without any, as the launcher's own test fixtures are, has none to run
+if (( ${#js_test_dir_names} == 0 )) && [[ "$(go list -m)" == github.com/urnetwork/connect ]]; then
+    echo "connect js test discovery found no js tests" >&2
+    exit 1
+fi
+if (( ${#js_test_dir_names} != 0 )) && ! command -v node >/dev/null; then
+    echo "connect js tests need node on the path" >&2
+    exit 127
+fi
+# go test splits -exec into fields, so the helper's path is quoted as one
+js_exec="'$connect_dir/tools/go_js_wasm_exec_fetch.sh'"
+for d in ${(k)js_test_dir_names}; do
+    pushd "$d" || exit $?
+    match="/${PWD##*/}/\\S*\.go\|^\\S*_test.go"
+    GOOS=js GOARCH=wasm go test -timeout 0 -v -exec "$js_exec" -run "^(${js_test_dir_names[$d]})\$" . | grep --binary-files=text --line-buffered --color=always -e "^" -e "$match"
+    pipeline_status=("${pipestatus[@]}")
+    test_pipeline_status "${pipeline_status[1]}" "${pipeline_status[2]}" || exit $?
+    popd
+done
+
 # Match package discovery to the test command's race/build flags. Consume test
 # flag values so a pattern such as `-run -tags` is not mistaken for a build flag.
 # Go applies GOFLAGS itself, including test-only flags ignored by go list.

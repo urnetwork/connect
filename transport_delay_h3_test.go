@@ -531,6 +531,12 @@ func TestTransportDelayH3LanesStampStripAndEcho(t *testing.T) {
 	if client.HeaderByteCount() != transportDelayHeaderByteCount || (*TransportDelayH3)(nil).HeaderByteCount() != 0 {
 		t.Fatal("header byte count")
 	}
+	// readers that wait for each message rather than find it already in the
+	// buffer the test wrote, and writes that never read as blocked
+	for _, delay := range []*transportDelay{client.delay, peer.delay} {
+		delay.clockForTest = testTransportDelayWaitingClock()
+	}
+	testTransportDelayPromptWrites(peer.delay)
 
 	upMessages := [][]byte{[]byte("first-stream-message"), bytes.Repeat([]byte{0x5a}, 600)}
 	upByteCount := 2*(4+transportDelayHeaderByteCount) + len(upMessages[0]) + len(upMessages[1])

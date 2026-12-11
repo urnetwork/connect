@@ -82,13 +82,18 @@ func newHttpPlatformJsTestStrategy(t *testing.T, requestTimeout time.Duration) *
 
 func postHttpPlatformJs(t *testing.T, ctx context.Context, strategy *ClientStrategy) ([]byte, error) {
 	t.Helper()
+	return postHttpPlatformJsUrl(t, ctx, strategy, httpPlatformJsTestUrl)
+}
+
+func postHttpPlatformJsUrl(t *testing.T, ctx context.Context, strategy *ClientStrategy, url string) ([]byte, error) {
+	t.Helper()
 	type result struct {
 		body []byte
 		err  error
 	}
 	done := make(chan result, 1)
 	go func() {
-		body, err := HttpPostWithStrategyRaw(ctx, strategy, httpPlatformJsTestUrl, []byte("{}"), "")
+		body, err := HttpPostWithStrategyRaw(ctx, strategy, url, []byte("{}"), "")
 		done <- result{body: body, err: err}
 	}()
 	select {
@@ -195,4 +200,72 @@ func TestHttpPlatformJsCallerCancelIsCanceled(t *testing.T) {
 	if errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v reads as a timeout", err)
 	}
+}
+
+// Collects what the runtime prints to fd 2 until the test ends, as the
+// browser path's error line is a println. The runtime writes through
+// fs.writeSync from inside a print, where no Go callback may run, so the hook
+// is JavaScript alone; it passes every write on.
+func captureHttpPlatformJsStderr(t *testing.T) func() string {
+	t.Helper()
+	install := js.Global().Get("Function").New("fs", `
+		const writeSync = fs.writeSync;
+		const decoder = new TextDecoder();
+		const capture = {
+			text: "",
+			restore() { fs.writeSync = writeSync; },
+		};
+		fs.writeSync = function(fd, buffer, ...rest) {
+			if (fd === 2) {
+				capture.text += decoder.decode(buffer);
+			}
+			return writeSync.call(fs, fd, buffer, ...rest);
+		};
+		return capture;
+	`)
+	capture := install.Invoke(js.Global().Get("fs"))
+	t.Cleanup(func() {
+		capture.Call("restore")
+	})
+	return func() string {
+		return capture.Get("text").String()
+	}
+}
+
+// A failed fetch's two lines, the verbose line and the error line every
+// failure prints, name the scheme and host alone, and the fetch's error
+// without the url that a *url.Error quotes whole: a space's env secret is the
+// first segment of every api path (owner, 2026-12-08: "Make no logs true -
+// logs should not include unhashed ids").
+func TestHttpPlatformJsFetchFailureLogLinesNameNoPathOrQuery(t *testing.T) {
+	requireHttpPlatformJsFetch(t)
+	installHttpPlatformJsFakeFetch(t, func(init js.Value, resolve js.Value, reject js.Value) {
+		reject.Invoke(js.Global().Get("TypeError").New("Failed to fetch"))
+	})
+	stderr := captureHttpPlatformJsStderr(t)
+	log := newVerboseRecordingLogger(2)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	settings := DefaultClientStrategySettings()
+	settings.RequestTimeout = 15 * time.Second
+	settings.Log = log
+	strategy := NewClientStrategy(ctx, settings)
+
+	_, err := postHttpPlatformJsUrl(t, ctx, strategy, "https://api.synthetic.example"+testingSecretRequestPath)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+
+	verboseLines := log.linesWith("[net]http fetch")
+	errorLines := []string{}
+	for _, line := range strings.Split(stderr(), "\n") {
+		if strings.Contains(line, "[net]http fetch") {
+			errorLines = append(errorLines, line)
+		}
+	}
+	requireNoSecretRequestParts(t, "verbose line", verboseLines)
+	requireNoSecretRequestParts(t, "error line", errorLines)
+	want := "[net]http fetch POST https://api.synthetic.example = Post: net/http: fetch() failed: TypeError: Failed to fetch"
+	requireLogLine(t, "verbose line", verboseLines, want)
+	requireLogLine(t, "error line", errorLines, want)
 }

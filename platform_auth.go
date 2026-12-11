@@ -23,6 +23,12 @@ package connect
 // RefuseFromRelease, which defaults to PlatformAuthRefuseFromRelease. While
 // that is empty, no release refuses. There is no remote switch.
 //
+// The same policy checks the platform's other post-quantum signatures, made by
+// signers the same roots certify (platform_signature.go): the attestation of a
+// key history's head (G6) and the proof of each extender directory record
+// (G8). Their outcomes are counted and reported with the connections', and
+// each has its own release gate.
+//
 // A PlatformAuthPolicy is safe for concurrent use. A nil policy checks nothing.
 
 import (
@@ -79,8 +85,9 @@ const (
 	PlatformAuthOutcomeExporterUnavailable = "exporter_unavailable"
 )
 
-// Every outcome, the closed set a server counts reports by.
-var PlatformAuthOutcomes = []string{
+// Every outcome, the closed set a server counts reports by: the connections',
+// then the signatures' (PlatformSignatureOutcomes).
+var PlatformAuthOutcomes = append([]string{
 	PlatformAuthOutcomeVerified,
 	PlatformAuthOutcomeUnavailable,
 	protocol.PlatformAuthReasonMalformed,
@@ -92,7 +99,7 @@ var PlatformAuthOutcomes = []string{
 	protocol.PlatformAuthReasonPurpose,
 	protocol.PlatformAuthReasonProofSignature,
 	PlatformAuthOutcomeExporterUnavailable,
-}
+}, PlatformSignatureOutcomes()...)
 
 // Whether name is one of PlatformAuthOutcomes.
 func IsPlatformAuthOutcome(name string) bool {
@@ -128,6 +135,10 @@ func DefaultPlatformAuthSettings() *PlatformAuthSettings {
 		PreRequestTimeout:        10 * time.Second,
 		MaxReportCount:           1000,
 		RefuseFromRelease:        PlatformAuthRefuseFromRelease,
+
+		SignerCertificateCacheCapacity:     16,
+		KeyHistoryRefuseFromRelease:        PlatformKeyHistoryRefuseFromRelease,
+		ExtenderDirectoryRefuseFromRelease: PlatformExtenderDirectoryRefuseFromRelease,
 	}
 }
 
@@ -160,6 +171,17 @@ type PlatformAuthSettings struct {
 	MaxReportCount uint32
 	// See PlatformAuthRefuseFromRelease, its default.
 	RefuseFromRelease string
+
+	// The signers' certificates kept, by hash: those of the key-history signer
+	// (G6) and of the extender directory signer (G8), each verified once, and
+	// why each that failed did. 16: a new signer key a day for each, three in
+	// date at once, and a few that failed. Non-positive keeps none, and every
+	// signature then counts unknown_certificate.
+	SignerCertificateCacheCapacity int
+	// See PlatformKeyHistoryRefuseFromRelease, its default.
+	KeyHistoryRefuseFromRelease string
+	// See PlatformExtenderDirectoryRefuseFromRelease, its default.
+	ExtenderDirectoryRefuseFromRelease string
 }
 
 // What the policy's checks found, since it was made: connections by outcome.
@@ -192,6 +214,10 @@ type PlatformAuthPolicy struct {
 	// the http connections followed, and their order, oldest first
 	httpConnections     map[net.Conn]*platformAuthHttpConnection
 	httpConnectionOrder []net.Conn
+	// the signers' certificates held, by hash, and their hashes oldest first
+	// (platform_signature.go)
+	signerCertificates      map[[protocol.PlatformCertificateHashSize]byte]*platformSignerCertificate
+	signerCertificateHashes [][protocol.PlatformCertificateHashSize]byte
 }
 
 // A policy that checks the named hosts: api hosts for the api service, connect
@@ -225,6 +251,8 @@ func NewPlatformAuthPolicy(
 		outcomes:        map[string]uint64{},
 		unreported:      map[string]uint32{},
 		httpConnections: map[net.Conn]*platformAuthHttpConnection{},
+
+		signerCertificates: map[[protocol.PlatformCertificateHashSize]byte]*platformSignerCertificate{},
 	}
 }
 

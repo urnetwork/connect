@@ -56,10 +56,11 @@ func TestAckLifetimeFollowsCumulativeProgress(t *testing.T) {
 
 // The zero time means no head has ever advanced, which must not renew anything.
 func TestAckLifetimeWithoutHeadProgressKeepsItemDeadline(t *testing.T) {
+	origin := time.Unix(1700000000, 0)
 	sequence := &SendSequence{}
-	item := &sendItem{ackTimeout: time.Second}
-	if deadline := sequence.ackProgressDeadline(item); !deadline.IsZero() {
-		t.Fatalf("deadline = %v, want zero", deadline)
+	item := &sendItem{sendTime: origin, ackTimeout: time.Second}
+	if deadline, want := sequence.ackLifetimeDeadline(item, origin), origin.Add(time.Second); !deadline.Equal(want) {
+		t.Fatalf("deadline = %v, want %v", deadline, want)
 	}
 }
 
@@ -71,11 +72,11 @@ func TestAckLifetimeResendDeadlineFollowsProgress(t *testing.T) {
 	sequence := &SendSequence{}
 	sequence.lastHeadAckTime = origin.Add(40 * time.Second)
 	item := &sendItem{sendTime: origin, ackTimeout: 30 * time.Second}
-	if deadline, want := sequence.ackLifetimeDeadline(item), origin.Add(70*time.Second); !deadline.Equal(want) {
+	if deadline, want := sequence.ackLifetimeDeadline(item, origin), origin.Add(70*time.Second); !deadline.Equal(want) {
 		t.Fatalf("deadline = %v, want %v", deadline, want)
 	}
 	sequence.lastHeadAckTime = origin.Add(-time.Second)
-	if deadline, want := sequence.ackLifetimeDeadline(item), origin.Add(30*time.Second); !deadline.Equal(want) {
+	if deadline, want := sequence.ackLifetimeDeadline(item, origin), origin.Add(30*time.Second); !deadline.Equal(want) {
 		t.Fatalf("deadline without progress = %v, want %v", deadline, want)
 	}
 }

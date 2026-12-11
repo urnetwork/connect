@@ -69,6 +69,8 @@ type h1DeadlinePeer struct {
 	customStatus       int
 	customBlackhole    bool
 	webSocketBlackhole bool
+	// the first this many attempts' upgrades get no answer
+	blackholeAttempts int
 	done               chan struct{}
 	wg                 sync.WaitGroup
 	mutex              sync.Mutex
@@ -110,6 +112,7 @@ func (p *h1DeadlinePeer) dial(ctx context.Context, _, _ string) (net.Conn, error
 	}
 	p.mutex.Lock()
 	p.attempts = append(p.attempts, attempt)
+	index := len(p.attempts) - 1
 	p.mutex.Unlock()
 	if p.dialDelay != 0 {
 		timer := time.NewTimer(p.dialDelay)
@@ -148,6 +151,7 @@ func (p *h1DeadlinePeer) dial(ctx context.Context, _, _ string) (net.Conn, error
 		if upgrade == "websocket" {
 			blackhole = p.webSocketBlackhole
 		}
+		blackhole = blackhole || index < p.blackholeAttempts
 		if !blackhole {
 			if p.responseDelay != 0 {
 				timer := time.NewTimer(p.responseDelay)
@@ -583,5 +587,255 @@ func TestDialH1MessagesLegacyCannotExtendStandaloneTotal(t *testing.T) {
 				assertH1DeadlineSocketsClosed(t, peer)
 			})
 		})
+	}
+}
+
+// The deadline of an h1 dial's handshake (http_upgrade_deadline.go), from the
+// transport's default timing: 5 s of the strategy's handshake timeout, eight
+// round trips of the handshake's own tcp past its connect, ten of the round
+// trip measured last before it, a resolution that takes none of the 5 s, and
+// at most 15 s from the start.
+func TestH1DialTimingHandshakeDeadline(t *testing.T) {
+	settings := DefaultPlatformTransportSettings()
+	timing := func(roundTrip time.Duration) *h1DialTiming {
+		return &h1DialTiming{
+			roundTrip:           roundTrip,
+			handshakeRoundTrips: settings.H1DialRoundTrips,
+			tcpRoundTrips:       settings.H1TcpStallRoundTrips,
+			maxTimeout:          settings.H1DialMaxTimeout,
+		}
+	}
+	startTime := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	at := func(offset time.Duration) time.Time {
+		return startTime.Add(offset)
+	}
+	type deadlineCase struct {
+		name        string
+		timing      *h1DialTiming
+		timeout     time.Duration
+		answerTime  time.Time
+		connectTime time.Time
+		roundTrip   time.Duration
+		want        time.Time
+	}
+	cases := []deadlineCase{
+		{
+			name:    "no timing keeps the fixed timeout",
+			timing:  nil,
+			timeout: 5 * time.Second,
+			want:    at(5 * time.Second),
+		},
+		{
+			name:    "no timeout is no deadline",
+			timing:  timing(time.Second),
+			timeout: 0,
+			want:    time.Time{},
+		},
+		{
+			name:    "a dial with nothing measured before it",
+			timing:  timing(0),
+			timeout: 5 * time.Second,
+			want:    at(5 * time.Second),
+		},
+		{
+			name:        "a fast link keeps the fixed timeout",
+			timing:      timing(50 * time.Millisecond),
+			timeout:     5 * time.Second,
+			answerTime:  at(20 * time.Millisecond),
+			connectTime: at(70 * time.Millisecond),
+			roundTrip:   50 * time.Millisecond,
+			want:        at(5*time.Second + 20*time.Millisecond),
+		},
+		{
+			name:    "the round trip measured before the dial, before its tcp connects",
+			timing:  timing(800 * time.Millisecond),
+			timeout: 5 * time.Second,
+			want:    at(8 * time.Second),
+		},
+		{
+			name:       "a resolution that took 3 s",
+			timing:     timing(0),
+			timeout:    5 * time.Second,
+			answerTime: at(3 * time.Second),
+			want:       at(8 * time.Second),
+		},
+		{
+			name:        "a 1.5 s round trip past the tcp connect",
+			timing:      timing(0),
+			timeout:     5 * time.Second,
+			connectTime: at(1500 * time.Millisecond),
+			roundTrip:   1500 * time.Millisecond,
+			want:        at(13500 * time.Millisecond),
+		},
+		{
+			name:        "a 2 s round trip reaches the bound",
+			timing:      timing(0),
+			timeout:     5 * time.Second,
+			connectTime: at(2 * time.Second),
+			roundTrip:   2 * time.Second,
+			want:        at(15 * time.Second),
+		},
+		{
+			name:        "a fixed timeout past the bound",
+			timing:      timing(2 * time.Second),
+			timeout:     30 * time.Second,
+			connectTime: at(2 * time.Second),
+			roundTrip:   2 * time.Second,
+			want:        at(30 * time.Second),
+		},
+	}
+	for _, c := range cases {
+		if got := c.timing.handshakeDeadline(startTime, c.timeout, c.answerTime, c.connectTime, c.roundTrip); !got.Equal(c.want) {
+			t.Errorf("%s: deadline %s, want %s", c.name, got.Sub(startTime), c.want.Sub(startTime))
+		}
+	}
+}
+
+// A handshake's context ends at its fixed timeout until its progress moves the
+// deadline: its name's answer, then its tcp connection's round trip. Its end
+// reads as a deadline, the dial's observer hears the attempt's progress too,
+// and a dial that ends first ends it with the dial's error.
+func TestH1HandshakeContextMovesItsDeadlineWithItsProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		timing := &h1DialTiming{
+			handshakeRoundTrips: 8,
+			tcpRoundTrips:       2,
+			maxTimeout:          15 * time.Second,
+		}
+		startTime := time.Now()
+		var heard atomic.Int32
+		parent := WithTunDialObserver(context.Background(), func(event TunDialEvent) {
+			heard.Add(1)
+		})
+		ctx, handshake := newH1HandshakeContext(parent, timing, 5*time.Second)
+		defer handshake.close()
+		observer := tunDialObserver(ctx)
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(startTime.Add(5*time.Second)) {
+			t.Fatalf("a handshake began with the deadline %s, want 5 s", deadline.Sub(startTime))
+		}
+		// the name resolves after 3 s, and the tcp attempt that begins then
+		// connects 2 s later
+		observer(TunDialDnsStarted)
+		time.Sleep(3 * time.Second)
+		observer(TunDialDnsAnswered)
+		observer(TunDialTcpStarted)
+		if deadline, _ := ctx.Deadline(); !deadline.Equal(startTime.Add(8 * time.Second)) {
+			t.Errorf("a handshake whose name resolved after 3 s has the deadline %s, want 8 s", deadline.Sub(startTime))
+		}
+		time.Sleep(2 * time.Second)
+		observer(TunDialTcpConnected)
+		if deadline, _ := ctx.Deadline(); !deadline.Equal(startTime.Add(15 * time.Second)) {
+			t.Errorf("a handshake whose tcp connected at 5 s after 2 s has the deadline %s, want the bound, 15 s", deadline.Sub(startTime))
+		}
+		if roundTrip := handshake.tcpRoundTrip(); roundTrip != 2*time.Second {
+			t.Errorf("the handshake measured a round trip of %s, want 2 s", roundTrip)
+		}
+		if count := heard.Load(); count != 4 {
+			t.Errorf("the dial's observer heard %d events, want the attempt's four", count)
+		}
+		time.Sleep(9 * time.Second)
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("the handshake ended at 14 s with %v, before its 15 s deadline", err)
+		}
+		<-ctx.Done()
+		if elapsed := time.Since(startTime); elapsed != 15*time.Second {
+			t.Errorf("the handshake ended at %s, want 15 s", elapsed)
+		}
+		if err := ctx.Err(); err != context.DeadlineExceeded {
+			t.Errorf("the handshake ended with %v, want a deadline", err)
+		}
+
+		// a dial that ends first
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		ctx, handshake = newH1HandshakeContext(dialCtx, timing, 5*time.Second)
+		defer handshake.close()
+		dialCancel()
+		<-ctx.Done()
+		if err := ctx.Err(); err != context.Canceled {
+			t.Errorf("the handshake of a canceled dial ended with %v", err)
+		}
+	})
+}
+
+// The peer's dial as a platform dial reports it (tun_dial_observation.go):
+// its tcp connects a round trip after it starts, and its tls takes one more.
+func (p *h1DeadlinePeer) observedDial(roundTrip time.Duration) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network string, address string) (net.Conn, error) {
+		observer := tunDialObserver(ctx)
+		if observer != nil {
+			observer(TunDialTcpStarted)
+		}
+		for step := range 2 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(roundTrip):
+			}
+			if step == 0 && observer != nil {
+				observer(TunDialTcpConnected)
+			}
+		}
+		return p.dial(ctx, network, address)
+	}
+}
+
+// Over a 2 s round trip an h1 dial's tcp, tls and upgrade take 6 s, past the
+// strategy's 5 s handshake timeout, which ends every attempt before the
+// upgrade's answer, the WebSocket's as the h1+ one's. A dial the platform
+// transport times (h1DialTiming) connects: its handshake's deadline is eight
+// of the round trips past its tcp connect, at most 15 s from its start, and
+// the h1+ upgrade waits four for its answer.
+func TestH1StrategyHandshakeTakesTheRoundTripsOfASlowLink(t *testing.T) {
+	const roundTrip = 2 * time.Second
+	timing := &h1DialTiming{
+		handshakeRoundTrips: 8,
+		tcpRoundTrips:       2,
+		maxTimeout:          15 * time.Second,
+	}
+	for _, legacy := range []bool{false, true} {
+		for _, timed := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				resetH1UpgradeTestState(t)
+				status := http.StatusSwitchingProtocols
+				if legacy {
+					status = http.StatusUpgradeRequired
+				}
+				peer := newH1DeadlinePeer(t, roundTrip, status)
+				peer.dialDelay = 0
+				dialer := &websocket.Dialer{HandshakeTimeout: 5 * time.Second, NetDialTLSContext: peer.observedDial(roundTrip)}
+				strategy := newH1DeadlineStrategy(t, dialer, false)
+				ctx := context.Background()
+				if timed {
+					ctx = withH1DialTiming(ctx, timing)
+				}
+				start := time.Now()
+				conn, _, err := strategy.H1DialContextWithDialer(ctx, h1DeadlineAddress, nil, 65535, true, nil)
+				elapsed := time.Since(start)
+				if !timed {
+					if err == nil {
+						conn.Close()
+						t.Fatalf("legacy %t: an untimed dial connected after %s, past its 5 s handshake timeout", legacy, elapsed)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("legacy %t: a timed dial failed after %s: %v; attempts: %+v", legacy, elapsed, err, peer.snapshot())
+				}
+				defer conn.Close()
+				want := 3 * roundTrip
+				if legacy {
+					// the h1+ upgrade's refusal, then a WebSocket
+					want = 6 * roundTrip
+				}
+				if elapsed != want {
+					t.Errorf("legacy %t: connected after %s, want %s", legacy, elapsed, want)
+				}
+				// the selected socket keeps none of the handshake's deadline
+				time.Sleep(20 * time.Second)
+				if err := conn.WriteMessage(websocket.BinaryMessage, []byte("still open")); err != nil {
+					t.Errorf("legacy %t: the selected socket retained the handshake's end: %v", legacy, err)
+				}
+			})
+		}
 	}
 }

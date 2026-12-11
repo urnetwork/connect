@@ -1859,6 +1859,29 @@ func (self *ApiMultiClientGenerator) ClientReadTimeout(client *Client) (time.Dur
 	return state.settings.ReadTimeout, true
 }
 
+// Implements MultiClientGeneratorCarrierRedial: closes the client's platform
+// connection and dials again at once, as a network change does
+// (PlatformTransport.Kick). False for a client this generator does not track
+// or whose transport cannot be kicked. Kick does not block, so it runs
+// outside transportLock.
+func (self *ApiMultiClientGenerator) RedialClientCarrier(client *Client) bool {
+	kickable := func() interface{ Kick() } {
+		self.transportLock.Lock()
+		defer self.transportLock.Unlock()
+		state := self.transports[client]
+		if state == nil || state.current == nil {
+			return nil
+		}
+		transport, _ := state.current.(interface{ Kick() })
+		return transport
+	}()
+	if kickable == nil {
+		return false
+	}
+	kickable.Kick()
+	return true
+}
+
 // ClientMayHaveConnected implements MultiClientGeneratorCarrierWitness:
 // whether a platform transport of the client may have registered, and so
 // carried it to a provider. False only for a client this generator still

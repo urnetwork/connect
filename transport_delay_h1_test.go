@@ -342,6 +342,12 @@ func TestTransportDelayH1EndToEnd(t *testing.T) {
 					if readLane == nil {
 						return errors.New("the server conn has no delay read lane")
 					}
+					// a reader that waits for each message, as across the
+					// internet, rather than finding it already buffered, and
+					// writes that never block, so every write group of the
+					// server is a sample on the client
+					readLane.delay.clockForTest = testTransportDelayWaitingClock()
+					testTransportDelayPromptWrites(readLane.delay)
 					if _, err := testTransportDelayH1Read(serverConn.conn, 1, 0); err != nil {
 						return fmt.Errorf("server read: %w", err)
 					}
@@ -363,6 +369,7 @@ func TestTransportDelayH1EndToEnd(t *testing.T) {
 			}
 			published := &testTransportDelayH1Published{}
 			delay := newTransportDelay(testTransportDelayH1Settings(time.Hour), NewId(), TransportTypeH1, published.add)
+			delay.clockForTest = testTransportDelayWaitingClock()
 			delayH1 := enableTransportDelayH1(conn, delay)
 			if delayH1 == nil {
 				t.Fatal("the client did not switch to the delay header")
@@ -552,6 +559,9 @@ func TestTransportDelayH1NoteHandoffCensorsTheEcho(t *testing.T) {
 					if err := serverConn.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 						return err
 					}
+					// a reader that waits for each message, so only the
+					// handoff censors
+					readLane.delay.clockForTest = testTransportDelayWaitingClock()
 					// the handoff of message 0 is long, of message 1 short
 					for index, handoff := range []time.Duration{10 * time.Millisecond, 0, 0} {
 						_, message, err := ReadH1PooledMessage(serverConn.conn, testTransportDelayH1MaxMessageByteCount)
@@ -574,7 +584,11 @@ func TestTransportDelayH1NoteHandoffCensorsTheEcho(t *testing.T) {
 			})
 
 			conn := testTransportDelayH1Dial(t, server, carrier, true)
-			delayH1 := enableTransportDelayH1(conn, newTransportDelay(testTransportDelayH1Settings(time.Hour), NewId(), TransportTypeH1, func(*TransportDelayStats) {}))
+			delay := newTransportDelay(testTransportDelayH1Settings(time.Hour), NewId(), TransportTypeH1, func(*TransportDelayStats) {})
+			// no write of the client reads as blocked, which would censor the
+			// next one
+			testTransportDelayPromptWrites(delay)
+			delayH1 := enableTransportDelayH1(conn, delay)
 			if delayH1 == nil {
 				t.Fatal("the client did not switch to the delay header")
 			}

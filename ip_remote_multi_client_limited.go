@@ -242,9 +242,10 @@ func (self *multiClientWindow) setRequestSizing(targetCount int, dualstackTarget
 // Sets what this window's requests carry before its first resize pass, from
 // its configuration: the fixed size of an active fixed window, or the
 // minimum, which is what the first pass computes for a window that holds no
-// client yet. The limited window starts at 0, which holds its listing until
-// its first pass sized it. Called by the constructor before the window's
-// goroutines start.
+// client yet, and the ipv6 and udp shortfalls of a window that holds none.
+// The limited window starts at 0, which holds its listing until its first
+// pass sized it. Called by the constructor before the window's goroutines
+// start.
 func (self *multiClientWindow) initRequestSizing() {
 	if self.windowType == WindowTypeLimited {
 		return
@@ -276,6 +277,16 @@ func (self *multiClientWindow) initRequestSizing() {
 		self.requestDualstackTargetCount = 0
 	}
 	self.ipv6Shortfall = self.requestDualstackTargetCount
+	// the window a udp flow asks first holds no exit yet, so its first
+	// discovery asks for a provider that carries udp ahead of the fill by
+	// rank, as its first resize pass will (udpSwapShortfall)
+	self.udpShortfall = self.udpShortfallOf(
+		fixedDestination,
+		targetCount <= 0,
+		stickyExitProfile(self.performanceProfile),
+		udpLeadWindow(self.windowType, fixedWindowType),
+		0,
+	)
 }
 
 // The rank mode the limited window asks with (D10): the performance

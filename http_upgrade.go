@@ -111,7 +111,8 @@ type HTTPUpgradeError struct {
 // has one is terminal, as an authorization refusal is: the server answered
 // and asked the client to wait, so neither a fresh negotiation nor another
 // route of the same logical dial is tried before the wait is out. A 429
-// without one is as before.
+// without one ends its logical dial too (httpUpgradeTerminalCauses), but
+// leaves its attempt a fresh negotiation.
 func newHTTPUpgradeRejection(statusCode int, header http.Header, terminal bool) *HTTPUpgradeError {
 	rejection := &HTTPUpgradeError{StatusCode: statusCode, Reason: "rejected", Terminal: terminal}
 	if statusCode == http.StatusTooManyRequests {
@@ -330,6 +331,10 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	var cancel context.CancelFunc
 	// the probe's bound of the wait for the answer, after tcp and tls
 	var responseTimeout time.Duration
+	// a timed dial's attempt, whose bound its tcp connection's round trip
+	// extends (http_upgrade_deadline.go)
+	timing := h1DialTimingFromContext(ctx)
+	var handshake *h1HandshakeContext
 	if probe {
 		timeout := upgrade.Timeout
 		if 0 < dialer.HandshakeTimeout {
@@ -347,7 +352,12 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 		if deadline, ok := ctx.Deadline(); ok {
 			responseTimeout = min(responseTimeout, time.Until(deadline)/2)
 		}
-		attemptCtx, cancel = context.WithTimeout(ctx, timeout)
+		if timing != nil {
+			attemptCtx, handshake = newH1HandshakeContext(ctx, timing, timeout)
+			cancel = handshake.close
+		} else {
+			attemptCtx, cancel = context.WithTimeout(ctx, timeout)
+		}
 	} else {
 		attemptCtx, cancel = context.WithCancel(ctx)
 	}
@@ -403,6 +413,16 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	}
 	if secure && protocol == H1FramerProtocol {
 		defer limitH1UpgradeBackoff(conn)()
+	}
+	if handshake != nil {
+		// the wait for the answer scales with the same round trip, and still
+		// leaves the fallback half the dial's time
+		if scaled := timing.answerTimeout(responseTimeout, handshake.tcpRoundTrip()); responseTimeout < scaled {
+			if deadline, ok := ctx.Deadline(); ok {
+				scaled = min(scaled, time.Until(deadline)/2)
+			}
+			responseTimeout = max(responseTimeout, scaled)
+		}
 	}
 	var responseCtx context.Context
 	var responseCancel context.CancelFunc
@@ -597,11 +617,31 @@ func dialH1MessagesWithinDeadline(ctx context.Context, address string, header ht
 // are cached and may be used concurrently by other attempts.
 func dialH1WebSocket(ctx context.Context, address string, header http.Header, dialer *websocket.Dialer) (*websocket.Conn, *http.Response, error) {
 	attempt := *dialer
+	// a timed dial's handshake has a deadline its progress moves
+	// (http_upgrade_deadline.go). Gorilla would fix the socket's deadline from
+	// the one in force before the dial, so it gets none, and the handshake's
+	// end closes the socket through the guard. The dial itself sees the
+	// deadline: the resolver leaves its plain fallback a share of it
+	// (DohSettings.BootstrapPlainDnsReserve).
+	gorillaCtx := ctx
+	timed := false
+	if timing := h1DialTimingFromContext(ctx); timing != nil && 0 < dialer.HandshakeTimeout {
+		handshakeCtx, handshake := newH1HandshakeContext(ctx, timing, dialer.HandshakeTimeout)
+		defer handshake.close()
+		ctx = handshakeCtx
+		gorillaCtx = h1HandshakeUndatedContext{Context: handshakeCtx}
+		timed = true
+		attempt.HandshakeTimeout = 0
+	}
 	var stop func() bool
 	var canceled <-chan struct{}
 	var socket *httpUpgradeCloseConn
 	guard := func(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 		return func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			if timed {
+				// gorilla's context is the handshake's without its deadline
+				dialCtx = ctx
+			}
 			conn, err := dial(dialCtx, network, address)
 			if err != nil {
 				if conn != nil {
@@ -641,7 +681,7 @@ func dialH1WebSocket(ctx context.Context, address string, header http.Header, di
 	if dialer.NetDialTLSContext != nil {
 		attempt.NetDialTLSContext = guard(dialer.NetDialTLSContext)
 	}
-	conn, response, err := attempt.DialContext(ctx, address, header)
+	conn, response, err := attempt.DialContext(gorillaCtx, address, header)
 	if stop != nil && !stop() {
 		<-canceled
 		if conn != nil {

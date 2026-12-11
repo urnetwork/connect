@@ -347,7 +347,17 @@ func newCarrierTestFront(
 		served = options.wrap(served)
 	}
 	front.transport = &quic.Transport{Conn: served}
-	quicConfig := &quic.Config{EnableDatagrams: true}
+	quicConfig := &quic.Config{
+		EnableDatagrams: true,
+		// the size the platform's fronts start at (the server's
+		// connect/transport.go newConnectQuicConfig, and the extender's
+		// carrier listener): quic-go's own 1280 is 1308 bytes on the air,
+		// past the least MTU of a cell path, and a certificate flight of it
+		// never crosses one (TestCellularAutoConnectsOverH3WhenH1Fails). The
+		// in-memory socket sets no DF bit, so quic-go grows no packet past it
+		// here.
+		InitialPacketSize: H3InitialPacketByteCount,
+	}
 	if options.admit != nil {
 		admittedQuicConfig := quicConfig.Clone()
 		quicConfig.GetConfigForClient = func(*quic.ClientInfo) (*quic.Config, error) {
@@ -646,6 +656,8 @@ func (self *carrierTestDoh) RoundTrip(request *http.Request) (*http.Response, er
 // How a test client reaches the network.
 type carrierTestClientOptions struct {
 	doh *carrierTestDoh
+	// answers the DoH requests in place of doh when set
+	dohRoundTripper http.RoundTripper
 	// the plain dns answers of the bootstrap fallback
 	plainAddrs []net.IP
 	configure  func(settings *ClientStrategySettings)
@@ -682,7 +694,11 @@ func newCarrierTestStrategy(
 	if doh == nil {
 		doh = &carrierTestDoh{addrs: []netip.Addr{netip.MustParseAddr(carrierTestFrontIp.String())}}
 	}
-	cache.remoteClient.httpClient = &http.Client{Transport: doh}
+	var dohRoundTripper http.RoundTripper = doh
+	if options.dohRoundTripper != nil {
+		dohRoundTripper = options.dohRoundTripper
+	}
+	cache.remoteClient.httpClient = &http.Client{Transport: dohRoundTripper}
 	cache.bootstrapLookupIP = func(ctx context.Context, network string, host string) ([]net.IP, error) {
 		if len(options.plainAddrs) == 0 || network == "ip6" {
 			return nil, errors.New("synthetic plain dns refusal")

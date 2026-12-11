@@ -44,6 +44,12 @@ func TestOperatorClientSettingsInstallsPeerKeyFetcherWithoutMutatingInput(t *tes
 	// the signed history resolver is installed the same way
 	AssertEqual(t, settings.EncryptionSettings.NewPeerClientKeyHistoryFetcher == nil, true)
 	AssertEqual(t, clientSettings.EncryptionSettings.NewPeerClientKeyHistoryFetcher != nil, true)
+	// and as the whole answer, with the strategy's policy that checks its
+	// post-quantum attestation (G6)
+	AssertEqual(t, settings.EncryptionSettings.NewPeerClientKeyHistoryResultFetcher == nil, true)
+	AssertEqual(t, clientSettings.EncryptionSettings.NewPeerClientKeyHistoryResultFetcher != nil, true)
+	AssertEqual(t, settings.EncryptionSettings.PlatformAuthPolicy == nil, true)
+	AssertEqual(t, clientSettings.EncryptionSettings.PlatformAuthPolicy == clientStrategy.PlatformAuthPolicy(), true)
 	// the asserts above compare values; the result must not alias the caller either
 	if clientSettings == settings ||
 		clientSettings.EncryptionSettings == originalEncryptionSettings ||
@@ -94,6 +100,9 @@ func TestOperatorClientSettingsPreservesConfiguredPeerKeyHistoryFetcher(t *testi
 	AssertEqual(t, history, [][]byte{clientId.Bytes()})
 	// each fetcher is decided on its own: the unset one is still installed
 	AssertEqual(t, clientSettings.EncryptionSettings.NewPeerClientPublicKeyFetcher != nil, true)
+	// but no whole-answer history fetcher, which the sessions would use in
+	// place of the caller's
+	AssertEqual(t, clientSettings.EncryptionSettings.NewPeerClientKeyHistoryResultFetcher == nil, true)
 }
 
 // A partial override is completed without writing to the caller, the nested
@@ -251,9 +260,12 @@ func TestOperatorClientSettingsCopiesExactlyTheNestedSettingsItOwns(t *testing.T
 			}
 			copied := got.Elem().Interface()
 			if encryptionSettings, ok := copied.(EncryptionSettings); ok {
-				// the three fetchers are the only fields set here
+				// the four fetchers are the only fields set here; the
+				// strategy's platform-auth policy is set too, but there is no
+				// strategy here
 				encryptionSettings.NewPeerClientPublicKeyFetcher = nil
 				encryptionSettings.NewPeerClientKeyHistoryFetcher = nil
+				encryptionSettings.NewPeerClientKeyHistoryResultFetcher = nil
 				encryptionSettings.NewPeerClientKeyListingFetcher = nil
 				copied = encryptionSettings
 			}

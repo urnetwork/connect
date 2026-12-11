@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -17,6 +18,28 @@ func testTransportDelay(settings *TransportDelaySettings) (*transportDelay, *tim
 	delay.nowForTest = func() time.Time { return now }
 	delay.clockForTest = func() int64 { return micros }
 	return delay, &now, &micros, &published
+}
+
+// testTransportDelayWaitingClock is a transport clock that moves 2 ms on every
+// reading. A delay state on it reads every message as one its reader waited
+// for, as across the internet, where a reader asks for the next message well
+// before it arrives: no message reads as already buffered
+// (transportDelayReadLane.beginRead), however promptly a test's local peer
+// writes. Safe for concurrent use.
+func testTransportDelayWaitingClock() func() int64 {
+	var micros atomic.Int64
+	return func() int64 {
+		return micros.Add(2000)
+	}
+}
+
+// testTransportDelayPromptWrites freezes delay's interval clock, so each of its
+// writes reports that it took no time: none reads as blocked, and none of the
+// writes after it is censored as queued behind it, however a loaded test host
+// schedules the writer. Only for delay state whose intervals do not matter.
+func testTransportDelayPromptWrites(delay *transportDelay) {
+	now := delay.startTime
+	delay.nowForTest = func() time.Time { return now }
 }
 
 func testTransportDelaySettings() *TransportDelaySettings {
