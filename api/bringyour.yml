@@ -9371,9 +9371,10 @@ paths:
         refund, which names no account. A client that shows it to the buyer
         from the moment the invoice is made says so with `shows_refund_code`,
         on every call that makes or re-quotes the invoice: the payment is then
-        unlinked from its account once it is credited, and the refund code is
-        the only way to a refund. Without `shows_refund_code` the payment
-        stays linked to its account. Keep the code as `status_token` is kept,
+        unlinked from its account once it is credited and final on its chain,
+        and the refund code is the only way to a refund. Without
+        `shows_refund_code` the payment stays linked to its account, as before
+        refund codes. Keep the code as `status_token` is kept,
         and never email it: an email would link it to the account again.
 
         An open invoice of this network for the same asset and item (unpaid,
@@ -24510,10 +24511,10 @@ components:
           type: boolean
           description: |
             `true` when the client shows the buyer the intent's `refund_code`:
-            the payment is then unlinked from its account once it is credited,
-            and the refund code is the only way to a refund, as for
-            /pay/crypto/intent. Left out or `false`, the payment stays linked
-            to its account.
+            the payment is then unlinked from its account once it is credited
+            and final on its chain, and the refund code is the only way to a
+            refund, as for /pay/crypto/intent. Left out or `false`, the payment
+            stays linked to its account, as before refund codes.
 
     SolanaPaymentIntentResult:
       type: object
@@ -28685,9 +28686,10 @@ components:
           description: |
             `true` when the client shows the buyer the invoice's
             `refund_code` from the moment it is made. The payment is then
-            unlinked from its account once it is credited, and the refund code
-            is the only way to a refund. Left out or `false`, the payment
-            stays linked to its account.
+            unlinked from its account once it is credited and final on its
+            chain, and the refund code is the only way to a refund. Left out or
+            `false`, the payment stays linked to its account, as before refund
+            codes.
 
     CreateDataCryptoPaymentIntentArgs:
       type: object
@@ -28864,8 +28866,8 @@ components:
             claim a refund, which names no account. Show it with the invoice
             and keep it with the receipt; never email it. A payment made with
             `shows_refund_code` is unlinked from its account once it is
-            credited, and from then on its refund code is the only way to a
-            refund.
+            credited and final on its chain, and from then on its refund code
+            is the only way to a refund.
         asset:
           type: string
           description: the coin (CryptoAsset)
