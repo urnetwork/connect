@@ -781,8 +781,10 @@ type MultiClientSettings struct {
 	// window's rank mode alone. Such a multi client builds no limited window,
 	// whatever LimitedWindowSizeFraction or SetLimitedWindowSizeFraction say:
 	// its normal windows hold the tcp providers themselves. A flow still races
-	// only the exits whose labels carry it, so udp never reaches a tcp exit,
-	// and a udp flow with none in its windows is answered as unroutable.
+	// only the exits whose labels carry it, so udp never reaches a tcp exit;
+	// the window a udp flow asks first keeps one exit that carries udp
+	// (UdpSwapDemandHold), and a udp flow with none in its windows is answered
+	// as unroutable.
 	//
 	// An empty member reads as the default, and a protocol other than any as
 	// dualproto: tcp is the limited window's.
@@ -1331,12 +1333,13 @@ type MultiClientSettings struct {
 	// How long a udp flow that no exit could carry keeps the first window it
 	// would use, when that window asks for any protocol
 	// (NormalWindowSelectors), looking for an exit that can, each such flow
-	// restarting it (ip_remote_multi_client_udp_swap.go). While it lasts and
-	// the window holds no exit labelled dualproto, the window probes for a
-	// dualproto provider and, at capacity, gives a flowless tcp-only exit's
-	// slot to it, as the ipv6 family swap does. The user's Fixed IP never
-	// swaps. Default 5 minutes. Non-positive: no udp swap. A window that asks
-	// for dualproto ignores it.
+	// restarting it (ip_remote_multi_client_udp_swap.go). While it lasts, and
+	// always for the window a udp flow asks first (quality in auto), a window
+	// that holds no exit labelled dualproto probes for a dualproto provider
+	// and, at capacity, gives a flowless tcp-only exit's slot to it, as the
+	// ipv6 family swap does. The user's Fixed IP never swaps. Default 5
+	// minutes. Non-positive: no udp swap. A window that asks for dualproto
+	// ignores it.
 	UdpSwapDemandHold time.Duration
 	// How long the udp swap waits before asking again once the platform
 	// offered no dualproto provider, or after UdpSwapStarveAfterFailures
@@ -15930,10 +15933,10 @@ func (self *multiClientWindow) resize() {
 			inactive,
 			ipv6CapableCount,
 		)
-		// one while a udp flow that found no exit keeps a window that asks
-		// for any protocol looking for an exit that carries udp
+		// one while a window that asks for any protocol holds no exit that
+		// carries udp and a udp flow asks it first, or one found no exit
 		// (ip_remote_multi_client_udp_swap.go)
-		udpShortfall := self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpCapableCount)
+		udpShortfall := self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpLeadWindow(self.windowType, fixedWindowType), udpCapableCount)
 
 		var windowSizeMin int
 		var targetWindowSize int
@@ -16106,11 +16109,14 @@ func (self *multiClientWindow) resize() {
 		}
 		// the udp swap (ip_remote_multi_client_udp_swap.go), the family swap
 		// above on the protocol axis: a window that asks for any protocol, at
-		// capacity, whose udp flow found no exit gives a flowless tcp-only
-		// exit's slot to a candidate that carries udp, with the same probe,
-		// ceiling and limits. It never takes a slot that carries flows.
+		// capacity, with a udp shortfall gives a flowless tcp-only exit's slot
+		// to a candidate that carries udp, with the same probe, ceiling and
+		// limits. It never takes a slot that carries flows. The window of an
+		// idle device (IdleRefillHold) neither probes nor gives up an exit for
+		// it, as it refills nothing, until its next user traffic; a udp flow
+		// that found no exit is such traffic.
 		if !degraded && 0 < udpShortfall && targetWindowSize <= len(clients) &&
-			!self.udpStarved(startTime) && !self.hasUdpSwapVictim() {
+			!self.udpStarved(startTime) && !self.hasUdpSwapVictim() && !self.idleRefillHeld(startTime) {
 			victim := self.selectUdpSwapVictim(clients, weights)
 			if victim != nil && !self.hasUdpCandidateReady() {
 				// ask before giving anything up: the enumerator probes for
