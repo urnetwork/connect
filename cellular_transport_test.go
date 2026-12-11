@@ -33,8 +33,8 @@ import (
 
 // A platform front a device reaches over a cellular link: its tcp dials cross
 // the link to an h1 front, which refuses as many upgrades as it is set to
-// with 429 and a Retry-After, and its udp crosses the link to an h3 front on
-// 443. Safe for concurrent use.
+// with 429, with a Retry-After or without, and its udp crosses the link to an
+// h3 front on 443. Safe for concurrent use.
 type cellularFront struct {
 	link        *cellularLink
 	network     *carrierTestNetwork
@@ -48,8 +48,10 @@ type cellularFront struct {
 	stateLock sync.Mutex
 	// when each tcp dial began
 	dialStarts []time.Time
-	// until when every upgrade is refused
-	refusedUntil time.Time
+	// until when every upgrade is refused, and whether the refusals leave out
+	// their Retry-After
+	refusedUntil      time.Time
+	withoutRetryAfter bool
 	// the upgrade requests so far
 	upgrades []cellularUpgrade
 }
@@ -84,6 +86,15 @@ func (self *cellularFront) refuseUntil(until time.Time) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.refusedUntil = until
+}
+
+// Refuses every upgrade until the instant with a 429 that has no Retry-After,
+// as a limit in front of the platform's may.
+func (self *cellularFront) refuseWithoutRetryAfterUntil(until time.Time) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.refusedUntil = until
+	self.withoutRetryAfter = true
 }
 
 // The upgrade requests the front read so far.
@@ -121,13 +132,18 @@ func (self *cellularFront) serve(rawConn net.Conn) {
 		conn.Close()
 		return
 	}
-	retryAfter := func() time.Duration {
+	retryAfter, withoutRetryAfter := func() (time.Duration, bool) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		retryAfter := time.Until(self.refusedUntil)
 		self.upgrades = append(self.upgrades, cellularUpgrade{arrivedAt: time.Now(), refused: 0 < retryAfter})
-		return retryAfter
+		return retryAfter, self.withoutRetryAfter
 	}()
+	if 0 < retryAfter && withoutRetryAfter {
+		fmt.Fprintf(conn, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		conn.Close()
+		return
+	}
 	if 0 < retryAfter {
 		seconds := (retryAfter + time.Second - 1) / time.Second
 		fmt.Fprintf(conn, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: %d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", seconds)
@@ -637,4 +653,129 @@ func TestCellularH1DialMakesOneAttemptAndAtMostASpare(t *testing.T) {
 			t.Errorf("%s: the median seed made %d tcp dials to connect, want 1: %v", profile.name, count, tcpDialCounts)
 		}
 	}
+}
+
+// The platform's admission limit refuses every h1 upgrade from the device's
+// carrier NAT address for its window's first 10 s, with 429, with a
+// Retry-After and without, while udp passes. A 429 is the platform's answer,
+// so no failure of h1 on the network (transport_retry_after.go): it ends h1's
+// dial, and Auto's h3 carriers, which wait on h1's dials
+// (transport_h1_dial_progress.go), wait on its next one, due when the
+// refusal's wait ends, while the transport reads refused. Before, a refusal
+// with Retry-After marked h1 failed, and one without was raced round after
+// round, a stall to the carriers: on poor LTE QUIC connected beside the
+// refused h1 on every seed, 2 to 3 s in, against the same address's limits,
+// and the transport never read refused. Now h1 never reads failed, the
+// transport reads refused within the window, the h3 front accepts no
+// connection on poor LTE, and h1 connects once the window and its wait end.
+// On the very poor link a dial that stalls may still start the carriers, as
+// it would unrefused.
+func TestCellularRefusedH1DialStartsNoQuic(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	for _, budget := range cellularTransportConnectBudgets() {
+		for _, withoutRetryAfter := range []bool{false, true} {
+			for _, seed := range cellularSeeds {
+				resetBackendDegraded()
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					front := newCellularFront(t, ctx, budget.profile, seed)
+					windowEnd := time.Now().Add(10 * time.Second)
+					if withoutRetryAfter {
+						front.refuseWithoutRetryAfterUntil(windowEnd)
+					} else {
+						front.refuseUntil(windowEnd)
+					}
+					transport := front.newTransport(ctx, TransportModeAuto)
+					name := fmt.Sprintf("%s, seed %d, Retry-After %t", budget.profile.name, seed, !withoutRetryAfter)
+					refused := false
+					failed := false
+					for time.Now().Before(windowEnd) {
+						transport.watch(100 * time.Millisecond)
+						refused = refused || transport.transport.State() == PlatformTransportStateRefused
+						progress, _ := transport.transport.h1Progress.Get()
+						failed = failed || progress.failed
+					}
+					if failed {
+						t.Errorf("%s: a refusal marked h1 failed", name)
+					}
+					if !refused {
+						t.Errorf("%s: never read refused within the window", name)
+					}
+					if count := front.h3Front.connCount(); count != 0 && budget.profile.name == cellularPoorLte().name {
+						t.Errorf("%s: QUIC connected %d times while the platform refused h1", name, count)
+					}
+					// the window, then the refusal's wait, or the backoff of
+					// the refusals without one
+					bound := 40*time.Second + budget.limit
+					if connectedAt, ok := cellularFirstConnect(transport, bound); !ok {
+						t.Errorf("%s: not connected within %s after the window", name, bound)
+					} else if connectedAt < 10*time.Second {
+						t.Errorf("%s: connected at %s, within the window", name, connectedAt)
+					}
+					front.close(t, transport, cancel)
+				})
+			}
+		}
+	}
+	resetBackendDegraded()
+}
+
+// The platform refuses every h1 upgrade for 30 s with 429 and no Retry-After,
+// as a limit in front of it may, and the transport, h1 alone, dials into the
+// refusals again and again. Each is the platform's answer, so the backend is
+// reachable: none counts toward the degraded gate, where
+// backendDegradedFailThreshold failures in a row read as the backend's outage
+// and hold every contract request and the window's growth, and the transport
+// reads refused while it waits each out by its backoff. Each refusal ends its
+// dial, so the platform hears an upgrade a dial: 3 to 5 within the window. Before,
+// each dial counted toward the gate, never read refused, and raced its routes
+// round after round into the refusals: 17 to 24 upgrades within the window.
+func TestCellularRepeatedH1RefusalsAreNoBackendFailure(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	for _, budget := range cellularTransportConnectBudgets() {
+		for _, seed := range cellularSeeds {
+			resetBackendDegraded()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				front := newCellularFront(t, ctx, budget.profile, seed)
+				windowEnd := time.Now().Add(30 * time.Second)
+				front.refuseWithoutRetryAfterUntil(windowEnd)
+				transport := front.newTransport(ctx, TransportModeH1)
+				refused := false
+				maxFails := int64(0)
+				for time.Now().Before(windowEnd) {
+					transport.watch(100 * time.Millisecond)
+					refused = refused || transport.transport.State() == PlatformTransportStateRefused
+					maxFails = max(maxFails, int64(consecutiveBackendFails.Load()))
+				}
+				refusalCount := 0
+				for _, upgrade := range front.upgradeRequests() {
+					if upgrade.refused {
+						refusalCount += 1
+					}
+				}
+				if refusalCount < backendDegradedFailThreshold {
+					t.Fatalf("%s, seed %d: %d refusals within the window, want at least %d", budget.profile.name, seed, refusalCount, backendDegradedFailThreshold)
+				}
+				if 8 < refusalCount {
+					t.Errorf("%s, seed %d: the platform refused %d upgrades within the window, want one a dial, its backoff apart", budget.profile.name, seed, refusalCount)
+				}
+				if maxFails != 0 || isBackendDegraded() {
+					t.Errorf("%s, seed %d: the refusals counted %d backend failures, degraded %t", budget.profile.name, seed, maxFails, isBackendDegraded())
+				}
+				if !refused {
+					t.Errorf("%s, seed %d: never read refused within the window", budget.profile.name, seed)
+				}
+				// the backoff after the window's refusals
+				bound := 60*time.Second + budget.limit
+				if _, ok := cellularFirstConnect(transport, bound); !ok {
+					t.Errorf("%s, seed %d: not connected within %s after the window", budget.profile.name, seed, bound)
+				}
+				front.close(t, transport, cancel)
+			})
+		}
+	}
+	resetBackendDegraded()
 }

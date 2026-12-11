@@ -989,7 +989,8 @@ func (self *PlatformTransport) waitDialPacing(
 // one mode or one route fails on this path, as h1 and direct H3 do at every
 // retry on a network that passes only dns. Counted, those retries held the
 // gate for as long as the dns carrier carried the client, and with it every
-// contract request and the window's growth.
+// contract request and the window's growth. Nor is a 429: the platform
+// answered it, so the backend is reachable (transport_retry_after.go).
 func (self *PlatformTransport) noteDialFailure(err error) {
 	if self.pinned() {
 		self.pinnedBackoff.fail()
@@ -1005,7 +1006,7 @@ func (self *PlatformTransport) noteDialFailure(err error) {
 		return
 	}
 	self.failBackoff.fail()
-	if !self.clientStrategy.platformConnected() {
+	if !self.clientStrategy.platformConnected() && !platformRateLimited(err) {
 		noteBackendFailure()
 	}
 }

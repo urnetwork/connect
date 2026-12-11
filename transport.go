@@ -3184,6 +3184,10 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if keyExchangeRefused(err) {
 				self.noteKeyExchangeRefusal(TransportModeH1)
 			}
+			// a 429 is the platform's answer, so no network failure: h1 is not
+			// failed, and the carriers wait on its next dial rather than start
+			// at once (transport_retry_after.go)
+			rateLimited := platformRateLimited(err)
 			// a canceled dial is local teardown -- this transport or its owner
 			// shutting down mid-connect -- not a backend signal. Without this
 			// carve-out, closing a multi-client window cancels many transports
@@ -3195,7 +3199,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// neither does one the owner's or the family's hold canceled.
 			if ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial {
 				self.noteDialFailure(err)
-				self.setH1DialFailed(true)
+				if !rateLimited {
+					self.setH1DialFailed(true)
+				}
 			}
 			// err here is the strategy's exhaustion, whose own message names
 			// no cause; a pinned transport also classified each dialer
@@ -3212,10 +3218,14 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			}
 			// a dial the platform refused waits out the platform, not the
 			// network (transport_refusal_hold.go)
-			if platformDialRefused(err) || refusal != 0 {
+			if rateLimited || platformDialRefused(err) || refusal != 0 {
 				runner.set(platformRunnerRefused)
 			}
-			switch self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration) {
+			retryDelay := self.dialRetryDelay(reconnect, err)
+			if rateLimited {
+				self.noteH1DialDue(h1DialGeneration, time.Now().Add(retryDelay))
+			}
+			switch self.waitDial(ctx, afterDelay(retryDelay), kickGeneration) {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:

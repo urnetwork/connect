@@ -111,7 +111,8 @@ type HTTPUpgradeError struct {
 // has one is terminal, as an authorization refusal is: the server answered
 // and asked the client to wait, so neither a fresh negotiation nor another
 // route of the same logical dial is tried before the wait is out. A 429
-// without one is as before.
+// without one ends its logical dial too (httpUpgradeTerminalCauses), but
+// leaves its attempt a fresh negotiation.
 func newHTTPUpgradeRejection(statusCode int, header http.Header, terminal bool) *HTTPUpgradeError {
 	rejection := &HTTPUpgradeError{StatusCode: statusCode, Reason: "rejected", Terminal: terminal}
 	if statusCode == http.StatusTooManyRequests {

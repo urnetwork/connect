@@ -29,8 +29,10 @@ package connect
 //     H1DialMaxTimeout from its start (http_upgrade_deadline.go), which only
 //     a round trip of seconds misses: such a dial fails there;
 //   - while h1 is between dials: for the tcp budget from when it is due to
-//     dial, the transport's start, a network change, the end of a hold, or
-//     the end of a lost connection's longest re-dial spread (ReconnectJitter);
+//     dial, the transport's start, a network change, the end of a hold, the
+//     end of a lost connection's longest re-dial spread (ReconnectJitter), or
+//     the end of the wait after the platform refused its dial with a 429,
+//     which is no failure (transport_retry_after.go);
 //   - not at all once h1 has failed on this network, or after it lost a
 //     connection whose path went silent, which an h1 that a filter froze
 //     connects again as readily.
@@ -189,6 +191,20 @@ func (self *PlatformTransport) noteH1DialEnd(generation uint64, connected bool) 
 		progress.dialing = false
 		progress.connected = connected
 		progress.dueTime = now
+		return progress
+	})
+}
+
+// Notes when h1, whose dial of the generation ended refused, is due to dial
+// again: the end of its wait. The platform answered the dial, so the carriers
+// wait on the next one. A network change since, which h1 dials at once after,
+// or a later dial keeps its own.
+func (self *PlatformTransport) noteH1DialDue(generation uint64, dueTime time.Time) {
+	self.updateH1DialProgress(func(progress h1DialProgress) h1DialProgress {
+		if progress.generation != generation || progress.dialing {
+			return progress
+		}
+		progress.dueTime = dueTime
 		return progress
 	})
 }
