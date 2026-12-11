@@ -8111,6 +8111,9 @@ type sourceAckEvidence struct {
 	// when a parked producer last found the provider without a transport,
 	// since the provider's own silence is no evidence about the client
 	carrierAbsentNanos atomic.Int64
+	// runs in the admitting producer once outstanding includes its item;
+	// nil in production, and fixed when the evidence is created
+	afterAdmittedCountForTest func()
 }
 
 // `sendAckTarget` for the source's socket-owned returns: one fewer
@@ -8131,10 +8134,23 @@ func (self *sourceAckEvidence) sendAckResult(value ByteCount, err error) {
 	}
 }
 
-// One more socket-owned return admitted to Transfer.
+// One more socket-owned return admitted to Transfer. A rise from zero stores
+// its stamp before the count that makes silence read it. Published the other
+// way round, a parked sibling's check between the two measured from the
+// previous rise, or from zero, the process start, and released a live source
+// on its first admission.
 func (self *sourceAckEvidence) admitted(nowNanos int64) {
-	if self.outstanding.Add(1) == 1 {
-		self.outstandingSinceNanos.Store(nowNanos)
+	for {
+		count := self.outstanding.Load()
+		if count <= 0 {
+			self.outstandingSinceNanos.Store(nowNanos)
+		}
+		if self.outstanding.CompareAndSwap(count, count+1) {
+			break
+		}
+	}
+	if self.afterAdmittedCountForTest != nil {
+		self.afterAdmittedCountForTest()
 	}
 	self.parkedSinceNanos.Store(0)
 }
@@ -8302,6 +8318,11 @@ type RemoteUserNatProvider struct {
 	afterReceiveSourceRetirementForTest func(Id)
 	afterSendSourceRetirementForTest    func(Id)
 	afterSourceRetirementForTest        func(Id)
+
+	// Runs in an admitted socket-owned return's producer once the source's
+	// outstanding count includes it. Nil in production; a source's evidence
+	// copies it when created, so set it before the source's first return.
+	afterReturnAdmissionCountForTest func()
 
 	afterUnreachableSourceReleaseForTest func(Id)
 	backendDegradedForTest               func() bool
@@ -8854,7 +8875,9 @@ func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourc
 			break
 		}
 	}
-	evidence := &sourceAckEvidence{}
+	evidence := &sourceAckEvidence{
+		afterAdmittedCountForTest: self.afterReturnAdmissionCountForTest,
+	}
 	self.sourceAckEvidences[sourceId] = evidence
 	return evidence
 }
