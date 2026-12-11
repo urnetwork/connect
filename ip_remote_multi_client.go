@@ -21812,7 +21812,9 @@ const (
 //     recovering TCP loss; one resend is not proof that the provider is gone.
 //     The interval counts from no earlier than the last arrival of anything
 //     from the provider: a provider that is heard from is there, and on a slow
-//     downlink its acknowledgements queue behind its own traffic.
+//     downlink its acknowledgements queue behind its own traffic. Nor from
+//     before the end of the carrier's last silence while registered, which the
+//     window re-dialed (blackholeGates.sendFreshSince).
 //   - The provider acknowledges our sends but no destination data comes back.
 //     It is demonstrably alive, and may simply be carrying a flow waiting on a
 //     slow origin. Removing an exit destroys every flow pinned to it, not just
@@ -21861,6 +21863,12 @@ type blackholeGates struct {
 	// failure mode, one held verdict maturing after another during one
 	// continuous silence. Zero means never gated and changes nothing.
 	receiveFreshSince time.Time
+	// sendFreshSince is when this channel's carrier last ended a silence
+	// while registered (ip_remote_multi_client_carrier_silence.go): nothing
+	// sent during it could be answered, and the window re-dialed it, so the
+	// no-send-ack age counts from no earlier. An empty route set does not
+	// move it. Zero changes nothing.
+	sendFreshSince time.Time
 	// minReceiveAckDestinations is the corroboration bar for the
 	// no-receive-ack verdict: the window must contain sends toward at least
 	// this many corroborating destinations (windowStats.receiveAckDestinationCount)
@@ -22106,6 +22114,9 @@ func blackholeReasonFromStats(
 		// clock runs from its last arrival (transfer_peer_progress.go)
 		if pendingSince.Before(windowStats.receiveProgressTime) {
 			pendingSince = windowStats.receiveProgressTime
+		}
+		if pendingSince.Before(gates.sendFreshSince) {
+			pendingSince = gates.sendFreshSince
 		}
 		if 0 < blackholeTimeout && blackholeTimeout <= now.Sub(pendingSince) {
 			return verdict(blackholeNoSendAck, false)
@@ -22479,8 +22490,11 @@ func (self *multiClientChannel) detectBlackhole() {
 	var transportDownSince time.Time
 	var transportFreshSince time.Time
 	// the start of the carrier silence this loop last re-dialed, so each
-	// silence is re-dialed once
+	// silence is re-dialed once; whether the last pass found the carrier
+	// silent; and when a silence last ended (blackholeGates.sendFreshSince)
 	var carrierRedialedSilence time.Time
+	var carrierWasSilent bool
+	var carrierFreshSince time.Time
 
 	// a held verdict is counted once per hold episode, not once per
 	// evaluation pass: the counters answer "how many verdicts did the gates
@@ -22530,10 +22544,14 @@ func (self *multiClientChannel) detectBlackhole() {
 			transportDown := !self.hasActiveTransport()
 			// a carrier black-holed while registered holds the verdicts as an
 			// empty route set does, and is re-dialed before any is judged
-			if carrierSilent, carrierSilentSince := self.carrierSilent(now); carrierSilent {
+			carrierSilent, carrierSilentSince := self.carrierSilent(now)
+			if carrierSilent {
 				transportDown = true
 				carrierRedialedSilence = self.redialSilentCarrier(now, carrierSilentSince, carrierRedialedSilence)
+			} else if carrierWasSilent {
+				carrierFreshSince = now
 			}
+			carrierWasSilent = carrierSilent
 			unreliableSendTransport := self.hasActiveUnreliableSendTransport()
 			var enteredTransportDown bool
 			var restoredTransport bool
@@ -22614,6 +22632,7 @@ func (self *multiClientChannel) detectBlackhole() {
 					unreliableSendTransport: unreliableSendTransport,
 					uplinkStale:             uplinkStale,
 					receiveFreshSince:       receiveFreshSince,
+					sendFreshSince:          carrierFreshSince,
 					// the G-6 load scaling: the busier the exit, the broader
 					// the silence must be before the soft verdict is
 					// admissible
