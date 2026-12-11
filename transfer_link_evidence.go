@@ -25,8 +25,9 @@ package connect
 // idle tunnel (transfer_route_carrier_receive.go). With that evidence an exit
 // timer (exitTimerDeadline):
 //
-//   - never ends an exit while the link is silent; it is judged again a short
-//     bound later;
+//   - never ends an exit while the link is silent, its own carrier down or
+//     black-holed while registered (it read before and now reads nothing, not
+//     even the platform's heartbeats); it is judged again a short bound later;
 //   - counts from no earlier than the end of the last silence, so time the
 //     link spent silent, between networks or re-dialing, is not counted
 //     against the exit;
@@ -105,16 +106,25 @@ func (self *Client) exitTimerDeadline(
 	} else if evidence.freshSince.Before(carrierUpSince) {
 		evidence.freshSince = carrierUpSince
 	}
+	// a carrier that read before and now reads nothing, not even the
+	// platform's heartbeats, is black-holed while registered
+	if silent, _ := self.routeManager.carrierSilent(now); silent {
+		evidence.silent = true
+	}
 	if evidence.silent {
 		return now.Add(shortTimeout)
 	}
 	// the carrier's own reads, the platform's heartbeats included: the link
-	// delivers even with one exit or an idle tunnel
+	// delivers even with one exit or an idle tunnel, and a run of reads that
+	// ended a silence is a fresh epoch
 	if receiving, receivingSince := self.routeManager.carrierReceiving(now); receiving {
 		if !evidence.warm || receivingSince.Before(evidence.warmSince) {
 			evidence.warmSince = receivingSince
 		}
 		evidence.warm = true
+		if evidence.freshSince.Before(receivingSince) {
+			evidence.freshSince = receivingSince
+		}
 	}
 	if anchor.Before(evidence.freshSince) {
 		anchor = evidence.freshSince
