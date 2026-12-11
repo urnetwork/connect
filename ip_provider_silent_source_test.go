@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -79,6 +80,20 @@ func swapProviderReturnPack(t *testing.T, sequence *SendSequence) *SendPack {
 		t.Fatal("timed out waiting for an admitted return pack")
 		return nil
 	}
+}
+
+// runs a row in a synctest bubble whose clock reads an hour after the process
+// started. The evidence clock counts from the process start and reads zero as
+// unset, and a bubble's clock starts in 2000, before the process did; an hour
+// in, the evidence reads as on a provider that has been up an hour
+func runInSilentSourceBubble(t *testing.T, row func(t *testing.T)) {
+	t.Helper()
+	// the shared pools start their workers outside the bubble
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(monotonicEpoch.Add(time.Hour)))
+		row(t)
+	})
 }
 
 // A1. A client that acknowledges what the provider does deliver is alive,
@@ -198,6 +213,53 @@ func TestSlowLiveClientWithManyFlowsIsNotRetired(t *testing.T) {
 	if 0 < abandonedCount.Load() {
 		t.Fatalf("%d returns were abandoned", abandonedCount.Load())
 	}
+}
+
+// A2b. An admission publishes two facts, that the source has a return
+// outstanding and when that count rose from zero, and a sibling producer's
+// check can land between them. Main published the count first, so a check in
+// that gap measured from zero, the start of the process, and released the
+// source on its first admission: a live client lost the flows it had just
+// opened. The first admission parks once its count is visible, and the sibling
+// makes its first check then.
+func TestCheckBetweenAdmissionCountAndStampIsNotSilence(t *testing.T) {
+	runInSilentSourceBubble(t, func(t *testing.T) {
+		abandonTimeout := 400 * time.Millisecond
+		provider, localUserNat, client := newUnreachableSourceTestProvider(t, abandonTimeout)
+		peerId := NewId()
+		sequence := installAdmittingProviderReturnSequence(t, provider, client, peerId)
+		nat := observeUnreachableSourceNat(t, localUserNat, peerId)
+		counted := make(chan struct{})
+		resume := make(chan struct{})
+		var countedOnce sync.Once
+		provider.afterReturnAdmissionCountForTest = func() {
+			countedOnce.Do(func() {
+				close(counted)
+				<-resume
+			})
+		}
+
+		first := startUnreachableProviderReturn(t, provider, peerId)
+		waitProviderSourceLifecycleBarrier(t, counted, "the first admission's count")
+		sibling := startUnreachableProviderReturn(t, provider, peerId)
+		// the sibling checks the source while the first admission holds the
+		// gap; it then parks behind the full slot, or returns if it released
+		// the source
+		synctest.Wait()
+		siblingReturned := closedProviderTestChannel(sibling)
+		close(resume)
+		waitProviderSourceLifecycleBarrier(t, first, "the first admission")
+		if siblingReturned {
+			t.Fatal("a check between the first admission's count and its stamp released the source")
+		}
+
+		// the source stays live: the next slot admits the sibling
+		ackProviderReturnPack(t, sequence)
+		waitProviderSourceLifecycleBarrier(t, sibling, "the sibling admitted into the freed slot")
+		if closedProviderTestChannel(nat.retired) {
+			t.Fatal("the NAT retired the flows of a source on its first admission")
+		}
+	})
 }
 
 // A3, and H7. A client that was downloading and then died: its last
