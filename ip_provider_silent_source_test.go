@@ -154,65 +154,79 @@ func TestLiveClientStalledPastAbandonTimeoutIsNotRetired(t *testing.T) {
 // source parked on a queue that frees one slot at a time. Admission is a
 // lottery with no queue order, so an individual flow's wait is unbounded by
 // anything the client does; only the client's silence may decide.
+//
+// The row runs in a synctest bubble. The provider measures silence on the
+// clock it reads, and the acknowledgements leave half a T of slack, so on the
+// real clock a test goroutine starved for half a T read as a client silent for
+// a whole one and was rightly released. In the bubble time moves only while
+// every goroutine waits, so each acknowledgement lands on its half T however
+// the process is scheduled.
 func TestSlowLiveClientWithManyFlowsIsNotRetired(t *testing.T) {
-	abandonTimeout := 400 * time.Millisecond
-	provider, localUserNat, client := newUnreachableSourceTestProvider(t, abandonTimeout)
-	peerId := NewId()
-	sequence := installAdmittingProviderReturnSequence(t, provider, client, peerId)
-	nat := observeUnreachableSourceNat(t, localUserNat, peerId)
-	released := make(chan struct{})
-	var releasedOnce sync.Once
-	provider.afterUnreachableSourceReleaseForTest = func(Id) {
-		releasedOnce.Do(func() { close(released) })
-	}
-	var sentCount atomic.Int32
-	var abandonedCount atomic.Int32
-	provider.afterReturnSendAttemptForTest = func(result providerReturnSendResult) {
-		if result.sent {
-			sentCount.Add(1)
+	runInSilentSourceBubble(t, func(t *testing.T) {
+		abandonTimeout := 400 * time.Millisecond
+		provider, localUserNat, client := newUnreachableSourceTestProvider(t, abandonTimeout)
+		peerId := NewId()
+		sequence := installAdmittingProviderReturnSequence(t, provider, client, peerId)
+		nat := observeUnreachableSourceNat(t, localUserNat, peerId)
+		released := make(chan struct{})
+		var releasedOnce sync.Once
+		provider.afterUnreachableSourceReleaseForTest = func(Id) {
+			releasedOnce.Do(func() { close(released) })
 		}
-	}
-
-	const flowCount = 8
-	returned := make([]<-chan struct{}, flowCount)
-	for i := range returned {
-		returned[i] = startUnreachableProviderReturn(t, provider, peerId)
-	}
-
-	// one delivery acknowledged per half T; the last flow waits more than 3 T
-	// for its slot, and no flow may be released for waiting
-	started := time.Now()
-	deliver := time.NewTicker(abandonTimeout / 2)
-	defer deliver.Stop()
-	for delivered := 0; delivered < flowCount; delivered++ {
-		select {
-		case <-deliver.C:
-			ackProviderReturnPack(t, sequence)
-		case <-released:
-			t.Fatalf("the source was released after %s of one delivery per half timeout", time.Since(started))
+		var sentCount atomic.Int32
+		var abandonedCount atomic.Int32
+		provider.afterReturnSendAttemptForTest = func(result providerReturnSendResult) {
+			if result.sent {
+				sentCount.Add(1)
+			}
 		}
-	}
-	for i, flow := range returned {
-		waitProviderSourceLifecycleBarrier(t, flow, "a parked flow of a slow live client")
-		_ = i
-	}
-	elapsed := time.Since(started)
 
-	if closedProviderTestChannel(released) {
-		t.Fatal("the source was released although every delivery was acknowledged")
-	}
-	if closedProviderTestChannel(nat.retired) {
-		t.Fatal("the NAT retired the flows of a slow live client")
-	}
-	if elapsed < 3*abandonTimeout {
-		t.Fatalf("the eight flows drained in %s, less than the 3 timeouts the row needs an individual wait to exceed", elapsed)
-	}
-	if int(sentCount.Load()) < flowCount {
-		t.Fatalf("%d of %d returns were delivered", sentCount.Load(), flowCount)
-	}
-	if 0 < abandonedCount.Load() {
-		t.Fatalf("%d returns were abandoned", abandonedCount.Load())
-	}
+		const flowCount = 8
+		returned := make([]<-chan struct{}, flowCount)
+		for i := range returned {
+			returned[i] = startUnreachableProviderReturn(t, provider, peerId)
+		}
+
+		// one delivery acknowledged per half T; the last flow waits more than 3 T
+		// for its slot, and no flow may be released for waiting
+		started := time.Now()
+		deliver := time.NewTicker(abandonTimeout / 2)
+		defer deliver.Stop()
+		for delivered := 0; delivered < flowCount; delivered++ {
+			select {
+			case <-deliver.C:
+				// a release parks on the flow join until cleanup, so its first
+				// sign is the NAT retiring the flows, and no pack follows it
+				if closedProviderTestChannel(nat.retired) {
+					t.Fatalf("the NAT retired the flows of a slow live client after %s of one delivery per half timeout", time.Since(started))
+				}
+				ackProviderReturnPack(t, sequence)
+			case <-released:
+				t.Fatalf("the source was released after %s of one delivery per half timeout", time.Since(started))
+			}
+		}
+		for i, flow := range returned {
+			waitProviderSourceLifecycleBarrier(t, flow, "a parked flow of a slow live client")
+			_ = i
+		}
+		elapsed := time.Since(started)
+
+		if closedProviderTestChannel(released) {
+			t.Fatal("the source was released although every delivery was acknowledged")
+		}
+		if closedProviderTestChannel(nat.retired) {
+			t.Fatal("the NAT retired the flows of a slow live client")
+		}
+		if elapsed < 3*abandonTimeout {
+			t.Fatalf("the eight flows drained in %s, less than the 3 timeouts the row needs an individual wait to exceed", elapsed)
+		}
+		if int(sentCount.Load()) < flowCount {
+			t.Fatalf("%d of %d returns were delivered", sentCount.Load(), flowCount)
+		}
+		if 0 < abandonedCount.Load() {
+			t.Fatalf("%d returns were abandoned", abandonedCount.Load())
+		}
+	})
 }
 
 // A2b. An admission publishes two facts, that the source has a return
