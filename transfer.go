@@ -1687,6 +1687,16 @@ type ClientSettings struct {
 	EnableAckRouteWriteDiagnostics bool
 	// Set by a multi-client window before construction, never by packet callbacks.
 	ackRouteWriteFailureOwner *ackRouteWriteFailureCounters
+	// The owner's evidence about the device's own link, which the exit timers
+	// of a window client read (transfer_link_evidence.go). Set by a
+	// multi-client window before construction; nil keeps wall-time timers.
+	linkEvidence linkEvidenceFunction
+	// A gap between a carrier's reads longer than this ends its run of reads,
+	// so the carrier no longer counts as delivering
+	// (transfer_route_carrier_receive.go). Set by a multi-client window before
+	// construction (MultiClientSettings.CarrierReceiveRunBreak); non-positive
+	// leaves the carrier's reads out of the exit timers.
+	carrierReceiveRunBreak time.Duration
 
 	SendBufferSize    int
 	ForwardBufferSize int
@@ -2241,6 +2251,10 @@ type Client struct {
 	// (transfer_window_latency.go).
 	pathLatencyLock sync.Mutex
 	pathLatencies   map[Id]*pathLatencyState
+	// When a frame from each peer last arrived, in unix nanos (an
+	// *atomic.Int64 by peer Id), for a client that follows peer progress
+	// (transfer_peer_progress.go). Written by the receive pump.
+	peerArrivals sync.Map
 
 	clientId  Id
 	clientTag string
@@ -2544,6 +2558,7 @@ func NewClientWithTag(
 	// route/contract/stream/peer and ICE work survive Client.Close, overlap a
 	// subsequent connect, and produce the macOS reconnect CPU/pause pattern.
 	routeManager := NewRouteManagerWithLogger(client.ctx, clientTag, log)
+	routeManager.carrierReceiveRunBreak = settings.carrierReceiveRunBreak
 	contractManager := NewContractManager(client.ctx, client, settings.ContractManagerSettings)
 	webRtcManager := NewWebRtcManager(client.ctx, NewClientSignalSender(client), settings.WebRtcSettings)
 	streamManager := NewStreamManager(client.ctx, client, webRtcManager, settings.StreamManagerSettings)
@@ -5146,6 +5161,10 @@ func (self *Client) run() {
 				continue
 			}
 
+			// the peer is there and its path delivers, an acknowledgement or a
+			// resend included (transfer_peer_progress.go)
+			self.notePeerArrival(source.SourceId)
+
 			if ack != nil {
 				c := func() bool {
 					defer MessagePoolReturn(transferFrameBytes)
@@ -5826,6 +5845,15 @@ type SendBufferSettings struct {
 
 	// on ack timeout, no longer attempt to retransmit and notify of ack failure
 	AckTimeout time.Duration
+	// A shorter send-ack lifetime that ends a window client's sequence only
+	// while its owner's evidence shows the device's link delivers
+	// (transfer_link_evidence.go): an exit silent while the tunnel receives
+	// from others has stopped, and leaves at this bound, counted from no
+	// earlier than the start of that run of traffic. Without that evidence the
+	// sequence keeps AckTimeout. It does not shorten an item an unreliable
+	// carrier extended (UnreliableAckTimeout). Zero, the default, or a value at
+	// or past AckTimeout leaves only AckTimeout.
+	WarmAckTimeout time.Duration
 	// UnreliableAckTimeout extends (never shortens) an item's delivery lifetime
 	// after it has used a carrier without payload retransmission. Zero preserves
 	// AckTimeout. The extension is sticky per item across route changes.
@@ -7853,6 +7881,11 @@ func newSendSequenceWithLogicalLane(
 		protocolAdmission: newSendPackAdmission(max(1, sequenceBufferSize)),
 		ackWindow:         newSequenceAckWindow(),
 		resendQueue:       newResendQueue(resendQueueBudget, resendQueueMinByteCount),
+		// each entry's earliest end, the short bound included
+		ackLifetimes: sendAckLifetimes{
+			timeout:     sendBufferSettings.AckTimeout,
+			warmTimeout: sendBufferSettings.WarmAckTimeout,
+		},
 		// Immutable before publication; legacy control leases reuse this wake.
 		retainedAdmissionWake:  make(chan struct{}, 1),
 		sendItems:              []*sendItem{},
@@ -10610,10 +10643,9 @@ sendSequenceLoop:
 				)
 				self.ackLifetimes.update(item)
 				retainPastAckTimeout := item.acks.retainPastAckTimeout()
-				itemAckTimeout := item.sendTime.Add(item.ackTimeout).Sub(sendTime)
-				if progressTimeout := self.ackProgressDeadline(item).Sub(sendTime); itemAckTimeout < progressTimeout {
-					itemAckTimeout = progressTimeout
-				}
+				// the lifetime the index judges, head progress and the
+				// window's link evidence included (ackLifetimeDeadline)
+				itemAckTimeout := self.ackLifetimeDeadline(item, sendTime).Sub(sendTime)
 				if self.sendBuffer != nil && self.sendBuffer.forceAckTimeoutForTest != nil &&
 					self.sendBuffer.forceAckTimeoutForTest(self.id()) {
 					itemAckTimeout = 0
@@ -10626,7 +10658,7 @@ sendSequenceLoop:
 						// index removal alone cannot retire callbacks/credit/pools.
 						continue sendSequenceLoop
 					}
-					if self.ackLifetimeDisposition(item, item.sendTime.Add(item.ackTimeout)) == errSendAckLifetime {
+					if self.ackLifetimeDisposition(item, sendTime.Add(itemAckTimeout)) == errSendAckLifetime {
 						self.expireSendItem(item, sendTime)
 						continue sendSequenceLoop
 					}
@@ -15940,7 +15972,14 @@ type ReceiveBufferSettings struct {
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
 	GapTimeout       time.Duration
-	IdleTimeout      time.Duration
+	// A shorter gap timeout that ends a window client's sequence only while
+	// its owner's evidence shows the device's link delivers
+	// (transfer_link_evidence.go): a hole an exit has not repaired while the
+	// tunnel receives from others is the exit's. Without that evidence the
+	// sequence keeps GapTimeout. Zero, the default, or a value at or past
+	// GapTimeout leaves only GapTimeout.
+	WarmGapTimeout time.Duration
+	IdleTimeout    time.Duration
 	// Physical escrow reserved before acknowledging a retained original. One
 	// exact same-identity promoted head may borrow it; nonpositive withholds
 	// those commitments. The default covers a 16-KiB proof root plus the inline
@@ -18407,7 +18446,7 @@ func (self *ReceiveSequence) Run() {
 					if gapHandoff.active && gapHandoff.next != self.nextSequenceNumber {
 						gapHandoff.active = false
 					}
-					itemGapDeadline := item.receiveTime.Add(self.receiveBufferSettings.GapTimeout)
+					itemGapDeadline := self.gapTimeoutDeadline(item.receiveTime, time.Now())
 					itemGapTimeout := time.Until(itemGapDeadline)
 					if itemGapTimeout <= 0 || gapHandoff.active {
 						if !gapHandoff.active {

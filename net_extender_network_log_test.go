@@ -195,8 +195,8 @@ func TestExtenderNetworkClientNamesNoCandidateAddress(t *testing.T) {
 
 // The lines themselves, including those a run does not reach: at default level in
 // the walkers of the candidates, no argument is an address, and an error goes out
-// only through extenderErrorText. What sits behind a verbosity a caller opted into
-// is not read here.
+// only through extenderErrorText, whose text logTextWithoutDomain may mask
+// further. What sits behind a verbosity a caller opted into is not read here.
 func TestExtenderNetworkClientDefaultLogLinesNameNoAddress(t *testing.T) {
 	for _, fileName := range []string{"net_extender_network.go", "net_extender_dns_progress.go", "net_extender_peer_pinger.go"} {
 		t.Run(fileName, func(t *testing.T) {
@@ -219,7 +219,24 @@ func TestExtenderNetworkClientDefaultLogLinesNameNoAddress(t *testing.T) {
 					return true
 				}
 				logCallCount += 1
+				// logTextWithoutDomain(extenderErrorText(err), name) masks that
+				// text further, and the name it masks is read like any other
+				// argument
+				var args []ast.Expr
 				for _, arg := range call.Args {
+					if inner, ok := arg.(*ast.CallExpr); ok && 0 < len(inner.Args) {
+						function, isIdent := inner.Fun.(*ast.Ident)
+						first, isCall := inner.Args[0].(*ast.CallExpr)
+						if isIdent && function.Name == "logTextWithoutDomain" && isCall {
+							if firstFunction, ok := first.Fun.(*ast.Ident); ok && firstFunction.Name == "extenderErrorText" {
+								args = append(args, inner.Args[1:]...)
+								continue
+							}
+						}
+					}
+					args = append(args, arg)
+				}
+				for _, arg := range args {
 					if inner, ok := arg.(*ast.CallExpr); ok {
 						if function, ok := inner.Fun.(*ast.Ident); ok && function.Name == "extenderErrorText" {
 							continue

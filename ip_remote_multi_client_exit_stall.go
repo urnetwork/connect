@@ -42,7 +42,9 @@ package connect
 // not ours. A cold window -- a window still forming, or a phone between
 // networks -- places, keeps and restores every exit as before. The send-ack
 // lifetime itself already renews on every advance of the cumulative head
-// (SendSequence.ackProgressDeadline), so it too ends only a stopped exit.
+// (SendSequence.ackLifetimeDeadline), so it too ends only a stopped exit, and
+// it does not count a silence of the device's own link
+// (transfer_link_evidence.go).
 
 import (
 	"errors"

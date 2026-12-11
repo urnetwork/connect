@@ -2155,7 +2155,10 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		}
 	}
 
-	runWithContext := func(evalCtx context.Context, dialer *clientDialer) {
+	// a platform transport's h1 dial paces its attempts: one, and a spare
+	// beside it once it stalls, in place of the block (net_http_dial_spare.go)
+	spare := newH1DialSpare(h1DialTimingFromContext(ctx))
+	runWithContext := func(evalCtx context.Context, dialer *clientDialer, ticket uint64) {
 		success := false
 		defer func() {
 			if !success {
@@ -2165,7 +2168,18 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 				}
 			}
 		}()
-		result := evalDialer(evalCtx, dialer)
+		attemptCtx, attemptEnd, ok := spare.acquire(evalCtx, ticket)
+		if !ok {
+			return
+		}
+		var result *evalResult
+		func() {
+			// the attempt gives up its place even when the dialer panics
+			defer func() {
+				attemptEnd(result != nil && (result.Selected().err == nil || result.terminal))
+			}()
+			result = evalDialer(attemptCtx, dialer)
+		}()
 		if result == nil {
 			return
 		}
@@ -2178,7 +2192,11 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			result.discardAfterContextCancellation()
 		}
 	}
-	run := func(dialer *clientDialer) { runWithContext(handleCtx, dialer) }
+	// the dialer's run, its place in the pacing taken at its launch
+	run := func(dialer *clientDialer) func() {
+		ticket := spare.ticket()
+		return func() { runWithContext(handleCtx, dialer, ticket) }
+	}
 	retirementRefreshed := false
 
 	// keep trying as long as there is time left
@@ -2270,7 +2288,8 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 						}
 					},
 				})
-				startWorker(func() { runWithContext(preferredCtx, preferred) })
+				preferredTicket := spare.ticket()
+				startWorker(func() { runWithContext(preferredCtx, preferred, preferredTicket) })
 				p++
 				timer := time.NewTimer(headStartDelay)
 				headStart := timer.C
@@ -2362,9 +2381,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			n := min(len(parallelDialers), self.settings.ParallelBlockSize-p)
 			p += n
 			for _, dialer := range parallelDialers[0:n] {
-				startWorker(func() {
-					run(dialer)
-				})
+				startWorker(run(dialer))
 			}
 			for _, dialer := range parallelDialers[n:] {
 				result, won, ended := receive()
@@ -2384,9 +2401,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					}
 					result.releaseAfterUse(handleCtx)
 				}
-				startWorker(func() {
-					run(dialer)
-				})
+				startWorker(run(dialer))
 			}
 		}
 
@@ -2394,9 +2409,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			n := min(len(expandedDialers), self.settings.ParallelBlockSize-p)
 			p += n
 			for _, dialer := range expandedDialers[0:n] {
-				startWorker(func() {
-					run(dialer)
-				})
+				startWorker(run(dialer))
 			}
 			for _, dialer := range expandedDialers[n:] {
 				result, won, ended := receive()
@@ -2416,9 +2429,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					}
 					result.releaseAfterUse(handleCtx)
 				}
-				startWorker(func() {
-					run(dialer)
-				})
+				startWorker(run(dialer))
 			}
 		}
 
@@ -2742,9 +2753,9 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
-				self.log.Infof("[net]http parallel %s %s = %s\n", request.Method, request.URL, err)
+				self.log.Infof("[net]http parallel %s %s = %s\n", request.Method, logRequestUrl(request.URL), logRequestErr(err))
 			} else {
-				self.log.Infof("[net]http parallel %s %s = %s\n", request.Method, request.URL, response.Status)
+				self.log.Infof("[net]http parallel %s %s = %s\n", request.Method, logRequestUrl(request.URL), response.Status)
 			}
 		}
 
@@ -2949,9 +2960,9 @@ func (self *ClientStrategy) httpSerial(
 		authProgress.responseHeaders(response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
-				self.log.Infof("[net]http serial %s %s = %s\n", request.Method, request.URL, err)
+				self.log.Infof("[net]http serial %s %s = %s\n", request.Method, logRequestUrl(request.URL), logRequestErr(err))
 			} else {
-				self.log.Infof("[net]http serial %s %s = %s\n", request.Method, request.URL, response.Status)
+				self.log.Infof("[net]http serial %s %s = %s\n", request.Method, logRequestUrl(request.URL), response.Status)
 			}
 		}
 
@@ -2989,9 +3000,9 @@ func (self *ClientStrategy) httpSerial(
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
-				self.log.Infof("[net]http serial hello %s %s = %s\n", helloRequest.Method, helloRequest.URL, err)
+				self.log.Infof("[net]http serial hello %s %s = %s\n", helloRequest.Method, logRequestUrl(helloRequest.URL), logRequestErr(err))
 			} else {
-				self.log.Infof("[net]http serial hello %s %s = %s\n", helloRequest.Method, helloRequest.URL, response.Status)
+				self.log.Infof("[net]http serial hello %s %s = %s\n", helloRequest.Method, logRequestUrl(helloRequest.URL), response.Status)
 			}
 		}
 
@@ -3087,9 +3098,9 @@ func (self *ClientStrategy) WsDialContextWithDialer(ctx context.Context, url str
 		refused := response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden)
 		if self.log.V(2).Enabled() {
 			if err != nil {
-				self.log.Infof("[net]ws dial %s = %s\n", url, err)
+				self.log.Infof("[net]ws dial %s = %s\n", logRequestUrlText(url), logRequestErr(err))
 			} else {
-				self.log.Infof("[net]ws dial %s = %s\n", url, response.Status)
+				self.log.Infof("[net]ws dial %s = %s\n", logRequestUrlText(url), response.Status)
 			}
 		}
 

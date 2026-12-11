@@ -353,17 +353,35 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// bounded phases; slow platform setup cannot spend the ping interval.
 		WindowClientSetupTimeout: 30 * time.Second,
 		PingTimeout:              30 * time.Second,
-		CPingTimeout:             30 * time.Second,
+		// the idle ping's ack wait, past the 30 s send-ack lifetime
+		// (AckTimeout) by a ping rest. An unanswered ping convicts nothing by
+		// itself; its lifetime does, when it ends the ping's sequence. At 30 s
+		// the wait and the lifetime ran out together and the wait won, since
+		// the lifetime starts at the ping's write, after the wait began: an
+		// idle exit whose provider was gone was never convicted unless
+		// something showed the device's link delivers. A ping still
+		// unanswered here was held by the device's own silence
+		// (transfer_link_evidence.go), and only the ping loop ends.
+		CPingTimeout: 40 * time.Second,
 		// a minute between asks for Fixed IP's fixed exit while on its backup
 		StickyPrimaryRecheckInterval: 60 * time.Second,
 		// the providers of a backup place tried before discovery
 		StickyBackupPlaceTryCount: 3,
 		// the rest between continuous pings. decoupled from `CPingTimeout` (the
 		// ack wait) so a dead idle client is detected within
-		// ~CPingRestTimeout+CPingTimeout instead of ~2x CPingTimeout
+		// ~CPingRestTimeout plus its ping's send-ack lifetime, inside
+		// CPingTimeout, instead of ~2x CPingTimeout
 		CPingRestTimeout: 10 * time.Second,
 		// a lower ack timeout helps cycle through bad providers faster
 		AckTimeout: 30 * time.Second,
+		// no shorter bound while the link delivers; the apps set one (sdk
+		// app_window_exit_timers.go)
+		WarmAckTimeout: 0,
+		// two of the platform's heartbeats, which follow the transport's 5 s
+		// pings (PlatformTransportSettings.PingTimeout)
+		CarrierReceiveRunBreak: 10 * time.Second,
+		// three heartbeats, half the platform transport's ReadTimeout
+		CarrierSilenceTimeout: 15 * time.Second,
 		// the platform transport's default ReadTimeout
 		// (DefaultPlatformTransportSettings), which the API generator uses per
 		// client instead
@@ -475,6 +493,12 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// drawn again every round, short enough that a provider that was only
 		// briefly failing is back within minutes
 		EvaluationFailureCooloff: 5 * time.Minute,
+		// half the 30 s ping budget: at a 1.5 s round trip, 15 s is ten round
+		// trips, room for the contract, the post-quantum seal (two round trips
+		// and the key history fetch), the ping, and one lost round trip's 3 s
+		// resend. A carrier that came up for less of the budget than this
+		// gave the provider too little to answer.
+		EvaluationMinCarrierShare: 0.5,
 		// the egress-dial lines' cadence (controlDialLogInterval)
 		EvaluationFailureLogInterval: 5 * time.Second,
 		// a connect server restart's transport reconnect ends well inside it
@@ -762,8 +786,10 @@ type MultiClientSettings struct {
 	// window's rank mode alone. Such a multi client builds no limited window,
 	// whatever LimitedWindowSizeFraction or SetLimitedWindowSizeFraction say:
 	// its normal windows hold the tcp providers themselves. A flow still races
-	// only the exits whose labels carry it, so udp never reaches a tcp exit,
-	// and a udp flow with none in its windows is answered as unroutable.
+	// only the exits whose labels carry it, so udp never reaches a tcp exit;
+	// the window a udp flow asks first keeps one exit that carries udp
+	// (UdpSwapDemandHold), and a udp flow with none in its windows is answered
+	// as unroutable.
 	//
 	// An empty member reads as the default, and a protocol other than any as
 	// dualproto: tcp is the limited window's.
@@ -937,7 +963,39 @@ type MultiClientSettings struct {
 	// evaluated alone, as a re-dial is. 3 (owner, 2026-12-08: "Try others
 	// there first"). Below 1 tries one.
 	StickyBackupPlaceTryCount int
-	AckTimeout                time.Duration
+	// The send-ack lifetime of a window client
+	// (SendBufferSettings.AckTimeout): how long an exit may go without
+	// acknowledging anything it was sent before its sequence closes and the
+	// window removes it. A window client never counts the time the device's
+	// own link is silent: while its carrier is down, the tunnel is silent, or
+	// the host just resumed, and before a network change
+	// (transfer_link_evidence.go).
+	AckTimeout time.Duration
+	// The shorter send-ack lifetime of a window client while the device's
+	// link delivers: the tunnel received return traffic within
+	// ReliabilitySettings.UplinkStalenessGate, so an exit that acknowledges
+	// nothing has stopped, and leaves at this bound instead of AckTimeout
+	// (SendBufferSettings.WarmAckTimeout). Zero, the default, or a value at or
+	// past AckTimeout gives every exit AckTimeout.
+	WarmAckTimeout time.Duration
+	// How long a window client's carrier may go without reading anything
+	// from the platform, its heartbeats included, and still count as
+	// delivering (transfer_route_carrier_receive.go). While it reads within
+	// this bound the device's link delivers even with one exit or an idle
+	// tunnel, so an exit that acknowledges nothing leaves at the short
+	// bounds (WarmAckTimeout). Two of the platform's heartbeats, which follow
+	// the transport's pings every PlatformTransportSettings.PingTimeout, 5 s.
+	// Non-positive leaves the carrier's reads out of the exit timers.
+	CarrierReceiveRunBreak time.Duration
+	// How long a window client's carrier that read from the platform before
+	// may read nothing, not even the heartbeats, before the window re-dials
+	// it (MultiClientGeneratorCarrierRedial). A fade or a carrier NAT rebind
+	// the device never reports black-holes a carrier that stays registered;
+	// the exit timers and the channel's verdicts hold from
+	// CarrierReceiveRunBreak on, so the dead connection is replaced before any
+	// exit is judged on it, ahead of the transport's own ReadTimeout (30 s).
+	// Three heartbeats. Non-positive never re-dials.
+	CarrierSilenceTimeout time.Duration
 	// BlackholeTimeout is the fallback no-send-ACK liveness interval for a
 	// generator without MultiClientGeneratorReadTimeout. The API generator
 	// uses its effective per-client transport ReadTimeout instead, so a
@@ -1298,12 +1356,13 @@ type MultiClientSettings struct {
 	// How long a udp flow that no exit could carry keeps the first window it
 	// would use, when that window asks for any protocol
 	// (NormalWindowSelectors), looking for an exit that can, each such flow
-	// restarting it (ip_remote_multi_client_udp_swap.go). While it lasts and
-	// the window holds no exit labelled dualproto, the window probes for a
-	// dualproto provider and, at capacity, gives a flowless tcp-only exit's
-	// slot to it, as the ipv6 family swap does. The user's Fixed IP never
-	// swaps. Default 5 minutes. Non-positive: no udp swap. A window that asks
-	// for dualproto ignores it.
+	// restarting it (ip_remote_multi_client_udp_swap.go). While it lasts, and
+	// always for the window a udp flow asks first (quality in auto), a window
+	// that holds no exit labelled dualproto probes for a dualproto provider
+	// and, at capacity, gives a flowless tcp-only exit's slot to it, as the
+	// ipv6 family swap does. The user's Fixed IP never swaps. Default 5
+	// minutes. Non-positive: no udp swap. A window that asks for dualproto
+	// ignores it.
 	UdpSwapDemandHold time.Duration
 	// How long the udp swap waits before asking again once the platform
 	// offered no dualproto provider, or after UdpSwapStarveAfterFailures
@@ -1335,6 +1394,15 @@ type MultiClientSettings struct {
 	// verdict removed (ip_remote_multi_client_cooloff.go). Non-positive
 	// disables the cool-off: the next round may offer the same provider again.
 	EvaluationFailureCooloff time.Duration
+	// The share of a candidate's evaluation, its ping budget (PingTimeout) at
+	// the ping's deadline, that its own carrier must have been up, and the
+	// device's link neither silent nor rebased, before an unanswered
+	// evaluation ping counts against the provider (candidateLinkLate). A carrier that came up late, on a phone whose
+	// carrier budget was full or a slow link, sent the provider too little to
+	// be answered in time; the failure is local and cools nothing off.
+	// Non-positive judges every candidate whose carrier registered at all;
+	// above 1 is 1.
+	EvaluationMinCarrierShare float64
 	// EvaluationFailureLogInterval is the per-line-shape emission floor for a
 	// window's unconditional evaluation-failure lines: client create, ping,
 	// budget and empty-enumerate failures. A hung window retries
@@ -2497,6 +2565,12 @@ type RemoteUserNatMultiClient struct {
 	// uplinkStampCoarseness so a download does not rewrite it per packet. See
 	// stampUplinkIngress and uplinkGate.
 	uplinkLastIngressNanos atomic.Int64
+	// The unix-nano time the current run of ingress began: the first stamp
+	// after a break longer than the uplink freshness bar. The exit timers
+	// count their short bound from it (linkEvidence), so an exit that just
+	// came through a silence of ours is not judged on traffic that resumed a
+	// moment ago. Written beside uplinkLastIngressNanos.
+	uplinkWarmSinceNanos atomic.Int64
 	// The unix-nano time the device last handed the tunnel a user packet,
 	// coarsened to UserSendStampCoarseness. A window whose balance came back
 	// reads it to tell an idle device from one a user is waiting on
@@ -3404,6 +3478,7 @@ func NewRemoteUserNatMultiClient(
 		multiClient.reliabilitySettings,
 		multiClient.uplinkGate,
 		multiClient.uplinkLastIngress,
+		multiClient.linkEvidence,
 		multiClient.reliabilityMetricsRef,
 		multiClient.clientFlowCount,
 		multiClient.providerQualified,
@@ -3434,6 +3509,7 @@ func NewRemoteUserNatMultiClient(
 			multiClient.reliabilitySettings,
 			multiClient.uplinkGate,
 			multiClient.uplinkLastIngress,
+			multiClient.linkEvidence,
 			multiClient.reliabilityMetricsRef,
 			multiClient.clientFlowCount,
 			multiClient.providerQualified,
@@ -3469,6 +3545,7 @@ func NewRemoteUserNatMultiClient(
 				multiClient.reliabilitySettings,
 				multiClient.uplinkGate,
 				multiClient.uplinkLastIngress,
+				multiClient.linkEvidence,
 				multiClient.reliabilityMetricsRef,
 				multiClient.clientFlowCount,
 				multiClient.providerQualified,
@@ -7347,6 +7424,15 @@ type MultiClientGeneratorTransportMigrator interface {
 	MigrateClientTransport(client *Client, args *MultiClientGeneratorClientArgs, migrateTime time.Time)
 }
 
+// An optional generator capability: it replaces a window client's carrier
+// that has gone silent (MultiClientSettings.CarrierSilenceTimeout) with a new
+// connection, as a network change does. Returns whether a re-dial started.
+// Implementations must return promptly. A generator without it leaves a
+// silent carrier to the transport's own ReadTimeout.
+type MultiClientGeneratorCarrierRedial interface {
+	RedialClientCarrier(client *Client) bool
+}
+
 // An optional capability of a transport migrator for server-directed moves
 // (server/connect/MOVE.md): it receives the whole `ResidentMigrate` -- kind,
 // targets, deadline and preference -- instead of the migrate time alone. A
@@ -9679,11 +9765,17 @@ const (
 
 // stampUplinkIngress records proof that the local uplink delivers. Called
 // wherever a provider-originated packet is known to have arrived; see the
-// uplinkStampCoarseness comment for why most calls store nothing.
+// uplinkStampCoarseness comment for why most calls store nothing. A stamp
+// after a break longer than the freshness bar starts a new run of ingress
+// (uplinkWarmSinceNanos); the same benign race applies to it.
 func (self *RemoteUserNatMultiClient) stampUplinkIngress() {
 	nowNanos := time.Now().UnixNano()
-	if lastNanos := self.uplinkLastIngressNanos.Load(); nowNanos-lastNanos < int64(uplinkStampCoarseness) {
+	lastNanos := self.uplinkLastIngressNanos.Load()
+	if nowNanos-lastNanos < int64(uplinkStampCoarseness) {
 		return
+	}
+	if lastNanos == 0 || int64(uplinkFreshnessBar(self.reliabilitySettings())) <= nowNanos-lastNanos {
+		self.uplinkWarmSinceNanos.Store(nowNanos)
 	}
 	self.uplinkLastIngressNanos.Store(nowNanos)
 }
@@ -13655,6 +13747,11 @@ type multiClientWindow struct {
 	// in the dark from one against the provider (classifyRecentExit). nil
 	// (bare fixtures) remembers no verdict.
 	uplinkLastIngressFunc func() time.Time
+	// The parent's evidence about the device's link
+	// (RemoteUserNatMultiClient.linkEvidence), handed to the client of every
+	// channel the window builds for its exit timers. nil (bare fixtures)
+	// leaves them on wall time.
+	linkEvidenceFunc linkEvidenceFunction
 	// reliabilityMetricsFunc hands the parent's shared counters to the
 	// channels. nil (bare fixtures) loses the counts, never the traffic --
 	// every counter method tolerates a nil receiver.
@@ -13970,6 +14067,9 @@ func newMultiClientWindow(
 	reliabilitySettingsFunc func() *ReliabilitySettings,
 	uplinkGateFunc func(now time.Time) (stale bool, freshSince time.Time),
 	uplinkLastIngressFunc func() time.Time,
+	// the parent's evidence about the device's link, for the exit timers of
+	// every client the window builds; nil in bare fixtures
+	linkEvidenceFunc linkEvidenceFunction,
 	reliabilityMetricsFunc func() *reliabilityMetrics,
 	flowCountFunc func(*multiClientChannel) int,
 	providerQualifiedFunc func(MultiHopId) bool,
@@ -14020,6 +14120,7 @@ func newMultiClientWindow(
 		reliabilitySettingsFunc:      reliabilitySettingsFunc,
 		uplinkGateFunc:               uplinkGateFunc,
 		uplinkLastIngressFunc:        uplinkLastIngressFunc,
+		linkEvidenceFunc:             linkEvidenceFunc,
 		reliabilityMetricsFunc:       reliabilityMetricsFunc,
 		flowCountFunc:                flowCountFunc,
 		providerQualifiedFunc:        providerQualifiedFunc,
@@ -15864,10 +15965,10 @@ func (self *multiClientWindow) resize() {
 			inactive,
 			ipv6CapableCount,
 		)
-		// one while a udp flow that found no exit keeps a window that asks
-		// for any protocol looking for an exit that carries udp
+		// one while a window that asks for any protocol holds no exit that
+		// carries udp and a udp flow asks it first, or one found no exit
 		// (ip_remote_multi_client_udp_swap.go)
-		udpShortfall := self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpCapableCount)
+		udpShortfall := self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpLeadWindow(self.windowType, fixedWindowType), udpCapableCount)
 
 		var windowSizeMin int
 		var targetWindowSize int
@@ -16040,11 +16141,14 @@ func (self *multiClientWindow) resize() {
 		}
 		// the udp swap (ip_remote_multi_client_udp_swap.go), the family swap
 		// above on the protocol axis: a window that asks for any protocol, at
-		// capacity, whose udp flow found no exit gives a flowless tcp-only
-		// exit's slot to a candidate that carries udp, with the same probe,
-		// ceiling and limits. It never takes a slot that carries flows.
+		// capacity, with a udp shortfall gives a flowless tcp-only exit's slot
+		// to a candidate that carries udp, with the same probe, ceiling and
+		// limits. It never takes a slot that carries flows. The window of an
+		// idle device (IdleRefillHold) neither probes nor gives up an exit for
+		// it, as it refills nothing, until its next user traffic; a udp flow
+		// that found no exit is such traffic.
 		if !degraded && 0 < udpShortfall && targetWindowSize <= len(clients) &&
-			!self.udpStarved(startTime) && !self.hasUdpSwapVictim() {
+			!self.udpStarved(startTime) && !self.hasUdpSwapVictim() && !self.idleRefillHeld(startTime) {
 			victim := self.selectUdpSwapVictim(clients, weights)
 			if victim != nil && !self.hasUdpCandidateReady() {
 				// ask before giving anything up: the enumerator probes for
@@ -16911,7 +17015,11 @@ func (self *multiClientWindow) expand(
 		for _, pendingFailure := range pendingPingFailures {
 			localContract := pendingFailure.args.providerEvaluation.localContractUnavailable()
 			// read before fail cancels the client and its generator forgets it
-			localCarrier := !localContract && self.candidateCarrierNeverRegistered(pendingFailure.client)
+			carrierReason := ""
+			if !localContract {
+				carrierReason = self.candidateDeadlineLocalReason(pendingFailure.client, pendingFailure.startedAt, time.Now())
+			}
+			localCarrier := carrierReason != ""
 			deadlineOwned := evaluationBudgetDeadlineOwned(
 				passDeadlineExpired,
 				self.ctx,
@@ -16929,7 +17037,7 @@ func (self *multiClientWindow) expand(
 				continue
 			}
 			if localCarrier {
-				self.recordLocalCarrierFailure(pendingFailure.args)
+				self.recordLocalCarrierFailure(pendingFailure.args, carrierReason)
 				continue
 			}
 			deadlineFailureCount += 1
@@ -17145,6 +17253,7 @@ requestCandidates:
 			args.providerPolicyPreference = self.providerPolicyPreference
 			args.sendStallWake = self.sendStallWake
 			args.uplinkLastIngress = self.uplinkLastIngressFunc
+			args.linkEvidence = self.linkEvidenceFunc
 			args.deferPeriodicPing = true
 			args.providerEvaluation = &providerEvaluationAttempt{
 				owner:             &self.providerEvaluation,
@@ -17378,8 +17487,15 @@ requestCandidates:
 						// A client whose carrier never registered sent the
 						// provider nothing in the whole budget: its frames
 						// waited for a route (candidateCarrierNeverRegistered).
-						// Read before fail cancels it.
-						localCarrier := !localContract && self.candidateCarrierNeverRegistered(client)
+						// One whose carrier came up late, or was lost, or
+						// whose device's link went silent, gave the provider
+						// too little of it (candidateLinkLate). Read before
+						// fail cancels it.
+						carrierReason := ""
+						if !localContract {
+							carrierReason = self.candidateDeadlineLocalReason(client, pingStartedAt, time.Now())
+						}
+						localCarrier := carrierReason != ""
 						if !fail(!localContract && !localCarrier, initialPingExpired) {
 							return
 						}
@@ -17388,7 +17504,7 @@ requestCandidates:
 							return
 						}
 						if localCarrier {
-							self.recordLocalCarrierFailure(args)
+							self.recordLocalCarrierFailure(args, carrierReason)
 							return
 						}
 						// unconditional (V0), was V(2): the unanswered
@@ -17708,7 +17824,7 @@ func (self *multiClientWindow) recordEvaluationPingFailure(
 		return false
 	}
 	if evaluationCtx.Err() == nil && self.candidateCarrierNeverRegistered(client) {
-		self.recordLocalCarrierFailure(args)
+		self.recordLocalCarrierFailure(args, "carrier never registered")
 		return false
 	}
 	// unconditional (V0), was V(1): a ping-ack error is an
@@ -18557,6 +18673,10 @@ type multiClientChannelArgs struct {
 	// The parent's tunnel-wide ingress stamp (uplinkLastIngressFunc on the
 	// channel). nil (directly constructed channels) reads as a cold window.
 	uplinkLastIngress func() time.Time
+	// The parent's evidence about the device's link, which the channel's
+	// client reads for its exit timers (transfer_link_evidence.go). nil
+	// (directly constructed channels) keeps them on wall time.
+	linkEvidence linkEvidenceFunction
 	// The parent's, shared by every channel: armed from this channel's provider
 	// diagnostics, read by effectiveTier. nil (bare fixtures, or disabled)
 	// leaves the channel at its rank.
@@ -18642,6 +18762,12 @@ type clientWindowStats struct {
 	pendingSendTime     time.Time
 	sendProgressKnown   bool
 	peerSendAckInWindow bool
+	// When anything from the exit last arrived: return traffic (addReceiveAck)
+	// or, on the window's client, any frame of the exit, an acknowledgement or
+	// a resend included (transfer_peer_progress.go). A lifetime stamp like
+	// pendingSendTime: an exit that is heard from is there, so the no-send-ack
+	// clock runs from no earlier (blackholeReasonFromStats).
+	receiveProgressTime time.Time
 	// firstUnansweredSendSynTime is the start of the CURRENT unanswered
 	// connect attempt: set when a SYN goes out and no attempt is pending,
 	// left alone by SYN retransmits (the device stack retransmits at 1s, 2s,
@@ -18742,7 +18868,10 @@ type multiClientChannel struct {
 	ingressIpv4Fragments        ipv4FragmentGate
 	// optional owner of this client's platform transport. Captured once at
 	// construction so ordinary receive frames do not pay a type assertion.
-	transportMigrator  MultiClientGeneratorTransportMigrator
+	transportMigrator MultiClientGeneratorTransportMigrator
+	// re-dials this client's carrier once it has gone silent; nil when the
+	// generator cannot. Captured once at construction.
+	carrierRedial      MultiClientGeneratorCarrierRedial
 	performanceProfile *PerformanceProfile
 	createTime         time.Time
 
@@ -19207,6 +19336,11 @@ func newMultiClientChannel(
 		clientSettings.ackRouteWriteFailureOwner = args.ackRouteWriteFailureOwner.load(true)
 	}
 	clientSettings.SendBufferSettings.AckTimeout = settings.AckTimeout
+	clientSettings.SendBufferSettings.WarmAckTimeout = settings.WarmAckTimeout
+	// the exit timers never count the device's own silence against the exit
+	clientSettings.linkEvidence = args.linkEvidence
+	// and know a carrier that reads the platform's heartbeats delivers
+	clientSettings.carrierReceiveRunBreak = settings.CarrierReceiveRunBreak
 	clientSettings.SendBufferSettings.providerEvaluation = args.providerEvaluation
 	// This client is dedicated to the selected destination. Stamp every send
 	// with the authenticated relationship before NewClient can emit its
@@ -19273,6 +19407,10 @@ func newMultiClientChannel(
 		transportMigrator: func() MultiClientGeneratorTransportMigrator {
 			migrator, _ := generator.(MultiClientGeneratorTransportMigrator)
 			return migrator
+		}(),
+		carrierRedial: func() MultiClientGeneratorCarrierRedial {
+			redial, _ := generator.(MultiClientGeneratorCarrierRedial)
+			return redial
 		}(),
 		log:                         loggerOrDefault(settings.Log),
 		args:                        args,
@@ -21677,6 +21815,11 @@ const (
 //   - Outstanding sends make no peer-ACK progress for the carrier read
 //     interval. Before that deadline a reliable H1 carrier can still be
 //     recovering TCP loss; one resend is not proof that the provider is gone.
+//     The interval counts from no earlier than the last arrival of anything
+//     from the provider: a provider that is heard from is there, and on a slow
+//     downlink its acknowledgements queue behind its own traffic. Nor from
+//     before the end of the carrier's last silence while registered, which the
+//     window re-dialed (blackholeGates.sendFreshSince).
 //   - The provider acknowledges our sends but no destination data comes back.
 //     It is demonstrably alive, and may simply be carrying a flow waiting on a
 //     slow origin. Removing an exit destroys every flow pinned to it, not just
@@ -21725,6 +21868,12 @@ type blackholeGates struct {
 	// failure mode, one held verdict maturing after another during one
 	// continuous silence. Zero means never gated and changes nothing.
 	receiveFreshSince time.Time
+	// When this channel's carrier last ended a silence while registered
+	// (ip_remote_multi_client_carrier_silence.go): nothing sent during it
+	// could be answered, and the window re-dialed it, so the no-send-ack age
+	// counts from no earlier. An empty route set does not move it. Zero
+	// changes nothing.
+	sendFreshSince time.Time
 	// minReceiveAckDestinations is the corroboration bar for the
 	// no-receive-ack verdict: the window must contain sends toward at least
 	// this many corroborating destinations (windowStats.receiveAckDestinationCount)
@@ -21965,6 +22114,15 @@ func blackholeReasonFromStats(
 	}
 
 	if pendingSince := unacknowledgedSendSince(windowStats); !pendingSince.IsZero() {
+		// an exit that is heard from is there: on a slow downlink its
+		// acknowledgements of our sends queue behind its own traffic, so the
+		// clock runs from its last arrival (transfer_peer_progress.go)
+		if pendingSince.Before(windowStats.receiveProgressTime) {
+			pendingSince = windowStats.receiveProgressTime
+		}
+		if pendingSince.Before(gates.sendFreshSince) {
+			pendingSince = gates.sendFreshSince
+		}
 		if 0 < blackholeTimeout && blackholeTimeout <= now.Sub(pendingSince) {
 			return verdict(blackholeNoSendAck, false)
 		}
@@ -22336,6 +22494,8 @@ func (self *multiClientChannel) detectBlackhole() {
 	// the tunnel-wide uplink freshSince does.
 	var transportDownSince time.Time
 	var transportFreshSince time.Time
+	// this loop's record of its carrier's silences
+	var carrierSilence carrierSilenceWatch
 
 	// a held verdict is counted once per hold episode, not once per
 	// evaluation pass: the counters answer "how many verdicts did the gates
@@ -22383,6 +22543,11 @@ func (self *multiClientChannel) detectBlackhole() {
 			uplinkStale, uplinkFreshSince := self.uplinkGate(now)
 
 			transportDown := !self.hasActiveTransport()
+			// a carrier black-holed while registered holds the verdicts as an
+			// empty route set does, and is re-dialed before any is judged
+			if self.watchCarrierSilence(now, uplinkFreshSince, &carrierSilence) {
+				transportDown = true
+			}
 			unreliableSendTransport := self.hasActiveUnreliableSendTransport()
 			var enteredTransportDown bool
 			var restoredTransport bool
@@ -22463,6 +22628,7 @@ func (self *multiClientChannel) detectBlackhole() {
 					unreliableSendTransport: unreliableSendTransport,
 					uplinkStale:             uplinkStale,
 					receiveFreshSince:       receiveFreshSince,
+					sendFreshSince:          carrierSilence.endedAt,
 					// the G-6 load scaling: the busier the exit, the broader
 					// the silence must be before the soft verdict is
 					// admissible
@@ -23494,11 +23660,24 @@ func (self *multiClientChannel) windowStatsWithCoalesce(coalesce bool) (*clientW
 	return stats, err
 }
 
+// When any frame of the exit last arrived at the window's client, an
+// acknowledgement or a resend included (transfer_peer_progress.go). Zero for a
+// channel without a client or a destination, and for a client that does not
+// follow peer progress.
+func (self *multiClientChannel) exitArrivedAt() time.Time {
+	if self.client == nil || self.args == nil || self.args.Destination.Len() == 0 {
+		return time.Time{}
+	}
+	return self.client.peerArrivedAt(self.args.Destination.Tail())
+}
+
 // windowStatsInto is windowStatsWithCoalesce writing into stats, which it
 // overwrites whole. A loop that judges one pass at a time (detectBlackhole,
 // ping) reuses one value instead of allocating one per pass; the caller must
 // not keep the value past its pass.
 func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWindowStats) error {
+	exitArrivalTime := self.exitArrivedAt()
+
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -23612,6 +23791,10 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		}
 	}
 
+	receiveProgressTime := self.lastReceiveAckTime
+	if receiveProgressTime.Before(exitArrivalTime) {
+		receiveProgressTime = exitArrivalTime
+	}
 	*stats = clientWindowStats{
 		log:            log,
 		sourceCount:    maxSourceCount,
@@ -23637,6 +23820,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		pendingSendTime:            self.pendingSendTime,
 		sendProgressKnown:          true,
 		peerSendAckInWindow:        !self.lastSendAckTime.IsZero() && time.Since(self.lastSendAckTime) <= self.settings.StatsWindowDuration,
+		receiveProgressTime:        receiveProgressTime,
 		firstSendSynTime:           firstSendSynTime,
 		firstUnansweredSendSynTime: self.packetStats.firstUnansweredSendSynTime,
 		connectProgressKnown:       true,

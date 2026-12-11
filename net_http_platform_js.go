@@ -36,9 +36,9 @@ func (self *ClientStrategy) httpPlatformDirect(request *http.Request) (*httpResu
 	response, err := httpClientForRequest(client, request).Do(request)
 	if self.log.V(2).Enabled() {
 		if err != nil {
-			self.log.Infof("[net]http fetch %s %s = %s\n", request.Method, request.URL, err)
+			self.log.Infof("[net]http fetch %s %s = %s\n", request.Method, logRequestUrl(request.URL), logRequestErr(err))
 		} else {
-			self.log.Infof("[net]http fetch %s %s = %s\n", request.Method, request.URL, response.Status)
+			self.log.Infof("[net]http fetch %s %s = %s\n", request.Method, logRequestUrl(request.URL), response.Status)
 		}
 	}
 	// reports whether the body stream was canceled before the read finished
@@ -65,7 +65,7 @@ func (self *ClientStrategy) httpPlatformDirect(request *http.Request) (*httpResu
 			// the fetch or body failed because the deadline or caller ended it
 			resultErr = fmt.Errorf("%w: %w", ctxErr, resultErr)
 		}
-		println("[net]http fetch", request.Method, request.URL.String(), "=", resultErr.Error())
+		println("[net]http fetch", request.Method, logRequestUrl(request.URL), "=", logRequestErr(resultErr).Error())
 		return nil, true, resultErr
 	}
 	return httpResult, true, nil

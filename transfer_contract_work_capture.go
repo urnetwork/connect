@@ -72,6 +72,13 @@ func originalWorkCaptureHttp(ctx context.Context, client *http.Client, method, e
 			request.Header.Set("Content-Type", "application/json")
 		}
 		response, sendErr := client.Do(request)
+		// a transport error names the request's url, whose query carries the
+		// client's id and public key; the error reaches the device log
+		// ("[contract]whole-work evidence pending"), so it keeps only the cause
+		var urlErr *url.Error
+		if errors.As(sendErr, &urlErr) {
+			sendErr = fmt.Errorf("whole-work %s: %w", urlErr.Op, urlErr.Err)
+		}
 		retry := sendErr != nil
 		var raw []byte
 		hardRefusal := false

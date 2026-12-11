@@ -2,6 +2,10 @@
 // operation owner. Foreign Is/As methods never grant protocol permission.
 package connect
 
+import (
+	"net/http"
+)
+
 // Preserve every actual refusal and its response transport causes. A nil,
 // hard, canceled or incomplete graph prevents a fresh negotiation, and so
 // does a terminal refusal, a 429 with Retry-After among them, whose wait a
@@ -35,14 +39,17 @@ func httpUpgradeFallbackCauses(err error) []*HTTPUpgradeError {
 }
 
 // Any genuine authorization refusal stops the logical negotiation, and so
-// does a 429 with Retry-After, which asked the client to wait. Only a
-// complete graph of those refusals can exempt an attempted route from
-// failure.
+// does a 429, which asked the client to wait, with Retry-After or without: the
+// platform's limit on the device's address refuses its other routes alike
+// (transport_retry_after.go). A 429 without Retry-After still leaves its own
+// attempt a fresh negotiation (httpUpgradeFallbackCauses), a refusal of h1+
+// that may be about h1+. Only a complete graph of those refusals can exempt an
+// attempted route from failure.
 func httpUpgradeTerminalCauses(err error) (terminal, refusalOnly bool) {
 	causes := flattenHttpRequestCauses(err)
 	refusalOnly = len(causes) != 0
 	for _, cause := range causes {
-		if upgrade, ok := cause.err.(*HTTPUpgradeError); ok && upgrade != nil && upgrade.Terminal {
+		if upgrade, ok := cause.err.(*HTTPUpgradeError); ok && upgrade != nil && (upgrade.Terminal || upgrade.StatusCode == http.StatusTooManyRequests) {
 			terminal = true
 		} else {
 			refusalOnly = false

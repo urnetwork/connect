@@ -3,8 +3,11 @@
 package connect
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	"github.com/urnetwork/quic-go"
 )
 
 // TestPlatformQuicConfigEnablesPathMtuDiscovery prevents a regression to a
@@ -58,6 +61,50 @@ func TestPlatformQuicConfigEnablesPathMtuDiscovery(t *testing.T) {
 	settings.EnableH3Datagrams = false
 	if newPlatformQuicConfig(settings, 1).EnableDatagrams {
 		t.Fatal("H3 DATAGRAM rollout setting did not disable QUIC advertisement")
+	}
+}
+
+// Every QUIC dial of the client starts at the platform's first size with path
+// MTU discovery on: the platform transport's, which h3, h3dns and h3dnspump
+// share, and an extender carrier's, owned or standalone. Its first datagram
+// fits the least MTU of a cell path, 1280, over IPv4 and over IPv6; quic-go's
+// own first size, 1280, is 1308 and 1328 bytes there. The fronts it reaches
+// start at the same size (server newConnectQuicConfig, the extender's carrier
+// listener, TestExtenderQuicHandshakeFitsTheSmallestMtu), and the cellular
+// suite's front does too (TestCellularAutoConnectsOverH3WhenH1Fails).
+func TestQuicDialConfigsFitTheLeastCellPathMtu(t *testing.T) {
+	const (
+		leastCellPathMtu    = 1280
+		udpHeaderByteCount  = 8
+		ipv4HeaderByteCount = 20
+		ipv6HeaderByteCount = 40
+	)
+	settings := testingDefaultPlatformTransportSettings()
+	connectSettings := DefaultConnectSettings()
+	ownedCarrier := newExtenderQuicMemoryPolicy(
+		(&PlatformTransport{settings: settings}).dialContext(context.Background()),
+		connectSettings,
+	)
+	standaloneCarrier := newExtenderQuicMemoryPolicy(context.Background(), connectSettings)
+	for _, c := range []struct {
+		name   string
+		config *quic.Config
+	}{
+		{name: "the platform transport", config: newPlatformQuicConfig(settings, 1)},
+		{name: "a platform transport's extender carrier", config: ownedCarrier.quicConfig},
+		{name: "a standalone extender carrier", config: standaloneCarrier.quicConfig},
+	} {
+		if c.config.InitialPacketSize != H3InitialPacketByteCount {
+			t.Errorf("%s: a first size of %d, want %d", c.name, c.config.InitialPacketSize, H3InitialPacketByteCount)
+		}
+		if c.config.DisablePathMTUDiscovery {
+			t.Errorf("%s: path MTU discovery is off", c.name)
+		}
+		for _, ipHeaderByteCount := range []int{ipv4HeaderByteCount, ipv6HeaderByteCount} {
+			if onAir := int(c.config.InitialPacketSize) + udpHeaderByteCount + ipHeaderByteCount; leastCellPathMtu < onAir {
+				t.Errorf("%s: a first datagram of %d bytes on the air, past the least cell path MTU of %d", c.name, onAir, leastCellPathMtu)
+			}
+		}
 	}
 }
 

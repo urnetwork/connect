@@ -5,15 +5,20 @@ package connect
 // service's hosted devices; server FP2-PROTOCOL.md D14).
 //
 // Such a window takes dualproto and tcp providers in one pool, by rank alone,
-// so it can end up holding only tcp exits. A udp flow then has no exit that
-// carries it and is answered as unroutable (replyUdpNoRoute). Two mechanisms
-// make that rare without a dualproto requirement on the window:
+// so a tcp flow races the best ranked exits whatever they carry, and the
+// window could end up holding only tcp exits. A udp flow then has no exit
+// that carries it and is answered as unroutable (replyUdpNoRoute). Two
+// mechanisms keep a udp exit at hand without a dualproto requirement on the
+// window, which would give tcp flows only the providers that carry udp:
 //
-//   - The udp swap. A udp flow answered as unroutable opens the udp demand of
-//     the first window it would use that asks for any protocol (quality in
-//     auto, the profile's window otherwise) for UdpSwapDemandHold, every such
-//     flow restarting it. While it is open and the window holds no exit that
-//     carries udp, the window has a udp shortfall of one (udpSwapShortfall).
+//   - The udp swap. The window a udp flow asks first (udpLeadWindow: quality
+//     in auto, the profile's window otherwise) keeps one exit that carries
+//     udp from its first fill on, so a udp flow has an exit before any failed.
+//     A udp flow answered as unroutable also opens the udp demand of the
+//     first window it would use that asks for any protocol for
+//     UdpSwapDemandHold, every such flow restarting it. While the window is
+//     the lead or its demand is open, and it holds no exit that carries udp,
+//     it has a udp shortfall of one (udpSwapShortfall).
 //     That is the ipv6 family swap of ip_remote_multi_client_family.go
 //     (IPV6.md B2) on the protocol axis, with its structure and limits: the
 //     shortfall raises the window's target within its max and leads
@@ -47,9 +52,11 @@ package connect
 //     server tier at most SingleExitDualprotoTierBand above. With none, the
 //     listing keeps its order, so a worse provider never goes first for udp.
 //
-// Nothing happens until a udp flow fails or a single slot is listed, and a
-// window that asks for dualproto, as every app's does, has neither: it holds
-// dualproto exits first.
+// Only the lead window keeps a udp exit standing; another window does nothing
+// until a udp flow fails or a single slot is listed. The window of an idle
+// hosted device (IdleRefillHold) neither probes nor swaps until its next user
+// traffic, as it refills nothing. A window that asks for dualproto, as every
+// app's does, has none of this: it holds dualproto exits first.
 
 import (
 	"time"
@@ -116,13 +123,43 @@ func (self *multiClientWindow) udpDemandOpen(now time.Time) bool {
 	return now.Before(self.udpDemandUntil)
 }
 
-// The udp shortfall the resize pass computes: one while the window's udp
-// demand is open, it asks for any protocol, and none of its udpCapableCount
-// healthy exits carries udp; otherwise none. A fixed destination and a
-// profile's inactive window have none, as for ipv6 (ipv6CapableShortfall),
-// and so does the user's Fixed IP (stickyExit).
-func (self *multiClientWindow) udpSwapShortfall(now time.Time, fixedDestination bool, inactive bool, stickyExit bool, udpCapableCount int) int {
-	if fixedDestination || inactive || stickyExit || 0 < udpCapableCount || !self.asksAnyProtocol() || !self.udpDemandOpen(now) {
+// Whether a udp flow asks this window first (selectWindowTypes): the quality
+// window in auto, and the profile's window when the profile fixes one, as for
+// ipv6 (requestDualstackTargetCount). The limited window never is.
+func udpLeadWindow(windowType WindowType, fixedWindowType *WindowType) bool {
+	if windowType == WindowTypeLimited {
+		return false
+	}
+	if fixedWindowType != nil {
+		return *fixedWindowType == windowType
+	}
+	return windowType == WindowTypeQuality
+}
+
+// The udp shortfall the resize pass computes: one while the window asks for
+// any protocol, none of its udpCapableCount healthy exits carries udp, and it
+// is the lead window (udpLead), which keeps such an exit standing, or a udp
+// flow that found no exit opened its demand; otherwise none. A fixed
+// destination and a profile's inactive window have none, as for ipv6
+// (ipv6CapableShortfall), and so do the user's Fixed IP (stickyExit) and a
+// non-positive UdpSwapDemandHold, which turns the swap off. Must be called
+// with no lock held.
+func (self *multiClientWindow) udpSwapShortfall(now time.Time, fixedDestination bool, inactive bool, stickyExit bool, udpLead bool, udpCapableCount int) int {
+	if self.udpShortfallOf(fixedDestination, inactive, stickyExit, true, udpCapableCount) == 0 {
+		return 0
+	}
+	if !udpLead && !self.udpDemandOpen(now) {
+		return 0
+	}
+	return 1
+}
+
+// The udp shortfall of a window that wants an exit that carries udp
+// (udpWanted), with the exceptions of udpSwapShortfall. Takes no lock, so the
+// constructor's sizing reads it under the state lock (initRequestSizing).
+func (self *multiClientWindow) udpShortfallOf(fixedDestination bool, inactive bool, stickyExit bool, udpWanted bool, udpCapableCount int) int {
+	if !udpWanted || fixedDestination || inactive || stickyExit || 0 < udpCapableCount || !self.asksAnyProtocol() ||
+		self.settings == nil || self.settings.UdpSwapDemandHold <= 0 {
 		return 0
 	}
 	return 1

@@ -186,7 +186,14 @@ func (self *ExtenderNetworkClient) applyManualHostsProgressive() uint64 {
 				ready(changed)
 			})
 			if err != nil && ctx.Err() == nil {
-				self.log.Infof("[extender]manual host %s err = %s\n", host, extenderErrorText(err))
+				// the host is one the person entered, and the resolver's error
+				// can name it: the default level names neither (owner,
+				// 2026-12-08: "Mask them everywhere")
+				if self.log.V(1).Enabled() {
+					self.log.Infof("[extender]manual host %s err = %s\n", host, extenderErrorText(err))
+				} else {
+					self.log.Infof("[extender]manual host err = %s\n", logTextWithoutDomain(extenderErrorText(err), host, self.settings.LogDomain))
+				}
 			}
 		}
 		return ctx.Err()
