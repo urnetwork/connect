@@ -1407,6 +1407,10 @@ type PlatformTransport struct {
 	// the platform definitively refused. The constructor always sets it; read
 	// it through credentialRefused. See transport_credential_refusal.go.
 	credentialRefusalHold *credentialRefusalHold
+	// what each mode runner does about connecting, which reads the transport
+	// refused while the runners wait out the platform's refusals. The
+	// constructor always sets it. See transport_refusal_hold.go.
+	runnerPhases *platformRunnerPhases
 
 	// the move memory of this transport's client, shared when the settings
 	// carry one. The constructor always sets it. See transport_move.go.
@@ -1812,7 +1816,9 @@ func (self *PlatformTransport) CanMakeBeforeBreakFrom(previous *PlatformTranspor
 }
 
 // ConnectedNotify returns a channel that closes on the next connect state
-// change. Capture the channel before checking `IsConnected`.
+// change, which includes the start and the end of a wait out of the
+// platform's refusal (PlatformTransportStateRefused). Capture the channel
+// before checking `IsConnected` or `State`.
 func (self *PlatformTransport) ConnectedNotify() <-chan struct{} {
 	return self.connectedMonitor.NotifyChannel()
 }
@@ -2131,6 +2137,10 @@ func NewPlatformTransportWithTargetMode(
 	if transport.credentialRefusalHold == nil {
 		transport.credentialRefusalHold = newCredentialRefusalHold()
 	}
+	// a change of State, for the connect watchers
+	transport.runnerPhases = newPlatformRunnerPhases(func() {
+		transport.connectedMonitor.NotifyAll()
+	})
 	transport.residentMoveTracker = settings.ResidentMoveTracker
 	if transport.residentMoveTracker == nil {
 		transport.residentMoveTracker = NewResidentMoveTracker()
@@ -2886,6 +2896,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			self.cancel()
 		}
 	}()
+	// what the runner does about connecting (transport_refusal_hold.go)
+	runner := self.runnerPhases.register()
+	defer runner.close()
 
 	if 0 < initialTimeout {
 		select {
@@ -2909,6 +2922,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 	moveTargetAttempted := false
 
 	for {
+		// parked until the dial's pacing (transport_refusal_hold.go)
+		runner.set(platformRunnerIdle)
 		// stand down while a strictly better mode is active
 		func() {
 			for {
@@ -2942,7 +2957,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				continue
 			}
 		}
-		admitted, parked := self.waitDialAdmissionParked(ctx)
+		admitted, parked := self.waitDialAdmissionParked(ctx, runner)
 		if !admitted {
 			return
 		}
@@ -3093,6 +3108,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// serializing staircase; see waitDialPacing. The release frees the
 		// fast-path slot as soon as the dial attempt completes, on every exit
 		// path. A pinned transport paces itself.
+		runner.set(platformRunnerTrying)
 		var prepared *replacementH1Socket
 		var pacing dialWait
 		releaseReconnect := func() {}
@@ -3208,6 +3224,11 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				hadConnection = true
 				afterKick = true
 				continue
+			}
+			// a dial the platform refused waits out the platform, not the
+			// network (transport_refusal_hold.go)
+			if platformDialRefused(err) || refusal != 0 {
+				runner.set(platformRunnerRefused)
 			}
 			switch self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration) {
 			case dialWaitClosed:
@@ -4005,6 +4026,9 @@ func (self *PlatformTransport) runH3(
 	if slowMultiple < 1 {
 		panic(fmt.Errorf("Bad slow multiple: %d", slowMultiple))
 	}
+	// what the runner does about connecting (transport_refusal_hold.go)
+	runner := self.runnerPhases.register()
+	defer runner.close()
 
 	if 0 < initialTimeout {
 		select {
@@ -4030,6 +4054,8 @@ func (self *PlatformTransport) runH3(
 	quicServerName, _ := connectHost(self.platformUrl)
 
 	for {
+		// parked until the dial's pacing (transport_refusal_hold.go)
+		runner.set(platformRunnerIdle)
 		// wait until we are back in the specific pt mode or auto mode
 		// stand down while a strictly better mode is active
 		func() {
@@ -4077,7 +4103,7 @@ func (self *PlatformTransport) runH3(
 				continue
 			}
 		}
-		admitted, parked := self.waitDialAdmissionParked(ctx)
+		admitted, parked := self.waitDialAdmissionParked(ctx, runner)
 		if !admitted {
 			return
 		}
@@ -4353,6 +4379,7 @@ func (self *PlatformTransport) runH3(
 		// waitDialPacing. cancelConnect gives the staircase reservation back
 		// if this runner gives up before the dial happens; it must NOT be
 		// called once the dial proceeds -- see NextConnectTime.
+		runner.set(platformRunnerTrying)
 		pacing, releaseReconnect, cancelConnect := self.waitDialPacing(ctx, hadConnection, afterKick, &kickGeneration)
 		hadConnection = false
 		afterKick = false
@@ -4486,6 +4513,11 @@ func (self *PlatformTransport) runH3(
 				hadConnection = true
 				afterKick = true
 				continue
+			}
+			// a dial the platform refused waits out the platform, not the
+			// network (transport_refusal_hold.go)
+			if platformDialRefused(err) || refusal != 0 {
+				runner.set(platformRunnerRefused)
 			}
 			switch self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration) {
 			case dialWaitClosed:

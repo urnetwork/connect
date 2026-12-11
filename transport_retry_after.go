@@ -94,6 +94,13 @@ func platformDialRefusalWait(err error, draw func(maxJitter time.Duration) time.
 	return wait
 }
 
+// Whether err is a refusal whose wait holds the next dial
+// (platformDialRefusalWait): the runner then waits out the platform, not its
+// network (transport_refusal_hold.go). A 429 without Retry-After is none.
+func platformDialRefused(err error) bool {
+	return 0 < platformDialRefusalWait(err, func(time.Duration) time.Duration { return 0 })
+}
+
 // Whether err's tree holds the platform's QUIC connection cap close, from
 // the remote. Every node is looked at, not only the leaves the HTTP causes
 // keep: quic-go's ApplicationError unwraps to net.ErrClosed. The walk is
