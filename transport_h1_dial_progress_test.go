@@ -110,11 +110,11 @@ func TestWaitH1DialProgressBeforeH1Dials(t *testing.T) {
 	})
 }
 
-// h1's first dial at a 1.5 s round trip: its name resolves in a second, its tcp
+// h1's first dial at a 1.5 s round trip: its name resolves in 400 ms, its tcp
 // connects a round trip later, inside the 2 s tcp budget from its attempt, and
 // its tls and upgrade take two round trips more, inside the handshake budget of
-// four. No carrier starts while it does. The fixed 2 s head start raced every
-// such dial.
+// four and the dial's 5 s deadline. No carrier starts while it does. The fixed
+// 2 s head start raced every such dial.
 func TestWaitH1DialProgressHoldsTheCarriersThroughASlowH1Dial(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
@@ -122,8 +122,8 @@ func TestWaitH1DialProgressHoldsTheCarriersThroughASlowH1Dial(t *testing.T) {
 		defer cancel()
 		auto := newH1ProgressTestTransport(t, ctx, TransportModeAuto)
 		const roundTrip = 1500 * time.Millisecond
-		auto.dialH1(time.Second, roundTrip, 2*roundTrip)
-		want := time.Second + 3*roundTrip + 10*time.Millisecond
+		auto.dialH1(400*time.Millisecond, roundTrip, 2*roundTrip)
+		want := 400*time.Millisecond + 3*roundTrip + 10*time.Millisecond
 		if wait, _ := auto.waitH1DialProgress(ctx, TransportModeH3); wait != want {
 			t.Errorf("direct H3 waited %s beside an h1 dial inside its budget, want %s, until h1 carried", wait, want)
 		}
@@ -220,9 +220,19 @@ func TestWaitH1DialProgressStartsTheCarriersAtAStall(t *testing.T) {
 		if wait, _ := auto.waitH1DialProgress(ctx, TransportModeH3DnsPump); wait != time.Duration(settings.H1TcpStallRoundTrips)*roundTrip+2*delay {
 			t.Errorf("h3dnspump waited %s for a tcp at a measured 1.5 s round trip", wait)
 		}
-		// a tcp that connected after 5 s: the round trips add at most 10 s to
-		// the upgrade's budget. The wait starts after the connect, which the
-		// tcp budget would have ended first.
+		// a tcp that connected after 1.8 s: tls and the upgrade, two round
+		// trips, would end at 5.4 s, past the dial's 5 s deadline, where it
+		// fails. The carriers start at the connect, as they started 2 s in
+		// before.
+		auto.dialH1(0, 1800*time.Millisecond, 0)
+		if wait, _ := auto.waitH1DialProgress(ctx, TransportModeH3); wait != 1800*time.Millisecond {
+			t.Errorf("direct H3 waited %s beside a dial that cannot make its deadline, want 1.8 s", wait)
+		}
+		// with a dial deadline of 30 s, a tcp that connected after 5 s: the
+		// round trips add at most 10 s to the upgrade's budget. The wait
+		// starts after the connect, which the tcp budget would have ended
+		// first.
+		auto.transport.clientStrategy.settings.HandshakeTimeout = 30 * time.Second
 		auto.dialH1(0, 5*time.Second, 0)
 		time.Sleep(6 * time.Second)
 		if wait, _ := auto.waitH1DialProgress(ctx, TransportModeH3); wait != 5*time.Second+settings.H1DialStallMaxTimeout-6*time.Second {

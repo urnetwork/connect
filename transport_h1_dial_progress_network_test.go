@@ -95,6 +95,8 @@ type slowLinkOptions struct {
 	// a lost connection's re-dial spread, which the transport draws at its
 	// longest; zero for none
 	reconnectJitter time.Duration
+	// the link's round trip; zero for slowLinkRoundTrip
+	roundTrip time.Duration
 }
 
 // A phone on a slow link: h1's front behind the link's tcp, direct H3 on 443
@@ -121,7 +123,11 @@ func newSlowLinkPath(t *testing.T, ctx context.Context, options slowLinkOptions)
 		startTime:      time.Now(),
 		firstSentTimes: map[int]time.Duration{},
 	}
-	path.network = newCarrierTestNetwork(slowLinkRoundTrip / 2)
+	roundTrip := options.roundTrip
+	if roundTrip <= 0 {
+		roundTrip = slowLinkRoundTrip
+	}
+	path.network = newCarrierTestNetwork(roundTrip / 2)
 	path.network.setShape(func(packet *simnet.Packet) []time.Duration {
 		if frontAddr, ok := carrierTestFrontAddr(packet.To); ok {
 			path.noteSent(frontAddr.Port)
@@ -129,7 +135,7 @@ func newSlowLinkPath(t *testing.T, ctx context.Context, options slowLinkOptions)
 		if options.udpBlocked {
 			return nil
 		}
-		return []time.Duration{slowLinkRoundTrip / 2}
+		return []time.Duration{roundTrip / 2}
 	})
 	certificate := newCarrierTestSpaceCertificate(t)
 	path.whodisFront = newCarrierTestFront(t, path.network, DefaultDnsPort, certificate, carrierTestFrontOptions{whodis: true})
@@ -139,7 +145,7 @@ func newSlowLinkPath(t *testing.T, ctx context.Context, options slowLinkOptions)
 	}
 	strategy := newCarrierTestStrategy(ctx, path.network, certificate.roots, carrierTestClientOptions{
 		configure: func(settings *ClientStrategySettings) {
-			settings.ConnectSettings.DialContextSettings.DialContext = slowLinkDialTcp(path.h1Front, slowLinkRoundTrip)
+			settings.ConnectSettings.DialContextSettings.DialContext = slowLinkDialTcp(path.h1Front, roundTrip)
 		},
 	})
 	path.settings = newSlowLinkPhoneSettings(path.network, certificate.roots)
@@ -387,6 +393,30 @@ func TestSlowLinkPhoneStartsQuicWhereH1IsBlocked(t *testing.T) {
 		}
 		if mode, _ := path.transport.transport.activeMode(); mode != TransportModeH3 {
 			t.Errorf("the active mode is %s", mode)
+		}
+		path.close(t, cancel)
+	})
+}
+
+// At a 1.8 s round trip h1's tcp connects inside its budget, but its tls and
+// upgrade would end at 5.4 s, past the dial's 5 s deadline, where it fails.
+// Direct H3 dials once the tcp connected and its pacing allows, before that
+// deadline, as it dialed 2 s in before, and carries the transport.
+func TestSlowLinkPhoneStartsQuicWhereH1CannotMakeItsDeadline(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		const roundTrip = 1800 * time.Millisecond
+		path := newSlowLinkPath(t, ctx, slowLinkOptions{roundTrip: roundTrip})
+		path.transport.watch(30 * time.Second)
+		bound := roundTrip + path.transport.transport.clientStrategy.settings.MaxNextConnectDelay
+		if sentTime, ok := path.firstSentTime(443); !ok || bound < sentTime {
+			t.Errorf("direct H3 first sent at %s (%t), want within %s", sentTime, ok, bound)
+		}
+		connectTimes := path.transport.connectedTimes
+		if connectBound := bound + 2*roundTrip + time.Second; len(connectTimes) == 0 || connectBound < connectTimes[0] {
+			t.Errorf("connected at %v, want first within %s", connectTimes, connectBound)
 		}
 		path.close(t, cancel)
 	})
