@@ -3773,9 +3773,18 @@ paths:
         proxy of this network."; a WireGuard proxy, "This proxy has
         WireGuard. A proxy carries WireGuard or OpenVPN, not both." The
         response is `Cache-Control: no-store`.
+
+        A keyed request is recorded in the database, because running it again
+        could revoke the profile its first answer handed out
+        (`revoke_previous`): a repeat of the key gets that answer for 5
+        minutes, and while the record cannot be reached the request is
+        refused with 503 rather than run.
       operationId: networkProxyOpenVpnProfile
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -3785,12 +3794,23 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProxyOpenVpnProfileResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /network/proxy/openvpn-profile/revoke:
     post:
