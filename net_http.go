@@ -2291,9 +2291,11 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		}
 		var result *evalResult
 		func() {
-			// the attempt gives up its place even when the dialer panics
+			// the attempt gives up its place even when the dialer panics. Its
+			// end reads the result as it came back: only the receiver reads the
+			// body of the http response it selects (evalResult.materialize)
 			defer func() {
-				attemptEnd(result != nil && (result.Selected().err == nil || result.terminal))
+				attemptEnd(result != nil && (result.err == nil || result.terminal))
 			}()
 			result = evalDialer(attemptCtx, dialer)
 		}()
