@@ -41,7 +41,9 @@ func uplinkFreshnessBar(reliabilitySettings *ReliabilitySettings) time.Duration 
 //     epoch, a network change or a resume;
 //   - warm while the tunnel received return traffic within the freshness
 //     bar, since the first arrival after the last longer break
-//     (uplinkWarmSinceNanos).
+//     (uplinkWarmSinceNanos);
+//   - stale while the uplink gate holds a stale epoch, up to its hold cap
+//     (UplinkStalenessMaxHold), as the gate itself reads it.
 //
 // Safe for concurrent use.
 func (self *RemoteUserNatMultiClient) linkEvidence(now time.Time) linkEvidence {
@@ -52,9 +54,12 @@ func (self *RemoteUserNatMultiClient) linkEvidence(now time.Time) linkEvidence {
 	if warmSinceNanos := self.uplinkWarmSinceNanos.Load(); evidence.warm && warmSinceNanos != 0 {
 		evidence.warmSince = time.Unix(0, warmSinceNanos)
 	}
+	maxHold := reliabilitySettings.UplinkStalenessMaxHold
 	self.uplinkStateLock.Lock()
 	defer self.uplinkStateLock.Unlock()
 	evidence.silent = !self.schedulerPauseHoldUntil.IsZero() && now.Before(self.schedulerPauseHoldUntil)
 	evidence.freshSince = self.uplinkFreshSince
+	evidence.stale = !self.uplinkStaleSince.IsZero() && !evidence.warm &&
+		(maxHold <= 0 || now.Sub(self.uplinkStaleSince) < maxHold)
 	return evidence
 }

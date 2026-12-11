@@ -89,6 +89,10 @@ type reraceExitSpec struct {
 	// client, in place of the hold, for a test that drops or delays some of
 	// them. Nil keeps the direct route.
 	providerRelay reraceProviderRelay
+	// How long after a source client is built its carrier registers, as a
+	// phone's does while its carrier budget is full or its dial is slow. Zero
+	// registers it with the client.
+	carrierRegisterDelay time.Duration
 }
 
 // Carries one provider's frames to one source client until ctx ends, owning
@@ -463,8 +467,21 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	routeReceive := make(chan []byte)
 	transportSend := NewSendGatewayTransport()
 	transportReceive := NewReceiveGatewayTransport()
-	client.RouteManager().UpdateTransport(transportSend, []Route{routeSend})
-	client.RouteManager().UpdateTransport(transportReceive, []Route{routeReceive})
+	registerCarrier := func() {
+		client.RouteManager().UpdateTransport(transportSend, []Route{routeSend})
+		client.RouteManager().UpdateTransport(transportReceive, []Route{routeReceive})
+	}
+	if 0 < exit.carrierRegisterDelay {
+		go func() {
+			select {
+			case <-ctx.Done():
+			case <-time.After(exit.carrierRegisterDelay):
+				registerCarrier()
+			}
+		}()
+	} else {
+		registerCarrier()
+	}
 	client.ContractManager().AddNoContractPeer(exit.provider.ClientId())
 
 	providerTransportSend := NewSendClientTransport(DestinationId(args.ClientId))
