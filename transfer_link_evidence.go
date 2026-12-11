@@ -59,6 +59,12 @@ type linkEvidence struct {
 	// When the current run of return traffic began: the first arrival after
 	// a break longer than the freshness bar. Meaningful while warm.
 	warmSince time.Time
+	// The uplink gate holds a stale epoch: the whole tunnel silent while two
+	// or more exits wait for answers. The exit timers do not hold for it (the
+	// channel's no-send-ack verdict bounds such a silence, as the carrier's
+	// read deadline does); a window does not judge a candidate's provider on
+	// an evaluation it ran (candidateLinkLate).
+	stale bool
 }
 
 // The owner's evidence about the device's link, read by the exit timers of a

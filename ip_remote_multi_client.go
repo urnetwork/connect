@@ -488,6 +488,12 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// drawn again every round, short enough that a provider that was only
 		// briefly failing is back within minutes
 		EvaluationFailureCooloff: 5 * time.Minute,
+		// half the 30 s ping budget: at a 1.5 s round trip, 15 s is ten round
+		// trips, room for the contract, the post-quantum seal (two round trips
+		// and the key history fetch), the ping, and one lost round trip's 3 s
+		// resend. A carrier that came up for less of the budget than this
+		// gave the provider too little to answer.
+		EvaluationMinCarrierShare: 0.5,
 		// the egress-dial lines' cadence (controlDialLogInterval)
 		EvaluationFailureLogInterval: 5 * time.Second,
 		// a connect server restart's transport reconnect ends well inside it
@@ -1362,6 +1368,15 @@ type MultiClientSettings struct {
 	// verdict removed (ip_remote_multi_client_cooloff.go). Non-positive
 	// disables the cool-off: the next round may offer the same provider again.
 	EvaluationFailureCooloff time.Duration
+	// The share of a candidate's evaluation, its ping budget (PingTimeout) at
+	// the ping's deadline, that its own carrier must have been up, and the
+	// device's link neither silent nor rebased, before an unanswered
+	// evaluation ping counts against the provider (candidateLinkLate). A carrier that came up late, on a phone whose
+	// carrier budget was full or a slow link, sent the provider too little to
+	// be answered in time; the failure is local and cools nothing off.
+	// Non-positive judges every candidate whose carrier registered at all;
+	// above 1 is 1.
+	EvaluationMinCarrierShare float64
 	// EvaluationFailureLogInterval is the per-line-shape emission floor for a
 	// window's unconditional evaluation-failure lines: client create, ping,
 	// budget and empty-enumerate failures. A hung window retries
@@ -16962,7 +16977,11 @@ func (self *multiClientWindow) expand(
 		for _, pendingFailure := range pendingPingFailures {
 			localContract := pendingFailure.args.providerEvaluation.localContractUnavailable()
 			// read before fail cancels the client and its generator forgets it
-			localCarrier := !localContract && self.candidateCarrierNeverRegistered(pendingFailure.client)
+			carrierReason := ""
+			if !localContract {
+				carrierReason = self.candidateDeadlineLocalReason(pendingFailure.client, pendingFailure.startedAt, time.Now())
+			}
+			localCarrier := carrierReason != ""
 			deadlineOwned := evaluationBudgetDeadlineOwned(
 				passDeadlineExpired,
 				self.ctx,
@@ -16980,7 +16999,7 @@ func (self *multiClientWindow) expand(
 				continue
 			}
 			if localCarrier {
-				self.recordLocalCarrierFailure(pendingFailure.args)
+				self.recordLocalCarrierFailure(pendingFailure.args, carrierReason)
 				continue
 			}
 			deadlineFailureCount += 1
@@ -17430,8 +17449,15 @@ requestCandidates:
 						// A client whose carrier never registered sent the
 						// provider nothing in the whole budget: its frames
 						// waited for a route (candidateCarrierNeverRegistered).
-						// Read before fail cancels it.
-						localCarrier := !localContract && self.candidateCarrierNeverRegistered(client)
+						// One whose carrier came up late, or was lost, or
+						// whose device's link went silent, gave the provider
+						// too little of it (candidateLinkLate). Read before
+						// fail cancels it.
+						carrierReason := ""
+						if !localContract {
+							carrierReason = self.candidateDeadlineLocalReason(client, pingStartedAt, time.Now())
+						}
+						localCarrier := carrierReason != ""
 						if !fail(!localContract && !localCarrier, initialPingExpired) {
 							return
 						}
@@ -17440,7 +17466,7 @@ requestCandidates:
 							return
 						}
 						if localCarrier {
-							self.recordLocalCarrierFailure(args)
+							self.recordLocalCarrierFailure(args, carrierReason)
 							return
 						}
 						// unconditional (V0), was V(2): the unanswered
@@ -17760,7 +17786,7 @@ func (self *multiClientWindow) recordEvaluationPingFailure(
 		return false
 	}
 	if evaluationCtx.Err() == nil && self.candidateCarrierNeverRegistered(client) {
-		self.recordLocalCarrierFailure(args)
+		self.recordLocalCarrierFailure(args, "carrier never registered")
 		return false
 	}
 	// unconditional (V0), was V(1): a ping-ack error is an
