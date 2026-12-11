@@ -147,8 +147,9 @@ func (self *reraceLinkCarrier) setUp(up bool) {
 
 // Carries frames from in to out after the link's delay, in order, until ctx
 // ends, owning each until out takes it. A frame that enters the link or is
-// still on it while it is black returns to the pool.
-func (self *reraceDeviceLink) relay(ctx context.Context, in <-chan []byte, out chan<- []byte) {
+// still on it while it is black returns to the pool. Every stream and
+// direction is alike. Implements reraceLink.
+func (self *reraceDeviceLink) relay(ctx context.Context, stream string, up bool, in <-chan []byte, out chan<- []byte) {
 	type delayedFrame struct {
 		frame []byte
 		due   time.Time
