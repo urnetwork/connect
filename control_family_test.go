@@ -205,7 +205,7 @@ func TestControlFamilyDemoteRefusedWhenOtherFamilyUnusable(t *testing.T) {
 //
 // The device this pins is the one the guard exists for: an IPv6-only handset
 // (ios has no CLAT; NAT64/DNS64 is the App Store-required configuration) with
-// this product's tunnel up. The tun carries RandomLocalIpv4's 10.a.b.h, which
+// this product's tunnel up. The tun carries TunnelLocalIpv4's 10.a.b.150, which
 // is IsGlobalUnicast, so a probe that accepts any global-unicast address
 // answers "IPv4 is available" on a device that has no IPv4 whatsoever -- and
 // the demotion of IPv6 that follows takes the control plane offline for five
@@ -216,7 +216,7 @@ func TestProbeFamilySupportIgnoresOurOwnTunnel(t *testing.T) {
 		flags: net.FlagUp | net.FlagLoopback,
 		addrs: []net.Addr{ipNet("127.0.0.1/8"), ipNet("::1/128")},
 	}
-	// the ios/darwin shape: PacketTunnelProvider installs RandomLocalIpv4
+	// the ios/darwin shape: PacketTunnelProvider installs TunnelLocalIpv4
 	utun := controlFamilyInterface{
 		name:  "utun4",
 		flags: net.FlagUp | net.FlagPointToPoint,
@@ -311,7 +311,7 @@ func TestProbeFamilySupportIgnoresOurOwnTunnel(t *testing.T) {
 }
 
 // The linux and windows apps name their tunnels themselves, urnet0 and the
-// URnetwork adapter, and carry the same addresses: a 10.a.b.h and a ULA from the
+// URnetwork adapter, and carry the same addresses: a 10.a.b.150 and a ULA from the
 // sdk's /48, both of them IsGlobalUnicast. Read as a path, the ipv6 half wakes
 // the pinned ipv6 transport on an ipv4-only host and lets a failure of ipv4
 // demote the only family it has, and the ipv4 half does the same on an

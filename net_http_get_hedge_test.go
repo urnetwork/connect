@@ -287,3 +287,53 @@ func TestHttpGetCancellationBeforeHedgeJoinsPreferred(t *testing.T) {
 		}
 	})
 }
+
+// A GET reads the body of the response it selects, and no other: its attempts
+// hand their responses back unread (evalResult.materialize). The preferred
+// route answers once its head start has passed and the alternative's attempt
+// began, and its body ends once the alternative answered, so both responses
+// are back when the strategy selects; a worker that read its own body would
+// read the alternative's as well.
+func TestHttpGetReadsTheBodyOfTheSelectedResponseAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		strategy := newGetHedgeTestStrategy(ctx, DefaultClientStrategySettings())
+		alternativeBegan := make(chan struct{})
+		preferredRead := make(chan struct{})
+		alternativeAnswered := make(chan struct{})
+		alternativeBody := &countingReader{Reader: strings.NewReader("alternative")}
+		addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
+			select {
+			case <-alternativeBegan:
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: request,
+				Body: &cancelTestWinnerBody{releaseLoser: preferredRead, loserReady: alternativeAnswered}}, nil
+		})
+		addGetHedgeTestRoute(strategy, false, 1, func(request *http.Request) (*http.Response, error) {
+			close(alternativeBegan)
+			select {
+			case <-preferredRead:
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
+			defer close(alternativeAnswered)
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: request,
+				Body: io.NopCloser(alternativeBody)}, nil
+		})
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example/network/provider-locations", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := strategy.HttpParallel(request)
+		if err != nil || result == nil || string(result.bodyBytes) != "{}" {
+			t.Fatalf("result=%v err=%v, want the preferred route's", result, err)
+		}
+		// HttpParallel joined the alternative's attempt before it returned
+		if alternativeBody.readCount != 0 {
+			t.Fatalf("the alternative's body was read %d time(s)", alternativeBody.readCount)
+		}
+	})
+}

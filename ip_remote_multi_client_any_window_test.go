@@ -120,7 +120,7 @@ func TestAnyWindowAdmitsEveryLabel(t *testing.T) {
 	for _, windowType := range []WindowType{WindowTypeQuality, WindowTypeSpeed} {
 		window := capabilityTestWindow(ctx, generator, settings, windowType)
 		window.initRequestSizing()
-		destinations, err := window.discoverDestinations(nil, false, windowType.RankMode())
+		destinations, err := window.discoverDestinations(nil, nil, false, windowType.RankMode())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -160,7 +160,7 @@ func TestAnyWindowAdmitsEveryLabel(t *testing.T) {
 		ipv4Only.mode.observe(echo)
 		window := capabilityTestWindow(ctx, ipv4Only, settings, WindowTypeQuality)
 		window.initRequestSizing()
-		if _, err := window.discoverDestinations(nil, false, "quality"); err != nil {
+		if _, err := window.discoverDestinations(nil, nil, false, "quality"); err != nil {
 			t.Fatal(err)
 		}
 		want := 1

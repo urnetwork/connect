@@ -101,10 +101,11 @@ func (self ContractKey) sendSequenceId() sendSequenceId {
 	}
 }
 
+// The outcome of one contract request. It says nothing of the payer's paid
+// status: no contract carries it (transfer.proto, StoredContract field 6).
 type ContractStatus struct {
-	Key     ContractKey
-	Error   *protocol.ContractError
-	Premium bool
+	Key   ContractKey
+	Error *protocol.ContractError
 }
 
 type ContractStatusFunction = func(ContractStatus *ContractStatus)
@@ -1389,13 +1390,8 @@ func (self *ContractManager) handleControlFrameForQueue(
 					}
 					return err
 				}
-				premium := false
-				if storedContract.Priority != nil {
-					premium = 0 < *storedContract.Priority
-				}
 				contractStatus = &ContractStatus{
-					Key:     contractKey,
-					Premium: premium,
+					Key: contractKey,
 				}
 				return nil
 			}
