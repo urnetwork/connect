@@ -412,6 +412,15 @@ func DefaultContractManagerSettingsWithBufferSize(bufferSize int) *ContractManag
 		CompanionRefusalHoldMax:         5 * time.Minute,
 		CompanionRefusalMaxDestinations: 1024,
 
+		// a need's deadline, as a sequence's contract wait
+		// (SendBufferSettings.CreateContractTimeout, 30 s); the platform's
+		// record of a created contract (1 minute from its write) outlasts it
+		// and the last request's 15 s budget. An entry, held only while its
+		// request is in flight or unanswered, is about 350 bytes, about
+		// 350 KiB at the bound
+		CreateContractRequestIdTimeout:  30 * time.Second,
+		CreateContractRequestIdMaxCount: 1024,
+
 		// Waits of 0.5-1, 1-2, 2-4 and 4-8 s spread five attempts over 7.5-15 s
 		// when each failure answers at once, which rides out a deploy's 502/503
 		// edge or a short api overload. A black-holed route spends each attempt's
@@ -583,6 +592,42 @@ type ContractManagerSettings struct {
 	// Test hook for the hold's jitter draw. Nil uses math/rand.
 	companionRefusalRandomForTest func(n int64) int64
 
+	// Every contract request carries a request id (CreateContract.request_id)
+	// that a platform which dedupes it answers a repeat of with the contract
+	// the first copy created. An id belongs to one operation: a contract need
+	// (the same key, sequence index and size) from its first request until it
+	// gets an answer or reaches its deadline. The transport's resends of a
+	// request repeat its bytes, so they always share it, and a retry of the
+	// need after a request that got no answer, such as a lost response, an
+	// outcome-unknown error or an answer that the id is still being created,
+	// reuses it, so a contract the first request did create is delivered
+	// instead of a second one being escrowed.
+	//
+	// The operation ends, and its id with it, when the platform answers with a
+	// contract or an error (including such an answer the out-of-band control
+	// discarded), when the need's owner ends it at its deadline (a send
+	// sequence's contract wait, SendBufferSettings.CreateContractTimeout, ends
+	// it when the wait ends without a contract: endCreateContractNeed), or this
+	// long after the id's first send, for an owner that never ends it. The
+	// failed operation's outcome stays unknown, and a later request for the
+	// same need is a new operation with a new id; nothing sends the old id
+	// again. Its second effect is a second contract, escrowed and expiring on
+	// its own, as a request without an id makes.
+	//
+	// So this is a need's deadline: no longer than the owners' own
+	// (CreateContractTimeout), and within the platform's record of a created
+	// contract (controller.ContractCreateRequestSettings.RecordTimeout, 1
+	// minute from the record's write), which a retry sent before the deadline
+	// must still find after its own request budget. An id is never shared by
+	// two requests in flight. Non-positive sends no request id, as a release
+	// before request ids did.
+	CreateContractRequestIdTimeout time.Duration
+	// How many contract needs keep a request id for a retry. At the bound the
+	// id kept longest is dropped first, which at worst lets that need's retry
+	// create a second contract, as before request ids. Non-positive keeps none:
+	// every request gets a new id, which still covers the transport's resends.
+	CreateContractRequestIdMaxCount int
+
 	// Bounds the retries of a close report's out-of-band cleanup, the one
 	// request that carries a checkpoint or final report once its native
 	// delivery has lost the client lifecycle: every report made after the
@@ -701,6 +746,10 @@ type ContractManager struct {
 	// Protected by mutex. The no-permission streak of each destination refused
 	// on its companion lane. See CompanionRefusalHoldMin.
 	companionRefusals map[Id]*companionRefusal
+	// Protected by mutex. The request id of each contract need whose request is
+	// in flight, or got no answer, kept outside the queue generations, which a
+	// need outlives between its retries. See CreateContractRequestIdTimeout.
+	createContractRequestIds map[contractCreateRequest]*createContractRequestId
 
 	// `provideSecretKeys` retains all keys until app restart (typically system restart)
 	// this makes it faster for clients to reconnect with existing contracts
@@ -2032,6 +2081,51 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		contractQueue.finishCreate(request)
 		self.closeContractQueue(contractKey, contractQueue)
 	}
+	// The request id for this request (see CreateContractRequestIdTimeout): the
+	// id of the need's last request when that one got no answer, within the
+	// timeout of the id's first send, and no request with it is in flight;
+	// otherwise a new id. A new id replaces the need's old one, so an old
+	// request still in flight, from a queue generation a route promotion
+	// retired, finishes without touching it. False when request ids are off.
+	requestId, identified := func() (Id, bool) {
+		timeout := self.settings.CreateContractRequestIdTimeout
+		if timeout <= 0 {
+			return Id{}, false
+		}
+		now := time.Now()
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		if entry, ok := self.createContractRequestIds[request]; ok && !entry.inFlight && now.Sub(entry.createTime) < timeout {
+			entry.inFlight = true
+			return entry.requestId, true
+		}
+		requestId := NewId()
+		maxCount := self.settings.CreateContractRequestIdMaxCount
+		if maxCount <= 0 {
+			return requestId, true
+		}
+		if self.createContractRequestIds == nil {
+			self.createContractRequestIds = map[contractCreateRequest]*createContractRequestId{}
+		}
+		delete(self.createContractRequestIds, request)
+		for maxCount <= len(self.createContractRequestIds) {
+			// the id kept longest, which an expired one is
+			var oldestRequest contractCreateRequest
+			var oldest *createContractRequestId
+			for candidateRequest, candidate := range self.createContractRequestIds {
+				if oldest == nil || candidate.createTime.Before(oldest.createTime) {
+					oldestRequest, oldest = candidateRequest, candidate
+				}
+			}
+			delete(self.createContractRequestIds, oldestRequest)
+		}
+		self.createContractRequestIds[request] = &createContractRequestId{
+			requestId:  requestId,
+			createTime: now,
+			inFlight:   true,
+		}
+		return requestId, true
+	}()
 
 	streamVersion := uint32(DefaultStreamVersion)
 	senderRole := contractKey.EncryptionRole.toProtobuf()
@@ -2045,11 +2139,20 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		StreamVersion:     &streamVersion,
 		SenderRole:        &senderRole,
 	}
+	if identified {
+		createContract.RequestId = requestId.Bytes()
+	}
 	if self.settings.TrackUsedContracts {
 		createContract.UsedContractIds = contractQueue.UsedContractIdBytes()
 	}
 	frame, err := ToFrame(createContract, self.settings.ProtocolVersion)
 	if err != nil {
+		if identified {
+			// Never sent: the id keeps its standing. A kept id, which an
+			// earlier unanswered request may have created a contract under,
+			// stays kept for the need's next request.
+			self.finishCreateContractRequestId(request, requestId, false)
+		}
 		finish()
 		self.client.log.Infof("[contract]could not create contract frame = %s", err)
 		return false
@@ -2065,6 +2168,15 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		[]*protocol.Frame{frame},
 		func(resultFrames []*protocol.Frame, err error) {
 			defer finish()
+			if identified {
+				// Answered by a result with a contract or an error, or by one
+				// the out-of-band control discarded after closing its
+				// contracts. A result with neither, or an error without a
+				// result, is no answer yet. Runs before finish admits the
+				// need's next request, which then finds the id kept or retired.
+				answered := errors.Is(err, errOobResultDiscarded) || (err == nil && createContractResultAnswered(resultFrames))
+				defer self.finishCreateContractRequestId(request, requestId, answered)
+			}
 			defer self.finishOriginalWorkCreate(resultFrames, err)
 			self.captureOriginalContractAdmission(originalRequest, resultFrames, err)
 			if err == nil {
@@ -2825,6 +2937,64 @@ type contractCreateRequest struct {
 	key               ContractKey
 	seqIndex          uint64
 	transferByteCount ByteCount
+}
+
+// The request id of one contract need. See CreateContractRequestIdTimeout.
+type createContractRequestId struct {
+	requestId Id
+	// the id's first send
+	createTime time.Time
+	// a request that carries the id has not returned
+	inFlight bool
+}
+
+// Ends the request of `request` that carried `requestId`. An answer retires
+// the id; a request that got none, or was never sent, leaves it to the need's
+// next request.
+func (self *ContractManager) finishCreateContractRequestId(request contractCreateRequest, requestId Id, answered bool) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	entry, ok := self.createContractRequestIds[request]
+	if !ok || entry.requestId != requestId {
+		return
+	}
+	if answered {
+		delete(self.createContractRequestIds, request)
+	} else {
+		entry.inFlight = false
+	}
+}
+
+// Ends the operation of the contract need at `contractKey` and
+// `contractSeqIndex`, of any size, whose owner stopped waiting for it without
+// a contract: its deadline passed, or the owner closed. Its request id is
+// dropped, so the need's next request is a new operation with a new id, and a
+// request that still carries the old id finishes without keeping it. See
+// CreateContractRequestIdTimeout.
+func (self *ContractManager) endCreateContractNeed(contractKey ContractKey, contractSeqIndex uint64) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	for request := range self.createContractRequestIds {
+		if request.key == contractKey && request.seqIndex == contractSeqIndex {
+			delete(self.createContractRequestIds, request)
+		}
+	}
+}
+
+// Whether result frames answer a contract request: a result that carries a
+// contract or an error. A result with neither answers a request whose id an
+// earlier copy is still creating, which is no answer yet.
+func createContractResultAnswered(resultFrames []*protocol.Frame) bool {
+	for _, frame := range resultFrames {
+		if frame.GetMessageType() != protocol.MessageType_TransferCreateContractResult {
+			continue
+		}
+		result := &protocol.CreateContractResult{}
+		if ProtoUnmarshal(frame.MessageBytes, result) == nil && (result.Contract != nil || result.Error != nil) {
+			return true
+		}
+	}
+	return false
 }
 
 type contractQueue struct {

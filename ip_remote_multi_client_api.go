@@ -42,6 +42,10 @@ type MultiClientGeneratorClientArgs struct {
 // the same ownership/authorization rules as the API. Implementations own
 // their parent credential; SetByJwt updates only the default HTTP authority.
 // A returned error never falls back to HTTP: a mint may already have committed.
+// Each mint is one operation (api_idempotency.go): its ctx carries a key of
+// its own (IdempotencyKeyFromContext), new for every mint, which an authority
+// that keeps the route's record of keys (the server's hosted authority)
+// records the mint under.
 type NetworkClientCredentials interface {
 	AuthNetworkClient(context.Context, *AuthNetworkClientArgs) (*AuthNetworkClientResult, error)
 	RemoveNetworkClient(context.Context, *RemoveNetworkClientArgs) (*RemoveNetworkClientResult, error)
@@ -1544,13 +1548,22 @@ func (self *ApiMultiClientGenerator) prepareReplacementH1ForMint(ctx context.Con
 	return self.clientStrategy.prepareReplacementH1(ctx, self.platformUrl, settings), version
 }
 
+// One call is one mint and one operation (api_idempotency.go), with a key of
+// its own: the window's expansion, and each retry of a failed mint on the
+// window's timer, is a new operation. Over HTTP the api's call is the
+// operation, which retries with its key while its outcome is unknown, until
+// its deadline. In process the operation's key rides ctx to the authority,
+// which records the mint under it, and the call is sent once: no answer is lost
+// on the way back, and an ambiguous callback error is final for this attempt,
+// never a second public mint.
 func (self *ApiMultiClientGenerator) authNetworkClient(ctx context.Context, args *AuthNetworkClientArgs) (*AuthNetworkClientResult, error) {
 	if self.clientCredentials == nil {
 		return self.api.AuthNetworkClientSyncWithCtx(ctx, args)
 	}
-	// Match the HTTP strategy's finite outer request budget. An ambiguous
-	// callback error is final for this attempt, never a second public mint.
-	authCtx, cancel := context.WithTimeout(ctx, self.clientStrategy.settings.RequestTimeout)
+	operation := NewIdempotentOperation(self.api.idempotentOperationSettings)
+	// Match the HTTP strategy's finite outer request budget, which is the
+	// operation's deadline.
+	authCtx, cancel := context.WithTimeout(WithIdempotencyKey(ctx, operation.Key()), self.clientStrategy.settings.RequestTimeout)
 	defer cancel()
 	return self.clientCredentials.AuthNetworkClient(authCtx, args)
 }

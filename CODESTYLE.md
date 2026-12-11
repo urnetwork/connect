@@ -206,6 +206,8 @@ The hard question is when an operation has failed. After that point, a user who 
 - **Record final answers, and give back the key when a retry must run.** Record successes and final refusals. Release the key on a server error or a panic, so that a retry runs again. That means a committed effect must never be answered with a server error:
   - finish post-commit work under a bounded context detached from the request (`context.WithoutCancel` with a deadline);
   - when the effect is a single database transaction, record the answer in that transaction.
+
+  Contract creation is the exception: it gives its request id back on a refusal too, and records only the contracts it creates. Its refusals, such as too little balance or no permission, depend on state that changes between the retries of one contract need, so a retry must be decided again (owner decision, 2026-12-11).
 - **Choose storage by what a duplicate costs.**
   - **Money:** record durably, in PostgreSQL in or alongside the handler's transaction, and fail closed when the store is unavailable.
   - **Cheaper effects:** use Redis and fail open: the request runs unrecorded, as before keys existed.
