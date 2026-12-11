@@ -372,6 +372,9 @@ type reraceGenerator struct {
 	clientExits map[Id]*reraceExit
 	unsubs      map[Id]func()
 	clients     []*Client
+	// the clients built for each exit so far, which name each client's
+	// stream on the link
+	exitClientCounts map[*reraceExit]int
 	// each window client's carrier over the device link, when the test runs
 	// one
 	linkCarriers map[*Client]*reraceLinkCarrier
@@ -522,14 +525,27 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	towardClient := routeReceive
 	var linkCarrier *reraceLinkCarrier
 	if self.link != nil {
+		stream := func() string {
+			self.mutex.Lock()
+			defer self.mutex.Unlock()
+			if self.exitClientCounts == nil {
+				self.exitClientCounts = map[*reraceExit]int{}
+			}
+			ordinal := self.exitClientCounts[exit]
+			self.exitClientCounts[exit] = ordinal + 1
+			return fmt.Sprintf("%s/%d", exit.name, ordinal)
+		}()
 		linkCarrier = self.link.addCarrier(ctx, client, transportSend, routeSend, transportReceive, routeReceive)
 		providerReceive = make(chan []byte)
 		go self.link.relay(ctx, routeSend, providerReceive, reraceLinkDirection{
+			stream:  stream,
+			up:      true,
 			loss:    self.link.uplinkLoss,
 			carrier: linkCarrier,
 		})
 		towardClient = make(chan []byte)
 		downlink := reraceLinkDirection{
+			stream:   stream,
 			byteRate: self.link.downlinkByteRate,
 			queued:   &exit.downlinkQueued,
 			carrier:  linkCarrier,

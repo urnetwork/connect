@@ -48,6 +48,11 @@ type reraceDeviceLink struct {
 	// the platform transport's readers do (RouteManager.noteCarrierReceive).
 	// Set before the first client is built.
 	heartbeatInterval time.Duration
+	// Carries each window client's frames both ways in place of the link's
+	// own relay, nil for none: a model of a real access link
+	// (cellularFrameLink), which answers for their delay, rate and losses.
+	// Set before the first client is built.
+	frames func(ctx context.Context, stream string, up bool, in <-chan []byte, out chan<- []byte)
 
 	stateLock  sync.Mutex
 	blackout   bool
@@ -254,6 +259,11 @@ func (self *reraceLinkCarrier) setUp(up bool) {
 
 // One direction of a device link.
 type reraceLinkDirection struct {
+	// the window client's connection the frames cross on, a label stable
+	// across runs, and whether they go up, from the client toward its
+	// provider (reraceDeviceLink.frames)
+	stream string
+	up     bool
 	// serializes the frames at this many bytes per second ahead of the delay,
 	// zero for none
 	byteRate int
@@ -271,8 +281,12 @@ type reraceLinkDirection struct {
 // Carries frames from in to out after the link's delay, in order, until ctx
 // ends, owning each until out takes it. A frame that enters the link or is
 // still on it while it is black, or that the direction loses, returns to the
-// pool.
+// pool. A model of the link (frames) carries them in its place.
 func (self *reraceDeviceLink) relay(ctx context.Context, in <-chan []byte, out chan<- []byte, direction reraceLinkDirection) {
+	if self.frames != nil {
+		self.frames(ctx, direction.stream, direction.up, in, out)
+		return
+	}
 	byteRate, queued := direction.byteRate, direction.queued
 	type delayedFrame struct {
 		frame []byte
