@@ -91,10 +91,13 @@ func TestAnyWindowAsksWithIpv4AndAny(t *testing.T) {
 }
 
 // An any window keeps every provider the server answers, dualproto and tcp
-// alike, asks once, v4-capable, and never asks the separate v6-capable
-// request or starves the family over an answer without a dualstack provider:
-// it has no ipv6 need, from a server that echoes `select` or from one that
-// does not.
+// alike, asks v4-capable, and never asks the separate v6-capable request or
+// starves the family over an answer without a dualstack provider: it has no
+// ipv6 need, from a server that echoes `select` or from one that does not.
+// It asks once by rank; the quality window, which a udp flow asks first,
+// asks dualproto for one provider before that while it holds no exit that
+// carries udp, from a server that echoes `select`
+// (ip_remote_multi_client_udp_swap.go).
 func TestAnyWindowAdmitsEveryLabel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -130,13 +133,18 @@ func TestAnyWindowAdmitsEveryLabel(t *testing.T) {
 		}
 	}
 	calls := generator.recordedCalls()
-	if len(calls) != 2 {
-		t.Fatalf("calls %d, want one per window", len(calls))
+	if len(calls) != 3 {
+		t.Fatalf("calls %d, want the quality window's udp request and one by rank per window", len(calls))
 	}
-	for _, call := range calls {
+	for i, call := range calls {
+		protocol := ProviderProtocolCapabilityAny
+		if i == 0 {
+			// the quality window's udp request
+			protocol = ProviderProtocolCapabilityDualproto
+		}
 		if call.ipFamily != IpFamilyFilterV4Capable || call.providerSelect.Ip != ProviderIpCapabilityIpv4 ||
-			call.providerSelect.Protocol != ProviderProtocolCapabilityAny || call.providerSelect.DualstackTargetCount != 0 {
-			t.Errorf("request %+v, want one v4-capable ipv4 and any request with no ipv6 need", call)
+			call.providerSelect.Protocol != protocol || call.providerSelect.DualstackTargetCount != 0 {
+			t.Errorf("request %d %+v, want a v4-capable ipv4 and %s request with no ipv6 need", i, call, protocol)
 		}
 	}
 
@@ -155,8 +163,16 @@ func TestAnyWindowAdmitsEveryLabel(t *testing.T) {
 		if _, err := window.discoverDestinations(nil, false, "quality"); err != nil {
 			t.Fatal(err)
 		}
-		if got := ipv4Only.recordedCalls(); len(got) != 1 || got[0].ipFamily != IpFamilyFilterV4Capable {
-			t.Errorf("echo %t: calls %+v, want the main request alone", echo, got)
+		want := 1
+		if echo {
+			// the udp request goes only to a server that echoes `select`
+			want = 2
+		}
+		got := ipv4Only.recordedCalls()
+		if len(got) != want || slices.ContainsFunc(got, func(call capabilityTestCall) bool {
+			return call.ipFamily != IpFamilyFilterV4Capable
+		}) {
+			t.Errorf("echo %t: calls %+v, want %d v4-capable requests", echo, got, want)
 		}
 		if window.ipv6Starved(time.Now()) {
 			t.Errorf("echo %t: an answer without a dualstack provider starved a window with no ipv6 need", echo)

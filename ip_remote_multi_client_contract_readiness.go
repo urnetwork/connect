@@ -106,16 +106,83 @@ func (self *multiClientWindow) candidateCarrierNeverRegistered(client *multiClie
 	return !client.client.RouteManager().HasActiveTransport()
 }
 
-// A caller has already established that the candidate's carrier never
-// registered (candidateCarrierNeverRegistered). Its provider is not cooled off
-// or counted, and the platform is not counted either: the platform answered
-// the candidate's setup and contract, and a platform-unreachable diagnosis
-// would offer every app's "Can't reach URnetwork" prompt for a local wait.
-func (self *multiClientWindow) recordLocalCarrierFailure(args *multiClientChannelArgs) {
-	if ok, suppressed := self.pingFailThrottle.Allow(time.Now()); ok {
-		self.log.Infof("[multi]evaluation carrier never registered [%s]%s\n",
-			args.ClientId, suppressedSuffix(suppressed))
+// Why a candidate's own link gave its provider too little of the evaluation
+// that started at startedAt to judge it by an unanswered ping at now, its
+// deadline; "" when the provider had a fair evaluation. The provider had less
+// than EvaluationMinCarrierShare of the evaluation's time when, at the
+// deadline:
+//   - "carrier lost": the candidate's carrier is down, though the generator
+//     says it registered: its last frames waited for a route;
+//   - "carrier registered late": the carrier has been up for less than the
+//     share, as a phone's is when it came up late, waiting for its carrier
+//     budget or dialing over a slow link, or came back after a drop;
+//   - "device link silent": the device's link is silent (a resume's recovery
+//     window, or a tunnel-wide silence the uplink gate holds), or was rebased
+//     within the share (a network change, a resume, the end of such a
+//     silence).
+//
+// Only the ping deadline asks: an answer the provider refused is evidence at
+// any age. A bare channel and a window without the parent's evidence read the
+// carrier alone. Takes the generator's lock and the leaf locks behind the
+// evidence; call with no window lock held.
+func (self *multiClientWindow) candidateLinkLate(client *multiClientChannel, startedAt time.Time, now time.Time) string {
+	share := min(self.settings.EvaluationMinCarrierShare, 1)
+	if share <= 0 || client == nil || client.client == nil {
+		return ""
 	}
+	// the share of the time the evaluation ran: of PingTimeout at its own
+	// deadline, of less at a pass deadline that cut it short
+	minUp := time.Duration(float64(now.Sub(startedAt)) * share)
+	routeManager := client.client.RouteManager()
+	upSince := routeManager.CarrierUpSince()
+	if upSince.IsZero() {
+		// down now: a carrier that may have registered was lost; one that
+		// never did is candidateCarrierNeverRegistered's, and a generator
+		// that cannot say keeps the provider's verdict
+		if witness, ok := self.generator.(MultiClientGeneratorCarrierWitness); ok && witness.ClientMayHaveConnected(client.client) {
+			return "carrier lost"
+		}
+		return ""
+	}
+	if now.Sub(upSince) < minUp {
+		return "carrier registered late"
+	}
+	if self.linkEvidenceFunc != nil {
+		evidence := self.linkEvidenceFunc(now)
+		if evidence.silent || evidence.stale || now.Sub(evidence.freshSince) < minUp {
+			return "device link silent"
+		}
+	}
+	return ""
+}
+
+// A caller has already established that the candidate's carrier never
+// registered (candidateCarrierNeverRegistered), or that the candidate's link
+// gave its provider too little of the evaluation (candidateLinkLate), which
+// reason names. Its provider is not cooled off or counted, and the platform is
+// not counted either: the platform answered the candidate's setup and
+// contract, and a platform-unreachable diagnosis would offer every app's
+// "Can't reach URnetwork" prompt for a local wait.
+func (self *multiClientWindow) recordLocalCarrierFailure(args *multiClientChannelArgs, reason string) {
+	if ok, suppressed := self.pingFailThrottle.Allow(time.Now()); ok {
+		self.log.Infof("[multi]evaluation %s [%s]%s\n",
+			reason, args.ClientId, suppressedSuffix(suppressed))
+	}
+}
+
+// The local reason for a candidate's unanswered ping at its deadline, now, in
+// an evaluation that started at startedAt: its carrier never registered, or
+// its link gave the provider too little of the evaluation
+// (candidateLinkLate); "" when the silence is the provider's. Read before the
+// failure cancels the candidate.
+func (self *multiClientWindow) candidateDeadlineLocalReason(client *multiClientChannel, startedAt time.Time, now time.Time) string {
+	if self.candidateCarrierNeverRegistered(client) {
+		return "carrier never registered"
+	}
+	if reason := self.candidateLinkLate(client, startedAt, now); reason != "" {
+		return reason
+	}
+	return ""
 }
 
 // True during a local acquisition wait or after its failure, before any attempted

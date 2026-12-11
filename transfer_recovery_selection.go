@@ -218,7 +218,7 @@ func (self *SendSequence) selectDueRecovery(
 				deadline = physicalDeadline
 			}
 		}
-		if ackDeadline := self.ackLifetimeDeadline(item); !retainPastAckTimeout && deadline.After(ackDeadline) {
+		if ackDeadline := self.ackLifetimeDeadline(item, sendTime); !retainPastAckTimeout && deadline.After(ackDeadline) {
 			deadline = ackDeadline
 		}
 		if sendTime.Before(deadline) {
@@ -498,7 +498,7 @@ func (self *SendSequence) writeSelectedRecovery(item *sendItem, selection sendRe
 		recoveryStart = self.windowPacer.waiter.sentAt
 	}
 	item.resendTime = recoveryStart.Add(itemResendTimeout)
-	if ackDeadline := self.ackLifetimeDeadline(item); !retainPastAckTimeout && item.resendTime.After(ackDeadline) {
+	if ackDeadline := self.ackLifetimeDeadline(item, time.Now()); !retainPastAckTimeout && item.resendTime.After(ackDeadline) {
 		item.resendTime = ackDeadline
 	}
 	self.addResendItem(item)

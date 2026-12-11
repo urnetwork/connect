@@ -102,6 +102,21 @@ func (self *Client) receiveGapTimedOut(source TransferPath) {
 	}
 }
 
+// When the hole whose first later item arrived at since times out, judged at
+// now: GapTimeout after since, unless the sequence's client is a window client
+// whose owner gives evidence about the device's link (exitTimerDeadline). Then
+// the hole does not time out while that link is silent, its age counts from no
+// earlier than the end of the silence, and the short WarmGapTimeout applies
+// only while the tunnel receives from other exits. Called only by Run.
+func (self *ReceiveSequence) gapTimeoutDeadline(since time.Time, now time.Time) time.Time {
+	return self.client.exitTimerDeadline(
+		since,
+		self.receiveBufferSettings.GapTimeout,
+		self.receiveBufferSettings.WarmGapTimeout,
+		now,
+	)
+}
+
 // Records this sequence's open hole on its Client when it changes: since is
 // when the earliest item past the missing predecessor arrived, zero when no
 // hole is open. Called only by the sequence worker.
