@@ -4701,6 +4701,10 @@ func httpPostStreamRaw(
 		req.Header.Set("Authorization", "Bearer "+byJwt)
 		setClientInfoHeader(ctx, req.Header)
 	}
+	// the key of the operation the stream is sent for (IdempotentOperation,
+	// api_idempotency.go), as the strategy's POST sends it. The transport
+	// never resends a stream, so the key goes on the operation's own retries
+	setIdempotencyKeyHeader(ctx, req.Header)
 
 	var transport http.RoundTripper = newHttpPostStreamTransport(settings)
 	if direct := platformDirectHttpTransport(); direct != nil {

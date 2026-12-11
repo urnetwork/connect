@@ -2477,9 +2477,19 @@ paths:
         `already_in_progress` when this network already has a background run
         going, and `too_many_concurrent_runs` when the deployment-wide cap on
         concurrent runs is reached.
+
+        Each call reserves its ids against the deployment's hourly budget,
+        and reservations take turns, so concurrent calls never fill an hour
+        past its budget. A call sent again without an idempotency key
+        reserves again and removes nothing more; with the key of its first
+        send it is answered as that send was, and reserves nothing. A keyed
+        call takes a body as large as a call without a key does, not only
+        the 1 MiB the `Idempotency-Key` parameter names.
       operationId: removeNetworkClients
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -2489,14 +2499,31 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RemoveNetworkClientsResult"
         "400":
-          description: More than 1,000,000 distinct client ids. Plain text body.
+          description: |
+            More than 1,000,000 distinct client ids, with a plain text body;
+            or the idempotency key is malformed, with a JSON body whose
+            `code` is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: The deployment's bulk removal budget for the next 24 hours is spent; retry later. Plain text body.
 
@@ -3853,6 +3880,13 @@ paths:
         The request body is the raw log file content, streamed to storage.
         Note the `{clientId}` path segment is actually the feedback id the log
         is attached to.
+
+        A network uploads one feedback's logs per 5 minutes; another
+        feedback's upload in that time is answered with `error` (rate
+        limited). A feedback's logs are uploaded once: a retry after an
+        upload of them finished is answered as uploaded without reading the
+        body, and a retry of an upload that was cut off, or that is still
+        running, uploads in its own 5 minutes again.
       operationId: logUpload
       security:
         - BearerAuth: []
@@ -7652,6 +7686,9 @@ paths:
       description: |
         Change the network name of the calling network. The previous name
         enters a reclaim cooldown. Subject to the account action rate limit.
+        A change to the name the network has already is answered as done and
+        spends no attempt, so a resend of a change whose answer was lost
+        costs nothing.
       operationId: accountChangeName
       security:
         - BearerAuth: []
@@ -7680,7 +7717,8 @@ paths:
         changing have SEPARATE daily budgets: a first-time claim does not
         consume any of the rename budget, and vice versa. Renaming a name that
         is still inside its reclaim cooldown is charged to the change-name
-        budget instead.
+        budget instead. A claim of the name the network has already is
+        answered as done and spends no attempt.
       operationId: accountClaimName
       security:
         - BearerAuth: []
@@ -12661,9 +12699,12 @@ paths:
         platforms: an event without one is rejected. Unknown event names, unknown prop keys,
         missing required props and ill-typed values are refused PER EVENT in
         `rejected` (the rest of the batch is stored); a rejection is final,
-        the client must not resend that event. `connect.first` (once per
-        network) and `offer.screen.eligible` (once per network and surface)
-        are accepted and not stored again when the network already has them.
+        the client must not resend that event. An event whose `event_id`
+        is stored already is accepted and not stored again, nor applied
+        again (a welcome-back answer). `connect.first` (once per network)
+        and `offer.screen.eligible` (once per network and surface) are
+        accepted and not stored again when the network already has them,
+        however many batches carry them at once.
         The server counts every event by platform, name, outcome and refusal
         reason (`urnetwork_onboarding_client_events_total`); the answer does
         not change with it. No free text is stored except
@@ -12776,9 +12817,10 @@ paths:
         dropped, a value that is not one of its kind is left out, and the call
         stacks are cut to their bounds (`truncated`). Nothing of the caller is
         stored with it: no network, user, client or device id, and no
-        address. A report is kept 30 days, once per day per `report_id` (a
-        retried upload is stored once). While the server's crash report
-        storage is off, the reports are accepted and dropped.
+        address. A report is kept 30 days, once per `report_id` (a retried
+        upload is stored once, also when the retry is on the next day, UTC,
+        within a day of the first). While the server's crash report storage
+        is off, the reports are accepted and dropped.
 
         The apps call it with their client token (a client JWT, from `POST
         /network/auth-client`); any credential is accepted.
@@ -12906,7 +12948,9 @@ paths:
         with its email template's name (`e4b_offer`) instead, so a client
         routes by the slug in the link and reads `step` only for a link
         without one. An app open (`/network/auth-client`) within 48 h of an
-        onboarding click is attributed to it as `app.opened`.
+        onboarding click is attributed to it as `app.opened`. A click sent
+        again with its `click_id` writes no event twice; a second click,
+        under another id or none, is recorded again.
 
         No authentication: the signed token is the credential, and the
         response carries nothing about the network beyond where its email's
@@ -19798,6 +19842,17 @@ components:
       description: The fields every client event carries.
       required: [name, platform]
       properties:
+        event_id:
+          type: string
+          format: uuid
+          description: |
+            The client's id of this occurrence of the event, the same in
+            every send of it: the server stores an event once by its id, so a
+            batch sent again (its answer lost, after a restart, or joined by
+            new events) stores no event twice, and is answered as accepting
+            it. Missing, or not a uuid, and the server names the event itself,
+            and every send of it is stored. The sdk's event queue names each
+            event it takes.
         name:
           type: string
         at:
@@ -20481,6 +20536,15 @@ components:
       properties:
         token:
           type: string
+        click_id:
+          type: string
+          format: uuid
+          description: |
+            The click's id, the same in every send of the click: the server
+            writes a click's events once by it, so a click sent again after
+            its answer was lost adds none, and is answered as the click was.
+            A new click, the reader's own, has a new id. Missing, or not a
+            uuid, and every send writes the click's events.
 
     LandingStep:
       type: string
