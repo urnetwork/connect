@@ -1,0 +1,337 @@
+package connect
+
+// transport_h1_dial_progress.go -- what h1 does about connecting, which an
+// Auto transport's h3 carriers wait on.
+//
+// Auto prefers h1. Its h3 carriers, direct H3 and a tier behind it each dns
+// carrier, are for a network where h1 does not connect. They used to start
+// ModeInitialDelay a tier into the transport and after a network change,
+// whatever h1's dial was doing by then, and direct H3 started at once after a
+// lost h1 connection while h1 waited out its re-dial spread. At a 1.5 s round
+// trip h1's tcp had not even connected 2 s in, so every dial of a phone raced
+// QUIC beside h1, and a carrier that won carried until h1 was back and then
+// drained beside it for 30 to 60 s with half of the client's messages
+// (cellular-1210 §2.5).
+//
+// The carriers wait on h1's own progress instead (waitH1DialProgress):
+//   - while h1's name resolves: until it has, at most H1DialStallMaxTimeout
+//     from the resolution's start. The carriers resolve their names through
+//     the same resolver, so one that started meanwhile would only race h1
+//     from the answer on;
+//   - while h1's dial has no tcp connection: for H1TcpStallRoundTrips of the
+//     round trip of h1's last tcp connection on this network, from the dial's
+//     first tcp attempt;
+//   - once its tcp connected, while tls and the upgrade run: for
+//     H1HandshakeStallRoundTrips of that connection's own round trip;
+//   - while h1 is between dials: for the tcp budget from when it is due to
+//     dial, the transport's start, a network change, the end of a hold, or
+//     the end of a lost connection's longest re-dial spread (ReconnectJitter);
+//   - not at all once h1 has failed on this network, or after it lost a
+//     connection whose path went silent, which an h1 that a filter froze
+//     connects again as readily.
+//
+// Each budget is at least ModeInitialDelay, the head start a carrier had, and
+// takes at most H1DialStallMaxTimeout from the round trip. A dns carrier still
+// trails direct H3 by ModeInitialDelay a tier past the end of the wait, and the
+// h3 gate orders the family's dials (platform_h3_gate.go). The wait ends at
+// once when a better mode carries the transport.
+//
+// h1's resolution and tcp are what the strategy's dialer reports through the
+// dial's request-local observer (tun_dial_observation.go): the resolution of
+// the dial's target and each of its tcp attempts, so the connections of the
+// resolver's own DoH report nothing. A dial that no instrumented dialer makes,
+// such as one through a proxy, reports nothing, and the carriers wait the tcp
+// budget from its start, as they waited ModeInitialDelay before. A
+// replacement's prepared socket is connected when its dial starts.
+//
+// The progress is a MonitorValue: the h1 runner, the attempts of its dial and a
+// network change write it, and each carrier reads it and waits on its change.
+
+import (
+	"context"
+	"time"
+)
+
+// What h1 does about connecting at one instant. Comparable, for its
+// MonitorValue.
+type h1DialProgress struct {
+	// counts h1's dials and the network changes, so that an attempt of an
+	// earlier dial reports nothing
+	generation uint64
+	// h1 has a dial in flight, which began at dialTime
+	dialing  bool
+	dialTime time.Time
+	// the dial's first resolution of its target began at dnsStartTime; zero
+	// for none yet
+	dnsStartTime time.Time
+	// the dial's first tcp attempt began at tcpStartTime, and its first tcp
+	// connection completed at tcpConnectTime, tcpRoundTrip after its attempt
+	// began; zero for not yet, and a round trip of zero for one the dial did
+	// not see begin
+	tcpStartTime   time.Time
+	tcpConnectTime time.Time
+	tcpRoundTrip   time.Duration
+	// while h1 does not dial: when it is due to
+	dueTime time.Time
+	// h1's last dial connected, and its connection has not ended
+	connected bool
+	// h1's last dial on this network failed, at failTime
+	failed   bool
+	failTime time.Time
+	// the last connection h1 lost had gone silent, at silentLossTime
+	silentLoss     bool
+	silentLossTime time.Time
+	// the round trip of h1's last tcp connection on this network, zero for
+	// none yet
+	roundTrip time.Duration
+}
+
+// Starts h1's progress at the transport's start, when h1 is due to dial.
+func newH1DialProgress() *MonitorValue[h1DialProgress] {
+	return NewMonitorValue(h1DialProgress{
+		dueTime: time.Now(),
+	})
+}
+
+// Updates h1's progress. A transport a fixture built without its constructor
+// keeps none.
+func (self *PlatformTransport) updateH1DialProgress(update func(progress h1DialProgress) h1DialProgress) {
+	if self.h1Progress != nil {
+		self.h1Progress.Update(update)
+	}
+}
+
+// Notes that h1 begins a dial. Returns the dial's generation, which its
+// attempts report with (h1DialObserver) and its end names (noteH1DialEnd).
+func (self *PlatformTransport) noteH1DialStart() uint64 {
+	now := time.Now()
+	var generation uint64
+	self.updateH1DialProgress(func(progress h1DialProgress) h1DialProgress {
+		progress.generation += 1
+		generation = progress.generation
+		progress.dialing = true
+		progress.dialTime = now
+		progress.dnsStartTime = time.Time{}
+		progress.tcpStartTime = time.Time{}
+		progress.tcpConnectTime = time.Time{}
+		progress.tcpRoundTrip = 0
+		progress.connected = false
+		progress.silentLoss = false
+		return progress
+	})
+	return generation
+}
+
+// The observer of the resolution and the tcp attempts of h1's dial of the
+// generation, for the dial's context to carry (WithTunDialObserver). The first
+// resolution and the first tcp attempt to begin and the first connection
+// count, and an event of another dial says nothing. Never blocks, and is safe
+// for the concurrent attempts of a race.
+func (self *PlatformTransport) h1DialObserver(generation uint64) func(TunDialEvent) {
+	return func(event TunDialEvent) {
+		now := time.Now()
+		self.updateH1DialProgress(func(progress h1DialProgress) h1DialProgress {
+			if progress.generation != generation || !progress.dialing {
+				return progress
+			}
+			switch event {
+			case TunDialDnsStarted:
+				if progress.dnsStartTime.IsZero() {
+					progress.dnsStartTime = now
+				}
+			case TunDialTcpStarted:
+				if progress.tcpStartTime.IsZero() {
+					progress.tcpStartTime = now
+				}
+			case TunDialTcpConnected:
+				if progress.tcpConnectTime.IsZero() {
+					progress.tcpConnectTime = now
+					if !progress.tcpStartTime.IsZero() {
+						progress.tcpRoundTrip = now.Sub(progress.tcpStartTime)
+					}
+					if 0 < progress.tcpRoundTrip {
+						progress.roundTrip = progress.tcpRoundTrip
+					}
+				}
+			}
+			return progress
+		})
+	}
+}
+
+// Notes the end of h1's dial of the generation, connected or not. A dial that
+// failed on this network also sets the failure (setH1DialFailed).
+func (self *PlatformTransport) noteH1DialEnd(generation uint64, connected bool) {
+	now := time.Now()
+	self.updateH1DialProgress(func(progress h1DialProgress) h1DialProgress {
+		if progress.generation != generation || !progress.dialing {
+			return progress
+		}
+		progress.dialing = false
+		progress.connected = connected
+		progress.dueTime = now
+		return progress
+	})
+}
+
+// Notes the end of an h1 connection whose peer had been silent for silence.
+// lost is false for one a hold or a network change closed, after which h1 is
+// due to dial again at once. One whose peer was heard until about its end died
+// with the peer, on a path that works, as when a server restarts or drains: h1
+// dials again at the latest at the end of its longest re-dial spread. One
+// whose path went silent is no reason to wait for h1: an h1 that a filter
+// froze connects again as readily. Call it before the election hears of the
+// end, which wakes the lower modes.
+func (self *PlatformTransport) noteH1ConnectionEnd(silence time.Duration, lost bool) {
+	now := time.Now()
+	self.updateH1DialProgress(func(progress h1DialProgress) h1DialProgress {
+		progress.connected = false
+		progress.dueTime = now
+		switch {
+		case !lost:
+		// a write that a frozen path blocks fails after WriteTimeout, so a
+		// peer heard within it was heard until about the end
+		case silence < self.settings.WriteTimeout:
+			progress.dueTime = now.Add(max(0, self.settings.ReconnectJitter))
+		default:
+			progress.silentLoss = true
+			progress.silentLossTime = now
+		}
+		return progress
+	})
+}
+
+// Starts h1's progress over for a network change: h1 is due to dial on the new
+// path now, nothing it measured or met on the old one counts, and the attempts
+// of a dial on the old path report nothing.
+func (self *PlatformTransport) noteH1NetworkChange() {
+	now := time.Now()
+	self.updateH1DialProgress(func(progress h1DialProgress) h1DialProgress {
+		progress.generation += 1
+		progress.dialing = false
+		progress.dueTime = now
+		progress.failed = false
+		progress.silentLoss = false
+		progress.roundTrip = 0
+		return progress
+	})
+}
+
+// Notes whether h1's last dial on this network failed.
+func (self *PlatformTransport) noteH1DialFailed(failed bool) {
+	now := time.Now()
+	self.updateH1DialProgress(func(progress h1DialProgress) h1DialProgress {
+		if progress.failed == failed {
+			return progress
+		}
+		progress.failed = failed
+		if failed {
+			progress.failTime = now
+		}
+		return progress
+	})
+}
+
+// Whether the mode, a carrier of an Auto transport that ranks below h1, waits
+// on h1's progress before it dials. A ModeInitialDelay of zero gives h1 no head
+// start, and the carriers dial at once, as they did.
+func (self *PlatformTransport) waitsForH1(mode TransportMode) bool {
+	return self.targetMode == TransportModeAuto && isH3TransportMode(mode) &&
+		self.isBetterMode(TransportModeH1, mode) && self.h1Progress != nil &&
+		0 < self.settings.ModeInitialDelay
+}
+
+// How long the mode trails direct H3 once the wait for h1 ends: its tiers past
+// the first below h1, ModeInitialDelay each.
+func (self *PlatformTransport) h1WaitTierDelay(mode TransportMode) time.Duration {
+	return max(0, self.modeInitialDelay(mode)-self.modeInitialDelay(TransportModeH1)-self.settings.ModeInitialDelay)
+}
+
+// One budget of h1's dial: roundTrips of roundTrip, at least ModeInitialDelay,
+// and of the round trips at most H1DialStallMaxTimeout. ModeInitialDelay with
+// no round trip.
+func (self *PlatformTransport) h1DialStallTimeout(roundTrips int, roundTrip time.Duration) time.Duration {
+	timeout := max(0, self.settings.ModeInitialDelay)
+	if 0 < roundTrips && 0 < roundTrip {
+		scaled := time.Duration(roundTrips) * roundTrip
+		if 0 < self.settings.H1DialStallMaxTimeout {
+			scaled = min(scaled, self.settings.H1DialStallMaxTimeout)
+		}
+		timeout = max(timeout, scaled)
+	}
+	return timeout
+}
+
+// The most h1's name resolution holds the carriers: H1DialStallMaxTimeout, and
+// at least ModeInitialDelay.
+func (self *PlatformTransport) h1ResolveStallTimeout() time.Duration {
+	return max(0, self.settings.ModeInitialDelay, self.settings.H1DialStallMaxTimeout)
+}
+
+// When h1's progress stops holding a carrier back, for a wait that began at
+// waitTime; false while h1 carries the transport or is about to.
+func (self *PlatformTransport) h1StallTime(progress h1DialProgress, waitTime time.Time) (time.Time, bool) {
+	switch {
+	case progress.failed:
+		return progress.failTime, true
+	case progress.silentLoss:
+		return progress.silentLossTime, true
+	case progress.connected:
+		return time.Time{}, false
+	case progress.dialing && !progress.tcpConnectTime.IsZero():
+		roundTrip := progress.tcpRoundTrip
+		if roundTrip <= 0 {
+			roundTrip = progress.roundTrip
+		}
+		return progress.tcpConnectTime.Add(self.h1DialStallTimeout(self.settings.H1HandshakeStallRoundTrips, roundTrip)), true
+	case progress.dialing && !progress.tcpStartTime.IsZero():
+		return progress.tcpStartTime.Add(self.h1DialStallTimeout(self.settings.H1TcpStallRoundTrips, progress.roundTrip)), true
+	case progress.dialing && !progress.dnsStartTime.IsZero():
+		return progress.dnsStartTime.Add(self.h1ResolveStallTimeout()), true
+	case progress.dialing:
+		// a dial that reports no progress
+		return progress.dialTime.Add(self.h1DialStallTimeout(self.settings.H1TcpStallRoundTrips, progress.roundTrip)), true
+	default:
+		dueTime := progress.dueTime
+		if dueTime.Before(waitTime) {
+			dueTime = waitTime
+		}
+		return dueTime.Add(self.h1DialStallTimeout(self.settings.H1TcpStallRoundTrips, progress.roundTrip)), true
+	}
+}
+
+// Parks an Auto transport's h3 carrier while h1 makes progress, and a dns
+// carrier for its tier past that (see the file header). The runners call it
+// only when they were standing down: a carrier that was itself carrying
+// traffic re-dials at once. Returns false when ctx ends, and true when the
+// wait is over or a better mode carries the transport (the caller re-checks
+// stand down).
+func (self *PlatformTransport) waitH1DialProgress(ctx context.Context, mode TransportMode) bool {
+	if !self.waitsForH1(mode) {
+		return true
+	}
+	waitTime := time.Now()
+	tierDelay := self.h1WaitTierDelay(mode)
+	for {
+		progress, progressNotify := self.h1Progress.Get()
+		standDown, modeNotify := self.standDown(mode)
+		if standDown {
+			return true
+		}
+		var stall <-chan time.Time
+		if stallTime, ok := self.h1StallTime(progress, waitTime); ok {
+			remaining := time.Until(stallTime.Add(tierDelay))
+			if remaining <= 0 {
+				return true
+			}
+			stall = time.After(remaining)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-progressNotify:
+		case <-modeNotify:
+		case <-stall:
+		}
+	}
+}
