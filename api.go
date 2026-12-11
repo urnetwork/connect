@@ -214,19 +214,64 @@ type AuthPasswordResetResult struct {
 	UserAuth string `json:"user_auth"`
 }
 
+// Why the server sent no code for a password reset or a verification: a rate
+// limit, an address it refuses, or a send that failed or timed out.
+// AuthPasswordReset and AuthVerifySend return it as their error.
+type AuthVerifySendError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	// seconds until a new code can be requested; zero when not known
+	RetryAfterSeconds int `json:"retry_after_seconds,omitempty"`
+}
+
+func (self *AuthVerifySendError) Error() string {
+	return self.Message
+}
+
+// What AuthPasswordReset sends: the caller's args, asking for a code the
+// server did not send as a coded result (`result_errors`). The server keeps
+// that result for the request's idempotency key, so a retry after a lost
+// answer gets it. Without it the server answers a failed send 502, which it
+// does not keep, and a retry under the key sends another code (owner
+// decision, 2026-12-11).
+type authPasswordResetRequest struct {
+	*AuthPasswordResetArgs
+	ResultErrors bool `json:"result_errors"`
+}
+
+// The answer to authPasswordResetRequest: the result, or the code not sent.
+type authPasswordResetAnswer struct {
+	AuthPasswordResetResult
+	Error *AuthVerifySendError `json:"error,omitempty"`
+}
+
 // One call is one operation: a request whose answer is lost is retried with
 // the call's idempotency key, which mails no second code and does not void
-// the code the first request mailed.
+// the code the first request mailed. A code the server did not send is the
+// call's error, an *AuthVerifySendError, which the server keeps for the key
+// like any answer (authPasswordResetRequest).
 func (self *BringYourApi) AuthPasswordReset(authPasswordReset *AuthPasswordResetArgs, callback AuthPasswordResetCallback) {
 	go HandleError(func() {
 		HttpPostWithRawFunction(
 			self.ctx,
 			self.idempotentHttpPostRaw(),
 			fmt.Sprintf("%s/auth/password-reset", self.apiUrl),
-			authPasswordReset,
+			&authPasswordResetRequest{
+				AuthPasswordResetArgs: authPasswordReset,
+				ResultErrors:          true,
+			},
 			self.ByJwt(),
-			&AuthPasswordResetResult{},
-			callback,
+			&authPasswordResetAnswer{},
+			NewApiCallback(func(answer *authPasswordResetAnswer, err error) {
+				switch {
+				case err != nil:
+					callback.Result(nil, err)
+				case answer.Error != nil:
+					callback.Result(nil, answer.Error)
+				default:
+					callback.Result(&answer.AuthPasswordResetResult, nil)
+				}
+			}),
 		)
 	})
 }
@@ -241,18 +286,46 @@ type AuthVerifySendResult struct {
 	UserAuth string `json:"user_auth"`
 }
 
+// What AuthVerifySend sends: the caller's args, asking for a code the server
+// did not send as a coded result (`result_errors`), as
+// authPasswordResetRequest does.
+type authVerifySendRequest struct {
+	*AuthVerifySendArgs
+	ResultErrors bool `json:"result_errors"`
+}
+
+// The answer to authVerifySendRequest: the result, or the code not sent.
+type authVerifySendAnswer struct {
+	AuthVerifySendResult
+	Error *AuthVerifySendError `json:"error,omitempty"`
+}
+
 // One call is one operation: a request whose answer is lost is retried with
-// the call's idempotency key, which mails no second code.
+// the call's idempotency key, which mails no second code. A code the server
+// did not send is the call's error, an *AuthVerifySendError, which the server
+// keeps for the key like any answer (authVerifySendRequest).
 func (self *BringYourApi) AuthVerifySend(authVerifySend *AuthVerifySendArgs, callback AuthVerifySendCallback) {
 	go HandleError(func() {
 		HttpPostWithRawFunction(
 			self.ctx,
 			self.idempotentHttpPostRaw(),
 			fmt.Sprintf("%s/auth/verify-send", self.apiUrl),
-			authVerifySend,
+			&authVerifySendRequest{
+				AuthVerifySendArgs: authVerifySend,
+				ResultErrors:       true,
+			},
 			self.ByJwt(),
-			&AuthVerifySendResult{},
-			callback,
+			&authVerifySendAnswer{},
+			NewApiCallback(func(answer *authVerifySendAnswer, err error) {
+				switch {
+				case err != nil:
+					callback.Result(nil, err)
+				case answer.Error != nil:
+					callback.Result(nil, answer.Error)
+				default:
+					callback.Result(&answer.AuthVerifySendResult, nil)
+				}
+			}),
 		)
 	})
 }
