@@ -912,6 +912,7 @@ paths:
       security: []
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -1956,6 +1957,7 @@ paths:
         - BearerAuth: []
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -2463,7 +2465,7 @@ paths:
         network with hundreds of thousands of offline clients can be cleared
         without the caller chunking the request. Duplicate ids are collapsed;
         at most 1,000,000 ids per call (more is an error), and the body is
-        capped at 100 MB.
+        capped at 16 MiB, the server's bound on a JSON request body.
 
         A small request (at most 10,000 ids) runs synchronously when the
         deployment's hourly bulk-removal budget has room right now, and the
@@ -2483,13 +2485,14 @@ paths:
         past its budget. A call sent again without an idempotency key
         reserves again and removes nothing more; with the key of its first
         send it is answered as that send was, and reserves nothing. A keyed
-        call takes a body as large as a call without a key does, not only
-        the 1 MiB the `Idempotency-Key` parameter names.
+        call takes a body as large as a call without a key does, 16 MiB, not
+        only the 1 MiB the `Idempotency-Key` parameter names.
       operationId: removeNetworkClients
       security:
         - BearerAuth: []
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5312,6 +5315,7 @@ paths:
         - BearerAuth: []
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -12700,8 +12704,8 @@ paths:
         missing required props and ill-typed values are refused PER EVENT in
         `rejected` (the rest of the batch is stored); a rejection is final,
         the client must not resend that event. An event whose `event_id`
-        is stored already is accepted and not stored again, nor applied
-        again (a welcome-back answer). `connect.first` (once per network)
+        the caller's network and client stored already is accepted and not
+        stored again, nor applied again (a welcome-back answer). `connect.first` (once per network)
         and `offer.screen.eligible` (once per network and surface) are
         accepted and not stored again when the network already has them,
         however many batches carry them at once.
@@ -14308,8 +14312,10 @@ components:
       schema:
         type: string
       example: '{"v":1,"device_type":"android","app_version":"1.2.3","sdk_version":"1.2.3","distribution":"play"}'
-    # A route that deduplicates by idempotency key lists this parameter, one
-    # line: `- $ref: "#/components/parameters/IdempotencyKey"`; its responses
+    # A route that deduplicates by idempotency key lists this parameter and
+    # UrIdempotencyKey, the same key in the header URnetwork's clients send,
+    # one line each: `- $ref: "#/components/parameters/IdempotencyKey"` and
+    # `- $ref: "#/components/parameters/UrIdempotencyKey"`; its responses
     # list those of IdempotencyKeyInvalid, IdempotencyConflict,
     # IdempotencyKeyReused and IdempotencyUnavailable that apply to it, and
     # its success response the Idempotent-Replayed header. The 503, and the
@@ -14344,8 +14350,9 @@ components:
 
         A key is 16 to 255 printable ASCII characters (`!` to `~`); a random
         UUID is a good key. The server also takes the key in
-        `X-UR-Idempotency-Key`, the header URnetwork's own clients send. The
-        two name one key, and a request that sends two different keys is
+        `X-UR-Idempotency-Key` (the `UrIdempotencyKey` parameter), the header
+        URnetwork's own clients send. The two name one key: send either, or
+        both with the same key; a request that sends two different keys is
         refused.
 
         On a route that authenticates its caller, a key belongs to the
@@ -14389,7 +14396,27 @@ components:
           rather than run without it. Nothing ran; retry with the same key.
 
         A keyed request whose body is over 1 MiB is refused with 413 and a
-        plain text body, and does not run.
+        plain text body, and does not run, unless its route names a larger
+        bound.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 255
+        pattern: "^[!-~]+$"
+      example: 8e3d2c1b-0a9f-4e8d-b7c6-a5f4e3d2c1b0
+    # The idempotency key in the header URnetwork's own clients send. A route
+    # that lists IdempotencyKey lists this one too.
+    UrIdempotencyKey:
+      in: header
+      name: X-UR-Idempotency-Key
+      required: false
+      x-request-option: true
+      description: |
+        The idempotency key (see `Idempotency-Key`) in the header URnetwork's
+        own clients send. The two headers name one key, kept and answered
+        alike: send either, or both with the same key. A request that sends
+        two different keys is refused with 400 `idempotency_key_invalid`, and
+        does not run.
       schema:
         type: string
         minLength: 16
@@ -19850,9 +19877,11 @@ components:
             every send of it: the server stores an event once by its id, so a
             batch sent again (its answer lost, after a restart, or joined by
             new events) stores no event twice, and is answered as accepting
-            it. Missing, or not a uuid, and the server names the event itself,
-            and every send of it is stored. The sdk's event queue names each
-            event it takes.
+            it. An id names an event among the caller's network's and
+            client's own events only: the same id from another network or
+            another client is another event. Missing, or not a uuid, and the
+            server names the event itself, and every send of it is stored.
+            The sdk's event queue names each event it takes.
         name:
           type: string
         at:
