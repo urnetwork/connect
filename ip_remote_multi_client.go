@@ -377,6 +377,9 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// no shorter bound while the link delivers; the apps set one (sdk
 		// app_window_exit_timers.go)
 		WarmAckTimeout: 0,
+		// two of the platform's heartbeats, which follow the transport's 5 s
+		// pings (PlatformTransportSettings.PingTimeout)
+		CarrierReceiveRunBreak: 10 * time.Second,
 		// the platform transport's default ReadTimeout
 		// (DefaultPlatformTransportSettings), which the API generator uses per
 		// client instead
@@ -971,6 +974,15 @@ type MultiClientSettings struct {
 	// (SendBufferSettings.WarmAckTimeout). Zero, the default, or a value at or
 	// past AckTimeout gives every exit AckTimeout.
 	WarmAckTimeout time.Duration
+	// How long a window client's carrier may go without reading anything
+	// from the platform, its heartbeats included, and still count as
+	// delivering (transfer_route_carrier_receive.go). While it reads within
+	// this bound the device's link delivers even with one exit or an idle
+	// tunnel, so an exit that acknowledges nothing leaves at the short
+	// bounds (WarmAckTimeout). Two of the platform's heartbeats, which follow
+	// the transport's pings every PlatformTransportSettings.PingTimeout, 5 s.
+	// Non-positive leaves the carrier's reads out of the exit timers.
+	CarrierReceiveRunBreak time.Duration
 	// BlackholeTimeout is the fallback no-send-ACK liveness interval for a
 	// generator without MultiClientGeneratorReadTimeout. The API generator
 	// uses its effective per-client transport ReadTimeout instead, so a
@@ -19298,6 +19310,8 @@ func newMultiClientChannel(
 	clientSettings.SendBufferSettings.WarmAckTimeout = settings.WarmAckTimeout
 	// the exit timers never count the device's own silence against the exit
 	clientSettings.linkEvidence = args.linkEvidence
+	// and know a carrier that reads the platform's heartbeats delivers
+	clientSettings.carrierReceiveRunBreak = settings.CarrierReceiveRunBreak
 	clientSettings.SendBufferSettings.providerEvaluation = args.providerEvaluation
 	// This client is dedicated to the selected destination. Stamp every send
 	// with the authenticated relationship before NewClient can emit its

@@ -42,6 +42,12 @@ type reraceDeviceLink struct {
 	// none, as bursty loss takes every copy of one send. Set before the first
 	// client is built; called from the link's goroutines.
 	uplinkLoss func(frame []byte) bool
+	// How often the platform's heartbeats reach each window client's carrier
+	// while the link is lit and the carrier up, zero for none. With
+	// heartbeats on, a carrier records every read, a heartbeat or a frame, as
+	// the platform transport's readers do (RouteManager.noteCarrierReceive).
+	// Set before the first client is built.
+	heartbeatInterval time.Duration
 
 	stateLock  sync.Mutex
 	blackout   bool
@@ -111,6 +117,29 @@ func (self *reraceDeviceLink) addCarrier(
 	return carrier
 }
 
+// Whether carrier reads what the link carries: the link is lit and the
+// carrier's routes are up.
+func (self *reraceDeviceLink) carrierLit(carrier *reraceLinkCarrier) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return !self.blackout && !self.routesDown && self.carriers[carrier]
+}
+
+// Delivers the platform's heartbeats to carrier every heartbeatInterval while
+// it is lit, until ctx ends.
+func (self *reraceDeviceLink) heartbeat(ctx context.Context, carrier *reraceLinkCarrier) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(self.heartbeatInterval):
+		}
+		if self.carrierLit(carrier) {
+			carrier.client.RouteManager().noteCarrierReceive()
+		}
+	}
+}
+
 func (self *reraceDeviceLink) removeCarrier(carrier *reraceLinkCarrier) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -165,6 +194,8 @@ type reraceLinkDirection struct {
 	queued *atomic.Int64
 	// whether a frame is lost as it enters the link, nil for none
 	loss func(frame []byte) bool
+	// records each frame delivered as a carrier's read, nil for none
+	reads *RouteManager
 }
 
 // Carries frames from in to out after the link's delay, in order, until ctx
@@ -230,6 +261,7 @@ func (self *reraceDeviceLink) relay(ctx context.Context, in <-chan []byte, out c
 			if queued != nil {
 				queued.Add(-1)
 			}
+			direction.reads.noteCarrierReceive()
 		case <-due:
 		case <-changed:
 		}

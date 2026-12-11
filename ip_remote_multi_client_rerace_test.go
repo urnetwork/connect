@@ -511,11 +511,18 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 			loss: self.link.uplinkLoss,
 		})
 		towardClient = make(chan []byte)
-		go self.link.relay(ctx, towardClient, routeReceive, reraceLinkDirection{
+		downlink := reraceLinkDirection{
 			byteRate: self.link.downlinkByteRate,
 			queued:   &exit.downlinkQueued,
-		})
+		}
+		if 0 < self.link.heartbeatInterval {
+			downlink.reads = client.RouteManager()
+		}
+		go self.link.relay(ctx, towardClient, routeReceive, downlink)
 		linkCarrier = self.link.addCarrier(client, transportSend, routeSend, transportReceive, routeReceive)
+		if 0 < self.link.heartbeatInterval {
+			go self.link.heartbeat(ctx, linkCarrier)
+		}
 	}
 	providerRoute := towardClient
 	var relay reraceProviderRelay
