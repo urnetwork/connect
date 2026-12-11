@@ -25,6 +25,11 @@ type BringYourApi struct {
 
 	apiUrl string
 
+	// the operations whose POSTs carry an idempotency key: one per call of a
+	// keyed route, which lasts the strategy's request budget, as the call did
+	// before keys (api_idempotency.go)
+	idempotentOperationSettings *IdempotentOperationSettings
+
 	mutex sync.Mutex
 	byJwt string
 }
@@ -41,7 +46,21 @@ func NewBringYourApi(ctx context.Context, clientStrategy *ClientStrategy, apiUrl
 		cancel:         cancel,
 		clientStrategy: clientStrategy,
 		apiUrl:         apiUrl,
+		// a call's retries of an outcome that is unknown fit in the request
+		// budget its callers bound it by (the multi-client generator's mint),
+		// so a call ends when it did before keys
+		idempotentOperationSettings: clientStrategy.IdempotentOperationSettings(),
 	}
+}
+
+// The POST transport of one call whose route deduplicates by idempotency key:
+// the call is one operation, with a key of its own, which its requests carry
+// while its outcome is unknown, and a caller that calls again starts another
+// (api_idempotency.go).
+func (self *BringYourApi) idempotentHttpPostRaw() HttpPostRawFunction {
+	return NewIdempotentOperation(self.idempotentOperationSettings).HttpPostRaw(func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
+		return HttpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, requestBodyBytes, byJwt)
+	})
 }
 
 // this gets attached to api calls that need it
@@ -214,11 +233,13 @@ type AuthVerifySendResult struct {
 	UserAuth string `json:"user_auth"`
 }
 
+// One call is one operation: a request whose answer is lost is retried with
+// the call's idempotency key, which mails no second code.
 func (self *BringYourApi) AuthVerifySend(authVerifySend *AuthVerifySendArgs, callback AuthVerifySendCallback) {
 	go HandleError(func() {
-		HttpPostWithStrategy(
+		HttpPostWithRawFunction(
 			self.ctx,
-			self.clientStrategy,
+			self.idempotentHttpPostRaw(),
 			fmt.Sprintf("%s/auth/verify-send", self.apiUrl),
 			authVerifySend,
 			self.ByJwt(),
@@ -254,11 +275,13 @@ type AuthNetworkClientError struct {
 	Message         string `json:"message"`
 }
 
+// One call is one operation: a request whose answer is lost is retried with
+// the call's idempotency key, which mints no second client.
 func (self *BringYourApi) AuthNetworkClient(authNetworkClient *AuthNetworkClientArgs, callback AuthNetworkClientCallback) {
 	go HandleError(func() {
-		HttpPostWithStrategy(
+		HttpPostWithRawFunction(
 			self.ctx,
-			self.clientStrategy,
+			self.idempotentHttpPostRaw(),
 			fmt.Sprintf("%s/network/auth-client", self.apiUrl),
 			authNetworkClient,
 			self.ByJwt(),
@@ -290,9 +313,11 @@ func (self *BringYourApi) AuthNetworkClientSyncWithCtx(ctx context.Context, auth
 			operation.finish(err == nil && result != nil && result.Error == nil && result.ByClientJwt != "")
 		}()
 	}
-	return HttpPostWithStrategy(
+	// one call is one operation: its key covers the transport's resends and
+	// its retries while the outcome is unknown
+	return HttpPostWithRawFunction(
 		ctx,
-		self.clientStrategy,
+		self.idempotentHttpPostRaw(),
 		fmt.Sprintf("%s/network/auth-client", self.apiUrl),
 		authNetworkClient,
 		self.ByJwt(),

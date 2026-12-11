@@ -4362,6 +4362,9 @@ func httpPostWithStrategyRaw(
 
 	request.Header.Add("Content-Type", "text/json")
 	setClientInfoHeader(ctx, request.Header)
+	// every attempt clones the request, so the transport's resends carry the
+	// operation's key (api_idempotency.go)
+	setIdempotencyKeyHeader(ctx, request.Header)
 	if probeControl {
 		request.Header.Set(ControlProbeTelemetryHeader, "1")
 	}
