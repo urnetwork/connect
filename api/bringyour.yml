@@ -3218,15 +3218,17 @@ paths:
         `config` are empty and `preshared_key` is absent. To download a
         config again, make a new one with `/network/proxy/wg-config`.
 
-        SOCKS and WireGuard are part of Pro. Each proxy's `pro_features` lists
-        the Pro-only features it holds credentials for (`socks_proxy` for a
-        SOCKS url, `wireguard_proxy` for a WireGuard config), and the list's
+        SOCKS, WireGuard and OpenVPN are part of Pro. Each proxy's
+        `pro_features` lists the Pro-only features it used in the last 14 days
+        (`socks_proxy` for a SOCKS sign-in, `wireguard_proxy` for a WireGuard
+        handshake, `openvpn_proxy` for an OpenVPN connection), and the list's
         `plan` says whether the network holds Pro now, read live, and whether
         the platform enforces the Pro-only features. While
         `plan.pro_features_enforced` is false every plan uses them. Once it is
-        true, a network without Pro is issued neither, and its proxies' SOCKS
-        sign-ins are refused and their WireGuard peers dropped; HTTP and HTTPS
-        keep working.
+        true, a network without Pro is issued none of them, and its proxies'
+        SOCKS sign-ins are refused, their WireGuard peers dropped and their
+        OpenVPN connections refused at the next handshake; HTTP and HTTPS keep
+        working.
       operationId: networkProxies
       security:
         - BearerAuth: []
@@ -17836,12 +17838,12 @@ components:
               pro_features:
                 description: |
                   `/network/proxies` only: the Pro-only features the proxy
-                  holds credentials for, `socks_proxy` for a SOCKS url and
-                  `wireguard_proxy` for a WireGuard config. A network without
-                  Pro loses them at the proxy once
+                  used in the last 14 days, `socks_proxy` for a SOCKS
+                  sign-in, `wireguard_proxy` for a WireGuard handshake and
+                  `openvpn_proxy` for an OpenVPN connection. A network
+                  without Pro loses them at the proxy once
                   `plan.pro_features_enforced` is true. Absent for a proxy
-                  that holds neither. A client ignores a name it does not
-                  know.
+                  that used none. A client ignores a name it does not know.
                 type: array
                 items:
                   type: string
@@ -17889,10 +17891,10 @@ components:
               type: boolean
             pro_features_enforced:
               description: |
-                The platform refuses the Pro-only features (SOCKS and
-                WireGuard) to a network without Pro: none is issued, and
-                the credentials a proxy already holds stop working at the
-                proxy. While false, every plan uses them.
+                The platform refuses the Pro-only features (SOCKS,
+                WireGuard and OpenVPN) to a network without Pro: none is
+                issued, and the credentials a proxy already holds stop
+                working at the proxy. While false, every plan uses them.
               type: boolean
 
     NetworkPeer:
