@@ -1368,11 +1368,10 @@ type MultiClientSettings struct {
 	// verdict removed (ip_remote_multi_client_cooloff.go). Non-positive
 	// disables the cool-off: the next round may offer the same provider again.
 	EvaluationFailureCooloff time.Duration
-	// EvaluationMinCarrierShare is the share of a candidate's evaluation, its
-	// ping budget (PingTimeout) at the ping's deadline, that its own carrier
-	// must have been up, and the device's link neither silent nor rebased,
-	// before an unanswered evaluation ping counts against the provider
-	// (candidateLinkLate). A carrier that came up late, on a phone whose
+	// The share of a candidate's evaluation, its ping budget (PingTimeout) at
+	// the ping's deadline, that its own carrier must have been up, and the
+	// device's link neither silent nor rebased, before an unanswered
+	// evaluation ping counts against the provider (candidateLinkLate). A carrier that came up late, on a phone whose
 	// carrier budget was full or a slow link, sent the provider too little to
 	// be answered in time; the failure is local and cools nothing off.
 	// Non-positive judges every candidate whose carrier registered at all;
