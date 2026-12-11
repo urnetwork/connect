@@ -43,7 +43,7 @@ func (self *carrierTestTransport) waitH1DialProgress(ctx context.Context, mode T
 // resolving, a zero round trip the tcp unconnected, and a zero handshake the
 // dial running.
 func (self *carrierTestTransport) dialH1(resolve time.Duration, roundTrip time.Duration, handshake time.Duration) {
-	generation := self.transport.noteH1DialStart()
+	generation, _ := self.transport.noteH1DialStart()
 	observer := self.transport.h1DialObserver(generation)
 	observer(TunDialDnsStarted)
 	if resolve < 0 {
@@ -181,9 +181,9 @@ func TestWaitH1DialProgressWaitsOnH1sNameResolution(t *testing.T) {
 }
 
 // A dial whose tcp does not connect within its budget, or whose tls and
-// upgrade stall within theirs, starts the carriers; the budgets scale with the
-// round trip h1 measured on the network, at least 2 s and with at most 10 s
-// from the round trips.
+// upgrade stall within theirs, or cannot end before the dial's deadline,
+// starts the carriers; the budgets scale with the round trip h1 measured on
+// the network, at least 2 s and with at most 10 s from the round trips.
 func TestWaitH1DialProgressStartsTheCarriersAtAStall(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
@@ -221,12 +221,29 @@ func TestWaitH1DialProgressStartsTheCarriersAtAStall(t *testing.T) {
 			t.Errorf("h3dnspump waited %s for a tcp at a measured 1.5 s round trip", wait)
 		}
 		// a tcp that connected after 1.8 s: tls and the upgrade, two round
-		// trips, would end at 5.4 s, past the dial's 5 s deadline, where it
-		// fails. The carriers start at the connect, as they started 2 s in
-		// before.
-		auto.dialH1(0, 1800*time.Millisecond, 0)
-		if wait, _ := auto.waitH1DialProgress(ctx, TransportModeH3); wait != 1800*time.Millisecond {
-			t.Errorf("direct H3 waited %s beside a dial that cannot make its deadline, want 1.8 s", wait)
+		// trips, end at 5.4 s, past the strategy's 5 s handshake timeout,
+		// which ended such a dial there, but inside the deadline the round
+		// trips past the connect give it (http_upgrade_deadline.go), so the
+		// carriers wait out the handshake budget of four
+		roundTrip = 1800 * time.Millisecond
+		auto.dialH1(0, roundTrip, 0)
+		if wait, _ := auto.waitH1DialProgress(ctx, TransportModeH3); wait != roundTrip+time.Duration(settings.H1HandshakeStallRoundTrips)*roundTrip {
+			t.Errorf("direct H3 waited %s beside a dial that makes its deadline at a 1.8 s round trip, want %s", wait, roundTrip+time.Duration(settings.H1HandshakeStallRoundTrips)*roundTrip)
+		}
+		// a tcp that connected after 3.5 s, inside the tcp budget of two of
+		// the 1.8 s round trips: tls and the upgrade end at 10.5 s, inside the
+		// 15 s the round trips extend the deadline to at most, and the
+		// carriers wait at most 10 s past the connect
+		auto.dialH1(0, 3500*time.Millisecond, 0)
+		if wait, _ := auto.waitH1DialProgress(ctx, TransportModeH3); wait != 3500*time.Millisecond+settings.H1DialStallMaxTimeout {
+			t.Errorf("direct H3 waited %s beside a dial that makes its deadline at a 3.5 s round trip", wait)
+		}
+		// a tcp that connected after 6 s, inside the tcp budget of two of the
+		// 3.5 s round trips: tls and the upgrade would end at 18 s, past the
+		// 15 s, where the dial fails. The carriers start at the connect.
+		auto.dialH1(0, 6*time.Second, 0)
+		if wait, _ := auto.waitH1DialProgress(ctx, TransportModeH3); wait != 6*time.Second {
+			t.Errorf("direct H3 waited %s beside a dial that cannot make its deadline, want 6 s", wait)
 		}
 		// with a dial deadline of 30 s, a tcp that connected after 5 s: the
 		// round trips add at most 10 s to the upgrade's budget. The wait
@@ -357,7 +374,7 @@ func TestWaitH1DialProgressStartsOverAtANetworkChange(t *testing.T) {
 		auto.dialH1(0, 1500*time.Millisecond, 10*time.Millisecond)
 		time.Sleep(5 * time.Second)
 		auto.endH1(0, false)
-		oldGeneration := auto.transport.noteH1DialStart()
+		oldGeneration, _ := auto.transport.noteH1DialStart()
 		auto.transport.setH1DialFailed(true)
 		auto.transport.Kick()
 		auto.transport.h1DialObserver(oldGeneration)(TunDialTcpStarted)

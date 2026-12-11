@@ -646,6 +646,8 @@ func (self *carrierTestDoh) RoundTrip(request *http.Request) (*http.Response, er
 // How a test client reaches the network.
 type carrierTestClientOptions struct {
 	doh *carrierTestDoh
+	// answers the DoH requests in place of doh when set
+	dohRoundTripper http.RoundTripper
 	// the plain dns answers of the bootstrap fallback
 	plainAddrs []net.IP
 	configure  func(settings *ClientStrategySettings)
@@ -682,7 +684,11 @@ func newCarrierTestStrategy(
 	if doh == nil {
 		doh = &carrierTestDoh{addrs: []netip.Addr{netip.MustParseAddr(carrierTestFrontIp.String())}}
 	}
-	cache.remoteClient.httpClient = &http.Client{Transport: doh}
+	var dohRoundTripper http.RoundTripper = doh
+	if options.dohRoundTripper != nil {
+		dohRoundTripper = options.dohRoundTripper
+	}
+	cache.remoteClient.httpClient = &http.Client{Transport: dohRoundTripper}
 	cache.bootstrapLookupIP = func(ctx context.Context, network string, host string) ([]net.IP, error) {
 		if len(options.plainAddrs) == 0 || network == "ip6" {
 			return nil, errors.New("synthetic plain dns refusal")

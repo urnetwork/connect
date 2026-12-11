@@ -692,6 +692,38 @@ type PlatformTransportSettings struct {
 	// Non-positive leaves the round trips uncapped, and the resolution holds
 	// the carriers ModeInitialDelay at most.
 	H1DialStallMaxTimeout time.Duration
+	// How many round trips of its own tcp connection each handshake of an h1
+	// dial may take for its tls and upgrade once that connection is up
+	// (http_upgrade_deadline.go). A handshake's deadline is the strategy's
+	// HandshakeTimeout from its start, which every dial on a fast link keeps,
+	// or HandshakeTimeout from its name's answer, or this many round trips
+	// from its tcp connect, whichever is latest, and before the connect this
+	// many and H1TcpStallRoundTrips of the round trip h1 measured last on the
+	// network. A fixed 5 s left a round trip over 1.67 s no time for tcp, tls
+	// and the upgrade, and a very poor link none for them behind a cold DoH
+	// lookup. Eight: tls and the upgrade take two, the retransmissions of two
+	// lost segments about four (a cellular link's retransmission timeout is
+	// about two of its round trips), a hello retry one, and the jitter of the
+	// one round trip measured one. The h3 carriers read the same deadline
+	// (h1StallTime). Non-positive keeps HandshakeTimeout alone.
+	H1DialRoundTrips int
+	// The latest the round trips extend a handshake's deadline to, from its
+	// start. Fifteen seconds, the strategy's RequestTimeout, which bounds the
+	// whole dial: an attempt may take what its link needs, and no more.
+	// Non-positive bounds it by the dial's own deadline alone.
+	H1DialMaxTimeout time.Duration
+	// An h1 dial makes one attempt at a time, and starts a spare beside it
+	// only when it stalls (net_http_dial_spare.go): its tcp has not connected
+	// within H1TcpStallRoundTrips of the round trip, or its tls and upgrade
+	// have not ended within H1HandshakeStallRoundTrips of its tcp's, each at
+	// least this long. The strategy raced four attempts at once, four
+	// upgrades against the platform's limit of a carrier NAT's shared address
+	// and four times the bytes on a slow uplink. One second: three round
+	// trips of a poor LTE link, so a healthy attempt is on its way to its
+	// upgrade first, and short enough that a path that drops an attempt's
+	// packets reaches the next dialer about as soon as the race did.
+	// Non-positive races the strategy's ParallelBlockSize at once.
+	H1DialSpareMinTimeout time.Duration
 	// H3RaceStagger is the Happy Eyeballs delay between the candidate
 	// addresses of a direct H3 dial (raceH3Dial): the next candidate launches
 	// when the attempts out have neither connected nor failed within it, and
@@ -1030,6 +1062,9 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		H1TcpStallRoundTrips:       2,
 		H1HandshakeStallRoundTrips: 4,
 		H1DialStallMaxTimeout:      10 * time.Second,
+		H1DialRoundTrips:           8,
+		H1DialMaxTimeout:           15 * time.Second,
+		H1DialSpareMinTimeout:      time.Second,
 		H3RaceStagger:              250 * time.Millisecond,
 		H3DnsRaceStagger:           1 * time.Second,
 		H3DnsRaceStallTimeout:      2 * time.Second,
@@ -3094,9 +3129,12 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		}
 		// the strategy's dialer reports the dial's tcp attempts, which the h3
 		// carriers wait on (transport_h1_dial_progress.go)
-		h1DialGeneration := self.noteH1DialStart()
+		h1DialGeneration, h1DialRoundTrip := self.noteH1DialStart()
 		h1DialObserver := self.h1DialObserver(h1DialGeneration)
 		dialCtx = WithTunDialObserver(dialCtx, h1DialObserver)
+		// and its handshakes take the round trips of a slow link
+		// (http_upgrade_deadline.go)
+		dialCtx = withH1DialTiming(dialCtx, self.h1DialTiming(h1DialRoundTrip))
 		if prepared != nil {
 			// a replacement's prepared socket is connected already
 			h1DialObserver(TunDialTcpConnected)

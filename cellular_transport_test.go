@@ -13,15 +13,22 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // A platform front a device reaches over a cellular link: its tcp dials cross
@@ -34,6 +41,9 @@ type cellularFront struct {
 	certificate *carrierTestCertificate
 	h1Front     *carrierTestH1Front
 	h3Front     *carrierTestFront
+	// answers the client's DoH lookups in place of the in-memory one when
+	// set, before the transport starts
+	doh http.RoundTripper
 
 	stateLock sync.Mutex
 	// when each tcp dial began
@@ -127,6 +137,86 @@ func (self *cellularFront) serve(rawConn net.Conn) {
 	self.h1Front.serve(&cellularReplayConn{Conn: conn, reader: io.MultiReader(head, conn)})
 }
 
+// Answers the device's DoH lookups over the link from a cold cache
+// (cellularColdDoh), before the transport starts.
+func (self *cellularFront) withColdDoh() {
+	self.doh = &cellularColdDoh{
+		link:         self.link,
+		lookupCounts: map[dnsmessage.Type]int{},
+	}
+}
+
+// A DoH resolver the device reaches over the link with a cold cache, as at an
+// app's first start on a network: a lookup opens a connection to its server
+// before its query, so it crosses the link three times, for tcp, for tls and
+// for the query, until a connection is open, and once one is, the lookups
+// that follow cross once, on it. Its answer is the front's address. A
+// lookup's draws are named by its type and its order among the lookups of
+// that type, not by its server, which the client draws at random, so a seed's
+// lookups cross alike in every run. Safe for concurrent use.
+type cellularColdDoh struct {
+	link *cellularLink
+
+	stateLock sync.Mutex
+	// the lookups so far, by type
+	lookupCounts map[dnsmessage.Type]int
+	// a lookup opened a connection
+	connected bool
+}
+
+// The crossings of a lookup, as the bytes up and the bytes down: tcp's
+// handshake and tls's, with the server's certificates, which only a lookup
+// with no open connection crosses, and the query and its answer.
+var cellularColdDohCrossings = [][2]int{{60, 60}, {1400, 4000}, {300, 300}}
+
+func (self *cellularColdDoh) RoundTrip(request *http.Request) (*http.Response, error) {
+	ctx := request.Context()
+	wire, err := base64.RawURLEncoding.DecodeString(request.URL.Query().Get("dns"))
+	if err != nil {
+		return nil, err
+	}
+	var parser dnsmessage.Parser
+	if _, err := parser.Start(wire); err != nil {
+		return nil, err
+	}
+	question, err := parser.Question()
+	if err != nil {
+		return nil, err
+	}
+	var index int
+	crossings := cellularColdDohCrossings
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.lookupCounts[question.Type] += 1
+		index = self.lookupCounts[question.Type]
+		if self.connected {
+			crossings = crossings[len(crossings)-1:]
+		}
+	}()
+	for crossing, byteCounts := range crossings {
+		key := cellularLabelKey(fmt.Sprintf("doh/%s/%d/%d", question.Type, index, crossing))
+		if !self.link.cross(ctx, key, cellularUp, byteCounts[0]) || !self.link.cross(ctx, cellularMix(key), cellularDown, byteCounts[1]) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("synthetic doh route down")
+		}
+		if crossing == len(crossings)-2 {
+			func() {
+				self.stateLock.Lock()
+				defer self.stateLock.Unlock()
+				self.connected = true
+			}()
+		}
+	}
+	recorder := httptest.NewRecorder()
+	writeDohWire(recorder, request, []netip.Addr{netip.MustParseAddr(carrierTestFrontIp.String())}, 60, false)
+	response := recorder.Result()
+	response.Request = request
+	return response, nil
+}
+
 // A connection whose reads begin with what was already read from it.
 type cellularReplayConn struct {
 	net.Conn
@@ -138,13 +228,17 @@ func (self *cellularReplayConn) Read(b []byte) (int, error) {
 }
 
 // A platform transport of the device in the mode, whose strategy dials the
-// front over the link.
+// front over the link, taking its dialers in the seed's order.
 func (self *cellularFront) newTransport(ctx context.Context, targetMode TransportMode) *carrierTestTransport {
 	strategy := newCarrierTestStrategy(ctx, self.network, self.certificate.roots, carrierTestClientOptions{
+		dohRoundTripper: self.doh,
 		configure: func(settings *ClientStrategySettings) {
 			settings.ConnectSettings.DialContextSettings.DialContext = self.dialTcp
 		},
 	})
+	strategy.dialerShuffleRandom = &cellularDialerOrder{
+		random: mathrand.New(mathrand.NewPCG(self.link.seed, cellularLabelKey("dialer order"))),
+	}
 	return &carrierTestTransport{
 		startTime: time.Now(),
 		transport: NewPlatformTransportWithTargetMode(
@@ -157,6 +251,33 @@ func (self *cellularFront) newTransport(ctx context.Context, targetMode Transpor
 			newCarrierTestTransportSettings(self.network, self.certificate.roots),
 		),
 	}
+}
+
+// The draws of a strategy's dialer order on a seed's link: alike in every run,
+// so a seed's dials take the dialers in one order, which decides more of a
+// dial that makes one attempt at a time (net_http_dial_spare.go). Safe for
+// concurrent use.
+type cellularDialerOrder struct {
+	stateLock sync.Mutex
+	random    *mathrand.Rand
+}
+
+func (self *cellularDialerOrder) Float32() float32 {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.random.Float32()
+}
+
+func (self *cellularDialerOrder) IntN(n int) int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.random.IntN(n)
+}
+
+func (self *cellularDialerOrder) Shuffle(n int, swap func(i int, j int)) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.random.Shuffle(n, swap)
 }
 
 // Closes the transport, ends the link and the bubble's work under ctx, and
@@ -347,4 +468,173 @@ func TestCellularRefusedDialWaitsItsRetryAfter(t *testing.T) {
 		}
 	}
 	resetBackendDegraded()
+}
+
+// The budgets of a platform transport's first connection over each link with
+// udp blocked and a cold DoH cache (cellularColdDoh), as at an app's first
+// start on a network: the lookup's three round trips come ahead of the dial's
+// three. Measured on 2026-12-11 over cellularBudgetSeeds: poor LTE median
+// 2.1 s, at most 3.6 s; very poor median 6.8 s, at most 11.3 s. Each median
+// budget is about 1.4 times its measure, and each limit is more than 1.6 times
+// the worst seed.
+func cellularColdLookupConnectBudgets() []cellularBudget {
+	return []cellularBudget{
+		{profile: cellularPoorLte(), median: 3 * time.Second, limit: 6 * time.Second},
+		{profile: cellularVeryPoor(), median: 9500 * time.Millisecond, limit: 20 * time.Second},
+	}
+}
+
+// A device on each link starts its platform transport, Auto as the apps run
+// it, with udp blocked and a cold DoH cache: the lookup of the platform's name
+// crosses the link three times before h1's tcp, tls and upgrade cross it three
+// more. On the very poor link the strategy's fixed 5 s handshake timeout
+// ended the attempts whose lookup had taken half of it with their tls about
+// done, and only a later attempt, with the name cached, connected: a median of
+// 5.2 to 6.3 s after h1's first tcp dial. The lookup takes none of the
+// handshake's time now, and the handshake takes the round trips its tcp
+// measured (http_upgrade_deadline.go), so the attempt that dials first
+// connects: the median seed within five of the link's round trips and its
+// jitter of h1's first tcp dial, for the three of tcp, tls and the upgrade and
+// a lost segment's retransmission. The connections are within the link's
+// budgets, as the median of the seeds and on each seed.
+func TestCellularColdLookupH1ConnectsWithinBudget(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+	for _, budget := range cellularColdLookupConnectBudgets() {
+		profile := budget.profile.withUdp(cellularUdpBlocked)
+		connects := []time.Duration{}
+		sinceTcps := []time.Duration{}
+		for _, seed := range cellularBudgetSeeds {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				front := newCellularFront(t, ctx, profile, seed)
+				front.withColdDoh()
+				transport := front.newTransport(ctx, TransportModeAuto)
+				connectedAt, ok := cellularFirstConnect(transport, budget.limit)
+				if !ok {
+					t.Errorf("%s, seed %d: not connected within %s", profile.name, seed, budget.limit)
+				} else if dials := front.dials(); len(dials) == 0 {
+					t.Errorf("%s, seed %d: connected at %s with no tcp dial", profile.name, seed, connectedAt)
+				} else {
+					connects = append(connects, connectedAt)
+					sinceTcps = append(sinceTcps, transport.startTime.Add(connectedAt).Sub(dials[0]))
+				}
+				front.close(t, transport, cancel)
+			})
+		}
+		median := cellularMedian(connects)
+		if budget.median < median {
+			t.Errorf("%s: connected in a median %s, budget %s: %v", profile.name, median, budget.median, connects)
+		}
+		sinceTcp := cellularMedian(sinceTcps)
+		if bound := 5*profile.rtt + profile.rttJitter; bound < sinceTcp {
+			t.Errorf("%s: connected a median %s after h1's first tcp dial, want within %s: %v", profile.name, sinceTcp.Round(10*time.Millisecond), bound, sinceTcps)
+		}
+		t.Logf("%s: connected in a median %s, at most %s, a median %s after the first tcp dial", profile.name, median, slices.Max(connects), sinceTcp.Round(10*time.Millisecond))
+	}
+}
+
+// A link whose round trip is a steady 2 s without loss, as a congested
+// carrier's or a geostationary satellite's.
+func cellularTwoSecondRoundTrip() cellularLinkProfile {
+	profile := cellularPoorLte()
+	profile.name = "2 s round trip"
+	profile.rtt = 2 * time.Second
+	profile.rttJitter = 0
+	profile.loss = 0
+	profile.queue = 4 * time.Second
+	return profile
+}
+
+// Over a 2 s round trip h1's tcp, tls and upgrade take 6 s, past the
+// strategy's fixed 5 s handshake timeout, which ended every attempt with the
+// upgrade's answer on its way: h1 never connected, and only QUIC could. With
+// udp blocked, h1 connects now on its first dial, its handshake's deadline
+// eight of its tcp's round trips past the connect, and keeps its connection.
+func TestCellularH1ConnectsOverATwoSecondRoundTrip(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+	profile := cellularTwoSecondRoundTrip().withUdp(cellularUdpBlocked)
+	// the three round trips, and one more for the jitter of the radio's rate
+	limit := 4 * profile.rtt
+	for _, seed := range cellularSeeds {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			front := newCellularFront(t, ctx, profile, seed)
+			transport := front.newTransport(ctx, TransportModeAuto)
+			connectedAt, ok := cellularFirstConnect(transport, 30*time.Second)
+			switch {
+			case !ok:
+				t.Errorf("%s, seed %d: not connected within %s", profile.name, seed, 30*time.Second)
+			case limit < connectedAt:
+				t.Errorf("%s, seed %d: connected at %s, want within %s", profile.name, seed, connectedAt, limit)
+			default:
+				if dial := transport.transport.h1Progress.Value().generation; dial != 1 {
+					t.Errorf("%s, seed %d: connected at %s on h1's dial %d, want its first", profile.name, seed, connectedAt, dial)
+				}
+				transport.watch(time.Minute)
+				if len(transport.disconnectedTimes) != 0 {
+					t.Errorf("%s, seed %d: the transport connected at %s lost its connection at %v", profile.name, seed, connectedAt, transport.disconnectedTimes)
+				}
+			}
+			front.close(t, transport, cancel)
+		})
+	}
+}
+
+// A platform transport's h1 dial makes one attempt at a time
+// (net_http_dial_spare.go). The strategy raced four of its five dialers at
+// once for each dial: on each link four tcp dials and up to four upgrades,
+// against the platform's admission limit of a carrier NAT's shared address,
+// and four times the dial's bytes on the uplink. With udp blocked, so h1
+// carries the device, the median seed now connects on one tcp dial, and no
+// seed's dial reads more than two upgrades, the attempt's and its spare's,
+// before it connects, within the link's limit.
+func TestCellularH1DialMakesOneAttemptAndAtMostASpare(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+	for _, budget := range cellularTransportConnectBudgets() {
+		profile := budget.profile.withUdp(cellularUdpBlocked)
+		tcpDialCounts := []time.Duration{}
+		for _, seed := range cellularBudgetSeeds {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				front := newCellularFront(t, ctx, profile, seed)
+				transport := front.newTransport(ctx, TransportModeAuto)
+				connectedAt, ok := cellularFirstConnect(transport, budget.limit)
+				if !ok {
+					t.Errorf("%s, seed %d: not connected within %s", profile.name, seed, budget.limit)
+				} else {
+					connectTime := transport.startTime.Add(connectedAt)
+					tcpDialCount := 0
+					for _, dialStart := range front.dials() {
+						if dialStart.Before(connectTime) {
+							tcpDialCount += 1
+						}
+					}
+					upgradeCount := 0
+					for _, upgrade := range front.upgradeRequests() {
+						if upgrade.arrivedAt.Before(connectTime) {
+							upgradeCount += 1
+						}
+					}
+					if 2 < upgradeCount {
+						t.Errorf("%s, seed %d: the dial that connected at %s read %d upgrades, want at most 2", profile.name, seed, connectedAt, upgradeCount)
+					}
+					// a count, as the median's measure
+					tcpDialCounts = append(tcpDialCounts, time.Duration(tcpDialCount))
+				}
+				front.close(t, transport, cancel)
+			})
+		}
+		if count := cellularMedian(tcpDialCounts); count != 1 {
+			t.Errorf("%s: the median seed made %d tcp dials to connect, want 1: %v", profile.name, count, tcpDialCounts)
+		}
+	}
 }

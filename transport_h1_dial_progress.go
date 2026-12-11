@@ -24,9 +24,10 @@ package connect
 //   - once its tcp connected, while tls and the upgrade run: for
 //     H1HandshakeStallRoundTrips of that connection's own round trip, and not
 //     at all when their two round trips cannot end before the dial's own
-//     deadline, the strategy's HandshakeTimeout (5 s) from its start, which
-//     a round trip over 1.67 s misses: such a dial fails there, and the fixed
-//     head start had the carriers dialing by then;
+//     deadline: the strategy's HandshakeTimeout (5 s) from its start, or
+//     H1DialRoundTrips of the round trip from the connect when later, at most
+//     H1DialMaxTimeout from its start (http_upgrade_deadline.go), which only
+//     a round trip of seconds misses: such a dial fails there;
 //   - while h1 is between dials: for the tcp budget from when it is due to
 //     dial, the transport's start, a network change, the end of a hold, or
 //     the end of a lost connection's longest re-dial spread (ReconnectJitter);
@@ -65,9 +66,13 @@ type h1DialProgress struct {
 	// h1 has a dial in flight, which began at dialTime
 	dialing  bool
 	dialTime time.Time
-	// the dial's first resolution of its target began at dnsStartTime; zero
-	// for none yet
-	dnsStartTime time.Time
+	// the round trip the dial was timed by (h1DialTiming), h1's last on this
+	// network when it began
+	dialRoundTrip time.Duration
+	// the dial's first resolution of its target began at dnsStartTime, and
+	// its first answer came at dnsAnswerTime; zero for none yet
+	dnsStartTime  time.Time
+	dnsAnswerTime time.Time
 	// the dial's first tcp attempt began at tcpStartTime, and its first tcp
 	// connection completed at tcpConnectTime, tcpRoundTrip after its attempt
 	// began; zero for not yet, and a round trip of zero for one the dial did
@@ -106,16 +111,22 @@ func (self *PlatformTransport) updateH1DialProgress(update func(progress h1DialP
 }
 
 // Notes that h1 begins a dial. Returns the dial's generation, which its
-// attempts report with (h1DialObserver) and its end names (noteH1DialEnd).
-func (self *PlatformTransport) noteH1DialStart() uint64 {
+// attempts report with (h1DialObserver) and its end names (noteH1DialEnd),
+// and the round trip of h1's last tcp connection on this network, which
+// times the dial (h1DialTiming), zero for none.
+func (self *PlatformTransport) noteH1DialStart() (uint64, time.Duration) {
 	now := time.Now()
 	var generation uint64
+	var roundTrip time.Duration
 	self.updateH1DialProgress(func(progress h1DialProgress) h1DialProgress {
 		progress.generation += 1
 		generation = progress.generation
+		roundTrip = progress.roundTrip
 		progress.dialing = true
 		progress.dialTime = now
+		progress.dialRoundTrip = progress.roundTrip
 		progress.dnsStartTime = time.Time{}
+		progress.dnsAnswerTime = time.Time{}
 		progress.tcpStartTime = time.Time{}
 		progress.tcpConnectTime = time.Time{}
 		progress.tcpRoundTrip = 0
@@ -123,7 +134,7 @@ func (self *PlatformTransport) noteH1DialStart() uint64 {
 		progress.silentLoss = false
 		return progress
 	})
-	return generation
+	return generation, roundTrip
 }
 
 // The observer of the resolution and the tcp attempts of h1's dial of the
@@ -142,6 +153,10 @@ func (self *PlatformTransport) h1DialObserver(generation uint64) func(TunDialEve
 			case TunDialDnsStarted:
 				if progress.dnsStartTime.IsZero() {
 					progress.dnsStartTime = now
+				}
+			case TunDialDnsAnswered:
+				if progress.dnsAnswerTime.IsZero() && progress.tcpConnectTime.IsZero() {
+					progress.dnsAnswerTime = now
 				}
 			case TunDialTcpStarted:
 				if progress.tcpStartTime.IsZero() {
@@ -270,14 +285,35 @@ func (self *PlatformTransport) h1DialStallTimeout(roundTrips int, roundTrip time
 // one and the upgrade's.
 const h1HandshakeRoundTrips = 2
 
-// The deadline of one attempt of h1's dial, from its start: the strategy's
-// handshake timeout, which caps a WebSocket dial's resolution, tcp, tls and
-// upgrade together. Zero for none.
+// The fixed part of the deadline of one attempt of h1's dial, from its start:
+// the strategy's handshake timeout, which a slow link's round trips extend
+// (h1DialTiming). Zero for none.
 func (self *PlatformTransport) h1DialTimeout() time.Duration {
 	if self.clientStrategy == nil || self.clientStrategy.settings == nil {
 		return 0
 	}
 	return max(0, self.clientStrategy.settings.HandshakeTimeout)
+}
+
+// The timing of an h1 dial whose path last measured roundTrip, zero for none
+// (http_upgrade_deadline.go): its handshakes' round trips and their bound,
+// and the pacing of its attempts (net_http_dial_spare.go), whose spare starts
+// beside a stalled attempt by the budgets that start the carriers beside a
+// stalled dial. Nil for a transport a fixture built without settings, whose
+// dials keep the fixed handshake timeout and the strategy's race.
+func (self *PlatformTransport) h1DialTiming(roundTrip time.Duration) *h1DialTiming {
+	if self.settings == nil {
+		return nil
+	}
+	return &h1DialTiming{
+		roundTrip:           max(0, roundTrip),
+		handshakeRoundTrips: self.settings.H1DialRoundTrips,
+		tcpRoundTrips:       self.settings.H1TcpStallRoundTrips,
+		maxTimeout:          self.settings.H1DialMaxTimeout,
+		spareRoundTrips:     self.settings.H1HandshakeStallRoundTrips,
+		spareMinTimeout:     self.settings.H1DialSpareMinTimeout,
+		spareMaxTimeout:     self.settings.H1DialStallMaxTimeout,
+	}
 }
 
 // The most h1's name resolution holds the carriers: H1DialStallMaxTimeout, and
@@ -302,10 +338,12 @@ func (self *PlatformTransport) h1StallTime(progress h1DialProgress, waitTime tim
 			roundTrip = progress.roundTrip
 		}
 		// tls and the upgrade would end past the attempt's deadline, where
-		// the dial fails
-		if dialTimeout := self.h1DialTimeout(); 0 < dialTimeout && 0 < roundTrip &&
-			progress.dialTime.Add(dialTimeout).Before(progress.tcpConnectTime.Add(h1HandshakeRoundTrips*roundTrip)) {
-			return progress.tcpConnectTime, true
+		// the dial fails (http_upgrade_deadline.go)
+		if 0 < roundTrip {
+			deadline := self.h1DialTiming(progress.dialRoundTrip).handshakeDeadline(progress.dialTime, self.h1DialTimeout(), progress.dnsAnswerTime, progress.tcpConnectTime, roundTrip)
+			if !deadline.IsZero() && deadline.Before(progress.tcpConnectTime.Add(h1HandshakeRoundTrips*roundTrip)) {
+				return progress.tcpConnectTime, true
+			}
 		}
 		return progress.tcpConnectTime.Add(self.h1DialStallTimeout(self.settings.H1HandshakeStallRoundTrips, roundTrip)), true
 	case progress.dialing && !progress.tcpStartTime.IsZero():
