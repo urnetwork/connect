@@ -61,11 +61,18 @@ type reraceDeviceLink struct {
 // One window client's carrier over the link: the transports and routes the
 // generator registered, which a route outage takes out and puts back.
 type reraceLinkCarrier struct {
-	client           *Client
+	ctx          context.Context
+	link         *reraceDeviceLink
+	client       *Client
+	sendRoute    Route
+	receiveRoute Route
+
+	// Guarded by the link's stateLock: the transports change at a re-dial,
+	// and dead is set by a rebind the device never reports, which black-holes
+	// the carrier both ways, heartbeats included, until it is re-dialed.
 	sendTransport    Transport
-	sendRoute        Route
 	receiveTransport Transport
-	receiveRoute     Route
+	dead             bool
 }
 
 // A link whose round trip is rtt, lit, with every route up.
@@ -92,6 +99,7 @@ func (self *reraceDeviceLink) snapshot() (bool, <-chan struct{}) {
 // Registers a window client's carrier, which a route outage in progress takes
 // out at once.
 func (self *reraceDeviceLink) addCarrier(
+	ctx context.Context,
 	client *Client,
 	sendTransport Transport,
 	sendRoute Route,
@@ -99,6 +107,8 @@ func (self *reraceDeviceLink) addCarrier(
 	receiveRoute Route,
 ) *reraceLinkCarrier {
 	carrier := &reraceLinkCarrier{
+		ctx:              ctx,
+		link:             self,
 		client:           client,
 		sendTransport:    sendTransport,
 		sendRoute:        sendRoute,
@@ -117,12 +127,64 @@ func (self *reraceDeviceLink) addCarrier(
 	return carrier
 }
 
-// Whether carrier reads what the link carries: the link is lit and the
-// carrier's routes are up.
+// Whether carrier reads what the link carries: the link is lit, and the
+// carrier's routes are up and no rebind has black-holed it.
 func (self *reraceDeviceLink) carrierLit(carrier *reraceLinkCarrier) bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return !self.blackout && !self.routesDown && self.carriers[carrier]
+	return !self.blackout && !self.routesDown && self.carriers[carrier] && !carrier.dead
+}
+
+// Whether the link drops what carrier carries now, and a channel that closes
+// at the next change. A nil carrier reads the link alone.
+func (self *reraceDeviceLink) carrierBlack(carrier *reraceLinkCarrier) (bool, <-chan struct{}) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.blackout || carrier != nil && carrier.dead, self.changed
+}
+
+// A carrier NAT rebind the device never reports: every carrier on the link
+// is black-holed both ways, heartbeats included, and stays registered until
+// it is re-dialed (redial). A carrier dialed after the rebind is lit.
+func (self *reraceDeviceLink) rebind() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for carrier := range self.carriers {
+		carrier.dead = true
+	}
+	self.notifyWithLock()
+}
+
+// Replaces carrier's connection, as a platform transport's re-dial does: its
+// transports leave the route set at once, and new ones join as soon as the
+// link is lit, on the mapping after any rebind.
+func (self *reraceDeviceLink) redial(carrier *reraceLinkCarrier) {
+	carrier.setUp(false)
+	go func() {
+		for {
+			lit, changed := func() (bool, <-chan struct{}) {
+				self.stateLock.Lock()
+				defer self.stateLock.Unlock()
+				lit := !self.blackout && !self.routesDown
+				if lit {
+					carrier.dead = false
+					carrier.sendTransport = NewSendGatewayTransport()
+					carrier.receiveTransport = NewReceiveGatewayTransport()
+					self.notifyWithLock()
+				}
+				return lit, self.changed
+			}()
+			if lit {
+				carrier.setUp(true)
+				return
+			}
+			select {
+			case <-carrier.ctx.Done():
+				return
+			case <-changed:
+			}
+		}
+	}()
 }
 
 // Delivers the platform's heartbeats to carrier every heartbeatInterval while
@@ -175,13 +237,18 @@ func (self *reraceDeviceLink) setRoutesDown(down bool) {
 }
 
 func (self *reraceLinkCarrier) setUp(up bool) {
+	sendTransport, receiveTransport := func() (Transport, Transport) {
+		self.link.stateLock.Lock()
+		defer self.link.stateLock.Unlock()
+		return self.sendTransport, self.receiveTransport
+	}()
 	routeManager := self.client.RouteManager()
 	if up {
-		routeManager.UpdateTransport(self.sendTransport, []Route{self.sendRoute})
-		routeManager.UpdateTransport(self.receiveTransport, []Route{self.receiveRoute})
+		routeManager.UpdateTransport(sendTransport, []Route{self.sendRoute})
+		routeManager.UpdateTransport(receiveTransport, []Route{self.receiveRoute})
 	} else {
-		routeManager.RemoveTransport(self.sendTransport)
-		routeManager.RemoveTransport(self.receiveTransport)
+		routeManager.RemoveTransport(sendTransport)
+		routeManager.RemoveTransport(receiveTransport)
 	}
 }
 
@@ -196,6 +263,9 @@ type reraceLinkDirection struct {
 	loss func(frame []byte) bool
 	// records each frame delivered as a carrier's read, nil for none
 	reads *RouteManager
+	// the carrier whose frames these are, whose rebind drops them; nil for
+	// the link alone
+	carrier *reraceLinkCarrier
 }
 
 // Carries frames from in to out after the link's delay, in order, until ctx
@@ -222,7 +292,7 @@ func (self *reraceDeviceLink) relay(ctx context.Context, in <-chan []byte, out c
 	}
 	defer drop()
 	for {
-		blackout, changed := self.snapshot()
+		blackout, changed := self.carrierBlack(direction.carrier)
 		if blackout {
 			drop()
 		}
@@ -240,7 +310,7 @@ func (self *reraceDeviceLink) relay(ctx context.Context, in <-chan []byte, out c
 		case <-ctx.Done():
 			return
 		case frame := <-in:
-			if blackout, _ := self.snapshot(); blackout || direction.loss != nil && direction.loss(frame) {
+			if blackout, _ := self.carrierBlack(direction.carrier); blackout || direction.loss != nil && direction.loss(frame) {
 				MessagePoolReturn(frame)
 				continue
 			}

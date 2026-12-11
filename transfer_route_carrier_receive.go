@@ -15,6 +15,13 @@ package connect
 // A carrier's reads form runs: a gap longer than carrierReceiveRunBreak ends
 // one, and the next read starts another. A carrier that came up again starts
 // over (CarrierUpSince).
+//
+// A carrier that read before and then reads nothing for longer than the break
+// is silent: a fade, or a carrier NAT rebind the device never reports, has
+// black-holed it while it stays registered. The exit timers hold while it is
+// silent and count from the end of the silence, and the multi client re-dials
+// it (MultiClientSettings.CarrierSilenceTimeout), so the dead connection is
+// replaced before any exit is judged on it.
 
 import (
 	"time"
@@ -62,4 +69,29 @@ func (self *RouteManager) carrierReceiving(now time.Time) (receiving bool, recei
 		receivingSince = carrierUpSince
 	}
 	return true, receivingSince
+}
+
+// Whether the carrier has gone silent at now: it has read from the platform
+// before, and nothing, not even a heartbeat, for longer than
+// carrierReceiveRunBreak since its last read or since it came up, whichever is
+// later. silentSince is that later time, the carrier's last sign of life. A
+// carrier that never read, as one whose transport records no reads, is never
+// silent: it gives no evidence either way. Lock-free.
+func (self *RouteManager) carrierSilent(now time.Time) (silent bool, silentSince time.Time) {
+	if self == nil || self.carrierReceiveRunBreak <= 0 {
+		return false, time.Time{}
+	}
+	carrierUpSince := self.CarrierUpSince()
+	receivedNanos := self.carrierReceivedNanos.Load()
+	if carrierUpSince.IsZero() || receivedNanos == 0 {
+		return false, time.Time{}
+	}
+	silentSince = time.Unix(0, receivedNanos)
+	if silentSince.Before(carrierUpSince) {
+		silentSince = carrierUpSince
+	}
+	if now.Sub(silentSince) <= self.carrierReceiveRunBreak {
+		return false, time.Time{}
+	}
+	return true, silentSince
 }

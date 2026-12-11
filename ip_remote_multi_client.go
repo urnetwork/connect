@@ -380,6 +380,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// two of the platform's heartbeats, which follow the transport's 5 s
 		// pings (PlatformTransportSettings.PingTimeout)
 		CarrierReceiveRunBreak: 10 * time.Second,
+		// three heartbeats, half the platform transport's ReadTimeout
+		CarrierSilenceTimeout: 15 * time.Second,
 		// the platform transport's default ReadTimeout
 		// (DefaultPlatformTransportSettings), which the API generator uses per
 		// client instead
@@ -983,6 +985,15 @@ type MultiClientSettings struct {
 	// the transport's pings every PlatformTransportSettings.PingTimeout, 5 s.
 	// Non-positive leaves the carrier's reads out of the exit timers.
 	CarrierReceiveRunBreak time.Duration
+	// How long a window client's carrier that read from the platform before
+	// may read nothing, not even the heartbeats, before the window re-dials
+	// it (MultiClientGeneratorCarrierRedial). A fade or a carrier NAT rebind
+	// the device never reports black-holes a carrier that stays registered;
+	// the exit timers and the channel's verdicts hold from
+	// CarrierReceiveRunBreak on, so the dead connection is replaced before any
+	// exit is judged on it, ahead of the transport's own ReadTimeout (30 s).
+	// Three heartbeats. Non-positive never re-dials.
+	CarrierSilenceTimeout time.Duration
 	// BlackholeTimeout is the fallback no-send-ACK liveness interval for a
 	// generator without MultiClientGeneratorReadTimeout. The API generator
 	// uses its effective per-client transport ReadTimeout instead, so a
@@ -7408,6 +7419,15 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 // fallback for generators that do not implement it.
 type MultiClientGeneratorTransportMigrator interface {
 	MigrateClientTransport(client *Client, args *MultiClientGeneratorClientArgs, migrateTime time.Time)
+}
+
+// An optional generator capability: it replaces a window client's carrier
+// that has gone silent (MultiClientSettings.CarrierSilenceTimeout) with a new
+// connection, as a network change does. Returns whether a re-dial started.
+// Implementations must return promptly. A generator without it leaves a
+// silent carrier to the transport's own ReadTimeout.
+type MultiClientGeneratorCarrierRedial interface {
+	RedialClientCarrier(client *Client) bool
 }
 
 // An optional capability of a transport migrator for server-directed moves
@@ -18842,7 +18862,10 @@ type multiClientChannel struct {
 	ingressIpv4Fragments        ipv4FragmentGate
 	// optional owner of this client's platform transport. Captured once at
 	// construction so ordinary receive frames do not pay a type assertion.
-	transportMigrator  MultiClientGeneratorTransportMigrator
+	transportMigrator MultiClientGeneratorTransportMigrator
+	// re-dials this client's carrier once it has gone silent; nil when the
+	// generator cannot. Captured once at construction.
+	carrierRedial      MultiClientGeneratorCarrierRedial
 	performanceProfile *PerformanceProfile
 	createTime         time.Time
 
@@ -19378,6 +19401,10 @@ func newMultiClientChannel(
 		transportMigrator: func() MultiClientGeneratorTransportMigrator {
 			migrator, _ := generator.(MultiClientGeneratorTransportMigrator)
 			return migrator
+		}(),
+		carrierRedial: func() MultiClientGeneratorCarrierRedial {
+			redial, _ := generator.(MultiClientGeneratorCarrierRedial)
+			return redial
 		}(),
 		log:                         loggerOrDefault(settings.Log),
 		args:                        args,
@@ -21784,7 +21811,9 @@ const (
 //     recovering TCP loss; one resend is not proof that the provider is gone.
 //     The interval counts from no earlier than the last arrival of anything
 //     from the provider: a provider that is heard from is there, and on a slow
-//     downlink its acknowledgements queue behind its own traffic.
+//     downlink its acknowledgements queue behind its own traffic. Nor from
+//     before the end of the carrier's last silence while registered, which the
+//     window re-dialed (blackholeGates.sendFreshSince).
 //   - The provider acknowledges our sends but no destination data comes back.
 //     It is demonstrably alive, and may simply be carrying a flow waiting on a
 //     slow origin. Removing an exit destroys every flow pinned to it, not just
@@ -21833,6 +21862,12 @@ type blackholeGates struct {
 	// failure mode, one held verdict maturing after another during one
 	// continuous silence. Zero means never gated and changes nothing.
 	receiveFreshSince time.Time
+	// When this channel's carrier last ended a silence while registered
+	// (ip_remote_multi_client_carrier_silence.go): nothing sent during it
+	// could be answered, and the window re-dialed it, so the no-send-ack age
+	// counts from no earlier. An empty route set does not move it. Zero
+	// changes nothing.
+	sendFreshSince time.Time
 	// minReceiveAckDestinations is the corroboration bar for the
 	// no-receive-ack verdict: the window must contain sends toward at least
 	// this many corroborating destinations (windowStats.receiveAckDestinationCount)
@@ -22078,6 +22113,9 @@ func blackholeReasonFromStats(
 		// clock runs from its last arrival (transfer_peer_progress.go)
 		if pendingSince.Before(windowStats.receiveProgressTime) {
 			pendingSince = windowStats.receiveProgressTime
+		}
+		if pendingSince.Before(gates.sendFreshSince) {
+			pendingSince = gates.sendFreshSince
 		}
 		if 0 < blackholeTimeout && blackholeTimeout <= now.Sub(pendingSince) {
 			return verdict(blackholeNoSendAck, false)
@@ -22450,6 +22488,8 @@ func (self *multiClientChannel) detectBlackhole() {
 	// the tunnel-wide uplink freshSince does.
 	var transportDownSince time.Time
 	var transportFreshSince time.Time
+	// this loop's record of its carrier's silences
+	var carrierSilence carrierSilenceWatch
 
 	// a held verdict is counted once per hold episode, not once per
 	// evaluation pass: the counters answer "how many verdicts did the gates
@@ -22497,6 +22537,11 @@ func (self *multiClientChannel) detectBlackhole() {
 			uplinkStale, uplinkFreshSince := self.uplinkGate(now)
 
 			transportDown := !self.hasActiveTransport()
+			// a carrier black-holed while registered holds the verdicts as an
+			// empty route set does, and is re-dialed before any is judged
+			if self.watchCarrierSilence(now, uplinkFreshSince, &carrierSilence) {
+				transportDown = true
+			}
 			unreliableSendTransport := self.hasActiveUnreliableSendTransport()
 			var enteredTransportDown bool
 			var restoredTransport bool
@@ -22577,6 +22622,7 @@ func (self *multiClientChannel) detectBlackhole() {
 					unreliableSendTransport: unreliableSendTransport,
 					uplinkStale:             uplinkStale,
 					receiveFreshSince:       receiveFreshSince,
+					sendFreshSince:          carrierSilence.endedAt,
 					// the G-6 load scaling: the busier the exit, the broader
 					// the silence must be before the soft verdict is
 					// admissible

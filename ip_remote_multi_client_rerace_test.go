@@ -372,6 +372,22 @@ type reraceGenerator struct {
 	clientExits map[Id]*reraceExit
 	unsubs      map[Id]func()
 	clients     []*Client
+	// each window client's carrier over the device link, when the test runs
+	// one
+	linkCarriers map[*Client]*reraceLinkCarrier
+}
+
+// Implements MultiClientGeneratorCarrierRedial over the device link
+// (reraceDeviceLink.redial). False without a link.
+func (self *reraceGenerator) RedialClientCarrier(client *Client) bool {
+	self.mutex.Lock()
+	carrier := self.linkCarriers[client]
+	self.mutex.Unlock()
+	if carrier == nil {
+		return false
+	}
+	carrier.link.redial(carrier)
+	return true
 }
 
 func (self *reraceGenerator) exitList() []*reraceExit {
@@ -506,23 +522,28 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	towardClient := routeReceive
 	var linkCarrier *reraceLinkCarrier
 	if self.link != nil {
+		linkCarrier = self.link.addCarrier(ctx, client, transportSend, routeSend, transportReceive, routeReceive)
 		providerReceive = make(chan []byte)
 		go self.link.relay(ctx, routeSend, providerReceive, reraceLinkDirection{
-			loss: self.link.uplinkLoss,
+			loss:    self.link.uplinkLoss,
+			carrier: linkCarrier,
 		})
 		towardClient = make(chan []byte)
 		downlink := reraceLinkDirection{
 			byteRate: self.link.downlinkByteRate,
 			queued:   &exit.downlinkQueued,
+			carrier:  linkCarrier,
 		}
 		if 0 < self.link.heartbeatInterval {
 			downlink.reads = client.RouteManager()
 		}
 		go self.link.relay(ctx, towardClient, routeReceive, downlink)
-		linkCarrier = self.link.addCarrier(client, transportSend, routeSend, transportReceive, routeReceive)
 		if 0 < self.link.heartbeatInterval {
 			go self.link.heartbeat(ctx, linkCarrier)
 		}
+		self.mutex.Lock()
+		self.linkCarriers[client] = linkCarrier
+		self.mutex.Unlock()
 	}
 	providerRoute := towardClient
 	var relay reraceProviderRelay
@@ -633,7 +654,7 @@ func newReraceHarnessWithLink(
 	harness := &reraceHarness{
 		t:         t,
 		ctx:       ctx,
-		generator: &reraceGenerator{link: link, clientExits: map[Id]*reraceExit{}, unsubs: map[Id]func(){}},
+		generator: &reraceGenerator{link: link, clientExits: map[Id]*reraceExit{}, unsubs: map[Id]func(){}, linkCarriers: map[*Client]*reraceLinkCarrier{}},
 		log:       newRecordingLogger(),
 		source:    SourceId(NewId()),
 		synTimes:  map[string][]time.Time{},
