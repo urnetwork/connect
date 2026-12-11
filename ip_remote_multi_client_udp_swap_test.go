@@ -292,8 +292,10 @@ func TestUnroutableUdpFlowOpensTheDemandOfItsFirstWindow(t *testing.T) {
 }
 
 // One full window of a hosted device, seeded with tcp-only exits and ready for
-// resize passes behind barriers.
-func udpSwapTestFullWindow(t *testing.T, windowType WindowType, size WindowSizeSettings, count int, profile *PerformanceProfile) (*multiClientExpandLifecycleFixture, []*multiClientChannel) {
+// resize passes behind barriers. configure, nil for none, changes the window's
+// settings before its first channel starts, as its channels read them from
+// then on.
+func udpSwapTestFullWindow(t *testing.T, windowType WindowType, size WindowSizeSettings, count int, profile *PerformanceProfile, configure func(*MultiClientSettings)) (*multiClientExpandLifecycleFixture, []*multiClientChannel) {
 	t.Helper()
 	fixture := newMultiClientExpandLifecycleFixture(t)
 	window := fixture.window
@@ -306,6 +308,9 @@ func udpSwapTestFullWindow(t *testing.T, windowType WindowType, size WindowSizeS
 	window.settings.StandingReserve = false
 	window.settings.StrictWindowSizeHardMax = true
 	window.settings.WindowSizes[windowType] = size
+	if configure != nil {
+		configure(window.settings)
+	}
 	window.performanceProfile = profile
 	window.backendDegradedForTest = func() bool { return false }
 	window.clientRemoveCallback = func(*multiClientChannel) {}
@@ -376,7 +381,7 @@ func TestResizeSwapsNothingWithoutAFailedUdpFlowOrForTheFixedIp(t *testing.T) {
 			udpFlowFailed: true,
 		},
 	} {
-		fixture, previous := udpSwapTestFullWindow(t, c.windowType, c.size, c.count, c.profile)
+		fixture, previous := udpSwapTestFullWindow(t, c.windowType, c.size, c.count, c.profile, nil)
 		window := fixture.window
 		if c.udpFlowFailed {
 			window.noteUdpDemand(time.Now())
@@ -402,9 +407,8 @@ func TestResizeSwapsNothingWithoutAFailedUdpFlowOrForTheFixedIp(t *testing.T) {
 // window ask the platform again each time its starved retry ended.
 func TestIdleHostedLeadWindowProbesForNoUdpExit(t *testing.T) {
 	for _, active := range []bool{false, true} {
-		fixture, previous := udpSwapTestFullWindow(t, WindowTypeQuality, WindowSizeSettings{WindowSizeMin: 2, WindowSizeMax: 2, WindowSizeHardMax: 2}, 2, nil)
+		fixture, previous := udpSwapTestFullWindow(t, WindowTypeQuality, WindowSizeSettings{WindowSizeMin: 2, WindowSizeMax: 2, WindowSizeHardMax: 2}, 2, nil, idleRefillTestHoldWithoutTrim)
 		window := fixture.window
-		idleRefillTestHoldWithoutTrim(window.settings)
 		window.idleRefillSince = time.Now().Add(-2 * idleRefillTestHold)
 		window.userSentSinceFunc = func(time.Time) bool { return active }
 		resizeDone := udpSwapTestResizePass(t, fixture)
