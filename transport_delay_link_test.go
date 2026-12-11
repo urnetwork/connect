@@ -1,3 +1,5 @@
+//go:build !js
+
 package connect
 
 // transport_delay_link_test.go -- the delay samples read the user's link alone
