@@ -347,7 +347,17 @@ func newCarrierTestFront(
 		served = options.wrap(served)
 	}
 	front.transport = &quic.Transport{Conn: served}
-	quicConfig := &quic.Config{EnableDatagrams: true}
+	quicConfig := &quic.Config{
+		EnableDatagrams: true,
+		// the size the platform's fronts start at (the server's
+		// connect/transport.go newConnectQuicConfig, and the extender's
+		// carrier listener): quic-go's own 1280 is 1308 bytes on the air,
+		// past the least MTU of a cell path, and a certificate flight of it
+		// never crosses one (TestCellularAutoConnectsOverH3WhenH1Fails). The
+		// in-memory socket sets no DF bit, so quic-go grows no packet past it
+		// here.
+		InitialPacketSize: H3InitialPacketByteCount,
+	}
 	if options.admit != nil {
 		admittedQuicConfig := quicConfig.Clone()
 		quicConfig.GetConfigForClient = func(*quic.ClientInfo) (*quic.Config, error) {
