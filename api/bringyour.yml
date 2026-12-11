@@ -701,8 +701,16 @@ paths:
         `error.code` `signature_mismatch` when the request sets
         `result_errors`, as a 200. Without it, that refusal is a 401 with a
         plain text body. Every other wallet refusal keeps its HTTP status.
+
+        The body can hold a secret (a sign-in provider's token, a wallet's
+        signature or a seedphrase), so an idempotency key is bound to the
+        body: the same key with another body is a new request, which runs, and
+        is never refused 422. Answers are kept 5 minutes for their key.
       operationId: authLogin
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -712,10 +720,17 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthLoginResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
 
   /auth/wallet-challenge:
     post:
@@ -782,8 +797,16 @@ paths:
       summary: Auth Login With Password
       description: |
         Password login for email and phone number.
+
+        The body holds a secret (the password), so an idempotency key is bound
+        to the body: the same key with another body is a new request, which
+        runs, and is never refused 422. Answers are kept 5 minutes for their
+        key.
       operationId: authLoginWithPassword
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -793,10 +816,17 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthLoginWithPasswordResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
 
   /auth/verify:
     post:
@@ -908,6 +938,11 @@ paths:
         `retry_after_seconds`). Without it, a rate limit is a 429 and a failed
         send is a 502, both with a plain text body. Clients must not report a
         code as sent unless the response is a 200 without `error`.
+
+        With an idempotency key, set `result_errors`: a code that was not sent
+        is then a 200 the server keeps for the key, so a retry with the key is
+        answered with it and sends nothing. The 429 and the 502 are not kept,
+        and a retry with the key runs again.
       operationId: authVerifySend
       security: []
       parameters:
@@ -968,8 +1003,16 @@ paths:
         failed send is a 502, both with a plain text body. Clients must not
         report a reset code as sent unless the response is a 200 without
         `error`.
+
+        With an idempotency key, set `result_errors`: a reset code that was
+        not sent is then a 200 the server keeps for the key, so a retry with
+        the key is answered with it and sends nothing. The 429 and the 502 are
+        not kept, and a retry with the key runs again.
       operationId: authPasswordReset
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -979,12 +1022,29 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthPasswordResetResult"
         "400":
-          description: The email or phone number is malformed, or no account has it. Plain text body.
+          description: |
+            The email or phone number is malformed, or no account has it, with
+            a plain text body; or the idempotency key is malformed, with a
+            JSON body whose `code` is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: Too many attempts (requests without `result_errors`). Plain text body.
           headers:
@@ -1150,9 +1210,14 @@ paths:
         and will be expired with any of the caller's sessions.
         This is a subset of an OAuth flow. For the full OAuth 2.1 / OpenID
         Connect flow see the `/oauth` routes.
+
+        Its answer, a bearer code, is kept 5 minutes for an idempotency key.
       operationId: authCodeCreate
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -1162,12 +1227,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthCodeCreateResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/EmbedClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /auth/apple/callback:
     post:
@@ -1468,6 +1542,9 @@ paths:
       operationId: authEmailChange
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -1477,12 +1554,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuthEmailChangeResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /auth/email-change/confirm:
     post:
@@ -1789,15 +1875,27 @@ paths:
       operationId: authGenerateSeedphrase
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/GenerateSeedphraseResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/EmbedClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /auth/regenerate-seedphrase:
     post:
@@ -1806,18 +1904,37 @@ paths:
       description: |
         Replace the calling user's recovery seedphrase with a new one,
         invalidating the previous seedphrase.
+
+        A keyed request is recorded in the database, because running it again
+        would replace the phrase its first answer handed out: a repeat of the
+        key gets that answer for 5 minutes, and while the record cannot be
+        reached the request is refused with 503 rather than run.
       operationId: authRegenerateSeedphrase
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RegenerateSeedphraseResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/EmbedClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /network/auth-client:
     post:
@@ -2600,6 +2717,9 @@ paths:
       operationId: extenderActivate
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -2611,12 +2731,21 @@ paths:
           description: |
             The activation outcome. A refused activation is a 200 with
             `activated: false` and `error`.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ExtenderActivateResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid client bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /network/extender-hint:
     get:
@@ -3329,6 +3458,9 @@ paths:
       operationId: networkProxyRotateExit
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -3338,12 +3470,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RotateProxyExitResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /network/client-exit:
     get:
@@ -3444,6 +3585,9 @@ paths:
       operationId: networkRotateClientExit
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -3453,10 +3597,30 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClientExitResult"
+        "400":
+          description: |
+            The credential names no client (a device's unique exit is read and
+            set with the device's own client token), with a plain text body;
+            or the idempotency key is malformed, with a JSON body whose `code`
+            is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /network/client-exit/release:
     post:
@@ -3492,7 +3656,8 @@ paths:
         Makes a WireGuard proxy a new config: a new key pair, a new tunnel
         address and a shared secret (WireGuard's preshared key, 32 random
         bytes). The answer is the only place the config is shown: we keep
-        neither its private key nor a readable copy of its secret, so save
+        neither its private key nor a readable copy of its secret (a keyed
+        request's answer is kept sealed for 5 minutes, below), so save
         `wg_config.config` as it is. It is the whole file:
 
         ```
@@ -3533,9 +3698,17 @@ paths:
         proxy of the network answers 200 with `error.message` "Not a
         WireGuard proxy of this network." The response is `Cache-Control:
         no-store`.
+
+        A keyed request is recorded in the database, because running it again
+        would replace the config its first answer handed out: a repeat of the
+        key gets that answer for 5 minutes, and while the record cannot be
+        reached the request is refused with 503 rather than run.
       operationId: networkProxyWgConfig
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -3545,12 +3718,23 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProxyWgConfigResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /network/peers:
     get:
@@ -3804,6 +3988,9 @@ paths:
       operationId: feedbackSend
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -3813,10 +4000,19 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/FeedbackSendResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /services/contact-sales:
     post:
@@ -3829,6 +4025,9 @@ paths:
         per source address.
       operationId: servicesContactSales
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -3838,10 +4037,19 @@ paths:
       responses:
         "200":
           description: The inquiry was received.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ServicesContactSalesResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: Too many inquiries from this source address; try again later.
 
@@ -3858,6 +4066,9 @@ paths:
         address.
       operationId: friendsApply
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -3867,10 +4078,19 @@ paths:
       responses:
         "200":
           description: The application was received.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/FriendsApplyResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: Too many applications from this source address; try again later.
 
@@ -5014,15 +5234,29 @@ paths:
       operationId: walletCircleInit
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WalletCircleInitResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /wallet/circle-transfer-out:
     post:
@@ -5032,6 +5266,11 @@ paths:
         Set up a transfer from the Circle USDC user self custody wallet
         to an address.
         This starts a process that must be completed by the user.
+
+        The caller's `request_id` is the transfer's natural key: a request
+        sent again with it, also after a restart, observes the transfer it
+        started instead of submitting another, and a new transfer takes a new
+        id.
       operationId: walletCircleTransferOut
       security:
         - BearerAuth: []
@@ -5352,6 +5591,9 @@ paths:
       operationId: subscriptionCreatePaymentId
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5361,10 +5603,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubscriptionCreatePaymentIdResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /subscription/verify-play-purchase:
     post:
@@ -5389,9 +5642,16 @@ paths:
 
         Shares a per-account budget with the Apple endpoint; every attempt
         counts, including failures.
+
+        The purchase token is the report's natural key: reported again, with
+        any idempotency key or none, it credits nothing more, and a report
+        after the credit is answered `already_credited`.
       operationId: subscriptionVerifyPlayPurchase
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5401,14 +5661,25 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/VerifyStorePurchaseResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: The per-account verify budget is exhausted.
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /subscription/verify-apple-transaction:
     post:
@@ -5434,9 +5705,16 @@ paths:
         Cheap validation runs first, then the shared per-account budget, then
         the cryptographic verification -- so a malformed request burns no
         budget and an over-budget caller burns no CPU.
+
+        The transaction is the report's natural key: reported again, with any
+        idempotency key or none, it credits nothing more, and a report after
+        the credit is answered `already_credited`.
       operationId: subscriptionVerifyAppleTransaction
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5446,14 +5724,25 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/VerifyStorePurchaseResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: The per-account verify budget is exhausted.
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /subscription/verify-stripe-checkout:
     post:
@@ -5503,9 +5792,17 @@ paths:
 
         Shares the per-account budget of the Play and Apple endpoints; every
         attempt counts, including failures.
+
+        The checkout session or subscription it names is the report's natural
+        key: reported again, with any idempotency key or none, it credits
+        nothing more, and a report after the credit is answered
+        `already_credited`.
       operationId: subscriptionVerifyStripeCheckout
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5515,14 +5812,25 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/VerifyStorePurchaseResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: The per-account verify budget is exhausted.
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   # ----- x402 inline agent payments -----
 
@@ -5593,6 +5901,13 @@ paths:
         for an agent that asks for terms with `X-UR-X402: 1`. An agent that
         did not ask reads `error.upgrade_required` there and can buy
         `pro_1month` here, then retry, or pay on its auth-client retry.
+
+        With an idempotency key: a 402 is not kept, so the paid retry may
+        carry the key of the request that asked for the terms; the payment
+        headers are part of the request, so another payment under a key whose
+        answer was kept is refused with 422. A signed payment settles once:
+        the same payment sent again, with any key or none, grants nothing
+        more.
       operationId: x402Purchase
       security:
         - BearerAuth: []
@@ -5614,6 +5929,8 @@ paths:
             both.
           schema:
             type: string
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5639,6 +5956,8 @@ paths:
                 JSON (`success`, `transaction`, `network` by name, `payer`).
               schema:
                 type: string
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -5646,7 +5965,16 @@ paths:
         "400":
           description: |
             No `sku_id` or an unknown one, the body could not be parsed, or
-            the payment is malformed or sent in both payment headers.
+            the payment is malformed or sent in both payment headers, with a
+            plain text body; or the idempotency key is malformed, with a JSON
+            body whose `code` is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
         "401":
           description: Missing or invalid bearer token.
         "402":
@@ -5672,11 +6000,17 @@ paths:
                 $ref: "#/components/schemas/X402PaymentRequired"
         "404":
           description: x402 is not configured or not enabled on this deployment.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "502":
           description: |
             The facilitator could not be asked or answered with an error, or
             the grant failed after the payment settled (it is then retried
             from the settle transaction).
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   # ----- Pay with Gamma (SN25 gamma deposits; mmm/BTCPAY.md §18) -----
 
@@ -5990,9 +6324,19 @@ paths:
 
         Gift codes (a year of Pro each) are bought from the same deposit with
         /pay/gift/gamma-intent.
+
+        Its answer commits with the purchase. A repeat of a key whose request
+        ended without an answer runs again once that request's 2 minute claim
+        ends, rather than being answered `idempotency_outcome_unknown`; a copy
+        that ran past its claim while a repeat took the key over rolls its
+        purchase back and is answered 503 with a plain text body, and the
+        repeat's answer stands.
       operationId: gammaPaymentIntent
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -6014,6 +6358,9 @@ paths:
       responses:
         "200":
           description: The purchase, or a refusal.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -6093,8 +6440,39 @@ paths:
                     error:
                       code: already_subscribed
                       message: "You already have a Pro subscription that renews, so no Gamma payment was started: paying with Gamma as well would charge you twice for the same days. Cancel that subscription, then pay with Gamma once it has ended."
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          description: |
+            The keyed request did not run, or ran and was rolled back. Retry
+            with the same key.
+
+            `idempotency_unavailable`, with an `IdempotencyRefusal` JSON body
+            and `Retry-After`: the record of idempotency keys cannot be
+            reached, so the request was refused rather than run without it.
+
+            A plain text body: this copy of the request ran past its 2 minute
+            claim, another copy with the same key took the key over, and this
+            copy's purchase was rolled back. The copy that holds the key
+            answers.
+          headers:
+            Retry-After:
+              description: Seconds to wait before the retry, with `idempotency_unavailable`.
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+            text/plain:
+              schema:
+                type: string
 
   /pay/gamma/status:
     post:
@@ -6443,9 +6821,17 @@ paths:
         `plan_unavailable`, `already_subscribed` (another Pro subscription
         renews, or a Gamma plan charge is in flight), `asset_unavailable`,
         `rate_limited`, `start_failed`.
+
+        A signed challenge claims once for each `plan`: a claim sent again
+        with the same challenge and plan, with any idempotency key or none, is
+        answered with the claim it made and a new `status_token`, and claims
+        nothing more.
       operationId: gammaClaim
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -6455,12 +6841,23 @@ paths:
       responses:
         "200":
           description: OK
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/GammaClaimResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
   /pay/stripe:
     post:
       tags: [Other]
@@ -6737,6 +7134,12 @@ paths:
         The code provided can be either adoption code or a share code.
         Once a code is added, the device becomes an associated device until confirmation.
         If the device is a shared device, it will remain an associated device after confirmation.
+
+        The code is the add's natural key: an add of a code the caller's
+        network already holds (an adopt code it adopted, until the code
+        expires, or a share code it is the guest of) is answered as the add
+        that took it, and spends none of the network's add attempts. Another
+        network's add of it is refused, and spends one.
       operationId: deviceAdd
       security:
         - BearerAuth: []
@@ -6765,6 +7168,9 @@ paths:
       operationId: deviceCreateShareCode
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -6774,12 +7180,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeviceCreateShareCodeResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /device/share-code/{code}/qr.png:
     get:
@@ -6871,8 +7286,14 @@ paths:
       description: |
         Creates a code to adopt a device.
         The adopt code is valid for a limited time.
+
+        Its answer, a code and its secret, is kept 5 minutes for an
+        idempotency key.
       operationId: deviceCreateAdoptCode
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -6882,10 +7303,19 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeviceCreateAdoptCodeResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /device/adopt-code/{code}/qr.png:
     get:
@@ -6945,8 +7375,16 @@ paths:
       description: |
         Confirm the adoption of a device.
         This must be called from the side that initiates the adoption.
+
+        The body holds a secret (the adopt code and its secret), so an
+        idempotency key is bound to the body: the same key with another body
+        is a new request, which runs, and is never refused 422. Answers are
+        kept 5 minutes for their key.
       operationId: deviceConfirmAdopt
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -6956,10 +7394,17 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeviceConfirmAdoptResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
 
   /device/remove-adopt-code:
     post:
@@ -7278,15 +7723,30 @@ paths:
         caller, shared by everyone in it. A refusal is a 200 with `error`:
         `limit` with the rest of the window in `retry_after_ms`, or
         `unavailable` when the guest could not be created.
+
+        Its answer, the guest client's JWT, is kept 5 minutes for an
+        idempotency key.
       operationId: lagSession
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       responses:
         "200":
           description: The guest session, or a refusal in `error`.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LagSessionResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /lag/extenders:
     get:
@@ -7370,6 +7830,9 @@ paths:
       operationId: lagTrack
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -7379,6 +7842,9 @@ paths:
       responses:
         "200":
           description: The track's tickets, or a refusal in `error`.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -7386,9 +7852,22 @@ paths:
         "400":
           description: |
             No extender, more than 12, or a reissue that does not give each
-            extender's position.
+            extender's position, with a plain text body; or the idempotency
+            key is malformed, with a JSON body whose `code` is
+            `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
         "401":
           description: Missing or invalid client bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /lag/drift-test:
     post:
@@ -7440,9 +7919,15 @@ paths:
           seconds;
         - `503`, `unavailable`: drift tests are switched off for every
           network.
+
+        The refusals of the record of idempotency keys (400, 409 and 422; see
+        `Idempotency-Key`) carry an `IdempotencyRefusal` instead.
       operationId: lagDriftTestAllocate
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -7452,6 +7937,9 @@ paths:
       responses:
         "200":
           description: The drift test's token and embed url.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -7459,16 +7947,24 @@ paths:
         "400":
           description: |
             `invalid`: no valid `client_ip`, or a `confidence`, `reference`,
-            `ttl_seconds` or `parent_origins` outside its bounds, including
-            an origin the network's list does not hold.
+            `ttl_seconds` or `parent_origins` outside its bounds, including an
+            origin the network's list does not hold. Or the idempotency key is
+            malformed: an `IdempotencyRefusal` whose `code` is
+            `idempotency_key_invalid`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/LagDriftErrorResult"
+                oneOf:
+                  - $ref: "#/components/schemas/LagDriftErrorResult"
+                  - $ref: "#/components/schemas/IdempotencyRefusal"
         "401":
           description: Missing or invalid bearer token.
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: "`limit`: the network's allocations are over 600 a minute."
           headers:
@@ -7588,8 +8084,17 @@ paths:
         run's, which the extenders never report, `demo: true` and no
         `drift_test_id`. It stores nothing but a rate limit of 30 an hour per
         /24 (IPv6 /48), and no api can read how it went.
+
+        The body holds a secret (the drift test's token), so an idempotency
+        key is bound to the body: the same key with another body is a new
+        request, which runs, and is never refused 422. Answers are kept 5
+        minutes for their key. The refusals of the record of idempotency keys
+        (400 and 409; see `Idempotency-Key`) carry an `IdempotencyRefusal`.
       operationId: lagDriftTestStart
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -7599,16 +8104,25 @@ paths:
       responses:
         "200":
           description: The run's tickets, or a refusal in `error`.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LagDriftStartResult"
         "400":
-          description: "`invalid`: no token."
+          description: |
+            `invalid`: no token. Or the idempotency key is malformed: an
+            `IdempotencyRefusal` whose `code` is `idempotency_key_invalid`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/LagDriftErrorResult"
+                oneOf:
+                  - $ref: "#/components/schemas/LagDriftErrorResult"
+                  - $ref: "#/components/schemas/IdempotencyRefusal"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
 
   /lag/drift-test/finish:
     post:
@@ -7751,6 +8265,9 @@ paths:
       operationId: accountCreateApiKey
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -7760,12 +8277,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/CreateApiKeyResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /account/api-key/remove:
     post:
@@ -8225,9 +8751,16 @@ paths:
         `error.code` `guest_sign_in_required` (PurchaseError). Every other
         refusal carries its own code too: `offer_unavailable`,
         `plan_unavailable` or `start_failed`.
+
+        The client's `reference` is the intent's natural key: a request sent
+        again with it makes no second intent, and is refused with
+        `start_failed`.
       operationId: solanaPaymentIntent
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -8237,12 +8770,23 @@ paths:
       responses:
         "200":
           description: The quoted intent.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SolanaPaymentIntentResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /solana/payment-transaction:
     post:
@@ -8305,6 +8849,9 @@ paths:
       operationId: stripePaymentIntent
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -8314,10 +8861,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/StripeCreatePaymentIntentResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /stripe/customer-portal:
     post:
@@ -8374,6 +8932,9 @@ paths:
         `error.message` with a 200.
       operationId: payDataCheckout
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         content:
           application/json:
@@ -8382,10 +8943,21 @@ paths:
       responses:
         "200":
           description: OK
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PayDataCheckoutResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /pay/data/network-lookup:
     post:
@@ -8450,8 +9022,15 @@ paths:
         with a 200, and a stable `error.code` beside it (PurchaseError:
         `invalid_request`, `network_not_found` and the others). Unauthenticated,
         per-ip rate limited (`rate_limited`).
+
+        The client's `reference` is the intent's natural key: a request sent
+        again with it makes no second intent, and is refused with
+        `start_failed`.
       operationId: payDataSolanaIntent
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         content:
           application/json:
@@ -8460,10 +9039,21 @@ paths:
       responses:
         "200":
           description: OK
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PayDataSolanaIntentResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /pay/data/solana-status:
     post:
@@ -8794,6 +9384,9 @@ paths:
       operationId: cryptoPaymentIntent
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -8840,6 +9433,9 @@ paths:
       responses:
         "200":
           description: The invoice, or a refusal.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -9057,8 +9653,16 @@ paths:
                     error:
                       code: asset_unavailable
                       message: Paying with this coin is temporarily unavailable.
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /pay/data/crypto-intent:
     post:
@@ -9086,6 +9690,9 @@ paths:
         Unauthenticated, per-ip rate limited (`rate_limited`).
       operationId: payDataCryptoIntent
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -9108,12 +9715,31 @@ paths:
       responses:
         "200":
           description: The invoice, or a refusal.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/CryptoPaymentIntentResult"
         "400":
-          description: The body is not a JSON object of the arguments. Plain text body.
+          description: |
+            The body is not a JSON object of the arguments, with a plain text
+            body; or the idempotency key is malformed, with a JSON body whose
+            `code` is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /pay/crypto/status:
     post:
@@ -9420,6 +10046,9 @@ paths:
         now. Unauthenticated, per-ip rate limited (`rate_limited`).
       operationId: cryptoPaymentRequote
       security: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -9429,12 +10058,31 @@ paths:
       responses:
         "200":
           description: The invoice with its new quote, or a refusal.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/CryptoPaymentIntentResult"
         "400":
-          description: The body is not a JSON object of the arguments. Plain text body.
+          description: |
+            The body is not a JSON object of the arguments, with a plain text
+            body; or the idempotency key is malformed, with a JSON body whose
+            `code` is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   # ----- gift codes: a year of Pro given as a code (mmm/GIFTOFPRIVACY.md §10.2) -----
 
@@ -9542,6 +10190,9 @@ paths:
       security:
         - {}
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -9566,12 +10217,31 @@ paths:
       responses:
         "200":
           description: The order and its checkout, or a refusal.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PayGiftCheckoutResult"
         "400":
-          description: The body is not a JSON object of the arguments. Plain text body.
+          description: |
+            The body is not a JSON object of the arguments, with a plain text
+            body; or the idempotency key is malformed, with a JSON body whose
+            `code` is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /pay/gift/crypto-intent:
     post:
@@ -9610,6 +10280,9 @@ paths:
       security:
         - {}
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -9619,12 +10292,31 @@ paths:
       responses:
         "200":
           description: The order's invoice, or a refusal.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PayGiftCryptoIntentResult"
         "400":
-          description: The body is not a JSON object of the arguments. Plain text body.
+          description: |
+            The body is not a JSON object of the arguments, with a plain text
+            body; or the idempotency key is malformed, with a JSON body whose
+            `code` is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /pay/gift/gamma-intent:
     post:
@@ -9712,6 +10404,9 @@ paths:
       operationId: payGiftGammaIntent
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -9735,6 +10430,9 @@ paths:
       responses:
         "200":
           description: The order's purchase, or a refusal.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -9805,9 +10503,25 @@ paths:
                       code: gift_sales_closed
                       message: Gift codes are not on sale right now.
         "400":
-          description: The body is not a JSON object of the arguments. Plain text body.
+          description: |
+            The body is not a JSON object of the arguments, with a plain text
+            body; or the idempotency key is malformed, with a JSON body whose
+            `code` is `idempotency_key_invalid`.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /pay/gift/gamma-cancel:
     post:
@@ -10027,6 +10741,9 @@ paths:
       operationId: stripeCreateCheckoutSession
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -10036,10 +10753,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/StripeCreateCheckoutSessionResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /verify:
     post:
@@ -11163,6 +11891,9 @@ paths:
       operationId: snWalletDisconnectCode
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -11172,12 +11903,21 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnWalletDisconnectCodeResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
 
   /sn/wallet/disconnect:
     post:
@@ -11491,15 +12231,29 @@ paths:
       operationId: snFleetTopUp
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnFleetTopUpResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /sn/head-summary:
     post:
@@ -12159,6 +12913,9 @@ paths:
       operationId: snClaimRelayClaimNow
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -12168,12 +12925,23 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnClaimRelayClaimNowResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/EmbedClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /sn/attempt-artifact:
     get:
@@ -12678,7 +13446,7 @@ paths:
           description: Missing or invalid bearer token.
         "429":
           description: |
-            Too many requests from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            Too many requests from this address. The body is PLAIN TEXT, not JSON: a rate limit is
             written by the shared error path, which sends the message as
             `text/plain`. Read `Retry-After` for the wait.
           headers:
@@ -12791,7 +13559,7 @@ paths:
           description: Missing or invalid bearer token.
         "429":
           description: |
-            Too many event calls from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            Too many event calls from this address. The body is PLAIN TEXT, not JSON: a rate limit is
             written by the shared error path, which sends the message as
             `text/plain`. Read `Retry-After` for the wait.
           headers:
@@ -12896,7 +13664,7 @@ paths:
           description: Missing or invalid bearer token.
         "429":
           description: |
-            Too many crash report calls from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            Too many crash report calls from this address. The body is PLAIN TEXT, not JSON: a rate limit is
             written by the shared error path, which sends the message as
             `text/plain`. Read `Retry-After` for the wait.
           headers:
@@ -13010,7 +13778,7 @@ paths:
                     error: expired
         "429":
           description: |
-            Too many requests from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            Too many requests from this address. The body is PLAIN TEXT, not JSON: a rate limit is
             written by the shared error path, which sends the message as
             `text/plain`. Read `Retry-After` for the wait.
           headers:
@@ -13115,7 +13883,7 @@ paths:
                     reason: not_working
         "429":
           description: |
-            Too many requests from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            Too many requests from this address. The body is PLAIN TEXT, not JSON: a rate limit is
             written by the shared error path, which sends the message as
             `text/plain`. Read `Retry-After` for the wait.
           headers:
@@ -13163,6 +13931,9 @@ paths:
       operationId: stripePaymentSheet
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -13177,6 +13948,9 @@ paths:
       responses:
         "200":
           description: The intent, customer and key material for the sheet.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -13217,11 +13991,17 @@ paths:
                     offer_applied: false
                     winback_offer_applied: true
                     error: null
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "429":
           description: |
-            Too many requests from this address. The body is PLAIN TEXT, not JSON: every non-2xx in this api is
+            Too many requests from this address. The body is PLAIN TEXT, not JSON: a rate limit is
             written by the shared error path, which sends the message as
             `text/plain`. Read `Retry-After` for the wait.
           headers:
@@ -13233,6 +14013,8 @@ paths:
             text/plain:
               schema:
                 type: string
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /subscription/stripe/prices:
     get:
@@ -13793,6 +14575,11 @@ paths:
         unsubscribe exits the network from that program's sequence, and a
         hard bounce or a complaint in either program also stops all campaign
         mail to the network.
+
+        Each delivery event is recorded once, by its message id, event, link
+        and time: Brevo's redelivery of an event records and counts nothing
+        again, and sets what the event set (a preference, an exit, a stop) to
+        the same state again.
       operationId: brevoWebhook
       security:
         - BrevoWebhookAuth: []
@@ -14318,9 +15105,12 @@ components:
     # `- $ref: "#/components/parameters/UrIdempotencyKey"`; its responses
     # list those of IdempotencyKeyInvalid, IdempotencyConflict,
     # IdempotencyKeyReused and IdempotencyUnavailable that apply to it, and
-    # its success response the Idempotent-Replayed header. The 503, and the
-    # 409 `idempotency_outcome_unknown`, apply only to a route whose record is
-    # in Postgres (the server's route table of idempotent routes).
+    # its success response the Idempotent-Replayed header. The 503 applies
+    # only to a route whose record is in Postgres, and so does the 409
+    # `idempotency_outcome_unknown`, except on a route that records its answer
+    # in its own transaction; the 422 does not apply to a route that folds its
+    # request into the key. The server's route table of idempotent routes
+    # (api/route_idempotency.go) says which route is which.
     # `x-request-option: true` marks a per-call
     # header, not an input of the operation: the sdk's JS client takes it in
     # the call's `options.headers`, not as a positional parameter, so an
@@ -14342,11 +15132,12 @@ components:
         the operation while its outcome is unknown: no answer (a failure in
         transport), a 409 `idempotency_in_progress`, or an answer that is not
         kept (below). An answer that is kept ends the operation. Give each
-        operation a deadline of a few minutes, well inside the time its answer
-        is kept: at the deadline the operation has failed with its outcome
-        unknown, so report it as failed and stop sending its key; trying again
-        is a new operation, with a new key. Do not send one key with two
-        different requests, or two copies of a request with one key at once.
+        operation a deadline of a minute or so, well inside the time its
+        answer is kept (5 minutes at the least): at the deadline the operation
+        has failed with its outcome unknown, so report it as failed and stop
+        sending its key; trying again is a new operation, with a new key. Do
+        not send one key with two different requests, or two copies of a
+        request with one key at once.
 
         A key is 16 to 255 printable ASCII characters (`!` to `~`); a random
         UUID is a good key. The server also takes the key in
@@ -14360,16 +15151,20 @@ components:
         token carries, the client of a client JWT, or the API key. A retry
         with a renewed token of the same caller finds the key, and a repeat's
         credential is checked again before it gets the kept answer.
-        On a route that reads no credential (`security: []`), a key belongs
-        to the route alone, so send a random key.
+        On a route that reads no credential (`security: []`), a key belongs to
+        the route alone, so send a random key. On a route whose credential is
+        optional (its `security` lists `{}` beside `BearerAuth`), a key
+        belongs to the caller when the request carries a credential, and to
+        the route when it does not.
 
         The server keeps an answer that is final: a 2xx or 3xx, or a 4xx
         other than 401, 402, 403, 408, 409, 412, 425 and 429. A repeat gets
         the kept answer (its status, headers and body) with
         `Idempotent-Replayed: true`, for 10 minutes after it was kept; on a
-        route that lists the 503 below, a success is kept for 24 hours. Any
-        other answer, every 5xx included, is not kept, and a retry with the
-        key runs again. When
+        route that lists the 503 below, a success is kept for 24 hours. A
+        route that keeps its answers for a shorter time says so: 5 minutes,
+        on some routes whose answer is a credential. Any other answer, every
+        5xx included, is not kept, and a retry with the key runs again. When
         the record of keys cannot be reached, a keyed request runs as one
         without a key, or, on a route that lists the 503 below, is refused.
 
@@ -14383,14 +15178,18 @@ components:
           ran, and its answer was too large to keep. It does not run again
           with this key.
         - 409 `idempotency_outcome_unknown`, on a route that lists the 503
-          below: a request with the key ended without an answer, and may
-          have completed. It does not run again with this key: report the
-          operation as failed, and check whether it took effect before
-          trying again with a new key.
+          below, unless the route says that its answer commits with its
+          effect: a request with the key ended without an answer, and may have
+          completed. It does not run again with this key: report the operation
+          as failed, and check whether it took effect before trying again with
+          a new key.
         - 422 `idempotency_key_reused`: the key was sent before with a
-          different request (another path, query or body, or other values of
-          a header that changes what the route does, such as the x402 payment
-          headers). Nothing ran; a new request takes a new key.
+          different request (another path, query or body, or other values of a
+          header that changes what the route does, such as the x402 payment
+          headers). Nothing ran; a new request takes a new key. A route whose
+          body holds a secret (a password, a code, a sign-in token) binds the
+          key to its body instead, and says so: the same key with another body
+          is a new request, which runs, and that route never answers 422.
         - 503 `idempotency_unavailable`, with `Retry-After`, on a route that
           lists it: the record cannot be reached, so the request was refused
           rather than run without it. Nothing ran; retry with the same key.
