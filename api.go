@@ -151,11 +151,14 @@ type AuthLoginWithPasswordResultError struct {
 	Message string `json:"message"`
 }
 
+// One call is one operation: a request whose answer is lost is retried with
+// the call's idempotency key, which starts no second session and mails an
+// unverified account no second code.
 func (self *BringYourApi) AuthLoginWithPassword(authLoginWithPassword *AuthLoginWithPasswordArgs, callback AuthLoginWithPasswordCallback) {
 	go HandleError(func() {
-		HttpPostWithStrategy(
+		HttpPostWithRawFunction(
 			self.ctx,
-			self.clientStrategy,
+			self.idempotentHttpPostRaw(),
 			fmt.Sprintf("%s/auth/login-with-password", self.apiUrl),
 			authLoginWithPassword,
 			self.ByJwt(),
@@ -209,11 +212,14 @@ type AuthPasswordResetResult struct {
 	UserAuth string `json:"user_auth"`
 }
 
+// One call is one operation: a request whose answer is lost is retried with
+// the call's idempotency key, which mails no second code and does not void
+// the code the first request mailed.
 func (self *BringYourApi) AuthPasswordReset(authPasswordReset *AuthPasswordResetArgs, callback AuthPasswordResetCallback) {
 	go HandleError(func() {
-		HttpPostWithStrategy(
+		HttpPostWithRawFunction(
 			self.ctx,
-			self.clientStrategy,
+			self.idempotentHttpPostRaw(),
 			fmt.Sprintf("%s/auth/password-reset", self.apiUrl),
 			authPasswordReset,
 			self.ByJwt(),
