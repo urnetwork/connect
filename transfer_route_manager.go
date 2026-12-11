@@ -498,6 +498,10 @@ type RouteManager struct {
 	// critical section that changes the transport set, so a consumer can wait
 	// for its carrier to change instead of polling it.
 	activeTransport *MonitorValue[bool]
+	// The unix nanos at which the transport set last turned non-empty, zero
+	// while it is empty (CarrierUpSince). Written in the same critical section
+	// as activeTransport; an atomic so the exit timers read it lock-free.
+	carrierUpSinceNanos atomic.Int64
 
 	// Only snapshots with admitted writers enter these indexes. Physical route
 	// teardown joins by transport, while writer close joins by selector; an
@@ -1242,7 +1246,13 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	self.registerPendingWriterSnapshotsWithLock(retiredSnapshots)
 	pendingSnapshots := self.pendingWriterSnapshotsForTransportWithLock(transport)
 	// notifies only when the set turns empty or non-empty
-	self.activeTransport.Set(self.hasActiveTransportWithLock())
+	active := self.hasActiveTransportWithLock()
+	self.activeTransport.Set(active)
+	if !active {
+		self.carrierUpSinceNanos.Store(0)
+	} else if self.carrierUpSinceNanos.Load() == 0 {
+		self.carrierUpSinceNanos.Store(time.Now().UnixNano())
+	}
 	self.mutex.Unlock()
 	self.transportUpdateLock.Unlock()
 
@@ -1279,6 +1289,18 @@ func (self *RouteManager) hasActiveTransportWithLock() bool {
 // one leaves, and one that waits while none is up wakes when one registers.
 func (self *RouteManager) ActiveTransportNotify() (bool, <-chan struct{}) {
 	return self.activeTransport.Get()
+}
+
+// When the transport set last turned non-empty: since when this client has had
+// a carrier without a break. Zero while it has none. A swap of carriers that
+// overlap keeps the time; one that empties the set for a moment, as a dropped
+// connection and its re-dial do, starts it again. Lock-free.
+func (self *RouteManager) CarrierUpSince() time.Time {
+	nanos := self.carrierUpSinceNanos.Load()
+	if nanos == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, nanos)
 }
 
 // HasActiveUnreliableSendTransport reports whether an active writer carrier

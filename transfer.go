@@ -1687,6 +1687,10 @@ type ClientSettings struct {
 	EnableAckRouteWriteDiagnostics bool
 	// Set by a multi-client window before construction, never by packet callbacks.
 	ackRouteWriteFailureOwner *ackRouteWriteFailureCounters
+	// The owner's evidence about the device's own link, which the exit timers
+	// of a window client read (transfer_link_evidence.go). Set by a
+	// multi-client window before construction; nil keeps wall-time timers.
+	linkEvidence linkEvidenceFunction
 
 	SendBufferSize    int
 	ForwardBufferSize int
@@ -5826,6 +5830,15 @@ type SendBufferSettings struct {
 
 	// on ack timeout, no longer attempt to retransmit and notify of ack failure
 	AckTimeout time.Duration
+	// WarmAckTimeout is a shorter send-ack lifetime that ends a window client's
+	// sequence only while its owner's evidence shows the device's link
+	// delivers (transfer_link_evidence.go): an exit silent while the tunnel
+	// receives from others has stopped, and leaves at this bound, counted from
+	// no earlier than the start of that run of traffic. Without that evidence
+	// the sequence keeps AckTimeout. It does not shorten an item an unreliable
+	// carrier extended (UnreliableAckTimeout). Zero, the default, or a value at
+	// or past AckTimeout leaves only AckTimeout.
+	WarmAckTimeout time.Duration
 	// UnreliableAckTimeout extends (never shortens) an item's delivery lifetime
 	// after it has used a carrier without payload retransmission. Zero preserves
 	// AckTimeout. The extension is sticky per item across route changes.
@@ -7853,6 +7866,11 @@ func newSendSequenceWithLogicalLane(
 		protocolAdmission: newSendPackAdmission(max(1, sequenceBufferSize)),
 		ackWindow:         newSequenceAckWindow(),
 		resendQueue:       newResendQueue(resendQueueBudget, resendQueueMinByteCount),
+		// each entry's earliest end, the short bound included
+		ackLifetimes: sendAckLifetimes{
+			timeout:     sendBufferSettings.AckTimeout,
+			warmTimeout: sendBufferSettings.WarmAckTimeout,
+		},
 		// Immutable before publication; legacy control leases reuse this wake.
 		retainedAdmissionWake:  make(chan struct{}, 1),
 		sendItems:              []*sendItem{},
@@ -10610,10 +10628,9 @@ sendSequenceLoop:
 				)
 				self.ackLifetimes.update(item)
 				retainPastAckTimeout := item.acks.retainPastAckTimeout()
-				itemAckTimeout := item.sendTime.Add(item.ackTimeout).Sub(sendTime)
-				if progressTimeout := self.ackProgressDeadline(item).Sub(sendTime); itemAckTimeout < progressTimeout {
-					itemAckTimeout = progressTimeout
-				}
+				// the lifetime the index judges, head progress and the
+				// window's link evidence included (ackLifetimeDeadline)
+				itemAckTimeout := self.ackLifetimeDeadline(item, sendTime).Sub(sendTime)
 				if self.sendBuffer != nil && self.sendBuffer.forceAckTimeoutForTest != nil &&
 					self.sendBuffer.forceAckTimeoutForTest(self.id()) {
 					itemAckTimeout = 0
@@ -10626,7 +10643,7 @@ sendSequenceLoop:
 						// index removal alone cannot retire callbacks/credit/pools.
 						continue sendSequenceLoop
 					}
-					if self.ackLifetimeDisposition(item, item.sendTime.Add(item.ackTimeout)) == errSendAckLifetime {
+					if self.ackLifetimeDisposition(item, sendTime.Add(itemAckTimeout)) == errSendAckLifetime {
 						self.expireSendItem(item, sendTime)
 						continue sendSequenceLoop
 					}
@@ -15940,7 +15957,14 @@ type ReceiveBufferSettings struct {
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
 	GapTimeout       time.Duration
-	IdleTimeout      time.Duration
+	// WarmGapTimeout is a shorter gap timeout that ends a window client's
+	// sequence only while its owner's evidence shows the device's link
+	// delivers (transfer_link_evidence.go): a hole an exit has not repaired
+	// while the tunnel receives from others is the exit's. Without that
+	// evidence the sequence keeps GapTimeout. Zero, the default, or a value at
+	// or past GapTimeout leaves only GapTimeout.
+	WarmGapTimeout time.Duration
+	IdleTimeout    time.Duration
 	// Physical escrow reserved before acknowledging a retained original. One
 	// exact same-identity promoted head may borrow it; nonpositive withholds
 	// those commitments. The default covers a 16-KiB proof root plus the inline
@@ -18407,7 +18431,7 @@ func (self *ReceiveSequence) Run() {
 					if gapHandoff.active && gapHandoff.next != self.nextSequenceNumber {
 						gapHandoff.active = false
 					}
-					itemGapDeadline := item.receiveTime.Add(self.receiveBufferSettings.GapTimeout)
+					itemGapDeadline := self.gapTimeoutDeadline(item.receiveTime, time.Now())
 					itemGapTimeout := time.Until(itemGapDeadline)
 					if itemGapTimeout <= 0 || gapHandoff.active {
 						if !gapHandoff.active {
