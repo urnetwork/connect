@@ -71,10 +71,10 @@ type h1DeadlinePeer struct {
 	webSocketBlackhole bool
 	// the first this many attempts' upgrades get no answer
 	blackholeAttempts int
-	done               chan struct{}
-	wg                 sync.WaitGroup
-	mutex              sync.Mutex
-	attempts           []*h1DeadlineAttempt
+	done              chan struct{}
+	wg                sync.WaitGroup
+	mutex             sync.Mutex
+	attempts          []*h1DeadlineAttempt
 }
 
 func newH1DeadlinePeer(t *testing.T, rtt time.Duration, customStatus int) *h1DeadlinePeer {
