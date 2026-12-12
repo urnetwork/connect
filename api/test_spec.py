@@ -234,6 +234,31 @@ class SpecTest(unittest.TestCase):
         self.assertIn("leaves the code unused", description)
         self.assertIn("never refused here", description)
 
+    def test_adopt_routes_take_the_adopt_secret(self):
+        # server model/device_association_model.go: adopt-status, like
+        # confirm-adopt and remove-adopt-code, answers only with the
+        # adopt_secret create-adopt-code returned; a missing or wrong one
+        # gets "Invalid adopt code."
+        schemas = self.spec["components"]["schemas"]
+        for name in (
+            "DeviceAdoptStatusArgs",
+            "DeviceConfirmAdoptArgs",
+            "DeviceRemoveAdoptCodeArgs",
+        ):
+            with self.subTest(schema=name):
+                args = schemas[name]
+                self.assertIn("adopt_code", args["required"])
+                self.assertIn("adopt_secret", args["required"])
+                self.assertEqual("string", args["properties"]["adopt_secret"]["type"])
+        status = self.spec["paths"]["/device/adopt-status"]["post"]
+        self.assertEqual(
+            "#/components/schemas/DeviceAdoptStatusArgs",
+            status["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        )
+        description = " ".join(status["description"].split())
+        self.assertIn("adopt_secret", description)
+        self.assertIn('"Invalid adopt code."', description)
+
     def test_hosted_proxy_residential_lock_and_strict_mode(self):
         # server model/proxy_exit_class_model.go and the unique-exit strict
         # mode: the values the server enforces, and nothing else
@@ -447,6 +472,25 @@ class SpecTest(unittest.TestCase):
             "it answers every request from modern providers only",
             description(self.spec["paths"]["/network/find-provider-locations"]["post"]),
         )
+
+    def test_verify_evidence_indexes_need_sign_in(self):
+        # server api/handlers/verify_handlers.go: the operator's monitor or an
+        # admitted validator; originals for the monitor only
+        paths = self.spec["paths"]
+        schemes = self.spec["components"]["securitySchemes"]
+        self.assertEqual("X-UR-Validator-Class", schemes["ValidatorClass"]["name"])
+        self.assertEqual("header", schemes["ValidatorClass"]["in"])
+        for path in ("/verify/stats", "/verify/proofs"):
+            with self.subTest(path=path):
+                operation = paths[path]["get"]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+        proofs = paths["/verify/proofs"]["get"]
+        self.assertIn("403", proofs["responses"])
+        self.assertIn("originals", [parameter["name"] for parameter in proofs["parameters"]])
 
     def test_local_references_resolve(self):
         def visit(value):
