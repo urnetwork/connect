@@ -121,8 +121,8 @@ type testingPlatformUpgrade struct {
 }
 
 // A testing platform that parks every upgrade request on the returned channel
-// until the test releases it, so a test can order the upgrades of the dialers
-// a fresh dial races. Cleanup releases whatever is still parked.
+// until the test releases it, so a test can order the upgrades of the attempts
+// a fresh dial makes. Cleanup releases whatever is still parked.
 func newTestingPlatformServerHoldingUpgrades(t *testing.T, ipVersion int) (*testingPlatformServer, <-chan *testingPlatformUpgrade) {
 	t.Helper()
 	held := make(chan *testingPlatformUpgrade, 16)
@@ -704,12 +704,12 @@ func TestPlatformTransportInactiveDrainIgnoresH1ControlTraffic(t *testing.T) {
 // The evidence is the watchdog's decision, not idle time: the test waits until
 // the kept connection's watchdog reads the elected mode and parks on its benign
 // branch, which only a mode change wakes. Connections are counted from the
-// transport's own send route, not from platform upgrades: a fresh dial races
-// one upgrade per parallel strategy dialer and keeps only the winner, so a
-// discarded racer can reach the platform while the kept connection idles,
-// which an upgrade count reads as a reconnect. The platform parks every racer
-// and releases the losers after the decision, so each run includes that
-// ordering.
+// transport's own send route, not from platform upgrades: a fresh dial makes
+// one attempt, and a spare beside it once the attempt stalls
+// (net_http_dial_spare.go), and keeps only the winner, so a discarded racer
+// can reach the platform while the kept connection idles, which an upgrade
+// count reads as a reconnect. The platform parks every racer and releases the
+// losers after the decision, so each run includes that ordering.
 func TestPlatformTransportActiveModeIsNotDrained(t *testing.T) {
 	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -731,10 +731,12 @@ func TestPlatformTransportActiveModeIsNotDrained(t *testing.T) {
 		}
 		transport := testingPlatformTransport(t, ctx, platform.url, settings)
 
-		// none of the racers can win while every upgrade is parked, so all of
-		// them reach the platform
+		// none of the racers can win while every upgrade is parked, so both
+		// reach the platform: the attempt, and its spare once the attempt's
+		// upgrade has stalled past H1DialSpareMinTimeout, well inside the
+		// attempt's own deadline
 		webSocketDialerWeights, _, _ := transport.clientStrategy.dialerWeightsSnapshot(true)
-		racerCount := min(len(webSocketDialerWeights), transport.clientStrategy.settings.ParallelBlockSize)
+		racerCount := min(len(webSocketDialerWeights), transport.clientStrategy.settings.ParallelBlockSize, 2)
 		racers := []*testingPlatformUpgrade{}
 		for len(racers) < racerCount {
 			select {
