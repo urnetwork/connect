@@ -6331,6 +6331,17 @@ paths:
         that ran past its claim while a repeat took the key over rolls its
         purchase back and is answered 503 with a plain text body, and the
         repeat's answer stands.
+
+        When the database's reply to the purchase's commit is lost (the
+        connection drops during the commit), the request reads whether the
+        purchase committed: it answers the purchase when it did, and as before
+        when it did not (`start_failed`, or a server error for an open purchase
+        handed out again). When it cannot read that either, it answers 409
+        `idempotency_outcome_unknown` itself, with a key or without one: the
+        purchase may have been made, so report the operation as failed, and
+        look for it before trying again with a new key. A repeat of the key
+        gets the purchase when it was made, and runs again once the request's
+        2 minute claim ends when it was not.
       operationId: gammaPaymentIntent
       security:
         - BearerAuth: []
@@ -10425,6 +10436,15 @@ paths:
         purchases), `payment_in_progress` (an earlier gift's Gamma payment is
         still being processed; try again in a few minutes) or
         `start_failed`.
+
+        When the database's reply to the commit of the order's purchase is
+        lost, the request reads whether it committed, as /pay/gamma/intent
+        does: it answers the order when it did, and `start_failed` when it did
+        not. When it cannot read that either, it answers 409
+        `idempotency_outcome_unknown`, with a key or without one: the order
+        may have been made, so report the operation as failed. A new gift
+        purchase voids its purchase while it is still open, as it voids any
+        open gift purchase of the account.
       operationId: payGiftGammaIntent
       security:
         - BearerAuth: []
@@ -15131,10 +15151,12 @@ components:
     # IdempotencyKeyReused and IdempotencyUnavailable that apply to it, and
     # its success response the Idempotent-Replayed header. The 503 applies
     # only to a route whose record is in Postgres, and so does the 409
-    # `idempotency_outcome_unknown`, except on a route that records its answer
-    # in its own transaction; the 422 does not apply to a route that folds its
-    # request into the key. The server's route table of idempotent routes
-    # (api/route_idempotency.go) says which route is which.
+    # `idempotency_outcome_unknown`; a route that records its answer in its
+    # own transaction answers it only when the reply to its own commit is
+    # lost and it cannot read whether the commit landed, and says so. The 422
+    # does not apply to a route that folds its request into the key. The
+    # server's route table of idempotent routes (api/route_idempotency.go)
+    # says which route is which.
     # `x-request-option: true` marks a per-call
     # header, not an input of the operation: the sdk's JS client takes it in
     # the call's `options.headers`, not as a positional parameter, so an
@@ -15202,11 +15224,12 @@ components:
           ran, and its answer was too large to keep. It does not run again
           with this key.
         - 409 `idempotency_outcome_unknown`, on a route that lists the 503
-          below, unless the route says that its answer commits with its
-          effect: a request with the key ended without an answer, and may have
+          below: a request with the key ended without an answer, and may have
           completed. It does not run again with this key: report the operation
           as failed, and check whether it took effect before trying again with
-          a new key.
+          a new key. A route that says its answer commits with its effect
+          answers it only when the database's reply to its own commit was lost
+          and it could not read whether the commit landed.
         - 422 `idempotency_key_reused`: the key was sent before with a
           different request (another path, query or body, or other values of a
           header that changes what the route does, such as the x402 payment
@@ -15344,7 +15367,11 @@ components:
           `IdempotencyUnavailable`: a request with this key ended without an
           answer, and may have completed. It does not run again with this
           key; report the operation as failed, and check whether it took
-          effect before trying again with a new key.
+          effect before trying again with a new key. A route whose answer
+          commits with its effect answers it only when the database's reply
+          to its own commit was lost and it could not read whether the commit
+          landed. /pay/gamma/intent and /pay/gift/gamma-intent then answer it
+          to a request without a key too.
       headers:
         Retry-After:
           description: Seconds to wait before the retry, with `idempotency_in_progress`.
