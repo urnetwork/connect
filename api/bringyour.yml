@@ -11807,10 +11807,20 @@ paths:
         through `generation`, for a caller that already holds the chain head
         (`head_hash`, `generation`) from an independent source. A head that
         does not match is refused; the server never selects the newest
-        consent as authority. No authentication: the consents are public
-        evidence.
+        consent as authority.
+
+        A consent names its account's user and network and the payout
+        wallet, so the chain is not public (owner decision 53, 2026-12-12).
+        It answers the operator's own monitor, with the operator secret
+        (`X-UR-Operator-Secret`), and an admitted SN25 validator, with its
+        bearer and the validator rate class token minted for that client at
+        `POST /sn/validator-class` (`X-UR-Validator-Class`). Everyone else is
+        answered `401`. Answers are `Cache-Control: private, no-store`.
       operationId: snWalletMappingHistory
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       requestBody:
         required: true
         content:
@@ -11824,6 +11834,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnWalletMappingHistoryResult"
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "503":
+          description: |
+            An admitted validator's bearer could not be checked while a
+            dependency is down. Retry.
 
   /sn/wallet/network-consent:
     post:
@@ -11867,9 +11885,14 @@ paths:
         The retained signed network consents of one network, generation 1
         through `generation`, for a caller that already holds the chain head
         from an independent source. As for /sn/wallet/consent/history, a head
-        that does not match is refused and no authentication is required.
+        that does not match is refused, and only the operator's monitor and
+        admitted validators may read it (`401` for everyone else; answers
+        are `Cache-Control: private, no-store`).
       operationId: snNetworkWalletMappingHistory
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       requestBody:
         required: true
         content:
@@ -11883,6 +11906,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnWalletMappingHistoryResult"
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "503":
+          description: |
+            An admitted validator's bearer could not be checked while a
+            dependency is down. Retry.
 
   /sn/wallet/hotkey-consent:
     post:
@@ -11935,10 +11966,15 @@ paths:
         The stored hotkey wallet consents of one hotkey on this operator's
         subnet, generation 1 through `generation`, for a caller that already
         holds the chain head from an independent source. As for
-        /sn/wallet/consent/history, a head that does not match is refused and
-        no authentication is required.
+        /sn/wallet/consent/history, a head that does not match is refused,
+        and only the operator's monitor and admitted validators may read it
+        (`401` for everyone else; answers are `Cache-Control: private,
+        no-store`).
       operationId: snHotkeyWalletMappingHistory
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       requestBody:
         required: true
         content:
@@ -11952,6 +11988,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnHotkeyWalletMappingHistoryResult"
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "503":
+          description: |
+            An admitted validator's bearer could not be checked while a
+            dependency is down. Retry.
 
   /sn/wallet/hotkey-delegation:
     post:
@@ -12000,9 +12044,14 @@ paths:
         through `generation`, for a caller that already holds the chain head
         from an independent source. Each original's `signature` is the
         hotkey's. As for /sn/wallet/consent/history, a head that does not
-        match is refused and no authentication is required.
+        match is refused, and only the operator's monitor and admitted
+        validators may read it (`401` for everyone else; answers are
+        `Cache-Control: private, no-store`).
       operationId: snHotkeyNetworkDelegationHistory
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       requestBody:
         required: true
         content:
@@ -12016,6 +12065,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnWalletMappingHistoryResult"
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "503":
+          description: |
+            An admitted validator's bearer could not be checked while a
+            dependency is down. Retry.
 
   /sn/wallet/validate:
     post:
