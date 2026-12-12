@@ -10985,20 +10985,28 @@ paths:
   /verify/stats:
     get:
       tags: [Other]
-      summary: Public per-provider verification statistics
+      summary: Per-provider verification statistics
       description: |
-        The public reproducibility index of the routing-verification protocol:
-        per provider and period, how many hops were assigned and how many were
+        The reproducibility index of the routing-verification protocol: per
+        provider and period, how many hops were assigned and how many were
         confirmed, the resulting reliability in parts per million, and the
         latency percentiles when they were measured. The answer names the
         profile and policy hash the rows were produced under, plus the egress
         hash key id (the id only -- the key itself never leaves the server), so
-        a third party can check that two indexes are comparable.
+        two indexes can be checked as comparable.
 
-        Unauthenticated, and it does not participate in validator scoring.
-        `503` while the subnet subsystem is disabled.
+        Its rows name providers, so it is not public. It answers the
+        operator's own monitor, with the operator secret
+        (`X-UR-Operator-Secret`), and an admitted SN25 validator, with its
+        bearer and the validator rate class token minted for that client at
+        `POST /sn/validator-class` (`X-UR-Validator-Class`). Everyone else is
+        answered `401`. It does not participate in validator scoring. `503`
+        while the subnet subsystem is disabled.
       operationId: verifyStats
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       parameters:
         - in: query
           name: from
@@ -11028,20 +11036,33 @@ paths:
                 $ref: "#/components/schemas/GetVerifyStatsResult"
         "400":
           description: A query parameter is not a valid RFC 3339 time or integer.
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
         "503":
           description: The verification subsystem is not enabled.
 
   /verify/proofs:
     get:
       tags: [Other]
-      summary: Published trail proofs
+      summary: Kept trail proofs
       description: |
-        The published completed trails, so anyone can re-verify them against
-        the keys from `/verify/keys`. Same window parameters, profile and
-        policy hash as `/verify/stats`. Unauthenticated; `503` while the
-        subnet subsystem is disabled.
+        The completed and expired trails the operator keeps, which a reader
+        re-verifies against the keys from `/verify/keys`. Same window
+        parameters, profile and policy hash as `/verify/stats`. Trails are
+        kept 30 days.
+
+        Its rows name providers, so it is not public: the same two readers
+        as `/verify/stats`, everyone else `401`. Only the operator's monitor
+        may ask for the original transitions (`originals=true`); a validator
+        that asks is answered `403`. `503` while the subnet subsystem is
+        disabled.
       operationId: verifyProofs
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       parameters:
         - in: query
           name: from
@@ -11062,6 +11083,14 @@ paths:
           required: false
           schema:
             type: integer
+        - in: query
+          name: originals
+          required: false
+          description: |
+            With `true`, the answer adds the original transitions of the
+            window. The operator's monitor only.
+          schema:
+            type: boolean
       responses:
         "200":
           description: OK.
@@ -11070,7 +11099,15 @@ paths:
               schema:
                 $ref: "#/components/schemas/GetVerifyProofsResult"
         "400":
-          description: A query parameter is not a valid RFC 3339 time or integer.
+          description: A query parameter is not a valid RFC 3339 time, integer or boolean.
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "403":
+          description: |
+            A validator asked for the original transitions, which only the
+            operator's monitor is served. The body is plain text.
         "503":
           description: |
             The verification subsystem is not enabled, or a stored proof cannot
@@ -15558,10 +15595,19 @@ components:
       in: header
       name: X-UR-Operator-Secret
       description: |
-        The shared operator secret of the provider probe control plane,
-        compared in constant time. This is not a JWT and names no network. A
-        deployment without the secret configured rejects every request to
-        these routes.
+        The shared operator secret of the provider probe control plane and
+        of the operator's monitor, compared in constant time. This is not a
+        JWT and names no network. A deployment without the secret configured
+        rejects every request to these routes.
+    ValidatorClass:
+      type: apiKey
+      in: header
+      name: X-UR-Validator-Class
+      description: |
+        The SN25 validator rate class token an admitted validator mints at
+        `POST /sn/validator-class`, sent beside the same client's bearer
+        (`BearerAuth`). It names the bearer's client and lives at most five
+        minutes, never past the admission's own expiry.
 
   schemas:
     ClientInfo:

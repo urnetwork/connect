@@ -473,6 +473,25 @@ class SpecTest(unittest.TestCase):
             description(self.spec["paths"]["/network/find-provider-locations"]["post"]),
         )
 
+    def test_verify_evidence_indexes_need_sign_in(self):
+        # server api/handlers/verify_handlers.go: the operator's monitor or an
+        # admitted validator; originals for the monitor only
+        paths = self.spec["paths"]
+        schemes = self.spec["components"]["securitySchemes"]
+        self.assertEqual("X-UR-Validator-Class", schemes["ValidatorClass"]["name"])
+        self.assertEqual("header", schemes["ValidatorClass"]["in"])
+        for path in ("/verify/stats", "/verify/proofs"):
+            with self.subTest(path=path):
+                operation = paths[path]["get"]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+        proofs = paths["/verify/proofs"]["get"]
+        self.assertIn("403", proofs["responses"])
+        self.assertIn("originals", [parameter["name"] for parameter in proofs["parameters"]])
+
     def test_local_references_resolve(self):
         def visit(value):
             if isinstance(value, dict):
