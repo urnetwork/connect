@@ -15006,6 +15006,11 @@ paths:
       description: |
         A `GkmFormsReply`: the repo's `Signed` GroupForms, oldest first, whose
         signers members check. Needs `r`, `rw` or `admin`.
+
+        With `latest=1`, read only the newest form directly from storage. The
+        reply contains one form even if its group is closing, or no forms
+        when this repo has none. A migration checking its frozen source uses
+        the separate `/forms/latest` route.
       operationId: gkmRepoForms
       security:
         - ServiceTokenAuth: []
@@ -15015,6 +15020,13 @@ paths:
           required: true
           schema:
             type: string
+        - name: latest
+          in: query
+          required: false
+          description: Send once with value 1 for the newest form. Omit for the full history.
+          schema:
+            type: string
+            const: "1"
       responses:
         "200":
           description: The forms.
@@ -15023,8 +15035,12 @@ paths:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: The query is malformed, or latest is repeated or has a value other than 1.
         "403":
           description: Out of scope.
+        "404":
+          description: The repository is unplaced.
         "503":
           description: |
             gkm cannot answer now: its gate is closed to the token's network, it
@@ -15134,9 +15150,9 @@ paths:
       summary: Read the latest GroupForm for a frozen source
       description: |
         Reads the newest stored `Signed` GroupForm directly from the repository's
-        cluster. During migration, the source's write fence keeps the form and
-        its generation ladder stable while the mover verifies them. Needs `r`,
-        `rw` or `admin` on this repository.
+        cluster. The mover must hold the source's write fence while verifying
+        the form and its generation ladder. Needs `r`, `rw` or `admin` on this
+        repository.
       operationId: gkmRepoLatestMigrationForm
       security:
         - ServiceTokenAuth: []
@@ -15159,7 +15175,11 @@ paths:
         "404":
           description: The repository or its GroupForm is missing.
         "503":
-          description: The newest group has an unfinished re-form, or the source cannot answer now.
+          description: |
+            gkm cannot answer now: its gate is closed to the token's network,
+            it is draining, it cannot check the token, state or store, or the
+            newest group has an unfinished re-form. No body. The same request
+            goes again after `Retry-After`.
           headers:
             Retry-After:
               $ref: "#/components/headers/GkmRetryAfter"
@@ -15911,7 +15931,8 @@ paths:
       summary: Acknowledge an applied epoch
       description: |
         A `GkmAckRequest`, for the caller's own leaf, which retention reads. Soft
-        state, written at most daily. Needs `r`, `rw` or `admin`.
+        state, written at most daily. Needs `r`, `rw` or `admin`. The repository
+        must be active at admission and when checked again before a write.
       operationId: gkmAck
       security:
         - ServiceTokenAuth: []
@@ -15928,7 +15949,7 @@ paths:
         "200":
           description: Taken.
         "403":
-          description: Out of scope.
+          description: Out of scope, or the repository is no longer active.
         "503":
           description: |
             gkm cannot answer now: its gate is closed to the token's network or
@@ -21246,12 +21267,28 @@ paths:
           description: The named arrival is active with the expected receipt. No body.
         "400":
           description: An invalid migration identifier or digest.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "401":
           description: The service token did not authenticate.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "403":
           description: Out of scope.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "404":
           description: No repository stands at the requested placement.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "409":
           description: The arrival, ref inventory, signed boundary or carried group does not match.
           content:
@@ -21260,8 +21297,16 @@ paths:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "429":
           description: The write budget cannot admit the operation or the repo is busy.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "503":
           description: The holder cannot answer now.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
     get:
       x-internal: true
       tags: [Other]
@@ -21278,12 +21323,28 @@ paths:
           description: The named arrival is active with the expected receipt. No body.
         "400":
           description: An invalid migration identifier or digest.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "401":
           description: The service token did not authenticate.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "403":
           description: Out of scope.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "404":
           description: No repository stands at the requested placement.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "409":
           description: The active repository does not hold this activation receipt.
           content:
@@ -21292,6 +21353,10 @@ paths:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "503":
           description: The holder cannot answer now.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
 
   /evs/v1/repos/{repo_id}/reseed:
     servers:
@@ -21857,12 +21922,28 @@ paths:
                 $ref: "#/components/schemas/EvsRepoObject"
         "400":
           description: An invalid request or cut identity.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "401":
           description: The service token did not authenticate.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "403":
           description: Out of scope.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "404":
           description: The source is not placed.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "409":
           description: The source cut or destination mode differs, or the repo is in another lifecycle state.
           content:
@@ -21871,8 +21952,16 @@ paths:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "429":
           description: The source repo is busy.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
         "503":
           description: The source cannot answer now.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
 
   /evs/v1/repos/{repo_id}/segments/{segment_id}:
     servers:
@@ -22551,6 +22640,13 @@ paths:
         evs's cache cannot place, answers every ref with `all` set, as no
         `moved_after` does.
 
+        For migration, send `refs_after` with an empty value to open a bounded
+        inventory. Each answer reads up to `limit` physical heads in ascending
+        ref ID order and returns each standing head's ID, version and chain.
+        Push sequence fields are omitted in this mode. A page may contain only
+        placeholders, so follow `Evs-Refs-Next` until it says `end`. The `all`
+        flag is set only when the first page is also the last.
+
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 503 carries `Retry-After`.
       operationId: evsRefs
@@ -22564,15 +22660,44 @@ paths:
           description: A push sequence, a decimal string that must stay exact.
           schema:
             type: string
+        - name: refs_after
+          in: query
+          required: false
+          description: |
+            An empty value starts the migration inventory. A 32-character
+            lowercase hexadecimal value continues after that physical ref ID.
+            This mode cannot be combined with `moved_after`.
+          schema:
+            type: string
+            pattern: "^([0-9a-f]{32})?$"
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Maximum physical heads examined per page. Requires `refs_after`.
+            The holder can use a smaller page.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 128
+            default: 128
       responses:
         "200":
           description: The refs.
+          headers:
+            Evs-Refs-Next:
+              description: |
+                Present with `refs_after`. Send this physical ref ID in the
+                next request, or stop when it is `end`.
+              schema:
+                type: string
+                pattern: "^([0-9a-f]{32}|end)$"
           content:
             application/x-protobuf:
               schema:
                 $ref: "#/components/schemas/EvsRefsReply"
         "400":
-          description: "`INVALID`: a `moved_after` that is not a decimal number below 2^64."
+          description: "`INVALID`: an invalid `moved_after`, migration cursor, limit, or combination of query parameters."
           content:
             application/x-protobuf:
               schema:
@@ -43954,9 +44079,16 @@ components:
 
     EvsRefsReply:
       description: |
-        sidecar protocol/evs.proto's `EvsRefsReply`: the repo's object format, its
-        push sequence, each ref's head summary with the push sequence its last
-        commit raised, and `all` when every ref is listed.
+        The `EvsRefsReply` in sidecar protocol/evs.proto includes the repo's
+        object format and omits placeholder heads. Ordinary listings include
+        the repo's push sequence and each ref's head summary with its last
+        push sequence. They set `all` when every ref is listed.
+
+        With `refs_after`, each row contains only `ref_id`, `version` and
+        `chain`, in ascending ref ID order. Both push sequences are omitted.
+        A page of up to `limit` physical heads can yield no rows. Follow
+        `Evs-Refs-Next` until it says `end`, even on an empty page. The
+        `all` flag is set only when the first page is also the last.
       type: string
       format: binary
 
