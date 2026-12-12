@@ -14,9 +14,10 @@ package connect
 // The streams cross the link as tcp carries them (cellularDownStream): the
 // edge writes each message into its buffers, which block its writes once
 // full; its bytes are cut into segments of the MSS wherever they fall, paced
-// onto the radio at the link's rate (cellularLink.transmit), each sent again
-// after the retransmission timeout when lost, and delivered in order. The
-// h1+ and WebSocket delay readers of transport_delay_link_test.go read them.
+// onto the radio at the link's rate (cellularLink.transmit), those paced back
+// to back a train (cellularTrain), each sent again after the retransmission
+// timeout when lost, and delivered in order. The h1+ and WebSocket delay
+// readers of transport_delay_link_test.go read them.
 
 import (
 	"container/heap"
@@ -158,13 +159,16 @@ func (self *cellularDownStream) run(messages []cellularEdgeMessage) ([]cellularC
 	blocked := -1
 	pacerFreeAt := time.Duration(0)
 	pacerScheduled := false
+	// the edge and the device's other traffic, each a sender with trains of
+	// its own (cellularTrain); a segment's attempt is named by its offset on
+	// the stream and its count
+	streamTrain := &cellularTrain{}
+	crossTrain := &cellularTrain{}
 	transmit := func(segment *cellularSegment, at time.Duration) {
-		arrival, lost := self.link.transmit(
-			cellularDown,
-			segment.end-segment.start+cellularTcpHeaderByteCount,
-			cellularSegmentKey(streamKey, uint64(segment.start), 0, segment.attempt),
-			self.link.origin.Add(at),
-		)
+		byteCount := segment.end - segment.start + cellularTcpHeaderByteCount
+		now := self.link.origin.Add(at)
+		packet := streamTrain.packet(self.link, cellularDown, cellularSegmentKey(streamKey, uint64(segment.start), 0, segment.attempt), byteCount, now)
+		arrival, lost := self.link.transmit(cellularDown, byteCount, packet, now)
 		segment.arrival = arrival.Sub(self.link.origin)
 		segment.lost = lost
 	}
@@ -221,7 +225,9 @@ func (self *cellularDownStream) run(messages []cellularEdgeMessage) ([]cellularC
 				schedule(now+min(timeout, cellularMaxRetransmitTimeout), cellularEventResend, event.index)
 			}
 		case cellularEventCross:
-			self.link.transmit(cellularDown, self.crossByteCount, cellularMix(crossKey^cellularMix(uint64(event.index))), self.link.origin.Add(now))
+			crossAt := self.link.origin.Add(now)
+			packet := crossTrain.packet(self.link, cellularDown, cellularMix(crossKey^cellularMix(uint64(event.index))), self.crossByteCount, crossAt)
+			self.link.transmit(cellularDown, self.crossByteCount, packet, crossAt)
 		}
 	}
 	// delivered in order: a segment waits for every one before it
