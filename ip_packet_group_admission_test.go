@@ -282,7 +282,7 @@ func TestNativeBatchNoAckGroupContractRollback(t *testing.T) {
 		acked, unacked                       ByteCount
 		writers                              uint64
 		pending                              int
-		admissionHeld, completed, terminal    bool
+		admissionHeld, completed, terminal   bool
 		completedPackets, outstandingPackets int
 		completedBytes, outstandingBytes     ByteCount
 	}
