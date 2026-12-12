@@ -516,6 +516,8 @@ type operatorKeyApiForTest struct {
 	histories  map[Id][][]byte
 	failStatus int
 	requests   []operatorKeyApiRequestForTest
+	// each request's raw query, in request order
+	queries []string
 }
 
 func newOperatorKeyApiForTest(t *testing.T, pathPrefix string) *operatorKeyApiForTest {
@@ -534,6 +536,7 @@ func newOperatorKeyApiForTest(t *testing.T, pathPrefix string) *operatorKeyApiFo
 				path:          r.URL.Path,
 				authorization: r.Header.Get("Authorization"),
 			})
+			api.queries = append(api.queries, r.URL.RawQuery)
 			return api.failStatus
 		}()
 		rest, ok := strings.CutPrefix(r.URL.Path, api.pathPrefix+"/key/")
@@ -611,6 +614,12 @@ func (self *operatorKeyApiForTest) recordedRequests() []operatorKeyApiRequestFor
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return append([]operatorKeyApiRequestForTest{}, self.requests...)
+}
+
+func (self *operatorKeyApiForTest) recordedQueries() []string {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return append([]string{}, self.queries...)
 }
 
 func (self *operatorKeyApiForTest) recordedPaths() []string {

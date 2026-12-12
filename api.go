@@ -988,7 +988,8 @@ type GetClientPostQuantumKeyResult struct {
 
 // GetClientKeyHistoryResult is the response of the unauthenticated
 // `/key/<client_id>/history` API: the peer's signed registration chain,
-// generation 1 first.
+// generation 1 first, or, for a peer on registration v2, from the v2 step
+// (ClientKeyHistoryRegistrationV2Query, DESIGNNOTES3 §11).
 //
 // An empty history is a successful answer meaning "this client has no signed
 // evidence" — a legacy client, or an operator that does not run the signed
