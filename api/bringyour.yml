@@ -7352,6 +7352,11 @@ paths:
         - unassociated
         - associated pending confirmation
         - associated
+
+        It requires the device's adopt secret: `adopt_secret` is the secret
+        create-adopt-code returned with the code. A missing or wrong secret
+        answers 200 with `error.message` "Invalid adopt code.", as an unknown
+        code does.
       operationId: deviceAdoptStatus
       security: []
       requestBody:
@@ -22490,7 +22495,9 @@ components:
         adopt_code:
           type: string
         adopt_secret:
-          description: keep this secret locally to use with confirm
+          description: |
+            keep this secret on the device to use with adopt-status,
+            confirm-adopt and remove-adopt-code
           type: string
         duration_minutes:
           type: number
@@ -22506,8 +22513,12 @@ components:
       type: object
       required:
         - adopt_code
+        - adopt_secret
       properties:
         adopt_code:
+          type: string
+        adopt_secret:
+          description: the secret create-adopt-code returned to the device
           type: string
 
     DeviceAdoptStatusResult:
