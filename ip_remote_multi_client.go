@@ -283,7 +283,11 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		SequenceBufferSize:            32,
 		SynRetryPublicationBatchSize:  32,
 		SynRetryPublicationRetryDelay: 100 * time.Millisecond,
-		SequenceIdleTimeout:           5 * time.Minute,
+		// the longest wait of a mainstream stack that still waits on its SYN:
+		// Linux at tcp_syn_retries 6 sends its last SYN at 63 s and gives up 64 s
+		// later
+		SynRetryPublicationMaxSourceSilence: 64 * time.Second,
+		SequenceIdleTimeout:                 5 * time.Minute,
 		// tcp connections are routinely idle between requests and users still
 		// consider them open; traditional vpns hold nat state for 5-30 minutes
 		TcpSequenceIdleTimeout: 600 * time.Second,
@@ -766,7 +770,13 @@ type MultiClientSettings struct {
 	// to ten retry passes per second without delaying uncontended work.
 	// Nonpositive disables publication work and index admission.
 	SynRetryPublicationRetryDelay time.Duration
-	SequenceIdleTimeout           time.Duration
+	// A newly published provider replays a flow's paid SYN only while its
+	// source sent a native SYN less than this long ago. The paid copy stands in
+	// for the source's next retransmission; a source silent this long has given
+	// up its connect, and a SYN replayed then reaches a destination for a
+	// connection nobody waits on. Nonpositive disables the bound.
+	SynRetryPublicationMaxSourceSilence time.Duration
+	SequenceIdleTimeout                 time.Duration
 	// TcpSequenceIdleTimeout is the idle timeout for tcp flows specifically.
 	// 0 falls back to SequenceIdleTimeout, restoring the previous single-value
 	// behavior. See `sequenceIdleTimeout`.
@@ -12283,6 +12293,9 @@ type multiClientChannelUpdate struct {
 	// Source-observed attempt time/version, independent of collapse replay.
 	discoveryAttemptStarted time.Time
 	discoveryAttemptStamp   atomic.Uint64
+	// The source's latest native SYN, a same-ISN retransmission included, and
+	// never a paid replay. Publication reads its silence. Guarded by stateLock.
+	nativeSynOfferTime      time.Time
 	serviceRefreshRequested bool
 	// Exact optional acquisition lineage survives metadata successors and
 	// receive-cache release; a new native attempt invalidates it.
@@ -13090,6 +13103,7 @@ func (self *multiClientChannelUpdate) noteConnectAttempt(ipPath *IpPath) {
 	if !ipPath.Syn || ipPath.Ack {
 		return
 	}
+	self.nativeSynOfferTime = time.Now()
 	end := tcpPacketNextSequenceNumberWithPayloadByteCount(ipPath, ipPath.TcpPayloadByteCount)
 	if self.dialFailedSynSeen && self.dialFailedSyn == ipPath.SequenceNumber {
 		if 0 < int32(end-self.dialFailedSynEnd) {
