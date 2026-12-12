@@ -190,6 +190,7 @@ The hard question is when an operation has failed. After that point, a user who 
   Two requests in flight never share a key, and a new operation never reuses one.
 - **Decide when an operation has failed.** Every operation has a deadline, and the deadline ends before the server's record of the key expires.
   - **Definitive answers:** a success or a final refusal ends the operation.
+  - **Not sent:** a refusal the client makes before sending anything, such as a call without the credential its route needs, is definitive too: the server never saw the request. Mark its error (`connect.RequestNotSentError`), and the operation ends with that refusal as it is: no retry, and no report that it may have taken effect. Once a request of the operation may have reached the server, a later refusal before sending leaves the outcome unknown. Mark only a request nothing of which was written.
   - **Unknown outcome:** retry with the same key until the deadline.
   - **At the deadline:** the operation has failed with an unknown outcome. The client reports the failure and retires the key. Don't retry on a timer after that: only a new operation, such as the user trying again, sends the request again.
 
