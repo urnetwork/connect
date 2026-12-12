@@ -1129,9 +1129,13 @@ paths:
         seedphrase sign-up's phrase, shown once), so an idempotency key is
         bound to the body: the same key with another body is a new request,
         which runs, and is never refused 422. Answers are kept 5 minutes for
-        their key. Without a key, a repeat of a seedphrase sign-up makes a
-        second network, and the phrase of the first is lost with its answer;
-        a repeat of any other sign-up is refused 409.
+        their key. A keyed request is recorded in the database, because a
+        seedphrase sign-up run again makes a second network and leaves the
+        first, whose phrase is in the first answer alone: while the record
+        cannot be reached, the request is refused with 503 rather than run.
+        Without a key, a repeat of a seedphrase sign-up makes a second
+        network, and the phrase of the first is lost with its answer; a
+        repeat of any other sign-up is refused 409.
       operationId: authNetworkCreate
       security: []
       parameters:
@@ -1184,7 +1188,10 @@ paths:
             run, with a JSON body (`IdempotencyConflict`):
             `idempotency_in_progress`, with `Retry-After`, while another
             request with the key and body is still running (retry with the
-            same key and request), or `idempotency_answer_not_retained`.
+            same key and request); `idempotency_answer_not_retained`; or
+            `idempotency_outcome_unknown`, when a request with the key ended
+            without an answer and may have made the network: it does not run
+            again with this key, and trying again is a new sign-up.
           headers:
             Retry-After:
               description: Seconds to wait before the retry, with `idempotency_in_progress`.
@@ -1197,6 +1204,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyRefusal"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /auth/network-delete:
     post:
