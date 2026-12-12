@@ -214,6 +214,37 @@ quietly reclassify durable hosts as open to satisfy demand.
 >
 > **Owner decision open:** moving hosts into the gated tier. None is there today.
 
+> **Decided, 2026-12-12: the gated tier is filled from the volunteers.** This closes
+> the open decision above. The owner first chose "let's turn on gated extenders",
+> ahead of receipts, on today's ledger after its transaction-id patch. Asked "why
+> can't we use the existing pool of extenders and edges?", the owner then set the
+> goal: "segment some of the extenders to slow release them, so not every extender
+> would be released to the open extenders by default. Only a smaller portion would
+> be open, and the rest gated." The owner chose "Half gated, then more
+> (Recommended)": half of new volunteer activations, on fresh addresses never
+> published, go gated now; the share is a config value raised as updated apps
+> spread; published addresses stay open; no operator fleet. This replaces the
+> paragraph above that kept volunteers open.
+>
+> - **The rule:** `EXTENDER.md` R1, "The volunteer share". In short, the server
+>   gates a new key the share selects (`directory.volunteer_gated_share`), if the
+>   key comes on an address no open record listed and from a build that names its
+>   run. A key the server already holds keeps its tier, so raising the share never
+>   gates a published extender.
+> - **Capacity:** the cap of 10 identities per record per country over 30 days
+>   still bounds what the tier serves. At a share s the gated tier grows with the
+>   volunteers' new identities, about s of them, while the open tier keeps every
+>   published extender. Raise s as clients that ask for releases spread, and watch
+>   `release_empty` and `country_capacity` on the extenders dashboard.
+> - **Clients:** the sdk turns the gated preference on by default for the official
+>   main space a build bundles. Until an app release with it reaches users, no
+>   client asks for a release, so gated volunteers carry no client traffic. The
+>   camouflage report stays on the space's own value, so the default adds no
+>   report traffic.
+> - **Off:** `directory.release_disabled` in `extender.yml` turns both gated
+>   routes off without a deploy of code; `volunteer_gated_share: 0` stops gating
+>   new keys.
+
 ### 1.3 Refresh and blocked-state handling
 
 Refresh gated records through authenticated release. Never send them through DNS
