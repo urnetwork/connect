@@ -737,6 +737,10 @@ func newReraceHarnessWithLink(
 func (self *reraceHarness) addExit(spec reraceExitSpec) *reraceExit {
 	providerSettings := DefaultClientSettingsWithBufferSize(testClientTransferBufferSize)
 	providerSettings.Log = NewNoopLogger()
+	// a provider is another device, so it stays out of the process-wide
+	// network quality list: there it heard the device's own network change
+	// and sent a hint into the device's outage
+	providerSettings.SkipNetworkQualityListener = true
 	if spec.providerSettings != nil {
 		spec.providerSettings(providerSettings)
 	}
