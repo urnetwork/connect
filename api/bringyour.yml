@@ -15006,6 +15006,11 @@ paths:
       description: |
         A `GkmFormsReply`: the repo's `Signed` GroupForms, oldest first, whose
         signers members check. Needs `r`, `rw` or `admin`.
+
+        With `latest=1`, read only the newest form directly from storage. The
+        reply contains one form even if its group is closing, or no forms
+        when this repo has none. A migration checking its frozen source uses
+        the separate `/forms/latest` route.
       operationId: gkmRepoForms
       security:
         - ServiceTokenAuth: []
@@ -15015,6 +15020,13 @@ paths:
           required: true
           schema:
             type: string
+        - name: latest
+          in: query
+          required: false
+          description: Send once with value 1 for the newest form. Omit for the full history.
+          schema:
+            type: string
+            const: "1"
       responses:
         "200":
           description: The forms.
@@ -15023,8 +15035,12 @@ paths:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: The query is malformed, or latest is repeated or has a value other than 1.
         "403":
           description: Out of scope.
+        "404":
+          description: The repository is unplaced.
         "503":
           description: |
             gkm cannot answer now: its gate is closed to the token's network, it
@@ -15125,6 +15141,49 @@ paths:
             Retry-After:
               $ref: "#/components/headers/GkmRetryAfter"
 
+  /gkm/repos/{repo_id}/forms/latest:
+    servers:
+      - url: https://gkm.bringyour.com
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: Read the latest GroupForm for a frozen source
+      description: |
+        Reads the newest stored `Signed` GroupForm directly from the repository's
+        cluster. The mover must hold the source's write fence while verifying
+        the form and its generation ladder. Needs `r`, `rw` or `admin` on this
+        repository.
+      operationId: gkmRepoLatestMigrationForm
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The newest signed GroupForm.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "403":
+          description: Out of scope.
+        "404":
+          description: The repository or its GroupForm is missing.
+        "503":
+          description: |
+            gkm cannot answer now: its gate is closed to the token's network,
+            it is draining, it cannot check the token, state or store, or the
+            newest group has an unfinished re-form. No body. The same request
+            goes again after `Retry-After`.
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/GkmRetryAfter"
+
   /gkm/repos/{repo_id}/migrate:
     servers:
       - url: https://gkm.bringyour.com
@@ -15141,9 +15200,13 @@ paths:
         answers 200 as the first call did. The keys it takes are the repo's own:
         its GroupForms; the owner marker of a group one of its forms names, whose
         body names this repo; that group's other objects once its marker does;
-        and members' recovery wraps of such a group. A sidecar's KeyPackages,
-        ReaderKey and welcomes are no repo's, and each device's upkeep publishes
-        them again.
+        and members' recovery wraps of such a group. A protected whole arrival
+        uses `stream_key`, `migration`, `sha256` and Content-Length together.
+        The holder checks the exact arrival and body digest and accepts only
+        the GroupForm sequences bound by the frozen source's inventory.
+        EVS activation verifies the completed GroupForm inventory digest.
+        A sidecar's KeyPackages, ReaderKey and welcomes are no repo's, and each
+        device's upkeep publishes them again.
       operationId: gkmRepoMigrate
       security:
         - ServiceTokenAuth: []
@@ -15155,10 +15218,26 @@ paths:
             type: string
         - name: key
           in: query
-          required: true
-          description: The object's key as the source stores it, one of the repo's own.
+          description: The object's key in the ordinary arrival form. Omit when using stream_key.
           schema:
             type: string
+        - name: stream_key
+          in: query
+          description: The object's key in the streamed form. Requires migration, sha256 and Content-Length.
+          schema:
+            type: string
+        - name: migration
+          in: query
+          description: The exact arrival's migration id for a streamed request.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
+        - name: sha256
+          in: query
+          description: The streamed object's digest in hex.
+          schema:
+            type: string
+            pattern: "^[0-9a-fA-F]{64}$"
       requestBody:
         required: true
         content:
@@ -15170,14 +15249,18 @@ paths:
         "200":
           description: Stored, or held already with equal bytes.
         "400":
-          description: The key names no object of the repo a migration copies, the body is empty, or an owner marker does not parse.
+          description: >
+            The key names no object of the repo, the streamed length or digest
+            disagrees, or a required marker or form does not parse.
         "403":
           description: |
             Out of scope, the repo is not arriving, or the object's group is not yet
             the repo's by one of its forms and the group's owner marker, so the call
             goes again once those are copied.
         "409":
-          description: Other bytes stand at the key, which the body carries; the destination's copy is left as it is.
+          description: >
+            Other bytes stand at the key. The buffered form returns the existing
+            bytes. A streamed object conflict may leave the reply body empty.
           content:
             application/octet-stream:
               schema:
@@ -15317,9 +15400,16 @@ paths:
         - $ref: "#/components/parameters/GkmGroupId"
         - name: since
           in: query
-          required: true
+          description: The last generation already read. Omit to start from the first.
           schema:
             type: integer
+            minimum: 0
+        - name: limit
+          in: query
+          description: A smaller page bound. The holder caps it at its configured reply limit.
+          schema:
+            type: integer
+            minimum: 1
       responses:
         "200":
           description: The generations.
@@ -15328,6 +15418,8 @@ paths:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: The since or limit is invalid.
         "403":
           description: Out of scope.
         "503":
@@ -15565,6 +15657,15 @@ paths:
           description: The first 8 bytes of the generation's commitment, in hex.
           schema:
             type: string
+        - name: migration
+          in: query
+          description: >
+            The migration id when its GroupForm signer with admin delivers
+            recovery wraps for the form's exact carried generation to current
+            reading members of the active destination.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
       requestBody:
         required: true
         content:
@@ -15585,8 +15686,10 @@ paths:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: The request or the migration id is malformed.
         "403":
-          description: Out of scope.
+          description: Out of scope, including a migration wrap for a different generation.
         "429":
           description: Past a rate.
         "503":
@@ -15828,7 +15931,8 @@ paths:
       summary: Acknowledge an applied epoch
       description: |
         A `GkmAckRequest`, for the caller's own leaf, which retention reads. Soft
-        state, written at most daily. Needs `r`, `rw` or `admin`.
+        state, written at most daily. Needs `r`, `rw` or `admin`. The repository
+        must be active at admission and when checked again before a write.
       operationId: gkmAck
       security:
         - ServiceTokenAuth: []
@@ -15845,7 +15949,7 @@ paths:
         "200":
           description: Taken.
         "403":
-          description: Out of scope.
+          description: Out of scope, or the repository is no longer active.
         "503":
           description: |
             gkm cannot answer now: its gate is closed to the token's network or
@@ -20848,16 +20952,16 @@ paths:
         the same sidecar continues on the cluster it placed and answers as the
         first did. No body. URLs carry only ids: display names are sealed.
 
-        With `migration`, a store migration's destination places the repo
-        `arriving` under that migration instead, its id, kind and owner kept, in a
-        merge only once the driver has filed its `RepoCreate` here. An arriving
-        repo takes the migration's routes alone: `/migrate`, `/objects`,
-        `/activate`, its admin's segment uploads, and gkm's copy of its group.
-        Every other route refuses it as a `keying` repo's, until `/activate` turns
-        it active once its group and history have landed. A `moved` tombstone this
-        store keeps of the repo turns `arriving` again under a new migration, and
-        the whole history copies again. A retry under the same migration answers
-        200.
+        With `migration`, the destination places the repo under that migration
+        and preserves its id, kind and owner. A bare id starts an ordinary
+        arrival, including a new arrival from a `moved` tombstone. A
+        `merge-<id>` places a cross-log arrival under the supplied source
+        Genesis after the driver has filed its `RepoCreate` here. A
+        `whole-<id>` reserves a new protected whole arrival before intake.
+        These arrivals stay hidden until their group and history have landed.
+        Cross-log arrivals require `/activate/migration` with the expected
+        inventory digest. The other arrivals use `/activate`. A matching
+        placement retry answers 200 while the same arrival stands.
 
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 429 or 503 carries `Retry-After`, and a 503 is retried with the
@@ -20871,18 +20975,25 @@ paths:
           in: query
           required: false
           description: |
-            A store migration's id, 16 random bytes as 32 lowercase hex digits:
-            the repo is placed `arriving` under it.
+            A nonzero migration id of 32 lowercase hex digits. Use it bare for
+            an ordinary arrival, with merge- for a cross-log arrival or with
+            whole- for a protected whole arrival.
           schema:
             type: string
-            pattern: "^[0-9a-f]{32}$"
+            pattern: "^(merge-|whole-)?[0-9a-f]{32}$"
+        - name: source_genesis
+          in: query
+          description: The source's Signed Genesis hash in hex. Required with merge- and allowed only with that prefix.
+          schema:
+            type: string
+            pattern: "^[0-9a-fA-F]{64}$"
       responses:
         "200":
           description: The repo is placed and created, with no body.
         "400":
           description: |
-            `INVALID`: the id is not 32 lowercase hex digits, or `migration` is
-            given twice, is not 32 lowercase hex digits or is all zeros.
+            `INVALID` for a malformed repo id, migration selector or source
+            Genesis, or a Genesis that does not accompany a cross-log selector.
           content:
             application/x-protobuf:
               schema:
@@ -20905,10 +21016,11 @@ paths:
           description: |
             `STATEMENT_MISSING`: the projection holds no `RepoCreate` for this id. Or
             another sidecar placed this id first, which carries no code yet. With
-            `migration`, `REPO_PLACED` for a repo this store holds in any state but
-            a `moved` tombstone of another migration or this migration's arrival:
-            the same-id rule moves into a repo the store holds only what it lacks,
-            through the write queue, never by a placement.
+            `migration`, `REPO_PLACED` if the store already holds the id outside
+            this arrival. An ordinary arrival can reopen a `moved` tombstone of
+            another migration. A protected whole arrival requires fresh
+            placement. The same-id rule adds missing objects through the write
+            queue to a repo already held at the destination.
           content:
             application/x-protobuf:
               schema:
@@ -21085,6 +21197,8 @@ paths:
         group's first generation, then swaps the repo's record, an arrival's
         migration id cleared. An `active` repo answers 200, so a retry is
         harmless; a repo past `active` answers that state's refusal.
+        Cross-log arrivals use `POST /evs/v1/repos/{repo_id}/activate/migration`
+        with the mover's expected inventory digest.
       operationId: evsRepoActivate
       security:
         - ServiceTokenAuth: []
@@ -21111,6 +21225,134 @@ paths:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "503":
           description: Unavailable, with `Retry-After`.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+
+  /evs/v1/repos/{repo_id}/activate/migration:
+    servers:
+      - url: https://evs.bringyour.com
+    parameters:
+      - $ref: "#/components/parameters/EvsRepoId"
+      - name: migration
+        in: query
+        required: true
+        description: The migration's 16-byte identifier in hex.
+        schema:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+      - name: expect
+        in: query
+        required: true
+        description: The mover's digest of the migration, frozen source Genesis, ref heads and signed destination GroupForm, in hex.
+        schema:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Activate a verified cross-log arrival
+      description: |
+        Needs `admin`. Checks every nonempty ref against that migration's signed
+        boundary and verifies the carried group. Seals incoming history and
+        checks the exact inventory again before recording the receipt and
+        publishing the active repo together. An already active repo answers
+        200 when its receipt matches and the original proof objects still verify.
+      operationId: evsMergeActivate
+      security:
+        - ServiceTokenAuth: []
+      responses:
+        "200":
+          description: The named arrival is active with the expected receipt. No body.
+        "400":
+          description: An invalid migration identifier or digest.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The service token did not authenticate.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: Out of scope.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: No repository stands at the requested placement.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "409":
+          description: The arrival, ref inventory, signed boundary or carried group does not match.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "429":
+          description: The write budget cannot admit the operation or the repo is busy.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: The holder cannot answer now.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: Check the active destination before freeing a migrated source
+      description: |
+        Needs `admin`. Reads the current lifecycle record and checks the
+        committed receipt against the retained boundaries, ref history,
+        original GroupForm and carried ladder.
+      operationId: evsMergeActivationReceipt
+      security:
+        - ServiceTokenAuth: []
+      responses:
+        "200":
+          description: The named arrival is active with the expected receipt. No body.
+        "400":
+          description: An invalid migration identifier or digest.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The service token did not authenticate.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: Out of scope.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: No repository stands at the requested placement.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "409":
+          description: The active repository does not hold this activation receipt.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: The holder cannot answer now.
           content:
             application/x-protobuf:
               schema:
@@ -21251,19 +21493,28 @@ paths:
       tags: [Other]
       summary: Take a migrating repo's history
       description: |
-        Needs `admin`. A store migration's destination takes the history of a repo
-        it placed `arriving` under the migration (`PUT` with `migration`), one
-        `EvsMigrateRequest` a call, as `/reseed` takes `EvsReseedRequest`: a
-        one-part push with its `payload`, one part of a push in parts, that push's
-        seal naming the places its part calls answered, one slot, or one Signed
-        `EvsReseed` the source kept, each the source's bytes as stored and never
-        re-signed, in the source's version order with slots last. evs runs the
-        re-seed mode's checks with the quota gate kept: the storage limit and the
-        cluster's cohort limit judge each push as the push route's do, and the
-        repo's segments upload under the limit as any upload does. It is taken
-        whatever the deployment's re-seed mode, which a migration never opens.
-        A merge's Signed `EvsMoved` (`moved`) is not taken yet and answers 400,
-        refusing nothing.
+        Needs `admin`. Copies stored source bytes to an arriving repo in source
+        version order with slots last. Protobuf calls carry one push, part,
+        seal, slot or signed witness per `EvsMigrateRequest`. The quota and
+        cluster limits apply even when deployment re-seed mode is closed.
+
+        Cross-log replay stages history before activation. File a signed
+        `EvsMoved` alone in `moved` at each copied ref's exact head. The
+        witness binds the arrival and source Genesis. Its signer must be the
+        requesting destination admin and hold the authority at the signed
+        destination pin. Activation checks the signed boundaries before making
+        the history visible.
+
+        A whole arrival uses `prior_witness=open` to bind the frozen source's
+        generation floor and form inventory before intake. It can then stage
+        and verify a prior signed witness without rewriting its bytes.
+        `prior_version` positions replay within that witness's signed prefix.
+
+        A PATH_EPOCH replay uploads each signed map part to private staging
+        using `map_part`, then supplies the same `map_stage` with its
+        protobuf replay. The staged part uses an octet-stream body with
+        Content-Length, the exact signed PATH_EPOCH statement and the part's
+        SHA-256.
 
         No refusal is recorded, so the driver sends a call again once what it
         lacked is there; a retry of a committed push answers its version. Every
@@ -21274,31 +21525,101 @@ paths:
         - ServiceTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/EvsRepoId"
+        - name: migration
+          in: query
+          description: >
+            The exact arrival's id. Required for cross-log history replay,
+            whole arrivals and streamed map parts. A standalone cross-log
+            EvsMoved may supply the migration id in the signed witness alone.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
+        - name: prior_witness
+          in: query
+          description: Open a whole arrival, stage an original signed witness, or verify that witness against the copied head.
+          schema:
+            type: string
+            enum: [open, stage, verify]
+        - name: source_gkm_floor
+          in: query
+          description: The exact frozen source generation floor. Required for open.
+          schema:
+            type: integer
+            minimum: 0
+        - name: source_group_forms
+          in: query
+          description: >
+            The frozen GroupForm inventory, an eight-byte big-endian form count
+            followed by its 32-byte digest, all in hex. Required to open a
+            protected whole arrival.
+          schema:
+            type: string
+            pattern: "^[0-9a-fA-F]{80}$"
+        - name: no_prior
+          in: query
+          description: With open, confirms a source with no prior witness and floor zero. An ordinary arrival may check its floor this way.
+          schema:
+            type: integer
+            enum: [1]
+        - name: prior_version
+          in: query
+          description: The copied statement's version under a previously staged EvsMoved.
+          schema:
+            type: integer
+            minimum: 1
+        - name: map_stage
+          in: query
+          description: The nonzero staging id shared by the signed map parts and their PATH_EPOCH replay.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
+        - name: map_part
+          in: query
+          description: The one-based part number. Selects the streamed map variant and requires migration, map_stage, part_sha256 and statement.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1024
+        - name: part_sha256
+          in: query
+          description: SHA-256 of the streamed map part, in hex.
+          schema:
+            type: string
+            pattern: "^[0-9a-fA-F]{64}$"
+        - name: statement
+          in: query
+          description: The signed PATH_EPOCH statement in unpadded URL-safe base64, for a streamed map part.
+          schema:
+            type: string
       requestBody:
-        required: true
+        description: Required for replay, witness and map-part calls. An open request has an empty body.
         content:
           application/x-protobuf:
             schema:
               $ref: "#/components/schemas/EvsMigrateRequest"
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
       responses:
         "200":
           description: |
             An `EvsPushReply`, as `/reseed` answers: a push's or seal's version, the
             original one when it stands committed already; a part's `place`, or its
-            push's version once that push stands committed; the version a kept
-            `EvsReseed` names; and an empty one for a slot, stored, or left with no
-            key and so not stored.
+            push's version once that push stands committed; the version of a
+            signed witness; or an empty reply for a slot, a streamed map part
+            or an open request.
           content:
             application/x-protobuf:
               schema:
                 $ref: "#/components/schemas/EvsPushReply"
         "400":
           description: |
-            `INVALID`: a body past 2 MiB or out of shape, two forms in one call, a
-            push in parts sent whole or more than one part a call, a statement,
-            payload, part or slot that does not parse, a statement of another repo,
-            a signature that does not verify at the statement's own auth pin, or a
-            merge's `EvsMoved`.
+            `INVALID`: a protobuf request past the re-seed body limit, a
+            streamed map part outside its size or digest bounds, or an invalid
+            form. Only one push, part, seal, slot or witness can be filed in
+            one call. An invalid statement or a witness that fails its
+            signature, pin or arrival checks is also refused.
           content:
             application/x-protobuf:
               schema:
@@ -21321,7 +21642,9 @@ paths:
           description: |
             `SCOPE`: not a sidecar's token or below `admin`, a repo of another
             network, or a statement whose signer the refs table refuses at the
-            statement's own auth pin; or `QUOTA_LIMIT` at a limit no purchase lifts.
+            statement's own auth pin where required; a moved witness's signer
+            differs from the requesting admin; or `QUOTA_LIMIT` at a limit no
+            purchase lifts.
           content:
             application/x-protobuf:
               schema:
@@ -21346,8 +21669,11 @@ paths:
             `PUSH_ID_REUSED`; and any of them `FORMAT_UNSUPPORTED` with
             `needs_format` for format 2 at a format-1 instance. A slot gets
             `SLOT_UNKNOWN` while no copied version names it and `SLOT_STALE` when
-            another object stands at its id; an `EvsReseed` gets `BASE_STALE` unless
-            it names the ref's current head.
+            another object stands at its id; a witness gets `BASE_STALE` if it
+            disagrees with the required head or a previously staged witness.
+            A missing prior witness or unbound whole arrival may also refuse
+            the replay. `MAP_SOURCE` means different bytes stand at the
+            staged map part's key.
           content:
             application/x-protobuf:
               schema:
@@ -21484,6 +21810,7 @@ paths:
         `moved` staying as the store's tombstone; `ACTIVE` is an abort back from
         `MOVING` under the same migration. A retry that finds its own target state
         answers 200. No body in the answer.
+        Cross-log migrations use the protected source cut route.
 
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 429 or 503 carries `Retry-After`.
@@ -21548,6 +21875,89 @@ paths:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "503":
           description: Unavailable, with `Retry-After`. evs's clock is unsure, or a store did not answer.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+
+  /evs/v1/repos/{repo_id}/move/migration:
+    servers:
+      - url: https://evs.bringyour.com
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Move the source under an exact cross-log cut identity
+      description: |
+        Needs `admin`. A new `MOVING` cut has a holder-issued identity, returned
+        in `EvsRepoObject.migration_source_cut`. A retry under the standing
+        migration returns that same identity. After an abort, a new cut gets a
+        fresh identity even when it reuses the migration ID. Only the matching
+        cut can be aborted or released. An abort sent to an already active repo
+        returns that state without changing it. A `MOVED` retry acknowledges the
+        exact release and destination mode.
+      operationId: evsProtectedSourceMove
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/EvsRepoId"
+        - name: cut
+          in: query
+          required: false
+          description: The issued cut identity. Required for an abort or release.
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{32}$'
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema:
+              $ref: "#/components/schemas/EvsMoveRequest"
+      responses:
+        "200":
+          description: The source stands in the requested state and acknowledges the cut.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRepoObject"
+        "400":
+          description: An invalid request or cut identity.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The service token did not authenticate.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: Out of scope.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: The source is not placed.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "409":
+          description: The source cut or destination mode differs, or the repo is in another lifecycle state.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "429":
+          description: The source repo is busy.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: The source cannot answer now.
           content:
             application/x-protobuf:
               schema:
@@ -22116,8 +22526,13 @@ paths:
         is one framed stream that the caller verifies against its pins: the head,
         from evs's cache where its rules allow and never for `fresh`, every
         statement after the pin or `behind` with the first missing version, each
-        path, then the objects. A streams read stays within 4 MiB, answering `more`
-        with the next version of each ref past it. On a fresh single-ref read
+        path, then the objects. A single-ref read includes the ref's signed
+        `EvsMoved` when the holder can read it, including for a fresh reader.
+        The marker can be missing from a successful reply when its own read
+        fails. Readers still require authenticated proof for the history.
+        An ordinary `EvsReseed` accompanies a head below the reader's pin.
+        A streams read stays within 4 MiB, answering `more` with the next
+        version of each ref past it. On a fresh single-ref read
         for a file-mode ref or a ref awaiting its first commit, a service that
         enforces `EVS_PUSH_EXACT_HEAD` sets `supports_exact_head` in the head
         frame. A writer requiring exact-head admission must receive this value
@@ -22225,6 +22640,13 @@ paths:
         evs's cache cannot place, answers every ref with `all` set, as no
         `moved_after` does.
 
+        For migration, send `refs_after` with an empty value to open a bounded
+        inventory. Each answer reads up to `limit` physical heads in ascending
+        ref ID order and returns each standing head's ID, version and chain.
+        Push sequence fields are omitted in this mode. A page may contain only
+        placeholders, so follow `Evs-Refs-Next` until it says `end`. The `all`
+        flag is set only when the first page is also the last.
+
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 503 carries `Retry-After`.
       operationId: evsRefs
@@ -22238,15 +22660,44 @@ paths:
           description: A push sequence, a decimal string that must stay exact.
           schema:
             type: string
+        - name: refs_after
+          in: query
+          required: false
+          description: |
+            An empty value starts the migration inventory. A 32-character
+            lowercase hexadecimal value continues after that physical ref ID.
+            This mode cannot be combined with `moved_after`.
+          schema:
+            type: string
+            pattern: "^([0-9a-f]{32})?$"
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Maximum physical heads examined per page. Requires `refs_after`.
+            The holder can use a smaller page.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 128
+            default: 128
       responses:
         "200":
           description: The refs.
+          headers:
+            Evs-Refs-Next:
+              description: |
+                Present with `refs_after`. Send this physical ref ID in the
+                next request, or stop when it is `end`.
+              schema:
+                type: string
+                pattern: "^([0-9a-f]{32}|end)$"
           content:
             application/x-protobuf:
               schema:
                 $ref: "#/components/schemas/EvsRefsReply"
         "400":
-          description: "`INVALID`: a `moved_after` that is not a decimal number below 2^64."
+          description: "`INVALID`: an invalid `moved_after`, migration cursor, limit, or combination of query parameters."
           content:
             application/x-protobuf:
               schema:
@@ -22309,9 +22760,9 @@ paths:
       description: |
         Needs `r`, which `rw` and `admin` imply; a deposit-only token is refused. The
         ref's Signed `EvsPush` statements as received, from version `since`, at most
-        1,000 a page, for a pin older than the head's window. Nothing is served
-        above the head the page read; a ref with no head, or a head below `since`,
-        answers an empty page.
+        1,000 a page by default. A smaller `limit` reduces the page before the
+        service reads statements. Nothing is served above the head the page
+        read. A ref with no head or a head below `since` answers an empty page.
 
         Every answer but a 200 is an `EvsRefusalReply`, whose code fixes the
         status; a 503 carries `Retry-After`.
@@ -22332,6 +22783,14 @@ paths:
           description: The page's first version, from 1; a reader pinned at v asks from v + 1.
           schema:
             type: integer
+            minimum: 1
+        - name: limit
+          in: query
+          description: A smaller maximum statement count for the page.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
       responses:
         "200":
           description: |
@@ -22342,7 +22801,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvsLogReply"
         "400":
-          description: "`INVALID`: a `ref` that is not 32 lowercase hex digits, or a `since` that is not a decimal number from 1."
+          description: "`INVALID` for a malformed ref, an invalid since or a limit outside 1 to 1,000."
           content:
             application/x-protobuf:
               schema:
@@ -43620,9 +44079,16 @@ components:
 
     EvsRefsReply:
       description: |
-        sidecar protocol/evs.proto's `EvsRefsReply`: the repo's object format, its
-        push sequence, each ref's head summary with the push sequence its last
-        commit raised, and `all` when every ref is listed.
+        The `EvsRefsReply` in sidecar protocol/evs.proto includes the repo's
+        object format and omits placeholder heads. Ordinary listings include
+        the repo's push sequence and each ref's head summary with its last
+        push sequence. They set `all` when every ref is listed.
+
+        With `refs_after`, each row contains only `ref_id`, `version` and
+        `chain`, in ascending ref ID order. Both push sequences are omitted.
+        A page of up to `limit` physical heads can yield no rows. Follow
+        `Evs-Refs-Next` until it says `end`, even on an empty page. The
+        `all` flag is set only when the first page is also the last.
       type: string
       format: binary
 
