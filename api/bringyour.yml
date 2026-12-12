@@ -9477,6 +9477,16 @@ paths:
         device storage, in a POST body or in a url fragment, never in a query
         string or a log.
 
+        `refund_code` is the buyer's: the value they present to claim a
+        refund, which names no account. A client that shows it to the buyer
+        from the moment the invoice is made says so with `shows_refund_code`,
+        on every call that makes or re-quotes the invoice: the payment is then
+        unlinked from its account once it is credited and final on its chain,
+        and the refund code is the only way to a refund. Without
+        `shows_refund_code` the payment stays linked to its account, as before
+        refund codes. Keep the code as `status_token` is kept,
+        and never email it: an email would link it to the account again.
+
         An open invoice of this network for the same asset and item (unpaid,
         unexpired, nothing in review) is returned again instead of a new one:
         the same address and the same quote, with a new `status_token` (every
@@ -9556,6 +9566,7 @@ paths:
                   value:
                     intent_id: 6f1d3c2a-8b4e-4f0a-9c1d-2e3f4a5b6c01
                     status_token: kq3H9cY2bW5Zt0p8Lr4mXaVnQe7JfGs1Ud6Ho9KiRwE
+                    refund_code: REFUND-K7Q4-M2XD-3PLF-Z6WN-5RTB-2HJV-YC4A-QE5G
                     asset: usdc_solana
                     plan: yearly
                     item_id: ""
@@ -9600,11 +9611,13 @@ paths:
                       expires_at: "2026-11-10T21:00:00Z"
                       credited_at: null
                       balance_code: ""
+                      refund_code: REFUND-K7Q4-M2XD-3PLF-Z6WN-5RTB-2HJV-YC4A-QE5G
                 zecYearly:
                   summary: Zcash (a unified address of the invoice's own)
                   value:
                     intent_id: 6f1d3c2a-8b4e-4f0a-9c1d-2e3f4a5b6c02
                     status_token: R2m8sZ5vXq1Lc7TnB0yWkHd4JpFe9AuGo3Ni6EtSaQw
+                    refund_code: REFUND-W3NB-7TQX-L2KD-5MZR-H6YC-4PVE-JA2S-6UFG
                     asset: zec
                     plan: yearly
                     item_id: ""
@@ -9631,6 +9644,7 @@ paths:
                   value:
                     intent_id: 6f1d3c2a-8b4e-4f0a-9c1d-2e3f4a5b6c03
                     status_token: Wc4Tq9Lm2Bv7Xn0Rk5Zs8Hy1Fd6Jg3Ae9Pu2Mi4OtQk
+                    refund_code: REFUND-D5RT-2XWQ-7NKC-ZM3H-B6LP-4YVJ-GE5A-SQ2U
                     asset: xmr
                     plan: yearly
                     item_id: ""
@@ -9657,6 +9671,7 @@ paths:
                   value:
                     intent_id: 6f1d3c2a-8b4e-4f0a-9c1d-2e3f4a5b6c04
                     status_token: Ht6Yp1Nc8Vk3Rw0Bz5Lq9Gs2Mf7Xa4Ej1Ud8Ko3TiWe
+                    refund_code: REFUND-B3QX-5WTN-7MZK-2RHD-6LCP-4JYV-GA5E-FS2U
                     asset: tao
                     plan: yearly
                     item_id: ""
@@ -9683,6 +9698,7 @@ paths:
                   value:
                     intent_id: 6f1d3c2a-8b4e-4f0a-9c1d-2e3f4a5b6c05
                     status_token: Pm2Kx7Wq4Tb9Hn1Zs6Cv3Rf8Ld5Ja0Ye2Ug7Oi4NtBk
+                    refund_code: REFUND-P2VH-6KXM-3QWD-T7ZN-5RCL-YB4J-2EGA-USF6
                     asset: btc
                     plan: yearly
                     item_id: ""
@@ -9710,6 +9726,7 @@ paths:
                   value:
                     intent_id: 6f1d3c2a-8b4e-4f0a-9c1d-2e3f4a5b6c06
                     status_token: Dn5Rv8Lc1Wx4Tq7Bk0Zs3Hm9Gp2Fy6Je1Ua5Ko8IwQt
+                    refund_code: REFUND-H4ZM-7QRX-2WNC-5KTD-L3PB-6YVJ-EG2A-S5UF
                     asset: eth
                     plan: yearly
                     item_id: ""
@@ -9736,6 +9753,7 @@ paths:
                   value:
                     intent_id: 6f1d3c2a-8b4e-4f0a-9c1d-2e3f4a5b6c07
                     status_token: Lz3Bq6Wt9Rk2Hc5Xn8Vm1Fs4Jd7Gy0Ep3Ua6Ki9OwTr
+                    refund_code: REFUND-N5WK-2ZTQ-6XRM-3HDC-7BLP-5VJY-EA4G-UF2S
                     asset: sol
                     plan: ""
                     item_id: data_1tib
@@ -9953,6 +9971,7 @@ paths:
                     expires_at: "2026-11-10T20:30:00Z"
                     credited_at: null
                     balance_code: ""
+                    refund_code: REFUND-P2VH-6KXM-3QWD-T7ZN-5RCL-YB4J-2EGA-USF6
                 ethConfirming:
                   summary: ETH, the amount arrived; credited once its block is finalized
                   value:
@@ -9978,6 +9997,7 @@ paths:
                     expires_at: "2026-11-10T20:30:00Z"
                     credited_at: null
                     balance_code: ""
+                    refund_code: REFUND-H4ZM-7QRX-2WNC-5KTD-L3PB-6YVJ-EG2A-S5UF
                 taoPaid:
                   summary: TAO, credited at finality
                   value:
@@ -10078,6 +10098,7 @@ paths:
                     expires_at: "2026-11-10T20:30:00Z"
                     credited_at: null
                     balance_code: ""
+                    refund_code: REFUND-W3NB-7TQX-L2KD-5MZR-H6YC-4PVE-JA2S-6UFG
                     error:
                       code: underpaid
                       message: The payment is short of the quote. Contact support.
@@ -10106,6 +10127,7 @@ paths:
                     expires_at: "2026-11-10T20:30:00Z"
                     credited_at: null
                     balance_code: ""
+                    refund_code: REFUND-X6TC-3NQW-5ZRM-2KDH-7PLB-4VYJ-AG3E-US5F
                 xmrExpired:
                   summary: Monero, nothing received before expiry; ask for a new quote
                   value:
@@ -10131,6 +10153,7 @@ paths:
                     expires_at: "2026-11-10T20:30:00Z"
                     credited_at: null
                     balance_code: ""
+                    refund_code: REFUND-D5RT-2XWQ-7NKC-ZM3H-B6LP-4YVJ-GE5A-SQ2U
                     error:
                       code: quote_expired
                       message: The quote expired with nothing received.
@@ -10148,7 +10171,7 @@ paths:
         is kept in the invoice's history. A `usdc_solana` amount is already in
         dollars, so its quote only gets a later `expires_at`. The result is
         the invoice, as /pay/crypto/intent returns it, with the caller's own
-        `status_token`.
+        `status_token`; send `shows_refund_code` as the invoice was made.
 
         Refused with `invalid_request` once something was received, or for an
         unknown invoice or token or a closed one, and with
@@ -10164,7 +10187,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CryptoPaymentStatusArgs"
+              $ref: "#/components/schemas/CryptoPaymentRequoteArgs"
       responses:
         "200":
           description: The invoice with its new quote, or a refusal.
@@ -10361,9 +10384,10 @@ paths:
         Buy gift codes in a coin: makes the order and a crypto invoice for
         its total, at most $500, the cap of a gift order paid in a coin or
         with Gamma (an order of 20 at $23.99 is $479.80). The request is that
-        of /pay/gift/checkout without `ui_mode`, plus `asset` and
+        of /pay/gift/checkout without `ui_mode`, plus `asset`,
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
-        cards and the friend emails. The result
+        cards and the friend emails, and `shows_refund_code`, as
+        /pay/crypto/intent takes it. The result
         is the invoice, as /pay/crypto/intent returns it, to pay and to
         follow with /pay/crypto/status the same way, plus the order's
         `order_id` and `order_token` and `bittensor_footer` as given. Once
@@ -24784,6 +24808,14 @@ components:
         storefront_country:
           type: string
           description: ISO 3166-1 storefront country, when the app knows it (Solana keeps the estimate otherwise)
+        shows_refund_code:
+          type: boolean
+          description: |
+            `true` when the client shows the buyer the intent's `refund_code`:
+            the payment is then unlinked from its account once it is credited
+            and final on its chain, and the refund code is the only way to a
+            refund, as for /pay/crypto/intent. Left out or `false`, the payment
+            stays linked to its account, as before refund codes.
 
     SolanaPaymentIntentResult:
       type: object
@@ -24813,6 +24845,9 @@ components:
         spl_token_mint:
           type: string
           description: the SPL token mint (base58) to pay in (USDC)
+        refund_code:
+          type: string
+          description: the buyer's refund code for this payment, as /pay/crypto/intent returns one
         error:
           oneOf:
             - $ref: "#/components/schemas/PurchaseError"
@@ -28237,6 +28272,9 @@ components:
           description: |
             the Solana Pay reference the client generated (a fresh base58 public
             key); it doubles as the transfer memo for a payment sent by hand
+        shows_refund_code:
+          type: boolean
+          description: as /solana/payment-intent takes it
     PayDataSolanaIntentResult:
       type: object
       required: []
@@ -28268,6 +28306,9 @@ components:
         spl_token_mint:
           type: string
           description: the SPL token mint (base58) to pay in (USDC)
+        refund_code:
+          type: string
+          description: the buyer's refund code for this payment, as /pay/crypto/intent returns one
         error:
           $ref: "#/components/schemas/PurchaseError"
     PayDataSolanaStatusArgs:
@@ -28461,6 +28502,9 @@ components:
             bittensor_footer:
               type: boolean
               description: add a "Made with Bittensor" line to the cards and the friend emails
+            shows_refund_code:
+              type: boolean
+              description: as /pay/crypto/intent takes it
 
     PayGiftCryptoIntentResult:
       description: |
@@ -28938,6 +28982,15 @@ components:
         storefront_country:
           type: string
           description: ISO 3166-1 storefront country, when the app knows it; the server resolves the regional tier otherwise
+        shows_refund_code:
+          type: boolean
+          description: |
+            `true` when the client shows the buyer the invoice's
+            `refund_code` from the moment it is made. The payment is then
+            unlinked from its account once it is credited and final on its
+            chain, and the refund code is the only way to a refund. Left out or
+            `false`, the payment stays linked to its account, as before refund
+            codes.
 
     CreateDataCryptoPaymentIntentArgs:
       type: object
@@ -28958,6 +29011,9 @@ components:
         email:
           type: string
           description: where to email the balance code too (delivery `code` only); optional
+        shows_refund_code:
+          type: boolean
+          description: as /pay/crypto/intent takes it
 
     CryptoPaymentStatusArgs:
       type: object
@@ -28971,6 +29027,15 @@ components:
         status_token:
           type: string
           description: the invoice's bearer secret, from its intent
+
+    CryptoPaymentRequoteArgs:
+      allOf:
+        - $ref: "#/components/schemas/CryptoPaymentStatusArgs"
+        - type: object
+          properties:
+            shows_refund_code:
+              type: boolean
+              description: as /pay/crypto/intent takes it, sent as the invoice was made
 
     CryptoPaymentStatusResult:
       type: object
@@ -29067,6 +29132,9 @@ components:
         balance_code:
           type: string
           description: the balance code a paid invoice bought, for delivery `code`; empty for a gift order, whose codes are on its cards
+        refund_code:
+          type: string
+          description: the invoice's `refund_code`, as /pay/crypto/intent returns it, while the invoice is open; left out once it is credited
         error:
           description: |
             `quote_expired` while `expired`, and `underpaid` while in `review`
@@ -29092,6 +29160,15 @@ components:
             memory, in device storage, in a POST body or in a url fragment,
             never in a query string or a log. An open invoice returned again
             comes with a new token; every token handed out stays valid.
+        refund_code:
+          type: string
+          description: |
+            The buyer's refund code for this invoice: the value they present to
+            claim a refund, which names no account. Show it with the invoice
+            and keep it with the receipt; never email it. A payment made with
+            `shows_refund_code` is unlinked from its account once it is
+            credited and final on its chain, and from then on its refund code
+            is the only way to a refund.
         asset:
           type: string
           description: the coin (CryptoAsset)
