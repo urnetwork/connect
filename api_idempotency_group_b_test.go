@@ -1,7 +1,7 @@
 package connect
 
 // The idempotency keys of group B's calls (the server's
-// api/route_idempotency.go), seen from the server's side of the wire: a
+// routeidempotency/routes.go), seen from the server's side of the wire: a
 // sign-in, a device's exit rotation, a code redemption and an extender
 // activation. One call, or one activation post, is one operation: a request
 // whose outcome is unknown, resent by the transport or retried inside the
