@@ -112,6 +112,7 @@ const (
 	ExtenderGatedFallbackReleaseRateLimited     = "release_rate_limited"
 	ExtenderGatedFallbackReleaseIncompatible    = "release_incompatible"
 	ExtenderGatedFallbackReleaseUnavailable     = "release_unavailable"
+	ExtenderGatedFallbackReleaseUpdateRequired  = "release_update_required"
 	// the release request got no answer: transport, deadline, status, body
 	ExtenderGatedFallbackReleaseFailed = "release_failed"
 	// gated records are held but none is usable: they failed
@@ -134,6 +135,7 @@ func ExtenderGatedFallbackReasons() []string {
 		ExtenderGatedFallbackReleaseRateLimited,
 		ExtenderGatedFallbackReleaseIncompatible,
 		ExtenderGatedFallbackReleaseUnavailable,
+		ExtenderGatedFallbackReleaseUpdateRequired,
 		ExtenderGatedFallbackReleaseFailed,
 		ExtenderGatedFallbackGatedFailed,
 		ExtenderGatedFallbackGatedTimeout,
@@ -158,6 +160,7 @@ var extenderGatedReleaseFallbackReasons = map[string]string{
 	ExtenderReleaseOutcomeRateLimited:     ExtenderGatedFallbackReleaseRateLimited,
 	ExtenderReleaseOutcomeIncompatible:    ExtenderGatedFallbackReleaseIncompatible,
 	ExtenderReleaseOutcomeUnavailable:     ExtenderGatedFallbackReleaseUnavailable,
+	ExtenderReleaseOutcomeUpdateRequired:  ExtenderGatedFallbackReleaseUpdateRequired,
 	ExtenderGatedReleaseFailed:            ExtenderGatedFallbackReleaseFailed,
 }
 

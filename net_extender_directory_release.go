@@ -102,6 +102,11 @@ const (
 	// the release could not be answered: the operator's configuration, the
 	// ledger, or the request itself
 	ExtenderReleaseOutcomeUnavailable = "unavailable"
+	// the client does not keep release receipts, which the operator's ledger
+	// needs in place of a link from the device to its records (owner,
+	// 2026-12-12); a client that predates the outcome reads it as empty and
+	// falls back to the open records
+	ExtenderReleaseOutcomeUpdateRequired = "update_required"
 )
 
 // A refused release request: the outcome to answer with and, when known, how
@@ -136,6 +141,10 @@ type ExtenderReleaseSettings struct {
 
 	// The only clock the policy reads. Tests install a fake one.
 	Now func() time.Time
+	// A uniform draw from [0, n), which orders the new records a release
+	// with receipts deals from its partition (ReleaseWithReceipts). Tests
+	// install a fixed one.
+	RandomIndex func(n int) int
 }
 
 func DefaultExtenderReleaseSettings() *ExtenderReleaseSettings {
@@ -150,6 +159,7 @@ func DefaultExtenderReleaseSettings() *ExtenderReleaseSettings {
 		MaxClientsPerExtenderPerCountry: ExtenderReleaseMaxClientsPerExtenderPerCountry,
 		ClientWindow:                    ExtenderReleaseClientWindow,
 		Now:                             time.Now,
+		RandomIndex:                     extenderReleaseRandomIndex,
 	}
 }
 
@@ -209,6 +219,12 @@ type ExtenderReleaseRequest struct {
 	// ineligible one and never charged, and an answer it leaves empty is
 	// ExtenderReleaseOutcomeIncompatible. Nil is every record.
 	Compatible func(keyHex string) bool
+
+	// The receipts the requester sent, sealed (ReleaseWithReceipts).
+	Receipts []string
+	// Receipts the operator made for the requester, opened, from the rows its
+	// own ledger held of it before it kept receipts (ReleaseWithReceipts).
+	HeldReceipts []*ExtenderReleaseReceipt
 }
 
 // One release.
@@ -231,6 +247,13 @@ type ExtenderReleaseResult struct {
 	// the policy knows: the epoch's end, or the probation's when sooner. Zero
 	// when it does not.
 	RetryAfter time.Duration
+
+	// With receipts (ReleaseWithReceipts): the receipts the requester keeps
+	// from now on, sealed, one for each record released and each other one
+	// it holds, at most ExtenderReleaseReceiptMaxCount; and the receipts it
+	// sent that did not open, by why (ErrExtenderReleaseReceipt*).
+	Receipts        []string
+	ReceiptRefusals map[error]int
 }
 
 // The release policy, keyed by the operator's secret.
@@ -239,6 +262,11 @@ type ExtenderReleasePolicy struct {
 	settings *ExtenderReleaseSettings
 	ledger   ExtenderReleaseLedger
 	blocked  ExtenderReleaseBlockedSource
+
+	// a policy that keeps receipts (NewExtenderReleaseReceiptPolicy) has these
+	// in place of a ledger
+	sealer        *ExtenderReleaseReceiptSealer
+	receiptLedger ExtenderReleaseReceiptLedger
 }
 
 func NewExtenderReleasePolicy(
@@ -250,9 +278,14 @@ func NewExtenderReleasePolicy(
 	if settings == nil {
 		settings = DefaultExtenderReleaseSettings()
 	}
-	if settings.Now == nil {
+	if settings.Now == nil || settings.RandomIndex == nil {
 		copied := *settings
-		copied.Now = time.Now
+		if copied.Now == nil {
+			copied.Now = time.Now
+		}
+		if copied.RandomIndex == nil {
+			copied.RandomIndex = extenderReleaseRandomIndex
+		}
 		settings = &copied
 	}
 	return &ExtenderReleasePolicy{
@@ -277,6 +310,9 @@ func (self *ExtenderReleasePolicy) Release(
 	}
 	if len(request.Identity) == 0 {
 		return nil, fmt.Errorf("extender release request has no identity")
+	}
+	if self.ledger == nil {
+		return nil, fmt.Errorf("the release policy keeps receipts, and releases only with them")
 	}
 	now := self.settings.Now()
 	countryCode := strings.ToLower(strings.TrimSpace(request.CountryCode))
@@ -476,6 +512,12 @@ type extenderReleaseMemoryTx struct {
 	// by key hex, by country, by identity hex: the last release time
 	releaseTimes map[string]map[string]map[string]time.Time
 	issuedKeys   map[string]*extenderReleaseEpochKeys
+
+	// a release with receipts (ReleaseWithReceipts): by identity hex, the
+	// disclosures of its epoch as a number; and by key hex, by country, the
+	// times a device was counted, by no identity
+	receiptDisclosures map[string]*extenderReleaseMemoryDisclosures
+	receiptCounts      map[string]map[string][]time.Time
 }
 
 // Disclosure history outlives a record's eligibility and country changes.
@@ -505,6 +547,8 @@ func NewExtenderReleaseMemoryLedger(requestWindow time.Duration, clientWindow ti
 			vantageRequestTimes:  map[string][]time.Time{},
 			releaseTimes:         map[string]map[string]map[string]time.Time{},
 			issuedKeys:           map[string]*extenderReleaseEpochKeys{},
+			receiptDisclosures:   map[string]*extenderReleaseMemoryDisclosures{},
+			receiptCounts:        map[string]map[string][]time.Time{},
 		},
 	}
 }

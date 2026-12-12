@@ -2842,7 +2842,10 @@ paths:
         A directory call the SDK makes on its own: the server deals extender
         records to the calling client for the current epoch. Needs a client
         JWT; the release is keyed by the account and the device, and the
-        caller's address is part of the decision.
+        caller's address is part of the decision. The client keeps a receipt
+        of each record it is released, sealed by the server to the device,
+        and sends its receipts back with each request (`keeps_receipts`); the
+        server keeps no link from the device to the records it was released.
 
         `ip_versions` lists the address families the client can dial (4, 6);
         empty means any. `capabilities` lists what the client can use, such
@@ -17542,6 +17545,20 @@ components:
           type: array
           items:
             type: string
+        keeps_receipts:
+          description: |
+            The client keeps the receipts the answer returns and sends them
+            back. The server keeps no link from the device to the records it
+            was released and answers a request without it `update_required`.
+          type: boolean
+        receipts:
+          description: |
+            Every receipt the client keeps, as the last answer returned them,
+            at most 16. A receipt is sealed by the server to the device that
+            asks, and only it can read one.
+          type: array
+          items:
+            type: string
 
     ExtenderReleaseResult:
       type: object
@@ -17572,8 +17589,17 @@ components:
             in the caller's country; `rate_limited`, refused by a request limit;
             `incompatible`, the only eligible records require capabilities the
             client did not declare; `unavailable`, the release could not be
-            answered. A client treats an unknown value as `empty`.
+            answered; `update_required`, the client does not keep receipts.
+            A client treats an unknown value as `empty`.
           type: string
+        receipts:
+          description: |
+            The receipts the client keeps from now on, in place of those it
+            sent: one for each record released, and the others it sent that
+            still hold. Absent on a refusal, when the client keeps what it has.
+          type: array
+          items:
+            type: string
         retry_after_seconds:
           description: |
             Seconds until asking again can change the answer, when known: the
@@ -17590,6 +17616,13 @@ components:
         public_key_hex:
           description: The unreachable extender's public key, hex.
           type: string
+        receipts:
+          description: |
+            The client's release receipts, as for a release. A report against
+            a gated extender counts only with the device's receipt for it.
+          type: array
+          items:
+            type: string
 
     ExtenderBlockReportResult:
       type: object
