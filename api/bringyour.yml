@@ -1195,7 +1195,7 @@ paths:
                     error:
                       message: A Gamma payment for your account is still being processed, so your account was not deleted. Please try again in a few minutes.
         "403":
-          $ref: "#/components/responses/EmbedClientJwtRefused"
+          $ref: "#/components/responses/ClientJwtRefused"
         "409":
           description: A Stripe renewal was still active when the network was to be removed; retry. Plain text body.
 
@@ -1237,7 +1237,7 @@ paths:
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
-          $ref: "#/components/responses/EmbedClientJwtRefused"
+          $ref: "#/components/responses/ClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -1471,7 +1471,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/AddAuthResult"
         "403":
-          $ref: "#/components/responses/EmbedClientJwtRefused"
+          $ref: "#/components/responses/ClientJwtRefused"
 
   /auth/remove-auth:
     post:
@@ -1497,7 +1497,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/RemoveAuthResult"
         "403":
-          $ref: "#/components/responses/EmbedClientJwtRefused"
+          $ref: "#/components/responses/ClientJwtRefused"
 
   /auth/email-change:
     get:
@@ -1891,7 +1891,7 @@ paths:
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
-          $ref: "#/components/responses/EmbedClientJwtRefused"
+          $ref: "#/components/responses/ClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -1928,7 +1928,7 @@ paths:
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
-          $ref: "#/components/responses/EmbedClientJwtRefused"
+          $ref: "#/components/responses/ClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
