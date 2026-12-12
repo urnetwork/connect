@@ -28,6 +28,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/urnetwork/quic-go/testutils/simnet"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -35,7 +36,8 @@ import (
 // the link to an h1 front, which refuses as many upgrades as it is set to
 // with 429, with a Retry-After or without, unless a filter on the path cuts
 // the connections first, and its udp crosses the link to an h3 front on 443.
-// Safe for concurrent use.
+// It notes when each refusal reached the device, and the device's first
+// datagram to it. Safe for concurrent use.
 type cellularFront struct {
 	link        *cellularLink
 	network     *carrierTestNetwork
@@ -49,6 +51,17 @@ type cellularFront struct {
 	stateLock sync.Mutex
 	// when each tcp dial began
 	dialStarts []time.Time
+	// per tcp dial, by its order: the bytes the front wrote on it, how many
+	// of them the device read, and how many the front had written once its
+	// refusal was written, zero for none
+	writtenByteCounts []int
+	readByteCounts    []int
+	refusalByteCounts []int
+	// when the device read each refusal through, in order
+	refusalArrivalTimes []time.Time
+	// when the device sent its first datagram to the front, QUIC's first,
+	// whichever carrier sent it; zero for none
+	quicStartTime time.Time
 	// until when every upgrade is refused, and whether the refusals leave out
 	// their Retry-After
 	refusedUntil      time.Time
@@ -72,15 +85,38 @@ func newCellularFront(t *testing.T, ctx context.Context, profile cellularLinkPro
 	t.Helper()
 	link := newCellularLink(ctx, profile, seed)
 	network := newCarrierTestNetwork(profile.rtt / 2)
-	network.setShape(link.datagramShape())
-	certificate := newCarrierTestSpaceCertificate(t)
-	return &cellularFront{
+	front := &cellularFront{
 		link:        link,
 		network:     network,
-		certificate: certificate,
+		certificate: newCarrierTestSpaceCertificate(t),
 		h1Front:     &carrierTestH1Front{},
-		h3Front:     newCarrierTestFront(t, network, 443, certificate, carrierTestFrontOptions{}),
 	}
+	shape := link.datagramShape()
+	network.setShape(func(packet *simnet.Packet) []time.Duration {
+		front.noteDatagram(packet)
+		return shape(packet)
+	})
+	front.h3Front = newCarrierTestFront(t, network, 443, front.certificate, carrierTestFrontOptions{})
+	return front
+}
+
+// Notes the device's first datagram to the front, on any of its ports.
+func (self *cellularFront) noteDatagram(packet *simnet.Packet) {
+	if _, ok := carrierTestFrontAddr(packet.To); !ok {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.quicStartTime.IsZero() {
+		self.quicStartTime = time.Now()
+	}
+}
+
+// When the device sent its first datagram to the front, zero for none.
+func (self *cellularFront) quicStart() time.Time {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.quicStartTime
 }
 
 // Refuses every upgrade until the instant, as the platform's admission limit
@@ -120,15 +156,34 @@ func (self *cellularFront) upgradeRequests() []cellularUpgrade {
 }
 
 // A device's tcp dial to the front, over the link. Each dial is a stream of
-// its own, named by its order.
+// its own, named by its order, whose bytes the front counts each way.
 func (self *cellularFront) dialTcp(ctx context.Context, _ string, _ string) (net.Conn, error) {
 	index := func() int {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		self.dialStarts = append(self.dialStarts, time.Now())
+		self.writtenByteCounts = append(self.writtenByteCounts, 0)
+		self.readByteCounts = append(self.readByteCounts, 0)
+		self.refusalByteCounts = append(self.refusalByteCounts, 0)
 		return len(self.dialStarts) - 1
 	}()
-	return self.link.dialStream(ctx, fmt.Sprintf("h1/%d", index), self.serve)
+	conn, err := self.link.dialStream(ctx, fmt.Sprintf("h1/%d", index), func(rawConn net.Conn) {
+		self.serve(index, &cellularCountedConn{
+			Conn: rawConn,
+			written: func(byteCount int) {
+				self.noteWritten(index, byteCount)
+			},
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &cellularCountedConn{
+		Conn: conn,
+		read: func(byteCount int) {
+			self.noteRead(index, byteCount)
+		},
+	}, nil
 }
 
 // When each tcp dial so far began.
@@ -138,10 +193,45 @@ func (self *cellularFront) dials() []time.Time {
 	return append([]time.Time{}, self.dialStarts...)
 }
 
-// Serves one accepted connection: ends it at its tls hello while the filter
-// cuts, refuses its upgrade, or hands it to the h1 front with the request
-// already read.
-func (self *cellularFront) serve(rawConn net.Conn) {
+// Notes bytes the front wrote on the tcp dial of the index.
+func (self *cellularFront) noteWritten(index int, byteCount int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.writtenByteCounts[index] += byteCount
+}
+
+// Notes that the front wrote its refusal on the tcp dial of the index: the
+// refusal ends with the bytes written so far.
+func (self *cellularFront) noteRefusalWritten(index int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.refusalByteCounts[index] = self.writtenByteCounts[index]
+}
+
+// Notes bytes the device read on the tcp dial of the index, and when that
+// read takes it through the front's refusal: when the refusal reached it.
+func (self *cellularFront) noteRead(index int, byteCount int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	readByteCount := self.readByteCounts[index] + byteCount
+	refusalByteCount := self.refusalByteCounts[index]
+	if 0 < refusalByteCount && self.readByteCounts[index] < refusalByteCount && refusalByteCount <= readByteCount {
+		self.refusalArrivalTimes = append(self.refusalArrivalTimes, time.Now())
+	}
+	self.readByteCounts[index] = readByteCount
+}
+
+// When each refusal so far reached the device, in order.
+func (self *cellularFront) refusalArrivals() []time.Time {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return append([]time.Time{}, self.refusalArrivalTimes...)
+}
+
+// Serves one accepted connection, the tcp dial of the index: ends it at its
+// tls hello while the filter cuts, refuses its upgrade, or hands it to the h1
+// front with the request already read.
+func (self *cellularFront) serve(index int, rawConn net.Conn) {
 	cut := func() bool {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -168,16 +258,42 @@ func (self *cellularFront) serve(rawConn net.Conn) {
 	}()
 	if 0 < retryAfter && withoutRetryAfter {
 		fmt.Fprintf(conn, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		self.noteRefusalWritten(index)
 		conn.Close()
 		return
 	}
 	if 0 < retryAfter {
 		seconds := (retryAfter + time.Second - 1) / time.Second
 		fmt.Fprintf(conn, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: %d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", seconds)
+		self.noteRefusalWritten(index)
 		conn.Close()
 		return
 	}
 	self.h1Front.serve(&cellularReplayConn{Conn: conn, reader: io.MultiReader(head, conn)})
+}
+
+// One end of a device's tcp connection to the front, which reports the bytes
+// written on it and read from it, each to its function, nil for none.
+type cellularCountedConn struct {
+	net.Conn
+	written func(byteCount int)
+	read    func(byteCount int)
+}
+
+func (self *cellularCountedConn) Write(b []byte) (int, error) {
+	n, err := self.Conn.Write(b)
+	if self.written != nil && 0 < n {
+		self.written(n)
+	}
+	return n, err
+}
+
+func (self *cellularCountedConn) Read(b []byte) (int, error) {
+	n, err := self.Conn.Read(b)
+	if self.read != nil && 0 < n {
+		self.read(n)
+	}
+	return n, err
 }
 
 // Answers the device's DoH lookups over the link from a cold cache
@@ -682,6 +798,88 @@ func TestCellularH1DialMakesOneAttemptAndAtMostASpare(t *testing.T) {
 	}
 }
 
+// h1's progress on a transport from an instant on
+// (transport_h1_dial_progress.go).
+type cellularH1Progress struct {
+	time     time.Time
+	progress h1DialProgress
+}
+
+// Records h1's progress on the transport each time it changes, until ctx
+// ends, and returns what it recorded so far, in order. Call inside the
+// bubble.
+func cellularWatchH1Progress(ctx context.Context, transport *PlatformTransport) func() []cellularH1Progress {
+	var stateLock sync.Mutex
+	progresses := []cellularH1Progress{}
+	go func() {
+		for {
+			progress, notify := transport.h1Progress.Get()
+			func() {
+				stateLock.Lock()
+				defer stateLock.Unlock()
+				progresses = append(progresses, cellularH1Progress{time: time.Now(), progress: progress})
+			}()
+			select {
+			case <-ctx.Done():
+				return
+			case <-notify:
+			}
+		}
+	}()
+	return func() []cellularH1Progress {
+		stateLock.Lock()
+		defer stateLock.Unlock()
+		return slices.Clone(progresses)
+	}
+}
+
+// The first instant before windowEnd at which an h1 dial stalled before its
+// refusal came back, zero for none: at which the h3 carriers' wait on the dial
+// in flight ended (h1StallTime), before h1's progress next changed and before
+// the dial's first refusal reached the device, the first to reach it after the
+// dial began. A refusal ends its dial, and the next dial begins at that
+// instant at the earliest. A dial that goes on past its refusal, as one that
+// raced the refused upgrade round after round did, stalls only before it.
+func cellularH1StallBeforeRefusal(transport *PlatformTransport, progresses []cellularH1Progress, refusalArrivals []time.Time, windowEnd time.Time) time.Time {
+	for i, progress := range progresses {
+		if !progress.progress.dialing {
+			continue
+		}
+		stallTime, ok := transport.h1StallTime(progress.progress, progress.time)
+		if !ok {
+			continue
+		}
+		// a wait that reads a stall already past ends at once
+		stallTime = laterTime(stallTime, progress.time)
+		if !stallTime.Before(windowEnd) || i+1 < len(progresses) && !stallTime.Before(progresses[i+1].time) {
+			continue
+		}
+		refusalIndex := slices.IndexFunc(refusalArrivals, func(arrivalTime time.Time) bool {
+			return arrivalTime.After(progress.progress.dialTime)
+		})
+		if 0 <= refusalIndex && !stallTime.Before(refusalArrivals[refusalIndex]) {
+			continue
+		}
+		return stallTime
+	}
+	return time.Time{}
+}
+
+// The seeds the refused cases run: enough draws of each link that h1's dial
+// stalls before its refusal on some of them, on poor LTE too. In 43 runs on
+// 2026-12-12 it stalled so on 0 to 4 of a poor LTE case's seeds, 39 in most
+// runs and 3, 6, 12, 15, 21, 23, 41 or 60 in some, and on 15 to 37 of a very
+// poor case's. Which seeds varies from run to run: the dialer that dials
+// first may split its tls hello at random points (net_resilient.go), so the
+// segments a seed's dial sends, and the losses they draw, differ.
+var cellularRefusedSeeds = func() []uint64 {
+	seeds := []uint64{}
+	for seed := uint64(1); seed <= 64; seed += 1 {
+		seeds = append(seeds, seed)
+	}
+	return seeds
+}()
+
 // The platform's admission limit refuses every h1 upgrade from the device's
 // carrier NAT address for its window's first 10 s, with 429, with a
 // Retry-After and without, while udp passes. A 429 is the platform's answer,
@@ -692,17 +890,23 @@ func TestCellularH1DialMakesOneAttemptAndAtMostASpare(t *testing.T) {
 // with Retry-After marked h1 failed, and one without was raced round after
 // round, a stall to the carriers: on poor LTE QUIC connected beside the
 // refused h1 on every seed, 2 to 3 s in, against the same address's limits,
-// and the transport never read refused. Now no refusal marks h1 failed. On
-// poor LTE, whose dials do not stall, the h3 front accepts no connection, the
-// transport reads refused within the window, and h1 connects once the window
-// and its wait end. On the very poor link a dial that stalls may still start
-// the carriers, as it would unrefused, and QUIC may carry the transport.
+// and the transport never read refused. Now no refusal marks h1 failed, and
+// no refusal starts QUIC: within the window the device sends QUIC's first
+// datagram only once a dial stalled before its refusal came back, where the
+// carriers start beside it as they would unrefused, its tcp or its tls and
+// upgrade not done within their budgets (h1StallTime), at least 2 s each;
+// QUIC may then carry the transport. On poor LTE a dial stalls so when its
+// tls loses a segment twice, 1.5 s of retransmissions, and on the very poor
+// link more often (cellularRefusedSeeds). On a seed whose dials did not
+// stall, no QUIC datagram is sent within the window, the transport reads
+// refused while h1 waits out a refusal, and h1 connects once the window and
+// its wait end.
 func TestCellularRefusedH1DialStartsNoQuic(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	for _, budget := range cellularTransportConnectBudgets() {
-		stallFree := budget.profile.name == cellularPoorLte().name
 		for _, withoutRetryAfter := range []bool{false, true} {
-			for _, seed := range cellularSeeds {
+			stalledSeeds := []uint64{}
+			for _, seed := range cellularRefusedSeeds {
 				resetBackendDegraded()
 				synctest.Test(t, func(t *testing.T) {
 					ctx, cancel := context.WithCancel(context.Background())
@@ -715,11 +919,13 @@ func TestCellularRefusedH1DialStartsNoQuic(t *testing.T) {
 						front.refuseUntil(windowEnd)
 					}
 					transport := front.newTransport(ctx, TransportModeAuto)
+					progresses := cellularWatchH1Progress(ctx, transport.transport)
 					name := fmt.Sprintf("%s, seed %d, Retry-After %t", budget.profile.name, seed, !withoutRetryAfter)
 					refused := false
 					failed := false
+					pollStep := 100 * time.Millisecond
 					for time.Now().Before(windowEnd) {
-						transport.watch(100 * time.Millisecond)
+						transport.watch(pollStep)
 						refused = refused || transport.transport.State() == PlatformTransportStateRefused
 						progress, _ := transport.transport.h1Progress.Get()
 						failed = failed || progress.failed
@@ -727,23 +933,41 @@ func TestCellularRefusedH1DialStartsNoQuic(t *testing.T) {
 					if failed {
 						t.Errorf("%s: a refusal marked h1 failed", name)
 					}
-					if stallFree && !refused {
-						t.Errorf("%s: never read refused within the window", name)
+					h1Progresses := progresses()
+					stallTime := cellularH1StallBeforeRefusal(transport.transport, h1Progresses, front.refusalArrivals(), windowEnd)
+					stalled := !stallTime.IsZero()
+					// h1 waited out a refusal within the window for two polls
+					// of the state at least: the reconnect timer can leave a
+					// refusal's wait shorter than a poll, as after a slow dial
+					waited := slices.ContainsFunc(h1Progresses, func(progress cellularH1Progress) bool {
+						return !progress.progress.dialing && 2*pollStep <= earlierTime(progress.progress.dueTime, windowEnd).Sub(progress.time)
+					})
+					if stalled {
+						stalledSeeds = append(stalledSeeds, seed)
 					}
-					if count := front.h3Front.connCount(); stallFree && count != 0 {
-						t.Errorf("%s: QUIC connected %d times while the platform refused h1", name, count)
+					quicStartTime := front.quicStart()
+					switch {
+					case quicStartTime.IsZero() || !quicStartTime.Before(windowEnd):
+					case !stalled:
+						t.Errorf("%s: QUIC started at %s, with no h1 dial stalled before its refusal came back", name, quicStartTime.Sub(transport.startTime))
+					case quicStartTime.Before(stallTime):
+						t.Errorf("%s: QUIC started at %s, before h1's dial stalled at %s", name, quicStartTime.Sub(transport.startTime), stallTime.Sub(transport.startTime))
+					}
+					if !stalled && waited && !refused {
+						t.Errorf("%s: never read refused within the window, while h1 waited out a refusal", name)
 					}
 					// the window, then the refusal's wait, or the backoff of
 					// the refusals without one
 					bound := 40*time.Second + budget.limit
 					if connectedAt, ok := cellularFirstConnect(transport, bound); !ok {
 						t.Errorf("%s: not connected within %s after the window", name, bound)
-					} else if stallFree && connectedAt < 10*time.Second {
+					} else if !stalled && connectedAt < 10*time.Second {
 						t.Errorf("%s: connected at %s, within the window", name, connectedAt)
 					}
 					front.close(t, transport, cancel)
 				})
 			}
+			t.Logf("%s, Retry-After %t: h1's dial stalled before its refusal on seeds %v", budget.profile.name, !withoutRetryAfter, stalledSeeds)
 		}
 	}
 	resetBackendDegraded()
