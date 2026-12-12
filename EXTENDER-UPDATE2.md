@@ -237,13 +237,17 @@ quietly reclassify durable hosts as open to satisfy demand.
 >   published extender. Raise s as clients that ask for releases spread, and watch
 >   `release_empty` and `country_capacity` on the extenders dashboard.
 > - **Clients:** the sdk turns the gated preference on by default for the official
->   main space a build bundles. Until an app release with it reaches users, no
->   client asks for a release, so gated volunteers carry no client traffic. The
->   camouflage report stays on the space's own value, so the default adds no
->   report traffic.
-> - **Off:** `directory.release_disabled` in `extender.yml` turns both gated
->   routes off without a deploy of code; `volunteer_gated_share: 0` stops gating
->   new keys.
+>   main space a build bundles. The owner chose half gated now, so the share goes
+>   to 0.5 once the server change and the ledger patch are deployed. Until an app
+>   release with the default reaches users, no client asks for a release, so half
+>   of new extenders serve no one. The camouflage report stays on the space's own
+>   value, so the default adds no report traffic.
+> - **Only new identities on fresh addresses become gated.** Existing extenders
+>   keep their tier.
+> - **Rollback is the kill switch:** `directory.release_disabled` in `extender.yml`
+>   turns both gated routes off without a code deploy and keeps every gated record
+>   hidden. Never roll back by lowering the share. A share of 0 signs every gated
+>   volunteer open at its next activation, which publishes their addresses.
 
 ### 1.3 Refresh and blocked-state handling
 

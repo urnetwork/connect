@@ -4050,7 +4050,8 @@ the operator's fleet. The rule, in the server:
   `model/network_extender_volunteer_gated.go`). A key it already holds keeps its
   tier, so a published extender stays open however the share grows, and a gated
   one stays gated while the share selects it; a gated key the share no longer
-  selects is signed open at its next activation. A new key is gated only on an
+  selects is signed open at its next activation, which publishes it, so the
+  share is only ever raised and rollback is the kill switch. A new key is gated only on an
   address no open record listed (an address row of an open extender or a canary
   of any network, active or not; an IPv6 address by its /64), and only from a
   build that names its run (G3, connect a90821a0, 2026-11-02), since an older
@@ -4065,6 +4066,10 @@ the operator's fleet. The rule, in the server:
   code; the camouflage report sender stays on the space's own value.
 - The operator's kill switch for the release and the block report routes is
   `directory.release_disabled` (server `controller/extender_release_controller.go`).
+  It is the rollback. It keeps every gated record hidden, where a lower share
+  would publish them.
+- Until an app release with the sdk default reaches users, no client asks for a
+  release, so at a share of 0.5 half of new extenders serve no one.
 
 R2. Keyed partitions on the open channels (`net_extender_directory_partition.go`),
 in the shape of Psiphon's classic discovery. A channel pool of n records has
