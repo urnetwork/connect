@@ -4028,6 +4028,49 @@ networks, whose extenders are gated; every other activation is open. A gated
 activation inserts no publish row and `network_extender.directory_tier`
 holds the tier.
 
+The volunteer share (owner, 2026-12-12). Asked "why can't we use the existing
+pool of extenders and edges?", the owner set the goal of the gated tier: "to
+segment some of the extenders to slow release them, so not every extender
+would be released to the open extenders by default. Only a smaller portion
+would be open, and the rest gated." The owner chose "Half gated, then more":
+half of new volunteer activations, on fresh addresses never published, go
+gated now; the gated share is a config value, raised as updated apps spread;
+published addresses stay open; no operator fleet is needed. This revises the
+rule above that the gated tier is operator hosts and the open tier volunteers
+only: the gated tier now also holds volunteers, and the durable networks stay
+the operator's fleet. The rule, in the server:
+
+- The share is `directory.volunteer_gated_share` in `extender.yml`, from 0 to 1,
+  unset 0 (server `controller/extender_config.go`). A key's place in the share
+  is the first 53 bits of SHA-256 over a fixed domain and the key, a number in
+  [0, 1) that depends on the key alone; the share selects the keys below it. No
+  restart, deploy or root key rotation moves an extender, and a larger share
+  selects every key a smaller one does.
+- The store decides in the activation's transaction (server
+  `model/network_extender_volunteer_gated.go`). A key it already holds keeps its
+  tier, so a published extender stays open however the share grows, and a gated
+  one stays gated while the share selects it; a gated key the share no longer
+  selects is signed open at its next activation, which publishes it, so the
+  share is only ever raised and rollback is the kill switch. A new key is gated only on an
+  address no open record listed (an address row of an open extender or a canary
+  of any network, active or not; an IPv6 address by its /64), and only from a
+  build that names its run (G3, connect a90821a0, 2026-11-02), since an older
+  build would serve its own gated record in its feed sample. Two families of one
+  new key that decide apart conflict on the upsert at repeatable read, and the
+  retry keeps the tier the first stored.
+- A gated volunteer earns as an open one does: the pools' E5 marks the durable
+  networks, not the tier (server `model/extender_eligibility.go`).
+- Clients reach the gated tier through a release (R3). The sdk turns the gated
+  preference on by default for the official main space a build bundles (sdk
+  `extender_release_space.go`), so every app's next release asks with no app
+  code; the camouflage report sender stays on the space's own value.
+- The operator's kill switch for the release and the block report routes is
+  `directory.release_disabled` (server `controller/extender_release_controller.go`).
+  It is the rollback. It keeps every gated record hidden, where a lower share
+  would publish them.
+- Until an app release with the sdk default reaches users, no client asks for a
+  release, so at a share of 0.5 half of new extenders serve no one.
+
 R2. Keyed partitions on the open channels (`net_extender_directory_partition.go`),
 in the shape of Psiphon's classic discovery. A channel pool of n records has
 `ExtenderPartitionCount(n)` partitions: the power of two at or above
