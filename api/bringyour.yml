@@ -933,6 +933,12 @@ paths:
       description: |
         Send verification code to email or phone number.
 
+        Asked for again for the same address while its code is live, with an
+        hour or more of its four hours left and of the same kind
+        (`use_numeric`), the server sends that code again rather than a new
+        one, so the code in every message works. A code sent again counts
+        against the address's code budgets like a new one.
+
         With `result_errors` set, a code that was not sent is reported in the
         result `error` (`verify_send_failed`, or `verify_rate_limited` with
         `retry_after_seconds`). Without it, a rate limit is a 429 and a failed
@@ -996,6 +1002,13 @@ paths:
       summary: Auth Password Reset
       description: |
         Send password reset code to email or phone number.
+
+        Asked for again for the same address while its reset code is live,
+        with an hour or more of its four hours left, the server sends that
+        code again rather than a new one, so the code in every message works.
+        A request for another address of the account gets a new code, which
+        ends the first. A code sent again counts against the address's code
+        budgets like a new one.
 
         With `result_errors` set, a reset code that was not sent is reported
         in the result `error` (`verify_send_failed`, or `verify_rate_limited`
@@ -7399,6 +7412,11 @@ paths:
 
         Its answer, a code and its secret, is kept 5 minutes for an
         idempotency key.
+
+        Budgeted per caller network address (60 per 10 minutes) and across
+        all callers (6000 a minute) -> 429 with Retry-After. A refused
+        request stores no code, and its answer is not kept for an idempotency
+        key, so a retry is decided again.
       operationId: deviceCreateAdoptCode
       security: []
       parameters:
@@ -7426,6 +7444,15 @@ paths:
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
           $ref: "#/components/responses/IdempotencyKeyReused"
+        "429":
+          description: |
+            Too many adopt codes from the caller's network address, or from
+            all callers. Plain text body. Read `Retry-After` for the wait.
+          headers:
+            Retry-After:
+              description: Seconds until a new adopt code can be requested.
+              schema:
+                type: integer
 
   /device/adopt-code/{code}/qr.png:
     get:
