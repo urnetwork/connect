@@ -3408,15 +3408,17 @@ paths:
         `config` are empty and `preshared_key` is absent. To download a
         config again, make a new one with `/network/proxy/wg-config`.
 
-        SOCKS and WireGuard are part of Pro. Each proxy's `pro_features` lists
-        the Pro-only features it holds credentials for (`socks_proxy` for a
-        SOCKS url, `wireguard_proxy` for a WireGuard config), and the list's
+        SOCKS, WireGuard and OpenVPN are part of Pro. Each proxy's
+        `pro_features` lists the Pro-only features it used in the last 14 days
+        (`socks_proxy` for a SOCKS sign-in, `wireguard_proxy` for a WireGuard
+        handshake, `openvpn_proxy` for an OpenVPN connection), and the list's
         `plan` says whether the network holds Pro now, read live, and whether
         the platform enforces the Pro-only features. While
         `plan.pro_features_enforced` is false every plan uses them. Once it is
-        true, a network without Pro is issued neither, and its proxies' SOCKS
-        sign-ins are refused and their WireGuard peers dropped; HTTP and HTTPS
-        keep working.
+        true, a network without Pro is issued none of them, and its proxies'
+        SOCKS sign-ins are refused, their WireGuard peers dropped and their
+        OpenVPN connections refused at the next handshake; HTTP and HTTPS keep
+        working.
       operationId: networkProxies
       security:
         - BearerAuth: []
@@ -3735,6 +3737,114 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyReused"
         "503":
           $ref: "#/components/responses/IdempotencyUnavailable"
+
+  /network/proxy/openvpn-profile:
+    post:
+      tags: [Network]
+      summary: Make a proxy a new OpenVPN profile
+      description: |
+        UR Pro. Makes a hosted proxy a new OpenVPN profile: a new key pair and
+        certificate and a new tls-crypt-v2 key, in a `.ovpn` file that stock
+        OpenVPN clients (OpenVPN Connect, `openvpn` 2.6 or later, routers)
+        import as it is. The answer is the only place the profile is shown:
+        we keep neither its private key nor its tls-crypt-v2 key, so save
+        `openvpn_profile.ovpn`. Any hosted proxy of the network without
+        WireGuard can get one, and a new profile is how a user switches
+        between UDP and TCP.
+
+        The profile used until now keeps working for 30 days, or until the
+        next new profile, whichever comes first. `revoke_previous` ends it at
+        once, for a lost device or a leaked file.
+
+        The server accepts exactly the profile's settings: TLS 1.3,
+        tls-crypt-v2, AES-256-GCM with keys from the TLS keying material
+        exporter, ECDSA P-256 certificates, no compression, and the key
+        exchange X25519MLKEM768 (hybrid post-quantum) first, or X25519 from
+        a client without it. The tunnel ends on URnetwork's
+        proxy host, which translates it into the network's own protocol, so
+        it has no sealed session.
+
+        A proxy gets at most one new profile a minute and 20 a day; over
+        that, the call answers 200 with `error.rate_limited`. Without Pro it
+        answers 200 with `error.upgrade_required`. When the proxy's host
+        cannot serve OpenVPN right now, it answers 200 with
+        `error.unavailable` and changes nothing. A `client_id` that is not a
+        hosted proxy of the network answers 200 with `error.message` "Not a
+        proxy of this network."; a WireGuard proxy, "This proxy has
+        WireGuard. A proxy carries WireGuard or OpenVPN, not both." The
+        response is `Cache-Control: no-store`.
+
+        A keyed request is recorded in the database, because running it again
+        could revoke the profile its first answer handed out
+        (`revoke_previous`): a repeat of the key gets that answer for 5
+        minutes, and while the record cannot be reached the request is
+        refused with 503 rather than run.
+      operationId: networkProxyOpenVpnProfile
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProxyOpenVpnProfileArgs"
+      responses:
+        "200":
+          description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyOpenVpnProfileResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
+
+  /network/proxy/openvpn-profile/revoke:
+    post:
+      tags: [Network]
+      summary: Revoke a proxy's OpenVPN profiles
+      description: |
+        Revokes one OpenVPN profile of a hosted proxy (`profile_id`), or
+        every one. A revoked profile stops at once: its new connections get
+        no answer, and a live tunnel on it is told so and closed within
+        seconds. The proxy itself keeps working for HTTP, HTTPS and SOCKS,
+        and can get a new profile with `/network/proxy/openvpn-profile`.
+        Revoking is idempotent and has no rate limit. A `client_id` that is
+        not a hosted proxy of the network answers 200 with `error.message`
+        "Not a proxy of this network."; a `profile_id` that names no live
+        profile of the proxy, "Not an OpenVPN profile of this proxy." The
+        response is `Cache-Control: no-store`.
+      operationId: networkProxyOpenVpnProfileRevoke
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProxyOpenVpnRevokeArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProxyOpenVpnRevokeResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
 
   /network/peers:
     get:
@@ -15942,6 +16052,166 @@ components:
           oneOf:
             - $ref: "#/components/schemas/WgConfig"
             - type: "null"
+        openvpn_profiles:
+          description: |
+            `/network/proxies` only: the proxy's live OpenVPN profiles, the
+            current one first, with their public fields. Absent for a proxy
+            without OpenVPN.
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenVpnProfile"
+
+    OpenVpnProfile:
+      type: object
+      required:
+        - profile_id
+        - server_name
+        - port
+        - transport
+        - create_time
+      properties:
+        profile_id:
+          description: |
+            udid. Also the client certificate's common name, and in the
+            file's first line.
+          type: string
+        server_name:
+          description: The proxy host's DNS name, the `remote` of the file.
+          type: string
+        port:
+          description: |
+            The proxy's OpenVPN port. The same number serves UDP and TCP.
+          type: integer
+        transport:
+          description: The one transport the file uses.
+          type: string
+          enum: [udp, tcp]
+        create_time:
+          description: datetime
+          type: string
+        expire_time:
+          description: |
+            datetime. Only on a replaced profile: when it stops working.
+          type: string
+        ovpn:
+          description: |
+            The whole `.ovpn` file. Only in the answer that makes the
+            profile; we keep neither its private key nor its tls-crypt-v2
+            key.
+          type: string
+        ca_cert:
+          description: PEM. Only in the answer that makes the profile.
+          type: string
+        client_cert:
+          description: PEM. Only in the answer that makes the profile.
+          type: string
+        client_key:
+          description: PEM, secret. Only in the answer that makes the profile.
+          type: string
+        tls_crypt_v2_key:
+          description: PEM, secret. Only in the answer that makes the profile.
+          type: string
+        verify_x509_name:
+          description: |
+            The server certificate's name, `urnetwork-openvpn`. Only in the
+            answer that makes the profile.
+          type: string
+        data_cipher:
+          description: |
+            `AES-256-GCM`, the only data cipher. Only in the answer that
+            makes the profile.
+          type: string
+        tls_version_min:
+          description: |
+            `1.3`, the only TLS version. Only in the answer that makes the
+            profile.
+          type: string
+
+    ProxyOpenVpnProfileArgs:
+      type: object
+      required:
+        - client_id
+      properties:
+        client_id:
+          description: udid. The proxy's client id.
+          type: string
+        transport:
+          description: |
+            Optional, `udp` or `tcp`. Absent keeps the transport of the
+            profile used until now, or `udp` when there is none.
+          type: string
+          enum: [udp, tcp]
+        revoke_previous:
+          description: |
+            Optional, default false. End the profile used until now at once,
+            instead of after 30 days.
+          type: boolean
+
+    ProxyOpenVpnProfileResult:
+      type: object
+      required: []
+      properties:
+        openvpn_profile:
+          description: The new profile, every field. It is not shown again.
+          $ref: "#/components/schemas/OpenVpnProfile"
+        previous_expire_time:
+          description: |
+            datetime. When the profile used until now stops working. Absent
+            when there was none, or it ended now.
+          type: string
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            rate_limited:
+              description: |
+                The proxy got a new profile in the last minute, or 20 today.
+              type: boolean
+            upgrade_required:
+              description: OpenVPN is not in the network's plan.
+              type: boolean
+            unavailable:
+              description: |
+                The proxy's host cannot serve OpenVPN right now. Nothing
+                changed; the profile in use keeps working.
+              type: boolean
+            message:
+              type: string
+
+    ProxyOpenVpnRevokeArgs:
+      type: object
+      required:
+        - client_id
+      properties:
+        client_id:
+          description: udid. The proxy's client id.
+          type: string
+        profile_id:
+          description: |
+            udid, optional. The one profile to revoke; without it every
+            profile of the proxy is revoked.
+          type: string
+
+    ProxyOpenVpnRevokeResult:
+      type: object
+      required:
+        - revoked_profile_ids
+      properties:
+        revoked_profile_ids:
+          description: |
+            The profiles revoked by this call; empty when there was nothing
+            left to revoke.
+          type: array
+          items:
+            type: string
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
 
     StatsResult:
       type: object
@@ -16765,6 +17035,25 @@ components:
                 create is refused with `wg_preshared_key_unavailable`; a
                 config is never made without the secret instead.
               type: boolean
+            enable_openvpn:
+              description: |
+                Optional, UR Pro. Creates the proxy with an OpenVPN profile,
+                shown only in this answer: see `openvpn_profile`. A proxy
+                carries WireGuard or OpenVPN, not both: with `enable_wg` the
+                create is refused. Without Pro the create is refused with
+                `upgrade_required`, and when no proxy host serves OpenVPN with
+                `openvpn_unavailable`; neither spends the proxy cap or the
+                create rate. The tunnel ends on URnetwork's proxy host, which
+                translates it into the network's own protocol, so it has no
+                sealed session.
+              type: boolean
+            openvpn_transport:
+              description: |
+                Optional, with `enable_openvpn`: `udp`, the default, or `tcp`.
+                The profile carries exactly this one. TCP is for networks
+                that block UDP.
+              type: string
+              enum: [udp, tcp]
             unique_exit:
               description: |
                 Optional, UR Pro. Pins the proxy to one provider whose exit IP
@@ -17119,6 +17408,11 @@ components:
                     Set for a unique-exit proxy (`proxy_config.unique_exit`):
                     the exit it was created on.
                   $ref: "#/components/schemas/ProxyExit"
+                openvpn_profile:
+                  description: |
+                    Set for a proxy created with `proxy_config.enable_openvpn`:
+                    its profile with every field, the only time it is shown.
+                  $ref: "#/components/schemas/OpenVpnProfile"
             - $ref: "#/components/schemas/ProxyClient"
 
         error:
@@ -17161,6 +17455,13 @@ components:
                 config always has a shared secret, found no proxy host that
                 can set one right now. Nothing was created, and neither the
                 proxy cap nor the create rate was spent: try again later.
+              type: boolean
+            openvpn_unavailable:
+              description: |
+                A create with OpenVPN (`proxy_config.enable_openvpn`) found no
+                proxy host serving OpenVPN right now. Nothing was created, and
+                neither the proxy cap nor the create rate was spent: try again
+                in a few minutes.
               type: boolean
             message:
               type: string
@@ -18650,12 +18951,12 @@ components:
               pro_features:
                 description: |
                   `/network/proxies` only: the Pro-only features the proxy
-                  holds credentials for, `socks_proxy` for a SOCKS url and
-                  `wireguard_proxy` for a WireGuard config. A network without
-                  Pro loses them at the proxy once
+                  used in the last 14 days, `socks_proxy` for a SOCKS
+                  sign-in, `wireguard_proxy` for a WireGuard handshake and
+                  `openvpn_proxy` for an OpenVPN connection. A network
+                  without Pro loses them at the proxy once
                   `plan.pro_features_enforced` is true. Absent for a proxy
-                  that holds neither. A client ignores a name it does not
-                  know.
+                  that used none. A client ignores a name it does not know.
                 type: array
                 items:
                   type: string
@@ -18703,10 +19004,10 @@ components:
               type: boolean
             pro_features_enforced:
               description: |
-                The platform refuses the Pro-only features (SOCKS and
-                WireGuard) to a network without Pro: none is issued, and
-                the credentials a proxy already holds stop working at the
-                proxy. While false, every plan uses them.
+                The platform refuses the Pro-only features (SOCKS,
+                WireGuard and OpenVPN) to a network without Pro: none is
+                issued, and the credentials a proxy already holds stop
+                working at the proxy. While false, every plan uses them.
               type: boolean
 
     NetworkPeer:
