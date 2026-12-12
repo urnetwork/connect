@@ -11008,7 +11008,12 @@ sendSequenceLoop:
 							self.sendContractAcked &&
 							0 < len(self.sendItems) &&
 							self.sendContractCanUpdate(nextMessageByteCount))
-					compatible := sendPack.DeliverImmediately == nextSendPack.DeliverImmediately &&
+					// A logical group serializes only through processLogicalGroupChunk,
+					// which reports its range disposition before the write and checks
+					// that the group is still current. Coalesced here, it would reach
+					// the wire with neither.
+					compatible := !nextSendPack.logicalGroup &&
+						sendPack.DeliverImmediately == nextSendPack.DeliverImmediately &&
 						sendPack.NoBudget == nextSendPack.NoBudget &&
 						sendPack.Ack == nextSendPack.Ack &&
 						sendPack.ForceUnwrapped == nextSendPack.ForceUnwrapped &&

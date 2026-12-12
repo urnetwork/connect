@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -1127,6 +1128,115 @@ func TestH1ReadyDrainCoalescesSixteenIndependentPacks(t *testing.T) {
 		t.Fatalf("H1 ready drain emitted %d extra wire Packs", len(route))
 	}
 	releaseTransferGroupTestWitnesses(t, frames, witnesses)
+}
+
+// A logical group queued behind an independent Pack reports its range as
+// materialized before its frames reach the wire, as it does at the head of the
+// queue. The ready drain used to coalesce such a group into the independent
+// Pack's write with no range disposition, so the group's owner never learned
+// that its frames had materialized: a multi client SYN retry queued behind a
+// fresh exit's ping reached the wire unowned.
+func TestLogicalGroupBehindAReadyPackReportsItsRangeBeforeItsWrite(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		destinationId := NewId()
+		startSequence := make(chan struct{})
+		target := &sendUnwindGroupTarget{}
+		// The dispositions the group's owner had heard at each wire write
+		// that carried the group's frame.
+		var stateLock sync.Mutex
+		groupWrites := [][]string{}
+
+		settings := DefaultClientSettings()
+		settings.Log = NewNoopLogger()
+		settings.EncryptionSettings.Mode = EncryptionModeOff
+		settings.SkipClientKeyPublication = true
+		settings.SendBufferSettings.beforeRunSendSequenceForTest = func(id sendSequenceId) {
+			if id.Destination != destinationId {
+				return
+			}
+			select {
+			case <-startSequence:
+			case <-ctx.Done():
+			}
+		}
+		settings.SendBufferSettings.TransferWireMessageObserver = func(event TransferWireMessageObservation) {
+			transferFrame := &protocol.TransferFrame{}
+			if err := ProtoUnmarshal(event.TransferFrameBytes, transferFrame); err != nil || transferFrame.Pack == nil {
+				return
+			}
+			for _, frame := range transferFrame.Pack.Frames {
+				// Frame i is filled with i+1; the group carries the second frame.
+				if 0 < len(frame.MessageBytes) && frame.MessageBytes[0] == 2 {
+					target.stateLock.Lock()
+					heard := slices.Clone(target.dispositions)
+					target.stateLock.Unlock()
+					stateLock.Lock()
+					groupWrites = append(groupWrites, heard)
+					stateLock.Unlock()
+				}
+			}
+		}
+		client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+		route := make(chan []byte, 8)
+		defer func() {
+			cancel()
+			client.CloseAndWait(context.Background())
+			for 0 < len(route) {
+				MessagePoolReturn(<-route)
+			}
+		}()
+		client.ContractManager().AddNoContractPeer(destinationId)
+		client.RouteManager().UpdateTransport(NewSendClientTransport(DestinationId(destinationId)), []Route{route})
+
+		frames, witnesses := transferGroupTestFrames(t, 2, 64)
+		independentResults := make(chan error, 1)
+		if !client.SendWithTimeout(frames[0], destinationId, func(err error) { independentResults <- err }, time.Second) {
+			MessagePoolReturn(frames[0].MessageBytes)
+			MessagePoolReturn(frames[1].MessageBytes)
+			releaseTransferGroupTestWitnesses(t, frames, witnesses)
+			t.Fatal("the independent Pack was not admitted")
+		}
+		if ok, err := client.sendGroupToTargetWithTimeoutDetailed(frames[1:], destinationId, MultiHopId{}, nil, target, time.Second); !ok || err != nil {
+			MessagePoolReturn(frames[1].MessageBytes)
+			t.Errorf("the logical group was not admitted: %t %v", ok, err)
+		}
+		// Both Packs are queued before the sequence's first pass.
+		close(startSequence)
+		synctest.Wait()
+
+		stateLock.Lock()
+		writes := slices.Clone(groupWrites)
+		stateLock.Unlock()
+		want := []string{"0-1 materialized=true"}
+		if len(writes) != 1 || !slices.Equal(writes[0], want) {
+			t.Errorf("the group's wire writes heard dispositions %v, want one write after %v", writes, want)
+		}
+
+		// Acknowledge every wire Pack, so each original reaches its terminal owner.
+		for 0 < len(route) {
+			transferFrameBytes := <-route
+			acknowledgeSendPackLifecycleWirePack(t, client, destinationId, decodeSendPackLifecycleWirePack(t, transferFrameBytes))
+			MessagePoolReturn(transferFrameBytes)
+		}
+		synctest.Wait()
+		select {
+		case err := <-independentResults:
+			if err != nil {
+				t.Errorf("the independent Pack completed with %v", err)
+			}
+		default:
+			t.Error("the independent Pack never completed")
+		}
+		target.stateLock.Lock()
+		dispositions, results := slices.Clone(target.dispositions), slices.Clone(target.results)
+		target.stateLock.Unlock()
+		if !slices.Equal(dispositions, want) || len(results) != 1 || results[0] != nil {
+			t.Errorf("the group's dispositions=%v results=%v, want %v and one nil result", dispositions, results, want)
+		}
+		releaseTransferGroupTestWitnesses(t, frames, witnesses)
+	})
 }
 
 // A cumulative Ack that arrives after the sender's snapshot but before an
