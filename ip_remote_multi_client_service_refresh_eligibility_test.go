@@ -312,7 +312,15 @@ func testServiceRefreshSourceEligibility(t *testing.T, refused, cancelAtIndex, c
 		if before.owner != owner || after != before || !sameReferences || budget.UsedByteCount() != paidBytes || reads != afterReads || mints != afterMints {
 			t.Fatal("repeated eligibility reassertion duplicated or renewed the paid reservation")
 		}
+		// The pass that publishes the provider can hold the flow lock when the
+		// paid SYN's publication visit arrives; hold the visit until it settles.
+		visit, releaseVisit := f.holdPublicationVisit(t)
 		close(f.generator.availableRelease)
+		if !discoveryDemandTestAwaitPublication(t, visit, f.started.Add(2500*time.Millisecond)) {
+			t.Fatal("published provider never reached the paid source's publication visit")
+		}
+		f.h.settle()
+		releaseVisit()
 		f.requireLate(t, publication, f.started.Add(2500*time.Millisecond), "SERVICE_REFRESH_ELIGIBILITY_REPLAY_STALLED")
 		if !credit.released.Load() {
 			t.Fatal("actual answer retained source permission")

@@ -150,7 +150,15 @@ func TestServiceRefreshPrunePreservesActualListingAdmissionAndReplay(t *testing.
 		if !paid || f.window.serviceRefreshSnapshot().owner != f.owner || f.victim.serviceRefreshReservation.Load() != f.owner {
 			t.Fatal("stale empty observation cleared actual paid provider acquisition")
 		}
+		// The pass that publishes the provider can hold the flow lock when the
+		// paid SYN's publication visit arrives; hold the visit until it settles.
+		visit, releaseVisit := f.holdPublicationVisit(t)
 		close(f.generator.availableRelease)
+		if !discoveryDemandTestAwaitPublication(t, visit, f.started.Add(2500*time.Millisecond)) {
+			t.Fatal("published provider never reached the paid source's publication visit")
+		}
+		f.h.settle()
+		releaseVisit()
 		f.requireLate(t, publication, f.started.Add(2500*time.Millisecond), "SERVICE_REFRESH_PRUNED_ACTUAL_REPLAY")
 		if len(late.syns(f.path)) != 1 || !credit.released.Load() {
 			t.Fatal("preserved listing failed exact retained replay and final credit return")

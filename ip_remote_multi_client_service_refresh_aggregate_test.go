@@ -330,7 +330,15 @@ func TestAggregateRetiredVictimLateTargetAnswerClearsOwnBackoff(t *testing.T) {
 			f.update.stateLock.Unlock()
 			t.Fatalf("delayed target acquisition never reached held listing: reads=%d empty=%d mints=%d window_owner=%t attempted=%t deferred=%s requested=%t lineage=%d stamp=%d bound=%t", reads-f.reads, empty-f.empty, mints-f.mints, windowOwner, attempted, deferred, requested, lineage, stamp, bound)
 		}
+		// The pass that publishes the provider can hold the flow lock when the
+		// paid SYN's publication visit arrives; hold the visit until it settles.
+		visit, releaseVisit := f.holdPublicationVisit(t)
 		close(f.generator.availableRelease)
+		if !discoveryDemandTestAwaitPublication(t, visit, f.started.Add(2*time.Second)) {
+			t.Fatal("published provider never reached the paid source's publication visit")
+		}
+		f.h.settle()
+		releaseVisit()
 		if !discoveryDemandTestAwaitPublication(t, publication, f.started.Add(2*time.Second)) {
 			t.Fatal("delayed answer control never published its actual replacement")
 		}
@@ -476,7 +484,15 @@ func TestAggregateEmptyListingMetadataRetirementLateAnswer(t *testing.T) {
 		if !discoveryDemandTestAwaitPublication(t, f.generator.availableEntered, f.started.Add(2*time.Second)) {
 			t.Fatal("metadata-native reassertion did not relist inside the same bounded acquisition")
 		}
+		// The pass that publishes the provider can hold the flow lock when the
+		// paid SYN's publication visit arrives; hold the visit until it settles.
+		visit, releaseVisit := f.holdPublicationVisit(t)
 		close(f.generator.availableRelease)
+		if !discoveryDemandTestAwaitPublication(t, visit, f.started.Add(2500*time.Millisecond)) {
+			t.Fatal("published provider never reached the paid source's publication visit")
+		}
+		f.h.settle()
+		releaseVisit()
 		if !discoveryDemandTestAwaitPublication(t, publication, f.started.Add(2500*time.Millisecond)) {
 			t.Fatal("combined control did not publish its actual replacement")
 		}
