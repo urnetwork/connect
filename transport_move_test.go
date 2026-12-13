@@ -309,6 +309,80 @@ func TestPlatformTransportH1MoveDialKeepsTheHostname(t *testing.T) {
 	}
 }
 
+// Holds the first record `tracker` makes -- a move's preference or a failed
+// target -- on the recording goroutine until the returned release, which the
+// test's cleanup also calls. The returned channel closes once the record is
+// reached.
+func holdTestMoveRecord(t *testing.T, tracker *ResidentMoveTracker) (<-chan struct{}, func()) {
+	t.Helper()
+	recording := make(chan struct{})
+	release := make(chan struct{})
+	var holdOnce sync.Once
+	tracker.recordTargetsForTest = func() {
+		holdOnce.Do(func() {
+			close(recording)
+			<-release
+		})
+	}
+	releaseRecord := sync.OnceFunc(func() {
+		close(release)
+	})
+	t.Cleanup(releaseRecord)
+	return recording, releaseRecord
+}
+
+// An H1 replacement notes its arrival at the move's target before it publishes
+// its connection, so a reader that sees the connection sees the arrival and
+// its preference: a compulsory move, which resolves on the connection, counts
+// the arrival. The tracker holds the replacement at its arrival's record, and
+// the test looks at the transport there.
+func TestPlatformTransportH1ArrivalIsNotedBeforeTheConnectionIsPublished(t *testing.T) {
+	server := newTestMoveH1Server(t, testMoveHost)
+	seam := newTestMoveDialSeam(server.address, testMoveTargetAddress(testMoveTargetIpv4))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	strategy := newTestMoveStrategy(t, ctx, server.roots, seam.dial)
+
+	settings := testingPlatformTransportSettings()
+	tracker := NewResidentMoveTracker()
+	plan := PlanResidentMove(
+		testCompulsoryMove(testMoveTargetIpv4),
+		[]ResidentMoveTransport{testDirectMoveTransport(0)},
+		settings,
+		tracker,
+		time.Now(),
+	)
+	recording, releaseRecord := holdTestMoveRecord(t, tracker)
+	settings.ResidentMoveTracker = tracker
+	settings.ResidentMoveDial = plan.Dial
+	transport := NewPlatformTransportWithTargetMode(
+		ctx,
+		strategy,
+		NewRouteManager(ctx, "move-h1-arrival"),
+		"wss://"+testMoveHost,
+		testingFamilyAuth(),
+		TransportModeH1,
+		settings,
+	)
+	defer transport.Close()
+
+	receiveTestMoveValue(t, recording, "the H1 replacement noted no arrival")
+	connected := transport.IsConnected()
+	releaseRecord()
+	if connected {
+		t.Fatal("the H1 replacement published its connection before it noted its arrival")
+	}
+	if resolution := plan.Dial.Wait(ctx, transport, 10*time.Second); resolution != ResidentMoveResolutionConnected {
+		t.Fatalf("resolution = %d, want connected", resolution)
+	}
+	if !plan.Dial.Arrived() {
+		t.Fatal("the compulsory move resolved on a connection whose arrival was not noted")
+	}
+	if got := tracker.preferredTargetIps(testMoveHost, 0, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
+		t.Fatalf("preference at the connection = %v", got)
+	}
+}
+
 // A target whose certificate is not the platform hostname's fails the TLS
 // check: the move fails with a TLS reason and the replacement never connects.
 func TestPlatformTransportH1MoveDialVerifiesTheHostnameCertificate(t *testing.T) {
@@ -833,6 +907,57 @@ func TestPlatformTransportH3MoveDialKeepsTheServerName(t *testing.T) {
 	}
 	if got := tracker.preferredTargetIps(testMoveHost, 4, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
 		t.Fatalf("preference after the H3 arrival = %v", got)
+	}
+}
+
+// An H3 replacement notes its arrival at the move's target before it publishes
+// its connection, as an H1 one does
+// (TestPlatformTransportH1ArrivalIsNotedBeforeTheConnectionIsPublished). The
+// tracker holds the replacement at its arrival's record, and the test looks at
+// the transport there.
+func TestPlatformTransportH3ArrivalIsNotedBeforeTheConnectionIsPublished(t *testing.T) {
+	server := newTestMoveH3Server(t, testMoveHost)
+	settings, _ := testMoveH3Settings(t, server, testMoveTargetIpv4)
+	tracker := NewResidentMoveTracker()
+	h3Transport := testDirectMoveTransport(0)
+	h3Transport.activeMode = TransportModeH3
+	plan := PlanResidentMove(
+		testCompulsoryMove(testMoveTargetIpv4),
+		[]ResidentMoveTransport{h3Transport},
+		settings,
+		tracker,
+		time.Now(),
+	)
+	recording, releaseRecord := holdTestMoveRecord(t, tracker)
+	settings.ResidentMoveTracker = tracker
+	settings.ResidentMoveDial = plan.Dial
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	transport := NewPlatformTransportWithTargetMode(
+		ctx,
+		NewClientStrategyWithDefaults(ctx),
+		NewRouteManager(ctx, "move-h3-arrival"),
+		"https://"+testMoveHost,
+		testingFamilyAuth(),
+		TransportModeH3,
+		settings,
+	)
+	defer transport.Close()
+
+	receiveTestMoveValue(t, recording, "the H3 replacement noted no arrival")
+	connected := transport.IsConnected()
+	releaseRecord()
+	if connected {
+		t.Fatal("the H3 replacement published its connection before it noted its arrival")
+	}
+	if resolution := plan.Dial.Wait(ctx, transport, 10*time.Second); resolution != ResidentMoveResolutionConnected {
+		t.Fatalf("resolution = %d, want connected", resolution)
+	}
+	if !plan.Dial.Arrived() {
+		t.Fatal("the compulsory move resolved on a connection whose arrival was not noted")
+	}
+	if got := tracker.preferredTargetIps(testMoveHost, 4, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
+		t.Fatalf("preference at the H3 connection = %v", got)
 	}
 }
 

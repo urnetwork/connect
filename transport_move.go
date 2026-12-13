@@ -26,10 +26,11 @@ package connect
 // space with no alt url, can use a target.
 //
 // The outcome of a dial that used targets is reported back: an arrival (the
-// connection registered and no relay carried it) to the move's dial, which also
-// records the preference; a failure, with its typed reason and how long the
-// dial took, to the move's dial, or for a preference, by dropping the
-// preference so the next attempt resolves the name.
+// connection is ready and no relay carried it) to the move's dial, which
+// records it and the preference before the connection is published and
+// publishes it after; a failure, with its typed reason and how long the dial
+// took, to the move's dial, or for a preference, by dropping the preference so
+// the next attempt resolves the name.
 //
 // Concurrency: the attempt is owned by one mode runner iteration; its typed
 // error collector is safe for the strategy's racing dialers.
@@ -262,22 +263,32 @@ func (self *PlatformTransport) noteMoveDialFailed(
 	)
 }
 
-// Reports a registered connection whose attempt dialed its targets. A
+// Reports a ready connection whose attempt dialed a move's targets, before the
+// connection is published: the move records the arrival and its preference, so
+// a reader that sees the connection sees the arrival (resident_move.go). A
 // connection a relay carried did not reach the target and is no arrival.
+// Returns the arrival's publication, which resolves a strict move, to call once
+// the connection is published; it does nothing when nothing arrived.
+func (self *PlatformTransport) noteMoveDialArrived(attempt *platformMoveDialAttempt, relayed bool) func() {
+	if !attempt.dialedTargets() || attempt.dial == nil || relayed {
+		return func() {}
+	}
+	if !attempt.dial.noteArrived(attempt.override.host, attempt.override.targetIps, time.Now()) {
+		return func() {}
+	}
+	return attempt.dial.publishArrival
+}
+
+// Reports a published connection whose attempt dialed a placement's or a
+// preference's targets, which may have fallen back (notePlacementFellBack).
 // `overrideIp` is the address the connection reached, when the carrier knows
-// it.
-func (self *PlatformTransport) noteMoveDialArrived(attempt *platformMoveDialAttempt, relayed bool, overrideIp netip.Addr) {
-	if !attempt.dialedTargets() {
+// it. A move's arrival is reported before the connection is published
+// (noteMoveDialArrived).
+func (self *PlatformTransport) notePlacementDialConnected(attempt *platformMoveDialAttempt, relayed bool, overrideIp netip.Addr) {
+	if !attempt.dialedTargets() || attempt.dial != nil {
 		return
 	}
-	if attempt.dial == nil {
-		self.notePlacementFellBack(attempt, relayed, overrideIp)
-		return
-	}
-	if relayed {
-		return
-	}
-	attempt.dial.noteArrived(attempt.override.host, attempt.override.targetIps, time.Now())
+	self.notePlacementFellBack(attempt, relayed, overrideIp)
 }
 
 // Reports a placed or preferred connection that did not reach its targets: the

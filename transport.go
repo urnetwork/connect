@@ -3459,13 +3459,18 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if framed, ok := unobservedH1MessageConn(ws).(*FramedMessageConn); ok {
 				framed.progress = h1Progress
 			}
-			self.setRegistered(true)
-			// a move's replacement arrived at its target once its connection
-			// is published (transport_move.go)
+			// a move's replacement arrives at its target with this connection
+			// (transport_move.go). The arrival is noted before the connection
+			// is published, so a reader that sees the connection sees the
+			// arrival, and is published after it, so a strict move resolves
+			// only on a published connection.
 			if moveAttempt.dialedTargets() {
 				moveTargetAttempted = moveTargetAttempted || moveAttempt.dial != nil
-				self.noteMoveDialArrived(moveAttempt, dialRelayed, dialOverrideIp)
 			}
+			publishMoveArrival := self.noteMoveDialArrived(moveAttempt, dialRelayed)
+			self.setRegistered(true)
+			publishMoveArrival()
+			self.notePlacementDialConnected(moveAttempt, dialRelayed, dialOverrideIp)
 
 			defer func() {
 				self.setRegistered(false)
@@ -4771,13 +4776,16 @@ func (self *PlatformTransport) runH3(
 			// lifetime, as the h1 loop does (transport_move.go)
 			relayed := connStream.attempt.relayed
 			releaseRelayedConnection := self.holdRelayedConnection(relayed)
-			self.setRegistered(true)
-			// a move's replacement arrived at its target once its connection
-			// is published (transport_move.go)
+			// a move's replacement arrives at its target with this connection,
+			// noted before the connection is published and published after
+			// it, as the h1 loop does (transport_move.go)
 			if moveAttempt.dialedTargets() {
 				moveTargetAttempted = moveTargetAttempted || moveAttempt.dial != nil
-				self.noteMoveDialArrived(moveAttempt, relayed, netip.Addr{})
 			}
+			publishMoveArrival := self.noteMoveDialArrived(moveAttempt, relayed)
+			self.setRegistered(true)
+			publishMoveArrival()
+			self.notePlacementDialConnected(moveAttempt, relayed, netip.Addr{})
 
 			defer func() {
 				platformOwner.retire()

@@ -522,11 +522,16 @@ type ResidentMoveDial struct {
 	// immutable after construction
 	families map[int]*residentMoveDialFamily
 
-	stateLock      sync.Mutex
-	concluded      bool
-	arrived        bool
-	failedFamilies map[int]bool
-	failure        *ResidentMoveFailure
+	stateLock sync.Mutex
+	concluded bool
+	// a replacement transport arriving through its targets recorded its
+	// arrival, before it publishes its connection (noteArrived)
+	arrived bool
+	// that transport then published its connection, and a strict move resolves
+	// (publishArrival)
+	arrivalPublished bool
+	failedFamilies   map[int]bool
+	failure          *ResidentMoveFailure
 	// notified in the locked scope of every change above
 	changeMonitor *Monitor
 }
@@ -573,29 +578,49 @@ func (self *ResidentMoveDial) holdsCarrier(ipFamily int) (bool, chan struct{}) {
 		self.changeMonitor.NotifyChannel()
 }
 
-// Records that a transport registered through its targets. The transport's
-// hostname prefers the targets for the move's prefer duration. The preference
-// is recorded before the arrival is published: the owner resolves the move on
-// the arrival, swaps the replacement in and concludes the move, and every dial
-// from then on reads the preference.
-func (self *ResidentMoveDial) noteArrived(host string, targetIps []netip.Addr, now time.Time) {
+// Records that a transport arrived through its targets, before the transport
+// publishes its connection: the transport's hostname prefers the targets for
+// the move's prefer duration, and then the move has arrived. A reader that sees
+// the connection therefore sees the arrival, and a reader that sees the
+// arrival sees the preference: an owner that resolves a move on the connection
+// counts the arrival, and every dial after the move reads the preference. The
+// transport publishes the arrival once its connection is published
+// (publishArrival). False once the move concluded.
+func (self *ResidentMoveDial) noteArrived(host string, targetIps []netip.Addr, now time.Time) bool {
 	concluded := func() bool {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		return self.concluded
 	}()
 	if concluded {
-		return
+		return false
 	}
 	if 0 < self.preferDuration && self.tracker != nil {
 		self.tracker.preferTargets(host, targetIps, now.Add(self.preferDuration))
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if self.concluded || self.arrived {
+	if self.concluded {
+		return false
+	}
+	if !self.arrived {
+		self.arrived = true
+		self.changeMonitor.NotifyAll()
+	}
+	return true
+}
+
+// Publishes an arrival once the arriving transport has published its
+// connection. A strict move resolves on it, so the replacement an owner swaps
+// in on an arrival is connected. Nothing without an arrival, or once the move
+// concluded.
+func (self *ResidentMoveDial) publishArrival() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.concluded || !self.arrived || self.arrivalPublished {
 		return
 	}
-	self.arrived = true
+	self.arrivalPublished = true
 	self.changeMonitor.NotifyAll()
 }
 
@@ -656,7 +681,8 @@ func (self *ResidentMoveDial) noteFailed(
 	self.changeMonitor.NotifyAll()
 }
 
-// Whether a replacement transport registered through a target.
+// Whether a replacement transport arrived through a target, from before it
+// published its connection.
 func (self *ResidentMoveDial) Arrived() bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -700,9 +726,10 @@ func (self *ResidentMoveDial) Conclude() {
 	self.changeMonitor.NotifyAll()
 }
 
-// Resolves the replacement: a strict move waits for an arrival at a target or
-// for every targeted family to fail, and a move that is not strict waits for
-// the replacement to connect. A non-positive timeout waits until `ctx` ends.
+// Resolves the replacement: a strict move waits for an arrival at a target,
+// published with its connection, or for every targeted family to fail, and a
+// move that is not strict waits for the replacement to connect. A non-positive
+// timeout waits until `ctx` ends.
 func (self *ResidentMoveDial) Wait(
 	ctx context.Context,
 	replacement ResidentMoveReplacement,
@@ -722,7 +749,7 @@ func (self *ResidentMoveDial) Wait(
 			defer self.stateLock.Unlock()
 			change := self.changeMonitor.NotifyChannel()
 			if self.strict {
-				if self.arrived {
+				if self.arrivalPublished {
 					return ResidentMoveResolutionConnected, true, change
 				}
 				if self.failedWithLock() {

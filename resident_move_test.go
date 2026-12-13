@@ -532,8 +532,9 @@ func TestResidentMoveDialCountsOnlyDecisiveFailures(t *testing.T) {
 	}
 }
 
-// An arrival resolves a strict move and records the preference for the
-// arriving hostname; once concluded, the dial ignores late outcomes.
+// An arrival, once published, resolves a strict move and records the
+// preference for the arriving hostname; once concluded, the dial ignores late
+// outcomes.
 func TestResidentMoveDialArrivalRecordsThePreference(t *testing.T) {
 	tracker := NewResidentMoveTracker()
 	plan := PlanResidentMove(
@@ -546,6 +547,7 @@ func TestResidentMoveDialArrivalRecordsThePreference(t *testing.T) {
 	dial := plan.Dial
 	now := time.Now()
 	dial.noteArrived(testMoveHost, []netip.Addr{testMoveTargetIpv4}, now)
+	dial.publishArrival()
 	if resolution := dial.Wait(context.Background(), newFakeWindowPlatformTransport(false), time.Second); resolution != ResidentMoveResolutionConnected {
 		t.Fatalf("resolution = %d, want connected", resolution)
 	}
@@ -582,7 +584,10 @@ func TestResidentMoveDialArrivalIsSeenOnlyWithItsPreference(t *testing.T) {
 		close(recording)
 		<-release
 	}
-	go dial.noteArrived(testMoveHost, []netip.Addr{testMoveTargetIpv4}, time.Now())
+	go func() {
+		dial.noteArrived(testMoveHost, []netip.Addr{testMoveTargetIpv4}, time.Now())
+		dial.publishArrival()
+	}()
 	receiveTestMoveValue(t, recording, "the arrival recorded no preference")
 	arrived := dial.Arrived()
 	close(release)
@@ -630,6 +635,35 @@ func TestResidentMoveDialFailureIsSeenOnlyWithItsHold(t *testing.T) {
 	}
 	if !tracker.TargetFailedWithin(testMoveTargetIpv4, time.Hour, now) {
 		t.Fatal("the failed target is not held")
+	}
+}
+
+// A noted arrival resolves a strict move only once it is published, which the
+// arriving transport does after it publishes its connection, so the
+// replacement an owner swaps in on an arrival is connected. A wait with its
+// context already ended reads the resolution as it stands.
+func TestResidentMoveDialResolvesAStrictMoveOnlyOnAPublishedArrival(t *testing.T) {
+	plan := PlanResidentMove(
+		testAdvisoryMove(testMoveTargetIpv4),
+		[]ResidentMoveTransport{testDirectMoveTransport(0)},
+		testingDefaultPlatformTransportSettings(),
+		NewResidentMoveTracker(),
+		time.Now(),
+	)
+	dial := plan.Dial
+	replacement := newFakeWindowPlatformTransport(false)
+	if !dial.noteArrived(testMoveHost, []netip.Addr{testMoveTargetIpv4}, time.Now()) || !dial.Arrived() {
+		t.Fatal("the arrival was not noted")
+	}
+	ended, end := context.WithCancel(context.Background())
+	end()
+	if resolution := dial.Wait(ended, replacement, 0); resolution != ResidentMoveResolutionCanceled {
+		t.Fatalf("resolution before the arrival was published = %d, want none", resolution)
+	}
+	replacement.connect()
+	dial.publishArrival()
+	if resolution := dial.Wait(context.Background(), replacement, 10*time.Second); resolution != ResidentMoveResolutionConnected {
+		t.Fatalf("resolution = %d, want connected", resolution)
 	}
 }
 
