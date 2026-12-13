@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"sync"
 	"time"
 )
@@ -134,14 +135,23 @@ const (
 // The outcome of a request whose transport returned err, as the server
 // records answers for a key: a status the server records is an answer, and
 // one it gives back for a retry is not final. An error without a status
-// carries no answer.
+// carries no answer. A malformed error, a nil pointer returned as an error
+// (alone, or as the status inside a wrapper), is evidence of nothing: it is
+// not final, so the caller gets that very error back, unretried, and the
+// operation keeps its key. Reading its status would dereference nil.
 func idempotencyOutcomeOf(err error) idempotencyOutcome {
 	if err == nil {
 		return idempotencyAnswered
 	}
+	if isNilPointerError(err) {
+		return idempotencyNotFinal
+	}
 	var statusError *HttpStatusError
 	if !errors.As(err, &statusError) {
 		return idempotencyUnknown
+	}
+	if statusError == nil {
+		return idempotencyNotFinal
 	}
 	switch status := statusError.StatusCode; {
 	case status == http.StatusConflict:
@@ -172,6 +182,18 @@ func idempotencyOutcomeOf(err error) idempotencyOutcome {
 		return idempotencyAnswered
 	default:
 		return idempotencyNotFinal
+	}
+}
+
+// Whether err is a nil pointer (or another nil reference) held in a non-nil
+// error interface.
+func isNilPointerError(err error) bool {
+	value := reflect.ValueOf(err)
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return value.IsNil()
+	default:
+		return false
 	}
 }
 

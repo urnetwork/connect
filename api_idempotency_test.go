@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"testing"
@@ -294,6 +295,40 @@ func TestIdempotentOperationEndsOnlyOnADefinitiveAnswer(t *testing.T) {
 			if !errors.Is(err, ErrIdempotentOperationFailed) || !errors.Is(againErr, ErrIdempotentOperationFailed) || len(sent) != 1 {
 				t.Errorf("%s: answered %v then %v, sent %q; want the operation failed", c.name, err, againErr, sent)
 			}
+		}
+	}
+}
+
+// A malformed error, a nil pointer returned as an error, alone or as the
+// status inside a wrapper, is evidence of nothing. The caller gets that very
+// error back, without a retry and without a panic (reading its status would
+// dereference nil), and the operation keeps its key for the caller's next
+// request. The sdk's request seams treat such an error the same way.
+func TestIdempotentOperationReturnsANilPointerErrorAsItIs(t *testing.T) {
+	for _, outcome := range []error{
+		(*HttpStatusError)(nil),
+		(*net.OpError)(nil),
+		fmt.Errorf("synthetic wrapper: %w", (*HttpStatusError)(nil)),
+	} {
+		ctx := context.Background()
+		clock := newIdempotencyTestClock()
+		transport := &idempotencyTestTransport{clock: clock, outcomes: []error{outcome}}
+		operation := newIdempotencyTestOperation(DefaultIdempotentOperationSettings(), clock)
+		post := operation.HttpPostRaw(transport.post)
+		var err error
+		returned := false
+		func() {
+			defer func() { _ = recover() }()
+			_, err = post(ctx, idempotencyTestUrl, []byte(`{}`), "")
+			returned = true
+		}()
+		if !returned || err != outcome || len(transport.sent()) != 1 {
+			t.Errorf("%T: returned=%t, answered %v after %d requests; want that very error after one request", outcome, returned, err, len(transport.sent()))
+			continue
+		}
+		_, againErr := post(ctx, idempotencyTestUrl, []byte(`{}`), "")
+		if sent := transport.sent(); againErr != nil || len(sent) != 2 || sent[1] != operation.Key() {
+			t.Errorf("%T: then answered %v, sent %q; want the key kept for the next request", outcome, againErr, sent)
 		}
 	}
 }
