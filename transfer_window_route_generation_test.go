@@ -47,7 +47,11 @@ func runWindowRouteGenerationFixture(t *testing.T, configure func(*testing.T, *w
 		settings := DefaultClientSettings()
 		settings.Log = NewNoopLogger()
 		settings.EncryptionSettings.Mode = EncryptionModeOff
-		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
+		// Nothing reads this client's key. A publication parked until ctx is
+		// canceled can run before that cancel reaches the client, and its
+		// control sequence would reach the wire observer and write-deadline
+		// hooks the tests share with the destination's sequence.
+		settings.SkipClientKeyPublication = true
 		settings.SendBufferSettings.WindowSizing = WindowSizingFromDelivery
 		settings.SendBufferSettings.ApplicationPacing = true
 		settings.SendBufferSettings.ApplyWindowSizing()

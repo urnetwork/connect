@@ -186,8 +186,11 @@ func newLaneRecoveryLink(
 		// unacknowledged for the whole run and be rewritten on the cold
 		// cadence, one write at 2, 6, 14 and 22 s on either arm. That is the
 		// control sequence's, not the transfer's, and it would count in
-		// every row; park the publication until the link closes.
-		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
+		// every row. Nothing here reads the key, so it is never published:
+		// a publication parked until ctx is canceled can run before that
+		// cancel reaches the client, and write its ClientKey Pack into the
+		// link as it closes.
+		settings.SkipClientKeyPublication = true
 		if configure != nil {
 			configure(settings.SendBufferSettings)
 		}
