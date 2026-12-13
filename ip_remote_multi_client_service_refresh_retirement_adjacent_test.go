@@ -35,17 +35,29 @@ func testServiceRefreshRetirementInvalidation(t *testing.T, change string) {
 		// No late provider exists during this virtual-time advance, so the
 		// retirement callback cannot already hold the expansion mutex.
 		f.h.sleep(f.started.Add(1109 * time.Millisecond).Sub(time.Now()))
-		f.h.concurrent = true
+		// The native offer wakes the late provider's listing. Hold the listing
+		// while the offer's race copies and their refusals settle: a copy still
+		// pending at the hook fences the paid refusal, and a new SYN sent before
+		// the refusals land joins that open race instead of starting its own.
+		f.generator.mutex.Lock()
+		f.generator.holdNextAvailable = true
+		f.generator.mutex.Unlock()
 		f.h.addExit(reraceExitSpec{name: "retirement-late", answer: func(path *IpPath) reraceAnswer {
 			if reraceSameFlow(path, f.path) {
 				return reraceSilent
 			}
 			return reraceAccept
 		}})
-		// The existing public producer is synchronous; concurrent mode only
-		// suppresses its helper's quiescence wait while the real hook is held.
 		accepted := privateCrossWindowNativeSyn(f.h, f.path)
 		t.Logf("held-retirement actual native offer: accepted=%t age=%s", accepted, time.Since(f.started))
+		if !discoveryDemandTestAwaitPublication(t, f.generator.availableEntered, f.started.Add(2500*time.Millisecond)) {
+			t.Fatal("held-retirement native offer never reached its held available listing")
+		}
+		// The existing public producer is synchronous; concurrent mode only
+		// suppresses its helper's quiescence wait while the real hook holds the
+		// expansion mutex.
+		f.h.concurrent = true
+		close(f.generator.availableRelease)
 		if !discoveryDemandTestAwaitPublication(t, entered, f.started.Add(2500*time.Millisecond)) {
 			t.Fatal("retirement invalidation did not reach the actual completed-swap removal boundary")
 		}
