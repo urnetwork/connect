@@ -428,6 +428,18 @@ type lagTestSession struct {
 // leaves it open.
 func (self *lagApiFixture) openSession(ticketText string, origin string) *lagTestSession {
 	self.t.Helper()
+	return self.openSessionWithSetup(ticketText, origin, nil)
+}
+
+// Opens a control session, configured before its reader takes the first
+// frame. The extender pings as soon as its hello is out, so a pong behavior
+// set once the session is open can miss that ping.
+func (self *lagApiFixture) openSessionWithSetup(
+	ticketText string,
+	origin string,
+	configure func(session *lagTestSession),
+) *lagTestSession {
+	self.t.Helper()
 	conn, _, err := self.dialWebSocket("/lag/v1/session?ticket="+url.QueryEscape(ticketText), origin)
 	if err != nil {
 		self.t.Fatal(err)
@@ -439,6 +451,9 @@ func (self *lagApiFixture) openSession(ticketText string, origin string) *lagTes
 		rtts:     make(chan testLagMessage, 1024),
 		messages: make(chan testLagMessage, 1024),
 		done:     make(chan struct{}),
+	}
+	if configure != nil {
+		configure(session)
 	}
 	conn.SetPingHandler(func(appData string) error {
 		if session.dropPongs.Load() {
@@ -1541,8 +1556,10 @@ func TestLagApiPingLossAndTimeout(t *testing.T) {
 		timings.pingLost = 300 * time.Millisecond
 		timings.pongTimeout = 1200 * time.Millisecond
 	})
-	session := fixture.openSession(fixture.ticket(nil), testLagOrigin)
-	session.dropPongs.Store(true)
+	// no ping is ever answered, the first included
+	session := fixture.openSessionWithSetup(fixture.ticket(nil), testLagOrigin, func(session *lagTestSession) {
+		session.dropPongs.Store(true)
+	})
 	session.hello = session.next("hello", 5*time.Second)
 
 	code, text := session.waitClosed(5 * time.Second)
