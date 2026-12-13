@@ -562,6 +562,77 @@ func TestResidentMoveDialArrivalRecordsThePreference(t *testing.T) {
 	}
 }
 
+// An arrival is seen only once its preference is recorded. The owner resolves
+// the move on the arrival, swaps the replacement in and concludes the move,
+// and every dial from then on reads the preference. The tracker holds the
+// arriving transport at its record, and the test looks at the dial there.
+func TestResidentMoveDialArrivalIsSeenOnlyWithItsPreference(t *testing.T) {
+	tracker := NewResidentMoveTracker()
+	plan := PlanResidentMove(
+		testAdvisoryMove(testMoveTargetIpv4),
+		[]ResidentMoveTransport{testDirectMoveTransport(0)},
+		testingDefaultPlatformTransportSettings(),
+		tracker,
+		time.Now(),
+	)
+	dial := plan.Dial
+	recording := make(chan struct{})
+	release := make(chan struct{})
+	tracker.recordTargetsForTest = func() {
+		close(recording)
+		<-release
+	}
+	go dial.noteArrived(testMoveHost, []netip.Addr{testMoveTargetIpv4}, time.Now())
+	receiveTestMoveValue(t, recording, "the arrival recorded no preference")
+	arrived := dial.Arrived()
+	close(release)
+	if arrived {
+		t.Fatal("the arrival was seen before its preference was recorded")
+	}
+	if resolution := dial.Wait(context.Background(), newFakeWindowPlatformTransport(false), 10*time.Second); resolution != ResidentMoveResolutionConnected {
+		t.Fatalf("resolution = %d, want connected", resolution)
+	}
+	if got := tracker.preferredTargetIps(testMoveHost, 0, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
+		t.Fatalf("preference at the arrival = %v", got)
+	}
+}
+
+// A failure that counts is seen only once its target is held. The owner
+// resolves a strict move on it and ends the move, and a move planned from then
+// on reads the hold. The tracker holds the failing transport at its record, and
+// the test looks at the dial there.
+func TestResidentMoveDialFailureIsSeenOnlyWithItsHold(t *testing.T) {
+	tracker := NewResidentMoveTracker()
+	plan := PlanResidentMove(
+		testAdvisoryMove(testMoveTargetIpv4),
+		[]ResidentMoveTransport{testDirectMoveTransport(0)},
+		testingDefaultPlatformTransportSettings(),
+		tracker,
+		time.Now(),
+	)
+	dial := plan.Dial
+	recording := make(chan struct{})
+	release := make(chan struct{})
+	tracker.recordTargetsForTest = func() {
+		close(recording)
+		<-release
+	}
+	now := time.Now()
+	go dial.noteFailed(0, TransportModeH1, []netip.Addr{testMoveTargetIpv4}, protocol.ResidentMoveReason_ResidentMoveReasonTlsError, 120*time.Millisecond, now)
+	receiveTestMoveValue(t, recording, "the failure held no target")
+	_, failed := dial.Failure()
+	close(release)
+	if failed {
+		t.Fatal("the failure was seen before its target was held")
+	}
+	if resolution := dial.Wait(context.Background(), newFakeWindowPlatformTransport(false), 10*time.Second); resolution != ResidentMoveResolutionFailed {
+		t.Fatalf("resolution = %d, want failed", resolution)
+	}
+	if !tracker.TargetFailedWithin(testMoveTargetIpv4, time.Hour, now) {
+		t.Fatal("the failed target is not held")
+	}
+}
+
 // A move that is not strict resolves on any connection of the replacement;
 // a strict one waits for its arrival, else its timeout.
 func TestResidentMoveDialWaitFollowsStrictness(t *testing.T) {

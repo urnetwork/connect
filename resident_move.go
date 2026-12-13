@@ -242,6 +242,11 @@ type ResidentMoveTracker struct {
 	targetFailHold    time.Duration
 	targetPreferences map[residentMoveTargetKey]residentMoveTargetPreference
 	targetPlacements  map[residentMoveTargetKey]residentMoveTargetPreference
+
+	// Nil outside package tests. Called on the recording goroutine as a
+	// preference or a failed target is about to be recorded, before the
+	// tracker locks. A barrier here holds a move dial at its record.
+	recordTargetsForTest func()
 }
 
 func NewResidentMoveTracker() *ResidentMoveTracker {
@@ -291,6 +296,9 @@ func (self *ResidentMoveTracker) MovedWithin(interval time.Duration, now time.Ti
 
 // Records that a dial to `targetIp` failed.
 func (self *ResidentMoveTracker) NoteTargetFailed(targetIp netip.Addr, now time.Time) {
+	if self.recordTargetsForTest != nil {
+		self.recordTargetsForTest()
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.pruneTargetFailuresWithLock(now)
@@ -327,6 +335,9 @@ func (self *ResidentMoveTracker) pruneTargetFailuresWithLock(now time.Time) {
 // family until `endTime`. A newer preference of a family replaces the older
 // one.
 func (self *ResidentMoveTracker) preferTargets(host string, targetIps []netip.Addr, endTime time.Time) {
+	if self.recordTargetsForTest != nil {
+		self.recordTargetsForTest()
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	keepTargetsWithLock(self.targetPreferences, host, targetIps, endTime)
@@ -563,29 +574,37 @@ func (self *ResidentMoveDial) holdsCarrier(ipFamily int) (bool, chan struct{}) {
 }
 
 // Records that a transport registered through its targets. The transport's
-// hostname prefers the targets for the move's prefer duration.
+// hostname prefers the targets for the move's prefer duration. The preference
+// is recorded before the arrival is published: the owner resolves the move on
+// the arrival, swaps the replacement in and concludes the move, and every dial
+// from then on reads the preference.
 func (self *ResidentMoveDial) noteArrived(host string, targetIps []netip.Addr, now time.Time) {
-	arrived := func() bool {
+	concluded := func() bool {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		if self.concluded {
-			return false
-		}
-		if !self.arrived {
-			self.arrived = true
-			self.changeMonitor.NotifyAll()
-		}
-		return true
+		return self.concluded
 	}()
-	if arrived && 0 < self.preferDuration && self.tracker != nil {
+	if concluded {
+		return
+	}
+	if 0 < self.preferDuration && self.tracker != nil {
 		self.tracker.preferTargets(host, targetIps, now.Add(self.preferDuration))
 	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.concluded || self.arrived {
+		return
+	}
+	self.arrived = true
+	self.changeMonitor.NotifyAll()
 }
 
 // Records a failed dial of a transport of `ipFamily` to its targets in `mode`.
 // A failure of a moved family in its decisive mode is the move's failure for
 // that family: the targets are held for the fail hold, and the first such
-// failure is the one the move reports.
+// failure is the one the move reports. The targets are held before the failure
+// is published: the owner resolves a strict move on it and ends the move, and
+// a move planned from then on reads the hold.
 func (self *ResidentMoveDial) noteFailed(
 	ipFamily int,
 	mode TransportMode,
@@ -603,32 +622,38 @@ func (self *ResidentMoveDial) noteFailed(
 	if family.decisiveMode != TransportModeNone && family.decisiveMode != mode {
 		return
 	}
-	decisive := func() bool {
+	// a move that arrived or concluded takes no failure
+	decided := func() bool {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		if self.concluded || self.arrived {
-			return false
-		}
-		if self.failure == nil {
-			failureFamily := ipFamily
-			if failureFamily == 0 && len(targetIps) == 1 {
-				failureFamily = netipAddrFamily(targetIps[0])
-			}
-			self.failure = &ResidentMoveFailure{
-				Reason:   reason,
-				IpFamily: failureFamily,
-				Elapsed:  elapsed,
-			}
-		}
-		self.failedFamilies[ipFamily] = true
-		self.changeMonitor.NotifyAll()
-		return true
+		return self.concluded || self.arrived
 	}()
-	if decisive && self.tracker != nil {
+	if decided {
+		return
+	}
+	if self.tracker != nil {
 		for _, targetIp := range targetIps {
 			self.tracker.NoteTargetFailed(targetIp, now)
 		}
 	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.concluded || self.arrived {
+		return
+	}
+	if self.failure == nil {
+		failureFamily := ipFamily
+		if failureFamily == 0 && len(targetIps) == 1 {
+			failureFamily = netipAddrFamily(targetIps[0])
+		}
+		self.failure = &ResidentMoveFailure{
+			Reason:   reason,
+			IpFamily: failureFamily,
+			Elapsed:  elapsed,
+		}
+	}
+	self.failedFamilies[ipFamily] = true
+	self.changeMonitor.NotifyAll()
 }
 
 // Whether a replacement transport registered through a target.
