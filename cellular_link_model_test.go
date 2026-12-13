@@ -28,7 +28,12 @@ package connect
 // packets ahead of it is dropped. A sleeping radio holds the packets sent while
 // it wakes, and the one that woke it keeps it awake for its idle time.
 // Loss is per packet: independent, or by the state of a two-state chain that
-// steps every 20 ms. Three carriers ride the link:
+// steps every 20 ms. The chain runs along a train, the run of packets one
+// sender puts on the air back to back (cellularTrain): it starts in its
+// long-run state and steps every 20 ms of the train's air time, so a burst
+// takes the packets of a train together, and trains meet bursts of their own.
+// A sender is a stream, a udp flow, a control message or a dial's handshake.
+// Three carriers ride the link:
 //
 //   - a tcp stream (cellularLink.relayStream, cellularLink.dialStream): its
 //     bytes cross in segments of the MTU, a lost segment is sent again after
@@ -38,24 +43,51 @@ package connect
 //     transport, which is such a stream (cellularFrameLink);
 //   - udp datagrams, h3's, which a loss drops (cellularLink.datagramShape).
 //
-// Determinism. Every draw is keyed by what it decides -- the stream, the
-// chunk's index on it, the segment and the attempt -- rather than taken from a
-// generator's sequence, so a draw does not depend on how many draws other
-// goroutines of the bubble made before it. Which frames a client sends, and
-// when, still follows the bubble's scheduling, which can move a chunk's index
-// or a wake-up's count, so two runs of a case can meet different draws. Every
-// id and address is synthetic.
+// Determinism. A seed means the same losses for the same packets in every
+// run. A packet's loss and jitter, and the wake-up it starts, are drawn by
+// what the packet is and its attempt, and its burst state by its train, named
+// by the train's first packet, and its place in it; never by the link's
+// clock, by the queue it waits in, by the order the bubble's goroutines run
+// in, or by another sender's traffic:
+//
+//   - a window client's frame is named by what it carries, its messages'
+//     types and its ip packets' flows, flags and payloads, without the ids and
+//     counters a run mints, and by how many frames that carried the same
+//     crossed its stream before it (cellularLink.relayFrames);
+//   - a chunk of a byte stream by its order among the stream's writes
+//     (cellularLink.pumpStream);
+//   - a control message by the name its caller gives it, a dial's SYN and
+//     SYN-ACK by the dial's stream, and a datagram by its flow and its order
+//     on the flow;
+//   - an attempt by how many times tcp sent the segment before;
+//   - the packets a stream sends at one instant by an order of their own
+//     (relayStream).
+//
+// The scheduling still decides which packets a run sends, and when: a run
+// whose client sends other frames meets other draws for them, a packet that
+// leaves in a train with other frames than in another run meets another burst
+// there, and the queue's drops and a packet's arrival follow the traffic
+// around it. A burst needs the packets it takes together to share a draw, so
+// this is the least a packet's company can count. What a test sets on the
+// link, a fade, an outage or a rebind, acts on whatever is on the air at that
+// instant. Every id and address is synthetic.
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/urnetwork/connect/protocol"
 	"github.com/urnetwork/quic-go/testutils/simnet"
 )
 
@@ -282,7 +314,60 @@ const (
 	cellularDrawJitter
 	cellularDrawBurst
 	cellularDrawWake
+	cellularDrawBurstStart
+	cellularDrawBurstPhase
 )
+
+// A packet on the air, as the link's draws know it (the file comment,
+// Determinism).
+type cellularAirPacket struct {
+	// what the packet is, and its attempt: its loss and jitter draws, and the
+	// wake-up it starts
+	key uint64
+	// the train it leaves in (cellularTrain), which names the train's burst
+	// chain, and when its last bit leaves, in the train's air time
+	train   uint64
+	trainAt time.Duration
+}
+
+// A packet that leaves alone: a train of its own.
+func cellularLonePacket(key uint64) cellularAirPacket {
+	return cellularAirPacket{key: key, train: key}
+}
+
+// The key of one attempt to send one segment of one chunk of a stream, the
+// chunk named on the stream by chunkKey.
+func cellularSegmentKey(streamKey uint64, chunkKey uint64, segment int, attempt int) uint64 {
+	return cellularMix(streamKey ^ cellularMix(chunkKey^cellularMix(uint64(segment)<<20|uint64(attempt))))
+}
+
+// One sender's trains: the runs of packets it puts on the air back to back,
+// each packet sent before the sender's own earlier ones have left the air.
+// The air is the sender's alone here, so another sender's traffic never moves
+// a train. A train is named by its first packet, and a packet's place in it is
+// the air time of the train's packets up to its own last bit. Not safe for
+// concurrent use.
+type cellularTrain struct {
+	started bool
+	key     uint64
+	startAt time.Time
+	// when the train's packets so far have left the air
+	busyUntil time.Time
+}
+
+// The packet of key, byteCount bytes, that the sender puts on the air in
+// direction at now: in the train while the sender's earlier packets are still
+// on the air, or back to back with them, and first in a new train after a gap.
+func (self *cellularTrain) packet(link *cellularLink, direction cellularDirection, key uint64, byteCount int, now time.Time) cellularAirPacket {
+	if !self.started || now.After(self.busyUntil) {
+		self.started = true
+		self.key = key
+		self.startAt = now
+		self.busyUntil = now
+	}
+	self.busyUntil = self.busyUntil.Add(link.airTime(direction, byteCount))
+	return cellularAirPacket{key: key, train: self.key, trainAt: self.busyUntil.Sub(self.startAt)}
+}
 
 // One device's access link: a profile, a seed, and the conditions a test
 // sets on it. Safe for concurrent use.
@@ -290,7 +375,7 @@ type cellularLink struct {
 	ctx     context.Context
 	profile cellularLinkProfile
 	seed    uint64
-	// the burst chain's slot zero
+	// when the link was made, the zero of a test's own schedule on it
 	origin time.Time
 
 	stateLock sync.Mutex
@@ -298,21 +383,23 @@ type cellularLink struct {
 	// no later packet overtakes
 	queueFreeAt [2]time.Time
 	lastArrival [2]time.Time
-	// per direction, the burst chain's state by slot, true for bad
-	burstBad [2][]bool
 	// the radio: when it last carried a packet either way, when a wake-up
 	// that began ends, and how many began
 	radioActiveAt time.Time
 	radioAwakeAt  time.Time
 	wakeCount     uint64
+	// the content key of each pack the link carried, by its message id, which
+	// names an ack by the pack it acknowledges (frameContentKey)
+	packContentKeys map[string]uint64
 	// a fade: every packet either way is lost, every route stays
 	blackout bool
 	// a handover's re-dial: every connection ended, and dials refused
 	routesDown bool
 	// silent NAT rebinds so far: a stream made before the last is black
 	rebindCount int
-	// per udp flow and direction, the datagrams so far
+	// per udp flow and direction, the datagrams so far, and their trains
 	datagramCounts map[string]uint64
+	datagramTrains map[string]*cellularTrain
 	// the datagrams dropped as larger than the MTU, in order
 	oversizeDatagrams []cellularOversizeDatagram
 	// the udp policer's next free instant
@@ -335,13 +422,15 @@ type cellularOversizeDatagram struct {
 // streams end with ctx.
 func newCellularLink(ctx context.Context, profile cellularLinkProfile, seed uint64) *cellularLink {
 	return &cellularLink{
-		ctx:            ctx,
-		profile:        profile,
-		seed:           seed,
-		origin:         time.Now(),
-		datagramCounts: map[string]uint64{},
-		changed:        make(chan struct{}),
-		streams:        map[*cellularStreamConn]bool{},
+		ctx:             ctx,
+		profile:         profile,
+		seed:            seed,
+		origin:          time.Now(),
+		packContentKeys: map[string]uint64{},
+		datagramCounts:  map[string]uint64{},
+		datagramTrains:  map[string]*cellularTrain{},
+		changed:         make(chan struct{}),
+		streams:         map[*cellularStreamConn]bool{},
 	}
 }
 
@@ -409,44 +498,42 @@ func (self *cellularLink) currentRebindCount() int {
 	return self.rebindCount
 }
 
-// Whether the burst chain of direction is bad in slot. Called with stateLock.
-func (self *cellularLink) burstBadWithLock(direction cellularDirection, slot int) bool {
-	burst := self.profile.burst
-	states := self.burstBad[direction]
-	for len(states) <= slot {
-		bad := false
-		if n := len(states); 0 < n {
-			bad = states[n-1]
-			draw := cellularDraw(self.seed, cellularDrawBurst, uint64(direction), uint64(n))
-			if bad {
-				bad = burst.badToGood <= draw
-			} else {
-				bad = draw < burst.goodToBad
-			}
-		}
-		states = append(states, bad)
-	}
-	self.burstBad[direction] = states
-	return states[slot]
-}
-
-// The loss of a packet whose last bit leaves at end. Called with stateLock.
-func (self *cellularLink) lossWithLock(direction cellularDirection, end time.Time) float64 {
+// The loss of the packet: the profile's, or its burst chain's where the
+// packet leaves its train. The chain of a train starts in its long-run state
+// at a phase of its first slot, both drawn by the train, and steps once a slot
+// of the train's air time, so its states keep the chain's statistics and are
+// fixed by the train alone.
+func (self *cellularLink) loss(packet cellularAirPacket) float64 {
 	burst := self.profile.burst
 	if burst == nil {
 		return self.profile.loss
 	}
-	slot := max(0, int(end.Sub(self.origin)/burst.slot))
-	if self.burstBadWithLock(direction, slot) {
+	phase := time.Duration(cellularDraw(self.seed, cellularDrawBurstPhase, packet.train) * float64(burst.slot))
+	slot := max(0, int((phase+packet.trainAt)/burst.slot))
+	bad := cellularDraw(self.seed, cellularDrawBurstStart, packet.train) < burst.goodToBad/(burst.goodToBad+burst.badToGood)
+	for n := 1; n <= slot; n += 1 {
+		draw := cellularDraw(self.seed, cellularDrawBurst, packet.train, uint64(n))
+		if bad {
+			bad = burst.badToGood <= draw
+		} else {
+			bad = draw < burst.goodToBad
+		}
+	}
+	if bad {
 		return burst.badLoss
 	}
 	return burst.goodLoss
 }
 
-// Puts one packet of byteCount bytes, key, on the air in direction at now:
-// when its last bit reaches the far end, and whether it was lost there. A
-// packet the radio's queue cannot hold is lost at once.
-func (self *cellularLink) transmit(direction cellularDirection, byteCount int, key uint64, now time.Time) (time.Time, bool) {
+// The air time of byteCount bytes in direction.
+func (self *cellularLink) airTime(direction cellularDirection, byteCount int) time.Duration {
+	return time.Duration(int64(byteCount) * 8 * int64(time.Second) / self.profile.rate(direction))
+}
+
+// Puts one packet of byteCount bytes on the air in direction at now: when its
+// last bit reaches the far end, and whether it was lost there. A packet the
+// radio's queue cannot hold is lost at once.
+func (self *cellularLink) transmit(direction cellularDirection, byteCount int, packet cellularAirPacket, now time.Time) (time.Time, bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	profile := &self.profile
@@ -454,10 +541,10 @@ func (self *cellularLink) transmit(direction cellularDirection, byteCount int, k
 	ready := now
 	if 0 < profile.wakeIdle {
 		// a radio idle for its inactivity timer sleeps, and its next packet
-		// waits for it to wake
+		// waits for it to wake, for as long as that packet draws
 		if !now.Before(self.radioAwakeAt) && profile.wakeIdle <= now.Sub(self.radioActiveAt) {
 			span := float64(profile.wakeMax - profile.wakeMin)
-			wake := profile.wakeMin + time.Duration(span*cellularDraw(self.seed, cellularDrawWake, self.wakeCount))
+			wake := profile.wakeMin + time.Duration(span*cellularDraw(self.seed, cellularDrawWake, packet.key))
 			self.wakeCount += 1
 			self.radioAwakeAt = now.Add(wake)
 		}
@@ -475,10 +562,10 @@ func (self *cellularLink) transmit(direction cellularDirection, byteCount int, k
 	if 0 < profile.queue && profile.queue < start.Sub(ready) {
 		return now, true
 	}
-	end := start.Add(time.Duration(int64(byteCount) * 8 * int64(time.Second) / profile.rate(direction)))
+	end := start.Add(self.airTime(direction, byteCount))
 	self.queueFreeAt[direction] = end
-	lost := cellularDraw(self.seed, cellularDrawLoss, key) < self.lossWithLock(direction, end)
-	stray := time.Duration((2*cellularDraw(self.seed, cellularDrawJitter, key) - 1) * float64(profile.rttJitter/2))
+	lost := cellularDraw(self.seed, cellularDrawLoss, packet.key) < self.loss(packet)
+	stray := time.Duration((2*cellularDraw(self.seed, cellularDrawJitter, packet.key) - 1) * float64(profile.rttJitter/2))
 	arrival := end.Add(profile.rtt/2 + stray)
 	if arrival.Before(self.lastArrival[direction]) {
 		arrival = self.lastArrival[direction]
@@ -492,11 +579,6 @@ func (self *cellularLink) transmit(direction cellularDirection, byteCount int, k
 	return arrival, lost
 }
 
-// The key of one attempt to send one segment of one chunk of a stream.
-func cellularSegmentKey(streamKey uint64, chunkIndex uint64, segment int, attempt int) uint64 {
-	return cellularMix(streamKey ^ cellularMix(chunkIndex^cellularMix(uint64(segment)<<20|uint64(attempt))))
-}
-
 // Carries in's chunks to out over the link in direction as a tcp stream
 // does (the file comment): the segments of each chunk, the chunk's bytes and
 // overhead cut at the MTU, cross the radio; a lost segment is sent again after
@@ -504,14 +586,24 @@ func cellularSegmentKey(streamKey uint64, chunkIndex uint64, segment int, attemp
 // order, each once all its segments arrived. While the stream is black every
 // attempt is lost, and a segment still on the air when it turns black is lost
 // with it. Once the stream is broken every chunk on it, and every chunk that
-// enters it, is released. Owns each chunk until out takes it. Returns at ctx's
-// end, or once in is closed and every chunk was delivered.
+// enters it, is released. name gives each chunk that enters its key on the
+// stream, what the chunk is (the file comment, Determinism), and is called in
+// the order the chunks enter.
+//
+// The stream is one sender (cellularTrain). What it sends at an instant goes
+// on the air a nanosecond later, once the bubble has run everything else of
+// that instant, so every chunk that entered at the instant is in; its packets
+// take their places in the stream's train in an order of their own, older
+// chunks first and then by key, not in the order the bubble's goroutines
+// happened to run. Owns each chunk until out takes it. Returns at ctx's end,
+// or once in is closed and every chunk was delivered.
 func (self *cellularLink) relayStream(
 	ctx context.Context,
 	stream string,
 	direction cellularDirection,
 	rebindCount int,
 	overhead int,
+	name func(bytes []byte) uint64,
 	in <-chan []byte,
 	out chan<- []byte,
 	release func([]byte),
@@ -526,15 +618,23 @@ func (self *cellularLink) relayStream(
 		retransmit time.Duration
 	}
 	type chunk struct {
-		bytes    []byte
-		index    uint64
-		segments []*segment
+		bytes     []byte
+		key       uint64
+		enteredAt time.Time
+		segments  []*segment
+	}
+	// one attempt at one segment, in a pass that puts it on the air
+	type attempt struct {
+		chunk   *chunk
+		index   int
+		segment *segment
+		packet  cellularAirPacket
 	}
 	streamKey := cellularLabelKey(stream + "/" + direction.String())
 	mss := self.profile.mtu - cellularTcpHeaderByteCount
 	retransmitTimeout := self.profile.retransmitTimeout()
+	train := &cellularTrain{}
 	var inflight []*chunk
-	var chunkCount uint64
 	releaseAll := func() {
 		for _, c := range inflight {
 			release(c.bytes)
@@ -564,24 +664,42 @@ func (self *cellularLink) relayStream(
 			}
 		}
 		wasBlack = black
-		// every attempt that is due, lost while black
+		// every attempt due before now, lost while black
+		attempts := []*attempt{}
 		for _, c := range inflight {
 			for i, s := range c.segments {
-				for !s.arrived && !now.Before(s.nextAt) {
-					lost := true
-					s.sentAt = now
-					if !black {
-						s.arrivalAt, lost = self.transmit(direction, s.byteCount, cellularSegmentKey(streamKey, c.index, i, s.attempt), now)
-					}
-					if lost {
-						// the sender learns of the loss one timeout after it sent
-						s.nextAt = now.Add(s.retransmit)
-						s.retransmit = min(2*s.retransmit, cellularMaxRetransmitTimeout)
-						s.attempt += 1
-					} else {
-						s.arrived = true
-					}
+				if !s.arrived && now.After(s.nextAt) {
+					attempts = append(attempts, &attempt{chunk: c, index: i, segment: s})
 				}
+			}
+		}
+		if !black {
+			order := slices.Clone(attempts)
+			slices.SortStableFunc(order, func(a *attempt, b *attempt) int {
+				if c := a.chunk.enteredAt.Compare(b.chunk.enteredAt); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.chunk.key, b.chunk.key)
+			})
+			for _, a := range order {
+				a.packet = train.packet(self, direction, cellularSegmentKey(streamKey, a.chunk.key, a.index, a.segment.attempt), a.segment.byteCount, now)
+			}
+		}
+		// on the air in the stream's order
+		for _, a := range attempts {
+			s := a.segment
+			lost := true
+			s.sentAt = now
+			if !black {
+				s.arrivalAt, lost = self.transmit(direction, s.byteCount, a.packet, now)
+			}
+			if lost {
+				// the sender learns of the loss one timeout after it sent
+				s.nextAt = now.Add(s.retransmit)
+				s.retransmit = min(2*s.retransmit, cellularMaxRetransmitTimeout)
+				s.attempt += 1
+			} else {
+				s.arrived = true
 			}
 		}
 		if !inOpen && len(inflight) == 0 {
@@ -611,8 +729,9 @@ func (self *cellularLink) relayStream(
 		}
 		for _, c := range inflight {
 			for _, s := range c.segments {
-				if !s.arrived && (wake.IsZero() || s.nextAt.Before(wake)) {
-					wake = s.nextAt
+				// on the air a nanosecond after it is due
+				if dueAt := s.nextAt.Add(time.Nanosecond); !s.arrived && (wake.IsZero() || dueAt.Before(wake)) {
+					wake = dueAt
 				}
 			}
 		}
@@ -638,8 +757,7 @@ func (self *cellularLink) relayStream(
 			}
 			// the loop's now is from before its wait
 			enteredAt := time.Now()
-			c := &chunk{bytes: bytes, index: chunkCount}
-			chunkCount += 1
+			c := &chunk{bytes: bytes, key: name(bytes), enteredAt: enteredAt}
 			remaining := len(bytes) + overhead
 			for 0 < remaining {
 				payload := min(remaining, mss)
@@ -663,7 +781,8 @@ func (self *cellularLink) relayStream(
 // tcp connection that is already open sends it: its segments go at once, and
 // each lost one again after the retransmission timeout, doubling per attempt.
 // Returns once the whole message arrived, or false at ctx's end or once the
-// link's routes go down, which ends the connection. key names its draws.
+// link's routes go down, which ends the connection. key names the message,
+// and so its draws; the segments of each attempt are a train of their own.
 func (self *cellularLink) cross(ctx context.Context, key uint64, direction cellularDirection, byteCount int) bool {
 	mss := self.profile.mtu - cellularTcpHeaderByteCount
 	pending := []int{}
@@ -679,13 +798,15 @@ func (self *cellularLink) cross(ctx context.Context, key uint64, direction cellu
 		}
 		sentAt := time.Now()
 		lost := []int{}
+		train := &cellularTrain{}
 		for _, segment := range pending {
 			if black {
 				lost = append(lost, segment)
 				continue
 			}
-			payload := min(mss, byteCount-segment*mss)
-			segmentArrival, segmentLost := self.transmit(direction, payload+cellularTcpHeaderByteCount, cellularSegmentKey(key, 0, segment, attempt), sentAt)
+			segmentByteCount := min(mss, byteCount-segment*mss) + cellularTcpHeaderByteCount
+			packet := train.packet(self, direction, cellularSegmentKey(key, 0, segment, attempt), segmentByteCount, sentAt)
+			segmentArrival, segmentLost := self.transmit(direction, segmentByteCount, packet, sentAt)
 			if segmentLost {
 				lost = append(lost, segment)
 			} else if arrival.Before(segmentArrival) {
@@ -750,7 +871,10 @@ func (self *cellularStreamConn) Close() error {
 
 // Pumps one direction of a stream connection: reads what from's writer wrote,
 // carries it over the link (relayStream) and writes it to to's reader. Ends
-// the connection when either side ends.
+// the connection when either side ends. A chunk, one of the writer's writes,
+// is named by the stream and its order among the writes: its bytes are tls's,
+// random in every run, and so is the size of a client's hello, which moves
+// every offset after it.
 func (self *cellularLink) pumpStream(stream string, direction cellularDirection, rebindCount int, from net.Conn, to net.Conn, conn *cellularStreamConn) {
 	in := make(chan []byte)
 	out := make(chan []byte)
@@ -781,7 +905,12 @@ func (self *cellularLink) pumpStream(stream string, direction cellularDirection,
 	}()
 	go func() {
 		defer close(out)
-		self.relayStream(self.ctx, stream, direction, rebindCount, 0, in, out, func([]byte) {})
+		writeCount := uint64(0)
+		name := func([]byte) uint64 {
+			writeCount += 1
+			return writeCount - 1
+		}
+		self.relayStream(self.ctx, stream, direction, rebindCount, 0, name, in, out, func([]byte) {})
 	}()
 }
 
@@ -801,7 +930,7 @@ func (self *cellularLink) dialStream(ctx context.Context, stream string, serve f
 		}
 		sentAt := time.Now()
 		if !black {
-			synArrival, lost := self.transmit(cellularUp, 60, cellularSegmentKey(handshakeKey, 0, 0, attempt), sentAt)
+			synArrival, lost := self.transmit(cellularUp, 60, cellularLonePacket(cellularSegmentKey(handshakeKey, 0, 0, attempt)), sentAt)
 			if !lost && self.profile.tcp != cellularTcpBlocked {
 				// the SYN-ACK leaves as the SYN arrives
 				if wait := time.Until(synArrival); 0 < wait {
@@ -811,7 +940,7 @@ func (self *cellularLink) dialStream(ctx context.Context, stream string, serve f
 					case <-time.After(wait):
 					}
 				}
-				synAckArrival, lost := self.transmit(cellularDown, 60, cellularSegmentKey(handshakeKey, 1, 0, attempt), time.Now())
+				synAckArrival, lost := self.transmit(cellularDown, 60, cellularLonePacket(cellularSegmentKey(handshakeKey, 1, 0, attempt)), time.Now())
 				if !lost {
 					if wait := time.Until(synAckArrival); 0 < wait {
 						select {
@@ -877,7 +1006,7 @@ func (self *cellularLink) datagramShape() carrierTestShape {
 			return nil
 		}
 		flow := packet.From.String() + ">" + packet.To.String()
-		index, black, policed := func() (uint64, bool, bool) {
+		airPacket, black, policed := func() (cellularAirPacket, bool, bool) {
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 			index := self.datagramCounts[flow]
@@ -891,12 +1020,22 @@ func (self *cellularLink) datagramShape() carrierTestShape {
 					self.udpPolicerFreeAt = now.Add(time.Duration(int64(byteCount) * 8 * int64(time.Second) / self.profile.udpThrottleBitsPerSecond))
 				}
 			}
-			return index, self.blackout || self.routesDown, policed
+			if self.blackout || self.routesDown {
+				return cellularAirPacket{}, true, policed
+			}
+			// the flow is one sender (cellularTrain), whose datagrams go in the
+			// order it sends them
+			train := self.datagramTrains[flow]
+			if train == nil {
+				train = &cellularTrain{}
+				self.datagramTrains[flow] = train
+			}
+			return train.packet(self, direction, cellularMix(cellularLabelKey(flow)^cellularMix(index)), byteCount, now), false, policed
 		}()
 		if black {
 			return nil
 		}
-		arrival, lost := self.transmit(direction, byteCount, cellularMix(cellularLabelKey(flow)^cellularMix(index)), now)
+		arrival, lost := self.transmit(direction, byteCount, airPacket, now)
 		// the carrier's policy acts past the radio: a refused datagram still
 		// took its time on the air
 		if lost || policed || self.profile.udp == cellularUdpBlocked {
@@ -948,15 +1087,79 @@ func newCellularFrameLink(model *cellularLink) *cellularFrameLink {
 const cellularFrameOverheadByteCount = 30
 
 // Carries a window client's frames as its h1 stream to the platform, up
-// toward the platform (relayStream). Owns each frame until out takes it.
+// toward the platform (relayStream). A frame is named by the stream, what it
+// carries (frameContentKey), and how many frames that carried the same crossed
+// the stream before it. Owns each frame until out takes it.
 func (self *cellularLink) relayFrames(ctx context.Context, stream string, up bool, in <-chan []byte, out chan<- []byte) {
 	direction := cellularDown
 	if up {
 		direction = cellularUp
 	}
-	self.relayStream(ctx, stream, direction, self.currentRebindCount(), cellularFrameOverheadByteCount, in, out, func(frame []byte) {
+	contentCounts := map[uint64]uint64{}
+	name := func(frame []byte) uint64 {
+		contentKey := self.frameContentKey(frame)
+		count := contentCounts[contentKey]
+		contentCounts[contentKey] = count + 1
+		return cellularMix(contentKey ^ cellularMix(count))
+	}
+	self.relayStream(ctx, stream, direction, self.currentRebindCount(), cellularFrameOverheadByteCount, name, in, out, func(frame []byte) {
 		MessagePoolReturn(frame)
 	})
+}
+
+// What a frame carries, as a key without the ids and counters a run mints at
+// random, so a frame that carries the same in another run has the same key: a
+// pack by its messages' types and its ip packets' flows, flags and payloads; an
+// ack by the key of the pack it acknowledges, which the link keeps by the
+// pack's message id; an encrypted frame, or one that does not parse, by its
+// size.
+func (self *cellularLink) frameContentKey(frame []byte) uint64 {
+	transferFrame := &protocol.TransferFrame{}
+	h := fnv.New64a()
+	switch err := proto.Unmarshal(frame, transferFrame); {
+	case err != nil:
+		fmt.Fprintf(h, "raw/%d", len(frame))
+	case 0 < len(transferFrame.EncryptedTransferFrame):
+		fmt.Fprintf(h, "encrypted/%d", len(transferFrame.EncryptedTransferFrame))
+	case transferFrame.Pack != nil:
+		pack := transferFrame.Pack
+		fmt.Fprintf(h, "pack/%t", pack.Nack)
+		for _, message := range pack.Frames {
+			fmt.Fprintf(h, "/%d", message.MessageType)
+			var packet []byte
+			switch message.MessageType {
+			case protocol.MessageType_IpIpPacketToProvider:
+				packet, _ = ipPacketToProviderBytes(message)
+			case protocol.MessageType_IpIpPacketFromProvider:
+				packet, _ = ipPacketFromProviderBytes(message)
+			}
+			if len(packet) == 0 {
+				continue
+			}
+			// the sequence numbers, window and checksum a run's tcp picks stay out
+			if path, payload, err := ParseIpPathWithPayload(packet); err == nil {
+				fmt.Fprintf(h, "/%d/%d/%s:%d>%s:%d/%t%t%t%t/", path.Version, path.Protocol, path.SourceIp, path.SourcePort, path.DestinationIp, path.DestinationPort, path.Syn, path.Ack, path.Fin, path.Rst)
+				h.Write(payload)
+			} else {
+				h.Write(packet)
+			}
+		}
+		key := h.Sum64()
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.packContentKeys[string(pack.MessageId)] = key
+		return key
+	case transferFrame.Ack != nil:
+		packKey := func() uint64 {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			return self.packContentKeys[string(transferFrame.Ack.MessageId)]
+		}()
+		fmt.Fprintf(h, "ack/%t/%d", transferFrame.Ack.Selective, packKey)
+	default:
+		fmt.Fprintf(h, "frame/%d", len(frame))
+	}
+	return h.Sum64()
 }
 
 // A fade: every frame either way is held until it ends, as is a re-dial

@@ -54,9 +54,10 @@ import (
 )
 
 // The seeds every case runs, each a different draw of the same link. Fixed,
-// so a packet meets the same draws in every run; which packets a run sends,
-// and when, follows the bubble's scheduling (cellular_link_model_test.go,
-// Determinism).
+// and a seed's draws are keyed by what each packet is and the train it leaves
+// in, so every run of a case meets the same losses for the same packets in the
+// same trains, in whatever order the bubble's goroutines run
+// (cellular_link_model_test.go, Determinism).
 var cellularSeeds = []uint64{1, 2}
 
 // The app windows' exit timers (sdk app_window_exit_timers.go): connect's
@@ -599,9 +600,13 @@ type cellularFirstByteBudget struct {
 // median 0.83 s (p95 1.3 s, at most 1.8 s) and to the first byte a median
 // 1.9 s (p95 2.9 s, at most 5.5 s); on very poor, a median 2.1 s (p95 6.1 s,
 // at most 10 s) and 5.5 s (p95 11 s, at most 12.2 s). On very poor the median
-// of 16 seeds strays by a second from run to run, as the order of a window's
-// frames moves their draws. Each median budget is about 1.5 to 2 times its
-// measure, and each limit about twice the worst seed's.
+// of 16 seeds then strayed by a second from run to run, as the order of a
+// window's frames moved their draws. Since a frame's draws are keyed by what
+// it carries (2026-12-12), the very poor median of the 16 seeds over 20 runs
+// is 3.05-3.08 s to connect and 5.7-6.2 s to the first byte, which the
+// frames' order still moves by moving their arrivals. Each median budget is
+// about 1.5 to 2 times its measure, and each limit about twice the worst
+// seed's.
 func cellularFirstByteBudgets() []cellularFirstByteBudget {
 	return []cellularFirstByteBudget{
 		{
