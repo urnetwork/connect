@@ -49,18 +49,34 @@ func testServiceRefreshSourceEligibility(t *testing.T, refused, cancelAtIndex, c
 		var heldClient, victimClient atomic.Pointer[Client]
 		var armed, heldOnce, stopAtIndex atomic.Bool
 		entered, release, materialized, victimPaid := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		heldAdmitted := make(chan struct{})
 		indexEntered, indexRelease := make(chan struct{}), make(chan struct{})
-		var releaseOnce, materializedOnce, paidOnce, indexOnce, indexReleaseOnce sync.Once
+		var releaseOnce, materializedOnce, paidOnce, indexOnce, indexReleaseOnce, admittedOnce sync.Once
 		resumeIndex := func() { indexReleaseOnce.Do(func() { close(indexRelease) }) }
 		unpark := func() { releaseOnce.Do(func() { close(release) }) }
 		configure := func(settings *ClientSettings) {
 			settings.SendBufferSettings.ResendQueueBudget = budget
 			settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
+			// Each race copy has its own producer, which links the copy's
+			// pending claim only after the handoff (SendSequence.groupAdmitted).
+			settings.SendBufferSettings.afterGroupAdmissionForTest = func(target sendGroupAdmissionTarget) {
+				group, ok := target.(*parsedPacketGroup)
+				if ok && armed.Load() && group.completionClient != nil && group.completionClient.client == heldClient.Load() &&
+					group.ipPath != nil && group.ipPath.SourcePort == port && !group.isSynRetry() {
+					admittedOnce.Do(func() { close(heldAdmitted) })
+				}
+			}
 			settings.SendBufferSettings.beforeGroupDequeueForTest = func(source *SendSequence) {
 				if !armed.Load() {
 					return
 				}
 				if source.client == heldClient.Load() && heldOnce.CompareAndSwap(false, true) {
+					// The source can receive the original before its producer
+					// admits it. Until then no claim fences the refusal.
+					select {
+					case <-heldAdmitted:
+					case <-source.ctx.Done():
+					}
 					close(entered)
 					select {
 					case <-release:
