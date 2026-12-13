@@ -11810,10 +11810,20 @@ paths:
         through `generation`, for a caller that already holds the chain head
         (`head_hash`, `generation`) from an independent source. A head that
         does not match is refused; the server never selects the newest
-        consent as authority. No authentication: the consents are public
-        evidence.
+        consent as authority.
+
+        A consent names its account's user and network and the payout
+        wallet, so the chain is not public (owner decision 53, 2026-12-12).
+        It answers the operator's own monitor, with the operator secret
+        (`X-UR-Operator-Secret`), and an admitted SN25 validator, with its
+        bearer and the validator rate class token minted for that client at
+        `POST /sn/validator-class` (`X-UR-Validator-Class`). Everyone else is
+        answered `401`. Answers are `Cache-Control: private, no-store`.
       operationId: snWalletMappingHistory
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       requestBody:
         required: true
         content:
@@ -11827,6 +11837,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnWalletMappingHistoryResult"
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "503":
+          description: |
+            An admitted validator's bearer could not be checked while a
+            dependency is down. Retry.
 
   /sn/wallet/network-consent:
     post:
@@ -11870,9 +11888,14 @@ paths:
         The retained signed network consents of one network, generation 1
         through `generation`, for a caller that already holds the chain head
         from an independent source. As for /sn/wallet/consent/history, a head
-        that does not match is refused and no authentication is required.
+        that does not match is refused, and only the operator's monitor and
+        admitted validators may read it (`401` for everyone else; answers
+        are `Cache-Control: private, no-store`).
       operationId: snNetworkWalletMappingHistory
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       requestBody:
         required: true
         content:
@@ -11886,6 +11909,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnWalletMappingHistoryResult"
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "503":
+          description: |
+            An admitted validator's bearer could not be checked while a
+            dependency is down. Retry.
 
   /sn/wallet/hotkey-consent:
     post:
@@ -11938,10 +11969,15 @@ paths:
         The stored hotkey wallet consents of one hotkey on this operator's
         subnet, generation 1 through `generation`, for a caller that already
         holds the chain head from an independent source. As for
-        /sn/wallet/consent/history, a head that does not match is refused and
-        no authentication is required.
+        /sn/wallet/consent/history, a head that does not match is refused,
+        and only the operator's monitor and admitted validators may read it
+        (`401` for everyone else; answers are `Cache-Control: private,
+        no-store`).
       operationId: snHotkeyWalletMappingHistory
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       requestBody:
         required: true
         content:
@@ -11955,6 +11991,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnHotkeyWalletMappingHistoryResult"
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "503":
+          description: |
+            An admitted validator's bearer could not be checked while a
+            dependency is down. Retry.
 
   /sn/wallet/hotkey-delegation:
     post:
@@ -12003,9 +12047,14 @@ paths:
         through `generation`, for a caller that already holds the chain head
         from an independent source. Each original's `signature` is the
         hotkey's. As for /sn/wallet/consent/history, a head that does not
-        match is refused and no authentication is required.
+        match is refused, and only the operator's monitor and admitted
+        validators may read it (`401` for everyone else; answers are
+        `Cache-Control: private, no-store`).
       operationId: snHotkeyNetworkDelegationHistory
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       requestBody:
         required: true
         content:
@@ -12019,6 +12068,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnWalletMappingHistoryResult"
+        "401":
+          description: |
+            Neither the operator secret nor an admitted validator's bearer
+            and class token. The body is plain text.
+        "503":
+          description: |
+            An admitted validator's bearer could not be checked while a
+            dependency is down. Retry.
 
   /sn/wallet/validate:
     post:
@@ -13140,8 +13197,26 @@ paths:
         `Retry-After`. A stream that fails after any bytes have been written
         is aborted without a clean end-of-body rather than ending in a
         truncated object that looks complete.
+
+        Its records and proofs name providers and the outcome of each trial,
+        so the reads sign in (owner decision 51, 2026-12-12). It answers the
+        operator's own monitor, with the operator secret
+        (`X-UR-Operator-Secret`), and an admitted SN25 validator, with its
+        bearer and the validator rate class token minted for that client at
+        `POST /sn/validator-class` (`X-UR-Validator-Class`). Everyone else is
+        answered `401`, and a bearer that cannot be checked now `503`. Until
+        every validator runs the reader that signs in, the operator keeps the
+        reads open to anyone (st.yml `attempt_artifact_reads: open`, the
+        default). Answers are `Cache-Control: private, no-store`. Once the
+        validators stop reading past epochs back, the operator deletes an
+        object after its epoch's claim window has closed, 72 days after its
+        upload (st.yml `attempt_object_expiry: on`, owner decision 55); until
+        then it keeps every object. A missing object is `404`.
       operationId: snAttemptArtifact
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       parameters:
         - in: query
           name: kind
@@ -13174,6 +13249,13 @@ paths:
                 type: string
         "400":
           description: The query is not exactly `kind` and `hash`, the identity is not canonical, or a `Range` header was sent.
+        "401":
+          description: |
+            The reads are signed in, and the request has neither the operator
+            secret nor an admitted validator's bearer and class token. The
+            body is plain text.
+        "404":
+          description: No object is stored at the address, or it was deleted after its retention. Not cacheable.
         "408":
           description: The request was cancelled.
         "429":
@@ -13181,7 +13263,7 @@ paths:
         "502":
           description: The object is unavailable or failed integrity.
         "503":
-          description: The artifact reader or store is unavailable.
+          description: The artifact reader or store is unavailable, or a validator's bearer could not be checked now.
     head:
       tags: [Other]
       summary: Check for one typed attempt object
@@ -13196,8 +13278,14 @@ paths:
         is refused. The head shares the GET's 16 reader slots, and their `429`
         with `Retry-After`. An absent object is `404` with
         `Cache-Control: no-store`, since it may be stored later.
+
+        The head answers the GET's readers, signed in or open alike. An
+        uploader sends the bearer of its upload, with its class token.
       operationId: snAttemptArtifactHead
-      security: []
+      security:
+        - OperatorSecret: []
+        - BearerAuth: []
+          ValidatorClass: []
       parameters:
         - in: query
           name: kind
@@ -13228,6 +13316,11 @@ paths:
                 type: integer
         "400":
           description: The query is not exactly `kind` and `hash`, the identity is not canonical, or a `Range` header was sent.
+        "401":
+          description: |
+            The reads are signed in, and the request has neither the operator
+            secret nor an admitted validator's bearer and class token. The
+            body is plain text.
         "404":
           description: No object is stored at the address. Not cacheable.
         "408":
@@ -13237,7 +13330,7 @@ paths:
         "502":
           description: The address could not be listed, or the stored object is outside its kind's byte bound.
         "503":
-          description: The artifact reader or store is unavailable.
+          description: The artifact reader or store is unavailable, or a validator's bearer could not be checked now.
     post:
       tags: [Other]
       summary: Stage one typed attempt object
