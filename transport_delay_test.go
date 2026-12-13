@@ -36,7 +36,9 @@ func testTransportDelayWaitingClock() func() int64 {
 // testTransportDelayPromptWrites freezes delay's interval clock, so each of its
 // writes reports that it took no time: none reads as blocked, and none of the
 // writes after it is censored as queued behind it, however a loaded test host
-// schedules the writer. Only for delay state whose intervals do not matter.
+// schedules the writer. Its intervals then never roll and span no time, and
+// its writes give no throughput sample, so only for delay state whose interval
+// times and rates do not matter. Byte counts and delay samples still add up.
 func testTransportDelayPromptWrites(delay *transportDelay) {
 	now := delay.startTime
 	delay.nowForTest = func() time.Time { return now }
