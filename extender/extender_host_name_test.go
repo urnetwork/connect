@@ -204,7 +204,11 @@ func TestExtenderRefusesADestinationThatIsNoHostName(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			conn.Close()
+			// open until the test ends: a client gone before the extender takes its stream
+			// over ends the request, and a hop dial is then canceled before it dials
+			t.Cleanup(func() {
+				conn.Close()
+			})
 		}
 
 		// a host name under the pattern is still forwarded, and what the forward stages say
