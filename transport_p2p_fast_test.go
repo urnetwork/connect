@@ -758,11 +758,27 @@ func TestWebRtcFastPathCountsReceiveQueueDrop(t *testing.T) {
 	if passiveFastPath == nil {
 		t.Fatal("passive peer did not publish its fast path")
 	}
+	// The fast path is a datagram carrier. The kernel drops what the passive's
+	// socket cannot hold before it reaches the queue, and caps that socket's
+	// buffer at net.core.rmem_max, 208 KiB by default, whatever
+	// UdpSocketBufferByteCount asks for. Sent at once, the cap+1 messages
+	// outran a reader that a loaded host held back, and the queue never
+	// filled. It overflows only if every message arrives, so the active sends
+	// a window at a time and waits for the passive to queue it.
+	windowSize := 64
 	messageCount := cap(passiveFastPath.messages) + 1
 	for messageIndex := range messageCount {
 		message := []byte{0x71, byte(messageIndex)}
 		if _, err := activeFast.WriteFastPathMessage(message); err != nil {
 			t.Fatalf("write message %d: %s", messageIndex, err)
+		}
+		if sentCount := messageIndex + 1; sentCount%windowSize == 0 && sentCount < messageCount {
+			for len(passiveFastPath.messages) < sentCount {
+				if time.Now().After(deadline) {
+					t.Fatalf("the passive queued %d of the first %d messages", len(passiveFastPath.messages), sentCount)
+				}
+				time.Sleep(time.Millisecond)
+			}
 		}
 	}
 	for stats.Snapshot().FastDropCount == 0 {
