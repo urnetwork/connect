@@ -30,12 +30,19 @@ type testMoveH1Request struct {
 // A local TLS WebSocket server standing in for a platform edge. It presents a
 // certificate for `certificateHosts` and records the server name each client
 // hello asked for and each upgrade's host and move header. The tests reach it
-// only through a dial seam that maps a documentation address onto it.
+// only through a dial seam that maps a documentation address onto it. It can
+// hold its upgrades before their 101 (holdUpgrades).
 type testMoveH1Server struct {
 	address     string
 	roots       *x509.CertPool
 	serverNames chan string
 	requests    chan testMoveH1Request
+
+	stateLock sync.Mutex
+	// while holding, each upgrade request is offered on `heldRequests` and
+	// waits for `upgradeGate` to close before its 101
+	heldRequests chan testMoveH1Request
+	upgradeGate  chan struct{}
 }
 
 func newTestMoveH1Server(t *testing.T, certificateHosts ...string) *testMoveH1Server {
@@ -66,6 +73,27 @@ func newTestMoveH1ServerWithCertificate(t *testing.T, certPem []byte, keyPem []b
 	}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		// a held upgrade has reached this edge, but no connection to the edge
+		// exists until the gate opens and the 101 is sent
+		heldRequests, upgradeGate := func() (chan testMoveH1Request, chan struct{}) {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			return self.heldRequests, self.upgradeGate
+		}()
+		if upgradeGate != nil {
+			select {
+			case heldRequests <- testMoveH1Request{
+				host:        request.Host,
+				moveVersion: request.Header.Get(HeaderResidentMoveVersion),
+			}:
+			default:
+			}
+			select {
+			case <-upgradeGate:
+			case <-request.Context().Done():
+				return
+			}
+		}
 		conn, err := upgrader.Upgrade(w, request, nil)
 		if err != nil {
 			return
@@ -96,6 +124,23 @@ func newTestMoveH1ServerWithCertificate(t *testing.T, certPem []byte, keyPem []b
 	t.Cleanup(server.Close)
 	self.address = server.Listener.Addr().String()
 	return self
+}
+
+// Holds each later upgrade before its 101 until the returned release, so a
+// test can look at the client while an upgrade request has reached this edge
+// and no connection to the edge can exist yet. Each held request is sent,
+// without a connection, on the returned channel. The release lets every held
+// and later upgrade go, and may be called more than once.
+func (self *testMoveH1Server) holdUpgrades() (<-chan testMoveH1Request, func()) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	heldRequests := make(chan testMoveH1Request, 64)
+	upgradeGate := make(chan struct{})
+	self.heldRequests = heldRequests
+	self.upgradeGate = upgradeGate
+	return heldRequests, sync.OnceFunc(func() {
+		close(upgradeGate)
+	})
 }
 
 // A client strategy whose every stream dial goes through `dial`, and whose

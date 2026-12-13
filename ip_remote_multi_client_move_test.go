@@ -781,21 +781,27 @@ func TestApiWindowMoveSwapsToTheTargetEdgeMakeBeforeBreak(t *testing.T) {
 		sendResidentMoveResultForTest: reports.observe,
 	}
 
+	// the target edge holds the replacement's upgrade before its 101: once the
+	// 101 is sent, the replacement may arrive and the old transport close
+	// before this test looks
+	heldRequests, releaseUpgrades := edgeAtTarget.holdUpgrades()
+	t.Cleanup(releaseUpgrades)
 	generator.MoveClientTransport(client, nil, testAdvisoryMove(testMoveTargetIpv4))
-	request := receiveTestMoveValue(t, edgeAtTarget.requests, "the replacement did not reach the target edge")
+	request := receiveTestMoveValue(t, heldRequests, "the replacement did not reach the target edge")
 	if request.host != testMoveHost || request.moveVersion != "1" {
 		t.Fatalf("target edge upgrade = %+v", request)
 	}
 	if serverName := receiveTestMoveValue(t, edgeAtTarget.serverNames, "no client hello at the target"); serverName != testMoveHost {
 		t.Fatalf("target TLS server name = %q", serverName)
 	}
-	// make before break: the old transport still carried when the replacement
-	// reached the target edge
+	// make before break: the old transport still carries while the replacement
+	// is at the target edge
 	select {
 	case <-old.Done():
 		t.Fatal("the old transport closed before the replacement reached the target")
 	default:
 	}
+	releaseUpgrades()
 	receiveTestMoveValue(t, old.Done(), "the old transport did not close after the arrival")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
