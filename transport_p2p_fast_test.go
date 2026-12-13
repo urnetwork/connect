@@ -1092,3 +1092,117 @@ func TestClientLegacyDataPlaneDoesNotAdvertiseFastPath(t *testing.T) {
 		t.Fatal("WebRTC carrier did not share the P2P data-plane counters")
 	}
 }
+
+// p2pFastPathTestDeliveryReceiver delivers signal batches to a manager and
+// closes delivered once it has delivered the first batch that carries
+// signalType.
+type p2pFastPathTestDeliveryReceiver struct {
+	manager    *WebRtcManager
+	signalType protocol.SignalType
+	delivered  chan struct{}
+	once       sync.Once
+}
+
+// testingSignalReceiver exposes the manager behind this barrier.
+func (self *p2pFastPathTestDeliveryReceiver) testingSignalReceiver() SignalReceiver {
+	return self.manager
+}
+
+// Delivers one batch, then marks it if it carried signalType.
+func (self *p2pFastPathTestDeliveryReceiver) ReceiveSignal(
+	source TransferPath,
+	transferKey TransferKey,
+	frame *protocol.Frame,
+) error {
+	signals := &protocol.ExchangeSignals{}
+	if err := ProtoUnmarshal(frame.MessageBytes, signals); err != nil {
+		return err
+	}
+	err := self.manager.ReceiveExchangeSignals(source, transferKey, signals)
+	for _, signal := range signals.Signals {
+		if signal.GetSignalType() == self.signalType {
+			self.once.Do(func() {
+				close(self.delivered)
+			})
+		}
+	}
+	return err
+}
+
+// An offer can reach a passive generation before its Run goroutine has added
+// the fast path's track, as when a loaded host schedules Run late. The
+// passive's answer still sends on the fast path, and both ends become ready.
+// An answer built before the track never sends on it: the passive cannot
+// answer the active's warmup probes, and neither end becomes ready.
+func TestWebRtcOfferBeforePassiveSetupNegotiatesTheFastPath(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	activeSettings := DefaultWebRtcSettings()
+	passiveSettings := DefaultWebRtcSettings()
+	for _, settings := range []*WebRtcSettings{activeSettings, passiveSettings} {
+		settings.Log = NewNoopLogger()
+		settings.IceServerUrls = nil
+		settings.UseLoopbackOnlyIceInterfaces = true
+	}
+	// the passive's Run holds before it adds the fast path's track until the
+	// active's offer has been delivered to the passive
+	offerDelivered := make(chan struct{})
+	passiveSettings.afterFastPathPublishForTest = func() {
+		select {
+		case <-offerDelivered:
+		case <-ctx.Done():
+		}
+	}
+	activeSignals := newSignalPipe(nil)
+	passiveSignals := newSignalPipe(nil)
+	activeManager := newTestWebRtcManager(t, ctx, activeSignals, activeSettings)
+	passiveManager := newTestWebRtcManager(t, ctx, passiveSignals, passiveSettings)
+	answerDelivered := make(chan struct{})
+	activeSignals.SetSignalReceiver(&p2pFastPathTestDeliveryReceiver{
+		manager:    passiveManager,
+		signalType: protocol.SignalType_SdpOffer,
+		delivered:  offerDelivered,
+	})
+	passiveSignals.SetSignalReceiver(&p2pFastPathTestDeliveryReceiver{
+		manager:    activeManager,
+		signalType: protocol.SignalType_SdpAnswer,
+		delivered:  answerDelivered,
+	})
+
+	activeId := NewId()
+	passiveId := NewId()
+	streamId := NewId()
+	// the in-memory signal pipe drops signals for an unregistered stream, so
+	// the passive registers first
+	passive, err := passiveManager.NewP2pConnPassive(ctx, NewTransferPath(passiveId, activeId, streamId))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer passive.Close()
+	active, err := activeManager.NewP2pConnActive(ctx, NewTransferPath(activeId, passiveId, streamId))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+
+	select {
+	case <-answerDelivered:
+	case <-ctx.Done():
+		t.Fatal("the passive did not answer the offer")
+	}
+	// Pion binds the passive's track while it applies an answer that sends on
+	// it, before the answer reaches the active
+	passivePeer := passive.(*peerConn)
+	if fastPath := passivePeer.fastPath.Load(); fastPath == nil || !fastPath.track.bound.Load() {
+		t.Fatal("the passive's answer does not send on the fast path")
+	}
+	activeFast := active.(webRtcFastPathConn)
+	passiveFast := passive.(webRtcFastPathConn)
+	if !activeFast.WaitFastPathReady(ctx, 10*time.Second) || !passiveFast.WaitFastPathReady(ctx, 10*time.Second) {
+		t.Fatalf(
+			"fast carrier did not become ready: active=%t passive=%t",
+			activeFast.FastPathReady(),
+			passiveFast.FastPathReady(),
+		)
+	}
+}
