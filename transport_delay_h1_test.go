@@ -369,7 +369,11 @@ func TestTransportDelayH1EndToEnd(t *testing.T) {
 			}
 			published := &testTransportDelayH1Published{}
 			delay := newTransportDelay(testTransportDelayH1Settings(time.Hour), NewId(), TransportTypeH1, published.add)
+			// as on the server, a reader that waits for each message and
+			// writes that never block, so every write group of the client is
+			// a sample on the server, and the server echoes the last one
 			delay.clockForTest = testTransportDelayWaitingClock()
+			testTransportDelayPromptWrites(delay)
 			delayH1 := enableTransportDelayH1(conn, delay)
 			if delayH1 == nil {
 				t.Fatal("the client did not switch to the delay header")
