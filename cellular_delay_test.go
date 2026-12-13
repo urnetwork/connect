@@ -265,11 +265,23 @@ func (self *cellularDownStream) run(messages []cellularEdgeMessage) ([]cellularC
 // The peer's clock runs this far behind ours; the base delay cancels it.
 const cellularPeerClockOffsetMicros = 7_000_000
 
+// The time our reader takes to hand each message onward, well under the
+// receiver-limited threshold.
+const cellularReaderHandoff = 100 * time.Microsecond
+
+// One interval a carrier's delay reader published: its first and last
+// activity on the stream's clock, and its stats.
+type cellularDelayInterval struct {
+	start time.Duration
+	end   time.Duration
+	stats *TransportDelayStats
+}
+
 // Reads the stream's messages through each h1 carrier's delay reader, as
 // they reached the device, and returns each carrier's published intervals.
-func cellularReadDownStream(t *testing.T, messages []cellularEdgeMessage, crossings []cellularCrossing, stream []byte, segments []cellularSegment) map[string][]*TransportDelayStats {
+func cellularReadDownStream(t *testing.T, messages []cellularEdgeMessage, crossings []cellularCrossing, stream []byte, segments []cellularSegment) map[string][]cellularDelayInterval {
 	t.Helper()
-	published := map[string][]*TransportDelayStats{}
+	published := map[string][]cellularDelayInterval{}
 	for _, carrier := range testTransportDelayLinkCarriers {
 		delay, micros, stats := testTransportDelayLink(DefaultTransportDelaySettings())
 		var conn H1MessageConn
@@ -308,10 +320,18 @@ func cellularReadDownStream(t *testing.T, messages []cellularEdgeMessage, crossi
 			}
 		}
 		for range messages {
-			testTransportDelayLinkRead(t, conn, micros, 100*time.Microsecond)
+			testTransportDelayLinkRead(t, conn, micros, cellularReaderHandoff)
 		}
 		delay.flush()
-		published[carrier.name] = *stats
+		// the intervals' clock is the transport clock from the delay's start
+		offset := cellularPeerClockOffsetMicros * time.Microsecond
+		for _, interval := range *stats {
+			published[carrier.name] = append(published[carrier.name], cellularDelayInterval{
+				start: interval.StartTime.Sub(delay.startTime) - offset,
+				end:   interval.EndTime.Sub(delay.startTime) - offset,
+				stats: interval,
+			})
+		}
 	}
 	return published
 }
@@ -337,11 +357,22 @@ func cellularLightMessages(start time.Duration, duration time.Duration) []cellul
 // on a working link (cellular-1210 §2.7). The messages behind a blocked
 // write, and those whose first bytes came with the segment before, give no
 // sample: no interval reads a queue near the apps' bound.
+//
+// The idle seconds read. The edge writes each idle message promptly and the
+// reader hands each onward at once, so one is a sample unless it was already
+// buffered when the reader asked for it, and every interval in which the
+// reader waited for three of them reads a queue (DELAY.md §4.2): that is
+// what the readers promise. Loss takes samples away. A lost segment holds
+// every message behind it until its resend, a retransmission timeout later,
+// 1.4 s on the very poor link, and they reach the reader with it, already
+// buffered; the resend is a sample of the timeout, not of a queue.
 func TestCellularSteadySlowDownloadRaisesNoPoorSignal(t *testing.T) {
+	settings := DefaultTransportDelaySettings()
 	for _, profile := range cellularProfiles() {
 		for _, seed := range cellularSeeds {
 			link := newCellularLink(t.Context(), profile, seed)
 			messages := cellularLightMessages(0, 6*time.Second)
+			idleCount := len(messages)
 			downloadByteCount := int(profile.downBitsPerSecond / 8 * 20)
 			for i := 0; i*1000 < downloadByteCount; i += 1 {
 				messages = append(messages, cellularEdgeMessage{wantAt: 6 * time.Second, payload: testTransportDelayH1Payload(1000, byte(i))})
@@ -351,19 +382,41 @@ func TestCellularSteadySlowDownloadRaisesNoPoorSignal(t *testing.T) {
 			if end := crossings[len(crossings)-1].headAt; end < 20*time.Second {
 				t.Fatalf("%s, seed %d: the download ended at %s, before the link could carry it", profile.name, seed, end)
 			}
+			// the idle messages that are samples: the reader asks for the
+			// first before anything arrives, and for each next one as it
+			// hands the one before onward. Each crosses in one segment.
+			idleSampleArrivals := []time.Duration{}
+			askedAt := time.Duration(0)
+			for i := range idleCount {
+				arrival := crossings[i].headAt.Truncate(time.Microsecond)
+				if i == 0 || askedAt+settings.ReaderIdleThreshold <= arrival {
+					idleSampleArrivals = append(idleSampleArrivals, arrival)
+				}
+				askedAt = max(askedAt, arrival) + cellularReaderHandoff
+			}
 			for carrier, intervals := range cellularReadDownStream(t, messages, crossings, bytes, segments) {
-				sampled := 0
-				for _, stats := range intervals {
-					if !stats.ReceiveQueueDelayValid {
-						continue
-					}
-					sampled += 1
-					if cellularPoorSignalQueueDelay/2 <= stats.ReceiveQueueDelay {
+				promisedCount := 0
+				for _, interval := range intervals {
+					stats := interval.stats
+					if stats.ReceiveQueueDelayValid && cellularPoorSignalQueueDelay/2 <= stats.ReceiveQueueDelay {
 						t.Errorf("%s, seed %d, %s: the edge's backlog read as a %s standing queue on the link", profile.name, seed, carrier, stats.ReceiveQueueDelay)
 					}
+					sampleCount := 0
+					for _, arrival := range idleSampleArrivals {
+						if interval.start <= arrival && arrival <= interval.end {
+							sampleCount += 1
+						}
+					}
+					if sampleCount < settings.MinDelaySampleCount {
+						continue
+					}
+					promisedCount += 1
+					if !stats.ReceiveQueueDelayValid {
+						t.Errorf("%s, seed %d, %s: the interval at %s had %d idle samples and read no queue", profile.name, seed, carrier, interval.start, sampleCount)
+					}
 				}
-				if sampled < 3 {
-					t.Errorf("%s, seed %d, %s: %d intervals read a queue, expected the idle seconds'", profile.name, seed, carrier, sampled)
+				if promisedCount == 0 {
+					t.Errorf("%s, seed %d, %s: no interval had %d idle samples, so the idle seconds read nothing", profile.name, seed, carrier, settings.MinDelaySampleCount)
 				}
 			}
 		}
@@ -402,7 +455,8 @@ func TestCellularDeepRadioQueueRaisesPoorSignal(t *testing.T) {
 			crossings, bytes, segments := stream.run(messages)
 			for carrier, intervals := range cellularReadDownStream(t, messages, crossings, bytes, segments) {
 				queued := 0
-				for i, stats := range intervals {
+				for i, interval := range intervals {
+					stats := interval.stats
 					if !stats.ReceiveQueueDelayValid {
 						continue
 					}
