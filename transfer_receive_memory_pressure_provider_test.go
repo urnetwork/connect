@@ -292,9 +292,13 @@ func (self *receiveProviderPressureFixture) atNat() bool {
 	return len(self.entered) != 0
 }
 
-// Two newly contiguous callbacks may publish the provider's one source
-// diagnostic on its reverse sequence. Keep only that precisely classified
-// telemetry in fixture custody; a pending head still forbids every real ACK.
+// Each provider callback offers its one source diagnostic on its reverse
+// sequence, with a zero timeout, until one send lands. Under this fixture's
+// zero sequence buffer a send lands only when the reverse sequence is already
+// waiting at its handoff, and the first offer races the start of the sequence
+// it creates, so the diagnostic may or may not precede final TCP admission.
+// Keep only that precisely classified telemetry in fixture custody; a pending
+// head still forbids every real ACK.
 func (self *receiveProviderPressureFixture) captureProviderFeedback(allowAck bool) {
 	self.t.Helper()
 	synctest.Wait()
@@ -344,9 +348,7 @@ func (self *receiveProviderPressureFixture) captureProviderFeedback(allowAck boo
 func (self *receiveProviderPressureFixture) proveNatCustody() {
 	self.t.Helper()
 	synctest.Wait()
-	if self.smallPrefix {
-		self.captureProviderFeedback(false)
-	}
+	self.captureProviderFeedback(false)
 	var owner *providerReliablePacket
 	select {
 	case owner = <-self.entered:
