@@ -269,10 +269,16 @@ type h3PathHoldFixture struct {
 	clientOverlapCount int
 }
 
-func h3PathHoldTest(t *testing.T, run func(t *testing.T, test *h3PathHoldFixture)) {
+// Runs the test on the fixture. With refuseH3 the host has no H3 socket to
+// give from the transport's start: the transport, which prefers H3, makes its
+// first H3 dial the moment it starts, at the virtual instant the test starts
+// at, so a refusal the test set itself could come after that dial had its
+// socket, and H3 would then carry the healthy path.
+func h3PathHoldTest(t *testing.T, refuseH3 bool, run func(t *testing.T, test *h3PathHoldFixture)) {
 	t.Helper()
 	h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
 		test := &h3PathHoldFixture{t: t, network: network}
+		test.refuseH3.Store(refuseH3)
 		network.setRule(func(h3FakePacket) bool { return !test.silent.Load() })
 		test.peer = newH3FakePeer(t, network, authority, h3FakePeerConfig{serve: test.serve})
 		test.h1 = &h3FallbackH1{t: t}
@@ -375,11 +381,14 @@ func (self *h3PathHoldFixture) waitForDeath(count int, timeout time.Duration) ti
 }
 
 // H1 carries alone until it has been up long enough to show it carries, with
-// no H3 socket to be had; then H3 can dial again, on a path whose flows die
-// right after their handshake.
+// no H3 socket to be had since the transport started (h3PathHoldTest's
+// refuseH3); then H3 can dial again, on a path whose flows die right after
+// their handshake.
 func (self *h3PathHoldFixture) h1CarriesThenHostileH3() {
 	self.t.Helper()
-	self.refuseH3.Store(true)
+	if !self.refuseH3.Load() {
+		self.t.Fatalf("the transport started with an H3 socket to give")
+	}
 	if took := self.fixture.waitFor(time.Minute, func() bool { return self.mode() == TransportModeH1 }); took < 0 {
 		self.t.Fatalf("H1 did not carry")
 	}
@@ -395,7 +404,7 @@ func (self *h3PathHoldFixture) h1CarriesThenHostileH3() {
 // an Auto transport EarlyDeathCount early deaths of H3, while H1 carries. Then
 // H1 carries it for the hold, in which H3 dials nothing.
 func TestH3PathHoldFallsBackToH1AfterEarlyDeaths(t *testing.T) {
-	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
+	h3PathHoldTest(t, true, func(t *testing.T, test *h3PathHoldFixture) {
 		holdSettings := DefaultH3PathHoldSettings()
 		test.h1CarriesThenHostileH3()
 		holdStart := test.waitForDeath(holdSettings.EarlyDeathCount, 5*time.Minute)
@@ -419,7 +428,7 @@ func TestH3PathHoldFallsBackToH1AfterEarlyDeaths(t *testing.T) {
 // seconds of service, it keeps giving them. Once H1 comes up and carries, the
 // hold those deaths built holds H3 off.
 func TestH3PathHoldDialsOnWhileNothingElseCarries(t *testing.T) {
-	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
+	h3PathHoldTest(t, false, func(t *testing.T, test *h3PathHoldFixture) {
 		holdSettings := DefaultH3PathHoldSettings()
 		test.h1.down()
 		test.hostile.Store(true)
@@ -456,7 +465,7 @@ func TestH3PathHoldDialsOnWhileNothingElseCarries(t *testing.T) {
 // A connection that dies of silence long after its handshake costs it no hold
 // either: H3 dials again once the path answers.
 func TestH3PathHoldNeverHoldsAHealthyPath(t *testing.T) {
-	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
+	h3PathHoldTest(t, false, func(t *testing.T, test *h3PathHoldFixture) {
 		if took := test.fixture.waitFor(10*time.Second, func() bool { return test.mode() == TransportModeH3 }); took < 0 {
 			t.Fatalf("H3 did not carry")
 		}
@@ -495,7 +504,7 @@ func TestH3PathHoldNeverHoldsAHealthyPath(t *testing.T) {
 // is held twice as long; once the path carries the flows, H3 carries the
 // transport again for good.
 func TestH3PathHoldRetriesH3AfterTheBackoff(t *testing.T) {
-	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
+	h3PathHoldTest(t, true, func(t *testing.T, test *h3PathHoldFixture) {
 		holdSettings := DefaultH3PathHoldSettings()
 		test.h1CarriesThenHostileH3()
 		holdStart := test.waitForDeath(holdSettings.EarlyDeathCount, 5*time.Minute)
@@ -539,7 +548,7 @@ func TestH3PathHoldRetriesH3AfterTheBackoff(t *testing.T) {
 // the given up connection; while H1 carries, the hold stops those re-dials
 // after the early deaths it counts.
 func TestH3PathHoldRedialsNeverOverlap(t *testing.T) {
-	h3PathHoldTest(t, func(t *testing.T, test *h3PathHoldFixture) {
+	h3PathHoldTest(t, true, func(t *testing.T, test *h3PathHoldFixture) {
 		holdSettings := DefaultH3PathHoldSettings()
 		// traffic on the stream lane, as a busy carrier has
 		ctx, cancel := context.WithCancel(context.Background())
