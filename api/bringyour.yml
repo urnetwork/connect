@@ -15381,8 +15381,14 @@ components:
     # only to a route whose record is in Postgres, and so does the 409
     # `idempotency_outcome_unknown`, except on a route that records its answer
     # in its own transaction; the 422 does not apply to a route that folds its
-    # request into the key. The server's route table of idempotent routes
-    # (api/route_idempotency.go) says which route is which.
+    # request into the key. A route's description says what is its own: that
+    # the key is bound to its body, that its answer commits with its effect,
+    # how long it keeps its answers and how large a body it takes when that
+    # differs from the text below, and the headers that change what it does.
+    # The server's table of idempotent routes (routeidempotency/routes.go)
+    # says which route is which, and the server's
+    # TestSpecDocumentsTheIdempotencyKeyOnExactlyTheKeyedRoutes holds this
+    # document to it both ways.
     # `x-request-option: true` marks a per-call
     # header, not an input of the operation: the sdk's JS client takes it in
     # the call's `options.headers`, not as a positional parameter, so an
