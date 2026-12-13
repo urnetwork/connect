@@ -15979,6 +15979,14 @@ components:
             some traffic for a short time after it reads `replacing`. An
             `auto` or `manual` proxy reads `assigned` until its exit is
             replaced or held.
+
+            While a `strict` proxy's confirmed exit is down, the proxy keeps
+            its slot on that exit (a provider serves at most 3 unique-exit
+            proxies) for up to 24 hours from when the exit was marked
+            failing, so no other proxy can take the slot and the same IP can
+            reopen. After that the slot is released: the proxy goes back to
+            `assigned` only if the exit still has a slot free when it answers
+            again.
           type: string
           oneOf:
             - title: ProxyExitStateAssigned
@@ -17251,11 +17259,15 @@ components:
                 connections, ends open ones, and checks every 15 to 20
                 seconds. It starts again on its own only once the reason it
                 stopped has cleared and a check finds the same address. Only
-                rotate-exit moves it to a new address. A new exit carries
-                nothing until its first check passes, and reads `exit.state`
-                `pending` until then. After rotate-exit the old exit can
-                still carry traffic until the proxy follows, within about 20
-                seconds.
+                rotate-exit moves it to a new address. While its confirmed
+                exit is down, the proxy keeps its slot on that exit for up to
+                24 hours from when it went down, so no other proxy can take
+                the slot and the same IP can start again. After that the slot
+                is released, and the proxy starts again only if the exit
+                still has a slot free. A new exit carries nothing until its
+                first check passes, and reads `exit.state` `pending` until
+                then. After rotate-exit the old exit can still carry traffic
+                until the proxy follows, within about 20 seconds.
               type: string
               oneOf:
                 - title: UniqueExitReplaceAuto
@@ -17279,7 +17291,9 @@ components:
                 and a running proxy without supply has no exit. Without
                 `unique_exit` the proxy still spreads its connections over
                 several residential exits, which can change during a
-                session. Absent allows any exit.
+                session. Absent allows any exit, but a `unique_exit` proxy
+                then prefers exits that are not residential and takes a
+                residential one only when no other exit is available.
               type: string
               oneOf:
                 - title: ExitClassResidential
@@ -19580,7 +19594,9 @@ components:
             Optional. `residential` keeps the exit on a provider whose exit
             address and connection address both classify as a consumer
             access ISP (see `/network/find-providers2` `exit_class`); an exit
-            that stops passing is moved (`auto`) or held (`manual`).
+            that stops passing is moved (`auto`) or held (`manual`). Absent,
+            the exit is drawn from providers that are not residential first,
+            and is a residential one only when no other exit is available.
           type: string
           oneOf:
             - title: ClientExitClassResidential
