@@ -108,8 +108,16 @@ func TestContractControlUsesTwoDistinctWarmSocketProofs(t *testing.T) {
 			t.Fatal("contract request did not complete")
 		}
 	}
-	firstWarm, secondWarm := call(), call()
-	firstSocket, secondSocket := awaitSocket(), awaitSocket()
+	// The second warm call starts once the first POST is held on its socket,
+	// so no request of either call waits on a dial while the other frees a
+	// socket. net/http hands such a request the freed socket and pools the
+	// one it dialed; when that dial ends after the warm sockets went idle,
+	// that socket, which no POST verified, is the most recently idle one and
+	// the first a repeat POST takes.
+	firstWarm := call()
+	firstSocket := awaitSocket()
+	secondWarm := call()
+	secondSocket := awaitSocket()
 	if firstSocket == secondSocket {
 		t.Fatal("warm proofs must come from distinct sockets")
 	}
