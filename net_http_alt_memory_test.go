@@ -744,8 +744,19 @@ func TestAltMemoryGoawayRetiresPoolAndJoinsShutdown(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("GOAWAY left shutdown goroutines blocked")
 	}
-	if conn.Context().Err() == nil {
+	// Shutdown returns once the server has the client's CONNECTION_CLOSE.
+	// quic-go writes that close before it ends the client connection's
+	// context, so the client's close can still be finishing here.
+	select {
+	case <-conn.Context().Done():
+	case <-time.After(2 * time.Second):
 		t.Fatal("GOAWAY connection remained live")
+	}
+	// the client's HTTP/3 layer retired it for the GOAWAY: a local H3_NO_ERROR
+	var closeErr *quic.ApplicationError
+	if cause := context.Cause(conn.Context()); !errors.As(cause, &closeErr) || closeErr.Remote ||
+		closeErr.ErrorCode != quic.ApplicationErrorCode(http3.ErrCodeNoError) {
+		t.Fatalf("GOAWAY connection ended by %v, not by the client's retirement", cause)
 	}
 	// Sweep an expired entry without dialling a server which has shut down.
 	client.CloseIdleConnections()
