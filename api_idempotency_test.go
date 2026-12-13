@@ -236,12 +236,13 @@ func TestIdempotentOperationNeverSharesItsKeyInFlight(t *testing.T) {
 }
 
 // What each answer does to the operation: a definitive answer (a success, a
-// refusal the server records, a 409 for an answer it ran but did not keep)
-// retires the key; an answer the server does not record (a refused
-// credential, a rate limit, a server error, a handler's own 409) returns with
-// the key kept for the operation's next request; no answer yet (a transport
-// error, a copy in progress) is retried with the key inside the request; and a
-// 409 outcome unknown fails the operation.
+// refusal the server records, a 409 for an answer it ran but did not keep, a
+// refusal made before anything was sent) retires the key; an answer the
+// server does not record (a refused credential, a rate limit, a server error,
+// a handler's own 409) returns with the key kept for the operation's next
+// request; no answer yet (a transport error, a copy in progress, a join that
+// holds a failure that may have reached the server) is retried with the key
+// inside the request; and a 409 outcome unknown fails the operation.
 func TestIdempotentOperationEndsOnlyOnADefinitiveAnswer(t *testing.T) {
 	const (
 		retried = iota
@@ -268,6 +269,8 @@ func TestIdempotentOperationEndsOnlyOnADefinitiveAnswer(t *testing.T) {
 		{name: "rate limited", outcome: idempotencyTestStatus(http.StatusTooManyRequests), then: kept},
 		{name: "server error", outcome: idempotencyTestStatus(http.StatusInternalServerError), then: kept},
 		{name: "unavailable", outcome: idempotencyTestRefusal(http.StatusServiceUnavailable, "idempotency_unavailable"), then: kept},
+		{name: "not sent", outcome: &RequestNotSentError{Err: errors.New("synthetic refusal before sending")}, then: retired},
+		{name: "a join with a part not sent", outcome: errors.Join(&RequestNotSentError{Err: errors.New("synthetic refusal before sending")}, errors.New("synthetic transport failure")), then: retried},
 	} {
 		ctx := context.Background()
 		clock := newIdempotencyTestClock()
@@ -295,6 +298,59 @@ func TestIdempotentOperationEndsOnlyOnADefinitiveAnswer(t *testing.T) {
 				t.Errorf("%s: answered %v then %v, sent %q; want the operation failed", c.name, err, againErr, sent)
 			}
 		}
+	}
+}
+
+// A request refused before any of it was sent (RequestNotSentError), such as
+// one without the credential its route needs, never reached the server: the
+// operation ends with that refusal as it was, after one attempt and no wait
+// for a retry, and never reports an operation that may have taken effect. The
+// same failure unmarked may have reached the server, so it is still an
+// unknown outcome, retried with the key. And once a request of the operation
+// may have reached the server, a later refusal before sending leaves the
+// outcome unknown: the earlier copy may have run, so the operation retries
+// with its key until it gets the answer.
+func TestIdempotentOperationEndsWithARefusalThatWasNotSent(t *testing.T) {
+	ctx := context.Background()
+	refusal := errors.New("synthetic refusal before sending")
+	notSent := &RequestNotSentError{Err: refusal}
+
+	clock := newIdempotencyTestClock()
+	start := clock.Now()
+	transport := &idempotencyTestTransport{clock: clock, outcomes: []error{notSent}}
+	operation := newIdempotencyTestOperation(DefaultIdempotentOperationSettings(), clock)
+	post := operation.HttpPostRaw(transport.post)
+	_, err := post(ctx, idempotencyTestUrl, []byte(`{}`), "")
+	if err != error(notSent) || !errors.Is(err, refusal) || err.Error() != refusal.Error() || errors.Is(err, ErrIdempotentOperationFailed) {
+		t.Fatalf("a refusal before sending answered %v, want the refusal as it was", err)
+	}
+	if sent := transport.sent(); len(sent) != 1 || !clock.Now().Equal(start) {
+		t.Fatalf("a refusal before sending made %d attempts over %s, want one and no wait for a retry", len(sent), clock.Now().Sub(start))
+	}
+	if _, err := post(ctx, idempotencyTestUrl, []byte(`{}`), ""); !errors.Is(err, ErrIdempotentOperationEnded) || len(transport.sent()) != 1 {
+		t.Fatalf("the operation the refusal ended answered %v after %d attempts, want it ended", err, len(transport.sent()))
+	}
+
+	// the same failure unmarked: no answer yet, retried with the key
+	clock = newIdempotencyTestClock()
+	transport = &idempotencyTestTransport{clock: clock, outcomes: []error{refusal}}
+	operation = newIdempotencyTestOperation(DefaultIdempotentOperationSettings(), clock)
+	if _, err := operation.HttpPostRaw(transport.post)(ctx, idempotencyTestUrl, []byte(`{}`), ""); err != nil {
+		t.Fatalf("an unmarked failure was not retried to its answer: %v", err)
+	}
+	if sent := transport.sent(); len(sent) != 2 || sent[0] != operation.Key() || sent[1] != sent[0] {
+		t.Fatalf("an unmarked failure's attempts carried keys %q, want the operation's key %q twice", sent, operation.Key())
+	}
+
+	// a refusal before sending after a request that may have reached the server
+	clock = newIdempotencyTestClock()
+	transport = &idempotencyTestTransport{clock: clock, outcomes: []error{errors.New("synthetic transport failure"), notSent}}
+	operation = newIdempotencyTestOperation(DefaultIdempotentOperationSettings(), clock)
+	if _, err := operation.HttpPostRaw(transport.post)(ctx, idempotencyTestUrl, []byte(`{}`), ""); err != nil {
+		t.Fatalf("a refusal before sending, after a request that may have run, ended the operation with %v", err)
+	}
+	if sent := transport.sent(); len(sent) != 3 || sent[0] != operation.Key() || sent[1] != sent[0] || sent[2] != sent[0] {
+		t.Fatalf("the attempts carried keys %q, want the operation's key %q three times", sent, operation.Key())
 	}
 }
 

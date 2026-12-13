@@ -35,6 +35,13 @@ import (
 // new operation sends the request again. Two requests in flight never share a
 // key.
 //
+// A request refused before any of it was sent (RequestNotSentError), such as
+// one without the credential its route needs, never reached the server: its
+// refusal is the operation's answer, returned as it is, with no retry and no
+// ErrIdempotentOperationFailed. Once a request of the operation may have
+// reached the server, a later refusal before sending leaves the outcome
+// unknown, since the earlier copy may have run.
+//
 // A server that does not deduplicate ignores the key, and the request runs as
 // before it. net/http never sees a key it would replay a POST for:
 // UrIdempotencyKeyHeader is not one of the names net/http treats as replayable,
@@ -73,6 +80,29 @@ var ErrIdempotentOperationEnded = errors.New("the operation already ended")
 
 // A request of the operation is in flight: two requests never share a key.
 var ErrIdempotentOperationInFlight = errors.New("a request of the operation is in flight")
+
+// A request that was refused before any of it was sent: a refusal the client
+// makes itself, such as a route's credential that the client does not hold.
+// The server never saw the request, so an IdempotentOperation ends with this
+// error as it is, rather than retrying it as an unknown outcome and reporting
+// ErrIdempotentOperationFailed. Mark only a request nothing of which was
+// written, on the request's own error chain: a failure that may have reached
+// the server, or a join that holds one, stays an unknown outcome. The marker
+// is transparent: Error is Err's, and errors.Is and errors.As see through it.
+type RequestNotSentError struct {
+	Err error
+}
+
+func (self *RequestNotSentError) Error() string {
+	if self.Err == nil {
+		return "the request was not sent"
+	}
+	return self.Err.Error()
+}
+
+func (self *RequestNotSentError) Unwrap() error {
+	return self.Err
+}
 
 type idempotencyKeyContextKey struct{}
 
@@ -129,15 +159,22 @@ const (
 	idempotencyUnknown
 	// the server cannot tell: a copy of the request ended without an answer
 	idempotencyOutcomeLost
+	// refused before any of the request was sent (RequestNotSentError): the
+	// server never saw it, so the refusal is final
+	idempotencyNotSent
 )
 
 // The outcome of a request whose transport returned err, as the server
 // records answers for a key: a status the server records is an answer, and
-// one it gives back for a retry is not final. An error without a status
-// carries no answer.
+// one it gives back for a retry is not final. A refusal before sending is
+// final, since the server never saw the request. Any other error without a
+// status carries no answer.
 func idempotencyOutcomeOf(err error) idempotencyOutcome {
 	if err == nil {
 		return idempotencyAnswered
+	}
+	if idempotencyRequestNotSent(err) {
+		return idempotencyNotSent
 	}
 	var statusError *HttpStatusError
 	if !errors.As(err, &statusError) {
@@ -173,6 +210,18 @@ func idempotencyOutcomeOf(err error) idempotencyOutcome {
 	default:
 		return idempotencyNotFinal
 	}
+}
+
+// Whether err is a refusal made before any of its request was sent: a
+// RequestNotSentError on err's own chain. The parts of a join are not
+// searched, since another part may have reached the server.
+func idempotencyRequestNotSent(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, ok := err.(*RequestNotSentError); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Tunables of an IdempotentOperation.
@@ -232,6 +281,9 @@ type IdempotentOperation struct {
 
 	stateLock sync.Mutex
 	inFlight  bool
+	// a request of the operation may have reached the server: one that ended
+	// any way but as a refusal before sending
+	sent bool
 	// a definitive answer or a failure ended the operation, and retired its
 	// key
 	ended bool
@@ -305,14 +357,38 @@ func (self *IdempotentOperation) fail(err error) error {
 	return self.endErr
 }
 
+// Ends the operation after a request refused before it was sent, when no
+// request of the operation may have reached the server: its key was never
+// sent, and the refusal is its answer. Otherwise the operation is unchanged,
+// and its outcome stays unknown.
+func (self *IdempotentOperation) finishNotSent() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.sent {
+		return false
+	}
+	self.inFlight = false
+	self.ended = true
+	return true
+}
+
+// Notes that a request of the operation may have reached the server.
+func (self *IdempotentOperation) setSent() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.sent = true
+}
+
 // Sends each request through httpPostRaw with the operation's key, and
 // retries it with the same key while its outcome is unknown, until the
 // deadline (see the file comment). The url and the body are the caller's: the
 // operation never reads them. An answer that is not final (a refused
 // credential, a rate limit, a server error) returns to the caller with the key
 // kept, so the caller's own retry within the operation, such as after a token
-// refresh, carries it. When the caller's ctx ends, the request returns, and
-// the operation keeps its key until its deadline.
+// refresh, carries it. A refusal before sending (RequestNotSentError) ends the
+// operation and returns as it is, unless an earlier request of the operation
+// may have reached the server. When the caller's ctx ends, the request
+// returns, and the operation keeps its key until its deadline.
 func (self *IdempotentOperation) HttpPostRaw(httpPostRaw HttpPostRawFunction) HttpPostRawFunction {
 	return func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
 		if err := self.begin(); err != nil {
@@ -328,7 +404,20 @@ func (self *IdempotentOperation) HttpPostRaw(httpPostRaw HttpPostRawFunction) Ht
 			}
 			bodyBytes, err := httpPostRaw(WithIdempotencyKey(attemptCtx, self.key), requestUrl, requestBodyBytes, byJwt)
 			cancel()
-			switch idempotencyOutcomeOf(err) {
+			outcome := idempotencyOutcomeOf(err)
+			if outcome == idempotencyNotSent {
+				if self.finishNotSent() {
+					// the server never saw the operation: the refusal is its
+					// answer, as it is
+					return nil, err
+				}
+				// an earlier request may have reached the server, so the
+				// outcome is still unknown
+				outcome = idempotencyUnknown
+			} else {
+				self.setSent()
+			}
+			switch outcome {
 			case idempotencyAnswered:
 				self.finish(true)
 				return bodyBytes, err
