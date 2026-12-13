@@ -41,6 +41,9 @@ func TestApiOutOfBandControlUsesRefreshedJwt(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		control := NewApiOutOfBandControl(ctx, NewClientStrategyWithDefaults(ctx), "old-jwt", server.URL)
+		// send returns once the callback runs, before the request returns its
+		// decoded response Pack to the pool. Join it so no return outlives the test.
+		defer control.CloseAndWait(t.Context())
 
 		send := func() {
 			done := make(chan error, 1)
@@ -110,7 +113,12 @@ func TestApiOutOfBandControlCloseAndWaitJoinsPostClientClosePoolOwnership(t *tes
 			"test-jwt",
 			server.URL,
 		)
-		client := NewClient(ctx, NewId(), control, DefaultClientSettings())
+		// Nothing here reads the client's key. Published, it is a request on this
+		// control that the client's close does not join, and its response Pack
+		// could reach the pool between the counts below.
+		settings := DefaultClientSettings()
+		settings.SkipClientKeyPublication = true
+		client := NewClient(ctx, NewId(), control, settings)
 		if err := client.CloseAndWait(ctx); err != nil {
 			t.Fatalf("close client before cleanup request: %v", err)
 		}
