@@ -573,6 +573,9 @@ func TestSendSequenceContractRequestIdEndsAtItsDeadline(t *testing.T) {
 			}
 		}
 
+		// The sequence reports the failure before it closes, and a message sent
+		// before then joins it and fails with it, with no wait of its own.
+		synctest.Wait()
 		send("second")
 		synctest.Wait()
 		after := requestIds()[len(failed):]
