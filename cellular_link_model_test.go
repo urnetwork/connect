@@ -209,6 +209,15 @@ func (self cellularLinkProfile) withTcp(policy cellularTcpPolicy) cellularLinkPr
 	return self
 }
 
+// The profile with its round trip, jitter, rates, MTU and queue, and no random
+// loss: only a condition the test sets, such as an outage, loses a packet.
+func (self cellularLinkProfile) withoutRandomLoss() cellularLinkProfile {
+	self.name += ", no random loss"
+	self.loss = 0
+	self.burst = nil
+	return self
+}
+
 // The tcp retransmission timeout at the profile's round trip: the smoothed
 // round trip plus four times its variation, at least Linux's 200 ms.
 func (self cellularLinkProfile) retransmitTimeout() time.Duration {

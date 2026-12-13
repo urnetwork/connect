@@ -964,6 +964,12 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// evidence for one missing Pack. Recovery is limited to one immediate
 		// retransmit per item; ordinary timeout/backoff owns any further loss.
 		SelectiveAckGapThreshold: 3,
+		// A Pack written before the destination reported a network change went
+		// toward the path a handover took down, so one later delivery proves
+		// it lost and the handover's loss heals one round trip after the
+		// destination is back, not at a resend timer that backed off through
+		// the outage.
+		PeerNetworkChangeGapThreshold: 1,
 		// Recover a small scoreboard of proven holes per ACK round. QUIC still
 		// paces these writes; the cap prevents a window-wide retry burst.
 		SelectiveAckGapBurstSize: 4,
@@ -5888,6 +5894,18 @@ type SendBufferSettings struct {
 	// recover the earliest missing Pack before its resend timeout. Zero disables
 	// gap recovery; each item can trigger it at most once.
 	SelectiveAckGapThreshold int
+	// The number of distinct later selectively acknowledged Packs that prove a
+	// Pack lost when the Pack was first written before the destination's
+	// latest network change notice (its network quality notification,
+	// transfer_peer_network_change.go). Such a Pack went toward the path the
+	// destination had before the change, which a handover takes down with
+	// what is on it: it is not late behind a later Pack the destination
+	// acknowledged, it is lost, and the reordering allowance of
+	// SelectiveAckGapThreshold does not apply. The recovery is the gap
+	// recovery's: one immediate write per item, inside
+	// SelectiveAckGapBurstSize. Non-positive, or not below
+	// SelectiveAckGapThreshold, keeps SelectiveAckGapThreshold.
+	PeerNetworkChangeGapThreshold int
 	// WindowLatencyBudget bounds the admitted window to twice what the
 	// destination delivers within its path round trip plus this budget, so a
 	// window grown on a queue-inflated round trip cannot stand as queue
@@ -7612,6 +7630,10 @@ type SendSequence struct {
 	// Owned by the send worker. Once applied, selective evidence stays known
 	// for the sequence lifetime even after cumulative progress clears it.
 	selectiveAckObserved bool
+	// When the destination's latest network change notice arrived, unix
+	// nanos, zero for none (transfer_peer_network_change.go). Written by the
+	// client's network quality worker, read by the send worker.
+	peerNetworkChangeNanos atomic.Int64
 	// Nil in production; deterministically observes full-flight recovery work.
 	beforeSelectiveAckRecoveryForTest func()
 
@@ -9310,7 +9332,7 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 		if 0 < threshold && gapRecoveryCount < burstSize && !lateNotLost &&
 			!item.selectiveGapRecovered &&
 			(item.ackTailProbeCount == 0 || item.recoveryKind != sendRecoveryNone) &&
-			threshold <= provingAckCount {
+			self.selectiveAckGapThresholdFor(item, threshold) <= provingAckCount {
 			item.selectiveGapRecovered = true
 			self.selectiveGapRecoveryActive = true
 			// New proof can accelerate recovery, but cannot postpone an
