@@ -209,6 +209,26 @@ class SpecTest(unittest.TestCase):
         defaults = settings["get"]["responses"]["200"]["content"]["application/json"]["examples"]["defaults"]["value"]
         self.assertEqual([], defaults["charging"])
 
+    def test_gamma_purchases_document_outcome_unknown_after_a_lost_commit(self):
+        # server controller/gamma_controller.go gammaPurchaseStart.issue: a
+        # purchase whose commit reply was lost reads whether it committed, and
+        # answers idempotency_outcome_unknown itself, with a key or without
+        # one, when it cannot
+        paths = self.spec["paths"]
+        for path in ("/pay/gamma/intent", "/pay/gift/gamma-intent"):
+            with self.subTest(path=path):
+                post = paths[path]["post"]
+                description = " ".join(post["description"].split())
+                self.assertIn("the request reads whether", description)
+                self.assertIn("409 `idempotency_outcome_unknown`", description)
+                self.assertIn("with a key or without one", description)
+                self.assertEqual(
+                    "#/components/responses/IdempotencyConflict",
+                    post["responses"]["409"]["$ref"],
+                )
+        key = " ".join(self.spec["components"]["parameters"]["IdempotencyKey"]["description"].split())
+        self.assertIn("answers it only when the database's reply to its own commit was lost", key)
+
     def test_sn_artifact_documents_the_final_404(self):
         # server api/handlers/sn_handlers.go SnArtifact: a hash the store holds
         # no payout artifact under is 404, not 502. The v1 carry sweep's root
