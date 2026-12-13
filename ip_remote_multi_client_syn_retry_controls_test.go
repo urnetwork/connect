@@ -241,6 +241,81 @@ func TestNativeSynRetryClosedGenerationRejectsQueuedRetry(t *testing.T) {
 	nativeSynRetryGenerationCase(t, "closed-generation")
 }
 
+// The source's later SYN finds no exit, so nothing replaces the earlier SYN's
+// paid cache. The later SYN still ends the earlier attempt: neither a retry
+// queued before it nor one that a later refusal of the earlier race queues may
+// offer the earlier sequence to a provider.
+func nativeSynRetryRefusedNewSynCase(t *testing.T, port int, queuedBefore bool) {
+	t.Helper()
+	GetMessagePoolAggregateStats()
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		path := reraceFlow(4, 0, port)
+		harness := newReraceHarness(t, []reraceExitSpec{
+			{name: "a", tier: 0, answer: reraceAlways(reraceSilent)},
+			{name: "b", tier: 1, answer: reraceAlways(reraceSilent)},
+			{name: "c", tier: 2, answer: reraceAlways(reraceSilent)},
+		}, nil)
+		a, b := harness.channel("a"), harness.channel("b")
+		// The earlier SYN races a and b and leaves c untried.
+		harness.multiClient.groupRaceCandidatesForTest = func(*parsedPacketGroup) []*multiClientChannel {
+			return []*multiClientChannel{a, b}
+		}
+		if !privateCrossWindowNativeSyn(harness, path) {
+			t.Fatal("earlier native SYN refused")
+		}
+		harness.multiClient.groupRaceCandidatesForTest = nil
+		update := harness.update(path)
+		owner := synRetryControlOwner(t, update)
+		var release func()
+		if queuedBefore {
+			var entered <-chan struct{}
+			entered, release = synRetryControlHold(t, harness)
+			harness.inject("a", reraceProviderSignal(t, path))
+			synRetryControlEntered(t, entered)
+		}
+		harness.multiClient.groupRaceCandidatesForTest = func(*parsedPacketGroup) []*multiClientChannel { return nil }
+		next := *path
+		next.SequenceNumber += 100
+		if privateCrossWindowNativeSyn(harness, &next) {
+			t.Fatal("later native SYN found an exit")
+		}
+		harness.multiClient.groupRaceCandidatesForTest = nil
+		update.stateLock.Lock()
+		premise := update.synRetry == owner && update.client.Load() == nil && update.dialFailedSynSeen && update.dialFailedSyn == next.SequenceNumber
+		update.stateLock.Unlock()
+		if !premise {
+			t.Fatal("refused later SYN did not leave the earlier cache beside the later attempt")
+		}
+		if queuedBefore {
+			release()
+			harness.settle()
+		} else {
+			// a refuses the earlier SYN only now, as the later attempt's first failure
+			harness.inject("a", reraceProviderSignal(t, path))
+		}
+		earlier := map[string]int{}
+		for _, name := range []string{"a", "b", "c"} {
+			for _, syn := range harness.exit(name).syns(path) {
+				if syn.path.SequenceNumber == path.SequenceNumber {
+					earlier[name]++
+				}
+			}
+		}
+		if earlier["a"] != 1 || earlier["b"] != 1 || earlier["c"] != 0 {
+			t.Fatalf("SYN_RETRY_STALE_SEQUENCE_OFFERED: a=%d b=%d c=%d", earlier["a"], earlier["b"], earlier["c"])
+		}
+	})
+}
+
+func TestNativeSynRetryRefusedNewSynRevokesQueuedOldRetry(t *testing.T) {
+	nativeSynRetryRefusedNewSynCase(t, 51314, true)
+}
+
+func TestNativeSynRetryRefusedNewSynBlocksLaterOldRetry(t *testing.T) {
+	nativeSynRetryRefusedNewSynCase(t, 51315, false)
+}
+
 func nativeSynRetryCloseCase(t *testing.T, name string) {
 	t.Helper()
 	GetMessagePoolAggregateStats()
