@@ -6510,3 +6510,36 @@ Known limits, which would change the wire or the order of the carriers:
 - a resolver that forwards only needs the carrier's name delegated to the front;
 - where DoH is blackholed, the plain dns fallback leaves about two of a request's
   15 s.
+
+## Design note: release receipts on devices (owner, 2026-12-12)
+
+The gated release keeps no link from a device to the records it was released.
+This replaces R3's ledger of identities and records for every client that
+keeps receipts; a request without them is answered `update_required`.
+
+- Receipt (`net_extender_directory_receipt.go`): a record's key, the epoch the
+  record was last released to the device in, and the day the device was last
+  counted for it. XChaCha20-Poly1305 under the operator's secret, with the
+  network and client ids as associated data, so it opens for that device alone
+  and only the operator can read or make one. It holds the record for the
+  country cap until the end of the day the client window after its day, and is
+  a ticket to the record for the rest of its epoch. About 120 characters; a
+  request carries at most 16.
+- Release (`ExtenderReleasePolicy.ReleaseWithReceipts`,
+  `net_extender_directory_release_receipt.go`): the same partition, count,
+  probation, request limits, cap and outcomes as `Release`. This epoch's
+  receipts are dealt again for nothing; a receipt that holds its record is never
+  refused it at the cap and not counted again; new records are drawn at random
+  within the partition, not in an order the identity keys.
+- Ledger (`ExtenderReleaseReceiptLedger`): a device's requests and its epoch's
+  disclosures are numbers, a record's countings in a country name no device,
+  and the two are written apart. The budget is reserved before the country's
+  counts and the unused part given back after, so no device is dealt past its
+  count, whatever it sends or keeps back. A device that keeps back a receipt
+  loses that record's place and is counted again for it, which errs toward the
+  cap. Receipts the operator makes from its own rows of a device before receipts
+  (`HeldReceipts`) count as the device's.
+- Server: the counters are Redis keys named by HMACs under a random key drawn
+  each epoch and deleted a day after it; a release writes only count rows,
+  under the country's lock. Client: the sdk keeps the receipts with the release
+  schedule and sends them with each release and block report.

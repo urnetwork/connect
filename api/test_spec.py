@@ -492,6 +492,45 @@ class SpecTest(unittest.TestCase):
         self.assertIn("403", proofs["responses"])
         self.assertIn("originals", [parameter["name"] for parameter in proofs["parameters"]])
 
+    def test_wallet_histories_need_sign_in(self):
+        # server api/handlers/sn_wallet_history_readers.go: the operator's
+        # monitor or an admitted validator (owner decision 53, 2026-12-12)
+        paths = self.spec["paths"]
+        for path in (
+            "/sn/wallet/consent/history",
+            "/sn/wallet/network-consent/history",
+            "/sn/wallet/hotkey-consent/history",
+            "/sn/wallet/hotkey-delegation/history",
+        ):
+            with self.subTest(path=path):
+                operation = paths[path]["post"]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+                self.assertIn("503", operation["responses"])
+                self.assertIn("private, no-store", " ".join(operation["description"].split()))
+                self.assertNotIn("no authentication", operation["description"].lower())
+
+    def test_attempt_artifact_reads_sign_in(self):
+        # server api/handlers/sn_attempt_artifact_readers.go: the operator's
+        # monitor or an admitted validator once st.yml closes the reads
+        # (owner decision 51, 2026-12-12)
+        operations = self.spec["paths"]["/sn/attempt-artifact"]
+        for method in ("get", "head"):
+            with self.subTest(method=method):
+                operation = operations[method]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+                description = " ".join(operation["description"].split())
+                self.assertIn("private, no-store", " ".join(operations["get"]["description"].split()))
+                self.assertIn("attempt_artifact_reads", " ".join(operations["get"]["description"].split()))
+                self.assertNotIn("public, immutable", description)
+
     def test_local_references_resolve(self):
         def visit(value):
             if isinstance(value, dict):
