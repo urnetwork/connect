@@ -22669,6 +22669,9 @@ components:
               - uptime_last_24h
               - transfer_data_last_24h
               - payout_last_24h
+              - payout_asset
+              - payout_basis
+              - sn_payout_included
               - search_interest_last_24h
               - contracts_last_24h
               - clients_last_24h
@@ -22700,6 +22703,19 @@ components:
               payout_last_24h:
                 description: usdc
                 type: number
+              payout_asset:
+                description: the asset of `payout_last_24h`, always `USDC`
+                type: string
+              payout_basis:
+                description: |
+                  what `payout_last_24h` counts, always
+                  `legacy_escrow_credit_by_sweep_time_not_transfer_confirmation`:
+                  the provider's legacy USDC escrow credit, dated by the sweep
+                  that credited it, not by a confirmed payout transfer
+                type: string
+              sn_payout_included:
+                description: true when `payout_last_24h` includes subnet payouts; always false
+                type: boolean
               search_interest_last_24h:
                 description: matching search count
                 type: integer
