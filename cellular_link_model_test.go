@@ -24,7 +24,9 @@ package connect
 // The model. Each direction is one FIFO radio queue: a packet waits for the
 // packets before it at the direction's rate, then crosses in half the round
 // trip plus a jitter of up to half the round trip's, which never reorders
-// packets. A packet that would wait longer than the radio's queue is dropped.
+// packets. A packet that would wait longer than the radio's queue for the
+// packets ahead of it is dropped. A sleeping radio holds the packets sent while
+// it wakes, and the one that woke it keeps it awake for its idle time.
 // Loss is per packet: independent, or by the state of a two-state chain that
 // steps every 20 ms. Three carriers ride the link:
 //
@@ -39,7 +41,10 @@ package connect
 // Determinism. Every draw is keyed by what it decides -- the stream, the
 // chunk's index on it, the segment and the attempt -- rather than taken from a
 // generator's sequence, so a draw does not depend on how many draws other
-// goroutines of the bubble made before it. Every id and address is synthetic.
+// goroutines of the bubble made before it. Which frames a client sends, and
+// when, still follows the bubble's scheduling, which can move a chunk's index
+// or a wake-up's count, so two runs of a case can meet different draws. Every
+// id and address is synthetic.
 
 import (
 	"context"
@@ -121,8 +126,8 @@ type cellularLinkProfile struct {
 	// independent per packet; burst, when set, decides instead
 	loss  float64
 	burst *cellularBurstLoss
-	// the radio's buffer, as a wait: a packet that would wait longer is
-	// dropped
+	// the radio's buffer, as a wait: a packet that would wait longer for the
+	// packets ahead of it is dropped; a wake-up's wait does not count
 	queue time.Duration
 	// the radio sleeps after this long with no packet either way, and the
 	// next packet waits wakeMin..wakeMax for it to wake; zero never sleeps
@@ -445,7 +450,8 @@ func (self *cellularLink) transmit(direction cellularDirection, byteCount int, k
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	profile := &self.profile
-	start := now
+	// when the radio can carry the packet: now, or once it woke
+	ready := now
 	if 0 < profile.wakeIdle {
 		// a radio idle for its inactivity timer sleeps, and its next packet
 		// waits for it to wake
@@ -455,14 +461,18 @@ func (self *cellularLink) transmit(direction cellularDirection, byteCount int, k
 			self.wakeCount += 1
 			self.radioAwakeAt = now.Add(wake)
 		}
-		if start.Before(self.radioAwakeAt) {
-			start = self.radioAwakeAt
+		if ready.Before(self.radioAwakeAt) {
+			ready = self.radioAwakeAt
 		}
 	}
+	start := ready
 	if start.Before(self.queueFreeAt[direction]) {
 		start = self.queueFreeAt[direction]
 	}
-	if 0 < profile.queue && profile.queue < start.Sub(now) {
+	// a packet is dropped when the packets ahead of it would hold it longer
+	// than the queue; a wake-up's wait fills no queue, as the modem holds the
+	// packet through the radio's connection setup
+	if 0 < profile.queue && profile.queue < start.Sub(ready) {
 		return now, true
 	}
 	end := start.Add(time.Duration(int64(byteCount) * 8 * int64(time.Second) / profile.rate(direction)))

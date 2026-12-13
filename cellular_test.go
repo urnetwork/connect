@@ -54,7 +54,9 @@ import (
 )
 
 // The seeds every case runs, each a different draw of the same link. Fixed,
-// so each run of the suite meets exactly the losses of the one before it.
+// so a packet meets the same draws in every run; which packets a run sends,
+// and when, follows the bubble's scheduling (cellular_link_model_test.go,
+// Determinism).
 var cellularSeeds = []uint64{1, 2}
 
 // The app windows' exit timers (sdk app_window_exit_timers.go): connect's
