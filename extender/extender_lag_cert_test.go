@@ -793,6 +793,11 @@ func TestLagCertHeldMeansNameAndKey(t *testing.T) {
 	if csr := certificate.ActivationCsr(testLagCertExtenderId); csr == "" {
 		t.Fatal("no request for this key while the operator holds another key's")
 	}
+	// that request woke the poll: its wait is taken here, so each wait taken
+	// below is the one the lifecycle starts after the read just waited for
+	if wait := clock.nextWait(t); wait != 15*time.Second {
+		t.Fatalf("offer wait = %s, expected the offer poll timeout", wait)
+	}
 	// read again: the same mismatch asks no second pass
 	clock.advance(30 * time.Second)
 	api.waitPoll()
