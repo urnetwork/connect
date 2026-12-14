@@ -14124,7 +14124,7 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 	}
 	// The share: what this queue's pool would lend it at full demand, read now
 	// rather than frozen when the settings were built. The static permission
-	// ceiling (THROUGHPUTFIX §37.24).
+	// ceiling (THROUGHPUTFIX §38.9).
 	//
 	// Two things this deliberately is not. It is not the initial size: the
 	// initial is a starting value the rule climbs away from and never a bound,
@@ -14134,10 +14134,13 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 	// reserved elsewhere at that instant, and reading a transient as a limit
 	// pins the window at its floor for reasons that have nothing to do with
 	// the path. Obtainable is reported below for diagnosis and clamps nothing.
+	//
+	// A share of nothing is not the absence of a pool, which returned above. It
+	// is a pool the other attached queues' floors take whole, which lends this
+	// sequence nothing past its own floor, so the ceiling is the floor. Read as
+	// no pool, it took the whole pool instead, and the queue whose floor filled
+	// the pool raised every window from its floor to the pool.
 	ceiling := self.resendQueue.LendableByteCount()
-	if ceiling <= 0 {
-		ceiling = budget.TotalByteCount()
-	}
 	ceiling = max(ceiling, floor)
 	configuredCeiling := self.sendBufferSettings.DeliverySizedWindowCeilingByteCount
 	if 0 < configuredCeiling {

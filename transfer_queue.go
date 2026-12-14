@@ -181,7 +181,9 @@ func (self *transferQueue[T]) setLifetimeBudget() {
 // LendableByteCount is what this queue's pool would lend it at full demand:
 // the pool less the floors guaranteed to the other queues attached to it. The
 // static permission ceiling, read now rather than frozen when settings were
-// built. Zero means no shared pool.
+// built. Zero has two meanings, which Budget tells apart: no shared pool, or
+// a pool the other queues' floors take whole, which lends this queue nothing
+// past its own floor.
 func (self *transferQueue[T]) LendableByteCount() ByteCount {
 	self.stateLock.Lock()
 	budget := self.budget
