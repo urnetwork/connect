@@ -68,13 +68,14 @@ func newGroupDispositionQueueFixture(
 	settings.SendBufferSettings.ResendQueueRetainedByteAccounting = budget != nil
 	settings.SendBufferSettings.PrewarmOpeningContract = false
 	var enteredOnce sync.Once
+	// Only unpark releases the source. Canceling ctx closes its Done before
+	// the cancel reaches the client's contexts, so a source woken by ctx could
+	// start Run live and write ahead of the teardown it belongs to. closeClient
+	// cancels before it unparks, so a released source sees its cancellation.
 	settings.SendBufferSettings.beforeRunSendSequenceForTest = func(id sendSequenceId) {
 		if id.Destination == f.peer {
 			enteredOnce.Do(func() { close(f.entered) })
-			select {
-			case <-f.release:
-			case <-ctx.Done():
-			}
+			<-f.release
 		}
 	}
 	settings.SendBufferSettings.SendPackLifecycleObserver = func(event SendPackLifecycleObservation) {
