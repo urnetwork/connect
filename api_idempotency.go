@@ -90,6 +90,9 @@ var ErrIdempotentOperationInFlight = errors.New("a request of the operation is i
 // written, on the request's own error chain: a failure that may have reached
 // the server, or a join that holds one, stays an unknown outcome. The marker
 // is transparent: Error is Err's, and errors.Is and errors.As see through it.
+// A marker that is a nil pointer or wraps one is malformed: like a nil
+// pointer returned as an error, it is evidence of nothing, so the operation
+// returns it as it is and keeps its key.
 type RequestNotSentError struct {
 	Err error
 }
@@ -170,7 +173,8 @@ const (
 // one it gives back for a retry is not final. A refusal before sending is
 // final, since the server never saw the request. Any other error without a
 // status carries no answer. A malformed error, a nil pointer returned as an
-// error (alone, or as the status inside a wrapper), is evidence of nothing: it
+// error (alone, or as the status inside a wrapper) or a refusal before
+// sending whose marker is or wraps a nil pointer, is evidence of nothing: it
 // is not final, so the caller gets that very error back, unretried, and the
 // operation keeps its key. Reading its status would dereference nil.
 func idempotencyOutcomeOf(err error) idempotencyOutcome {
@@ -178,8 +182,9 @@ func idempotencyOutcomeOf(err error) idempotencyOutcome {
 		return idempotencyAnswered
 	}
 	// first: looking for the marker on its chain would unwrap a nil pointer,
-	// such as a nil *net.OpError, and dereference nil
-	if isNilPointerError(err) {
+	// such as a nil *net.OpError, and dereference nil, and a marker that is or
+	// wraps a nil pointer is malformed, not a refusal before sending
+	if isNilPointerError(err) || idempotencyMalformedNotSent(err, false) {
 		return idempotencyNotFinal
 	}
 	if idempotencyRequestNotSent(err) {
@@ -234,6 +239,30 @@ func isNilPointerError(err error) bool {
 	default:
 		return false
 	}
+}
+
+// Whether err's tree holds a RequestNotSentError that is a nil pointer or
+// wraps one, at once or deeper; inMarker when err is inside a marker. Such a
+// marker is malformed. The tree is read without unwrapping a nil pointer,
+// whose Unwrap may dereference nil, as a nil *net.OpError's does.
+func idempotencyMalformedNotSent(err error, inMarker bool) bool {
+	_, isMarker := err.(*RequestNotSentError)
+	inMarker = inMarker || isMarker
+	if isNilPointerError(err) {
+		// nothing below a nil pointer can be read
+		return inMarker
+	}
+	switch wrapper := err.(type) {
+	case interface{ Unwrap() error }:
+		return idempotencyMalformedNotSent(wrapper.Unwrap(), inMarker)
+	case interface{ Unwrap() []error }:
+		for _, part := range wrapper.Unwrap() {
+			if idempotencyMalformedNotSent(part, inMarker) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Whether err is a refusal made before any of its request was sent: a
@@ -411,8 +440,9 @@ func (self *IdempotentOperation) setSent() {
 // kept, so the caller's own retry within the operation, such as after a token
 // refresh, carries it. A refusal before sending (RequestNotSentError) ends the
 // operation and returns as it is, unless an earlier request of the operation
-// may have reached the server. When the caller's ctx ends, the request
-// returns, and the operation keeps its key until its deadline.
+// may have reached the server; a malformed marker, one that is or wraps a nil
+// pointer, returns as it is with the key kept. When the caller's ctx ends, the
+// request returns, and the operation keeps its key until its deadline.
 func (self *IdempotentOperation) HttpPostRaw(httpPostRaw HttpPostRawFunction) HttpPostRawFunction {
 	return func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
 		if err := self.begin(); err != nil {
