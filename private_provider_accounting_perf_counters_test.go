@@ -11,6 +11,7 @@ import (
 	"context"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 // A window channel without a client has no counter row, while a real zero
@@ -62,8 +63,16 @@ func TestProviderAccountingPerfCountersDistinguishUnavailableFromZero(t *testing
 }
 
 // The ordinary pump/queue locks stay held at real barriers while the capture
-// finishes; no timer or sleep lets a blocking implementation pass.
+// finishes; no timer or sleep lets a blocking implementation pass. synctest
+// does not count a mutex wait as durably blocked, so a capture that waited on
+// one of these locks would stall synctest.Wait and the bubble's clock forever.
+// The test waits instead on a real-clock bound made outside the bubble, which
+// only turns that hang into a prompt failure. Waiting on it is not durable
+// either, so the bubble's clock stands still and a capture that waits on a
+// timer cannot finish. A correct capture returns at once with the locks held.
 func TestProviderAccountingPerfCounterCaptureDoesNotWaitForPumpLocks(t *testing.T) {
+	// made outside the bubble, so it fires on the real clock
+	captureDeadline := time.After(10 * time.Second)
 	synctest.Test(t, func(t *testing.T) {
 		client := &Client{clientId: NewId(), ctx: context.Background(), sendBuffer: &SendBuffer{}, receiveBuffer: &ReceiveBuffer{}}
 		client.receivePackHandoffDropCount.Store(17)
@@ -81,10 +90,9 @@ func TestProviderAccountingPerfCounterCaptureDoesNotWaitForPumpLocks(t *testing.
 			receive, recovery = client.ReceiveStats(), client.SendRecoveryStats()
 			close(captured)
 		}()
-		synctest.Wait()
 		select {
 		case <-captured:
-		default:
+		case <-captureDeadline:
 			t.Error("counter capture waited for packet-needed locks")
 		}
 		queue.stateLock.Unlock()
