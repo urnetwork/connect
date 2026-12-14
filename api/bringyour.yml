@@ -4416,7 +4416,7 @@ paths:
         discovery draws from it first, and the US otherwise. Both is a 400.
 
         A provider counts for a carrier when it is connected, provides
-        publicly, and the egress probe saw its exit address, within the last
+        publicly, is modern (the only providers `/network/find-providers2` answers), and the egress probe saw its exit address, within the last
         24 hours, on the carrier's mobile network: the address's autonomous
         system, from GeoLite2 ASN, originates only routes that bgp.tools tags
         as a mobile network. The answer is aggregate only: a carrier is listed
