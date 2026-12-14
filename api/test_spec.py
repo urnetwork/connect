@@ -114,6 +114,9 @@ class SpecTest(unittest.TestCase):
             "/evs/v1/repos/{repo_id}/restore": {"post"},
             "/evs/v1/repos/{repo_id}/activate": {"post"},
             "/evs/v1/repos/{repo_id}/reseed": {"post"},
+            "/evs/v1/repos/{repo_id}/migrate": {"post"},
+            "/evs/v1/repos/{repo_id}/objects": {"get"},
+            "/evs/v1/repos/{repo_id}/move": {"post"},
             "/evs/v1/repos/{repo_id}/segments/{segment_id}": {"put"},
             "/evs/v1/repos/{repo_id}/push": {"post"},
             "/evs/v1/repos/{repo_id}/push/{push_id}/{part}": {"post"},
@@ -127,6 +130,8 @@ class SpecTest(unittest.TestCase):
             "/evs/v1/repos/{repo_id}/drops/preview": {"post"},
             "/evs/v1/repos/{repo_id}/drops/preview/{preview_id}": {"get"},
             "/evs/v1/repos/{repo_id}/drops": {"get"},
+            "/evs/v1/store/objects": {"get"},
+            "/evs/v1/store/object/{key}": {"get"},
             "/evs/v1/subscriptions": {"post", "get", "delete"},
         }
         methods = {"get", "put", "post", "delete", "patch"}
@@ -599,6 +604,7 @@ class GkmRoutesTest(unittest.TestCase):
         "/gkm/groups/{group_id}": {"get"},
         "/gkm/repos/{repo_id}/forms": {"get", "post"},
         "/gkm/repos/{repo_id}/drop-key": {"get"},
+        "/gkm/repos/{repo_id}/migrate": {"post"},
         "/gkm/groups/{group_id}/epochs": {"get"},
         "/gkm/groups/{group_id}/epochs/{n}": {"post"},
         "/gkm/groups/{group_id}/gen": {"get"},
