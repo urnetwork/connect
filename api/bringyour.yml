@@ -3865,7 +3865,8 @@ paths:
         could revoke the profile its first answer handed out
         (`revoke_previous`): a repeat of the key gets that answer for 5
         minutes, and while the record cannot be reached the request is
-        refused with 503 rather than run.
+        refused with 503 rather than run. Its answer commits with the new
+        profile.
       operationId: networkProxyOpenVpnProfile
       security:
         - BearerAuth: []
