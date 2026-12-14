@@ -24581,6 +24581,7 @@ components:
         - reliability_weights
         - client_counts
         - total_client_counts
+        - excused
         - country_multipliers
       properties:
         mean_reliability_weight:
@@ -24619,6 +24620,11 @@ components:
           type: array
           items:
             type: integer
+        excused:
+          description: indexed like reliability_weights; true only for a bucket no network has data for, whose values are filled from the network's nearest real bucket and left out of mean_reliability_weight
+          type: array
+          items:
+            type: boolean
         country_multipliers:
           type: [array, "null"]
           items:
