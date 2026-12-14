@@ -32,7 +32,7 @@ func (self *ClientStrategy) httpPlatformDirect(request *http.Request) (*httpResu
 		defer cancel()
 		request = request.WithContext(ctx)
 	}
-	client := &http.Client{Transport: platformDirectHttpTransport()}
+	client := &http.Client{Transport: &browserHttpTransport{inner: self.settings.BrowserHttpTransport}}
 	response, err := httpClientForRequest(client, request).Do(request)
 	if self.log.V(2).Enabled() {
 		if err != nil {
@@ -78,13 +78,18 @@ func (self *ClientStrategy) httpPlatformDirect(request *http.Request) (*httpResu
 // Check before crossing into the browser, including the streaming HTTP path.
 type browserHttpTransport struct {
 	http.Transport
+	inner http.RoundTripper
 }
 
 func (self *browserHttpTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if err := request.Context().Err(); err != nil {
 		return nil, err
 	}
-	return self.Transport.RoundTrip(httpBrowserRequestForRedirectPolicy(request))
+	request = httpBrowserRequestForRedirectPolicy(request)
+	if self.inner != nil {
+		return self.inner.RoundTrip(request)
+	}
+	return self.Transport.RoundTrip(request)
 }
 
 // The one transport the browser can drive: no dialers, so net/http uses fetch.
