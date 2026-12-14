@@ -73,7 +73,14 @@ func TestManySequencesSizingAgainstOneBudget(t *testing.T) {
 	const bytesPerSecond = ByteCount(100 * 1000 * 1000 / 8)
 	const payloadByteCount = 4 * 1024
 	const offerWindow = 3 * time.Second
-	const floorByteCount = ByteCount(256 * 1024)
+	// Small enough to leave the pool something to lend. Every queue attached
+	// to the pool is promised its floor out of it (THROUGHPUTFIX §38.9), and
+	// three attach per lane: the sender's data and control sequences and the
+	// receiver's control sequence. Twenty-four floors of 64 KiB leave each
+	// sequence a 576 KiB share. Floors of 256 KiB took more than the whole
+	// pool, which leaves every window at its floor, and this row's sequences
+	// borrowed only while the ceiling read that share of nothing as the pool.
+	const floorByteCount = ByteCount(64 * 1024)
 	// deliberately smaller than the sequences could want together, which is
 	// the regime the row is about
 	budget := NewTransferMemoryBudget(ByteCount(2 * 1024 * 1024))
