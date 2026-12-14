@@ -4383,11 +4383,10 @@ paths:
         and the tolerance can be tuned in the input.
         Note that a location or group will need to be mapped to an actual provider
         using `/network/find-providers2`.
-        With `require_modern_provider`, the list holds only the supply
-        `/network/find-providers2` draws from: it answers every request from
-        modern providers only (see `FindLocationsArgs`). An empty `query`
-        then lists the locations `/network/provider-locations` lists,
-        without those that have no modern provider.
+        With `require_modern_provider` or without it, the list holds only the
+        supply `/network/find-providers2` draws from: it answers every request
+        from modern providers only (see `FindLocationsArgs`). An empty `query`
+        lists the locations `/network/provider-locations` lists.
       operationId: networkFindProviderLocations
       security: []
       requestBody:
@@ -19935,17 +19934,15 @@ components:
           type: string
         require_modern_provider:
           description: |
-            List only modern supply, the providers `/network/find-providers2`
-            draws from: it answers every request from modern providers only,
-            whether or not the request sets `require_modern_provider`. A
-            location the platform's latest score export found no modern
-            provider for is left out, and each listed location's
-            `provider_count` and `stable` count its modern providers only. A
-            location whose supply was exported before the platform counted
-            modern providers is listed as without the field. A client sets it
-            so it is never offered a location it cannot connect to. Unset, the
-            list is capability-blind: it can hold locations, and count
-            providers, that find-providers2 does not answer.
+            Accepted and changes nothing: with it or without it, every
+            location list holds only modern supply, the providers
+            `/network/find-providers2` draws from: it answers every request
+            from modern providers only, whether or not the request sets
+            `require_modern_provider`. A location the platform's latest score
+            export found no modern provider for is left out, and each listed
+            location's `provider_count` and `stable` count its modern
+            providers only. A location whose supply was exported before the
+            platform counted modern providers is not listed.
           type: boolean
 
     FindLocationsResult:
