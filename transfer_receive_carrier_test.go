@@ -36,6 +36,8 @@ func TestReceiveCarrierRequiresMatchingLane(t *testing.T) {
 // Real Pack admission, including both rebuilds and the raw and typed listeners.
 // The fixture supplies the private lane receipt normally issued after login.
 func TestReceiveCarrierPlatformAndCustomRoutes(t *testing.T) {
+	// Start the process-wide pool statistics worker outside the test clock.
+	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		f := newWindowRoundFixture(t, nil, nil)
 		receipts := newSubprotocolSourceReceipts()
