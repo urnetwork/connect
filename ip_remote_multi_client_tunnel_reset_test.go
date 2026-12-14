@@ -5,6 +5,7 @@ package connect
 // such connection does (ip.go tcpRstForOrphan, PROXYDRAIN1.md §3.5).
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/netip"
@@ -31,14 +32,30 @@ func TestTunnelNatResetsAnExpiredIdleConnection(t *testing.T) {
 		for _, batch := range []bool{false, true} {
 			t.Run(fmt.Sprintf("ipv%d batch %t", version, batch), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					testTunnelNatResetsAnExpiredIdleConnection(t, version, batch)
+					testTunnelNatResetsAnExpiredIdleConnection(t, version, batch, false)
 				})
 			})
 		}
 	}
 }
 
-func testTunnelNatResetsAnExpiredIdleConnection(t *testing.T, version int, batch bool) {
+// The same connection's next segment, larger than its path's MTU and without
+// DF, which the device's stack fragments: the multi client's fragment gate
+// reassembles it, the nat holds no connection for it, and the device reads the
+// same reset at once, rather than retransmitting fragments into silence.
+func TestTunnelNatResetsAFragmentedSegmentOfAnExpiredConnection(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	assertMessagePoolOwnership(t)
+	for _, version := range []int{4, 6} {
+		t.Run(fmt.Sprintf("ipv%d", version), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testTunnelNatResetsAnExpiredIdleConnection(t, version, false, true)
+			})
+		})
+	}
+}
+
+func testTunnelNatResetsAnExpiredIdleConnection(t *testing.T, version int, batch bool, fragmented bool) {
 	path := reraceFlow(version, 0, tunnelNatTestLocalPort)
 	local, _ := netip.AddrFromSlice(path.SourceIp)
 	nat := NewTunnelNat()
@@ -71,11 +88,20 @@ func testTunnelNatResetsAnExpiredIdleConnection(t *testing.T, version int, batch
 	time.Sleep(tunnelNatPortTcpIdleTimeout + time.Minute)
 	acknowledged := uint32(reraceServerIsn + 1)
 	sendTime := time.Now()
-	segment := tunnelScrubTestPathSegment(path, tcpFlagAck|tcpFlagPsh, path.SequenceNumber+1, acknowledged, nil, []byte("after a long idle"), 0, 0)
-	if batch {
+	payload := []byte("after a long idle")
+	if fragmented {
+		payload = bytes.Repeat([]byte{0x3c}, 1400)
+	}
+	segment := tunnelScrubTestPathSegment(path, tcpFlagAck|tcpFlagPsh, path.SequenceNumber+1, acknowledged, nil, payload, 0, 0)
+	switch {
+	case fragmented:
+		first, later := tunnelNatTestFragments(t, segment, 1024, 0x5151)
+		harness.send(first)
+		harness.send(later)
+	case batch:
 		harness.multiClient.SendPacketBatch(harness.source, protocol.ProvideMode_Network, [][]byte{segment}, reraceSendTimeout)
 		harness.settle()
-	} else {
+	default:
 		harness.send(segment)
 	}
 	harness.sleep(10 * time.Millisecond)

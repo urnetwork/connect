@@ -31,6 +31,14 @@ package connect
 // client. `TestClientKeyRegistrationGoldenVector` pins the reproduction
 // against bytes produced by the canonical implementation; if that test fails,
 // this file is wrong and not the other way round.
+//
+// Registration v2 (sn protocol.ClientKeyRegistrationV2, owner decision 52):
+// the same record without network_id, since the history route is public and
+// a network id names the device's account. A history moves to v2 once, by a
+// v2 generation that re-states the v1 head; after that an operator serves the
+// v2 generations only, so a served history may start at that step instead of
+// generation one. `TestClientKeyRegistrationV2GoldenVectors` pins the v2
+// bytes. DESIGNNOTES3 §11 records what the ratchet keeps across the step.
 
 import (
 	"bytes"
@@ -51,7 +59,9 @@ import (
 
 const (
 	clientKeyRegistrationSchema = "urnetwork-operator-client-key-registration-v1"
-	clientKeyDomainTag          = "urnetwork-operator-client-key-domain-v1"
+	// a v2 record has no network_id: zero in the struct, absent from its bytes
+	clientKeyRegistrationV2Schema = "urnetwork-client-key-registration-v2"
+	clientKeyDomainTag            = "urnetwork-operator-client-key-domain-v1"
 
 	// clientKeyAddressSize is the operator signer address width (the trailing
 	// 20 bytes of the Keccak-256 of the uncompressed public key).
@@ -196,7 +206,9 @@ func (self ClientKeyEffectiveBoundary) payload() []byte {
 
 // ClientKeyRegistration is one signed generation of a client's identity key.
 // `Present` false is a signed tombstone: the client's key was withdrawn, and
-// the record proving it is as durable as any other generation.
+// the record proving it is as durable as any other generation. `Schema` names
+// v1 or v2; a v2 record names no network, so its `NetworkID` is zero and its
+// encoding has no network_id (MarshalJSON).
 type ClientKeyRegistration struct {
 	Schema            string                       `json:"schema"`
 	Domain            ClientKeyHistoryDomain       `json:"domain"`
@@ -211,27 +223,36 @@ type ClientKeyRegistration struct {
 	Signature         [clientKeySignatureSize]byte `json:"signature"`
 }
 
-// Digest is what the operator signs.
+// isV2 reports whether the record is a registration v2 record.
+func (self ClientKeyRegistration) isV2() bool {
+	return self.Schema == clientKeyRegistrationV2Schema
+}
+
+// Digest is what the operator signs. A v2 digest is the v1 layout without the
+// network id, under the v2 schema tag.
 func (self ClientKeyRegistration) Digest() ([32]byte, error) {
 	if err := errors.Join(self.Domain.validate(), self.EffectiveBoundary.validate()); err != nil {
 		return [32]byte{}, err
 	}
 	// `Present` and a non-zero key are the same fact stated twice, so they must
 	// agree; a zero key can never mean a usable Ed25519 identity. Generation 1
-	// is the only generation permitted to have no predecessor.
-	if self.Schema != clientKeyRegistrationSchema ||
+	// is the only generation permitted to have no predecessor. A v1 record
+	// names a network and a v2 record names none.
+	if self.Schema != clientKeyRegistrationSchema && !self.isV2() ||
 		self.ClientID == ([16]byte{}) ||
-		self.NetworkID == ([16]byte{}) ||
+		(self.NetworkID == ([16]byte{})) != self.isV2() ||
 		self.Generation == 0 ||
 		self.Signer.isZero() ||
 		self.Present == (self.PublicKey == ([32]byte{})) ||
 		(self.Generation == 1) != (self.PreviousHash == ([32]byte{})) {
 		return [32]byte{}, fmt.Errorf("%w: identity, generation or key", ErrClientKeyRegistrationInvalid)
 	}
-	data := append([]byte(clientKeyRegistrationSchema), 0)
+	data := append([]byte(self.Schema), 0)
 	data = append(data, self.Domain.payload()...)
 	data = append(data, self.ClientID[:]...)
-	data = append(data, self.NetworkID[:]...)
+	if !self.isV2() {
+		data = append(data, self.NetworkID[:]...)
+	}
 	data = binary.BigEndian.AppendUint64(data, self.Generation)
 	if self.Present {
 		data = append(data, 1)
@@ -329,18 +350,29 @@ func (self ClientKeyRegistration) follows(prior *ClientKeyRegistration) error {
 		}
 		return nil
 	}
+	if prior.isV2() && !self.isV2() {
+		return fmt.Errorf("%w: a history returns from v2 to v1", ErrClientKeyRegistrationInvalid)
+	}
 	priorHash, err := prior.ContentHash()
 	if err != nil {
 		return err
 	}
 	// A successor may not skip a generation, relink, move deployment or
 	// network, restate the same value as new work, or rewind the boundary.
+	// The one v1 -> v2 step is the exception: it re-states the v1 head's
+	// value exactly, and only changes the schema.
 	if self.Generation != prior.Generation+1 ||
 		self.PreviousHash != priorHash ||
 		self.Domain != prior.Domain ||
-		self.ClientID != prior.ClientID ||
-		self.NetworkID != prior.NetworkID ||
-		self.Present == prior.Present && self.PublicKey == prior.PublicKey {
+		self.ClientID != prior.ClientID {
+		return fmt.Errorf("%w: does not extend its predecessor", ErrClientKeyRegistrationInvalid)
+	}
+	switch {
+	case self.isV2() && !prior.isV2():
+		if self.Present != prior.Present || self.PublicKey != prior.PublicKey {
+			return fmt.Errorf("%w: the v2 step does not re-state its v1 head", ErrClientKeyRegistrationInvalid)
+		}
+	case self.NetworkID != prior.NetworkID || self.Present == prior.Present && self.PublicKey == prior.PublicKey:
 		return fmt.Errorf("%w: does not extend its predecessor", ErrClientKeyRegistrationInvalid)
 	}
 	if self.EffectiveBoundary.Epoch < prior.EffectiveBoundary.Epoch ||
@@ -348,6 +380,98 @@ func (self ClientKeyRegistration) follows(prior *ClientKeyRegistration) error {
 		self.EffectiveBoundary.Block == prior.EffectiveBoundary.Block &&
 			self.EffectiveBoundary != prior.EffectiveBoundary {
 		return fmt.Errorf("%w: rolls back its effective boundary", ErrClientKeyRegistrationInvalid)
+	}
+	return nil
+}
+
+// startsServedHistory checks the first record an operator serves: generation
+// 1, or, once it serves registration v2 only, the v2 step whose v1 head it no
+// longer serves. A v1 history is never served without generation 1.
+func (self ClientKeyRegistration) startsServedHistory() error {
+	if self.Generation == 1 {
+		return self.follows(nil)
+	}
+	if !self.isV2() {
+		return fmt.Errorf("%w: chain does not start at generation 1", ErrClientKeyRegistrationInvalid)
+	}
+	return self.VerifySignature()
+}
+
+// The two wire shapes. A v1 record encodes every field in the canonical
+// order; a v2 record omits network_id. The v1 shape is the struct itself,
+// converted so its encoding does not recurse into MarshalJSON.
+type clientKeyRegistrationV1Wire ClientKeyRegistration
+
+type clientKeyRegistrationV2Wire struct {
+	Schema            string                       `json:"schema"`
+	Domain            ClientKeyHistoryDomain       `json:"domain"`
+	ClientID          [16]byte                     `json:"client_id"`
+	Generation        uint64                       `json:"generation"`
+	Present           bool                         `json:"present"`
+	PublicKey         [32]byte                     `json:"public_key"`
+	PreviousHash      [32]byte                     `json:"previous_hash"`
+	EffectiveBoundary ClientKeyEffectiveBoundary   `json:"effective_boundary"`
+	Signer            ClientKeyAddress             `json:"signer"`
+	Signature         [clientKeySignatureSize]byte `json:"signature"`
+}
+
+// MarshalJSON writes the canonical bytes of the record's schema. A v2 record
+// that names a network has no encoding.
+func (self ClientKeyRegistration) MarshalJSON() ([]byte, error) {
+	if !self.isV2() {
+		return json.Marshal(clientKeyRegistrationV1Wire(self))
+	}
+	if self.NetworkID != ([16]byte{}) {
+		return nil, fmt.Errorf("%w: a v2 registration names no network", ErrClientKeyRegistrationInvalid)
+	}
+	return json.Marshal(clientKeyRegistrationV2Wire{
+		Schema:            self.Schema,
+		Domain:            self.Domain,
+		ClientID:          self.ClientID,
+		Generation:        self.Generation,
+		Present:           self.Present,
+		PublicKey:         self.PublicKey,
+		PreviousHash:      self.PreviousHash,
+		EffectiveBoundary: self.EffectiveBoundary,
+		Signer:            self.Signer,
+		Signature:         self.Signature,
+	})
+}
+
+// UnmarshalJSON reads the shape its schema field names, refusing any field
+// that shape does not have: a v2 record carrying a network_id does not decode.
+func (self *ClientKeyRegistration) UnmarshalJSON(data []byte) error {
+	var named struct {
+		Schema string `json:"schema"`
+	}
+	if err := json.Unmarshal(data, &named); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if named.Schema != clientKeyRegistrationV2Schema {
+		var wire clientKeyRegistrationV1Wire
+		if err := decoder.Decode(&wire); err != nil {
+			return err
+		}
+		*self = ClientKeyRegistration(wire)
+		return nil
+	}
+	var wire clientKeyRegistrationV2Wire
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	*self = ClientKeyRegistration{
+		Schema:            wire.Schema,
+		Domain:            wire.Domain,
+		ClientID:          wire.ClientID,
+		Generation:        wire.Generation,
+		Present:           wire.Present,
+		PublicKey:         wire.PublicKey,
+		PreviousHash:      wire.PreviousHash,
+		EffectiveBoundary: wire.EffectiveBoundary,
+		Signer:            wire.Signer,
+		Signature:         wire.Signature,
 	}
 	return nil
 }
@@ -418,7 +542,9 @@ type ClientKeyHistoryPolicy struct {
 //
 // The chain must start at generation 1 and be contiguous to the head: a
 // caller cannot be handed a suffix, because a suffix would let an operator
-// hide the generation in which it substituted a key.
+// hide the generation in which it substituted a key. The one exception is the
+// registration v2 step: an operator that serves v2 generations only starts
+// the chain at the v2 record that re-states the withheld v1 head (§11).
 func VerifyClientKeyHistory(
 	clientId Id,
 	encodedHistory [][]byte,
@@ -440,7 +566,12 @@ func VerifyClientKeyHistory(
 		if err != nil {
 			return ClientKeyRegistration{}, ClientKeyPin{}, err
 		}
-		if err := registration.follows(prior); err != nil {
+		if index == 0 {
+			err = registration.startsServedHistory()
+		} else {
+			err = registration.follows(prior)
+		}
+		if err != nil {
 			return ClientKeyRegistration{}, ClientKeyPin{}, err
 		}
 		if registration.ClientID != [16]byte(clientId) {
@@ -510,11 +641,17 @@ func (self ClientKeyHistoryPolicy) authorizeSigner(domainDigest [32]byte, signer
 // Checks that a freshly verified chain is a forward extension of the pinned
 // state rather than a fork or a rewind: the same domain, a head at or past
 // the pinned generation, and the pinned generation still naming the pinned
-// key. Generations run contiguously from 1 (see follows), so the pinned one is
-// at index Generation-1. A chain that rewrites the pinned generation is a fork
-// even when it also adds generations past it: that is two signed histories for
-// one generation, not a rotation. A rotation keeps the pinned generation and
-// appends.
+// key. Generations run contiguously from the chain's first (see follows), so
+// the pinned one is at index Generation-first. A chain that rewrites the
+// pinned generation is a fork even when it also adds generations past it:
+// that is two signed histories for one generation, not a rotation. A rotation
+// keeps the pinned generation and appends.
+//
+// A chain served from the registration v2 step does not hold the v1
+// generations before it. When the pin is the v1 head, the step re-states it,
+// so the step must name the pinned key. A pin older than that names a
+// generation the operator no longer serves, and the ratchet re-anchors at the
+// verified head (§11).
 func (self *ClientKeyPin) extendedBy(domainDigest [32]byte, chain []ClientKeyRegistration) error {
 	if self.DomainDigest != domainDigest {
 		return fmt.Errorf("%w: history changed deployment domain", ErrClientKeyRegistrationInvalid)
@@ -522,12 +659,20 @@ func (self *ClientKeyPin) extendedBy(domainDigest [32]byte, chain []ClientKeyReg
 	if self.Generation == 0 {
 		return fmt.Errorf("%w: pin names no generation", ErrClientKeyRegistrationInvalid)
 	}
-	if uint64(len(chain)) < self.Generation {
+	first := chain[0].Generation
+	if chain[len(chain)-1].Generation < self.Generation {
 		return fmt.Errorf("%w: history rewound below the pinned generation", ErrClientKeyRegistrationInvalid)
 	}
-	pinned := chain[self.Generation-1]
-	if pinned.Generation != self.Generation || !pinned.Present || pinned.PublicKey != self.PublicKey {
-		return fmt.Errorf("%w: pinned generation now names a different key", ErrClientKeyRegistrationInvalid)
+	switch {
+	case first <= self.Generation:
+		pinned := chain[self.Generation-first]
+		if pinned.Generation != self.Generation || !pinned.Present || pinned.PublicKey != self.PublicKey {
+			return fmt.Errorf("%w: pinned generation now names a different key", ErrClientKeyRegistrationInvalid)
+		}
+	case first == self.Generation+1:
+		if !chain[0].Present || chain[0].PublicKey != self.PublicKey {
+			return fmt.Errorf("%w: the v2 step re-states another key than the pinned v1 head", ErrClientKeyRegistrationInvalid)
+		}
 	}
 	return nil
 }

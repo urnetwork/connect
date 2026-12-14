@@ -18,6 +18,15 @@ import (
 	"fmt"
 )
 
+// ClientKeyHistoryRegistrationV2Query is the query a history request adds to
+// say it reads registration v2 records (no network_id), which this package
+// verifies (transfer_key_history.go). An api that has moved a peer to v2
+// serves its v2 generations only to a request that asks for them, and answers
+// any other request with an error status: an older verifier would refuse v2
+// bytes as a contradiction, while an error is an availability failure that
+// falls back to the contract key under its pin (DESIGNNOTES3 §5.3, §11).
+const ClientKeyHistoryRegistrationV2Query = "registration=v2"
+
 // Returns a copy of `settings`, or of `DefaultClientSettings()` when nil,
 // completed and wired to verify peer identity keys against the operator api at
 // `apiUrl`. The caller's settings are never modified.
@@ -57,7 +66,8 @@ import (
 //     `PlatformAuthPolicy` is the strategy's, which checks the attestation.
 //
 // All are unauthenticated GETs through `clientStrategy`, made only when a
-// session runs the fetcher.
+// session runs the fetcher. Both history fetchers ask for registration v2
+// (ClientKeyHistoryRegistrationV2Query).
 //
 // The core sdk's private `newDeviceClientSettings` (device_local_provider.go)
 // is a copy of this function with the same body. The sdk keeps it until it
@@ -159,7 +169,7 @@ func NewOperatorClientSettings(
 	if clientSettings.EncryptionSettings != nil &&
 		clientSettings.EncryptionSettings.NewPeerClientKeyHistoryFetcher == nil {
 		clientSettings.EncryptionSettings.NewPeerClientKeyHistoryFetcher = func(peerId Id) func(context.Context) ([][]byte, error) {
-			url := fmt.Sprintf("%s/key/%s/history", apiUrl, peerId)
+			url := fmt.Sprintf("%s/key/%s/history?%s", apiUrl, peerId, ClientKeyHistoryRegistrationV2Query)
 			return func(fetchCtx context.Context) ([][]byte, error) {
 				r, err := HttpGetWithStrategy(
 					fetchCtx,
@@ -212,10 +222,10 @@ func NewOperatorClientSettings(
 func NewApiPeerClientKeyHistoryResultFetcher(apiUrl string, clientStrategy *ClientStrategy) func(peerId Id) func(context.Context) (*GetClientKeyHistoryResult, error) {
 	return func(peerId Id) func(context.Context) (*GetClientKeyHistoryResult, error) {
 		return func(fetchCtx context.Context) (*GetClientKeyHistoryResult, error) {
-			url := fmt.Sprintf("%s/key/%s/history", apiUrl, peerId)
+			url := fmt.Sprintf("%s/key/%s/history?%s", apiUrl, peerId, ClientKeyHistoryRegistrationV2Query)
 			if clientStrategy != nil {
 				if query := clientStrategy.PlatformAuthPolicy().SignatureRequestQuery(PlatformSignatureCheckKeyHistory); query != "" {
-					url += "?" + query
+					url += "&" + query
 				}
 			}
 			r, err := HttpGetWithStrategy(

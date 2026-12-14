@@ -7714,7 +7714,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 			packet,
 		)
 		if result.packet != nil {
-			if self.tunnelNatEgressFragments(result.packet, result.fragments) && self.sendReassembledUdpFragmentsWithPolicy(
+			if self.tunnelNatEgressFragments(source, provideMode, result.packet, result.fragments) && self.sendReassembledUdpFragmentsWithPolicy(
 				source,
 				provideMode,
 				result.packet,

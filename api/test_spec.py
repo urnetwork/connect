@@ -415,6 +415,72 @@ class SpecTest(unittest.TestCase):
         for claim in ("offline for more than 120 seconds", "at once"):
             self.assertNotIn(claim, replace)
 
+    def test_strict_held_exit_keeps_its_slot_for_a_day(self):
+        # server 5c05bf51a (model proxyExitSlotCountsSql,
+        # UniqueExitSettings.StrictHeldReserve, owner decision 2026-12-13): a
+        # strict proxy's held exit that its device had confirmed counts toward
+        # its provider's 3 slots for 24 hours from when it went down
+        # (failing_since), so other networks' draws cannot fill the provider
+        # and the same address can reopen. Past the day it takes no slot, and
+        # it reopens only if its address answers while the provider has a slot
+        # free. Before, a held exit took no slot, and the text did not say.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        state = description(schemas["ProxyExit"]["properties"]["state"])
+        self.assertIn(
+            "While a `strict` proxy's confirmed exit is down, the proxy keeps "
+            "its slot on that exit (a provider serves at most 3 unique-exit "
+            "proxies) for up to 24 hours from when the exit was marked "
+            "failing, so no other proxy can take the slot and the same IP can "
+            "reopen. After that the slot is released: the proxy goes back to "
+            "`assigned` only if the exit still has a slot free when it answers "
+            "again.",
+            state,
+        )
+        replace = description(proxy_config["unique_exit_replace"])
+        self.assertIn(
+            "While its confirmed exit is down, the proxy keeps its slot on that "
+            "exit for up to 24 hours from when it went down, so no other proxy "
+            "can take the slot and the same IP can start again. After that the "
+            "slot is released, and the proxy starts again only if the exit "
+            "still has a slot free.",
+            replace,
+        )
+        # the slot count the text names is the provider cap unique_exit states
+        self.assertIn(
+            "Each provider serves at most 3 unique-exit proxies across all networks",
+            description(proxy_config["unique_exit"]),
+        )
+
+    def test_unlocked_unique_exits_prefer_non_residential_exits(self):
+        # server 338de64a0 (model drawUniqueExitCandidates, owner decision
+        # 2026-12-13): a unique exit drawn without exit_class, a hosted
+        # proxy's or a device's own, takes the exits the residential lock
+        # admits last, and a residential one only when too few others
+        # qualify. Before, the text said only that any exit was allowed.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        self.assertIn(
+            "Absent allows any exit, but a `unique_exit` proxy then prefers "
+            "exits that are not residential and takes a residential one only "
+            "when no other exit is available.",
+            description(proxy_config["exit_class"]),
+        )
+        self.assertIn(
+            "Absent, the exit is drawn from providers that are not residential "
+            "first, and is a residential one only when no other exit is "
+            "available.",
+            description(schemas["ClientExitArgs"]["properties"]["exit_class"]),
+        )
+
     def test_find_providers2_refuses_exit_class_as_auth_client_does(self):
         # server api/handlers findProviders2WithExitClassGate and
         # model.FindProviders2ExitClassRefusal: a caller not on UR Pro gets a

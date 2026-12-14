@@ -474,3 +474,42 @@ wrong.
 - Signer rotation attested by the chain rather than by a release. Build-pinning
   (§3a) is a deliberate simplification and should be revisited when the
   operator set starts changing at a rate a release cadence cannot track.
+
+## 11. Registration v2: histories without an account field
+
+Owner decision 52 (2026-12-12). A v1 registration names the client's
+`network_id`, and `/key/<client_id>/history` is public, so anyone holding
+device ids could group them into accounts. A v2 registration (sn
+`protocol.ClientKeyRegistrationV2`, schema
+`urnetwork-client-key-registration-v2`) is the v1 record without
+`network_id`; the verifier reads both (`transfer_key_history.go`).
+
+**The step.** A history moves to v2 once. The first v2 generation re-states
+the v1 head (the same presence and key) and links the head's content hash.
+v2 generations then follow as v1 ones did, and nothing returns to v1.
+
+**What is served.** Once a client is on v2, the api serves its v2
+generations only, and deletes the v1 ones later. A served chain then starts
+at the step, not at generation 1. That is the one suffix the verifier
+accepts: a v1 chain must still start at generation 1, and every link after
+the first is checked as before.
+
+**What the ratchet keeps across the step.** The pin holds the pinned
+generation and its key, not the v1 bytes, so:
+- a pin at or after the step is checked exactly as before;
+- a pin at the v1 head is checked against the step, which re-states it, so a
+  key substituted at the switch is still a contradiction;
+- a pin older than the v1 head names a generation the api no longer serves.
+  The ratchet re-anchors at the verified head. The withheld generations stay
+  signed and attributable to whoever kept them, but this client cannot check
+  them.
+
+The pin format does not change.
+
+**The request flag.** A v1-only verifier refuses v2 bytes as a
+contradiction (they do not decode as canonical v1), which would exclude the
+peer. So the history fetchers add `ClientKeyHistoryRegistrationV2Query`
+(`registration=v2`). The api serves a v2 history only to a request that asks
+for it, and answers any other request for a v2 client with an error status.
+An older app takes that as an availability failure (§5.3) and keeps the
+contract key under its pin.
