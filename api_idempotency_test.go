@@ -449,6 +449,72 @@ func TestIdempotentOperationReturnsANotSentMarkerHoldingANilPointerAsItIs(t *tes
 	}
 }
 
+// An error type without Unwrap, so errors.As reads past a nil one: a nil
+// pointer of a type the operation knows nothing of.
+type idempotencyTestBareError struct{}
+
+func (self *idempotencyTestBareError) Error() string {
+	return "synthetic bare error"
+}
+
+// An error that holds a nil pointer anywhere in its tree, behind a plain
+// wrapper or inside a join, with no marker, is malformed: like a nil pointer
+// returned as an error, it is evidence of nothing. The caller gets that very
+// error back, without a retry and without a panic, and the operation keeps
+// its key for the caller's next request, whether the error answers the
+// operation's first request or a retry after a request that may have reached
+// the server. Before, unwrapping a nil *net.OpError panicked, and a nil
+// pointer that errors.As read past was retried as an unknown outcome.
+func TestIdempotentOperationReturnsAnErrorHoldingANilPointerAsItIs(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		outcome error
+	}{
+		{name: "a nil op error behind a wrapper", outcome: fmt.Errorf("synthetic wrapper: %w", (*net.OpError)(nil))},
+		{name: "a join with a nil op error", outcome: errors.Join((*net.OpError)(nil), errors.New("synthetic transport failure"))},
+		{name: "a nil bare error behind a wrapper", outcome: fmt.Errorf("synthetic wrapper: %w", (*idempotencyTestBareError)(nil))},
+		{name: "a join with a nil bare error", outcome: errors.Join(errors.New("synthetic transport failure"), (*idempotencyTestBareError)(nil))},
+	} {
+		for _, earlier := range [][]error{
+			// the error answers the operation's first request
+			nil,
+			// the error answers a retry after a request that may have
+			// reached the server
+			{errors.New("synthetic transport failure")},
+		} {
+			outcomes := append(append([]error{}, earlier...), c.outcome)
+			ctx := context.Background()
+			clock := newIdempotencyTestClock()
+			transport := &idempotencyTestTransport{clock: clock, outcomes: outcomes}
+			operation := newIdempotencyTestOperation(DefaultIdempotentOperationSettings(), clock)
+			post := operation.HttpPostRaw(transport.post)
+			var err error
+			returned := false
+			func() {
+				defer func() { _ = recover() }()
+				_, err = post(ctx, idempotencyTestUrl, []byte(`{}`), "")
+				returned = true
+			}()
+			if !returned || err != c.outcome || len(transport.sent()) != len(outcomes) {
+				t.Errorf("%s after %d earlier requests: returned=%t, answered the error as it is %t, after %d requests; want that very error after %d requests", c.name, len(earlier), returned, err == c.outcome, len(transport.sent()), len(outcomes))
+				continue
+			}
+			_, againErr := post(ctx, idempotencyTestUrl, []byte(`{}`), "")
+			sent := transport.sent()
+			if againErr != nil || len(sent) != len(outcomes)+1 {
+				t.Errorf("%s after %d earlier requests: then answered %v after %d requests; want the key kept for the next request", c.name, len(earlier), againErr, len(sent))
+				continue
+			}
+			for _, key := range sent {
+				if key != operation.Key() {
+					t.Errorf("%s after %d earlier requests: sent keys %q, want the operation's key %q each time", c.name, len(earlier), sent, operation.Key())
+					break
+				}
+			}
+		}
+	}
+}
+
 // An answer that arrives as the caller ends the request is the operation's
 // answer: it is returned and retires the key. A request whose outcome is
 // unknown when the caller ends it returns, and the operation keeps its key
