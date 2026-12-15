@@ -448,8 +448,14 @@ func (self *RttWindow) receiverWindowEstimate(at time.Time) (time.Duration, time
 	defer self.stateLock.Unlock()
 	cutoff := at.Add(-self.windowTimeout).UnixNano()
 	adjustedMin, residenceMin, count := time.Duration(0), time.Duration(0), 0
-	for offset := range self.windowCount {
-		item := self.window[(self.windowTailIndex+offset)%len(self.window)]
+	// Walk from the tail and wrap once, rather than dividing per sample.
+	index := self.windowTailIndex
+	for range self.windowCount {
+		item := self.window[index]
+		index++
+		if index == len(self.window) {
+			index = 0
+		}
 		if item.receiverAdjustedNanos <= 0 || item.receiveUnixNano < cutoff || item.receiveUnixNano > at.UnixNano() {
 			continue
 		}

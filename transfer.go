@@ -7704,6 +7704,9 @@ type SendSequence struct {
 	// networkQualityChangedOnPath); guarded by windowQualityLock
 	windowQualityPathGeneration  uint64
 	beforeWindowRetentionForTest func()
+	// Nil in production; counts receiver timing reads, so a regression pins
+	// one ring scan per window estimate without a timing assertion.
+	beforeReceiverWindowTimingForTest func()
 	// Protected by deliveredBytesMutex with the generation's checkpoints.
 	windowQualityAfterNanos int64
 	// the receiver's latest advertised hold (THROUGHPUTFIX §37.3)
@@ -13666,18 +13669,23 @@ func (self *SendSequence) deliveredBytesSampleIntervalAt(at time.Time) time.Dura
 	if 0 < self.sendBufferSettings.DeliverySizedWindowScale {
 		interval := deliverySizedWindowSampleInterval
 		if self.rttWindow != nil {
-			// Keep two acknowledgement cycles in the fixed ring even at
-			// long RTTs. Leave two slots for checkpoint quantization.
 			_, residence, sampled := self.receiverWindowTiming(at)
 			if !sampled {
 				residence = self.rttWindow.estimate(at).Min + self.ackCompressionResidence()
 			}
-			slots := time.Duration(max(1, len(self.deliveredBytes)-2))
-			interval = max(interval, (2*residence+slots-1)/slots)
+			interval = self.deliveredBytesSampleIntervalForResidence(residence)
 		}
 		return interval
 	}
 	return self.sendBufferSettings.RttMinResendInterval / 4
+}
+
+// The window rule's cadence for a flight residence the caller already read.
+// Keep two acknowledgement cycles in the fixed ring even at long RTTs, and
+// leave two slots for checkpoint quantization.
+func (self *SendSequence) deliveredBytesSampleIntervalForResidence(residence time.Duration) time.Duration {
+	slots := time.Duration(max(1, len(self.deliveredBytes)-2))
+	return max(deliverySizedWindowSampleInterval, (2*residence+slots-1)/slots)
 }
 
 // deliveredRate reports the bytes acknowledged between the newest sample and
@@ -13737,8 +13745,19 @@ func (self *SendSequence) deliveryServiceEstimate(horizon time.Duration, now tim
 				residence += self.rttWindow.estimate(now).Min
 			}
 		}
-		horizon = min(horizon, max(4*interval, residence+2*interval))
+		horizon = standaloneDeliveryServiceHorizon(horizon, interval, residence)
 	}
+	return self.standaloneDeliveryServiceEstimate(horizon, now)
+}
+
+// A standalone history spans a few checkpoints past one flight residence,
+// never more than the caller's horizon.
+func standaloneDeliveryServiceHorizon(horizon, interval, residence time.Duration) time.Duration {
+	return min(horizon, max(4*interval, residence+2*interval))
+}
+
+// Reads the standalone checkpoint history over a horizon the caller bounded.
+func (self *SendSequence) standaloneDeliveryServiceEstimate(horizon time.Duration, now time.Time) (ByteCount, ByteCount, ByteCount) {
 	self.deliveredBytesMutex.Lock()
 	defer self.deliveredBytesMutex.Unlock()
 	rate, latest := deliveryServiceRates(self.deliveredBytes, self.deliveredBytesHead, self.deliveredBytesCount, horizon, now)
@@ -14296,14 +14315,22 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 		}
 	}
 	estimate.SampleCount = self.deliveredSampleCount()
-	serviceHorizon := max(2*estimate.WindowRoundTrip, 4*self.deliveredBytesSampleIntervalAt(now))
+	// The cadence and the standalone horizon size from the same receiver
+	// timing read above, rather than each scanning the ring again.
+	sampleResidence := receiverResidence
+	if !receiverSampled {
+		sampleResidence = roundTrip.Min + self.ackCompressionResidence()
+	}
+	sampleInterval := self.deliveredBytesSampleIntervalForResidence(sampleResidence)
+	serviceHorizon := max(2*estimate.WindowRoundTrip, 4*sampleInterval)
 	var service, serviceSupported, latestService ByteCount
 	var serviceProofAtNanos int64
 	if sharedService := self.windowPacer.service; sharedService != nil {
 		service, serviceSupported, latestService, serviceProofAtNanos = sharedService.measureCapacityEvidence(serviceHorizon, now, retainService)
 	} else {
 		// Standalone checkpoint histories have no shared physical epochs.
-		service, serviceSupported, latestService = self.deliveryServiceEstimate(serviceHorizon, now, retainService)
+		service, serviceSupported, latestService = self.standaloneDeliveryServiceEstimate(
+			standaloneDeliveryServiceHorizon(serviceHorizon, sampleInterval, sampleResidence), now)
 	}
 	estimate.ServiceByteRate = service
 	// A few complete data frames establish serialization even when the
@@ -14357,7 +14384,7 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 	// of round trips where those are long
 	minSpan := max(
 		2*estimate.WindowRoundTrip,
-		4*self.deliveredBytesSampleIntervalAt(now),
+		4*sampleInterval,
 	)
 	delivered, span, spanStartNanos, ok := self.deliveredRate(minSpan)
 	if !ok {
@@ -21448,6 +21475,9 @@ func (self *SendSequence) ContractWaitTime() (time.Duration, int64) {
 // Shared receiver evidence describes confirmed H1 delivery. Other current
 // carrier policies use this lane's paired samples without erasing H1 siblings.
 func (self *SendSequence) receiverWindowTiming(at time.Time) (time.Duration, time.Duration, bool) {
+	if self.beforeReceiverWindowTimingForTest != nil {
+		self.beforeReceiverWindowTimingForTest()
+	}
 	if service := self.windowPacer.service; service != nil && self.transferFlightPolicy().h1Only {
 		if adjusted, residence, sampled := service.receiverWindowEstimate(at); sampled {
 			return adjusted, residence, true
