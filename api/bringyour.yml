@@ -10834,8 +10834,11 @@ paths:
         - With the paying account's sign-in: the `order_id` alone (no
           `token`, or an empty one), as /pay/gift/gamma-orders lists it, and
           the bearer of the account whose Gamma deposit pays the order, the
-          bearer /pay/gift/gamma-intent takes. This is for an app that never
-          got the order's answer, and so has no token. An order that is not
+          bearer /pay/gift/gamma-intent takes: a network JWT or an API key,
+          and a client JWT of any network but an Embed one, whose operator
+          hands its client JWTs to the users of its app (403, as there). This
+          is for an app that never got the order's answer, and so has no
+          token. An order that is not
           that account's Gamma purchase, another account's included, is
           answered exactly as an order that does not exist. Without a token,
           a request with no bearer, or one that does not verify, is 401.
@@ -10908,6 +10911,21 @@ paths:
           description: The body is not a JSON object of the arguments. Plain text body.
         "401":
           description: No `token`, and no bearer or one that does not verify. Plain text body.
+        "403":
+          description: |
+            No `token`, and the bearer is a client JWT (`by_client_jwt`) of an
+            Embed network: one with Embed enabled now or at any time before,
+            or with an Embed plan client allowance. Its operator hands its
+            client JWTs to the users of its app, so the cancel by sign-in is
+            the network's, as /pay/gift/gamma-intent is. Send the order's
+            token, or call with the network's root token (a network JWT) or
+            an API key. A client JWT of any other network is served. The
+            cancel did nothing.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: A client token cannot administer the network. Use the network's root token or an API key.
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -10949,9 +10967,11 @@ paths:
         `order_id` to /pay/gift/gamma-cancel with the same bearer and no
         token.
 
-        It takes the bearer /pay/gift/gamma-intent takes. A read: it takes no
-        idempotency key, changes nothing, and is never cached. Per-ip rate
-        limited, as /pay/gift/order is.
+        It takes the bearer /pay/gift/gamma-intent takes: a network JWT or an
+        API key, and a client JWT of any network but an Embed one, whose
+        operator hands its client JWTs to the users of its app (403, as
+        there). A read: it takes no idempotency key, changes nothing, and is
+        never cached. Per-ip rate limited, as /pay/gift/order is.
       operationId: payGiftGammaOrders
       security:
         - BearerAuth: []
@@ -11040,6 +11060,8 @@ paths:
                 type: string
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
