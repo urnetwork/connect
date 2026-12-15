@@ -6,25 +6,31 @@ package connect
 // MaxHttpResponseBodyBytes (2 MiB). In a start or reconnect storm many answers
 // are read at once (key histories, identities, contracts, locations), and that
 // memory sat outside every ledger. An owner can give the strategy its ledger
-// (ClientStrategy.SetResponseBodyBudget); then each read holds its body's
-// memory in the ledger while it reads:
+// (ClientStrategy.SetResponseBodyBudget). The strategy's reads hold their
+// bodies in a share of it (ClientStrategySettings.ResponseBodyLedgerFraction,
+// half), a child of the ledger, so together they never take more than the
+// share and the ledger's other holders, such as the owner's carrier dials,
+// always keep the rest. Each read holds its body's memory in the share while
+// it reads:
 //
 //   - With a Content-Length, the read reserves exactly that, bounded by the
-//     body cap and by the whole ledger, before it reads a byte, and reads into
+//     body cap and by the whole share, before it reads a byte, and reads into
 //     a buffer of exactly that size, then to the body's end.
 //   - Without one, it reserves ClientStrategySettings.ResponseBodyReserveByteCount
 //     (64 KiB) the same way and reads as io.ReadAll does, from a small buffer
 //     that grows, so a small answer allocates little. Capacity past the
-//     reservation is reserved as it grows, only when the ledger grants it
-//     without waiting. A growth the ledger refuses is read anyway.
+//     reservation is reserved as it grows, only when the share grants it
+//     without waiting, so never past the share. A growth the share refuses is
+//     read anyway.
 //
 // Capacity a read holds past its reservation (a refused growth, or a
-// Content-Length larger than the whole ledger) is counted
+// Content-Length larger than the whole share) is counted
 // (ResponseBodyOverflowByteCount).
 //
 // The only wait is the first reservation, in arrival order, before the read
 // starts, when the read holds nothing: a reader never waits while it holds
-// part of the ledger, so many reads at once cannot deadlock. The wait ends
+// part of the ledger, so many reads at once cannot deadlock, and a dial
+// waiting on the ledger waits only for the reads within the share. The wait ends
 // with the request's context. The reservation is released when the read
 // returns: the ledger bounds the reads in flight, and a caller decodes the
 // bytes and drops them.
@@ -40,41 +46,76 @@ import (
 )
 
 // SetResponseBodyBudget gives the strategy its owner's ledger for the API
-// response bodies it reads (net_http_body_ledger.go). Nil removes it: reads
-// then hold nothing, as before. The last owner to set it wins; an owner that
-// leaves gives its ledger back with ReleaseResponseBodyBudget.
+// response bodies it reads (net_http_body_ledger.go). The reads hold their
+// bodies in a share of it (ClientStrategySettings.ResponseBodyLedgerFraction),
+// made now from the ledger's total. Nil removes it: reads then hold nothing,
+// as before. The last owner to set it wins; an owner that leaves gives its
+// ledger back with ReleaseResponseBodyBudget.
 func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) {
-	self.responseBodyBudget.Store(budget)
+	if budget == nil {
+		self.responseBodyBudget.Store(nil)
+		return
+	}
+	fraction := self.settings.ResponseBodyLedgerFraction
+	if fraction <= 0 {
+		fraction = DefaultClientStrategySettings().ResponseBodyLedgerFraction
+	}
+	share := budget
+	if fraction < 1 {
+		share = NewTransferMemoryBudgetWithParent(ByteCount(float64(budget.TotalByteCount())*fraction), budget)
+	}
+	self.responseBodyBudget.Store(&responseBodyLedgerShare{
+		owner: budget,
+		share: share,
+	})
 }
 
 // ReleaseResponseBodyBudget removes budget from the strategy, if it is still
 // the strategy's ledger.
 func (self *ClientStrategy) ReleaseResponseBodyBudget(budget *TransferMemoryBudget) {
-	self.responseBodyBudget.CompareAndSwap(budget, nil)
+	for {
+		current := self.responseBodyBudget.Load()
+		if current == nil || current.owner != budget {
+			return
+		}
+		if self.responseBodyBudget.CompareAndSwap(current, nil) {
+			return
+		}
+	}
 }
 
 // ResponseBodyBudget is the strategy's ledger for the API response bodies it
-// reads, nil without one.
+// reads, the owner's, nil without one.
 func (self *ClientStrategy) ResponseBodyBudget() *TransferMemoryBudget {
-	return self.responseBodyBudget.Load()
+	if current := self.responseBodyBudget.Load(); current != nil {
+		return current.owner
+	}
+	return nil
+}
+
+// The owner's ledger, and the share of it the strategy's reads hold together:
+// a child of the ledger, or the ledger itself when the share is all of it.
+type responseBodyLedgerShare struct {
+	owner *TransferMemoryBudget
+	share *TransferMemoryBudget
 }
 
 // ResponseBodyOverflowByteCount is the body capacity the strategy's reads have
-// held past their reservations: growth the ledger refused, and the part of a
-// Content-Length larger than the whole ledger. Cumulative.
+// held past their reservations: growth the share refused, and the part of a
+// Content-Length larger than the whole share. Cumulative.
 func (self *ClientStrategy) ResponseBodyOverflowByteCount() ByteCount {
 	return ByteCount(self.responseBodyOverflowByteCount.Load())
 }
 
-// The ledger a read reserves from, with the strategy's estimate and overflow
-// counter; nil without a ledger.
+// The share of the owner's ledger a read reserves from, with the strategy's
+// estimate and overflow counter; nil without a ledger.
 func (self *ClientStrategy) responseBodyLedger() *responseBodyLedger {
-	budget := self.responseBodyBudget.Load()
-	if budget == nil {
+	current := self.responseBodyBudget.Load()
+	if current == nil {
 		return nil
 	}
 	return &responseBodyLedger{
-		budget:            budget,
+		budget:            current.share,
 		estimateByteCount: self.settings.ResponseBodyReserveByteCount,
 		overflowByteCount: &self.responseBodyOverflowByteCount,
 	}

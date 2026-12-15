@@ -260,7 +260,7 @@ func TestClientStrategyResponseBodyBudgetFollowsItsOwner(t *testing.T) {
 	strategy.SetResponseBodyBudget(first)
 	strategy.SetResponseBodyBudget(second)
 	strategy.ReleaseResponseBodyBudget(first)
-	if ledger := strategy.responseBodyLedger(); ledger == nil || ledger.budget != second {
+	if strategy.ResponseBodyBudget() != second || strategy.responseBodyLedger() == nil {
 		t.Fatal("an earlier owner leaving removed the current owner's ledger")
 	}
 	strategy.ReleaseResponseBodyBudget(second)
@@ -418,4 +418,130 @@ func TestResponseBodyReadIntoALedgerKeepsTheBodyLimits(t *testing.T) {
 	if got := budget.UsedByteCount(); got != 0 {
 		t.Fatalf("after the reads the ledger holds %d", got)
 	}
+}
+
+// An answer whose Content-Length is the whole 1-MiB connect ledger reserves
+// only the strategy's share of it, half (ResponseBodyLedgerFraction, the iOS
+// default), and the rest of its body is counted. While it is read the owner's
+// carrier dials still reserve from the same ledger, two h1 dials of 256 KiB,
+// and a second answer waits for the share instead of taking the dials' half.
+// Before the share the answer took the whole ledger, and every dial waited
+// for the read.
+func TestResponseBodyLargerThanTheBodyShareLeavesTheDialsRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const kib = 1024
+		if got := DefaultClientStrategySettings().ResponseBodyLedgerFraction; got != 0.5 {
+			t.Fatalf("the default body share is %v, want half", got)
+		}
+		ledger := NewTransferMemoryBudget(1024 * kib)
+		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
+		strategy.SetResponseBodyBudget(ledger)
+		dialByteCount := DefaultPlatformTransportSettings().H1DialMemoryByteCount
+		gate := make(chan struct{})
+		reading := &atomic.Int64{}
+		maxReading := &atomic.Int64{}
+		payloads := [][]byte{
+			bytes.Repeat([]byte{0x2d}, 1024*kib),
+			bytes.Repeat([]byte{0x2e}, 300*kib),
+		}
+		bodies := make([]*bodyLedgerTestBody, len(payloads))
+		reads := make([][]byte, len(payloads))
+		errs := make([]error, len(payloads))
+		var wait sync.WaitGroup
+		var openGate sync.Once
+		// a failed check still lets the reads finish, so the bubble ends
+		defer func() {
+			openGate.Do(func() { close(gate) })
+			wait.Wait()
+		}()
+		read := func(i int) {
+			bodies[i] = &bodyLedgerTestBody{
+				data:       bytes.NewReader(payloads[i]),
+				budget:     ledger,
+				gate:       gate,
+				reading:    reading,
+				maxReading: maxReading,
+			}
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				reads[i], errs[i] = readHttpResponseBodyReserved(bodyLedgerTestResponse(bodies[i], int64(len(payloads[i]))), 2*1024*kib, strategy.responseBodyLedger())
+			}()
+		}
+
+		read(0)
+		synctest.Wait()
+		if got := ledger.UsedByteCount(); got != 512*kib {
+			t.Fatalf("the 1-MiB answer holds %d of the 1-MiB ledger while it is read, want its half %d", got, 512*kib)
+		}
+		if !ledger.TryReserve(dialByteCount) {
+			t.Fatalf("a dial could not reserve its %d while the answer was read", dialByteCount)
+		}
+		read(1)
+		synctest.Wait()
+		if got := reading.Load(); got != 1 {
+			t.Fatalf("%d answers are being read, want the first alone while the second waits for the share", got)
+		}
+		if !ledger.TryReserve(dialByteCount) {
+			t.Fatalf("a second dial could not reserve its %d beside the answer and the waiting one", dialByteCount)
+		}
+		ledger.Release(2 * dialByteCount)
+
+		openGate.Do(func() { close(gate) })
+		wait.Wait()
+		for i := range payloads {
+			if errs[i] != nil || !bytes.Equal(reads[i], payloads[i]) {
+				t.Fatalf("answer %d read %d bytes, %v; want the %d sent", i, len(reads[i]), errs[i], len(payloads[i]))
+			}
+		}
+		if got := bodies[1].maxUsed; got != 300*kib {
+			t.Fatalf("the second answer held %d while it was read, want its Content-Length %d", got, 300*kib)
+		}
+		if got := strategy.ResponseBodyOverflowByteCount(); got != 512*kib {
+			t.Fatalf("the reads counted %d past the share, want the first answer's other half %d", got, 512*kib)
+		}
+		if got := ledger.UsedByteCount(); got != 0 {
+			t.Fatalf("after the reads the ledger holds %d", got)
+		}
+	})
+}
+
+// An answer with no Content-Length grows only within the strategy's share of
+// the ledger, half, however much of the ledger is free; the rest is read and
+// counted. Before the share it grew into the whole ledger.
+func TestResponseBodyOfUnknownLengthGrowsOnlyWithinTheBodyShare(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const kib = 1024
+		ledger := NewTransferMemoryBudget(1024 * kib)
+		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
+		strategy.SetResponseBodyBudget(ledger)
+		payload := bytes.Repeat([]byte{0x2f}, 1024*kib)
+		body := &bodyLedgerTestBody{data: bytes.NewReader(payload), budget: ledger}
+
+		done := make(chan struct{})
+		var read []byte
+		var err error
+		go func() {
+			defer close(done)
+			read, err = readHttpResponseBodyReserved(bodyLedgerTestResponse(body, -1), 2*1024*kib, strategy.responseBodyLedger())
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("a read past the share blocked")
+		}
+		if err != nil || !bytes.Equal(read, payload) {
+			t.Fatalf("the answer read %d bytes, %v; want the %d sent", len(read), err, len(payload))
+		}
+		if body.maxUsed < 64*kib || 512*kib < body.maxUsed {
+			t.Fatalf("the answer held %d of the 1-MiB ledger while it was read, want from the 64-KiB estimate to the half %d", body.maxUsed, 512*kib)
+		}
+		if got := strategy.ResponseBodyOverflowByteCount(); got < ByteCount(len(payload))-512*kib {
+			t.Fatalf("the read counted %d past the share, want at least %d", got, ByteCount(len(payload))-512*kib)
+		}
+		if got := ledger.UsedByteCount(); got != 0 {
+			t.Fatalf("after the read the ledger holds %d", got)
+		}
+	})
 }

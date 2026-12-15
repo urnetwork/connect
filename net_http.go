@@ -73,8 +73,9 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		// API calls return JSON/control data rather than streamed payloads;
 		// larger payloads must use an explicitly streaming transport
 		MaxHttpResponseBodyBytes: 2 * 1024 * 1024,
-		// reserved only from an owner's body ledger (see the field)
+		// reserved only from an owner's body ledger (see the fields)
 		ResponseBodyReserveByteCount: 64 * 1024,
+		ResponseBodyLedgerFraction:   0.5,
 
 		GetRetryCount:               1,
 		GetRetryStatusCodes:         []int{http.StatusBadGateway, http.StatusServiceUnavailable},
@@ -341,6 +342,15 @@ type ClientStrategySettings struct {
 	// cannot be reserved is counted, not waited for. Non-positive reserves
 	// nothing up front.
 	ResponseBodyReserveByteCount ByteCount
+	// The share of the owner's body ledger (SetResponseBodyBudget) that the
+	// response bodies being read hold together, and so each one at most: the
+	// rest stays for the ledger's other holders, such as the owner's carrier
+	// dials, which always keep room. A Content-Length past the share reserves
+	// the share, and the rest is counted; a body of unknown length grows
+	// within it. Half: on iOS 512 KiB of the device's 1-MiB connect ledger,
+	// with two h1 dials' worth left beside it. Non-positive uses the default;
+	// 1 or more, the whole ledger.
+	ResponseBodyLedgerFraction float64
 
 	// Embedded low-memory transports set explicit connection-resident buffer
 	// and HTTP/2 dynamic-table/receive-window bounds. Zero preserves the
@@ -559,9 +569,10 @@ type ClientStrategy struct {
 	log                Logger
 
 	settings *ClientStrategySettings
-	// the owner's ledger of the API response bodies being read, and the body
-	// capacity reads held past it (net_http_body_ledger.go)
-	responseBodyBudget            atomic.Pointer[TransferMemoryBudget]
+	// the owner's ledger of the API response bodies being read with the
+	// strategy's share of it, and the body capacity reads held past it
+	// (net_http_body_ledger.go)
+	responseBodyBudget            atomic.Pointer[responseBodyLedgerShare]
 	responseBodyOverflowByteCount atomic.Int64
 	// A copy of the settings as the caller passed them, which a direct-only
 	// strategy derived from this one is built from (newDirectClientStrategy).
