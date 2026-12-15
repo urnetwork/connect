@@ -35,6 +35,9 @@ const (
 	// whose destination has no contract open toward its source is once the
 	// platform's wait for that origin ends (server contractResultError)
 	contractRetryReliability
+	// a completed round trip that answers insufficient balance, as a request
+	// whose payer has nothing left is
+	contractRetryInsufficientBalance
 )
 
 // One contract request as the control service saw it.
@@ -119,6 +122,14 @@ func (self *contractRetryOob) SendControl(frames []*protocol.Frame, callback Oob
 			MessagePoolReturn(storedContractBytes)
 		case contractRetryNoPermission:
 			contractError := protocol.ContractError_NoPermission
+			result := &protocol.CreateContractResult{
+				Error: &contractError,
+			}
+			if resultFrame, err := ToFrame(result, DefaultProtocolVersion); err == nil {
+				resultFrames = append(resultFrames, resultFrame)
+			}
+		case contractRetryInsufficientBalance:
+			contractError := protocol.ContractError_InsufficientBalance
 			result := &protocol.CreateContractResult{
 				Error: &contractError,
 			}
