@@ -13826,6 +13826,16 @@ paths:
         re-issued. Call it the moment the offer surface renders (the intro
         plan step), so the deadline is real.
 
+        The apps also call it with `surface: out_of_data` when a free
+        account runs out of today's free data, and show Pro first: the
+        welcome offer when the answer carries one that is still `active`
+        (issued by this call when the network never had one), and the
+        regular 14-day trial otherwise (expired, redeemed, refused, or no
+        answer). The same rules apply: issued once, never re-issued once
+        expired, refused for the holdout. A server older than this surface
+        answers `error.message` "Unknown surface."; the app then shows the
+        regular trial.
+
         Refused with `error` when the onboarding config is absent, or when
         the caller is in the `holdout` variant of the in-app offer
         experiment (`experiments["offer.in_app"]`): those networks show the
@@ -13848,6 +13858,10 @@ paths:
                 value:
                   surface: intro_step
                   storefront_country: US
+              outOfData:
+                summary: A free account ran out of today's free data
+                value:
+                  surface: out_of_data
       responses:
         "200":
           description: The caller's offer, created now or already issued.
@@ -20998,16 +21012,19 @@ components:
       properties:
         surface:
           description: |
-            Where the offer is being shown. Only these three are accepted
+            Where the offer is being shown. Only these four are accepted
             here; empty means `intro_step`, and anything else (including
             `email_link`, which only the campaign engine issues) is refused
-            with `error.message` "Unknown surface.".
+            with `error.message` "Unknown surface.". `out_of_data`: a free
+            account ran out of today's free data (a server older than it
+            refuses it as an unknown surface).
           type: string
           enum:
             - ""
             - intro_step
             - final_screen
             - account
+            - out_of_data
         storefront_country:
           type: string
           description: ISO 3166-1 storefront country, when the app knows it
@@ -21020,6 +21037,7 @@ components:
         - final_screen
         - email_link
         - account
+        - out_of_data
 
     PaywallEntryPoint:
       type: string
@@ -21324,7 +21342,14 @@ components:
         at most 64 characters. Server-written names (`landing.clicked`,
         `app.opened`, `email.*`, `trial.*`, `refund`, `retention.*`,
         `connect.day`, `feedback.tapped`, and the re-engagement program's
-        `reengage.*`) are refused from clients.
+        own `reengage.episode.started`, `reengage.email.*`,
+        `reengage.virtual_send`, `reengage.landing.clicked`,
+        `reengage.reason`, `reengage.keep` and `reengage.exit`) are refused
+        from clients. The apps' in-app re-engagement events
+        (`reengage.reminder.*`, `reengage.welcome_back.*`,
+        `reengage.reason.submitted`, `reengage.auto_connect.*`) are client
+        events, listed below; the server stamps each with the network's
+        assignment on the `reengagement.reminder` experiment surface.
       oneOf:
         - $ref: "#/components/schemas/ClientEventOnboardingStepShown"
         - $ref: "#/components/schemas/ClientEventOnboardingStepCompleted"
@@ -21343,6 +21368,23 @@ components:
         - $ref: "#/components/schemas/ClientEventFeedbackSubmitted"
         - $ref: "#/components/schemas/ClientEventSignupOptoutChanged"
         - $ref: "#/components/schemas/ClientEventPaywallShown"
+        - $ref: "#/components/schemas/ClientEventReengageReminderScheduled"
+        - $ref: "#/components/schemas/ClientEventReengageReminderOpened"
+        - $ref: "#/components/schemas/ClientEventReengageReminderSettingChanged"
+        - $ref: "#/components/schemas/ClientEventReengageWelcomeBackShown"
+        - $ref: "#/components/schemas/ClientEventReengageWelcomeBackConnect"
+        - $ref: "#/components/schemas/ClientEventReengageWelcomeBackDismissed"
+        - $ref: "#/components/schemas/ClientEventReengageReasonSubmitted"
+        - $ref: "#/components/schemas/ClientEventReengageAutoConnectShown"
+        - $ref: "#/components/schemas/ClientEventReengageAutoConnectAccepted"
+        - $ref: "#/components/schemas/ClientEventReengageAutoConnectDismissed"
+        - $ref: "#/components/schemas/ClientEventProductUpdatesPromptShown"
+        - $ref: "#/components/schemas/ClientEventProductUpdatesPromptOpened"
+        - $ref: "#/components/schemas/ClientEventProductUpdatesPromptDismissed"
+        - $ref: "#/components/schemas/ClientEventAlertDataLowShown"
+        - $ref: "#/components/schemas/ClientEventAlertProEndingShown"
+        - $ref: "#/components/schemas/ClientEventUpsellOutOfDataShown"
+        - $ref: "#/components/schemas/ClientEventUpsellOutOfDataTapped"
       discriminator:
         propertyName: name
         mapping:
@@ -21363,6 +21405,23 @@ components:
           feedback.submitted: "#/components/schemas/ClientEventFeedbackSubmitted"
           signup.optout_changed: "#/components/schemas/ClientEventSignupOptoutChanged"
           paywall.shown: "#/components/schemas/ClientEventPaywallShown"
+          reengage.reminder.scheduled: "#/components/schemas/ClientEventReengageReminderScheduled"
+          reengage.reminder.opened: "#/components/schemas/ClientEventReengageReminderOpened"
+          reengage.reminder.setting_changed: "#/components/schemas/ClientEventReengageReminderSettingChanged"
+          reengage.welcome_back.shown: "#/components/schemas/ClientEventReengageWelcomeBackShown"
+          reengage.welcome_back.connect: "#/components/schemas/ClientEventReengageWelcomeBackConnect"
+          reengage.welcome_back.dismissed: "#/components/schemas/ClientEventReengageWelcomeBackDismissed"
+          reengage.reason.submitted: "#/components/schemas/ClientEventReengageReasonSubmitted"
+          reengage.auto_connect.shown: "#/components/schemas/ClientEventReengageAutoConnectShown"
+          reengage.auto_connect.accepted: "#/components/schemas/ClientEventReengageAutoConnectAccepted"
+          reengage.auto_connect.dismissed: "#/components/schemas/ClientEventReengageAutoConnectDismissed"
+          product_updates.prompt.shown: "#/components/schemas/ClientEventProductUpdatesPromptShown"
+          product_updates.prompt.opened: "#/components/schemas/ClientEventProductUpdatesPromptOpened"
+          product_updates.prompt.dismissed: "#/components/schemas/ClientEventProductUpdatesPromptDismissed"
+          alert.data_low.shown: "#/components/schemas/ClientEventAlertDataLowShown"
+          alert.pro_ending.shown: "#/components/schemas/ClientEventAlertProEndingShown"
+          upsell.out_of_data.shown: "#/components/schemas/ClientEventUpsellOutOfDataShown"
+          upsell.out_of_data.tapped: "#/components/schemas/ClientEventUpsellOutOfDataTapped"
 
     ClientEventBase:
       type: object
@@ -21888,6 +21947,449 @@ components:
                 offer:
                   type: boolean
                   description: the welcome offer is on the surface
+
+    ClientEventReengageReminderScheduled:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            A connection (re)scheduled the app's local re-engagement
+            reminders (the sdk's ReengageInApp), in either arm of the reminder
+            test, at most once per connection day.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.reminder.scheduled
+            props:
+              type: object
+              additionalProperties: false
+              required: [day, fire_in_s]
+              properties:
+                experiment:
+                  $ref: "#/components/schemas/EventToken"
+                  description: the experiment the device applied; absent before any plan response
+                variant:
+                  $ref: "#/components/schemas/EventToken"
+                  description: the arm the device applied; absent before any plan response
+                day:
+                  type: integer
+                  minimum: 1
+                  maximum: 366
+                  description: the quiet days of the first reminder still ahead
+                fire_in_s:
+                  type: integer
+                  minimum: 0
+                  maximum: 31622400
+                  description: seconds until that reminder fires
+                permission:
+                  type: boolean
+                  description: the platform's notification permission
+                enabled:
+                  type: boolean
+                  description: the app's Settings switch for the reminders
+                highlight:
+                  $ref: "#/components/schemas/EventToken"
+                  description: the "what changed" item the reminder would name; absent for the neutral line
+
+    ClientEventReengageReminderOpened:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The app opened from a re-engagement reminder.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.reminder.opened
+            props:
+              type: object
+              additionalProperties: false
+              required: [day]
+              properties:
+                day:
+                  type: integer
+                  minimum: 1
+                  maximum: 366
+                  description: the quiet days of the reminder
+                highlight:
+                  $ref: "#/components/schemas/EventToken"
+                  description: the "what changed" item it named; absent for the neutral line
+
+    ClientEventReengageReminderSettingChanged:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The app's Settings switch for the re-engagement reminders changed.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.reminder.setting_changed
+            props:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled:
+                  type: boolean
+
+    ClientEventReengageWelcomeBackShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The welcome-back sheet showed, after days without a connection.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: reengage.welcome_back.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                quiet_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+                  description: the days without a connection
+                highlights:
+                  type: integer
+                  minimum: 0
+                  maximum: 100
+                  description: how many "what changed" items it showed
+
+    ClientEventReengageWelcomeBackConnect:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The welcome-back sheet's Connect was tapped.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: reengage.welcome_back.connect
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                quiet_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+
+    ClientEventReengageWelcomeBackDismissed:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The welcome-back sheet was dismissed.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: reengage.welcome_back.dismissed
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                quiet_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+
+    ClientEventReengageReasonSubmitted:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            A "why did you stop" answer from the welcome-back sheet. Once
+            stored it counts as the network's answer to the re-engagement
+            email that asks the same, as a tapped `reengage.reason` does, and
+            decides the network's next re-engagement email (or that there is
+            none). A resend of it (the same `event_id`) is not applied again.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.reason.submitted
+            props:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  enum:
+                    - stopped
+                    - slow
+                    - not_needed
+                    - switched
+                    - other
+                surface:
+                  type: string
+                  description: where the answer was given
+                  enum:
+                    - welcome_back
+
+    ClientEventReengageAutoConnectShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The app offered an auto-connect setting.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.auto_connect.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind:
+                  $ref: "#/components/schemas/ReengageAutoConnectKind"
+
+    ClientEventReengageAutoConnectAccepted:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The offered auto-connect setting was accepted.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.auto_connect.accepted
+            props:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind:
+                  $ref: "#/components/schemas/ReengageAutoConnectKind"
+
+    ClientEventReengageAutoConnectDismissed:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The offered auto-connect setting was dismissed.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: reengage.auto_connect.dismissed
+            props:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind:
+                  $ref: "#/components/schemas/ReengageAutoConnectKind"
+
+    ReengageAutoConnectKind:
+      type: string
+      description: |
+        An auto-connect setting the apps offer: `on_demand` (Apple's Connect
+        On Demand), `always_on` (Android's always-on VPN),
+        `launch_at_startup` (launch at sign-in on Windows and Linux).
+      enum:
+        - on_demand
+        - always_on
+        - launch_at_startup
+
+    ClientEventProductUpdatesPromptShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The product-updates email prompt showed: one prompt after the
+            first good week, pointing a network with no email login to the
+            account Settings tick and its email field. The opt-in itself is
+            the server's consent record.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: product_updates.prompt.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                connected_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+                  description: the distinct days with a connection the device counted
+
+    ClientEventProductUpdatesPromptOpened:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The product-updates email prompt's Open Settings was tapped.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: product_updates.prompt.opened
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                connected_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+
+    ClientEventProductUpdatesPromptDismissed:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: The product-updates email prompt was dismissed.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: product_updates.prompt.dismissed
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties:
+                connected_days:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+
+    ClientEventAlertDataLowShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The low-data banner showed: a free account with at most 20% of
+            today's free data left. No experiment is stamped.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: alert.data_low.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties: {}
+
+    ClientEventAlertProEndingShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The Pro-ending banner showed: a year of Pro that does not renew
+            on its own, from 14 days before its end. No experiment is
+            stamped.
+          required:
+            - name
+          properties:
+            name:
+              type: string
+              const: alert.pro_ending.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: []
+              properties: {}
+
+    ClientEventUpsellOutOfDataShown:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The out-of-data screen showed: Pro for a free account (the
+            welcome offer, else the regular trial), data for a Pro account.
+            No experiment is stamped.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: upsell.out_of_data.shown
+            props:
+              type: object
+              additionalProperties: false
+              required: [plan, offer]
+              properties:
+                plan:
+                  $ref: "#/components/schemas/UpsellOutOfDataPlan"
+                offer:
+                  $ref: "#/components/schemas/UpsellOutOfDataOffer"
+
+    ClientEventUpsellOutOfDataTapped:
+      allOf:
+        - $ref: "#/components/schemas/ClientEventBase"
+        - type: object
+          description: |
+            The out-of-data screen's action was tapped, with the props of its
+            `upsell.out_of_data.shown`. No experiment is stamped.
+          required:
+            - name
+            - props
+          properties:
+            name:
+              type: string
+              const: upsell.out_of_data.tapped
+            props:
+              type: object
+              additionalProperties: false
+              required: [plan, offer]
+              properties:
+                plan:
+                  $ref: "#/components/schemas/UpsellOutOfDataPlan"
+                offer:
+                  $ref: "#/components/schemas/UpsellOutOfDataOffer"
+
+    UpsellOutOfDataPlan:
+      type: string
+      description: The account's plan when it ran out of data.
+      enum:
+        - free
+        - pro
+
+    UpsellOutOfDataOffer:
+      type: string
+      description: |
+        What the out-of-data screen offers: `welcome` the welcome offer (a
+        free account whose network can redeem one), `trial` the regular
+        trial at the regular price (a free account), `data` data (a Pro
+        account).
+      enum:
+        - welcome
+        - trial
+        - data
 
     ClientEventsSendArgs:
       type: object
