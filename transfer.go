@@ -12147,11 +12147,14 @@ func (self *SendSequence) maybeRequestSuccessorContract(messageByteCount ByteCou
 	due, checkRemainingByteCount := self.successorContractDue(contract)
 	if due {
 		manager := self.client.ContractManager()
-		// While the client's rate-limit hold runs the request would only be
-		// dropped. Leave the successor due for the first write after the
-		// hold, without the queue and admission locks on every write until
-		// then. Lock-free: a hold this read misses, admission still drops.
-		if manager.createContractRateLimitHeld(time.Now()) {
+		// While the client's rate-limit hold, or for a contract it pays for
+		// its out-of-balance hold, runs the request would only be dropped.
+		// Leave the successor due for the first write after the hold, without
+		// the queue and admission locks on every write until then. Lock-free:
+		// a hold this read misses, admission still drops.
+		now := time.Now()
+		if manager.createContractRateLimitHeld(now) ||
+			(!self.companionContract && manager.outOfBalanceHeld(now)) {
 			contract.successorCheckRemainingByteCount.Store(int64(checkRemainingByteCount))
 			return
 		}
