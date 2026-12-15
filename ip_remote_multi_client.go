@@ -7703,7 +7703,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 	if isIpFragmentPacket(packet) {
 		// a fragment leaves with its datagram, from the datagram's flow
 		// (tunnelNatEgressFragments)
-		if !self.tunnelNat().admitFragment(packet) {
+		if !self.tunnelNatAdmitFragment(packet) {
 			return false
 		}
 		self.stampUserSend()

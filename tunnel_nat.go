@@ -38,11 +38,15 @@ package connect
 // Map tells the nat a tun's local addresses before the tun's first packet.
 // Egress drops a packet from any source the nat does not hold (default deny),
 // counted by family: sent, it would show a provider an address of the
-// device's, unscrubbed. No tun may take a listed address. A datagram the
-// device fragments leaves whole from its flow's address: the multi client
-// reassembles it first, and egressFragments rewrites every fragment. A
-// fragment returning to the device is restored by the path of the datagram it
-// belongs to (returnFragment).
+// device's, unscrubbed. Such a drop is usually a tun that skipped its Map, so
+// it is never silent: the nat logs it at most once an interval per family
+// (TunnelNatSettings.UnheldSourceDropLogInterval), with the counts and the
+// family and no address, and the multi client counts it in its packet stats
+// (PacketStats.TunnelNatUnheldIpv4DropPacketCount and its siblings). No tun
+// may take a listed address. A datagram the device fragments leaves whole
+// from its flow's address: the multi client reassembles it first, and
+// egressFragments rewrites every fragment. A fragment returning to the device
+// is restored by the path of the datagram it belongs to (returnFragment).
 //
 // Per-packet checks read an immutable set of the held addresses through an
 // atomic pointer; Map and unmap replace it under stateLock. The flows live in
@@ -183,8 +187,14 @@ type TunnelNat struct {
 	// ip_tunnel_scrub.go)
 	ports *tunnelNatPorts
 	// packets Egress dropped for a source the nat does not hold: IPv4, IPv6,
-	// and anything that is neither
+	// and anything that is neither (tunnelNatUnheldFamily)
 	unheldDropCounts [3]atomic.Uint64
+	// the log line of unheld drops, by the family of unheldDropCounts, each
+	// once an interval; nil when the line is off
+	unheldDropLogThrottles [3]*logThrottle
+	// unheldDropCounts at each family's last line
+	unheldDropLoggedCounts [3]atomic.Uint64
+	log                    Logger
 	// packets Egress dropped from a held address: a TCP segment of no
 	// connection the nat holds, a new flow with no room or no address and port
 	// free, a packet of no flow, or one it could not rewrite whole
@@ -195,21 +205,60 @@ type TunnelNat struct {
 // most (tunnel_nat_ports.go): 4.5 MiB at 288 bytes a flow.
 const TunnelNatMaxFlowCount = tunnelNatPortMaxFlowCount
 
-// NewTunnelNat returns a TunnelNat that holds up to TunnelNatMaxFlowCount
-// flows.
-func NewTunnelNat() *TunnelNat {
-	return NewTunnelNatWithMaxFlowCount(TunnelNatMaxFlowCount)
+// TunnelNatSettings configures a TunnelNat. Construct with
+// DefaultTunnelNatSettings and change what differs.
+type TunnelNatSettings struct {
+	// The most flows the nat holds, for a host that bounds a device's memory
+	// below the default: a full table evicts as one at the default does, a
+	// sixteenth of its cap, the cheapest first. A count that is not positive,
+	// or is above TunnelNatMaxFlowCount, takes TunnelNatMaxFlowCount.
+	MaxFlowCount int
+	// How often, at most, the nat logs the packets Egress dropped from a
+	// source it does not hold, once for each family (IPv4, IPv6, and anything
+	// that is neither), an unguarded Info line (log.go: abnormal behavior).
+	// The first drop of a family logs at once. A minute, as the other
+	// throttled lines of a sustained fault (log_throttle.go): a tun that
+	// skipped its Map drops every packet it sends, and one line a minute names
+	// the fault without flooding the log. Non-positive turns the line off;
+	// the drops are still counted.
+	UnheldSourceDropLogInterval time.Duration
+	// Nil resolves to DefaultLogger() at construction.
+	Log Logger
 }
 
-// NewTunnelNatWithMaxFlowCount returns a TunnelNat that holds up to
-// maxFlowCount flows, for a host that bounds a device's memory below the
-// default: a full table evicts as one at the default does, a sixteenth of its
-// cap, the cheapest first. A count that is not positive, or is above
-// TunnelNatMaxFlowCount, takes TunnelNatMaxFlowCount.
+// DefaultTunnelNatSettings returns new settings for a TunnelNat on every call.
+func DefaultTunnelNatSettings() *TunnelNatSettings {
+	return &TunnelNatSettings{
+		MaxFlowCount:                TunnelNatMaxFlowCount,
+		UnheldSourceDropLogInterval: 1 * time.Minute,
+	}
+}
+
+// NewTunnelNat returns a TunnelNat with the default settings, which holds up
+// to TunnelNatMaxFlowCount flows.
+func NewTunnelNat() *TunnelNat {
+	return NewTunnelNatWithSettings(DefaultTunnelNatSettings())
+}
+
+// NewTunnelNatWithMaxFlowCount returns a TunnelNat with the default settings
+// but for its cap of maxFlowCount flows (TunnelNatSettings.MaxFlowCount).
 func NewTunnelNatWithMaxFlowCount(maxFlowCount int) *TunnelNat {
+	settings := DefaultTunnelNatSettings()
+	settings.MaxFlowCount = maxFlowCount
+	return NewTunnelNatWithSettings(settings)
+}
+
+// NewTunnelNatWithSettings returns a TunnelNat with settings.
+func NewTunnelNatWithSettings(settings *TunnelNatSettings) *TunnelNat {
 	self := &TunnelNat{
 		localMappings: map[netip.Addr]int{},
-		ports:         newTunnelNatPorts(maxFlowCount),
+		ports:         newTunnelNatPorts(settings.MaxFlowCount),
+		log:           loggerOrDefault(settings.Log),
+	}
+	if 0 < settings.UnheldSourceDropLogInterval {
+		for family := range self.unheldDropLogThrottles {
+			self.unheldDropLogThrottles[family] = newLogThrottle(settings.UnheldSourceDropLogInterval)
+		}
 	}
 	self.held.Store(&tunnelNatHeld{})
 	return self
@@ -328,30 +377,83 @@ func (self *TunnelNat) Holds(local netip.Addr) bool {
 }
 
 // The family of a packet whose source the nat holds, or false, counting a
-// packet it does not hold.
+// packet it does not hold (dropUnheld).
 func (self *TunnelNat) heldFamily(packet []byte) (int, bool) {
-	if len(packet) == 0 {
-		self.unheldDropCounts[2].Add(1)
-		return 0, false
-	}
+	family := tunnelNatUnheldFamily(packet)
 	held := self.held.Load()
-	switch packet[0] >> 4 {
-	case 4:
+	switch family {
+	case 0:
 		if Ipv4HeaderSizeWithoutExtensions <= len(packet) &&
 			held.holds(0, netip.AddrFrom4([4]byte(packet[ipv4SourceOffset:ipv4SourceOffset+4]))) {
 			return 0, true
 		}
-		self.unheldDropCounts[0].Add(1)
-	case 6:
+	case 1:
 		if Ipv6HeaderSize <= len(packet) &&
 			held.holds(1, netip.AddrFrom16([16]byte(packet[ipv6SourceOffset:ipv6SourceOffset+16]))) {
 			return 1, true
 		}
-		self.unheldDropCounts[1].Add(1)
-	default:
-		self.unheldDropCounts[2].Add(1)
 	}
+	self.dropUnheld(family, 1)
 	return 0, false
+}
+
+// The family a packet from a source the nat does not hold is counted by, the
+// index of unheldDropCounts: 0 for IPv4, 1 for IPv6, and 2 for anything that
+// is neither, or no packet at all.
+func tunnelNatUnheldFamily(packet []byte) int {
+	if len(packet) == 0 {
+		return 2
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		return 0
+	case 6:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// The family token of each unheld family in a log line: literal, since a
+// redacted log rewrites an address of either family to one opaque shape
+// (control_family.go controlDialFamilyLine).
+var tunnelNatUnheldFamilyNames = [3]string{"4", "6", "other"}
+
+// Counts count packets of family dropped from a source the nat does not hold,
+// and logs them at most once an interval per family: how many it dropped
+// since the family's last line and in all. The line names no address, since
+// a source the nat does not hold is the device's own, unscrubbed. Allocation
+// free unless it logs.
+func (self *TunnelNat) dropUnheld(family int, count int) {
+	if count <= 0 {
+		return
+	}
+	total := self.unheldDropCounts[family].Add(uint64(count))
+	throttle := self.unheldDropLogThrottles[family]
+	if throttle == nil {
+		return
+	}
+	if ok, _ := throttle.Allow(time.Now()); !ok {
+		return
+	}
+	// one caller wins each interval; the count at the last line only
+	// advances, so the counts since stay disjoint whatever order the winners
+	// of two intervals reach here in
+	logged := &self.unheldDropLoggedCounts[family]
+	previous := logged.Load()
+	for previous < total && !logged.CompareAndSwap(previous, total) {
+		previous = logged.Load()
+	}
+	if total <= previous {
+		return
+	}
+	since := total - previous
+	self.log.Infof(
+		"[tnat]dropped packets from a source no tun mapped: family=%s, %d since the last report, %d in all\n",
+		tunnelNatUnheldFamilyNames[family],
+		since,
+		total,
+	)
 }
 
 // Rewrites the source of a packet, and the quoted destination of an ICMP error,
@@ -381,7 +483,8 @@ func tunnelNatRewriteDestination(packet []byte, local netip.Addr) bool {
 //     platform's fallback address, a socket bound to a lan address), a listed
 //     address, a family with no mapping, or no IP packet at all. Sent, it
 //     would show a provider an address of the device's, unscrubbed. Counted by
-//     family (UnheldSourceDropCounts).
+//     family (UnheldSourceDropCounts), and logged at most once an interval per
+//     family (TunnelNatSettings.UnheldSourceDropLogInterval).
 //   - It is from a held address but belongs to no flow (a TCP segment of a
 //     connection the nat does not hold, a protocol with no ports, a fragment,
 //     which leaves by egressFragments), has no room or no address and port
@@ -406,6 +509,9 @@ const (
 	// tcpRstForOrphan), so that it fails at once rather than retransmitting
 	// into silence (PROXYDRAIN1.md section 3.5)
 	tunnelNatEgressNoConnection
+	// it is dropped, from a source the nat does not hold (see Egress), and
+	// counted by family (dropUnheld)
+	tunnelNatEgressUnheld
 )
 
 // Egress, saying why a packet is dropped where its sender is owed an answer.
@@ -415,7 +521,7 @@ func (self *TunnelNat) egress(packet []byte) tunnelNatEgressResult {
 		return tunnelNatEgressLeft
 	}
 	if _, ok := self.heldFamily(packet); !ok {
-		return tunnelNatEgressDropped
+		return tunnelNatEgressUnheld
 	}
 	leave, ok, noConnection := self.ports.egress(packet, false, time.Now())
 	if !ok || !tunnelNatRewriteSource(packet, leave.entry) {
@@ -453,13 +559,16 @@ func (self *TunnelNat) admitFragment(packet []byte) bool {
 // drops them all; as egress reports for a whole segment,
 // tunnelNatEgressNoConnection reports a TCP segment, not a reset, of no
 // connection the nat holds, whose socket is owed a reset, and leaves the
-// datagram and its fragments as they were. Rewrites in place.
+// datagram and its fragments as they were. tunnelNatEgressUnheld reports a
+// source the nat no longer holds, each fragment counted. Rewrites in place.
 func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) tunnelNatEgressResult {
 	if self == nil {
 		return tunnelNatEgressLeft
 	}
 	if _, ok := self.heldFamily(reassembled); !ok {
-		return tunnelNatEgressDropped
+		// every fragment is dropped, and the datagram counted one
+		self.dropUnheld(tunnelNatUnheldFamily(reassembled), len(fragments)-1)
+		return tunnelNatEgressUnheld
 	}
 	for _, fragment := range fragments {
 		if len(fragment) == 0 || fragment[0]>>4 != reassembled[0]>>4 {
