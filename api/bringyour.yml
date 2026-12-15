@@ -10823,11 +10823,22 @@ paths:
       description: |
         Cancel a gift order's Gamma purchase, to pay for the gifts another
         way: the purchase /pay/gift/gamma-intent made for the order is voided
-        and can never be charged. The order is read with the `order_id` and
-        `order_token` that /pay/gift/gamma-intent returned, sent as
-        `order_id` and `token` in the body, as /pay/gift/order takes them; no
-        sign-in. The order stays `pending`, and no longer counts toward the
-        daily friend emails.
+        and can never be charged. The order stays `pending`, and no longer
+        counts toward the daily friend emails. The request names the order
+        one of two ways:
+
+        - With its token: the `order_id` and `order_token` that
+          /pay/gift/gamma-intent returned, sent as `order_id` and `token` in
+          the body, as /pay/gift/order takes them. No sign-in, and a bearer
+          sent with it is not read.
+        - With the paying account's sign-in: the `order_id` alone (no
+          `token`, or an empty one), as /pay/gift/gamma-orders lists it, and
+          the bearer of the account whose Gamma deposit pays the order, the
+          bearer /pay/gift/gamma-intent takes. This is for an app that never
+          got the order's answer, and so has no token. An order that is not
+          that account's Gamma purchase, another account's included, is
+          answered exactly as an order that does not exist. Without a token,
+          a request with no bearer, or one that does not verify, is 401.
 
         `cancelled` is true once the order's purchase is voided: now, before
         (by a newer gift purchase, or an earlier cancel, so a repeated cancel
@@ -10842,16 +10853,31 @@ paths:
         - An order not paid with Gamma, or an `order_id` and `token` that open
           no order: `error.code` `invalid_request`, and `status` empty when
           no order matched.
+        - With the sign-in, an `order_id` that names no Gamma order of the
+          signed-in account: `error.code` `invalid_request` and `status`
+          empty, whether or not the order exists.
 
-        Unauthenticated, per-ip rate limited as /pay/gift/order is.
+        Per-ip rate limited as /pay/gift/order is.
       operationId: payGiftGammaCancel
-      security: []
+      security:
+        - {}
+        - BearerAuth: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/PayGiftOrderArgs"
+              $ref: "#/components/schemas/PayGiftGammaCancelArgs"
+            examples:
+              token:
+                summary: With the order's token
+                value:
+                  order_id: 3f2b1a0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9
+                  token: QWERTYUIOPASDFGHJKLZXCVBNM
+              signIn:
+                summary: With the paying account's sign-in, as /pay/gift/gamma-orders lists the order
+                value:
+                  order_id: 3f2b1a0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9
       responses:
         "200":
           description: Whether the order's Gamma purchase is cancelled, and the order's status.
@@ -10880,6 +10906,8 @@ paths:
                     status: paid
         "400":
           description: The body is not a JSON object of the arguments. Plain text body.
+        "401":
+          description: No `token`, and no bearer or one that does not verify. Plain text body.
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -10917,8 +10945,9 @@ paths:
         `amount_gamma`, the mint commands and `expires_at`. It answers no
         credential: `status_token` is empty and there is no `order_token`,
         since both are stored only as digests. Read this route again to follow
-        the purchase. /pay/gift/gamma-cancel takes the `order_token` that
-        /pay/gift/gamma-intent answered.
+        the purchase. To cancel a listed order's purchase, send its
+        `order_id` to /pay/gift/gamma-cancel with the same bearer and no
+        token.
 
         It takes the bearer /pay/gift/gamma-intent takes. A read: it takes no
         idempotency key, changes nothing, and is never cached. Per-ip rate
@@ -29140,9 +29169,24 @@ components:
                 its `status` read now, and with an empty `status_token`: this
                 read hands out no credential.
 
+    PayGiftGammaCancelArgs:
+      type: object
+      description: |
+        The order to cancel: its `order_id` and `token`, or its `order_id`
+        alone with the bearer of the account whose Gamma deposit pays it.
+      required:
+        - order_id
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        token:
+          type: string
+          description: the order's `order_token`, from /pay/gift/gamma-intent; absent or empty to cancel with the paying account's sign-in
+
     PayGiftOrderArgs:
       type: object
-      description: An order and its token, for /pay/gift/order, /pay/gift/cards.pdf and /pay/gift/gamma-cancel.
+      description: An order and its token, for /pay/gift/order and /pay/gift/cards.pdf.
       required:
         - order_id
         - token
