@@ -149,6 +149,10 @@ func ParseControlDohUrl(dohUrl string) (string, netip.Addr, error) {
 // the lists and as lead servers (`DohSettings.RegionalRemoteDoh`), whether or not any
 // are named.
 //
+// With post quantum on (`DohSettings.PostQuantumRequired`) the named servers are asked
+// whatever their key exchange, while the defaults and the regional presets, which connect
+// ships, are held to a post-quantum one (net_http_doh_key_exchange.go).
+//
 // The urls are used as given: `ParseControlDohUrl` is the rule a caller reads
 // them by.
 func ControlDohSettings(dohUrlsIpv4 []string, dohUrlsIpv6 []string) *DohSettings {
