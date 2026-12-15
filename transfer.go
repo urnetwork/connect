@@ -662,6 +662,8 @@ type Peer struct {
 	// the peer reachable, not that its ordered stream moved; exit health and
 	// readiness must not read it as progress (multiClientChannel.clientReceive).
 	aheadOfGap bool
+	// Local observation only. A transport label can outlive its provenance.
+	receiveCarrier ReceiveCarrier
 	// Identifies this receive worker's reliable dispatch after its first
 	// ahead-of-gap delivery. NoAck has no ordered custody.
 	reliableReceiveToken *byte
@@ -677,6 +679,25 @@ type Peer struct {
 	// A provider keeps its egress hook's principal per contract by it
 	// (`EgressHook.VerifyPrincipal`), so a callback never mixes two contracts.
 	contractId Id
+}
+
+// The incoming Connect carrier observed for application data. This conveys
+// neither peer identity nor billing information.
+type ReceiveCarrier uint8
+
+const (
+	ReceiveCarrierUnknown ReceiveCarrier = iota
+	// A verified platform connection delivered the data.
+	ReceiveCarrierRelay
+	// The adjacent P2P peer was the source, without Connect forwarding.
+	ReceiveCarrierDirect
+)
+
+// Reports the observation shared by this callback's frames. A mixed batch,
+// loopback, a label alone and an untracked legacy receive all return unknown.
+// This describes the delivery, independent of current route or session state.
+func (self Peer) ReceiveCarrier() ReceiveCarrier {
+	return self.receiveCarrier
 }
 
 // The peer's long-lived client key, as the end-to-end session that opened these
@@ -4998,6 +5019,7 @@ func (self *Client) run() {
 
 		var transferFrameBytes []byte
 		var transportType TransportType
+		var disposition transferReceiveDisposition
 		var receiveWireLimit int
 		// the only source the delivering route vouches for, zero when it
 		// binds none (TransferCarrierProperties.boundSourceId)
@@ -5012,7 +5034,6 @@ func (self *Client) run() {
 		var err error
 		c := func() error {
 			if carrierReader, ok := multiRouteReader.(transferCarrierMultiRouteReader); ok {
-				var disposition transferReceiveDisposition
 				transferFrameBytes, disposition, err = carrierReader.readWithCarrier(
 					self.ctx,
 					self.settings.ReadTimeout,
@@ -5552,6 +5573,13 @@ func (self *Client) run() {
 						paidRoot.admissionLock.Lock()
 					}
 					ingress, next, loan := receivePack.ingressSequence, receivePack.ingressNext, receivePack.ingressLoanByteCount
+					// Keep the observation on the original payload owner, across
+					// reordering and retries. Forwarded paths stay unknown.
+					if decodedOwner != nil {
+						decodedOwner.receiveItem.receiveCarrier = disposition.observedCarrier(
+							self.clientId, source.SourceId, forwardingAssociation != nil,
+						)
+					}
 					*receivePack = ReceivePack{
 						receiveMemoryOwned: paid,
 						ingressSequence:    ingress, ingressNext: next, ingressLoanByteCount: loan,
@@ -19403,6 +19431,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		decodedOwner:       receivePack.decodedOwner,
 		transferFrameBytes: receivePack.TransferFrameBytes,
 		transportType:      receivePack.TransportType,
+		receiveCarrier:     item.receiveCarrier,
 		unwrapped:          receivePack.Unwrapped,
 	}
 	if paidBudget != nil {
@@ -19951,6 +19980,7 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 		decodedOwner:       receivePack.decodedOwner,
 		transferFrameBytes: receivePack.TransferFrameBytes,
 		transportType:      receivePack.TransportType,
+		receiveCarrier:     item.receiveCarrier,
 		// nack items send no ack, so `unwrapped` was historically unused here;
 		// the EncryptionModeRequired receive gate in `receiveHead` now reads it
 		// to refuse plaintext application frames on this path too
@@ -20165,6 +20195,16 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 			// Preserve the existing burst boundaries. A mixed callback cannot
 			// attest that a particular frame came from its reliable items.
 			peer.reliableReceiveToken = nil
+		}
+	}
+	// Preserve callback and ACK boundaries. Only emitted frames contribute
+	// to the shared observation, even when labels coincide across routes.
+	peer.receiveCarrier = item.receiveCarrier
+	if 0 < len(self.deliverFrames) {
+		if len(appFrames) == 0 {
+			peer.receiveCarrier = self.deliverPeer.receiveCarrier
+		} else if peer.receiveCarrier != self.deliverPeer.receiveCarrier {
+			peer.receiveCarrier = ReceiveCarrierUnknown
 		}
 	}
 	self.deliverPeer = peer
@@ -20789,6 +20829,8 @@ type receiveItem struct {
 	// Physical prepayment for an unbound opening; the worker supplies all
 	// proof authority and clears this ingress-only flag on adoption.
 	receiveFreshOpening bool
+	// Set before Pack publication and preserved by both item rebuilds.
+	receiveCarrier ReceiveCarrier
 }
 
 // Reconstruct the exact optional wire tag without retaining its seven padding

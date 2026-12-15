@@ -228,6 +228,8 @@ func (self *ReceiveSequence) flushDeliveryReceipts(items []*receiveItem, frames 
 			item.messagePoolReturn()
 			continue
 		}
+		// This callback covers just this item's application frames.
+		peer.receiveCarrier = item.receiveCarrier
 		if !item.ack {
 			func() {
 				defer item.messagePoolReturn()
