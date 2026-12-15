@@ -3142,7 +3142,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		}
 		// the dial's memory, from the owner's dial ledger, waiting its turn
 		// while the ledger is full (transport_dial_memory.go)
-		releaseDialMemory, dialMemoryWait := self.waitDialMemory(ctx, TransportModeH1)
+		dialMemory, dialMemoryWait := self.waitDialAttemptMemory(ctx, TransportModeH1)
+		releaseDialMemory := dialMemory.endDial
 		if dialMemoryWait != dialWaitElapsed {
 			releaseReconnect()
 			if prepared != nil {
@@ -3170,6 +3171,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		if prepared != nil {
 			dialCtx = context.WithValue(dialCtx, replacementH1SocketKey{}, prepared)
 		}
+		// each of the strategy's attempts of the dial holds its memory in the
+		// ledger too (net_http_dial_attempt_memory.go)
+		dialCtx = withDialAttemptMemory(dialCtx, dialMemory)
 		// the strategy's dialer reports the dial's tcp attempts, which the h3
 		// carriers wait on (transport_h1_dial_progress.go)
 		h1DialGeneration, h1DialRoundTrip := self.noteH1DialStart()

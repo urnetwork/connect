@@ -2170,6 +2170,14 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 				WroteHeaders: func() { roundConnected.Store(true) },
 			})
 		}
+		// a platform transport's dial: the attempt holds its memory in the
+		// dial's ledger while it dials, waiting its turn while the ledger is
+		// full (net_http_dial_attempt_memory.go)
+		releaseMemory, ok := dialAttemptMemoryFrom(evalCtx).acquire(evalCtx)
+		if !ok {
+			return nil
+		}
+		defer releaseMemory()
 		return eval(evalCtx, dialer)
 	}
 
@@ -2244,7 +2252,16 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			lateAttempts = append(lateAttempts, attempt)
 			latePending += 1
 			go HandleError(func() {
-				result := eval(attempt.ctx, dialer)
+				// as every attempt, it holds its memory in a platform
+				// transport dial's ledger (net_http_dial_attempt_memory.go)
+				result := func() *evalResult {
+					releaseMemory, ok := dialAttemptMemoryFrom(attempt.ctx).acquire(attempt.ctx)
+					if !ok {
+						return nil
+					}
+					defer releaseMemory()
+					return eval(attempt.ctx, dialer)
+				}()
 				if result == nil {
 					result = &evalResult{err: errLastResortNoResult}
 				}

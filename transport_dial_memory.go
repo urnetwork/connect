@@ -14,7 +14,9 @@ package connect
 // So an owner can give its transports one ledger of dials in flight
 // (PlatformTransportSettings.DialMemoryBudget). Each dial reserves its
 // measured worst case (H1DialMemoryByteCount, H3DialMemoryByteCount) before it
-// starts and gives it back when the dial ends, connected or not. While the
+// starts and gives it back when the dial ends, connected or not. Each further
+// attempt the strategy makes of an h1 dial, beside the first, reserves the
+// same while it dials (net_http_dial_attempt_memory.go). While the
 // ledger is full a dial waits in order behind the ones before it: it is never
 // refused or dropped, and its wait is outside its dial timeouts, so a wait is
 // not a failure and starts no backoff. The ledger never holds more than its
@@ -30,7 +32,6 @@ package connect
 
 import (
 	"context"
-	"sync"
 )
 
 // The bytes a dial of the mode reserves from the owner's dial ledger.
@@ -51,19 +52,28 @@ func (self *PlatformTransportSettings) dialMemoryByteCount(mode TransportMode) B
 // became held, or dialWaitClosed when ctx ended, before the reservation, with
 // nothing reserved. Without a ledger the dial starts at once.
 func (self *PlatformTransport) waitDialMemory(ctx context.Context, mode TransportMode) (release func(), wait dialWait) {
-	noop := func() {}
+	memory, wait := self.waitDialAttemptMemory(ctx, mode)
+	return memory.endDial, wait
+}
+
+// waitDialMemory, returning the dial's attempt memory, which owns the
+// reservation: the dial's context carries it (withDialAttemptMemory), so each
+// of the strategy's attempts of the dial holds its memory too
+// (net_http_dial_attempt_memory.go). Its endDial is the release. Nil without a
+// ledger.
+func (self *PlatformTransport) waitDialAttemptMemory(ctx context.Context, mode TransportMode) (memory *dialAttemptMemory, wait dialWait) {
 	if self.settings == nil || self.settings.DialMemoryBudget == nil {
-		return noop, dialWaitElapsed
+		return nil, dialWaitElapsed
 	}
 	budget := self.settings.DialMemoryBudget
 	byteCount := min(self.settings.dialMemoryByteCount(mode), budget.TotalByteCount())
 	if byteCount <= 0 {
-		return noop, dialWaitElapsed
+		return nil, dialWaitElapsed
 	}
 	reserved, waiter := budget.tryReserveOrQueue(byteCount)
 	if !reserved {
 		if waiter == nil {
-			return noop, dialWaitElapsed
+			return nil, dialWaitElapsed
 		}
 		if self.settings.dialMemoryWaitForTest != nil {
 			self.settings.dialMemoryWaitForTest()
@@ -76,22 +86,17 @@ func (self *PlatformTransport) waitDialMemory(ctx context.Context, mode Transpor
 			}
 			if held {
 				waiter.abandon()
-				return noop, dialWaitHeld
+				return nil, dialWaitHeld
 			}
 			select {
 			case <-ctx.Done():
 				waiter.abandon()
-				return noop, dialWaitClosed
+				return nil, dialWaitClosed
 			case <-heldChanged:
 			case <-waiter.ready:
 				reserved = true
 			}
 		}
 	}
-	var releaseOnce sync.Once
-	return func() {
-		releaseOnce.Do(func() {
-			budget.Release(byteCount)
-		})
-	}, dialWaitElapsed
+	return newDialAttemptMemory(budget, byteCount), dialWaitElapsed
 }

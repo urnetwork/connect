@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -288,4 +289,73 @@ func TestReplacementH1AdoptsBeforeDialWorkerStarts(t *testing.T) {
 		t.Fatal("adopted preparation did not deliver its TLS connection")
 	}
 	conn.Close()
+}
+
+// The make-before-break preparation's tls dial is a dial's handshake: it holds
+// an h1 dial's memory in the owner's dial ledger while it dials, and gives it
+// back when the dial ends. A preparation the ledger cannot hold is not made,
+// and leaves the carrier budget as it was. Before, the preparation dialed
+// before any reservation, outside the ledger.
+func TestReplacementH1PreparationHoldsItsTlsDialInTheDialLedger(t *testing.T) {
+	// a platform that takes the tcp connection and never answers the tls
+	// handshake, so the dial stays in flight until it is canceled
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	var acceptedLock sync.Mutex
+	accepted := []net.Conn{}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			acceptedLock.Lock()
+			accepted = append(accepted, conn)
+			acceptedLock.Unlock()
+		}
+	}()
+	defer func() {
+		acceptedLock.Lock()
+		defer acceptedLock.Unlock()
+		for _, conn := range accepted {
+			conn.Close()
+		}
+	}()
+	strategy, _ := newDeliveryTestStrategy(t, &tls.Config{ServerName: "platform.example"})
+	address := listener.Addr().String()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	settings := DefaultPlatformTransportSettings()
+	carriers := NewPlatformTransportBudget(settings.H1MemoryReservationByteCount()*2, 2)
+	settings.PlatformTransportBudget = carriers
+	ledger := NewTransferMemoryBudget(1024 * 1024)
+	settings.DialMemoryBudget = ledger
+	preparation := strategy.prepareReplacementH1(ctx, "wss://"+address, settings)
+	if preparation == nil {
+		t.Fatal("the literal sole direct route was not prepared")
+	}
+	if got := ledger.UsedByteCount(); got != settings.H1DialMemoryByteCount {
+		preparation.closeAndWait()
+		t.Fatalf("the preparation's tls dial holds %d in the dial ledger, want an h1 dial's %d", got, settings.H1DialMemoryByteCount)
+	}
+	preparation.closeAndWait()
+	if got := ledger.UsedByteCount(); got != 0 {
+		t.Fatalf("the ledger holds %d after the preparation's dial ended", got)
+	}
+
+	// a full ledger: no preparation, and the carrier budget untouched
+	if !ledger.TryReserve(ledger.TotalByteCount()) {
+		t.Fatal("could not fill the ledger")
+	}
+	if other := strategy.prepareReplacementH1(ctx, "wss://"+address, settings); other != nil {
+		other.closeAndWait()
+		t.Fatal("a preparation was made with the dial ledger full")
+	}
+	if stats := carriers.Stats(); stats.UsedTransportCount != 0 || stats.PendingH1Count != 0 {
+		t.Fatalf("a preparation refused by the ledger left a carrier claim: %+v", stats)
+	}
 }
