@@ -9310,7 +9310,8 @@ paths:
         transfer is credited, `paid` once the data is on the network, `expired`
         when the intent passed `expires_at` unpaid, `unknown` for a reference
         that is not a data pack intent (plan intents made by a signed-in wallet
-        are not reported here). Unauthenticated, per-ip rate limited.
+        are not reported here). The answer names no network. Unauthenticated,
+        per-ip rate limited.
       operationId: payDataSolanaStatus
       security: []
       requestBody:
@@ -23981,9 +23982,6 @@ components:
         account_payment_id:
           description: uuid
           type: string
-        linked_network_id:
-          description: uuid
-          type: string
         create_time:
           description: datetime
           type: string
@@ -24349,14 +24347,11 @@ components:
     ReferralNetwork:
       type: object
       required:
-        - id
         - name
       properties:
-        id:
-          description: uuid
-          type: string
         name:
           type: string
+          description: the referring network's name
 
     ReferralNetworkResult:
       type: object
@@ -28615,10 +28610,6 @@ components:
         provider:
           type: string
           enum: [stripe]
-        network_id:
-          type: string
-          format: uuid
-          description: the resolved network when network_name was given
         error:
           $ref: "#/components/schemas/PurchaseError"
     PayDataNetworkLookupArgs:
@@ -28681,9 +28672,6 @@ components:
         network_name:
           type: string
           description: the resolved network name, as stored
-        network_id:
-          type: string
-          format: uuid
         recipient:
           type: string
           description: the merchant address (base58) to pay, the same one /solana/payment-intent quotes; build the payment url and show the address from this, never a hardcoded address
@@ -28713,8 +28701,6 @@ components:
         item_id:
           type: string
           enum: [data_1tib, data_10tib]
-        network_name:
-          type: string
         amount_usd:
           type: number
         expires_at:
