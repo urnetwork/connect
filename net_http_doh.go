@@ -356,20 +356,25 @@ type DohSettings struct {
 	// Zero or negative never demotes.
 	DohServerStallDemotion time.Duration
 	// PostQuantumRequired, when set and true, holds every DoH connection to a
-	// key exchange with a post-quantum part: the client's post quantum setting
-	// is on (net_http_doh_key_exchange.go). A connection that settled on any
+	// built-in server (dohBuiltInEndpoints) to a key exchange with a
+	// post-quantum part: the client's post quantum setting is on
+	// (net_http_doh_key_exchange.go). A connection to one that settled on any
 	// other is closed after its handshake, before the query is sent on it,
 	// and its server is left out of the fan-outs for DohServerPlainHoldoff. A
-	// lookup is never carried by a connection made while it was off. Read
-	// at each request, so a change holds from the next lookup. nil, or false,
-	// accepts any key exchange, as before.
+	// server the user chose, any other, is used whatever its key exchange and
+	// is never left out. A held lookup is never carried by a connection made
+	// while it was off. Read at each request, so a change holds from the next
+	// lookup. nil, or false, accepts any key exchange, as before.
 	PostQuantumRequired func() bool
-	// How long a server whose connection was refused for a plain key exchange
-	// (PostQuantumRequired) is left out of the fan-outs. Its first request
-	// after that dials it again, so a server that adds the hybrid comes back
-	// by itself. Zero or negative leaves it in, to be dialed and refused by
-	// each fan-out.
+	// How long a built-in server whose connection was refused for a plain key
+	// exchange (PostQuantumRequired) is left out of the fan-outs. Its first
+	// request after that dials it again, so a server that adds the hybrid
+	// comes back by itself. Zero or negative leaves it in, to be dialed and
+	// refused by each fan-out.
 	DohServerPlainHoldoff time.Duration
+	// Stands in for dohEndpointBuiltIn when set, so a test's local servers
+	// are held as built-in ones are (PostQuantumRequired). nil in production.
+	testingBuiltInDohUrl func(dohUrl string) bool
 	// How long, of TlsTimeout, the handshake under an operator's name may run
 	// before the dial of that server's address retries without a name
 	// (DohTlsServerName): a named handshake that has not had the server's
@@ -1256,8 +1261,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
 
 	return &DohCache{
-		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
-		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
+		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
+		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
 		remoteResolver:        remoteResolver,
 		localResolver:         localResolver,
 		bootstrapLookupIP:     newBootstrapPlainDnsLookup(settings, lifecycle, netDialer),
@@ -2370,6 +2375,7 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 		httpClient:            httpClient,
 		postQuantumHttpClient: postQuantumHttpClient,
 		postQuantumRequired:   settings.PostQuantumRequired,
+		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
 		path:                  dohRemoteDialPath(settings),
 		log:                   loggerOrDefault(settings.Log),
 		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
@@ -2436,7 +2442,8 @@ func DohQueryWithClient(
 	domains ...string,
 ) map[netip.Addr]int {
 	// a caller's client has no post-quantum hold, so while the settings
-	// require post-quantum it carries no lookup (dohClient.requestHttpClient)
+	// require post-quantum it carries no request to a built-in server
+	// (dohClient.requestHttpClient)
 	return dohQueryWithClient(
 		ctx,
 		httpClient,
@@ -2475,6 +2482,7 @@ func dohQueryWithClient(
 		httpClient:            httpClient,
 		postQuantumHttpClient: postQuantumHttpClient,
 		postQuantumRequired:   settings.PostQuantumRequired,
+		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
 		path:                  path,
 		log:                   loggerOrDefault(settings.Log),
 		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
@@ -2577,22 +2585,25 @@ func newDohQueryResult() *dohQueryResult {
 	}
 }
 
-// dohClient issues RFC 8484 wire-format queries over one HTTP client, or, while the owner requires
-// post-quantum, over its post-quantum one (net_http_doh_key_exchange.go). httpSem hard-caps
+// dohClient issues RFC 8484 wire-format queries over one HTTP client, or, to a built-in server while
+// the owner requires post-quantum, over its post-quantum one (net_http_doh_key_exchange.go). httpSem hard-caps
 // concurrent in-flight requests (shared across a DohCache's remote + local clients); stats biases
 // the fan-out order toward recently-successful servers. stats may be nil (one-shot queries:
 // uniform-random order, no recording).
 type dohClient struct {
 	httpClient *http.Client
-	// the client the lookups go out on while postQuantumRequired reports
-	// true, which holds its connections to a post-quantum key exchange, made
-	// at its first use (newDohHttpClients). nil without postQuantumRequired,
-	// and for a caller's client, which then carries no lookup while it
-	// reports true.
+	// the client the requests to built-in servers go out on while
+	// postQuantumRequired reports true, which holds its connections to a
+	// post-quantum key exchange, made at its first use (newDohHttpClients).
+	// nil without postQuantumRequired, and for a caller's client, which then
+	// carries no request to a built-in server while it reports true.
 	postQuantumHttpClient *dohLazyHttpClient
 	// the owner's post quantum setting (DohSettings.PostQuantumRequired);
 	// nil is off
 	postQuantumRequired func() bool
+	// DohSettings.testingBuiltInDohUrl; nil reads dohEndpointBuiltIn
+	// (dohClient.postQuantumHeld)
+	testingBuiltInDohUrl func(dohUrl string) bool
 	// the path the client dials over, which its refusals are counted under
 	path dohDialPath
 	// the owner's logger (DohSettings.Log)
@@ -3480,8 +3491,9 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	}
 	request.Header.Set("Accept", "application/dns-message")
 
-	// the post-quantum client while the pass, or the owner, requires it
-	httpClient, err := self.requestHttpClient(ctx)
+	// the post-quantum client while the pass, or the owner, requires it and
+	// the server is built in
+	httpClient, err := self.requestHttpClient(ctx, dohUrl)
 	if err != nil {
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}
@@ -3495,9 +3507,12 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 		}
 		if errors.Is(err, ErrKeyExchangeNotPostQuantum) {
 			// recorded before the fan-out hears of it, so the lookup's next
-			// pass, and the next lookups, leave the server out
+			// pass, and the next lookups, leave the server out. A request
+			// outside a lookup, the verification probe's, has no pass.
 			self.stats.recordPlain(dohUrl)
-			dohKeyExchangePassOf(ctx).refusals.add(dohUrl)
+			if pass := dohKeyExchangePassOf(ctx); pass != nil {
+				pass.refusals.add(dohUrl)
+			}
 		}
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}
@@ -3995,7 +4010,8 @@ func dohEndpointKey(dohUrl string) string {
 // The DoH endpoints connect ships, by endpoint key (dohEndpointKey): the default
 // remote and local DoH lists and the regional bootstrap DoH presets of every
 // country. The policy-filter guard (dohGuardedResult) applies to their
-// responses only. It exists so that filtering or censorship by URnetwork's own
+// responses only, and the post quantum hold (DohSettings.PostQuantumRequired)
+// to their connections only. It exists so that filtering or censorship by URnetwork's own
 // defaults never wins the race or is cached, and it never overrides filtering a
 // user chose: a server the user added, or a filtering preset, is answered as it
 // answers, 0.0.0.0 sink answers and extended-error nxdomains included. A user
@@ -4028,6 +4044,12 @@ var dohBuiltInEndpoints = sync.OnceValue(func() map[string]bool {
 // Whether a DoH url is a built-in endpoint, whose responses the policy-filter
 // guard applies to (see dohBuiltInEndpoints).
 func dohEndpointGuarded(dohUrl string) bool {
+	return dohEndpointBuiltIn(dohUrl)
+}
+
+// Whether a DoH url is a built-in endpoint (dohBuiltInEndpoints): one connect
+// ships, rather than one a user or a preset they picked named.
+func dohEndpointBuiltIn(dohUrl string) bool {
 	return dohBuiltInEndpoints()[dohEndpointKey(dohUrl)]
 }
 

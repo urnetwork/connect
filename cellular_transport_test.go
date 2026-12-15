@@ -47,6 +47,9 @@ type cellularFront struct {
 	// answers the client's DoH lookups in place of the in-memory one when
 	// set, before the transport starts
 	doh http.RoundTripper
+	// adjusts the device's strategy settings after the front's own when set,
+	// before the transport starts
+	configureStrategy func(settings *ClientStrategySettings)
 
 	stateLock sync.Mutex
 	// when each tcp dial began
@@ -305,6 +308,26 @@ func (self *cellularFront) withColdDoh() {
 	}
 }
 
+// Turns the device's post quantum setting on and names a bootstrap DoH server
+// for the platform's names, as a user on a network that blocks the default
+// servers does (ControlDohSettings), before the transport starts. The named
+// server, the user's, is asked whatever its key exchange, on the client the
+// cold resolver answers (withColdDoh); the defaults are held to the hybrid,
+// and their dials go to the carrier network, which has no DoH server and
+// holds each until its request ends. The policy holds no host of the front,
+// so the platform's own dials are as before.
+func (self *cellularFront) withPostQuantumAndANamedDohServer() {
+	self.configureStrategy = func(settings *ClientStrategySettings) {
+		policy := NewKeyExchangePolicy([]string{"held.platform.example"}, DefaultKeyExchangeSettings())
+		policy.SetPostQuantumRequired(true)
+		settings.KeyExchangePolicy = policy
+		dohSettings := ControlDohSettings([]string{"https://192.0.2.53/dns-query"}, nil)
+		dohSettings.Log = settings.DohSettings.Log
+		dohSettings.DialContextSettings = settings.DohSettings.DialContextSettings
+		settings.DohSettings = dohSettings
+	}
+}
+
 // A DoH resolver the device reaches over the link with a cold cache, as at an
 // app's first start on a network: a lookup opens a connection to its server
 // before its query, so it crosses the link three times, for tcp, for tls and
@@ -393,6 +416,9 @@ func (self *cellularFront) newTransport(ctx context.Context, targetMode Transpor
 		dohRoundTripper: self.doh,
 		configure: func(settings *ClientStrategySettings) {
 			settings.ConnectSettings.DialContextSettings.DialContext = self.dialTcp
+			if self.configureStrategy != nil {
+				self.configureStrategy(settings)
+			}
 		},
 	})
 	strategy.dialerShuffleRandom = &cellularDialerOrder{
@@ -692,6 +718,50 @@ func TestCellularColdLookupH1ConnectsWithinBudget(t *testing.T) {
 			t.Errorf("%s: connected a median %s after h1's first tcp dial, want within %s: %v", profile.name, sinceTcp.Round(10*time.Millisecond), bound, sinceTcps)
 		}
 		t.Logf("%s: connected in a median %s, at most %s, a median %s after the first tcp dial", profile.name, median, slices.Max(connects), sinceTcp.Round(10*time.Millisecond))
+	}
+}
+
+// TestCellularColdLookupH1ConnectsWithinBudget with the device's post quantum
+// setting on and a bootstrap DoH server the user named whose key exchange is
+// plain, as a user on a network that blocks the default servers has
+// (withPostQuantumAndANamedDohServer): the named server answers the cold
+// lookup of the platform's name, and the device connects within the same
+// budgets. Before the user's resolvers were exempt from the hold (owner,
+// 2026-12-15), the named server's request went out on the held client, whose
+// dials found no DoH server, so no lookup was answered and no attempt
+// connected.
+func TestCellularColdLookupH1ConnectsWithinBudgetWithPostQuantumOn(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+	for _, budget := range cellularColdLookupConnectBudgets() {
+		profile := budget.profile.withUdp(cellularUdpBlocked)
+		connects := []time.Duration{}
+		for _, seed := range cellularBudgetSeeds {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				front := newCellularFront(t, ctx, profile, seed)
+				front.withColdDoh()
+				front.withPostQuantumAndANamedDohServer()
+				transport := front.newTransport(ctx, TransportModeAuto)
+				connectedAt, ok := cellularFirstConnect(transport, budget.limit)
+				if !ok {
+					t.Errorf("%s, seed %d: not connected within %s", profile.name, seed, budget.limit)
+				} else {
+					connects = append(connects, connectedAt)
+				}
+				front.close(t, transport, cancel)
+			})
+		}
+		if len(connects) == 0 {
+			continue
+		}
+		median := cellularMedian(connects)
+		if budget.median < median {
+			t.Errorf("%s: connected in a median %s, budget %s: %v", profile.name, median, budget.median, connects)
+		}
+		t.Logf("%s: connected in a median %s, at most %s", profile.name, median, slices.Max(connects))
 	}
 }
 
