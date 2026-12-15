@@ -141,6 +141,21 @@ A routing key is a value that decides *which* instance of something a message be
 
 - `TestMultiClientNeverRouteLocallyHasNoLocalTraffic` (connect) guards this. A change to a route, a security rule or the local nat keeps it passing, and a new way to reach the local route adds its case to the sweep.
 
+## Operator services are excluded from the tunnel
+
+**An app's calls to the operator's services never go through its tunnel.** The operator services are:
+- the platform API (`api.bringyour.com`, `api-v4.`, `api-v6.`);
+- the platform connect connection (`connect.bringyour.com`, `connect-v4.`, `connect-v6.`);
+- the other operator domains, such as the connected proxy's device-rpc endpoint `api.<proxyHost>`.
+
+Those calls, and the DNS lookups that resolve them, leave outside the tunnel in every state: connecting, connected, out of data or balance, failed and retrying, and with the kill switch armed.
+
+The control plane has to work when the data plane can't. An app that has used its data must still read its plan, redeem a code and take an offer. Its connect connection must stay up to carry the tunnel. A control channel or transport routed through the tunnel it controls is a routing loop; in Firefox, that loop deadlocks the whole browser (see the extension's `bypass-rules.ts`).
+
+- **Exempting the entire app is preferable.** Where the platform allows it, exclude the whole app process from the tunnel rather than individual hosts, sockets or domains. That covers DNS and every state, cannot miss a new operator endpoint, and needs no socket-level hooks. Examples are Android excluding its own package from its `VpnService`, and Linux running the GUI in the daemon's exempt cgroup. Exclude by domain or socket only where a whole-app exemption is impossible. One case is the browser extension, which shares the browser with the user's own traffic, so it lists the operator domains in its proxy bypass rules instead.
+- The exemption covers the app itself and nothing else. It never covers the user's browser, other apps, or processes the app launches (a browser opened for a ur.io page, `xdg-open` and the like start outside the exempt scope). It never weakens the kill switch for any other traffic. A ur.io page the user opens in a browser still goes through the tunnel.
+- A change that adds a way to reach an operator service (a new HTTP client, host, transport, process or tunnel mode) keeps those calls outside the tunnel, and a test shows it.
+
 ## Receive callbacks and reliable-carrier backpressure
 
 Send and receive sit on opposite sides of the backpressure contract. **Senders block**: a packet/frame send is allowed to wait (buffer full, contract wait, write timeout) because blocking the producer is how backpressure propagates toward the source. **Shared receive callbacks buffer and refuse**: a callback serving unrelated flows must never block, because stalling it stalls everyone behind the stall. A dedicated socket reader may retain one already-read message from an exactly identified reliable physical lane until fixed downstream capacity or cancellation. At a complete independently framed message boundary, refusal is also recoverable when the protocol still has a retry owner. It may add retransmission latency; it does not corrupt subsequent framing or create a permanent sequence hole merely because the physical carrier is reliable.
