@@ -67,7 +67,9 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		QuicUnansweredProbeTimeout:    2 * time.Minute,
 		QuicUnansweredProbeMaxTimeout: 30 * time.Minute,
 
-		HelloRetryTimeout: 5 * time.Second,
+		HelloRetryTimeout:     5 * time.Second,
+		SerialRetryMinTimeout: 500 * time.Millisecond,
+		SerialRetryMaxTimeout: 5 * time.Second,
 		// API calls return JSON/control data rather than streamed payloads;
 		// larger payloads must use an explicitly streaming transport
 		MaxHttpResponseBodyBytes: 2 * 1024 * 1024,
@@ -289,6 +291,41 @@ type ClientStrategySettings struct {
 	InternalDohDomains []string
 
 	HelloRetryTimeout time.Duration
+
+	// The pace at which an HttpSerial request (an api POST) is sent again
+	// after a round of its attempts got no answer: each failed, such as on a
+	// connection that a server, or a proxy or middlebox before it, closed or
+	// reset without answering. A round sends the request on the routes that
+	// delivered; when none answers, a parallel hello finds the routes that
+	// do, and the next round sends the request again on them.
+	//
+	// The first resend goes out at once, as the hello finds a route: the
+	// resend of a request written into a socket that had gone dark, or whose
+	// answer was lost, which the request's idempotency key makes safe to
+	// repeat (api_idempotency.go). Each later round starts no sooner than
+	// this after the start of the round before it, doubled per round up to
+	// SerialRetryMaxTimeout, so a round whose attempts already took as long
+	// waits no more. Without it, a server that answers the hello and drops
+	// the request was sent the request and a hello as fast as the client
+	// could send them, over a thousand times a second, for the whole request
+	// budget (CODESTYLE.md, "Load and recovery").
+	//
+	// Half a second: well above a round on a healthy path, a dial and a
+	// round trip, and short against the request budget (RequestTimeout), so
+	// a server that drops requests for a moment, as one restarting does, is
+	// sent the request again soon after it answers again. The pace is
+	// a strict floor without jitter (NewPacedReconnect), as the operation's
+	// retries are (IdempotentOperationSettings), since what drives the
+	// rounds is the far side's drops, which an attacker can make.
+	// Non-positive sends every round at once.
+	SerialRetryMinTimeout time.Duration
+	// The longest pause between the starts of two rounds that send a request
+	// again (SerialRetryMinTimeout). Five seconds, the hello's own retry
+	// pause (HelloRetryTimeout): a server that keeps dropping a request is
+	// sent it in at most seven rounds of a 15 s request budget, and one that
+	// answers again is sent it within this. Less than SerialRetryMinTimeout
+	// keeps every pause at SerialRetryMinTimeout.
+	SerialRetryMaxTimeout time.Duration
 
 	// MaxHttpResponseBodyBytes is the largest response body the strategy will
 	// materialize in memory. Values <= 0 use the default
@@ -2681,6 +2718,11 @@ func (self *ClientStrategy) serialEval(ctx context.Context, eval func(ctx contex
 // or the longer budget of a request's own (httpSerial). The hellos it races
 // keep the strategy's.
 //
+// A round of attempts that gets no answer is followed by a parallel hello and
+// another round, the first at once and each later one paced from the start of
+// the round before it (SerialRetryMinTimeout), so a far side that answers the
+// hello and drops the request is not sent both in a loop.
+//
 // `hedge`: the request is safe to send again on another route after an
 // attempt may have written it (httpRequestHedgeable), so an attempt on a
 // route that has been silent runs under the silent-route hedge
@@ -2911,6 +2953,11 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 	// delivery evidence for future races.
 	var discoveredDialer *clientDialer
 	retirementRefreshed := false
+	// The rounds that attempted the request and got no answer, and the least
+	// time from the start of the next such round to the round after it
+	// (SerialRetryMinTimeout).
+	unansweredRoundCount := 0
+	retryTimeout := self.settings.SerialRetryMinTimeout
 	// keep trying as long as there is time left
 	for {
 		select {
@@ -2918,6 +2965,9 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 			return nil
 		default:
 		}
+		// the round's start, which its pause before the next round runs from
+		roundPace := NewPacedReconnect(retryTimeout)
+		roundAttempted := false
 
 		self.collapseExtenderDialers()
 
@@ -2968,6 +3018,7 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 			if copiedDialers[dialer] {
 				continue
 			}
+			roundAttempted = true
 
 			attemptCtx, attemptCancel := attemptContext(
 				handleCtx,
@@ -3027,6 +3078,21 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 			case <-handleCtx.Done():
 				return nil
 			case <-reconnect.After():
+			}
+		}
+		if roundAttempted {
+			unansweredRoundCount += 1
+			// The first resend goes out at once, on the route the hello
+			// finds. Every later round waits out its pace from the start of
+			// this one, before the hello, so a server that answers the hello
+			// and drops the request gets neither in a loop.
+			if 1 < unansweredRoundCount && 0 < self.settings.SerialRetryMinTimeout {
+				select {
+				case <-handleCtx.Done():
+					return nil
+				case <-roundPace.After():
+				}
+				retryTimeout = min(2*retryTimeout, max(retryTimeout, self.settings.SerialRetryMaxTimeout))
 			}
 		}
 
@@ -3277,7 +3343,8 @@ func (self *ClientStrategy) httpSerial(
 	// 1. try all dialers that previously worked sequentially
 	// 2. retest and expand dialers using get of the hello request.
 	//    This is a basic ping to the server, which is run in parallel.
-	// 3. continue from 1 until timeout
+	// 3. continue from 1 until timeout: the first time at once, and after
+	//    that paced (SerialRetryMinTimeout)
 	// A request that is safe to send again (a GET, or a keyed POST with
 	// HedgeKeyedPosts) that 1 writes to a route gone silent gets a copy on
 	// the next route once its head start passes unanswered
