@@ -3620,9 +3620,34 @@ paths:
       tags: [Other]
       summary: A model's instance keys and one-use nonces
       description: |
-        A model's instance E2E keys and one-use nonces, fetched with
-        URnetwork's provider key (§6.6). INFER's messages, from
-        protocol/infer.proto; the handler is INFER's.
+        A TEE model's instance E2E keys and one-use nonces, fetched with
+        URnetwork's provider key (§6.6's TEE path, step 2). The body is
+        `InferPrepareRequest` (protocol/infer.proto): the catalog version,
+        the canonical model name, the device's 16-byte request id for the
+        call it prepares, the agent id (empty or 16 bytes) and the signed
+        policy version the device admitted the selection under; never a
+        prompt. The broker takes the caller from its token, asks the caller's
+        admission of that exact selection, reads the provider's
+        authenticated instance list over the policy's pinned route, and
+        commits every instance's nonces as grants to this caller and request,
+        all or none, before it answers. A nonce is spent once, by the one
+        call whose `Ur-Compute-Infer` header names it.
+
+        The answer is `InferPrepareAnswer`: every instance the list gave,
+        unchosen, with its key, its granted nonces and its load hint in
+        thousandths; how long from the answer the broker takes the nonces;
+        and whose challenge the device's evidence answers (the device's own,
+        until a beacon round joins it). The device verifies each instance
+        itself and chooses one.
+
+        A refusal grants nothing: `400` `invalid`, reason `request`, for a
+        request that is not whole; `409` `catalog_stale`, reason `policy`,
+        for a policy version other than the broker's newest; `503`
+        `capacity` for any refused admission, list or grant, without saying
+        which. Until a deployment installs the broker's billing authority,
+        provider adapter and durable operation store, which none does yet,
+        the route answers `503` `not_built` (so it stays planned). The handler
+        is INFER's (teep-m12b-broker-relay).
       operationId: computeInferPrepare
       security:
         - ServiceTokenAuth: []
@@ -3631,11 +3656,12 @@ paths:
         content:
           application/x-protobuf:
             schema:
+              description: "`InferPrepareRequest`, protobuf."
               type: string
               format: binary
       responses:
         "200":
-          description: The keys and nonces.
+          description: "`InferPrepareAnswer`: the instances, their keys and granted nonces."
           content:
             application/x-protobuf:
               schema:
@@ -3647,6 +3673,17 @@ paths:
           $ref: "#/components/responses/ComputeUnauthenticated"
         "403":
           $ref: "#/components/responses/ComputeScope"
+        "409":
+          description: |
+            `catalog_stale`, reason `policy`: the device admitted the
+            selection under another signed policy version than the broker's
+            newest, or the policy rotated while the grants were committed,
+            which then lapse unanswered. The device reads the newest policy
+            and prepares again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeRefusal"
         "503":
           $ref: "#/components/responses/ComputeUnavailable"
 
@@ -3659,25 +3696,59 @@ paths:
       tags: [Other]
       summary: One remote inference call
       description: |
-        One remote call: `ComputeInferHeader` and the sealed envelope, from
-        protocol/infer.proto; streams the provider's chunks and `ur_usage` as
-        server-sent events, with a comment every 15 s under the load
-        balancer's stall timeouts (§6.6, §14.2). Admission reads the
-        network's holds and region before the handler. The handler is
-        INFER's.
+        One TEE call (§6.6's TEE path, step 5): its `ComputeInferHeader` in
+        the `Ur-Compute-Infer` request header, and the body
+        `InferInvokeRequest` (protocol/infer.proto), whose sealed envelope the
+        broker relays unread to the signed policy's invoke route alone.
+        Admission reads the network's holds and region before the handler.
+        Before the stream opens the broker reads the body whole, refuses a
+        header or body that is not whole or an envelope past its bound
+        (`400` `invalid`, reason `request`), and asks the caller's admission
+        of the header's exact selection once (`503` `capacity`).
+
+        The answer is server-sent events, with a comment every 15 s under the
+        load balancer's stall timeouts (§14.2): the provider's frames byte for
+        byte, then one `ur_usage` event, whose data is unpadded base64url of
+        deterministic `InferInvokeUsage`, the charge booked from the
+        provider's authenticated usage once the ledgers confirmed it, which
+        the device compares with the usage sealed in the answer (§6.7). The
+        call spends the one grant its header's nonce names; a nonce no
+        prepare granted, or one spent already, reaches no provider. A failure
+        once the stream is open ends it with no `ur_usage`: the call is
+        released where nothing was sent, or left for reconciliation (§9.7).
+        No failure sends the call to another instance, route, model or
+        provider. Until a deployment installs the broker's billing
+        authority, provider adapter and durable operation store, which none
+        does yet, the route answers `503` `not_built` (so it stays planned).
+        The handler is INFER's (teep-m12b-broker-relay).
       operationId: computeInfer
       security:
         - ServiceTokenAuth: []
+      parameters:
+        - name: Ur-Compute-Infer
+          in: header
+          required: true
+          description: |
+            The call's `ComputeInferHeader`: unpadded base64url of its
+            deterministic protobuf encoding, sent once, at most the broker's
+            header bound (4 KiB of text by default), asking for a stream with
+            the nonce, instance and request id a prepare granted. A missing,
+            repeated, padded, non-canonical or oversized value is refused
+            before it is decoded.
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9_-]+$"
       requestBody:
         required: true
         content:
           application/x-protobuf:
             schema:
+              description: "`InferInvokeRequest`, protobuf: the sealed envelope."
               type: string
               format: binary
       responses:
         "200":
-          description: The provider's chunks and `ur_usage`, as server-sent events.
+          description: The provider's frames byte for byte, then one `ur_usage` event, as server-sent events.
           content:
             text/event-stream:
               schema:
