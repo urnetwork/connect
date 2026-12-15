@@ -2455,6 +2455,86 @@ func TestKeyExchangeGroupsSetTheSessionCurves(t *testing.T) {
 	}
 }
 
+// C24 is off by default: DefaultClientSettings leaves KeyExchangeGroups empty,
+// and a client that leaves it nil or empty offers, accepts and advertises the
+// groups of its own TLS configs as before the setting, connect's own list
+// where nothing sets one and a caller's list, in its order, where a caller
+// does, Required still keeping only the post-quantum ones of it.
+func TestEncryptionKeyExchangeGroupsUnsetKeepsDefault(t *testing.T) {
+	AssertEqual(t, 0, len(DefaultClientSettings().EncryptionSettings.KeyExchangeGroups))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	certificate, err := generateSequenceTlsCertificate()
+	AssertEqual(t, nil, err)
+	// a caller's own lists, a classical group first
+	callerClientConfig := DefaultSequenceClientTlsConfig()
+	callerClientConfig.CurvePreferences = []tls.CurveID{tls.X25519, tls.X25519MLKEM768}
+	callerServerConfig := &tls.Config{
+		Certificates:     []tls.Certificate{certificate},
+		ClientAuth:       tls.RequireAnyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	}
+	for _, c := range []struct {
+		mode   EncryptionMode
+		caller bool
+		// nil: no config, so every handshake in that role fails closed
+		wantClient []tls.CurveID
+		wantServer []tls.CurveID
+		serves     bool
+	}{
+		{
+			mode: EncryptionModeOpportunistic, caller: false,
+			wantClient: DefaultSequencePostQuantumCurves, wantServer: DefaultSequencePostQuantumCurves, serves: true,
+		},
+		{
+			mode: EncryptionModeRequired, caller: false,
+			wantClient: []tls.CurveID{tls.X25519MLKEM768}, wantServer: []tls.CurveID{tls.X25519MLKEM768}, serves: true,
+		},
+		{
+			mode: EncryptionModeOpportunistic, caller: true,
+			wantClient: []tls.CurveID{tls.X25519, tls.X25519MLKEM768}, wantServer: []tls.CurveID{tls.X25519}, serves: false,
+		},
+		{
+			mode: EncryptionModeRequired, caller: true,
+			wantClient: []tls.CurveID{tls.X25519MLKEM768}, wantServer: nil, serves: false,
+		},
+	} {
+		for _, groups := range [][]tls.CurveID{nil, {}} {
+			settings := DefaultClientSettings()
+			settings.EncryptionSettings.Mode = c.mode
+			settings.EncryptionSettings.KeyExchangeGroups = groups
+			if c.caller {
+				settings.EncryptionSettings.ClientTlsConfig = callerClientConfig
+				settings.EncryptionSettings.ServerTlsConfig = callerServerConfig
+			}
+			client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+			for _, role := range []sequenceTlsRole{sequenceTlsRoleClient, sequenceTlsRoleServer} {
+				want := c.wantClient
+				if role == sequenceTlsRoleServer {
+					want = c.wantServer
+				}
+				config := sessionTlsConfigForTest(client, role)
+				if want == nil {
+					if config != nil {
+						t.Fatalf("%v caller %t groups %v %s: a config %v with no post-quantum group under Required", c.mode, c.caller, groups, role, config.CurvePreferences)
+					}
+					continue
+				}
+				if config == nil || !slices.Equal(config.CurvePreferences, want) {
+					t.Fatalf("%v caller %t groups %v %s: config %v, want curves %v", c.mode, c.caller, groups, role, config, want)
+				}
+			}
+			AssertEqual(t, c.serves, client.EncryptionSessionManager().ServesPostQuantumEncryption())
+			client.Cancel()
+		}
+	}
+	// the caller's lists are the caller's: no client wrote to them
+	AssertEqual(t, []tls.CurveID{tls.X25519, tls.X25519MLKEM768}, callerClientConfig.CurvePreferences)
+	AssertEqual(t, []tls.CurveID{tls.X25519}, callerServerConfig.CurvePreferences)
+}
+
 // C24: a client limited to X25519MLKEM768 gets no session with a peer that
 // offers X25519 alone, and its Required sends refuse as for any session it
 // cannot establish; the same client seals with a peer on connect's defaults.
