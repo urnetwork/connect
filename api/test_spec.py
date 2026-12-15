@@ -113,10 +113,12 @@ class SpecTest(unittest.TestCase):
             "/evs/v1/repos/{repo_id}": {"put", "get", "delete"},
             "/evs/v1/repos/{repo_id}/restore": {"post"},
             "/evs/v1/repos/{repo_id}/activate": {"post"},
+            "/evs/v1/repos/{repo_id}/activate/migration": {"get", "post"},
             "/evs/v1/repos/{repo_id}/reseed": {"post"},
             "/evs/v1/repos/{repo_id}/migrate": {"post"},
             "/evs/v1/repos/{repo_id}/objects": {"get"},
             "/evs/v1/repos/{repo_id}/move": {"post"},
+            "/evs/v1/repos/{repo_id}/move/migration": {"post"},
             "/evs/v1/repos/{repo_id}/segments/{segment_id}": {"put"},
             "/evs/v1/repos/{repo_id}/push": {"post"},
             "/evs/v1/repos/{repo_id}/push/{push_id}/{part}": {"post"},
@@ -218,14 +220,16 @@ class SpecTest(unittest.TestCase):
         )
 
     def test_socket_routes_are_documented_with_their_credentials(self):
-        # sidecar DESIGN.md §9.15's routes. The three protected routes take
-        # a sockets service token. GET /socket/keys is public.
+        # sidecar DESIGN.md §9.15's routes. The four protected routes take
+        # a sockets service token, POST /socket/listeners, the listeners list
+        # (§9.6; D-SOCK-21, D-SOCK-22), among them. GET /socket/keys is public.
         # sockets serves them on one host of its own, never api's, so each
         # stays planned and out of the public api until it does.
         expected = {
             ("/socket/registrations", "post"): [{"ServiceTokenAuth": []}],
             ("/socket/find", "post"): [{"ServiceTokenAuth": []}],
             ("/socket/list", "get"): [{"ServiceTokenAuth": []}],
+            ("/socket/listeners", "post"): [{"ServiceTokenAuth": []}],
             ("/socket/keys", "get"): [],
         }
         methods = {"get", "put", "post", "delete", "patch"}
@@ -270,6 +274,12 @@ class SpecTest(unittest.TestCase):
             "SocketFindResult": {"primary", "backup", "error"},
             "SocketListName": {"name", "name_token", "sealed_name"},
             "SocketListResult": {"names", "next_cursor", "error"},
+            "SocketListenersArgs": {"name", "name_token", "cursor"},
+            "SocketListenersEntry": {
+                "listener_client_id", "sidecar_id", "listen_id", "protocol", "version", "alpn",
+                "app_mode", "store_genesis", "serving", "draining", "claim",
+            },
+            "SocketListenersResult": {"listeners", "cursor", "error"},
             "SocketKeysResult": {"keys"},
         }
         for name, want in fields.items():
@@ -334,6 +344,22 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(
             "#/components/schemas/EvsRefusalReply",
             moved["content"]["application/x-protobuf"]["schema"]["$ref"],
+        )
+
+    def test_migration_ref_inventory_pages_physical_heads(self):
+        refs = self.spec["paths"]["/evs/v1/repos/{repo_id}/refs"]["get"]
+        query = {p["name"]: p for p in refs["parameters"] if p.get("in") == "query"}
+        self.assertIn("moved_after", query)
+        self.assertEqual("^([0-9a-f]{32})?$", query["refs_after"]["schema"]["pattern"])
+        self.assertEqual(
+            {"type": "integer", "minimum": 1, "maximum": 128, "default": 128},
+            query["limit"]["schema"],
+        )
+        page = refs["responses"]["200"]
+        self.assertEqual("^([0-9a-f]{32}|end)$", page["headers"]["Evs-Refs-Next"]["schema"]["pattern"])
+        self.assertEqual(
+            "#/components/schemas/EvsRefsReply",
+            page["content"]["application/x-protobuf"]["schema"]["$ref"],
         )
 
     def test_team_routes_are_served(self):
@@ -613,6 +639,7 @@ class GkmRoutesTest(unittest.TestCase):
         "/gkm/groups": {"post"},
         "/gkm/groups/{group_id}": {"get"},
         "/gkm/repos/{repo_id}/forms": {"get", "post"},
+        "/gkm/repos/{repo_id}/forms/latest": {"get"},
         "/gkm/repos/{repo_id}/drop-key": {"get"},
         "/gkm/repos/{repo_id}/migrate": {"post"},
         "/gkm/groups/{group_id}/epochs": {"get"},
@@ -757,6 +784,19 @@ class GkmRoutesTest(unittest.TestCase):
                     self.assertNotIn("`deposit`", description)
                     self.assertRegex(description, r"`(r|rw|admin)`")
 
+    def test_ordinary_and_frozen_group_form_reads(self):
+        paths = self.spec["paths"]
+        ordinary = paths["/gkm/repos/{repo_id}/forms"]["get"]
+        query = {p["name"]: p for p in ordinary["parameters"] if p["in"] == "query"}
+        self.assertFalse(query["latest"]["required"])
+        self.assertEqual({"type": "string", "const": "1"}, query["latest"]["schema"])
+        self.assertIn("400", ordinary["responses"])
+        self.assertIn("GkmFormsReply", ordinary["description"])
+        frozen = paths["/gkm/repos/{repo_id}/forms/latest"]["get"]
+        self.assertIn("404", frozen["responses"])
+        self.assertIn("unfinished re-form", frozen["responses"]["503"]["description"])
+        self.assertIn("signed GroupForm", frozen["responses"]["200"]["description"])
+
     def test_a_reform_files_its_epoch_zero_with_its_form(self):
         # 10.6's checks: a re-form writes the GroupForm, epoch 0, ladder and first
         # wraps. Only the forms route can carry that epoch 0: POST /gkm/groups is
@@ -793,7 +833,7 @@ class GkmRoutesTest(unittest.TestCase):
             "/gkm/groups/{group_id}/epochs/{n}": {"200", "403", "409", "429", "503"},
             "/gkm/groups/{group_id}/gen/{g}": {"201", "403", "409", "412", "429", "503"},
             "/gkm/groups/{group_id}/wraps/{g}/{c8}": {"200", "403", "429", "503"},
-            "/gkm/groups/{group_id}/recovery-wraps/{g}/{c8}": {"200", "403", "429", "503"},
+            "/gkm/groups/{group_id}/recovery-wraps/{g}/{c8}": {"200", "400", "403", "429", "503"},
         }.items():
             with self.subTest(path=path):
                 self.assertEqual(want, set(self.spec["paths"][path]["post"]["responses"]))

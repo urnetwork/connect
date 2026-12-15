@@ -393,6 +393,11 @@ type ClientStrategySettings struct {
 	// default, dials as before.
 	WebSocketCarrier WebSocketCarrier
 
+	// On js/wasm, route strategy HTTP requests through the host's transport.
+	// The page Worker supplies its per-network TLS group check here. Nil uses
+	// the browser's regular fetch transport.
+	BrowserHttpTransport http.RoundTripper
+
 	ConnectSettings
 }
 
