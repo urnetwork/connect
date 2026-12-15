@@ -9093,7 +9093,10 @@ paths:
       summary: Stripe Payment Intent
       description: |
         When paying for a subscription with Stripe, create the payment intents,
-        ephemeral key, and customer id needed to complete the purchase.
+        ephemeral key, and customer id needed to complete the purchase. The
+        ephemeral key is the network's Stripe customer's, so an Embed
+        network's client JWT is refused (403); a network JWT, an API key and
+        a client JWT of any other network are served.
         A legacy guest network (no sign-in method) is refused with
         `error.code` `guest_sign_in_required` (PurchaseError); a payment that
         could not be started with `start_failed`.
@@ -9121,6 +9124,8 @@ paths:
                 $ref: "#/components/schemas/StripeCreatePaymentIntentResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -14349,7 +14354,10 @@ paths:
         invoice's PaymentIntent for the monthly plan (`intent_type: payment`,
         `payment_intent_client_secret`). Configure the sheet with
         `customer_id`, `ephemeral_key_secret` and `publishable_key`; pass the
-        Stripe API version the mobile SDK requires as `stripe_version`.
+        Stripe API version the mobile SDK requires as `stripe_version`. The
+        ephemeral key is the network's Stripe customer's, so an Embed
+        network's client JWT is refused (403); a network JWT, an API key and
+        a client JWT of any other network are served.
 
         The trial is credited only once the card is attached
         (`setup_intent.succeeded`); an abandoned sheet leaves nothing behind.
@@ -14428,6 +14436,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
