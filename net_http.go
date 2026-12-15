@@ -73,6 +73,8 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		// API calls return JSON/control data rather than streamed payloads;
 		// larger payloads must use an explicitly streaming transport
 		MaxHttpResponseBodyBytes: 2 * 1024 * 1024,
+		// reserved only from an owner's body ledger (see the field)
+		ResponseBodyReserveByteCount: 64 * 1024,
 
 		GetRetryCount:               1,
 		GetRetryStatusCodes:         []int{http.StatusBadGateway, http.StatusServiceUnavailable},
@@ -332,6 +334,13 @@ type ClientStrategySettings struct {
 	// (DefaultClientStrategySettings) so a partial settings struct cannot
 	// accidentally restore an unbounded io.ReadAll.
 	MaxHttpResponseBodyBytes int64
+	// What a read of a response body with no Content-Length reserves from the
+	// owner's body ledger before it reads (SetResponseBodyBudget,
+	// net_http_body_ledger.go); past it the read grows only with reservations
+	// that do not wait. 64 KiB: a page of JSON, past which a growth that
+	// cannot be reserved is counted, not waited for. Non-positive reserves
+	// nothing up front.
+	ResponseBodyReserveByteCount ByteCount
 
 	// Embedded low-memory transports set explicit connection-resident buffer
 	// and HTTP/2 dynamic-table/receive-window bounds. Zero preserves the
@@ -550,6 +559,10 @@ type ClientStrategy struct {
 	log                Logger
 
 	settings *ClientStrategySettings
+	// the owner's ledger of the API response bodies being read, and the body
+	// capacity reads held past it (net_http_body_ledger.go)
+	responseBodyBudget            atomic.Pointer[TransferMemoryBudget]
+	responseBodyOverflowByteCount atomic.Int64
 	// A copy of the settings as the caller passed them, which a direct-only
 	// strategy derived from this one is built from (newDirectClientStrategy).
 	// `settings` will not do: there the internal DoH resolver wraps the
@@ -3235,7 +3248,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 
 		dialer.Update(handleCtx, err)
 
-		result := newEvalResultFromHttpResponse(response, err, self.settings.MaxHttpResponseBodyBytes)
+		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
 		result.httpPool = httpPool
 		return causes.track(result)
@@ -3447,7 +3460,7 @@ func (self *ClientStrategy) httpSerial(
 
 		dialer.Update(handleCtx, err)
 
-		result := newEvalResultFromHttpResponse(response, err, self.settings.MaxHttpResponseBodyBytes)
+		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
 		result.httpPool = httpPool
 		result.authProgress = authProgress
@@ -3488,7 +3501,7 @@ func (self *ClientStrategy) httpSerial(
 
 		dialer.Update(handleCtx, err)
 
-		result := newEvalResultFromHttpResponse(response, err, self.settings.MaxHttpResponseBodyBytes)
+		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
 		result.httpPool = httpPool
 		return causes.track(result)
