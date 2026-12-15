@@ -3507,9 +3507,12 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 		}
 		if errors.Is(err, ErrKeyExchangeNotPostQuantum) {
 			// recorded before the fan-out hears of it, so the lookup's next
-			// pass, and the next lookups, leave the server out
+			// pass, and the next lookups, leave the server out. A request
+			// outside a lookup, the verification probe's, has no pass.
 			self.stats.recordPlain(dohUrl)
-			dohKeyExchangePassOf(ctx).refusals.add(dohUrl)
+			if pass := dohKeyExchangePassOf(ctx); pass != nil {
+				pass.refusals.add(dohUrl)
+			}
 		}
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}

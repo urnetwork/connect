@@ -367,6 +367,39 @@ func TestDohPostQuantumRefusesACallersClient(t *testing.T) {
 	}
 }
 
+// With the setting on, the verification probe (DohCache.probe), which asks
+// each server outside a lookup's passes, reports a plain built-in resolver as
+// refused for its key exchange, and leaves it out of the next lookups, while
+// the hybrid one answers. The refusal of a request outside a pass dereferenced
+// the pass it does not have, a panic HandleError recovered, so the probe
+// reported no answer and no error for the server.
+func TestDohPostQuantumProbeReportsARefusedBuiltInResolver(t *testing.T) {
+	harness := newTestDohKeyExchangeHarness(t, testDohPlainServers[0].configure, func() bool { return true })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	results := harness.cache.probe(ctx, "verify.example")
+	if len(results) != 2 {
+		t.Fatalf("the probe asked %d urls, want 2", len(results))
+	}
+	for _, result := range results {
+		switch result.Url {
+		case harness.plain.url():
+			if result.Answered || !errors.Is(result.Err, ErrKeyExchangeNotPostQuantum) {
+				t.Errorf("the plain resolver: answered %t, err %v; want refused for its key exchange", result.Answered, result.Err)
+			}
+		case harness.hybrid.url():
+			if !result.Answered || !slices.Equal(result.Addrs, []netip.Addr{harness.hybrid.record}) {
+				t.Errorf("the hybrid resolver: answered %t, addrs %v, err %v", result.Answered, result.Addrs, result.Err)
+			}
+		default:
+			t.Errorf("the probe asked %s", DohUrlForLog(result.Url))
+		}
+	}
+	if kept := harness.cache.remoteClient.stats.withoutPlain([]string{harness.plain.url(), harness.hybrid.url()}, time.Now()); !slices.Equal(kept, []string{harness.hybrid.url()}) {
+		t.Errorf("after the probe the lookups ask %v, want the hybrid resolver alone", kept)
+	}
+}
+
 // A refusal leaves its server out for DohServerPlainHoldoff, then it is in
 // again; a zero holdoff leaves nothing out, and no stats hold nothing.
 func TestDohServerStatsPlainHoldoff(t *testing.T) {
