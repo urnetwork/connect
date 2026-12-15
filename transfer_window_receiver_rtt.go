@@ -105,8 +105,14 @@ func (self *windowReceiverRoundTrips) estimate(at time.Time) windowReceiverRound
 		return estimate
 	}
 	cutoff, atNanos := at.Add(-self.windowTimeout).UnixNano(), at.UnixNano()
-	for offset := 0; offset < self.count; offset++ {
-		sample := self.samples[(self.tail+offset)%len(self.samples)]
+	// Walk from the tail and wrap once, rather than dividing per sample.
+	index := self.tail
+	for range self.count {
+		sample := self.samples[index]
+		index++
+		if index == len(self.samples) {
+			index = 0
+		}
 		if sample.atNanos < cutoff || atNanos < sample.atNanos {
 			continue
 		}
