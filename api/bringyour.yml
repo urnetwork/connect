@@ -6474,8 +6474,12 @@ paths:
         `GammaDepositDailySpendCapMismatch`). The mint is the only step
         outside this API, and the only signature: the bearer token is the only
         authentication, since whoever mints into this account's hotkey pays
-        for this account. The same hotkey serves every later purchase; each
-        purchase has its own 32-byte `reference`, which names it here and in
+        for this account. The purchase spends the account's deposit, so an
+        Embed network's client JWT, which its operator hands to the users of
+        its app, is refused (403); a network JWT or an API key is served, and
+        so is a client JWT of any other network. The same hotkey serves
+        every later purchase; each purchase has its own 32-byte
+        `reference`, which names it here and in
         its status (a spend on chain carries none).
 
         Once the deposit can pay (its spendable gamma covers the price), the
@@ -6670,6 +6674,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -10595,7 +10601,8 @@ paths:
         Buy gift codes with Gamma: makes the order and a Gamma purchase for
         its total, paid from the signed-in account's SN25 gamma deposit,
         exactly as /pay/gamma/intent sells a plan or a data pack. It takes
-        the same bearer (a network JWT or an API key), and a guest account
+        the same bearer (a network JWT or an API key; an Embed network's
+        client JWT is refused with 403, as there), and a guest account
         may buy, since the codes are the delivery. The request is that of
         /pay/gift/crypto-intent without `asset`: the order's fields, and
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
@@ -10794,6 +10801,8 @@ paths:
                 $ref: "#/components/schemas/IdempotencyRefusal"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
