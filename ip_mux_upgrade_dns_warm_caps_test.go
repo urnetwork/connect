@@ -154,67 +154,129 @@ func TestDnsCappedFanOutDemotesItsStalledServers(t *testing.T) {
 	})
 }
 
-// The tunnel DoH's request wave and warm server stagger come from the mux's
-// DNS settings (DnsUpgradeSettings.DohHttpWaveSize and DohServerWarmStagger):
-// the defaults are the 12 requests and 350 ms the mux fixed before, the wave
-// caps the count the memory target allows, and non-positive values leave that
-// count uncapped and the DoH default stagger.
-func TestDnsUpgradeSettingsSizeTheTunnelDohWaveAndWarmStagger(t *testing.T) {
+// The tunnel DoH's and the host fallback's request slots, server stagger and
+// hedging come from the mux's DNS settings (DnsUpgradeSettings.DohHttpWaveSize,
+// DohHttpConcurrencyFloor, DohServerWarmStagger, DohServerRaceMaxInFlight,
+// DohServerHedgeReserve, DohMaxServersPerQuery and the Fallback ones): the
+// defaults are the values the mux fixed before, the wave caps the count the
+// memory target allows, the floor is the count without one, and non-positive
+// values leave the target's count, or with neither the DoH cache's default,
+// and the DoH default of the others.
+func TestDnsUpgradeSettingsSizeTheMuxDohCaches(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	target := func() *MemoryTarget {
 		return NewMemoryTarget(1024 * 1024)
 	}
+	defaults := DefaultDohSettings()
+	type dohCaps struct {
+		slotCount          int
+		warmStagger        time.Duration
+		raceMaxInFlight    int
+		hedgeReserve       int
+		maxServersPerQuery int
+	}
 	cases := []struct {
-		label       string
-		configure   func(dns *DnsUpgradeSettings)
-		slotCount   int
-		warmStagger time.Duration
+		label     string
+		configure func(dns *DnsUpgradeSettings)
+		tunnel    dohCaps
+		// the fallback's slot count and servers per lookup
+		fallback dohCaps
 	}{
 		{
-			label:       "the defaults with a device's memory target",
-			configure:   func(dns *DnsUpgradeSettings) { dns.MemoryTarget = target() },
-			slotCount:   12,
-			warmStagger: 350 * time.Millisecond,
+			label:     "the defaults with a device's memory target",
+			configure: func(dns *DnsUpgradeSettings) { dns.MemoryTarget = target() },
+			tunnel:    dohCaps{slotCount: 12, warmStagger: 350 * time.Millisecond, raceMaxInFlight: 1, hedgeReserve: 2, maxServersPerQuery: 2},
+			fallback:  dohCaps{slotCount: 12, maxServersPerQuery: 2},
 		},
 		{
-			label:       "the defaults without a memory target",
-			configure:   func(dns *DnsUpgradeSettings) {},
-			slotCount:   8,
-			warmStagger: 350 * time.Millisecond,
+			label:     "the defaults without a memory target",
+			configure: func(dns *DnsUpgradeSettings) {},
+			tunnel:    dohCaps{slotCount: 8, warmStagger: 350 * time.Millisecond, raceMaxInFlight: 1, hedgeReserve: 2, maxServersPerQuery: 2},
+			fallback:  dohCaps{slotCount: 4, maxServersPerQuery: 2},
 		},
 		{
-			label: "a smaller wave and stagger",
+			label: "other values",
 			configure: func(dns *DnsUpgradeSettings) {
 				dns.MemoryTarget = target()
 				dns.DohHttpWaveSize = 4
 				dns.DohServerWarmStagger = 200 * time.Millisecond
+				dns.DohServerRaceMaxInFlight = 3
+				dns.DohServerHedgeReserve = 1
+				dns.DohMaxServersPerQuery = 3
+				dns.FallbackDohHttpWaveSize = 5
+				dns.FallbackDohMaxServersPerQuery = 1
 			},
-			slotCount:   4,
-			warmStagger: 200 * time.Millisecond,
+			tunnel:   dohCaps{slotCount: 4, warmStagger: 200 * time.Millisecond, raceMaxInFlight: 3, hedgeReserve: 1, maxServersPerQuery: 3},
+			fallback: dohCaps{slotCount: 5, maxServersPerQuery: 1},
 		},
 		{
-			label: "non-positive",
+			label: "a floor without a memory target",
+			configure: func(dns *DnsUpgradeSettings) {
+				dns.DohHttpConcurrencyFloor = 3
+				dns.FallbackDohHttpConcurrencyFloor = 2
+			},
+			tunnel:   dohCaps{slotCount: 3, warmStagger: 350 * time.Millisecond, raceMaxInFlight: 1, hedgeReserve: 2, maxServersPerQuery: 2},
+			fallback: dohCaps{slotCount: 2, maxServersPerQuery: 2},
+		},
+		{
+			label: "non-positive with a memory target",
 			configure: func(dns *DnsUpgradeSettings) {
 				dns.MemoryTarget = target()
 				dns.DohHttpWaveSize = 0
+				dns.DohHttpConcurrencyFloor = 0
 				dns.DohServerWarmStagger = -1
+				dns.DohServerRaceMaxInFlight = 0
+				dns.DohServerHedgeReserve = -1
+				dns.DohMaxServersPerQuery = 0
+				dns.FallbackDohHttpWaveSize = 0
+				dns.FallbackDohHttpConcurrencyFloor = 0
+				dns.FallbackDohMaxServersPerQuery = 0
 			},
 			// the target's 1 MiB over a request's 16 KiB reservation
-			slotCount:   64,
-			warmStagger: DefaultDohSettings().DohServerWarmStagger,
+			tunnel:   dohCaps{slotCount: 64, warmStagger: defaults.DohServerWarmStagger, raceMaxInFlight: defaults.DohServerRaceMaxInFlight, hedgeReserve: defaults.DohServerHedgeReserve, maxServersPerQuery: defaults.MaxServersPerQuery},
+			fallback: dohCaps{slotCount: 64, maxServersPerQuery: defaults.MaxServersPerQuery},
+		},
+		{
+			label: "non-positive without a memory target",
+			configure: func(dns *DnsUpgradeSettings) {
+				dns.DohHttpWaveSize = 0
+				dns.DohHttpConcurrencyFloor = 0
+				dns.FallbackDohHttpWaveSize = 0
+				dns.FallbackDohHttpConcurrencyFloor = 0
+			},
+			// the DoH cache's own default
+			tunnel:   dohCaps{slotCount: maxConcurrentHttpRequests(defaults), warmStagger: 350 * time.Millisecond, raceMaxInFlight: 1, hedgeReserve: 2, maxServersPerQuery: 2},
+			fallback: dohCaps{slotCount: maxConcurrentHttpRequests(defaults), maxServersPerQuery: 2},
 		},
 	}
 	for _, c := range cases {
 		settings := DefaultUpgradeMuxSettings()
+		settings.Dns.Fallback = &DnsResolverSettings{EnableLocalDoh: true, LocalDohUrlsIpv4: []string{"https://192.0.2.93/dns-query"}}
 		c.configure(settings.Dns)
 		mux := newUpgradeMuxState(ctx, cancel, TransferPath{}, protocol.ProvideMode_Network, settings, NewNoopLogger())
-		dohSettings := mux.tunnelDohSettings(settings)
-		if dohSettings.MaxConcurrentHttpRequests != c.slotCount || dohSettings.MaxConcurrentResolutions != 2*c.slotCount {
-			t.Errorf("%s: %d request slots and %d resolutions, expected %d and %d", c.label, dohSettings.MaxConcurrentHttpRequests, dohSettings.MaxConcurrentResolutions, c.slotCount, 2*c.slotCount)
+		tunnel := mux.tunnelDohSettings(settings)
+		got := dohCaps{
+			slotCount:          maxConcurrentHttpRequests(tunnel),
+			warmStagger:        tunnel.DohServerWarmStagger,
+			raceMaxInFlight:    tunnel.DohServerRaceMaxInFlight,
+			hedgeReserve:       tunnel.DohServerHedgeReserve,
+			maxServersPerQuery: tunnel.MaxServersPerQuery,
 		}
-		if dohSettings.DohServerWarmStagger != c.warmStagger {
-			t.Errorf("%s: warm stagger %v, expected %v", c.label, dohSettings.DohServerWarmStagger, c.warmStagger)
+		if got != c.tunnel {
+			t.Errorf("%s: tunnel %+v, expected %+v", c.label, got, c.tunnel)
+		}
+		if tunnel.MaxConcurrentResolutions != 2*tunnel.MaxConcurrentHttpRequests {
+			t.Errorf("%s: tunnel %d resolutions for %d request slots, expected twice", c.label, tunnel.MaxConcurrentResolutions, tunnel.MaxConcurrentHttpRequests)
+		}
+		fallback := buildFallbackDohCache(settings.Dns, nil)
+		fallbackGot := dohCaps{
+			slotCount:          cap(fallback.localClient.httpSem),
+			maxServersPerQuery: fallback.settings.MaxServersPerQuery,
+		}
+		fallback.Close()
+		if fallbackGot != c.fallback {
+			t.Errorf("%s: fallback %+v, expected %+v", c.label, fallbackGot, c.fallback)
 		}
 	}
 }
