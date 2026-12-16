@@ -1103,16 +1103,25 @@ func logHexValue(b byte) (byte, bool) {
 // account's home folder. On a desktop the host is often the owner's name
 // ("Firstname's MacBook") and the account is theirs. A log that leaves the
 // device (the sdk's upload, and the server's copy of one) masks them.
+//
+// Each pattern compiles on first use, so a process that never scrubs a log
+// does not carry it from init (the ios network extension's memory budget).
 var (
 	// C:\Users\<name>\, or with forward slashes
-	logWindowsUserFolderPattern = regexp.MustCompile(`(?i)\b([A-Z]:[\\/]Users[\\/])[^\\/:*?"<>|\r\n]+`)
+	logWindowsUserFolderPattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\b([A-Z]:[\\/]Users[\\/])[^\\/:*?"<>|\r\n]+`)
+	})
 	// /home/<name>/, /Users/<name>/ (macos)
-	logUnixUserFolderPattern = regexp.MustCompile(`(/(?:home|Users)/)[^/\s"']+`)
+	logUnixUserFolderPattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(/(?:home|Users)/)[^/\s"']+`)
+	})
 	// the host and user fields of a glog file name, wherever it is written:
 	// the host has no dot (glog keeps a host name up to its first) and the
 	// user is sanitized to letters, digits and underscores, so they are the
 	// two fields before ".log.<severity>."
-	logGlogNamePattern = regexp.MustCompile(`\.[^./\\\s"':]+\.[A-Za-z0-9_]+\.log\.(INFO|WARNING|ERROR|FATAL)\.`)
+	logGlogNamePattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\.[^./\\\s"':]+\.[A-Za-z0-9_]+\.log\.(INFO|WARNING|ERROR|FATAL)\.`)
+	})
 )
 
 // The glog header lines that name the host, and the footer and header lines
@@ -1126,7 +1135,7 @@ const (
 // name with the host and user fields of a glog file name replaced by "host"
 // and "user", or name as it is when it is not a glog file name.
 func ScrubGlogFileName(name string) string {
-	return string(logGlogNamePattern.ReplaceAll([]byte(name), []byte(".host.user.log.${1}.")))
+	return string(logGlogNamePattern().ReplaceAll([]byte(name), []byte(".host.user.log.${1}.")))
 }
 
 // One line of a device's log with the owner's host and account masked: the
@@ -1147,13 +1156,13 @@ func ScrubDeviceLogLine(line []byte) []byte {
 		}
 	}
 	if bytes.Contains(line, []byte(".log.")) {
-		line = logGlogNamePattern.ReplaceAll(line, []byte(".host.user.log.${1}."))
+		line = logGlogNamePattern().ReplaceAll(line, []byte(".host.user.log.${1}."))
 	}
 	if !bytes.Contains(line, []byte("Users")) && !bytes.Contains(line, []byte("users")) && !bytes.Contains(line, []byte("USERS")) && !bytes.Contains(line, []byte("/home/")) {
 		return line
 	}
-	line = logWindowsUserFolderPattern.ReplaceAll(line, []byte("${1}<user>"))
-	return logUnixUserFolderPattern.ReplaceAll(line, []byte("${1}<user>"))
+	line = logWindowsUserFolderPattern().ReplaceAll(line, []byte("${1}<user>"))
+	return logUnixUserFolderPattern().ReplaceAll(line, []byte("${1}<user>"))
 }
 
 // The newline line ends with, if any.

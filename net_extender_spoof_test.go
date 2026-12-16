@@ -14,7 +14,7 @@ import (
 // that resolves back to the operator would announce exactly what the outer
 // name exists to hide.
 func TestSpoofDomainsBundledResourceIsPopulated(t *testing.T) {
-	spoofDomains, err := DecodeSpoofDomainsResource(extenderSpoofResource)
+	spoofDomains, err := DecodeSpoofDomainsResource(extenderSpoofResource())
 	if err != nil {
 		t.Fatal(err)
 	}

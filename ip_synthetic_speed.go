@@ -67,7 +67,10 @@ func isSyntheticSpeedIp(ip net.IP) bool {
 		ip16[4] == 0x00 && ip16[5] == 0x00
 }
 
-var syntheticSpeedChunk = func() []byte {
+// The payload chunk, filled on first use: a process that never serves a
+// synthetic speed flow does not hold it from init (the ios network extension's
+// memory budget). Read-only once returned.
+var syntheticSpeedChunk = sync.OnceValue(func() []byte {
 	b := make([]byte, syntheticSpeedChunkByteCount)
 	// xorshift fill; fixed seed keeps it deterministic
 	x := uint32(0x9E3779B9)
@@ -78,7 +81,7 @@ var syntheticSpeedChunk = func() []byte {
 		b[i] = byte(x)
 	}
 	return b
-}()
+})
 
 // syntheticSpeedConn is an in-memory net.Conn that stands in for the upstream
 // socket of a provider TcpSequence. Write consumes request bytes (called from
@@ -240,8 +243,9 @@ func (self *syntheticSpeedConn) Read(b []byte) (int, error) {
 			if self.head != "" && self.remaining > 0 {
 				n := min(ByteCount(len(b)), self.remaining)
 				written := 0
+				chunk := syntheticSpeedChunk()
 				for written < int(n) {
-					written += copy(b[written:int(n)], syntheticSpeedChunk)
+					written += copy(b[written:int(n)], chunk)
 				}
 				self.remaining -= n
 				return int(n), false

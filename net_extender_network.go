@@ -242,8 +242,11 @@ func DefaultExtenderNetworkClientSettings() *ExtenderNetworkClientSettings {
 }
 
 // An ip literal, with its port or zone, in the text of an error. What it matches
-// is only an address once it parses (extenderErrorText).
-var extenderErrorAddressToken = regexp.MustCompile(`[0-9A-Fa-f:.]*[:.][0-9A-Fa-f:.]*(?:%[0-9A-Za-z_.-]+)?`)
+// is only an address once it parses (extenderErrorText). Compiled on first use,
+// so a client that never words a failed dial does not carry it from init.
+var extenderErrorAddressToken = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`[0-9A-Fa-f:.]*[:.][0-9A-Fa-f:.]*(?:%[0-9A-Za-z_.-]+)?`)
+})
 
 // The text of an error for a default-level log line or the status, with every
 // address taken out. A failed dial names the address it dialed, and sometimes this
@@ -251,7 +254,7 @@ var extenderErrorAddressToken = regexp.MustCompile(`[0-9A-Fa-f:.]*[:.][0-9A-Fa-f
 // carries, while its logs and status leave the device in feedback and support. The
 // lines that name an address sit behind a verbosity someone opted into.
 func extenderErrorText(err error) string {
-	return extenderErrorAddressToken.ReplaceAllStringFunc(err.Error(), func(token string) string {
+	return extenderErrorAddressToken().ReplaceAllStringFunc(err.Error(), func(token string) string {
 		literal := strings.TrimRight(token, ":.")
 		_, addrErr := netip.ParseAddr(literal)
 		_, addrPortErr := netip.ParseAddrPort(literal)
