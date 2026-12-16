@@ -208,6 +208,26 @@ type ExtenderDirectorySettings struct {
 	// current address. Beyond this many, `Expire` evicts the oldest expiry
 	// first. <= 0 keeps none.
 	MaxExpiredRecordCount int
+	// The revoked identities kept, the newest revocation by issue time first,
+	// each with its record and its addresses. A revocation is kept so that a
+	// relayed copy of a record it dominates cannot bring the key back (B5),
+	// and nothing else bounds these: a revoked address is never dialed, so the
+	// removal policy never removes it, and an identity with a revocation
+	// outlives its addresses (pruneKeyRecordsWithLock), so every revocation a
+	// client was ever sent stayed in its store. Beyond this many the oldest
+	// revocation goes with its record and its addresses, but a manual address,
+	// which stays as an unverified one, and this extender's own identity
+	// (KeepPublicKey), which is never evicted. A revocation matters only while
+	// a record it dominates can still be current -- a day for a record of the
+	// feed, the mesh or an activation, a seed bundle's lifetime for a seed
+	// record, which is also the window a bundle carries revocations for -- so
+	// the default, 256, holds every revocation as long as the operator
+	// revokes fewer than that within a record's lifetime; past that, a relayed
+	// copy of a record whose revocation was dropped can come back until it
+	// expires. It bounds the tier at about 2.5 MB, since a revoked identity
+	// holds a record and a revocation of about 5 KB each with their
+	// post-quantum proofs. <= 0 keeps every one.
+	MaxRevokedRecordCount int
 	// The active verified identities kept (GEOMAP §2.1, D26): the records of
 	// an active key with an address that is not held for failure, which is
 	// what a phone can hold and what a feed sample, the gossip mesh and a
@@ -318,6 +338,7 @@ func DefaultExtenderDirectorySettings() *ExtenderDirectorySettings {
 		RecordExpireSkew:               5 * time.Minute,
 		MaxAddressCount:                2048,
 		MaxExpiredRecordCount:          64,
+		MaxRevokedRecordCount:          256,
 		MaxActiveRecordCount:           512,
 		SaveTimeout:                    1 * time.Second,
 		CounterSaveTimeout:             30 * time.Second,
@@ -1283,6 +1304,7 @@ func (self *ExtenderDirectory) applyVerifiedRevocation(
 			Message: &protocol.ExtenderGossipMessage_Revocation{Revocation: revocation},
 		})
 	}
+	self.enforceRevokedRecordCapWithLock()
 	self.changedWithLock()
 	return true, nil
 }
@@ -2088,6 +2110,9 @@ func (self *ExtenderDirectory) Expire(now time.Time) (changed bool) {
 		}
 	}
 	if self.evictExpiredWithLock(now) {
+		changed = true
+	}
+	if self.enforceRevokedRecordCapWithLock() {
 		changed = true
 	}
 	if self.enforceAddressCapWithLock(now) {
@@ -2910,6 +2935,62 @@ func (self *ExtenderDirectory) keyRetainedExpiredWithLock(keyHex string, now tim
 		}
 	}
 	return newerCount < self.settings.MaxExpiredRecordCount
+}
+
+// Evicts the revoked identities beyond MaxRevokedRecordCount, the oldest
+// revocation by issue time first and the key breaking a tie, each with its
+// record and its addresses; a manual address stays as an unverified one, as it
+// does an expired identity's eviction. A revoked identity is one whose
+// revocation is at or after its record, or that has no record (B5); a key
+// whose record is newer than its revocation is active, bounded by the active
+// cap, and not counted. This extender's own identity (KeepPublicKey) is never
+// evicted or counted. A revoked record is in no pool of the tier index, so the
+// index is left as it is.
+func (self *ExtenderDirectory) enforceRevokedRecordCapWithLock() (changed bool) {
+	maxRevokedRecordCount := self.settings.MaxRevokedRecordCount
+	if maxRevokedRecordCount <= 0 || len(self.keyHexRecords) <= maxRevokedRecordCount {
+		return false
+	}
+	revokedKeyHexes := []string{}
+	for keyHex, keyRecord := range self.keyHexRecords {
+		if keyRecord.revocationBody != nil && self.keyRecordRevokedWithLock(keyRecord) && !self.keptKeyHexes[keyHex] {
+			revokedKeyHexes = append(revokedKeyHexes, keyHex)
+		}
+	}
+	if len(revokedKeyHexes) <= maxRevokedRecordCount {
+		return false
+	}
+	// the newest revocation first
+	slices.SortFunc(revokedKeyHexes, func(a string, b string) int {
+		aIssueTimeMs := self.keyHexRecords[a].revocationBody.IssueTimeMs
+		bIssueTimeMs := self.keyHexRecords[b].revocationBody.IssueTimeMs
+		if aIssueTimeMs != bIssueTimeMs {
+			if bIssueTimeMs < aIssueTimeMs {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	evictedKeyHexes := map[string]bool{}
+	for _, keyHex := range revokedKeyHexes[maxRevokedRecordCount:] {
+		evictedKeyHexes[keyHex] = true
+		self.deleteKeyRecordWithLock(keyHex)
+	}
+	for ip, address := range self.ipAddresses {
+		if !evictedKeyHexes[address.publicKeyHex] {
+			continue
+		}
+		if address.source == ExtenderSourceManual {
+			address.publicKeyHex = ""
+			continue
+		}
+		delete(self.ipAddresses, ip)
+	}
+	if self.log.V(1).Enabled() {
+		self.log.Infof("[extender]evicted %d revoked identities for the revoked cap\n", len(evictedKeyHexes))
+	}
+	return true
 }
 
 // Evicts the expired identities beyond the retained count, oldest expiry
@@ -4118,10 +4199,14 @@ func (self *ExtenderDirectory) load() {
 	// a load is the state the store already holds, so it is not a change to
 	// save back
 	self.savedVersion = self.version
-	// but a store written under a larger cap is brought within this one, and
+	// but a store written under larger caps is brought within these, and
 	// that is saved with the next change or the close
 	self.tierRebuildWithLock(now)
-	if self.enforceActiveRecordCapWithLock(now) {
+	capped := self.enforceActiveRecordCapWithLock(now)
+	if self.enforceRevokedRecordCapWithLock() {
+		capped = true
+	}
+	if capped {
 		self.changedWithLock()
 	}
 }
