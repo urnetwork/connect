@@ -2070,10 +2070,25 @@ func (self *ContractManager) CreateContract(contractKey ContractKey, contractSeq
 // afterwards: this one, or an identical pending one it joined. False when
 // nothing was sent: the manager is closed, a rate-limit hold, a companion
 // refusal hold or an out-of-balance hold is running, the queue generation is
-// drained, or the frame could not be built. A caller
+// drained, the frame could not be built, or the destination is this client
+// itself. A caller
 // that marks the contract requested must not do so on false, or a request a
 // hold dropped is never made.
+//
+// A client never asks for a contract to itself. Its sends to itself stay in
+// the client (the loopback in `enqueueSendPack`), so such a contract carries
+// nothing, and the platform refuses it as Invalid (a self-pair names one
+// client as both parties, and no close of that client can settle it). A
+// sequence toward this client's own id reaches here only around the
+// loopback: the encrypted control carrier of a peer session packs straight
+// into the send buffer (`SendBuffer.SendEncryptedControl`).
 func (self *ContractManager) createContract(contractKey ContractKey, contractSeqIndex uint64, minByteCount ByteCount) bool {
+	if destinationId := contractKey.Destination.DestinationId; destinationId != (Id{}) && destinationId == self.client.ClientId() {
+		if self.client.log.V(1).Enabled() {
+			self.client.log.Infof("[contract]no contract to self %s\n", contractKey.Destination.DestinationId)
+		}
+		return false
+	}
 	// The external OOB owns transport and frame buffers; this manager owns its
 	// callback until it has consumed or closed every returned reservation. The
 	// generator joins the Client before closing OOB admission, so retaining this
