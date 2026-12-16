@@ -20,7 +20,7 @@
 // AS32934 (an ISP-hosted cache) and the RPKI-to-IRR conversions are left out.
 //
 // Generated input provenance v1:
-//   - name=radb server=whois.radb.net:43 query="-i origin AS32934" accepted_v4=452 accepted_v6=670 accepted_sha256=bbd261dda395402439ba654cca7ceb64ae5b9ba2f91607dc131b2ab8e1aa4b97 prefixes_v4=22 prefixes_v6=5 disposition=accepted_allow
+//   - name=radb server=whois.radb.net:43 query="-i origin AS32934" accepted_v4=454 accepted_v6=672 accepted_sha256=605da6740a113d47e24cfde87cc6528ebafb69a9b1f570ab2d265482912a94e4 prefixes_v4=22 prefixes_v6=5 disposition=accepted_allow
 
 package connect
 
