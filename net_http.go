@@ -402,11 +402,12 @@ type ClientStrategySettings struct {
 	// leaves its dial running (net/http since go1.23). Two connections:
 	// HTTP/2 carries every request on one, and the second is a spare, so a
 	// slow dial, one a canceled request left running, or a connection on its
-	// way out does not hold every request behind it. A server that answers
-	// only HTTP/1.1 carries this many requests at once on a client. The alt
-	// dialers' HTTP/3 clients keep one connection a host of their own
-	// (altQuicBoundedTransport). Non-positive leaves the connections
-	// uncapped, net/http's zero.
+	// way out does not hold every request behind it. An https server that
+	// answers only HTTP/1.1 carries this many requests at once on a client;
+	// plain http, which has no handshake to bound, is not capped
+	// (newHttpClientWithLock). The alt dialers' HTTP/3 clients keep one
+	// connection a host of their own (altQuicBoundedTransport). Non-positive
+	// leaves the connections uncapped, net/http's zero.
 	HttpMaxConnsPerHost int
 
 	// retry a GET whose RESPONSE status is in `GetRetryStatusCodes` —
@@ -4581,6 +4582,18 @@ func (self *clientDialer) newHttpClientWithLock(
 	} else {
 		transport.DialContext = httpPool.dialContext(self.settings.ConnectSettings.DialContext, false)
 	}
+	// Plain http has no TLS handshake for the cap to bound and no HTTP/2 to
+	// carry its requests on one connection: HTTP/1.1 needs a connection for
+	// each request at once, and under the cap the plain api urls of test and
+	// fixture servers would take turns. A copy of the transport without the
+	// cap carries them; the pool closes its idle connections with the
+	// client's (clientHttpPool.plainTransport).
+	if 0 < transport.MaxConnsPerHost {
+		plainTransport := transport.Clone()
+		plainTransport.MaxConnsPerHost = 0
+		transport.RegisterProtocol("http", plainTransport)
+		httpPool.plainTransport = plainTransport
+	}
 	return &http.Client{
 		Transport: transport,
 		Timeout:   requestTimeout,
@@ -4874,13 +4887,16 @@ func (self *clientDialer) retire() {
 }
 
 func (self *clientDialer) shedMemory() {
-	httpClient := func() *http.Client {
+	httpClient, httpPool := func() (*http.Client, *clientHttpPool) {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
-		return self.httpClient
+		return self.httpClient, self.httpPool
 	}()
 	if httpClient != nil {
 		httpClient.CloseIdleConnections()
+	}
+	if httpPool != nil && httpPool.plainTransport != nil {
+		httpPool.plainTransport.CloseIdleConnections()
 	}
 }
 

@@ -36,8 +36,12 @@ func httpPoolClock() (time.Duration, int64) {
 // new pool while responses and detached dials still belong to the old one.
 type clientHttpPool struct {
 	httpClient *http.Client
-	ctx        context.Context
-	cancel     context.CancelFunc
+	// the copy of httpClient's transport that carries its plain http
+	// requests without the connection cap (newHttpClientWithLock); its idle
+	// connections close with the client's. Nil when there is none.
+	plainTransport *http.Transport
+	ctx            context.Context
+	cancel         context.CancelFunc
 
 	stateLock   sync.Mutex
 	activeCount int
@@ -112,6 +116,9 @@ func (self *clientHttpPool) closeRetired(conns map[*clientHttpPoolConn]bool, dra
 		self.cancel()
 	}
 	self.httpClient.CloseIdleConnections()
+	if self.plainTransport != nil {
+		self.plainTransport.CloseIdleConnections()
+	}
 	for conn := range conns {
 		conn.Close()
 	}
