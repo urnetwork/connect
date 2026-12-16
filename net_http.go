@@ -337,19 +337,22 @@ type ClientStrategySettings struct {
 	MaxHttpResponseBodyBytes int64
 	// What a read of a response body with no Content-Length reserves from the
 	// owner's body ledger before it reads (SetResponseBodyBudget,
-	// net_http_body_ledger.go); past it the read grows only with reservations
-	// that do not wait. 64 KiB: a page of JSON, past which a growth that
-	// cannot be reserved is counted, not waited for. Non-positive reserves
-	// nothing up front.
+	// net_http_body_ledger.go); past it the read grows with reservations that
+	// do not wait, and a growth the share refuses waits for the share's
+	// overflow turn, which one read at a time holds to read on past the
+	// share. 64 KiB: a page of JSON, past which a read may wait for the turn.
+	// Non-positive reserves only the read's first buffer, 512 bytes.
 	ResponseBodyReserveByteCount ByteCount
 	// The share of the owner's body ledger (SetResponseBodyBudget) that the
 	// response bodies being read hold together, and so each one at most: the
 	// rest stays for the ledger's other holders, such as the owner's carrier
 	// dials, which always keep room. A Content-Length past the share reserves
 	// the share, and the rest is counted; a body of unknown length grows
-	// within it. Half: on iOS 512 KiB of the device's 1-MiB connect ledger,
-	// with two h1 dials' worth left beside it. Non-positive uses the default;
-	// 1 or more, the whole ledger.
+	// within it, and past it only while it holds the share's overflow turn,
+	// one read at a time, so the reads hold at most the share and one body
+	// (MaxHttpResponseBodyBytes) past it. Half: on iOS 512 KiB of the
+	// device's 1-MiB connect ledger, with two h1 dials' worth left beside it.
+	// Non-positive uses the default; 1 or more, the whole ledger.
 	ResponseBodyLedgerFraction float64
 
 	// Embedded low-memory transports set explicit connection-resident buffer
