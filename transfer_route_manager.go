@@ -382,6 +382,39 @@ type transferReceiveDisposition struct {
 	peerId Id
 }
 
+// Reads immutable facts about the selected lane. The platform owner remains
+// evidence of historical ingress after retirement. A public source binding
+// alone carries no native P2P adjacency. A forwarded path stays unknown.
+func (self *transferReceiveDisposition) observedCarrier(clientId Id, sourceId Id, forwarded bool) ReceiveCarrier {
+	if forwarded {
+		return ReceiveCarrierUnknown
+	}
+	if self.peerId != (Id{}) {
+		if self.transportType == TransportTypeP2p && self.peerId == self.boundSourceId && self.peerId == sourceId &&
+			self.platformReceive == nil && !self.platformAttributesSource {
+			return ReceiveCarrierDirect
+		}
+		return ReceiveCarrierUnknown
+	}
+	provenance := self.platformReceive
+	if self.boundSourceId != (Id{}) || provenance == nil || provenance.owner == nil ||
+		provenance.owner.clientId != clientId {
+		return ReceiveCarrierUnknown
+	}
+	switch provenance.lane {
+	case platformReceiveH1:
+		if self.transportType == TransportTypeH1 {
+			return ReceiveCarrierRelay
+		}
+	case platformReceiveH3Stream, platformReceiveH3Datagram:
+		switch self.transportType {
+		case TransportTypeH3, TransportTypeH3Dns, TransportTypeH3DnsPump:
+			return ReceiveCarrierRelay
+		}
+	}
+	return ReceiveCarrierUnknown
+}
+
 type transferCarrierMultiRouteReader interface {
 	readWithCarrier(
 		ctx context.Context,
