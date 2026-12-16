@@ -575,7 +575,9 @@ func TestCooloffClearedByTheRebuild(t *testing.T) {
 // A network change clears every window's cool-off, as it starts the expansion
 // backoff over: the providers a window found failing failed on the old path,
 // and a phone that lost its uplink must not come back to windows that leave
-// them out for the rest of the cool-off.
+// them out for the rest of the cool-off. Only a verdict whose failure already
+// outlived an earlier change stays
+// (TestCooloffVerdictSpanningANetworkChangeIsHeldWithoutAReceivingSibling).
 func TestCooloffClearedByANetworkChange(t *testing.T) {
 	parent, _, closeParent := groupTestParent(t, DisableSecurityPolicy())
 	defer closeParent()

@@ -598,6 +598,10 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		DegradedMode:            &atomic.Bool{},
 		DegradedLivenessScale:   3.0,
 		RemovalReceiveQueueSize: 256,
+		// the teardown packets of a few exits ended at once, past what a
+		// small queue takes: the 2026-12-16 Pixel trace tore down 23 and 59
+		// flows of single exits into the mobile policy's 16 slots
+		RemovalTeardownBacklogSize: 256,
 		// One native bridge batch is at most 64 packets / 96 KiB. Keep the
 		// default ownership transaction no larger than that; mobile profiles can
 		// select smaller chunks without changing bridge acceptance.
@@ -1556,6 +1560,22 @@ type MultiClientSettings struct {
 	// window maintenance, and repeated removals must not grow memory without
 	// bound.
 	RemovalReceiveQueueSize int
+	// RemovalTeardownBacklogSize bounds the teardown packets, in packets,
+	// held for the removal receive worker while its queue
+	// (RemovalReceiveQueueSize) is full: the reset or unreachable a removal,
+	// the idle reaper, a quarantine or a send error synthesizes for each flow
+	// it ends. A removal offers one per flow of its exit at once, which a
+	// small queue cannot take even while the worker drains it (the mobile
+	// memory policy sizes it to the sequence buffers, 16), and a source that
+	// misses its reset waits out its own retransmission backoff on a flow
+	// that is gone. The producers never wait, so window maintenance never
+	// waits on the device's consumer; a packet past the backlog is dropped
+	// and counted (removalReceiveDropCount), as a packet past the queue was.
+	// Each held packet costs its queue entry, a synthesized packet of a few
+	// dozen bytes and its ended flow's state until delivered; the backlog
+	// holds nothing once it drains. Non-positive turns it off: a full queue
+	// drops.
+	RemovalTeardownBacklogSize int
 	// beforeRaceCommitDeliveryForTest observes the race-commit burst before it
 	// is handed to the removal receive worker.
 	beforeRaceCommitDeliveryForTest func(client *multiClientChannel, packetCount int)
@@ -2256,7 +2276,8 @@ type RemoteUserNatMultiClient struct {
 	nativeAdmissionRefusalCount atomic.Uint64
 	// Best-effort removal-generated packets are delivered by one isolated
 	// worker. A permanently blocked downstream therefore cannot wedge the
-	// maintenance paths; the fixed queue caps retained packets and memory.
+	// maintenance paths; the fixed queue and the teardown backlog below cap
+	// retained packets and memory.
 	removalReceiveQueue         chan receivePacket
 	removalReceiveDone          chan struct{}
 	removalReceiveDropCount     atomic.Uint64
@@ -2265,6 +2286,14 @@ type RemoteUserNatMultiClient struct {
 	// worker's exit so pooled bytes handed to it are always returned.
 	removalReceiveOwnedLock   sync.Mutex
 	removalReceiveOwnedClosed bool
+	// The teardown packets the full queue could not take, oldest first, at
+	// most RemovalTeardownBacklogSize, for the worker to deliver after the
+	// queue (enqueueRemovalReceive); nil while empty. removalTeardownLock is a
+	// leaf lock. removalTeardownWake, capacity one, tells the worker the
+	// backlog has packets; nil (bare fixtures) holds no backlog.
+	removalTeardownLock    sync.Mutex
+	removalTeardownBacklog []receivePacket
+	removalTeardownWake    chan struct{}
 	// Executing timer callbacks can own race replies after the flow ledger
 	// has surrendered them. Pending timers own no detached packets.
 	raceCompletions *lifecycleAdmission
@@ -3416,6 +3445,7 @@ func NewRemoteUserNatMultiClient(
 		flowReaperDone:               make(chan struct{}),
 		raceCompletions:              newLifecycleAdmission(),
 		removalReceiveDone:           make(chan struct{}),
+		removalTeardownWake:          make(chan struct{}, 1),
 	}
 	// every count recorded through the counters wakes a parked event epoch
 	multiClient.packetStatsCounters.changed = multiClient.eventEpochChange
@@ -10542,17 +10572,32 @@ func (self *RemoteUserNatMultiClient) clientFlowCount(client *multiClientChannel
 // clientReceivePacketFunction
 // runRemovalReceive isolates best-effort packets produced by client teardown
 // from the maintenance paths. Normal ingress keeps its direct low-latency
-// path; only synthetic teardown traffic pays this queue hop.
+// path; only synthetic teardown traffic pays this queue hop. The teardown
+// backlog comes after the queue: a teardown packet enters it only while the
+// queue is full or the backlog holds packets, so every teardown packet queued
+// is older. A race-commit response skips the backlog and may pass its
+// packets (deliverRaceCommitPackets).
 func (self *RemoteUserNatMultiClient) runRemovalReceive() {
 	if self.removalReceiveDone != nil {
 		defer close(self.removalReceiveDone)
 	}
 	defer func() {
 		// nothing owned by this worker may outlive it: mark the queue closed
-		// to owned enqueues and return every pooled buffer still queued
+		// to owned enqueues and return every pooled buffer still queued or
+		// held in the backlog
 		self.removalReceiveOwnedLock.Lock()
 		defer self.removalReceiveOwnedLock.Unlock()
 		self.removalReceiveOwnedClosed = true
+		func() {
+			self.removalTeardownLock.Lock()
+			defer self.removalTeardownLock.Unlock()
+			for _, packet := range self.removalTeardownBacklog {
+				if packet.releaseAfterDelivery {
+					MessagePoolReturn(packet.Packet)
+				}
+			}
+			self.removalTeardownBacklog = nil
+		}()
 		for {
 			select {
 			case packet := <-self.removalReceiveQueue:
@@ -10564,26 +10609,65 @@ func (self *RemoteUserNatMultiClient) runRemovalReceive() {
 			}
 		}
 	}()
+	deliver := func(packet receivePacket) bool {
+		if self.ctx.Err() != nil {
+			if packet.releaseAfterDelivery {
+				MessagePoolReturn(packet.Packet)
+			}
+			return false
+		}
+		HandleError(func() {
+			if self.deliverAffinityReceivePacket(&packet) && packet.generation != nil &&
+				packet.generation.observeTcpControl(packet.tcpControl, true) {
+				self.retireCompletedTcpFlow(packet.generation)
+			}
+		})
+		if packet.releaseAfterDelivery {
+			MessagePoolReturn(packet.Packet)
+		}
+		return true
+	}
+	// the oldest packet of the teardown backlog; an emptied backlog lets go
+	// of its array
+	takeBacklog := func() (receivePacket, bool) {
+		self.removalTeardownLock.Lock()
+		defer self.removalTeardownLock.Unlock()
+		if len(self.removalTeardownBacklog) == 0 {
+			return receivePacket{}, false
+		}
+		packet := self.removalTeardownBacklog[0]
+		if len(self.removalTeardownBacklog) == 1 {
+			self.removalTeardownBacklog = nil
+		} else {
+			self.removalTeardownBacklog[0] = receivePacket{}
+			self.removalTeardownBacklog = self.removalTeardownBacklog[1:]
+		}
+		return packet, true
+	}
 	for {
+		// the queue first, then the backlog, which only holds newer packets
+		select {
+		case packet := <-self.removalReceiveQueue:
+			if !deliver(packet) {
+				return
+			}
+			continue
+		default:
+		}
+		if packet, ok := takeBacklog(); ok {
+			if !deliver(packet) {
+				return
+			}
+			continue
+		}
 		select {
 		case <-self.ctx.Done():
 			return
 		case packet := <-self.removalReceiveQueue:
-			if self.ctx.Err() != nil {
-				if packet.releaseAfterDelivery {
-					MessagePoolReturn(packet.Packet)
-				}
+			if !deliver(packet) {
 				return
 			}
-			HandleError(func() {
-				if self.deliverAffinityReceivePacket(&packet) && packet.generation != nil &&
-					packet.generation.observeTcpControl(packet.tcpControl, true) {
-					self.retireCompletedTcpFlow(packet.generation)
-				}
-			})
-			if packet.releaseAfterDelivery {
-				MessagePoolReturn(packet.Packet)
-			}
+		case <-self.removalTeardownWake:
 		}
 	}
 }
@@ -10635,8 +10719,9 @@ func (self *RemoteUserNatMultiClient) deliverRaceCommitPackets(
 		select {
 		case self.removalReceiveQueue <- *packet:
 		default:
-			// bounded loss, the same rule as teardown resets: the exit will
-			// retransmit, and blocking here would recreate the cycle
+			// bounded loss: the exit will retransmit, and blocking here would
+			// recreate the cycle. Unlike a teardown reset, which nothing
+			// retransmits, a race response gets no backlog
 			MessagePoolReturn(packet.Packet)
 			self.raceCommitDeliveryDropCount.Add(1)
 			self.addRemovalReceiveDrops(1)
@@ -10651,6 +10736,14 @@ func (self *RemoteUserNatMultiClient) RaceCommitDeliveryDropCount() uint64 {
 	return self.raceCommitDeliveryDropCount.Load()
 }
 
+// Hands one teardown packet to the removal receive worker without waiting:
+// to its queue, or, while the queue is full or the backlog holds packets, to
+// the backlog, up to RemovalTeardownBacklogSize. A teardown burst (one packet
+// per flow of a removed exit) is larger than a small queue even while the
+// worker drains it, and a source that misses its reset waits out its own
+// retransmission backoff. The callers are maintenance and egress paths, which
+// must not wait on the device's consumer, so a packet past the backlog is
+// dropped and counted. In order: no packet overtakes one in the backlog.
 func (self *RemoteUserNatMultiClient) enqueueRemovalReceive(packet *receivePacket) {
 	if packet == nil {
 		return
@@ -10661,10 +10754,35 @@ func (self *RemoteUserNatMultiClient) enqueueRemovalReceive(packet *receivePacke
 		self.deliverAffinityReceivePacket(packet)
 		return
 	}
-	select {
-	case <-self.ctx.Done():
-	case self.removalReceiveQueue <- *packet:
-	default:
+	if self.ctx.Err() != nil {
+		return
+	}
+	// a fixture with no settings or no worker wake holds no backlog
+	backlogSize := 0
+	if self.settings != nil && self.removalTeardownWake != nil {
+		backlogSize = self.settings.RemovalTeardownBacklogSize
+	}
+	held := func() bool {
+		self.removalTeardownLock.Lock()
+		defer self.removalTeardownLock.Unlock()
+		if len(self.removalTeardownBacklog) == 0 {
+			select {
+			case self.removalReceiveQueue <- *packet:
+				return true
+			default:
+			}
+		}
+		if len(self.removalTeardownBacklog) < backlogSize {
+			self.removalTeardownBacklog = append(self.removalTeardownBacklog, *packet)
+			select {
+			case self.removalTeardownWake <- struct{}{}:
+			default:
+			}
+			return true
+		}
+		return false
+	}()
+	if !held {
 		// A reset is advisory; bounded loss is preferable to either blocking
 		// maintenance or retaining every dead flow while the receiver is stuck.
 		// Log at powers of two so a persistent stall is visible without spam.
@@ -14599,6 +14717,8 @@ func (self *multiClientWindow) convictSendStalls(stallTimeout time.Duration) boo
 			if verdict.pendingEpisode && (client.pendingSendGeneration != verdict.pendingGeneration || (client.ctx != nil && client.ctx.Err() != nil)) {
 				return false
 			}
+			// the evidence began with the unacked run the verdict judged
+			client.recordVerdictEvidenceWithLock(client.pendingSendTime)
 			client.addErrorWithLock(fmt.Errorf("send stalled: %s", reason))
 			return true
 		}()
@@ -15451,11 +15571,11 @@ func (self *windowErrorRemoval) cause() windowRemovalCause {
 func (self *windowErrorRemoval) finish() {
 	if self.rememberLostExit {
 		self.window.rememberRecentExit(self.client, self.lostExit, self.lostExitMaxCount)
-	} else if !self.stickyExit && providerVerdictErr(self.err) && self.window.verdictJudgeable(self.client) {
+	} else if !self.stickyExit {
 		// a verdict against the provider that the recent-exit memory did not
-		// keep as an outage of ours, judged while another exit receives:
-		// discovery leaves it out for a while
-		self.window.noteFailedDestination(self.client.Destination(), cooloffReasonVerdict)
+		// keep as an outage of ours, judged while another exit receives or
+		// spanning a network change: discovery leaves it out for a while
+		self.window.cooloffVerdictRemoval(self.client, self.err)
 	}
 }
 
@@ -19110,6 +19230,12 @@ type multiClientChannel struct {
 	// Whether endErr came while the channel's route set was empty: whatever
 	// ended it then, an outage of ours (lostToOurOutage).
 	endErrRouteSetEmpty bool
+	// When endErr was written, and when the evidence of the verdict that
+	// wrote it began (recordVerdictEvidenceWithLock); zero evidence for any
+	// other end. The cool-off reads both against the window's last network change
+	// (multiClientWindow.verdictSpansNetworkChange).
+	endErrTime          time.Time
+	endErrEvidenceSince time.Time
 
 	healthy              bool
 	lastHealthyTime      time.Time
@@ -22522,6 +22648,7 @@ func (self *multiClientChannel) commitBlackholeVerdict(reason blackholeReason, s
 		// endErr is first-write-wins: only the verdict that ends the channel
 		// removes it
 		removed := self.endErr == nil
+		self.recordVerdictEvidenceWithLock(blackholeEvidenceSince(stats))
 		self.addErrorWithLock(err)
 		return true, removed
 	}()
@@ -23621,10 +23748,44 @@ func (self *multiClientChannel) endedInOurOutage() bool {
 	return self.endErr != nil && self.endErrRouteSetEmpty
 }
 
+// addError for a verdict against the provider whose evidence began at
+// evidenceSince (see recordVerdictEvidenceWithLock).
+func (self *multiClientChannel) addVerdictError(err error, evidenceSince time.Time) {
+	// read with no channel lock held: the route manager takes its own
+	routeSetEmpty := !self.hasActiveTransport()
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.endErr == nil {
+		self.endErrRouteSetEmpty = routeSetEmpty
+	}
+	self.recordVerdictEvidenceWithLock(evidenceSince)
+	self.addErrorWithLock(err)
+}
+
+// Records when the evidence of the verdict about to write the end error began:
+// the hole of a receive gap eviction, the unacked run of a send stall, the
+// earliest clock of a blackhole verdict. Called just before addErrorWithLock,
+// and recorded only while there is no end error, so a later verdict on an
+// ended channel changes nothing.
+func (self *multiClientChannel) recordVerdictEvidenceWithLock(evidenceSince time.Time) {
+	if self.endErr == nil {
+		self.endErrEvidenceSince = evidenceSince
+	}
+}
+
+// When the evidence of the verdict that ended the channel began, and when the
+// verdict came; zero evidence when no verdict with recorded evidence ended it.
+func (self *multiClientChannel) verdictEvidence() (evidenceSince time.Time, verdictTime time.Time) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.endErrEvidenceSince, self.endErrTime
+}
+
 // Commits the existing error and event accounting under the channel lock.
 func (self *multiClientChannel) addErrorWithLock(err error) {
 	if self.endErr == nil {
 		self.endErr = err
+		self.endErrTime = time.Now()
 		select {
 		case self.blackholeErrorWake <- struct{}{}:
 		default:

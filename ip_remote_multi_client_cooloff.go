@@ -22,11 +22,14 @@ package connect
 //     not be created, or its evaluation ping went unanswered or errored, and
 //     the window counted it a provider failure (ProviderStateEvaluationFailed);
 //   - an exit the resize pass removed with a verdict against the provider (a
-//     blackhole verdict or a send-stall conviction) that the recent-exit
-//     memory did not keep as an outage of ours, and only while another exit
-//     is receiving (verdictJudgeable): with no receiving sibling, in a one-exit
-//     window or with the uplink stale past the gate's hold, the silence may be
-//     ours.
+//     blackhole verdict, a send-stall conviction or a receive gap eviction)
+//     that the recent-exit memory did not keep as an outage of ours, while
+//     another exit is receiving (verdictJudgeable): with no receiving sibling,
+//     in a one-exit window or with the uplink stale past the gate's hold, the
+//     silence may be ours;
+//   - such an exit with no receiving sibling when its verdict spans a network
+//     change (verdictSpansNetworkChange, below): its own evidence predates the
+//     change.
 //
 // Never noted: a candidate the pass or the window canceled, a local contract
 // failure, a platform setup failure, a transport loss, a close or a user
@@ -53,17 +56,46 @@ package connect
 // that applies the exclusions leaves the providers out again. The window's
 // silent rebuild (the outcome watchdog's programmatic reconnect) clears the
 // cool-off, as a reconnect starts with none; the watchdog acts only on a
-// window that never formed, and the escape is what serves the rest. A network
-// change clears it too, as it starts the expansion backoff over: failures on
-// the old path say nothing about the new one.
+// window that never formed, and the escape is what serves the rest.
+//
+// Network changes. Which judgments a change invalidates is told by when their
+// evidence began relative to it (owner, 2026-12-16):
+//   - A judgment made on one path, its evidence and its verdict both before
+//     the change, or a candidate's evaluation, says nothing about the new
+//     path. The change drops it, as it starts the expansion backoff over.
+//   - A verdict spans a change when its evidence began before the window's
+//     last network change, the verdict came at or after it, and the tunnel
+//     has received return traffic since it, so the new path delivers. The
+//     failure began on the old path and outlived the move to a working one:
+//     it is the provider's. Such a verdict is noted even with no receiving
+//     sibling, which right after a change is the rule rather than evidence of
+//     an outage of ours (the re-dialed exits have not received yet), and the
+//     entry stays across later changes, until it expires, the rebuild clears
+//     it, or the bound drops it. Before this an exit whose return stream froze
+//     on the old path and was evicted 18 s after a change, with no exit
+//     receiving yet, was drawn again at once and kept failing, and the change
+//     had dropped the entries of three providers convicted seconds earlier on
+//     the same kind of evidence (Pixel trace, 2026-12-16).
+//   - A verdict whose evidence began after the change is judged as above,
+//     only while another exit receives, and the next change drops it.
+// A verdict's evidence begins where its clock does: the hole of a receive gap
+// eviction (the oldest open receive gap), the unacked run of a send stall
+// (pendingSendTime), the earliest clock of a blackhole verdict
+// (blackholeEvidenceSince); the channel records it with the verdict
+// (multiClientChannel.recordVerdictEvidenceWithLock). An end with no recorded
+// evidence never spans a change. A change landing between a verdict and its
+// removal reads as a judgment made before that change.
 //
 // Bounds: one entry per provider, at most cooloffMaxCount, the oldest
-// dropped first; an entry past the cool-off is dropped when discovery reads
-// the exclusions. The memory has its own lock and never takes the window's.
+// dropped first, whether or not it spans a change; an entry past the cool-off
+// is dropped when discovery reads the exclusions. The window keeps one
+// network change time, the last. The memory has its own lock and never takes
+// the window's.
 //
 // Visibility: one relEvent line per action ("cooloff", action
 // note/refuse/skip/clear, and exclude with the count whenever it changes),
-// naming providers by client id.
+// naming providers by client id. A note whose verdict spans a change says
+// across_change=1, and a network change's clear counts the entries it kept.
 
 import (
 	"strings"
@@ -86,6 +118,9 @@ type cooloffEntry struct {
 	failTime time.Time
 	// the note's place in the cool-off's sequence of notes
 	generation uint64
+	// the verdict spans a network change, so later changes keep the entry
+	// (see the file comment)
+	acrossNetworkChange bool
 }
 
 // How a discovery round read the cool-off: the last note it had seen, and
@@ -108,18 +143,30 @@ type destinationCooloff struct {
 	skipNext bool
 	// the excluded count last logged, so the line is written on a change
 	loggedExcludedCount int
+	// when the window's last network change landed; zero before the first
+	networkChangeTime time.Time
 }
 
 // Notes that destination failed at failTime, keeping at most maxCount
 // providers, the newest.
 func (self *destinationCooloff) note(destination MultiHopId, failTime time.Time, maxCount int) {
+	self.noteJudgment(destination, failTime, maxCount, false)
+}
+
+// note, for a judgment that spans a network change when acrossNetworkChange
+// is set, so later changes keep it.
+func (self *destinationCooloff) noteJudgment(destination MultiHopId, failTime time.Time, maxCount int, acrossNetworkChange bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.entries == nil {
 		self.entries = map[MultiHopId]cooloffEntry{}
 	}
 	self.generation += 1
-	self.entries[destination] = cooloffEntry{failTime: failTime, generation: self.generation}
+	self.entries[destination] = cooloffEntry{
+		failTime:            failTime,
+		generation:          self.generation,
+		acrossNetworkChange: acrossNetworkChange,
+	}
 	for maxCount < len(self.entries) {
 		var oldest MultiHopId
 		var oldestTime time.Time
@@ -190,6 +237,37 @@ func (self *destinationCooloff) clear() int {
 	return count
 }
 
+// Records a network change at changeTime and drops the entries it can
+// invalidate: every entry but those whose verdict spans an earlier change
+// (see the file comment). Drops the pending skip, so the next round applies
+// what is kept and logs its count. Returns how many entries it dropped and
+// kept.
+func (self *destinationCooloff) clearForNetworkChange(changeTime time.Time) (dropped int, kept int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.networkChangeTime = changeTime
+	for destination, entry := range self.entries {
+		if !entry.acrossNetworkChange {
+			delete(self.entries, destination)
+			dropped += 1
+		}
+	}
+	kept = len(self.entries)
+	if kept == 0 {
+		self.entries = nil
+	}
+	self.skipNext = false
+	self.loggedExcludedCount = 0
+	return dropped, kept
+}
+
+// When the window's last network change landed; zero before the first.
+func (self *destinationCooloff) lastNetworkChange() time.Time {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.networkChangeTime
+}
+
 // The window's cool-off; non-positive is off.
 func (self *multiClientWindow) cooloffTimeout() time.Duration {
 	if self.settings == nil {
@@ -201,6 +279,13 @@ func (self *multiClientWindow) cooloffTimeout() time.Duration {
 // Notes a provider this window found failing, for reason. See the file
 // comment for which failures call this.
 func (self *multiClientWindow) noteFailedDestination(destination MultiHopId, reason string) {
+	self.noteFailedJudgment(destination, reason, false)
+}
+
+// noteFailedDestination, for a verdict that spans a network change when
+// acrossNetworkChange is set (verdictSpansNetworkChange), so later changes
+// keep the entry.
+func (self *multiClientWindow) noteFailedJudgment(destination MultiHopId, reason string, acrossNetworkChange bool) {
 	if self.cooloffTimeout() <= 0 || destination.Len() == 0 {
 		return
 	}
@@ -209,15 +294,50 @@ func (self *multiClientWindow) noteFailedDestination(destination MultiHopId, rea
 			return
 		}
 	}
-	self.cooloff.note(destination, time.Now(), cooloffMaxCount)
-	loggerOrDefault(self.log).Infof("%s\n", relEvent(
-		"cooloff",
+	self.cooloff.noteJudgment(destination, time.Now(), cooloffMaxCount, acrossNetworkChange)
+	keyValues := []any{
 		"window", self.windowName(),
 		"provider", destination.Tail(),
 		"action", "note",
 		"reason", reason,
 		"for", self.cooloffTimeout(),
-	))
+	}
+	if acrossNetworkChange {
+		keyValues = append(keyValues, "across_change", true)
+	}
+	loggerOrDefault(self.log).Infof("%s\n", relEvent("cooloff", keyValues...))
+}
+
+// Notes the provider of a client the resize pass removed with err, when err is
+// a verdict against the provider: while another exit receives
+// (verdictJudgeable), or with none when the verdict spans a network change
+// (verdictSpansNetworkChange). See the file comment. Called with no lock
+// held.
+func (self *multiClientWindow) cooloffVerdictRemoval(client *multiClientChannel, err error) {
+	if !providerVerdictErr(err) {
+		return
+	}
+	evidenceSince, verdictTime := client.verdictEvidence()
+	acrossNetworkChange := self.verdictSpansNetworkChange(evidenceSince, verdictTime)
+	if acrossNetworkChange || self.verdictJudgeable(client) {
+		self.noteFailedJudgment(client.Destination(), cooloffReasonVerdict, acrossNetworkChange)
+	}
+}
+
+// Whether a verdict whose evidence began at evidenceSince and that was
+// reached at verdictTime spans the window's last network change: the evidence
+// began before the change, the verdict came at or after it, and the tunnel
+// has received return traffic since the change, so the new path delivers.
+// Zero evidence spans nothing. Lock-free but for the cool-off's own lock.
+func (self *multiClientWindow) verdictSpansNetworkChange(evidenceSince time.Time, verdictTime time.Time) bool {
+	changeTime := self.cooloff.lastNetworkChange()
+	if changeTime.IsZero() || evidenceSince.IsZero() || verdictTime.IsZero() {
+		return false
+	}
+	if !evidenceSince.Before(changeTime) || verdictTime.Before(changeTime) {
+		return false
+	}
+	return self.uplinkLastIngressFunc != nil && changeTime.Before(self.uplinkLastIngressFunc())
 }
 
 // Whether the expansion refuses a candidate for destination that listing
@@ -329,8 +449,7 @@ func (self *multiClientWindow) noteCooloffRound(excludedCount int, empty bool) {
 }
 
 // Clears the cool-off for the window's silent rebuild, which is the
-// programmatic form of a reconnect (a reconnect starts with no cool-off), and
-// for a network change, after which the failures say nothing of the path.
+// programmatic form of a reconnect (a reconnect starts with no cool-off).
 func (self *multiClientWindow) clearCooloff(reason string) {
 	if count := self.cooloff.clear(); 0 < count {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
@@ -340,6 +459,24 @@ func (self *multiClientWindow) clearCooloff(reason string) {
 			"reason", reason,
 			"count", count,
 		))
+	}
+}
+
+// Records a network change and drops the entries it can invalidate, keeping
+// those whose verdict spans an earlier change (see the file comment).
+func (self *multiClientWindow) clearCooloffForNetworkChange() {
+	dropped, kept := self.cooloff.clearForNetworkChange(time.Now())
+	if 0 < dropped || 0 < kept {
+		keyValues := []any{
+			"window", self.windowName(),
+			"action", "clear",
+			"reason", "network_change",
+			"count", dropped,
+		}
+		if 0 < kept {
+			keyValues = append(keyValues, "kept", kept)
+		}
+		loggerOrDefault(self.log).Infof("%s\n", relEvent("cooloff", keyValues...))
 	}
 }
 
@@ -365,7 +502,8 @@ func (self *multiClientChannel) holdsWindowForCooloff() bool {
 // another exit is receiving right now, so the uplink demonstrably delivers.
 // With no receiving sibling (a one-exit window, or an uplink stale past the
 // gate's hold, where the gate no longer vouches either way) the silence may be
-// ours, and the cool-off must not hold it against the provider.
+// ours, and the cool-off must not hold it against the provider, unless the
+// verdict spans a network change (verdictSpansNetworkChange).
 func (self *multiClientWindow) verdictJudgeable(client *multiClientChannel) bool {
 	return self.receivingSiblingsFunc != nil && 0 < self.receivingSiblingsFunc(client)
 }
