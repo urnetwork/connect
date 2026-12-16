@@ -144,6 +144,19 @@ type DnsUpgradeSettings struct {
 	DohTlsTimeout           time.Duration
 	DohHttp2ReadIdleTimeout time.Duration
 	DohHttp2PingTimeout     time.Duration
+	// The most tunnel DoH requests in flight at once
+	// (DohSettings.MaxConcurrentHttpRequests): one wave of HTTP/2 streams
+	// over the device's one shared tunnel. It caps the count the
+	// MemoryTarget's capacity allows, eight without a target, so the byte
+	// target stays the memory governor and the wave the pipe's. Read when the
+	// mux is built, and a settings swap keeps it. Non-positive leaves the
+	// count the target allows uncapped.
+	DohHttpWaveSize int
+	// The tunnel DoH's stagger between its servers once the tunnel DoH is
+	// warm (DohSettings.DohServerWarmStagger); a cold tunnel keeps
+	// DohSettings.DohServerStagger. Read when the mux is built, and a
+	// settings swap keeps it. Non-positive keeps the DoH default.
+	DohServerWarmStagger time.Duration
 	// ReverseTtl bounds how long an IP→hostname affinity record (used for ServerName path
 	// affinity) is retained after its last use. Refreshed whenever the IP is resolved or
 	// looked up; an active maintenance goroutine evicts records idle longer than this so the
@@ -341,6 +354,19 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			DohTlsTimeout:           8 * time.Second,
 			DohHttp2ReadIdleTimeout: 10 * time.Second,
 			DohHttp2PingTimeout:     5 * time.Second,
+			// a browser origin wave is commonly A + AAAA + HTTPS for several
+			// names in parallel; admitting 32 requests let those records (and
+			// their server hedges) compete with the page's TCP handshakes and
+			// payload on the same P2P congestion window. Twelve keeps four
+			// complete three-record origins moving per wave without turning
+			// the resolver into a second bulk workload
+			DohHttpWaveSize: 12,
+			// deliberately above a healthy selected-peer DNS RTT: the former
+			// 100 ms fired a redundant second-server request for nearly every
+			// real-device query once a multi-origin page put modest load on
+			// the shared pipe. The first interactive lookup still races
+			// immediately (DohSettings.DohServerRaceMaxInFlight)
+			DohServerWarmStagger: 350 * time.Millisecond,
 			// server names are stable and the map is capped + memory-shed, so retain
 			// affinity records well past the OS resolver's own cache lifetime: a client
 			// that dials from its DNS cache (long-TTL records like pbs.com's 24h) emits no
@@ -431,26 +457,12 @@ const (
 	// prober, so the long steady-state cap does not sit on an active path.
 	dnsColdProbeInitialInterval = 2 * time.Second
 	dnsColdProbeMaxInterval     = 5 * time.Minute
-	// muxDohHttpWaveSize bounds the number of DoH HTTP/2 streams admitted
-	// onto the device's one shared tunnel at once. A browser origin wave is
-	// commonly A + AAAA + HTTPS for several names in parallel; admitting 32
-	// requests let those records (and their server hedges) compete with the
-	// page's TCP handshakes and payload on the same P2P congestion window.
-	// Twelve keeps four complete three-record origins moving per wave without
-	// turning the resolver into a second bulk workload.
-	muxDohHttpWaveSize = 12
 	// muxFallbackDohHttpWaveSize lets one complete browser origin bundle wave
 	// use the local rescue path. Unlike tunnel DoH, these requests do not
 	// share the selected peer's congestion window; the shared MemoryTarget
 	// remains the byte governor. Eight slots made a measured post-connect
 	// fallback cohort queue for another 1.4s after its 1s handicap expired.
 	muxFallbackDohHttpWaveSize = 12
-	// muxDohWarmServerStagger is deliberately above a healthy selected-peer
-	// DNS RTT. The former 100 ms delay fired a redundant second-server request
-	// for nearly every real-device query once a multi-origin page put modest
-	// load on the shared pipe. The first interactive lookup still races
-	// immediately through DohServerRaceMaxInFlight below.
-	muxDohWarmServerStagger = 350 * time.Millisecond
 	// maxDnsTcpConnections bounds locally terminated TCP/53 connections. DNS
 	// TCP is a truncation fallback, so a small cap is enough even for a browser
 	// fan-out and keeps gVisor sockets, goroutines, and query buffers bounded.
@@ -858,22 +870,28 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// DefaultDohSettings); the mux resolves a device's queries, not a data plane's.
 	// with a dns memory target set (the device's per-instance target) the count
 	// caps derive from it, BUT http concurrency is additionally capped at a wave
-	// size the shared h2 pipe can actually carry: all concurrent streams multiplex
+	// size the shared h2 pipe can actually carry (DnsUpgradeSettings.
+	// DohHttpWaveSize): all concurrent streams multiplex
 	// over one tls connection per server through the (possibly cold) tunnel, and
 	// an uncapped burst (a first page load) queues on that pipe instead of
 	// completing in waves — measured as real first-load slowness on device. The
 	// byte budget remains the memory governor. (see DohSettings.MemoryTarget)
 	var dnsMemoryTarget *MemoryTarget
 	var serverStatsSeed map[string]float64
+	waveSize := 0
 	dohSettings := DefaultDohSettings()
 	if settings != nil && settings.Dns != nil {
 		dnsMemoryTarget = settings.Dns.MemoryTarget
 		serverStatsSeed = settings.Dns.ServerStatsSeed
+		waveSize = settings.Dns.DohHttpWaveSize
 		if 0 < settings.Dns.DohHttp2ReadIdleTimeout {
 			dohSettings.Http2ReadIdleTimeout = settings.Dns.DohHttp2ReadIdleTimeout
 		}
 		if 0 < settings.Dns.DohHttp2PingTimeout {
 			dohSettings.Http2PingTimeout = settings.Dns.DohHttp2PingTimeout
+		}
+		if 0 < settings.Dns.DohServerWarmStagger {
+			dohSettings.DohServerWarmStagger = settings.Dns.DohServerWarmStagger
 		}
 	}
 	dohSettings.MemoryTarget = dnsMemoryTarget
@@ -922,7 +940,6 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// the owner's post quantum setting, from the live settings: the tun's
 	// cache and the failover's, both built from these, follow it
 	dohSettings.PostQuantumRequired = self.postQuantumRequired
-	dohSettings.DohServerWarmStagger = muxDohWarmServerStagger
 	// Only the leading interactive lookup bypasses the stagger. A synchronized
 	// browser wave must not make its first four questions each fan out to two
 	// servers before the shared active-query counter becomes visible.
@@ -934,7 +951,11 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// half the dns target: the cached answers, the fallback's eighth and the
 	// in-flight requests' reservations stay inside the target together
 	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(dnsMemoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 2)
-	muxHttpConcurrency := min(muxDohHttpWaveSize, dnsTargetHttpConcurrency(dnsMemoryTarget.Capacity(), 8))
+	// the wave caps what the byte target allows (DnsUpgradeSettings.DohHttpWaveSize)
+	muxHttpConcurrency := dnsTargetHttpConcurrency(dnsMemoryTarget.Capacity(), 8)
+	if 0 < waveSize {
+		muxHttpConcurrency = min(waveSize, muxHttpConcurrency)
+	}
 	dohSettings.MaxConcurrentResolutions = 2 * muxHttpConcurrency
 	dohSettings.MaxConcurrentHttpRequests = muxHttpConcurrency
 	dohSettings.MaxServersPerQuery = 2

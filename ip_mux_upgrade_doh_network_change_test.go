@@ -204,7 +204,7 @@ func testDohSwitchReceive[T any](t *testing.T, c chan T, count int, timeout time
 // A mux with the synthetic resolver behind its tunnel DoH, no host fallback,
 // a question deadline no test reaches, and a dns memory target as a device
 // sets one, which opens the tunnel DoH's full wave of request slots
-// (muxDohHttpWaveSize). It is mid-session: its tunnel DoH has
+// (DnsUpgradeSettings.DohHttpWaveSize). It is mid-session: its tunnel DoH has
 // answered once, and the warm lease of that answer has passed, as on a phone
 // left idle, so the tunnel DoH is cold without a cap before the change, as
 // the field logs show it.
@@ -259,8 +259,8 @@ func TestUpgradeMuxNetworkChangeWithdrawsStalledTunnelDohAndAnswersNewQuestions(
 	cache := mux.mux.Tun().DohCache()
 	dns := mux.settings.Load().Dns
 	waveSize := cap(cache.remoteClient.httpSem)
-	if waveSize != muxDohHttpWaveSize {
-		t.Fatalf("the tunnel DoH has %d request slots, expected %d", waveSize, muxDohHttpWaveSize)
+	if waveSize != dns.DohHttpWaveSize {
+		t.Fatalf("the tunnel DoH has %d request slots, expected the %d of its wave", waveSize, dns.DohHttpWaveSize)
 	}
 	recoverySlotCount := cache.settings.NetworkChangeRecoverySlots
 	attemptCap := dns.NetworkChangeAttemptTimeout

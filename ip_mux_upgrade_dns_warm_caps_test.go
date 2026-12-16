@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // A dial through a stalled exit ends at the warm dial cap, 5s; while cold no
@@ -150,4 +152,69 @@ func TestDnsCappedFanOutDemotesItsStalledServers(t *testing.T) {
 			t.Fatalf("order %v, want the stalled servers last", order)
 		}
 	})
+}
+
+// The tunnel DoH's request wave and warm server stagger come from the mux's
+// DNS settings (DnsUpgradeSettings.DohHttpWaveSize and DohServerWarmStagger):
+// the defaults are the 12 requests and 350 ms the mux fixed before, the wave
+// caps the count the memory target allows, and non-positive values leave that
+// count uncapped and the DoH default stagger.
+func TestDnsUpgradeSettingsSizeTheTunnelDohWaveAndWarmStagger(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target := func() *MemoryTarget {
+		return NewMemoryTarget(1024 * 1024)
+	}
+	cases := []struct {
+		label       string
+		configure   func(dns *DnsUpgradeSettings)
+		slotCount   int
+		warmStagger time.Duration
+	}{
+		{
+			label:       "the defaults with a device's memory target",
+			configure:   func(dns *DnsUpgradeSettings) { dns.MemoryTarget = target() },
+			slotCount:   12,
+			warmStagger: 350 * time.Millisecond,
+		},
+		{
+			label:       "the defaults without a memory target",
+			configure:   func(dns *DnsUpgradeSettings) {},
+			slotCount:   8,
+			warmStagger: 350 * time.Millisecond,
+		},
+		{
+			label: "a smaller wave and stagger",
+			configure: func(dns *DnsUpgradeSettings) {
+				dns.MemoryTarget = target()
+				dns.DohHttpWaveSize = 4
+				dns.DohServerWarmStagger = 200 * time.Millisecond
+			},
+			slotCount:   4,
+			warmStagger: 200 * time.Millisecond,
+		},
+		{
+			label: "non-positive",
+			configure: func(dns *DnsUpgradeSettings) {
+				dns.MemoryTarget = target()
+				dns.DohHttpWaveSize = 0
+				dns.DohServerWarmStagger = -1
+			},
+			// the target's 1 MiB over a request's 16 KiB reservation
+			slotCount:   64,
+			warmStagger: DefaultDohSettings().DohServerWarmStagger,
+		},
+	}
+	for _, c := range cases {
+		settings := DefaultUpgradeMuxSettings()
+		c.configure(settings.Dns)
+		mux := newUpgradeMuxState(ctx, cancel, TransferPath{}, protocol.ProvideMode_Network, settings, NewNoopLogger())
+		dohSettings := mux.tunnelDohSettings(settings)
+		if dohSettings.MaxConcurrentHttpRequests != c.slotCount || dohSettings.MaxConcurrentResolutions != 2*c.slotCount {
+			t.Errorf("%s: %d request slots and %d resolutions, expected %d and %d", c.label, dohSettings.MaxConcurrentHttpRequests, dohSettings.MaxConcurrentResolutions, c.slotCount, 2*c.slotCount)
+		}
+		if dohSettings.DohServerWarmStagger != c.warmStagger {
+			t.Errorf("%s: warm stagger %v, expected %v", c.label, dohSettings.DohServerWarmStagger, c.warmStagger)
+		}
+	}
 }
