@@ -1101,7 +1101,9 @@ func (self *dohCacheLifecycle) slotReleased(generation uint64) {
 // The recovery slots a request may wait on: open while a request of a retired
 // path holds an ordinary slot, nil otherwise or without recovery slots. They
 // open only at a network change, which withdraws every request already
-// waiting, so a waiter reads them once, when it starts to wait.
+// waiting, so a waiter reads them once, when it starts to wait; one the change
+// withdrew after its admission checked it gives back the slot it takes
+// (dohClient.admitRequest).
 func (self *dohCacheLifecycle) recoveryOpen() chan struct{} {
 	if self == nil || self.recoverySem == nil {
 		return nil
@@ -3449,7 +3451,10 @@ type dohRequestAdmission struct {
 // (DohSettings.NetworkChangeRecoverySlots): the request then holds that slot
 // alone, and its byte reservation only if the target has headroom now, so
 // the new path never waits on capacity the withdrawn requests hold. An
-// ordinary share that is free is always taken first.
+// ordinary share that is free is always taken first. A request whose ctx
+// ended by the time it holds its slots gives them back and is not admitted:
+// a network change can withdraw a waiter after its check and before it
+// waits, which is when the recovery slots open.
 func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower bool) (dohRequestAdmission, bool) {
 	if ctx.Err() != nil {
 		return dohRequestAdmission{}, false
@@ -3481,6 +3486,10 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 		}
 	}
 	recovered := func() (dohRequestAdmission, bool) {
+		if ctx.Err() != nil {
+			<-self.lifecycle.recoverySem
+			return dohRequestAdmission{}, false
+		}
 		return dohRequestAdmission{
 			recovery: true,
 			reserved: self.memoryTarget.TryReserve(dohQueryReserveByteCount),
@@ -3519,6 +3528,13 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 		return dohRequestAdmission{}, false
 	}
 	if !self.memoryTarget.Acquire(ctx, dohQueryReserveByteCount) {
+		release(self.httpSem)
+		release(followerSem)
+		release(primarySem)
+		return dohRequestAdmission{}, false
+	}
+	if ctx.Err() != nil {
+		self.memoryTarget.Release(dohQueryReserveByteCount)
 		release(self.httpSem)
 		release(followerSem)
 		release(primarySem)

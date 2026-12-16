@@ -331,3 +331,74 @@ func TestHostFallbackDohIsWithdrawnWithoutAskingAgainOnNetworkChange(t *testing.
 		}
 	})
 }
+
+// A context a network change withdraws after a request's admission checked it
+// and before the admission waits: Err reports it live at the first call and
+// canceled from then on, and Done never fires, so the wait can end only at a
+// slot.
+type testDohLateCanceledCtx struct {
+	context.Context
+	errCallCount atomic.Int32
+}
+
+func (self *testDohLateCanceledCtx) Done() <-chan struct{} {
+	return nil
+}
+
+func (self *testDohLateCanceledCtx) Err() error {
+	if self.errCallCount.Add(1) == 1 {
+		return nil
+	}
+	return context.Canceled
+}
+
+// Root cause: a request of the old path that passed its admission's check
+// just before a network change read the recovery slots only when it went to
+// wait, after the change had opened them, and took one with its context
+// already canceled: an old-path request in a slot reserved for the new path.
+// Pinned: a request whose context ended by the time it holds a slot gives
+// the slot back and is not admitted, while a live request of the new path is.
+func TestTunnelDohWaiterWithdrawnBeforeItsWaitTakesNoRecoverySlot(t *testing.T) {
+	settings := testDohNetworkChangeSettings((&testDohBlockedDials{}).dial)
+	settings.MaxConcurrentHttpRequests = 2
+	cache := NewDohCache(settings)
+	defer cache.Close()
+	client := cache.remoteClient
+	recoverySlotCount := cap(cache.lifecycle.recoverySem)
+	if recoverySlotCount == 0 {
+		t.Fatal("the cache has no recovery slots")
+	}
+
+	// the old path's requests hold every slot when the network changes
+	var heldAdmissions []dohRequestAdmission
+	for range cap(client.httpSem) {
+		admission, admitted := client.admitRequest(context.Background(), false, false)
+		if !admitted || admission.recovery {
+			t.Fatal("an ordinary slot was not admitted")
+		}
+		heldAdmissions = append(heldAdmissions, admission)
+	}
+	defer func() {
+		for _, admission := range heldAdmissions {
+			client.releaseRequest(admission)
+		}
+	}()
+	cache.NetworkChanged()
+	if count := cache.lifecycle.withdrawnSlots(); count != len(heldAdmissions) {
+		t.Fatalf("%d withdrawn slots, expected %d", count, len(heldAdmissions))
+	}
+
+	if admission, admitted := client.admitRequest(&testDohLateCanceledCtx{Context: context.Background()}, false, false); admitted {
+		client.releaseRequest(admission)
+		t.Fatalf("a request withdrawn before its wait was admitted (recovery slot %t)", admission.recovery)
+	}
+	if count := len(cache.lifecycle.recoverySem); count != 0 {
+		t.Fatalf("%d recovery slots held after a withdrawn request's admission, expected none", count)
+	}
+
+	admission, admitted := client.admitRequest(context.Background(), false, false)
+	if !admitted || !admission.recovery {
+		t.Fatalf("a live request of the new path was not admitted to a recovery slot (admitted %t)", admitted)
+	}
+	client.releaseRequest(admission)
+}
