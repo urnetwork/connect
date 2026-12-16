@@ -27,15 +27,27 @@ package connect
 //     or parentheses between them, 8 to 15 digits in all: E.164 and the
 //     international format user auth is stored in. The number ends at the
 //     last group that keeps it to 15 digits, so a number after it, such as a
-//     timestamp, never makes it fail to be one.
+//     timestamp, never makes it fail to be one. Without +, only the shapes
+//     no other number has (logFormattedPhoneSpans): a North American number
+//     with its separators, (555) 555-0100, 555-555-0100, 555.555.0100 or
+//     1-555-555-0100, and an international one dialed with 00 and spaces or
+//     dashes, 00 44 20 7946 0958. A run of digits without separators is left
+//     as written, since a timestamp, a count or a release number has the
+//     same shape.
 //   - wallet and chain: 0x and 40 hex digits (an EVM address) or 64 (a hash or
 //     a 32-byte key, such as a coldkey); a base58 run of 32 to 90 characters
 //     with a digit, a capital and a small letter (Solana addresses and payment
-//     references, SS58 hotkeys and coldkeys, Solana signatures); and a bech32
-//     Bitcoin address, bc1 (tb1 or bcrt1 on a test network) and 39 to 59
-//     bech32 characters in one case. Hex digests without 0x and commit hashes
-//     have no capitals and survive, and so does a Bitcoin transaction id
-//     written as bare hex, which no shape can tell from a sha256 digest.
+//     references, SS58 hotkeys and coldkeys, Zcash transparent addresses,
+//     Solana signatures); a Monero address (95 base58 characters starting 4
+//     or 8, an integrated one 106 starting 4, and the test networks'
+//     prefixes) and a Zcash Sprout address (95 starting zc); and a bech32 or
+//     bech32m address in one case: Bitcoin's, bc1 (tb1 or bcrt1 on a test
+//     network) and 39 to 59 characters, and Zcash's Sapling (zs1), unified
+//     (u1, and zu1 or tu1 from ZIP 316 revision 2) and TEX (tex1) addresses,
+//     with their test networks' prefixes. Hex digests without 0x and commit
+//     hashes have no capitals and survive, and so does a transaction id
+//     written as bare hex (Bitcoin's, Monero's, Zcash's), which no shape can
+//     tell from a sha256 digest.
 //   - payment: a Stripe object id (cus_, sub_, cs_, pi_, in_, ch_ and the other
 //     objects a payment or a customer has; never price_ or prod_), a Google
 //     Play order id (GPA.) or purchase token, and an Apple transaction id (16
@@ -351,6 +363,7 @@ var logIdRecognizers = []func(text []byte) ([]logIdSpan, int){
 	logBech32AddressSpans,
 	logBase58Spans,
 	logPhoneSpans,
+	logFormattedPhoneSpans,
 	logAppleTransactionIdSpans,
 }
 
@@ -529,6 +542,12 @@ const (
 	logBase58MaxLength = 90
 	// a base58 run longer than this is a signature, not an address
 	logBase58MaxWalletLength = 50
+	// a Monero standard address or subaddress, and a Zcash Sprout address
+	logBase58MoneroAddressLength = 95
+	// a Monero integrated address: a standard address and an 8-byte payment id
+	logBase58MoneroIntegratedAddressLength = 106
+	// a Zcash transparent address, t1 or t3 (tm or t2 on testnet)
+	logBase58ZcashTransparentLength = 35
 	// E.164: a country code and at most 15 digits; 8 keeps short counts and
 	// offsets such as +0100 out
 	logPhoneMinDigits = 8
@@ -540,19 +559,59 @@ const (
 	// the shortest base64url JSON token that can hold an identifier: an
 	// object of one short email, {"e":"a@b.co"}, is 19 characters
 	logJsonTokenMinLength = 16
-	// a bech32 address after its separator: a witness version, the program
-	// (32 characters for 20 bytes, 52 for 32) and a 6 character checksum
-	logBech32MinDataLength = 39
-	logBech32MaxDataLength = 59
+	// a bech32 Bitcoin address after its separator: a witness version, the
+	// program (32 characters for 20 bytes, 52 for 32) and a 6 character
+	// checksum
+	logBech32BitcoinMinDataLength = 39
+	logBech32BitcoinMaxDataLength = 59
+	// a Zcash Sapling address after its separator: 43 bytes (69 characters)
+	// and the checksum
+	logBech32SaplingDataLength = 75
+	// a Zcash unified address after its separator (ZIP 316): at least 38
+	// bytes (61 characters) and the checksum. One with every receiver known
+	// now (Orchard, Sapling and transparent) is 211 characters; metadata and
+	// receivers a later revision defines make one longer, and 300 keeps the
+	// longest within LogIdMaxTokenLength with its human readable part
+	logBech32UnifiedMinDataLength = 67
+	logBech32UnifiedMaxDataLength = 300
+	// a Zcash TEX address after its separator (ZIP 320): 20 bytes (32
+	// characters) and the checksum
+	logBech32TexDataLength = 38
 )
 
 // The start of a base64url JSON token: the base64 of `{"`, which every JSON
 // object with a member starts with.
 var logJsonTokenPrefix = []byte("eyJ")
 
-// The human readable parts of bech32 Bitcoin addresses: mainnet, testnet and
-// regtest.
-var logBech32Hrps = [][]byte{[]byte("bc"), []byte("tb"), []byte("bcrt")}
+// The human readable part of a bech32 or bech32m address, and how many data
+// characters follow its separator.
+type logBech32Hrp struct {
+	hrp           []byte
+	minDataLength int
+	maxDataLength int
+}
+
+// The human readable parts of the bech32 and bech32m addresses recognized, on
+// mainnet, testnet and regtest: Bitcoin's, and Zcash's Sapling, unified (u,
+// and zu and tu from ZIP 316 revision 2) and TEX addresses. Where one is the
+// end of another (utest of zutest), the longer is the address's.
+var logBech32Hrps = []logBech32Hrp{
+	{hrp: []byte("bc"), minDataLength: logBech32BitcoinMinDataLength, maxDataLength: logBech32BitcoinMaxDataLength},
+	{hrp: []byte("tb"), minDataLength: logBech32BitcoinMinDataLength, maxDataLength: logBech32BitcoinMaxDataLength},
+	{hrp: []byte("bcrt"), minDataLength: logBech32BitcoinMinDataLength, maxDataLength: logBech32BitcoinMaxDataLength},
+	{hrp: []byte("zs"), minDataLength: logBech32SaplingDataLength, maxDataLength: logBech32SaplingDataLength},
+	{hrp: []byte("ztestsapling"), minDataLength: logBech32SaplingDataLength, maxDataLength: logBech32SaplingDataLength},
+	{hrp: []byte("zregtestsapling"), minDataLength: logBech32SaplingDataLength, maxDataLength: logBech32SaplingDataLength},
+	{hrp: []byte("u"), minDataLength: logBech32UnifiedMinDataLength, maxDataLength: logBech32UnifiedMaxDataLength},
+	{hrp: []byte("utest"), minDataLength: logBech32UnifiedMinDataLength, maxDataLength: logBech32UnifiedMaxDataLength},
+	{hrp: []byte("uregtest"), minDataLength: logBech32UnifiedMinDataLength, maxDataLength: logBech32UnifiedMaxDataLength},
+	{hrp: []byte("zu"), minDataLength: logBech32UnifiedMinDataLength, maxDataLength: logBech32UnifiedMaxDataLength},
+	{hrp: []byte("zutest"), minDataLength: logBech32UnifiedMinDataLength, maxDataLength: logBech32UnifiedMaxDataLength},
+	{hrp: []byte("tu"), minDataLength: logBech32UnifiedMinDataLength, maxDataLength: logBech32UnifiedMaxDataLength},
+	{hrp: []byte("tutest"), minDataLength: logBech32UnifiedMinDataLength, maxDataLength: logBech32UnifiedMaxDataLength},
+	{hrp: []byte("tex"), minDataLength: logBech32TexDataLength, maxDataLength: logBech32TexDataLength},
+	{hrp: []byte("textest"), minDataLength: logBech32TexDataLength, maxDataLength: logBech32TexDataLength},
+}
 
 // The prefixes of the Stripe objects that a payment or a customer has. The
 // catalog's objects (price_, prod_, coupon_, promo_) name no one and are left
@@ -856,9 +915,11 @@ func isLogBech32Byte(b byte, upper bool) bool {
 	return false
 }
 
-// Every bech32 Bitcoin address in text, standing apart: a human readable part
-// of logBech32Hrps, the separator 1, and logBech32MinDataLength to
-// logBech32MaxDataLength data characters, all in the case of the first.
+// Every bech32 or bech32m address in text, standing apart: a human readable
+// part of logBech32Hrps, the separator 1, and as many data characters as an
+// address with that part has, all in the case of the first. The checksum is
+// not checked: no other text has these lengths of bech32 characters after one
+// of these parts.
 func logBech32AddressSpans(text []byte) ([]logIdSpan, int) {
 	var spans []logIdSpan
 	work := 0
@@ -873,9 +934,15 @@ func logBech32AddressSpans(text []byte) ([]logIdSpan, int) {
 		separator := searchFrom + i
 		searchFrom = separator + 1
 		start := -1
+		var match logBech32Hrp
 		for _, hrp := range logBech32Hrps {
-			if hrpStart := separator - len(hrp); 0 <= hrpStart && bytes.EqualFold(text[hrpStart:separator], hrp) {
+			hrpStart := separator - len(hrp.hrp)
+			if hrpStart < 0 || 0 <= start && start <= hrpStart {
+				continue
+			}
+			if bytes.EqualFold(text[hrpStart:separator], hrp.hrp) {
 				start = hrpStart
+				match = hrp
 			}
 		}
 		if start < 0 {
@@ -892,7 +959,8 @@ func logBech32AddressSpans(text []byte) ([]logIdSpan, int) {
 		}
 		work += separator - start + end - searchFrom
 		searchFrom = end
-		if !sameCase || end-separator-1 < logBech32MinDataLength || logBech32MaxDataLength < end-separator-1 || !logStandsApart(text, start, end) {
+		dataLength := end - separator - 1
+		if !sameCase || dataLength < match.minDataLength || match.maxDataLength < dataLength || !logStandsApart(text, start, end) {
 			continue
 		}
 		spans = append(spans, logIdSpan{start: start, end: end, kind: LogIdKindWallet})
@@ -902,7 +970,14 @@ func logBech32AddressSpans(text []byte) ([]logIdSpan, int) {
 
 // Every base58 run in text of logBase58MinLength to logBase58MaxLength
 // characters that has a digit, a capital and a small letter: a Solana address
-// or payment reference, an SS58 key, or (longer) a Solana signature.
+// or payment reference, an SS58 key, a Zcash transparent address, or (longer)
+// a Solana signature. Two longer lengths are addresses when they start as one
+// does: 95 characters starting 4 or 8 (on stagenet 5 or 7, on testnet 9 or B)
+// is a Monero standard address or subaddress, and starting zc (zt on testnet)
+// a Zcash Sprout address; and 106 starting 4 (5, A) is a Monero integrated
+// address. Monero's base58 has Bitcoin's alphabet. A Zcash transparent
+// address, 35 characters starting t1 or t3 (tm or t2), needs no capital or
+// digit of its own: about one tm address in 260 has no digit.
 func logBase58Spans(text []byte) ([]logIdSpan, int) {
 	if len(text) < logBase58MinLength {
 		return nil, 0
@@ -919,9 +994,20 @@ func logBase58Spans(text []byte) ([]logIdSpan, int) {
 		for i < len(text) && isLogAlnumByte(text[i]) {
 			i += 1
 		}
-		if i-start < logBase58MinLength || logBase58MaxLength < i-start {
+		run := text[start:i]
+		switch {
+		case len(run) == logBase58MoneroAddressLength:
+			if !bytes.ContainsAny(run[:1], "4857B9") && !bytes.HasPrefix(run, []byte("zc")) && !bytes.HasPrefix(run, []byte("zt")) {
+				continue
+			}
+		case len(run) == logBase58MoneroIntegratedAddressLength:
+			if !bytes.ContainsAny(run[:1], "45A") {
+				continue
+			}
+		case len(run) < logBase58MinLength, logBase58MaxLength < len(run):
 			continue
 		}
+		zcashTransparent := len(run) == logBase58ZcashTransparentLength && run[0] == 't' && bytes.ContainsAny(run[1:2], "13m2")
 		work += i - start
 		hasDigit := false
 		hasCapital := false
@@ -939,11 +1025,11 @@ func logBase58Spans(text []byte) ([]logIdSpan, int) {
 				base58 = false
 			}
 		}
-		if !base58 || !hasDigit || !hasCapital || !hasSmall {
+		if !base58 || !zcashTransparent && (!hasDigit || !hasCapital || !hasSmall) {
 			continue
 		}
 		kind := LogIdKindWallet
-		if logBase58MaxWalletLength < i-start {
+		if logBase58MaxWalletLength < len(run) && len(run) <= logBase58MaxLength {
 			kind = LogIdKindChain
 		}
 		spans = append(spans, logIdSpan{start: start, end: i, kind: kind})
@@ -1021,6 +1107,228 @@ func logPhoneSpans(text []byte) ([]logIdSpan, int) {
 
 func isLogPhoneSeparatorByte(b byte) bool {
 	return b == ' ' || b == '-' || b == '(' || b == ')'
+}
+
+// Every phone number in text written without + in a shape only a phone number
+// has, standing apart from any digit, letter, dot, dash or + before it and any
+// digit, letter, or dot or dash and digit after it:
+//
+//   - a North American number with its separators: 555-555-0100 or
+//     555.555.0100 (one separator throughout), or (555) 555-0100, each with a
+//     leading 1 when it has one (1-555-555-0100, 1 (555) 555-0100). The area
+//     code and the exchange start 2 to 9, as they do in every such number.
+//   - an international number dialed with 00: 00 44 20 7946 0958,
+//     0044 20 7946 0958 or with dashes, at least two separators of one kind
+//     and logPhoneMinDigits to logPhoneMaxDigits digits after the 00, a
+//     country code that does not start with 0, and a group of three digits
+//     or more. The number ends at the last group that keeps it to
+//     logPhoneMaxDigits digits and within logPhoneMaxLength bytes, as one
+//     written with + does (logPhoneSpans).
+//
+// Everything else stays as written, so that ordinary numbers are never hashed,
+// which would ruin the logs: a run of digits without separators (15555550100)
+// is a timestamp (10 digits in seconds, 13 in milliseconds), a byte count, a
+// port or a release number (10 digits) as often as a phone, and no shape tells
+// them apart; three numbers separated by spaces alone (555 555 0100) are as
+// often three counts (512 256 1024); a group of two digits throughout after
+// 00 is a hex or a MAC address dump (00 44 20 79 46 09); a dotted 00 number
+// is a version; and a national number with a trunk 0 (020 7946 0958) or a
+// local one (555-0100) is a pair or a triple of counts.
+func logFormattedPhoneSpans(text []byte) ([]logIdSpan, int) {
+	var spans []logIdSpan
+	work := len(text)
+	i := 0
+	for i < len(text) {
+		if !isLogDigitByte(text[i]) && text[i] != '(' {
+			i += 1
+			continue
+		}
+		if 0 < i && (isLogAlnumByte(text[i-1]) || text[i-1] == '_' || text[i-1] == '.' || text[i-1] == '-' || text[i-1] == '+') {
+			// no phone starts inside a word or a longer number: pass the
+			// parenthesis, whose digits can still start one, or the run
+			if text[i] == '(' {
+				i += 1
+				continue
+			}
+			for i < len(text) && isLogDigitByte(text[i]) {
+				i += 1
+			}
+			continue
+		}
+		end, phoneWork := logFormattedPhoneEnd(text, i)
+		work += phoneWork
+		if 0 < end {
+			spans = append(spans, logIdSpan{start: i, end: end, kind: LogIdKindPhone})
+			i = end
+			continue
+		}
+		if text[i] == '(' {
+			// the digits after it can still start a phone: (555-555-0100)
+			i += 1
+			continue
+		}
+		for i < len(text) && isLogDigitByte(text[i]) {
+			i += 1
+		}
+	}
+	return spans, work
+}
+
+// The end of the phone number written without + (logFormattedPhoneSpans) that
+// starts at start, or 0 when none does, and the bytes examined.
+func logFormattedPhoneEnd(text []byte, start int) (int, int) {
+	work := 0
+	digitsAt := func(at int, n int) bool {
+		if at < 0 || len(text) < at+n {
+			return false
+		}
+		for _, b := range text[at : at+n] {
+			work += 1
+			if !isLogDigitByte(b) {
+				return false
+			}
+		}
+		return true
+	}
+	byteAt := func(at int) byte {
+		if at < len(text) {
+			work += 1
+			return text[at]
+		}
+		return 0
+	}
+	// the area code or the exchange: three digits, the first 2 to 9
+	nanpGroupAt := func(at int) bool {
+		return digitsAt(at, 3) && '2' <= text[at]
+	}
+	// 555-555-0100, or 555.555.0100; separator 0 takes either
+	nanpDashedEnd := func(at int, separator byte) int {
+		s := byteAt(at + 3)
+		if !nanpGroupAt(at) || s != '-' && s != '.' || separator != 0 && s != separator {
+			return 0
+		}
+		if !nanpGroupAt(at+4) || byteAt(at+7) != s || !digitsAt(at+8, 4) {
+			return 0
+		}
+		return at + 12
+	}
+	// (555) 555-0100, or (555)555.0100
+	nanpParenthesizedEnd := func(at int) int {
+		if byteAt(at) != '(' || !nanpGroupAt(at+1) || byteAt(at+4) != ')' {
+			return 0
+		}
+		exchange := at + 5
+		if byteAt(exchange) == ' ' {
+			exchange += 1
+		}
+		s := byteAt(exchange + 3)
+		if !nanpGroupAt(exchange) || s != '-' && s != '.' || !digitsAt(exchange+4, 4) {
+			return 0
+		}
+		return exchange + 8
+	}
+	// 00 44 20 7946 0958, 0044 20 7946 0958, or with dashes
+	internationalEnd := func(at int) int {
+		j := at + 2
+		var separator byte
+		// the separators between the 00 and the last group taken
+		separators := 0
+		if s := byteAt(j); s == ' ' || s == '-' {
+			separator = s
+			separators += 1
+			j += 1
+		}
+		// the country code does not start with 0
+		if c := byteAt(j); c < '1' || '9' < c {
+			return 0
+		}
+		digits := 0
+		end := 0
+		longGroup := false
+		for {
+			groupStart := j
+			for j < len(text) && j-at <= logPhoneMaxLength && isLogDigitByte(text[j]) {
+				j += 1
+			}
+			work += j - groupStart + 1
+			groupDigits := j - groupStart
+			if groupDigits == 0 || logPhoneMaxDigits < digits+groupDigits {
+				break
+			}
+			if j < len(text) && isLogDigitByte(text[j]) {
+				// the group runs past the longest phone
+				break
+			}
+			if j < len(text) && (isLogAsciiLetter(text[j]) || text[j] == '_') {
+				if digits == 0 {
+					// a count with its unit, and no phone
+					return 0
+				}
+				// the number ends before a group that runs into a word
+				break
+			}
+			if 0 < digits {
+				separators += 1
+			}
+			digits += groupDigits
+			end = j
+			if 3 <= groupDigits {
+				longGroup = true
+			}
+			s := byteAt(j)
+			if s != ' ' && s != '-' || !isLogDigitByte(byteAt(j+1)) {
+				break
+			}
+			if separator == 0 {
+				separator = s
+			} else if s != separator {
+				break
+			}
+			j += 1
+		}
+		if digits < logPhoneMinDigits || separators < 2 || !longGroup {
+			return 0
+		}
+		return end
+	}
+	// a number of each shape ends before a digit or a letter, and before a dot
+	// or a dash that a digit follows, which would make it part of a longer one
+	endsApart := func(end int) bool {
+		switch b := byteAt(end); {
+		case isLogAlnumByte(b), b == '_':
+			return false
+		case b == '.' || b == '-':
+			return !isLogDigitByte(byteAt(end + 1))
+		}
+		return true
+	}
+
+	end := 0
+	switch {
+	case text[start] == '(':
+		end = nanpParenthesizedEnd(start)
+	case text[start] == '1':
+		switch s := byteAt(start + 1); {
+		case s == '(':
+			end = nanpParenthesizedEnd(start + 1)
+		case s == ' ' || s == '-' || s == '.':
+			if byteAt(start+2) == '(' {
+				end = nanpParenthesizedEnd(start + 2)
+			} else if s == ' ' {
+				end = nanpDashedEnd(start+2, 0)
+			} else {
+				end = nanpDashedEnd(start+2, s)
+			}
+		}
+	case text[start] == '0' && byteAt(start+1) == '0':
+		end = internationalEnd(start)
+	default:
+		end = nanpDashedEnd(start, 0)
+	}
+	if end == 0 || !endsApart(end) {
+		return 0, work
+	}
+	return end, work
 }
 
 // Every Apple transaction id in text: 16 digits starting 1000000 or 2000000,
