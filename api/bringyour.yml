@@ -21925,11 +21925,11 @@ paths:
         anew, so its bytes differ between stores, and the copy's own checks
         verify them. `after` takes the previous page's `after`.
 
-        Served for a repo that is active, `moving` at the cut-over or `moved`
-        until its frees end, and for one `arriving` in the destination, whose
-        copy is listed before its activation. Every answer but a 200 is an
-        `EvsRefusalReply`, whose code fixes the status; a 503 carries
-        `Retry-After`.
+        Served for a repo that is active or `moving` at the source, and for one
+        `arriving` at the destination, whose copy is listed before activation.
+        Once the source has moved, the route answers 409 `MOVED` naming the
+        destination's mode. Every answer but a 200 is an `EvsRefusalReply`, whose
+        code fixes the status. A 503 carries `Retry-After`.
       operationId: evsRepoObjects
       security:
         - ServiceTokenAuth: []
@@ -21973,7 +21973,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/EvsRefusalReply"
         "409":
-          description: "`REPO_KEYING` while the repo is keying; `REPO_DELETED` while it is deleted; `SHREDDING` once it is shredding or shredded."
+          description: |
+            `REPO_KEYING` while the repo is keying, `REPO_DELETED` while it is
+            deleted, `SHREDDING` once it is shredding or shredded, and `MOVED`
+            with `moved_to` after the source moved.
           content:
             application/x-protobuf:
               schema:
