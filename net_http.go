@@ -56,7 +56,7 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ExtenderInitialSampleTimeout: 2 * time.Second,
 
 		DohSettings: DefaultDohSettings(),
-		DnsTlds:     [][]byte{[]byte(DefaultExtenderDnsTld)},
+		DnsTlds:     [][]byte{[]byte(DefaultDnsTld)},
 
 		AltH3RaceStagger:          250 * time.Millisecond,
 		AltWhodisRaceStagger:      1 * time.Second,
@@ -228,7 +228,8 @@ type ClientStrategySettings struct {
 	// carriers to it, which is what an in-process fixture wants.
 	AltUrl string
 	// The encoding tlds of the alt whodis dialer, one picked at random per
-	// dial. Empty takes `DefaultExtenderDnsTld`.
+	// dial. Empty takes `DefaultDnsTld`. Alt's whodis decodes both
+	// well-known tlds (DefaultDnsListenerTlds).
 	DnsTlds [][]byte
 	// AltH3RaceStagger is the Happy Eyeballs delay between the candidate
 	// addresses of the alt h3 dialer (raceAltQuicDial): the next candidate

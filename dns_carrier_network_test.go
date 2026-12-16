@@ -330,7 +330,8 @@ func newCarrierTestFront(
 	if options.whodis {
 		ptSettings := DefaultPacketTranslationSettings()
 		ptSettings.Log = NewNoopLogger()
-		ptSettings.DnsTlds = [][]byte{[]byte(DefaultExtenderDnsTld)}
+		// the front decodes what alt's whodis does (front.whodis_tlds)
+		ptSettings.DnsTlds = DefaultDnsListenerTlds()
 		// a front writes unpaced
 		ptSettings.WritePacketsPerSecond = 0
 		if options.translation != nil {

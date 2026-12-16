@@ -588,7 +588,7 @@ func DefaultExtenderActivatorSettings() *ExtenderActivatorSettings {
 		TcpPort:             ExtenderTcpPort,
 		UdpPort:             ExtenderQuicPort,
 		DnsPort:             ExtenderDnsPort,
-		DnsTld:              DefaultExtenderDnsTld,
+		DnsTld:              DefaultDnsTld, // advertised; also decodes the legacy tld (ExtenderDnsTlds)
 		ActivateTimeout:     24 * time.Hour,
 		AddressCheckTimeout: 1 * time.Hour,
 		MinBackoff:          10 * time.Minute,

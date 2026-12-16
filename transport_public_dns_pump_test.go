@@ -58,6 +58,16 @@ func TestPackageTestsNeverResolveOrDialPublicDnsPumpHost(t *testing.T) {
 		t.Fatalf("a transport on default settings looked up its pump host %d time(s), error %v; want the refusal before any lookup", defaultLookupCount, defaultErr)
 	}
 
+	// either live pump host, named explicitly, is refused the same way
+	for _, publicHost := range []string{LegacyDnsPumpHost, WhodisDnsPumpHost} {
+		settings := testingDefaultPlatformTransportSettings()
+		settings.DnsPumpHost = publicHost
+		lookupCount, err := lookUpDnsPumpCandidates(t, settings)
+		if lookupCount != 0 || !strings.Contains(err.Error(), "public H3 DNS pump host") {
+			t.Fatalf("a transport naming %s looked up its pump host %d time(s), error %v; want the refusal before any lookup", publicHost, lookupCount, err)
+		}
+	}
+
 	settings := testingDefaultPlatformTransportSettings()
 	settings.DnsPumpHost = "pump.example"
 	syntheticLookupCount, syntheticErr := lookUpDnsPumpCandidates(t, settings)

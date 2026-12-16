@@ -195,7 +195,17 @@ func TestPlatformDnsPumpUsesStableWhoDisHost(t *testing.T) {
 	if settings.DnsPumpHost != DefaultDnsPumpHost {
 		t.Fatalf("DNS pump host=%q want %q", settings.DnsPumpHost, DefaultDnsPumpHost)
 	}
-	if settings.DnsPumpHost != "whodis.bringyour.com" {
-		t.Fatalf("default DNS pump host=%q want whodis.bringyour.com", settings.DnsPumpHost)
+	// both live pump hosts, the legacy one while builds before the whodis
+	// domain dial it (DefaultDnsPumpHost is pinned in TestDnsTldDefaults)
+	if LegacyDnsPumpHost != "whodis.bringyour.com" || WhodisDnsPumpHost != "whodis.ww.dev" {
+		t.Fatalf("pump hosts=%q and %q", LegacyDnsPumpHost, WhodisDnsPumpHost)
+	}
+	for _, host := range []string{LegacyDnsPumpHost, WhodisDnsPumpHost, "WHODIS.WW.DEV.", DefaultDnsPumpHost} {
+		if !publicDnsPumpHost(host) {
+			t.Errorf("%q is not a public pump host", host)
+		}
+	}
+	if publicDnsPumpHost("pump.example") {
+		t.Error("a synthetic pump host is a public one")
 	}
 }

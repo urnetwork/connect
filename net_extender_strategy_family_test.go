@@ -458,7 +458,8 @@ func TestExtenderActivatorDefaultSettings(t *testing.T) {
 		{name: "TcpPort", got: settings.TcpPort, want: ExtenderTcpPort},
 		{name: "UdpPort", got: settings.UdpPort, want: ExtenderQuicPort},
 		{name: "DnsPort", got: settings.DnsPort, want: ExtenderDnsPort},
-		{name: "DnsTld", got: settings.DnsTld, want: DefaultExtenderDnsTld},
+		// what the extender advertises; it decodes the legacy tld too
+		{name: "DnsTld", got: settings.DnsTld, want: DefaultDnsTld},
 		{name: "ActivateTimeout", got: settings.ActivateTimeout, want: 24 * time.Hour},
 		{name: "AddressCheckTimeout", got: settings.AddressCheckTimeout, want: time.Hour},
 		{name: "MinBackoff", got: settings.MinBackoff, want: 10 * time.Minute},
@@ -503,7 +504,7 @@ func TestClientStrategyExtenderDefaultSettings(t *testing.T) {
 		t.Error("the default strategy carries configured extenders")
 	}
 	// the dns encoding tlds the alt whodis carrier draws from
-	if len(settings.DnsTlds) != 1 || string(settings.DnsTlds[0]) != DefaultExtenderDnsTld {
+	if len(settings.DnsTlds) != 1 || string(settings.DnsTlds[0]) != DefaultDnsTld {
 		t.Errorf("dns tlds = %v", settings.DnsTlds)
 	}
 }

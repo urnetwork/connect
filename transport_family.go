@@ -1998,9 +1998,10 @@ func (self *PlatformTransport) resolveSingleControlUDPAddr(ctx context.Context, 
 type h3PacketConnWrapper func(ctx context.Context, packetConn net.PacketConn) (net.PacketConn, error)
 
 // False only in this package's tests (transport_public_dns_pump_test.go).
-// DefaultDnsPumpHost, the production default pump host, is the operator's live
-// public host, and no connect test may resolve or dial it. Production binaries
-// never change this.
+// The production pump hosts (publicDnsPumpHost: LegacyDnsPumpHost and
+// WhodisDnsPumpHost, one of which is DefaultDnsPumpHost) are the operator's
+// live public hosts, and no connect test may resolve or dial them. Production
+// binaries never change this.
 var dialPublicDnsPumpHost = true
 
 // h3CarrierDestination is the unresolved host and ports one H3 carrier sends
@@ -2040,7 +2041,7 @@ func (self *PlatformTransport) h3CarrierDestination(
 		if pumpServerName == "" {
 			return "", nil, fmt.Errorf("H3 DNS pump host is empty")
 		}
-		if pumpServerName == DefaultDnsPumpHost && !dialPublicDnsPumpHost {
+		if publicDnsPumpHost(pumpServerName) && !dialPublicDnsPumpHost {
 			return "", nil, fmt.Errorf("package tests never dial the public H3 DNS pump host")
 		}
 		return pumpServerName, dnsPorts, nil
@@ -2075,7 +2076,18 @@ func (self *PlatformTransport) h3ExtenderDestination(
 	if extenderConfig == nil {
 		return nil, "", nil
 	}
-	host, ports, err := self.h3CarrierDestination(ptMode, serverName)
+	// The pump goes where h3dns goes, the platform or alt host: the extender
+	// resolves the name from its own egress, so the pump host's one role, the
+	// client's own udp/53 destination, does not apply here, and a pump host
+	// outside the space's names (WhodisDnsPumpHost) is one every extender's
+	// destination allowlist (the space's host and its subdomains) refuses.
+	// Both reach the same listener, and the datagrams are still the pump's
+	// (h3DialCandidatesWithResolver).
+	destinationMode := ptMode
+	if ptMode == TransportModeH3DnsPump {
+		destinationMode = TransportModeH3Dns
+	}
+	host, ports, err := self.h3CarrierDestination(destinationMode, serverName)
 	if err != nil {
 		return nil, "", err
 	}
@@ -2508,8 +2520,13 @@ func (self *PlatformTransport) dialH3(
 	return attempt, nil
 }
 
-// randomDnsTld picks the tld one dns carrier attempt encodes with.
+// randomDnsTld picks the tld one dns carrier attempt encodes with:
+// DefaultDnsTld when the settings name none, as the alt whodis dialer falls
+// back (altDnsTld).
 func (self *PlatformTransport) randomDnsTld() []byte {
+	if len(self.settings.DnsTlds) == 0 {
+		return []byte(DefaultDnsTld)
+	}
 	return self.settings.DnsTlds[mathrand.IntN(len(self.settings.DnsTlds))]
 }
 

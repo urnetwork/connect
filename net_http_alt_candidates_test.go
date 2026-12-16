@@ -178,8 +178,8 @@ func TestAltDialCandidatesRefuseAnAltUrlWithNoHost(t *testing.T) {
 func TestAltDnsTldFallsBackToTheDefault(t *testing.T) {
 	settings := DefaultClientStrategySettings()
 	settings.DnsTlds = nil
-	if tld := string(altDnsTld(settings)); tld != DefaultExtenderDnsTld {
-		t.Errorf("tld = %q, expected %q", tld, DefaultExtenderDnsTld)
+	if tld := string(altDnsTld(settings)); tld != DefaultDnsTld {
+		t.Errorf("tld = %q, expected %q", tld, DefaultDnsTld)
 	}
 	settings.DnsTlds = [][]byte{[]byte("x.example.")}
 	if tld := string(altDnsTld(settings)); tld != "x.example." {
