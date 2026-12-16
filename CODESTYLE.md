@@ -168,7 +168,62 @@ A connected VPN that quietly sends traffic in the clear breaks the one promise t
 - **The kill switch governs only the times the tunnel is not running:** the service or tunnel process has died, a start has failed, the app was killed, or the user is disconnected. Then, off means traffic uses the ordinary route and on means it is blocked. It never changes what happens while connected.
 - Every platform does this: android, apple, windows, linux and the browser extension. The extension keeps its proxy set and holds browser traffic while connected; it does not fail over to direct when the proxy stops answering. The extension has no kill switch: Disconnect simply removes the proxy, and the browser goes back to its own settings.
 - This rule doesn't change the separate exemptions: the app's own calls to operator services (see "Operator services are excluded from the tunnel"), the user's local network, and the per-rule exceptions in the safety policy, such as SMTP on port 25.
+- **Providing is not the user's traffic.** While the kill switch blocks a disconnected device, the app's own provider traffic (with Provide on) still flows. The block covers the user's own traffic only.
+- **A hold no app comes back for follows the kill switch.** If the service restarted itself and no app reconnects the held session within 2 minutes, the service treats it as the app having quit: off lifts the block, on keeps it.
 - A change that adds a tunnel state, a watchdog, a failover or a new platform keeps connected traffic held, and a test shows that a connected session with no provider sends nothing on the local route.
+
+### Tunnel edge cases
+
+Every app handles each situation below the same way. "Held" means the user's traffic is captured and goes nowhere: packets are dropped or refused and the user's apps retry. "Ordinary route" means the device's own connection, outside URnetwork. "Blocked" means the kill switch's firewall or VPN floor stops the user's traffic while no tunnel carries it. The browser extension has no kill switch; its column is the "off" column with the proxy in place of a tunnel.
+
+**While the user is connected (after Connect, before Disconnect), the kill switch makes no difference:**
+
+| Situation | What happens |
+|---|---|
+| Connect pressed, no provider proven yet | Held. Capture and the destination are in place before the first packet; nothing waits for a proven exit. |
+| Every provider lost, or none available | Held. The app reconnects in place and shows that it is waiting for a provider. |
+| The tunnel carries nothing (no inbound, no exit) | Held. A watchdog may reconnect in place, with backoff. It never ends the session to the ordinary route. |
+| Out of data or balance, or the client limit is reached | Held, as before, until data, a plan or a slot is available. |
+| No usable network (Wi-Fi drops, airplane mode) | The session is kept and traffic is held. The network coming back re-dials. |
+| Captive portal (hotel or airport Wi-Fi login) | The portal can't load while connected. The user presses Disconnect, signs in, and connects again. |
+| The app or service restarts itself: watchdog, SDK not answering, storm guard, egress or DNS repair, lost GUI-to-service link, Retry, a settings or key change, a version mismatch, another sign-in | Held across the restart. The floor goes in before routes come down, so there is no gap. The session is restarted in place where the platform allows. |
+| Held session that no app comes back for within 2 minutes (for example the app was force-quit while the service restarted itself) | Treated as the app having quit: follows the kill switch, as in the next table. |
+
+**When the tunnel is not running, the kill switch decides:**
+
+| Situation | Kill switch off | Kill switch on |
+|---|---|---|
+| The user presses Disconnect | Ordinary route | Blocked until Connect, or the switch is turned off |
+| The user quits the app | Ordinary route | Blocked, as for Disconnect |
+| The user's Connect fails before a tunnel comes up | Ordinary route | Blocked |
+| The service or tunnel process crashes or is killed | Ordinary route | Blocked: the block must survive the process (on Windows, persistent filters; on Linux, the nft floor) |
+| A clean service stop, restart or upgrade | Ordinary route | Blocked: the floor stays across it |
+| Signed out | Ordinary route | The account's block is removed with the session |
+
+**Exemptions, in every state above:**
+- The app's own calls to operator services and the DNS lookups that resolve them (see "Operator services are excluded from the tunnel").
+- The user's local network.
+- Provider traffic, while the device shares its connection (Provide on). A block covers the user's own traffic, never the provider's.
+- The safety policy's own rules: SMTP on port 25 always uses the ordinary route, and with the kill switch off, a flow the safety rules drop (BitTorrent, for example) may retry on the ordinary route. Changing these is a separate decision.
+
+**Ways out of a block.** A user must never be stuck offline. Every one of these lifts a kill-switch block, and each has a test:
+- turning the kill switch off;
+- pressing Connect;
+- signing out;
+- uninstalling or repairing the app (upgrades keep the block);
+- an explicit revert run with admin rights (for example `urnetworkd --revert`).
+
+**Known platform limits** (each written in the platform's report and its docs, never hidden):
+- **Apple:**
+  - If the packet-tunnel process itself dies, traffic uses the ordinary route until Connect On Demand restarts it, kill switch on or off. Only `includeAllNetworks` would close that, and it would also push the app's own operator calls and App Store purchases into the tunnel.
+  - A fresh Connect captures early from the tunnel addresses saved by the last start. The first connect after install, a local network that has moved onto that subnet, and a start for the kill switch alone still have a gap of a second or two until routes apply.
+- **Android:** when the OS reports no network at all, the tunnel steps aside even with the kill switch on. If the app is killed, the OS removes the VPN unless the user has set Always-on VPN with Block connections without VPN.
+- **Windows and Linux:**
+  - Reconnecting from a block briefly lets the system's own name lookups out, up to a minute on Windows, so the service can find the platform again. Everything else stays blocked.
+  - On Linux, lookups made through the system resolver by other libraries inside the GUI (the embedded web view, for example) fail while traffic is held.
+- **Browser extension:** while the proxy is not set (the user disconnected, the extension is disabled, or another extension or policy controls the browser's proxy), the browser uses its own settings. No extension can block a browser it isn't proxying.
+
+A change to any tunnel state, watchdog, restart path, failover, kill-switch behaviour or platform adds its case to this table in the same change, and a test pins it.
 
 ## Receive callbacks and reliable-carrier backpressure
 
