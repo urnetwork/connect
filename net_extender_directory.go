@@ -2652,20 +2652,20 @@ func (self *ExtenderDirectory) candidateWithLock(
 // SetWebRtcCarrierEnabled turns the webrtc carrier of every candidate on or
 // off at run time (EXTENDER.md S): on when the owner has installed a carrier
 // with a signaling path on its connect settings, off again when it loses it.
+// The candidates change, so the change is published like any other, through
+// the version the change monitor carries: one published past that version
+// would make the next change's version one the monitor already holds, which
+// it does not publish.
 func (self *ExtenderDirectory) SetWebRtcCarrierEnabled(enabled bool) {
-	changed := false
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		if self.webRtcCarrierEnabled == enabled {
-			return
-		}
-		self.webRtcCarrierEnabled = enabled
-		changed = true
-	}()
-	if changed {
-		self.changeMonitor.Update(func(version uint64) uint64 { return version + 1 })
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+
+	if self.webRtcCarrierEnabled == enabled {
+		return
 	}
+	self.webRtcCarrierEnabled = enabled
+	// the store does not hold it
+	self.counterChangedWithLock()
 }
 
 // WebRtcCarrierEnabled reports whether candidates carry the webrtc carrier.

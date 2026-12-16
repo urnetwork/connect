@@ -455,3 +455,36 @@ func TestExtenderDirectoryStructuralChangesSavePromptly(t *testing.T) {
 		})
 	}
 }
+
+// A change after the webrtc carrier is turned on or off is published, and so
+// saved: the toggle publishes through the directory's version, so the next
+// change's version is one the change monitor does not hold yet.
+func TestExtenderDirectoryChangeAfterAWebRtcToggleIsPublished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := newTestClock()
+		store := newTestExtenderDirectoryStore()
+		directory, _ := newTestExtenderDirectory(t, clock, func(settings *ExtenderDirectorySettings) {
+			settings.Store = store
+		})
+		for i, enabled := range []bool{true, false} {
+			directory.SetWebRtcCarrierEnabled(enabled)
+			_, notify := directory.ChangeMonitor().Get()
+			directory.AddBootstrap(netip.MustParseAddr(fmt.Sprintf("192.0.2.%d", 50+i)), ExtenderSourceDns)
+			select {
+			case <-notify:
+			default:
+				t.Fatalf("toggle %d: the address added after it was not published", i+1)
+			}
+			time.Sleep(directory.settings.SaveTimeout)
+			synctest.Wait()
+			_, stateBytes := store.counts()
+			state := &extenderDirectoryStoreState{}
+			if err := json.Unmarshal(stateBytes, state); err != nil {
+				t.Fatal(err)
+			}
+			if len(state.Addresses) != i+1 {
+				t.Fatalf("toggle %d: stored addresses = %d, expected the address added after it saved", i+1, len(state.Addresses))
+			}
+		}
+	})
+}
