@@ -117,6 +117,9 @@ func newAltHttpClient(
 			InitialPacketSize: H3InitialPacketByteCount,
 		},
 	}
+	// streams stopped mid body while their answers wait for the body share
+	// leave the turn's holder its window (net_http_body_ledger.go)
+	clientStrategy.boundResponseBodyQuicStreamWindows(transport.QUICConfig)
 	bounded := newAltQuicBoundedTransport(transport)
 	transport.Dial = func(
 		ctx context.Context,

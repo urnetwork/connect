@@ -117,6 +117,12 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		settings.WebSocketWriteBufferSize = MemoryScaledCount(4*1024, 2*1024)
 		settings.Http2MaxDecoderHeaderTableSize = MemoryScaledCount(4*1024, 2*1024)
 		settings.Http2MaxEncoderHeaderTableSize = MemoryScaledCount(4*1024, 2*1024)
+		// On iOS's 28-MiB target 448 KiB a connection and 224 KiB a stream.
+		// While an owner's body share is set (SetResponseBodyBudget) each
+		// stream's window is further at most the connection's over the
+		// share's reads that can stop mid body and one more
+		// (responseBodyWaitingReadCount): on iOS 448 KiB over 9, 49.8 KiB, so
+		// eight stopped streams leave the overflow turn's holder its window.
 		settings.Http2MaxReceiveBufferPerConnection = int(
 			MemoryScaledByteCount(mib(1), kib(256)),
 		)
@@ -357,7 +363,10 @@ type ClientStrategySettings struct {
 
 	// Embedded low-memory transports set explicit connection-resident buffer
 	// and HTTP/2 dynamic-table/receive-window bounds. Zero preserves the
-	// library defaults, which is the desktop/server behavior.
+	// library defaults, which is the desktop/server behavior. While an
+	// owner's body share is set, the stream window is at most the
+	// connection's over the share's reads that can stop mid body and one more
+	// (net_http_body_ledger.go, responseBodyWaitingReadCount).
 	HttpReadBufferSize                 int
 	HttpWriteBufferSize                int
 	WebSocketReadBufferSize            int
@@ -975,6 +984,9 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 	for _, dialer := range newAltDialers(clientStrategy, settings) {
 		dialers[dialer] = true
 	}
+	for dialer := range dialers {
+		dialer.responseBodyShare = &clientStrategy.responseBodyBudget
+	}
 	// the delivery-verified per-network ranking layer, set up once the dialer
 	// set is complete and before any external callback can read it. The config
 	// hash baseline is the live dialer set plus the tls fingerprint, so a later
@@ -1347,6 +1359,7 @@ func (self *ClientStrategy) SetVlessConfigs(vlessConfigs []*VlessConfig) {
 		changed := len(retiredDialers) != 0
 		for _, vlessConfig := range vlessConfigs {
 			if dialer := newVlessClientDialer(self.settings, vlessConfig); dialer != nil {
+				dialer.responseBodyShare = &self.responseBodyBudget
 				self.dialers[dialer] = true
 				changed = true
 			}
@@ -3985,6 +3998,7 @@ func (self *ClientStrategy) expandExtenderDialers() (expandedDialers []*clientDi
 			visitedExtenderIpProfiles[ipProfile] = true
 			dialer := newExtenderClientDialer(self.settings, extenderConfig, self.extenderEvidence)
 			expandedDialers = append(expandedDialers, dialer)
+			dialer.responseBodyShare = &self.responseBodyBudget
 			self.dialers[dialer] = true
 		}
 		if len(expandedDialers) != 0 {
@@ -4067,6 +4081,7 @@ func (self *ClientStrategy) expandPinnedExtenderDialers() (expandedDialers []*cl
 		for _, extenderConfig := range extenderConfigs {
 			dialer := newExtenderClientDialer(self.settings, extenderConfig, self.extenderEvidence)
 			expandedDialers = append(expandedDialers, dialer)
+			dialer.responseBodyShare = &self.responseBodyBudget
 			self.dialers[dialer] = true
 		}
 		if len(expandedDialers) != 0 {
@@ -4326,6 +4341,11 @@ type clientDialer struct {
 	httpClient      *http.Client
 	httpPool        *clientHttpPool
 	websocketDialer *websocket.Dialer
+	// the strategy's body share, which bounds the HTTP/2 stream receive
+	// window of the api client this dialer builds
+	// (responseBodyHttp2StreamWindowByteCount); nil outside a strategy. Set
+	// before the dialer joins the strategy and never changed.
+	responseBodyShare *atomic.Pointer[responseBodyLedgerShare]
 	// Retired dialers can still be held by an evaluation snapshot. They may
 	// finish an acquired request, but must never construct another HTTP pool.
 	retired bool
@@ -4510,6 +4530,11 @@ func (self *clientDialer) newHttpClientWithLock(
 		transport.HTTP2.MaxEncoderHeaderTableSize = self.settings.Http2MaxEncoderHeaderTableSize
 		transport.HTTP2.MaxReceiveBufferPerConnection = self.settings.Http2MaxReceiveBufferPerConnection
 		transport.HTTP2.MaxReceiveBufferPerStream = self.settings.Http2MaxReceiveBufferPerStream
+	}
+	// streams stopped mid body while their answers wait for the body share
+	// leave the turn's holder its window (net_http_body_ledger.go)
+	if streamWindowByteCount, ok := self.responseBodyHttp2StreamWindowByteCount(); ok {
+		transport.HTTP2.MaxReceiveBufferPerStream = int(streamWindowByteCount)
 	}
 	// Plain http:// has no tls dialer through which to reach ConnectSettings.
 	// Always install its DialContext seam so an explicit caller dial remains

@@ -5,9 +5,18 @@ package connect
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"io"
+	"log"
 	"math"
+	"math/big"
+	"net"
 	"net/http"
 	"net/netip"
 	"sync"
@@ -274,7 +283,9 @@ func TestClientStrategyResponseBodyBudgetFollowsItsOwner(t *testing.T) {
 	}
 }
 
-// A strategy whose one route answers every request with answer(request).
+// A strategy whose one route answers every request with answer(request). The
+// route builds its client as the alt routes do, so a strategy that drops its
+// pooled clients (SetResponseBodyBudget) builds it again.
 func newBodyLedgerTestStrategy(ctx context.Context, answer func(request *http.Request) *http.Response) *ClientStrategy {
 	settings := DefaultClientStrategySettings()
 	settings.RequestTimeout = 15 * time.Second
@@ -284,15 +295,17 @@ func newBodyLedgerTestStrategy(ctx context.Context, answer func(request *http.Re
 		successCount:    1,
 		lastSuccessTime: time.Now(),
 		settings:        settings,
-		httpClient: &http.Client{Transport: serialTestRoundTripper(func(request *http.Request) (*http.Response, error) {
-			if request.Body != nil {
-				io.Copy(io.Discard, request.Body)
-				request.Body.Close()
-			}
-			response := answer(request)
-			response.Request = request
-			return response, nil
-		})},
+		httpClientFactory: func() *http.Client {
+			return &http.Client{Transport: serialTestRoundTripper(func(request *http.Request) (*http.Response, error) {
+				if request.Body != nil {
+					io.Copy(io.Discard, request.Body)
+					request.Body.Close()
+				}
+				response := answer(request)
+				response.Request = request
+				return response, nil
+			})}
+		},
 	}
 	return &ClientStrategy{
 		ctx:               ctx,
@@ -965,4 +978,321 @@ func TestResponseBodyOverflowTurnNeverDeadlocksWithTheShare(t *testing.T) {
 			t.Fatalf("after the reads the ledger holds %d", got)
 		}
 	})
+}
+
+// A listener whose connections are the far ends of pipes, so a TLS HTTP/2
+// server runs inside a test bubble.
+type bodyLedgerTestPipeListener struct {
+	conns     chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newBodyLedgerTestPipeListener() *bodyLedgerTestPipeListener {
+	return &bodyLedgerTestPipeListener{
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+}
+
+func (self *bodyLedgerTestPipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-self.conns:
+		return conn, nil
+	case <-self.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (self *bodyLedgerTestPipeListener) Close() error {
+	self.closeOnce.Do(func() {
+		close(self.closed)
+	})
+	return nil
+}
+
+func (self *bodyLedgerTestPipeListener) Addr() net.Addr {
+	return &net.UnixAddr{Name: "body-ledger-test", Net: "pipe"}
+}
+
+// The near end of a new pipe whose far end the listener accepts.
+func (self *bodyLedgerTestPipeListener) dial(ctx context.Context) (net.Conn, error) {
+	conn, peer := net.Pipe()
+	select {
+	case self.conns <- peer:
+		return conn, nil
+	case <-self.closed:
+	case <-ctx.Done():
+	}
+	conn.Close()
+	peer.Close()
+	return nil, net.ErrClosed
+}
+
+// A self-signed certificate for api.example, and a pool that trusts it.
+func bodyLedgerTestCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "api.example"},
+		DNSNames:              []string{"api.example"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCas := x509.NewCertPool()
+	rootCas.AddCert(leaf)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, rootCas
+}
+
+// Eight 2-MiB answers with no Content-Length over one HTTP/2 connection with
+// the iOS windows (448 KiB a connection, 224 KiB a stream), read into the
+// iOS body share (half of a 1-MiB ledger): one reads on with the overflow
+// turn while seven stop mid body, their streams holding their windows
+// unread. The api client the dialer builds bounds each stream's window by
+// the share, 448 KiB over 9, so the stopped streams leave the holder its
+// window: every answer is read whole with no time passing, well within the
+// request's 5-s deadline and RequestTimeout. Before the bound the seven
+// stopped streams held the whole connection window and the holder stalled
+// until its request ended.
+func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const kib = 1024
+		const readCount = 8
+		settings := DefaultClientStrategySettings()
+		settings.Log = NewNoopLogger()
+		settings.ConnectSettings.Log = settings.Log
+		// the iOS windows (DefaultClientStrategySettings at its memory target)
+		settings.Http2MaxReceiveBufferPerConnection = 448 * kib
+		settings.Http2MaxReceiveBufferPerStream = 224 * kib
+		maxBytes := settings.MaxHttpResponseBodyBytes
+		payload := bytes.Repeat([]byte{0x4e}, int(maxBytes))
+
+		certificate, rootCas := bodyLedgerTestCertificate(t)
+		listener := newBodyLedgerTestPipeListener()
+		var arrivedCount atomic.Int64
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		httpServer := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/synthetic-warm" {
+					w.Write([]byte("ok"))
+					return
+				}
+				// every answer starts once all have been asked for, so they
+				// are in flight together
+				arrivedCount.Add(1)
+				<-release
+				// no Content-Length: written in pieces as the windows open
+				flusher := w.(http.Flusher)
+				for offset := 0; offset < len(payload); offset += 16 * kib {
+					if _, err := w.Write(payload[offset : offset+16*kib]); err != nil {
+						return
+					}
+					flusher.Flush()
+				}
+			}),
+			TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}},
+			ErrorLog:  log.New(io.Discard, "", 0),
+		}
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			httpServer.ServeTLS(listener, "", "")
+		}()
+
+		strategy := &ClientStrategy{settings: settings}
+		strategy.SetResponseBodyBudget(NewTransferMemoryBudget(1024 * kib))
+		var dialCount atomic.Int64
+		dialer := &clientDialer{
+			description:   "answering",
+			minimumWeight: 1,
+			settings:      settings,
+			dialTlsContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
+				conn, err := listener.dial(ctx)
+				if err != nil {
+					return nil, err
+				}
+				owned, err := ownClientHttpPoolConn(ctx, conn)
+				if err != nil {
+					return nil, err
+				}
+				tlsConn := tls.Client(owned, &tls.Config{RootCAs: rootCas, ServerName: "api.example", NextProtos: []string{"h2"}})
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					tlsConn.Close()
+					return nil, err
+				}
+				dialCount.Add(1)
+				return tlsConn, nil
+			},
+			responseBodyShare: &strategy.responseBodyBudget,
+		}
+		httpClient := dialer.HttpClient()
+		var wait sync.WaitGroup
+		defer func() {
+			releaseOnce.Do(func() { close(release) })
+			wait.Wait()
+			dialer.retire()
+			httpServer.Close()
+			<-served
+		}()
+
+		warm, err := httpClient.Get("https://api.example/synthetic-warm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, warm.Body)
+		warm.Body.Close()
+		if warm.ProtoMajor != 2 {
+			t.Fatalf("the api client spoke %s, want HTTP/2", warm.Proto)
+		}
+
+		// a request deadline well under RequestTimeout, which a holder
+		// starved of the window reads until
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		startTime := time.Now()
+		reads := make([][]byte, readCount)
+		errs := make([]error, readCount)
+		contentLengths := make([]int64, readCount)
+		readDurations := make([]time.Duration, readCount)
+		for i := range readCount {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example/synthetic-answer", nil)
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				response, err := httpClient.Do(request)
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				defer response.Body.Close()
+				contentLengths[i] = response.ContentLength
+				reads[i], errs[i] = readHttpResponseBodyReserved(response, maxBytes, strategy.responseBodyLedger())
+				readDurations[i] = time.Since(startTime)
+			}()
+		}
+		synctest.Wait()
+		if got := arrivedCount.Load(); got != readCount {
+			t.Fatalf("%d of the %d requests reached the server", got, readCount)
+		}
+		releaseOnce.Do(func() { close(release) })
+		wait.Wait()
+
+		wholeCount := 0
+		firstFailure := -1
+		for i := range readCount {
+			if errs[i] == nil && bytes.Equal(reads[i], payload) && readDurations[i] <= time.Second {
+				wholeCount += 1
+			} else if firstFailure < 0 {
+				firstFailure = i
+			}
+		}
+		if wholeCount != readCount {
+			t.Fatalf(
+				"%d of %d answers were read whole with no time passing; answer %d read %d bytes, %v, after %v: the turn's holder starved of the connection window until its request ended",
+				wholeCount, readCount, firstFailure, len(reads[firstFailure]), errs[firstFailure], readDurations[firstFailure],
+			)
+		}
+		for i := range readCount {
+			if contentLengths[i] != -1 {
+				t.Fatalf("answer %d came with a Content-Length of %d, want none", i, contentLengths[i])
+			}
+		}
+		if got := dialCount.Load(); got != 1 {
+			t.Fatalf("the answers came over %d connections, want one", got)
+		}
+		if got, want := httpClient.Transport.(*http.Transport).HTTP2.MaxReceiveBufferPerStream, 448*kib/(readCount+1); got != want {
+			t.Fatalf("the api client opens a stream window of %d, want the connection's over the share's %d waiting reads and one more, %d", got, readCount, want)
+		}
+		if got := strategy.ResponseBodyBudget().UsedByteCount(); got != 0 {
+			t.Fatalf("after the reads the ledger holds %d", got)
+		}
+	})
+}
+
+// Each api transport of a strategy follows its body share. Every dialer the
+// strategy is built with reads the share. Without it a dialer's HTTP/2 client
+// opens the settings' stream window; once an owner sets its ledger, the
+// clients built before are dropped and the next opens the connection window
+// over the share's waiting reads and one more (448 KiB over 9 on iOS). The
+// alt HTTP/3 client bounds quic-go's initial and max stream windows by its
+// initial connection window the same way (768 KiB over 9). The owner leaving
+// gives the settings' windows back.
+func TestClientStrategyApiTransportsBoundTheirStreamWindowsByTheBodyShare(t *testing.T) {
+	const kib = 1024
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	settings := DefaultClientStrategySettings()
+	settings.Log = NewNoopLogger()
+	settings.ExtenderConfigs = nil
+	settings.DnsTlds = nil
+	settings.InternalDohDomains = nil
+	settings.AltUrl = "https://alt.space.example"
+	settings.Http2MaxReceiveBufferPerConnection = 448 * kib
+	settings.Http2MaxReceiveBufferPerStream = 224 * kib
+	strategy := NewClientStrategy(ctx, settings)
+	defer strategy.Close()
+
+	var normal, alt *clientDialer
+	for dialer := range strategy.dialers {
+		if dialer.responseBodyShare != &strategy.responseBodyBudget {
+			t.Fatalf("the %s dialer does not read the strategy's body share", dialer.description)
+		}
+		switch dialer.description {
+		case "normal":
+			normal = dialer
+		case "alt h3":
+			alt = dialer
+		}
+	}
+	if normal == nil || alt == nil {
+		t.Fatal("the strategy has no normal or alt h3 dialer")
+	}
+	streamWindow := func() int {
+		return normal.HttpClient().Transport.(*http.Transport).HTTP2.MaxReceiveBufferPerStream
+	}
+	unbounded := normal.HttpClient()
+	if got := streamWindow(); got != 224*kib {
+		t.Fatalf("without a body share the api client opens a stream window of %d, want the settings' %d", got, 224*kib)
+	}
+
+	ledger := NewTransferMemoryBudget(1024 * kib)
+	strategy.SetResponseBodyBudget(ledger)
+	if normal.HttpClient() == unbounded {
+		t.Fatal("the api client built before the body share was kept")
+	}
+	if got, want := streamWindow(), 448*kib/9; got != want {
+		t.Fatalf("with the iOS body share the api client opens a stream window of %d, want %d", got, want)
+	}
+	quicConfig := alt.HttpClient().Transport.(*altQuicBoundedTransport).transport.QUICConfig
+	if quicConfig.InitialConnectionReceiveWindow != 768*kib || quicConfig.InitialStreamReceiveWindow != 768*kib/9 || quicConfig.MaxStreamReceiveWindow != 768*kib/9 {
+		t.Fatalf(
+			"the alt client opens a connection window of %d and stream windows of %d growing to %d, want %d and %d",
+			quicConfig.InitialConnectionReceiveWindow, quicConfig.InitialStreamReceiveWindow, quicConfig.MaxStreamReceiveWindow, 768*kib, 768*kib/9,
+		)
+	}
+
+	strategy.ReleaseResponseBodyBudget(ledger)
+	if got := streamWindow(); got != 224*kib {
+		t.Fatalf("after the owner left the api client opens a stream window of %d, want the settings' %d", got, 224*kib)
+	}
 }

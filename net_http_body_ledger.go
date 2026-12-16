@@ -50,15 +50,31 @@ package connect
 // share, which read on or wait for the turn, and a read waiting for the turn
 // waits for its holder. So many reads at once cannot deadlock in the ledger,
 // and a dial waiting on the ledger waits only for the reads within the
-// share. Reads that share an HTTP/2 or HTTP/3 connection also share its
-// receive window, which a waiting read's unread stream holds: there a
-// holder starved of it stalls until its request ends (RequestTimeout), as a
-// read in the share always could while others waited for their first
-// reservation. With the iOS windows (448 KiB a connection, 224 KiB a
-// stream) three streams stopped mid-body stalled a fourth on the same
-// connection (measured 2026-12-16). The reservation is released when the
-// read returns: the ledger bounds the reads in flight, and a caller decodes
-// the bytes and drops them.
+// share. The reservation is released when the read returns: the ledger
+// bounds the reads in flight, and a caller decodes the bytes and drops them.
+//
+// Reads that share an HTTP/2 or HTTP/3 connection also share its receive
+// window, and a read that stops mid body keeps up to its stream's window of
+// it unread. With the iOS windows (448 KiB a connection, 224 KiB a stream)
+// three streams stopped mid body starved a fourth on the same connection
+// until its request ended (measured 2026-12-16). So while the share is set,
+// each stream window of the strategy's API transports is at most the
+// connection's over the share's reads that can stop mid body and one more
+// (responseBodyWaitingReadCount, owner 2026-12-16): on iOS 448 KiB over 8
+// and 1, 49.8 KiB, and for alt HTTP/3 quic-go's stream windows, the max it
+// grows them to included, against its initial connection window. The
+// stopped streams then leave the turn's holder a stream's window, and it
+// reads on. A change of the share rebuilds the transports. Reads waiting for
+// their first reservation stop their streams too, unbounded in number: with
+// HTTP/2's 64-KiB initial window as slack, a holder starves only once eleven
+// streams stop on its connection, seven waiting for the turn and four for
+// their first reservation.
+//
+// The bound costs a large answer throughput on a long path, as a stream
+// moves about a window a round trip: a 2-MiB answer over HTTP/2 with the iOS
+// windows took 4.25 s at a 100-ms round trip and 12.65 s at 300 ms, close to
+// RequestTimeout (15 s), against 1.01 s and 3.01 s at 224 KiB (measured
+// 2026-12-16). An answer that fits one window, as most do, is not slowed.
 //
 // The turn belongs to the share: a new ledger (SetResponseBodyBudget) brings
 // a new share and its own turn, and reads still in flight on the old share
@@ -69,9 +85,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"sync/atomic"
+
+	quic "github.com/urnetwork/quic-go"
 )
 
 // SetResponseBodyBudget gives the strategy its owner's ledger for the API
@@ -79,10 +99,13 @@ import (
 // bodies in a share of it (ClientStrategySettings.ResponseBodyLedgerFraction),
 // made now from the ledger's total. Nil removes it: reads then hold nothing,
 // as before. The last owner to set it wins; an owner that leaves gives its
-// ledger back with ReleaseResponseBodyBudget.
+// ledger back with ReleaseResponseBodyBudget. The share bounds the stream
+// receive windows of the strategy's API transports
+// (responseBodyWaitingReadCount), so a change that moves them drops the
+// dialers' pooled clients, which rebuild with the new windows.
 func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) {
 	if budget == nil {
-		self.responseBodyBudget.Store(nil)
+		self.resetHttpClientsForResponseBodyShare(self.responseBodyBudget.Swap(nil), nil)
 		return
 	}
 	fraction := self.settings.ResponseBodyLedgerFraction
@@ -93,11 +116,12 @@ func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) 
 	if fraction < 1 {
 		share = NewTransferMemoryBudgetWithParent(ByteCount(float64(budget.TotalByteCount())*fraction), budget)
 	}
-	self.responseBodyBudget.Store(&responseBodyLedgerShare{
+	next := &responseBodyLedgerShare{
 		owner:        budget,
 		share:        share,
 		overflowTurn: make(chan struct{}, 1),
-	})
+	}
+	self.resetHttpClientsForResponseBodyShare(self.responseBodyBudget.Swap(next), next)
 }
 
 // ReleaseResponseBodyBudget removes budget from the strategy, if it is still
@@ -109,9 +133,117 @@ func (self *ClientStrategy) ReleaseResponseBodyBudget(budget *TransferMemoryBudg
 			return
 		}
 		if self.responseBodyBudget.CompareAndSwap(current, nil) {
+			self.resetHttpClientsForResponseBodyShare(current, nil)
 			return
 		}
 	}
+}
+
+// The stream receive windows of the strategy's API transports follow its
+// body share (responseBodyWaitingReadCount), and a transport takes its
+// windows when it is built, so a change of the share that changes them drops
+// every dialer's pooled client, as a network change does: requests in flight
+// finish on their own connections, and the clients rebuild on next use with
+// the new windows.
+func (self *ClientStrategy) resetHttpClientsForResponseBodyShare(previous *responseBodyLedgerShare, next *responseBodyLedgerShare) {
+	if (previous == nil) == (next == nil) && responseBodyWaitingReadCount(self.settings, previous) == responseBodyWaitingReadCount(self.settings, next) {
+		return
+	}
+	dialers := func() []*clientDialer {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		return slices.Collect(maps.Keys(self.dialers))
+	}()
+	for _, dialer := range dialers {
+		dialer.Close()
+	}
+}
+
+// io.ReadAll's first buffer, the least a read of unknown length reserves
+const responseBodyFirstBufferByteCount = 512
+
+// The receive windows of the HTTP/2 and HTTP/3 libraries when the strategy
+// sets none: facts of net/http (transportDefaultConnFlow,
+// transportDefaultStreamFlow, and the initial window every connection has
+// beside its buffer) and of quic-go (DefaultInitialMaxStreamData,
+// DefaultMaxReceiveStreamFlowControlWindow, DefaultInitialMaxData).
+const (
+	http2DefaultConnectionReceiveBufferByteCount       = 1024 * 1024 * 1024
+	http2DefaultStreamReceiveBufferByteCount           = 4 * 1024 * 1024
+	http2InitialWindowByteCount                        = 65535
+	quicDefaultInitialStreamReceiveWindowByteCount     = 512 * 1024
+	quicDefaultMaxStreamReceiveWindowByteCount         = 6 * 1024 * 1024
+	quicDefaultInitialConnectionReceiveWindowByteCount = 768 * 1024
+)
+
+// The most reads of the share that can stop mid body at once, holding their
+// streams unread while they wait (net_http_body_ledger.go): the share over
+// what a read of unknown length reserves, today 512 KiB over 64 KiB, 8. Zero
+// without a share.
+//
+// Reads that share an HTTP/2 or HTTP/3 connection share its receive window,
+// and a stopped read's stream keeps up to its stream window of it unread. So
+// each stream's window is at most the connection's over this count and one
+// more (responseBodyStreamWindowByteCount): the stopped streams together
+// leave the turn's holder at least a stream window of the connection, and it
+// always reads on. Owner 2026-12-16.
+func responseBodyWaitingReadCount(settings *ClientStrategySettings, share *responseBodyLedgerShare) int64 {
+	if share == nil {
+		return 0
+	}
+	maxBytes := settings.MaxHttpResponseBodyBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultClientStrategySettings().MaxHttpResponseBodyBytes
+	}
+	reserveByteCount := min(max(settings.ResponseBodyReserveByteCount, responseBodyFirstBufferByteCount), maxBytes)
+	return max(0, share.share.TotalByteCount()) / reserveByteCount
+}
+
+// streamWindowByteCount bounded so that waitingReadCount stopped streams and
+// one more fit connectionWindowByteCount; at least one byte.
+func responseBodyStreamWindowByteCount(connectionWindowByteCount ByteCount, streamWindowByteCount ByteCount, waitingReadCount int64) ByteCount {
+	return max(1, min(streamWindowByteCount, connectionWindowByteCount/(waitingReadCount+1)))
+}
+
+// The HTTP/2 stream receive window of the dialer's API transport while its
+// strategy has a body share (responseBodyWaitingReadCount), and true; false
+// without one, when the transport keeps its settings' window. The connection
+// window is the settings' buffer, or net/http's when they set none; its
+// initial 64 KiB beside the buffer is slack.
+func (self *clientDialer) responseBodyHttp2StreamWindowByteCount() (ByteCount, bool) {
+	if self.responseBodyShare == nil {
+		return 0, false
+	}
+	share := self.responseBodyShare.Load()
+	if share == nil {
+		return 0, false
+	}
+	connectionWindowByteCount := ByteCount(self.settings.Http2MaxReceiveBufferPerConnection)
+	if connectionWindowByteCount < http2InitialWindowByteCount || math.MaxInt32 < connectionWindowByteCount {
+		connectionWindowByteCount = http2DefaultConnectionReceiveBufferByteCount
+	}
+	streamWindowByteCount := ByteCount(self.settings.Http2MaxReceiveBufferPerStream)
+	if streamWindowByteCount < 1 || math.MaxInt32 < streamWindowByteCount {
+		streamWindowByteCount = http2DefaultStreamReceiveBufferByteCount
+	}
+	return responseBodyStreamWindowByteCount(connectionWindowByteCount, streamWindowByteCount, responseBodyWaitingReadCount(self.settings, share)), true
+}
+
+// Bounds the stream receive windows of an alt HTTP/3 API transport while the
+// strategy has a body share, as responseBodyHttp2StreamWindowByteCount does
+// for HTTP/2. quic-go grows a stream's window as it is read, up to its max,
+// and the connection's from its initial window, so the initial connection
+// window is set and both the initial and the max stream windows are bounded
+// by it.
+func (self *ClientStrategy) boundResponseBodyQuicStreamWindows(config *quic.Config) {
+	share := self.responseBodyBudget.Load()
+	if share == nil {
+		return
+	}
+	waitingReadCount := responseBodyWaitingReadCount(self.settings, share)
+	config.InitialConnectionReceiveWindow = quicDefaultInitialConnectionReceiveWindowByteCount
+	config.InitialStreamReceiveWindow = uint64(responseBodyStreamWindowByteCount(quicDefaultInitialConnectionReceiveWindowByteCount, quicDefaultInitialStreamReceiveWindowByteCount, waitingReadCount))
+	config.MaxStreamReceiveWindow = uint64(responseBodyStreamWindowByteCount(quicDefaultInitialConnectionReceiveWindowByteCount, quicDefaultMaxStreamReceiveWindowByteCount, waitingReadCount))
 }
 
 // ResponseBodyBudget is the strategy's ledger for the API response bodies it
@@ -215,7 +347,7 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 	}
 	known := 0 <= response.ContentLength
 	// io.ReadAll's first buffer, so a small answer allocates little
-	firstByteCount := min(512, readLimit)
+	firstByteCount := min(responseBodyFirstBufferByteCount, readLimit)
 	reserveByteCount := max(ledger.estimateByteCount, firstByteCount)
 	if known {
 		reserveByteCount = response.ContentLength
