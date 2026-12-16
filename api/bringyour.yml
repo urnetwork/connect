@@ -22199,6 +22199,10 @@ components:
                   type: string
                   maxLength: 2000
                   description: free text, redacted (emails, phone numbers, IP addresses) before storage
+                source:
+                  type: string
+                  enum: [landing_widget]
+                  description: where the feedback was written when not an app's feedback screen; landing_widget is ur.io's landing page feedback widget
 
     ClientEventSignupOptoutChanged:
       allOf:
