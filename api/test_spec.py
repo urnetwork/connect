@@ -336,6 +336,16 @@ class SpecTest(unittest.TestCase):
         for name in ("EvsRefusalReply", "EvsUploadReceipt"):
             self.assertEqual({"type": "string", "format": "binary"}, {key: schemas[name][key] for key in ("type", "format")})
 
+    def test_evs_repo_objects_exposes_moved_destination(self):
+        operation = self.spec["paths"]["/evs/v1/repos/{repo_id}/objects"]["get"]
+        moved = operation["responses"]["409"]
+        self.assertIn("`MOVED`", moved["description"])
+        self.assertIn("`moved_to`", moved["description"])
+        self.assertEqual(
+            "#/components/schemas/EvsRefusalReply",
+            moved["content"]["application/x-protobuf"]["schema"]["$ref"],
+        )
+
     def test_migration_ref_inventory_pages_physical_heads(self):
         refs = self.spec["paths"]["/evs/v1/repos/{repo_id}/refs"]["get"]
         query = {p["name"]: p for p in refs["parameters"] if p.get("in") == "query"}
