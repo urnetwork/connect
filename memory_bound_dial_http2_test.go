@@ -261,15 +261,20 @@ func TestMemoryBoundHttp2ConnectionsPerDialerAcrossRequestsAndNetworkChanges(t *
 }
 
 // A growing burst of concurrent requests on a cold pool, as right after a
-// network change retired it. One HTTP/2 connection carries every request, so
-// the dialer should hold at most one TLS handshake in flight however many
-// requests arrive; the connections it keeps are bounded either way (above).
+// network change retired it. One HTTP/2 connection carries every request, and
+// the dialer's transport caps its connections to the host
+// (HttpMaxConnsPerHost), so however many requests arrive it holds at most the
+// cap's TLS handshakes in flight and the other requests wait for a
+// connection; the connections it keeps are bounded either way (above).
 func TestMemoryBoundHttp2ColdBurstHandshakesPerDialer(t *testing.T) {
-	t.Skip("UNBOUNDED on main: a cold pool's HTTP/2 transport has no MaxConnsPerHost, so each concurrent request dials and handshakes its own TLS connection; all but one are closed after their handshakes (net_http.go clientDialer.newHttpClientWithLock)")
 	synctest.Test(t, func(t *testing.T) {
 		const serverName = "api.example"
 		server := newMemoryBoundHttp2Server(t, serverName)
 		strategy := newMemoryBoundHttp2Strategy(t, server)
+		handshakeBound := strategy.settings.HttpMaxConnsPerHost
+		if handshakeBound < 1 {
+			t.Fatalf("HttpMaxConnsPerHost is %d, which caps nothing", handshakeBound)
+		}
 
 		for _, requestCount := range []int{1, 2, 4, 8, 16} {
 			strategy.networkChanged()
@@ -292,8 +297,10 @@ func TestMemoryBoundHttp2ColdBurstHandshakesPerDialer(t *testing.T) {
 				}
 			}
 			synctest.Wait()
-			if 1 < handshakingCount {
-				t.Errorf("%d concurrent requests on a cold pool held %d TLS handshakes in flight at once, want at most 1", requestCount, handshakingCount)
+			if handshakeBound < handshakingCount {
+				t.Errorf("%d concurrent requests on a cold pool held %d TLS handshakes in flight at once, want at most %d (HttpMaxConnsPerHost)", requestCount, handshakingCount, handshakeBound)
+			} else if handshakingCount < min(requestCount, handshakeBound) {
+				t.Errorf("%d concurrent requests on a cold pool held %d TLS handshakes at the gate, want %d; the gate may no longer hold them", requestCount, handshakingCount, min(requestCount, handshakeBound))
 			}
 			readLoopCount := memoryBoundBubbleGoroutines(memoryBoundHttp2ReadLoopFrame)
 			if _, liveCount := server.counts(); 1 < readLoopCount || 1 < liveCount {

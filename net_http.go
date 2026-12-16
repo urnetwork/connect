@@ -102,6 +102,7 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 
 		Http2SendPingTimeout: 10 * time.Second,
 		Http2PingTimeout:     5 * time.Second,
+		HttpMaxConnsPerHost:  2,
 
 		ConnectSettings: *DefaultConnectSettings(),
 	}
@@ -387,6 +388,26 @@ type ClientStrategySettings struct {
 	// transport reaches the use site directly.
 	Http2SendPingTimeout time.Duration
 	Http2PingTimeout     time.Duration
+
+	// HttpMaxConnsPerHost caps the connections each api client the strategy
+	// builds over net/http (a dialer's cached client, and a one-request
+	// client, acquireOneRequestHttpClient) has to one host: dialing, in use
+	// and idle together (http.Transport.MaxConnsPerHost). A request that
+	// finds none it can use at the cap waits for one instead of dialing its
+	// own. Without it a cold pool, which every pool is right after a network
+	// change, dials and handshakes a TLS connection for each concurrent
+	// request, though HTTP/2 keeps one and closes the rest: on iOS up to 184
+	// KiB and a goroutine each (PlatformTransportSettings
+	// H1DialMemoryByteCount), outside the dial ledger, and a canceled request
+	// leaves its dial running (net/http since go1.23). Two connections:
+	// HTTP/2 carries every request on one, and the second is a spare, so a
+	// slow dial, one a canceled request left running, or a connection on its
+	// way out does not hold every request behind it. A server that answers
+	// only HTTP/1.1 carries this many requests at once on a client. The alt
+	// dialers' HTTP/3 clients keep one connection a host of their own
+	// (altQuicBoundedTransport). Non-positive leaves the connections
+	// uncapped, net/http's zero.
+	HttpMaxConnsPerHost int
 
 	// retry a GET whose RESPONSE status is in `GetRetryStatusCodes` —
 	// transient gateway statuses meaning the lb momentarily had no healthy
@@ -4438,6 +4459,13 @@ func (self *clientDialer) httpClientWithLock() *http.Client {
 // dialer with a client factory (the alt dialers) builds the client there, with
 // the longer timeout; its round tripper has no response-header wait to
 // lengthen. Nil after terminal retirement, as acquireHttpClient.
+//
+// The client's transport caps its connections as the cached client's does
+// (HttpMaxConnsPerHost), a cap its one request never reaches, and clients do
+// not share a cap. They need none: their one caller, an extender activation
+// post (PostExtenderActivate), sends its attempts one at a time, without the
+// silent-route hedge, and an activator posts one activation at a time, so
+// these clients hold one handshake at a time for each post.
 func (self *clientDialer) acquireOneRequestHttpClient(
 	requestTimeout time.Duration,
 	responseHeaderTimeout time.Duration,
@@ -4505,6 +4533,9 @@ func (self *clientDialer) newHttpClientWithLock(
 		// and creating visible CPU/pause bursts on mobile. HTTP/2
 		// multiplexes those requests over the established connection.
 		ForceAttemptHTTP2: true,
+		// a burst on a cold pool waits for the first connections instead of
+		// dialing one a request; HTTP/2 carries them all (HttpMaxConnsPerHost)
+		MaxConnsPerHost: self.settings.HttpMaxConnsPerHost,
 	}
 	// A control-plane connection that went dark AFTER connecting is
 	// invisible to any dial-time policy: http/2 multiplexes every later
