@@ -42,6 +42,12 @@ import (
 // carry the entries too: the flow owner lookup's (FlowOwnerLookupFunc), which
 // a host restores with TunnelNat.ReturnPath before a platform call that knows
 // the tun's own address (sdk applyFlowOwnerLookup).
+//
+// A packet the nat drops because no tun mapped its source is counted in the
+// multi client's packet stats by family (countTunnelNatUnheldDrops), each
+// packet of a refused group or datagram, so the device's stats show a tun
+// that skipped its Map as drops at the nat, not as a provider that never
+// answered; the nat itself logs them (TunnelNat.dropUnheld).
 
 // The device's tunnel nat, or nil for a multi client built without settings
 // (a bare fixture), which, like one without a TunnelNat, sends and delivers
@@ -62,8 +68,28 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgress(source TransferPath, provi
 		return true
 	case tunnelNatEgressNoConnection:
 		self.tunnelNatResetNoConnection(source, provideMode, packet)
+	case tunnelNatEgressUnheld:
+		self.countTunnelNatUnheldDrops(tunnelNatUnheldFamily(packet), 1)
 	}
 	return false
+}
+
+// The admission of a fragment the caller owns to the fragment gate; false
+// drops it, counted, from a source the nat does not hold (see
+// TunnelNat.admitFragment).
+func (self *RemoteUserNatMultiClient) tunnelNatAdmitFragment(packet []byte) bool {
+	if self.tunnelNat().admitFragment(packet) {
+		return true
+	}
+	self.countTunnelNatUnheldDrops(tunnelNatUnheldFamily(packet), 1)
+	return false
+}
+
+// Counts count packets of an unheld family (tunnelNatUnheldFamily) the nat
+// dropped, and wakes the event epoch to report them.
+func (self *RemoteUserNatMultiClient) countTunnelNatUnheldDrops(family int, count int) {
+	self.packetStatsCounters.tunnelNatUnheldDropPacketCounts[family].Add(int64(count))
+	self.eventEpochChange()
 }
 
 // Delivers to the device the reset a provider sends for a segment of a
@@ -87,7 +113,8 @@ func (self *RemoteUserNatMultiClient) tunnelNatResetNoConnection(source Transfer
 // replies to it. The group's canonical path owns its addresses and is rewritten
 // in place. False refuses the whole group; a group of a connection the nat no
 // longer holds is answered with a reset to its socket, as tunnelNatEgress
-// answers one segment.
+// answers one segment, and a group from a source the nat does not hold counts
+// each of its packets, since a group is one flow, from one source.
 func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(source TransferPath, provideMode protocol.ProvideMode, group *ipPacketGroup) bool {
 	tunnelNat := self.tunnelNat()
 	if tunnelNat == nil {
@@ -98,6 +125,12 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(source TransferPath, 
 		case tunnelNatEgressLeft:
 		case tunnelNatEgressNoConnection:
 			self.tunnelNatResetNoConnection(source, provideMode, packet)
+			return false
+		case tunnelNatEgressUnheld:
+			// the nat counted this packet, and the rest go with it
+			family := tunnelNatUnheldFamily(packet)
+			tunnelNat.dropUnheld(family, len(group.packets)-1)
+			self.countTunnelNatUnheldDrops(family, len(group.packets))
 			return false
 		default:
 			return false
@@ -115,13 +148,16 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(source TransferPath, 
 // the caller owns, with the reassembled datagram; false drops them all (see
 // TunnelNat.egressFragments). A TCP segment of a connection the nat no longer
 // holds, fragmented, is answered with a reset to its socket, as
-// tunnelNatEgress answers a whole one.
+// tunnelNatEgress answers a whole one, and a datagram from a source the nat no
+// longer holds counts each of its fragments.
 func (self *RemoteUserNatMultiClient) tunnelNatEgressFragments(source TransferPath, provideMode protocol.ProvideMode, reassembled []byte, fragments [][]byte) bool {
 	switch self.tunnelNat().egressFragments(reassembled, fragments) {
 	case tunnelNatEgressLeft:
 		return true
 	case tunnelNatEgressNoConnection:
 		self.tunnelNatResetNoConnection(source, provideMode, reassembled)
+	case tunnelNatEgressUnheld:
+		self.countTunnelNatUnheldDrops(tunnelNatUnheldFamily(reassembled), len(fragments))
 	}
 	return false
 }

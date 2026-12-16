@@ -143,7 +143,7 @@ func TestTunnelNatOwesAResetOnlyForASegmentOfNoConnection(t *testing.T) {
 		"a segment of no connection":      {tunnelNatPortsTestSegment(t, local, 40000, remote, 443, tcpFlagAck|tcpFlagPsh, 5000), tunnelNatEgressNoConnection},
 		"a fin of no connection":          {tunnelNatPortsTestSegment(t, local, 40000, remote, 443, tcpFlagAck|tcpFlagFin, 5000), tunnelNatEgressNoConnection},
 		"a reset of no connection":        {tunnelNatPortsTestSegment(t, local, 40000, remote, 443, tcpFlagRst|tcpFlagAck, 5000), tunnelNatEgressDropped},
-		"a segment from an unheld source": {tunnelNatPortsTestSegment(t, netip.MustParseAddr("192.0.2.99"), 40000, remote, 443, tcpFlagAck, 5000), tunnelNatEgressDropped},
+		"a segment from an unheld source": {tunnelNatPortsTestSegment(t, netip.MustParseAddr("192.0.2.99"), 40000, remote, 443, tcpFlagAck, 5000), tunnelNatEgressUnheld},
 	} {
 		if got := tunnelNat.egress(test.packet); got != test.want {
 			t.Errorf("%s: egress %d, want %d", what, got, test.want)
