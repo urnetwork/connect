@@ -185,7 +185,8 @@ func dialControlTlsWithFamilyFallback(
 	}
 	if !controlFamilyDemote(failed) {
 		// refused: the other family is not usable on this device, so there is
-		// nothing to retry onto
+		// nothing to retry onto, or it was demoted until this failure
+		// contradicted it, so both families have failed
 		return nil, err
 	}
 
