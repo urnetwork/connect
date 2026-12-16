@@ -607,6 +607,25 @@ type PlatformTransportSettings struct {
 	// PlatformTransportBudget is shared across window transports. Reservations
 	// remain held through reconnects so socket churn cannot escape the cap.
 	PlatformTransportBudget *PlatformTransportBudget
+	// The owner's ledger of carrier dials in flight (transport_dial_memory.go),
+	// shared by every transport the owner builds. A dial reserves
+	// H1DialMemoryByteCount or H3DialMemoryByteCount from it before it starts
+	// and gives it back when the dial ends, connected or not; while the ledger
+	// is full the dial waits its turn. Nil: dials reserve nothing, as before.
+	// Default nil.
+	DialMemoryBudget *TransferMemoryBudget
+	// What one h1 dial reserves from DialMemoryBudget: the client memory of one
+	// attempt in the worst case, measured (storm_memory_experiment_test.go):
+	// a TLS 1.3 handshake with the X25519MLKEM768 key share whose ECH config is
+	// rejected and retried (184 KiB), the websocket upgrade over it (19 KiB)
+	// and an ML-DSA-87 platform certificate and proof check (54 KiB). 256 KiB.
+	// Non-positive reserves nothing.
+	H1DialMemoryByteCount ByteCount
+	// What one h3 dial reserves from DialMemoryBudget: a QUIC handshake with
+	// the hybrid key share (129 KiB), the second handshake of a rejected ECH
+	// config (124 KiB more) and the platform certificate and proof check
+	// (54 KiB). 320 KiB. Non-positive reserves nothing.
+	H3DialMemoryByteCount ByteCount
 	// Non-positive carrier/socket values resolve to the memory-scaled defaults.
 	// H3BudgetByteCount covers the inner carrier; admission also reserves any
 	// required DNS translation and selected outer extender as one complete graph.
@@ -1022,6 +1041,9 @@ type PlatformTransportSettings struct {
 	// a strictly better mode is active, right before it waits, with the
 	// runner's context.
 	h1StandDownForTest func(ctx context.Context)
+	// Nil outside package tests. Called each time a mode runner waits for its
+	// dial's memory (waitDialMemory), right before it waits.
+	dialMemoryWaitForTest func()
 	// Nil outside package tests. Replaces time.After for the end of a pinned
 	// transport's no-route hold (runFamilyHoldWatcher), given the hold, so a
 	// test decides when the hold runs out.
@@ -1069,8 +1091,11 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		H3DnsRaceStagger:           1 * time.Second,
 		H3DnsRaceStallTimeout:      2 * time.Second,
 		H3BudgetFallbackTimeout:    2 * time.Second,
-		ModePreferences:            DefaultTransportModePreferences(),
-		PinnedReconnectMaxTimeout:  5 * time.Minute,
+		// reserved only from an owner's DialMemoryBudget (see the fields)
+		H1DialMemoryByteCount:     256 * 1024,
+		H3DialMemoryByteCount:     320 * 1024,
+		ModePreferences:           DefaultTransportModePreferences(),
+		PinnedReconnectMaxTimeout: 5 * time.Minute,
 		// a family with no route sleeps 5, 10, 20, 40 minutes, then hourly,
 		// instead of a dial of every mode every few minutes
 		PinnedNoRouteHoldTimeout:    5 * time.Minute,
@@ -3115,6 +3140,25 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// and the pacing was given back
 			continue
 		}
+		// the dial's memory, from the owner's dial ledger, waiting its turn
+		// while the ledger is full (transport_dial_memory.go)
+		dialMemory, dialMemoryWait := self.waitDialAttemptMemory(ctx, TransportModeH1)
+		releaseDialMemory := dialMemory.endDial
+		if dialMemoryWait != dialWaitElapsed {
+			releaseReconnect()
+			if prepared != nil {
+				prepared.close()
+			}
+			if dialMemoryWait == dialWaitClosed {
+				return
+			}
+			continue
+		}
+		if self.kicked(kickGeneration) {
+			// a kick during the wait: the dial is made on the new path now
+			self.noteKick()
+			kickGeneration = self.kickGeneration.Load()
+		}
 
 		// The dial has its own context so that a kick can cancel it: it was
 		// started on the path that just changed, and would otherwise run to
@@ -3127,6 +3171,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		if prepared != nil {
 			dialCtx = context.WithValue(dialCtx, replacementH1SocketKey{}, prepared)
 		}
+		// each of the strategy's attempts of the dial holds its memory in the
+		// ledger too (net_http_dial_attempt_memory.go)
+		dialCtx = withDialAttemptMemory(dialCtx, dialMemory)
 		// the strategy's dialer reports the dial's tcp attempts, which the h3
 		// carriers wait on (transport_h1_dial_progress.go)
 		h1DialGeneration, h1DialRoundTrip := self.noteH1DialStart()
@@ -3154,6 +3201,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			prepared.close()
 		}
 		releaseReconnect()
+		releaseDialMemory()
 		// a kick during the dial: the attempt was made on the path that changed
 		kickedDuringDial := self.kicked(kickGeneration)
 		if err != nil {
@@ -4409,6 +4457,25 @@ func (self *PlatformTransport) runH3(
 			cancelConnect()
 			continue
 		}
+		// the dial's memory, from the owner's dial ledger, waiting its turn
+		// while the ledger is full (transport_dial_memory.go). The wait ends
+		// with the gate's lease too: another mode that takes the gate needs no
+		// memory of this dial
+		releaseDialMemory, dialMemoryWait := self.waitDialMemory(attemptCtx, ptMode)
+		if dialMemoryWait != dialWaitElapsed {
+			releaseAttempt()
+			releaseReconnect()
+			cancelConnect()
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		if self.kicked(kickGeneration) {
+			// a kick during the wait: the dial is made on the new path now
+			self.noteKick()
+			kickGeneration = self.kickGeneration.Load()
+		}
 
 		// a kick cancels the dial, as in the h1 loop; the connection keeps
 		// the context until this iteration ends
@@ -4433,6 +4500,7 @@ func (self *PlatformTransport) runH3(
 		}
 		stopDialKickWatch()
 		releaseReconnect()
+		releaseDialMemory()
 		// a kick during the dial: the attempt was made on the path that changed
 		kickedDuringDial := self.kicked(kickGeneration)
 		if err != nil {
