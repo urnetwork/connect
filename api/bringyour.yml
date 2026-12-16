@@ -3464,9 +3464,50 @@ paths:
         - Provide status
 
         `proxy_client` is never present on this list.
+
+        Read it a page at a time with `limit` and `cursor`: the devices in
+        `client_id` order, at most `limit` a page. Pass the returned
+        `next_cursor` as `cursor` to read the next page; it is absent on the
+        last page. A walk from the first page reads each device once: a device
+        added behind the cursor during the walk is read by the next walk, and a
+        device removed ahead of it is not read. Read one device with
+        `client_id`: the list holds that device alone, or no device when the
+        network has no such device (a child client, an inactive or removed
+        client, or another network's client).
+
+        A request with none of `client_id`, `limit` and `cursor` (an empty
+        value is absent) answers the whole list in one answer, with no
+        `next_cursor`, for the app versions that page nothing. An app's answer
+        can be read under a body cap, such as the 2 MiB the iOS network
+        extension reads while the VPN tunnel is up, so new clients read a page
+        or one device.
       operationId: networkClients
       security:
         - BearerAuth: []
+      parameters:
+        - in: query
+          name: client_id
+          schema:
+            type: string
+            format: uuid
+          required: false
+          description: |
+            One device of the network to read. Not with `limit` or `cursor`.
+        - in: query
+          name: cursor
+          schema:
+            type: string
+          required: false
+          description: The `next_cursor` from the previous page; omit for the first page.
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+          required: false
+          description: The page size.
       responses:
         "200":
           description: OK.
@@ -3474,6 +3515,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkClientsResult"
+        "400":
+          description: |
+            `limit` is out of range or not a number, `cursor` is not one this
+            list returned, `client_id` is not a uuid, or `client_id` comes with
+            `limit` or `cursor`. Plain text body.
+          content:
+            text/plain:
+              schema:
+                type: string
         "403":
           $ref: "#/components/responses/EmbedClientJwtRefused"
 
@@ -8649,9 +8699,39 @@ paths:
       summary: Account Get Points
       description: |
         Retrieves account points earned. Eventually, users will be able to convert points for tokens
+
+        Read them a page at a time with `limit` and `cursor`, at most `limit`
+        a page, in a stable order (by event, then by the time each point was
+        earned). Pass the returned `next_cursor` as `cursor` to read the next
+        page; it is absent on the last page. A walk from the first page reads
+        each point once. Sums over the points do not depend on their order.
+
+        A request with neither `limit` nor `cursor` (an empty value is absent)
+        answers every point in one answer, with no `next_cursor`, for the app
+        versions that page nothing. That answer also carries the deprecated
+        `account_points`, the same rows as `network_points`; a page does not.
+        An app's answer can be read under a body cap, such as the 2 MiB the
+        iOS network extension reads while the VPN tunnel is up, so new clients
+        read pages.
       operationId: accountGetPoints
       security:
         - BearerAuth: []
+      parameters:
+        - in: query
+          name: cursor
+          schema:
+            type: string
+          required: false
+          description: The `next_cursor` from the previous page; omit for the first page.
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+          required: false
+          description: The page size.
       responses:
         "200":
           description: OK.
@@ -8659,6 +8739,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AccountPointsResult"
+        "400":
+          description: |
+            `limit` is out of range or not a number, or `cursor` is not one
+            this list returned. Plain text body.
+          content:
+            text/plain:
+              schema:
+                type: string
 
   /account/payments:
     get:
@@ -19585,6 +19673,13 @@ components:
                       type: string
                     connection_block:
                       type: string
+        next_cursor:
+          description: |
+            `/network/clients` read with `limit` or `cursor` only: pass as
+            `cursor` to read the next page. Absent on the last page, from a
+            one-device answer (`client_id`), from the whole list and from
+            `/network/proxies`.
+          type: string
         plan:
           description: |
             `/network/proxies` only: the network's plan beside its proxies.
@@ -24723,6 +24818,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AccountPoint"
+        next_cursor:
+          description: |
+            Read with `limit` or `cursor` only: pass as `cursor` to read the
+            next page. Absent on the last page and from the whole list.
+          type: string
 
     GetLeaderboardArgs:
       type: object
