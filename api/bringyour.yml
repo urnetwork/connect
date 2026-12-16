@@ -3910,11 +3910,18 @@ paths:
         no answer, and a live tunnel on it is told so and closed within
         seconds. The proxy itself keeps working for HTTP, HTTPS and SOCKS,
         and can get a new profile with `/network/proxy/openvpn-profile`.
-        Revoking is idempotent and has no rate limit. A `client_id` that is
-        not a hosted proxy of the network answers 200 with `error.message`
-        "Not a proxy of this network."; a `profile_id` that names no live
-        profile of the proxy, "Not an OpenVPN profile of this proxy." The
-        response is `Cache-Control: no-store`.
+        Revoking is idempotent and has no rate limit, and takes no
+        idempotency key: a call sent again, after its answer was lost,
+        answers as the call before it did and changes nothing. A
+        `profile_id` the proxy's revoke already revoked is named again in
+        `revoked_profile_ids`; without `profile_id`, a proxy left with no
+        profile names the profiles its last revoke revoked. A `client_id`
+        that is not a hosted proxy of the network answers 200 with
+        `error.message` "Not a proxy of this network."; a `profile_id` that
+        was never a profile of the proxy, or that ended other than by this
+        route's revoke (replaced, `revoke_previous` or expired), "Not an
+        OpenVPN profile of this proxy." The response is
+        `Cache-Control: no-store`.
       operationId: networkProxyOpenVpnProfileRevoke
       security:
         - BearerAuth: []
@@ -16751,8 +16758,11 @@ components:
       properties:
         revoked_profile_ids:
           description: |
-            The profiles revoked by this call; empty when there was nothing
-            left to revoke.
+            The profiles revoked, in the order they were made: those this
+            call revoked, or, when it found them revoked already, those the
+            revoke before it revoked (see the route). Empty when the proxy
+            has no profile and no revoke of one on record, such as a proxy
+            that never had one.
           type: array
           items:
             type: string
