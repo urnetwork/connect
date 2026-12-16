@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,13 @@ import (
 // so a request that fits it takes it at once without passing anyone it could
 // serve. CapacityNotify keeps its wake-all for owners that retry other state.
 //
+// A root's total is also its live limit. An owner that bounds the root's memory
+// (the sdk's memory brake, a measured reserve) lowers it below the total it was
+// constructed with, its nominal total. Children keep their own totals, which
+// overlap under the root; what they may promise a peer they scale by the root's
+// live share of its nominal total (rootShareByteCount), and TotalNotify wakes
+// the owners that publish such a promise.
+//
 // All methods are safe for concurrent use. Parent relationships are immutable.
 type TransferMemoryBudget struct {
 	// Exact admission and role-driven resize share one linearization boundary.
@@ -43,7 +51,10 @@ type TransferMemoryBudget struct {
 	root           *TransferMemoryBudget
 	hasChildren    atomic.Bool
 	totalByteCount atomic.Int64
-	usedByteCount  atomic.Int64
+	// The total at construction, immutable. A root's live total below it is
+	// a limit its children's promises follow.
+	nominalByteCount ByteCount
+	usedByteCount    atomic.Int64
 	// Encoded quota already backed by a physical owner on another branch.
 	// It limits this branch without charging its shared ancestors again.
 	quotaByteCount atomic.Int64
@@ -57,6 +68,10 @@ type TransferMemoryBudget struct {
 	releasedByteCount atomic.Int64
 
 	notify atomic.Pointer[transferMemoryBudgetNotify]
+	// Closed by a change of any total in the tree, and only by that. Only the
+	// admission root keeps it. Releases never close it, so an owner that
+	// follows the tree's limits waits on it without a wake per packet.
+	totalNotify atomic.Pointer[transferMemoryBudgetNotify]
 
 	// Queued tryReserveOrQueue waiters of the whole tree in arrival order.
 	// Only the admission root keeps them, under its admissionLock.
@@ -148,7 +163,7 @@ func (self *transferMemoryBudgetWaiter) reset() {
 }
 
 func NewTransferMemoryBudget(totalByteCount ByteCount) *TransferMemoryBudget {
-	budget := &TransferMemoryBudget{}
+	budget := &TransferMemoryBudget{nominalByteCount: totalByteCount}
 	budget.totalByteCount.Store(totalByteCount)
 	return budget
 }
@@ -188,14 +203,66 @@ func (self *TransferMemoryBudget) TotalByteCount() ByteCount {
 // SetTotalByteCount retunes the budget capacity live (e.g. reallocating the
 // provider share to the client pair while providing is off). Shrinking does
 // not evict reserved bytes; the pool admits nothing new above the new total
-// until enough releases drain it.
+// until enough releases drain it. On a root it sets the live limit that the
+// children's promises follow (rootShareByteCount); a change of any total
+// closes the tree's TotalNotify.
 func (self *TransferMemoryBudget) SetTotalByteCount(totalByteCount ByteCount) {
 	root := self.admissionRoot()
 	root.admissionLock.Lock()
-	self.totalByteCount.Store(totalByteCount)
+	previousByteCount := self.totalByteCount.Swap(totalByteCount)
 	root.grantReserveWaitersWithLock()
 	root.admissionLock.Unlock()
 	self.notifyCapacityChanged()
+	if previousByteCount != totalByteCount {
+		if notify := root.totalNotify.Swap(nil); notify != nil {
+			close(notify.channel)
+		}
+	}
+}
+
+// TotalNotify returns a channel closed the next time any budget in this tree
+// changes its total. Take it immediately before reading the totals it guards,
+// so a change between the two is not lost. Releases and reservations never
+// close it.
+func (self *TransferMemoryBudget) TotalNotify() <-chan struct{} {
+	self = self.admissionRoot()
+	var candidate *transferMemoryBudgetNotify
+	for {
+		if notify := self.totalNotify.Load(); notify != nil {
+			return notify.channel
+		}
+		if candidate == nil {
+			candidate = &transferMemoryBudgetNotify{
+				channel: make(chan struct{}),
+			}
+		}
+		if self.totalNotify.CompareAndSwap(nil, candidate) {
+			return candidate.channel
+		}
+	}
+}
+
+// The share of byteCount that the admission root's live limit leaves this
+// budget: byteCount scaled by the root's total over its nominal total, at most
+// byteCount. A root and its own capacity are unscaled, and so is a root whose
+// limit is at or above its nominal total or that was constructed empty.
+// Intermediate parents are not consulted: their totals move with roles and
+// already overlap under the root, which alone bounds the tree's memory.
+func (self *TransferMemoryBudget) rootShareByteCount(byteCount ByteCount) ByteCount {
+	root := self.admissionRoot()
+	if root == self || byteCount <= 0 {
+		return byteCount
+	}
+	nominal := root.nominalByteCount
+	limit := max(0, root.totalByteCount.Load())
+	if nominal <= 0 || nominal <= limit {
+		return byteCount
+	}
+	// limit < nominal, so the 128-bit product's high word is below the
+	// divisor and the quotient fits; it is at most byteCount.
+	hi, lo := bits.Mul64(uint64(byteCount), uint64(limit))
+	quotient, _ := bits.Div64(hi, lo, uint64(nominal))
+	return ByteCount(quotient)
 }
 
 // addFloor and removeFloor track the guaranteed floors of attached queues, so
