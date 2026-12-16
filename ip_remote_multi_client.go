@@ -758,6 +758,19 @@ type MultiClientSettings struct {
 	// A client with no local route (NeverRouteLocally) dials nothing: its local
 	// nat has no egress (LocalUserNatSettings.NoEgress), and this is not used.
 	LocalDialContextSettings *DialContextSettings
+	// LocalUserNatSettings, when set, is the internal local user nat's profile
+	// from the client's owner: flow caps, buffers and memory ledger
+	// (MemoryBudget). An owner with a ledger passes it so that the flows this
+	// client routes locally are charged to it. A full ledger refuses a new
+	// local flow, and the packet drops, as in the owner's other nats; it never
+	// moves to a provider. The client builds the nat from a copy and keeps its
+	// own rules: no per-source cap (every local flow is this client's), its Log
+	// when the settings have none, LocalDialContextSettings when set, and no
+	// egress when NeverRouteLocally. A nat the ledger refuses at construction
+	// is admitted by a later local send once the ledger has released capacity;
+	// until then the local route drops. Nil builds DefaultLocalUserNatSettings,
+	// sized from the process target, with no ledger.
+	LocalUserNatSettings *LocalUserNatSettings
 
 	SequenceBufferSize int
 	// Maximum paid SYN owners or empty publication events examined per reaper
@@ -2431,8 +2444,12 @@ type RemoteUserNatMultiClient struct {
 	// developer-menu action is rare enough that serializing it costs nothing.
 	reliabilitySettingsLock sync.Mutex
 
-	localUserNat      *LocalUserNat
-	localUserNatUnsub func()
+	// Set at construction and never changed, so the send paths read it
+	// unlocked; nil when the ledger refused it, and localUserNatAdmission
+	// admits it later (localNat).
+	localUserNat          *LocalUserNat
+	localUserNatUnsub     func()
+	localUserNatAdmission *multiClientLocalNatAdmission
 
 	// nil when `IpAssocSettings` is not set
 	ipAssoc *IpAssoc
@@ -3368,18 +3385,13 @@ func NewRemoteUserNatMultiClient(
 
 	securityPolicyStats := DefaultSecurityPolicyStatsCollector()
 
-	localUserNatSettings := DefaultLocalUserNatSettings()
-	// no ulimit for local traffic
-	localUserNatSettings.UdpBufferSettings.UserLimit = 0
-	localUserNatSettings.TcpBufferSettings.UserLimit = 0
-	localUserNatSettings.Log = log
-	if settings.LocalDialContextSettings != nil {
-		localUserNatSettings.UdpBufferSettings.DialContextSettings = settings.LocalDialContextSettings
-		localUserNatSettings.TcpBufferSettings.DialContextSettings = settings.LocalDialContextSettings
+	localUserNatSettings := multiClientLocalUserNatSettings(settings, log)
+	var localUserNatCapacity <-chan struct{}
+	if localUserNatSettings.MemoryBudget != nil {
+		// taken before the admission, so a release after a refusal is not lost
+		localUserNatCapacity = localUserNatSettings.MemoryBudget.CapacityNotify()
 	}
-	// a client with no local route has a local nat with no egress, so no
-	// path that reaches the nat sends from this host
-	localUserNatSettings.NoEgress = settings.NeverRouteLocally
+	// nil only when the ledger refuses the nat (localUserNatAdmission)
 	localUserNat := NewLocalUserNat(cancelCtx, "multi local", localUserNatSettings)
 
 	multiClient := &RemoteUserNatMultiClient{
@@ -3416,6 +3428,12 @@ func NewRemoteUserNatMultiClient(
 		flowReaperDone:               make(chan struct{}),
 		raceCompletions:              newLifecycleAdmission(),
 		removalReceiveDone:           make(chan struct{}),
+	}
+	if localUserNat == nil {
+		log.Warningf("[multi]local nat refused by its ledger; the local route drops until the ledger has room\n")
+		multiClient.localUserNatAdmission = newMultiClientLocalNatAdmission(
+			cancelCtx, localUserNatSettings, localUserNatCapacity, multiClient.localReceivePacket, log,
+		)
 	}
 	// every count recorded through the counters wakes a parked event epoch
 	multiClient.packetStatsCounters.changed = multiClient.eventEpochChange
@@ -3595,7 +3613,9 @@ func NewRemoteUserNatMultiClient(
 		limitedWindow.resizeMonitor.NotifyAll()
 	}
 
-	multiClient.localUserNatUnsub = localUserNat.AddReceivePacketCallback(multiClient.localReceivePacket)
+	if localUserNat != nil {
+		multiClient.localUserNatUnsub = localUserNat.AddReceivePacketCallback(multiClient.localReceivePacket)
+	}
 
 	// the apps' status reads the normal windows: the limited window adds its
 	// address-family and udp availability only, never its size, readiness,
@@ -7565,10 +7585,14 @@ func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 		}
 		return false
 	}
-	if !local || self.localUserNat == nil {
+	if !local {
 		return false
 	}
-	success := self.localUserNat.SendPacket(source, provideMode, packet, 0)
+	localUserNat := self.localNat()
+	if localUserNat == nil {
+		return false
+	}
+	success := localUserNat.SendPacket(source, provideMode, packet, 0)
 	if success {
 		self.packetStatsCounters.localEgressPacketCount.Add(1)
 		self.packetStatsCounters.localEgressByteCount.Add(int64(byteCount))
@@ -7832,7 +7856,11 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		return false
 	}
 	if local {
-		success := self.localUserNat.SendPacket(source, provideMode, packet, 0)
+		localUserNat := self.localNat()
+		if localUserNat == nil {
+			return false
+		}
+		success := localUserNat.SendPacket(source, provideMode, packet, 0)
 		if success {
 			self.packetStatsCounters.localEgressPacketCount.Add(1)
 			self.packetStatsCounters.localEgressByteCount.Add(int64(byteCount))
@@ -7962,7 +7990,8 @@ func (self *RemoteUserNatMultiClient) sendReassembledUdpFragmentsWithPolicy(
 		return false
 	}
 	if local {
-		if self.localUserNat == nil || !self.localUserNat.SendPackets(
+		localUserNat := self.localNat()
+		if localUserNat == nil || !localUserNat.SendPackets(
 			source,
 			provideMode,
 			fragments,
@@ -8366,7 +8395,8 @@ func (self *RemoteUserNatMultiClient) sendPreparedPacketGroup(
 	completeObservations bool,
 ) bool {
 	if local {
-		if self.localUserNat == nil || !self.localUserNat.SendPackets(
+		localUserNat := self.localNat()
+		if localUserNat == nil || !localUserNat.SendPackets(
 			source, provideMode, group.packets, timeout,
 		) {
 			return false
@@ -12130,8 +12160,11 @@ func (self *RemoteUserNatMultiClient) Close() {
 		window.Close()
 	}
 
-	self.localUserNat.Close()
-	self.localUserNatUnsub()
+	if self.localUserNat != nil {
+		self.localUserNat.Close()
+		self.localUserNatUnsub()
+	}
+	self.localUserNatAdmission.close()
 }
 
 // Joins detached flow drains, the local packet dispatcher, the flow reaper,
@@ -12165,10 +12198,12 @@ func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 			return err
 		}
 	}
-	if self.localUserNat == nil {
+	// closed above, so this admits nothing
+	localUserNat := self.localNat()
+	if localUserNat == nil {
 		return nil
 	}
-	return self.localUserNat.CloseAndWait(ctx)
+	return localUserNat.CloseAndWait(ctx)
 }
 
 type multiClientChannelUpdate struct {
