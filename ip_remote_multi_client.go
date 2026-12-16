@@ -291,6 +291,11 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// tcp connections are routinely idle between requests and users still
 		// consider them open; traditional vpns hold nat state for 5-30 minutes
 		TcpSequenceIdleTimeout: 600 * time.Second,
+		// the tunnel nat's default cap (TunnelNatMaxFlowCount); a tunnel nat's
+		// own cap lowers it
+		MaxFlowCount: 16 * 1024,
+		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
+		MaxFlowCountTcpLiveTimeout: 300 * time.Second,
 
 		// a window's ipv6 minimum from dualstack providers, dualproto
 		// providers before tcp ones, and the limited window for the tcp
@@ -781,7 +786,26 @@ type MultiClientSettings struct {
 	// 0 falls back to SequenceIdleTimeout, restoring the previous single-value
 	// behavior. See `sequenceIdleTimeout`.
 	TcpSequenceIdleTimeout time.Duration
-	WindowSizes            map[WindowType]WindowSizeSettings
+	// The most flow generations the multi client holds
+	// (ip_remote_multi_client_flow_table_cap.go). A new flow at the cap first
+	// retires one held generation, the cheapest to lose as the tunnel nat ranks
+	// its flows, least recently active first, so the table follows this count
+	// and not the rate of new flows times the idle timeouts above. With a
+	// TunnelNat the cap is the lower of this and the nat's MaxFlowCount (4,096
+	// on the iOS extension): every flow crosses the nat, so a generation past
+	// its cap is one the nat has dropped. 16,384, the tunnel nat's own default
+	// cap, bounds a client without one at about 100 MB, at about 6 KB a
+	// generation with its indexes. Non-positive sets no cap of its own: the
+	// tunnel nat's holds when one is set, and none otherwise.
+	MaxFlowCount int
+	// At the cap, a TCP connection answered by its last packet and active within
+	// this is live, retired only when every generation held is one (see
+	// MaxFlowCount). 300 s, the provider's TCP idle reaper
+	// (DefaultTcpBufferSettings), as the tunnel nat ranks its connections: one
+	// idle past it is gone at its provider. Non-positive keeps every answered
+	// connection live until its idle timeout.
+	MaxFlowCountTcpLiveTimeout time.Duration
+	WindowSizes                map[WindowType]WindowSizeSettings
 	// Positive limits cap only default windows; explicit profiles and fixed
 	// destinations keep their caller-selected topology. Zero is unchanged.
 	WindowSizeLimit int
@@ -2254,6 +2278,9 @@ type RemoteUserNatMultiClient struct {
 	// Native ready-only offers can refuse unavailable routes or admission
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
+	// the generations the flow table's cap retired
+	// (ip_remote_multi_client_flow_table_cap.go)
+	flowTableCapRetiredCount atomic.Uint64
 	// Best-effort removal-generated packets are delivered by one isolated
 	// worker. A permanently blocked downstream therefore cannot wedge the
 	// maintenance paths; the fixed queue caps retained packets and memory.
@@ -2349,7 +2376,11 @@ type RemoteUserNatMultiClient struct {
 	// old generation still needs its client/affinity cleanup without deleting
 	// the replacement. Provider probes deliberately stay out and retain their
 	// explicit unregister lifecycle.
-	flowUpdates      map[*multiClientChannelUpdate]bool
+	flowUpdates map[*multiClientChannelUpdate]bool
+	// flowUpdates' generations by their class at their last packet, each least
+	// recently active first, for the cap
+	// (ip_remote_multi_client_flow_table_cap.go).
+	flowOrders       [multiClientFlowOrderCount]multiClientFlowOrder
 	affinityIp4Paths map[Ip4Path]map[Ip4Path]time.Time
 	affinityIp6Paths map[Ip6Path]map[Ip6Path]time.Time
 	// The affinity index entries that no longer name their tuple's current
@@ -5916,14 +5947,16 @@ func sequenceIdleTimeoutWithSettings(ipPath *IpPath, reliabilitySettings *Reliab
 }
 
 // retiredMultiClientFlow carries the leaf-lock work out of stateLock. The
-// reaper removes routing ownership atomically under the parent lock, then
-// records rewards, constructs any teardown packet, and closes race state with
-// no parent lock held.
+// reaper, and the flow table's cap, remove routing ownership atomically under
+// the parent lock, then record rewards, construct any teardown packet, and
+// close race state with no parent lock held.
 type retiredMultiClientFlow struct {
 	update       *multiClientChannelUpdate
 	client       *multiClientChannel
 	shouldSignal bool
 	stickyTrim   bool
+	// retired by the flow table's cap (ip_remote_multi_client_flow_table_cap.go)
+	flowTableCap bool
 }
 
 // notifyFlowReaper is an edge-triggered wake. It is nil-safe for the small
@@ -5999,31 +6032,6 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 			nextDeadline = deadline
 		}
 	}
-	retire := func(update *multiClientChannelUpdate) {
-		shouldSignal := !update.IsDone()
-		// Mark the generation done before releasing the routing lock. An
-		// in-flight send that acquired the update just before this scan can then
-		// neither start another race nor re-add the detached generation to
-		// clientUpdates after the reaper removed it.
-		update.cancel()
-		client := update.client.Load()
-		update.client.Store(nil)
-		if client != nil {
-			if updates, ok := self.clientUpdates[client]; ok {
-				delete(updates, update)
-				if len(updates) == 0 {
-					delete(self.clientUpdates, client)
-				}
-			}
-		}
-		retired = append(retired, retiredMultiClientFlow{
-			update:       update,
-			client:       client,
-			shouldSignal: shouldSignal,
-			stickyTrim:   stickyTrim[update],
-		})
-	}
-
 	for update := range self.flowUpdates {
 		if update == nil {
 			delete(self.flowUpdates, update)
@@ -6043,31 +6051,9 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 			continue
 		}
 
-		delete(self.flowUpdates, update)
-		if update.ipPath != nil {
-			switch update.ipPath.Version {
-			case 4:
-				ip4Path := update.ipPath.ToIp4Path()
-				// A completed generation can already have been replaced at this
-				// tuple. Remove routing and affinity state only when it is still
-				// ours; client bookkeeping below remains generation-specific.
-				if current := self.ip4PathUpdates[ip4Path]; current == update {
-					self.deleteIp4PathUpdateWithLock(ip4Path)
-					for affinityIp4Path := range update.affinityIp4Paths {
-						self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
-					}
-				}
-			case 6:
-				ip6Path := update.ipPath.ToIp6Path()
-				if current := self.ip6PathUpdates[ip6Path]; current == update {
-					self.deleteIp6PathUpdateWithLock(ip6Path)
-					for affinityIp6Path := range update.affinityIp6Paths {
-						self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
-					}
-				}
-			}
-		}
-		retire(update)
+		flow := self.detachFlowWithLock(update)
+		flow.stickyTrim = stickyTrim[update]
+		retired = append(retired, flow)
 	}
 
 	if !nextDeadline.IsZero() {
@@ -6076,10 +6062,67 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 	return retired, 0, false
 }
 
+// Detaches one generation from the flow table, for the reaper and the flow
+// table's cap: its flowUpdates entry and activity order, its tuple's route and
+// affinity entries while the tuple is still its own, and its client's entry.
+// The caller finishes it with no lock held (finishRetiredFlows).
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChannelUpdate) retiredMultiClientFlow {
+	self.removeFlowUpdateWithLock(update)
+	if update.ipPath != nil {
+		switch update.ipPath.Version {
+		case 4:
+			ip4Path := update.ipPath.ToIp4Path()
+			// A completed generation can already have been replaced at this
+			// tuple. Remove routing and affinity state only when it is still
+			// ours; client bookkeeping below remains generation-specific.
+			if current := self.ip4PathUpdates[ip4Path]; current == update {
+				self.deleteIp4PathUpdateWithLock(ip4Path)
+				for affinityIp4Path := range update.affinityIp4Paths {
+					self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
+				}
+			}
+		case 6:
+			ip6Path := update.ipPath.ToIp6Path()
+			if current := self.ip6PathUpdates[ip6Path]; current == update {
+				self.deleteIp6PathUpdateWithLock(ip6Path)
+				for affinityIp6Path := range update.affinityIp6Paths {
+					self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
+				}
+			}
+		}
+	}
+	shouldSignal := !update.IsDone()
+	// Mark the generation done before releasing the routing lock. An
+	// in-flight send that acquired the update just before this scan can then
+	// neither start another race nor re-add the detached generation to
+	// clientUpdates after the reaper removed it.
+	update.cancel()
+	client := update.client.Load()
+	update.client.Store(nil)
+	if client != nil {
+		if updates, ok := self.clientUpdates[client]; ok {
+			delete(updates, update)
+			if len(updates) == 0 {
+				delete(self.clientUpdates, client)
+			}
+		}
+	}
+	return retiredMultiClientFlow{
+		update:       update,
+		client:       client,
+		shouldSignal: shouldSignal,
+	}
+}
+
 func (self *RemoteUserNatMultiClient) finishRetiredFlows(retired []retiredMultiClientFlow) {
 	for _, flow := range retired {
 		if flow.stickyTrim {
 			self.reliabilityMetrics.stickyFlowRetired()
+		}
+		if flow.flowTableCap {
+			self.addFlowTableCapRetiredCount(1)
 		}
 		if flow.client != nil {
 			self.recordAffinityPerformance(flow.update, flow.client)
@@ -6244,6 +6287,13 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 		return nil, nil, nil
 	}
 
+	// The generations the flow table's cap retires for a new one finish once
+	// the parent lock is released: deferred first, this runs after the unlock
+	// below (ip_remote_multi_client_flow_table_cap.go).
+	var retired []retiredMultiClientFlow
+	defer func() {
+		self.finishRetiredFlows(retired)
+	}()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -6259,13 +6309,11 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.affinityDeliveryActiveWithLock(ipPath) {
 				return nil, nil, nil
 			}
+			retired = self.makeFlowRoomWithLock(time.Now())
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			self.reliabilityMetrics.flowOpened()
 			self.setIp4PathUpdateWithLock(ip4Path, update)
-			if self.flowUpdates == nil {
-				self.flowUpdates = map[*multiClientChannelUpdate]bool{}
-			}
-			self.flowUpdates[update] = true
+			self.addFlowUpdateWithLock(update)
 			self.notifyFlowReaper()
 
 			var affinityIpPaths []*IpPath
@@ -6380,7 +6428,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			previousClient = update.client.Load()
 		}
 
-		update.activityTime = time.Now()
+		self.touchFlowUpdateWithLock(update, time.Now())
 		return update, previousClient, update.client.Load()
 	case 6:
 		ip6Path := ipPath.ToIp6Path()
@@ -6393,13 +6441,11 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.affinityDeliveryActiveWithLock(ipPath) {
 				return nil, nil, nil
 			}
+			retired = self.makeFlowRoomWithLock(time.Now())
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			self.reliabilityMetrics.flowOpened()
 			self.setIp6PathUpdateWithLock(ip6Path, update)
-			if self.flowUpdates == nil {
-				self.flowUpdates = map[*multiClientChannelUpdate]bool{}
-			}
-			self.flowUpdates[update] = true
+			self.addFlowUpdateWithLock(update)
 			self.notifyFlowReaper()
 
 			var affinityIpPaths []*IpPath
@@ -6485,7 +6531,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			previousClient = update.client.Load()
 		}
 
-		update.activityTime = time.Now()
+		self.touchFlowUpdateWithLock(update, time.Now())
 		return update, previousClient, update.client.Load()
 	default:
 		panic(fmt.Errorf("Bad protocol version %d", ipPath.Version))
@@ -6510,14 +6556,14 @@ func (self *RemoteUserNatMultiClient) receiveUpdate(ipPath *IpPath) *multiClient
 		ip4Path := ipPath.ToIp4Path()
 		update := self.ip4PathUpdates[ip4Path]
 		if update != nil {
-			update.activityTime = time.Now()
+			self.touchFlowUpdateWithLock(update, time.Now())
 			return update
 		}
 	case 6:
 		ip6Path := ipPath.ToIp6Path()
 		update := self.ip6PathUpdates[ip6Path]
 		if update != nil {
-			update.activityTime = time.Now()
+			self.touchFlowUpdateWithLock(update, time.Now())
 			return update
 		}
 	default:
@@ -6971,7 +7017,7 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 						self.deleteIp6PathUpdateWithLock(path)
 					}
 				}
-				delete(self.flowUpdates, update)
+				self.removeFlowUpdateWithLock(update)
 				delete(updates, update)
 				update.discoveryAttemptStamp.Add(1)
 				update.sourceReset.Store(true)
@@ -12078,6 +12124,7 @@ func (self *RemoteUserNatMultiClient) Close() {
 			appendUpdate(transition.next)
 		}
 		clear(self.flowUpdates)
+		self.clearFlowOrdersWithLock()
 		clear(self.ip4PathUpdates)
 		clear(self.ip6PathUpdates)
 		clear(self.affinityIp4Paths)
@@ -12320,7 +12367,14 @@ type multiClientChannelUpdate struct {
 	// activityTime is guarded by the parent stateLock (written during the path
 	// map lookup in send/receiveUpdate).
 	activityTime time.Time
-	ipPath       *IpPath
+	// The parent's activity order this generation is linked in while
+	// flowUpdates holds it, and its neighbours there
+	// (ip_remote_multi_client_flow_table_cap.go). Guarded by the parent
+	// stateLock.
+	flowOrder     *multiClientFlowOrder
+	flowOrderPrev *multiClientChannelUpdate
+	flowOrderNext *multiClientChannelUpdate
+	ipPath        *IpPath
 
 	sequencePacketCount int // guarded by stateLock
 	// ackPerformance observes cumulative inner-TCP ACK sequence progress on

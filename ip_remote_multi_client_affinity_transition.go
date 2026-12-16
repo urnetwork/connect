@@ -133,11 +133,11 @@ func (self *multiClientAffinityTransition) admit() {
 		case 6:
 			parent.setIp6PathUpdateWithLock(self.next.ipPath.ToIp6Path(), self.next)
 		}
+		// A renewal replaces the generation it cancels below, so it takes no
+		// room under the flow table's cap
+		// (ip_remote_multi_client_flow_table_cap.go).
 		self.next.activityTime = time.Now()
-		if parent.flowUpdates == nil {
-			parent.flowUpdates = map[*multiClientChannelUpdate]bool{}
-		}
-		parent.flowUpdates[self.next] = true
+		parent.addFlowUpdateWithLock(self.next)
 		parent.joinRenewedAffinityWithLock(self.next)
 		parent.reliabilityMetrics.flowOpened()
 		parent.notifyFlowReaper()
