@@ -21,6 +21,8 @@ func newProviderDatagramReturnPolicyTest(t *testing.T, noAck ...bool) (*windowRo
 	t.Cleanup(func() { assertRetainedBudgetBalance(t, root) })
 	fixture := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 		settings.ResendQueueBudget = NewTransferMemoryBudgetWithParent(root.TotalByteCount(), root)
+		// the budgets count queue bytes alone, without sequence envelopes
+		settings.SequenceMemoryByteCount = 0
 		settings.ResendQueueRetainedByteAccounting = true
 		settings.SequenceBufferSize = 1
 		settings.AckTimeout = 100 * time.Millisecond
@@ -368,6 +370,8 @@ func testProviderDatagramActualUdpSocketAndProviderClose(t *testing.T, noAckOver
 	settings.EncryptionSettings.Mode = EncryptionModeOff
 	settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 	settings.SendBufferSettings.ResendQueueBudget = NewTransferMemoryBudgetWithParent(root.TotalByteCount(), root)
+	// the budgets count queue bytes alone, without sequence envelopes
+	settings.SendBufferSettings.SequenceMemoryByteCount = 0
 	settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
 	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 	peer := NewId()

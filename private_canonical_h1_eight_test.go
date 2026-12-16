@@ -79,6 +79,8 @@ func runH1EightOriginalCustody(t *testing.T, logical bool) {
 		leaf := NewTransferMemoryBudgetWithParent(2*1024*1024, root)
 		fixture := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 			settings.ResendQueueBudget = leaf
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true
 			settings.ResendQueueMaxByteCount = 2 * 1024 * 1024
 			settings.ResendQueueMinByteCount = 0
@@ -245,6 +247,8 @@ func TestCanonicalH1EightFullContractRewriteAndEncryptionKeepRetainedCharge(t *t
 			settings := DefaultSendBufferSettings()
 			settings.ProtocolVersion = version
 			settings.ResendQueueBudget = leaf
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true
 			sequence := NewSendSequence(context.Background(), &Client{log: NewNoopLogger()}, nil, NewId(), MultiHopId{}, false, false, false, sequenceTlsRoleClient, false, settings)
 			defer sequence.Close()

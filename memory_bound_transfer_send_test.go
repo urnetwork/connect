@@ -181,16 +181,17 @@ func TestMemoryBoundTransferSendSequenceRetiresIdleDestinations(t *testing.T) {
 	}
 }
 
-// Live send sequences are charged to nothing and capped by nothing: a client
-// opens one sequence and one goroutine per active destination (and lane) for
-// as long as each stays inside IdleTimeout, while every budget the client owns
-// reads zero. The bound this asserts is the one the receive side already has
-// (ReceiveBufferSettings.MaxPeerSequenceCount) expressed in bytes: the live
-// sequences' own known state must fit the client's transfer budget, and that
-// budget must be charged for it.
+// A client's live send sequences are charged to its transfer budget and
+// bounded by it. A client opens one sequence and one goroutine per active
+// destination (and lane) and keeps it for IdleTimeout; each now holds an
+// envelope (SendBufferSettings.SequenceMemoryByteCount) on the parent of its
+// resend leaf, and a new destination the budget cannot pay for retires an
+// idle sequence first. The bound this asserts is the one the receive side
+// already has (ReceiveBufferSettings.MaxPeerSequenceCount) expressed in bytes:
+// the live sequences' own known state must fit the client's transfer budget,
+// and that budget must be charged for it. Before, 256 destinations held 256
+// sequences and goroutines with every budget the client owns at zero.
 func TestMemoryBoundTransferSendSequenceCountChargesClientBudget(t *testing.T) {
-	t.Skip("UNBOUNDED on main: send sequences are neither charged to the client's transfer budget nor capped in count " +
-		"(SendBuffer.createSendSequence, transfer.go:6716); 256 live destinations hold 256 sequences and goroutines with the budget at zero")
 	assertMessagePoolOwnership(t)
 	const destinationCount = 256
 	synctest.Test(t, func(t *testing.T) {

@@ -74,6 +74,8 @@ func TestReliableRawContractGrowthRetainsOriginalAndRollsBackOnlyDataDebit(t *te
 			settings.SendBufferSettings.WindowSizing = WindowSizingConstant
 			settings.SendBufferSettings.ApplyWindowSizing()
 			settings.SendBufferSettings.ResendQueueBudget = NewTransferMemoryBudgetWithParent(2*1024*1024, root)
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SendBufferSettings.SequenceMemoryByteCount = 0
 			settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
 			settings.SendBufferSettings.ResendQueueMaxByteCount = 2 * 1024 * 1024
 			settings.SendBufferSettings.ResendQueueMinByteCount = 0

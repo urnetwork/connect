@@ -36,6 +36,8 @@ func TestReliableReadyCoalescerRestoresEveryOriginalInOrderAfterReservationRace(
 		resumePrepare := func() { prepareReleaseOnce.Do(func() { close(prepareRelease) }) }
 		target := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 			settings.ResendQueueBudget = NewTransferMemoryBudgetWithParent(2*1024*1024, root)
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true
 			settings.ResendQueueMaxByteCount = 2 * 1024 * 1024
 			settings.ResendQueueMinByteCount = 0

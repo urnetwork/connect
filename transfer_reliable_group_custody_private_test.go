@@ -42,6 +42,8 @@ func TestReliableH1GroupKeepsCustodyAcrossChunkPlanningPressure(t *testing.T) {
 			leaf := NewTransferMemoryBudgetWithParent(2*1024*1024, root)
 			f := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 				settings.ResendQueueBudget = leaf
+				// the budgets count queue bytes alone, without sequence envelopes
+				settings.SequenceMemoryByteCount = 0
 				settings.ResendQueueRetainedByteAccounting = true
 				// A fixed logical window isolates the retained-byte admission
 				// boundary. Its 2-MiB ceiling cannot enlarge the shared budget.
