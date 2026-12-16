@@ -25,7 +25,7 @@ func TestProberSkipsQueuedProviderQualifiedByTraffic(t *testing.T) {
 		parent.windows = map[WindowType]*multiClientWindow{WindowTypeQuality: window}
 
 		clientCancels := map[*multiClientChannel]context.CancelFunc{}
-		for range proberConcurrency + 2 {
+		for range parent.settings.ProberConcurrency + 2 {
 			client := probeTestChannel(parent.settings)
 			client.args.ClientId = NewId()
 			client.args.Destination = RequireMultiHopId(NewId())
@@ -61,8 +61,8 @@ func TestProberSkipsQueuedProviderQualifiedByTraffic(t *testing.T) {
 		time.Sleep(parent.settings.ProberJoinDelay)
 		synctest.Wait()
 		active := activeProbers()
-		if len(active) != proberConcurrency {
-			t.Fatalf("probe workers held by %d providers, want %d", len(active), proberConcurrency)
+		if len(active) != parent.settings.ProberConcurrency {
+			t.Fatalf("probe workers held by %d providers, want %d", len(active), parent.settings.ProberConcurrency)
 		}
 		waiting := []*multiClientChannel{}
 		for client := range clientCancels {

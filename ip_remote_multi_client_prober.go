@@ -572,18 +572,126 @@ func (self *proberSweepTally) recordOutcome(result probeResult, skipped bool) (p
 
 // --- the prober loop ---
 
-const (
-	// proberConcurrency bounds in-flight probe passes. Each pass is a handful
-	// of packets but up to ~2x ProbeTimeout of waiting; 4 keeps a cold-start
-	// sweep of a full window inside a few scans without ever having more than
-	// a few kilobytes of probe traffic outstanding.
-	proberConcurrency = 4
-)
+// probePassSchedule is the one schedule of qualification probe passes that the
+// prober loop (runProber) and the developer action (ProbeAllExits) share. A
+// pass is a goroutine of its own, admitted by start and ended by end, that
+// waits its turn on the semaphore. An exit has at most one admitted pass,
+// queued or in flight, and at most MultiClientSettings.ProberConcurrency
+// passes hold the semaphore. So the two callers together hold at most one
+// pass goroutine per exit and ProberConcurrency passes on the wire, however
+// often the action is called. close refuses later passes, and Done closes
+// once every admitted pass has ended, which CloseAndWait joins.
+//
+// Safe for concurrent use. stateLock is a leaf, held only for the set.
+type probePassSchedule struct {
+	stateLock sync.Mutex
+	// exits with an admitted pass, queued or in flight
+	scheduledClients map[*multiClientChannel]bool
+	closed           bool
+	// closes once closed and every admitted pass has ended
+	done chan struct{}
+	// one token per pass in flight
+	semaphore chan struct{}
+}
+
+// newProbePassSchedule builds an open schedule. Nil settings, or a
+// non-positive ProberConcurrency, run one pass at a time.
+func newProbePassSchedule(settings *MultiClientSettings) *probePassSchedule {
+	concurrency := 1
+	if settings != nil && 0 < settings.ProberConcurrency {
+		concurrency = settings.ProberConcurrency
+	}
+	return &probePassSchedule{
+		scheduledClients: map[*multiClientChannel]bool{},
+		done:             make(chan struct{}),
+		semaphore:        make(chan struct{}, concurrency),
+	}
+}
+
+// probePasses is the multi client's probe pass schedule, built at first use.
+// A parent assembled literally (the test fixtures) gets one from its settings
+// like any other.
+func (self *RemoteUserNatMultiClient) probePasses() *probePassSchedule {
+	self.probePassScheduleOnce.Do(func() {
+		self.probePassSchedule = newProbePassSchedule(self.settings)
+	})
+	return self.probePassSchedule
+}
+
+// scheduled reports whether the exit has an admitted pass, queued or in
+// flight.
+func (self *probePassSchedule) scheduled(client *multiClientChannel) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.scheduledClients[client]
+}
+
+// start admits a pass for the exit. False when it already has one, queued or
+// in flight, or the schedule is closed. Each true return is paired with end
+// when the pass goroutine ends.
+func (self *probePassSchedule) start(client *multiClientChannel) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed || self.scheduledClients[client] {
+		return false
+	}
+	self.scheduledClients[client] = true
+	return true
+}
+
+// end retires the exit's admitted pass.
+func (self *probePassSchedule) end(client *multiClientChannel) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	delete(self.scheduledClients, client)
+	if self.closed && len(self.scheduledClients) == 0 {
+		close(self.done)
+	}
+}
+
+// acquire waits for a turn on the wire. False when the multi client or the
+// exit ends first (a nil channel never does), so a closing parent or a dying
+// exit releases its queued pass instead of holding it. Each true return is
+// paired with release.
+func (self *probePassSchedule) acquire(parentDone <-chan struct{}, clientDone <-chan struct{}) bool {
+	select {
+	case self.semaphore <- struct{}{}:
+		return true
+	case <-parentDone:
+		return false
+	case <-clientDone:
+		return false
+	}
+}
+
+func (self *probePassSchedule) release() {
+	<-self.semaphore
+}
+
+// close refuses later passes. It does not wait: passes end on the multi
+// client's context, and CloseAndWait joins Done.
+func (self *probePassSchedule) close() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.closed = true
+	if len(self.scheduledClients) == 0 {
+		close(self.done)
+	}
+}
+
+// Done closes after close and the end of the last admitted pass.
+func (self *probePassSchedule) Done() <-chan struct{} {
+	return self.done
+}
 
 // proberCandidate is what the planner knows about one window client. A plain
 // value struct so the plan is a pure function of it -- see proberPlan.
 type proberCandidate struct {
-	// inFlight: a pass for this client is currently running
+	// inFlight: the client has a pass queued or in flight, from the loop or
+	// from ProbeAllExits (probePassSchedule)
 	inFlight bool
 	// flowCount is the client's live flow count (the existing clientFlowCount
 	// callback readout)
@@ -683,10 +791,16 @@ func proberPlan(now time.Time, candidates []proberCandidate, settings *MultiClie
 // honored per scan (off = the scan does nothing), and probeExit itself checks
 // again, so a mid-pass toggle can cost at most one already-started pass.
 //
-// Lock discipline: the loop's own bookkeeping (in-flight and last-attempt
-// maps) lives under a private leaf mutex held only for map reads/writes --
-// never across clientFlowCount or qualificationSnapshot (both take the parent
-// stateLock inside) and never across a probe pass (which waits on the
+// The passes go through the schedule ProbeAllExits shares (probePassSchedule):
+// an exit with a pass queued or in flight, from either, is never doubled, and
+// at most ProberConcurrency passes are in flight. A pick that ProbeAllExits
+// admitted between the scan and the start counts as skipped in the sweep, its
+// pass being the other's.
+//
+// Lock discipline: the last-attempt map is the loop's own, read and written
+// only by this goroutine. The schedule's lock is a leaf, held only for its
+// set -- never across clientFlowCount or qualificationSnapshot (both take the
+// parent stateLock inside) and never across a probe pass (which waits on the
 // network). The pass goroutines hold no lock at all while probing, which is
 // the established F-1 rule.
 //
@@ -699,9 +813,7 @@ func proberPlan(now time.Time, candidates []proberCandidate, settings *MultiClie
 // previous scan's client list, live set and candidates, so a scan that
 // schedules nothing allocates nothing.
 func (self *RemoteUserNatMultiClient) runProber() {
-	sem := make(chan struct{}, proberConcurrency)
-	var stateMutex sync.Mutex
-	inFlight := map[*multiClientChannel]bool{}
+	schedule := self.probePasses()
 	lastAttempt := map[*multiClientChannel]time.Time{}
 
 	var scanTimer *time.Timer
@@ -755,22 +867,19 @@ func (self *RemoteUserNatMultiClient) runProber() {
 			clients = window.appendUnorderedClients(clients)
 		}
 
-		// forget departed clients so the maps track the window, not history.
-		// in-flight entries clear themselves when their pass ends (the pass
-		// notices the dead client and returns quickly on its cancelled ctx).
-		func() {
-			stateMutex.Lock()
-			defer stateMutex.Unlock()
-			for _, client := range clients {
-				live[client] = true
+		// forget departed clients so the map tracks the window, not history.
+		// the schedule's entries clear themselves when their pass ends (the
+		// pass notices the dead client and returns quickly on its cancelled
+		// ctx).
+		for _, client := range clients {
+			live[client] = true
+		}
+		for client := range lastAttempt {
+			if !live[client] && !schedule.scheduled(client) {
+				delete(lastAttempt, client)
 			}
-			for client := range lastAttempt {
-				if !live[client] && !inFlight[client] {
-					delete(lastAttempt, client)
-				}
-			}
-			clear(live)
-		}()
+		}
+		clear(live)
 
 		now := time.Now()
 		if cap(candidates) < len(clients) {
@@ -783,17 +892,13 @@ func (self *RemoteUserNatMultiClient) runProber() {
 			// held here, per the clientFlowCount contract
 			flowCount := self.clientFlowCount(client)
 			lastProbeAt, qualifiedAt, _ := self.qualificationSnapshot(client.probeDestination())
-			func() {
-				stateMutex.Lock()
-				defer stateMutex.Unlock()
-				candidates[i] = proberCandidate{
-					inFlight:      inFlight[client],
-					flowCount:     flowCount,
-					lastAttemptAt: lastAttempt[client],
-					lastProbeAt:   lastProbeAt,
-					qualifiedAt:   qualifiedAt,
-				}
-			}()
+			candidates[i] = proberCandidate{
+				inFlight:      schedule.scheduled(client),
+				flowCount:     flowCount,
+				lastAttemptAt: lastAttempt[client],
+				lastProbeAt:   lastProbeAt,
+				qualifiedAt:   qualifiedAt,
+			}
 		}
 
 		var picks []int
@@ -821,33 +926,48 @@ func (self *RemoteUserNatMultiClient) runProber() {
 		// about the phone -- indistinguishable, one line at a time, from a
 		// pool of bad providers.
 		sweepTally := &proberSweepTally{scheduled: len(picks)}
+		// the result line comes from whichever outcome completes the tally
+		recordOutcome := func(result probeResult, skipped bool) {
+			line, ok := sweepTally.recordOutcome(result, skipped)
+			if !ok {
+				return
+			}
+			uplinkStale, _ := self.uplinkGate(time.Now())
+			loggerOrDefault(self.log).Infof("%s\n", relEvent(
+				"probe_sweep_result",
+				"passed", line.passed,
+				"failed", line.failed,
+				"silent", line.silent,
+				"skipped", line.skipped,
+				"scheduled", line.scheduled,
+				// the phone-side context for the WHOLE sweep: a sweep
+				// that failed entirely while the tunnel was silent is
+				// the device, not the pool
+				"uplinkstale", uplinkStale,
+			))
+		}
 
 		for _, i := range picks {
 			client := clients[i]
 			destination := client.probeDestination()
 			previousQualification := candidates[i].qualifiedAt
-			func() {
-				stateMutex.Lock()
-				defer stateMutex.Unlock()
-				inFlight[client] = true
-				lastAttempt[client] = now
-			}()
+			if !schedule.start(client) {
+				// ProbeAllExits admitted a pass for it since the scan, and
+				// that pass answers this pick; or the multi client closed
+				recordOutcome(probeResult{}, true)
+				continue
+			}
+			lastAttempt[client] = now
+			var clientDone <-chan struct{}
+			if client.ctx != nil {
+				clientDone = client.ctx.Done()
+			}
 			go HandleError(func() {
-				defer func() {
-					stateMutex.Lock()
-					defer stateMutex.Unlock()
-					delete(inFlight, client)
-				}()
-				// the semaphore wait respects teardown: a closing parent (or a
-				// dying exit) releases the sweep instead of queueing behind it
-				select {
-				case sem <- struct{}{}:
-				case <-self.ctx.Done():
+				defer schedule.end(client)
+				if !schedule.acquire(self.ctx.Done(), clientDone) {
 					return
 				}
-				defer func() {
-					<-sem
-				}()
+				defer schedule.release()
 				if client.IsDone() {
 					return
 				}
@@ -860,21 +980,7 @@ func (self *RemoteUserNatMultiClient) runProber() {
 					result = self.probeProviderPass(client, &previousQualification)
 					skipped = result.skipped
 				}
-				if line, ok := sweepTally.recordOutcome(result, skipped); ok {
-					uplinkStale, _ := self.uplinkGate(time.Now())
-					loggerOrDefault(self.log).Infof("%s\n", relEvent(
-						"probe_sweep_result",
-						"passed", line.passed,
-						"failed", line.failed,
-						"silent", line.silent,
-						"skipped", line.skipped,
-						"scheduled", line.scheduled,
-						// the phone-side context for the WHOLE sweep: a sweep
-						// that failed entirely while the tunnel was silent is
-						// the device, not the pool
-						"uplinkstale", uplinkStale,
-					))
-				}
+				recordOutcome(result, skipped)
 			})
 		}
 		clear(clients)
