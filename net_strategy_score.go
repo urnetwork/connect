@@ -91,6 +91,23 @@ type StrategyScoreSettings struct {
 	// stalling still loses its rank. Non-positive never keeps it; one or more
 	// always does.
 	RetainFailedProbability float64
+	// The share of a record's decayed evidence that must be deliveries for
+	// the record to count as a proven winner, which RetainFailedProbability
+	// may keep on a failed delivery. A half, the neutral score: a winner has
+	// delivered at least as often as it stalled. Non-positive makes no record
+	// a winner, so every failed delivery counts; above one no record reaches
+	// it either.
+	WinnerThreshold float64
+	// The weight of the prior (neutral when there is none) in a record's
+	// score, in observations: the score is (delivered + PriorMass * prior) /
+	// (total + PriorMass) over the decayed evidence. One: a single fresh
+	// verdict moves a dialer halfway from the prior (a neutral 0.5 to 0.75
+	// or 0.25), and once decay leaves less than one observation of evidence
+	// the prior outweighs it, which is how a stale winner loses its boost
+	// before the ttl. Non-positive gives the prior no weight: a record's
+	// score is its delivered share alone, however little evidence decay has
+	// left, and a dialer with no record still takes the prior.
+	PriorMass float64
 	// The most records the store keeps, one for each dialer with a verdict on
 	// each network. A new record first sweeps the expired ones and then, at
 	// the cap, evicts the least recently updated, so a host that names many
@@ -109,23 +126,16 @@ func DefaultStrategyScoreSettings() *StrategyScoreSettings {
 		HalfLife:                6 * time.Hour,
 		Ttl:                     24 * time.Hour,
 		RetainFailedProbability: 0.5,
+		WinnerThreshold:         0.5,
+		PriorMass:               1,
 		MaxRecordCount:          1024,
 	}
 }
 
-const (
-	// strategyScoreWinnerThreshold is the effective score at or above which a
-	// record is a "winner" for the retain-on-failure rule.
-	strategyScoreWinnerThreshold = 0.5
-	// strategyScorePriorMass is the pseudo-observation weight of the prior (or
-	// of neutral when there is no prior). As a record's decayed evidence falls
-	// below this, its score is pulled back toward the prior -- which is how a
-	// stale winner loses its boost even before the ttl.
-	strategyScorePriorMass = 1.0
-	// strategyScoreNeutral is the score that maps to a multiplier of 1.0: the
-	// value of an unknown dialer and the default prior.
-	strategyScoreNeutral = 0.5
-)
+// strategyScoreNeutral is the score that maps to a multiplier of 1.0: the
+// value of an unknown dialer and the default prior. A fact of
+// `scoreToMultiplier`, not a tunable.
+const strategyScoreNeutral = 0.5
 
 // strategyVerdict is the outcome of one dial, finalized after the delivery
 // canary rather than at the handshake.
@@ -196,7 +206,7 @@ type strategyScoreConfig struct {
 
 // decayedScore holds the delivered and total evidence mass as of updateTime.
 // The ratio alone is decay-invariant, so ranking uses the absolute masses
-// blended with the prior (`strategyScorePriorMass`): as the masses decay the
+// blended with the prior (`PriorMass`): as the masses decay the
 // blend reverts toward the prior, which is what makes a stale winner lose
 // weight.
 type decayedScore struct {
@@ -422,7 +432,8 @@ func (self *networkStrategyScores) recordVerdictForConfig(config *strategyScoreC
 		score.deliveredWeight += 1
 		score.totalWeight += 1
 	case verdictStalled, verdictFailed:
-		isWinner := strategyScoreWinnerThreshold <= score.decayedRatioAt(now, self.settings.HalfLife)
+		winnerThreshold := self.settings.WinnerThreshold
+		isWinner := 0 < winnerThreshold && winnerThreshold <= score.decayedRatioAt(now, self.settings.HalfLife)
 		if isWinner && retainCoin {
 			// keep the winner: do not count this failure against it
 			return
@@ -458,7 +469,12 @@ func (self *networkStrategyScores) weight(networkId string, dialerKey string) fl
 	factor := score.decayFactor(now, self.settings.HalfLife)
 	delivered := score.deliveredWeight * factor
 	total := score.totalWeight * factor
-	effective := (delivered + strategyScorePriorMass*priorValue) / (total + strategyScorePriorMass)
+	priorMass := max(self.settings.PriorMass, 0)
+	if total+priorMass <= 0 {
+		// no evidence left and no weight on the prior
+		return scoreToMultiplier(float32(priorValue))
+	}
+	effective := (delivered + priorMass*priorValue) / (total + priorMass)
 	return scoreToMultiplier(float32(effective))
 }
 
