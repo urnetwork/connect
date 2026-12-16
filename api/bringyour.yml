@@ -10684,14 +10684,29 @@ paths:
         still being processed; try again in a few minutes) or
         `start_failed`.
 
+        Its answer commits with the order's purchase, as /pay/gamma/intent's
+        does. A repeat of a key whose request made the order gets the order,
+        with its `order_token`, however that request ended; a repeat of a key
+        whose request ended without an answer and made no purchase runs again
+        once that request's 2 minute claim ends, rather than being answered
+        `idempotency_outcome_unknown`; a copy that ran past its claim while a
+        repeat took the key over rolls its purchase back and is answered 503
+        with a plain text body, and the repeat's answer stands.
+
         When the database's reply to the commit of the order's purchase is
         lost, the request reads whether it committed, as /pay/gamma/intent
         does: it answers the order when it did, and `start_failed` when it did
         not. When it cannot read that either, it answers 409
         `idempotency_outcome_unknown`, with a key or without one: the order
-        may have been made, so report the operation as failed. A new gift
-        purchase voids its purchase while it is still open, as it voids any
-        open gift purchase of the account.
+        may have been made, so report the operation as failed. A repeat of the
+        key gets the order when it was made, and runs again once the request's
+        2 minute claim ends when it was not. An app left without the answer
+        and without a key to repeat (its operation ended, or the page was
+        reloaded) reads /pay/gift/gamma-orders before it gives again: it lists
+        the order while its purchase can still be charged, while it is being
+        charged, and for a day after it was paid. A new gift purchase voids
+        its purchase while it is still open, as it voids any open gift
+        purchase of the account.
       operationId: payGiftGammaIntent
       security:
         - BearerAuth: []
@@ -10823,11 +10838,25 @@ paths:
       description: |
         Cancel a gift order's Gamma purchase, to pay for the gifts another
         way: the purchase /pay/gift/gamma-intent made for the order is voided
-        and can never be charged. The order is read with the `order_id` and
-        `order_token` that /pay/gift/gamma-intent returned, sent as
-        `order_id` and `token` in the body, as /pay/gift/order takes them; no
-        sign-in. The order stays `pending`, and no longer counts toward the
-        daily friend emails.
+        and can never be charged. The order stays `pending`, and no longer
+        counts toward the daily friend emails. The request names the order
+        one of two ways:
+
+        - With its token: the `order_id` and `order_token` that
+          /pay/gift/gamma-intent returned, sent as `order_id` and `token` in
+          the body, as /pay/gift/order takes them. No sign-in, and a bearer
+          sent with it is not read.
+        - With the paying account's sign-in: the `order_id` alone (no
+          `token`, or an empty one), as /pay/gift/gamma-orders lists it, and
+          the bearer of the account whose Gamma deposit pays the order, the
+          bearer /pay/gift/gamma-intent takes: a network JWT or an API key,
+          and a client JWT of any network but an Embed one, whose operator
+          hands its client JWTs to the users of its app (403, as there). This
+          is for an app that never got the order's answer, and so has no
+          token. An order that is not
+          that account's Gamma purchase, another account's included, is
+          answered exactly as an order that does not exist. Without a token,
+          a request with no bearer, or one that does not verify, is 401.
 
         `cancelled` is true once the order's purchase is voided: now, before
         (by a newer gift purchase, or an earlier cancel, so a repeated cancel
@@ -10842,16 +10871,31 @@ paths:
         - An order not paid with Gamma, or an `order_id` and `token` that open
           no order: `error.code` `invalid_request`, and `status` empty when
           no order matched.
+        - With the sign-in, an `order_id` that names no Gamma order of the
+          signed-in account: `error.code` `invalid_request` and `status`
+          empty, whether or not the order exists.
 
-        Unauthenticated, per-ip rate limited as /pay/gift/order is.
+        Per-ip rate limited as /pay/gift/order is.
       operationId: payGiftGammaCancel
-      security: []
+      security:
+        - {}
+        - BearerAuth: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/PayGiftOrderArgs"
+              $ref: "#/components/schemas/PayGiftGammaCancelArgs"
+            examples:
+              token:
+                summary: With the order's token
+                value:
+                  order_id: 3f2b1a0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9
+                  token: QWERTYUIOPASDFGHJKLZXCVBNM
+              signIn:
+                summary: With the paying account's sign-in, as /pay/gift/gamma-orders lists the order
+                value:
+                  order_id: 3f2b1a0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9
       responses:
         "200":
           description: Whether the order's Gamma purchase is cancelled, and the order's status.
@@ -10880,6 +10924,159 @@ paths:
                     status: paid
         "400":
           description: The body is not a JSON object of the arguments. Plain text body.
+        "401":
+          description: No `token`, and no bearer or one that does not verify. Plain text body.
+        "403":
+          description: |
+            No `token`, and the bearer is a client JWT (`by_client_jwt`) of an
+            Embed network: one with Embed enabled now or at any time before,
+            or with an Embed plan client allowance. Its operator hands its
+            client JWTs to the users of its app, so the cancel by sign-in is
+            the network's, as /pay/gift/gamma-intent is. Send the order's
+            token, or call with the network's root token (a network JWT) or
+            an API key. A client JWT of any other network is served. The
+            cancel did nothing.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: A client token cannot administer the network. Use the network's root token or an API key.
+        "429":
+          description: Too many requests from this address this minute. Plain text body.
+
+  /pay/gift/gamma-orders:
+    get:
+      tags: [Other]
+      summary: Pay Gift Gamma Orders
+      description: |
+        The signed-in account's gift orders paid with Gamma that an app must
+        show before it gives again: the server's re-check of a gift order
+        whose answer the app never got (a lost answer, an operation that ended
+        at its deadline, or a reload while /pay/gift/gamma-intent ran). It
+        lists, newest first and at most 10:
+
+        - An order whose purchase can still be charged: neither paid nor
+          voided, before its `expires_at` (`purchase.status.status` `pending`
+          or `seen`). An account has one at a time, since a new gift purchase
+          voids it.
+        - An order whose purchase is being charged: its spend sent to the
+          chain, or landed and being credited (`confirming`, or `review` with
+          `review_reason` `credit_failed`), also past its `expires_at`. A new
+          gift purchase is refused with `payment_in_progress` meanwhile.
+        - An order paid in the last day (`status` `paid`): giving again would
+          be a second order, charged too when the deposit covers it.
+
+        A purchase voided by a newer gift purchase or by
+        /pay/gift/gamma-cancel, and one that expired unpaid, are never
+        charged, and are not listed.
+
+        Each order is answered as /pay/gift/order answers it (`status`,
+        `quantity`, `delivery`, `send_on`, `friends_send_at`, `email_masked`,
+        `pdf_ready`), with its `order_id` and `bittensor_footer`, and its
+        `purchase` as /pay/gift/gamma-intent answered it, its status read now,
+        so the dialog can show the same panel: `deposit_hotkey`,
+        `amount_gamma`, the mint commands and `expires_at`. It answers no
+        credential: `status_token` is empty and there is no `order_token`,
+        since both are stored only as digests. Read this route again to follow
+        the purchase. To cancel a listed order's purchase, send its
+        `order_id` to /pay/gift/gamma-cancel with the same bearer and no
+        token.
+
+        It takes the bearer /pay/gift/gamma-intent takes: a network JWT or an
+        API key, and a client JWT of any network but an Embed one, whose
+        operator hands its client JWTs to the users of its app (403, as
+        there). A read: it takes no idempotency key, changes nothing, and is
+        never cached. Per-ip rate limited, as /pay/gift/order is.
+      operationId: payGiftGammaOrders
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: The account's gift orders paid with Gamma that can still be charged, are being charged, or were paid in the last day.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayGiftGammaOrdersResult"
+              examples:
+                open:
+                  summary: A gift order whose answer was lost, open and unpaid
+                  description: >-
+                    `<deposit_hotkey>` stands for the hotkey in your own answer,
+                    which belongs to your account. Mint only into that one, never
+                    into a hotkey copied from an example.
+                  value:
+                    orders:
+                      - order_id: 3f2b1a0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9
+                        status: pending
+                        quantity: 3
+                        delivery: them
+                        send_on: "2026-12-24"
+                        friends_send_at: null
+                        email_masked: b•••@example.com
+                        pdf_ready: false
+                        bittensor_footer: true
+                        purchase:
+                          intent_id: 6a1d3c2e-8b4f-4f0e-9c7a-2d5e1f3a4b6c
+                          status_token: ""
+                          plan: ""
+                          item_id: gift_pro_year
+                          delivery: code
+                          tier: ""
+                          offer_applied: false
+                          price_usd: 89.97
+                          regular_price_usd: 89.97
+                          amount_gamma: "89.97"
+                          reference: "0x9e1f0c3b7a6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f"
+                          netuid: 25
+                          deposit_hotkey: "<deposit_hotkey>"
+                          service_hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
+                          spender: ""
+                          min_daily_cap_gamma: "89.97"
+                          auto_min_daily_cap_gamma: "89.97"
+                          mint_daily_cap_gamma: "113"
+                          min_mint_gamma: "0.1"
+                          indicative_tao: "0.423592"
+                          mint_available: true
+                          mint_dry_run_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.423592 --daily-spend-cap-gamma 113 --dry-run
+                          mint_command: btcli tx mint-gamma --netuid 25 --hotkey <deposit_hotkey> --amount-tao 0.423592 --daily-spend-cap-gamma 113 -w <your_coldkey>
+                          disclaimer: Gamma can't be refunded or transferred. We charge only the price of what you buy. Unspent Gamma stays in your deposit and works only on SN25.
+                          automatic_notice: ""
+                          expires_at: "2026-11-15T12:00:00Z"
+                          status:
+                            intent_id: 6a1d3c2e-8b4f-4f0e-9c7a-2d5e1f3a4b6c
+                            purpose: purchase
+                            plan: ""
+                            item_id: gift_pro_year
+                            delivery: code
+                            status: pending
+                            review_reason: ""
+                            amount_gamma: "89.97"
+                            reference: "0x9e1f0c3b7a6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f"
+                            deposit_hotkey: "<deposit_hotkey>"
+                            deposit_balance_gamma: ""
+                            spendable_gamma: ""
+                            remaining_gamma: "89.97"
+                            daily_cap_gamma: ""
+                            min_daily_cap_gamma: "89.97"
+                            observed_block: null
+                            spent_block: null
+                            expires_at: "2026-11-15T12:00:00Z"
+                            credited_at: null
+                            balance_code: ""
+                            stray_tao_rao: 0
+                none:
+                  summary: No gift order to show
+                  value:
+                    orders: []
+          headers:
+            Cache-Control:
+              description: "`no-store`: the orders change as they are paid."
+              schema:
+                type: string
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -29468,9 +29665,57 @@ components:
         error:
           $ref: "#/components/schemas/PurchaseError"
 
+    PayGiftGammaOrdersResult:
+      type: object
+      required: [orders]
+      properties:
+        orders:
+          type: array
+          description: newest purchase first, at most 10; empty when there is none
+          items:
+            $ref: "#/components/schemas/PayGiftGammaOrder"
+
+    PayGiftGammaOrder:
+      description: |
+        A gift order of the account paid with Gamma, as /pay/gift/order
+        answers it, with its id and its purchase. `status` is `pending` until
+        the purchase is credited, then `paid`.
+      allOf:
+        - $ref: "#/components/schemas/PayGiftOrderResult"
+        - type: object
+          required: [order_id, bittensor_footer, purchase]
+          properties:
+            order_id:
+              type: string
+              format: uuid
+            bittensor_footer:
+              type: boolean
+              description: the order's "Made with Bittensor" line, as /pay/gift/gamma-intent took it
+            purchase:
+              $ref: "#/components/schemas/GammaPaymentIntentResult"
+              description: |
+                The order's purchase as /pay/gift/gamma-intent answered it,
+                its `status` read now, and with an empty `status_token`: this
+                read hands out no credential.
+
+    PayGiftGammaCancelArgs:
+      type: object
+      description: |
+        The order to cancel: its `order_id` and `token`, or its `order_id`
+        alone with the bearer of the account whose Gamma deposit pays it.
+      required:
+        - order_id
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        token:
+          type: string
+          description: the order's `order_token`, from /pay/gift/gamma-intent; absent or empty to cancel with the paying account's sign-in
+
     PayGiftOrderArgs:
       type: object
-      description: An order and its token, for /pay/gift/order, /pay/gift/cards.pdf and /pay/gift/gamma-cancel.
+      description: An order and its token, for /pay/gift/order and /pay/gift/cards.pdf.
       required:
         - order_id
         - token
