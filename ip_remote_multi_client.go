@@ -5995,11 +5995,20 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	rememberDeadline := func(deadline time.Time) {
+		if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
+			nextDeadline = deadline
+		}
+	}
+
 	// Affinity may deliberately grow one site's exit past the ordinary flow
 	// cap to preserve a stable egress IP. Bound the retained H1 state without
 	// changing that IP: select only the oldest idle excess TCP flows on each
 	// overloaded exit. Active flows are never selected, so a burst can exceed
-	// the steady bound temporarily and settle as connections go idle.
+	// the steady bound temporarily and settle as connections go idle. When
+	// part of the excess is not idle yet, the reaper wakes when the newest of
+	// it is, the excess-th oldest live TCP flow, rather than at the flows' own
+	// longer idle deadline: on a quiet window nothing else wakes it.
 	stickyTrim := map[*multiClientChannelUpdate]bool{}
 	stickyLimit := reliabilitySettings.MaxStickyFlowsPerExit
 	stickyIdle := reliabilitySettings.StickyFlowIdleTimeout
@@ -6009,11 +6018,10 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 			if excess <= 0 {
 				continue
 			}
-			candidates := make([]*multiClientChannelUpdate, 0, excess)
+			candidates := make([]*multiClientChannelUpdate, 0, len(updates))
 			for update := range updates {
 				if update == nil || update.IsDone() || update.ipPath == nil ||
-					update.ipPath.Protocol != IpProtocolTcp ||
-					now.Sub(update.activityTime) < stickyIdle {
+					update.ipPath.Protocol != IpProtocolTcp {
 					continue
 				}
 				candidates = append(candidates, update)
@@ -6021,15 +6029,14 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 			slices.SortFunc(candidates, func(a, b *multiClientChannelUpdate) int {
 				return a.activityTime.Compare(b.activityTime)
 			})
-			for _, update := range candidates[:min(excess, len(candidates))] {
+			trimCount := min(excess, len(candidates))
+			for _, update := range candidates[:trimCount] {
+				if now.Sub(update.activityTime) < stickyIdle {
+					rememberDeadline(candidates[trimCount-1].activityTime.Add(stickyIdle))
+					break
+				}
 				stickyTrim[update] = true
 			}
-		}
-	}
-
-	rememberDeadline := func(deadline time.Time) {
-		if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
-			nextDeadline = deadline
 		}
 	}
 	for update := range self.flowUpdates {
