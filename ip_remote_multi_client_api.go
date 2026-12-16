@@ -540,6 +540,15 @@ func NewApiMultiClientGenerator(
 	transportIdle := make(chan struct{})
 	close(transportIdle)
 
+	// A window never exits through its own device: the device's client
+	// (sourceClientId) is excluded like any constructor exclusion, whatever the
+	// caller passed. Its window would carry the device's traffic back to the
+	// device, and a balance probe for it would ask for a contract to the
+	// device's own client, which the platform refuses.
+	if sourceClientId != nil && *sourceClientId != (Id{}) {
+		excludeClientIds = append(slices.Clone(excludeClientIds), *sourceClientId)
+	}
+
 	platformTransportMode := settings.PlatformTransportMode
 	if platformTransportMode == TransportModeNone {
 		platformTransportMode = TransportModeAuto

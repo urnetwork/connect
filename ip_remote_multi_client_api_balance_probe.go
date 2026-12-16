@@ -18,8 +18,17 @@ import (
 )
 
 // Implements MultiClientGeneratorBalanceProbe. Safe for concurrent use.
+//
+// The probe asks under the device's own credential, so a destination that is
+// the device's own client (sourceClientId) would ask for a contract that names
+// one client as both parties, which the platform refuses. It is answered
+// unknown without a request; the generator never hands out such a
+// destination (NewApiMultiClientGenerator excludes it).
 func (self *ApiMultiClientGenerator) ProbeBalance(ctx context.Context, destinationId Id) BalanceProbeOutcome {
 	if self.api == nil {
+		return BalanceProbeUnknown
+	}
+	if self.sourceClientId != nil && *self.sourceClientId == destinationId {
 		return BalanceProbeUnknown
 	}
 	byJwt := self.api.ByJwt()
