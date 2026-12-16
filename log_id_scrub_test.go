@@ -485,7 +485,8 @@ func TestLogIdScanWorkIsLinear(t *testing.T) {
 	}
 	id := "01a25961-bacb-45d7-89cc-9817ca582cac"
 	mixed := "AO-J1O a@b.co +15555550100 2000000000001101 " + id + " cus_Syn7heticBuyer01 GPA.0000-0000-0000-00001 " +
-		testingEvmAddress + " " + testingSolanaAddress + " " + testingJsonToken(`{"n":"`+id+`"}`) + " " + testingBech32Address + " "
+		testingEvmAddress + " " + testingSolanaAddress + " " + testingJsonToken(`{"n":"`+id+`"}`) + " " + testingBech32Address + " " +
+		testingMoneroAddress + " " + testingZcashSaplingAddress + " " + testingZcashUnifiedAddress + " (555) 555-0100 1-555-555-0100 00 44 20 7946 0958 "
 	for _, c := range []struct {
 		name string
 		line []byte
@@ -515,6 +516,21 @@ func TestLogIdScanWorkIsLinear(t *testing.T) {
 		{name: "bech32 prefixes", line: repeat("bc1")},
 		{name: "bech32 prefixes and data", line: repeat("bc1q")},
 		{name: "bech32 addresses", line: repeat(testingBech32Address + " ")},
+		{name: "zcash prefixes", line: repeat("zs1")},
+		{name: "unified prefixes", line: repeat("u1")},
+		{name: "unified prefixes and data", line: repeat("zutest1q")},
+		{name: "unified addresses", line: repeat(testingZcashLongUnifiedAddress + " ")},
+		{name: "monero addresses", line: repeat(testingMoneroIntegratedAddress + " ")},
+		{name: "transparent addresses", line: repeat(testingZcashTestnetTransparentAddress + " ")},
+		{name: "formatted phones", line: repeat("(555) 555-0100 ")},
+		{name: "dashed phones", line: repeat("1-555-555-0100 ")},
+		{name: "phone prefixes", line: repeat("1 (")},
+		{name: "parentheses", line: repeat("(")},
+		{name: "ones", line: repeat("1 ")},
+		{name: "international phones", line: repeat("00 44 20 7946 0958 ")},
+		{name: "international prefixes", line: repeat("00 1 ")},
+		{name: "zeros", line: repeat("0 ")},
+		{name: "digit groups", line: repeat("00 12 345 ")},
 		{name: "every shape", line: repeat(mixed)},
 	} {
 		_, work := scanLogIdSpans(c.line)
@@ -649,6 +665,231 @@ func TestLogIdSafeCutKeepsATokenWholeHoweverLong(t *testing.T) {
 		joined := string(hasher.Scrub(text[:cut], testingLogIdNow)) + string(hasher.Scrub(text[cut:], testingLogIdNow))
 		if joined != want {
 			t.Fatalf("a flush after %d bytes cut at %d\n got %.120q\nwant %.120q", flushEnd, cut, joined, want)
+		}
+	}
+}
+
+// Visibly synthetic Monero and Zcash addresses: the shape of each, in base58
+// or bech32 characters, with no valid checksum, so none is a wallet.
+var (
+	testingMoneroAddress           = "4A" + strings.Repeat("Syn7hetic", 11)[:93]
+	testingMoneroSubaddress        = "8B" + strings.Repeat("Syn7hetic", 11)[:93]
+	testingMoneroIntegratedAddress = "4L" + strings.Repeat("Syn7hetic", 12)[:104]
+	testingMoneroStagenetAddress   = "5B" + strings.Repeat("Syn7hetic", 11)[:93]
+	testingMoneroTestnetSubaddress = "BZ" + strings.Repeat("Syn7hetic", 11)[:93]
+	testingZcashSproutAddress      = "zc" + strings.Repeat("Syn7hetic", 11)[:93]
+	testingZcashTransparentAddress = "t1" + strings.Repeat("Syn7hetic", 4)[:33]
+	testingZcashP2shAddress        = "t3" + strings.Repeat("Syn7hetic", 4)[:33]
+	// lower case alone, with no digit after its prefix
+	testingZcashTestnetTransparentAddress = "tm" + strings.Repeat("synthetic", 4)[:33]
+	// bech32 characters only: no 1, b, i or o after the separator
+	testingZcashSaplingAddress        = "zs1" + strings.Repeat("synthet", 11)[:75]
+	testingZcashTestnetSaplingAddress = "ztestsapling1" + strings.Repeat("synthet", 11)[:75]
+	testingZcashUnifiedAddress        = "u1" + strings.Repeat("synthet", 16)[:104]
+	testingZcashLongUnifiedAddress    = "u1" + strings.Repeat("synthet", 31)[:211]
+	testingZcashTestnetUnifiedAddress = "utest1" + strings.Repeat("synthet", 16)[:104]
+	testingZcashTransparentUnified    = "tu1" + strings.Repeat("synthet", 10)[:67]
+	testingZcashShieldedUnifiedTest   = "zutest1" + strings.Repeat("synthet", 16)[:104]
+	testingZcashTexAddress            = "tex1" + strings.Repeat("synthet", 6)[:38]
+)
+
+// Monero addresses (standard, subaddress, integrated, and the test networks')
+// and Zcash addresses (transparent, Sprout, Sapling, unified and TEX) become
+// wallet tokens in the contexts a line holds them. Monero's were longer than
+// any base58 run the scrubber took, and no bech32 part but Bitcoin's was
+// known, so each passed as written.
+func TestLogIdHasherHashesMoneroAndZcashAddresses(t *testing.T) {
+	hasher := testingLogIdHasher()
+	cases := []struct {
+		prefix string
+		value  string
+		suffix string
+	}{
+		{prefix: "xmr payout to ", value: testingMoneroAddress, suffix: " confirmed"},
+		{prefix: `{"address":"`, value: testingMoneroSubaddress, suffix: `"}`},
+		{prefix: "integrated=", value: testingMoneroIntegratedAddress, suffix: ","},
+		{prefix: "stagenet ", value: testingMoneroStagenetAddress, suffix: "\n"},
+		{prefix: "testnet ", value: testingMoneroTestnetSubaddress, suffix: "."},
+		{prefix: "sprout ", value: testingZcashSproutAddress, suffix: " funded"},
+		{prefix: "zec to ", value: testingZcashTransparentAddress, suffix: " sent"},
+		{prefix: "p2sh ", value: testingZcashP2shAddress, suffix: ""},
+		{prefix: "faucet ", value: testingZcashTestnetTransparentAddress, suffix: " paid"},
+		{prefix: "shielded to ", value: testingZcashSaplingAddress, suffix: " sent"},
+		{prefix: "QR ", value: strings.ToUpper(testingZcashSaplingAddress), suffix: "\n"},
+		{prefix: "testnet ", value: testingZcashTestnetSaplingAddress, suffix: ","},
+		{prefix: "ua=", value: testingZcashUnifiedAddress, suffix: "&amount=1"},
+		{prefix: "ua ", value: testingZcashLongUnifiedAddress, suffix: " (three receivers)"},
+		{prefix: "", value: testingZcashTestnetUnifiedAddress, suffix: ""},
+		{prefix: "revision 2 ", value: testingZcashTransparentUnified, suffix: " ok"},
+		{prefix: "revision 2 testnet ", value: testingZcashShieldedUnifiedTest, suffix: " ok"},
+		{prefix: "tex ", value: testingZcashTexAddress, suffix: " from binance"},
+	}
+	for _, c := range cases {
+		in := c.prefix + c.value + c.suffix
+		want := c.prefix + string(hasher.Token(LogIdKindWallet, []byte(c.value), testingLogIdNow)) + c.suffix
+		if got := string(hasher.Scrub([]byte(in), testingLogIdNow)); got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+// Runs that only look like a Monero or a Zcash address are left as written:
+// a base58 run of a Monero length without a Monero prefix, or of a length
+// next to one; bech32 runs one character short of or past a Zcash address's
+// length; a Zcash part inside a word; and a transparent prefix on a run of
+// another length.
+func TestLogIdScrubKeepsMoneroAndZcashLookalikes(t *testing.T) {
+	hasher := testingLogIdHasher()
+	for _, line := range []string{
+		"wrong prefix 3A" + strings.Repeat("Syn7hetic", 11)[:93] + "\n",
+		"one long 4A" + strings.Repeat("Syn7hetic", 11)[:94] + "\n",
+		"integrated prefix 8L" + strings.Repeat("Syn7hetic", 12)[:104] + "\n",
+		"short zs1" + strings.Repeat("synthet", 11)[:74] + " and long zs1" + strings.Repeat("synthet", 11)[:76] + "\n",
+		"short u1" + strings.Repeat("synthet", 10)[:66] + " and long u1" + strings.Repeat("synthet", 50)[:301] + "\n",
+		"menu1" + strings.Repeat("synthet", 16)[:104] + " is a word\n",
+		"short tex1" + strings.Repeat("synthet", 6)[:37] + " and long tex1" + strings.Repeat("synthet", 6)[:39] + "\n",
+		"tm" + strings.Repeat("synthetic", 4)[:34] + " is too long\n",
+		"zs1" + strings.Repeat("synthet", 11)[:40] + "b" + strings.Repeat("synthet", 11)[:34] + " holds a b\n",
+	} {
+		if got := string(hasher.Scrub([]byte(line), testingLogIdNow)); got != line {
+			t.Errorf("rewrote a lookalike\n got %q\nwant %q", got, line)
+		}
+	}
+}
+
+// A phone number written without + becomes a phone token in the shapes only a
+// phone number has: a North American number with its separators, with or
+// without a leading 1, and an international number dialed with 00. Each used
+// to pass as written, since the scrubber knew a phone only by its +.
+func TestLogIdHasherHashesAFormattedPhoneWithoutPlus(t *testing.T) {
+	hasher := testingLogIdHasher()
+	cases := []struct {
+		prefix string
+		phone  string
+		suffix string
+	}{
+		{prefix: "call ", phone: "(555) 555-0100", suffix: "."},
+		{prefix: `"phone":"`, phone: "(555)555-0123", suffix: `"`},
+		{prefix: "phone=", phone: "555-555-0100", suffix: ","},
+		{prefix: "to ", phone: "555.555.0199", suffix: " sent"},
+		{prefix: "", phone: "1-555-555-0100", suffix: ""},
+		{prefix: "dial ", phone: "1 (555) 555-0100", suffix: " now"},
+		{prefix: "dial ", phone: "1(555)555-0100", suffix: "\n"},
+		{prefix: "dial ", phone: "1.555.555.0100", suffix: " now"},
+		{prefix: "dial ", phone: "1 555-555-0100", suffix: " now"},
+		{prefix: "(", phone: "555-555-0100", suffix: ")"},
+		{prefix: "user_auth ", phone: "555-555-0100", suffix: " 1765195200123"},
+		{prefix: "sms to ", phone: "00 44 20 7946 0958", suffix: " sent"},
+		{prefix: "sms to ", phone: "0044 20 7946 0958", suffix: "\n"},
+		{prefix: "sms to ", phone: "00-44-20-7946-0958", suffix: ";"},
+		{prefix: "sms to ", phone: "00 1 555 555 0100", suffix: ""},
+		{prefix: "verify ", phone: "00 44 20 7946 0958", suffix: " 1765195200123"},
+		{prefix: "verify ", phone: "00 44 20 7946 0958", suffix: " 3times"},
+	}
+	for _, c := range cases {
+		in := c.prefix + c.phone + c.suffix
+		want := c.prefix + string(hasher.Token(LogIdKindPhone, []byte(c.phone), testingLogIdNow)) + c.suffix
+		if got := string(hasher.Scrub([]byte(in), testingLogIdNow)); got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+// Numbers that are not phone numbers are left exactly as written, whatever
+// their digits: timestamps in seconds, milliseconds and RFC 3339, byte counts
+// with and without thousands separators, ip:port, version and release
+// strings, durations, dates, hex and MAC dumps, and the shapes a phone can
+// have that ordinary numbers have too, which are deliberately not taken: a
+// run of digits without separators, three numbers separated by spaces, a
+// national number with a trunk 0 and a local number.
+func TestLogIdScrubKeepsNumbersThatAreNoPhone(t *testing.T) {
+	hasher := testingLogIdHasher()
+	for _, line := range []string{
+		"at 1765195200123 ms since 1765195200 and 1765195200123456789 ns\n",
+		"release 1088438700 rollback 1087220180\n",
+		"number 15555550100 and 5555550100 without separators\n",
+		"at 2026-12-16T10:05:33.123Z and 2026-12-16 10:05:33.123456 +0000 UTC\n",
+		"I1216 10:05:33.123456   4242 server.go:123] ready\n",
+		"read 1048576 bytes, 1,048,576 bytes, 1 048 576 bytes, 1.048.576 bytes\n",
+		"buffers 512 256 1024 and 555 555 0100\n",
+		"peer 192.0.2.1:443 and 198.51.100.200:5555 and 203.0.113.10:10100 and [2001:db8::1]:8080\n",
+		"version v1.2.3 2026.12.15-1088438700 go1.27.5 1.123.456 2026.12.8-123456789\n",
+		"took 1m30.5s, 123.456ms, 1h2m3.004s, 555.123456ms\n",
+		"date 2026-12-16 12/16/2026 20261216-100533 16.12.2026\n",
+		"dump 00 44 20 79 46 09 58 12 34 and 00-44-20-79-46-09 and 00 00 00 01 23 45 6789\n",
+		"trunk 020 7946 0958 and local 555-0100 and 0207 946 0958\n",
+		"range 100-200-3000 and 155-555-0100 and 555-155-0100\n",
+		"glued x555-555-0100 and 555-555-0100x and 555-555-01001 and 555-555-0100-2 and 1.555-555-0100.5\n",
+		"mixed 555-555.0100 and 555.555-0100 and (555)-555-0100\n",
+		"dotted 00.44.20.7946.0958 and mixed 00 44-20-7946-0958\n",
+		"units 0044ms 20 7946 0958\n",
+	} {
+		if got := string(hasher.Scrub([]byte(line), testingLogIdNow)); got != line {
+			t.Errorf("rewrote a number that is no phone\n got %q\nwant %q", got, line)
+		}
+	}
+}
+
+// Every shape but a token fits within LogIdMaxTokenLength, the most a stream
+// carries at a forced flush (LogIdCarryStart): one longer could start before
+// the carry and be cut.
+func TestLogIdAddressShapesFitTheCarry(t *testing.T) {
+	for _, hrp := range logBech32Hrps {
+		if longest := len(hrp.hrp) + 1 + hrp.maxDataLength; LogIdMaxTokenLength < longest {
+			t.Errorf("a %s address can be %d bytes, more than %d", hrp.hrp, longest, LogIdMaxTokenLength)
+		}
+	}
+	for _, length := range []int{logBase58MaxLength, logBase58MoneroAddressLength, logBase58MoneroIntegratedAddressLength, logPhoneMaxLength} {
+		if LogIdMaxTokenLength < length {
+			t.Errorf("a shape can be %d bytes, more than %d", length, LogIdMaxTokenLength)
+		}
+	}
+}
+
+// A cut never splits a Monero or Zcash address or a phone written without +:
+// wherever LogIdSafeCut is asked to cut, and wherever a forced flush falls
+// (LogIdCarryStart), the two parts scrubbed apart read as the whole text
+// scrubbed. Each text is longer than the carry, so the cut falls inside the
+// identifier.
+func TestLogIdSafeCutNeverSplitsAMoneroZcashOrFormattedPhone(t *testing.T) {
+	hasher := testingLogIdHasher()
+	filler := strings.Repeat("filler ", LogIdMaxTokenLength/len("filler ")+2)
+	for _, identifier := range []string{
+		testingMoneroAddress,
+		testingMoneroIntegratedAddress,
+		testingZcashSproutAddress,
+		testingZcashTestnetTransparentAddress,
+		testingZcashSaplingAddress,
+		testingZcashLongUnifiedAddress,
+		testingZcashShieldedUnifiedTest,
+		testingZcashTexAddress,
+		"(555) 555-0100",
+		"1-555-555-0100",
+		"1 (555) 555-0100",
+		"00 44 20 7946 0958",
+		"00 44 20 7946 0958 3",
+	} {
+		text := []byte(filler + identifier + " " + filler)
+		want := string(hasher.Scrub(text, testingLogIdNow))
+		if strings.Contains(want, identifier) {
+			t.Fatalf("%q is not hashed in the whole text", identifier)
+		}
+		start := len(filler)
+		end := start + len(identifier)
+		for offset := 0; offset <= len(text); offset++ {
+			cut := LogIdSafeCut(text, offset)
+			if start < cut && cut < end {
+				t.Fatalf("a cut at %d of %q moved to %d, inside it", offset, identifier, cut)
+			}
+			if joined := string(hasher.Scrub(text[:cut], testingLogIdNow)) + string(hasher.Scrub(text[cut:], testingLogIdNow)); joined != want {
+				t.Fatalf("a cut at %d of %q moved to %d\n got %q\nwant %q", offset, identifier, cut, joined, want)
+			}
+		}
+		for flushEnd := 1; flushEnd <= len(text); flushEnd++ {
+			cut := LogIdCarryStart(text[:flushEnd])
+			if joined := string(hasher.Scrub(text[:cut], testingLogIdNow)) + string(hasher.Scrub(text[cut:], testingLogIdNow)); joined != want {
+				t.Fatalf("a flush after %d bytes of %q cut at %d\n got %q\nwant %q", flushEnd, identifier, cut, joined, want)
+			}
 		}
 	}
 }
