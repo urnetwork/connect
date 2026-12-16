@@ -121,9 +121,33 @@ func platformWebSocketWriteBatchNextReady(
 	}
 }
 
+// The public UDP/53 destinations of H3DnsPump (PlatformTransportSettings.DnsPumpHost).
+// A pump host is only where a client's own pump datagrams go: no listener, lb
+// or certificate checks the name, since the queries carry the encoding tld and
+// the QUIC sni is the platform host. Each must answer with the lb set's IPv4
+// addresses (the pump is IPv4 only) and must not be proxied.
 const (
-	DefaultDnsPumpHost = "whodis.bringyour.com"
+	// The pump host of every build before WhodisDnsPumpHost: a Route 53 alias
+	// of the lb set, under connect's expose aliases (warp services.yml). Its
+	// records stay while such builds exist.
+	LegacyDnsPumpHost = "whodis.bringyour.com"
+	// The whodis domain's pump host (owner, 2026-12-16): DNS-only A records in
+	// the ww.dev Cloudflare zone, kept by hand with the lb set's IPv4
+	// addresses, since warp derives no record under ww.dev for connect.
+	WhodisDnsPumpHost = "whodis.ww.dev"
+	// The pump host clients dial. It switches with DefaultDnsTld, and only
+	// once WhodisDnsPumpHost answers: a build with LegacyDnsPumpHost here
+	// changes nothing on the wire. Staged on LegacyDnsPumpHost with
+	// DefaultDnsTld (whodis deploy order, step 1).
+	DefaultDnsPumpHost = LegacyDnsPumpHost
 )
+
+// Whether the host is one of the operator's live public pump hosts, which no
+// connect test may resolve or dial (dialPublicDnsPumpHost).
+func publicDnsPumpHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return host == LegacyDnsPumpHost || host == WhodisDnsPumpHost
+}
 
 func transportTypeFromMode(mode TransportMode) TransportType {
 	switch mode {
@@ -848,7 +872,14 @@ type PlatformTransportSettings struct {
 	// space with no alt deployment.
 	AltUrl string
 
-	// FIXME
+	// The encoding tlds of the dns carriers (h3dns, h3dnspump), one picked
+	// at random per attempt (randomDnsTld). The default is DefaultDnsTld;
+	// the operator's listeners decode it and LegacyDnsTld both
+	// (DefaultDnsListenerTlds), and each carrier also decodes replies under
+	// either (PacketTranslationSettings.DnsResponseTlds). A tld is only an
+	// encoding: the carriers send to the listener's address, so a tld needs
+	// no delegation, and DnsPumpHost stays the pump's destination whatever
+	// the tld. Empty takes DefaultDnsTld.
 	DnsTlds        [][]byte
 	V2H1Auth       bool
 	FramerSettings *FramerSettings
@@ -1114,8 +1145,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		H3Port:          443,
 		DnsPort:         DefaultDnsPort,
 		DnsPumpHost:     DefaultDnsPumpHost,
-		// FIXME
-		DnsTlds: [][]byte{[]byte("ur.xyz.")},
+		DnsTlds:         [][]byte{[]byte(DefaultDnsTld)},
 		// servers are migrated on 2025-06-12. We can remove this and always use true.
 		V2H1Auth: true,
 		// H1+ is opt-out (H1PLUS.md)

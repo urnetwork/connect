@@ -223,7 +223,7 @@ func TestPumpEdnsCapabilityUpdatesWhenHeadersAreFull(t *testing.T) {
 		if !queue.Add(&pumpItem{addr: addr, edns: false}) {
 			t.Fatal("second header did not reach the configured bound")
 		}
-		items, edns := queue.RemoveAvailable(addr, 2)
+		items, edns, _ := queue.RemoveAvailable(addr, 2)
 		if len(items) != 1 || items[0] != paired || !items[0].edns || edns {
 			t.Fatal("header refusal lost the latest request or rewrote the paired request")
 		}
@@ -236,9 +236,9 @@ func TestPumpEdnsResponseSnapshotSurvivesLaterRequest(t *testing.T) {
 	queue := newPumpQueue(DefaultPacketTranslationSettings())
 	addr := dnsCarrierTestAddr("192.0.2.1", 4053)
 	queue.Add(&pumpItem{addr: addr, edns: true})
-	items, firstEdns := queue.RemoveAvailable(addr, 2)
+	items, firstEdns, _ := queue.RemoveAvailable(addr, 2)
 	queue.Add(&pumpItem{addr: addr, edns: false})
-	newItems, nextEdns := queue.RemoveAvailable(addr, 2)
+	newItems, nextEdns, _ := queue.RemoveAvailable(addr, 2)
 	if len(items) != 1 || !items[0].edns || !firstEdns || len(newItems) != 1 || newItems[0].edns || nextEdns {
 		t.Fatal("a later request changed an existing response snapshot")
 	}

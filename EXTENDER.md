@@ -73,7 +73,8 @@ Clarifications given during review, which the decisions below implement:
   wraps a udp 53 listener. `handleDnsOther` receives queries that are not
   the translation and currently ignores them. The server's `listenH3Dns`
   in `server/connect/transport.go` runs a QUIC transport over the decode53
-  translation with tld `ur.xyz.`; the client's `h3DialCandidates` in
+  translation with tlds `ur.xyz.` and `ww.dev.` (`DefaultDnsListenerTlds`;
+  clients encode with `ww.dev.` since 2026-12-16); the client's `h3DialCandidates` in
   `transport_family.go` builds the matching client side.
 - quic-go v0.61 `http3` exposes both halves of a stream takeover:
   `HTTPStreamer.HTTPStream()` on the server response writer and
@@ -114,7 +115,11 @@ one reliable byte stream from the client:
   QUIC to the extender ip, exactly `h3DialCandidates` for the h3dns mode,
   on both 53 and 4053 in one staggered race (L2). The client talks to the
   extender ip directly, so the pump variant does not apply. The encoding
-  tld is carried in the record (B2) and defaults to `ur.xyz.`.
+  tld is carried in the record (B2). An extender since 2026-12-16
+  advertises `ww.dev.` and decodes `ur.xyz.` too (`ExtenderDnsTlds`); one
+  before decodes `ur.xyz.` alone. A record that carries none, and an
+  extender with no record, take `ur.xyz.` (`DefaultExtenderDnsTld`), the one
+  every extender decodes.
 
 In every carrier the client sends one HTTP request carrying the extender
 header (A3). On acceptance the stream is taken over and carries the inner

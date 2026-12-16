@@ -361,7 +361,7 @@ func altDnsTld(settings *ClientStrategySettings) []byte {
 	if 0 < len(settings.DnsTlds) {
 		return settings.DnsTlds[mathrand.IntN(len(settings.DnsTlds))]
 	}
-	return []byte(DefaultExtenderDnsTld)
+	return []byte(DefaultDnsTld)
 }
 
 // dialAltQuicAttempt opens the endpoint for one candidate address, wraps it for
