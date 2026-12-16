@@ -125,6 +125,10 @@ func DefaultDohSettings() *DohSettings {
 		// when a user named a server or the ingress country has presets,
 		// never the tunnel's
 		DohServerLeadReserve: 1,
+		// the warm probe that proves the new path, and one question beside
+		// it; a cache whose owner never reports a network change never opens
+		// them
+		NetworkChangeRecoverySlots: 2,
 		// twice the in-tunnel HTTP/2 health check (10s idle + 5s ping, see
 		// DefaultUpgradeMuxSettings): the connection a stalled exit holds is
 		// closed well inside it, so the server's next fan-out dials anew, and
@@ -343,6 +347,18 @@ type DohSettings struct {
 	// servers. Zero or negative disables the reserve; the lead servers still
 	// launch first.
 	DohServerLeadReserve int
+	// How many requests, beyond MaxConcurrentHttpRequests, may be in flight
+	// on the current network path while requests admitted before a network
+	// change (DohCache.NetworkChanged) still hold request slots. The change
+	// cancels those requests and closes the connections they ride, but one
+	// can still take a moment to return (an HTTP/2 write already holding its
+	// connection's write lock, say). Until it does, a request of the new
+	// path, the warm probe that proves it included, takes one of these slots
+	// instead of waiting behind it. A recovery slot takes its byte
+	// reservation from MemoryTarget only when the target has headroom, so at
+	// most this many reservations go past the target. Zero or negative keeps
+	// none: the new path waits for the withdrawn requests to return.
+	NetworkChangeRecoverySlots int
 	// DohPathWarm reports whether the shared tunnel path is proven/warm.
 	// nil means state-aware staggering and hedge reservation are disabled.
 	// UpgradeMux supplies an atomic, allocation-free callback.
@@ -353,17 +369,22 @@ type DohSettings struct {
 	// was still waiting on are demoted (DohServerStallDemotion), so the
 	// caller's retry goes through other servers and their connections. The
 	// UpgradeMux reports its warm attempt cap while its tunnel DoH is warm
-	// (DnsUpgradeSettings.WarmAttemptTimeout) and zero while it is cold. Zero
-	// or negative, or nil, applies RequestTimeout alone.
+	// (DnsUpgradeSettings.WarmAttemptTimeout), its network change cap after a
+	// mid-session network change until the new path answers
+	// (DnsUpgradeSettings.NetworkChangeAttemptTimeout), and zero while it is
+	// otherwise cold. Warm is bounded by it as a fan-out is. Zero or
+	// negative, or nil, applies RequestTimeout alone.
 	DohRequestCap func() time.Duration
 	// DohDialCap reports a bound for one remote DoH connection's dial that
 	// applies now, below the dialer's own timeout. A connect through a
 	// stalled exit then ends at it, and does not hold its connection slot
 	// and endpoint behind a fan-out that already gave up on it. The
 	// UpgradeMux reports its warm dial cap while its tunnel DoH is warm
-	// (DnsUpgradeSettings.DohDialTimeout) and zero while it is cold, when a
-	// dial parks until a forming tunnel can carry it. Zero or negative, or
-	// nil, leaves the dial to the dialer's timeout.
+	// (DnsUpgradeSettings.DohDialTimeout), its network change dial cap after
+	// a mid-session network change until the new path answers
+	// (DnsUpgradeSettings.NetworkChangeDohDialTimeout), and zero while it is
+	// otherwise cold, when a dial parks until a forming tunnel can carry it.
+	// Zero or negative, or nil, leaves the dial to the dialer's timeout.
 	DohDialCap func() time.Duration
 	// How long a server whose request ended unanswered at a deadline (its
 	// fan-out's, a tcp dial's or a tls handshake's) is launched after every
@@ -827,7 +848,9 @@ type DohCache struct {
 	// Close permanently retires this cache. net/http may deliberately detach a
 	// connection attempt from the request that initiated it so another request
 	// can reuse the result; tracking both layers prevents such a late dial from
-	// installing an h2 connection after CloseIdleConnections already ran.
+	// installing an h2 connection after CloseIdleConnections already ran. A
+	// network change withdraws the same work, and the connections dialed
+	// before it, while the cache stays open (NetworkChanged).
 	lifecycle *dohCacheLifecycle
 
 	// the named handshakes of both paths' dials, and their nameless retries
@@ -841,44 +864,101 @@ type DohCache struct {
 	staleServeCount atomic.Uint64
 }
 
+// The cause a network change (DohCache.NetworkChanged) cancels the work of the
+// path it retires with: a resolution that ends with it was withdrawn, not
+// failed, and its caller may ask again on the new path.
+var errDohNetworkChanged = errors.New("doh network path changed")
+
+// The context value that names the network path generation an admission of
+// a dohCacheLifecycle belongs to.
+type dohPathGenerationKey struct{}
+
+// The lifetime of one cache, and of its current network path within it. Every
+// request, dial and resolution is admitted on the current path, and its context
+// is canceled by the network change that retires the path (networkChanged) or
+// by the cache's retirement (shutdown), at that call: both cancel the contexts
+// themselves, not through a goroutine, so once either returns no admitted work
+// of the retired path or cache still has a live context. The lifecycle also
+// keeps the recovery slots of the cache's request admission
+// (DohSettings.NetworkChangeRecoverySlots), which open while requests of a
+// retired path hold request slots: the same lock and generation decide both,
+// so the slots never open while a request of the retired path still has a
+// live context. Safe for concurrent use.
 type dohCacheLifecycle struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	// nil without recovery slots
+	recoverySem chan struct{}
 
 	stateLock sync.Mutex
 	closing   bool
 	retired   atomic.Bool
 	workers   sync.WaitGroup
+	// the network path's generation, counted from zero by networkChanged
+	pathGeneration uint64
+	// the context cancel of each admission of the current path, by
+	// admission id, until the admission is done
+	pathCancels     map[uint64]context.CancelCauseFunc
+	lastAdmissionId uint64
+	// the connections the cache's http clients dialed on the current path
+	// that have not closed (connDialContext)
+	pathConns map[*dohPathConn]bool
+	// the ordinary request slots (dohClient.httpSem) held by requests
+	// admitted on the current path, and on a retired one
+	currentSlotCount   int
+	withdrawnSlotCount int
 }
 
-func newDohCacheLifecycle() *dohCacheLifecycle {
+func newDohCacheLifecycle(recoverySlotCount int) *dohCacheLifecycle {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &dohCacheLifecycle{
-		ctx:    ctx,
-		cancel: cancel,
+	lifecycle := &dohCacheLifecycle{
+		ctx:         ctx,
+		cancel:      cancel,
+		pathCancels: map[uint64]context.CancelCauseFunc{},
+		pathConns:   map[*dohPathConn]bool{},
 	}
+	if 0 < recoverySlotCount {
+		lifecycle.recoverySem = make(chan struct{}, recoverySlotCount)
+	}
+	return lifecycle
 }
 
 // context admits one request/dial before shutdown and links its caller context
-// to the cache lifetime. Add and shutdown's Wait are serialized by stateLock,
-// so a detached net/http dial cannot appear after shutdown begins.
+// to the cache lifetime and the current network path. Add and shutdown's Wait
+// are serialized by stateLock, so a detached net/http dial cannot appear after
+// shutdown begins.
 func (self *dohCacheLifecycle) context(ctx context.Context) (context.Context, func(), bool) {
+	linkedCtx, done, _, ok := self.admit(ctx)
+	return linkedCtx, done, ok
+}
+
+// context, with the path generation the admission belongs to, which its
+// context also carries (dohPathGenerationKey).
+func (self *dohCacheLifecycle) admit(ctx context.Context) (context.Context, func(), uint64, bool) {
 	self.stateLock.Lock()
 	if self.closing {
 		self.stateLock.Unlock()
-		return nil, nil, false
+		return nil, nil, 0, false
 	}
 	self.workers.Add(1)
-	lifetimeCtx := self.ctx
+	cancelCtx, linkedCancel := context.WithCancelCause(ctx)
+	self.lastAdmissionId += 1
+	admissionId := self.lastAdmissionId
+	self.pathCancels[admissionId] = linkedCancel
+	generation := self.pathGeneration
 	self.stateLock.Unlock()
 
-	linkedCtx, linkedCancel := context.WithCancel(ctx)
-	stopLifetimeCancel := context.AfterFunc(lifetimeCtx, linkedCancel)
+	linkedCtx := context.WithValue(cancelCtx, dohPathGenerationKey{}, generation)
 	return linkedCtx, func() {
-		stopLifetimeCancel()
-		linkedCancel()
+		func() {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			// a no-op once a network change or shutdown took the map
+			delete(self.pathCancels, admissionId)
+		}()
+		linkedCancel(context.Canceled)
 		self.workers.Done()
-	}, true
+	}, generation, true
 }
 
 func (self *dohCacheLifecycle) dialContext(dialContext DialContextFunction) DialContextFunction {
@@ -892,19 +972,205 @@ func (self *dohCacheLifecycle) dialContext(dialContext DialContextFunction) Dial
 	}
 }
 
+// dialContext for an http client: each connection the dial returns is kept
+// with the path it was dialed on, and the network change that retires that
+// path closes it, in use or idle, so no request of the new path is carried by
+// a connection of the old one. A dial that completes after its path was
+// retired, or the cache closed, has its connection closed at once. The
+// connections are not packet connections: this is for stream dials only.
+func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) DialContextFunction {
+	return func(ctx context.Context, network string, address string) (net.Conn, error) {
+		linkedCtx, done, generation, ok := self.admit(ctx)
+		if !ok {
+			return nil, context.Canceled
+		}
+		defer done()
+		conn, err := dialContext(linkedCtx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		pathConn := newDohPathConn(conn, self)
+		tracked := func() bool {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			if self.closing || generation != self.pathGeneration {
+				return false
+			}
+			self.pathConns[pathConn] = true
+			return true
+		}()
+		if !tracked {
+			conn.Close()
+			if cause := context.Cause(linkedCtx); cause != nil {
+				return nil, cause
+			}
+			return nil, errDohNetworkChanged
+		}
+		return pathConn, nil
+	}
+}
+
+// networkChanged retires the current network path: every admission of it has
+// its context canceled with cause, and every connection dialed on it is
+// closed, before this returns. Admissions after it belong to the new path,
+// and the request slots the retired path's requests hold open the recovery
+// slots. A no-op once shutdown began.
+func (self *dohCacheLifecycle) networkChanged(cause error) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closing {
+		return
+	}
+	self.pathGeneration += 1
+	// canceled under the lock that opens the recovery slots, so no request
+	// takes one while a withdrawn request is live, and before any connection
+	// closes, so a request of the old path that fails with its connection is
+	// seen withdrawn, not failed. A cancel runs no caller code:
+	// context.AfterFunc callbacks run in their own goroutines.
+	for _, pathCancel := range self.pathCancels {
+		pathCancel(cause)
+	}
+	self.pathCancels = map[uint64]context.CancelCauseFunc{}
+	self.withdrawnSlotCount += self.currentSlotCount
+	self.currentSlotCount = 0
+	// marked before it closes, so a request of the new path that the pool
+	// handed the connection to in the meantime asks again
+	// (dohClient.queryWireRawDetailedWithRoute). The close of the dialed
+	// connection under the wrapper calls no code that takes this lock.
+	for pathConn := range self.pathConns {
+		pathConn.withdrawn.Store(true)
+		pathConn.Conn.Close()
+	}
+	self.pathConns = map[*dohPathConn]bool{}
+}
+
 func (self *dohCacheLifecycle) shutdown() {
 	// Fast-path gate for public cache operations. Store before taking the
 	// admission lock: an operation already inside context() is still joined,
 	// while every operation beginning after retirement is rejected without
 	// allocating a linked context.
 	self.retired.Store(true)
-	self.stateLock.Lock()
-	if !self.closing {
-		self.closing = true
-		self.cancel()
+	var pathCancels map[uint64]context.CancelCauseFunc
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if !self.closing {
+			self.closing = true
+			self.cancel()
+			pathCancels = self.pathCancels
+			self.pathCancels = map[uint64]context.CancelCauseFunc{}
+		}
+	}()
+	for _, pathCancel := range pathCancels {
+		pathCancel(context.Canceled)
 	}
-	self.stateLock.Unlock()
 	self.workers.Wait()
+}
+
+// Counts an ordinary request slot taken by a request whose context is ctx,
+// and returns the path generation it counts under: ctx's
+// (dohPathGenerationKey), or the current one for a context the lifecycle did
+// not admit.
+func (self *dohCacheLifecycle) slotAdmitted(ctx context.Context) uint64 {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	generation, ok := ctx.Value(dohPathGenerationKey{}).(uint64)
+	if !ok {
+		generation = self.pathGeneration
+	}
+	if generation == self.pathGeneration {
+		self.currentSlotCount += 1
+	} else {
+		// a request of a retired path that was admitted after the change
+		self.withdrawnSlotCount += 1
+	}
+	return generation
+}
+
+// Counts an ordinary request slot of generation given back.
+func (self *dohCacheLifecycle) slotReleased(generation uint64) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if generation == self.pathGeneration {
+		self.currentSlotCount -= 1
+	} else {
+		self.withdrawnSlotCount -= 1
+	}
+}
+
+// The recovery slots a request may wait on: open while a request of a retired
+// path holds an ordinary slot, nil otherwise or without recovery slots. They
+// open only at a network change, which withdraws every request already
+// waiting, so a waiter reads them once, when it starts to wait.
+func (self *dohCacheLifecycle) recoveryOpen() chan struct{} {
+	if self == nil || self.recoverySem == nil {
+		return nil
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.withdrawnSlotCount <= 0 {
+		return nil
+	}
+	return self.recoverySem
+}
+
+// The ordinary request slots held by requests of a retired path.
+func (self *dohCacheLifecycle) withdrawnSlots() int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.withdrawnSlotCount
+}
+
+// A connection one of the cache's http clients dialed (connDialContext),
+// closed by the network change that retires the path it was dialed on. Its
+// owner, the http client's pool, closes it through Close when it retires it:
+// an HTTP/2 connection is no longer handed to a request by then.
+type dohPathConn struct {
+	net.Conn
+	lifecycle *dohCacheLifecycle
+	// a network change closed the connection (networkChanged)
+	withdrawn atomic.Bool
+	// closed when the owner closed the connection
+	ownerClosed    chan struct{}
+	ownerCloseOnce sync.Once
+}
+
+func newDohPathConn(conn net.Conn, lifecycle *dohCacheLifecycle) *dohPathConn {
+	return &dohPathConn{
+		Conn:        conn,
+		lifecycle:   lifecycle,
+		ownerClosed: make(chan struct{}),
+	}
+}
+
+func (self *dohPathConn) Close() error {
+	func() {
+		self.lifecycle.stateLock.Lock()
+		defer self.lifecycle.stateLock.Unlock()
+		delete(self.lifecycle.pathConns, self)
+	}()
+	self.ownerCloseOnce.Do(func() {
+		close(self.ownerClosed)
+	})
+	return self.Conn.Close()
+}
+
+// The connection of a cache's http client under conn, the connection an
+// http request reported it rode (httptrace.GotConnInfo), or nil.
+func dohPathConnOf(conn net.Conn) *dohPathConn {
+	for conn != nil {
+		switch c := conn.(type) {
+		case *dohPathConn:
+			return c
+		case *tls.Conn:
+			conn = c.NetConn()
+		case *dohServerHelloWatch:
+			conn = c.Conn
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // dohFlight is one in-flight resolution shared by every caller waiting on the same query. the
@@ -921,6 +1187,8 @@ type dohFlight struct {
 	ttl           uint32
 	server        string
 	ownerCanceled bool
+	// a network change withdrew the leader's resolution (DohCache.NetworkChanged)
+	withdrawn bool
 }
 
 // The flight's published outcome, for a waiter.
@@ -934,6 +1202,7 @@ func (self *dohFlight) result() dohLookupResult {
 		capped:        self.capped,
 		ttl:           self.ttl,
 		server:        self.server,
+		withdrawn:     self.withdrawn,
 	}
 }
 
@@ -947,6 +1216,7 @@ func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 	self.capped = result.capped
 	self.ttl = result.ttl
 	self.server = result.server
+	self.withdrawn = result.withdrawn
 	return result
 }
 
@@ -978,6 +1248,10 @@ type dohLookupResult struct {
 	// other answer (a cache hit, a stale answer, plain dns) and a failure.
 	// For the mux's lookup log only (UpgradeMux.AddDnsLookupCallback).
 	server string
+	// a network change withdrew the resolution (DohCache.NetworkChanged)
+	// before it answered, and the caller's context is still live: no failure
+	// of the resolvers, but no answer either, and the lookup asks again
+	withdrawn bool
 }
 
 // The pinned addresses of DnsResolverSettings.DohServerHostAddrs by host, lower
@@ -1157,7 +1431,7 @@ func authoritativeDnsMiss(err error) bool {
 }
 
 func NewDohCache(settings *DohSettings) *DohCache {
-	lifecycle := newDohCacheLifecycle()
+	lifecycle := newDohCacheLifecycle(settings.NetworkChangeRecoverySlots)
 	// whether this cache's remote path rides the egress-bound host dialer
 	// (DefaultDohSettings) or an owner-supplied dial context (the mux's
 	// in-tunnel path) — carried into the control-dial evidence lines
@@ -1233,10 +1507,13 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// each path's lookups go out on its post-quantum client while the owner
 	// requires it (net_http_doh_key_exchange.go)
 	remoteDialPath := dohRemoteDialPath(settings)
-	httpClient, postQuantumHttpClient := newDohHttpClients(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, onRemotePinned, wrapDohDial(settings.Log, remoteDialPath, remoteDialContext))), tlsNameCounts, remoteDialPath)
-	localHttpClient, localPostQuantumHttpClient := newDohHttpClients(settings, lifecycle.dialContext(dohPinnedDialContext(pinnedHostAddrs, nil, wrapDohDial(settings.Log, dohPathHost, netDialer.DialContext))), tlsNameCounts, dohPathHost)
+	// each http client's connections are kept with the network path they were dialed on, so a
+	// network change closes them (NetworkChanged)
+	httpClient, postQuantumHttpClient := newDohHttpClients(settings, lifecycle.connDialContext(dohPinnedDialContext(pinnedHostAddrs, onRemotePinned, wrapDohDial(settings.Log, remoteDialPath, remoteDialContext))), tlsNameCounts, remoteDialPath)
+	localHttpClient, localPostQuantumHttpClient := newDohHttpClients(settings, lifecycle.connDialContext(dohPinnedDialContext(pinnedHostAddrs, nil, wrapDohDial(settings.Log, dohPathHost, netDialer.DialContext))), tlsNameCounts, dohPathHost)
 	// one in-flight-request semaphore and one stats table shared across the remote + local clients,
-	// so the cap bounds the cache's total concurrent DoH requests
+	// so the cap bounds the cache's total concurrent DoH requests, with the lifecycle's recovery
+	// slots beside it
 	httpConcurrency := maxConcurrentHttpRequests(settings)
 	httpSem := make(chan struct{}, httpConcurrency)
 	primarySem := newDohPrimarySem(httpConcurrency, settings.DohServerHedgeReserve)
@@ -1367,6 +1644,32 @@ func (self *DohCache) CloseIdleConnections() {
 	self.localClient.closeIdleConnections()
 }
 
+// NetworkChanged withdraws the cache's work on the network path it used until
+// now, while the cache stays open and keeps its answers and server stats.
+// Before it returns, every resolution, request and dial admitted before it,
+// those net/http detached from a canceled request included, has its context
+// canceled, and every connection dialed before it, idle or in use, is closed,
+// which also ends a tls handshake in progress. A lookup or forward whose
+// attempt was withdrawn asks again on the new path at once, within its own
+// deadline and the cache's RequestTimeout from its start, rather than fail
+// (lookup, forward). Until the withdrawn requests return their request slots,
+// requests of the new path may use the recovery slots
+// (DohSettings.NetworkChangeRecoverySlots).
+func (self *DohCache) NetworkChanged() {
+	self.lifecycle.networkChanged(errDohNetworkChanged)
+	self.CloseIdleConnections()
+}
+
+// NetworkChanged without asking again: a withdrawn lookup or forward ends as
+// a canceled one does. For a resolver over the host network whose owner
+// decides when it may ask the host at all (the mux's fallback,
+// DnsUpgradeSettings.FallbackUntilTunnelReady): an ask after the change could
+// come after that owner's window closed.
+func (self *DohCache) networkChangedWithoutRetry() {
+	self.lifecycle.networkChanged(context.Canceled)
+	self.CloseIdleConnections()
+}
+
 // Close permanently retires the cache. It cancels and joins both HTTP
 // requests and transport dials before closing the idle pools, including dials
 // net/http detached from their initiating request for possible reuse.
@@ -1390,8 +1693,8 @@ func (self *DohCache) ServerScores() map[string]float64 {
 // the handshake the moment the tunnel can carry traffic, so calling this at connect start
 // self-times to the earliest useful moment. A local-DoH cache (the mux's host-egress fallback)
 // warms over the host dialer. Results are recorded into the server stats but never the answer
-// cache. Blocking (bounded by RequestTimeout) and reports whether any server answered; run it
-// in the background.
+// cache. Blocking (bounded by RequestTimeout, or the owner's shorter DohRequestCap) and reports
+// whether any server answered; run it in the background.
 func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 	if self.lifecycle.retired.Load() {
 		return false
@@ -1431,7 +1734,11 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 		return false
 	}
 
-	queryCtx, queryCancel := context.WithTimeout(pass.context(ctx), settings.RequestTimeout)
+	// bounded like a lookup's fan-out: by RequestTimeout, or by the shorter
+	// cap the owner applies now (DohSettings.DohRequestCap), so a warm
+	// through a stalled path ends when a lookup's attempt would
+	warmTimeout, _ := dohFanOutTimeout(settings)
+	queryCtx, queryCancel := context.WithTimeout(pass.context(ctx), warmTimeout)
 	defer queryCancel()
 
 	var successCount atomic.Int32
@@ -1444,13 +1751,14 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 		// byte budget like any real request, so a warm can never crowd out a
 		// user query
 		follower := !client.leadDohUrls[dohUrl]
-		if !client.admitRequest(queryCtx, false, follower) {
+		admission, admitted := client.admitRequest(queryCtx, false, follower)
+		if !admitted {
 			break
 		}
 		warmWg.Add(1)
 		go HandleError(func() {
 			defer warmWg.Done()
-			defer client.releaseRequest(false, follower)
+			defer client.releaseRequest(admission)
 			result, queryErr := client.queryWireDetailed(queryCtx, dohUrl, "A", dohWarmDomain)
 			// a built-in endpoint's filtered answer earns no success credit here
 			// either (see dohBuiltInEndpoints)
@@ -1537,31 +1845,20 @@ func (self *DohCache) probe(ctx context.Context, name string) []DnsResolverProbe
 	client := self.remoteClient
 	var probeWg sync.WaitGroup
 	for i, dohUrl := range dohUrls {
-		if client.httpSem != nil {
-			select {
-			case client.httpSem <- struct{}{}:
-			case <-queryCtx.Done():
-				results[i].Err = queryCtx.Err()
-				continue
-			}
-		}
-		if !settings.MemoryTarget.Acquire(queryCtx, dohQueryReserveByteCount) {
-			if client.httpSem != nil {
-				<-client.httpSem
-			}
+		// a slot and the byte reservation like any request, counted as one
+		// for the recovery slots (DohSettings.NetworkChangeRecoverySlots)
+		admission, admitted := client.admitRequest(queryCtx, false, false)
+		if !admitted {
 			results[i].Err = context.Cause(queryCtx)
 			if results[i].Err == nil {
-				results[i].Err = fmt.Errorf("probe %s: no dns memory", DohUrlForLog(dohUrl))
+				results[i].Err = fmt.Errorf("probe %s: no request slot", DohUrlForLog(dohUrl))
 			}
 			continue
 		}
 		probeWg.Add(1)
 		go HandleError(func() {
 			defer probeWg.Done()
-			defer settings.MemoryTarget.Release(dohQueryReserveByteCount)
-			if client.httpSem != nil {
-				defer func() { <-client.httpSem }()
-			}
+			defer client.releaseRequest(admission)
 			data, err := client.queryWireRawDetailed(queryCtx, dohUrl, dnsmessage.TypeA, asciiName)
 			if err != nil {
 				results[i].Err = err
@@ -1711,7 +2008,10 @@ func (self *DohCache) QueryResult(ctx context.Context, recordType string, domain
 // miss was a filtering block. A pinned host (DnsResolverSettings.
 // DohServerHostAddrs) is answered from its pins before anything else, never
 // resolved, cached or held behind the resolution bounds: it is the name a DoH
-// request through this cache's own tun dials.
+// request through this cache's own tun dials. A resolution a network change
+// withdrew (NetworkChanged), as one whose owner was canceled while this caller
+// waited on it, is asked again at once, on the new path, within ctx and
+// RequestTimeout from the lookup's start.
 func (self *DohCache) lookup(ctx context.Context, recordType string, domain string) (result dohLookupResult) {
 	if addrs, ok := self.pinnedHostAnswer(recordType, domain); ok {
 		return self.pinnedLookupResult(addrs)
@@ -1961,7 +2261,9 @@ func dohTtlSeconds(duration time.Duration) uint32 {
 	return uint32(min(duration/time.Second, time.Duration(math.MaxUint32)))
 }
 
-// Resolves or joins one generation; only an empty canceled owner permits retry.
+// Resolves or joins one generation; only an empty canceled owner, or a
+// resolution a network change withdrew while the caller's context is live
+// (NetworkChanged), permits retry.
 func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLookupResult, retry bool) {
 	callerCtx := ctx
 	if self.lifecycle.retired.Load() {
@@ -2021,7 +2323,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 		// duplicate, bounded by this caller's own ctx and cache lifetime.
 		select {
 		case <-fl.done:
-			if fl.ownerCanceled && !fl.authoritative && len(fl.addrs) == 0 && ctx.Err() == nil {
+			if (fl.ownerCanceled || fl.withdrawn) && !fl.authoritative && len(fl.addrs) == 0 && ctx.Err() == nil {
 				return dohLookupResult{}, true
 			}
 			return fl.result(), false
@@ -2055,6 +2357,12 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	}
 	defer resolveDone()
 	ctx = resolveCtx
+	// a network change withdrew this resolution, not the caller: no failure
+	// of the resolvers, so neither a stale answer nor an end, but a retry on
+	// the new path
+	withdrawn := func() bool {
+		return callerCtx.Err() == nil && errors.Is(context.Cause(resolveCtx), errDohNetworkChanged)
+	}
 
 	// bound concurrent resolutions; shed if a slot is not free before this caller's ctx
 	// expires — with a retained stale answer that shed serves stale, otherwise it surfaces
@@ -2063,12 +2371,18 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	case self.resolveSem <- struct{}{}:
 		defer func() { <-self.resolveSem }()
 	case <-ctx.Done():
+		if withdrawn() {
+			return fl.setResult(dohLookupResult{withdrawn: true}), true
+		}
 		if 0 < len(staleAddrs) {
 			return fl.setResult(serveStale(false)), false
 		}
 		return dohLookupResult{}, false
 	}
 	resolved := self.resolve(ctx, q, now)
+	if !resolved.authoritative && len(resolved.addrs) == 0 && withdrawn() {
+		return fl.setResult(dohLookupResult{withdrawn: true}), true
+	}
 	if !resolved.authoritative && len(resolved.addrs) == 0 && 0 < len(staleAddrs) {
 		// the exact SERVFAIL shape (resolve returns authoritative=false only with no
 		// addresses: every resolver path failed or answered non-authoritatively empty):
@@ -2096,6 +2410,9 @@ func (self *DohCache) Forward(ctx context.Context, qType dnsmessage.Type, domain
 // When every path fails and a retained response is still stale-usable, it is
 // served stale (RFC 8767), with ttls 0, as a failed address lookup serves its
 // stale addresses. capped carries a fan-out the cap ended (DohSettings.DohRequestCap).
+// An attempt a network change withdrew (NetworkChanged) is made again at
+// once, on the new path, within ctx and RequestTimeout from the forward's
+// start, as a lookup's is.
 func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain string) (result dohForwardResult) {
 	callerCtx := ctx
 	ctx, observation := newDohResolverObservation(ctx, dohRemoteDialPath(self.settings), dohScopeForward)
@@ -2110,12 +2427,6 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	if self.lifecycle.retired.Load() {
 		return dohForwardResult{}
 	}
-	forwardCtx, forwardDone, ok := self.lifecycle.context(ctx)
-	if !ok {
-		return dohForwardResult{}
-	}
-	defer forwardDone()
-	ctx = forwardCtx
 
 	rs := self.settings.DnsResolverSettings
 	if self.dohServerNames[domain] || self.pinnedHost(domain) {
@@ -2126,42 +2437,75 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	if response, ok := self.cachedForward(qType, domain, time.Now()); ok {
 		return dohForwardResult{response: response, usable: true, cached: true}
 	}
-	now := time.Now()
-	capped := false
-	if rs.EnableRemoteDoh {
-		remote := self.remoteClient.forwardRaw(
-			ctx,
-			remoteDohUrls(self.settings, self.settings.IpVersion),
-			qType,
-			self.settings,
-			domain,
-		)
-		if remote.usable {
-			self.storeForward(qType, domain, remote.response, remote.server, now)
-			return remote
+	retryDeadline := time.Now().Add(self.settings.RequestTimeout)
+	// one attempt over the paths in order, admitted on the current network
+	// path, and whether a network change withdrew it before an answer
+	attempt := func(attemptCtx context.Context) (dohForwardResult, bool) {
+		forwardCtx, forwardDone, ok := self.lifecycle.context(attemptCtx)
+		if !ok {
+			return dohForwardResult{}, false
 		}
-		capped = remote.capped
+		defer forwardDone()
+		now := time.Now()
+		capped := false
+		if rs.EnableRemoteDoh {
+			remote := self.remoteClient.forwardRaw(
+				forwardCtx,
+				remoteDohUrls(self.settings, self.settings.IpVersion),
+				qType,
+				self.settings,
+				domain,
+			)
+			if remote.usable {
+				self.storeForward(qType, domain, remote.response, remote.server, now)
+				return remote, false
+			}
+			capped = remote.capped
+		}
+		if rs.EnableLocalDoh {
+			local := self.localClient.forwardRaw(
+				forwardCtx,
+				localDohUrls(self.settings, self.settings.IpVersion),
+				qType,
+				self.settings,
+				domain,
+			)
+			if local.usable {
+				self.storeForward(qType, domain, local.response, local.server, now)
+				return local, false
+			}
+			capped = capped || local.capped
+		}
+		withdrawn := attemptCtx.Err() == nil && errors.Is(context.Cause(forwardCtx), errDohNetworkChanged)
+		return dohForwardResult{capped: capped && !withdrawn}, withdrawn
 	}
-	if rs.EnableLocalDoh {
-		local := self.localClient.forwardRaw(
-			ctx,
-			localDohUrls(self.settings, self.settings.IpVersion),
-			qType,
-			self.settings,
-			domain,
-		)
-		if local.usable {
-			self.storeForward(qType, domain, local.response, local.server, now)
-			return local
+	result, withdrawn := attempt(ctx)
+	if withdrawn && 0 < self.settings.RequestTimeout {
+		// one remaining-budget owner for every retry, as lookup keeps; the
+		// first retry starts at once
+		retryCtx, retryCancel := context.WithDeadline(ctx, retryDeadline)
+		defer retryCancel()
+		for withdrawn && retryCtx.Err() == nil && !self.lifecycle.retired.Load() {
+			reconnect := NewPacedReconnect(DefaultDialFallbackDelay)
+			result, withdrawn = attempt(retryCtx)
+			if !withdrawn {
+				break
+			}
+			select {
+			case <-retryCtx.Done():
+			case <-reconnect.After():
+			}
 		}
-		capped = capped || local.capped
+	}
+	if result.usable {
+		return result
 	}
 	if response, ok := self.staleForward(qType, domain, time.Now()); ok {
 		self.staleServeCount.Add(1)
 		logStaleServe(self.log, fmt.Sprint(qType), domain, "raw")
-		return dohForwardResult{response: response, usable: true, stale: true, capped: capped}
+		return dohForwardResult{response: response, usable: true, stale: true, capped: result.capped}
 	}
-	return dohForwardResult{capped: capped}
+	return dohForwardResult{capped: result.capped}
 }
 
 // resolve runs the resolver chain (remote DoH -> local DoH -> remote DNS -> local DNS) for one
@@ -2403,7 +2747,7 @@ func DohQueryWithDefaults(ctx context.Context, recordType string, domains ...str
 func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []string {
 	callerCtx := ctx
 	ctx, observation := newDohResolverObservation(ctx, dohRemoteDialPath(settings), dohScopeOneShot)
-	lifecycle := newDohCacheLifecycle()
+	lifecycle := newDohCacheLifecycle(0)
 	httpClient, postQuantumHttpClient := newDohHttpClients(
 		settings,
 		lifecycle.dialContext(dohPinnedDialContext(
@@ -2450,7 +2794,7 @@ func DohQuery(ctx context.Context, ipVersion int, recordType string, settings *D
 	// CloseIdleConnections alone can run before a detached dial installs its
 	// resulting h2 connection, leaking that connection until the 15-minute
 	// idle timeout.
-	lifecycle := newDohCacheLifecycle()
+	lifecycle := newDohCacheLifecycle(0)
 	httpClient, postQuantumHttpClient := newDohHttpClients(
 		settings,
 		lifecycle.dialContext(dohPinnedDialContext(
@@ -3075,6 +3419,22 @@ func (self *dohClient) launchOrder(dohUrls []string) []string {
 	return launchOrdered
 }
 
+// One request's admission (dohClient.admitRequest), which it gives back with
+// releaseRequest.
+type dohRequestAdmission struct {
+	primary  bool
+	follower bool
+	// a recovery slot (dohCacheLifecycle.recoveryOpen) instead of the
+	// ordinary shares
+	recovery bool
+	// the byte reservation was taken: always for an ordinary slot, and for a
+	// recovery slot when the memory target had headroom
+	reserved bool
+	// the network path generation an ordinary slot counts under
+	// (dohCacheLifecycle.slotAdmitted)
+	generation uint64
+}
+
 // Admits one request of a launcher, in lock order: the first-wave share of a
 // warm path when primary (primarySem), the share of the servers outside the
 // lead tier when follower (followerSem), the in-flight slot (httpSem), then
@@ -3082,23 +3442,49 @@ func (self *dohClient) launchOrder(dohUrls []string) []string {
 // holds for up to a full response read. Waiting work parks in the launcher
 // rather than in one goroutine per request. It takes nothing and returns
 // false when ctx ends first. A true return hands the admission to the
-// request, which gives it back with releaseRequest and the same flags.
-func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower bool) bool {
-	acquire := func(sem chan struct{}) bool {
+// request, which gives it back with releaseRequest.
+//
+// While requests admitted before a network change still hold slots, a wait
+// for any of the ordinary shares also ends at a free recovery slot
+// (DohSettings.NetworkChangeRecoverySlots): the request then holds that slot
+// alone, and its byte reservation only if the target has headroom now, so
+// the new path never waits on capacity the withdrawn requests hold. An
+// ordinary share that is free is always taken first.
+func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower bool) (dohRequestAdmission, bool) {
+	if ctx.Err() != nil {
+		return dohRequestAdmission{}, false
+	}
+	// whether sem was taken, or else a recovery slot
+	acquire := func(sem chan struct{}) (acquired bool, recovery bool) {
 		if sem == nil {
-			return true
+			return true, false
 		}
 		select {
 		case sem <- struct{}{}:
-			return true
+			return true, false
+		default:
+		}
+		// a nil channel, never ready, while the recovery slots are closed
+		recoverySem := self.lifecycle.recoveryOpen()
+		select {
+		case sem <- struct{}{}:
+			return true, false
+		case recoverySem <- struct{}{}:
+			return true, true
 		case <-ctx.Done():
-			return false
+			return false, false
 		}
 	}
 	release := func(sem chan struct{}) {
 		if sem != nil {
 			<-sem
 		}
+	}
+	recovered := func() (dohRequestAdmission, bool) {
+		return dohRequestAdmission{
+			recovery: true,
+			reserved: self.memoryTarget.TryReserve(dohQueryReserveByteCount),
+		}, true
 	}
 	var primarySem chan struct{}
 	if primary {
@@ -3108,37 +3494,66 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 	if follower {
 		followerSem = self.followerSem
 	}
-	if !acquire(primarySem) {
-		return false
+	acquired, recovery := acquire(primarySem)
+	if !acquired {
+		return dohRequestAdmission{}, false
 	}
-	if !acquire(followerSem) {
+	if recovery {
+		return recovered()
+	}
+	acquired, recovery = acquire(followerSem)
+	if !acquired || recovery {
 		release(primarySem)
-		return false
+		if recovery {
+			return recovered()
+		}
+		return dohRequestAdmission{}, false
 	}
-	if !acquire(self.httpSem) {
+	acquired, recovery = acquire(self.httpSem)
+	if !acquired || recovery {
 		release(followerSem)
 		release(primarySem)
-		return false
+		if recovery {
+			return recovered()
+		}
+		return dohRequestAdmission{}, false
 	}
 	if !self.memoryTarget.Acquire(ctx, dohQueryReserveByteCount) {
 		release(self.httpSem)
 		release(followerSem)
 		release(primarySem)
-		return false
+		return dohRequestAdmission{}, false
 	}
-	return true
+	admission := dohRequestAdmission{
+		primary:  primary,
+		follower: follower,
+		reserved: true,
+	}
+	if self.lifecycle != nil {
+		admission.generation = self.lifecycle.slotAdmitted(ctx)
+	}
+	return admission, true
 }
 
-// Gives back an admission of admitRequest, with its flags.
-func (self *dohClient) releaseRequest(primary bool, follower bool) {
-	self.memoryTarget.Release(dohQueryReserveByteCount)
+// Gives back an admission of admitRequest.
+func (self *dohClient) releaseRequest(admission dohRequestAdmission) {
+	if admission.reserved {
+		self.memoryTarget.Release(dohQueryReserveByteCount)
+	}
+	if admission.recovery {
+		<-self.lifecycle.recoverySem
+		return
+	}
+	if self.lifecycle != nil {
+		self.lifecycle.slotReleased(admission.generation)
+	}
 	if self.httpSem != nil {
 		<-self.httpSem
 	}
-	if follower && self.followerSem != nil {
+	if admission.follower && self.followerSem != nil {
 		<-self.followerSem
 	}
-	if primary && self.primarySem != nil {
+	if admission.primary && self.primarySem != nil {
 		<-self.primarySem
 	}
 }
@@ -3247,12 +3662,13 @@ func (self *dohClient) queryResultPass(
 				follower := !self.leadDohUrls[dohUrl]
 				for _, name := range names {
 					// launchCtx ends at stop or at the deadline
-					if !self.admitRequest(launchCtx, primary, follower) {
+					admission, admitted := self.admitRequest(launchCtx, primary, follower)
+					if !admitted {
 						return
 					}
 					stalls.launched(dohUrl)
 					go HandleError(func() {
-						defer self.releaseRequest(primary, follower)
+						defer self.releaseRequest(admission)
 						result, err := self.queryWireDetailed(queryCtx, dohUrl, recordType, name)
 						result.Server = dohUrl
 						// the policy-filter guard covers built-in endpoints only: a server the
@@ -3524,15 +3940,19 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 		return nil, nil, fmt.Errorf("build request for %s: %w", logUrl, err)
 	}
 	var route atomic.Pointer[DohRoute]
-	if self.captureRoute {
-		request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
-			GotConn: func(info httptrace.GotConnInfo) {
-				if observed := dohRouteForConn(info.Conn); observed != nil {
-					route.Store(observed)
-				}
-			},
-		}))
-	}
+	// the cache's connection the request rode (dohPathConnOf), nil for none
+	var usedConn atomic.Pointer[dohPathConn]
+	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			usedConn.Store(dohPathConnOf(info.Conn))
+			if !self.captureRoute {
+				return
+			}
+			if observed := dohRouteForConn(info.Conn); observed != nil {
+				route.Store(observed)
+			}
+		},
+	}))
 	request.Header.Set("Accept", "application/dns-message")
 
 	// the post-quantum client while the pass, or the owner, requires it and
@@ -3541,7 +3961,35 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	if err != nil {
 		return nil, nil, fmt.Errorf("request %s: %w", logUrl, err)
 	}
-	response, err := httpClient.Do(request)
+	// A request of the new path can be handed a connection of the old one
+	// that a network change closed (dohCacheLifecycle.networkChanged) before
+	// the pool learned it closed, and fail on it. Once the pool's owner of
+	// that connection retired it, so no request is handed it again, the
+	// request asks again, once per such connection: there are only as many
+	// as the old path left.
+	var response *http.Response
+	var withdrawnConns []*dohPathConn
+	for {
+		usedConn.Store(nil)
+		response, err = httpClient.Do(request)
+		if err == nil || ctx.Err() != nil {
+			break
+		}
+		pathConn := usedConn.Load()
+		if pathConn == nil || !pathConn.withdrawn.Load() || slices.Contains(withdrawnConns, pathConn) {
+			break
+		}
+		withdrawnConns = append(withdrawnConns, pathConn)
+		retired := false
+		select {
+		case <-pathConn.ownerClosed:
+			retired = true
+		case <-ctx.Done():
+		}
+		if !retired {
+			break
+		}
+	}
 	if err != nil {
 		// url.Error includes the full request URL, whose dns query parameter
 		// encodes the hostname. Retain only its underlying transport error.
@@ -3664,13 +4112,14 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 			for _, dohUrl := range wave {
 				follower := !self.leadDohUrls[dohUrl]
 				// launchCtx ends at stop or at the deadline
-				if !self.admitRequest(launchCtx, primary, follower) {
+				admission, admitted := self.admitRequest(launchCtx, primary, follower)
+				if !admitted {
 					return
 				}
 				stalls.launched(dohUrl)
 
 				go HandleError(func() {
-					defer self.releaseRequest(primary, follower)
+					defer self.releaseRequest(admission)
 					data, err := self.queryWireRawDetailed(queryCtx, dohUrl, qType, name)
 					// a built-in endpoint's policy-filtered response is no answer: the next
 					// server is tried (see dohBuiltInEndpoints); a server the user chose is

@@ -71,8 +71,25 @@ type DnsUpgradeSettings struct {
 	// it waited on are demoted (DohSettings.DohServerStallDemotion), and the
 	// flight retries at once through the others, until ResolveTimeout ends
 	// it. While cold, one attempt may use the whole ResolveTimeout, as a
-	// tunnel that is still forming needs. Non-positive disables the cap.
+	// tunnel that is still forming needs, except after a mid-session network
+	// change (NetworkChangeAttemptTimeout). Non-positive disables the cap.
 	WarmAttemptTimeout time.Duration
+	// The caps on one tunnel DoH attempt, and on one in-tunnel DoH connect,
+	// after a mid-session network change (UpgradeMux.NetworkChanged once the
+	// tunnel DoH has answered on this mux) until the new path answers. The
+	// tunnel DoH is cold then, like a first connect, but unlike a first
+	// connect it rides a tunnel that already formed once, and a stalled exit
+	// is the likely cause of a slow answer: without a cap one attempt held a
+	// request slot for the whole ResolveTimeout, and its dial for the tun's
+	// 30s dial timeout, and a few such attempts held every slot (owner,
+	// 2026-12-16). Longer than the warm caps, for a
+	// tunnel that is re-forming, and far below ResolveTimeout, so a flight
+	// retries through new connections several times. A first connect keeps
+	// no cap: there the tunnel itself may take tens of seconds to carry
+	// anything, and a dial parks until it does. Non-positive disables either
+	// cap, leaving that phase as a first connect's.
+	NetworkChangeAttemptTimeout time.Duration
+	NetworkChangeDohDialTimeout time.Duration
 	// How long a tunnel DoH answer keeps the tunnel DoH warm (see
 	// WarmAttemptTimeout). It also keeps the full LocalFallbackTimeout
 	// handicap and the warm server stagger. Expiry is read only when DNS work
@@ -114,9 +131,11 @@ type DnsUpgradeSettings struct {
 	// The in-tunnel DoH connection timers: one tcp connect through the
 	// tunnel while the tunnel DoH is warm (DohDialTimeout, read live; a cold
 	// connect keeps the tun's 30s, which parks it until a forming tunnel can
-	// carry it), its tls handshake (DohTlsTimeout), and the HTTP/2 health
-	// check of a pooled connection (DohHttp2ReadIdleTimeout, then
-	// DohHttp2PingTimeout; see DohSettings.Http2ReadIdleTimeout). The last
+	// carry it, except after a mid-session network change,
+	// NetworkChangeDohDialTimeout), its tls handshake (DohTlsTimeout), and
+	// the HTTP/2 health check of a pooled connection
+	// (DohHttp2ReadIdleTimeout, then DohHttp2PingTimeout; see
+	// DohSettings.Http2ReadIdleTimeout). The last
 	// three are read when the mux is built, and a settings swap keeps them. A
 	// connect or handshake through a dead exit ends at its timer and the
 	// flight retries over a new dial. Zero or negative keeps the tun's and
@@ -292,6 +311,12 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			// leaves room for a slow exit's round trips and gets the retry's
 			// answer to the client within 5s
 			WarmAttemptTimeout: 4 * time.Second,
+			// twice the warm caps' 4s, for a tunnel re-forming after the
+			// change; the dial as long as the attempt, so a connect that
+			// completes late is pooled for the retry. Seven attempts fit in
+			// a 60s ResolveTimeout where one did
+			NetworkChangeAttemptTimeout: 8 * time.Second,
+			NetworkChangeDohDialTimeout: 8 * time.Second,
 			// a pooled h2 connection and its NAT mapping can die while the
 			// browser is idle; one historical success is not proof for long
 			WarmLease: 30 * time.Second,
@@ -525,6 +550,9 @@ type UpgradeMux struct {
 	tunnelDohFailureGeneration atomic.Uint64
 	tunnelDohLastSuccessNanos  atomic.Int64
 	tunnelDohFailures          atomic.Int32
+	// the generation a mid-session network change started: until it is
+	// proven, the network change caps apply (tunnelDohNetworkChanged)
+	tunnelDohNetworkChangeGeneration atomic.Uint64
 
 	// dnsProberRunning guards the single cold-phase warm-probe goroutine.
 	// Explicit warm/network-change requests are coalesced through one buffered
@@ -858,25 +886,33 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	}
 	// a fan-out on a warm path ends at the live settings' attempt cap, so a
 	// stalled exit costs a few seconds instead of the flight's budget
-	// (DnsUpgradeSettings.WarmAttemptTimeout); a cold path keeps the budget
+	// (DnsUpgradeSettings.WarmAttemptTimeout); so does one after a
+	// mid-session network change, at its own cap, until the new path answers
+	// (NetworkChangeAttemptTimeout); a first connect's cold path keeps the
+	// budget
 	dohSettings.DohRequestCap = func() time.Duration {
-		if self.tunnelDohCold() {
-			return 0
-		}
 		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
-			return settings.Dns.WarmAttemptTimeout
+			if self.tunnelDohNetworkChanged() {
+				return settings.Dns.NetworkChangeAttemptTimeout
+			}
+			if !self.tunnelDohCold() {
+				return settings.Dns.WarmAttemptTimeout
+			}
 		}
 		return 0
 	}
 	// likewise a dial: through a live exit a connect takes a round trip or
-	// two, while a cold tunnel parks the dial until it can carry it
-	// (DnsUpgradeSettings.DohDialTimeout)
+	// two (DnsUpgradeSettings.DohDialTimeout), through a tunnel re-forming
+	// after a network change a few more (NetworkChangeDohDialTimeout), while a
+	// first connect's cold tunnel parks the dial until it can carry it
 	dohSettings.DohDialCap = func() time.Duration {
-		if self.tunnelDohCold() {
-			return 0
-		}
 		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
-			return settings.Dns.DohDialTimeout
+			if self.tunnelDohNetworkChanged() {
+				return settings.Dns.NetworkChangeDohDialTimeout
+			}
+			if !self.tunnelDohCold() {
+				return settings.Dns.DohDialTimeout
+			}
 		}
 		return 0
 	}
@@ -1542,8 +1578,9 @@ func (self *UpgradeMux) isIpv6Unroutable() bool {
 // has failed DnsUpgradeSettings.ColdFailureCount consecutive resolutions. Warm
 // is the opposite. While cold, dns pipelines use the short
 // ColdLocalFallbackTimeout handicap, a fan-out may use the whole
-// ResolveTimeout (no WarmAttemptTimeout cap), and the warm probe runs (see
-// ensureColdProber).
+// ResolveTimeout (no WarmAttemptTimeout cap) unless a mid-session network
+// change started the generation (tunnelDohNetworkChanged), and the warm probe
+// runs (see ensureColdProber).
 func (self *UpgradeMux) tunnelDohCold() bool {
 	generation := self.tunnelDohGeneration.Load()
 	if self.tunnelDohProvenGeneration.Load() != generation {
@@ -1557,6 +1594,20 @@ func (self *UpgradeMux) tunnelDohCold() bool {
 	return (0 < warmLease && warmLease < time.Since(time.Unix(0, lastSuccessNanos))) ||
 		(self.tunnelDohFailureGeneration.Load() == generation &&
 			0 < coldFailureCount && int32(coldFailureCount) <= self.tunnelDohFailures.Load())
+}
+
+// tunnelDohNetworkChanged reports whether the tunnel DoH is cold after a
+// mid-session network change: NetworkChanged started the current generation
+// after the tunnel DoH had answered on an earlier one, and nothing has
+// answered on it yet. Then the network change caps apply
+// (DnsUpgradeSettings.NetworkChangeAttemptTimeout) where a first connect's
+// cold tunnel has none. Its first answer ends it for good: a later cold
+// phase of the same generation (WarmLease, ColdFailureCount) is an ordinary
+// one.
+func (self *UpgradeMux) tunnelDohNetworkChanged() bool {
+	generation := self.tunnelDohGeneration.Load()
+	return self.tunnelDohNetworkChangeGeneration.Load() == generation &&
+		self.tunnelDohProvenGeneration.Load() != generation
 }
 
 // The live warm lease and cold failure count (DnsUpgradeSettings.WarmLease
@@ -1608,10 +1659,27 @@ func (self *UpgradeMux) markTunnelDohProvenForGeneration(generation uint64) bool
 // health starts over with the generation, cold on the resolver, so a network
 // change or a settings swap ends a failover (see resetResolverHealth).
 func (self *UpgradeMux) markTunnelDohUnproven() uint64 {
+	return self.advanceTunnelDohGeneration(false)
+}
+
+// markTunnelDohUnproven for a network change: once an earlier generation was
+// proven, the new one is a mid-session one (tunnelDohNetworkChanged).
+func (self *UpgradeMux) markTunnelDohNetworkChanged() uint64 {
+	return self.advanceTunnelDohGeneration(true)
+}
+
+// Starts the next generation (markTunnelDohUnproven), mid-session for a
+// network change after a proven generation, published with the generation so
+// no reader sees the new generation without it.
+func (self *UpgradeMux) advanceTunnelDohGeneration(networkChange bool) uint64 {
 	generation := func() uint64 {
 		self.tunnelDohStateLock.Lock()
 		defer self.tunnelDohStateLock.Unlock()
-		generation := self.tunnelDohGeneration.Add(1)
+		generation := self.tunnelDohGeneration.Load() + 1
+		if networkChange && self.tunnelDohProvenGeneration.Load() != 0 {
+			self.tunnelDohNetworkChangeGeneration.Store(generation)
+		}
+		self.tunnelDohGeneration.Store(generation)
 		self.tunnelDohLastSuccessNanos.Store(0)
 		self.tunnelDohFailures.Store(0)
 		self.tunnelDohFailureGeneration.Store(generation)
@@ -1818,21 +1886,36 @@ func (self *UpgradeMux) WarmDns() {
 	self.warmFallbackDns()
 }
 
-// NetworkChanged reacts to a host network path change: the pooled DoH
-// connections ride sockets that may be bound to the dead path, so drop them
-// (the answer caches are kept — resolved records stay valid across a path
-// change) and re-warm in the background; the tunnel-DoH is treated as
+// NetworkChanged reacts to a host network path change: the DoH work of the
+// old path rides sockets that may be bound to the dead path, so every DoH
+// cache of the mux withdraws it (DohCache.NetworkChanged): its in-flight
+// requests and dials, those net/http detached included, are canceled and its
+// connections closed, idle or in use, and each question they served asks
+// again on the new path within its own deadline. A lookup of the host
+// fallback does not ask again: it may ask the host only within its connect
+// window, and the question's tunnel lookup goes on. The answer caches are
+// kept: resolved records stay valid across a path change. Until the withdrawn
+// requests return their slots, the new path's requests, the cold prober's
+// warm first among them, take the caches' recovery slots
+// (DohSettings.NetworkChangeRecoverySlots). The tunnel-DoH is treated as
 // unproven again so lookups race the short cold fallback until it re-proves
-// over the new path (see tunnelDohCold). A failed over mux starts again on its
-// resolver (see markTunnelDohUnproven).
+// over the new path (see tunnelDohCold), and its attempts and dials keep the
+// network change caps meanwhile (tunnelDohNetworkChanged). A failed over mux
+// starts again on its resolver (see markTunnelDohUnproven).
 func (self *UpgradeMux) NetworkChanged() {
-	self.markTunnelDohUnproven()
-	self.mux.Tun().DohCache().CloseIdleConnections()
+	// the new generation, with its caps, before the withdrawn questions ask
+	// again
+	self.markTunnelDohNetworkChanged()
+	self.mux.Tun().DohCache().NetworkChanged()
 	if failover := self.failoverDohCache.Load(); failover != nil {
-		failover.CloseIdleConnections()
+		failover.NetworkChanged()
 	}
 	if fallback := self.fallbackDohCache.Load(); fallback != nil {
-		fallback.CloseIdleConnections()
+		// the host fallback's work is withdrawn too, but its lookups do not
+		// ask the host again: by then its connect window may have closed
+		// (FallbackUntilTunnelReady), and the question's tunnel worker goes
+		// on
+		fallback.networkChangedWithoutRetry()
 	}
 	self.wakeColdProber()
 	self.warmFallbackDns()

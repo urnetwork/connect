@@ -1,14 +1,16 @@
 package connect
 
-// The caps the mux wires into its tunnel DoH resolver apply only while the
-// tunnel DoH is warm (DnsUpgradeSettings.WarmAttemptTimeout): a cold tunnel,
-// still forming, keeps the whole budget for an attempt and the dialer's own
-// timeout for a dial.
+// The caps the mux wires into its tunnel DoH resolver apply while the tunnel
+// DoH is warm (DnsUpgradeSettings.WarmAttemptTimeout), and after a mid-session
+// network change until the new path answers (NetworkChangeAttemptTimeout): a
+// cold tunnel otherwise, still forming, keeps the whole budget for an attempt
+// and the dialer's own timeout for a dial.
 
 import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -55,6 +57,60 @@ func TestDnsWarmDialCapEndsAStalledDialAndSparesAColdOne(t *testing.T) {
 		if elapsed := time.Since(startTime); elapsed != 20*time.Second {
 			t.Fatalf("cold stalled dial ended after %v, want the dialer's own 20s", elapsed)
 		}
+	})
+}
+
+// Root cause: a network change made the tunnel DoH cold, and cold lifted both
+// caps, so after a Wi-Fi/cellular change in the middle of a session one
+// attempt could take the whole 60s budget and one dial the tun's 30s. Pinned:
+// after a mid-session network change both caps are 8s until the new path
+// answers, then warm; a network change before the tunnel DoH ever answered,
+// during the first connect, keeps the first connect's uncapped cold phase,
+// and so does a later cold phase of a generation that answered (the warm
+// lease passing).
+func TestDnsNetworkChangeCapsBoundAMidSessionChangeAndSpareAFirstConnect(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		servers := newDnsFailoverServers(t)
+		servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA}, nil, nil)
+		defer harness.close()
+		settings := harness.cache.settings
+		caps := func(phase string, wantDialCap time.Duration, wantRequestCap time.Duration) {
+			t.Helper()
+			if dialCap, requestCap := settings.DohDialCap(), settings.DohRequestCap(); dialCap != wantDialCap || requestCap != wantRequestCap {
+				t.Fatalf("%s: caps dial %v request %v, want %v and %v", phase, dialCap, requestCap, wantDialCap, wantRequestCap)
+			}
+		}
+
+		caps("first connect", 0, 0)
+		harness.mux.NetworkChanged()
+		caps("a network change during the first connect", 0, 0)
+		harness.warm(0x0a01)
+		caps("warm", 5*time.Second, 4*time.Second)
+
+		harness.mux.NetworkChanged()
+		caps("after a mid-session network change", 8*time.Second, 8*time.Second)
+		stalledDial := func(ctx context.Context, network string, address string) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		dial := dohCappedDialContext(settings.DohDialCap, stalledDial)
+		startTime := time.Now()
+		_, err := dial(context.Background(), "tcp", "192.0.2.11:443")
+		if elapsed := time.Since(startTime); elapsed != 8*time.Second || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a stalled dial after the change ended after %v with %v, want 8s and a deadline", elapsed, err)
+		}
+
+		// the warm-up's answer is cached now, and a cache hit proves nothing
+		servers.answer("newpath.example", dnsFailoverAnswer{addrs: []netip.Addr{netip.MustParseAddr("203.0.113.2")}, ttl: 300})
+		harness.send("newpath.example", dnsmessage.TypeA, 0x0a02)
+		synctest.Wait()
+		if _, ok := harness.reply(0x0a02); !ok {
+			t.Fatal("the new path did not answer")
+		}
+		caps("the new path answered", 5*time.Second, 4*time.Second)
+		time.Sleep(31 * time.Second)
+		caps("the warm lease passed", 0, 0)
 	})
 }
 
