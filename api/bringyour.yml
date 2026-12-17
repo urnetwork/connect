@@ -18984,6 +18984,7 @@ paths:
         - in: header
           name: DPoP
           required: false
+          x-request-option: true
           description: |
             Token exchange only, and required there: one rfc 9449 proof by the
             client's Ed25519 key, `htm` POST, `htu` this endpoint at the
@@ -27484,10 +27485,13 @@ components:
         type: string
       required: true
       description: The push's 16 random bytes as 32 lowercase hex digits, which name one statement.
+    # A proof is made for each request, so it is a per-call header like the
+    # idempotency keys (x-request-option), not an input of the operation.
     Dpop:
       in: header
       name: DPoP
       required: false
+      x-request-option: true
       description: |
         A proof that the caller holds its client's key (RFC 9449), required
         when the bearer is a sidecar's client JWT (`strict_exp`) and ignored

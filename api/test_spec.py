@@ -562,6 +562,26 @@ class SpecTest(unittest.TestCase):
         self.assertIn("failed to answer", responses["502"]["description"])
         self.assertIn("404", self.spec["paths"]["/sn/ledger/object"]["get"]["responses"])
 
+    def test_dpop_proofs_are_per_call_headers(self):
+        # Turning a proof into an operation argument shifts the existing
+        # SDK methods' options and body arguments.
+        paths = self.spec["paths"]
+        shared = self.spec["components"]["parameters"]["Dpop"]
+        for path, method in (("/auth/refresh", "get"), ("/network/auth-client", "post")):
+            self.assertIn(
+                {"$ref": "#/components/parameters/Dpop"},
+                paths[path][method]["parameters"],
+                path,
+            )
+        exchange = paths["/oauth/token"]["post"]["parameters"]
+        inline = [p for p in exchange if p.get("name") == "DPoP"]
+        self.assertEqual(1, len(inline))
+        for proof in (shared, inline[0]):
+            self.assertEqual("DPoP", proof["name"])
+            self.assertEqual("header", proof["in"])
+            self.assertIs(False, proof["required"])
+            self.assertIs(True, proof["x-request-option"])
+
     def test_auth_verify_takes_an_optional_bearer(self):
         # server model.AuthVerify: a signed-in caller verifying a sign-in
         # method of its own network renews its own session when it sends its
