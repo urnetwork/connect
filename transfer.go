@@ -1126,7 +1126,9 @@ func DefaultReceiveBufferSettingsWithBufferSize(bufferSize int) *ReceiveBufferSe
 func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCount ByteCount) *ReceiveBufferSettings {
 	settings := &ReceiveBufferSettings{
 		MaxPeerSequenceCount: defaultPeerReceiveSequenceLimit,
-		GapTimeout:           60 * time.Second,
+		// one head of each of a busy provider's clients' lanes
+		ImmediateHistoryMaxCount: defaultReceiveImmediateHistoryLimit,
+		GapTimeout:               60 * time.Second,
 		// the receive idle timeout should be a bit longer than the send idle timeout
 		IdleTimeout:          120 * time.Second,
 		SequenceBufferSize:   bufferSize,
@@ -1188,6 +1190,14 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 	// stacks retain 43-48 KiB, so 40 retain at most 1.9 MB, where the
 	// default's 4096 allowed 160 MB.
 	settings.MaxPeerSequenceCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.MaxPeerSequenceCount, 40)
+	// About one history for each lane of each source a phone provider
+	// serves: tens, and 144 at its 16 sources' nine H1 lanes. Honest
+	// senders set DeliverImmediately only on a window's pure IP acks
+	// toward its exit, so a window client hears none from an honest
+	// provider. 256 retain at most 0.9 MB (3.5 KiB each with 32 receipt
+	// ranges, 2.2 KiB with a window's 18), where the default's 1024
+	// retained 3.6 MB.
+	settings.ImmediateHistoryMaxCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.ImmediateHistoryMaxCount, 256)
 	settings.WindowSizing = DefaultWindowSizing()
 	settings.applyWindowSizingForMemoryTarget(memoryTargetByteCount)
 	return settings
@@ -16055,6 +16065,17 @@ type ReceiveBufferSettings struct {
 	// sequence to a ledger, so a phone's memory target takes 40
 	// (defaultReceiveBufferSettingsWithMemoryTarget).
 	MaxPeerSequenceCount int
+	// The immediate receipt histories a client keeps, one for each receive
+	// head that took a reliable Pack ahead of its gap
+	// (transfer_immediate_receive.go). A history outlives its sequence, so a
+	// retry after the worker's exit is still answered. At the count a new
+	// head's history takes the place of one with no pending receipt that
+	// never secured a receipt, whose contract expired, or whose head has run
+	// no sequence for IdleTimeout; with none, the new head's Packs wait for
+	// their order instead of passing a gap. Nothing charges a history to a
+	// ledger (up to 3.5 KiB, with its receipt ranges), so a phone's memory
+	// target takes 256. A nonpositive value uses the default, 1024.
+	ImmediateHistoryMaxCount int
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
 	GapTimeout       time.Duration
@@ -16522,6 +16543,10 @@ func (self *ReceiveBuffer) removeReceiveSequenceWithLock(
 	delete(self.receiveSequences, receiveSequenceId)
 	if self.headReceiveSequenceIds[headKey] == receiveSequenceId {
 		delete(self.headReceiveSequenceIds, headKey)
+		if history := self.immediateHistories[headKey]; history != nil {
+			// the head's history starts its idle time
+			history.sequenceExitTime = time.Now()
+		}
 	}
 }
 

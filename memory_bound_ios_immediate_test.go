@@ -5,12 +5,14 @@ package connect
 // contract, logical lane) in the client's ReceiveBuffer, beside the receive
 // sequences rather than in them: a history outlives its sequence, so a
 // retransmit after a worker's idle or gap exit can still be answered
-// (transfer_immediate_receive.go). Only receiveImmediateHistoryCapacity bounds
-// how many a client keeps, and nothing charges them. At the cap a new history
-// takes the place only of one that is idle and either never secured a receipt
-// or whose contract has expired; otherwise the client keeps every history
-// until it closes. Each history holds up to min(receiveImmediateRangeCapacity,
-// SequenceBufferSize) receipt ranges, and a range once allocated stays.
+// (transfer_immediate_receive.go). Only ReceiveBufferSettings.
+// ImmediateHistoryMaxCount bounds how many a client keeps, and nothing charges
+// them. At the cap a new history takes the place only of one with no pending
+// receipt that never secured a receipt, whose contract has expired, or whose
+// head has run no sequence for the receive IdleTimeout; otherwise the new
+// head's Packs wait for their order. Each history holds up to
+// min(receiveImmediateRangeCapacity, SequenceBufferSize) receipt ranges, and a
+// range once allocated stays.
 //
 // Honest senders set DeliverImmediately only on pure IP acks (a window's multi
 // client toward its exit), so an iOS device that provides receives them from
@@ -34,6 +36,11 @@ import (
 // (sdk applyMobileLowMemoryClientSettingsForPlatform).
 const memoryBoundIosImmediateDeviceSequenceBufferSize = 256
 const memoryBoundIosImmediateWindowSequenceBufferSize = 18
+
+// The cap a client's settings give its immediate histories.
+func memoryBoundIosImmediateHistoryLimit(settings *ClientSettings) int {
+	return settings.ReceiveBufferSettings.immediateHistoryLimit()
+}
 
 // One round's measures, taken in its bubble and judged outside it, so a round
 // past the bound does not hide the rounds after it.
@@ -170,16 +177,16 @@ func (self *memoryBoundIosImmediateFixture) immediateHistories() (historyCount i
 	return
 }
 
-// The iOS device's client and a window client each keep one immediate receipt
-// history per sending peer's head, up to receiveImmediateHistoryCapacity, with
+// The iOS device's client (which its provider client copies) and a window
+// client each keep one immediate receipt history per sending peer's head, up
+// to their ImmediateHistoryMaxCount, with
 // min(receiveImmediateRangeCapacity, SequenceBufferSize) ranges each, and keep
-// them after the peers' sequences retire. Rounds of 64, 1024 and 1536 peers
+// them after the peers' sequences retire. Rounds of 16, 256 and 1536 peers
 // hold exactly min(peers, cap) histories; what they retain must fit
 // memoryBoundIosUnledgeredByteCount, as must the cap times what one history
-// retains.
+// retains. Before a phone's memory target took its own count, both kept 1024:
+// 3.6 MB on the device client and 2.2 MB on a window client.
 func TestMemoryBoundIosImmediateHistoriesFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: no ledger charges an immediate receipt history and a client keeps " +
-		"receiveImmediateHistoryCapacity (1024) past their sequences: 3.4 MiB on the iOS device client, 2.1 MiB on a window client")
 	GetMessagePoolAggregateStats()
 	owners := []struct {
 		owner              string
@@ -190,9 +197,14 @@ func TestMemoryBoundIosImmediateHistoriesFitTheUnledgeredAllowance(t *testing.T)
 	}
 	rounds := []memoryBoundIosImmediateRound{}
 	for _, owner := range owners {
-		for _, peerCount := range []int{64, receiveImmediateHistoryCapacity, 1536} {
+		for _, peerCount := range []int{16, 256, 1536} {
 			synctest.Test(t, func(t *testing.T) {
 				settings := DefaultClientSettingsWithBufferSizeAndMemoryTarget(owner.sequenceBufferSize, memoryBoundIosTargetByteCount)
+				// The receive sequence count bounds the live heads, but heads
+				// turn over at their gap and idle exits and their histories
+				// stay, so over time a client's histories reach their own cap;
+				// lifting the sequence count reaches it in one pass.
+				settings.ReceiveBufferSettings.MaxPeerSequenceCount = 2 * 1024
 				// sessions have their own bound; keep them out of the bytes
 				settings.EncryptionSettings.Mode = EncryptionModeOff
 				settings.Log = NewNoopLogger()
@@ -214,7 +226,7 @@ func TestMemoryBoundIosImmediateHistoriesFitTheUnledgeredAllowance(t *testing.T)
 				rounds = append(rounds, memoryBoundIosImmediateRound{
 					owner:               owner.owner,
 					peerCount:           peerCount,
-					limit:               receiveImmediateHistoryCapacity,
+					limit:               memoryBoundIosImmediateHistoryLimit(settings),
 					maxRangeCount:       maxRangeCount,
 					historyCount:        historyCount,
 					rangeCount:          rangeCount,
@@ -247,7 +259,7 @@ func TestMemoryBoundIosImmediateHistoriesFitTheUnledgeredAllowance(t *testing.T)
 				round.owner, round.peerCount, round.structuralByteCount, memoryBoundIosUnledgeredByteCount)
 		}
 		if bound := int64(round.limit) * round.perHistoryByteCount(); memoryBoundIosUnledgeredByteCount < bound {
-			t.Errorf("%s: receiveImmediateHistoryCapacity %d allows %d bytes of immediate histories (%d each), past the %d an unledgered count may hold on iOS",
+			t.Errorf("%s: ImmediateHistoryMaxCount %d allows %d bytes of immediate histories (%d each), past the %d an unledgered count may hold on iOS",
 				round.owner, round.limit, bound, round.perHistoryByteCount(), memoryBoundIosUnledgeredByteCount)
 		}
 	}
