@@ -209,6 +209,7 @@ func TestMemoryBoundIosUnknownWrapNackSessionsFitTheUnledgeredAllowance(t *testi
 // One round of contract closes the platform does not acknowledge.
 type memoryBoundIosPendingCloseRound struct {
 	closeCount         int
+	syncMaxCount       int
 	pendingReportCount int
 	controlSyncCount   int
 	goroutineCount     int
@@ -220,23 +221,25 @@ func (self memoryBoundIosPendingCloseRound) perReportByteCount() int64 {
 }
 
 // A client reports each contract it closes or checkpoints to the platform
-// through a ControlSync of its own (ContractManager.closeContractWithPendingReport):
-// a retry worker that resends the report until the platform acknowledges it, a
+// through a ControlSync of its own (ContractManager.deliverCloseReport): a
+// retry worker that resends the report until the platform acknowledges it, a
 // worker of the manager that waits for it, and the report's frame. The sends
-// are NoBudget, and no setting caps how many reports wait, so while the
-// platform does not answer (a network change, an outage) every contract that
-// closes adds one. Rounds of 64, 512 and 2048 closes on a client with no
-// transport hold one pending report and one ControlSync per close, and what
-// they retain must fit memoryBoundIosUnledgeredByteCount.
+// are NoBudget, so while the platform does not answer (a network change, an
+// outage) every contract that closes adds a report, and nothing charges them
+// to a ledger. Rounds of 64, 512 and 2048 closes on a client with the iOS
+// device's settings and no transport keep every report pending (none may be
+// dropped: reports settle escrow), deliver at most
+// ContractManagerSettings.CloseReportSyncMaxCount through ControlSyncs at
+// once, and what they retain must fit memoryBoundIosUnledgeredByteCount.
+// Before the bound, every report had its ControlSync: 2048 retained 34-36 MB.
 func TestMemoryBoundIosPendingCloseReportsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: no setting caps the contract close reports a client keeps until the platform acknowledges them, " +
-		"and their ControlSyncs send with NoBudget")
 	GetMessagePoolAggregateStats()
 	rounds := []memoryBoundIosPendingCloseRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		for _, closeCount := range []int{64, 512, 2048} {
 			synctest.Test(t, func(t *testing.T) {
-				client := newMemoryBoundIosContractEncryptionClient(t, memoryBoundIosContractEncryptionClientSettings())
+				settings := memoryBoundIosContractEncryptionClientSettings()
+				client := newMemoryBoundIosContractEncryptionClient(t, settings)
 				contractManager := client.contractManager
 				contractIds := make([]Id, closeCount)
 				for i := range contractIds {
@@ -251,6 +254,7 @@ func TestMemoryBoundIosPendingCloseReportsFitTheUnledgeredAllowance(t *testing.T
 				after := readMemoryBoundIosRetained()
 				round := memoryBoundIosPendingCloseRound{
 					closeCount:     closeCount,
+					syncMaxCount:   settings.ContractManagerSettings.CloseReportSyncMaxCount,
 					goroutineCount: memoryBoundIosContractEncryptionBubbleGoroutineCount(t) - goroutineCount,
 					retained:       after.since(before),
 				}
@@ -263,18 +267,22 @@ func TestMemoryBoundIosPendingCloseReportsFitTheUnledgeredAllowance(t *testing.T
 		}
 	})
 	for _, round := range rounds {
-		t.Logf("[memory-bound-ios] pending close reports closes=%d pending_reports=%d control_syncs=%d goroutines=%d heap=%d stack=%d retained=%d per_report=%d allowance=%d",
-			round.closeCount, round.pendingReportCount, round.controlSyncCount, round.goroutineCount,
+		t.Logf("[memory-bound-ios] pending close reports closes=%d sync_max=%d pending_reports=%d control_syncs=%d goroutines=%d heap=%d stack=%d retained=%d per_report=%d allowance=%d",
+			round.closeCount, round.syncMaxCount, round.pendingReportCount, round.controlSyncCount, round.goroutineCount,
 			round.retained.heapByteCount, round.retained.stackByteCount, round.retained.byteCount(),
 			round.perReportByteCount(), memoryBoundIosUnledgeredByteCount)
 	}
 	for _, round := range rounds {
-		if round.pendingReportCount != round.closeCount || round.controlSyncCount != round.closeCount {
-			t.Errorf("%d pending close reports and %d ControlSyncs for %d unacknowledged closes",
-				round.pendingReportCount, round.controlSyncCount, round.closeCount)
+		if round.pendingReportCount != round.closeCount {
+			t.Errorf("%d pending close reports for %d unacknowledged closes: a report was dropped",
+				round.pendingReportCount, round.closeCount)
+		}
+		if round.syncMaxCount <= 0 || round.controlSyncCount != min(round.closeCount, round.syncMaxCount) {
+			t.Errorf("%d ControlSyncs deliver %d unacknowledged closes under a bound of %d",
+				round.controlSyncCount, round.closeCount, round.syncMaxCount)
 		}
 		if memoryBoundIosUnledgeredByteCount < round.retained.byteCount() {
-			t.Errorf("%d unacknowledged close reports retain %d bytes (%d each), past the %d an unledgered count may hold on iOS; no setting caps them",
+			t.Errorf("%d unacknowledged close reports retain %d bytes (%d each), past the %d an unledgered count may hold on iOS",
 				round.closeCount, round.retained.byteCount(), round.perReportByteCount(), memoryBoundIosUnledgeredByteCount)
 		}
 	}
