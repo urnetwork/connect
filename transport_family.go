@@ -57,6 +57,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1775,31 +1776,29 @@ func (self *FamilyPlatformTransportGroup) run() {
 			}
 		}()
 
-		wake := make(chan struct{})
-		var wakeOnce sync.Once
+		// one select over the end, the timer and every transport's connected
+		// notification, rather than a goroutine per notification fanned in
+		cases := make([]reflect.SelectCase, 0, 2+len(notifies))
+		cases = append(
+			cases,
+			reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(self.ctx.Done())},
+			reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer)},
+		)
 		for _, notify := range notifies {
-			go func(notify chan struct{}) {
-				select {
-				case <-notify:
-					wakeOnce.Do(func() { close(wake) })
-				case <-wake:
-				case <-self.ctx.Done():
-				}
-			}(notify)
+			cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(notify)})
 		}
-		select {
-		case <-self.ctx.Done():
-			wakeOnce.Do(func() { close(wake) })
+		chosen, _, _ := reflect.Select(cases)
+		switch chosen {
+		case 0:
 			if stopTimer != nil {
 				stopTimer()
 			}
 			return
-		case <-wake:
+		case 1:
+		default:
 			if stopTimer != nil {
 				stopTimer()
 			}
-		case <-timer:
-			wakeOnce.Do(func() { close(wake) })
 		}
 	}
 }
