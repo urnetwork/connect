@@ -638,6 +638,11 @@ type PlatformTransportSettings struct {
 	// is full the dial waits its turn. Nil: dials reserve nothing, as before.
 	// Default nil.
 	DialMemoryBudget *TransferMemoryBudget
+	// The owner's measured memory backstop (memory_backstop.go), shared by
+	// every transport the owner builds: while the process is over its line,
+	// a dial waits its turn in DialMemoryBudget one at a time, going on at
+	// once when the ledger holds no other dial. Nil: no backstop. Default nil.
+	MemoryBackstop *MemoryBackstop
 	// What one h1 dial reserves from DialMemoryBudget: the client memory of one
 	// attempt in the worst case, measured (storm_memory_experiment_test.go):
 	// a TLS 1.3 handshake with the X25519MLKEM768 key share whose ECH config is

@@ -410,6 +410,20 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 	return true
 }
 
+// As TryReserve, but only while the budget's admission root holds nothing: the
+// work a memory backstop over its line lets through, one at a time
+// (MemoryBackstop.waitTurn). A reservation larger than the budget's total is
+// refused, as TryReserve refuses it.
+func (self *TransferMemoryBudget) tryReserveAlone(byteCount ByteCount) bool {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	if 0 < root.usedByteCount.Load()+root.quotaByteCount.Load() {
+		return false
+	}
+	return self.tryReserveWithLock(byteCount)
+}
+
 // Release returns bytes to the budget
 func (self *TransferMemoryBudget) Release(byteCount ByteCount) {
 	root := self.admissionRoot()

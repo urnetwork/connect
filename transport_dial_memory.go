@@ -29,6 +29,12 @@ package connect
 // its timeouts bound, so the ledger cannot deadlock. A kick during the wait
 // keeps the dial's place: the dial has not started, so it will be made on the
 // new path anyway. A hold or the runner's end withdraws the wait.
+//
+// While the process is over the owner's measured memory backstop
+// (PlatformTransportSettings.MemoryBackstop, memory_backstop.go) the dials go
+// one at a time: a dial reserves only while the ledger holds no other dial,
+// and otherwise waits for that or for a reading under the line. The one that
+// goes on is never held back, so a carrier can always come back.
 
 import (
 	"context"
@@ -69,6 +75,30 @@ func (self *PlatformTransport) waitDialAttemptMemory(ctx context.Context, mode T
 	byteCount := min(self.settings.dialMemoryByteCount(mode), budget.TotalByteCount())
 	if byteCount <= 0 {
 		return nil, dialWaitElapsed
+	}
+	// over the backstop's line the device's dials go one at a time
+	// (memory_backstop.go)
+	for backstop := self.settings.MemoryBackstop; backstop != nil; {
+		var heldChanged chan struct{}
+		if self.held != nil {
+			var held bool
+			held, heldChanged = self.heldNotify()
+			if held {
+				return nil, dialWaitHeld
+			}
+		}
+		reserved, ok, woken := backstop.waitTurn(ctx, budget, byteCount, heldChanged)
+		if reserved {
+			return newDialAttemptMemory(budget, byteCount), dialWaitElapsed
+		}
+		if woken {
+			// the hold changed: look at it again
+			continue
+		}
+		if !ok {
+			return nil, dialWaitClosed
+		}
+		break
 	}
 	reserved, waiter := budget.tryReserveOrQueue(byteCount)
 	if !reserved {

@@ -613,6 +613,9 @@ type ClientStrategy struct {
 	// (net_http_body_ledger.go)
 	responseBodyBudget            atomic.Pointer[responseBodyLedgerShare]
 	responseBodyOverflowByteCount atomic.Int64
+	// the owner's measured memory backstop, nil for none
+	// (SetMemoryBackstop, memory_backstop.go)
+	memoryBackstop atomic.Pointer[MemoryBackstop]
 	// A copy of the settings as the caller passed them, which a direct-only
 	// strategy derived from this one is built from (newDirectClientStrategy).
 	// `settings` will not do: there the internal DoH resolver wraps the

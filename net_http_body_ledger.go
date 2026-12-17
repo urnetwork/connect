@@ -487,3 +487,22 @@ func newEvalResultFromHttpResponseWithLedger(response *http.Response, err error,
 	}
 	return result
 }
+
+// SetMemoryBackstop gives the strategy its owner's measured memory backstop
+// (memory_backstop.go): while the process is over its line, the API requests
+// the strategy admits into its owner's ledger go one at a time. Nil removes
+// it.
+func (self *ClientStrategy) SetMemoryBackstop(backstop *MemoryBackstop) {
+	self.memoryBackstop.Store(backstop)
+}
+
+// ReleaseMemoryBackstop removes backstop when it is still the strategy's, as
+// its owner closes.
+func (self *ClientStrategy) ReleaseMemoryBackstop(backstop *MemoryBackstop) {
+	self.memoryBackstop.CompareAndSwap(backstop, nil)
+}
+
+// MemoryBackstop is the strategy's measured memory backstop, nil without one.
+func (self *ClientStrategy) MemoryBackstop() *MemoryBackstop {
+	return self.memoryBackstop.Load()
+}
