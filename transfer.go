@@ -2469,6 +2469,9 @@ type Client struct {
 	// notice for one that times out (transfer_receive_gap.go).
 	receiveGaps               receiveGapRegistry
 	receiveGapTimeoutCallback atomic.Pointer[receiveGapTimeoutFunction]
+	// The send holes this client's sequences hold open at their destinations
+	// (transfer_send_hole.go).
+	sendHoles sendHoleRegistry
 
 	// ready is closed by NewClientWithTag right before it returns, once every
 	// manager, buffer, callback, and the `run` loop are wired up, and the
@@ -8128,6 +8131,9 @@ type SendSequence struct {
 	serviceAckHeadSet    bool
 	// lastHeadAckTime is when the cumulative (head) ACK last advanced.
 	lastHeadAckTime time.Time
+	// The send hole this sequence holds open at its destination, as last
+	// published to the client (transfer_send_hole.go). Owned by Run.
+	sendHole sendHoleState
 	// The first successful acknowledged-lane write since the destination last
 	// acknowledged an outstanding item, zero while nothing written is
 	// unanswered. Owned by the send worker; RetainedAckTimeout runs from here.
@@ -10767,6 +10773,7 @@ func (self *SendSequence) Run() {
 	if self.liveDiagnostics != nil {
 		liveDiagnosticsWake = self.liveDiagnostics.wake
 	}
+	defer self.clearSendHole()
 	defer self.windowPacer.close()
 	defer self.resetPacingReadyWrite()
 	ackWindow := self.ackWindow
@@ -11013,6 +11020,7 @@ sendSequenceLoop:
 			// generation, and a retired carrier's recovery belongs to
 			// scheduleRetiredReliableCarrierRecovery (FLIGHTGATEFIX §26.2)
 			self.resetLaneAcks(flightPolicy.generation)
+			self.rebaseSendHole(time.Now())
 		}
 		self.flowIsolation.Store(flightPolicy.flowIsolation)
 		flightPolicyChanged := self.flightController.applyPolicy(flightPolicy)
@@ -11042,6 +11050,7 @@ sendSequenceLoop:
 		for messageId, ack := range ackSnapshot.contractMissingAcks {
 			self.receiveContractMissing(messageId, ack.missingContractId)
 		}
+		self.observeSendHole(ackSnapshot, time.Now())
 		if self.sendBuffer != nil && self.sendBuffer.afterApplyAckSnapshotForTest != nil {
 			self.sendBuffer.afterApplyAckSnapshotForTest(self.id())
 		}
