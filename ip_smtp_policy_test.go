@@ -796,8 +796,10 @@ func TestSmtpGuardNamespacesProviderFlowsBySource(t *testing.T) {
 
 func TestSmtpGuardRejectsProviderOwnerOverflowWithoutEviction(t *testing.T) {
 	var guard smtpEgressGuard
+	settings := DefaultSmtpGuardSettings()
+	maxOwnerFlowCount := settings.MaxOwnerFlowCount
 	ownerId := NewId()
-	for index := 0; index < smtpMaxOwnerFlowCount; index++ {
+	for index := 0; index < maxOwnerFlowCount; index++ {
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspectForOwner(
 			ownerId,
 			smtpTestSyn(18000+index, smtpImplicitTlsPort, uint32(index+1)),
@@ -810,9 +812,9 @@ func TestSmtpGuardRejectsProviderOwnerOverflowWithoutEviction(t *testing.T) {
 		t.Fatal("could not build first owner flow key")
 	}
 	overflowPath := smtpTestSyn(
-		18000+smtpMaxOwnerFlowCount,
+		18000+maxOwnerFlowCount,
 		smtpImplicitTlsPort,
-		uint32(smtpMaxOwnerFlowCount+1),
+		uint32(maxOwnerFlowCount+1),
 	)
 	requireSmtpVerdict(t, smtpEgressReject, guard.inspectForOwner(ownerId, overflowPath, nil))
 	overflowKey, ok := smtpFlowKeyForOwnerPath(ownerId, overflowPath)
@@ -828,8 +830,8 @@ func TestSmtpGuardRejectsProviderOwnerOverflowWithoutEviction(t *testing.T) {
 			ownerFlowCount += 1
 		}
 	}
-	if ownerFlowCount != smtpMaxOwnerFlowCount {
-		t.Fatalf("provider owner retained %d SYN entries, want %d", ownerFlowCount, smtpMaxOwnerFlowCount)
+	if ownerFlowCount != maxOwnerFlowCount {
+		t.Fatalf("provider owner retained %d SYN entries, want %d", ownerFlowCount, maxOwnerFlowCount)
 	}
 	if _, ok := guard.flows[firstKey]; !ok {
 		t.Fatal("owner overflow evicted an admitted flow")
@@ -933,7 +935,9 @@ func TestSmtpGuardIdleReaperKeepsRecentlyActiveFlow(t *testing.T) {
 
 func TestSmtpGuardBoundsFlowTable(t *testing.T) {
 	var guard smtpEgressGuard
-	for index := 0; index < smtpMaxFlowCount; index++ {
+	settings := DefaultSmtpGuardSettings()
+	maxFlowCount := settings.MaxFlowCount
+	for index := 0; index < maxFlowCount; index++ {
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
 			smtpTestSyn(10000+index, smtpImplicitTlsPort, uint32(index+1)), nil,
 		))
@@ -943,12 +947,12 @@ func TestSmtpGuardBoundsFlowTable(t *testing.T) {
 	if !ok {
 		t.Fatal("could not build first global flow key")
 	}
-	overflowPath := smtpTestSyn(10000+smtpMaxFlowCount, smtpImplicitTlsPort, smtpMaxFlowCount+1)
+	overflowPath := smtpTestSyn(10000+maxFlowCount, smtpImplicitTlsPort, uint32(maxFlowCount+1))
 	requireSmtpVerdict(t, smtpEgressReject, guard.inspect(overflowPath, nil))
 	guard.stateLock.Lock()
 	defer guard.stateLock.Unlock()
-	if len(guard.flows) != smtpMaxFlowCount {
-		t.Fatalf("SMTP flow table size = %d, want %d", len(guard.flows), smtpMaxFlowCount)
+	if len(guard.flows) != maxFlowCount {
+		t.Fatalf("SMTP flow table size = %d, want %d", len(guard.flows), maxFlowCount)
 	}
 	if _, ok := guard.flows[firstKey]; !ok {
 		t.Fatal("global overflow evicted an admitted flow")
@@ -957,13 +961,16 @@ func TestSmtpGuardBoundsFlowTable(t *testing.T) {
 
 func TestSmtpGuardRejectsGlobalOwnerOverflowWithoutEviction(t *testing.T) {
 	var guard smtpEgressGuard
-	ownerCount := smtpMaxFlowCount / smtpMaxOwnerFlowCount
+	settings := DefaultSmtpGuardSettings()
+	maxFlowCount := settings.MaxFlowCount
+	maxOwnerFlowCount := settings.MaxOwnerFlowCount
+	ownerCount := maxFlowCount / maxOwnerFlowCount
 	ownerIds := make([]Id, ownerCount)
 	for ownerIndex := range ownerIds {
 		ownerIds[ownerIndex] = NewId()
 	}
-	for index := 0; index < smtpMaxFlowCount; index++ {
-		ownerId := ownerIds[index/smtpMaxOwnerFlowCount]
+	for index := 0; index < maxFlowCount; index++ {
+		ownerId := ownerIds[index/maxOwnerFlowCount]
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspectForOwner(
 			ownerId,
 			smtpTestPath(20000+index, smtpImplicitTlsPort, uint32(index+1)),
@@ -976,7 +983,7 @@ func TestSmtpGuardRejectsGlobalOwnerOverflowWithoutEviction(t *testing.T) {
 		t.Fatal("could not build protected global flow key")
 	}
 	overflowOwnerId := NewId()
-	overflowPath := smtpTestSyn(20000+smtpMaxFlowCount, smtpImplicitTlsPort, 50000)
+	overflowPath := smtpTestSyn(20000+maxFlowCount, smtpImplicitTlsPort, 50000)
 	requireSmtpVerdict(t, smtpEgressReject, guard.inspectForOwner(
 		overflowOwnerId,
 		overflowPath,
@@ -989,15 +996,17 @@ func TestSmtpGuardRejectsGlobalOwnerOverflowWithoutEviction(t *testing.T) {
 	if protectedFlow == nil || !protectedFlow.secure {
 		t.Fatal("global overflow evicted an admitted secure flow")
 	}
-	if len(guard.flows) != smtpMaxFlowCount {
-		t.Fatalf("SMTP flow table size = %d, want %d", len(guard.flows), smtpMaxFlowCount)
+	if len(guard.flows) != maxFlowCount {
+		t.Fatalf("SMTP flow table size = %d, want %d", len(guard.flows), maxFlowCount)
 	}
 }
 
 func TestSmtpGuardTupleReplacementAtCapacityDoesNotEvictAnotherFlow(t *testing.T) {
 	var guard smtpEgressGuard
+	settings := DefaultSmtpGuardSettings()
+	maxFlowCount := settings.MaxFlowCount
 	const firstSourcePort = 12000
-	for index := 0; index < smtpMaxFlowCount; index++ {
+	for index := 0; index < maxFlowCount; index++ {
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
 			smtpTestPath(firstSourcePort+index, smtpImplicitTlsPort, uint32(index+1)),
 			smtpTestClientHello,
@@ -1009,7 +1018,7 @@ func TestSmtpGuardTupleReplacementAtCapacityDoesNotEvictAnotherFlow(t *testing.T
 	if !ok {
 		t.Fatal("could not build the first SMTP flow key")
 	}
-	lastSourcePort := firstSourcePort + smtpMaxFlowCount - 1
+	lastSourcePort := firstSourcePort + maxFlowCount - 1
 	requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
 		smtpTestSyn(lastSourcePort, smtpImplicitTlsPort, 50000),
 		nil,
@@ -1017,8 +1026,8 @@ func TestSmtpGuardTupleReplacementAtCapacityDoesNotEvictAnotherFlow(t *testing.T
 
 	guard.stateLock.Lock()
 	defer guard.stateLock.Unlock()
-	if len(guard.flows) != smtpMaxFlowCount {
-		t.Fatalf("SMTP tuple replacement left %d flows, want %d", len(guard.flows), smtpMaxFlowCount)
+	if len(guard.flows) != maxFlowCount {
+		t.Fatalf("SMTP tuple replacement left %d flows, want %d", len(guard.flows), maxFlowCount)
 	}
 	if _, ok := guard.flows[firstKey]; !ok {
 		t.Fatal("SMTP tuple replacement evicted an unrelated established flow")
@@ -1085,5 +1094,124 @@ func TestTcpRstForSmtpPolicyReject(t *testing.T) {
 	if secondReset := tcpRstForPolicyReject(rstPacket); secondReset != nil {
 		MessagePoolReturn(secondReset)
 		t.Fatal("policy reset builder answered a reset with another reset")
+	}
+}
+
+// A full negotiating count refuses a new flow, and every way a flow stops
+// negotiating (its ClientHello completes, its stream is rejected, FIN, RST,
+// the idle reap) admits the next one; secure and rejected flows keep their
+// table slots but do not count.
+func TestSmtpGuardNegotiatingFlowsAdmitTheNextOnceOneStopsNegotiating(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	guard := smtpEgressGuard{
+		settings: &SmtpGuardSettings{
+			MaxFlowCount:            1024,
+			MaxOwnerFlowCount:       128,
+			MaxNegotiatingFlowCount: 1,
+		},
+		timeNow: func() time.Time {
+			return now
+		},
+	}
+	const synSequence = uint32(1000)
+	sourcePort := 42000
+	open := func() (int, smtpEgressVerdict) {
+		sourcePort += 1
+		return sourcePort, guard.inspect(smtpTestSyn(sourcePort, smtpImplicitTlsPort, synSequence), nil)
+	}
+	stops := []struct {
+		name string
+		stop func(port int)
+	}{
+		{name: "secure", stop: func(port int) {
+			requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
+				smtpTestPath(port, smtpImplicitTlsPort, synSequence+1), smtpTestClientHello,
+			))
+		}},
+		{name: "rejected", stop: func(port int) {
+			requireSmtpVerdict(t, smtpEgressReject, guard.inspect(
+				smtpTestPath(port, smtpImplicitTlsPort, synSequence+1), []byte("EHLO a.example\r\n"),
+			))
+		}},
+		{name: "fin", stop: func(port int) {
+			path := smtpTestPath(port, smtpImplicitTlsPort, synSequence+1)
+			path.Fin = true
+			requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(path, nil))
+		}},
+		{name: "rst", stop: func(port int) {
+			path := smtpTestPath(port, smtpImplicitTlsPort, synSequence+1)
+			path.Rst = true
+			requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(path, nil))
+		}},
+		{name: "idle", stop: func(port int) {
+			// the next flow's packet runs the reap
+			now = now.Add(smtpFlowIdleTimeout + smtpFlowIdleReapInterval)
+		}},
+	}
+	port, verdict := open()
+	requireSmtpVerdict(t, smtpEgressAllow, verdict)
+	for _, s := range stops {
+		if _, verdict := open(); verdict != smtpEgressReject {
+			t.Fatalf("before %s: a flow past the negotiating cap was admitted", s.name)
+		}
+		s.stop(port)
+		if port, verdict = open(); verdict != smtpEgressAllow {
+			t.Fatalf("after %s: the next flow was refused", s.name)
+		}
+	}
+
+	guard.stateLock.Lock()
+	defer guard.stateLock.Unlock()
+	negotiatingFlowCount := 0
+	for _, flow := range guard.flows {
+		if flow.negotiating() {
+			negotiatingFlowCount += 1
+		}
+	}
+	if negotiatingFlowCount != 1 || guard.negotiatingFlowCount != negotiatingFlowCount {
+		t.Fatalf("%d negotiating flows counted as %d, want 1", negotiatingFlowCount, guard.negotiatingFlowCount)
+	}
+}
+
+// A guard with a memory budget charges every flow to its ledger, so the
+// negotiating count does not refuse its flows.
+func TestSmtpGuardNegotiatingFlowsDoNotBindABudgetedGuard(t *testing.T) {
+	guard := smtpEgressGuard{
+		memoryBudget: NewTransferMemoryBudget(4 * natSmtpFlowBytes),
+		settings: &SmtpGuardSettings{
+			MaxFlowCount:            1024,
+			MaxOwnerFlowCount:       128,
+			MaxNegotiatingFlowCount: 1,
+		},
+	}
+	defer guard.close()
+	for index := range 3 {
+		requireSmtpVerdict(t, smtpEgressAllow, guard.inspectForOwner(
+			NewId(),
+			smtpTestSyn(43000+index, smtpImplicitTlsPort, 1000),
+			nil,
+		))
+	}
+}
+
+// The negotiating flows are a low-tier count: the unscaled 1024 unbudgeted
+// and at Android's 64 MiB, 8 at the iOS packet tunnel's 32 MiB.
+func TestSmtpGuardSettingsNegotiatingFlowsAreALowTierCount(t *testing.T) {
+	previous := MemoryBudget()
+	defer SetMemoryBudget(previous)
+	for _, c := range []struct {
+		budgetByteCount ByteCount
+		want            int
+	}{
+		{budgetByteCount: 0, want: 1024},
+		{budgetByteCount: mib(64), want: 1024},
+		{budgetByteCount: mib(32), want: 8},
+	} {
+		SetMemoryBudget(c.budgetByteCount)
+		settings := DefaultSmtpGuardSettings()
+		if settings.MaxNegotiatingFlowCount != c.want || settings.MaxFlowCount != 1024 {
+			t.Errorf("at a %d-byte budget the smtp guard keeps %d negotiating of %d flows, want %d of 1024",
+				c.budgetByteCount, settings.MaxNegotiatingFlowCount, settings.MaxFlowCount, c.want)
+		}
 	}
 }

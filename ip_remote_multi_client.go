@@ -713,6 +713,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		HeartbeatInterval: 60 * time.Second,
 
 		SecurityPolicyGenerator: DefaultSecurityPolicyWithStats,
+		SmtpGuardSettings:       DefaultSmtpGuardSettings(),
 
 		// the epoch for flushing block action and packet stats events to listeners
 		EventEpoch:                  1 * time.Second,
@@ -1977,6 +1978,10 @@ type MultiClientSettings struct {
 	QuarantineReentryRamp time.Duration
 
 	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
+	// The bounds of the device's own smtp guard, which checks TCP/465 and 587
+	// egress before any other policy and has no memory budget. Nil is
+	// DefaultSmtpGuardSettings at the guard's first inspection.
+	SmtpGuardSettings *SmtpGuardSettings
 
 	// the epoch for flushing block action and packet stats events to listeners
 	EventEpoch time.Duration
@@ -3419,6 +3424,7 @@ func NewRemoteUserNatMultiClient(
 	}
 	// every count recorded through the counters wakes a parked event epoch
 	multiClient.packetStatsCounters.changed = multiClient.eventEpochChange
+	multiClient.smtpEgressGuard.settings = settings.SmtpGuardSettings
 	// before any window reads it through the limited window's sizing
 	multiClient.limitedWindowSizeFractionBits.Store(math.Float64bits(settings.LimitedWindowSizeFraction))
 	if settings.IpAssocSettings != nil {
