@@ -773,7 +773,7 @@ func TestContractsWithoutSealsReadEmpty(t *testing.T) {
 	})
 }
 
-// Continues `StoredContract`'s numbers after 12 and `CreateContract`'s after 9.
+// Continues `StoredContract`'s numbers after 12 and `CreateContract`'s after request_id.
 // A field number here is the wire format, and it never moves.
 func TestContractSealFieldNumbers(t *testing.T) {
 	stored := (&protocol.StoredContract{}).ProtoReflect().Descriptor().Fields()
@@ -789,8 +789,8 @@ func TestContractSealFieldNumbers(t *testing.T) {
 		}
 	}
 	create := (&protocol.CreateContract{}).ProtoReflect().Descriptor().Fields()
-	if field := create.ByName("window_delegation"); field == nil || field.Number() != 10 {
-		t.Errorf("CreateContract.window_delegation is not field 10: %v", field)
+	if field := create.ByName("window_delegation"); field == nil || field.Number() != 11 {
+		t.Errorf("CreateContract.window_delegation is not field 11: %v", field)
 	}
 	for number, name := range map[protoreflect.EnumNumber]string{
 		0: "ContractClassUnset",
