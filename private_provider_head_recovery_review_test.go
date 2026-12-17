@@ -258,9 +258,11 @@ func TestPrivateProviderRecoveryRetriesAfterRealCapacityRelease(t *testing.T) {
 
 // Refused migrations leave counters and all three accounting portions intact.
 // A later cap restoration can admit the same live owner without redecoding.
+// The root fences at its nominal total: a live limit cut below it does not
+// fence this exact promised head (TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRx).
 func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	for _, fence := range []string{"child_shrink", "parent_shrink", "root_shrink", "child_above_rx", "later_number", "unregistered_provider", "committed", "foreign_pressure_identity"} {
+	for _, fence := range []string{"child_shrink", "parent_shrink", "root_full", "child_above_rx", "later_number", "unregistered_provider", "committed", "foreign_pressure_identity"} {
 		func() {
 			f := newPrivateProviderHeadRecoveryReviewFixture(t, true, true)
 			owner := f.take()
@@ -274,10 +276,10 @@ func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 				old := f.parent.TotalByteCount()
 				f.parent.SetTotalByteCount(f.parent.UsedByteCount() + f.full - 1)
 				restore = func() { f.parent.SetTotalByteCount(old) }
-			case "root_shrink":
-				old := f.root.TotalByteCount()
-				f.root.SetTotalByteCount(f.root.UsedByteCount() + f.full - 1)
-				restore = func() { f.root.SetTotalByteCount(old) }
+			case "root_full":
+				occupied := f.root.Available() - (f.full - 1)
+				f.reserve(f.sibling, occupied)
+				restore = func() { f.release(f.sibling, occupied) }
 			case "child_above_rx":
 				f.recovery.SetTotalByteCount(f.rx.TotalByteCount() + 1)
 				restore = func() { f.recovery.SetTotalByteCount(f.rx.TotalByteCount()) }

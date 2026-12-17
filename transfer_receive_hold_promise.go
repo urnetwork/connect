@@ -90,6 +90,12 @@ func (self *ReceiveSequence) holdPromiseFits(heldByteCount ByteCount, missing in
 // reserveHoldPromise grows the reservation to targetByteCount. Only an exact
 // (lifetime) budget refuses; there is nothing to reserve otherwise.
 func (self *ReceiveSequence) reserveHoldPromise(targetByteCount ByteCount) bool {
+	return self.reserveHoldPromiseFrom(targetByteCount, nil)
+}
+
+// As reserveHoldPromise, drawing first on credit: bytes already reserved in the
+// hold's budget that no owner holds (reclaimHeldTail). Nil draws nothing.
+func (self *ReceiveSequence) reserveHoldPromiseFrom(targetByteCount ByteCount, credit *ByteCount) bool {
 	budget := self.receiveQueue.budget
 	if !self.receiveQueue.lifetimeBudget || budget == nil {
 		return true
@@ -100,14 +106,23 @@ func (self *ReceiveSequence) reserveHoldPromise(targetByteCount ByteCount) bool 
 	if self.holdPromise.closed {
 		return false
 	}
-	targetFree := max(0, targetByteCount-self.holdPromise.ingressLoanByteCount)
-	if targetFree <= self.holdPromise.reservedByteCount {
+	promise := &self.holdPromise
+	targetFree := max(0, targetByteCount-promise.ingressLoanByteCount)
+	if targetFree <= promise.reservedByteCount {
 		return true
 	}
-	if !budget.tryReserveWithLock(targetFree - self.holdPromise.reservedByteCount) {
+	need := targetFree - promise.reservedByteCount
+	reclaimed := ByteCount(0)
+	if credit != nil {
+		reclaimed = min(need, *credit)
+	}
+	if reclaimed < need && !budget.tryReserveWithLock(need-reclaimed) {
 		return false
 	}
-	self.holdPromise.reservedByteCount = targetFree
+	if credit != nil {
+		*credit -= reclaimed
+	}
+	promise.reservedByteCount = targetFree
 	return true
 }
 
@@ -207,4 +222,89 @@ func (self *ReceiveSequence) withdrawHeldCommitments() {
 			self.noteEviction(held.sequenceNumber)
 		}
 	}
+}
+
+// reclaimHeldTail funds the commitment of the held item a shared budget
+// refused from the newest tentative items above it: tail is the hold above that
+// item, in ascending order. A tentative item was never acknowledged, so its
+// sender still owns its retry and evicting it withdraws nothing. Its paid bytes
+// stay reserved and move to credit, never back through the root, where a cut
+// below use would leave no room and queued owners would take them; the
+// promise and the repair escrow draw on credit before the budget, and
+// commitHeldPrefix releases what is left. Without this a hold the budget cannot
+// fund stays tentative: it acknowledges nothing, the sender learns of no gap,
+// and under a full root (the memory brake's cut) its missing predecessors are
+// refused until each is the head, one retransmission at a time. Plans the whole
+// eviction first, so a shortfall the reclaimable tail cannot cover evicts
+// nothing. Returns how many of tail's newest items it evicted. Worker only.
+func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveItem, requiredByteCount ByteCount, credit *ByteCount) int {
+	budget := self.receiveQueue.budget
+	if budget == nil || !self.receiveQueue.lifetimeBudget || len(tail) == 0 {
+		return 0
+	}
+	repairByteCount := ByteCount(0)
+	if limit, ok := self.receiveHeldHeadRepairLimit(item); ok {
+		repairByteCount = limit
+	}
+	root := budget.admissionRoot()
+	// An adopted tentative owner has no loan, and is no pressure owner.
+	reclaimable := func(held *receiveItem) bool {
+		return !held.committed && held.ack && held.memoryBudget == budget && held.decodedOwner != nil &&
+			held == &held.decodedOwner.receiveItem && held.decodedOwner.receivePack.receiveMemoryOwned &&
+			held.decodedOwner.receivePack.ingressSequence == self && held.decodedOwner.receivePack.ingressLoanByteCount == 0 &&
+			held.decodedOwner != self.memoryPressure.owner && held.decodedOwner != self.memoryPressure.reclaimOwner
+	}
+	root.admissionLock.Lock()
+	promise := &self.holdPromise
+	need := max(0, max(0, requiredByteCount-promise.ingressLoanByteCount)-promise.reservedByteCount)
+	if repair := &self.heldHeadRepair; repair.eligibleCount == 0 {
+		if repair.owner != nil || repair.reservedByteCount != 0 {
+			root.admissionLock.Unlock()
+			return 0
+		}
+		need = addReceiveQueueByteCount(need, repairByteCount)
+	}
+	need -= addReceiveQueueByteCount(*credit, budget.Available())
+	count := 0
+	total := ByteCount(0)
+	for index := len(tail) - 1; total < need && 0 <= index && reclaimable(tail[index]); index-- {
+		total = addReceiveQueueByteCount(total, tail[index].QueueByteCount())
+		count++
+	}
+	closed := promise.closed
+	root.admissionLock.Unlock()
+	if need <= 0 || total < need || closed {
+		return 0
+	}
+	for evicted := 0; evicted < count; evicted++ {
+		held := tail[len(tail)-1-evicted]
+		self.receiveQueue.RemoveByMessageId(held.messageId)
+		self.client.receiveQueueTentativeEvictionCount.Add(1)
+		self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(held.MessageByteCount(), 0)))
+		root.admissionLock.Lock()
+		if !reclaimable(held) {
+			root.admissionLock.Unlock()
+			panic("tentative owner changed during reclaim")
+		}
+		// the owner returns without its claim, which stays reserved as credit
+		*credit = addReceiveQueueByteCount(*credit, held.queueByteCount)
+		held.queueByteCount = 0
+		root.admissionLock.Unlock()
+		held.messagePoolReturn()
+	}
+	return count
+}
+
+// Returns credit no commitment took to the budget, once commitHeldPrefix settles.
+func (self *ReceiveSequence) releaseHoldCredit(credit ByteCount) {
+	budget := self.receiveQueue.budget
+	if budget == nil || credit <= 0 {
+		return
+	}
+	root := budget.admissionRoot()
+	root.admissionLock.Lock()
+	budget.releaseWithLock(credit)
+	root.grantReserveWaitersWithLock()
+	root.admissionLock.Unlock()
+	budget.notifyCapacityChanged()
 }

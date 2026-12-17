@@ -2,7 +2,9 @@
 // while paid tentative tails occupy RX. A shared child pays the whole owner
 // without spending those tails or their credit. Provider TCP heads also prepay
 // downstream owners; a promised UDP head must not strand those TCP tails.
-// Ancestor caps and ordinary proof, packet-policy and delivery checks remain.
+// Ancestor caps and ordinary proof, packet-policy and delivery checks remain,
+// except that a root's live limit below its nominal total (the memory brake)
+// does not refuse the exact head of a sequence that holds later data.
 package connect
 
 import "github.com/urnetwork/connect/protocol"
@@ -82,7 +84,16 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		scan.sequenceNumber != promise.ingressFloor && !consumerPrefix && !establishedPast ||
 		!allowed ||
 		sequence.receiveIngressDuplicateWithLock(scan.messageId, scan.sequenceNumber) ||
-		budget.totalByteCount.Load() > rx.totalByteCount.Load() || !budget.tryReserveWithLock(scan.retainedByteCount) {
+		budget.totalByteCount.Load() > rx.totalByteCount.Load() {
+		return nil
+	}
+	// The exact head of a sequence holding later data is what drains it. A
+	// root cut below what is held (the memory brake) must not refuse it on
+	// every retransmission while the hold keeps the root full, so it may fill
+	// the root up to its nominal total. Nothing else may pass the cut.
+	if !budget.tryReserveWithLock(scan.retainedByteCount) &&
+		(scan.sequenceNumber != promise.ingressFloor || !sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
+			!budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount)) {
 		return nil
 	}
 	owner := inboundDecodedPackOwners.take()
@@ -92,6 +103,23 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	pack.decodedOwner, pack.receiveMemoryOwned = owner, true
 	sequence.registerReceiveIngressWithLock(pack)
 	return owner
+}
+
+// Root admission lock held. Whether this sequence holds data past number: a
+// committed item that promised it, or a live paid owner of a later message.
+// Admitting number is then what lets that data drain.
+func (self *ReceiveSequence) receiveHoldsBeyondWithLock(number uint64) bool {
+	promise := &self.holdPromise
+	if promise.set && number < promise.boundary {
+		return true
+	}
+	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
+		if pack.ingressSequence == self && pack.receiveMemoryOwned && pack.decodedOwner != nil &&
+			number < pack.decodedOwner.receiveItem.sequenceNumber {
+			return true
+		}
+	}
+	return false
 }
 
 // The root admission lock keeps paid ingress identities stable through return.
@@ -269,12 +297,14 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	// their common ancestors admit only the net growth. Validate every target
 	// counter first so neither a release/reacquire gap nor transient double
 	// payment can reject a final footprint that fits the unchanged hard caps.
+	// This exact promised head drains its hold, so a root cut does not refuse
+	// it: the root admits up to its nominal total (tryReserveHeadRecoveryWithLock).
 	for current := budget; current != nil; current = current.parent {
 		charge := growth
 		if current == budget {
 			charge = full
 		}
-		total := current.totalByteCount.Load()
+		total := current.headRecoveryTotalByteCount()
 		used := current.usedByteCount.Load() + current.quotaByteCount.Load()
 		if total < charge || total-charge < used {
 			return false

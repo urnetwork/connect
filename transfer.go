@@ -1176,7 +1176,10 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		// One bounded proof-only decode can restore contract authority for a
 		// retained original even after ordinary RX capacity is exhausted.
 		ReceiveHeadContractRepairByteCount: kib(16) + decodedPackOwnerQueueByteCount,
-		AllowLegacyNack:                    true,
+		// above one complete H1 Pack, so a root limit cut to nothing
+		// still leaves every sender a message per round trip
+		AdvertisedReceiveWindowRootFloorByteCount: kib(16),
+		AllowLegacyNack: true,
 		// Four contracts cover the receive reorder window. Accepted successors
 		// remain stored until activation; that transition trims predecessors
 		// without closing the current contract or newer announcements.
@@ -14314,19 +14317,36 @@ func (self *ReceiveSequence) takeEvictions() []uint64 {
 // Physical-root admission and conservative predecessor reservations may refuse
 // before that encoded ceiling is reached. An optional cap keeps an experiment
 // or owner policy independent of its logical hold and physical RX capacities.
+//
+// The RX term follows the budget root's live limit, its share of the root's
+// nominal total, down to AdvertisedReceiveWindowRootFloorByteCount: a root
+// cut by the memory brake or a measured reserve lowers what the peers may
+// send, so they slow down instead of having it refused. The limit is a
+// capacity too, never current free bytes.
 func (self *ReceiveSequence) receiveWindowAdvertisement() uint64 {
 	share := self.receiveBufferSettings.ReceiveQueueMaxByteCount
 	if budget := self.receiveQueue.Budget(); budget != nil {
-		physical := budget.TotalByteCount()
 		numerator := uint64(self.receiveBufferSettings.AdvertisedReceiveWindowBudgetScaleNumerator)
 		denominator := uint64(self.receiveBufferSettings.AdvertisedReceiveWindowBudgetScaleDenominator)
-		if physical > 0 && 0 < numerator && numerator < denominator {
-			// Divide first; the remaining uint8 products cannot overflow. The
-			// numerical permission follows capacity, never current free bytes.
-			value := uint64(physical)
-			physical = ByteCount(value/denominator*numerator + value%denominator*numerator/denominator)
+		encoded := func(physical ByteCount) ByteCount {
+			if physical > 0 && 0 < numerator && numerator < denominator {
+				// Divide first; the remaining uint8 products cannot overflow. The
+				// numerical permission follows capacity, never current free bytes.
+				value := uint64(physical)
+				physical = ByteCount(value/denominator*numerator + value%denominator*numerator/denominator)
+			}
+			return physical
 		}
-		share = min(share, physical)
+		physical := budget.TotalByteCount()
+		capacity := encoded(physical)
+		if floor := self.receiveBufferSettings.AdvertisedReceiveWindowRootFloorByteCount; 0 < floor {
+			// The floor bounds only how far the root takes this term down. It
+			// never raises the leaf's own capacity or the other terms.
+			if followed := encoded(budget.rootShareByteCount(physical)); followed < capacity {
+				capacity = max(followed, min(capacity, floor))
+			}
+		}
+		share = min(share, capacity)
 	}
 	if maximum := self.receiveBufferSettings.AdvertisedReceiveWindowMaxByteCount; maximum > 0 {
 		share = min(share, maximum)
@@ -16643,7 +16663,9 @@ type ReceiveBufferSettings struct {
 	// tentative original. A registered provider's exact promised raw TCP/UDP
 	// ToProvider head may also use it; actual TCP downstream custody is prepaid
 	// before acceptance. Ordinary proof and packet policy govern delivery.
-	// Every physical byte uses the same parent and root.
+	// Every physical byte uses the same parent and root. The exact head of a
+	// sequence that holds later data may fill the root up to its nominal total
+	// past a lower live limit, so a cut below the hold cannot pin it.
 	ReceiveHeadRecoveryBudget *TransferMemoryBudget
 	// Positive caps the legacy encoded-byte permission advertised on ACKs,
 	// independently of logical hold and physical RX capacity. Nonpositive
@@ -16655,6 +16677,23 @@ type ReceiveBufferSettings struct {
 	// receive rights nor changes the wire field, logical hold or physical owner.
 	AdvertisedReceiveWindowBudgetScaleNumerator   uint8
 	AdvertisedReceiveWindowBudgetScaleDenominator uint8
+	// Positive: the attached RX budget's term of the advertisement follows
+	// its root's live limit (the sdk's memory brake or a measured reserve),
+	// scaled by the root's total over its nominal total, but never below this
+	// many encoded bytes. A root limit below its nominal total then slows the
+	// peers rather than refusing what they send: a full-speed transfer holds
+	// about the RX leaf's backing, and a root below the leaf refused those
+	// packets at physical admission while the window still promised them.
+	// Arrivals are never judged against the advertisement, so data already
+	// sent under a larger one is admitted as physical capacity allows.
+	//
+	// A sender admits a message while its unacknowledged encoded bytes are
+	// below the advertisement, so a positive floor always admits one message
+	// to a sender with nothing outstanding, and its acknowledgement carries
+	// the window back. The default, 16 KiB, is above one complete H1 Pack
+	// (eight 1280-byte MTUs and its envelope). Nonpositive: the advertisement
+	// ignores the root, as before.
+	AdvertisedReceiveWindowRootFloorByteCount ByteCount
 
 	// whether to allow nacks without a contract_id
 	AllowLegacyNack bool
@@ -18344,6 +18383,10 @@ func (self *ReceiveSequence) Run() {
 			)
 		}
 
+		// The receive window the last acknowledgement put to a write carried,
+		// which a window update below compares against.
+		writtenWindowByteCount := uint64(0)
+		writtenWindowSet := false
 		writeAck := func(sendAck sequenceAck, evictedSequenceNumbers []uint64) error {
 			forwardingAcceptance := self.streamForwardingDeliveryAcceptance(sendAck)
 			path := sendTransferPath(self.client.ClientId(), ackDestination)
@@ -18360,6 +18403,10 @@ func (self *ReceiveSequence) Run() {
 			advertiseReceiveWindow := self.receiveBufferSettings.AdvertiseReceiveWindow
 			if advertiseReceiveWindow {
 				receiveWindowByteCount = self.receiveWindowAdvertisement()
+				// Recorded whether or not the write succeeds: a failed
+				// acknowledgement is retried with the window current then,
+				// and a window update is not retried in a loop.
+				writtenWindowByteCount, writtenWindowSet = receiveWindowByteCount, true
 			}
 
 			connectedRaceReset := sendAck.connectedRaceReset
@@ -18733,6 +18780,32 @@ func (self *ReceiveSequence) Run() {
 			ctxDone = nil
 			writePending(false)
 		}
+		// A window update repeats the latest acknowledgement with the current
+		// window, as eviction feedback repeats the latest head. It drops the
+		// tag and receiver timing, so it is no round-trip evidence, and the
+		// reset feedback the original already carried. A sender still holding
+		// the acknowledged message reads the window, such as one stalled at a
+		// small window behind selectively acknowledged items; a sender that
+		// retired it ignores the repeat, and its next acknowledgement carries
+		// the window instead. A contract request is not repeated.
+		windowUpdateAck := func() (sequenceAck, bool) {
+			if hasLastAck && !lastAck.contractMissing {
+				return lastAck, true
+			}
+			return lastHeadAck, hasLastHeadAck
+		}
+		writeWindowUpdate := func(update sequenceAck) {
+			update.tag = sequenceTag{}
+			update.receivedAtNanos = 0
+			update.connectedRaceReset = 0
+			update.connectedRaceResetPredecessors = nil
+			// A failure is not retried here: the window is recorded as
+			// written, and the next acknowledgement carries the window then.
+			writeAck(update, nil)
+			if self.receiveBufferSettings.afterAckWriteForTest != nil {
+				self.receiveBufferSettings.afterAckWriteForTest(self.id())
+			}
+		}
 
 		for {
 			select {
@@ -18762,6 +18835,23 @@ func (self *ReceiveSequence) Run() {
 			}
 
 			if !pending() {
+				// A change of the RX budget tree's totals (the root's live
+				// limit, a role's leaf) moves the window this receiver
+				// advertises. Subscribe, then read: a window the last
+				// acknowledgement did not carry is published at once, so a
+				// root that grows back reopens its peers within a write.
+				var resized <-chan struct{}
+				if budget := self.receiveQueue.Budget(); budget != nil && ctxDone != nil && writtenWindowSet &&
+					self.receiveBufferSettings.AdvertiseReceiveWindow &&
+					0 < self.receiveBufferSettings.AdvertisedReceiveWindowRootFloorByteCount {
+					if update, ok := windowUpdateAck(); ok {
+						resized = budget.TotalNotify()
+						if self.receiveWindowAdvertisement() != writtenWindowByteCount {
+							writeWindowUpdate(update)
+							continue
+						}
+					}
+				}
 				// wait for one ack
 				select {
 				case <-ctxDone:
@@ -18770,6 +18860,8 @@ func (self *ReceiveSequence) Run() {
 					drainAndStop()
 					return
 				case <-self.ackWindow.Notify():
+				case <-resized:
+					continue
 				}
 			}
 
@@ -19794,13 +19886,22 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 // no proving acknowledgement, so a gap just below the boundary recovers on the
 // paced resend rather than on gap recovery. Bounded, and removed along with
 // the rest by the receive advertisement.
+//
+// A commitment the shared budget refuses, though the window admits it, is
+// funded from the newest tentative items above it (reclaimHeldTail), so a full
+// root keeps the hold nearest the delivery point rather than leaving it
+// unacknowledged with its gaps refused.
 func (self *ReceiveSequence) commitHeldPrefix() {
 	// The queue owns these items; the reusable slice only borrows pointers
 	// during this scan. An item embeds its decoded packet owner, which may
 	// otherwise stay rooted here after delivery, beyond the bounded free pool.
+	// Paid bytes of tentative items evicted to fund a commitment, not yet
+	// taken by the promise or the repair escrow (reclaimHeldTail).
+	credit := ByteCount(0)
 	defer func() {
 		clear(self.heldScratch)
 		self.heldScratch = self.heldScratch[:0]
+		self.releaseHoldCredit(credit)
 	}()
 	frameByteCount := max(self.maxHeldByteCount, 1)
 	retainedByteCount := max(self.maxHeldQueueByteCount, 1)
@@ -19848,20 +19949,33 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 
 	// Walk the whole hold: an item committed on an earlier pass stays
 	// committed, and the newest of them is the boundary the reservation serves.
+	// When the shared budget, not the window, refuses a commitment, the newest
+	// tentative items above it fund it (reclaimHeldTail): the hold keeps the
+	// items nearest the delivery point, acknowledges them, and reserves for the
+	// gaps below them, which a full root (the memory brake's cut) would
+	// otherwise refuse until each became the head.
 	self.heldScratch = self.receiveQueue.AscendingItems(self.heldScratch)
+	heldItems := self.heldScratch
 	heldByteCount := ByteCount(0)
 	committing := true
 	boundarySet := false
 	boundary := uint64(0)
 	boundaryMissing := int64(0)
-	for i, held := range self.heldScratch {
+	for i := 0; i < len(heldItems); i++ {
+		held := heldItems[i]
 		heldByteCount += held.MessageByteCount()
 		missing := self.heldDataMissingBelow(held.sequenceNumber, i)
 		if committing && !held.committed {
-			if self.holdPromiseFits(heldByteCount, missing, frameByteCount) &&
-				self.reserveHoldPromise(ByteCount(missing)*retainedByteCount) && self.commitHeldItem(held) {
-			} else {
+			required := ByteCount(missing) * retainedByteCount
+			commit := func() bool {
+				return self.reserveHoldPromiseFrom(required, &credit) && self.commitHeldItemFrom(held, &credit)
+			}
+			if !self.holdPromiseFits(heldByteCount, missing, frameByteCount) {
 				committing = false
+			} else if !commit() {
+				evicted := self.reclaimHeldTail(heldItems[i+1:], held, required, &credit)
+				heldItems = heldItems[:len(heldItems)-evicted]
+				committing = 0 < evicted && commit()
 			}
 		}
 		if held.committed {
@@ -19873,7 +19987,12 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 
 // Acknowledges one held item as it crosses the boundary.
 func (self *ReceiveSequence) commitHeldItem(held *receiveItem) bool {
-	if !self.reserveReceiveHeldHeadRepair(held) {
+	return self.commitHeldItemFrom(held, nil)
+}
+
+// As commitHeldItem, its repair escrow drawing first on credit (reclaimHeldTail).
+func (self *ReceiveSequence) commitHeldItemFrom(held *receiveItem, credit *ByteCount) bool {
+	if !self.reserveReceiveHeldHeadRepairFrom(held, credit) {
 		return false
 	}
 	held.committed = true
