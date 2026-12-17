@@ -2,17 +2,17 @@ package connect
 
 // The post-quantum check of the platform's servers (platform_auth.go) follows
 // each api connection that answers, so it judges a connection once however
-// many answers it carries. It keys what it follows by the connection itself
-// (PlatformAuthPolicy.httpConnections) and lets an entry go only when
+// many answers it carries. It lets an entry go only when
 // PlatformAuthSettings.HttpConnectionCapacity newer connections push it out
-// (followHttpConnectionWithLock); a connection's close does not. A closed
-// connection it still follows stays reachable with everything its tls state
-// holds, and so does one it pushed out while the order slice's backing array
-// still holds it (the push re-slices without clearing the slot). The sdk
-// builds the policy of every space with connect's default settings (sdk
-// newSpacePlatformAuthPolicy), and a phone's client is PQ-on by default (sdk
-// DefaultPostQuantumEncryption), so on iOS the cap is connect's 64, and
-// nothing charges a followed connection to a ledger.
+// (followHttpConnectionWithLock); a connection's close does not. So it keys
+// what it follows by a weak pointer to the connection
+// (platformAuthHttpConnectionKey), and clears a pushed-out slot of its order:
+// a closed connection it follows, or pushed out, must not stay reachable with
+// everything its tls state holds. The sdk builds the policy of every space
+// with connect's default settings (sdk newSpacePlatformAuthPolicy), and a
+// phone's client is PQ-on by default (sdk DefaultPostQuantumEncryption), so on
+// iOS the cap is connect's 64, and nothing charges a followed connection to a
+// ledger.
 
 import (
 	"context"
@@ -287,8 +287,7 @@ type memoryBoundIosPlatformAuthRound struct {
 	// the policy's entries once every connection closed
 	followedCount int
 	// the closed connections still reachable while the policy follows them,
-	// and once it no longer does (the newest one stays reachable outside the
-	// policy)
+	// and once it no longer does
 	pinnedCount         int
 	releasedPinnedCount int
 	// what the follow keeps reachable: the retained bytes it releases
@@ -296,7 +295,10 @@ type memoryBoundIosPlatformAuthRound struct {
 }
 
 func (self memoryBoundIosPlatformAuthRound) perPinnedByteCount() int64 {
-	return self.pinnedByteCount / int64(max(1, self.pinnedCount))
+	if self.pinnedCount == 0 {
+		return 0
+	}
+	return self.pinnedByteCount / int64(self.pinnedCount)
 }
 
 // The api connections of an iOS device's space: each answered connection is
@@ -311,8 +313,6 @@ func (self memoryBoundIosPlatformAuthRound) perPinnedByteCount() int64 {
 // releases, a heap delta in the shared test process: a round of 64 moves it by
 // about 1.5 MB, far past the process's noise.
 func TestMemoryBoundIosPlatformAuthClosedApiConnectionsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the platform auth policy keeps closed api connections reachable, those it follows " +
-		"(HttpConnectionCapacity 64) and those its order slice still holds after the push, and nothing charges them to a ledger")
 	GetMessagePoolAggregateStats()
 	root := platformAuthTestKey(t, 0x01)
 	front := newPlatformAuthTestFront(t, root, platformAuthTestNow.Add(-1*time.Hour), platformAuthTestNow.Add(71*time.Hour))
@@ -326,6 +326,12 @@ func TestMemoryBoundIosPlatformAuthClosedApiConnectionsFitTheUnledgeredAllowance
 				api.request(policy)
 				synctest.Wait()
 			}
+			// net/http's h2 client keeps the newest closed connection
+			// reachable, outside the policy (a request the policy never armed
+			// shows it too, an http/1.1 connection does not), until the
+			// bubble's clock moves: a nanosecond releases it, yielding does not
+			time.Sleep(time.Second)
+			synctest.Wait()
 			held := readMemoryBoundIosRetained()
 			pinnedCount := api.reachableCount()
 			followedCount := func() int {

@@ -211,9 +211,10 @@ type PlatformAuthPolicy struct {
 	certificateHashes [][protocol.PlatformCertificateHashSize]byte
 	outcomes          map[string]uint64
 	unreported        map[string]uint32
-	// the http connections followed, and their order, oldest first
-	httpConnections     map[net.Conn]*platformAuthHttpConnection
-	httpConnectionOrder []net.Conn
+	// the http connections followed, by their keys
+	// (platformAuthHttpConnectionKey), and the keys in order, oldest first
+	httpConnections     map[any]*platformAuthHttpConnection
+	httpConnectionOrder []any
 	// the signers' certificates held, by hash, and their hashes oldest first
 	// (platform_signature.go)
 	signerCertificates      map[[protocol.PlatformCertificateHashSize]byte]*platformSignerCertificate
@@ -250,7 +251,7 @@ func NewPlatformAuthPolicy(
 		certificates:    map[[protocol.PlatformCertificateHashSize]byte]*protocol.VerifiedPlatformCertificate{},
 		outcomes:        map[string]uint64{},
 		unreported:      map[string]uint32{},
-		httpConnections: map[net.Conn]*platformAuthHttpConnection{},
+		httpConnections: map[any]*platformAuthHttpConnection{},
 
 		signerCertificates: map[[protocol.PlatformCertificateHashSize]byte]*platformSignerCertificate{},
 	}

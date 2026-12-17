@@ -35,8 +35,10 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"reflect"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/gorilla/websocket"
 	quic "github.com/urnetwork/quic-go"
@@ -46,6 +48,21 @@ import (
 
 // The most of an answer a check reads: the proof's header and a small body.
 const platformAuthMaxAnswerBytes = 64 * 1024
+
+// The key an http connection is followed by: a weak pointer to the
+// connection, so following it keeps nothing of it reachable (its tls state and
+// buffers, about 23 KB) once net/http closes and drops it. A judged entry only
+// keeps a later answer on the same live connection from being judged again,
+// and the key of a connection that is gone matches no later connection. A
+// connection whose type is not a pointer cannot be weakly referenced, and is
+// its own key.
+func platformAuthHttpConnectionKey(conn net.Conn) any {
+	value := reflect.ValueOf(conn)
+	if value.Kind() == reflect.Pointer && !value.IsNil() {
+		return weak.Make((*byte)(value.UnsafePointer()))
+	}
+	return conn
+}
 
 // One http connection's check, followed by its answers.
 type platformAuthHttpConnection struct {
@@ -131,16 +148,17 @@ func (self *platformAuthHttpAttempt) observe(response *http.Response, err error)
 // unavailable.
 func (self *PlatformAuthPolicy) observeHttpResponse(serverName string, service string, conn net.Conn, protoMajor int, proofValue string) {
 	now := self.now()
+	key := platformAuthHttpConnectionKey(conn)
 	check, unavailable := func() (bool, bool) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		state := self.httpConnections[conn]
+		state := self.httpConnections[key]
 		if state != nil && state.done {
 			return false, false
 		}
 		if state == nil {
 			state = &platformAuthHttpConnection{}
-			self.followHttpConnectionWithLock(conn, state)
+			self.followHttpConnectionWithLock(key, state)
 		}
 		if proofValue != "" {
 			state.done = true
@@ -170,12 +188,16 @@ func (self *PlatformAuthPolicy) observeHttpResponse(serverName string, service s
 	}
 }
 
-// Follows conn, dropping the oldest past HttpConnectionCapacity uncounted.
-func (self *PlatformAuthPolicy) followHttpConnectionWithLock(conn net.Conn, state *platformAuthHttpConnection) {
-	self.httpConnections[conn] = state
-	self.httpConnectionOrder = append(self.httpConnectionOrder, conn)
+// Follows the connection of key (platformAuthHttpConnectionKey), dropping the
+// oldest past HttpConnectionCapacity uncounted. A dropped key's slot is
+// cleared before the order moves past it, so the order's backing array keeps
+// no dropped key.
+func (self *PlatformAuthPolicy) followHttpConnectionWithLock(key any, state *platformAuthHttpConnection) {
+	self.httpConnections[key] = state
+	self.httpConnectionOrder = append(self.httpConnectionOrder, key)
 	for 0 < len(self.httpConnectionOrder) && max(self.settings.HttpConnectionCapacity, 1) < len(self.httpConnectionOrder) {
 		delete(self.httpConnections, self.httpConnectionOrder[0])
+		self.httpConnectionOrder[0] = nil
 		self.httpConnectionOrder = self.httpConnectionOrder[1:]
 	}
 }
@@ -208,7 +230,7 @@ func (self *PlatformAuthPolicy) sweepHttpConnections() {
 func (self *PlatformAuthPolicy) markHttpConnectionChecked(conn net.Conn) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.followHttpConnectionWithLock(conn, &platformAuthHttpConnection{done: true})
+	self.followHttpConnectionWithLock(platformAuthHttpConnectionKey(conn), &platformAuthHttpConnection{done: true})
 }
 
 // The api's tls dial. A refusing client's new connection to a checked host is
