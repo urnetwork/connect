@@ -1178,6 +1178,8 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		// One bounded proof-only decode can restore contract authority for a
 		// retained original even after ordinary RX capacity is exhausted.
 		ReceiveHeadContractRepairByteCount: kib(16) + decodedPackOwnerQueueByteCount,
+		// eight full H1 Packs of an in-order gap past a root cut a round trip
+		ReceiveHeadRunMaxByteCount: kib(256),
 		// above one complete H1 Pack, so a root limit cut to nothing
 		// still leaves every sender a message per round trip
 		AdvertisedReceiveWindowRootFloorByteCount: kib(16),
@@ -16698,8 +16700,25 @@ type ReceiveBufferSettings struct {
 	// before acceptance. Ordinary proof and packet policy govern delivery.
 	// Every physical byte uses the same parent and root. The exact head of a
 	// sequence that holds later data may fill the root up to its nominal total
-	// past a lower live limit, so a cut below the hold cannot pin it.
+	// past a lower live limit, so a cut below the hold cannot pin it, and so
+	// may the run just above it, within ReceiveHeadRunMaxByteCount.
 	ReceiveHeadRecoveryBudget *TransferMemoryBudget
+	// The most retained bytes the head run of one receive sequence may hold
+	// past a root cut. The head run is the consumer Packs just above the
+	// delivery point whose every predecessor down to it is paid: delivering
+	// the head delivers them. A gap retransmitted in order reaches the decoder
+	// before the worker has delivered its head, so after a cut below the hold
+	// (the memory brake, a measured reserve) each Pack behind the head was
+	// refused at the cut and the gap closed one Pack a round trip. While its
+	// sequence holds later data the run may fill the root up to its nominal
+	// total, as the head does, until this sequence's run past the cut holds
+	// this many bytes; it never passes another budget's total, and the run
+	// stops 64 Packs past the delivery point. The bytes are transient: the run
+	// delivers as its head does. The default, 256 KiB, passes about eight full
+	// H1 Packs (eight 1280-byte packets each) or fifty single-packet Packs a
+	// round trip. Values past 4 GiB act as 4 GiB. Nonpositive: only the exact
+	// head passes a root cut.
+	ReceiveHeadRunMaxByteCount ByteCount
 	// Positive caps the legacy encoded-byte permission advertised on ACKs,
 	// independently of logical hold and physical RX capacity. Nonpositive
 	// preserves the existing advertisement; it does not reserve shared rights.
@@ -19510,7 +19529,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 	}
 	// Classification may inspect the root-owned repair identity; do it before locking that root.
 	noBudget := protocolOnlyReceivePack(receivePack)
-	paidBudget, paidBytes := item.memoryBudget, item.queueByteCount
+	paidBudget, paidBytes, paidHeadRun := item.memoryBudget, item.queueByteCount, item.headRun
 	if paidBudget != nil {
 		queueByteCount = paidBytes
 		paidBudget.admissionRoot().admissionLock.Lock()
@@ -19544,6 +19563,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		transferFrameBytes:    receivePack.TransferFrameBytes,
 		transportType:         receivePack.TransportType,
 		unwrapped:             receivePack.Unwrapped,
+		headRun:               paidHeadRun,
 	}
 	if paidBudget != nil {
 		paidBudget.admissionRoot().admissionLock.Unlock()
@@ -20087,7 +20107,7 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 	}
 	// Classification may inspect the root-owned repair identity; do it before locking that root.
 	noBudget := protocolOnlyReceivePack(receivePack)
-	paidBudget, paidBytes := item.memoryBudget, item.queueByteCount
+	paidBudget, paidBytes, paidHeadRun := item.memoryBudget, item.queueByteCount, item.headRun
 	if paidBudget != nil {
 		queueByteCount = paidBytes
 		paidBudget.admissionRoot().admissionLock.Lock()
@@ -20123,6 +20143,7 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 		// the EncryptionModeRequired receive gate in `receiveHead` now reads it
 		// to refuse plaintext application frames on this path too
 		unwrapped: receivePack.Unwrapped,
+		headRun:   paidHeadRun,
 	}
 
 	if paidBudget != nil {
@@ -20889,6 +20910,10 @@ type receiveItem struct {
 	// Physical prepayment for an unbound opening; the worker supplies all
 	// proof authority and clears this ingress-only flag on adoption.
 	receiveFreshOpening bool
+	// Admitted past a root cut in its sequence's head run. Its claim, fixed
+	// for a consumer recovery owner, counts in receiveHoldPromise's
+	// headRunByteCount until it returns. Alive through both item rebuilds.
+	headRun bool
 }
 
 // Reconstruct the exact optional wire tag without retaining its seven padding
