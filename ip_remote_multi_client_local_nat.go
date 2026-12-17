@@ -60,6 +60,51 @@ func (self *RemoteUserNatMultiClient) localNat() *LocalUserNat {
 	return self.localUserNatAdmission.admit()
 }
 
+// The local nat for a local send of packetCount packets, or nil while its
+// ledger refuses it, counting those packets as the local route's drops.
+func (self *RemoteUserNatMultiClient) localNatForSend(packetCount int) *LocalUserNat {
+	localUserNat := self.localNat()
+	if localUserNat == nil {
+		self.localNatUnadmittedDropPacketCount.Add(uint64(packetCount))
+	}
+	return localUserNat
+}
+
+// The multi client's local nat, the local route (LocalNatStats).
+type MultiClientLocalNatStats struct {
+	// false while the ledger refuses the nat, which it may do at construction
+	// until a later local send admits it
+	Admitted bool
+	// packets the local route dropped while the nat was not admitted
+	UnadmittedDropPacketCount uint64
+	// the nat's flows, peaks, refusals and evictions, zero while it is not
+	// admitted, and its ledger's use, which is read even then
+	LocalUserNatFlowStats
+}
+
+// The local route's nat: whether it is admitted, its drops while it was not,
+// its flows and its ledger's use. Never admits the nat. Safe for concurrent
+// use.
+func (self *RemoteUserNatMultiClient) LocalNatStats() MultiClientLocalNatStats {
+	stats := MultiClientLocalNatStats{
+		UnadmittedDropPacketCount: self.localNatUnadmittedDropPacketCount.Load(),
+	}
+	localUserNat := self.localUserNat
+	if localUserNat == nil && self.localUserNatAdmission != nil {
+		localUserNat = self.localUserNatAdmission.nat.Load()
+	}
+	if localUserNat != nil {
+		stats.Admitted = true
+		stats.LocalUserNatFlowStats = localUserNat.FlowStats()
+	} else if self.localUserNatAdmission != nil {
+		if budget := self.localUserNatAdmission.settings.MemoryBudget; budget != nil {
+			stats.LedgerUsedByteCount = budget.UsedByteCount()
+			stats.LedgerTotalByteCount = budget.TotalByteCount()
+		}
+	}
+	return stats
+}
+
 // The local nat of a client whose ledger refused it at construction. A local
 // send admits it once the ledger has released capacity since the last refusal,
 // so a client built while its ledger was full gets its local route when the
