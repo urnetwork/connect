@@ -26720,6 +26720,123 @@ paths:
               schema:
                 $ref: "#/components/schemas/SocketKeysResult"
 
+  /mail/records:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: Read the current mail records and proposed changes
+      operationId: getMailRecords
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: check
+          in: query
+          description: Request a new check when the latest result is over ten minutes old.
+          schema: {type: integer, enum: [1]}
+      responses:
+        "200":
+          description: Read the current mail records and proposed changes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailRecords"
+        "403":
+          description: The caller lacks permission.
+        "503":
+          description: Mail records are unavailable.
+
+  /mail/records/check:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Request a mail records check
+      operationId: checkMailRecords
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Request a mail records check.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailRecords"
+        "403":
+          description: The caller lacks permission.
+        "503":
+          description: Mail records are unavailable.
+
+  /mail/records/repair:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Request a repair of server-owned mail records
+      operationId: repairMailRecords
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Request a repair of server-owned mail records.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailRecords"
+        "403":
+          description: The caller lacks permission.
+        "503":
+          description: Mail records are unavailable.
+
+  /network/dns/connect:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Prepare DNS host consent or the records to copy
+      operationId: connectMailDns
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MailDnsConnectArgs"
+      responses:
+        "200":
+          description: Prepare DNS host consent or the records to copy.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailDnsChange"
+        "403":
+          description: The caller lacks permission.
+        "503":
+          description: Mail records are unavailable.
+
+  /network/dns/dmarc-manage:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Start or leave managed DMARC for a verified domain
+      operationId: manageMailDmarc
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MailDnsManageArgs"
+      responses:
+        "200":
+          description: Start or leave managed DMARC for a verified domain.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailDnsChange"
+        "403":
+          description: The caller lacks permission.
+        "503":
+          description: Mail records are unavailable.
+
   /mail/enable:
     post:
       x-internal: true
@@ -46637,6 +46754,94 @@ components:
           type: string
         meter:
           type: string
+    MailRecords:
+      type: object
+      required: [domains, fixes]
+      properties:
+        domains:
+          type: array
+          items:
+            $ref: "#/components/schemas/MailDomain"
+        fixes:
+          type: array
+          items:
+            type: string
+
+    MailDomain:
+      type: object
+      required: [domain, kind, prompt, device, checked, records]
+      properties:
+        domain:
+          type: string
+        kind:
+          type: string
+        prompt:
+          type: string
+        device:
+          type: string
+        checked:
+          type: integer
+          format: int64
+        records:
+          type: array
+          items:
+            $ref: "#/components/schemas/MailRecord"
+
+    MailRecord:
+      type: object
+      required: [owner, type, state, reason, want, have]
+      properties:
+        owner:
+          type: string
+        type:
+          type: string
+        state:
+          type: string
+        reason:
+          type: string
+        want:
+          type: string
+        have:
+          type: string
+        fixed_by:
+          type: string
+        fixed:
+          type: integer
+          format: int64
+
+    MailDnsConnectArgs:
+      type: object
+      required: [domain, groups]
+      properties:
+        domain:
+          type: string
+        groups:
+          type: array
+          items:
+            type: string
+
+    MailDnsManageArgs:
+      type: object
+      required: [domain, manage]
+      properties:
+        domain:
+          type: string
+        manage:
+          type: boolean
+
+    MailDnsChange:
+      type: object
+      required: [domain, records]
+      properties:
+        domain:
+          type: string
+        apply_url:
+          type: string
+        records:
+          type: array
+          items:
+            $ref: "#/components/schemas/MailRecord"
+
     MailEnableResult:
       type: object
       required: [enabled_time]
