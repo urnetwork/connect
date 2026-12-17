@@ -122,7 +122,7 @@ func VerifyLagReport(
 	if len(extenderPublicKey) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("lag report extender key must be %d bytes, got %d", ed25519.PublicKeySize, len(extenderPublicKey))
 	}
-	if !ed25519.Verify(extenderPublicKey, extenderSigningBytes(LagReportSignatureDomain, report.Body), report.Signature) {
+	if !protocol.VerifyEd25519(extenderPublicKey, extenderSigningBytes(LagReportSignatureDomain, report.Body), report.Signature) {
 		return nil, fmt.Errorf("lag report signature does not verify under the extender key")
 	}
 	body := &protocol.LagReportBody{}
