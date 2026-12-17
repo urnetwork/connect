@@ -49774,10 +49774,26 @@ components:
           type: integer
           format: int64
         ticket_keys:
-          description: Every key a ticket may verify under.
+          description: |
+            Every service key a ticket's evidence signature may verify under.
+            The signature is reach evidence only and admits nothing (sidecar
+            DESIGN.md §9.6; owner decision 821, D-SOCK-23).
           type: array
           items:
             $ref: "#/components/schemas/SocketTicketKey"
+        lease_ticket_keys:
+          description: |
+            One per entry, in the page's order, as `statuses`: an ok entry's
+            lease ticket_key, 32 random bytes the service draws for its listen,
+            keeps in the lease and gives again at each heartbeat, a fresh one
+            once the lease was lost; an empty string for any other status.
+            Empty when `error` refused the page. A ticket's MAC under its
+            lease's key is what admits it (sidecar DESIGN.md §9.6; owner
+            decision 821, D-SOCK-23).
+          type: array
+          items:
+            type: string
+            format: byte
         urnetwork_edge:
           description: udid. The `urnetwork-edge` network's id, which a listener compares a ticket's dialer network to.
           type: string
@@ -49811,7 +49827,7 @@ components:
           type: integer
 
     SocketTicketKey:
-      description: A key tickets verify under. Its id fixes the algorithm, which is Ed25519.
+      description: A service key a ticket's evidence signature verifies under. Its id fixes the algorithm, which is Ed25519.
       type: object
       required:
         - key_id

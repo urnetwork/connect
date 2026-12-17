@@ -261,8 +261,8 @@ class SpecTest(unittest.TestCase):
                 "inflight", "claim",
             },
             "SocketRegistrationsResult": {
-                "statuses", "set_version", "server_time", "ticket_keys", "urnetwork_edge",
-                "streams_stopped", "error",
+                "statuses", "set_version", "server_time", "ticket_keys", "lease_ticket_keys",
+                "urnetwork_edge", "streams_stopped", "error",
             },
             "SocketError": {"code", "retry_after_ms"},
             "SocketTicketKey": {"key_id", "public_key", "expire_time_millis"},
