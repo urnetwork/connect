@@ -470,6 +470,18 @@ and receive today's behavior; old cache entries read as v4-only.
 - Categories depend on the reliability aggregation and score-cache cadence,
   so a family change on a provider lags by up to one rebuild.
 - P2P transports are family-independent and are not part of the tag.
-- A parked pinned transport (sleeping, idle by policy, or the held standby)
-  keeps its required H1 budget claim and socket slot for its lifetime; only
-  the optional H3 lease is yielded while parked.
+- A parked pinned transport (sleeping or idle by policy) keeps its required
+  H1 budget claim and socket slot for its lifetime; only the optional H3 lease
+  is yielded while parked. The standby, which starts disabled, claims nothing
+  until it is first released to dial, and keeps its claim from then on
+  (`PlatformTransportSettings.AcquireH1ClaimWhileDisabled`, owner 2026-12-17). An Auto
+  transport yields its optional H3 lease while every H3 mode stands down for a
+  better active mode and no superseded H3 connection is left to drain
+  (`HoldAutoH3LeaseWhileStoodDown`).
+- The sdk builds the whole group only while the device provides for
+  discovery (a provide mode with public or network): a device that does not
+  provide runs one family-agnostic carrier for the provider client's control
+  and contract traffic, and rebuilds the group make-before-break when it
+  starts providing (sdk `DeviceLocalSettings.ProviderFamilyTransportsWhileNotProviding`,
+  owner 2026-12-17). The platform discards the family proof of a client that
+  does not provide.
