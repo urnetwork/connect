@@ -93,7 +93,7 @@ func waitForwardPackCreationLock(t *testing.T) {
 	for time.Now().Before(deadline) {
 		n := runtime.Stack(stackBytes, true)
 		for _, stack := range strings.Split(string(stackBytes[:n]), "\n\n") {
-			if strings.Contains(stack, "(*ForwardBuffer).Pack.func1(") &&
+			if strings.Contains(stack, "(*ForwardBuffer).openForwardSequence.func") &&
 				strings.Contains(stack, "sync.(*Mutex).Lock(") &&
 				strings.Contains(stack, "TestForwardBufferNativeCallerCancelWhileWaitingForCreationLock.func") {
 				return

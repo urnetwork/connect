@@ -1223,6 +1223,9 @@ func DefaultForwardBufferSettingsWithBufferSize(bufferSize int) *ForwardBufferSe
 		IdleTimeout:        300 * time.Second,
 		SequenceBufferSize: bufferSize,
 		WriteTimeout:       15 * time.Second,
+		// the receive side's MaxPeerSequenceCount and the send side's
+		// MaxSequenceCount default
+		MaxSequenceCount: defaultPeerReceiveSequenceLimit,
 	}
 }
 
@@ -21477,6 +21480,23 @@ type ForwardBufferSettings struct {
 
 	WriteTimeout time.Duration
 
+	// The most live forward sequences one client keeps. Each is a goroutine
+	// and a SequenceBufferSize-slot channel, made in full (32 KiB of slots at
+	// a resident's 4096), kept for IdleTimeout after its last frame and
+	// charged to no budget, so without a cap a client that forwards to many
+	// destinations keeps one of each per destination. When a frame for a new
+	// destination finds the client at the cap, its forwarder is held within
+	// its timeout, its Pack's context and the buffer's, while the least
+	// recently active idle forward sequence is asked to retire; past the
+	// timeout, or at a zero timeout, the frame is refused like a full channel:
+	// false and a nil error, the frame still the caller's. A sequence with a
+	// frame queued, being written or being handed over is never retired, and
+	// frames for a destination that has a sequence never wait here. 4096 is
+	// the receive side's MaxPeerSequenceCount and the send side's
+	// MaxSequenceCount; the platform resident, the one production forwarder,
+	// keeps one forward sequence. Non-positive is unbounded.
+	MaxSequenceCount int
+
 	// Nil test barriers expose exact worker and close-join boundaries without
 	// changing production behavior.
 	beforeCreateForwardSequenceForTest func(TransferPath)
@@ -21500,8 +21520,14 @@ type ForwardBuffer struct {
 	// destination -> forward sequence
 	forwardSequences map[TransferPath]*ForwardSequence
 	// activeForwardSequences retains workers after lookup removal until their
-	// final queued ForwardPack drain has completed.
+	// final queued ForwardPack drain has completed. Its size is what
+	// MaxSequenceCount bounds.
 	activeForwardSequences map[*ForwardSequence]bool
+	// Closed and cleared under mutex when a forward sequence finishes, a
+	// reclaim is declined or the buffer closes; forwarders waiting for a
+	// sequence slot subscribe in the same locked scope as their check. Nil
+	// with no waiter.
+	sequenceAdmissionNotify chan struct{}
 
 	beforeCreateForwardSequenceForTest func(TransferPath)
 	beforeRunForwardSequenceForTest    func(TransferPath)
@@ -21529,40 +21555,6 @@ func NewForwardBuffer(ctx context.Context,
 }
 
 func (self *ForwardBuffer) Pack(forwardPack *ForwardPack, timeout time.Duration) (bool, error) {
-	initForwardSequence := func(skip *ForwardSequence) *ForwardSequence {
-		if self.beforeCreateForwardSequenceForTest != nil {
-			self.beforeCreateForwardSequenceForTest(forwardPack.Destination)
-		}
-		self.mutex.Lock()
-		defer self.mutex.Unlock()
-
-		if self.closed || forwardPack.Ctx.Err() != nil {
-			return nil
-		}
-		forwardSequence, ok := self.forwardSequences[forwardPack.Destination]
-		if ok {
-			if skip == nil || skip != forwardSequence {
-				return forwardSequence
-			} else {
-				forwardSequence.Cancel()
-				// delete(self.forwardSequences, forwardPack.Destination)
-			}
-		}
-		forwardSequence = NewForwardSequence(
-			self.ctx,
-			self.client,
-			forwardPack.Destination,
-			self.forwardBufferSettings,
-		)
-		self.forwardSequences[forwardPack.Destination] = forwardSequence
-		self.activeForwardSequences[forwardSequence] = true
-		if ledger := self.client.memoryOwnerLedger; ledger != nil {
-			ledger.admit(transferMemoryOwnerForward, forwardSequence.memoryOwnerChannelBytes())
-		}
-		go self.runForwardSequence(forwardPack.Destination, forwardSequence)
-		return forwardSequence
-	}
-
 	var forwardSequence *ForwardSequence
 	var success bool
 	var err error
@@ -21572,7 +21564,13 @@ func (self *ForwardBuffer) Pack(forwardPack *ForwardPack, timeout time.Duration)
 			return false, errors.New("Done.")
 		default:
 		}
-		forwardSequence = initForwardSequence(forwardSequence)
+		var refused bool
+		// the wait for a sequence slot is part of this frame's timeout
+		forwardSequence, timeout, refused = self.openForwardSequence(forwardPack, forwardSequence, timeout)
+		if refused {
+			// like a full channel: the caller still owns the frame
+			return false, nil
+		}
 		if forwardSequence == nil {
 			return false, errors.New("Done.")
 		}
@@ -21589,6 +21587,165 @@ func (self *ForwardBuffer) Pack(forwardPack *ForwardPack, timeout time.Duration)
 	return success, err
 }
 
+// openForwardSequence finds or creates the forward sequence for the pack's
+// destination. skip is a sequence the caller found closed: it is canceled and
+// replaced.
+//
+// A new sequence takes one of the client's MaxSequenceCount slots, from its
+// creation until runForwardSequence's cleanup has finished. A destination that
+// has a sequence never waits here. When every slot is taken, the forwarder is
+// held, as at a full channel: within its timeout, its Pack's context and the
+// buffer's, holding no lock. While it waits it asks the client's least
+// recently active idle forward sequence to retire now (ForwardSequence.Run's
+// idle reclaim, the idle timeout's own close), whose exit admits it; a
+// sequence with a frame queued, being written or being handed over is never
+// retired. Past the timeout, or at a zero timeout, the frame is refused.
+//
+// Returns the sequence and what is left of timeout; or nil and true when it
+// was refused; or nil and false when the buffer or the Pack is done.
+func (self *ForwardBuffer) openForwardSequence(
+	forwardPack *ForwardPack,
+	skip *ForwardSequence,
+	timeout time.Duration,
+) (*ForwardSequence, time.Duration, bool) {
+	if self.beforeCreateForwardSequenceForTest != nil {
+		self.beforeCreateForwardSequenceForTest(forwardPack.Destination)
+	}
+	wait := timeout != 0
+	// armed at the first wait; nil, never firing, for a negative timeout
+	var deadline <-chan time.Time
+	var waitStart time.Time
+	remainingTimeout := func() time.Duration {
+		if waitStart.IsZero() {
+			return timeout
+		}
+		return max(0, timeout-time.Since(waitStart))
+	}
+	for {
+		var forwardSequence *ForwardSequence
+		var notify <-chan struct{}
+		done := false
+		func() {
+			self.mutex.Lock()
+			defer self.mutex.Unlock()
+			if self.closed || forwardPack.Ctx.Err() != nil || self.ctx.Err() != nil {
+				done = true
+				return
+			}
+			if existing, ok := self.forwardSequences[forwardPack.Destination]; ok {
+				if skip == nil || skip != existing {
+					forwardSequence = existing
+					return
+				}
+				existing.Cancel()
+			}
+			if maxCount := self.forwardBufferSettings.MaxSequenceCount; 0 < maxCount &&
+				maxCount <= len(self.activeForwardSequences) {
+				// subscribed in the same locked scope as the check
+				if self.sequenceAdmissionNotify == nil {
+					self.sequenceAdmissionNotify = make(chan struct{})
+				}
+				notify = self.sequenceAdmissionNotify
+				return
+			}
+			forwardSequence = self.createForwardSequenceWithLock(forwardPack.Destination)
+		}()
+		if done {
+			return nil, remainingTimeout(), false
+		}
+		if forwardSequence != nil {
+			return forwardSequence, remainingTimeout(), false
+		}
+		if !wait {
+			return nil, 0, true
+		}
+		if deadline == nil && 0 < timeout {
+			waitStart = time.Now()
+			deadline = time.After(timeout)
+		}
+		self.reclaimIdleForwardSequence()
+		select {
+		case <-notify:
+		case <-deadline:
+			wait = false
+		case <-forwardPack.Ctx.Done():
+		case <-self.ctx.Done():
+		}
+	}
+}
+
+// Creates the forward sequence for destination and starts its worker. The
+// caller holds mutex and has found no sequence for destination and a free
+// slot.
+func (self *ForwardBuffer) createForwardSequenceWithLock(destination TransferPath) *ForwardSequence {
+	forwardSequence := NewForwardSequence(
+		self.ctx,
+		self.client,
+		destination,
+		self.forwardBufferSettings,
+	)
+	if 0 < self.forwardBufferSettings.MaxSequenceCount {
+		// a capped client's sequences answer a waiting forwarder's reclaim
+		forwardSequence.forwardBuffer = self
+		forwardSequence.idleReclaim = make(chan int64, 1)
+	}
+	self.forwardSequences[destination] = forwardSequence
+	self.activeForwardSequences[forwardSequence] = true
+	if ledger := self.client.memoryOwnerLedger; ledger != nil {
+		ledger.admit(transferMemoryOwnerForward, forwardSequence.memoryOwnerChannelBytes())
+	}
+	go self.runForwardSequence(destination, forwardSequence)
+	return forwardSequence
+}
+
+// Asks this client's least recently active idle forward sequence, if any, to
+// retire now. The sequence decides on its own loop: it retires only if it has
+// been idle since it was chosen, as at its idle timeout, and otherwise
+// declines, which notifies waiting forwarders so they can ask the next one. A
+// sequence that declined with no activity since its pass is not asked again
+// until a Pack opens on it (its idle condition's modification id moves) or it
+// takes a frame. While a sequence is already retiring (canceled, closed idle
+// or reclaimed, and not yet finished) none is asked: its exit frees a slot and
+// notifies the waiters. A sequence already asked keeps the request and is the
+// one chosen again until it retires or declines.
+func (self *ForwardBuffer) reclaimIdleForwardSequence() {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	var candidate *ForwardSequence
+	candidateIdleSince := int64(0)
+	for forwardSequence := range self.activeForwardSequences {
+		if forwardSequence.ctx.Err() != nil {
+			return
+		}
+		if forwardSequence.idleReclaim == nil {
+			continue
+		}
+		idleSince := forwardSequence.reclaimIdleSince.Load()
+		if idleSince == 0 || (candidate != nil && candidateIdleSince <= idleSince) {
+			continue
+		}
+		if declined := forwardSequence.reclaimDeclinedModId.Load(); declined != 0 &&
+			declined == forwardSequence.idleCondition.Checkpoint()+1 {
+			continue
+		}
+		candidate = forwardSequence
+		candidateIdleSince = idleSince
+	}
+	if candidate != nil {
+		select {
+		case candidate.idleReclaim <- candidateIdleSince:
+		default:
+		}
+	}
+}
+
+func (self *ForwardBuffer) notifySequenceAdmissionWithLock() {
+	if self.sequenceAdmissionNotify != nil {
+		close(self.sequenceAdmissionNotify)
+		self.sequenceAdmissionNotify = nil
+	}
+}
+
 // runForwardSequence owns one admitted worker through lookup removal and its
 // final ForwardPack drain.
 func (self *ForwardBuffer) runForwardSequence(
@@ -21602,6 +21759,9 @@ func (self *ForwardBuffer) runForwardSequence(
 		if ledger := self.client.memoryOwnerLedger; ledger != nil {
 			ledger.finish(transferMemoryOwnerForward, forwardSequence.memoryOwnerChannelBytes(), cleanup)
 		}
+		// on every exit path, after cleanup and before done: the slot is free
+		// for a forwarder waiting on MaxSequenceCount
+		self.notifySequenceAdmissionWithLock()
 		close(forwardSequence.done)
 		self.mutex.Unlock()
 	}()
@@ -21635,6 +21795,8 @@ func (self *ForwardBuffer) Close() {
 	defer self.mutex.Unlock()
 
 	self.closed = true
+	// forwarders waiting for a sequence slot see the close
+	self.notifySequenceAdmissionWithLock()
 	// cancel all open sequences
 	// the control of the sequence will close it
 	for _, forwardSequence := range self.forwardSequences {
@@ -21647,6 +21809,7 @@ func (self *ForwardBuffer) Cancel() {
 	defer self.mutex.Unlock()
 
 	self.closed = true
+	self.notifySequenceAdmissionWithLock()
 	// cancel all open sequences
 	for _, forwardSequence := range self.forwardSequences {
 		forwardSequence.Cancel()
@@ -21710,6 +21873,22 @@ type ForwardSequence struct {
 	packs     chan *ForwardPack
 
 	idleCondition *IdleCondition
+	// The owning buffer, set with idleReclaim when MaxSequenceCount bounds
+	// it: a declined reclaim notifies its waiting forwarders. Nil otherwise.
+	forwardBuffer *ForwardBuffer
+	// The loop publishes, as it parks with no frame queued or being written,
+	// the unix nanoseconds of its last frame, and zero while it has work; the
+	// idle reclaim of ForwardBuffer.openForwardSequence reads it to choose the
+	// least recently active idle sequence.
+	reclaimIdleSince atomic.Int64
+	// A request to retire now if still idle since the value it carries, from
+	// a forwarder waiting for a sequence slot. Buffered one; a full channel
+	// already holds a request. Nil for an uncapped buffer's sequence.
+	idleReclaim chan int64
+	// One more than the idle condition's modification id at which this
+	// sequence last declined a reclaim with no activity since its pass; zero
+	// when it has not, or has taken a frame since.
+	reclaimDeclinedModId atomic.Uint64
 
 	multiRouteWriter MultiRouteWriter
 }
@@ -21824,6 +22003,18 @@ func (self *ForwardSequence) Run() {
 		}
 	}
 	armIdleTimer(lastPackTime.Add(self.forwardBufferSettings.IdleTimeout))
+	// A capped buffer's idle reclaim (ForwardBuffer.openForwardSequence) and
+	// the idle start this loop last published for it.
+	idleReclaim := self.idleReclaim
+	publishedIdleSince := int64(0)
+	// A frame taken: not a reclaim candidate until the loop parks again.
+	// Stored only on the change, never without a capped buffer.
+	markBusy := func() {
+		if publishedIdleSince != 0 {
+			self.reclaimIdleSince.Store(0)
+			publishedIdleSince = 0
+		}
+	}
 
 	for {
 		processPack := func(forwardPack *ForwardPack, ok bool) bool {
@@ -21874,6 +22065,7 @@ func (self *ForwardSequence) Run() {
 		case <-self.ctx.Done():
 			return
 		case forwardPack, ok := <-self.packs:
+			markBusy()
 			if !processPack(forwardPack, ok) {
 				return
 			}
@@ -21887,14 +22079,52 @@ func (self *ForwardSequence) Run() {
 			packed = false
 		}
 		checkpointId := self.idleCondition.Checkpoint()
+		if idleReclaim != nil {
+			// What a forwarder waiting for a sequence slot reads to choose the
+			// least recently active idle sequence; stored only when it changes,
+			// which is a frame taken since the last park, so an earlier
+			// decline no longer holds.
+			if idleSince := lastPackTime.UnixNano(); idleSince != publishedIdleSince {
+				self.reclaimIdleSince.Store(idleSince)
+				self.reclaimDeclinedModId.Store(0)
+				publishedIdleSince = idleSince
+			}
+		}
 		select {
 		case <-self.ctx.Done():
 			return
 		case forwardPack, ok := <-self.packs:
+			markBusy()
 			if !processPack(forwardPack, ok) {
 				return
 			}
 			packed = true
+		case requestedIdleSince := <-idleReclaim:
+			// A forwarder waiting for a sequence slot (MaxSequenceCount) asked
+			// the least recently active idle sequence to retire now. It closes
+			// as its idle timeout would, on the same conditions, and only if it
+			// has taken no frame since it was chosen; the request is not
+			// traffic and does not renew idle life. A frame already handed over
+			// and not yet taken holds it too: a close now would drop it.
+			idle := requestedIdleSince == publishedIdleSince && len(self.packs) == 0
+			if idle && self.idleCondition.Close(checkpointId) {
+				if self.log.V(1).Enabled() {
+					self.log.Infof("[f]exit idle reclaim %s->%s s(%s)", self.clientTag, self.destination.DestinationId, self.destination.StreamId)
+				}
+				return
+			}
+			if idle && self.idleCondition.Checkpoint() == checkpointId {
+				// Declined with no activity since this pass: only a Pack open
+				// from before it holds the sequence. Not offered again until a
+				// Pack opens on it or it takes a frame.
+				self.reclaimDeclinedModId.Store(checkpointId + 1)
+			}
+			// the waiter asks the next one
+			func() {
+				self.forwardBuffer.mutex.Lock()
+				defer self.forwardBuffer.mutex.Unlock()
+				self.forwardBuffer.notifySequenceAdmissionWithLock()
+			}()
 		case <-idleTimer.wake:
 			idleTimer.woke()
 			now := time.Now()
