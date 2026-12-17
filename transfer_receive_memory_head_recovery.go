@@ -297,12 +297,14 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	// their common ancestors admit only the net growth. Validate every target
 	// counter first so neither a release/reacquire gap nor transient double
 	// payment can reject a final footprint that fits the unchanged hard caps.
+	// This exact promised head drains its hold, so a root cut does not refuse
+	// it: the root admits up to its nominal total (tryReserveHeadRecoveryWithLock).
 	for current := budget; current != nil; current = current.parent {
 		charge := growth
 		if current == budget {
 			charge = full
 		}
-		total := current.totalByteCount.Load()
+		total := current.headRecoveryTotalByteCount()
 		used := current.usedByteCount.Load() + current.quotaByteCount.Load()
 		if total < charge || total-charge < used {
 			return false
