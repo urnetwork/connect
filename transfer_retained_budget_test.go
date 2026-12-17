@@ -23,6 +23,8 @@ func TestRetainedHierarchyForcesExactSequenceOwnership(t *testing.T) {
 		// legacy check-then-Reserve path even after an incomplete settings copy.
 		fixture := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 			settings.ResendQueueBudget = sendBudget
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = false
 		}, func(settings *ReceiveBufferSettings) {
 			settings.ReceiveQueueBudget = receiveBudget

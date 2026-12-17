@@ -275,6 +275,8 @@ func newNativeSynDispositionOrderFixtureConfigured(t *testing.T, failedNewSource
 			return reraceAccept
 		}, clientSettings: func(settings *ClientSettings) {
 			settings.SendBufferSettings.ResendQueueBudget = budget
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SendBufferSettings.SequenceMemoryByteCount = 0
 			settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
 			if configure != nil {
 				configure(name, settings, f)

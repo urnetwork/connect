@@ -954,6 +954,11 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// rewritten every MaxResendInterval indefinitely.
 		RetainedAckTimeout: 240 * time.Second,
 		IdleTimeout:        300 * time.Second,
+		// see the fields' comments for how these were sized
+		SequenceMemoryByteCount:   kib(96),
+		SequenceMemoryMaxFraction: 0.5,
+		// the receive side's MaxPeerSequenceCount default
+		MaxSequenceCount: defaultPeerReceiveSequenceLimit,
 		// pause on resend for selectively acknowledged messages
 		SelectiveAckTimeout: 60 * time.Second,
 		// A gap that recovery has not closed in two seconds is a stall, not
@@ -5876,6 +5881,40 @@ type SendBufferSettings struct {
 	RetainedAckTimeout time.Duration
 	IdleTimeout        time.Duration
 
+	// The memory envelope, in bytes, one live send sequence is charged from
+	// its creation until its lifecycle cleanup has finished. It is charged to
+	// the client's transfer node, the parent of ResendQueueBudget, so the
+	// sequences a client keeps open are counted, and bounded, by the budget
+	// that pays for its queues. A client whose resend budget has no parent
+	// (no budget hierarchy) is not charged; MaxSequenceCount bounds it.
+	// Sequences to the control destination are never charged or counted. A
+	// client's first sequence never waits for the budget: it is charged if
+	// the envelope fits at once and admitted unpaid otherwise, so a window
+	// client's one provider, or a new provider while a download fills the
+	// budget, is never held behind the queues' small reservations.
+	//
+	// 96 KiB is what one sequence costs: about 50 KiB of heap at these
+	// defaults (its 2.6-KiB struct, the 25-KiB delivery pacing service of its
+	// lane-zero base, pack and ack channel slots, rings, route writer and
+	// selector state; the host's heap over 128 live sequences, 2026-12-16)
+	// and the grown stack of its goroutine (35 to 59 KiB at the phone storm
+	// peak). Non-positive charges nothing.
+	SequenceMemoryByteCount ByteCount
+	// The largest fraction of the charged budget's capacity (the least total
+	// of it and its ancestors) the envelopes of one client's live sequences
+	// may hold. The rest is left to the queues the same budget pays for, so a
+	// client's sequences can never hold the bytes their own traffic needs: a
+	// budget full of envelopes would stall every retained send until a
+	// sequence idled out. One half keeps at least half of a single-client
+	// budget (a provider's) for its queues and leaves a window client's few
+	// sequences far below it. Non-positive or above one is one.
+	SequenceMemoryMaxFraction float64
+	// The most live send sequences one client keeps, the counterpart of
+	// ReceiveBufferSettings.MaxPeerSequenceCount. The envelope bounds a
+	// budgeted client well below it; this bounds a client with no budget
+	// hierarchy. Non-positive is unbounded.
+	MaxSequenceCount int
+
 	SelectiveAckTimeout time.Duration
 	// Bounds how long a Pack carrying a SYN-ACK may still ask its receiver
 	// for immediate delivery ahead of a gap. The gap's age is that of the
@@ -6483,6 +6522,16 @@ type SendBuffer struct {
 	logicalLaneResendBudget *TransferMemoryBudget
 	windowPacingServices    map[sendSequenceId]*windowPacingService
 
+	// This client's sequence admission (SendBufferSettings.MaxSequenceCount
+	// and SequenceMemoryByteCount): the counted sequences, live or admitted
+	// and not yet created, and their envelope bytes. Guarded by mutex.
+	sequenceAdmissionCount     int
+	sequenceAdmissionByteCount ByteCount
+	// Closed and cleared under mutex when a counted sequence finishes, a
+	// reclaim is declined or admission closes; senders waiting for admission
+	// subscribe in the same locked scope as their check. Nil with no waiter.
+	sequenceAdmissionNotify chan struct{}
+
 	// Nil test barriers expose exact sequence lifecycle boundaries without
 	// changing production behavior or relying on scheduler timing in regressions.
 	beforeCreateSendSequenceForTest       func(sendSequenceId)
@@ -6710,15 +6759,31 @@ func (self *SendBuffer) lookupSendSequence(id sendSequenceId, skip *SendSequence
 	return nil
 }
 
-// createSendSequence is the uncommon slow path. Recheck under the lock because
-// another concurrent sender may have populated the key after lookup released
-// it. Only this path lets the lifecycle goroutine retain id.
+// createSendSequence creates an uncounted sequence, outside this client's
+// sequence admission. Pack admits its sequences through openSendSequence.
 func (self *SendBuffer) createSendSequence(id sendSequenceId, sendPack *SendPack) *SendSequence {
+	return self.createAdmittedSendSequence(id, sendPack, sendSequenceAdmission{})
+}
+
+// createAdmittedSendSequence is the uncommon slow path. Recheck under the lock
+// because another concurrent sender may have populated the key after lookup
+// released it. Only this path lets the lifecycle goroutine retain id. The new
+// sequence takes admission; on every path that creates none, admission is
+// released here.
+func (self *SendBuffer) createAdmittedSendSequence(
+	id sendSequenceId,
+	sendPack *SendPack,
+	admission sendSequenceAdmission,
+) *SendSequence {
 	if self.beforeCreateSendSequenceForTest != nil {
 		self.beforeCreateSendSequenceForTest(id)
 	}
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
+	defer func() {
+		// still set unless a new sequence took it
+		self.releaseSequenceAdmissionWithLock(admission)
+	}()
 
 	if self.closed || sendPack.Ctx.Err() != nil {
 		return nil
@@ -6803,10 +6868,272 @@ func (self *SendBuffer) createSendSequence(id sendSequenceId, sendPack *SendPack
 	if ledger := self.client.memoryOwnerLedger; ledger != nil {
 		ledger.admit(transferMemoryOwnerSend, sendSequence.memoryOwnerChannelBytes())
 	}
+	if admission.counted {
+		// the sequence owns its admission until runSendSequence releases it
+		sendSequence.admission = admission
+		admission = sendSequenceAdmission{}
+		sendSequence.idleReclaim = make(chan struct{}, 1)
+	}
 	// note we do not associate destination here
 	// the sequence will call `AssociateDestination` before it writes
 	go self.runSendSequence(id, wireId, sendSequence)
 	return sendSequence
+}
+
+// One sequence's claim on its client's sequence admission: a count slot and,
+// on a budgeted client, the envelope reserved from the budget. The zero value
+// is an uncounted sequence's.
+type sendSequenceAdmission struct {
+	counted bool
+	// nil when the client has no budget hierarchy or no envelope is set
+	budget    *TransferMemoryBudget
+	byteCount ByteCount
+}
+
+// Releases admission that no live sequence holds: its count slot and envelope.
+// Waiting senders are notified. The zero admission is a no-op.
+func (self *SendBuffer) releaseSequenceAdmissionWithLock(admission sendSequenceAdmission) {
+	if !admission.counted {
+		return
+	}
+	self.sequenceAdmissionCount -= 1
+	self.sequenceAdmissionByteCount -= admission.byteCount
+	if admission.budget != nil && 0 < admission.byteCount {
+		admission.budget.Release(admission.byteCount)
+	}
+	self.notifySequenceAdmissionWithLock()
+}
+
+func (self *SendBuffer) notifySequenceAdmissionWithLock() {
+	if self.sequenceAdmissionNotify != nil {
+		close(self.sequenceAdmissionNotify)
+		self.sequenceAdmissionNotify = nil
+	}
+}
+
+// openSendSequence finds or creates the sequence for id on Pack's slow path,
+// after admission to this client's sequence count and envelope budget.
+//
+// Sequences to the control destination are not admitted: control and contract
+// traffic, which every other sequence's recovery depends on, never waits here
+// (the receive side exempts the control source from MaxPeerSequenceCount the
+// same way). A sequence that exists is returned without admission, so sends to
+// existing destinations never wait on it.
+//
+// A client's first counted sequence is admitted at once, paid for if the
+// budget can pay then (SequenceMemoryByteCount). When admission cannot pay for
+// a later one, the sender is held, as senders are held at a full queue: within
+// its timeout, its Pack's context and the buffer's, holding no lock. While it
+// waits it asks this client's least recently active idle sequence to retire
+// now (SendSequence.Run's idle reclaim, the idle timeout's own close), whose
+// release admits it; a sequence with queued or unacknowledged work is never
+// reclaimed, so existing traffic keeps moving. Releases from the budget's
+// other owners admit it too. Past the timeout, or with a zero timeout, it is
+// refused like a full queue: false and a nil error, with the sequence-capacity
+// admission boundary. A data lane does not wait: it is refused at once, and
+// Pack sends on lane zero.
+//
+// Returns the sequence; or nil and true when admission refused it; or nil and
+// false when the buffer or the Pack is done or the lane's capability went.
+func (self *SendBuffer) openSendSequence(
+	id sendSequenceId,
+	sendPack *SendPack,
+	timeout time.Duration,
+) (*SendSequence, bool) {
+	if id.Destination == ControlId {
+		return self.createSendSequence(id, sendPack), false
+	}
+	wait := timeout != 0 && (id.LogicalLane == 0 || sendPack.logicalLaneExplicit)
+	// armed at the first wait; nil, never firing, for a negative timeout
+	var deadline <-chan time.Time
+	// The client's transfer node, the parent of its resend leaf; nil when there
+	// is none or no envelope is set.
+	var budget *TransferMemoryBudget
+	if 0 < self.sendBufferSettings.SequenceMemoryByteCount && self.sendBufferSettings.ResendQueueBudget != nil {
+		budget = self.sendBufferSettings.ResendQueueBudget.Parent()
+	}
+	// Whether one more counted sequence fits this client's count and envelope
+	// share (SequenceMemoryMaxFraction). The budget's own capacity is checked
+	// when the envelope is reserved.
+	availableWithLock := func() bool {
+		if maxCount := self.sendBufferSettings.MaxSequenceCount; 0 < maxCount && maxCount <= self.sequenceAdmissionCount {
+			return false
+		}
+		if budget == nil || self.sequenceAdmissionCount == 0 {
+			// the client's first sequence is admitted whatever its share
+			return true
+		}
+		capacity := budget.TotalByteCount()
+		for parent := budget.Parent(); parent != nil; parent = parent.Parent() {
+			capacity = min(capacity, parent.TotalByteCount())
+		}
+		if fraction := self.sendBufferSettings.SequenceMemoryMaxFraction; 0 < fraction && fraction < 1 {
+			capacity = ByteCount(float64(capacity) * fraction)
+		}
+		return self.sequenceAdmissionByteCount+self.sendBufferSettings.SequenceMemoryByteCount <= capacity
+	}
+	// Asks this client's least recently active idle counted sequence, if any,
+	// to retire now. The sequence decides on its own loop: it retires only if
+	// it is still idle, as at its idle timeout, and otherwise declines, which
+	// notifies admission waiters so they can ask the next one. A sequence that
+	// declined with no Pack since is not asked again until a Pack opens on it
+	// (its idle condition's modification id moves), so a waiter never asks the
+	// same idle condition held open over and over. A sequence already asked
+	// keeps the request and is the one chosen again until it retires or
+	// declines.
+	reclaimIdle := func() {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		var candidate *SendSequence
+		candidateIdleSince := int64(0)
+		for sendSequence := range self.activeSendSequences {
+			if sendSequence.idleReclaim == nil {
+				continue
+			}
+			idleSince := sendSequence.reclaimIdleSince.Load()
+			if idleSince == 0 || (candidate != nil && candidateIdleSince <= idleSince) {
+				continue
+			}
+			if declined := sendSequence.reclaimDeclinedModId.Load(); declined != 0 &&
+				declined == sendSequence.idleCondition.Checkpoint()+1 {
+				continue
+			}
+			candidate = sendSequence
+			candidateIdleSince = idleSince
+		}
+		if candidate != nil {
+			select {
+			case candidate.idleReclaim <- struct{}{}:
+			default:
+			}
+		}
+	}
+	// A claim whose envelope waits in the budget's line holds its count slot
+	// and share until the grant, so concurrent senders cannot pass them.
+	var admission sendSequenceAdmission
+	var waiter *transferMemoryReserveWaiter
+	unclaim := func() {
+		if !admission.counted {
+			return
+		}
+		if waiter != nil {
+			// a grant that raced the abandon is released by it
+			waiter.abandon()
+			waiter = nil
+			admission.budget = nil
+		}
+		func() {
+			self.mutex.Lock()
+			defer self.mutex.Unlock()
+			self.releaseSequenceAdmissionWithLock(admission)
+		}()
+		admission = sendSequenceAdmission{}
+	}
+	for {
+		var existing *SendSequence
+		var notify <-chan struct{}
+		done := false
+		admitted := false
+		func() {
+			self.mutex.Lock()
+			defer self.mutex.Unlock()
+			if self.closed || sendPack.Ctx.Err() != nil || self.ctx.Err() != nil {
+				done = true
+				return
+			}
+			if existing = self.sendSequences[id]; existing != nil {
+				return
+			}
+			// subscribed in the same locked scope as the check below
+			if self.sequenceAdmissionNotify == nil {
+				self.sequenceAdmissionNotify = make(chan struct{})
+			}
+			notify = self.sequenceAdmissionNotify
+			if admission.counted {
+				if waiter != nil && self.sequenceAdmissionCount == 1 {
+					// Every other sequence retired while this claim waited: it
+					// is the client's first now, and the first never waits.
+					select {
+					case <-waiter.ready:
+					default:
+						// a grant that raced the abandon is released by it
+						waiter.abandon()
+						self.sequenceAdmissionByteCount -= admission.byteCount
+						admission.budget = nil
+						admission.byteCount = 0
+					}
+					waiter = nil
+					admitted = true
+				}
+				return
+			}
+			if !availableWithLock() {
+				return
+			}
+			claim := sendSequenceAdmission{counted: true}
+			if budget != nil && self.sequenceAdmissionCount == 0 {
+				// The client's first sequence never waits for the budget: paid
+				// for at once when it fits, else admitted unpaid.
+				if budget.TryReserve(self.sendBufferSettings.SequenceMemoryByteCount) {
+					claim.budget = budget
+					claim.byteCount = self.sendBufferSettings.SequenceMemoryByteCount
+				}
+			} else if budget != nil {
+				reserved, claimWaiter := budget.tryReserveOrQueue(self.sendBufferSettings.SequenceMemoryByteCount)
+				if !reserved && claimWaiter == nil {
+					return
+				}
+				waiter = claimWaiter
+				claim.budget = budget
+				claim.byteCount = self.sendBufferSettings.SequenceMemoryByteCount
+			}
+			admission = claim
+			self.sequenceAdmissionCount += 1
+			self.sequenceAdmissionByteCount += admission.byteCount
+			admitted = waiter == nil
+		}()
+		if done {
+			unclaim()
+			return nil, false
+		}
+		if existing != nil {
+			unclaim()
+			return existing, false
+		}
+		if !admitted && waiter != nil {
+			select {
+			case <-waiter.ready:
+				admitted = true
+			default:
+			}
+		}
+		if admitted {
+			waiter = nil
+			sendSequence := self.createAdmittedSendSequence(id, sendPack, admission)
+			admission = sendSequenceAdmission{}
+			return sendSequence, false
+		}
+		if !wait {
+			unclaim()
+			return nil, true
+		}
+		if deadline == nil && 0 < timeout {
+			deadline = time.After(timeout)
+		}
+		reclaimIdle()
+		var ready <-chan struct{}
+		if waiter != nil {
+			ready = waiter.ready
+		}
+		select {
+		case <-ready:
+		case <-notify:
+		case <-deadline:
+			wait = false
+		case <-sendPack.Ctx.Done():
+		case <-self.ctx.Done():
+		}
+	}
 }
 
 // closeSendSequence removes all buffer-wide indexes before draining the
@@ -6883,6 +7210,10 @@ func (self *SendBuffer) runSendSequence(id sendSequenceId, wireId sendSequenceWi
 		if ledger := self.client.memoryOwnerLedger; ledger != nil {
 			ledger.finish(transferMemoryOwnerSend, sendSequence.memoryOwnerChannelBytes(), cleanup)
 		}
+		// on every exit path, after cleanup and before done, so a joined
+		// sequence's envelope is already back in its budget
+		self.releaseSequenceAdmissionWithLock(sendSequence.admission)
+		sendSequence.admission = sendSequenceAdmission{}
 		close(sendSequence.done)
 		self.mutex.Unlock()
 	}()
@@ -6911,13 +7242,19 @@ func (self *SendBuffer) Pack(sendPack *SendPack, timeout time.Duration) (bool, e
 	var sendSequence *SendSequence
 	var success bool
 	var err error
+	// set once admission refused a data lane: the rest go on lane zero
+	laneZero := false
 	for i := 0; i < 3; i += 1 {
 		select {
 		case <-self.ctx.Done():
 			return false, errors.New("Done.")
 		default:
 		}
-		sendPack.logicalLane = self.selectLogicalLane(sendPack)
+		if laneZero {
+			sendPack.logicalLane = 0
+		} else {
+			sendPack.logicalLane = self.selectLogicalLane(sendPack)
+		}
 		id := sendSequenceId{
 			Destination:         sendPack.Destination,
 			CompanionContract:   sendPack.TransferOptions.CompanionContract,
@@ -6928,7 +7265,25 @@ func (self *SendBuffer) Pack(sendPack *SendPack, timeout time.Duration) (bool, e
 		}
 		nextSendSequence := self.lookupSendSequence(id, sendSequence)
 		if nextSendSequence == nil {
-			nextSendSequence = self.createSendSequence(id, sendPack)
+			openTime := time.Time{}
+			if 0 < timeout {
+				openTime = time.Now()
+			}
+			var refused bool
+			nextSendSequence, refused = self.openSendSequence(id, sendPack, timeout)
+			if 0 < timeout {
+				// the wait for admission is part of this send's deadline
+				timeout = max(0, timeout-time.Since(openTime))
+			}
+			if refused {
+				if id.LogicalLane != 0 && !sendPack.logicalLaneExplicit {
+					laneZero = true
+					sendSequence = nil
+					continue
+				}
+				sendPack.admissionFailure = sendAdmissionSequence
+				return false, nil
+			}
 		}
 		if nextSendSequence == nil {
 			// Capability may have been withdrawn between selection and creation.
@@ -7329,6 +7684,8 @@ func (self *SendBuffer) Close() {
 	defer self.mutex.Unlock()
 
 	self.closed = true
+	// senders waiting for sequence admission see the close
+	self.notifySequenceAdmissionWithLock()
 	// cancel all open sequences
 	// the control of the sequence will close it
 	for _, sendSequence := range self.sendSequences {
@@ -7341,6 +7698,7 @@ func (self *SendBuffer) Cancel() {
 	defer self.mutex.Unlock()
 
 	self.closed = true
+	self.notifySequenceAdmissionWithLock()
 	// cancel all open sequences
 	for _, sendSequence := range self.sendSequences {
 		sendSequence.Cancel()
@@ -7650,6 +8008,22 @@ type SendSequence struct {
 	successorContractNowForTest func() time.Time
 
 	idleCondition *IdleCondition
+	// This sequence's claim on its client's sequence admission, set before
+	// its goroutine starts and released by SendBuffer.runSendSequence once
+	// cleanup has finished. Zero for an uncounted (control) sequence.
+	admission sendSequenceAdmission
+	// A counted sequence's loop publishes, as it parks, the unix nanoseconds
+	// since it last had queued or unacknowledged work, and zero while it has
+	// some; the idle reclaim of SendBuffer.openSendSequence reads it to choose
+	// the least recently active. Nil reclaim channel for an uncounted sequence.
+	reclaimIdleSince atomic.Int64
+	// A request to retire now if still idle, from a sender waiting for
+	// admission. Buffered one; a full channel already holds the request.
+	idleReclaim chan struct{}
+	// One more than the idle condition's modification id at which this
+	// sequence last declined a reclaim with no activity since its pass; zero
+	// when it has not, or has been active since.
+	reclaimDeclinedModId atomic.Uint64
 
 	rttWindow *RttWindow
 	// At most one physical write per send worker; protected by resendQueue.stateLock.
@@ -10436,6 +10810,10 @@ func (self *SendSequence) Run() {
 	// only recomputes, or an early fire, does not extend the idle period.
 	idleSince := time.Now()
 	timerWake := false
+	// A counted sequence's idle reclaim (SendBuffer.openSendSequence)
+	// and the idle start it last published for it.
+	idleReclaim := self.idleReclaim
+	publishedIdleSince := int64(0)
 
 	scheduler := newSendPackScheduler()
 	// FLIGHTGATEFIX §22: when the reliable admission bound first blocks, this
@@ -11469,6 +11847,18 @@ sendSequenceLoop:
 			}
 			self.publishSendLiveSnapshot(reason, time.Now(), false)
 		}
+		if idleReclaim != nil {
+			// what an admission waiter reads to choose the least recently
+			// active idle sequence; stored only when it changes
+			reclaimIdleSince := int64(0)
+			if self.resendQueue.Len() == 0 && scheduler.Len() == 0 {
+				reclaimIdleSince = idleSince.UnixNano()
+			}
+			if reclaimIdleSince != publishedIdleSince {
+				self.reclaimIdleSince.Store(reclaimIdleSince)
+				publishedIdleSince = reclaimIdleSince
+			}
+		}
 		select {
 		case <-self.ctx.Done():
 			if !flightWaitStart.IsZero() {
@@ -11479,6 +11869,42 @@ sendSequenceLoop:
 		case <-liveDiagnosticsWake:
 			// A diagnostic request is not traffic and cannot renew idle life.
 			timerWake = true
+		case <-idleReclaim:
+			// A sender waiting for this client's sequence admission asked the
+			// least recently active idle sequence to retire now. It closes as
+			// its idle timeout would, on the same conditions; the request is
+			// not traffic and cannot renew idle life.
+			timerWake = true
+			// Packs already handed over and not yet taken hold it too: a close
+			// now would fail them unsent.
+			if self.resendQueue.Len() == 0 && scheduler.Len() == 0 && len(self.packs) == 0 &&
+				(self.protocolPacks == nil || len(self.protocolPacks) == 0) {
+				if self.idleCondition.Close(checkpointId) {
+					self.recordSendSequenceExit("idle_reclaim", nil, time.Time{}, nil)
+					if self.log.V(1).Enabled() {
+						self.log.Infof("[s]%s->%s...%s s(%s) exit idle reclaim\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
+					}
+					return
+				}
+			}
+			// Declined; the waiter asks the next one. A Pack since this pass,
+			// which the NoAck fast path makes without waking this loop, is
+			// activity and renews idle life as a failed idle close does, so
+			// the next pass offers it as recently active. With no activity,
+			// only an idle condition held open (an open Pack, a pinned lane
+			// zero) declined: not offered again until a Pack opens on it.
+			if self.idleCondition.Checkpoint() == checkpointId && self.resendQueue.Len() == 0 &&
+				scheduler.Len() == 0 {
+				self.reclaimDeclinedModId.Store(checkpointId + 1)
+			} else {
+				idleSince = time.Now()
+				self.reclaimDeclinedModId.Store(0)
+			}
+			func() {
+				self.sendBuffer.mutex.Lock()
+				defer self.sendBuffer.mutex.Unlock()
+				self.sendBuffer.notifySequenceAdmissionWithLock()
+			}()
 		case <-self.noAckFastPathSettled:
 		case <-self.preparedHandoffWake:
 			drainPreparedCancellation = true
