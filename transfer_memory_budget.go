@@ -269,6 +269,14 @@ func (self *TransferMemoryBudget) rootShareByteCount(byteCount ByteCount) ByteCo
 	return ByteCount(quotient)
 }
 
+// Whether the admission root's live limit is below its nominal total: a cut
+// (the sdk's memory brake, a measured reserve) is in effect. A root constructed
+// empty is never cut.
+func (self *TransferMemoryBudget) rootCut() bool {
+	root := self.admissionRoot()
+	return 0 < root.nominalByteCount && root.totalByteCount.Load() < root.nominalByteCount
+}
+
 // addFloor and removeFloor track the guaranteed floors of attached queues, so
 // the pool can say what it would lend one of them at full demand.
 func (self *TransferMemoryBudget) addFloor(byteCount ByteCount) {

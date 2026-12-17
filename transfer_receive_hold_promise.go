@@ -242,7 +242,19 @@ func (self *ReceiveSequence) withdrawHeldCommitments() {
 // and under a full root (the memory brake's cut) its missing predecessors are
 // refused until each is the head, one retransmission at a time. Plans the whole
 // eviction first, so a shortfall the reclaimable tail cannot cover evicts
-// nothing. Returns how many of tail's newest items it evicted. Worker only.
+// nothing, except under a root cut.
+//
+// Under a cut (the root's live limit below its nominal total) a gap larger
+// than the whole reclaimable tail can fund, and larger than one head run
+// carries past the cut (ReceiveHeadRunMaxByteCount), pins the root: the hold
+// can neither commit nor take the gap, since its tentative items fill the root
+// it would need, and the sender, shown no selective acknowledgement, recovers
+// the gap a head and a run a retransmission round, its later rounds backed off,
+// and in between one Pack per probe. Those items can only be delivered after
+// the gap, and the sender resends them with it, so the hold evicts all of them
+// anyway: commitHeldPrefix returns their bytes to the cut root, and the gap is
+// admitted as ordinary data. Returns how many of tail's newest items it
+// evicted. Worker only.
 func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveItem, requiredByteCount ByteCount, credit *ByteCount) int {
 	budget := self.receiveQueue.budget
 	if budget == nil || !self.receiveQueue.lifetimeBudget || len(tail) == 0 {
@@ -278,8 +290,19 @@ func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveI
 		count++
 	}
 	closed := promise.closed
+	// Under a cut, a gap one head run carries past it closes in the next
+	// in-order round, its tail delivered with it; only a larger one pins. And
+	// the tail is evicted only when that leaves the root more room below its
+	// live limit than the run passes it a round (and at least a Pack): a tail
+	// that frees less is not what pins the root, and a root cut further keeps
+	// it, and with it the exemption that passes the head and the run
+	// (receiveHoldsBeyondWithLock).
+	run := self.receiveBufferSettings.ReceiveHeadRunMaxByteCount
+	room := max(run, self.maxHeldQueueByteCount)
+	pinned := budget.rootCut() && run < requiredByteCount &&
+		addReceiveQueueByteCount(root.usedByteCount.Load()+root.quotaByteCount.Load()-total, room) <= root.totalByteCount.Load()
 	root.admissionLock.Unlock()
-	if need <= 0 || total < need || closed {
+	if need <= 0 || closed || total < need && (count == 0 || !pinned) {
 		return 0
 	}
 	for evicted := 0; evicted < count; evicted++ {
