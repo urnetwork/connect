@@ -23,6 +23,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // VerifyCtx is the global domain-separation context prepended verbatim (19
@@ -302,5 +304,5 @@ func VerifyVerifyMessageSignature(publicKey []byte, verifyMessage []byte, signat
 	if len(signature) != ed25519.SignatureSize {
 		return false
 	}
-	return ed25519.Verify(ed25519.PublicKey(publicKey), verifyMessage, signature)
+	return protocol.VerifyEd25519(publicKey, verifyMessage, signature)
 }

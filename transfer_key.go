@@ -419,7 +419,7 @@ func VerifyClientKeySignature(peerPub ed25519.PublicKey, data, sig []byte) bool 
 	if len(sig) != ed25519.SignatureSize {
 		return false
 	}
-	return ed25519.Verify(peerPub, data, sig)
+	return protocol.VerifyEd25519(peerPub, data, sig)
 }
 
 // VerifyCertChainSignature returns true iff `sig` is a valid Ed25519
