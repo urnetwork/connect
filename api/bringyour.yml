@@ -2741,7 +2741,7 @@ paths:
         "401":
           description: Missing or invalid bearer token.
         "403":
-          description: A client credential cannot manage a network's beta access.
+          $ref: "#/components/responses/ClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -2782,7 +2782,7 @@ paths:
         "401":
           description: Missing or invalid bearer token.
         "403":
-          description: A client credential cannot manage a network's beta access.
+          $ref: "#/components/responses/ClientJwtRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
