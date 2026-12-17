@@ -240,7 +240,7 @@ func TestNatProviderMemorySourceChurnAndPolicyBounds(t *testing.T) {
 	}
 	provider.stateLock.Unlock()
 	policy := provider.securityPolicy.(*reverseSecurityPolicy).policy.(*securityPolicy)
-	if policy.dmca.settings.MaxFlows != 64 || policy.stats.maxDestinationsPerResult != 32 {
+	if policy.dmca.settings.MaxFlows != 64 || policy.stats.settings.MaxDestinationsPerResult != 32 {
 		t.Fatal("DPI/stat floors escaped")
 	}
 	for i := 0; i < 1024; i++ {

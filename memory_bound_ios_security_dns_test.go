@@ -281,86 +281,93 @@ func TestMemoryBoundIosDmcaClientFlowsFitTheUnledgeredAllowance(t *testing.T) {
 
 // The upgrade mux keeps the names it answered for each address in its reverse
 // index (UpgradeMux.reverse) for DnsUpgradeSettings.ReverseTtl (an hour) after
-// the address was last active; only ReverseMaxEntries (4096, which the iOS
-// policy leaves) evicts earlier, at maxServerNamesPerIp names an address.
-// Local apps choose the names, and a name that encodes an address resolves to
-// one address each. Rounds of 256, 4096 and 4608 addresses, each the AAAA
-// answer of four distinct 253-byte names, asked through the mux: the addresses
-// kept are exactly min(addresses, ReverseMaxEntries), and their records (the
-// address, the entry, the name slots and each name's bytes once) must fit
-// memoryBoundIosUnledgeredByteCount, as must the cap times one address's.
+// the address was last active; only ReverseMaxEntries evicts earlier, at
+// maxServerNamesPerIp names an address. The mux takes its defaults under the
+// packet tunnel's process memory budget, as the iOS device's mux does
+// (DefaultUpgradeMuxSettings, the low-memory tier's 1024 where connect's
+// default is 4096). Local apps choose the names, and a name that encodes an
+// address resolves to one address each. Rounds of 256, 4096 and 4608
+// addresses, each the AAAA answer of four distinct 253-byte names, asked
+// through the mux: the addresses kept are exactly min(addresses,
+// ReverseMaxEntries), and their records (the address, the entry, the name
+// slots and each name's bytes once) must fit memoryBoundIosUnledgeredByteCount,
+// as must the cap times one address's.
 func TestMemoryBoundIosDnsReverseIndexFitsTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the iOS policy leaves ReverseMaxEntries at 4096, " +
-		"and an address keeps up to four 253-byte names that no ledger charges")
 	rounds := []memoryBoundIosSecurityDnsRound{}
-	for _, addressCount := range []int{256, defaultReverseMaxEntries, defaultReverseMaxEntries + 512} {
-		dnsFailoverSynctest(t, func(t *testing.T) {
-			servers := newDnsFailoverServers(t)
-			servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
-			servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
-			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, nil)
-			defer harness.close()
-			mux := harness.mux
-			id := uint16(0)
-			for addressIndex := range addressCount {
-				address := netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 14: byte(addressIndex >> 8), 15: byte(addressIndex)})
-				for nameIndex := range maxServerNamesPerIp {
-					name := memoryBoundIosSecurityDnsLongName(addressIndex, nameIndex)
-					servers.answer(name, dnsFailoverAnswer{
-						addrs: []netip.Addr{address},
-						ttl:   300,
-					})
-					id += 1
-					harness.send(name, dnsmessage.TypeAAAA, id)
-				}
-				if addressIndex%16 == 15 {
-					synctest.Wait()
-				}
-			}
-			synctest.Wait()
-			round := memoryBoundIosSecurityDnsRound{
-				inputCount: addressCount,
-				limit:      mux.reverseMaxEntries(),
-			}
-			func() {
-				mux.reverse.lock.Lock()
-				defer mux.reverse.lock.Unlock()
-				names := map[*byte]bool{}
-				round.ownerCount = len(mux.reverse.entries)
-				for _, entry := range mux.reverse.entries {
-					round.retainedByteCount += int64(unsafe.Sizeof(netip.Addr{})+unsafe.Sizeof(reverseEntry{})) +
-						int64(cap(entry.serverNames))*int64(unsafe.Sizeof(""))
-					for _, name := range entry.serverNames {
-						if data := unsafe.StringData(name); !names[data] {
-							names[data] = true
-							round.retainedByteCount += int64(len(name))
-						}
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		for _, addressCount := range []int{256, defaultReverseMaxEntries, defaultReverseMaxEntries + 512} {
+			dnsFailoverSynctest(t, func(t *testing.T) {
+				servers := newDnsFailoverServers(t)
+				servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+				servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+				harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, nil)
+				defer harness.close()
+				mux := harness.mux
+				id := uint16(0)
+				for addressIndex := range addressCount {
+					address := netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 14: byte(addressIndex >> 8), 15: byte(addressIndex)})
+					for nameIndex := range maxServerNamesPerIp {
+						name := memoryBoundIosSecurityDnsLongName(addressIndex, nameIndex)
+						servers.answer(name, dnsFailoverAnswer{
+							addrs: []netip.Addr{address},
+							ttl:   300,
+						})
+						id += 1
+						harness.send(name, dnsmessage.TypeAAAA, id)
+					}
+					// answer every 4 addresses, 16 questions, inside the
+					// low-memory tier's 32 flights (MaxInflightQueries), which
+					// drops the questions past them
+					if addressIndex%4 == 3 {
+						synctest.Wait()
 					}
 				}
-			}()
-			rounds = append(rounds, round)
-		})
-	}
+				synctest.Wait()
+				round := memoryBoundIosSecurityDnsRound{
+					inputCount: addressCount,
+					limit:      mux.reverseMaxEntries(),
+				}
+				func() {
+					mux.reverse.lock.Lock()
+					defer mux.reverse.lock.Unlock()
+					names := map[*byte]bool{}
+					round.ownerCount = len(mux.reverse.entries)
+					for _, entry := range mux.reverse.entries {
+						round.retainedByteCount += int64(unsafe.Sizeof(netip.Addr{})+unsafe.Sizeof(reverseEntry{})) +
+							int64(cap(entry.serverNames))*int64(unsafe.Sizeof(""))
+						for _, name := range entry.serverNames {
+							if data := unsafe.StringData(name); !names[data] {
+								names[data] = true
+								round.retainedByteCount += int64(len(name))
+							}
+						}
+					}
+				}()
+				rounds = append(rounds, round)
+			})
+		}
+	})
 	judgeMemoryBoundIosSecurityDnsRounds(t, "reverse index addresses", "ReverseMaxEntries", rounds)
 }
 
 // The multi client's security statistics (DefaultSecurityPolicyStatsCollector,
-// as NewRemoteUserNatMultiClient builds it) count every egress packet by
-// destination port under its result and under its reason, at most
-// securityPolicyStatsMaxDestinationsPerResult ports a result or reason, and the
-// iOS app never reads or resets them, so they last the multi client's life. A
-// port sweep from a local app fills the inspecting and allow maps, and private
-// and privileged destinations their own; payloads shaped for each detector fill
-// the rest. Rounds of 64, 1024 and 1280 ports under every result and reason,
-// through addDestinationReason as the policy's egress inspection records them:
-// the destinations kept are exactly min(ports, the cap) a map, and what the
-// maps retain must fit memoryBoundIosUnledgeredByteCount, as must the cap
-// times one destination's. A map's slots have no structural measure, so the
-// bytes are the heap the collector keeps, about 4 MiB at the cap and far above
-// this process's noise.
+// with the settings DefaultMultiClientSettings gives NewRemoteUserNatMultiClient)
+// count every egress packet by destination port under its result and under its
+// reason, at most SecurityPolicyStatsSettings.MaxDestinationsPerResult ports a
+// result or reason, and the iOS app never reads or resets them, so they last
+// the multi client's life. The collector takes its defaults under the packet
+// tunnel's process memory budget, as the iOS device's does (the low-memory
+// tier's 128 where connect's default is 1024). A port sweep from a local app
+// fills the inspecting and allow maps, and private and privileged destinations
+// their own; payloads shaped for each detector fill the rest. Rounds of 64,
+// 1024 and 1280 ports under every result and reason, through
+// addDestinationReason as the policy's egress inspection records them: the
+// destinations kept are exactly min(ports, the cap) a map, and what the maps
+// retain must fit memoryBoundIosUnledgeredByteCount, as must the cap times one
+// destination's. A map's slots have no structural measure, so the bytes are the
+// heap the collector keeps, about 0.5 MiB at the low-memory cap (4 MiB at
+// connect's default) and far above this process's noise.
 func TestMemoryBoundIosSecurityStatsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the client's security statistics keep up to 1024 destination ports " +
-		"under each of 36 results and reasons, never reset on iOS")
 	results := []SecurityPolicyResult{
 		SecurityPolicyResultAllow,
 		SecurityPolicyResultDrop,
@@ -368,45 +375,220 @@ func TestMemoryBoundIosSecurityStatsFitTheUnledgeredAllowance(t *testing.T) {
 	}
 	mapCount := len(results) + int(securityPolicyReasonEnd)
 	rounds := []memoryBoundIosSecurityDnsRound{}
-	for _, portCount := range []int{64, securityPolicyStatsMaxDestinationsPerResult, securityPolicyStatsMaxDestinationsPerResult + 256} {
-		before := readMemoryBoundIosRetained()
-		collector := DefaultSecurityPolicyStatsCollector()
-		for reason := SecurityPolicyReasonUnknown; reason < securityPolicyReasonEnd; reason += 1 {
-			for _, result := range results {
-				for portIndex := range portCount {
-					ipPath := &IpPath{
-						Version:         4,
-						Protocol:        IpProtocolUdp,
-						SourceIp:        net.ParseIP("192.0.2.7").To4(),
-						SourcePort:      40000,
-						DestinationIp:   net.ParseIP("203.0.113.9").To4(),
-						DestinationPort: 1024 + portIndex,
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		for _, portCount := range []int{64, securityPolicyStatsMaxDestinationsPerResult, securityPolicyStatsMaxDestinationsPerResult + 256} {
+			before := readMemoryBoundIosRetained()
+			collector := DefaultSecurityPolicyStatsCollector()
+			for reason := SecurityPolicyReasonUnknown; reason < securityPolicyReasonEnd; reason += 1 {
+				for _, result := range results {
+					for portIndex := range portCount {
+						ipPath := &IpPath{
+							Version:         4,
+							Protocol:        IpProtocolUdp,
+							SourceIp:        net.ParseIP("192.0.2.7").To4(),
+							SourcePort:      40000,
+							DestinationIp:   net.ParseIP("203.0.113.9").To4(),
+							DestinationPort: 1024 + portIndex,
+						}
+						collector.addDestinationReason(ipPath, result, reason, 1)
 					}
-					collector.addDestinationReason(ipPath, result, reason, 1)
 				}
 			}
+			retained := readMemoryBoundIosRetained().since(before)
+			maxDestinationCount := func() int {
+				collector.stateLock.Lock()
+				defer collector.stateLock.Unlock()
+				return collector.maxDestinationsWithLock()
+			}()
+			round := memoryBoundIosSecurityDnsRound{
+				inputCount:        mapCount * portCount,
+				limit:             mapCount * maxDestinationCount,
+				retainedByteCount: retained.heapByteCount,
+			}
+			for _, destinationCounts := range collector.Stats(false) {
+				round.ownerCount += len(destinationCounts)
+			}
+			for _, destinationCounts := range collector.Reasons(false) {
+				round.ownerCount += len(destinationCounts)
+			}
+			runtime.KeepAlive(collector)
+			rounds = append(rounds, round)
 		}
-		retained := readMemoryBoundIosRetained().since(before)
-		maxDestinationCount := func() int {
-			collector.stateLock.Lock()
-			defer collector.stateLock.Unlock()
-			return collector.maxDestinationsWithLock()
-		}()
-		round := memoryBoundIosSecurityDnsRound{
-			inputCount:        mapCount * portCount,
-			limit:             mapCount * maxDestinationCount,
-			retainedByteCount: retained.heapByteCount,
-		}
-		for _, destinationCounts := range collector.Stats(false) {
-			round.ownerCount += len(destinationCounts)
-		}
-		for _, destinationCounts := range collector.Reasons(false) {
-			round.ownerCount += len(destinationCounts)
-		}
-		runtime.KeepAlive(collector)
-		rounds = append(rounds, round)
+	})
+	judgeMemoryBoundIosSecurityDnsRounds(t, "security statistics destinations", "SecurityPolicyStatsSettings.MaxDestinationsPerResult", rounds)
+}
+
+// While the tunnel's DoH stalls, the upgrade mux holds every question it
+// claimed as a flight (UpgradeMux.inflight) for up to ResolveTimeout (60 s):
+// at most DnsUpgradeSettings.MaxInflightQueries flights, each with up to
+// MaxRespondersPerQuestion client queries waiting on it and its pipeline
+// goroutines. Only the DoH requests under them reserve from the dns memory
+// target. The mux takes its defaults under the packet tunnel's process memory
+// budget, as the iOS device's mux does (DefaultUpgradeMuxSettings, the
+// low-memory tier's 32 flights and 8 responders where connect's defaults are
+// 96 and 32). Rounds of 12 questions with 4 queries each, 96 with 32 and 128
+// with 40, A, AAAA and HTTPS in turn, from local apps through the mux against
+// servers on a stalled exit: the flights are exactly min(questions,
+// MaxInflightQueries), each with min(queries, MaxRespondersPerQuestion)
+// responders, and the flights, their responders (each with its reversed path)
+// and the goroutines the bubble gained
+// (memoryBoundIosSecurityDnsGoroutineStackByteCount each) must fit
+// memoryBoundIosUnledgeredByteCount, as must the cap times one flight's.
+func TestMemoryBoundIosDnsFlightsFitTheUnledgeredAllowance(t *testing.T) {
+	cases := []struct {
+		questionCount  int
+		responderCount int
+	}{
+		{questionCount: 12, responderCount: 4},
+		{questionCount: defaultMaxInflightDnsQueries, responderCount: defaultMaxDnsRespondersPerQuestion},
+		{questionCount: defaultMaxInflightDnsQueries + 32, responderCount: defaultMaxDnsRespondersPerQuestion + 8},
 	}
-	judgeMemoryBoundIosSecurityDnsRounds(t, "security statistics destinations", "securityPolicyStatsMaxDestinationsPerResult", rounds)
+	rounds := []memoryBoundIosSecurityDnsRound{}
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		for _, c := range cases {
+			maxResponderCount := 0
+			responderLimit := 0
+			dnsFailoverSynctest(t, func(t *testing.T) {
+				servers := newDnsFailoverServers(t)
+				servers.ride(dnsFailoverServerA, dnsFailoverStalledExit)
+				servers.ride(dnsFailoverServerB, dnsFailoverStalledExit)
+				servers.stall(dnsFailoverStalledExit)
+				harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, nil)
+				defer func() {
+					servers.restore(dnsFailoverStalledExit)
+					harness.close()
+				}()
+				mux := harness.mux
+				synctest.Wait()
+				goroutineCount := memoryBoundIosSecurityDnsBubbleGoroutineCount(t)
+				id := uint16(0)
+				for questionIndex := range c.questionCount {
+					name := fmt.Sprintf("flight-%03d.example", questionIndex)
+					qType := []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA, dnsTypeHttps}[questionIndex%3]
+					for range c.responderCount {
+						id += 1
+						harness.send(name, qType, id)
+					}
+				}
+				synctest.Wait()
+				goroutineGain := memoryBoundIosSecurityDnsBubbleGoroutineCount(t) - goroutineCount
+				round := memoryBoundIosSecurityDnsRound{
+					inputCount: c.questionCount,
+					limit:      mux.settings.Load().Dns.MaxInflightQueries,
+				}
+				responderLimit = mux.settings.Load().Dns.MaxRespondersPerQuestion
+				func() {
+					mux.inflightLock.Lock()
+					defer mux.inflightLock.Unlock()
+					round.ownerCount = len(mux.inflight)
+					for _, flight := range mux.inflight {
+						maxResponderCount = max(maxResponderCount, len(flight.responders))
+						round.retainedByteCount += int64(unsafe.Sizeof(dnsFlight{})) +
+							int64(cap(flight.responders))*int64(unsafe.Sizeof(dnsResponder{}))
+						for _, responder := range flight.responders {
+							round.retainedByteCount += int64(unsafe.Sizeof(IpPath{})) +
+								int64(cap(responder.reverse.SourceIp)+cap(responder.reverse.DestinationIp))
+						}
+					}
+				}()
+				round.retainedByteCount += int64(goroutineGain) * memoryBoundIosSecurityDnsGoroutineStackByteCount
+				t.Logf("[memory-bound-ios] dns flights questions=%d queries=%d goroutines=%d max_responders=%d",
+					c.questionCount, c.responderCount, goroutineGain, maxResponderCount)
+				rounds = append(rounds, round)
+			})
+			if maxResponderCount != min(c.responderCount, responderLimit) {
+				t.Errorf("%d responders on one flight for %d queries a question under a cap of %d",
+					maxResponderCount, c.responderCount, responderLimit)
+			}
+		}
+	})
+	judgeMemoryBoundIosSecurityDnsRounds(t, "dns flights", "MaxInflightQueries", rounds)
+}
+
+// The low-memory tier's flight cap delays a burst's tail and loses nothing: a
+// question past MaxInflightQueries is dropped unanswered, as a lost UDP query,
+// and its client's retransmit lands in a freed slot. A page's burst of 96
+// questions, A, AAAA and HTTPS for 32 names, all asked at once through the mux
+// of the iOS packet tunnel's defaults, and each asked again a second later
+// while unanswered, as a stub resolver retransmits. Each round holds the
+// servers' exit until every question has reached the mux, so the cap alone
+// decides which are admitted: each round admits exactly min(unanswered,
+// MaxInflightQueries) flights, answers every one of them, and three rounds
+// answer the whole burst.
+func TestMemoryBoundIosDnsFlightsAnswerEveryQuestionOnRetry(t *testing.T) {
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			servers := newDnsFailoverServers(t)
+			servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+			servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, nil)
+			defer harness.close()
+			mux := harness.mux
+			maxInflight := mux.settings.Load().Dns.MaxInflightQueries
+			if maxInflight != 32 {
+				t.Fatalf("MaxInflightQueries %d under the packet tunnel's budget, want 32", maxInflight)
+			}
+			type question struct {
+				name  string
+				qType dnsmessage.Type
+				id    uint16
+			}
+			questions := []question{}
+			for nameIndex := range 32 {
+				name := fmt.Sprintf("burst-%02d.example", nameIndex)
+				servers.answer(name, dnsFailoverAnswer{
+					addrs: []netip.Addr{
+						netip.AddrFrom4([4]byte{203, 0, 113, byte(nameIndex)}),
+						netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: byte(nameIndex)}),
+					},
+					httpsHint: netip.AddrFrom4([4]byte{203, 0, 113, byte(nameIndex)}),
+					ttl:       300,
+				})
+				for _, qType := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA, dnsTypeHttps} {
+					questions = append(questions, question{name: name, qType: qType, id: uint16(1 + len(questions))})
+				}
+			}
+			unanswered := questions
+			for round := 0; 0 < len(unanswered); round += 1 {
+				if 3 <= round {
+					t.Fatalf("%d of %d questions unanswered after %d rounds", len(unanswered), len(questions), round)
+				}
+				servers.stall(dnsFailoverHealthyExit)
+				for _, q := range unanswered {
+					harness.send(q.name, q.qType, q.id)
+				}
+				synctest.Wait()
+				inflightCount := func() int {
+					mux.inflightLock.Lock()
+					defer mux.inflightLock.Unlock()
+					return len(mux.inflight)
+				}()
+				if inflightCount != min(len(unanswered), maxInflight) {
+					t.Fatalf("round %d: %d flights for %d unanswered questions under a cap of %d",
+						round, inflightCount, len(unanswered), maxInflight)
+				}
+				servers.restore(dnsFailoverHealthyExit)
+				synctest.Wait()
+				next := []question{}
+				for _, q := range unanswered {
+					reply, ok := harness.reply(q.id)
+					if !ok {
+						next = append(next, q)
+						continue
+					}
+					if parsed := dnsFailoverParse(t, reply.payload); parsed.rcode != dnsmessage.RCodeSuccess || parsed.count != 1 {
+						t.Fatalf("round %d: %s %v answered %v with %d records", round, q.name, q.qType, parsed.rcode, parsed.count)
+					}
+				}
+				if answeredCount := len(unanswered) - len(next); answeredCount != inflightCount {
+					t.Fatalf("round %d: %d answered of %d admitted", round, answeredCount, inflightCount)
+				}
+				unanswered = next
+				// the stub resolvers' retransmit
+				time.Sleep(1 * time.Second)
+			}
+		})
+	})
 }
 
 // The upgrade mux reassembles each TCP/443 ClientHello split across segments
