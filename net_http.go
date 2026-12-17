@@ -1029,9 +1029,11 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 	unsubNetworkChange := AddNetworkChangeListener(clientStrategy.networkChanged)
 	clientStrategy.unsubNetworkChange = unsubNetworkChange
 	clientStrategy.unsubMemoryShed = AddMemoryShedder(clientStrategy.shedMemory)
-	go HandleError(func() {
-		<-strategyCtx.Done()
-		clientStrategy.Close()
+	// the end of ctx closes the strategy. A callback, not a goroutine parked
+	// on ctx for the strategy's life: Close runs on its own goroutine once ctx
+	// ends, as it did after the wait.
+	context.AfterFunc(strategyCtx, func() {
+		HandleError(clientStrategy.Close)
 	})
 	return clientStrategy
 }

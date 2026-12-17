@@ -17220,13 +17220,15 @@ func (self *multiClientWindow) expand(
 		})
 		// reap promptly when the client dies (the continuous ping or blackhole
 		// detection cancels the channel): wake the resize loop instead of
-		// waiting for its next tick
-		go HandleError(func() {
-			select {
-			case <-self.ctx.Done():
-			case <-client.Done():
-				self.resizeMonitor.NotifyAll()
-			}
+		// waiting for its next tick. A callback on the client's end, not a
+		// goroutine parked for the client's life; a window that ended first
+		// has no resize loop to wake.
+		context.AfterFunc(client.ctx, func() {
+			HandleError(func() {
+				if self.ctx.Err() == nil {
+					self.resizeMonitor.NotifyAll()
+				}
+			})
 		})
 		return true
 	}
