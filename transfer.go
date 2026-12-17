@@ -20303,7 +20303,8 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 // A commitment the shared budget refuses, though the window admits it, is
 // funded from the newest tentative items above it (reclaimHeldTail), so a full
 // root keeps the hold nearest the delivery point rather than leaving it
-// unacknowledged with its gaps refused.
+// unacknowledged with its gaps refused. Under a root cut, tentative items that
+// cannot fund it are evicted all the same, and their bytes return to the root.
 func (self *ReceiveSequence) commitHeldPrefix() {
 	// The queue owns these items; the reusable slice only borrows pointers
 	// during this scan. An item embeds its decoded packet owner, which may
