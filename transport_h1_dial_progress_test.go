@@ -25,6 +25,10 @@ func newH1ProgressTestTransport(
 	settings := newCarrierTestTransportSettings(network, certificate.roots)
 	settings.ReconnectJitter = DefaultPlatformTransportSettings().ReconnectJitter
 	settings.StartDisabled = true
+	// the test drives h1's dial by hand on the disabled transport, and its
+	// election must run to hear it: claim and run while disabled, as before
+	// claims were deferred to the first release
+	settings.AcquireH1ClaimWhileDisabled = true
 	return newCarrierTestTransport(ctx, strategy, settings, targetMode)
 }
 
