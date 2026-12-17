@@ -358,3 +358,63 @@ func (self *memoryBoundIosP2pPeerConn) WriteFastPathMessage(message []byte) (int
 func (self *memoryBoundIosP2pPeerConn) FastPathMessages() <-chan p2pFastPathReceivedMessage {
 	return self.messages
 }
+
+// The P2P receive route hands each complete datagram-lane message to the
+// client's shared reader through its own queue (pendingReceive), bounded by
+// P2pTransportSettings.ReceiveQueueMessageCount (256) and
+// ReceiveQueueByteCount (256 KiB). Only the receive buffer's handoff charges
+// the client's pack ledger (ReceiveBufferSettings.PackQueueBudget), after the
+// shared reader takes a message, and the route holds no ledger of its own: a
+// message that waits here is charged to nothing. It waits whenever the shared
+// reader is behind the connection (a collection, a busy core), and a peer's
+// unreliable flight (p2pUnreliableFlightByteLimit, 240 KiB) keeps that much
+// outstanding. The iOS client's StreamManagerSettings carry connect's default
+// P2pTransportSettings unchanged. Rounds of 16, 64 and 256 messages of the
+// 4-KiB pooled class that transfer batches fit in, with the route's lane
+// unread, hold exactly min(messages, the bytes' limit) on one connection, and
+// what they hold must fit memoryBoundIosUnledgeredByteCount, as must the
+// queue's limit on every connection an iOS device admits.
+func TestMemoryBoundIosP2pReceiveQueueOutsideThePackLedger(t *testing.T) {
+	t.Skip("UNBOUNDED on main: every p2p receive route holds up to ReceiveQueueByteCount (256 KiB) that no ledger charges, " +
+		"and the iOS pools admit 18 connections: 4.5 MB")
+	connectionCount := memoryBoundIosP2pDeviceConnectionCount(t)
+	GetMessagePoolAggregateStats()
+	rounds := []memoryBoundIosP2pRound{}
+	for _, messageCount := range []int{16, 64, 256} {
+		synctest.Test(t, func(t *testing.T) {
+			settings := DefaultP2pTransportSettings()
+			messageByteCount := settings.InitialReadBufferByteCount
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn := newMemoryBoundIosP2pPeerConn(messageCount, messageByteCount)
+			transport, lanes := newP2pReceiveTransportWithLanes(
+				ctx,
+				cancel,
+				conn,
+				NewId(),
+				settings,
+				nil,
+				nil,
+				nil,
+			)
+			// no reader on the lanes: the client's shared reader is behind
+			synctest.Wait()
+			if len(lanes) != 2 {
+				t.Errorf("%d receive lanes, want the reliable and the unreliable", len(lanes))
+			}
+			rounds = append(rounds, memoryBoundIosP2pRound{
+				offeredCount: messageCount,
+				limit: min(
+					p2pReceiveQueueMessageCount(settings),
+					int(p2pReceiveQueueByteCount(settings))/messageByteCount,
+				),
+				heldCount:     int(transport.pendingReceiveMessageCount.Load()),
+				heldByteCount: transport.pendingReceiveByteCount.Load(),
+			})
+			if err := transport.CloseAndWait(context.Background()); err != nil {
+				t.Errorf("close the receive route: %v", err)
+			}
+		})
+	}
+	memoryBoundIosP2pJudgeRounds(t, "p2p receive queue messages", "ReceiveQueueByteCount in 4-KiB messages", connectionCount, rounds)
+}
