@@ -676,7 +676,7 @@ func DefaultClientSettingsWithBufferSizeAndMemoryTarget(bufferSize int, memoryTa
 		ForwardBufferSettings:   DefaultForwardBufferSettingsWithBufferSize(bufferSize),
 		ContractManagerSettings: defaultContractManagerSettingsWithMemoryTarget(bufferSize, memoryTargetByteCount),
 		ControlSyncOobSettings:  DefaultControlSyncOobSettings(),
-		StreamManagerSettings:   DefaultStreamManagerSettings(),
+		StreamManagerSettings:   defaultStreamManagerSettingsWithMemoryTarget(memoryTargetByteCount),
 		PeerManagerSettings:     DefaultPeerManagerSettings(),
 		WebRtcSettings:          defaultWebRtcSettingsWithMemoryTarget(memoryTargetByteCount),
 		EncryptionSettings:      defaultEncryptionSettingsWithMemoryTarget(memoryTargetByteCount),

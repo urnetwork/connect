@@ -551,7 +551,10 @@ type writerStreamAliasScope struct {
 const maxPendingWriterStreamAliases = 32
 
 // Bounds authoritative stream generations retained between StreamOpen and
-// StreamClose/StreamReset controls.
+// StreamClose/StreamReset controls. A generation lives while its open request
+// is in lifecycle work, so the StreamBuffer's managed open request bound
+// (StreamBufferSettings.MaxManagedOpenRequestCount, 1024 by default) binds
+// first.
 const maxWriterStreamAliasGenerations = 1024
 
 // Bounds authenticated final peers retained from any one remotely supplied
@@ -562,7 +565,9 @@ const maxWriterStreamAliasDestinationsPerStream = 32
 // RouteManager.
 const maxWriterStreamAliasDestinations = 4096
 
-// Matches the live StreamBuffer sequence bound.
+// The default live StreamBuffer sequence bound
+// (StreamBufferSettings.MaxLiveSequenceCount); each live endpoint sequence
+// owns at most one scope, so a smaller setting binds first.
 const maxWriterStreamAliasScopes = 1024
 
 func NewRouteManager(ctx context.Context, clientTag string) *RouteManager {
