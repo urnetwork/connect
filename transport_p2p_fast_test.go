@@ -572,7 +572,12 @@ func TestWebRtcFastPathCloseReturnsQueuedMessage(t *testing.T) {
 func TestP2pFastPathReassemblyHandlesReorderingAndDuplicates(t *testing.T) {
 	message := bytes.Repeat([]byte{0x5a}, 3*1024)
 	fragments := encodeP2pFastPathTestFragments(t, 7, message)
-	reassembler := newP2pFastPathReassembler(64 * 1024)
+	settings := DefaultWebRtcSettings()
+	reassembler := newP2pFastPathReassembler(
+		64*1024,
+		int(settings.DatagramFastPathReassemblyByteCount),
+		settings.DatagramFastPathReassemblyTimeout,
+	)
 	defer reassembler.close()
 	now := time.Now()
 
@@ -641,7 +646,12 @@ func TestP2pFastPathReassemblyBoundsMalformedMessages(t *testing.T) {
 		}
 	}
 
-	reassembler := newP2pFastPathReassembler(1024)
+	settings := DefaultWebRtcSettings()
+	reassembler := newP2pFastPathReassembler(
+		1024,
+		int(settings.DatagramFastPathReassemblyByteCount),
+		settings.DatagramFastPathReassemblyTimeout,
+	)
 	defer reassembler.close()
 	if complete, err := reassembler.accept(fragment, time.Now()); err == nil || complete != nil {
 		MessagePoolReturn(complete)
@@ -652,7 +662,12 @@ func TestP2pFastPathReassemblyBoundsMalformedMessages(t *testing.T) {
 // TestP2pFastPathReassemblyExpiresAndReusesCollidingSlot verifies that a
 // stale incomplete owner is released before another message reuses its slot.
 func TestP2pFastPathReassemblyExpiresAndReusesCollidingSlot(t *testing.T) {
-	reassembler := newP2pFastPathReassembler(64 * 1024)
+	settings := DefaultWebRtcSettings()
+	reassembler := newP2pFastPathReassembler(
+		64*1024,
+		int(settings.DatagramFastPathReassemblyByteCount),
+		settings.DatagramFastPathReassemblyTimeout,
+	)
 	defer reassembler.close()
 	first := encodeP2pFastPathTestFragments(
 		t,
@@ -675,7 +690,7 @@ func TestP2pFastPathReassemblyExpiresAndReusesCollidingSlot(t *testing.T) {
 		var err error
 		complete, err = reassembler.accept(
 			fragment,
-			now.Add(p2pFastPathReassemblyTimeout+time.Millisecond),
+			now.Add(settings.DatagramFastPathReassemblyTimeout+time.Millisecond),
 		)
 		if err != nil {
 			t.Fatalf("colliding fragment: %s", err)
