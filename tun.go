@@ -393,9 +393,9 @@ func (self *LocalIpv4AddressAllocator) ReturnAddr(addr netip.Addr) {
 	self.freeList = append(self.freeList, addr)
 }
 
-// defaultLocalIpv4AddressAllocator is created lazily on first use so that merely
-// importing connect does not spin up the generator goroutine (NewAddrGenerator
-// launches one) unless a local address is actually reserved.
+// defaultLocalIpv4AddressAllocator is created lazily on first use, so merely
+// importing connect allocates no pool unless a local address is actually
+// reserved.
 var defaultLocalIpv4AddressAllocator = sync.OnceValue(func() *LocalIpv4AddressAllocator {
 	return NewLocalIpv4AddressAllocator(
 		netip.MustParsePrefix("169.254.0.0/16"),

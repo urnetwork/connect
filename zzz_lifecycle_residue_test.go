@@ -26,11 +26,10 @@ func lifecycleResidueStacks() []byte {
 	}
 }
 
-// A package-wide run may retain fixed process workers, including the two
-// lazily initialized default address allocators (one per ip family; see the
-// tun allocators). Per-client contract workers, per-peer ICE loops and
-// additional address producers must have been joined by the test that owned
-// them before package qualification can succeed.
+// A package-wide run may retain fixed process workers. Per-client contract
+// workers and per-peer ICE loops must have been joined by the test that owned
+// them before package qualification can succeed. An address generator has no
+// worker of its own (net_util.go), so it leaves none to count.
 func TestZZZNoPerInstanceLifecycleResidue(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -43,19 +42,14 @@ func TestZZZNoPerInstanceLifecycleResidue(t *testing.T) {
 			stackBytes,
 			"github.com/pion/ice/v4/internal/taskloop.(*Loop).runLoop",
 		)
-		addressWorkerCount := lifecycleResidueCount(
-			stackBytes,
-			"(*AddrGenerator).run(",
-		)
-		if contractWorkerCount == 0 && iceWorkerCount == 0 && addressWorkerCount <= 2 {
+		if contractWorkerCount == 0 && iceWorkerCount == 0 {
 			return
 		}
 		if deadline.Before(time.Now()) {
 			t.Fatalf(
-				"per-instance lifecycle residue: contract_workers=%d ice_workers=%d address_workers=%d\n%s",
+				"per-instance lifecycle residue: contract_workers=%d ice_workers=%d\n%s",
 				contractWorkerCount,
 				iceWorkerCount,
-				addressWorkerCount,
 				stackBytes,
 			)
 		}

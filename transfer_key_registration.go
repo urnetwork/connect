@@ -56,6 +56,13 @@ func (self *ClientKeyManager) WaitForRegistration(ctx context.Context) error {
 // overtake a paused old publisher, and an old response cannot mark the changed
 // key ready. Transient errors use ControlSyncOob's existing bounded request,
 // backed-off retry and caller-owned cancellation, not transport acknowledgments.
+//
+// The publisher ends once the generation it completed is still current: it
+// would only wait for a rotation, and SetSeed starts the next publisher when
+// it finds this one ended (registrationPublisherRunning), so one is not parked
+// for the manager's life. The decision and the readiness are one critical
+// section with SetSeed's change, so a rotation either reaches this publisher
+// through the monitor or finds it ended.
 func (self *ClientKeyManager) publishRegisteredClientKey() {
 	select {
 	case <-self.client.ReadyNotify():
@@ -89,21 +96,20 @@ func (self *ClientKeyManager) publishRegisteredClientKey() {
 			return
 		case <-completed:
 		}
-		self.stateLock.Lock()
-		if !self.closed && self.ctx.Err() == nil && self.registrationUpdates.Value() == generation {
-			self.registrationReady.Set(true)
-		}
-		self.stateLock.Unlock()
-		for {
-			current, changed := self.registrationUpdates.Get()
-			if current != generation {
-				break
+		completedCurrent := func() bool {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			if self.registrationUpdates.Value() != generation {
+				return false
 			}
-			select {
-			case <-self.ctx.Done():
-				return
-			case <-changed:
+			if !self.closed && self.ctx.Err() == nil {
+				self.registrationReady.Set(true)
 			}
+			self.registrationPublisherRunning = false
+			return true
+		}()
+		if completedCurrent {
+			return
 		}
 	}
 }

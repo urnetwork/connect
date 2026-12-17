@@ -110,6 +110,11 @@ type ClientKeyManager struct {
 	registrationSync    *ControlSyncOob
 	registrationUpdates *MonitorValue[clientKeyRegistrationGeneration]
 	registrationReady   *MonitorValue[bool]
+	// The processed registration's one publisher is running: from its start
+	// until it finds the generation it completed still current, when it ends
+	// (publishRegisteredClientKey). A rotation that finds it ended starts the
+	// next one. Guarded by stateLock.
+	registrationPublisherRunning bool
 	// The native publication's processed path: set when the client requires
 	// no processed registration and its out-of-band control is the platform
 	// api. Nil sends the native publication in band (controlSync).
@@ -224,7 +229,10 @@ func NewClientKeyManager(ctx context.Context, client *Client) (*ClientKeyManager
 	// `publishClientKey` waits on `client.ReadyNotify()` internally;
 	// the goroutine launch here mirrors the pattern in
 	// `NewContractManager` (`providePing`) and
-	// `NewEncryptionSessionManager` (`publishEncryptedKey`).
+	// `NewEncryptionSessionManager` (`publishEncryptedKey`). The processed
+	// registration's publisher is marked running before it starts, so its
+	// end cannot be overwritten.
+	m.registrationPublisherRunning = m.registrationSync != nil
 	if !m.startPublisherWithLock() {
 		cancel()
 		return nil, fmt.Errorf("client key manager closed during construction")
@@ -313,6 +321,14 @@ func (self *ClientKeyManager) SetSeed(seed []byte) error {
 			// the post-quantum key belongs to the seed it was derived from
 			self.postQuantumKey = nil
 			self.registrationUpdates.Set(clientKeyRegistrationGeneration{publicKey: [ed25519.PublicKeySize]byte(publicKey), generation: current.generation + 1})
+			// A running publisher takes the new generation from the monitor.
+			// One that ended after its registration completed is started
+			// again, under the same lock it ended under, so there is never
+			// more than one. A manager whose context ended has no publisher,
+			// as a running one would have returned on that end.
+			if !self.registrationPublisherRunning && self.ctx.Err() == nil && self.startPublisherWithLock() {
+				self.registrationPublisherRunning = true
+			}
 		}
 		self.stateLock.Unlock()
 		return nil

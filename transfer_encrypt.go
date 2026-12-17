@@ -230,11 +230,25 @@ func (t *sequenceTlsTransport) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// errSequenceTlsOutboxDrained is TakeOutbox's answer once its done channel is
+// closed and every byte written before it closed has been taken.
+var errSequenceTlsOutboxDrained = errors.New("sequence tls outbox drained")
+
 // TakeOutbox blocks until the TLS state machine has produced bytes (or the
 // transport is closed / context is done), then returns all buffered bytes.
-func (t *sequenceTlsTransport) TakeOutbox(ctx context.Context) ([]byte, error) {
+// Once done is closed, it returns errSequenceTlsOutboxDrained instead of
+// waiting on an empty outbox: done is read before the outbox, so a write
+// that happened before done closed is always returned first. A nil done
+// never closes.
+func (t *sequenceTlsTransport) TakeOutbox(ctx context.Context, done <-chan struct{}) ([]byte, error) {
 	for {
 		notify := t.outboxNotify.NotifyChannel()
+		drained := false
+		select {
+		case <-done:
+			drained = true
+		default:
+		}
 		t.outboxLock.Lock()
 		if 0 < len(t.outboxBuf) {
 			b := t.outboxBuf
@@ -243,6 +257,9 @@ func (t *sequenceTlsTransport) TakeOutbox(ctx context.Context) ([]byte, error) {
 			return b, nil
 		}
 		t.outboxLock.Unlock()
+		if drained {
+			return nil, errSequenceTlsOutboxDrained
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -251,6 +268,7 @@ func (t *sequenceTlsTransport) TakeOutbox(ctx context.Context) ([]byte, error) {
 		case <-t.closed:
 			return nil, io.EOF
 		case <-notify:
+		case <-done:
 		}
 	}
 }
@@ -1723,10 +1741,34 @@ func (self *peerEncryptionSession) establishmentTimeoutWatcher(e *tlsHandshakeEp
 	self.CancelIfIdle()
 }
 
+// outboxLoop ships what the epoch's TLS writes as handshake controls. It ends
+// with the epoch, or once a successful handshake's last flight is shipped: the
+// session uses its tls.Conn only for HandshakeContext, which writes nothing
+// after it returns, and for ConnectionState. No ticket follows a successful
+// handshake (SessionTicketsDisabled), a close writes nothing (closeTls closes
+// the transport, never the tls.Conn), and a rekey is a new epoch with its own
+// loop. Success is the handshake goroutine's: only HandshakeContext returning
+// nil completes the epoch without an error, so every write it made is in the
+// outbox before handshakeDone closes, and the loop takes them first. A failed
+// handshake keeps the loop until the epoch ends, which completeHandshake does
+// right after (the timeout watcher can fail an epoch whose HandshakeContext
+// is still running).
 func (self *peerEncryptionSession) outboxLoop(e *tlsHandshakeEpoch) {
 	batchIndex := 0
+	handshakeDone := e.handshakeDone
 	for {
-		b, err := e.transport.TakeOutbox(e.ctx)
+		b, err := e.transport.TakeOutbox(e.ctx, handshakeDone)
+		if err == errSequenceTlsOutboxDrained {
+			// closed under the session lock after handshakeErr was set
+			if e.handshakeErr != nil {
+				handshakeDone = nil
+				continue
+			}
+			if self.client.log.V(1).Enabled() {
+				self.client.log.Infof("[tls]%s outbox loop exit: handshake done\n", self.logTag)
+			}
+			return
+		}
 		if err != nil {
 			if self.client.log.V(1).Enabled() {
 				self.client.log.Infof("[tls]%s outbox loop exit: %s\n", self.logTag, err)

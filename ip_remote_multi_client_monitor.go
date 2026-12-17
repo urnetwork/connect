@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"maps"
@@ -166,7 +167,20 @@ type RemoteUserNatMultiClientMonitor struct {
 	// kept so a merged monitor can merge it without copying the events
 	locationMatchFold locationMatchFold
 
-	monitorEventCallbacks *CallbackList[*monitorEventCallbackWorker]
+	monitorEventCallbacks *CallbackList[monitorEventDispatcher]
+}
+
+// What a monitor dispatches each change to, after releasing its lock: a
+// listener's bounded callback worker, or a merged monitor's relay.
+type monitorEventDispatcher interface {
+	Dispatch(windowExpandEvent *WindowExpandEvent, providerEvents map[Id]*ProviderEvent, reset bool)
+}
+
+// A monitor that relays its changes to a merged monitor on the dispatching
+// goroutine (monitorEventRelay). A monitor without it, such as a test or
+// embedder monitor, relays through an ordinary callback worker.
+type monitorEventRelayer interface {
+	addMonitorEventRelay(relay func(providerEvents map[Id]*ProviderEvent, reset bool)) func()
 }
 
 // What a merged monitor merges a window's location match from. A monitor
@@ -202,7 +216,7 @@ func NewRemoteUserNatMultiClientMonitor(settings *RemoteUserNatMultiClientMonito
 		},
 		clientIdProviderEvents:         map[Id]*ProviderEvent{},
 		clientIdExtenderIpsGenerations: map[Id]uint64{},
-		monitorEventCallbacks:          NewCallbackList[*monitorEventCallbackWorker](),
+		monitorEventCallbacks:          NewCallbackList[monitorEventDispatcher](),
 	}
 }
 
@@ -224,6 +238,45 @@ func (self *RemoteUserNatMultiClientMonitor) AddMonitorEventCallback(monitorEven
 	}
 }
 
+// Relays each change to relay on the goroutine that dispatches it, after the
+// monitor has released its lock. For a merged monitor, whose relay only hands
+// the change to its own listener's bounded worker: a worker per window
+// listener, whose callback was that same non-blocking hand-off, held a
+// goroutine for the listener's life and delivered nothing the merged worker
+// does not.
+func (self *RemoteUserNatMultiClientMonitor) addMonitorEventRelay(relay func(providerEvents map[Id]*ProviderEvent, reset bool)) func() {
+	monitorRelay := &monitorEventRelay{relay: relay}
+	callbackId := self.monitorEventCallbacks.Add(monitorRelay)
+	return func() {
+		self.monitorEventCallbacks.Remove(callbackId)
+		monitorRelay.Close()
+	}
+}
+
+// monitorEventRelay runs its relay on the dispatching goroutine. The relay must
+// not block: a monitor's dispatchers are its window's maintenance goroutines.
+// A panic in it stays with this delivery, as a worker's callback panic stays
+// with its listener, so it cannot reach the window's HandleError, which
+// cancels the whole multi client. After Close it relays nothing, as a closed
+// worker delivers nothing.
+type monitorEventRelay struct {
+	relay  func(providerEvents map[Id]*ProviderEvent, reset bool)
+	closed atomic.Bool
+}
+
+func (self *monitorEventRelay) Dispatch(_ *WindowExpandEvent, providerEvents map[Id]*ProviderEvent, reset bool) {
+	if self.closed.Load() {
+		return
+	}
+	HandleError(func() {
+		self.relay(providerEvents, reset)
+	})
+}
+
+func (self *monitorEventRelay) Close() {
+	self.closed.Store(true)
+}
+
 // monitorCallbackEvent is one bounded, coalesced callback delivery. A listener
 // may block forever (for example, an iOS app-side reverse RPC after UIKit
 // suspends the containing app), so callbacks must never run on the window's
@@ -243,8 +296,8 @@ type monitorCallbackEvent struct {
 // Every delivery carries the monitor's expand event as it is when the callback
 // runs, a level read, not the one its dispatcher read. Dispatchers read the
 // monitor under its lock and dispatch after releasing it, and a merged
-// monitor's windows dispatch from separate workers, so an older read can reach
-// Dispatch after a newer one; delivering it would leave the listener on a
+// monitor's windows dispatch from their own goroutines, so an older read can
+// reach Dispatch after a newer one; delivering it would leave the listener on a
 // state the monitor has left (a location fallback whose provider is gone)
 // until an unrelated change. The provider events stay the dispatched diffs,
 // so a delivery's expand event can be ahead of them by changes whose diffs
@@ -743,39 +796,48 @@ func (self *MergedMultiClientMonitor) AddMonitorEventCallback(monitorEventCallba
 		self.WindowExpandEvent,
 		settings.CallbackPendingProviderEventMaxCount,
 	)
-	c := func(_ *WindowExpandEvent, providerEvents map[Id]*ProviderEvent, reset bool) {
-		windowExpandEvent := self.WindowExpandEvent()
+	// A window's change goes to the listener's worker, which reads the
+	// merged expand event itself right before each delivery (current), so a
+	// relay hands over the provider events alone.
+	relayed := func(providerEvents map[Id]*ProviderEvent, reset bool) {
 		if reset {
 			// An underlying monitor's bounded worker resets to that monitor's
 			// snapshot. A merged listener reset must instead be a snapshot of
 			// ALL windows, otherwise clearing the consumer would silently drop
 			// the other window's live providers.
-			windowExpandEvent, providerEvents = self.Events()
+			_, providerEvents = self.Events()
 		}
 		if self.beforeDispatchForTest != nil {
 			self.beforeDispatchForTest(providerEvents)
 		}
-		worker.Dispatch(windowExpandEvent, providerEvents, reset)
+		worker.Dispatch(nil, providerEvents, reset)
 	}
 	// an availability window's change dispatches the merged expand event
 	// alone: its providers are never the listener's
-	availabilityChanged := func(_ *WindowExpandEvent, _ map[Id]*ProviderEvent, reset bool) {
-		windowExpandEvent := self.WindowExpandEvent()
+	availabilityRelayed := func(_ map[Id]*ProviderEvent, reset bool) {
 		var providerEvents map[Id]*ProviderEvent
 		if reset {
-			windowExpandEvent, providerEvents = self.Events()
+			_, providerEvents = self.Events()
 		}
-		worker.Dispatch(windowExpandEvent, providerEvents, reset)
+		worker.Dispatch(nil, providerEvents, reset)
+	}
+	// A window monitor of this package relays on its dispatching goroutine; any
+	// other monitor through a callback worker of its own.
+	subscribe := func(monitor MultiClientMonitor, relay func(map[Id]*ProviderEvent, bool)) func() {
+		if relayer, ok := monitor.(monitorEventRelayer); ok {
+			return relayer.addMonitorEventRelay(relay)
+		}
+		return monitor.AddMonitorEventCallback(func(_ *WindowExpandEvent, providerEvents map[Id]*ProviderEvent, reset bool) {
+			relay(providerEvents, reset)
+		})
 	}
 
 	subs := []func(){}
 	for _, monitor := range self.monitors {
-		sub := monitor.AddMonitorEventCallback(c)
-		subs = append(subs, sub)
+		subs = append(subs, subscribe(monitor, relayed))
 	}
 	for _, monitor := range self.availabilityMonitors {
-		sub := monitor.AddMonitorEventCallback(availabilityChanged)
-		subs = append(subs, sub)
+		subs = append(subs, subscribe(monitor, availabilityRelayed))
 	}
 	return func() {
 		for _, sub := range subs {
