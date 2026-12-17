@@ -40,7 +40,10 @@ import (
 // constructed with, its nominal total. Children keep their own totals, which
 // overlap under the root; what they may promise a peer they scale by the root's
 // live share of its nominal total (rootShareByteCount), and TotalNotify wakes
-// the owners that publish such a promise.
+// the owners that publish such a promise. A live limit bounds new data, not
+// the recovery of data a receive hold already holds: the exact head of a
+// sequence that holds later messages reserves up to the nominal total
+// (tryReserveHeadRecoveryWithLock), so a cut below the hold cannot pin it.
 //
 // All methods are safe for concurrent use. Parent relationships are immutable.
 type TransferMemoryBudget struct {
@@ -333,11 +336,41 @@ func (self *TransferMemoryBudget) TryReserve(byteCount ByteCount) bool {
 }
 
 func (self *TransferMemoryBudget) tryReserveWithLock(byteCount ByteCount) bool {
+	return self.tryReserveUnderWithLock(byteCount, false)
+}
+
+// Reserves as tryReserveWithLock does, except that the admission root admits
+// up to the larger of its live limit and its nominal total. Only the exact head
+// of a receive sequence that holds later messages reserves this way: the hold
+// drains only through that head, so a root cut below what the hold holds (the
+// sdk's memory brake, a measured reserve) would refuse it on every
+// retransmission while the hold kept the root full. Admission takes at most one
+// such owner at a sequence's delivery point, and the nominal total and every
+// other budget's own total still bound them all. Caller holds the admission
+// root's lock.
+func (self *TransferMemoryBudget) tryReserveHeadRecoveryWithLock(byteCount ByteCount) bool {
+	return self.tryReserveUnderWithLock(byteCount, true)
+}
+
+// The total a head recovery reservation may fill: for the admission root, the
+// larger of its live limit and its nominal total; for any other budget, its total.
+func (self *TransferMemoryBudget) headRecoveryTotalByteCount() ByteCount {
+	total := self.totalByteCount.Load()
+	if self.parent == nil {
+		total = max(total, self.nominalByteCount)
+	}
+	return total
+}
+
+func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, headRecovery bool) bool {
 	if byteCount < 0 {
 		return false
 	}
 	for budget := self; budget != nil; budget = budget.parent {
 		total := budget.totalByteCount.Load()
+		if headRecovery {
+			total = budget.headRecoveryTotalByteCount()
+		}
 		used := budget.usedByteCount.Load() + budget.quotaByteCount.Load()
 		if total < byteCount || total-byteCount < used {
 			return false

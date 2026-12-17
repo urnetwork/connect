@@ -16237,7 +16237,9 @@ type ReceiveBufferSettings struct {
 	// tentative original. A registered provider's exact promised raw TCP/UDP
 	// ToProvider head may also use it; actual TCP downstream custody is prepaid
 	// before acceptance. Ordinary proof and packet policy govern delivery.
-	// Every physical byte uses the same parent and root.
+	// Every physical byte uses the same parent and root. The exact head of a
+	// sequence that holds later data may fill the root up to its nominal total
+	// past a lower live limit, so a cut below the hold cannot pin it.
 	ReceiveHeadRecoveryBudget *TransferMemoryBudget
 	// Positive caps the legacy encoded-byte permission advertised on ACKs,
 	// independently of logical hold and physical RX capacity. Nonpositive

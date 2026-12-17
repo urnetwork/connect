@@ -154,3 +154,43 @@ func TestTransferMemoryBudgetHierarchyRefusalDoesNotChargeAncestors(t *testing.T
 	AssertEqual(t, leaf.TryReserve(-1), false)
 	AssertEqual(t, leaf.Available(), ByteCount(10))
 }
+
+// A head recovery reservation passes only the root's cut: it fills the root up
+// to its nominal total, never past the nominal total, its own total or an
+// intermediate parent's, and an uncut root bounds it as it bounds every owner.
+func TestTransferMemoryBudgetHeadRecoveryPassesOnlyTheRootCut(t *testing.T) {
+	root := NewTransferMemoryBudget(100)
+	client := NewTransferMemoryBudgetWithParent(120, root)
+	rx := NewTransferMemoryBudgetWithParent(120, client)
+	recovery := NewTransferMemoryBudgetWithParent(30, client)
+	reserve := func(budget *TransferMemoryBudget, byteCount ByteCount, head bool) bool {
+		root.admissionLock.Lock()
+		defer root.admissionLock.Unlock()
+		if head {
+			return budget.tryReserveHeadRecoveryWithLock(byteCount)
+		}
+		return budget.tryReserveWithLock(byteCount)
+	}
+	AssertEqual(t, reserve(rx, 80, false), true)
+	AssertEqual(t, reserve(recovery, 30, true), false)
+
+	// the brake cuts the root below what is held
+	root.SetTotalByteCount(50)
+	AssertEqual(t, reserve(rx, 1, false), false)
+	AssertEqual(t, reserve(recovery, 1, false), false)
+	AssertEqual(t, reserve(recovery, 20, true), true)
+	AssertEqual(t, root.UsedByteCount(), ByteCount(100))
+	AssertEqual(t, reserve(recovery, 1, true), false)
+	recovery.Release(20)
+	AssertEqual(t, reserve(recovery, 31, true), false)
+	client.SetTotalByteCount(85)
+	AssertEqual(t, reserve(recovery, 10, true), false)
+	AssertEqual(t, reserve(recovery, 5, true), true)
+	recovery.Release(5)
+	rx.Release(80)
+	for _, budget := range []*TransferMemoryBudget{root, client, rx, recovery} {
+		stats := budget.Stats()
+		AssertEqual(t, stats.UsedByteCount, ByteCount(0))
+		AssertEqual(t, stats.ReservedByteCount, stats.ReleasedByteCount)
+	}
+}
