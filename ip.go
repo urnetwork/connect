@@ -7746,6 +7746,7 @@ func DefaultRemoteUserNatProviderSettingsWithMemoryTarget(targetByteCount ByteCo
 		ReturnSendQueueSize:     MemoryScaledCount(256, 64),
 		ProtocolVersion:         DefaultProtocolVersion,
 		SecurityPolicyGenerator: DefaultProviderSecurityPolicyWithStats,
+		SmtpGuardSettings:       DefaultSmtpGuardSettings(),
 		EventEpoch:              1 * time.Second,
 		MaxSourceCount:          maxSourceCount,
 		IngressDispatchTimeout:  0,
@@ -7797,6 +7798,11 @@ type RemoteUserNatProviderSettings struct {
 	ProtocolVersion int
 
 	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
+	// The bounds of the provider's own smtp guard, which checks the clients'
+	// TCP/465 and 587 egress before any other policy, including each client's
+	// mail connection limit (SmtpGuardSettings.MaxOwnerConnectionCount). Nil
+	// is DefaultSmtpGuardSettings at the guard's first inspection.
+	SmtpGuardSettings *SmtpGuardSettings
 
 	// epoch to flush packet stats events to listeners
 	EventEpoch time.Duration
@@ -8500,6 +8506,7 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 		contractStatusAdmissions: newLifecycleAdmission(),
 	}
 	userNatProvider.fixedMemoryOwners.Store(1)
+	userNatProvider.smtpIngressGuard.settings = settings.SmtpGuardSettings
 	if memory.budget != nil {
 		userNatProvider.tcpReturnMemory = NewTransferMemoryBudget(kib(64))
 		userNatProvider.ingressControlMemory = NewTransferMemoryBudget(natProviderControlBytes)

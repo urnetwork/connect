@@ -567,6 +567,54 @@ open with a TLS ClientHello. TCP/587 may carry only `EHLO`, `HELO`, `QUIT` and
 `STARTTLS` (2 KiB at most) until `STARTTLS`, and then a TLS ClientHello. A
 segment that breaks these rules is dropped and the connection is reset.
 
+**Mail connection limit.** Mail through providers is for people's own mail
+apps, not bulk sending (owner decision, 2026-12-17, after a provider's hosting
+company warned it for bulk mail: 349 and then 2,491 mail connections an hour,
+to 114 and 569 mail servers). The SMTP guard counts each connection to TCP/465
+or 587, a SYN that opens a flow (a retransmitted SYN is the same connection),
+and allows at most 60 in any rolling hour (`SmtpGuardSettings`
+`MaxOwnerConnectionCount` and `OwnerConnectionWindow`, the same for everyone):
+on the device for all its providers together, and on each provider again for
+each remote client (the authenticated source), which is all a provider can see
+and holds against a modified client. The device's guard runs before routing,
+as its encryption rule does, so a 465/587 connection a block rule routes
+locally counts toward the device's limit too. Past the limit the connection is reset at
+once (block action `security-smtp`, log `smtp connection limit`) and the app
+retries later. A refused connection is not counted, so retrying does not
+lengthen the wait; the client may connect again once its oldest connection in
+the window is an hour old. A client's count outlives its disconnects and
+reconnects. A provider keeps the times of at most 1,024 clients
+(`MaxConnectionOwnerCount`, charged to its memory budget): with the table full
+a new client's mail connection is refused, never another client's times
+dropped. TCP/25 stays outside the limit because it never reaches a provider.
+
+Why 60: a mail app opens one submission connection per message it sends, two
+when IPv4 and IPv6 race on a slow path, and a few more to set up an account or
+to retry. A busy office worker sends a few dozen messages a day, and the
+mailboxes people send from cap a day's sending well below bulk volumes (Gmail
+about 500 recipients, iCloud Mail 1,000 messages), so even a whole day's mail
+sent within one hour stays under 60. The bulk mail above was 6 and 40 times
+the limit. Tests: `TestSmtpGuardLimitsEachOwnersMailConnectionsPerHour`,
+`TestProviderLimitsEachClientsMailConnectionsPerHour`,
+`TestMultiClientLimitsTheDevicesMailConnectionsPerHour`.
+
+**Providers may refuse mail ports.** A provider may block outbound TCP 465 and
+587 (and 25, which never leaves a provider anyway) on its own host with no
+effect on its SN25 score, eligibility, quality pools or payout: no probe,
+check or score input dials a mail port (checked 2026-12-17). The quality and
+egress URL probes, the validator's trails and the extender probe use HTTPS on
+443 (and HTTP/3 on UDP 443), and the probe tunnel's DNS is DoH on 443. The
+server refuses a probe destination, or a redirect, on any port but 443
+(server `TestProbeDestinationsNeverUseMailPorts`,
+`TestProviderUrlProbeNeverDialsMailPorts`). Nothing a client notices about a
+provider's refused dials reaches the server. Inside a client, a mail
+connection the provider's host rejects with a TCP reset fails at once (the
+provider's dial-failure signal; a silent drop is inferred only after a wait),
+the multi client tries another exit for that connection, and the refusal is
+remembered for that destination only; one connection that succeeds through the
+provider clears its strikes. The provider docs give the firewall
+rules.
+
 The exhaustive, authoritative port→verdict table is `TestCfaaPortClassification`.
 
 The Telegram exception is intentionally separate from the generic port table in

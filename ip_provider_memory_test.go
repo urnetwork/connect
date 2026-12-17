@@ -441,7 +441,9 @@ func TestNatProviderMemoryConcurrentTlsScratchFollowsFlow(t *testing.T) {
 			t.Fatal("supported TLS flow refused")
 		}
 	}
-	if budget.UsedByteCount() != baseline+flowCount*natSmtpFlowBytes {
+	// the owner's connection times, kept for the window past its flows
+	ownerConnectionsByteCount := smtpOwnerConnectionsByteCount(DefaultSmtpGuardSettings().MaxOwnerConnectionCount)
+	if budget.UsedByteCount() != baseline+flowCount*natSmtpFlowBytes+ownerConnectionsByteCount {
 		t.Fatal("TLS heap scratch was not retained by each flow")
 	}
 	fill := budget.Available()
@@ -477,7 +479,7 @@ func TestNatProviderMemoryConcurrentTlsScratchFollowsFlow(t *testing.T) {
 	}
 	budget.Release(fill)
 	provider.smtpIngressGuard.retireOwner(owner)
-	if budget.UsedByteCount() != baseline {
+	if budget.UsedByteCount() != baseline+ownerConnectionsByteCount {
 		t.Fatal("TLS scratch claim outlived flow")
 	}
 }
@@ -491,7 +493,9 @@ func TestNatProviderMemorySmtpAndCallbackClaimsBoundConcurrency(t *testing.T) {
 	if got := provider.smtpIngressGuard.inspectForOwner(owner, path, nil); got != smtpEgressAllow {
 		t.Fatal("SMTP SYN refused")
 	}
-	if budget.UsedByteCount() != baseline+natSmtpFlowBytes {
+	// the owner's connection times, kept for the window past its flows
+	ownerConnectionsByteCount := smtpOwnerConnectionsByteCount(DefaultSmtpGuardSettings().MaxOwnerConnectionCount)
+	if budget.UsedByteCount() != baseline+natSmtpFlowBytes+ownerConnectionsByteCount {
 		t.Fatal("SMTP prefix/parse scratch not prepaid")
 	}
 	fill := budget.Available()
@@ -508,7 +512,7 @@ func TestNatProviderMemorySmtpAndCallbackClaimsBoundConcurrency(t *testing.T) {
 	}
 	budget.Release(fill)
 	provider.smtpIngressGuard.retireForOwner(owner, path)
-	if budget.UsedByteCount() != baseline {
+	if budget.UsedByteCount() != baseline+ownerConnectionsByteCount {
 		t.Fatal("SMTP claim did not retire")
 	}
 }

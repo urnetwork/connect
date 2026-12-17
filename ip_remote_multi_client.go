@@ -7751,23 +7751,33 @@ func (self *RemoteUserNatMultiClient) neverLocalSmtpAttempt() {
 	HandleError(attempt)
 }
 
+// rejectSmtpPacket refuses a packet the smtp guard rejected: an unencrypted
+// segment, or a new connection past the device's mail connection limit
+// (connectionLimited, SmtpGuardSettings.MaxOwnerConnectionCount), with a reset
+// to the app.
 func (self *RemoteUserNatMultiClient) rejectSmtpPacket(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
 	ipPath *IpPath,
 	packet []byte,
+	connectionLimited bool,
 ) {
 	decision, _, _ := self.smtpBlockActionParts(ipPath)
 	byteCount := ByteCount(len(packet))
 	if decision != nil && self.blockActionCollector.hasCallbacks() {
-		// Encryption enforcement is not overridable. Pass no match so a user
-		// override is not reported as the cause of this mandatory rejection.
+		// Encryption enforcement and the connection limit are not
+		// overridable. Pass no match so a user override is not reported as
+		// the cause of this mandatory rejection.
 		self.blockActionCollector.add(decision, true, false, nil, BlockActionReasonSecuritySmtp, byteCount)
 	}
 	self.packetStatsCounters.blockEgressPacketCount.Add(1)
 	self.packetStatsCounters.blockEgressByteCount.Add(int64(byteCount))
 	self.eventEpochChange()
-	self.logSparseSendDrop("smtp encryption", &self.sendSmtpDropCount, errSmtpEncryptionRequired)
+	if connectionLimited {
+		self.logSparseSendDrop("smtp connection limit", &self.sendSmtpDropCount, errSmtpConnectionLimit)
+	} else {
+		self.logSparseSendDrop("smtp encryption", &self.sendSmtpDropCount, errSmtpEncryptionRequired)
+	}
 	deliverTcpPolicyReset(self.deliverReceivePacket, source, provideMode, ipPath, packet)
 }
 
@@ -7928,9 +7938,17 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		self.logSmtpPolicyOutcome(ipPath, "encrypted")
 	case smtpEgressMilestoneRejected:
 		self.logSmtpPolicyOutcome(ipPath, "rejected")
+	case smtpEgressMilestoneConnectionLimited:
+		self.logSmtpPolicyOutcome(ipPath, "connection-limited")
 	}
 	if smtpVerdict == smtpEgressReject {
-		self.rejectSmtpPacket(source, provideMode, ipPath, packet)
+		self.rejectSmtpPacket(
+			source,
+			provideMode,
+			ipPath,
+			packet,
+			smtpMilestone == smtpEgressMilestoneConnectionLimited,
+		)
 		return false
 	}
 	r, securityDecision, err := inspectEgressDetailed(self.securityPolicy, relationship, ipPath, payload)
