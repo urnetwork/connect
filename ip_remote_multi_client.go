@@ -518,6 +518,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		StatsSampleWeightsCount:   8,
 		// percentile
 		StatsSourceCountSelection: 0.9,
+		StatsWindowMaxPathCount:   MemoryLowTierCount(16*1024, 512),
 		// ClientAffinityTimeout:        0 * time.Second,
 
 		MultiRaceSetOnNoResponseTimeout:      5 * time.Second,
@@ -1447,6 +1448,21 @@ type MultiClientSettings struct {
 	StatsSampleWeightsCount   int
 	// percentile
 	StatsSourceCountSelection float64
+	// The most paths a channel's stats window holds at once, ip4 and ip6
+	// together, for the source and destination counts (clientWindowStats
+	// sourceCount, netSourceCount, sendDestinationCount). A path takes one
+	// entry, 208 bytes with its source count and about 0.4 KiB by heap, from
+	// its first send until the bucket it was last sent in leaves the window.
+	// Past the cap a new path's sends are counted (untrackedPathSendCount)
+	// but not keyed, so the counts are those of the paths held, and a Ulimit
+	// above the cap is never reached; a path is held once an entry expires
+	// and it sends again. No ledger charges the entries. 16384 unscaled, the
+	// tunnel nat's default flow cap, so a desktop channel holds every flow
+	// its device carries (about 6 MiB at most); 512 at or below the
+	// low-memory tier's 32 MiB (MemoryLowTierCount), about 0.2 MiB a channel
+	// on iOS, far above the 50 to 200 sending flows of a busy exit.
+	// Non-positive disables the cap.
+	StatsWindowMaxPathCount int
 	// lower affinity is more private
 	// however, there may be some applications that assume the same ip across multiple connections
 	// in those cases, we would need some small affinity
@@ -18800,8 +18816,8 @@ type multiClientEventBucket struct {
 	sendNackTime             time.Time
 	sendSynTime              time.Time
 	errs                     []error
-	ip4Paths                 map[Ip4Path]bool
-	ip6Paths                 map[Ip6Path]bool
+	// sends on paths the window did not hold (StatsWindowMaxPathCount)
+	untrackedPathSendCount int
 
 	receiveAckDestinationUses map[receiveAckDestination]*receiveAckDestinationUse
 	terminalResetOffered      bool
@@ -18822,6 +18838,10 @@ type clientWindowStats struct {
 	netSourceCount int
 	// Offered destinations support the same raw path telemetry as sourceCount.
 	sendDestinationCount int
+	// Sends in the window on paths past StatsWindowMaxPathCount, which the
+	// source and destination counts leave out. Sends, not paths: the window
+	// does not key them.
+	untrackedPathSendCount int
 	// Accepted destinations with no definitive no-write result corroborate
 	// exit silence across the surviving stats buckets.
 	receiveAckDestinationCount int
@@ -19102,9 +19122,14 @@ type multiClientChannel struct {
 	stateLock         sync.Mutex
 	eventBuckets      []*multiClientEventBucket
 	eventBucketSerial uint64 // increments on append, coalescing only removes a prefix
-	// destination -> source -> count
-	ip4DestinationSourceCount          map[Ip4Path]map[Ip4Path]int
-	ip6DestinationSourceCount          map[Ip6Path]map[Ip6Path]int
+	// the paths sent on in the window, keyed without their server name, so
+	// one a source and destination; at most StatsWindowMaxPathCount of both
+	// families, each until the bucket it was last sent in leaves
+	ip4WindowPaths multiClientWindowPaths[Ip4Path]
+	ip6WindowPaths multiClientWindowPaths[Ip6Path]
+	// destination -> the sources with a window path to it
+	ip4DestinationSourceCount          map[Ip4Path]int
+	ip6DestinationSourceCount          map[Ip6Path]int
 	windowStatsSourceCounts            []int // reused by each window stats read
 	packetStats                        *clientWindowStats
 	endErr                             error
@@ -19516,8 +19541,8 @@ func newMultiClientChannel(
 			return provider
 		}(),
 		eventBuckets:              []*multiClientEventBucket{},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 		packetStats:               &clientWindowStats{log: loggerOrDefault(settings.Log)},
 		reliabilitySettingsFunc:   reliabilitySettingsFunc,
 		uplinkGateFunc:            uplinkGateFunc,
@@ -23548,60 +23573,76 @@ func (self *multiClientChannel) addSource(ipPath *IpPath) {
 	self.addSourceToEventBucketWithLock(self.eventBucket(), ipPath)
 }
 
+// Notes the send's path in the stats window: the window holds each source and
+// destination once, until the bucket a send between them was last in leaves
+// (multiClientWindowPaths), and a path new to the window adds one source to
+// its destination's count. Past StatsWindowMaxPathCount a new path is not held
+// and its send is counted in eventBucket. A held path's later sends are a map
+// read, and once a bucket a move to the back of the expiry order; nothing here
+// scans the paths or the buckets.
 // must be called with `stateLock`
 func (self *multiClientChannel) addSourceToEventBucketWithLock(eventBucket *multiClientEventBucket, ipPath *IpPath) {
-	// `ip{4,6}DestinationSourceCount[destination][source]` is a reference count
-	// of how many event buckets currently hold the path. `removeEventBucket`
-	// decrements it once per path in the bucket's set, so the increment here
-	// must also happen exactly once per (bucket, path) — i.e. only when the path
-	// is newly added to this bucket's set. doing it on every packet (the prior
-	// behavior) both over-counted (the count never returned to zero, so sources
-	// were never released — unbounded growth) and did redundant per-packet map
-	// writes under the lock. after the first packet of a flow in a bucket, this
-	// is a single map read and no writes.
+	maxPathCount := self.settings.StatsWindowMaxPathCount
+	admit := maxPathCount <= 0 || self.ip4WindowPaths.len()+self.ip6WindowPaths.len() < maxPathCount
+	var added, held bool
 	switch ipPath.Version {
 	case 4:
 		ip4Path := ipPath.ToIp4Path()
-
-		if eventBucket.ip4Paths == nil {
-			eventBucket.ip4Paths = map[Ip4Path]bool{}
+		// the counts are of sources and destinations; a server name would
+		// split one flow into two paths
+		ip4Path.ServerName = ""
+		added, held = self.ip4WindowPaths.add(ip4Path, self.eventBucketSerial, admit)
+		if added {
+			self.ip4DestinationSourceCount[ip4Path.Destination()] += 1
 		}
-		if eventBucket.ip4Paths[ip4Path] {
-			return
-		}
-		eventBucket.ip4Paths[ip4Path] = true
-
-		source := ip4Path.Source()
-		destination := ip4Path.Destination()
-
-		sourceCount, ok := self.ip4DestinationSourceCount[destination]
-		if !ok {
-			sourceCount = map[Ip4Path]int{}
-			self.ip4DestinationSourceCount[destination] = sourceCount
-		}
-		sourceCount[source] += 1
 	case 6:
 		ip6Path := ipPath.ToIp6Path()
-
-		if eventBucket.ip6Paths == nil {
-			eventBucket.ip6Paths = map[Ip6Path]bool{}
+		ip6Path.ServerName = ""
+		added, held = self.ip6WindowPaths.add(ip6Path, self.eventBucketSerial, admit)
+		if added {
+			self.ip6DestinationSourceCount[ip6Path.Destination()] += 1
 		}
-		if eventBucket.ip6Paths[ip6Path] {
-			return
-		}
-		eventBucket.ip6Paths[ip6Path] = true
-
-		source := ip6Path.Source()
-		destination := ip6Path.Destination()
-
-		sourceCount, ok := self.ip6DestinationSourceCount[destination]
-		if !ok {
-			sourceCount = map[Ip6Path]int{}
-			self.ip6DestinationSourceCount[destination] = sourceCount
-		}
-		sourceCount[source] += 1
 	default:
 		panic(fmt.Errorf("Bad protocol version %d", ipPath.Version))
+	}
+	if !held {
+		eventBucket.untrackedPathSendCount += 1
+		self.packetStats.untrackedPathSendCount += 1
+	}
+}
+
+// Releases the window paths last sent in a bucket older than the oldest the
+// window holds, from the front of their expiry order, and their sources.
+// must be called with `stateLock`
+func (self *multiClientChannel) expireWindowPathsWithLock() {
+	// the oldest bucket's serial; past the newest when the window is empty
+	oldestBucketSerial := uint64(0)
+	if bucketCount := uint64(len(self.eventBuckets)); bucketCount <= self.eventBucketSerial+1 {
+		oldestBucketSerial = self.eventBucketSerial + 1 - bucketCount
+	}
+	for {
+		ip4Path, ok := self.ip4WindowPaths.expireOldest(oldestBucketSerial)
+		if !ok {
+			break
+		}
+		destination := ip4Path.Destination()
+		if count := self.ip4DestinationSourceCount[destination]; count <= 1 {
+			delete(self.ip4DestinationSourceCount, destination)
+		} else {
+			self.ip4DestinationSourceCount[destination] = count - 1
+		}
+	}
+	for {
+		ip6Path, ok := self.ip6WindowPaths.expireOldest(oldestBucketSerial)
+		if !ok {
+			break
+		}
+		destination := ip6Path.Destination()
+		if count := self.ip6DestinationSourceCount[destination]; count <= 1 {
+			delete(self.ip6DestinationSourceCount, destination)
+		} else {
+			self.ip6DestinationSourceCount[destination] = count - 1
+		}
 	}
 }
 
@@ -23678,46 +23719,12 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 		self.packetStats.receiveAckByteCount -= eventBucket.receiveAckByteCount
 		self.packetStats.probeReceiveAckByteCount -= eventBucket.probeReceiveAckByteCount
 		self.packetStats.receiveSynCount -= eventBucket.receiveSynCount
+		self.packetStats.untrackedPathSendCount -= eventBucket.untrackedPathSendCount
 
 		for _, use := range eventBucket.receiveAckDestinationUses {
 			use.retired = true
 			if use.pending != 0 || use.retained {
 				self.removeReceiveAckDestinationBucketWithLock(use)
-			}
-		}
-		for ip4Path, _ := range eventBucket.ip4Paths {
-			source := ip4Path.Source()
-			destination := ip4Path.Destination()
-
-			sourceCount, ok := self.ip4DestinationSourceCount[destination]
-			if ok {
-				count := sourceCount[source]
-				if count-1 <= 0 {
-					delete(sourceCount, source)
-				} else {
-					sourceCount[source] = count - 1
-				}
-				if len(sourceCount) == 0 {
-					delete(self.ip4DestinationSourceCount, destination)
-				}
-			}
-		}
-
-		for ip6Path, _ := range eventBucket.ip6Paths {
-			source := ip6Path.Source()
-			destination := ip6Path.Destination()
-
-			sourceCount, ok := self.ip6DestinationSourceCount[destination]
-			if ok {
-				count := sourceCount[source]
-				if count-1 <= 0 {
-					delete(sourceCount, source)
-				} else {
-					sourceCount[source] = count - 1
-				}
-				if len(sourceCount) == 0 {
-					delete(self.ip6DestinationSourceCount, destination)
-				}
 			}
 		}
 	}
@@ -23737,6 +23744,7 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 	if 0 < i {
 		self.eventBuckets = self.eventBuckets[i:]
 	}
+	self.expireWindowPathsWithLock()
 }
 
 func (self *multiClientChannel) WindowStats() (*clientWindowStats, error) {
@@ -23826,14 +23834,14 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 	}
 
 	netSourceCounts := self.windowStatsSourceCounts[:0]
-	for ip4Path, sourceCounts := range self.ip4DestinationSourceCount {
+	for ip4Path, sourceCount := range self.ip4DestinationSourceCount {
 		if isPublicPort(ip4Path.DestinationPort) {
-			netSourceCounts = append(netSourceCounts, len(sourceCounts))
+			netSourceCounts = append(netSourceCounts, sourceCount)
 		}
 	}
-	for ip6Path, sourceCounts := range self.ip6DestinationSourceCount {
+	for ip6Path, sourceCount := range self.ip6DestinationSourceCount {
 		if isPublicPort(ip6Path.DestinationPort) {
-			netSourceCounts = append(netSourceCounts, len(sourceCounts))
+			netSourceCounts = append(netSourceCounts, sourceCount)
 		}
 	}
 	// keep the list for the next read unless a burst grew it past a small bound
@@ -23850,13 +23858,8 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 	if selectionIndex < len(netSourceCounts) {
 		maxSourceCount = netSourceCounts[selectionIndex]
 	}
-	netSourceCount := 0
-	for _, sourceCounts := range self.ip4DestinationSourceCount {
-		netSourceCount += len(sourceCounts)
-	}
-	for _, sourceCounts := range self.ip6DestinationSourceCount {
-		netSourceCount += len(sourceCounts)
-	}
+	// one window path a source and destination
+	netSourceCount := self.ip4WindowPaths.len() + self.ip6WindowPaths.len()
 	// loggerOrDefault, not raw self.log: this accessor is now also called
 	// from the scored-placement path (exitMetricsSnapshot), which runs
 	// against bare test fixtures that carry no logger the same way several
@@ -23864,16 +23867,16 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 	// self.log would panic on a nil interface's method set.
 	log := loggerOrDefault(self.log)
 	if log.V(2).Enabled() {
-		for ip4Path, sourceCounts := range self.ip4DestinationSourceCount {
+		for ip4Path, sourceCount := range self.ip4DestinationSourceCount {
 			if isPublicPort(ip4Path.DestinationPort) {
-				if len(sourceCounts) == maxSourceCount {
+				if sourceCount == maxSourceCount {
 					log.Infof("[multi]max source count %d = %v\n", maxSourceCount, ip4Path)
 				}
 			}
 		}
-		for ip6Path, sourceCounts := range self.ip6DestinationSourceCount {
+		for ip6Path, sourceCount := range self.ip6DestinationSourceCount {
 			if isPublicPort(ip6Path.DestinationPort) {
-				if len(sourceCounts) == maxSourceCount {
+				if sourceCount == maxSourceCount {
 					log.Infof("[multi]max source count %d = %v\n", maxSourceCount, ip6Path)
 				}
 			}
@@ -23892,6 +23895,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		// keyed by destination path and pruned to zero with their buckets,
 		// so the key count is exactly the window's distinct-destination set
 		sendDestinationCount:       len(self.ip4DestinationSourceCount) + len(self.ip6DestinationSourceCount),
+		untrackedPathSendCount:     self.packetStats.untrackedPathSendCount,
 		receiveAckDestinationCount: len(self.receiveAckDestinationBucketCounts),
 		sendAckCount:               self.packetStats.sendAckCount,
 		sendNackCount:              self.packetStats.sendNackCount,
