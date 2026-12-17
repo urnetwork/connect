@@ -400,3 +400,69 @@ func TestMemoryBoundIosSecurityStatsFitTheUnledgeredAllowance(t *testing.T) {
 	}
 	judgeMemoryBoundIosSecurityDnsRounds(t, "security statistics destinations", "securityPolicyStatsMaxDestinationsPerResult", rounds)
 }
+
+// The upgrade mux reassembles each TCP/443 ClientHello split across segments
+// to read its sni (UpgradeMux.sni), up to sniMaxClientHelloBytes a flow, for at
+// most sniMaxFlows flows; a partial that never completes stays until a newer
+// partial evicts it or memory is shed, with no idle sweep. Rounds of 16, 128
+// and 160 flows from local apps through the mux, each a ClientHello record
+// that declares 65535 bytes, sent in 1448-byte segments to one byte short of
+// the cap: the partials kept are exactly min(flows, sniMaxFlows), and their
+// buffers (cap of each, with its state and map slot) must fit
+// memoryBoundIosUnledgeredByteCount, as must sniMaxFlows times one partial's.
+func TestMemoryBoundIosSniPartialsFitTheUnledgeredAllowance(t *testing.T) {
+	t.Skip("UNBOUNDED on main: sniMaxFlows (128) abandoned ClientHello reassemblies of up to 16 KiB each " +
+		"stay until a newer one evicts them")
+	const segmentByteCount = 1448
+	first := make([]byte, segmentByteCount)
+	first[0] = tlsRecordTypeHandshake
+	first[1] = tlsVersionMajor
+	first[2] = 0x01
+	first[3] = 0xff
+	first[4] = 0xff
+	first[5] = tlsHandshakeClientHello
+	continuation := make([]byte, segmentByteCount)
+	destination := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.43"), 443)
+
+	rounds := []memoryBoundIosSecurityDnsRound{}
+	for _, flowCount := range []int{16, sniMaxFlows, sniMaxFlows + 32} {
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			servers := newDnsFailoverServers(t)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA}, nil, nil)
+			defer harness.close()
+			mux := harness.mux
+			send := func(app netip.AddrPort, sequenceNumber uint32, payload []byte) {
+				// tls is observed and passed through, never claimed: the
+				// caller keeps the packet
+				mux.SendPacket(TransferPath{}, protocol.ProvideMode_Public, memoryBoundIosSecurityDnsTcpPacket(app, destination, tcpFlagAck|tcpFlagPsh, sequenceNumber, payload), 0)
+			}
+			for flowIndex := range flowCount {
+				app := netip.AddrPortFrom(netip.MustParseAddr(dnsFailoverClientIp), uint16(40000+flowIndex))
+				sent := 0
+				send(app, uint32(sent), first)
+				sent += len(first)
+				for sent < sniMaxClientHelloBytes-1 {
+					payload := continuation[:min(segmentByteCount, sniMaxClientHelloBytes-1-sent)]
+					send(app, uint32(sent), payload)
+					sent += len(payload)
+				}
+			}
+			synctest.Wait()
+			round := memoryBoundIosSecurityDnsRound{
+				inputCount: flowCount,
+				limit:      sniMaxFlows,
+			}
+			func() {
+				mux.sni.lock.Lock()
+				defer mux.sni.lock.Unlock()
+				round.ownerCount = len(mux.sni.partials)
+				for _, partial := range mux.sni.partials {
+					round.retainedByteCount += int64(cap(partial.buf)) +
+						int64(unsafe.Sizeof(sniPartial{})+unsafe.Sizeof(sniFlowKey{})+unsafe.Sizeof(uintptr(0)))
+				}
+			}()
+			rounds = append(rounds, round)
+		})
+	}
+	judgeMemoryBoundIosSecurityDnsRounds(t, "sni partials", "sniMaxFlows", rounds)
+}
