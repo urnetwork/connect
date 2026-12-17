@@ -85,15 +85,29 @@ func (self *webRtcFastPathTrack) Kind() webrtc.RTPCodecType {
 // webRtcFastPath owns one directional RTP sender and one independently
 // negotiated receiver. The send mutex assigns message and RTP counters in
 // order; the receive callback starts exactly one bounded reassembly worker.
+//
+// The receive queue (messages) is bounded by its count, by the pooled
+// capacity of the messages it holds (receiveQueueByteLimit), and, until the
+// P2P receive route takes it (FastPathMessages), by beforeRouteMessageLimit:
+// the route starts only after the peer's ready header on the data channel, so
+// a peer that withholds the header leaves the queue without a consumer. The
+// reader is the queue's only producer and keeps the queue's bytes itself
+// (p2pFastPathQueueCharges), so the route takes messages as before.
 type webRtcFastPath struct {
-	ctx                       context.Context
-	log                       Logger
-	maximumMessageByteCount   int
-	reassemblyByteCount       int
-	reassemblyTimeout         time.Duration
-	dataPlaneStats            *P2pDataPlaneStats
-	track                     *webRtcFastPathTrack
-	messages                  chan p2pFastPathReceivedMessage
+	ctx                     context.Context
+	log                     Logger
+	maximumMessageByteCount int
+	reassemblyByteCount     int
+	reassemblyTimeout       time.Duration
+	dataPlaneStats          *P2pDataPlaneStats
+	track                   *webRtcFastPathTrack
+	messages                chan p2pFastPathReceivedMessage
+	// non-positive is no byte bound (WebRtcSettings.DatagramFastPathReceiveQueueByteCount)
+	receiveQueueByteLimit int64
+	// non-positive is no bound before the route
+	// (WebRtcSettings.DatagramFastPathReceiveBeforeRouteMessageCount)
+	beforeRouteMessageLimit   int
+	routeStarted              atomic.Bool
 	receiveOnce               sync.Once
 	receiveDone               chan struct{}
 	warmupOnce                sync.Once
@@ -201,8 +215,10 @@ func (self *peerConn) configureFastPath() error {
 			chan p2pFastPathReceivedMessage,
 			max(1, self.settings.DatagramFastPathReceiveBufferSize),
 		),
-		receiveDone: make(chan struct{}),
-		ready:       make(chan struct{}),
+		receiveQueueByteLimit:   int64(self.settings.DatagramFastPathReceiveQueueByteCount),
+		beforeRouteMessageLimit: self.settings.DatagramFastPathReceiveBeforeRouteMessageCount,
+		receiveDone:             make(chan struct{}),
+		ready:                   make(chan struct{}),
 		warmupVersion: p2pFastPathWarmupVersionForSettings(
 			self.settings,
 		),
@@ -332,12 +348,15 @@ func (self *peerConn) WaitFastPathReady(
 	}
 }
 
-// FastPathMessages returns the ownership-transferring receive queue.
+// FastPathMessages returns the ownership-transferring receive queue to the
+// P2P receive route that drains it. From then on the queue takes up to its
+// full count; before, at most its before-route limit.
 func (self *peerConn) FastPathMessages() <-chan p2pFastPathReceivedMessage {
 	fastPath := self.fastPath.Load()
 	if fastPath == nil {
 		return nil
 	}
+	fastPath.routeStarted.Store(true)
 	return fastPath.messages
 }
 
@@ -535,6 +554,7 @@ func (self *webRtcFastPath) readTrack(reader p2pFastPathPacketReader) {
 		self.reassemblyByteCount,
 		self.reassemblyTimeout,
 	)
+	charges := newP2pFastPathQueueCharges(cap(self.messages))
 	reassembler.afterMessageAllocatedForTest = self.afterReceiveMessageAllocatedForTest
 	reassembler.dataPlaneStats = self.dataPlaneStats
 	defer reassembler.close()
@@ -610,15 +630,23 @@ func (self *webRtcFastPath) readTrack(reader p2pFastPathPacketReader) {
 		if message == nil {
 			continue
 		}
-		fragmentCount := p2pFastPathFragmentCount(len(message))
+		byteCount := int64(cap(message))
+		if !self.admitQueue(charges, byteCount) {
+			MessagePoolReturn(message)
+			if self.dataPlaneStats != nil {
+				self.dataPlaneStats.fastDropCount.Add(1)
+			}
+			continue
+		}
 		select {
 		case <-self.ctx.Done():
 			MessagePoolReturn(message)
 			return
 		case self.messages <- p2pFastPathReceivedMessage{
 			message:       message,
-			fragmentCount: fragmentCount,
+			fragmentCount: p2pFastPathFragmentCount(len(message)),
 		}:
+			charges.add(byteCount)
 		default:
 			MessagePoolReturn(message)
 			if self.dataPlaneStats != nil {
@@ -626,4 +654,61 @@ func (self *webRtcFastPath) readTrack(reader p2pFastPathPacketReader) {
 			}
 		}
 	}
+}
+
+// Whether the receive queue admits a complete message of byteCount pooled
+// bytes: not before the route takes the queue past beforeRouteMessageLimit
+// messages, and not past receiveQueueByteLimit bytes at any time. An empty
+// queue admits one message of any size, so a bound below MaxMessageSize
+// cannot stall the lane. Called only by the reader.
+func (self *webRtcFastPath) admitQueue(charges *p2pFastPathQueueCharges, byteCount int64) bool {
+	queuedCount := len(self.messages)
+	if 0 < self.beforeRouteMessageLimit &&
+		!self.routeStarted.Load() &&
+		self.beforeRouteMessageLimit <= queuedCount {
+		return false
+	}
+	queuedByteCount := charges.queuedByteCount(queuedCount)
+	return self.receiveQueueByteLimit <= 0 ||
+		queuedByteCount == 0 ||
+		queuedByteCount+byteCount <= self.receiveQueueByteLimit
+}
+
+// p2pFastPathQueueCharges is the pooled capacity of each message the reader
+// queued that the route has not yet taken, oldest first, and their sum. Only
+// the reader touches it. The route takes messages in order, so the queue's
+// length says how many of the oldest charges are still queued; a length read
+// while the route takes one can only overstate them.
+type p2pFastPathQueueCharges struct {
+	byteCounts []int64
+	head       int
+	count      int
+	byteCount  int64
+}
+
+// Sized for a queue of queueCapacity messages and the one the reader adds
+// while the route takes another.
+func newP2pFastPathQueueCharges(queueCapacity int) *p2pFastPathQueueCharges {
+	return &p2pFastPathQueueCharges{
+		byteCounts: make([]int64, queueCapacity+1),
+	}
+}
+
+// Releases the charges of the messages the route has taken, given the
+// queue's length, and returns the bytes of those still queued.
+func (self *p2pFastPathQueueCharges) queuedByteCount(queuedCount int) int64 {
+	for queuedCount < self.count {
+		self.byteCount -= self.byteCounts[self.head]
+		self.byteCounts[self.head] = 0
+		self.head = (self.head + 1) % len(self.byteCounts)
+		self.count -= 1
+	}
+	return self.byteCount
+}
+
+// Charges the message the reader just queued.
+func (self *p2pFastPathQueueCharges) add(byteCount int64) {
+	self.byteCounts[(self.head+self.count)%len(self.byteCounts)] = byteCount
+	self.count += 1
+	self.byteCount += byteCount
 }

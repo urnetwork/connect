@@ -129,24 +129,24 @@ func memoryBoundIosSecurityDnsLongName(index int, nameIndex int) string {
 	return name + suffix
 }
 
-// The multi client's smtp guard (RemoteUserNatMultiClient.smtpEgressGuard) is
-// the zero value: it has no memory budget, so only smtpMaxFlowCount (1024)
-// bounds its flows, and a TCP/465 flow keeps every byte of an unfinished TLS
+// The multi client's smtp guard (RemoteUserNatMultiClient.smtpEgressGuard) has
+// no memory budget, so only its settings (MultiClientSettings.SmtpGuardSettings)
+// bound its flows, and a TCP/465 flow keeps every byte of an unfinished TLS
 // ClientHello, up to smtpMaxTlsClientHelloWireBytes, until FIN, RST or a
-// five-minute idle reap that runs only on a later smtp packet. Rounds of 16,
-// 1024 and 1280 flows from local apps, each sending its SYN and then a
-// ClientHello that declares a 64-KiB body, one byte short of complete, through
-// the multi client's SendPacket: the negotiating flows are exactly
-// min(flows, smtpMaxFlowCount), and the prefixes they keep (cap of each
-// stream, with the flow's state and map slot) must fit
+// five-minute idle reap that runs only on a later smtp packet. The settings
+// are the multi client's default under the packet tunnel's process memory
+// budget, as the iOS device builds them. Rounds of half the negotiating cap,
+// the cap, and 256 past MaxFlowCount flows from local apps, each sending its
+// SYN and then a ClientHello that declares a 64-KiB body, one byte short of
+// complete, through the multi client's SendPacket: the negotiating flows are
+// exactly min(flows, MaxNegotiatingFlowCount), and the prefixes they keep (cap
+// of each stream, with the flow's state and map slot) must fit
 // memoryBoundIosUnledgeredByteCount, as must the cap times one flow's. The
 // destinations are documentation addresses, which the device's default policy
 // refuses after the smtp guard has kept the bytes, so nothing leaves. The
 // guard's only clock is its idle reap, which no flow here reaches, so the
 // rounds need no bubble.
 func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the multi client's smtp guard has no memory budget, " +
-		"so each of smtpMaxFlowCount (1024) negotiating flows keeps up to a 64-KiB ClientHello prefix")
 	// a 64-KiB ClientHello body over five records, all but its last byte
 	clientHelloBodyByteCount := 64 * 1024
 	handshake := make([]byte, smtpTlsHandshakeHeaderBytes+clientHelloBodyByteCount)
@@ -164,9 +164,18 @@ func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *te
 	const segmentByteCount = 1400
 	destination := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.25"), smtpImplicitTlsPort)
 
+	var guardSettings *SmtpGuardSettings
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		guardSettings = DefaultMultiClientSettings().SmtpGuardSettings
+	})
+	limit := guardSettings.MaxNegotiatingFlowCount
+
 	rounds := []memoryBoundIosSecurityDnsRound{}
-	for _, flowCount := range []int{16, smtpMaxFlowCount, smtpMaxFlowCount + 256} {
-		settings := DefaultMultiClientSettings()
+	for _, flowCount := range []int{max(1, limit/2), limit, guardSettings.MaxFlowCount + 256} {
+		var settings *MultiClientSettings
+		withMemoryBoundIosProcessMemoryBudget(t, func() {
+			settings = DefaultMultiClientSettings()
+		})
 		settings.HeartbeatInterval = 0
 		settings.ProviderProbe = false
 		settings.IpAssocSettings = nil
@@ -194,7 +203,7 @@ func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *te
 		}
 		round := memoryBoundIosSecurityDnsRound{
 			inputCount: flowCount,
-			limit:      smtpMaxFlowCount,
+			limit:      settings.SmtpGuardSettings.MaxNegotiatingFlowCount,
 		}
 		func() {
 			multi.smtpEgressGuard.stateLock.Lock()
@@ -211,15 +220,15 @@ func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *te
 		multi.Close()
 		rounds = append(rounds, round)
 	}
-	judgeMemoryBoundIosSecurityDnsRounds(t, "negotiating smtp flows", "smtpMaxFlowCount", rounds)
+	judgeMemoryBoundIosSecurityDnsRounds(t, "negotiating smtp flows", "SmtpGuardSettings.MaxNegotiatingFlowCount", rounds)
 }
 
 // The multi client's security policy (MultiClientSettings.SecurityPolicyGenerator,
 // DefaultSecurityPolicyWithStats) keeps a dmca flow state for every TCP or UDP
 // flow to a destination port of 1024 or more, decided or not, for FlowTtl
 // (five minutes) after its last packet; only DmcaSecurityPolicySettings.MaxFlows
-// evicts earlier, and it scales with the process memory budget, so under the
-// packet tunnel's 32 MiB it is 32768. Rounds of 1024, 8192 and 65536 UDP flows
+// evicts earlier, a low-tier count of the process memory budget, so under the
+// packet tunnel's 32 MiB it is 4096. Rounds of 1024, 8192 and 65536 UDP flows
 // from local apps, one packet each, through the policy as the multi client
 // inspects its egress (inspectEgressDetailed, then RefreshEgress): the flows
 // kept are exactly min(flows, MaxFlows), and their states with their map slots
@@ -227,8 +236,6 @@ func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *te
 // flow's. The destination is the public resolver the security tests use; the
 // bytes here leave out the maps' own overhead (431 bytes a flow in all by heap).
 func TestMemoryBoundIosDmcaClientFlowsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the client dmca MaxFlows scales to 32768 under the iOS 32-MiB process budget, " +
-		"and no ledger charges a flow's state")
 	GetMessagePoolAggregateStats()
 	payload := make([]byte, 64)
 	for i := range payload {

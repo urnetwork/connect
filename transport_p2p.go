@@ -267,7 +267,8 @@ type P2pTransportSettings struct {
 	// by the forwarding worker. ReceiveQueueByteCount is the hard retained
 	// payload ceiling for that same queue. Nonpositive values retain
 	// compatibility by deriving the old ChannelBufferSize*MaxMessageByteCount
-	// bound.
+	// bound. A client's routes also charge their native datagram queue to its
+	// ReceiveBufferSettings.PackQueueBudget, and drop when it refuses.
 	ReceiveQueueMessageCount int
 	ReceiveQueueByteCount    ByteCount
 	// InitialReadBufferByteCount is the first pooled receive size.
@@ -951,8 +952,14 @@ func (self *P2pTransport) run() {
 				if streamProbe != nil {
 					messageHandler = streamProbe.handle
 				}
+				// the receive route feeds this client's shared reader, so its
+				// datagram queue is a Pack handoff in that client's ledger
+				var packQueueBudget *TransferMemoryBudget
+				if clientSettings := self.client.settings; clientSettings != nil && clientSettings.ReceiveBufferSettings != nil {
+					packQueueBudget = clientSettings.ReceiveBufferSettings.PackQueueBudget
+				}
 				var receiveLanes []p2pReceiveRouteLane
-				p2pReceiveTransport, receiveLanes = newP2pReceiveTransportWithLanes(
+				p2pReceiveTransport, receiveLanes = newP2pReceiveTransportWithLanesAndBudget(
 					handleCtx,
 					handleCancel,
 					conn,
@@ -961,6 +968,7 @@ func (self *P2pTransport) run() {
 					ready.prefetched,
 					messageHandler,
 					ready.transportDelay,
+					packQueueBudget,
 				)
 				if self.forwarding != nil {
 					for index := range receiveLanes {
@@ -1869,8 +1877,16 @@ type P2pReceiveTransport struct {
 	pendingReceiveMessageLimit int64
 	pendingReceiveByteCount    atomic.Int64
 	pendingReceiveByteLimit    int64
-	done                       chan struct{}
-	closeOnce                  sync.Once
+	// The client's Pack handoff ledger (ReceiveBufferSettings.PackQueueBudget),
+	// charged for every byte in pendingReceive and released once the shared
+	// reader takes the message, before that reader decodes it and its Pack
+	// charges the same ledger again; the two overlap for that one message at
+	// most, for that instant. A charge must leave MaxMessageByteCount free for
+	// that Pack. A refused charge drops the datagram like a full queue. Nil
+	// charges nothing.
+	pendingReceiveBudget *TransferMemoryBudget
+	done                 chan struct{}
+	closeOnce            sync.Once
 	// messageHandler consumes endpoint-only raw stream control before Client.
 	messageHandler func([]byte) bool
 	prefetched     [][]byte
@@ -1923,6 +1939,7 @@ func newP2pReceiveTransport(
 		messageHandler,
 		false,
 		nil,
+		nil,
 	)
 	return transport, transport.receive
 }
@@ -1939,6 +1956,32 @@ func newP2pReceiveTransportWithLanes(
 	messageHandler func([]byte) bool,
 	delay *p2pTransportDelay,
 ) (*P2pReceiveTransport, []p2pReceiveRouteLane) {
+	return newP2pReceiveTransportWithLanesAndBudget(
+		ctx,
+		cancel,
+		conn,
+		streamId,
+		settings,
+		prefetched,
+		messageHandler,
+		delay,
+		nil,
+	)
+}
+
+// As newP2pReceiveTransportWithLanes, charging the native datagram lane's
+// queue to pendingReceiveBudget, the owning client's Pack handoff ledger.
+func newP2pReceiveTransportWithLanesAndBudget(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	conn net.Conn,
+	streamId Id,
+	settings *P2pTransportSettings,
+	prefetched [][]byte,
+	messageHandler func([]byte) bool,
+	delay *p2pTransportDelay,
+	pendingReceiveBudget *TransferMemoryBudget,
+) (*P2pReceiveTransport, []p2pReceiveRouteLane) {
 	transport, lanes := newP2pReceiveTransportCore(
 		ctx,
 		cancel,
@@ -1949,6 +1992,7 @@ func newP2pReceiveTransportWithLanes(
 		messageHandler,
 		true,
 		delay,
+		pendingReceiveBudget,
 	)
 	return transport, lanes
 }
@@ -1963,6 +2007,7 @@ func newP2pReceiveTransportCore(
 	messageHandler func([]byte) bool,
 	splitLanes bool,
 	delay *p2pTransportDelay,
+	pendingReceiveBudget *TransferMemoryBudget,
 ) (*P2pReceiveTransport, []p2pReceiveRouteLane) {
 	receive := make(chan []byte)
 	unreliableReceive := receive
@@ -1980,6 +2025,7 @@ func newP2pReceiveTransportCore(
 		pendingReceive:             make(chan []byte, p2pReceiveQueueMessageCount(settings)),
 		pendingReceiveMessageLimit: int64(p2pReceiveQueueMessageCount(settings)),
 		pendingReceiveByteLimit:    int64(p2pReceiveQueueByteCount(settings)),
+		pendingReceiveBudget:       pendingReceiveBudget,
 		done:                       make(chan struct{}),
 		messageHandler:             messageHandler,
 		prefetched:                 prefetched,
@@ -2136,9 +2182,23 @@ func (self *P2pReceiveTransport) reservePendingReceive(byteCount int) bool {
 			return false
 		}
 		if self.pendingReceiveByteCount.CompareAndSwap(current, current+delta) {
-			return true
+			break
 		}
 	}
+	// leave the Pack handoff room for the largest message the shared reader
+	// can take next, or a full queue would win every byte that reader frees
+	// and refuse each Pack it makes
+	if self.pendingReceiveBudget != nil && !self.pendingReceiveBudget.tryReserveLeaving(
+		ByteCount(byteCount),
+		ByteCount(self.settings.MaxMessageByteCount),
+	) {
+		if remaining := self.pendingReceiveByteCount.Add(-delta); remaining < 0 {
+			panic("negative P2P receive queue byte count")
+		}
+		self.releasePendingReceiveMessage()
+		return false
+	}
+	return true
 }
 
 func (self *P2pReceiveTransport) releasePendingReceive(byteCount int) {
@@ -2147,6 +2207,9 @@ func (self *P2pReceiveTransport) releasePendingReceive(byteCount int) {
 	}
 	if remaining := self.pendingReceiveByteCount.Add(-int64(byteCount)); remaining < 0 {
 		panic("negative P2P receive queue byte count")
+	}
+	if self.pendingReceiveBudget != nil {
+		self.pendingReceiveBudget.Release(ByteCount(byteCount))
 	}
 	self.releasePendingReceiveMessage()
 }

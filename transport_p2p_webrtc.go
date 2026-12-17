@@ -929,11 +929,30 @@ func defaultWebRtcSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *Web
 		// ordinary two-packet Transfer messages. That made a normal scheduler
 		// turn or short GC pause look like network loss on the device receive
 		// side. Keep roughly 24 ms of burst absorption; the queue stores pooled
-		// messages only while the route worker is actually behind.
-		DatagramFastPathReceiveBufferSize: 1024,
-		UdpSocketBufferByteCount:          int(mib(4)),
-		DatagramFastPathWriteQueueSize:    256,
-		DatagramFastPathWriteBatchSize:    64,
+		// messages only while the route worker is actually behind. The
+		// low-memory tier (the iOS packet tunnel's 32 MiB) keeps 64: 24 ms of
+		// a phone's 5 to 9 MiB/s p2p path in 3-KiB messages is 40 to 75.
+		DatagramFastPathReceiveBufferSize: memoryTargetLowTierCount(memoryTargetByteCount, 1024, 64),
+		// No ledger charges the queue, and the peer chooses each message's
+		// length up to MaxMessageSize, so the count alone let one connection
+		// hold 64 MiB. 4 MiB is the count's 1024 messages of the 4-KiB pooled
+		// class an ordinary two-packet Transfer message takes, so on a host
+		// the bytes bind only messages larger than that and the 24 ms of
+		// gigabit absorption stays. The low-memory tier keeps 128 KiB: one
+		// full-size message, or 31 ordinary ones (10 to 18 ms of a phone's
+		// p2p path), so the 18 connections the iOS pools admit hold at most
+		// 1.2 MB before their routes start.
+		DatagramFastPathReceiveQueueByteCount: ByteCount(memoryTargetLowTierCount(
+			memoryTargetByteCount,
+			int(mib(4)),
+			int(kib(128)),
+		)),
+		// as readP2pReadyHeader keeps at most P2pTransportSettings
+		// .ChannelBufferSize (4) data-channel messages before the same header
+		DatagramFastPathReceiveBeforeRouteMessageCount: 4,
+		UdpSocketBufferByteCount:                       int(mib(4)),
+		DatagramFastPathWriteQueueSize:                 256,
+		DatagramFastPathWriteBatchSize:                 64,
 		// Pion's Reno-style congestion avoidance otherwise adds one ~1.2 KiB
 		// MTU only after a complete cwnd is acknowledged. On a measured 50 ms
 		// path with independent wireless loss, recovery from the observed
@@ -1033,6 +1052,20 @@ type WebRtcSettings struct {
 	// (net.core.rmem_max/wmem_max on Linux). Zero keeps the kernel default.
 	UdpSocketBufferByteCount          int
 	DatagramFastPathReceiveBufferSize int
+	// DatagramFastPathReceiveQueueByteCount bounds the pooled capacity of the
+	// complete messages DatagramFastPathReceiveBufferSize counts; past it the
+	// lane drops a message as it drops one past the count. An empty queue
+	// still admits one message of any size. Non-positive disables the byte
+	// bound.
+	DatagramFastPathReceiveQueueByteCount ByteCount
+	// DatagramFastPathReceiveBeforeRouteMessageCount bounds the messages the
+	// queue holds before the P2P receive route takes it, which it does only
+	// after the peer's ready header on the data channel
+	// (P2pTransportSettings.ConnectTimeout): a peer that sends datagrams and
+	// withholds the header would otherwise fill the queue with no consumer.
+	// An honest peer sends a few small messages first. Non-positive leaves
+	// only the count and byte bounds.
+	DatagramFastPathReceiveBeforeRouteMessageCount int
 	// DatagramFastPathWarmupInterval spaces readiness probes; non-positive
 	// disables probes. The default tolerates brief setup loss without an idle
 	// data-plane heartbeat. Replies remain available until peer cancellation.

@@ -336,7 +336,23 @@ func (self *TransferMemoryBudget) TryReserve(byteCount ByteCount) bool {
 }
 
 func (self *TransferMemoryBudget) tryReserveWithLock(byteCount ByteCount) bool {
-	return self.tryReserveUnderWithLock(byteCount, false)
+	return self.tryReserveUnderWithLock(byteCount, 0, false)
+}
+
+// As TryReserve, but only when every budget in the chain keeps at least
+// leaveByteCount free after it. An owner that holds bytes ahead of another
+// charge on the same ledger uses it, so it cannot take that charge's last
+// room: the P2P receive route's datagram queue leaves the Pack handoff room
+// for the message the shared reader takes next.
+func (self *TransferMemoryBudget) tryReserveLeaving(byteCount ByteCount, leaveByteCount ByteCount) bool {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	return self.tryReserveLeavingWithLock(byteCount, max(0, leaveByteCount))
+}
+
+func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount, leaveByteCount ByteCount) bool {
+	return self.tryReserveUnderWithLock(byteCount, leaveByteCount, false)
 }
 
 // Reserves as tryReserveWithLock does, except that the admission root admits
@@ -349,7 +365,7 @@ func (self *TransferMemoryBudget) tryReserveWithLock(byteCount ByteCount) bool {
 // other budget's own total still bound them all. Caller holds the admission
 // root's lock.
 func (self *TransferMemoryBudget) tryReserveHeadRecoveryWithLock(byteCount ByteCount) bool {
-	return self.tryReserveUnderWithLock(byteCount, true)
+	return self.tryReserveUnderWithLock(byteCount, 0, true)
 }
 
 // The total a head recovery reservation may fill: for the admission root, the
@@ -362,7 +378,7 @@ func (self *TransferMemoryBudget) headRecoveryTotalByteCount() ByteCount {
 	return total
 }
 
-func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, headRecovery bool) bool {
+func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, leaveByteCount ByteCount, headRecovery bool) bool {
 	if byteCount < 0 {
 		return false
 	}
@@ -371,7 +387,7 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, h
 		if headRecovery {
 			total = budget.headRecoveryTotalByteCount()
 		}
-		used := budget.usedByteCount.Load() + budget.quotaByteCount.Load()
+		used := budget.usedByteCount.Load() + budget.quotaByteCount.Load() + leaveByteCount
 		if total < byteCount || total-byteCount < used {
 			return false
 		}

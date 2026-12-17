@@ -44,8 +44,8 @@ func evidenceTestChannel(ctx context.Context, settings *MultiClientSettings) *mu
 		log:                       log,
 		settings:                  settings,
 		eventBuckets:              []*multiClientEventBucket{},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 		packetStats:               &clientWindowStats{log: log},
 	}
 }

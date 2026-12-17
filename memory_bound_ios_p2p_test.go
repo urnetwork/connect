@@ -32,8 +32,11 @@ import (
 // max(share/8, deviceLocalP2pMinPeerConnectionCount connections); a selected
 // Network peer has its own pool of two 512-KiB windows.
 const memoryBoundIosP2pConnectionReceiveBufferByteCount = 128 * 1024
+
 const memoryBoundIosP2pMinPeerConnectionCount = 8
+
 const memoryBoundIosP2pNetworkPeerReceiveBufferByteCount = 512 * 1024
+
 const memoryBoundIosP2pNetworkPeerConnectionCount = 2
 
 // The sdk's deviceMemoryShares at the packet tunnel's 28-MiB target, after the
@@ -41,7 +44,9 @@ const memoryBoundIosP2pNetworkPeerConnectionCount = 2
 // client and provider shares of a providing device, and the client share of a
 // device that does not provide, which folds the provider share into it.
 const memoryBoundIosP2pClientShareByteCount = 6920600
+
 const memoryBoundIosP2pProviderShareByteCount = 3075822
+
 const memoryBoundIosP2pFoldedClientShareByteCount = 9996422
 
 // How many p2p connections the iOS device's pools admit at once, each pool
@@ -220,13 +225,13 @@ func (self *memoryBoundIosP2pPeerTrack) SetReadDeadline(time.Time) error {
 // SRTP track, earlier, so a peer that withholds the header leaves the queue
 // with no consumer until the deadline closes the connection, and the p2p
 // transport then reconnects. WebRtcSettings.DatagramFastPathReceiveBufferSize
-// (1024) counts the queue's messages and nothing bounds their bytes: rounds of
-// 16, 1024 and 2048 messages of MaxMessageSize hold exactly min(messages,
-// 1024), and what they hold must fit memoryBoundIosUnledgeredByteCount, as
-// must the cap times one message on every connection an iOS device admits.
+// counts the queue's messages, DatagramFastPathReceiveQueueByteCount bounds
+// their pooled bytes and DatagramFastPathReceiveBeforeRouteMessageCount their
+// count before the route: rounds of 16, 1024 and 2048 messages of
+// MaxMessageSize hold exactly min(messages, the bounds' limit), and what they
+// hold must fit memoryBoundIosUnledgeredByteCount, as must the limit times one
+// message on every connection an iOS device admits.
 func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
-	t.Skip("UNBOUNDED on main: DatagramFastPathReceiveBufferSize counts the native lane's messages but not their bytes, " +
-		"and nothing drains the queue until the peer's ready header: 2048 messages of 64 KiB hold 1024, 67 MB on one connection")
 	connectionCount := memoryBoundIosP2pDeviceConnectionCount(t)
 	GetMessagePoolAggregateStats()
 	rounds := []memoryBoundIosP2pRound{}
@@ -246,12 +251,14 @@ func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
 						chan p2pFastPathReceivedMessage,
 						max(1, settings.DatagramFastPathReceiveBufferSize),
 					),
-					receiveDone:    make(chan struct{}),
-					ready:          make(chan struct{}),
-					warmupVersion:  p2pFastPathWarmupVersionForSettings(settings),
-					warmupInterval: settings.DatagramFastPathWarmupInterval,
-					warmupTimeout:  settings.DatagramFastPathWarmupTimeout,
-					warmupRequests: make(chan struct{}, 1),
+					receiveQueueByteLimit:   int64(settings.DatagramFastPathReceiveQueueByteCount),
+					beforeRouteMessageLimit: settings.DatagramFastPathReceiveBeforeRouteMessageCount,
+					receiveDone:             make(chan struct{}),
+					ready:                   make(chan struct{}),
+					warmupVersion:           p2pFastPathWarmupVersionForSettings(settings),
+					warmupInterval:          settings.DatagramFastPathWarmupInterval,
+					warmupTimeout:           settings.DatagramFastPathWarmupTimeout,
+					warmupRequests:          make(chan struct{}, 1),
 				}
 				fastPath.startReceive(&memoryBoundIosP2pPeerTrack{
 					t:                t,
@@ -260,10 +267,18 @@ func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
 					readDeadline:     make(chan struct{}),
 				})
 				synctest.Wait()
+				// a message's pooled capacity, as the lane charges it
+				message := MessagePoolGet(int(settings.MaxMessageSize))
+				messageByteCount := cap(message)
+				MessagePoolReturn(message)
 				round := memoryBoundIosP2pRound{
 					offeredCount: messageCount,
-					limit:        settings.DatagramFastPathReceiveBufferSize,
-					heldCount:    len(fastPath.messages),
+					limit: min(
+						settings.DatagramFastPathReceiveBufferSize,
+						settings.DatagramFastPathReceiveBeforeRouteMessageCount,
+						max(1, int(settings.DatagramFastPathReceiveQueueByteCount)/messageByteCount),
+					),
+					heldCount: len(fastPath.messages),
 				}
 				for range round.heldCount {
 					received := <-fastPath.messages
@@ -276,7 +291,7 @@ func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
 			})
 		}
 	})
-	memoryBoundIosP2pJudgeRounds(t, "fast-path messages", "DatagramFastPathReceiveBufferSize", connectionCount, rounds)
+	memoryBoundIosP2pJudgeRounds(t, "fast-path messages", "the fast-path queue's bounds before the route", connectionCount, rounds)
 }
 
 // The native datagram lane reassembles a message in one of
@@ -456,4 +471,123 @@ func (self *memoryBoundIosP2pPeerConn) WriteFastPathMessage(message []byte) (int
 
 func (self *memoryBoundIosP2pPeerConn) FastPathMessages() <-chan p2pFastPathReceivedMessage {
 	return self.messages
+}
+
+// The iOS client's Pack handoff ledger (sdk mobilePackQueueBudgetForPlatform):
+// the 1.5-MiB calibrated floor scaled from the sdk's 24-MiB steady target to
+// the packet tunnel's 28 MiB, since a tenth of either client share is less.
+const memoryBoundIosP2pPackQueueBudgetByteCount = 1536 * 1024 * 28 / 24
+
+// One receive route round's measures: what the route holds, what it charges
+// to the client's Pack ledger while it holds it, and what that ledger still
+// carries once the route is closed.
+type memoryBoundIosP2pReceiveQueueRound struct {
+	offeredCount           int
+	limit                  int
+	heldCount              int
+	heldByteCount          int64
+	chargedByteCount       int64
+	closedHeldByteCount    int64
+	closedChargedByteCount int64
+}
+
+// What the route holds that no ledger charges.
+func (self memoryBoundIosP2pReceiveQueueRound) unledgeredByteCount() int64 {
+	return self.heldByteCount - self.chargedByteCount
+}
+
+// The P2P receive route hands each complete datagram-lane message to the
+// client's shared reader through its own queue (pendingReceive), bounded by
+// P2pTransportSettings.ReceiveQueueMessageCount (256) and
+// ReceiveQueueByteCount (256 KiB), and charges every byte it holds to the
+// client's Pack handoff ledger (ReceiveBufferSettings.PackQueueBudget) until
+// the shared reader takes it. On main the route charged nothing: only the
+// receive buffer's handoff charged that ledger, after the shared reader took
+// a message, so a message that waited here was charged to nothing. It waits
+// whenever the shared reader is behind the connection (a collection, a busy
+// core), and a peer's unreliable flight (p2pUnreliableFlightByteLimit, 240
+// KiB) keeps that much outstanding. The iOS client's StreamManagerSettings
+// carry connect's default P2pTransportSettings unchanged, and the route takes
+// the iOS client's Pack ledger. Rounds of 16, 64 and 256 messages of the
+// 4-KiB pooled class that transfer batches fit in, with the route's lane
+// unread, hold exactly min(messages, the bytes' limit) on one connection; the
+// ledger must carry every byte held and none once the route closes, and what
+// no ledger charges must fit memoryBoundIosUnledgeredByteCount, as must the
+// queue's limit of it on every connection an iOS device admits.
+func TestMemoryBoundIosP2pReceiveQueueOutsideThePackLedger(t *testing.T) {
+	connectionCount := memoryBoundIosP2pDeviceConnectionCount(t)
+	GetMessagePoolAggregateStats()
+	rounds := []memoryBoundIosP2pReceiveQueueRound{}
+	for _, messageCount := range []int{16, 64, 256} {
+		synctest.Test(t, func(t *testing.T) {
+			settings := DefaultP2pTransportSettings()
+			messageByteCount := settings.InitialReadBufferByteCount
+			packQueueBudget := NewTransferMemoryBudget(memoryBoundIosP2pPackQueueBudgetByteCount)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn := newMemoryBoundIosP2pPeerConn(messageCount, messageByteCount)
+			transport, lanes := newP2pReceiveTransportWithLanesAndBudget(
+				ctx,
+				cancel,
+				conn,
+				NewId(),
+				settings,
+				nil,
+				nil,
+				nil,
+				packQueueBudget,
+			)
+			// no reader on the lanes: the client's shared reader is behind
+			synctest.Wait()
+			if len(lanes) != 2 {
+				t.Errorf("%d receive lanes, want the reliable and the unreliable", len(lanes))
+			}
+			round := memoryBoundIosP2pReceiveQueueRound{
+				offeredCount: messageCount,
+				limit: min(
+					p2pReceiveQueueMessageCount(settings),
+					int(p2pReceiveQueueByteCount(settings))/messageByteCount,
+				),
+				heldCount:        int(transport.pendingReceiveMessageCount.Load()),
+				heldByteCount:    transport.pendingReceiveByteCount.Load(),
+				chargedByteCount: int64(packQueueBudget.UsedByteCount()),
+			}
+			if err := transport.CloseAndWait(context.Background()); err != nil {
+				t.Errorf("close the receive route: %v", err)
+			}
+			round.closedHeldByteCount = transport.pendingReceiveByteCount.Load()
+			round.closedChargedByteCount = int64(packQueueBudget.UsedByteCount())
+			rounds = append(rounds, round)
+		})
+	}
+
+	for _, round := range rounds {
+		perItemByteCount := round.unledgeredByteCount() / int64(max(1, round.heldCount))
+		t.Logf("[memory-bound-ios] p2p receive queue messages offered=%d limit=%d held=%d held_bytes=%d charged=%d unledgered=%d closed_held=%d closed_charged=%d connections=%d limit_bound=%d allowance=%d",
+			round.offeredCount, round.limit, round.heldCount, round.heldByteCount, round.chargedByteCount,
+			round.unledgeredByteCount(), round.closedHeldByteCount, round.closedChargedByteCount, connectionCount,
+			int64(round.limit)*perItemByteCount*int64(connectionCount), memoryBoundIosUnledgeredByteCount)
+	}
+	for _, round := range rounds {
+		if round.heldCount != min(round.offeredCount, round.limit) {
+			t.Errorf("%d p2p receive queue messages held for %d offered under a cap of %d", round.heldCount, round.offeredCount, round.limit)
+		}
+		if round.chargedByteCount != round.heldByteCount {
+			t.Errorf("%d offered: the route holds %d bytes and charges %d to the Pack ledger, want every byte held charged",
+				round.offeredCount, round.heldByteCount, round.chargedByteCount)
+		}
+		if round.closedHeldByteCount != 0 || round.closedChargedByteCount != 0 {
+			t.Errorf("%d offered: the closed route holds %d bytes and the Pack ledger still carries %d, want none",
+				round.offeredCount, round.closedHeldByteCount, round.closedChargedByteCount)
+		}
+		if memoryBoundIosUnledgeredByteCount < round.unledgeredByteCount() {
+			t.Errorf("%d offered p2p receive queue messages hold %d bytes on one connection that no ledger charges, past the %d an unledgered count may hold on iOS",
+				round.offeredCount, round.unledgeredByteCount(), memoryBoundIosUnledgeredByteCount)
+		}
+		perItemByteCount := round.unledgeredByteCount() / int64(max(1, round.heldCount))
+		if bound := int64(round.limit) * perItemByteCount * int64(connectionCount); memoryBoundIosUnledgeredByteCount < bound {
+			t.Errorf("ReceiveQueueByteCount in 4-KiB messages (%d) allows %d bytes that no ledger charges on the %d connections an iOS device admits (%d each), past the %d an unledgered count may hold on iOS",
+				round.limit, bound, connectionCount, perItemByteCount, memoryBoundIosUnledgeredByteCount)
+		}
+	}
 }
