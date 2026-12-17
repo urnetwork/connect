@@ -215,8 +215,8 @@ func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *te
 // DefaultSecurityPolicyWithStats) keeps a dmca flow state for every TCP or UDP
 // flow to a destination port of 1024 or more, decided or not, for FlowTtl
 // (five minutes) after its last packet; only DmcaSecurityPolicySettings.MaxFlows
-// evicts earlier, and it scales with the process memory budget, so under the
-// packet tunnel's 32 MiB it is 32768. Rounds of 1024, 8192 and 65536 UDP flows
+// evicts earlier, a low-tier count of the process memory budget, so under the
+// packet tunnel's 32 MiB it is 4096. Rounds of 1024, 8192 and 65536 UDP flows
 // from local apps, one packet each, through the policy as the multi client
 // inspects its egress (inspectEgressDetailed, then RefreshEgress): the flows
 // kept are exactly min(flows, MaxFlows), and their states with their map slots
@@ -224,8 +224,6 @@ func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *te
 // flow's. The destination is the public resolver the security tests use; the
 // bytes here leave out the maps' own overhead (431 bytes a flow in all by heap).
 func TestMemoryBoundIosDmcaClientFlowsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the client dmca MaxFlows scales to 32768 under the iOS 32-MiB process budget, " +
-		"and no ledger charges a flow's state")
 	GetMessagePoolAggregateStats()
 	payload := make([]byte, 64)
 	for i := range payload {

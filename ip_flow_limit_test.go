@@ -47,8 +47,10 @@ func TestLocalUserNatSettingsMemoryScaled(t *testing.T) {
 	natSettings := DefaultLocalUserNatSettings()
 	AssertEqual(t, natSettings.SequenceBufferSize, 384)
 
+	// the dmca flow table is a low-tier count: its low-memory value at or
+	// below 32 MiB (TestMemoryBoundIosDmcaClientFlowsFitTheUnledgeredAllowance)
 	dmcaSettings := DefaultDmcaSecurityPolicySettings()
-	AssertEqual(t, dmcaSettings.MaxFlows, 24576)
+	AssertEqual(t, dmcaSettings.MaxFlows, 4096)
 
 	// floors at a tiny budget
 	SetMemoryBudget(8 * 1024 * 1024)
@@ -65,7 +67,7 @@ func TestLocalUserNatSettingsMemoryScaled(t *testing.T) {
 	icmpSettings = DefaultIcmpBufferSettings()
 	AssertEqual(t, icmpSettings.SequenceBufferSize, 16)
 	AssertEqual(t, icmpSettings.GlobalLimit, 64)
-	AssertEqual(t, DefaultDmcaSecurityPolicySettings().MaxFlows, 8192)
+	AssertEqual(t, DefaultDmcaSecurityPolicySettings().MaxFlows, 4096)
 
 	// no budget identifies a server/generic caller: it keeps the unscaled
 	// buffers but does not silently inherit the constrained-device flow cap.
