@@ -569,7 +569,7 @@ func TestPostQuantumIdentityProofAttachedOnlyWhenAsked(t *testing.T) {
 	}
 
 	keyManager := sess.manager.clientKeyManager
-	_, binding, publicKey, err := keyManager.postQuantumKeys()
+	binding, publicKey, err := keyManager.postQuantumKeys()
 	if err != nil {
 		t.Fatal(err)
 	}
