@@ -19460,13 +19460,22 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 // no proving acknowledgement, so a gap just below the boundary recovers on the
 // paced resend rather than on gap recovery. Bounded, and removed along with
 // the rest by the receive advertisement.
+//
+// A commitment the shared budget refuses, though the window admits it, is
+// funded from the newest tentative items above it (reclaimHeldTail), so a full
+// root keeps the hold nearest the delivery point rather than leaving it
+// unacknowledged with its gaps refused.
 func (self *ReceiveSequence) commitHeldPrefix() {
 	// The queue owns these items; the reusable slice only borrows pointers
 	// during this scan. An item embeds its decoded packet owner, which may
 	// otherwise stay rooted here after delivery, beyond the bounded free pool.
+	// Paid bytes of tentative items evicted to fund a commitment, not yet
+	// taken by the promise or the repair escrow (reclaimHeldTail).
+	credit := ByteCount(0)
 	defer func() {
 		clear(self.heldScratch)
 		self.heldScratch = self.heldScratch[:0]
+		self.releaseHoldCredit(credit)
 	}()
 	frameByteCount := max(self.maxHeldByteCount, 1)
 	retainedByteCount := max(self.maxHeldQueueByteCount, 1)
@@ -19514,20 +19523,33 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 
 	// Walk the whole hold: an item committed on an earlier pass stays
 	// committed, and the newest of them is the boundary the reservation serves.
+	// When the shared budget, not the window, refuses a commitment, the newest
+	// tentative items above it fund it (reclaimHeldTail): the hold keeps the
+	// items nearest the delivery point, acknowledges them, and reserves for the
+	// gaps below them, which a full root (the memory brake's cut) would
+	// otherwise refuse until each became the head.
 	self.heldScratch = self.receiveQueue.AscendingItems(self.heldScratch)
+	heldItems := self.heldScratch
 	heldByteCount := ByteCount(0)
 	committing := true
 	boundarySet := false
 	boundary := uint64(0)
 	boundaryMissing := int64(0)
-	for i, held := range self.heldScratch {
+	for i := 0; i < len(heldItems); i++ {
+		held := heldItems[i]
 		heldByteCount += held.MessageByteCount()
 		missing := self.heldDataMissingBelow(held.sequenceNumber, i)
 		if committing && !held.committed {
-			if self.holdPromiseFits(heldByteCount, missing, frameByteCount) &&
-				self.reserveHoldPromise(ByteCount(missing)*retainedByteCount) && self.commitHeldItem(held) {
-			} else {
+			required := ByteCount(missing) * retainedByteCount
+			commit := func() bool {
+				return self.reserveHoldPromiseFrom(required, &credit) && self.commitHeldItemFrom(held, &credit)
+			}
+			if !self.holdPromiseFits(heldByteCount, missing, frameByteCount) {
 				committing = false
+			} else if !commit() {
+				evicted := self.reclaimHeldTail(heldItems[i+1:], held, required, &credit)
+				heldItems = heldItems[:len(heldItems)-evicted]
+				committing = 0 < evicted && commit()
 			}
 		}
 		if held.committed {
@@ -19539,7 +19561,12 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 
 // Acknowledges one held item as it crosses the boundary.
 func (self *ReceiveSequence) commitHeldItem(held *receiveItem) bool {
-	if !self.reserveReceiveHeldHeadRepair(held) {
+	return self.commitHeldItemFrom(held, nil)
+}
+
+// As commitHeldItem, its repair escrow drawing first on credit (reclaimHeldTail).
+func (self *ReceiveSequence) commitHeldItemFrom(held *receiveItem, credit *ByteCount) bool {
+	if !self.reserveReceiveHeldHeadRepairFrom(held, credit) {
 		return false
 	}
 	held.committed = true
