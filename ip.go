@@ -823,6 +823,8 @@ type LocalUserNat struct {
 	udpKernelReceiveDropCount atomic.Uint64
 	// Fixed-size local diagnostics, shared by all dispatch shards and families.
 	egressRealism egressRealismCounters
+	// flows held, peaks, refusals and evictions (FlowStats), shared likewise
+	flowCounters natFlowCounters
 
 	sendPackets      chan *SendPacket
 	reliableCapacity receiveCapacitySignal
@@ -986,6 +988,7 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		sourceRetirementDoneIds:         map[Id][]<-chan struct{}{},
 		sourceRetirementCallbacks:       map[uint64]sourceRetirementFunction{},
 	}
+	localUserNat.flowCounters.init()
 	go func() {
 		defer close(localUserNat.runDone)
 		defer memory.release()
@@ -1197,6 +1200,7 @@ func (self *LocalUserNat) SendPacketBatch(
 	}
 	metadata, admitted := reserveNatMemory(budget, ByteCount(128+24*len(packets)))
 	if !admitted {
+		self.flowCounters.packetsLedgerRefused(budget, ByteCount(128+24*len(packets)), len(packets))
 		for _, packet := range packets {
 			MessagePoolReturn(packet)
 		}
@@ -1247,7 +1251,11 @@ func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryR
 			bytes = addReceiveQueueByteCount(bytes, natPacketMemoryByteCount(packet))
 		}
 		budget := self.settings.MemoryBudget
-		return reserveNatMemory(budget, bytes)
+		memory, admitted := reserveNatMemory(budget, bytes)
+		if !admitted {
+			self.flowCounters.packetsLedgerRefused(budget, bytes, len(packets))
+		}
+		return memory, admitted
 	}
 	return natMemoryReservation{}, true
 }
@@ -1739,12 +1747,18 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	udp6Buffer.egressRealism = &self.egressRealism
 	tcp4Buffer.egressRealism = &self.egressRealism
 	tcp6Buffer.egressRealism = &self.egressRealism
+	udp4Buffer.flowCounters = &self.flowCounters.udp
+	udp6Buffer.flowCounters = &self.flowCounters.udp
+	tcp4Buffer.flowCounters = &self.flowCounters.tcp
+	tcp6Buffer.flowCounters = &self.flowCounters.tcp
 	tcp4Buffer.admissionCapacity = &self.reliableCapacity
 	tcp6Buffer.admissionCapacity = &self.reliableCapacity
 	tcp4Buffer.flowCloseCallback = self.closeTcpFlow
 	tcp6Buffer.flowCloseCallback = self.closeTcpFlow
 	icmp4Buffer := newIcmp4BufferWithTransferKey(self.ctx, self.receiveTransfer, self.settings.IcmpBufferSettings)
 	icmp6Buffer := newIcmp6BufferWithTransferKey(self.ctx, self.receiveTransfer, self.settings.IcmpBufferSettings)
+	icmp4Buffer.flowCounters = &self.flowCounters.icmp
+	icmp6Buffer.flowCounters = &self.flowCounters.icmp
 	sourceRetirementUnsub := self.addSourceRetirementCallback(func(sourceId Id, retired bool) []<-chan struct{} {
 		var doneChannels []<-chan struct{}
 		doneChannels = append(doneChannels, udp4Buffer.setSourceRetired(sourceId, retired)...)
@@ -3017,6 +3031,8 @@ type UdpBuffer[BufferId comparable] struct {
 	// for its socket close; nil leaves the drops uncounted
 	kernelReceiveDropCount *atomic.Uint64
 	egressRealism          *egressRealismCounters
+	// the owning nat's udp flow counters; nil counts nothing
+	flowCounters *natProtocolFlowCounters
 
 	mutex sync.Mutex
 
@@ -3093,6 +3109,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// limit the total connections per source to avoid blowing up the ulimit
 			if sourceSequences := self.sourceSequences[source]; self.udpBufferSettings.UserLimit <= len(sourceSequences) {
 				applyLruMapLimit(sourceSequences, self.udpBufferSettings.UserLimit-1, func(bufferId BufferId, sequence *UdpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]udp limit source %s->%s\n",
@@ -3113,6 +3130,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// flow state and fd ceiling
 			if self.udpBufferSettings.GlobalLimit <= len(self.sequences) {
 				applyLruMapLimit(self.sequences, self.udpBufferSettings.GlobalLimit-1, func(bufferId BufferId, sequence *UdpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]udp limit global %s->%s\n",
@@ -3147,6 +3165,10 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			self.udpBufferSettings,
 		)
 		if sequence == nil {
+			// the ledger refused the flow's claim
+			self.flowCounters.flowLedgerRefused(
+				self.udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(self.udpBufferSettings),
+			)
 			return nil
 		}
 		createdSequence = sequence
@@ -3172,6 +3194,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		sequence.sharedLifecycleWake = self.sharedLifecycleWake
 		sequence.memoryIndexed.Store(true)
 		self.sequences[bufferId] = sequence
+		self.flowCounters.indexed()
 		sourceSequences := self.sourceSequences[source]
 		if sourceSequences == nil {
 			sourceSequences = map[BufferId]*UdpSequence{}
@@ -3207,6 +3230,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 					// clean up
 					if sequence == self.sequences[bufferId] {
 						delete(self.sequences, bufferId)
+						self.flowCounters.unindexed()
 						sourceSequences := self.sourceSequences[sequence.source]
 						delete(sourceSequences, bufferId)
 						if 0 == len(sourceSequences) {
@@ -3223,6 +3247,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 
 	memory, admitted := reserveNatMemory(self.udpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 	if !admitted {
+		self.flowCounters.packetLedgerRefused(self.udpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		return false, nil
 	}
 	accepted := false
@@ -3286,6 +3311,7 @@ func (self *UdpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, seque
 		return
 	}
 	delete(self.sequences, bufferId)
+	self.flowCounters.unindexed()
 	sourceSequences := self.sourceSequences[sequence.source]
 	delete(sourceSequences, bufferId)
 	if len(sourceSequences) == 0 {
@@ -4652,6 +4678,8 @@ type TcpBuffer[BufferId comparable] struct {
 	egressRealism                  *egressRealismCounters
 	flowCloseCallback              tcpFlowCloseFunction
 	admissionCapacity              *receiveCapacitySignal
+	// the owning nat's tcp flow counters; nil counts nothing
+	flowCounters *natProtocolFlowCounters
 
 	mutex sync.Mutex
 	// The local NAT closes send admission before waiting, so no Add can race
@@ -4759,6 +4787,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		var admitted bool
 		memory, admitted = reserveNatMemory(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		if !admitted {
+			self.flowCounters.packetLedgerRefused(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 			return false, nil
 		}
 	}
@@ -4795,6 +4824,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 				// drop the packet
 				sequence.Cancel()
 				delete(self.sequences, bufferId)
+				self.flowCounters.unindexed()
 				sourceSequences := self.sourceSequences[sequence.source]
 				delete(sourceSequences, bufferId)
 				if 0 == len(sourceSequences) {
@@ -4883,6 +4913,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// limit the total connections per source to avoid blowing up the ulimit
 			if sourceSequences := self.sourceSequences[source]; self.tcpBufferSettings.UserLimit <= len(sourceSequences) {
 				applyLruMapLimit(sourceSequences, self.tcpBufferSettings.UserLimit-1, func(bufferId BufferId, sequence *TcpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]tcp limit source %s->%s\n",
@@ -4903,6 +4934,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// flow state and fd ceiling
 			if self.tcpBufferSettings.GlobalLimit <= len(self.sequences) {
 				applyLruMapLimit(self.sequences, self.tcpBufferSettings.GlobalLimit-1, func(bufferId BufferId, sequence *TcpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]tcp limit global %s->%s\n",
@@ -4938,6 +4970,10 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			self.tcpBufferSettings,
 		)
 		if sequence == nil {
+			// the ledger refused the flow's claim
+			self.flowCounters.flowLedgerRefused(
+				self.tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(self.tcpBufferSettings),
+			)
 			return nil
 		}
 		if tcp.syn && !tcp.rst && !tcp.ack && !tcp.fin && !tcp.psh && len(tcp.payload) == 0 {
@@ -4958,6 +4994,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		flowMemory := sequence.memory
 		sequence.memory = natMemoryReservation{}
 		self.sequences[bufferId] = sequence
+		self.flowCounters.indexed()
 		sourceSequences := self.sourceSequences[source]
 		if sourceSequences == nil {
 			sourceSequences = map[BufferId]*TcpSequence{}
@@ -4976,6 +5013,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 				// clean up
 				if sequence == self.sequences[bufferId] {
 					delete(self.sequences, bufferId)
+					self.flowCounters.unindexed()
 					sourceSequences := self.sourceSequences[sequence.source]
 					delete(sourceSequences, bufferId)
 					if 0 == len(sourceSequences) {
@@ -5093,6 +5131,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		var admitted bool
 		memory, admitted = reserveNatMemory(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		if !admitted {
+			self.flowCounters.packetLedgerRefused(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 			return false, nil
 		}
 	}
@@ -5147,6 +5186,7 @@ func (self *TcpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, seque
 		return
 	}
 	delete(self.sequences, bufferId)
+	self.flowCounters.unindexed()
 	sourceSequences := self.sourceSequences[sequence.source]
 	delete(sourceSequences, bufferId)
 	if len(sourceSequences) == 0 {

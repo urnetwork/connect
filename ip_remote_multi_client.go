@@ -2549,6 +2549,9 @@ type RemoteUserNatMultiClient struct {
 	localUserNat          *LocalUserNat
 	localUserNatUnsub     func()
 	localUserNatAdmission *multiClientLocalNatAdmission
+	// packets the local route dropped because the ledger had not admitted
+	// the local nat (LocalNatStats)
+	localNatUnadmittedDropPacketCount atomic.Uint64
 
 	// nil when `IpAssocSettings` is not set
 	ipAssoc *IpAssoc
@@ -7725,7 +7728,7 @@ func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 	if !local {
 		return false
 	}
-	localUserNat := self.localNat()
+	localUserNat := self.localNatForSend(1)
 	if localUserNat == nil {
 		return false
 	}
@@ -7993,7 +7996,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		return false
 	}
 	if local {
-		localUserNat := self.localNat()
+		localUserNat := self.localNatForSend(1)
 		if localUserNat == nil {
 			return false
 		}
@@ -8127,7 +8130,7 @@ func (self *RemoteUserNatMultiClient) sendReassembledUdpFragmentsWithPolicy(
 		return false
 	}
 	if local {
-		localUserNat := self.localNat()
+		localUserNat := self.localNatForSend(len(fragments))
 		if localUserNat == nil || !localUserNat.SendPackets(
 			source,
 			provideMode,
@@ -8532,7 +8535,7 @@ func (self *RemoteUserNatMultiClient) sendPreparedPacketGroup(
 	completeObservations bool,
 ) bool {
 	if local {
-		localUserNat := self.localNat()
+		localUserNat := self.localNatForSend(len(group.packets))
 		if localUserNat == nil || !localUserNat.SendPackets(
 			source, provideMode, group.packets, timeout,
 		) {
