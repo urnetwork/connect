@@ -693,7 +693,7 @@ func DefaultClientSettingsWithBufferSizeAndMemoryTarget(bufferSize int, memoryTa
 	// A per-peer session is ref-held by both a send and a receive sequence, so
 	// it must outlive the longer of the two — otherwise the next burst (after a
 	// transport reform or lull) churns a fresh handshake instead of reusing the
-	// live cipher.
+	// live cipher. The send IdleTimeout bounds every send class.
 	settings.EncryptionSettings.IdleTimeout = max(
 		settings.SendBufferSettings.IdleTimeout,
 		settings.ReceiveBufferSettings.IdleTimeout,
@@ -890,6 +890,30 @@ func (self *SendBufferSettings) WindowSizingActive() bool {
 		!self.ReliableAdmissionBoundedByDelivery
 }
 
+// The idle timeout of one send sequence, by its class (IdleTimeout): the
+// platform first, then a nonzero lane of either role, then a server-role lane
+// zero; a client-role lane zero keeps IdleTimeout. A class with no positive
+// timeout of its own, or one past IdleTimeout, uses IdleTimeout.
+func (self *SendBufferSettings) sequenceIdleTimeout(
+	destination Id,
+	encryptionRole sequenceTlsRole,
+	logicalLane uint32,
+) time.Duration {
+	classIdleTimeout := time.Duration(0)
+	switch {
+	case destination == ControlId:
+		classIdleTimeout = self.ControlIdleTimeout
+	case logicalLane != 0:
+		classIdleTimeout = self.DataLaneIdleTimeout
+	case encryptionRole == sequenceTlsRoleServer:
+		classIdleTimeout = self.ServerIdleTimeout
+	}
+	if 0 < classIdleTimeout && classIdleTimeout < self.IdleTimeout {
+		return classIdleTimeout
+	}
+	return self.IdleTimeout
+}
+
 func DefaultSendBufferSettings() *SendBufferSettings {
 	// a default client's transfer queue depth (DefaultClientSettings)
 	return DefaultSendBufferSettingsWithBufferSize(32)
@@ -953,7 +977,11 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// degraded backend, when every dead destination would otherwise be
 		// rewritten every MaxResendInterval indefinitely.
 		RetainedAckTimeout: 240 * time.Second,
-		IdleTimeout:        300 * time.Second,
+		// per class (sequenceIdleTimeout); the fields' comments give the reasons
+		IdleTimeout:         300 * time.Second,
+		ControlIdleTimeout:  30 * time.Second,
+		DataLaneIdleTimeout: 120 * time.Second,
+		ServerIdleTimeout:   120 * time.Second,
 		// see the fields' comments for how these were sized
 		SequenceMemoryByteCount:   kib(96),
 		SequenceMemoryMaxFraction: 0.5,
@@ -1134,7 +1162,9 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		// one head of each of a busy provider's clients' lanes
 		ImmediateHistoryMaxCount: defaultReceiveImmediateHistoryLimit,
 		GapTimeout:               60 * time.Second,
-		// the receive idle timeout should be a bit longer than the send idle timeout
+		// at most the idle timeout of the data lanes and server-role
+		// sequences a peer sends (SendBufferSettings.DataLaneIdleTimeout), so
+		// this sequence has ended when that peer reopens one as a new head
 		IdleTimeout:          120 * time.Second,
 		SequenceBufferSize:   bufferSize,
 		H1SequenceBufferSize: bufferSize,
@@ -5901,7 +5931,52 @@ type SendBufferSettings struct {
 	// unbounded retention, which rewrites a dead destination's whole window
 	// every MaxResendInterval until the client closes.
 	RetainedAckTimeout time.Duration
-	IdleTimeout        time.Duration
+	// How long a sequence stays after its last use, by class
+	// (sequenceIdleTimeout): a sequence to the platform (ControlIdleTimeout), a
+	// data lane (DataLaneIdleTimeout), a server-role lane zero
+	// (ServerIdleTimeout), and a client-role lane zero to a peer, which keeps
+	// this one. A class with no positive timeout of its own uses this one, and
+	// none stays longer. Retiring closes the sequence's contracts with finals
+	// and releases its envelope (SequenceMemoryByteCount); the next send opens
+	// a new sequence. Zero retires a sequence as soon as it is idle.
+	//
+	// Lane zero keeps the longest, 300 s, because it costs the most to reopen:
+	// a new client-role lane zero restarts its peer's handshake and the lane
+	// negotiation its data lanes wait for, besides a contract. A window
+	// client's lane zero to its provider is kept busy by the window ping.
+	//
+	// Every platform has the same defaults; platforms differ only in their
+	// memory budget (owner, 2026-12-17).
+	IdleTimeout time.Duration
+	// A sequence to the platform (ControlId). It holds no contract and no
+	// session, so reopening one costs only the sequence. It carries close
+	// reports and the key and provide syncs; contracts are created out of
+	// band. 30 s outlasts a burst of them. The platform's resident receives
+	// with its own idle timeout (ReceiveBufferSettings.IdleTimeout, 120 s):
+	// a sequence reopened before that ends has its first Pack dropped by the
+	// resident's receive (ReceiveBuffer.Pack) and resent at the cold resend
+	// floor (MinResendInterval, 2 s), a control message late but never lost.
+	// Non-positive uses IdleTimeout.
+	ControlIdleTimeout time.Duration
+	// A nonzero logical lane, of either role. Reopening one creates and
+	// closes a contract again and starts its rtt and pacing over; it shares
+	// lane zero's session, so there is no handshake. Never below the peer's
+	// receive idle timeout (ReceiveBufferSettings.IdleTimeout, 120 s): a
+	// sequence that retires while its peer's receive sequence lives reopens
+	// as a new head, which the peer's shared receive drops until the old
+	// sequence has exited (ReceiveBuffer.Pack), so its first Pack waits for a
+	// resend at the cold resend floor (MinResendInterval, 2 s). At the peer's
+	// timeout the peer's sequence, idle since its last receive, before this
+	// sequence's last acknowledgement arrived, ends first. Non-positive uses
+	// IdleTimeout.
+	DataLaneIdleTimeout time.Duration
+	// A server-role lane zero: a provider's replies and the EncryptedControl
+	// carriers of a session a peer opened. Its traffic follows the peer's, and
+	// it never restarts a handshake. Reopening one creates and closes a
+	// contract again. It has DataLaneIdleTimeout's bound, against the
+	// initiator's receive idle timeout, for the same reason. Non-positive uses
+	// IdleTimeout.
+	ServerIdleTimeout time.Duration
 
 	// The memory envelope, in bytes, one live send sequence is charged from
 	// its creation until its lifecycle cleanup has finished. It is charged to
@@ -10831,6 +10906,8 @@ func (self *SendSequence) Run() {
 	// started by a timer wake alone, or one that applied feedback. A wake that
 	// only recomputes, or an early fire, does not extend the idle period.
 	idleSince := time.Now()
+	// this sequence's class's (SendBufferSettings.IdleTimeout)
+	idleTimeout := self.sendBufferSettings.sequenceIdleTimeout(self.destination, self.encryptionRole, self.logicalLane)
 	timerWake := false
 	// A counted sequence's idle reclaim (SendBuffer.openSendSequence)
 	// and the idle start it last published for it.
@@ -11045,7 +11122,7 @@ sendSequenceLoop:
 
 		idle := self.resendQueue.Len() == 0
 		if idle {
-			timeout = self.sendBufferSettings.IdleTimeout
+			timeout = idleTimeout
 		} else {
 			timeout = self.sendBufferSettings.AckTimeout
 
@@ -11950,7 +12027,7 @@ sendSequenceLoop:
 			timerWake = true
 			// An early fire leaves the idle period running.
 			if now := time.Now(); self.resendQueue.Len() == 0 &&
-				!now.Before(idleSince.Add(self.sendBufferSettings.IdleTimeout)) {
+				!now.Before(idleSince.Add(idleTimeout)) {
 				if scheduler.Len() == 0 {
 					// IdleCondition atomically rejects retirement while Pack is open.
 					// Waiting for packMutex here would strand Required application
