@@ -98,7 +98,7 @@ func memoryBoundDnsDocumentationAddr(index int) netip.Addr {
 // rebuild, each bring 24 new names asked for A (twice, and once more as a
 // second transaction) and HTTPS: 2,304 queries for 1,152 questions. The
 // pipeline holds at most MaxInflightQueries questions,
-// maxDnsRespondersPerQuestion responders on each, three pipeline goroutines a
+// MaxRespondersPerQuestion responders on each, three pipeline goroutines a
 // question, one launcher a question, the requests of the httpSem slots and of
 // the recovery slots a network change opens beside the requests it withdrew,
 // their goroutines, and one warm prober, at every moment of the flood. When
@@ -118,6 +118,12 @@ func TestMemoryBoundDnsPipelineFloodAcrossUnderlayChanges(t *testing.T) {
 		})
 		defer harness.close()
 		mux := harness.mux
+		// the responder cap as attachDnsResponder reads it
+		// (DnsUpgradeSettings.MaxRespondersPerQuestion)
+		maxRespondersPerQuestion := mux.settings.Load().Dns.MaxRespondersPerQuestion
+		if maxRespondersPerQuestion <= 0 {
+			maxRespondersPerQuestion = defaultMaxDnsRespondersPerQuestion
+		}
 		// the warm probe NewUpgradeMux wires, which each network change wakes
 		mux.tunnelDohWarmFunction = func(ctx context.Context, serverCount int) bool {
 			cache, _ := mux.activeTunnelDohCache()
@@ -189,8 +195,8 @@ func TestMemoryBoundDnsPipelineFloodAcrossUnderlayChanges(t *testing.T) {
 			if maxInflightQueries < state.flightCount {
 				t.Errorf("%s: %d questions in flight, past MaxInflightQueries %d", label, state.flightCount, maxInflightQueries)
 			}
-			if maxDnsRespondersPerQuestion < state.maxResponderCount {
-				t.Errorf("%s: %d responders on one question, past %d", label, state.maxResponderCount, maxDnsRespondersPerQuestion)
+			if maxRespondersPerQuestion < state.maxResponderCount {
+				t.Errorf("%s: %d responders on one question, past MaxRespondersPerQuestion %d", label, state.maxResponderCount, maxRespondersPerQuestion)
 			}
 			if pipelineGoroutinesPerFlight*state.flightCount < state.pipelineGoroutineCount {
 				t.Errorf("%s: %d pipeline goroutines for %d questions, past %d a question", label, state.pipelineGoroutineCount, state.flightCount, pipelineGoroutinesPerFlight)

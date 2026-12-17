@@ -529,6 +529,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		StatsSampleWeightsCount:   8,
 		// percentile
 		StatsSourceCountSelection: 0.9,
+		StatsWindowMaxPathCount:   MemoryLowTierCount(16*1024, 512),
 		// ClientAffinityTimeout:        0 * time.Second,
 
 		MultiRaceSetOnNoResponseTimeout:      5 * time.Second,
@@ -731,6 +732,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		HeartbeatInterval: 60 * time.Second,
 
 		SecurityPolicyGenerator: DefaultSecurityPolicyWithStats,
+		SmtpGuardSettings:       DefaultSmtpGuardSettings(),
 
 		// the epoch for flushing block action and packet stats events to listeners
 		EventEpoch:                  1 * time.Second,
@@ -744,6 +746,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		ProviderPolicyPreferenceTtl: 5 * time.Minute,
 		BlockActionAggMaxCount:      1024,
 		IpAssocSettings:             DefaultIpAssocSettings(),
+
+		SecurityPolicyStatsSettings: *DefaultSecurityPolicyStatsSettings(),
 
 		RemoteUserNatMultiClientMonitorSettings: *DefaultRemoteUserNatMultiClientMonitorSettings(),
 
@@ -1517,6 +1521,21 @@ type MultiClientSettings struct {
 	StatsSampleWeightsCount   int
 	// percentile
 	StatsSourceCountSelection float64
+	// The most paths a channel's stats window holds at once, ip4 and ip6
+	// together, for the source and destination counts (clientWindowStats
+	// sourceCount, netSourceCount, sendDestinationCount). A path takes one
+	// entry, 208 bytes with its source count and about 0.4 KiB by heap, from
+	// its first send until the bucket it was last sent in leaves the window.
+	// Past the cap a new path's sends are counted (untrackedPathSendCount)
+	// but not keyed, so the counts are those of the paths held, and a Ulimit
+	// above the cap is never reached; a path is held once an entry expires
+	// and it sends again. No ledger charges the entries. 16384 unscaled, the
+	// tunnel nat's default flow cap, so a desktop channel holds every flow
+	// its device carries (about 6 MiB at most); 512 at or below the
+	// low-memory tier's 32 MiB (MemoryLowTierCount), about 0.2 MiB a channel
+	// on iOS, far above the 50 to 200 sending flows of a busy exit.
+	// Non-positive disables the cap.
+	StatsWindowMaxPathCount int
 	// lower affinity is more private
 	// however, there may be some applications that assume the same ip across multiple connections
 	// in those cases, we would need some small affinity
@@ -2070,6 +2089,10 @@ type MultiClientSettings struct {
 	QuarantineReentryRamp time.Duration
 
 	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
+	// The bounds of the device's own smtp guard, which checks TCP/465 and 587
+	// egress before any other policy and has no memory budget. Nil is
+	// DefaultSmtpGuardSettings at the guard's first inspection.
+	SmtpGuardSettings *SmtpGuardSettings
 
 	// the epoch for flushing block action and packet stats events to listeners
 	EventEpoch time.Duration
@@ -2094,6 +2117,11 @@ type MultiClientSettings struct {
 	IpAssocSettings *IpAssocSettings
 	// Nil in production; installed before the owned association worker starts.
 	afterIpAssocShedForTest func(closed bool)
+
+	// sizes the statistics the multi client keeps of its security policy's
+	// verdicts (SecurityPolicyStats, SecurityPolicyReasonStats), which the
+	// policy SecurityPolicyGenerator makes records into
+	SecurityPolicyStatsSettings SecurityPolicyStatsSettings
 
 	RemoteUserNatMultiClientMonitorSettings
 }
@@ -2465,7 +2493,9 @@ type RemoteUserNatMultiClient struct {
 	// generation, by group: the entry's writer was replaced or removed, so the
 	// generation the donor scan resolves it to may be newer than the entry
 	// (setIp4PathUpdateWithLock). Always a subset of the group's entries; nil
-	// until an entry goes stale.
+	// until an entry goes stale. The reaper and the flow table's cap remove a
+	// replaced writer's stale entries when they retire the writer
+	// (detachFlowWithLock).
 	staleAffinityIp4Paths map[Ip4Path]map[Ip4Path]bool
 	staleAffinityIp6Paths map[Ip6Path]map[Ip6Path]bool
 	// Each group's entry writes in join time order, for the donor scan
@@ -2546,6 +2576,9 @@ type RemoteUserNatMultiClient struct {
 	localUserNat          *LocalUserNat
 	localUserNatUnsub     func()
 	localUserNatAdmission *multiClientLocalNatAdmission
+	// packets the local route dropped because the ledger had not admitted
+	// the local nat (LocalNatStats)
+	localNatUnadmittedDropPacketCount atomic.Uint64
 
 	// nil when `IpAssocSettings` is not set
 	ipAssoc *IpAssoc
@@ -3482,7 +3515,7 @@ func NewRemoteUserNatMultiClient(
 
 	log := loggerOrDefault(settings.Log)
 
-	securityPolicyStats := DefaultSecurityPolicyStatsCollector()
+	securityPolicyStats := NewSecurityPolicyStatsCollector(&settings.SecurityPolicyStatsSettings)
 
 	localUserNatSettings := multiClientLocalUserNatSettings(settings, log)
 	var localUserNatCapacity <-chan struct{}
@@ -3537,6 +3570,7 @@ func NewRemoteUserNatMultiClient(
 	}
 	// every count recorded through the counters wakes a parked event epoch
 	multiClient.packetStatsCounters.changed = multiClient.eventEpochChange
+	multiClient.smtpEgressGuard.settings = settings.SmtpGuardSettings
 	// before any window reads it through the limited window's sizing
 	multiClient.limitedWindowSizeFractionBits.Store(math.Float64bits(settings.LimitedWindowSizeFraction))
 	if settings.IpAssocSettings != nil {
@@ -4513,8 +4547,10 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 // scan resolves an entry to the tuple's current generation, which may now be
 // newer than the entry, so a stale entry is always read in full
 // (inheritAffinityGroupClient4WithLock). An entry is unmarked only when the
-// tuple's current generation writes it (joinAffinityIp4WithLock). A generation
-// writes entries only in the groups it records in its affinityIp4Paths.
+// tuple's current generation writes it (joinAffinityIp4WithLock), and an entry
+// still stale when its writer is retired leaves the index with it
+// (detachFlowWithLock). A generation writes entries only in the groups it
+// records in its affinityIp4Paths.
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) setIp4PathUpdateWithLock(path Ip4Path, update *multiClientChannelUpdate) {
@@ -6183,10 +6219,19 @@ func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChan
 			// A completed generation can already have been replaced at this
 			// tuple. Remove routing and affinity state only when it is still
 			// ours; client bookkeeping below remains generation-specific.
+			// Once replaced, its entries that are still stale are the ones the
+			// later generation did not write again (it joined other groups),
+			// and they leave with it; the later generation's own entries stay.
 			if current := self.ip4PathUpdates[ip4Path]; current == update {
 				self.deleteIp4PathUpdateWithLock(ip4Path)
 				for affinityIp4Path := range update.affinityIp4Paths {
 					self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
+				}
+			} else {
+				for affinityIp4Path := range update.affinityIp4Paths {
+					if self.staleAffinityIp4Paths[affinityIp4Path][ip4Path] {
+						self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
+					}
 				}
 			}
 		case 6:
@@ -6195,6 +6240,12 @@ func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChan
 				self.deleteIp6PathUpdateWithLock(ip6Path)
 				for affinityIp6Path := range update.affinityIp6Paths {
 					self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
+				}
+			} else {
+				for affinityIp6Path := range update.affinityIp6Paths {
+					if self.staleAffinityIp6Paths[affinityIp6Path][ip6Path] {
+						self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
+					}
 				}
 			}
 		}
@@ -6783,6 +6834,11 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 		}
 		self.retireSynPublicationClientWithLock(client)
 		self.clearDestinationServiceFailuresWithLock(client)
+		// likewise above the early return: a DoH answer the exit carried named
+		// it in the dns exit hints whether or not a flow was ever bound to it,
+		// and a hint would keep the removed channel reachable for up to
+		// dnsExitHintTtl
+		self.forgetDnsExitHintsWithLock(client)
 		// likewise above the early return: drop the exit from every flow's
 		// record of the exits that failed it, whatever the flow is bound to,
 		// so a long-lived flow (a udp stream may never idle) does not keep
@@ -6999,18 +7055,7 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 		quarantine := cause == "bench"
 
 		if quarantine {
-			for name, hint := range self.dnsExitHints {
-				if hint.client == client {
-					delete(self.dnsExitHints, name)
-					affinityInvalidations += 1
-				}
-			}
-			for addr, hint := range self.dnsAddressExitHints {
-				if hint.client == client {
-					delete(self.dnsAddressExitHints, addr)
-					affinityInvalidations += 1
-				}
-			}
+			affinityInvalidations += self.forgetDnsExitHintsWithLock(client)
 			for appId, pinned := range self.appPinClients {
 				if pinned == client {
 					delete(self.appPinClients, appId)
@@ -7720,7 +7765,7 @@ func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 	if !local {
 		return false
 	}
-	localUserNat := self.localNat()
+	localUserNat := self.localNatForSend(1)
 	if localUserNat == nil {
 		return false
 	}
@@ -7988,7 +8033,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		return false
 	}
 	if local {
-		localUserNat := self.localNat()
+		localUserNat := self.localNatForSend(1)
 		if localUserNat == nil {
 			return false
 		}
@@ -8122,7 +8167,7 @@ func (self *RemoteUserNatMultiClient) sendReassembledUdpFragmentsWithPolicy(
 		return false
 	}
 	if local {
-		localUserNat := self.localNat()
+		localUserNat := self.localNatForSend(len(fragments))
 		if localUserNat == nil || !localUserNat.SendPackets(
 			source,
 			provideMode,
@@ -8527,7 +8572,7 @@ func (self *RemoteUserNatMultiClient) sendPreparedPacketGroup(
 	completeObservations bool,
 ) bool {
 	if local {
-		localUserNat := self.localNat()
+		localUserNat := self.localNatForSend(len(group.packets))
 		if localUserNat == nil || !localUserNat.SendPackets(
 			source, provideMode, group.packets, timeout,
 		) {
@@ -19110,8 +19155,8 @@ type multiClientEventBucket struct {
 	sendNackTime             time.Time
 	sendSynTime              time.Time
 	errs                     []error
-	ip4Paths                 map[Ip4Path]bool
-	ip6Paths                 map[Ip6Path]bool
+	// sends on paths the window did not hold (StatsWindowMaxPathCount)
+	untrackedPathSendCount int
 
 	receiveAckDestinationUses map[receiveAckDestination]*receiveAckDestinationUse
 	terminalResetOffered      bool
@@ -19132,6 +19177,10 @@ type clientWindowStats struct {
 	netSourceCount int
 	// Offered destinations support the same raw path telemetry as sourceCount.
 	sendDestinationCount int
+	// Sends in the window on paths past StatsWindowMaxPathCount, which the
+	// source and destination counts leave out. Sends, not paths: the window
+	// does not key them.
+	untrackedPathSendCount int
 	// Accepted destinations with no definitive no-write result corroborate
 	// exit silence across the surviving stats buckets.
 	receiveAckDestinationCount int
@@ -19412,9 +19461,14 @@ type multiClientChannel struct {
 	stateLock         sync.Mutex
 	eventBuckets      []*multiClientEventBucket
 	eventBucketSerial uint64 // increments on append, coalescing only removes a prefix
-	// destination -> source -> count
-	ip4DestinationSourceCount          map[Ip4Path]map[Ip4Path]int
-	ip6DestinationSourceCount          map[Ip6Path]map[Ip6Path]int
+	// the paths sent on in the window, keyed without their server name, so
+	// one a source and destination; at most StatsWindowMaxPathCount of both
+	// families, each until the bucket it was last sent in leaves
+	ip4WindowPaths multiClientWindowPaths[Ip4Path]
+	ip6WindowPaths multiClientWindowPaths[Ip6Path]
+	// destination -> the sources with a window path to it
+	ip4DestinationSourceCount          map[Ip4Path]int
+	ip6DestinationSourceCount          map[Ip6Path]int
 	windowStatsSourceCounts            []int // reused by each window stats read
 	packetStats                        *clientWindowStats
 	endErr                             error
@@ -19832,8 +19886,8 @@ func newMultiClientChannel(
 			return provider
 		}(),
 		eventBuckets:              []*multiClientEventBucket{},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 		packetStats:               &clientWindowStats{log: loggerOrDefault(settings.Log)},
 		reliabilitySettingsFunc:   reliabilitySettingsFunc,
 		uplinkGateFunc:            uplinkGateFunc,
@@ -23865,60 +23919,76 @@ func (self *multiClientChannel) addSource(ipPath *IpPath) {
 	self.addSourceToEventBucketWithLock(self.eventBucket(), ipPath)
 }
 
+// Notes the send's path in the stats window: the window holds each source and
+// destination once, until the bucket a send between them was last in leaves
+// (multiClientWindowPaths), and a path new to the window adds one source to
+// its destination's count. Past StatsWindowMaxPathCount a new path is not held
+// and its send is counted in eventBucket. A held path's later sends are a map
+// read, and once a bucket a move to the back of the expiry order; nothing here
+// scans the paths or the buckets.
 // must be called with `stateLock`
 func (self *multiClientChannel) addSourceToEventBucketWithLock(eventBucket *multiClientEventBucket, ipPath *IpPath) {
-	// `ip{4,6}DestinationSourceCount[destination][source]` is a reference count
-	// of how many event buckets currently hold the path. `removeEventBucket`
-	// decrements it once per path in the bucket's set, so the increment here
-	// must also happen exactly once per (bucket, path) — i.e. only when the path
-	// is newly added to this bucket's set. doing it on every packet (the prior
-	// behavior) both over-counted (the count never returned to zero, so sources
-	// were never released — unbounded growth) and did redundant per-packet map
-	// writes under the lock. after the first packet of a flow in a bucket, this
-	// is a single map read and no writes.
+	maxPathCount := self.settings.StatsWindowMaxPathCount
+	admit := maxPathCount <= 0 || self.ip4WindowPaths.len()+self.ip6WindowPaths.len() < maxPathCount
+	var added, held bool
 	switch ipPath.Version {
 	case 4:
 		ip4Path := ipPath.ToIp4Path()
-
-		if eventBucket.ip4Paths == nil {
-			eventBucket.ip4Paths = map[Ip4Path]bool{}
+		// the counts are of sources and destinations; a server name would
+		// split one flow into two paths
+		ip4Path.ServerName = ""
+		added, held = self.ip4WindowPaths.add(ip4Path, self.eventBucketSerial, admit)
+		if added {
+			self.ip4DestinationSourceCount[ip4Path.Destination()] += 1
 		}
-		if eventBucket.ip4Paths[ip4Path] {
-			return
-		}
-		eventBucket.ip4Paths[ip4Path] = true
-
-		source := ip4Path.Source()
-		destination := ip4Path.Destination()
-
-		sourceCount, ok := self.ip4DestinationSourceCount[destination]
-		if !ok {
-			sourceCount = map[Ip4Path]int{}
-			self.ip4DestinationSourceCount[destination] = sourceCount
-		}
-		sourceCount[source] += 1
 	case 6:
 		ip6Path := ipPath.ToIp6Path()
-
-		if eventBucket.ip6Paths == nil {
-			eventBucket.ip6Paths = map[Ip6Path]bool{}
+		ip6Path.ServerName = ""
+		added, held = self.ip6WindowPaths.add(ip6Path, self.eventBucketSerial, admit)
+		if added {
+			self.ip6DestinationSourceCount[ip6Path.Destination()] += 1
 		}
-		if eventBucket.ip6Paths[ip6Path] {
-			return
-		}
-		eventBucket.ip6Paths[ip6Path] = true
-
-		source := ip6Path.Source()
-		destination := ip6Path.Destination()
-
-		sourceCount, ok := self.ip6DestinationSourceCount[destination]
-		if !ok {
-			sourceCount = map[Ip6Path]int{}
-			self.ip6DestinationSourceCount[destination] = sourceCount
-		}
-		sourceCount[source] += 1
 	default:
 		panic(fmt.Errorf("Bad protocol version %d", ipPath.Version))
+	}
+	if !held {
+		eventBucket.untrackedPathSendCount += 1
+		self.packetStats.untrackedPathSendCount += 1
+	}
+}
+
+// Releases the window paths last sent in a bucket older than the oldest the
+// window holds, from the front of their expiry order, and their sources.
+// must be called with `stateLock`
+func (self *multiClientChannel) expireWindowPathsWithLock() {
+	// the oldest bucket's serial; past the newest when the window is empty
+	oldestBucketSerial := uint64(0)
+	if bucketCount := uint64(len(self.eventBuckets)); bucketCount <= self.eventBucketSerial+1 {
+		oldestBucketSerial = self.eventBucketSerial + 1 - bucketCount
+	}
+	for {
+		ip4Path, ok := self.ip4WindowPaths.expireOldest(oldestBucketSerial)
+		if !ok {
+			break
+		}
+		destination := ip4Path.Destination()
+		if count := self.ip4DestinationSourceCount[destination]; count <= 1 {
+			delete(self.ip4DestinationSourceCount, destination)
+		} else {
+			self.ip4DestinationSourceCount[destination] = count - 1
+		}
+	}
+	for {
+		ip6Path, ok := self.ip6WindowPaths.expireOldest(oldestBucketSerial)
+		if !ok {
+			break
+		}
+		destination := ip6Path.Destination()
+		if count := self.ip6DestinationSourceCount[destination]; count <= 1 {
+			delete(self.ip6DestinationSourceCount, destination)
+		} else {
+			self.ip6DestinationSourceCount[destination] = count - 1
+		}
 	}
 }
 
@@ -24029,46 +24099,12 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 		self.packetStats.receiveAckByteCount -= eventBucket.receiveAckByteCount
 		self.packetStats.probeReceiveAckByteCount -= eventBucket.probeReceiveAckByteCount
 		self.packetStats.receiveSynCount -= eventBucket.receiveSynCount
+		self.packetStats.untrackedPathSendCount -= eventBucket.untrackedPathSendCount
 
 		for _, use := range eventBucket.receiveAckDestinationUses {
 			use.retired = true
 			if use.pending != 0 || use.retained {
 				self.removeReceiveAckDestinationBucketWithLock(use)
-			}
-		}
-		for ip4Path, _ := range eventBucket.ip4Paths {
-			source := ip4Path.Source()
-			destination := ip4Path.Destination()
-
-			sourceCount, ok := self.ip4DestinationSourceCount[destination]
-			if ok {
-				count := sourceCount[source]
-				if count-1 <= 0 {
-					delete(sourceCount, source)
-				} else {
-					sourceCount[source] = count - 1
-				}
-				if len(sourceCount) == 0 {
-					delete(self.ip4DestinationSourceCount, destination)
-				}
-			}
-		}
-
-		for ip6Path, _ := range eventBucket.ip6Paths {
-			source := ip6Path.Source()
-			destination := ip6Path.Destination()
-
-			sourceCount, ok := self.ip6DestinationSourceCount[destination]
-			if ok {
-				count := sourceCount[source]
-				if count-1 <= 0 {
-					delete(sourceCount, source)
-				} else {
-					sourceCount[source] = count - 1
-				}
-				if len(sourceCount) == 0 {
-					delete(self.ip6DestinationSourceCount, destination)
-				}
 			}
 		}
 	}
@@ -24088,6 +24124,7 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 	if 0 < i {
 		self.eventBuckets = self.eventBuckets[i:]
 	}
+	self.expireWindowPathsWithLock()
 }
 
 func (self *multiClientChannel) WindowStats() (*clientWindowStats, error) {
@@ -24177,14 +24214,14 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 	}
 
 	netSourceCounts := self.windowStatsSourceCounts[:0]
-	for ip4Path, sourceCounts := range self.ip4DestinationSourceCount {
+	for ip4Path, sourceCount := range self.ip4DestinationSourceCount {
 		if isPublicPort(ip4Path.DestinationPort) {
-			netSourceCounts = append(netSourceCounts, len(sourceCounts))
+			netSourceCounts = append(netSourceCounts, sourceCount)
 		}
 	}
-	for ip6Path, sourceCounts := range self.ip6DestinationSourceCount {
+	for ip6Path, sourceCount := range self.ip6DestinationSourceCount {
 		if isPublicPort(ip6Path.DestinationPort) {
-			netSourceCounts = append(netSourceCounts, len(sourceCounts))
+			netSourceCounts = append(netSourceCounts, sourceCount)
 		}
 	}
 	// keep the list for the next read unless a burst grew it past a small bound
@@ -24201,13 +24238,8 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 	if selectionIndex < len(netSourceCounts) {
 		maxSourceCount = netSourceCounts[selectionIndex]
 	}
-	netSourceCount := 0
-	for _, sourceCounts := range self.ip4DestinationSourceCount {
-		netSourceCount += len(sourceCounts)
-	}
-	for _, sourceCounts := range self.ip6DestinationSourceCount {
-		netSourceCount += len(sourceCounts)
-	}
+	// one window path a source and destination
+	netSourceCount := self.ip4WindowPaths.len() + self.ip6WindowPaths.len()
 	// loggerOrDefault, not raw self.log: this accessor is now also called
 	// from the scored-placement path (exitMetricsSnapshot), which runs
 	// against bare test fixtures that carry no logger the same way several
@@ -24215,16 +24247,16 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 	// self.log would panic on a nil interface's method set.
 	log := loggerOrDefault(self.log)
 	if log.V(2).Enabled() {
-		for ip4Path, sourceCounts := range self.ip4DestinationSourceCount {
+		for ip4Path, sourceCount := range self.ip4DestinationSourceCount {
 			if isPublicPort(ip4Path.DestinationPort) {
-				if len(sourceCounts) == maxSourceCount {
+				if sourceCount == maxSourceCount {
 					log.Infof("[multi]max source count %d = %v\n", maxSourceCount, ip4Path)
 				}
 			}
 		}
-		for ip6Path, sourceCounts := range self.ip6DestinationSourceCount {
+		for ip6Path, sourceCount := range self.ip6DestinationSourceCount {
 			if isPublicPort(ip6Path.DestinationPort) {
-				if len(sourceCounts) == maxSourceCount {
+				if sourceCount == maxSourceCount {
 					log.Infof("[multi]max source count %d = %v\n", maxSourceCount, ip6Path)
 				}
 			}
@@ -24243,6 +24275,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		// keyed by destination path and pruned to zero with their buckets,
 		// so the key count is exactly the window's distinct-destination set
 		sendDestinationCount:       len(self.ip4DestinationSourceCount) + len(self.ip6DestinationSourceCount),
+		untrackedPathSendCount:     self.packetStats.untrackedPathSendCount,
 		receiveAckDestinationCount: len(self.receiveAckDestinationBucketCounts),
 		sendAckCount:               self.packetStats.sendAckCount,
 		sendNackCount:              self.packetStats.sendNackCount,

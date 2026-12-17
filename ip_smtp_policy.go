@@ -28,11 +28,46 @@ const (
 	smtpMaxTlsClientHelloWireBytes = 68 * 1024
 	smtpMaxNegotiationBytes        = 2048
 	smtpMaxCommandLineBytes        = 510 // RFC 5321's 512 includes CRLF.
-	smtpMaxFlowCount               = 1024
-	smtpMaxOwnerFlowCount          = 128
 	smtpFlowIdleTimeout            = 5 * time.Minute
 	smtpFlowIdleReapInterval       = time.Minute
 )
+
+// The bounds of an smtp guard's flow table (smtpEgressGuard). A flow keeps
+// about 200 bytes once it is secure or rejected; until then it is negotiating
+// and keeps every byte of its pre-encryption prefix, up to
+// smtpMaxTlsClientHelloWireBytes (68 KiB, 2 KiB more on 587), until it
+// completes, ends (FIN, RST) or is idle for smtpFlowIdleTimeout. Past a bound a
+// new flow is refused, never an admitted one evicted, and the app's connection
+// is reset; it retries.
+type SmtpGuardSettings struct {
+	// The most flows the guard tracks, in any state. Nonpositive disables the
+	// bound.
+	MaxFlowCount int
+	// The most flows of one provider sender (a non-zero owner), so one remote
+	// client cannot fill a provider's table. Nonpositive disables the bound.
+	MaxOwnerFlowCount int
+	// The most negotiating flows, those still keeping a prefix. It applies
+	// only to a guard with no memory budget, as the multi client's: a
+	// budgeted guard charges each flow's prefix and parse scratch to its
+	// ledger (natSmtpFlowBytes), which bounds them. Nonpositive disables the
+	// bound.
+	MaxNegotiatingFlowCount int
+}
+
+// The bounds the multi client's guard, and a guard built without settings,
+// take; MaxNegotiatingFlowCount scales with the process memory budget.
+func DefaultSmtpGuardSettings() *SmtpGuardSettings {
+	return &SmtpGuardSettings{
+		MaxFlowCount:      1024,
+		MaxOwnerFlowCount: 128,
+		// A low-tier count (MemoryLowTierCount): 1024 unscaled, 8 at or below
+		// the iOS packet tunnel's 32 MiB, whose runtime reserve could not hold
+		// 1024 prefixes (72 MiB). A mail client's ClientHello is under 2 KiB
+		// and completes in one round trip, after which the guard frees the
+		// prefix, so 8 at once (0.6 MiB at most) is ample.
+		MaxNegotiatingFlowCount: MemoryLowTierCount(1024, 8),
+	}
+}
 
 type smtpEgressVerdict uint8
 
@@ -184,6 +219,11 @@ type smtpFlowState struct {
 	lastUsedTime time.Time
 }
 
+// Whether the flow still keeps, or may keep, its pre-encryption prefix.
+func (self *smtpFlowState) negotiating() bool {
+	return !self.secure && !self.rejected
+}
+
 // A finite-profile flow owns TLS scratch on the heap for its whole charged
 // lifetime. Keeping the 8-KiB bitset here avoids permanently growing arbitrary
 // caller goroutine stacks after their short-lived packet admission is released.
@@ -195,18 +235,25 @@ type smtpTlsScratch struct {
 // smtpEgressGuard keeps only the bounded, pre-encryption prefix of each SMTP
 // flow. Once TLS is identified the prefix is discarded and all later sequence
 // space stays opaque. A fresh SYN replaces the marker on tuple reuse, while
-// RST and FIN retire it.
+// RST and FIN retire it. Only a SYN or a payload opens a flow: a bare ACK,
+// FIN or RST of a tuple the guard does not hold, such as the last ACK of a
+// closed connection, passes with nothing to inspect, so a closed connection
+// holds no slot of the flow bounds (SmtpGuardSettings).
 //
 // One lock is intentionally sufficient: it is touched only by ports 465/587,
 // and a single SMTP stream's packets are ordered through the lock. The map and
-// every field have useful zero values, which keeps fixture-built clients safe.
+// every field have useful zero values, which keeps fixture-built clients safe:
+// nil settings take DefaultSmtpGuardSettings at the first inspection.
 type smtpEgressGuard struct {
-	memoryBudget     *TransferMemoryBudget
-	stateLock        sync.Mutex
-	flows            map[smtpFlowKey]*smtpFlowState
-	clock            uint64
-	timeNow          func() time.Time
-	nextIdleReapTime time.Time
+	memoryBudget *TransferMemoryBudget
+	settings     *SmtpGuardSettings
+	stateLock    sync.Mutex
+	flows        map[smtpFlowKey]*smtpFlowState
+	// the flows that are negotiating (smtpFlowState.negotiating)
+	negotiatingFlowCount int
+	clock                uint64
+	timeNow              func() time.Time
+	nextIdleReapTime     time.Time
 }
 
 func (self *smtpEgressGuard) inspect(ipPath *IpPath, payload []byte) smtpEgressVerdict {
@@ -278,6 +325,13 @@ func (self *smtpEgressGuard) inspectForOwnerResult(
 			flow.baseSet = true
 		}
 	} else if flow == nil {
+		if len(payload) == 0 {
+			// a bare ACK or FIN of a tuple the guard does not hold, such as
+			// the last ACK after a FIN or RST retired it, has nothing to
+			// inspect. A flow opened for it would hold its slots until the
+			// idle reap; the tuple's next SYN or payload opens one.
+			return smtpEgressInspection{verdict: smtpEgressAllow}
+		}
 		var admitted bool
 		flow, admitted = self.newFlowWithLock(key, ipPath.DestinationPort, now)
 		if !admitted {
@@ -303,6 +357,9 @@ func (self *smtpEgressGuard) inspectForOwnerResult(
 	}
 	wasSecure := flow.secure
 	if !flow.inspectPayload(segmentSequence, payload) {
+		if flow.negotiating() {
+			self.negotiatingFlowCount -= 1
+		}
 		flow.stream = nil
 		flow.parseOffset = 0
 		flow.rejected = true
@@ -312,12 +369,22 @@ func (self *smtpEgressGuard) inspectForOwnerResult(
 		}
 	}
 	if !wasSecure && flow.secure {
+		self.negotiatingFlowCount -= 1
 		return smtpEgressInspection{
 			verdict:      smtpEgressAllow,
 			becameSecure: true,
 		}
 	}
 	return smtpEgressInspection{verdict: smtpEgressAllow}
+}
+
+// settingsWithLock returns the guard's settings, the defaults when it was
+// given none. Caller holds stateLock.
+func (self *smtpEgressGuard) settingsWithLock() *SmtpGuardSettings {
+	if self.settings == nil {
+		self.settings = DefaultSmtpGuardSettings()
+	}
+	return self.settings
 }
 
 // currentTimeWithLock returns the guard's time source. Caller holds stateLock.
@@ -357,20 +424,32 @@ func (self *smtpEgressGuard) ownerFlowCountWithLock(ownerId Id) int {
 }
 
 // Allocates state without evicting a live tuple. Overflow is rejected so one
-// sender, or a group of senders, cannot reset an admitted flow. Caller holds
-// stateLock and has already reaped idle flows.
+// sender, or a group of senders, cannot reset an admitted flow. A new flow is
+// negotiating, so a full negotiating count refuses it too, even when it would
+// replace a secure or rejected tuple. Caller holds stateLock and has already
+// reaped idle flows.
 func (self *smtpEgressGuard) newFlowWithLock(
 	key smtpFlowKey,
 	destinationPort int,
 	now time.Time,
 ) (*smtpFlowState, bool) {
-	_, replacing := self.flows[key]
-	if !replacing && key.ownerId != (Id{}) &&
-		smtpMaxOwnerFlowCount <= self.ownerFlowCountWithLock(key.ownerId) {
+	settings := self.settingsWithLock()
+	replaced, replacing := self.flows[key]
+	if !replacing && key.ownerId != (Id{}) && 0 < settings.MaxOwnerFlowCount &&
+		settings.MaxOwnerFlowCount <= self.ownerFlowCountWithLock(key.ownerId) {
 		return nil, false
 	}
-	if !replacing && smtpMaxFlowCount <= len(self.flows) {
+	if !replacing && 0 < settings.MaxFlowCount && settings.MaxFlowCount <= len(self.flows) {
 		return nil, false
+	}
+	if self.memoryBudget == nil && 0 < settings.MaxNegotiatingFlowCount {
+		negotiatingFlowCount := self.negotiatingFlowCount
+		if replacing && replaced.negotiating() {
+			negotiatingFlowCount -= 1
+		}
+		if settings.MaxNegotiatingFlowCount <= negotiatingFlowCount {
+			return nil, false
+		}
 	}
 	memory, admitted := reserveNatMemory(self.memoryBudget, natSmtpFlowBytes)
 	if !admitted {
@@ -386,12 +465,16 @@ func (self *smtpEgressGuard) newFlowWithLock(
 	}
 	self.deleteFlowWithLock(key)
 	self.flows[key] = flow
+	self.negotiatingFlowCount += 1
 	return flow, true
 }
 
 func (self *smtpEgressGuard) deleteFlowWithLock(key smtpFlowKey) {
 	if flow := self.flows[key]; flow != nil {
 		delete(self.flows, key)
+		if flow.negotiating() {
+			self.negotiatingFlowCount -= 1
+		}
 		flow.stream = nil
 		flow.tlsScratch = nil
 		flow.memory.release()

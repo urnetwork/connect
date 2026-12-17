@@ -13,18 +13,61 @@ import (
 )
 
 func DefaultStreamManagerSettings() *StreamManagerSettings {
+	return defaultStreamManagerSettingsWithMemoryTarget(0)
+}
+
+// The defaults for an owner's memory target (defaultStreamBufferSettingsWithMemoryTarget).
+func defaultStreamManagerSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *StreamManagerSettings {
 	return &StreamManagerSettings{
-		StreamBufferSettings: DefaultStreamBufferSettings(),
+		StreamBufferSettings: defaultStreamBufferSettingsWithMemoryTarget(memoryTargetByteCount),
 		// WebRtcSettings:       DefaultWebRtcSettings(),
 	}
 }
 
 func DefaultStreamBufferSettings() *StreamBufferSettings {
-	return &StreamBufferSettings{
-		ReadTimeout:          time.Duration(-1),
-		WriteTimeout:         time.Duration(-1),
-		P2pTransportSettings: DefaultP2pTransportSettings(),
+	return defaultStreamBufferSettingsWithMemoryTarget(0)
+}
+
+// The defaults for an owner's memory target. No ledger charges a stream
+// sequence, its P2P transports or a held open request, so in the low-memory
+// tier (memoryTargetLowTierCount) their counts take a phone's values; at or
+// above 64 MiB, and with no target, the defaults.
+func defaultStreamBufferSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *StreamBufferSettings {
+	settings := &StreamBufferSettings{
+		ReadTimeout:  time.Duration(-1),
+		WriteTimeout: time.Duration(-1),
+		// a normal client has a small number of adjacent streams; the bound
+		// keeps a stalled teardown from turning repeated StreamOpen frames into
+		// unbounded memory
+		MaxPendingOpenRequestCount: 128,
+		MaxManagedOpenRequestCount: 1024,
+		MaxLiveSequenceCount:       1024,
+		// intermediary hops count only toward MaxLiveSequenceCount
+		MaxIntermediarySequenceCount: 0,
+		P2pTransportSettings:         DefaultP2pTransportSettings(),
 	}
+	// One P2P connection carries an endpoint stream (two an intermediary
+	// hop), and past the target's MaxPeerConnectionCount a stream only waits
+	// at connection admission while the platform transport carries its
+	// traffic. Two more let a waiting stream take a connection that frees. On
+	// iOS's 28-MiB target, 14 + 2: about 10 KiB an endpoint stream, where the
+	// default's 1024 retained 9.8-10.9 MB of endpoint streams and 45.7-46.3 MB
+	// of relayed ones.
+	unscaledLiveSequenceCount := settings.MaxLiveSequenceCount
+	lowTierLiveSequenceCount := defaultWebRtcSettingsWithMemoryTarget(memoryTargetByteCount).MaxPeerConnectionCount + 2
+	settings.MaxLiveSequenceCount = memoryTargetLowTierCount(memoryTargetByteCount, unscaledLiveSequenceCount, lowTierLiveSequenceCount)
+	// a replacement holds its request while it joins the generation it
+	// retires, which counts toward the live cap until its join ends
+	settings.MaxManagedOpenRequestCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.MaxManagedOpenRequestCount, lowTierLiveSequenceCount)
+	// A relayed hop costs about 45 KiB (two private route managers, two
+	// transports and two forward workers) and two P2P connections, and any
+	// payer may name a phone as an intermediary without its consent: 2 in the
+	// low-memory tier, growing toward the live default, which bounds relayed
+	// hops by itself at and above 64 MiB.
+	if count := memoryTargetLowTierCount(memoryTargetByteCount, unscaledLiveSequenceCount, 2); count < unscaledLiveSequenceCount {
+		settings.MaxIntermediarySequenceCount = count
+	}
+	return settings
 }
 
 type StreamManagerSettings struct {
@@ -525,9 +568,29 @@ func (self *StreamManager) authenticateStreamDestination(streamId Id, destinatio
 }
 
 // StreamBufferSettings configures stream forwarding and adjacent P2P workers.
+// The counts bound remote control state (the platform lists every hop of
+// every contract that streams through this client); each is read once, when
+// the StreamBuffer is built, and a nonpositive count takes its default unless
+// its comment says otherwise.
 type StreamBufferSettings struct {
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
+
+	// StreamOpen controls waiting for their stream id's lifecycle worker.
+	MaxPendingOpenRequestCount int
+	// Open requests in lifecycle work, including one blocked joining the
+	// generation its replacement retires. A terminal request leaves, so
+	// sequential churn cannot exhaust it; past it a new stream id is refused.
+	MaxManagedOpenRequestCount int
+	// Stream sequences in existence: published, and retired generations whose
+	// replacement is still joining their teardown. A replacement of a live
+	// stream id remains admissible at the cap; a new stream id is refused, and
+	// its peers stay on the platform transport, as for a stream provider
+	// policy refuses, until a later StreamOpen of its grant finds room.
+	MaxLiveSequenceCount int
+	// Of those, the sequences that relay between two peers (intermediary
+	// hops). Nonpositive: no separate cap.
+	MaxIntermediarySequenceCount int
 
 	P2pTransportSettings *P2pTransportSettings
 }
@@ -541,21 +604,6 @@ type streamSequenceId struct {
 	StreamId       Id
 }
 
-// maxPendingStreamOpenRequests bounds remote control state waiting for the
-// lifecycle worker. A normal client has only a small number of adjacent
-// streams, while the fixed limit prevents a stalled teardown from turning
-// repeated StreamOpen frames into unbounded memory growth.
-const maxPendingStreamOpenRequests = 128
-
-// maxManagedStreamOpenRequests bounds active lifecycle work, including
-// requests currently blocked while joining a retired generation. Terminal
-// requests leave this registry, so sequential stream churn cannot exhaust it.
-const maxManagedStreamOpenRequests = 1024
-
-// Hard-bounds published sequence state independently from transient lifecycle
-// work. Replacement of an existing stream id remains admissible at the limit.
-const maxLiveStreamSequences = 1024
-
 // streamOpenRequest is an immutable StreamOpen snapshot owned by the lifecycle
 // worker. Generation distinguishes a superseding open or close for the same
 // stream id while an older generation is waiting for teardown.
@@ -566,6 +614,12 @@ type streamOpenRequest struct {
 	streamId      Id
 	generation    uint64
 	forwarding    bool
+}
+
+// Whether the request names both of its hop's peers: this client relays
+// between them.
+func (self *streamOpenRequest) intermediary() bool {
+	return self.sourceId != nil && self.destinationId != nil
 }
 
 // streamLifecycleSnapshot captures one managed request or live sequence for a
@@ -616,6 +670,16 @@ type StreamBuffer struct {
 	streamSequencesByStreamId    map[Id]*StreamSequence
 	pendingForwardingEnrollments map[Id]streamForwardingEnrollment
 	pendingReciprocalEnrollments map[Id]streamForwardingEnrollment
+	// Retired generations a replacing open request is still joining, guarded
+	// by mutex. They are out of both indexes but count toward the live caps
+	// until the join ends.
+	retiringStreamSequences map[*StreamSequence]bool
+
+	// The settings' counts, nonpositive ones at their defaults. Immutable.
+	pendingOpenRequestLimit   int
+	managedOpenRequestLimit   int
+	liveSequenceLimit         int
+	intermediarySequenceLimit int
 
 	// Tests use this hook to stall old-generation teardown before its owned
 	// join, without changing production lifecycle behavior.
@@ -650,6 +714,13 @@ type StreamBuffer struct {
 
 // NewStreamBuffer initializes bounded per-stream lifecycle ownership.
 func NewStreamBuffer(ctx context.Context, streamManager *StreamManager, streamBufferSettings *StreamBufferSettings) *StreamBuffer {
+	defaults := DefaultStreamBufferSettings()
+	limit := func(count int, defaultCount int) int {
+		if count <= 0 {
+			return defaultCount
+		}
+		return count
+	}
 	return &StreamBuffer{
 		ctx:                       ctx,
 		streamManager:             streamManager,
@@ -661,7 +732,52 @@ func NewStreamBuffer(ctx context.Context, streamManager *StreamManager, streamBu
 		sequenceWorkerAdmission:   newLifecycleAdmission(),
 		streamSequences:           map[streamSequenceId]*StreamSequence{},
 		streamSequencesByStreamId: map[Id]*StreamSequence{},
+		retiringStreamSequences:   map[*StreamSequence]bool{},
+		pendingOpenRequestLimit:   limit(streamBufferSettings.MaxPendingOpenRequestCount, defaults.MaxPendingOpenRequestCount),
+		managedOpenRequestLimit:   limit(streamBufferSettings.MaxManagedOpenRequestCount, defaults.MaxManagedOpenRequestCount),
+		liveSequenceLimit:         limit(streamBufferSettings.MaxLiveSequenceCount, defaults.MaxLiveSequenceCount),
+		intermediarySequenceLimit: max(0, streamBufferSettings.MaxIntermediarySequenceCount),
 	}
+}
+
+// Whether a sequence for streamId, an intermediary hop when intermediary, fits
+// the live caps beside the sequences in existence. The live sequence it would
+// replace frees its place. Caller holds mutex.
+func (self *StreamBuffer) sequenceAdmissibleWithLock(streamId Id, intermediary bool) bool {
+	replaced := self.streamSequencesByStreamId[streamId]
+	if replaced == nil &&
+		self.liveSequenceLimit <= len(self.streamSequencesByStreamId)+len(self.retiringStreamSequences) {
+		return false
+	}
+	if !intermediary || self.intermediarySequenceLimit <= 0 {
+		return true
+	}
+	intermediaryCount := 0
+	for _, sequence := range self.streamSequencesByStreamId {
+		if sequence != replaced && sequence.intermediary() {
+			intermediaryCount += 1
+		}
+	}
+	for sequence := range self.retiringStreamSequences {
+		if sequence.intermediary() {
+			intermediaryCount += 1
+		}
+	}
+	return intermediaryCount < self.intermediarySequenceLimit
+}
+
+// Takes a sequence out of both indexes for its replacement to join, counted
+// toward the live caps until retiredJoined. Caller holds mutex.
+func (self *StreamBuffer) retireStreamSequenceWithLock(streamSequence *StreamSequence) {
+	self.removeStreamSequenceWithLock(streamSequence)
+	self.retiringStreamSequences[streamSequence] = true
+}
+
+// A retired generation's teardown has finished.
+func (self *StreamBuffer) retiredJoined(streamSequence *StreamSequence) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	delete(self.retiringStreamSequences, streamSequence)
 }
 
 // ResetStreams cancels all stream sequences except those in `keep`.
@@ -754,20 +870,19 @@ func (self *StreamBuffer) openAuthorizedStream(sourceId *Id, destinationId *Id, 
 		return false, errors.New("Done.")
 	}
 	_, alreadyPending := self.pendingOpenRequests[streamId]
-	if !alreadyPending && maxPendingStreamOpenRequests <= len(self.pendingOpenRequests) {
+	if !alreadyPending && self.pendingOpenRequestLimit <= len(self.pendingOpenRequests) {
 		self.managementStateLock.Unlock()
 		return false, errors.New("Stream open queue full.")
 	}
-	if _, managed := self.managedOpenRequests[streamId]; !managed && maxManagedStreamOpenRequests <= len(self.managedOpenRequests) {
+	if _, managed := self.managedOpenRequests[streamId]; !managed && self.managedOpenRequestLimit <= len(self.managedOpenRequests) {
 		self.managementStateLock.Unlock()
 		return false, errors.New("Managed stream open limit reached.")
 	}
 	self.managementStateLock.Unlock()
 	self.mutex.Lock()
-	_, alreadyLive := self.streamSequencesByStreamId[streamId]
-	tooManyLiveStreams := !alreadyLive && maxLiveStreamSequences <= len(self.streamSequencesByStreamId)
+	admissible := self.sequenceAdmissibleWithLock(streamId, request.intermediary())
 	self.mutex.Unlock()
-	if tooManyLiveStreams {
+	if !admissible {
 		return false, errors.New("Live stream limit reached.")
 	}
 
@@ -795,7 +910,7 @@ func (self *StreamBuffer) openAuthorizedStream(sourceId *Id, destinationId *Id, 
 			return false, errors.New("Done.")
 		}
 		alreadyPending = self.pendingOpenRequests[streamId] != nil
-		if !alreadyPending && maxPendingStreamOpenRequests <= len(self.pendingOpenRequests) {
+		if !alreadyPending && self.pendingOpenRequestLimit <= len(self.pendingOpenRequests) {
 			self.managementStateLock.Unlock()
 			self.streamManager.Client().RouteManager().finishWriterStreamAliasGeneration(streamId, generation)
 			return false, errors.New("Stream open queue full.")
@@ -805,7 +920,7 @@ func (self *StreamBuffer) openAuthorizedStream(sourceId *Id, destinationId *Id, 
 			self.streamManager.Client().RouteManager().finishWriterStreamAliasGeneration(streamId, generation)
 			return true, nil
 		}
-		if _, managed := self.managedOpenRequests[streamId]; !managed && maxManagedStreamOpenRequests <= len(self.managedOpenRequests) {
+		if _, managed := self.managedOpenRequests[streamId]; !managed && self.managedOpenRequestLimit <= len(self.managedOpenRequests) {
 			self.managementStateLock.Unlock()
 			self.streamManager.Client().RouteManager().finishWriterStreamAliasGeneration(streamId, generation)
 			return false, errors.New("Managed stream open limit reached.")
@@ -840,13 +955,13 @@ func (self *StreamBuffer) openAuthorizedStream(sourceId *Id, destinationId *Id, 
 			return true, nil
 		}
 		alreadyPending = self.pendingOpenRequests[streamId] != nil
-		if !alreadyPending && maxPendingStreamOpenRequests <= len(self.pendingOpenRequests) {
+		if !alreadyPending && self.pendingOpenRequestLimit <= len(self.pendingOpenRequests) {
 			self.mutex.Unlock()
 			self.managementStateLock.Unlock()
 			self.streamManager.Client().RouteManager().finishWriterStreamAliasGeneration(streamId, generation)
 			return false, errors.New("Stream open queue full.")
 		}
-		if _, managed := self.managedOpenRequests[streamId]; !managed && maxManagedStreamOpenRequests <= len(self.managedOpenRequests) {
+		if _, managed := self.managedOpenRequests[streamId]; !managed && self.managedOpenRequestLimit <= len(self.managedOpenRequests) {
 			self.mutex.Unlock()
 			self.managementStateLock.Unlock()
 			self.streamManager.Client().RouteManager().finishWriterStreamAliasGeneration(streamId, generation)
@@ -937,6 +1052,7 @@ func (self *StreamBuffer) processOpenRequest(request *streamOpenRequest) error {
 				self.beforeRetiredStreamJoinForTest(retired)
 			}
 			retired.CloseAndWait()
+			self.retiredJoined(retired)
 			continue
 		}
 
@@ -1013,10 +1129,10 @@ func (self *StreamBuffer) prepareOpenRequest(
 	}
 	if streamSequence != nil {
 		retired = streamSequence
-		self.removeStreamSequenceWithLock(retired)
+		self.retireStreamSequenceWithLock(retired)
 	} else if streamSequence = self.streamSequencesByStreamId[request.streamId]; streamSequence != nil {
 		retired = streamSequence
-		self.removeStreamSequenceWithLock(retired)
+		self.retireStreamSequenceWithLock(retired)
 	}
 	self.mutex.Unlock()
 	self.managementStateLock.Unlock()
@@ -1062,13 +1178,13 @@ func (self *StreamBuffer) prepareOpenRequest(
 	}
 	self.mutex.Lock()
 	if existing := self.streamSequencesByStreamId[request.streamId]; existing != nil {
-		self.removeStreamSequenceWithLock(existing)
+		self.retireStreamSequenceWithLock(existing)
 		self.mutex.Unlock()
 		self.managementStateLock.Unlock()
 		streamSequence.Cancel()
 		return nil, existing, true
 	}
-	if maxLiveStreamSequences <= len(self.streamSequencesByStreamId) {
+	if !self.sequenceAdmissibleWithLock(request.streamId, request.intermediary()) {
 		self.mutex.Unlock()
 		self.managementStateLock.Unlock()
 		streamSequence.Cancel()
@@ -1445,6 +1561,11 @@ func NewStreamSequence(
 		idleCondition:        NewIdleCondition(),
 	}
 	return streamSequence
+}
+
+// Whether this hop relays between two peers rather than ending at this client.
+func (self *StreamSequence) intermediary() bool {
+	return self.sourceId != nil && self.destinationId != nil
 }
 
 // activateWriterStreamAliasScope installs generation-gated ownership for an

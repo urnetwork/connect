@@ -796,8 +796,10 @@ func TestSmtpGuardNamespacesProviderFlowsBySource(t *testing.T) {
 
 func TestSmtpGuardRejectsProviderOwnerOverflowWithoutEviction(t *testing.T) {
 	var guard smtpEgressGuard
+	settings := DefaultSmtpGuardSettings()
+	maxOwnerFlowCount := settings.MaxOwnerFlowCount
 	ownerId := NewId()
-	for index := 0; index < smtpMaxOwnerFlowCount; index++ {
+	for index := 0; index < maxOwnerFlowCount; index++ {
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspectForOwner(
 			ownerId,
 			smtpTestSyn(18000+index, smtpImplicitTlsPort, uint32(index+1)),
@@ -810,9 +812,9 @@ func TestSmtpGuardRejectsProviderOwnerOverflowWithoutEviction(t *testing.T) {
 		t.Fatal("could not build first owner flow key")
 	}
 	overflowPath := smtpTestSyn(
-		18000+smtpMaxOwnerFlowCount,
+		18000+maxOwnerFlowCount,
 		smtpImplicitTlsPort,
-		uint32(smtpMaxOwnerFlowCount+1),
+		uint32(maxOwnerFlowCount+1),
 	)
 	requireSmtpVerdict(t, smtpEgressReject, guard.inspectForOwner(ownerId, overflowPath, nil))
 	overflowKey, ok := smtpFlowKeyForOwnerPath(ownerId, overflowPath)
@@ -828,8 +830,8 @@ func TestSmtpGuardRejectsProviderOwnerOverflowWithoutEviction(t *testing.T) {
 			ownerFlowCount += 1
 		}
 	}
-	if ownerFlowCount != smtpMaxOwnerFlowCount {
-		t.Fatalf("provider owner retained %d SYN entries, want %d", ownerFlowCount, smtpMaxOwnerFlowCount)
+	if ownerFlowCount != maxOwnerFlowCount {
+		t.Fatalf("provider owner retained %d SYN entries, want %d", ownerFlowCount, maxOwnerFlowCount)
 	}
 	if _, ok := guard.flows[firstKey]; !ok {
 		t.Fatal("owner overflow evicted an admitted flow")
@@ -933,7 +935,9 @@ func TestSmtpGuardIdleReaperKeepsRecentlyActiveFlow(t *testing.T) {
 
 func TestSmtpGuardBoundsFlowTable(t *testing.T) {
 	var guard smtpEgressGuard
-	for index := 0; index < smtpMaxFlowCount; index++ {
+	settings := DefaultSmtpGuardSettings()
+	maxFlowCount := settings.MaxFlowCount
+	for index := 0; index < maxFlowCount; index++ {
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
 			smtpTestSyn(10000+index, smtpImplicitTlsPort, uint32(index+1)), nil,
 		))
@@ -943,12 +947,12 @@ func TestSmtpGuardBoundsFlowTable(t *testing.T) {
 	if !ok {
 		t.Fatal("could not build first global flow key")
 	}
-	overflowPath := smtpTestSyn(10000+smtpMaxFlowCount, smtpImplicitTlsPort, smtpMaxFlowCount+1)
+	overflowPath := smtpTestSyn(10000+maxFlowCount, smtpImplicitTlsPort, uint32(maxFlowCount+1))
 	requireSmtpVerdict(t, smtpEgressReject, guard.inspect(overflowPath, nil))
 	guard.stateLock.Lock()
 	defer guard.stateLock.Unlock()
-	if len(guard.flows) != smtpMaxFlowCount {
-		t.Fatalf("SMTP flow table size = %d, want %d", len(guard.flows), smtpMaxFlowCount)
+	if len(guard.flows) != maxFlowCount {
+		t.Fatalf("SMTP flow table size = %d, want %d", len(guard.flows), maxFlowCount)
 	}
 	if _, ok := guard.flows[firstKey]; !ok {
 		t.Fatal("global overflow evicted an admitted flow")
@@ -957,13 +961,16 @@ func TestSmtpGuardBoundsFlowTable(t *testing.T) {
 
 func TestSmtpGuardRejectsGlobalOwnerOverflowWithoutEviction(t *testing.T) {
 	var guard smtpEgressGuard
-	ownerCount := smtpMaxFlowCount / smtpMaxOwnerFlowCount
+	settings := DefaultSmtpGuardSettings()
+	maxFlowCount := settings.MaxFlowCount
+	maxOwnerFlowCount := settings.MaxOwnerFlowCount
+	ownerCount := maxFlowCount / maxOwnerFlowCount
 	ownerIds := make([]Id, ownerCount)
 	for ownerIndex := range ownerIds {
 		ownerIds[ownerIndex] = NewId()
 	}
-	for index := 0; index < smtpMaxFlowCount; index++ {
-		ownerId := ownerIds[index/smtpMaxOwnerFlowCount]
+	for index := 0; index < maxFlowCount; index++ {
+		ownerId := ownerIds[index/maxOwnerFlowCount]
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspectForOwner(
 			ownerId,
 			smtpTestPath(20000+index, smtpImplicitTlsPort, uint32(index+1)),
@@ -976,7 +983,7 @@ func TestSmtpGuardRejectsGlobalOwnerOverflowWithoutEviction(t *testing.T) {
 		t.Fatal("could not build protected global flow key")
 	}
 	overflowOwnerId := NewId()
-	overflowPath := smtpTestSyn(20000+smtpMaxFlowCount, smtpImplicitTlsPort, 50000)
+	overflowPath := smtpTestSyn(20000+maxFlowCount, smtpImplicitTlsPort, 50000)
 	requireSmtpVerdict(t, smtpEgressReject, guard.inspectForOwner(
 		overflowOwnerId,
 		overflowPath,
@@ -989,15 +996,17 @@ func TestSmtpGuardRejectsGlobalOwnerOverflowWithoutEviction(t *testing.T) {
 	if protectedFlow == nil || !protectedFlow.secure {
 		t.Fatal("global overflow evicted an admitted secure flow")
 	}
-	if len(guard.flows) != smtpMaxFlowCount {
-		t.Fatalf("SMTP flow table size = %d, want %d", len(guard.flows), smtpMaxFlowCount)
+	if len(guard.flows) != maxFlowCount {
+		t.Fatalf("SMTP flow table size = %d, want %d", len(guard.flows), maxFlowCount)
 	}
 }
 
 func TestSmtpGuardTupleReplacementAtCapacityDoesNotEvictAnotherFlow(t *testing.T) {
 	var guard smtpEgressGuard
+	settings := DefaultSmtpGuardSettings()
+	maxFlowCount := settings.MaxFlowCount
 	const firstSourcePort = 12000
-	for index := 0; index < smtpMaxFlowCount; index++ {
+	for index := 0; index < maxFlowCount; index++ {
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
 			smtpTestPath(firstSourcePort+index, smtpImplicitTlsPort, uint32(index+1)),
 			smtpTestClientHello,
@@ -1009,7 +1018,7 @@ func TestSmtpGuardTupleReplacementAtCapacityDoesNotEvictAnotherFlow(t *testing.T
 	if !ok {
 		t.Fatal("could not build the first SMTP flow key")
 	}
-	lastSourcePort := firstSourcePort + smtpMaxFlowCount - 1
+	lastSourcePort := firstSourcePort + maxFlowCount - 1
 	requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
 		smtpTestSyn(lastSourcePort, smtpImplicitTlsPort, 50000),
 		nil,
@@ -1017,8 +1026,8 @@ func TestSmtpGuardTupleReplacementAtCapacityDoesNotEvictAnotherFlow(t *testing.T
 
 	guard.stateLock.Lock()
 	defer guard.stateLock.Unlock()
-	if len(guard.flows) != smtpMaxFlowCount {
-		t.Fatalf("SMTP tuple replacement left %d flows, want %d", len(guard.flows), smtpMaxFlowCount)
+	if len(guard.flows) != maxFlowCount {
+		t.Fatalf("SMTP tuple replacement left %d flows, want %d", len(guard.flows), maxFlowCount)
 	}
 	if _, ok := guard.flows[firstKey]; !ok {
 		t.Fatal("SMTP tuple replacement evicted an unrelated established flow")
@@ -1085,5 +1094,374 @@ func TestTcpRstForSmtpPolicyReject(t *testing.T) {
 	if secondReset := tcpRstForPolicyReject(rstPacket); secondReset != nil {
 		MessagePoolReturn(secondReset)
 		t.Fatal("policy reset builder answered a reset with another reset")
+	}
+}
+
+// A full negotiating count refuses a new flow, and every way a flow stops
+// negotiating (its ClientHello completes, its stream is rejected, FIN, RST,
+// the idle reap) admits the next one; secure and rejected flows keep their
+// table slots but do not count.
+func TestSmtpGuardNegotiatingFlowsAdmitTheNextOnceOneStopsNegotiating(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	guard := smtpEgressGuard{
+		settings: &SmtpGuardSettings{
+			MaxFlowCount:            1024,
+			MaxOwnerFlowCount:       128,
+			MaxNegotiatingFlowCount: 1,
+		},
+		timeNow: func() time.Time {
+			return now
+		},
+	}
+	const synSequence = uint32(1000)
+	sourcePort := 42000
+	open := func() (int, smtpEgressVerdict) {
+		sourcePort += 1
+		return sourcePort, guard.inspect(smtpTestSyn(sourcePort, smtpImplicitTlsPort, synSequence), nil)
+	}
+	stops := []struct {
+		name string
+		stop func(port int)
+	}{
+		{name: "secure", stop: func(port int) {
+			requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
+				smtpTestPath(port, smtpImplicitTlsPort, synSequence+1), smtpTestClientHello,
+			))
+		}},
+		{name: "rejected", stop: func(port int) {
+			requireSmtpVerdict(t, smtpEgressReject, guard.inspect(
+				smtpTestPath(port, smtpImplicitTlsPort, synSequence+1), []byte("EHLO a.example\r\n"),
+			))
+		}},
+		{name: "fin", stop: func(port int) {
+			path := smtpTestPath(port, smtpImplicitTlsPort, synSequence+1)
+			path.Fin = true
+			requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(path, nil))
+		}},
+		{name: "rst", stop: func(port int) {
+			path := smtpTestPath(port, smtpImplicitTlsPort, synSequence+1)
+			path.Rst = true
+			requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(path, nil))
+		}},
+		{name: "idle", stop: func(port int) {
+			// the next flow's packet runs the reap
+			now = now.Add(smtpFlowIdleTimeout + smtpFlowIdleReapInterval)
+		}},
+	}
+	port, verdict := open()
+	requireSmtpVerdict(t, smtpEgressAllow, verdict)
+	for _, s := range stops {
+		if _, verdict := open(); verdict != smtpEgressReject {
+			t.Fatalf("before %s: a flow past the negotiating cap was admitted", s.name)
+		}
+		s.stop(port)
+		if port, verdict = open(); verdict != smtpEgressAllow {
+			t.Fatalf("after %s: the next flow was refused", s.name)
+		}
+	}
+
+	guard.stateLock.Lock()
+	defer guard.stateLock.Unlock()
+	negotiatingFlowCount := 0
+	for _, flow := range guard.flows {
+		if flow.negotiating() {
+			negotiatingFlowCount += 1
+		}
+	}
+	if negotiatingFlowCount != 1 || guard.negotiatingFlowCount != negotiatingFlowCount {
+		t.Fatalf("%d negotiating flows counted as %d, want 1", negotiatingFlowCount, guard.negotiatingFlowCount)
+	}
+}
+
+// A guard with a memory budget charges every flow to its ledger, so the
+// negotiating count does not refuse its flows.
+func TestSmtpGuardNegotiatingFlowsDoNotBindABudgetedGuard(t *testing.T) {
+	guard := smtpEgressGuard{
+		memoryBudget: NewTransferMemoryBudget(4 * natSmtpFlowBytes),
+		settings: &SmtpGuardSettings{
+			MaxFlowCount:            1024,
+			MaxOwnerFlowCount:       128,
+			MaxNegotiatingFlowCount: 1,
+		},
+	}
+	defer guard.close()
+	for index := range 3 {
+		requireSmtpVerdict(t, smtpEgressAllow, guard.inspectForOwner(
+			NewId(),
+			smtpTestSyn(43000+index, smtpImplicitTlsPort, 1000),
+			nil,
+		))
+	}
+}
+
+// The negotiating flows are a low-tier count: the unscaled 1024 unbudgeted
+// and at Android's 64 MiB, 8 at the iOS packet tunnel's 32 MiB.
+func TestSmtpGuardSettingsNegotiatingFlowsAreALowTierCount(t *testing.T) {
+	previous := MemoryBudget()
+	defer SetMemoryBudget(previous)
+	for _, c := range []struct {
+		budgetByteCount ByteCount
+		want            int
+	}{
+		{budgetByteCount: 0, want: 1024},
+		{budgetByteCount: mib(64), want: 1024},
+		{budgetByteCount: mib(32), want: 8},
+	} {
+		SetMemoryBudget(c.budgetByteCount)
+		settings := DefaultSmtpGuardSettings()
+		if settings.MaxNegotiatingFlowCount != c.want || settings.MaxFlowCount != 1024 {
+			t.Errorf("at a %d-byte budget the smtp guard keeps %d negotiating of %d flows, want %d of 1024",
+				c.budgetByteCount, settings.MaxNegotiatingFlowCount, settings.MaxFlowCount, c.want)
+		}
+	}
+}
+
+// An smtp guard with the settings the iOS packet tunnel's multi client takes,
+// whose negotiating flows are the low tier's (8), and whose clock stands
+// still, so no idle reap retires a flow during a test.
+func newSmtpTestIosGuard(t *testing.T) *smtpEgressGuard {
+	t.Helper()
+	var settings *SmtpGuardSettings
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		settings = DefaultMultiClientSettings().SmtpGuardSettings
+	})
+	if settings.MaxNegotiatingFlowCount <= 0 || settings.MaxFlowCount <= settings.MaxNegotiatingFlowCount {
+		t.Fatalf("the iOS smtp guard keeps %d negotiating of %d flows, want a negotiating cap below the flow cap",
+			settings.MaxNegotiatingFlowCount, settings.MaxFlowCount)
+	}
+	now := time.Unix(1_000_000, 0)
+	return &smtpEgressGuard{
+		settings: settings,
+		timeNow: func() time.Time {
+			return now
+		},
+	}
+}
+
+// One mail client's smtp connection through a guard, each segment parsed from
+// a packet as the tun hands it. An app segment is inspected, and a server
+// segment retires the app's tuple on FIN or RST (retireReturnForOwner), as the
+// multi client and the provider do. The zero owner is the client side.
+type smtpTestConnection struct {
+	t          *testing.T
+	guard      *smtpEgressGuard
+	ownerId    Id
+	appPort    int
+	serverPort int
+	// the app's next sequence number
+	sequence uint32
+	// the server's next sequence number
+	serverSequence uint32
+}
+
+// A connection from an app port to an smtp server port, at the given owner.
+func newSmtpTestConnection(t *testing.T, guard *smtpEgressGuard, ownerId Id, appPort int, serverPort int) *smtpTestConnection {
+	return &smtpTestConnection{
+		t:              t,
+		guard:          guard,
+		ownerId:        ownerId,
+		appPort:        appPort,
+		serverPort:     serverPort,
+		sequence:       1000,
+		serverSequence: 9000,
+	}
+}
+
+// Sends one segment at sequence, from the app or from the server; a server
+// segment's verdict is always allow.
+func (self *smtpTestConnection) segment(fromServer bool, flags byte, sequence uint32, payload []byte) smtpEgressVerdict {
+	self.t.Helper()
+	path := &IpPath{
+		Version:         4,
+		Protocol:        IpProtocolTcp,
+		SourceIp:        net.IPv4(192, 0, 2, 2).To4(),
+		SourcePort:      self.appPort,
+		DestinationIp:   net.IPv4(203, 0, 113, 25).To4(),
+		DestinationPort: self.serverPort,
+	}
+	if fromServer {
+		path = path.Reverse()
+	}
+	ipPath, segmentPayload, err := ParseIpPathWithPayload(ipOosTcpPacketSequence(path, flags, sequence, payload))
+	if err != nil {
+		self.t.Fatal(err)
+	}
+	if fromServer {
+		self.guard.retireReturnForOwner(self.ownerId, ipPath)
+		return smtpEgressAllow
+	}
+	return self.guard.inspectForOwner(self.ownerId, ipPath, segmentPayload)
+}
+
+// Sends the app's next segment; SYN and FIN take a sequence number each.
+func (self *smtpTestConnection) app(flags byte, payload []byte) smtpEgressVerdict {
+	self.t.Helper()
+	verdict := self.segment(false, flags, self.sequence, payload)
+	self.sequence += uint32(len(payload))
+	if flags&(tcpFlagSyn|tcpFlagFin) != 0 {
+		self.sequence += 1
+	}
+	return verdict
+}
+
+// Sends the server's next payload-less segment.
+func (self *smtpTestConnection) server(flags byte) {
+	self.t.Helper()
+	self.segment(true, flags, self.serverSequence, nil)
+	if flags&(tcpFlagSyn|tcpFlagFin) != 0 {
+		self.serverSequence += 1
+	}
+}
+
+// SYN, the ACK of the server's SYN-ACK, the bytes that make the flow secure (a
+// TLS ClientHello on 465; EHLO, STARTTLS, then a ClientHello on 587), and an
+// opaque TLS record, each allowed.
+func (self *smtpTestConnection) open() {
+	self.t.Helper()
+	requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagSyn, nil))
+	requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagAck, nil))
+	if self.serverPort == smtpStartTlsPort {
+		requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagAck|tcpFlagPsh, []byte("EHLO device.example\r\n")))
+		requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagAck|tcpFlagPsh, []byte("STARTTLS\r\n")))
+	}
+	requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagAck|tcpFlagPsh, smtpTestClientHello))
+	requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagAck|tcpFlagPsh, []byte{0x17, 0x03, 0x03, 0x00, 0x02, 0xaa, 0xbb}))
+}
+
+// The flows the guard holds, and of those the negotiating ones, as counted.
+func smtpTestGuardFlowCounts(guard *smtpEgressGuard) (flowCount int, negotiatingFlowCount int) {
+	guard.stateLock.Lock()
+	defer guard.stateLock.Unlock()
+	return len(guard.flows), guard.negotiatingFlowCount
+}
+
+// A mail client that closes its connection first sends its last ACK, of the
+// server's FIN, after its own FIN ended the flow. With the iOS cap, as many
+// closed connections as the cap must leave the next connection's SYN
+// admitted: the last ACK of each holds no negotiating slot.
+func TestSmtpGuardClosedConnectionsReleaseTheirNegotiatingSlots(t *testing.T) {
+	guard := newSmtpTestIosGuard(t)
+	limit := guard.settings.MaxNegotiatingFlowCount
+	for index := range limit {
+		serverPort := smtpImplicitTlsPort
+		if index%2 == 1 {
+			serverPort = smtpStartTlsPort
+		}
+		connection := newSmtpTestConnection(t, guard, Id{}, 30000+index, serverPort)
+		connection.open()
+		requireSmtpVerdict(t, smtpEgressAllow, connection.app(tcpFlagFin|tcpFlagAck, nil))
+		connection.server(tcpFlagFin | tcpFlagAck)
+		requireSmtpVerdict(t, smtpEgressAllow, connection.app(tcpFlagAck, nil))
+	}
+	next := newSmtpTestConnection(t, guard, Id{}, 30000+limit, smtpStartTlsPort)
+	if verdict := next.app(tcpFlagSyn, nil); verdict != smtpEgressAllow {
+		flowCount, negotiatingFlowCount := smtpTestGuardFlowCounts(guard)
+		t.Fatalf("after %d closed connections the next SYN was refused; the guard holds %d flows, %d negotiating",
+			limit, flowCount, negotiatingFlowCount)
+	}
+}
+
+// With the iOS cap, as many connections as the cap that are truly
+// negotiating (a ClientHello one byte short) refuse the next SYN, and the data
+// of a tuple the guard does not hold, which it would have to inspect; a
+// payload-less segment of such a tuple has nothing to inspect and passes with
+// no flow. Once one of them ends, the next SYN is admitted.
+func TestSmtpGuardNegotiatingConnectionsStillHoldTheIosCap(t *testing.T) {
+	guard := newSmtpTestIosGuard(t)
+	limit := guard.settings.MaxNegotiatingFlowCount
+	connections := []*smtpTestConnection{}
+	for index := range limit {
+		connection := newSmtpTestConnection(t, guard, Id{}, 31000+index, smtpImplicitTlsPort)
+		requireSmtpVerdict(t, smtpEgressAllow, connection.app(tcpFlagSyn, nil))
+		requireSmtpVerdict(t, smtpEgressAllow, connection.app(tcpFlagAck, nil))
+		requireSmtpVerdict(t, smtpEgressAllow, connection.app(
+			tcpFlagAck|tcpFlagPsh, smtpTestClientHello[:len(smtpTestClientHello)-1],
+		))
+		connections = append(connections, connection)
+	}
+
+	overflowPort := 31000 + limit
+	if verdict := newSmtpTestConnection(t, guard, Id{}, overflowPort, smtpImplicitTlsPort).app(tcpFlagSyn, nil); verdict != smtpEgressReject {
+		t.Fatalf("%d negotiating connections admitted another SYN", limit)
+	}
+	if verdict := newSmtpTestConnection(t, guard, Id{}, overflowPort+1, smtpImplicitTlsPort).app(
+		tcpFlagAck|tcpFlagPsh, smtpTestClientHello,
+	); verdict != smtpEgressReject {
+		t.Fatalf("%d negotiating connections admitted the data of an unheld tuple", limit)
+	}
+	for _, flags := range []byte{tcpFlagAck, tcpFlagFin | tcpFlagAck, tcpFlagRst} {
+		if verdict := newSmtpTestConnection(t, guard, Id{}, overflowPort+2, smtpImplicitTlsPort).app(flags, nil); verdict != smtpEgressAllow {
+			t.Fatalf("a payload-less segment (flags %#x) of an unheld tuple was refused", flags)
+		}
+	}
+	if flowCount, negotiatingFlowCount := smtpTestGuardFlowCounts(guard); flowCount != limit || negotiatingFlowCount != limit {
+		t.Fatalf("the guard holds %d flows, %d negotiating, want %d of each", flowCount, negotiatingFlowCount, limit)
+	}
+
+	requireSmtpVerdict(t, smtpEgressAllow, connections[0].app(tcpFlagFin|tcpFlagAck, nil))
+	if verdict := newSmtpTestConnection(t, guard, Id{}, overflowPort, smtpImplicitTlsPort).app(tcpFlagSyn, nil); verdict != smtpEgressAllow {
+		t.Fatal("the next SYN was refused after a negotiating connection ended")
+	}
+}
+
+// However a connection ends (the app's FIN first, the server's FIN first, a
+// RST from either side), no segment that arrives after it ended (the last ACK,
+// a retransmitted FIN, a duplicate ACK, a RST) opens a flow, on the client's
+// guard and on a provider's, which charges each flow to its ledger.
+func TestSmtpGuardLatePacketsOfAClosedConnectionOpenNoFlow(t *testing.T) {
+	closes := []struct {
+		name  string
+		close func(connection *smtpTestConnection)
+	}{
+		{name: "app fin first", close: func(connection *smtpTestConnection) {
+			connection.app(tcpFlagFin|tcpFlagAck, nil)
+			connection.server(tcpFlagFin | tcpFlagAck)
+		}},
+		{name: "server fin first", close: func(connection *smtpTestConnection) {
+			connection.server(tcpFlagFin | tcpFlagAck)
+		}},
+		{name: "app rst", close: func(connection *smtpTestConnection) {
+			connection.app(tcpFlagRst|tcpFlagAck, nil)
+		}},
+		{name: "server rst", close: func(connection *smtpTestConnection) {
+			connection.server(tcpFlagRst)
+		}},
+	}
+	lates := []struct {
+		name  string
+		flags byte
+	}{
+		{name: "last ack", flags: tcpFlagAck},
+		{name: "fin", flags: tcpFlagFin | tcpFlagAck},
+		{name: "duplicate ack", flags: tcpFlagAck},
+		{name: "rst", flags: tcpFlagRst},
+	}
+	for _, c := range closes {
+		ledger := NewTransferMemoryBudget(4 * natSmtpFlowBytes)
+		clientGuard := newSmtpTestIosGuard(t)
+		providerGuard := &smtpEgressGuard{
+			memoryBudget: ledger,
+			timeNow:      clientGuard.timeNow,
+		}
+		for _, connection := range []*smtpTestConnection{
+			newSmtpTestConnection(t, clientGuard, Id{}, 32000, smtpStartTlsPort),
+			newSmtpTestConnection(t, providerGuard, NewId(), 32000, smtpImplicitTlsPort),
+		} {
+			connection.open()
+			c.close(connection)
+			for _, late := range lates {
+				if verdict := connection.app(late.flags, nil); verdict != smtpEgressAllow {
+					t.Fatalf("%s: the late %s of a closed connection was refused", c.name, late.name)
+				}
+				if flowCount, negotiatingFlowCount := smtpTestGuardFlowCounts(connection.guard); flowCount != 0 || negotiatingFlowCount != 0 {
+					t.Fatalf("%s: the late %s of a closed connection opened a flow (%d flows, %d negotiating)",
+						c.name, late.name, flowCount, negotiatingFlowCount)
+				}
+			}
+		}
+		if ledger.UsedByteCount() != 0 {
+			t.Fatalf("%s: the provider's ledger holds %d bytes for a closed connection", c.name, ledger.UsedByteCount())
+		}
+		providerGuard.close()
 	}
 }

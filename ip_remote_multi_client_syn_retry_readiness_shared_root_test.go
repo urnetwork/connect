@@ -28,6 +28,8 @@ func TestNativeSynRetryReadinessSharedRootRefusalDoesNotNarrowField(t *testing.T
 			children[index] = child
 			credits[index] = newNativeBatchCreditFixture(t, func(settings *ClientSettings) {
 				settings.SendBufferSettings.ResendQueueBudget = child
+				// the budgets count queue bytes alone, without sequence envelopes
+				settings.SendBufferSettings.SequenceMemoryByteCount = 0
 			})
 			started[index] = credits[index].base.started.Load()
 			queue := credits[index].source.resendQueue

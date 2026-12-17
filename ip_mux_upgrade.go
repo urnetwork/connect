@@ -185,14 +185,28 @@ type DnsUpgradeSettings struct {
 	ReverseTtl time.Duration
 	// ReverseMaxEntries hard-caps the IP→hostname affinity map between TTL sweeps: inserting
 	// a new IP at the cap evicts the least-recently-active of a sample first, so a resolve
-	// burst cannot grow the map without bound on a memory-constrained host. 0 uses a default.
+	// burst cannot grow the map without bound on a memory-constrained host. An address keeps
+	// up to maxServerNamesPerIp names of up to 253 bytes, about 1.1 KiB at worst, and no
+	// ledger charges the map. A low-tier count (MemoryLowTierCount): 4096, 1024 in the
+	// iOS packet tunnel. Non-positive uses defaultReverseMaxEntries.
 	ReverseMaxEntries int
 	// MaxInflightQueries caps the distinct DNS questions the mux resolves concurrently.
 	// Identical concurrent queries (client retransmits, duplicate lookups) coalesce onto one
 	// resolution pipeline, so this bounds the pipelines — and with them the mux's burst
 	// memory — regardless of client behavior. A claimed query beyond the cap is dropped
-	// unanswered; the client retries and lands in a freed slot. 0 uses a default.
+	// unanswered; the client retries and lands in a freed slot. A flight stalled on its
+	// ResolveTimeout keeps its responders and pipeline goroutines, and no ledger charges
+	// them; only its DoH requests reserve from MemoryTarget. A low-tier count
+	// (MemoryLowTierCount): 96, 32 in the iOS packet tunnel. Non-positive uses
+	// defaultMaxInflightDnsQueries.
 	MaxInflightQueries int
+	// MaxRespondersPerQuestion caps the client queries attached to one in-flight question
+	// (distinct transaction ids or ports; a retransmit of an attached query attaches
+	// nothing), so a flood of one question stays bounded. A query past the cap is dropped
+	// unanswered; its client retries and is answered from the resolver cache once the
+	// flight answers. A low-tier count (MemoryLowTierCount): 32, 8 in the iOS packet
+	// tunnel. Non-positive uses defaultMaxDnsRespondersPerQuestion.
+	MaxRespondersPerQuestion int
 	// LocalFallbackTimeout handicaps the local fallback: if the tunnel-DoH (Resolver, egressing
 	// the tunnel) hasn't answered a query within this delay, the query is also raced against
 	// Fallback (a DoH resolver over the LOCAL host egress). The delay is the handicap — the tunnel
@@ -302,6 +316,9 @@ type DnsUpgradeSettings struct {
 type UpgradeMuxSettings struct {
 	Dns  *DnsUpgradeSettings
 	Http *HttpUpgradeSettings
+	// Sni bounds the capture of TLS server names from ClientHellos split
+	// across segments (ip_sni.go). nil uses DefaultSniSettings.
+	Sni *SniSettings
 }
 
 // DefaultUpgradeMuxSettings is the app/device default: DNS (UDP/TCP 53) is intercepted and resolved
@@ -317,6 +334,10 @@ type UpgradeMuxSettings struct {
 // For pure pass-through to the egress (the server/proxy use case — no DNS interception,
 // no HTTP upgrade), do not install a mux at all: pass nil settings, which avoids a
 // per-device tun/stack. A mux with nil Dns still passes DNS through but exists for HTTP.
+//
+// The count caps no ledger charges are low-tier counts (MemoryLowTierCount), read from the
+// process sizing target (MemoryBudget) when this runs, so the iOS packet tunnel's mux
+// keeps far fewer.
 func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 	resolver := DefaultDnsResolverSettings()
 	return &UpgradeMuxSettings{
@@ -420,9 +441,19 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			// that dials from its DNS cache (long-TTL records like pbs.com's 24h) emits no
 			// query the mux can record, so a short reverse TTL would idle-evict the name
 			// while the client keeps using the ip, blanking the block-action host feed.
-			ReverseTtl:         1 * time.Hour,
-			ReverseMaxEntries:  defaultReverseMaxEntries,
-			MaxInflightQueries: defaultMaxInflightDnsQueries,
+			ReverseTtl: 1 * time.Hour,
+			// an hour of browsing reaches a few thousand addresses with one or two short
+			// names each, and every return packet refreshes a live address, which the
+			// sampled LRU then keeps. In the low tier 1024 keep the recent past: with four
+			// 253-byte names an address they held 1.2 MB, where 4096 held 4.6 MB
+			ReverseMaxEntries: MemoryLowTierCount(defaultReverseMaxEntries, 1024),
+			// the phone's connect storm grew the pipeline goroutines by 8 to 18, about 6
+			// to 18 flights, and only 12 DoH streams are admitted at a time anyway; one
+			// question is asked by a few apps at once, each retransmitting under one id.
+			// In the low tier 32 stalled flights of 8 queries held 0.9 MB with their
+			// goroutines, where 96 of 32 held 3.5 MB
+			MaxInflightQueries:       MemoryLowTierCount(defaultMaxInflightDnsQueries, 32),
+			MaxRespondersPerQuestion: MemoryLowTierCount(defaultMaxDnsRespondersPerQuestion, 8),
 			// handicapped local fallback, when the owner enables it: if the tunnel-DoH hasn't
 			// answered within 1s, also resolve over the local host egress. A real multi-origin Android page exposed the
 			// former 5s value directly as a 5.29s DNS tail when a stale first-choice DoH server
@@ -465,6 +496,7 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			LookupEpochMaxCount: 1024,
 		},
 		Http: &HttpUpgradeSettings{Mode: HttpUpgradeUnencrypted},
+		Sni:  DefaultSniSettings(),
 	}
 }
 
@@ -486,10 +518,9 @@ const (
 	dnsTypeHttps = dnsmessage.Type(65)
 	// defaultMaxInflightDnsQueries is the DnsUpgradeSettings.MaxInflightQueries default.
 	defaultMaxInflightDnsQueries = 96
-	// maxDnsRespondersPerQuestion caps the responders attached to one in-flight question, so
-	// a flood of same-question queries with distinct transaction ids stays bounded. A dropped
-	// responder's client retries and is answered from the resolver cache.
-	maxDnsRespondersPerQuestion = 32
+	// defaultMaxDnsRespondersPerQuestion is the DnsUpgradeSettings.MaxRespondersPerQuestion
+	// default.
+	defaultMaxDnsRespondersPerQuestion = 32
 	// defaultReverseMaxEntries is the DnsUpgradeSettings.ReverseMaxEntries default.
 	defaultReverseMaxEntries = 4096
 	// maxServerNamesPerIp caps the hostnames retained per affinity record (a CDN IP fronting
@@ -888,8 +919,10 @@ func newUpgradeMuxState(
 	// SetSettings change to ReverseMaxEntries applies without rebuilding the index
 	self.reverse = newReverseIndex(self.reverseMaxEntries)
 	// captured TLS SNIs feed the same reverse index as DNS resolutions (firing the
-	// learned callbacks that invalidate stale block-action decisions)
-	self.sni = newSniSniffer(func(dstAddr netip.Addr, serverName string) {
+	// learned callbacks that invalidate stale block-action decisions); its bounds
+	// are read from the live settings, so a SetSettings change applies at the next
+	// segment
+	self.sni = newSniSniffer(self.sniSettings, func(dstAddr netip.Addr, serverName string) {
 		self.reverse.record([]netip.Addr{dstAddr}, serverName)
 	})
 	// the lookup log reads its epoch and cap from the live settings
@@ -2440,7 +2473,11 @@ func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (
 				return nil, false
 			}
 		}
-		if len(fl.responders) < maxDnsRespondersPerQuestion {
+		maxResponders := defaultMaxDnsRespondersPerQuestion
+		if dns := self.settings.Load().Dns; dns != nil && 0 < dns.MaxRespondersPerQuestion {
+			maxResponders = dns.MaxRespondersPerQuestion
+		}
+		if len(fl.responders) < maxResponders {
 			fl.responders = append(fl.responders, responder)
 		}
 		// else over the responder cap: drop (the client retries into the answer cache)
@@ -3651,6 +3688,15 @@ func (self *UpgradeMux) ServerNames(ip string) []string {
 // a new server name was just learned (implements ServerNamesLearnedNotifier).
 func (self *UpgradeMux) AddServerNamesLearnedCallback(callback ServerNamesLearnedFunction) func() {
 	return self.reverse.addLearnedCallback(callback)
+}
+
+// sniSettings is the live sni capture settings; nil when the settings carry none,
+// which the sniffer reads as its defaults.
+func (self *UpgradeMux) sniSettings() *SniSettings {
+	if settings := self.settings.Load(); settings != nil {
+		return settings.Sni
+	}
+	return nil
 }
 
 // reverseTtl is the configured IP→hostname affinity TTL (0 if unset/disabled).

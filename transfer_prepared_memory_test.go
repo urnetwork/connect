@@ -36,6 +36,8 @@ func TestPreparedSendMemoryTransfersAtFullParentWithoutReborrow(t *testing.T) {
 		budget := NewTransferMemoryBudgetWithParent(root.TotalByteCount(), root)
 		fixture := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 			settings.ResendQueueBudget = budget
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true
 			settings.SequenceBufferSize = 1
 		}, nil)

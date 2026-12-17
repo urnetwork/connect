@@ -53,7 +53,6 @@ import (
 	"math/big"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
-	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 	"golang.org/x/crypto/sha3"
 )
 
@@ -85,6 +84,28 @@ const (
 var (
 	clientKeyCurveOrder     = secp256k1.S256().N
 	clientKeyCurveHalfOrder = new(big.Int).Rsh(secp256k1.S256().N, 1)
+)
+
+// The secp256k1 generator, and the group order as a field element, for
+// recovery without the base point table. Immutable after init.
+var (
+	clientKeyCurveGenerator = func() secp256k1.JacobianPoint {
+		var x, y [32]byte
+		secp256k1.Params().Gx.FillBytes(x[:])
+		secp256k1.Params().Gy.FillBytes(y[:])
+		var generator secp256k1.JacobianPoint
+		generator.X.SetBytes(&x)
+		generator.Y.SetBytes(&y)
+		generator.Z.SetInt(1)
+		return generator
+	}()
+	clientKeyCurveOrderField = func() secp256k1.FieldVal {
+		var n [32]byte
+		secp256k1.Params().N.FillBytes(n[:])
+		var order secp256k1.FieldVal
+		order.SetBytes(&n)
+		return order
+	}()
 )
 
 var (
@@ -306,7 +327,7 @@ func recoverClientKeySigner(digest [32]byte, signature [clientKeySignatureSize]b
 	compact := make([]byte, clientKeySignatureSize)
 	compact[0] = clientKeyRecoveryMagic + v
 	copy(compact[1:], signature[:64])
-	publicKey, _, err := ecdsa.RecoverCompact(compact, digest[:])
+	publicKey, err := recoverClientKeyCompactPublicKey(compact, digest[:])
 	if err != nil || publicKey == nil {
 		return ClientKeyAddress{}, fmt.Errorf("%w: signature does not recover", ErrClientKeyRegistrationInvalid)
 	}
@@ -322,6 +343,70 @@ func recoverClientKeySigner(digest [32]byte, signature [clientKeySignatureSize]b
 	var address ClientKeyAddress
 	copy(address[:], sum[len(sum)-clientKeyAddressSize:])
 	return address, nil
+}
+
+// Recovers the public key of a compact recoverable signature over hash: a
+// recovery byte of 27 to 34, then R and S. It accepts, rejects and recovers
+// exactly as ecdsa.RecoverCompact does (SEC1 4.1.6, Q = u1·G + u2·R), which
+// `TestClientKeyCompactRecoveryMatchesDecred` pins, except that u1·G uses the
+// generic multiplier. RecoverCompact's base point multiply builds decred's
+// precomputed table on first use, 983,040 bytes kept for the life of the
+// process plus about 1.3 MB transient, and every post-quantum window client
+// checks a key history this way. A memory-limited extension cannot carry
+// that for a few recoveries; the generic multiply costs one more variable
+// point multiplication per recovery instead. The signature, digest and key
+// are public, so variable-time arithmetic exposes nothing secret.
+func recoverClientKeyCompactPublicKey(compact []byte, hash []byte) (*secp256k1.PublicKey, error) {
+	if len(compact) != clientKeySignatureSize {
+		return nil, fmt.Errorf("%w: compact signature width", ErrClientKeyRegistrationInvalid)
+	}
+	// The recovery byte also carries a compressed-key flag (4), which does
+	// not change the key. Bit 0 is the y parity of R, and bit 1 marks an x
+	// coordinate of R at or past the group order.
+	if compact[0] < clientKeyRecoveryMagic || clientKeyRecoveryMagic+4+3 < compact[0] {
+		return nil, fmt.Errorf("%w: recovery code", ErrClientKeyRegistrationInvalid)
+	}
+	code := (compact[0] - clientKeyRecoveryMagic) & 3
+	var r, s secp256k1.ModNScalar
+	if overflow := r.SetByteSlice(compact[1:33]); overflow || r.IsZero() {
+		return nil, fmt.Errorf("%w: r out of range", ErrClientKeyRegistrationInvalid)
+	}
+	if overflow := s.SetByteSlice(compact[33:]); overflow || s.IsZero() {
+		return nil, fmt.Errorf("%w: s out of range", ErrClientKeyRegistrationInvalid)
+	}
+	var rBytes [32]byte
+	r.PutBytes(&rBytes)
+	var x secp256k1.FieldVal
+	x.SetBytes(&rBytes)
+	if code&2 != 0 {
+		// x = r + n must still be below the field prime.
+		if x.IsGtOrEqPrimeMinusOrder() {
+			return nil, fmt.Errorf("%w: r + n is not a field element", ErrClientKeyRegistrationInvalid)
+		}
+		x.Add(&clientKeyCurveOrderField)
+	}
+	x.Normalize()
+	var signingPoint secp256k1.JacobianPoint
+	if !secp256k1.DecompressY(&x, code&1 != 0, &signingPoint.Y) {
+		return nil, fmt.Errorf("%w: r is not on the curve", ErrClientKeyRegistrationInvalid)
+	}
+	signingPoint.X.Set(&x)
+	signingPoint.Z.SetInt(1)
+	// e = hash mod n, w = 1/r, u1 = -e·w, u2 = s·w
+	var e, w, u1, u2 secp256k1.ModNScalar
+	e.SetByteSlice(hash)
+	w.InverseValNonConst(&r)
+	u1.Mul2(&e, &w).Negate()
+	u2.Mul2(&s, &w)
+	var u1G, u2R, q secp256k1.JacobianPoint
+	secp256k1.ScalarMultNonConst(&u1, &clientKeyCurveGenerator, &u1G)
+	secp256k1.ScalarMultNonConst(&u2, &signingPoint, &u2R)
+	secp256k1.AddNonConst(&u1G, &u2R, &q)
+	if q.X.IsZero() && q.Y.IsZero() || q.Z.IsZero() {
+		return nil, fmt.Errorf("%w: recovers the point at infinity", ErrClientKeyRegistrationInvalid)
+	}
+	q.ToAffine()
+	return secp256k1.NewPublicKey(&q.X, &q.Y), nil
 }
 
 // ContentHash is the immutable byte identity a successor links to. It is taken

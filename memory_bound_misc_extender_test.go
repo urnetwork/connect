@@ -60,9 +60,9 @@ func TestMemoryBoundExtenderSpoofListsByCountryCode(t *testing.T) {
 		spoofDomainsStateLock.Lock()
 		defer spoofDomainsStateLock.Unlock()
 		for _, names := range spoofCountryDomainsValues {
-			nameCount += len(names)
+			nameCount += names.count()
 		}
-		return len(spoofCountryDomainsValues), nameCount, len(spoofDomainsValues)
+		return len(spoofCountryDomainsValues), nameCount, spoofDomainsValues.count()
 	}
 	for round := range 3 {
 		for _, countryCode := range countryCodes {

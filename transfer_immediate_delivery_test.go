@@ -37,6 +37,8 @@ func testImmediatePublicReceiptTrain(t *testing.T, recreate bool) {
 		fixture := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 			settings.SequenceBufferSize = 64
 			settings.ResendQueueBudget = tx
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true
 			settings.ResendQueueMinByteCount = 0
 			settings.LiveDiagnostics = true

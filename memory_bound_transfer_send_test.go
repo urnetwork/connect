@@ -181,6 +181,48 @@ func TestMemoryBoundTransferSendSequenceRetiresIdleDestinations(t *testing.T) {
 	}
 }
 
+// A client's live send sequences are charged to its transfer budget and
+// bounded by it. A client opens one sequence and one goroutine per active
+// destination (and lane) and keeps it for IdleTimeout; each now holds an
+// envelope (SendBufferSettings.SequenceMemoryByteCount) on the parent of its
+// resend leaf, and a new destination the budget cannot pay for retires an
+// idle sequence first. The bound this asserts is the one the receive side
+// already has (ReceiveBufferSettings.MaxPeerSequenceCount) expressed in bytes:
+// the live sequences' own known state must fit the client's transfer budget,
+// and that budget must be charged for it. Before, 256 destinations held 256
+// sequences and goroutines with every budget the client owns at zero.
+func TestMemoryBoundTransferSendSequenceCountChargesClientBudget(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	const destinationCount = 256
+	synctest.Test(t, func(t *testing.T) {
+		root := NewTransferMemoryBudget(kib(256))
+		client := NewTransferMemoryBudgetWithParent(kib(256), root)
+		resend := NewTransferMemoryBudgetWithParent(kib(128), client)
+		rx := NewTransferMemoryBudgetWithParent(kib(128), client)
+		fixture := newMemoryBoundSendFixture(t, func(settings *ClientSettings) {
+			settings.SendBufferSettings.ResendQueueBudget = resend
+			settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
+			settings.ReceiveBufferSettings.ReceiveQueueBudget = rx
+			settings.ReceiveBufferSettings.ReceiveQueueRetainedByteAccounting = true
+		})
+		fixture.sendToNewDestinations(destinationCount)
+		census := fixture.client.MemoryOwnerCensus()
+		goroutines := memoryBoundBubbleGoroutineCount(t, memoryBoundSendSequenceFrame)
+		knownBytes := census.KnownSequenceStructBytes + census.KnownPacingStructBytes + census.KnownChannelSlotBytes
+		perSequence := knownBytes / max(1, census.SendWorkers)
+		maxSequences := int64(root.TotalByteCount()) / max(1, perSequence)
+		t.Logf("[memory-bound-send-count] destinations=%d workers=%d goroutines=%d known_bytes=%d per_sequence=%d root=%d root_used=%d max_sequences=%d",
+			destinationCount, census.SendWorkers, goroutines, knownBytes, perSequence, root.TotalByteCount(), root.UsedByteCount(), maxSequences)
+		if maxSequences < census.SendWorkers {
+			t.Errorf("%d live send sequences (%d known bytes each, plus a goroutine stack each) exceed the %d the client's %d-byte transfer budget can hold",
+				census.SendWorkers, perSequence, maxSequences, root.TotalByteCount())
+		}
+		if used := root.UsedByteCount(); int64(used) < knownBytes {
+			t.Errorf("the client's transfer budget is charged %d bytes for %d bytes of live send-sequence state", used, knownBytes)
+		}
+	})
+}
+
 // A sequence's own state is fixed-size rings sized by settings: the RTT window
 // and its minimums (RttWindowSize), the receiver round-trip ring (RttWindowSize)
 // and the delivery checkpoint ring. Traffic over time only overwrites them.

@@ -53,6 +53,11 @@ func (self *ReceiveSequence) receiveHeldHeadRepairLimit(item *receiveItem) (Byte
 // custody. Contract peers also fund one bounded copied proof; explicit
 // no-contract peers need only the inline owner.
 func (self *ReceiveSequence) reserveReceiveHeldHeadRepair(item *receiveItem) bool {
+	return self.reserveReceiveHeldHeadRepairFrom(item, nil)
+}
+
+// As reserveReceiveHeldHeadRepair, drawing first on credit (reclaimHeldTail).
+func (self *ReceiveSequence) reserveReceiveHeldHeadRepairFrom(item *receiveItem, credit *ByteCount) bool {
 	limit, ok := self.receiveHeldHeadRepairLimit(item)
 	if !ok || limit == 0 {
 		return ok
@@ -71,8 +76,18 @@ func (self *ReceiveSequence) reserveReceiveHeldHeadRepair(item *receiveItem) boo
 		return true
 	}
 	if state.eligibleCount == 0 {
-		if state.owner != nil || state.reservedByteCount != 0 || !budget.tryReserveWithLock(limit) {
+		if state.owner != nil || state.reservedByteCount != 0 {
 			return false
+		}
+		reclaimed := ByteCount(0)
+		if credit != nil {
+			reclaimed = min(limit, *credit)
+		}
+		if reclaimed < limit && !budget.tryReserveWithLock(limit-reclaimed) {
+			return false
+		}
+		if credit != nil {
+			*credit -= reclaimed
 		}
 		state.reservedByteCount = limit
 	}

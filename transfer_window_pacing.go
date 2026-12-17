@@ -1867,12 +1867,16 @@ func (self *windowPacingService) serviceByteCountAfterWithLock(after time.Time) 
 		return min(kib(4), max(0, self.total-self.serviceEpochByteBase))
 	}
 	bytes := ByteCount(0)
-	for _, sample := range self.samples {
+	// Index the ring and point at the summaries: a value range copies the
+	// whole 24 KiB ring into this frame, which every measurement then
+	// reserves on its sequence's stack.
+	for i := range self.samples {
+		sample := &self.samples[i]
 		if sample.bytes > 0 && sample.firstAtNanos >= after.UnixNano() {
 			bytes += min(kib(4)-bytes, sample.bytes)
 		}
 	}
-	for _, sample := range []windowServiceSample{self.feedbackCycle, self.feedbackComplete, self.feedbackFresh} {
+	for _, sample := range []*windowServiceSample{&self.feedbackCycle, &self.feedbackComplete, &self.feedbackFresh} {
 		if sample.bytes > 0 && sample.firstAtNanos >= after.UnixNano() {
 			bytes = max(bytes, min(kib(4), sample.bytes))
 		}
@@ -2433,7 +2437,9 @@ func (self *windowPacingService) observeRoundTripWithLock(roundTrip, compression
 	if interval != max(deliverySizedWindowSampleInterval, self.bucketInterval) {
 		// Bucket widths are bookkeeping. Preserve real ACK timestamps so
 		// a changed RTT cannot erase the pair that discovered new service.
-		previous := self.samples
+		// The copy of the ring comes from the heap, not this frame.
+		previous := windowPacingRebucketPool.Get().(*[deliveredBytesRingSize]windowServiceSample)
+		*previous = self.samples
 		newest := self.newestBucket
 		clear(self.samples[:])
 		self.hasSamples = false
@@ -2487,6 +2493,7 @@ func (self *windowPacingService) observeRoundTripWithLock(roundTrip, compression
 			destination.bytes += sample.bytes
 			destination.queued = destination.queued || sample.queued
 		}
+		windowPacingRebucketPool.Put(previous)
 	}
 	self.bucketInterval = interval
 	roundTripCompression := self.compression
@@ -2685,6 +2692,19 @@ func (self *windowBurstPacer) close() {
 		self.serviceAcked = 0
 		self.service.stateLock.Unlock()
 	}
+}
+
+// Scratch copies of a service's sample ring for rebucketing. A copy in
+// observeRoundTripWithLock's frame reserved 24 KiB of stack on every call,
+// taken or not, and every acknowledged send sequence grew to a 64 KiB stack
+// (a new array alone stays in the frame by escape analysis). This shared
+// free list is a process resource, not an admission budget: one copy is
+// held only for one rebucket under its service's lock. Samples carry no
+// pointers, and each use overwrites the whole array before reading it.
+var windowPacingRebucketPool = sync.Pool{
+	New: func() any {
+		return new([deliveredBytesRingSize]windowServiceSample)
+	},
 }
 
 // A physically proved path increase shares one bounded history boundary.

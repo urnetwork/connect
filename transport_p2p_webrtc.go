@@ -912,15 +912,47 @@ func defaultWebRtcSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *Web
 		EnableDatagramFastPath:         true,
 		DatagramFastPathWarmupInterval: 25 * time.Millisecond,
 		DatagramFastPathWarmupTimeout:  5 * time.Second,
+		// A message's fragments arrive within a round trip or are lost, and a
+		// lost fragment loses its message (the transfer layer resends the
+		// frame): two seconds outlasts reordering by far.
+		DatagramFastPathReassemblyTimeout: 2 * time.Second,
+		// Each incomplete message holds its whole pooled buffer from its first
+		// fragment, so the bound is in bytes: about one full-size message and a
+		// few ordinary ones in flight at once. Honest messages are 3 to 12 KiB
+		// and sent in order, so only reordering and loss leave any incomplete,
+		// and a lost fragment's message is dead weight to evict first. 96 KiB
+		// on each of the 18 connections an iOS device admits is 1.7 MiB, inside
+		// the 2 MiB an unledgered count may hold there; the 64 slots alone
+		// allowed 4 MiB on one connection (memory_bound_ios_p2p_test.go).
+		DatagramFastPathReassemblyByteCount: kib(96),
 		// At one gigabit, a 64-message queue covers only about 1.5 ms of
 		// ordinary two-packet Transfer messages. That made a normal scheduler
 		// turn or short GC pause look like network loss on the device receive
 		// side. Keep roughly 24 ms of burst absorption; the queue stores pooled
-		// messages only while the route worker is actually behind.
-		DatagramFastPathReceiveBufferSize: 1024,
-		UdpSocketBufferByteCount:          int(mib(4)),
-		DatagramFastPathWriteQueueSize:    256,
-		DatagramFastPathWriteBatchSize:    64,
+		// messages only while the route worker is actually behind. The
+		// low-memory tier (the iOS packet tunnel's 32 MiB) keeps 64: 24 ms of
+		// a phone's 5 to 9 MiB/s p2p path in 3-KiB messages is 40 to 75.
+		DatagramFastPathReceiveBufferSize: memoryTargetLowTierCount(memoryTargetByteCount, 1024, 64),
+		// No ledger charges the queue, and the peer chooses each message's
+		// length up to MaxMessageSize, so the count alone let one connection
+		// hold 64 MiB. 4 MiB is the count's 1024 messages of the 4-KiB pooled
+		// class an ordinary two-packet Transfer message takes, so on a host
+		// the bytes bind only messages larger than that and the 24 ms of
+		// gigabit absorption stays. The low-memory tier keeps 128 KiB: one
+		// full-size message, or 31 ordinary ones (10 to 18 ms of a phone's
+		// p2p path), so the 18 connections the iOS pools admit hold at most
+		// 1.2 MB before their routes start.
+		DatagramFastPathReceiveQueueByteCount: ByteCount(memoryTargetLowTierCount(
+			memoryTargetByteCount,
+			int(mib(4)),
+			int(kib(128)),
+		)),
+		// as readP2pReadyHeader keeps at most P2pTransportSettings
+		// .ChannelBufferSize (4) data-channel messages before the same header
+		DatagramFastPathReceiveBeforeRouteMessageCount: 4,
+		UdpSocketBufferByteCount:                       int(mib(4)),
+		DatagramFastPathWriteQueueSize:                 256,
+		DatagramFastPathWriteBatchSize:                 64,
 		// Pion's Reno-style congestion avoidance otherwise adds one ~1.2 KiB
 		// MTU only after a complete cwnd is acknowledged. On a measured 50 ms
 		// path with independent wireless loss, recovery from the observed
@@ -1020,6 +1052,20 @@ type WebRtcSettings struct {
 	// (net.core.rmem_max/wmem_max on Linux). Zero keeps the kernel default.
 	UdpSocketBufferByteCount          int
 	DatagramFastPathReceiveBufferSize int
+	// DatagramFastPathReceiveQueueByteCount bounds the pooled capacity of the
+	// complete messages DatagramFastPathReceiveBufferSize counts; past it the
+	// lane drops a message as it drops one past the count. An empty queue
+	// still admits one message of any size. Non-positive disables the byte
+	// bound.
+	DatagramFastPathReceiveQueueByteCount ByteCount
+	// DatagramFastPathReceiveBeforeRouteMessageCount bounds the messages the
+	// queue holds before the P2P receive route takes it, which it does only
+	// after the peer's ready header on the data channel
+	// (P2pTransportSettings.ConnectTimeout): a peer that sends datagrams and
+	// withholds the header would otherwise fill the queue with no consumer.
+	// An honest peer sends a few small messages first. Non-positive leaves
+	// only the count and byte bounds.
+	DatagramFastPathReceiveBeforeRouteMessageCount int
 	// DatagramFastPathWarmupInterval spaces readiness probes; non-positive
 	// disables probes. The default tolerates brief setup loss without an idle
 	// data-plane heartbeat. Replies remain available until peer cancellation.
@@ -1027,6 +1073,18 @@ type WebRtcSettings struct {
 	// DatagramFastPathWarmupTimeout bounds periodic readiness probes; non-positive
 	// disables probes. The default gives ICE/DTLS/SRTP setup five seconds.
 	DatagramFastPathWarmupTimeout time.Duration
+	// DatagramFastPathReassemblyTimeout is how long the native lane keeps an
+	// incomplete message for its missing fragments. Every fragment the lane
+	// accepts frees the messages past it. Non-positive keeps an incomplete
+	// message until its slot is reused or DatagramFastPathReassemblyByteCount
+	// evicts it.
+	DatagramFastPathReassemblyTimeout time.Duration
+	// DatagramFastPathReassemblyByteCount bounds the bytes the native lane's
+	// incomplete messages hold together, each its whole pooled message from
+	// its first fragment; past it the oldest incomplete message is evicted
+	// first, and a message larger than the bound is kept alone. Non-positive
+	// is no byte bound (the lane's 64 slots still bound the count).
+	DatagramFastPathReassemblyByteCount ByteCount
 	// DatagramFastPathWriteQueueSize bounds the native WebRTC socket's copied
 	// userspace send buffer. A full queue blocks the carrier writer, preserving
 	// backpressure instead of dropping before the kernel socket.

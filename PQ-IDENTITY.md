@@ -36,8 +36,11 @@ No client published the key yet, so nothing was checked.
 
 `ClientKeyManager` adds the binding (`ClientKey.post_quantum_key`) to both of
 its publication paths, the in-band control and the processed registration.
-That is about 7.3 KB once per start or key rotation. The ML-DSA key and the
-binding are derived on first use and kept per key generation.
+That is about 7.3 KB once per start or key rotation. The binding is made on
+first use and kept per key generation. The expanded ML-DSA private key (96 KiB)
+is not kept: each identity proof derives it from the Ed25519 seed (about as
+long as the signature), proofs that overlap share one derivation, and the last
+of them drops it.
 
 A client publishes only when its session layer is on (`Mode` is not Off). It
 also publishes only when its settings do not skip it

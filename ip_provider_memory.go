@@ -72,7 +72,7 @@ func newNatProviderSecurityPolicy(ctx context.Context, settings *RemoteUserNatPr
 	if !bounded {
 		return settings.SecurityPolicyGenerator(ctx, stats)
 	}
-	stats.maxDestinationsPerResult = 32
+	stats.settings.MaxDestinationsPerResult = 32
 	if settings.SecurityPolicyGenerator != nil && reflect.ValueOf(settings.SecurityPolicyGenerator).Pointer() ==
 		reflect.ValueOf(DisableSecurityPolicyWithStats).Pointer() {
 		return DisableSecurityPolicyWithStats(ctx, stats)

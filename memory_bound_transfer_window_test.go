@@ -94,8 +94,8 @@ func TestMemoryBoundTransferWindowFlowsRetireWhenIdle(t *testing.T) {
 			channelSources := func() (sources int, buckets int) {
 				for _, channel := range harness.multiClient.windows[WindowTypeQuality].unorderedClients() {
 					channel.stateLock.Lock()
-					for _, sourceCounts := range channel.ip4DestinationSourceCount {
-						sources += len(sourceCounts)
+					for _, sourceCount := range channel.ip4DestinationSourceCount {
+						sources += sourceCount
 					}
 					buckets += len(channel.eventBuckets)
 					channel.stateLock.Unlock()

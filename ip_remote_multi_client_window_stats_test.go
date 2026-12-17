@@ -16,8 +16,8 @@ func newChannelWindowStatsFixture() (*multiClientChannel, []*IpPath) {
 	channel := &multiClientChannel{
 		settings:                  settings,
 		packetStats:               &clientWindowStats{},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 	}
 	paths := []*IpPath{
 		{Version: 4, Protocol: IpProtocolUdp, SourceIp: net.ParseIP("192.0.2.1"),
@@ -53,7 +53,9 @@ func seedChannelWindowStats(channel *multiClientChannel, paths []*IpPath, count 
 	}
 }
 
-// Counts and source references must describe the same retained owners.
+// Counts and source references must describe the same retained owners: each
+// path, sent in every retained bucket, is held once, last in the newest
+// bucket, while any bucket is retained, and released with the last.
 func requireChannelWindowStats(t *testing.T, channel *multiClientChannel, paths []*IpPath, wantCount int) {
 	t.Helper()
 	if len(channel.eventBuckets) != wantCount || channel.packetStats.sendAckCount != wantCount ||
@@ -62,13 +64,27 @@ func requireChannelWindowStats(t *testing.T, channel *multiClientChannel, paths 
 			len(channel.eventBuckets), channel.packetStats.sendAckCount,
 			channel.packetStats.sendAckByteCount, wantCount)
 	}
+	wantReferences := min(wantCount, 1)
 	ip4Path := paths[0].ToIp4Path()
 	ip6Path := paths[1].ToIp6Path()
-	if count := channel.ip4DestinationSourceCount[ip4Path.Destination()][ip4Path.Source()]; count != wantCount {
-		t.Errorf("ipv4 bucket references=%d want=%d", count, wantCount)
+	if count := channel.ip4DestinationSourceCount[ip4Path.Destination()]; count != wantReferences {
+		t.Errorf("ipv4 source references=%d want=%d", count, wantReferences)
 	}
-	if count := channel.ip6DestinationSourceCount[ip6Path.Destination()][ip6Path.Source()]; count != wantCount {
-		t.Errorf("ipv6 bucket references=%d want=%d", count, wantCount)
+	if count := channel.ip6DestinationSourceCount[ip6Path.Destination()]; count != wantReferences {
+		t.Errorf("ipv6 source references=%d want=%d", count, wantReferences)
+	}
+	ip4Entry, ip4Held := channel.ip4WindowPaths.paths[ip4Path]
+	ip6Entry, ip6Held := channel.ip6WindowPaths.paths[ip6Path]
+	if ip4Held != (0 < wantCount) || ip6Held != (0 < wantCount) ||
+		channel.ip4WindowPaths.len() != wantReferences || channel.ip6WindowPaths.len() != wantReferences {
+		t.Errorf("window paths: ipv4 held=%t (%d) ipv6 held=%t (%d) want %d each",
+			ip4Held, channel.ip4WindowPaths.len(), ip6Held, channel.ip6WindowPaths.len(), wantReferences)
+	}
+	if ip4Held && ip4Entry.lastBucketSerial != channel.eventBucketSerial {
+		t.Errorf("ipv4 path last in bucket %d, want the newest %d", ip4Entry.lastBucketSerial, channel.eventBucketSerial)
+	}
+	if ip6Held && ip6Entry.lastBucketSerial != channel.eventBucketSerial {
+		t.Errorf("ipv6 path last in bucket %d, want the newest %d", ip6Entry.lastBucketSerial, channel.eventBucketSerial)
 	}
 	if wantCount == 0 && (len(channel.ip4DestinationSourceCount) != 0 || len(channel.ip6DestinationSourceCount) != 0) {
 		t.Error("empty window retained source-map owners")
@@ -196,6 +212,49 @@ func TestMultiClientChannelWindowRetainsLiveBucketsAfterExpiredPrefix(t *testing
 		}
 		if !newestRetained {
 			t.Error("eventBucket returned an orphaned newest bucket")
+		}
+	})
+}
+
+// Past StatsWindowMaxPathCount a new path's sends are counted, not held, and
+// leave the source and destination counts alone; once the held paths leave
+// the window, the next send of the counted path is held.
+func TestMultiClientChannelWindowPathCapCountsTheRestAndFreesOnExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		channel, _ := newChannelWindowStatsFixture()
+		channel.settings.StatsWindowMaxPathCount = 2
+		paths := make([]*IpPath, 3)
+		for i := range paths {
+			paths[i] = &IpPath{Version: 4, Protocol: IpProtocolTcp, SourceIp: net.ParseIP("192.0.2.1"),
+				SourcePort: 10000 + i, DestinationIp: net.ParseIP("198.51.100.1"), DestinationPort: 443}
+		}
+		for range 2 {
+			for _, path := range paths {
+				channel.addSource(path)
+			}
+		}
+		ip4Path := paths[0].ToIp4Path()
+		if channel.ip4WindowPaths.len() != 2 || channel.ip4DestinationSourceCount[ip4Path.Destination()] != 2 ||
+			channel.packetStats.untrackedPathSendCount != 2 {
+			t.Fatalf("at the cap: held=%d sources=%v untracked=%d, want 2 held, 2 sources, 2 untracked sends",
+				channel.ip4WindowPaths.len(), channel.ip4DestinationSourceCount, channel.packetStats.untrackedPathSendCount)
+		}
+		if _, held := channel.ip4WindowPaths.paths[paths[2].ToIp4Path()]; held {
+			t.Fatal("the path past the cap is held")
+		}
+
+		time.Sleep(time.Second + time.Nanosecond)
+		if _, err := channel.WindowStats(); err != nil {
+			t.Fatal(err)
+		}
+		if channel.ip4WindowPaths.len() != 0 || len(channel.ip4DestinationSourceCount) != 0 ||
+			channel.packetStats.untrackedPathSendCount != 0 {
+			t.Fatalf("after the window: held=%d sources=%v untracked=%d, want none",
+				channel.ip4WindowPaths.len(), channel.ip4DestinationSourceCount, channel.packetStats.untrackedPathSendCount)
+		}
+		channel.addSource(paths[2])
+		if _, held := channel.ip4WindowPaths.paths[paths[2].ToIp4Path()]; !held || channel.packetStats.untrackedPathSendCount != 0 {
+			t.Fatalf("after the window the counted path is not held: untracked=%d", channel.packetStats.untrackedPathSendCount)
 		}
 	})
 }

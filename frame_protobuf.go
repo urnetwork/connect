@@ -801,6 +801,21 @@ func (pool *decodedPackOwnerPool) put(owner *decodedPackOwner) {
 	// The exact aggregate retention cap is full. Let this owner be collected.
 }
 
+// clear drops every free owner. Free owners carry no ledger charge, and after
+// the first traffic the list sits at its cap (256 KiB) through an idle
+// connection, so the idle trim and the host's memory-pressure release empty it
+// with the message pools (ClearMessagePools). Owners in use are untouched and
+// return here on release; later decodes allocate and refill up to the cap.
+func (pool *decodedPackOwnerPool) clear() {
+	for i := range decodedPackOwnerPoolShards {
+		shard := &pool.shards[i]
+		shard.mu.Lock()
+		clear(shard.free)
+		shard.free = shard.free[:0]
+		shard.mu.Unlock()
+	}
+}
+
 func (owner *decodedPackOwner) resetForDecode() {
 	owner.pack = protocol.Pack{}
 	owner.messageId = Id{}

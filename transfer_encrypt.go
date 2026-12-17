@@ -520,6 +520,12 @@ type PeerEncryptionState struct {
 type EncryptionSettings struct {
 	// Maximum live peer-session workers across all origins, roles and lanes.
 	// Nonpositive uses the default. Existing sessions can always be reused.
+	// At the limit a new session retires the least recently active one that
+	// no sequence references and that is not establishing; with none, it is
+	// refused. Nothing charges a session to a ledger (an idle one retains
+	// 8-15 KiB and a goroutine, an established one about 26 KiB and four or
+	// five), so a phone's memory target takes 32
+	// (defaultEncryptionSettingsWithMemoryTarget).
 	MaxSessionCount int
 	// Mode selects the per-peer session policy: Off (inert, all plaintext),
 	// Opportunistic (seal when a session establishes, else plaintext), or
@@ -755,7 +761,9 @@ type EncryptionSettings struct {
 	// undecryptable wraps from every client that was sealing to it and needs
 	// one session for each of their nacks, so the default covers a busy
 	// provider's clients while bounding what the path can hold to that many
-	// idle sessions and their nack carriers. Zero or negative creates none.
+	// idle sessions and their nack carriers; a phone's memory target takes
+	// 16 (defaultEncryptionSettingsWithMemoryTarget). The path also creates
+	// none past a quarter of MaxSessionCount. Zero or negative creates none.
 	UnknownWrapNackMaxSessionCount int
 
 	// EncryptionControlUseCompanion, when true (default), sends
@@ -793,7 +801,15 @@ type EncryptionSettings struct {
 }
 
 func DefaultEncryptionSettings() *EncryptionSettings {
-	return &EncryptionSettings{
+	return defaultEncryptionSettingsWithMemoryTarget(0)
+}
+
+// The defaults for an owner's memory target. In the low-memory tier
+// (memoryTargetLowTierCount: at or below 32 MiB, linear up to the defaults at
+// 64 MiB) the session counts take their phone values, since no ledger charges
+// a session; at or above 64 MiB, and with no target, the defaults.
+func defaultEncryptionSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *EncryptionSettings {
+	settings := &EncryptionSettings{
 		Mode: EncryptionModeOff,
 		// Bound establishment: a departed peer, undeliverable TLS flight,
 		// missing identity proof, or missing contract key must fail to
@@ -848,6 +864,22 @@ func DefaultEncryptionSettings() *EncryptionSettings {
 		// the session outlives the sequences that ref-hold it.
 		IdleTimeout: 0,
 	}
+	// A phone provider serves at most 16 sources at its nat, each with
+	// a regular and a companion session, and a window client holds two
+	// to four with its one provider. 32 retain about 0.25 MiB idle and
+	// 1 MiB established, against 31-34 MB idle at the default's 4096,
+	// which peer churn reached because sessions outlive their sequences
+	// by IdleTimeout; an idle session now makes room for a new peer's.
+	settings.MaxSessionCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.MaxSessionCount, 32)
+	// A phone's window client is reached only by its one provider, so it
+	// nacks on at most two sessions; a phone provider that restarts hears
+	// from every client that was sealing to it. Sixteen idle nack
+	// sessions retain about 0.1 MiB (4.4-6.5 KiB each), and a quarter of
+	// MaxSessionCount, 8, bounds them first; past them the sealers
+	// recover through their sequence lifecycle. The default's 1024
+	// retained 6.6 MB, and 103-124 MB with their carrier send sequences.
+	settings.UnknownWrapNackMaxSessionCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.UnknownWrapNackMaxSessionCount, 16)
+	return settings
 }
 
 // tlsInitialRetryInterval returns an overflow-safe exponential cooldown for
@@ -1084,6 +1116,10 @@ type peerEncryptionSession struct {
 	// manager's unknownWrapNackSessionCount counts it until it exits. Guarded
 	// by the manager's stateLock, not this session's.
 	unknownWrapNackCreated bool
+	// true once the manager retired this idle session to admit another at
+	// the session limit (retireIdleSessionWithLock), which took it out of the
+	// live count. Guarded by the manager's stateLock.
+	capacityRetired bool
 
 	settings *EncryptionSettings
 
@@ -4026,7 +4062,7 @@ func (self *EncryptionSessionManager) getOrCreateWithLock(peerId Id, role sequen
 	if s, ok := self.sessions[key]; ok {
 		return s
 	}
-	if self.liveSessionCount >= self.settings.sessionLimit() {
+	if self.settings.sessionLimit() <= self.liveSessionCount && !self.retireIdleSessionWithLock() {
 		return nil
 	}
 	s := newPeerEncryptionSession(self.ctx, self, self.client, peerId, role, self.settings, self.sessionTlsConfigWithLock(role), companion)
@@ -4045,7 +4081,10 @@ func (self *EncryptionSessionManager) getOrCreateWithLock(peerId Id, role sequen
 			func() {
 				self.stateLock.Lock()
 				defer self.stateLock.Unlock()
-				self.liveSessionCount--
+				// a session retired for capacity left the count then
+				if !s.capacityRetired {
+					self.liveSessionCount--
+				}
 				if self.sessions[key] == s {
 					delete(self.sessions, key)
 				}
@@ -4064,6 +4103,53 @@ func (self *EncryptionSessionManager) getOrCreateWithLock(peerId Id, role sequen
 		}
 	}()
 	return s
+}
+
+// retireIdleSessionWithLock makes room at the session limit: it retires the
+// least recently active session that no sequence references and that has no
+// handshake in flight, which its idle reaper would retire once IdleTimeout
+// passed, and reports whether there was one. Sessions outlive their sequences
+// by IdleTimeout, so without this a client whose peers come and go would
+// refuse every new peer's session, and with it the peer's sequences, for
+// that long once the limit is reached. A referenced or establishing session
+// is never retired, so with every session in use the caller is refused as
+// before. The retired session leaves the map and the live count at once, so
+// the caller's session takes its place; its supervisor tears it down on its
+// own goroutine and does not count it out again. A peer still sealing to it
+// re-handshakes through the unknown-wrap nack, as after an idle reap. Caller
+// holds stateLock.
+func (self *EncryptionSessionManager) retireIdleSessionWithLock() bool {
+	var retireKey sessionKey
+	var retireSession *peerEncryptionSession
+	var retireActivityTime time.Time
+	for key, s := range self.sessions {
+		if s.capacityRetired {
+			continue
+		}
+		idle, activityTime := func() (bool, time.Time) {
+			s.stateLock.Lock()
+			defer s.stateLock.Unlock()
+			return s.refs <= 0 && !s.handshakeInFlightLocked(), s.lastActivityTime
+		}()
+		if idle && (retireSession == nil || activityTime.Before(retireActivityTime)) {
+			retireKey = key
+			retireSession = s
+			retireActivityTime = activityTime
+		}
+	}
+	if retireSession == nil {
+		return false
+	}
+	delete(self.sessions, retireKey)
+	retireSession.capacityRetired = true
+	self.liveSessionCount -= 1
+	// the supervisor's Run returns on the cancel and closes the transport
+	retireSession.cancelCause(tlsSessionRetired)
+	if self.client.log.V(1).Enabled() {
+		self.client.log.Infof("[tls]%s retired idle session for peer %s as %s c=%t for capacity\n",
+			self.client.ClientTag(), retireSession.peerId, retireSession.role, retireSession.companion)
+	}
+	return true
 }
 
 // Lookup returns the existing (peerId, companion, role) session without

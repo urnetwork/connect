@@ -961,13 +961,40 @@ func policyAddress(ip net.IP, version int) (net.IP, int) {
 type SecurityPolicyStats = map[SecurityPolicyResult]map[SecurityDestination]uint64
 
 const (
-	// securityPolicyStatsMaxDestinationsPerResult includes one overflow
-	// destination. Security-policy statistics are diagnostics, not flow state:
-	// a long-lived provider must not retain every ephemeral port it has ever
-	// relayed or clone that growing set whenever statistics are inspected.
+	// securityPolicyStatsMaxDestinationsPerResult is the unscaled
+	// SecurityPolicyStatsSettings.MaxDestinationsPerResult default.
 	securityPolicyStatsMaxDestinationsPerResult = 1024
 	securityPolicyStatsUnknownResult            = SecurityPolicyResult(-1)
 )
+
+// SecurityPolicyStatsSettings sizes a SecurityPolicyStatsCollector.
+type SecurityPolicyStatsSettings struct {
+	// The most destinations the collector keeps under each result and under
+	// each reason, the overflow destination ("other destinations") included:
+	// once a result or reason holds all but one, each new destination counts
+	// under the overflow destination, so every count stays and only its split
+	// by destination is cut. Security-policy statistics are diagnostics, not
+	// flow state: a long-lived owner must not retain every ephemeral port it
+	// has ever relayed, or clone that growing set whenever statistics are
+	// inspected. No ledger charges them: about 112 bytes a destination, over 3
+	// results and 33 reasons. A low-tier count (MemoryLowTierCount): 1024, 128
+	// in the iOS packet tunnel. Non-positive uses
+	// securityPolicyStatsMaxDestinationsPerResult.
+	MaxDestinationsPerResult int
+}
+
+// DefaultSecurityPolicyStatsSettings reads the process sizing target
+// (MemoryBudget) when it runs.
+func DefaultSecurityPolicyStatsSettings() *SecurityPolicyStatsSettings {
+	return &SecurityPolicyStatsSettings{
+		// the iOS app never reads or resets the multi client's statistics, so
+		// they last the multi client's life. Ordinary use keeps a few dozen
+		// ports a result or reason, and a port sweep folds into the overflow
+		// destination: in the low tier 36 results and reasons of 128 held
+		// 0.5 MB at worst, where 1024 held 4.1 MB
+		MaxDestinationsPerResult: MemoryLowTierCount(securityPolicyStatsMaxDestinationsPerResult, 128),
+	}
+}
 
 var securityPolicyStatsOverflowDestination = SecurityDestination{}
 
@@ -1055,8 +1082,8 @@ func (self *SecurityDestination) String() string {
 
 // get current counts of outcomes per (protocol, destination port)
 type SecurityPolicyStatsCollector struct {
-	includeIp                bool
-	maxDestinationsPerResult int
+	includeIp bool
+	settings  SecurityPolicyStatsSettings
 
 	stateLock               sync.Mutex
 	resultDestinationCounts SecurityPolicyStats
@@ -1064,21 +1091,31 @@ type SecurityPolicyStatsCollector struct {
 	reasonDestinationCounts SecurityPolicyReasonStats
 }
 
+// A collector with the default settings (DefaultSecurityPolicyStatsSettings).
 func DefaultSecurityPolicyStatsCollector() *SecurityPolicyStatsCollector {
+	return NewSecurityPolicyStatsCollector(DefaultSecurityPolicyStatsSettings())
+}
+
+// A collector sized by settings; nil takes DefaultSecurityPolicyStatsSettings.
+func NewSecurityPolicyStatsCollector(settings *SecurityPolicyStatsSettings) *SecurityPolicyStatsCollector {
+	if settings == nil {
+		settings = DefaultSecurityPolicyStatsSettings()
+	}
 	return &SecurityPolicyStatsCollector{
 		includeIp:               false,
+		settings:                *settings,
 		resultDestinationCounts: SecurityPolicyStats{},
 		reasonDestinationCounts: SecurityPolicyReasonStats{},
 	}
 }
 
 // maxDestinationsWithLock is the per-key destination bound, including the
-// overflow destination.
+// overflow destination (SecurityPolicyStatsSettings.MaxDestinationsPerResult).
 func (self *SecurityPolicyStatsCollector) maxDestinationsWithLock() int {
-	if self.maxDestinationsPerResult <= 0 {
+	if self.settings.MaxDestinationsPerResult <= 0 {
 		return securityPolicyStatsMaxDestinationsPerResult
 	}
-	return self.maxDestinationsPerResult
+	return self.settings.MaxDestinationsPerResult
 }
 
 // boundedDestinationAddWithLock adds count under destination, folding a new

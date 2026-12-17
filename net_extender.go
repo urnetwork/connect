@@ -482,7 +482,7 @@ func newExtenderLeafVerifier(extenderPublicKey []byte) func([][]byte, [][]*x509.
 		if leaf.SignatureAlgorithm != x509.PureEd25519 {
 			return fmt.Errorf("extender leaf is signed with %s, expected ed25519", leaf.SignatureAlgorithm)
 		}
-		if !ed25519.Verify(publicKey, leaf.RawTBSCertificate, leaf.Signature) {
+		if !protocol.VerifyEd25519(publicKey, leaf.RawTBSCertificate, leaf.Signature) {
 			return fmt.Errorf("extender leaf is not signed by the record key")
 		}
 		return nil

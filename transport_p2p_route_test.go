@@ -428,3 +428,78 @@ func TestP2pActiveRouteStatsTrackIdempotentTransitions(t *testing.T) {
 		t.Fatalf("route state observations=%+v", states)
 	}
 }
+
+// The native datagram queue charges every byte it holds to the client's Pack
+// handoff ledger and drops, counted, when the ledger refuses, always leaving
+// the Pack the room of the largest message the shared reader can take next.
+// Draining the queue returns every charged byte.
+func TestP2pReceiveQueueDropsWhenThePackLedgerRefuses(t *testing.T) {
+	settings := DefaultP2pTransportSettings()
+	settings.DataPlaneStats = &P2pDataPlaneStats{}
+	messageByteCount := settings.InitialReadBufferByteCount
+	// room for three messages beside the Pack's reserved room
+	packQueueBudget := NewTransferMemoryBudget(ByteCount(settings.MaxMessageByteCount + 3*messageByteCount))
+	receiver := &P2pReceiveTransport{
+		ctx:                        context.Background(),
+		pendingReceive:             make(chan []byte, p2pReceiveQueueMessageCount(settings)),
+		pendingReceiveMessageLimit: int64(p2pReceiveQueueMessageCount(settings)),
+		pendingReceiveByteLimit:    int64(p2pReceiveQueueByteCount(settings)),
+		pendingReceiveBudget:       packQueueBudget,
+		settings:                   settings,
+	}
+	offer := func() {
+		receiver.offerReceive(MessagePoolGet(messageByteCount), true, 1, false, true)
+	}
+	drain := func() {
+		for 0 < len(receiver.pendingReceive) {
+			message := <-receiver.pendingReceive
+			receiver.releasePendingReceive(len(message))
+			MessagePoolReturn(message)
+		}
+	}
+	defer drain()
+
+	for range 4 {
+		offer()
+	}
+	if got := len(receiver.pendingReceive); got != 3 {
+		t.Fatalf("queued %d messages under a ledger with room for 3", got)
+	}
+	if drops := settings.DataPlaneStats.Snapshot().FastReceiveQueueDropCount; drops != 1 {
+		t.Fatalf("ledger refusal drops = %d, want 1", drops)
+	}
+	if used := packQueueBudget.UsedByteCount(); used != ByteCount(3*messageByteCount) {
+		t.Fatalf("the Pack ledger carries %d bytes, want the %d queued", used, 3*messageByteCount)
+	}
+	if got := receiver.pendingReceiveMessageCount.Load(); got != 3 {
+		t.Fatalf("a refused charge kept a message reservation: %d", got)
+	}
+	if got := receiver.pendingReceiveByteCount.Load(); got != int64(3*messageByteCount) {
+		t.Fatalf("a refused charge kept a byte reservation: %d", got)
+	}
+	// the shared reader's Pack still fits its largest message, and with that
+	// taken the ledger refuses the next datagram
+	if !packQueueBudget.TryReserve(ByteCount(settings.MaxMessageByteCount)) {
+		t.Fatal("the full queue left the Pack no room for the largest message")
+	}
+	offer()
+	if drops := settings.DataPlaneStats.Snapshot().FastReceiveQueueDropCount; drops != 2 {
+		t.Fatalf("drops = %d with the ledger full, want 2", drops)
+	}
+	packQueueBudget.Release(ByteCount(settings.MaxMessageByteCount))
+	drain()
+	// with Packs holding all but the largest message's room, the queue takes
+	// none of that room
+	if !packQueueBudget.TryReserve(ByteCount(3 * messageByteCount)) {
+		t.Fatal("the Pack could not take the drained room")
+	}
+	offer()
+	if drops := settings.DataPlaneStats.Snapshot().FastReceiveQueueDropCount; drops != 3 {
+		t.Fatalf("drops = %d with the ledger's free room only the Pack's, want 3", drops)
+	}
+	packQueueBudget.Release(ByteCount(3 * messageByteCount))
+	drain()
+	if used := packQueueBudget.UsedByteCount(); used != 0 {
+		t.Fatalf("the drained queue left %d bytes on the Pack ledger", used)
+	}
+}

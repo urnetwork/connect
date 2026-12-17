@@ -257,8 +257,8 @@ func TestMultiClientRejectedRaceAttemptRetainsOriginalPacket(t *testing.T) {
 		settings:                  settings,
 		client:                    client,
 		eventBuckets:              []*multiClientEventBucket{},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 		packetStats:               &clientWindowStats{log: NewNoopLogger()},
 	}
 
@@ -316,8 +316,8 @@ func TestMultiClientRejectedRaceAttemptRetainsSuccessfulSiblingPacket(t *testing
 		settings:                  DefaultMultiClientSettings(),
 		client:                    client,
 		eventBuckets:              []*multiClientEventBucket{},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 		packetStats:               &clientWindowStats{log: NewNoopLogger()},
 	}
 	ipPath := &IpPath{
@@ -386,8 +386,8 @@ func TestMultiClientRejectedProductionRaceRetainsOriginalPacket(t *testing.T) {
 			settings:                  settings,
 			client:                    client,
 			eventBuckets:              []*multiClientEventBucket{},
-			ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-			ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+			ip4DestinationSourceCount: map[Ip4Path]int{},
+			ip6DestinationSourceCount: map[Ip6Path]int{},
 			packetStats:               &clientWindowStats{log: NewNoopLogger()},
 		}
 		clients[client.ClientId()] = channel
