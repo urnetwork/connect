@@ -30454,8 +30454,12 @@ components:
       properties:
         sidecar:
           type: object
-          required: [state, paused]
+          required: [state, paused, daily_admit]
           properties:
+            daily_admit:
+              type: integer
+              minimum: 0
+              description: Daily admission quota for this program, the same for all accounts.
             state:
               type: string
               enum: [out, guest, waitlisted, admitted]
