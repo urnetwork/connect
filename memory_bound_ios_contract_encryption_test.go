@@ -111,17 +111,17 @@ func (self memoryBoundIosUnknownWrapNackRound) perCarrierByteCount() int64 {
 // create the session the peer's re-handshake will drive and send the peer a
 // nack on it (EncryptionSessionManager.NotifyUndecryptableWrap). The sessions
 // this path creates are bounded only by min(UnknownWrapNackMaxSessionCount,
-// MaxSessionCount/4), which the iOS policy leaves at min(1024, 4096/4). On an
-// iOS provider every client with an active contract to it can drive one each,
-// and a provider that restarts hears from every client that was sealing to it.
+// MaxSessionCount/4), and nothing charges them to a ledger. On an iOS provider
+// every client with an active contract to it can drive one each, and a
+// provider that restarts hears from every client that was sealing to it.
 // Rounds of 64, 512 and 1536 peers hold exactly min(peers, limit) nack
 // sessions, and what those sessions retain must fit
 // memoryBoundIosUnledgeredByteCount, as must the limit times what one retains.
 // Each nack also opens a carrier send sequence to its peer; send sequences have
 // their own fix, so the carriers are counted and logged here, not judged.
+// Before the phone's memory target took its own counts, the limit was
+// min(1024, 4096/4) and 1024 sessions retained 6.6 MB.
 func TestMemoryBoundIosUnknownWrapNackSessionsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the iOS policy leaves the unknown-wrap nack sessions at min(UnknownWrapNackMaxSessionCount, MaxSessionCount/4) = 1024, " +
-		"and nothing charges a session to a ledger")
 	GetMessagePoolAggregateStats()
 	rounds := []memoryBoundIosUnknownWrapNackRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
