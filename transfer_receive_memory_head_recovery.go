@@ -4,10 +4,15 @@
 // downstream owners; a promised UDP head must not strand those TCP tails.
 // Ancestor caps and ordinary proof, packet-policy and delivery checks remain,
 // except that a root's live limit below its nominal total (the memory brake)
-// does not refuse the exact head of a sequence that holds later data.
+// does not refuse the exact head of a sequence that holds later data, nor,
+// within ReceiveHeadRunMaxByteCount, the consumer run just above that head.
 package connect
 
-import "github.com/urnetwork/connect/protocol"
+import (
+	"math"
+
+	"github.com/urnetwork/connect/protocol"
+)
 
 // Budget identities remain immutable while live owners drain. Capacity is
 // checked only at admission, so a later shrink cannot invalidate paid custody.
@@ -87,14 +92,26 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		budget.totalByteCount.Load() > rx.totalByteCount.Load() {
 		return nil
 	}
-	// The exact head of a sequence holding later data is what drains it. A
-	// root cut below what is held (the memory brake) must not refuse it on
-	// every retransmission while the hold keeps the root full, so it may fill
-	// the root up to its nominal total. Nothing else may pass the cut.
-	if !budget.tryReserveWithLock(scan.retainedByteCount) &&
-		(scan.sequenceNumber != promise.ingressFloor || !sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
-			!budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount)) {
-		return nil
+	// The exact head of a sequence holding later data is what drains it, and
+	// the run just above it (consumerPrefix) is what delivers with it. A root
+	// cut below what is held (the memory brake) must not refuse them while the
+	// hold keeps the root full: a gap retransmitted in order arrives before
+	// the worker delivers its head, so a cut that admitted the head alone
+	// closed the gap one Pack a round trip. Both may fill the root up to its
+	// nominal total, the run within ReceiveHeadRunMaxByteCount. Nothing else
+	// may pass the cut.
+	run := ByteCount(0)
+	if !budget.tryReserveWithLock(scan.retainedByteCount) {
+		if scan.sequenceNumber != promise.ingressFloor {
+			if !consumerPrefix || !sequence.receiveHeadRunFitsWithLock(scan.retainedByteCount) {
+				return nil
+			}
+			run = scan.retainedByteCount
+		}
+		if !sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
+			!budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount) {
+			return nil
+		}
 	}
 	owner := inboundDecodedPackOwners.take()
 	owner.receiveItem.transferItem = transferItem{messageId: scan.messageId, sequenceNumber: scan.sequenceNumber,
@@ -102,7 +119,20 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	pack := &owner.receivePack
 	pack.decodedOwner, pack.receiveMemoryOwned = owner, true
 	sequence.registerReceiveIngressWithLock(pack)
+	if run != 0 {
+		owner.receiveItem.headRun = true
+		promise.headRunByteCount += uint32(run)
+	}
 	return owner
+}
+
+// Root admission lock held. Whether byteCount more of the head run fits what
+// this sequence's run may hold past a root cut (ReceiveHeadRunMaxByteCount, at
+// most 4 GiB, so the run's count never overflows).
+func (self *ReceiveSequence) receiveHeadRunFitsWithLock(byteCount ByteCount) bool {
+	limit := min(self.receiveBufferSettings.ReceiveHeadRunMaxByteCount, ByteCount(math.MaxUint32))
+	held := ByteCount(self.holdPromise.headRunByteCount)
+	return 0 < limit && 0 < byteCount && byteCount <= limit && held <= limit-byteCount
 }
 
 // Root admission lock held. Whether this sequence holds data past number: a

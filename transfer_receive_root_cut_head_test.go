@@ -25,7 +25,8 @@ type receiveRootCutFixture struct {
 }
 
 // The warm round delivers one Pack and returns every claim before the test.
-func newReceiveRootCutFixture(t *testing.T) *receiveRootCutFixture {
+// configure adjusts the receiver's settings before its client starts.
+func newReceiveRootCutFixture(t *testing.T, configure ...func(*ReceiveBufferSettings)) *receiveRootCutFixture {
 	t.Helper()
 	self := &receiveRootCutFixture{root: NewTransferMemoryBudget(receiveRootCutByteCount)}
 	self.rx = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
@@ -38,6 +39,9 @@ func newReceiveRootCutFixture(t *testing.T) *receiveRootCutFixture {
 			if receiver {
 				receive := settings.ReceiveBufferSettings
 				receive.H1PackHandoffTimeout, receive.ReliablePackHandoffTimeout = 0, 0
+				for _, change := range configure {
+					change(receive)
+				}
 			}
 		})
 	warm := self.send(0, 1)

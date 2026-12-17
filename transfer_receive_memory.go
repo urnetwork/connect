@@ -363,6 +363,10 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 			panic("consumer recovery owner borrowed RX credit")
 		}
 		promise.ingressLoanByteCount -= loan
+		if item.headRun {
+			promise.headRunByteCount -= uint32(item.queueByteCount)
+			item.headRun = false
+		}
 		if loan != 0 && !promise.closed && promise.set &&
 			promise.ingressFloor <= item.sequenceNumber && item.sequenceNumber < promise.boundary {
 			promise.reservedByteCount += loan
