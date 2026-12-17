@@ -42,6 +42,10 @@ type MultiClientGeneratorClientArgs struct {
 // the same ownership/authorization rules as the API. Implementations own
 // their parent credential; SetByJwt updates only the default HTTP authority.
 // A returned error never falls back to HTTP: a mint may already have committed.
+// Each mint is one operation (api_idempotency.go): its ctx carries a key of
+// its own (IdempotencyKeyFromContext), new for every mint, which an authority
+// that keeps the route's record of keys (the server's hosted authority)
+// records the mint under.
 type NetworkClientCredentials interface {
 	AuthNetworkClient(context.Context, *AuthNetworkClientArgs) (*AuthNetworkClientResult, error)
 	RemoveNetworkClient(context.Context, *RemoveNetworkClientArgs) (*RemoveNetworkClientResult, error)
@@ -536,6 +540,15 @@ func NewApiMultiClientGenerator(
 	transportIdle := make(chan struct{})
 	close(transportIdle)
 
+	// A window never exits through its own device: the device's client
+	// (sourceClientId) is excluded like any constructor exclusion, whatever the
+	// caller passed. Its window would carry the device's traffic back to the
+	// device, and a balance probe for it would ask for a contract to the
+	// device's own client, which the platform refuses.
+	if sourceClientId != nil && *sourceClientId != (Id{}) {
+		excludeClientIds = append(slices.Clone(excludeClientIds), *sourceClientId)
+	}
+
 	platformTransportMode := settings.PlatformTransportMode
 	if platformTransportMode == TransportModeNone {
 		platformTransportMode = TransportModeAuto
@@ -777,7 +790,7 @@ func (self *ApiMultiClientGenerator) NextDestinations(count int, excludeDestinat
 
 // NextDestinationsWithIpFamily implements MultiClientGeneratorWithIpFamily.
 func (self *ApiMultiClientGenerator) NextDestinationsWithIpFamily(count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
-	destinations, _, err := self.nextDestinationsContext(self.ctx, count, excludeDestinations, rankMode, ipFamily, nil)
+	destinations, _, err := self.nextDestinationsContext(self.ctx, count, excludeDestinations, nil, rankMode, ipFamily, nil)
 	return destinations, err
 }
 
@@ -787,20 +800,33 @@ func (self *ApiMultiClientGenerator) NextDestinationsWithIpFamily(count int, exc
 // policy while forwarding the caller's context. The same holds for the
 // selector-mode methods of MultiClientGeneratorWithCapabilities.
 func (self *ApiMultiClientGenerator) NextDestinationsWithIpFamilyContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
-	destinations, _, err := self.nextDestinationsContext(ctx, count, excludeDestinations, rankMode, ipFamily, nil)
+	destinations, _, err := self.nextDestinationsContext(ctx, count, excludeDestinations, nil, rankMode, ipFamily, nil)
 	return destinations, err
 }
 
 // Implements MultiClientGeneratorWithCapabilities: family discovery in
 // selector mode.
 func (self *ApiMultiClientGenerator) NextDestinationsWithCapabilities(count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
-	return self.nextDestinationsContext(self.ctx, count, excludeDestinations, rankMode, ipFamily, &providerSelect)
+	return self.nextDestinationsContext(self.ctx, count, excludeDestinations, nil, rankMode, ipFamily, &providerSelect)
 }
 
 // Implements MultiClientGeneratorWithCapabilities: the cancellation-bounded
 // form, with the same request, identity and exclusion owner.
 func (self *ApiMultiClientGenerator) NextDestinationsWithCapabilitiesContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
-	return self.nextDestinationsContext(ctx, count, excludeDestinations, rankMode, ipFamily, &providerSelect)
+	return self.nextDestinationsContext(ctx, count, excludeDestinations, nil, rankMode, ipFamily, &providerSelect)
+}
+
+// Implements multiClientGeneratorWindowDiscovery: discovery in the generator's
+// own lifetime whose request also names the window's destinations
+// (ip_remote_multi_client_window_destinations.go).
+func (self *ApiMultiClientGenerator) nextDestinationsForWindow(count int, excludeDestinations []MultiHopId, windowDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+	return self.nextDestinationsContext(self.ctx, count, excludeDestinations, windowDestinations, rankMode, ipFamily, cloneFindProvidersSelect(providerSelect))
+}
+
+// Implements multiClientGeneratorWindowDiscovery: the cancellation-bounded
+// form.
+func (self *ApiMultiClientGenerator) nextDestinationsForWindowContext(ctx context.Context, count int, excludeDestinations []MultiHopId, windowDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+	return self.nextDestinationsContext(ctx, count, excludeDestinations, windowDestinations, rankMode, ipFamily, cloneFindProvidersSelect(providerSelect))
 }
 
 // Implements MultiClientGeneratorWithCapabilities.
@@ -909,7 +935,7 @@ func (self *ApiMultiClientGenerator) setIdentityRestorable(args *MultiClientGene
 // owned by the caller's maintenance deadline rather than only by the
 // generator's process-lifetime context.
 func (self *ApiMultiClientGenerator) NextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
-	destinations, _, err := self.nextDestinationsContext(ctx, count, excludeDestinations, rankMode, IpFamilyFilterDefault, nil)
+	destinations, _, err := self.nextDestinationsContext(ctx, count, excludeDestinations, nil, rankMode, IpFamilyFilterDefault, nil)
 	return destinations, err
 }
 
@@ -943,7 +969,10 @@ func (self *ApiMultiClientGenerator) NextDestinationsContext(ctx context.Context
 // back, so a provider excluded while they were out is left out of this
 // answer too. A destination the caller excludes (`excludeDestinations`, the
 // window's own) is only skipped: its restored identity stays pending.
-func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+//
+// The discovery request names windowDestinations, the exits the asking
+// window holds, as its `WindowDestinations`; the confirmation names none.
+func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, windowDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
 	if self.destinationHold.Load() {
 		return map[MultiHopId]DestinationStats{}, false, nil
 	}
@@ -951,6 +980,10 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 	excludeDestinationsIds := [][]Id{}
 	for _, excludeDestination := range excludeDestinations {
 		excludeDestinationsIds = append(excludeDestinationsIds, excludeDestination.Ids())
+	}
+	var windowDestinationsIds [][]Id
+	for _, windowDestination := range windowDestinations {
+		windowDestinationsIds = append(windowDestinationsIds, windowDestination.Ids())
 	}
 	// the fixed and restored destinations, which discovery does not check
 	undiscoveredDestinations := map[MultiHopId]bool{}
@@ -1098,6 +1131,7 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			Specs:                      discoverySpecs,
 			ExcludeClientIds:           excludeClientIds,
 			ExcludeDestinations:        excludeDestinationsIds,
+			WindowDestinations:         windowDestinationsIds,
 			Count:                      count,
 			RankMode:                   rankMode,
 			IpFamily:                   ipFamily,
@@ -1180,21 +1214,30 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 // request, as discovery would never return it either, and so is one it
 // excluded while the request was out.
 func (self *ApiMultiClientGenerator) NextDestinationsForClientId(clientId Id, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
-	destinations, _, err := self.nextDestinationsForClientId(clientId, excludeDestinations, rankMode, nil)
+	destinations, _, err := self.nextDestinationsForClientId(clientId, excludeDestinations, nil, rankMode, nil)
 	return destinations, err
 }
 
 // Implements MultiClientGeneratorWithCapabilities: NextDestinationsForClientId
 // in selector mode, so the named provider is answered with its labels.
 func (self *ApiMultiClientGenerator) NextDestinationsForClientIdWithCapabilities(clientId Id, excludeDestinations []MultiHopId, rankMode string, providerSelect FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
-	return self.nextDestinationsForClientId(clientId, excludeDestinations, rankMode, &providerSelect)
+	return self.nextDestinationsForClientId(clientId, excludeDestinations, nil, rankMode, &providerSelect)
+}
+
+// Implements multiClientGeneratorWindowDiscovery: the by-id request that also
+// names the window's destinations
+// (ip_remote_multi_client_window_destinations.go).
+func (self *ApiMultiClientGenerator) nextDestinationsForClientIdForWindow(clientId Id, excludeDestinations []MultiHopId, windowDestinations []MultiHopId, rankMode string, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+	return self.nextDestinationsForClientId(clientId, excludeDestinations, windowDestinations, rankMode, providerSelect)
 }
 
 // The by-id request body. A non-nil providerSelect puts it in selector mode;
 // an excluded id makes no request and reports nothing about the server. The
 // exclusions are read again once the answer is back, as discovery reads them
 // (nextDestinationsContext), so no route with an excluded hop is returned.
-func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, excludeDestinations []MultiHopId, rankMode string, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+// The request names windowDestinations, the exits the asking window holds,
+// as its `WindowDestinations`.
+func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, excludeDestinations []MultiHopId, windowDestinations []MultiHopId, rankMode string, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
 	destinations := map[MultiHopId]DestinationStats{}
 	if self.destinationHold.Load() {
 		return destinations, false, nil
@@ -1207,12 +1250,17 @@ func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, ex
 	for _, excludeDestination := range excludeDestinations {
 		excludeDestinationsIds = append(excludeDestinationsIds, excludeDestination.Ids())
 	}
+	var windowDestinationsIds [][]Id
+	for _, windowDestination := range windowDestinations {
+		windowDestinationsIds = append(windowDestinationsIds, windowDestination.Ids())
+	}
 	result, err := self.findProviders2(self.ctx, &FindProviders2Args{
 		Specs: []*ProviderSpec{
 			{ClientId: &clientId},
 		},
 		ExcludeClientIds:           excludeClientIds,
 		ExcludeDestinations:        excludeDestinationsIds,
+		WindowDestinations:         windowDestinationsIds,
 		Count:                      1,
 		RankMode:                   rankMode,
 		RequireModernProvider:      self.postQuantumEncryption.Load(),
@@ -1509,13 +1557,22 @@ func (self *ApiMultiClientGenerator) prepareReplacementH1ForMint(ctx context.Con
 	return self.clientStrategy.prepareReplacementH1(ctx, self.platformUrl, settings), version
 }
 
+// One call is one mint and one operation (api_idempotency.go), with a key of
+// its own: the window's expansion, and each retry of a failed mint on the
+// window's timer, is a new operation. Over HTTP the api's call is the
+// operation, which retries with its key while its outcome is unknown, until
+// its deadline. In process the operation's key rides ctx to the authority,
+// which records the mint under it, and the call is sent once: no answer is lost
+// on the way back, and an ambiguous callback error is final for this attempt,
+// never a second public mint.
 func (self *ApiMultiClientGenerator) authNetworkClient(ctx context.Context, args *AuthNetworkClientArgs) (*AuthNetworkClientResult, error) {
 	if self.clientCredentials == nil {
 		return self.api.AuthNetworkClientSyncWithCtx(ctx, args)
 	}
-	// Match the HTTP strategy's finite outer request budget. An ambiguous
-	// callback error is final for this attempt, never a second public mint.
-	authCtx, cancel := context.WithTimeout(ctx, self.clientStrategy.settings.RequestTimeout)
+	operation := NewIdempotentOperation(self.api.idempotentOperationSettings)
+	// Match the HTTP strategy's finite outer request budget, which is the
+	// operation's deadline.
+	authCtx, cancel := context.WithTimeout(WithIdempotencyKey(ctx, operation.Key()), self.clientStrategy.settings.RequestTimeout)
 	defer cancel()
 	return self.clientCredentials.AuthNetworkClient(authCtx, args)
 }
@@ -1822,6 +1879,29 @@ func (self *ApiMultiClientGenerator) ClientReadTimeout(client *Client) (time.Dur
 		return 0, false
 	}
 	return state.settings.ReadTimeout, true
+}
+
+// Implements MultiClientGeneratorCarrierRedial: closes the client's platform
+// connection and dials again at once, as a network change does
+// (PlatformTransport.Kick). False for a client this generator does not track
+// or whose transport cannot be kicked. Kick does not block, so it runs
+// outside transportLock.
+func (self *ApiMultiClientGenerator) RedialClientCarrier(client *Client) bool {
+	kickable := func() interface{ Kick() } {
+		self.transportLock.Lock()
+		defer self.transportLock.Unlock()
+		state := self.transports[client]
+		if state == nil || state.current == nil {
+			return nil
+		}
+		transport, _ := state.current.(interface{ Kick() })
+		return transport
+	}()
+	if kickable == nil {
+		return false
+	}
+	kickable.Kick()
+	return true
 }
 
 // ClientMayHaveConnected implements MultiClientGeneratorCarrierWitness:

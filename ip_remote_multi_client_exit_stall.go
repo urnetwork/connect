@@ -42,7 +42,9 @@ package connect
 // not ours. A cold window -- a window still forming, or a phone between
 // networks -- places, keeps and restores every exit as before. The send-ack
 // lifetime itself already renews on every advance of the cumulative head
-// (SendSequence.ackProgressDeadline), so it too ends only a stopped exit.
+// (SendSequence.ackLifetimeDeadline), so it too ends only a stopped exit, and
+// it does not count a silence of the device's own link
+// (transfer_link_evidence.go).
 
 import (
 	"errors"
@@ -179,17 +181,31 @@ func (self *multiClientChannel) restoreUnsafe(now time.Time, warm bool) bool {
 // and ended its sequence (Client.receiveGapTimedOut): every flow behind it is
 // frozen. In a warm window the channel ends with errReceiveGapTimeout and the
 // resize pass removes it, so its flows re-home now. In a cold window the
-// silence may be ours, and the exit is kept. Runs on the receive sequence's
-// worker with no lock held.
+// silence may be ours, and the exit is kept. The eviction's evidence began
+// with the hole: the oldest receive gap the Client still holds open, which the
+// ending sequence clears only after this returns, else GapTimeout ago. The
+// cool-off reads it against a network change
+// (ip_remote_multi_client_cooloff.go). The error names GapTimeout, and the
+// line also gives the hole's age, which differs where the device's link
+// evidence moved the deadline (transfer_link_evidence.go). Runs on the
+// receive sequence's worker with no lock held.
 func (self *multiClientChannel) receiveGapTimedOut(source TransferPath) {
 	if self.IsDone() {
 		return
 	}
+	now := time.Now()
 	gapTimeout := time.Duration(0)
-	if self.client != nil && self.client.settings != nil && self.client.settings.ReceiveBufferSettings != nil {
-		gapTimeout = self.client.settings.ReceiveBufferSettings.GapTimeout
+	gapSince := time.Time{}
+	if self.client != nil {
+		if self.client.settings != nil && self.client.settings.ReceiveBufferSettings != nil {
+			gapTimeout = self.client.settings.ReceiveBufferSettings.GapTimeout
+		}
+		gapSince = self.client.oldestReceiveGap()
 	}
-	if !self.windowWarm(time.Now()) {
+	if gapSince.IsZero() && 0 < gapTimeout {
+		gapSince = now.Add(-gapTimeout)
+	}
+	if !self.windowWarm(now) {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"gap_timeout",
 			"exit", self.ClientId(),
@@ -201,13 +217,16 @@ func (self *multiClientChannel) receiveGapTimedOut(source TransferPath) {
 	}
 	// the removal line (event=removal) counts the flows; reading them here
 	// would take the parent lock on a transfer worker
-	self.addError(fmt.Errorf("%w: the return stream from %s stayed frozen for %s", errReceiveGapTimeout, source.SourceId, gapTimeout))
-	loggerOrDefault(self.log).Infof("%s\n", relEvent(
-		"gap_timeout",
+	self.addVerdictError(fmt.Errorf("%w: the return stream from %s stayed frozen for %s", errReceiveGapTimeout, source.SourceId, gapTimeout), gapSince)
+	keyValues := []any{
 		"exit", self.ClientId(),
 		"action", "evict",
 		"timeout", gapTimeout,
-	))
+	}
+	if !gapSince.IsZero() {
+		keyValues = append(keyValues, "age", now.Sub(gapSince))
+	}
+	loggerOrDefault(self.log).Infof("%s\n", relEvent("gap_timeout", keyValues...))
 	self.resizeWake()
 }
 

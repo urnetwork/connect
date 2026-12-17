@@ -96,6 +96,7 @@ The reason is that logic left in the apps gets reimplemented four times. The cop
 ## Bug fixes
 
 - Every bug fix in every repository must include a deterministic regression test that exercises its root cause.
+- This applies to product bugs. A fix to a test, a fixture or the test harness itself (a flaky test, a fixture race, test isolation, a harness teardown) needs no regression test of its own: do not write meta tests. Validate such a fix by comparing failure rates before and after under the conditions that exposed it (owner decision, 2026-12-09).
 - When a bug is found, look for adjacent and similar issues before considering the fix complete. A bug represents a flaw in the reasoning that produced it, and the same flaw may be applied elsewhere — check the surrounding code, sibling call sites, and other copies of the same pattern.
 
 ## Commits
@@ -140,6 +141,90 @@ A routing key is a value that decides *which* instance of something a message be
 
 - `TestMultiClientNeverRouteLocallyHasNoLocalTraffic` (connect) guards this. A change to a route, a security rule or the local nat keeps it passing, and a new way to reach the local route adds its case to the sweep.
 
+## Operator services are excluded from the tunnel
+
+**An app's calls to the operator's services never go through its tunnel.** The operator services are:
+- the platform API (`api.bringyour.com`, `api-v4.`, `api-v6.`);
+- the platform connect connection (`connect.bringyour.com`, `connect-v4.`, `connect-v6.`);
+- the other operator domains, such as the connected proxy's device-rpc endpoint `api.<proxyHost>`.
+
+Those calls, and the DNS lookups that resolve them, leave outside the tunnel in every state: connecting, connected, out of data or balance, failed and retrying, and with the kill switch armed.
+
+The control plane has to work when the data plane can't. An app that has used its data must still read its plan, redeem a code and take an offer. Its connect connection must stay up to carry the tunnel. A control channel or transport routed through the tunnel it controls is a routing loop; in Firefox, that loop deadlocks the whole browser (see the extension's `bypass-rules.ts`).
+
+- **Exempting the entire app is preferable.** Where the platform allows it, exclude the whole app process from the tunnel rather than individual hosts, sockets or domains. That covers DNS and every state, cannot miss a new operator endpoint, and needs no socket-level hooks. Examples are Android excluding its own package from its `VpnService`, and Linux running the GUI in the daemon's exempt cgroup. Exclude by domain or socket only where a whole-app exemption is impossible. One case is the browser extension, which shares the browser with the user's own traffic, so it lists the operator domains in its proxy bypass rules instead.
+- The exemption covers the app itself and nothing else. It never covers the user's browser, other apps, or processes the app launches (a browser opened for a ur.io page, `xdg-open` and the like start outside the exempt scope). It never weakens the kill switch for any other traffic. A ur.io page the user opens in a browser still goes through the tunnel.
+- A change that adds a way to reach an operator service (a new HTTP client, host, transport, process or tunnel mode) keeps those calls outside the tunnel, and a test shows it.
+
+## Connected apps hold traffic until a provider is available
+
+**Once the user presses Connect, every app captures the user's traffic into the tunnel and holds it there while no provider is available, kill switch on or off.** Nothing the user sends leaves on the ordinary route while they are connected. That holds whether the connect has just started, providers are still being found, every provider was lost, the tunnel has carried nothing for a while, or the user is out of data or balance. Traffic waits, or is refused and retried by the user's apps, until a provider answers or the user presses Disconnect.
+
+A connected VPN that quietly sends traffic in the clear breaks the one promise the product makes. Keeping the user online is never a reason to send their traffic outside the tunnel.
+
+- **Capture starts at Connect, not at the first working provider.** Routes, the tun device, the proxy and firewall policy go in before any provider is proven, and the destination is set before the first packet is captured, so no packet takes the local route while the connect is in flight.
+- **A tunnel that carries nothing is not torn down to the ordinary route.** A watchdog that sees no inbound traffic or no exit may restart or reconnect the tunnel, keeping capture in place, and the app tells the user it is waiting for a provider. It never ends the session to the local route on its own. Only the user's Disconnect does that.
+- **Restarts the app starts on its own keep traffic held.** Any teardown, restart or recovery the app or service begins by itself while the user is connected keeps capture in place and the user's traffic blocked until it reconnects, kill switch on or off. That covers a watchdog verdict, an SDK that stops answering, a storm guard, an egress or DNS repair escalation, a lost link between the GUI and its service, a settings or key change, and a version mismatch. Only the user's Disconnect, quitting the app, or a crash of the whole service follows the kill switch.
+- **The kill switch governs only the times the tunnel is not running:** the service or tunnel process has died, a start has failed, the app was killed, or the user is disconnected. Then, off means traffic uses the ordinary route and on means it is blocked. It never changes what happens while connected.
+- Every platform does this: android, apple, windows, linux and the browser extension. The extension keeps its proxy set and holds browser traffic while connected; it does not fail over to direct when the proxy stops answering. The extension has no kill switch: Disconnect simply removes the proxy, and the browser goes back to its own settings.
+- This rule doesn't change the separate exemptions: the app's own calls to operator services (see "Operator services are excluded from the tunnel"), the user's local network, and the per-rule exceptions in the safety policy, such as SMTP on port 25.
+- **Providing is not the user's traffic.** While the kill switch blocks a disconnected device, the app's own provider traffic (with Provide on) still flows. The block covers the user's own traffic only.
+- **A hold no app comes back for follows the kill switch.** If the service restarted itself and no app reconnects the held session within 2 minutes, the service treats it as the app having quit: off lifts the block, on keeps it.
+- A change that adds a tunnel state, a watchdog, a failover or a new platform keeps connected traffic held, and a test shows that a connected session with no provider sends nothing on the local route.
+
+### Tunnel edge cases
+
+Every app handles each situation below the same way. "Held" means the user's traffic is captured and goes nowhere: packets are dropped or refused and the user's apps retry. "Ordinary route" means the device's own connection, outside URnetwork. "Blocked" means the kill switch's firewall or VPN floor stops the user's traffic while no tunnel carries it. The browser extension has no kill switch; its column is the "off" column with the proxy in place of a tunnel.
+
+**While the user is connected (after Connect, before Disconnect), the kill switch makes no difference:**
+
+| Situation | What happens |
+|---|---|
+| Connect pressed, no provider proven yet | Held. Capture and the destination are in place before the first packet; nothing waits for a proven exit. |
+| Every provider lost, or none available | Held. The app reconnects in place and shows that it is waiting for a provider. |
+| The tunnel carries nothing (no inbound, no exit) | Held. A watchdog may reconnect in place, with backoff. It never ends the session to the ordinary route. |
+| Out of data or balance, or the client limit is reached | Held, as before, until data, a plan or a slot is available. |
+| No usable network (Wi-Fi drops, airplane mode) | The session is kept and traffic is held. The network coming back re-dials. |
+| Captive portal (hotel or airport Wi-Fi login) | The portal can't load while connected. The user presses Disconnect, signs in, and connects again. |
+| The app or service restarts itself: watchdog, SDK not answering, storm guard, egress or DNS repair, lost GUI-to-service link, Retry, a settings or key change, a version mismatch, another sign-in | Held across the restart. The floor goes in before routes come down, so there is no gap. The session is restarted in place where the platform allows. |
+| Held session that no app comes back for within 2 minutes (for example the app was force-quit while the service restarted itself) | Treated as the app having quit: follows the kill switch, as in the next table. |
+
+**When the tunnel is not running, the kill switch decides:**
+
+| Situation | Kill switch off | Kill switch on |
+|---|---|---|
+| The user presses Disconnect | Ordinary route | Blocked until Connect, or the switch is turned off |
+| The user quits the app | Ordinary route | Blocked, as for Disconnect |
+| The user's Connect fails before a tunnel comes up | Ordinary route | Blocked |
+| The service or tunnel process crashes or is killed | Ordinary route | Blocked: the block must survive the process (on Windows, persistent filters; on Linux, the nft floor) |
+| A clean service stop, restart or upgrade | Ordinary route | Blocked: the floor stays across it |
+| Signed out | Ordinary route | The account's block is removed with the session |
+
+**Exemptions, in every state above:**
+- The app's own calls to operator services and the DNS lookups that resolve them (see "Operator services are excluded from the tunnel").
+- The user's local network.
+- Provider traffic, while the device shares its connection (Provide on). A block covers the user's own traffic, never the provider's.
+- The safety policy's own rules: SMTP on port 25 always uses the ordinary route, and with the kill switch off, a flow the safety rules drop (BitTorrent, for example) may retry on the ordinary route. Changing these is a separate decision.
+
+**Ways out of a block.** A user must never be stuck offline. Every one of these lifts a kill-switch block, and each has a test:
+- turning the kill switch off;
+- pressing Connect;
+- signing out;
+- uninstalling or repairing the app (upgrades keep the block);
+- an explicit revert run with admin rights (for example `urnetworkd --revert`).
+
+**Known platform limits** (each written in the platform's report and its docs, never hidden):
+- **Apple:**
+  - If the packet-tunnel process itself dies, traffic uses the ordinary route until Connect On Demand restarts it, kill switch on or off. Only `includeAllNetworks` would close that, and it would also push the app's own operator calls and App Store purchases into the tunnel.
+  - A fresh Connect captures early from the tunnel addresses saved by the last start. The first connect after install, a local network that has moved onto that subnet, and a start for the kill switch alone still have a gap of a second or two until routes apply.
+- **Android:** when the OS reports no network at all, the tunnel steps aside even with the kill switch on. If the app is killed, the OS removes the VPN unless the user has set Always-on VPN with Block connections without VPN.
+- **Windows and Linux:**
+  - Reconnecting from a block briefly lets the system's own name lookups out, up to a minute on Windows, so the service can find the platform again. Everything else stays blocked.
+  - On Linux, lookups made through the system resolver by other libraries inside the GUI (the embedded web view, for example) fail while traffic is held.
+- **Browser extension:** while the proxy is not set (the user disconnected, the extension is disabled, or another extension or policy controls the browser's proxy), the browser uses its own settings. No extension can block a browser it isn't proxying.
+
+A change to any tunnel state, watchdog, restart path, failover, kill-switch behaviour or platform adds its case to this table in the same change, and a test pins it.
+
 ## Receive callbacks and reliable-carrier backpressure
 
 Send and receive sit on opposite sides of the backpressure contract. **Senders block**: a packet/frame send is allowed to wait (buffer full, contract wait, write timeout) because blocking the producer is how backpressure propagates toward the source. **Shared receive callbacks buffer and refuse**: a callback serving unrelated flows must never block, because stalling it stalls everyone behind the stall. A dedicated socket reader may retain one already-read message from an exactly identified reliable physical lane until fixed downstream capacity or cancellation. At a complete independently framed message boundary, refusal is also recoverable when the protocol still has a retry owner. It may add retransmission latency; it does not corrupt subsequent framing or create a permanent sequence hole merely because the physical carrier is reliable.
@@ -164,6 +249,69 @@ The provider TCP sequence's pure-acknowledgement worker is also per flow. It may
 - **Recovery must remain runnable under pressure.** A wait must not depend on work needing the same occupied worker, held lock or exhausted capacity. Prove recovery can dispatch while ordinary admission is blocked.
 - **Queued work keeps its owner's lifetime.** Until explicit ownership transfer, preserve the operation's deadline and cancellation across capacity waits. Retiring that owner must withdraw waiting work while shared parents remain live. A later write timeout does not bound earlier admission.
 - **Capacity changes need total-cost accounting.** Include descriptor arrays, retained roots, child budgets and native resources. Increase queue depth only with a draining consumer and measured performance benefit, keeping latency, fairness and total memory within declared bounds.
+
+## Idempotent API requests
+
+A client can send one API request more than once. The HTTP strategy resends a written request on another route when its socket goes silent, and callers retry after errors and timeouts. So every API operation must be safe to repeat. Make it safe on the server, with a client idempotency key where the request has no natural key, and never rely on a client not resending (owner decision, 2026-12-10).
+
+There are two layers, and they do different jobs:
+- **The model keeps integrity.** Transactions and constraints keep every invariant, however many identical requests arrive.
+- **The key makes a retry's answer repeatable.** A retry of one operation gets that operation's answer instead of running it again.
+
+The hard question is when an operation has failed. After that point, a user who tries again starts a new operation, with a new key (owner guidance, 2026-12-10).
+
+- **Classify every non-GET route.** A route is one of three kinds:
+  - naturally idempotent: a repeat changes nothing;
+  - idempotent through a natural key it already carries, such as a request id, report id, registration id or purchase token;
+  - keyed.
+
+  A route is keyed if a repeat has any effect: a second email or SMS, a minted client, code, key or secret, a charge or credit, spent quota or budget, or another third-party call. A new route declares its kind in the same change.
+- **One key per logical operation, and the app decides where an operation starts.** Don't infer an operation from its URL and body.
+  - **Created:** the key is created when the operation starts. A user's choice to try again starts a new operation, with a new key, even when the request is identical.
+  - **Reused:** the same key goes on every transport resend, and on the automatic retries inside the operation while the outcome is unknown: no answer, a transport error, or an in-progress answer.
+  - **Retired:** the operation's end retires the key. That is a definitive answer, success or refusal (including an answer the client discards), or the failure below.
+
+  Two requests in flight never share a key, and a new operation never reuses one.
+- **Decide when an operation has failed.** Every operation has a deadline, and the deadline ends before the server's record of the key expires.
+  - **Definitive answers:** a success or a final refusal ends the operation.
+  - **Not sent:** a refusal the client makes before sending anything, such as a call without the credential its route needs, is definitive too: the server never saw the request. Mark its error (`connect.RequestNotSentError`), and the operation ends with that refusal as it is: no retry, and no report that it may have taken effect. Once a request of the operation may have reached the server, a later refusal before sending leaves the outcome unknown. Mark only a request nothing of which was written.
+  - **Unknown outcome:** retry with the same key until the deadline.
+  - **At the deadline:** the operation has failed with an unknown outcome. The client reports the failure and retires the key. Don't retry on a timer after that: only a new operation, such as the user trying again, sends the request again.
+
+  The first copy may still have run, so the model must make that second operation safe.
+- **The model keeps its integrity under duplicates.** Two identical requests, sent together or one after the other, with the same key, different keys or no key at all, must never break an invariant.
+  - **How:** enforce invariants in the model with transactions, unique constraints, row locks and compare-and-set, not with the key.
+  - **Not:** a check-then-insert that two requests can both pass.
+  - **Declare the second effect:** each route states what a second operation does, for example "a second code voids the first", or "a second purchase is a second order", and that effect must leave every invariant intact.
+
+  A route whose model a duplicate can break is a bug, keyed or not.
+- **The server deduplicates by caller and key.** Scope the record to the authenticated principal, not the token, so a resend under a refreshed token still matches. A route that reads no credential scopes it to the route. Bind the record to a fingerprint of the request: a different request under the same key is never run under that key, and never answered with another request's result.
+  - **After the first copy finished:** a repeat gets the first answer.
+  - **While the first copy still runs:** a repeat waits briefly, then gets an in-progress answer telling the client to retry later. It never runs a second time.
+- **Record final answers, and give back the key when a retry must run.** Record successes and final refusals. Release the key on a server error or a panic, so that a retry runs again. That means a committed effect must never be answered with a server error:
+  - finish post-commit work under a bounded context detached from the request (`context.WithoutCancel` with a deadline);
+  - when the effect is a single database transaction, record the answer in that transaction.
+
+  Contract creation is the exception: it gives its request id back on a refusal too, and records only the contracts it creates. Its refusals, such as too little balance or no permission, depend on state that changes between the retries of one contract need, so a retry must be decided again (owner decision, 2026-12-11).
+- **Choose storage by what a duplicate costs.**
+  - **Money:** record durably, in PostgreSQL in or alongside the handler's transaction, and fail closed when the store is unavailable.
+  - **Cheaper effects:** use Redis and fail open: the request runs unrecorded, as before keys existed.
+
+  Stored answers can hold credentials. Seal them, keep them only as long as the retry window needs, and never log idempotency keys or the headers that carry them.
+- **Pass keys on to third parties.** A handler that calls a provider with idempotency support, such as Stripe or Circle, derives that provider's key from the request's key, one per object it creates. A provider without such support, such as email, SMS or Slack, can repeat a send that timed out after the provider accepted it; make the recorded answer cover a send that failed or timed out.
+- **Carry the key on every path to the operation.** When an operation reaches the server by more than one path, put the key in the message itself and deduplicate in the controller or model, where every path passes. For example, contract creation arrives as frames over HTTP control, hosted local control, the resident and the taskworker. This is the routing-key rule "every delivery path must carry the key", applied to requests.
+- **Resend keyed requests; don't block resends.** Don't add client logic that refuses to resend a written request to protect a route that isn't idempotent: make the route idempotent instead. Once the server deduplicates a route, clients may resend its keyed requests, or hedge them on another route.
+- **Header.**
+  - Clients send the key in `X-UR-Idempotency-Key`.
+  - Servers also accept the standard `Idempotency-Key`.
+  - Go's net/http replays a request that carries `Idempotency-Key` after an ambiguous write. That is only safe against a server that deduplicates.
+- **Test the repeat.**
+  - **Root-cause test for a keyed route:** sends the same request with the same key again after the first copy ran, and asserts one effect and the first answer.
+  - **Also test** a copy that arrives while the first is still running, and a different request under the same key.
+  - **Model test:** two identical requests with different keys, and two with no key sent together, leave every invariant intact.
+  - **Client tests:**
+    - a retry carries the same key, and a new operation, such as the user trying again, carries a new one;
+    - an operation whose outcome is still unknown at its deadline is reported as failed, and isn't retried after it.
 
 ## Tunables live in settings
 
@@ -238,7 +386,8 @@ from a different-language reproduction without cross-validating it in Go.
   retaining the production literal. Sanitize any production capture before it
   becomes a fixture; keep necessary raw incident evidence outside the source
   repository under its restricted evidence policy.
-- **Deterministic reproduction is a completion gate.** A bug fix is not complete until a regression test deterministically reproduces the pre-fix failure and verifies the corrected behavior. Use explicit barriers, hooks, or state transitions to force the relevant ordering; do not make sleeps, short negative timeouts, queue-length polling, or scheduler luck the primary proof. Race, ownership, stale-generation, and topology bugs each need a test at the layer where the broken behavior is observable so the same issue cannot silently return through another path.
+- **Deterministic reproduction is a completion gate.** A product bug fix is not complete until a regression test deterministically reproduces the pre-fix failure and verifies the corrected behavior. Use explicit barriers, hooks, or state transitions to force the relevant ordering; do not make sleeps, short negative timeouts, queue-length polling, or scheduler luck the primary proof. Race, ownership, stale-generation, and topology bugs each need a test at the layer where the broken behavior is observable so the same issue cannot silently return through another path.
+- **Client timeouts, fallbacks and stall rules pass the cellular suite.** A change to any of them (an exit's ack or gap lifetime, a ping, evaluation or dial deadline, a mode fallback or its wait, a delay-signal censor) must pass the cellular suite, `go test -run TestCellular` (`cellular_test.go`, `cellular_transport_test.go`, `cellular_delay_test.go`), which runs the client path over a deterministic slow cell link (`cellular_link_model_test.go`): calibration on Wi-Fi alone does not show what a slow cell link does to a timeout. A fix for a failure on cellular adds its case there (owner, 2026-12-11).
 - **Exercise the composed path.** For cross-layer bugs, use public entry points with the relevant admission, duplicate suppression, acknowledgement and downstream-refusal policies enabled. Test a canceled child with shared parents and healthy siblings still running.
 - **Qualify one aggregate test candidate.** When several candidate fixes are ready to evaluate, combine all changes expected to improve the result into one candidate. Run full correctness and performance qualification on that combined candidate. Use focused tests to reproduce each failure and verify its fix. Test a fix in isolation or try a different combination only when needed to diagnose a specific failure or interaction.
 - **Overload tests must prove isolation and recovery.** Saturate the actual receive boundary while a healthy sibling remains active. Verify immediate refusal, unchanged shared lifetime, exact retry/deduplication, counted no-ACK loss, no false delivery ACK and balanced buffer ownership. Retain fatal-error and explicit-shutdown controls.

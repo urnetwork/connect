@@ -242,9 +242,10 @@ func (self *multiClientWindow) setRequestSizing(targetCount int, dualstackTarget
 // Sets what this window's requests carry before its first resize pass, from
 // its configuration: the fixed size of an active fixed window, or the
 // minimum, which is what the first pass computes for a window that holds no
-// client yet. The limited window starts at 0, which holds its listing until
-// its first pass sized it. Called by the constructor before the window's
-// goroutines start.
+// client yet, and the ipv6 and udp shortfalls of a window that holds none.
+// The limited window starts at 0, which holds its listing until its first
+// pass sized it. Called by the constructor before the window's goroutines
+// start.
 func (self *multiClientWindow) initRequestSizing() {
 	if self.windowType == WindowTypeLimited {
 		return
@@ -276,6 +277,16 @@ func (self *multiClientWindow) initRequestSizing() {
 		self.requestDualstackTargetCount = 0
 	}
 	self.ipv6Shortfall = self.requestDualstackTargetCount
+	// the window a udp flow asks first holds no exit yet, so its first
+	// discovery asks for a provider that carries udp ahead of the fill by
+	// rank, as its first resize pass will (udpSwapShortfall)
+	self.udpShortfall = self.udpShortfallOf(
+		fixedDestination,
+		targetCount <= 0,
+		stickyExitProfile(self.performanceProfile),
+		udpLeadWindow(self.windowType, fixedWindowType),
+		0,
+	)
 }
 
 // The rank mode the limited window asks with (D10): the performance
@@ -400,19 +411,31 @@ type capabilityDiscovery struct {
 //   - A window that asks for any protocol and is sized to one exit lists
 //     first a provider that carries udp and ranks about as well as the best
 //     listed, when it has one (singleExitListingOrder).
+//   - Every request names windowDestinations, with the exits the round's
+//     earlier requests listed, as the window's, and excludes those exits too
+//     (ip_remote_multi_client_window_destinations.go).
 func (self *multiClientWindow) discoverDestinationsWithCapabilities(
 	generator MultiClientGeneratorWithCapabilities,
 	excludeDestinations []MultiHopId,
+	windowDestinations []MultiHopId,
 	probeOnly bool,
 	rankMode string,
 ) ([]enumeratedDestination, error) {
 	providerSelect := self.providerSelect()
+	windowGenerator, windowDiscovery := windowDiscoveryGenerator(self.generator)
+	ordered := []enumeratedDestination{}
 	callSelect := func(count int, ipFamily IpFamilyFilter, requestSelect FindProvidersSelect) (capabilityDiscovery, error) {
+		requestExcludeDestinations, requestWindowDestinations := discoveryRoundRequest(excludeDestinations, windowDestinations, ordered)
 		return windowGeneratorCall(
 			self.ctx,
 			self.settings.WindowGeneratorTimeout,
 			func() (capabilityDiscovery, error) {
 				discover := generator.NextDestinationsWithCapabilities
+				if windowDiscovery {
+					discover = func(count int, excluded []MultiHopId, rank string, family IpFamilyFilter, selector FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
+						return windowGenerator.nextDestinationsForWindow(count, excluded, requestWindowDestinations, rank, family, &selector)
+					}
+				}
 				if self.serviceRefreshSnapshot().owner != nil && !probeOnly {
 					discover = func(count int, excluded []MultiHopId, rank string, family IpFamilyFilter, selector FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
 						ctx := context.WithValue(self.ctx, windowDiscoveryHttpKey{}, true)
@@ -421,12 +444,15 @@ func (self *multiClientWindow) discoverDestinationsWithCapabilities(
 							ctx, cancel = context.WithTimeout(ctx, timeout)
 							defer cancel()
 						}
+						if windowDiscovery {
+							return windowGenerator.nextDestinationsForWindowContext(ctx, count, excluded, requestWindowDestinations, rank, family, &selector)
+						}
 						return generator.NextDestinationsWithCapabilitiesContext(ctx, count, excluded, rank, family, selector)
 					}
 				}
 				destinations, selectorMode, err := discover(
 					count,
-					excludeDestinations,
+					requestExcludeDestinations,
 					rankMode,
 					ipFamily,
 					requestSelect,
@@ -442,7 +468,6 @@ func (self *multiClientWindow) discoverDestinationsWithCapabilities(
 	call := func(count int, ipFamily IpFamilyFilter) (capabilityDiscovery, error) {
 		return callSelect(count, ipFamily, providerSelect)
 	}
-	ordered := []enumeratedDestination{}
 	seen := map[MultiHopId]bool{}
 	appendAll := func(destinations map[MultiHopId]DestinationStats) {
 		for destination, stats := range destinations {
@@ -578,14 +603,35 @@ func (self *multiClientWindow) discoverDestinationsWithCapabilities(
 
 // One by-id lookup for this window (a sticky redial, a recent exit): in
 // selector mode with the window's `select` when the generator has it, so the
-// named provider comes back with its labels, else as before. Must be called
-// with no lock held.
+// named provider comes back with its labels, else as before. The request
+// names windowDestinations as the window's where the generator can
+// (ip_remote_multi_client_window_destinations.go). Must be called with no lock
+// held.
 func (self *multiClientWindow) lookupClientId(
 	clientIdGenerator MultiClientGeneratorWithClientId,
 	clientId Id,
 	excludeDestinations []MultiHopId,
+	windowDestinations []MultiHopId,
 	rankMode string,
 ) (capabilityDiscovery, error) {
+	if windowGenerator, ok := windowDiscoveryGenerator(self.generator); ok {
+		var providerSelect *FindProvidersSelect
+		if _, ok := self.generator.(MultiClientGeneratorWithCapabilities); ok {
+			windowSelect := self.providerSelect()
+			providerSelect = &windowSelect
+		}
+		destinations, selectorMode, err := windowGenerator.nextDestinationsForClientIdForWindow(
+			clientId,
+			excludeDestinations,
+			windowDestinations,
+			rankMode,
+			providerSelect,
+		)
+		return capabilityDiscovery{
+			destinations: destinations,
+			selectorMode: selectorMode,
+		}, err
+	}
 	if generator, ok := self.generator.(MultiClientGeneratorWithCapabilities); ok {
 		destinations, selectorMode, err := generator.NextDestinationsForClientIdWithCapabilities(
 			clientId,

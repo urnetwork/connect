@@ -69,7 +69,7 @@ func TestStrategyHttpPayloadRanksAndExpires(t *testing.T) {
 	if strategy.dialerWeights(false)[dialer] <= base || !strategy.dialerDelivered(dialer) {
 		t.Fatal("received payload never reached production ranking")
 	}
-	now = now.Add(strategyScoreTtl)
+	now = now.Add(strategy.scores.settings.Ttl)
 	if strategy.dialerWeights(false)[dialer] != base || strategy.dialerDelivered(dialer) {
 		t.Fatal("lifetime handshake kept expired delivery evidence preferred")
 	}

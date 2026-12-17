@@ -266,15 +266,18 @@ func TestKickReconnectLimitNonPositiveIsUncapped(t *testing.T) {
 
 // After a kick, a lower Auto mode waits out its ModeInitialDelay before it
 // dials, so the preferred mode gets the new path first; the preferred mode and
-// an explicit mode never wait.
+// an explicit mode never wait. An h3 carrier ranked below h1 waits on h1's
+// progress on the new path instead (waitH1DialProgress), and holds nothing
+// here.
 func TestHoldAfterKickParksLowerAutoModes(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	newTransport := func(targetMode TransportMode) *PlatformTransport {
+	newTransport := func(targetMode TransportMode, modePreferences map[TransportMode]int) *PlatformTransport {
 		settings := testingDefaultPlatformTransportSettings()
 		settings.StartDisabled = true
 		settings.ModeInitialDelay = 300 * time.Millisecond
+		settings.ModePreferences = modePreferences
 		transport := NewPlatformTransportWithTargetMode(
 			ctx,
 			NewClientStrategyWithDefaults(ctx),
@@ -295,20 +298,27 @@ func TestHoldAfterKickParksLowerAutoModes(t *testing.T) {
 		return time.Since(start)
 	}
 
-	auto := newTransport(TransportModeAuto)
-	if d := held(auto, TransportModeH3); 50*time.Millisecond < d {
-		t.Fatalf("a transport that was never kicked held h3 for %s", d)
+	// h3 ranked above h1, so that h1 is the lower mode
+	h3First := newTransport(TransportModeAuto, map[TransportMode]int{TransportModeH3: 1, TransportModeH1: 2})
+	if d := held(h3First, TransportModeH1); 50*time.Millisecond < d {
+		t.Fatalf("a transport that was never kicked held h1 for %s", d)
 	}
-	auto.Kick()
-	if d := held(auto, TransportModeH1); 50*time.Millisecond < d {
+	h3First.Kick()
+	if d := held(h3First, TransportModeH3); 50*time.Millisecond < d {
 		t.Fatalf("the preferred mode held for %s after a kick", d)
 	}
-	auto.Kick()
-	if d := held(auto, TransportModeH3); d < 200*time.Millisecond {
-		t.Fatalf("h3 held for only %s after a kick, want its 300ms mode delay", d)
+	h3First.Kick()
+	if d := held(h3First, TransportModeH1); d < 200*time.Millisecond {
+		t.Fatalf("h1 held for only %s after a kick, want its 300ms mode delay", d)
 	}
 
-	explicit := newTransport(TransportModeH3)
+	auto := newTransport(TransportModeAuto, nil)
+	auto.Kick()
+	if d := held(auto, TransportModeH3); 50*time.Millisecond < d {
+		t.Fatalf("h3 held for %s after a kick, where it waits on h1's progress", d)
+	}
+
+	explicit := newTransport(TransportModeH3, nil)
 	explicit.Kick()
 	if d := held(explicit, TransportModeH3); 50*time.Millisecond < d {
 		t.Fatalf("an explicit h3 transport held for %s after a kick", d)

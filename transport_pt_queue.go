@@ -300,8 +300,11 @@ type pumpItem struct {
 // The latest real request's capability outlives its consumable pump header.
 // The queue owns this state, its hard peer bound, expiry and shutdown cleanup.
 type pumpPeerState struct {
-	addrKey    string
-	edns       bool
+	addrKey string
+	edns    bool
+	// the tld the latest request was encoded under, one of the settings' own
+	// DnsTlds, so a synthesized reply is named under a tld the peer decodes
+	tld        []byte
 	updateTime time.Time
 }
 
@@ -381,13 +384,16 @@ func (self *pumpQueue) RemoveLastN(addr net.Addr, n int) []*pumpItem {
 }
 
 // Takes up to n paired headers and one coherent latest-capability snapshot for
-// every synthesized tail. An older queued request retains its own edns bit.
-func (self *pumpQueue) RemoveAvailable(addr net.Addr, n int) (items []*pumpItem, edns bool) {
+// every synthesized tail: the latest request's edns bit and tld, nil when the
+// peer has no request in the state timeout. An older queued request retains
+// its own edns bit and tld.
+func (self *pumpQueue) RemoveAvailable(addr net.Addr, n int) (items []*pumpItem, edns bool, tld []byte) {
 	addrKey := addr.String()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if entry := self.peerStateEntries[addrKey]; entry != nil {
-		edns = entry.Value.(*pumpPeerState).edns
+		state := entry.Value.(*pumpPeerState)
+		edns, tld = state.edns, state.tld
 	}
 	for range n {
 		item := self.removeLastWithLock(addrKey)
@@ -396,7 +402,7 @@ func (self *pumpQueue) RemoveAvailable(addr net.Addr, n int) (items []*pumpItem,
 		}
 		items = append(items, item)
 	}
-	return items, edns
+	return items, edns, tld
 }
 
 // removes every item that was updated at or before minUpdateTime.
@@ -447,7 +453,7 @@ func (self *pumpQueue) Add(item *pumpItem) (limit bool) {
 	defer self.stateLock.Unlock()
 	// Peer list order and timestamp order must agree even for concurrent adds.
 	now := time.Now()
-	self.rememberPeerWithLock(addrKey, item.edns, now)
+	self.rememberPeerWithLock(addrKey, item.edns, item.tld, now)
 
 	// note a hard limit is enforced rather than replacing older with newer
 	// this is to prevent unlimited abuse where pump headers can be added forever
@@ -480,10 +486,10 @@ func (self *pumpQueue) Add(item *pumpItem) (limit bool) {
 // Refreshes capability even when header admission is full: the latest real
 // request, including a transition back to legacy, governs synthetic replies.
 // Oldest peer metadata is evicted independently of consumable queued headers.
-func (self *pumpQueue) rememberPeerWithLock(addrKey string, edns bool, now time.Time) {
+func (self *pumpQueue) rememberPeerWithLock(addrKey string, edns bool, tld []byte, now time.Time) {
 	if entry := self.peerStateEntries[addrKey]; entry != nil {
 		state := entry.Value.(*pumpPeerState)
-		state.edns, state.updateTime = edns, now
+		state.edns, state.tld, state.updateTime = edns, tld, now
 		self.orderedPeerStates.MoveToBack(entry)
 		return
 	}
@@ -493,7 +499,7 @@ func (self *pumpQueue) rememberPeerWithLock(addrKey string, edns bool, now time.
 	if self.settings.DnsMaxPumpHosts <= int64(len(self.peerStateEntries)) {
 		self.removePeerWithLock(self.orderedPeerStates.Front())
 	}
-	state := &pumpPeerState{addrKey: addrKey, edns: edns, updateTime: now}
+	state := &pumpPeerState{addrKey: addrKey, edns: edns, tld: tld, updateTime: now}
 	self.peerStateEntries[addrKey] = self.orderedPeerStates.PushBack(state)
 }
 

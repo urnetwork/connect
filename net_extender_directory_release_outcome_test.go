@@ -62,12 +62,13 @@ var testReleaseOutcomes = []string{
 	ExtenderReleaseOutcomeRateLimited,
 	ExtenderReleaseOutcomeIncompatible,
 	ExtenderReleaseOutcomeUnavailable,
+	ExtenderReleaseOutcomeUpdateRequired,
 }
 
 // The wire names are contract R's; a rename strands every client that reads
 // them.
 func TestExtenderReleaseOutcomeWireNames(t *testing.T) {
-	want := []string{"ok", "empty", "epoch_spent", "probation", "country_capacity", "rate_limited", "incompatible", "unavailable"}
+	want := []string{"ok", "empty", "epoch_spent", "probation", "country_capacity", "rate_limited", "incompatible", "unavailable", "update_required"}
 	if !slices.Equal(testReleaseOutcomes, want) {
 		t.Fatalf("outcomes = %v, want %v", testReleaseOutcomes, want)
 	}

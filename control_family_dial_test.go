@@ -586,6 +586,173 @@ func TestFamilyFallbackRollsBackTheStrikeWhenTheRetryAlsoFails(t *testing.T) {
 	}
 }
 
+// One event is one strike. A path that stalls stalls every handshake out on
+// it: in the field a Galaxy on a stalling cellular path had seven control
+// handshakes over IPv4 time out within 90 ms, each counted as its own strike,
+// and the backoff that doubles per strike demoted IPv4 for 5h20m.
+//
+// The seven dials are out together, as the dials of one reconnect storm are
+// when the path stalls under them: each IPv4 handshake waits until all seven
+// have started, then times out on its own while the caller still has budget.
+// Each retry over IPv6 works. That is one strike, and the first demotion.
+func TestFamilyFallbackCountsABurstOfTimeoutsAsOneStrike(t *testing.T) {
+	restore := swapControlFamilyProbe(func(int) bool { return true })
+	defer restore()
+	base := time.Unix(1750000000, 0)
+	restoreClock := swapControlFamilyClock(func() time.Time { return base })
+	defer restoreClock()
+	controlFamilyClear()
+	defer controlFamilyClear()
+	SetControlIpFamilyPolicy(IpFamilyAuto)
+
+	const dialCount = 7
+	var startWait sync.WaitGroup
+	startWait.Add(dialCount)
+	allStarted := make(chan struct{})
+	go func() {
+		startWait.Wait()
+		close(allStarted)
+	}()
+
+	dial := func(ctx context.Context, network string, addr string) (net.Conn, error) {
+		if network == "tcp6" {
+			return &stubConn{remote: &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443}}, nil
+		}
+		// happy eyeballs took ipv4
+		return &stubConn{remote: &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443}}, nil
+	}
+	handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		if connFamily(conn) == 6 {
+			return conn, nil
+		}
+		startWait.Done()
+		<-allStarted
+		return nil, &timeoutError{}
+	}
+
+	settings := DefaultConnectSettings()
+	errs := make([]error, dialCount)
+	families := make([]int, dialCount)
+	var dialWait sync.WaitGroup
+	for i := range dialCount {
+		dialWait.Add(1)
+		go func() {
+			defer dialWait.Done()
+			conn, err := dialControlTlsWithFamilyFallback(
+				context.Background(), settings, "tcp", "api.example:443", dial, handshake)
+			errs[i] = err
+			families[i] = connFamily(conn)
+		}()
+	}
+	dialWait.Wait()
+
+	for i := range dialCount {
+		if errs[i] != nil {
+			t.Errorf("dial %d: %v -- its retry over ipv6 should have worked", i, errs[i])
+		} else if families[i] != 6 {
+			t.Errorf("dial %d returned an IPv%d connection, want IPv6", i, families[i])
+		}
+	}
+	if got := controlFamilyStrikes(4); got != 1 {
+		t.Fatalf("%d strikes against ipv4 from one stall, want 1", got)
+	}
+	want := base.Add(defaultControlFamilyLedgerSettings().DemotionMinBackoff)
+	if got := controlFamilyDemotedUntil(4); !got.Equal(want) {
+		t.Fatalf("ipv4 demoted until +%s, want +%s", got.Sub(base), want.Sub(base))
+	}
+	if got := controlFamilyDemotedFamily(); got != 4 {
+		t.Fatalf("demoted family %d, want 4", got)
+	}
+	if got := controlFamilyDemotedUntil(6); !got.IsZero() {
+		t.Fatalf("ipv6 demoted until +%s, but every handshake over it worked", got.Sub(base))
+	}
+}
+
+// Both families are never demoted at once, on the composed path. The first
+// dial's IPv4 handshake stalls, which demotes IPv4, and its retry over IPv6
+// works. The next dial is narrowed onto IPv6 by that demotion, and its
+// handshake stalls too: both families have now failed, so the demotion of IPv4
+// is dropped, IPv6 is not demoted in its place, and the dial is not retried
+// over the IPv4 it just stopped avoiding. Before, the second strike was
+// written beside the first, and once its retry over IPv4 worked both stayed
+// demoted, as they were in the field.
+//
+// The dial stub narrows through controlDialNetwork exactly as
+// ConnectSettings.DialContext does.
+func TestFamilyFallbackNeverDemotesBothFamilies(t *testing.T) {
+	restore := swapControlFamilyProbe(func(int) bool { return true })
+	defer restore()
+	now := time.Unix(1750000000, 0)
+	restoreClock := swapControlFamilyClock(func() time.Time { return now })
+	defer restoreClock()
+	controlFamilyClear()
+	defer controlFamilyClear()
+	SetControlIpFamilyPolicy(IpFamilyAuto)
+
+	var dialed []string
+	dial := func(ctx context.Context, network string, addr string) (net.Conn, error) {
+		resolved, err := controlDialNetwork(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		dialed = append(dialed, resolved)
+		if resolved == "tcp6" {
+			return &stubConn{remote: &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443}}, nil
+		}
+		// happy eyeballs takes ipv4 when it may
+		return &stubConn{remote: &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443}}, nil
+	}
+	// each handshake's outcome, in order: true works, false stalls to its own
+	// timeout. The path stalls for a moment, whichever family a handshake is on.
+	outcomes := []bool{false, true, false, true}
+	handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		if len(outcomes) == 0 {
+			return nil, errors.New("more handshakes than the test planned")
+		}
+		works := outcomes[0]
+		outcomes = outcomes[1:]
+		if !works {
+			return nil, &timeoutError{}
+		}
+		return conn, nil
+	}
+	settings := DefaultConnectSettings()
+
+	conn, err := dialControlTlsWithFamilyFallback(
+		context.Background(), settings, "tcp", "api.example:443", dial, handshake)
+	if err != nil {
+		t.Fatalf("precondition: the first dial failed: %v", err)
+	}
+	if got := connFamily(conn); got != 6 {
+		t.Fatalf("precondition: the first dial returned IPv%d, want its IPv6 retry", got)
+	}
+	if got := controlFamilyDemotedFamily(); got != 4 {
+		t.Fatalf("precondition: demoted family %d, want 4", got)
+	}
+
+	// a strike later, past the window, so this is not the first one's event
+	now = now.Add(time.Minute)
+	dialed = nil
+	_, err = dialControlTlsWithFamilyFallback(
+		context.Background(), settings, "tcp", "api.example:443", dial, handshake)
+	if !isPathTimeout(err) {
+		t.Fatalf("got %v, want the stalled handshake's timeout", err)
+	}
+	for _, family := range []int{4, 6} {
+		if until := controlFamilyDemotedUntil(family); until.After(now) {
+			t.Errorf("ipv%d is demoted until +%s after both families failed",
+				family, until.Sub(now))
+		}
+	}
+	if len(dialed) != 1 || dialed[0] != "tcp6" {
+		t.Errorf("dialed %v, want [tcp6] -- no retry over the ipv4 the "+
+			"demotion was avoiding until this failure", dialed)
+	}
+	if network, _ := controlDialNetwork("tcp", "api.example:443"); network != "tcp" {
+		t.Errorf("controlDialNetwork = %q, want tcp: the platform races both families again", network)
+	}
+}
+
 // The developer setting and the learned memory are independent state and never
 // mix. A timeout observed while a FORCE is in effect carries no information
 // about family choice -- there is no other family in play to compare it

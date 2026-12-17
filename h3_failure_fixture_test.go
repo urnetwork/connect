@@ -380,7 +380,8 @@ func (self *h3FakeSocket) SetReadDeadline(deadline time.Time) error {
 func (self *h3FakeSocket) SetWriteDeadline(time.Time) error { return nil }
 
 // No host buffer stands behind it.
-func (self *h3FakeSocket) SetReadBuffer(int) error  { return nil }
+func (self *h3FakeSocket) SetReadBuffer(int) error { return nil }
+
 // No host buffer stands behind it.
 func (self *h3FakeSocket) SetWriteBuffer(int) error { return nil }
 

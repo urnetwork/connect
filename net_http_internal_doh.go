@@ -112,6 +112,10 @@ func internalDohSettings(settings *DohSettings, domains []string) *DohSettings {
 	// for migrations without paying the general-purpose resolver's cache and
 	// concurrency ceilings on every NetworkSpace.
 	copied.CacheMaxEntries = internalDohBound(copied.CacheMaxEntries, 64)
+	if copied.CacheMaxByteCount <= 0 || 64*1024 < copied.CacheMaxByteCount {
+		// 64 answers of a few addresses each
+		copied.CacheMaxByteCount = 64 * 1024
+	}
 	copied.MaxConcurrentResolutions = internalDohBound(copied.MaxConcurrentResolutions, 8)
 	copied.MaxConcurrentHttpRequests = internalDohBound(copied.MaxConcurrentHttpRequests, 4)
 	return &copied

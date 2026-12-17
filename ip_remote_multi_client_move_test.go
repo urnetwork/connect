@@ -181,7 +181,9 @@ func TestApiWindowAdvisoryMoveIsMakeBeforeBreakAtTheTarget(t *testing.T) {
 		t.Fatal("the old transport closed before the replacement arrived at its target")
 	case <-time.After(50 * time.Millisecond):
 	}
+	// the replacement notes its arrival, and publishes it with its connection
 	dial.noteArrived(testMoveHost, []netip.Addr{testMoveTargetIpv4}, time.Now())
+	dial.publishArrival()
 	receiveTestMoveValue(t, old.closed, "the old transport did not close after the arrival")
 	fixture.join(t)
 	if fixture.current() != next {
@@ -781,21 +783,27 @@ func TestApiWindowMoveSwapsToTheTargetEdgeMakeBeforeBreak(t *testing.T) {
 		sendResidentMoveResultForTest: reports.observe,
 	}
 
+	// the target edge holds the replacement's upgrade before its 101: once the
+	// 101 is sent, the replacement may arrive and the old transport close
+	// before this test looks
+	heldRequests, releaseUpgrades := edgeAtTarget.holdUpgrades()
+	t.Cleanup(releaseUpgrades)
 	generator.MoveClientTransport(client, nil, testAdvisoryMove(testMoveTargetIpv4))
-	request := receiveTestMoveValue(t, edgeAtTarget.requests, "the replacement did not reach the target edge")
+	request := receiveTestMoveValue(t, heldRequests, "the replacement did not reach the target edge")
 	if request.host != testMoveHost || request.moveVersion != "1" {
 		t.Fatalf("target edge upgrade = %+v", request)
 	}
 	if serverName := receiveTestMoveValue(t, edgeAtTarget.serverNames, "no client hello at the target"); serverName != testMoveHost {
 		t.Fatalf("target TLS server name = %q", serverName)
 	}
-	// make before break: the old transport still carried when the replacement
-	// reached the target edge
+	// make before break: the old transport still carries while the replacement
+	// is at the target edge
 	select {
 	case <-old.Done():
 		t.Fatal("the old transport closed before the replacement reached the target")
 	default:
 	}
+	releaseUpgrades()
 	receiveTestMoveValue(t, old.Done(), "the old transport did not close after the arrival")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -815,6 +823,101 @@ func TestApiWindowMoveSwapsToTheTargetEdgeMakeBeforeBreak(t *testing.T) {
 	}
 	if !settings.ResidentMoveTracker.MovedWithin(time.Minute, time.Now()) {
 		t.Fatal("the move does not count for the client interval")
+	}
+	requireTestMoveReports(t, reports)
+}
+
+// A compulsory move resolves on its replacement's connection, and the
+// replacement notes its arrival at the target before it publishes the
+// connection: a move that arrived counts for the client interval and keeps its
+// preference, and nothing is reported. The tracker holds the replacement at its
+// arrival's record, and the test looks at the replacement there.
+func TestApiWindowCompulsoryMoveCountsTheArrivalItResolvesOn(t *testing.T) {
+	certPem, keyPem, err := selfSign([]string{testMoveHost}, "move-test", time.Hour, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edgeByName := newTestMoveH1ServerWithCertificate(t, certPem, keyPem)
+	edgeAtTarget := newTestMoveH1ServerWithCertificate(t, certPem, keyPem)
+	seam := newTestMoveDialSeam(edgeByName.address, testMoveHostAddress())
+	seam.setRoute(testMoveTargetAddress(testMoveTargetIpv4), edgeAtTarget.address)
+
+	client, _ := newApiMigrationTestClient(t)
+	strategy := newTestMoveStrategy(t, client.Ctx(), edgeByName.roots, seam.dial)
+	settings := testingPlatformTransportSettings()
+	settings.ResidentMoveTracker = NewResidentMoveTracker()
+	// set before any transport runs; the window by name records nothing
+	recording, releaseRecord := holdTestMoveRecord(t, settings.ResidentMoveTracker)
+	auth := ClientAuth{ByJwt: "testing", InstanceId: NewId(), AppVersion: "testing"}
+	old := NewPlatformTransportWithTargetMode(
+		client.Ctx(),
+		strategy,
+		client.RouteManager(),
+		"wss://"+testMoveHost,
+		&auth,
+		TransportModeH1,
+		settings,
+	)
+	t.Cleanup(old.Close)
+	receiveTestMoveValue(t, edgeByName.requests, "the window did not reach the edge by name")
+	if !waitForCondition(10*time.Second, func() bool {
+		return old.IsConnected() && old.ActiveMode() == TransportModeH1
+	}) {
+		t.Fatal("the window transport did not connect")
+	}
+
+	generatorSettings := DefaultApiMultiClientGeneratorSettings()
+	generatorSettings.MigrateConnectTimeout = 10 * time.Second
+	generatorSettings.MigrateMaxScheduleDelay = 20 * time.Millisecond
+	created := make(chan *PlatformTransport, 1)
+	generatorSettings.PlatformTransportCreated = func(_ *Client, transport *PlatformTransport) {
+		created <- transport
+	}
+	reports := &testMoveReports{}
+	state := &apiWindowClientTransport{
+		current:             old,
+		settings:            settings,
+		auth:                auth,
+		policyVersion:       1,
+		extenderIpsMonitor:  NewMonitorValue[uint64](0),
+		residentMoveTracker: settings.ResidentMoveTracker,
+	}
+	generator := &ApiMultiClientGenerator{
+		settings:                      generatorSettings,
+		clientStrategy:                strategy,
+		platformUrl:                   "wss://" + testMoveHost,
+		platformTransportMode:         TransportModeH1,
+		platformTransportPolicyVer:    1,
+		transports:                    map[*Client]*apiWindowClientTransport{client: state},
+		sendResidentMoveResultForTest: reports.observe,
+	}
+
+	generator.MoveClientTransport(client, nil, testCompulsoryMove(testMoveTargetIpv4))
+	next := receiveTestMoveValue(t, created, "the compulsory move built no replacement")
+	t.Cleanup(next.Close)
+	receiveTestMoveValue(t, recording, "the replacement noted no arrival")
+	connected := next.IsConnected()
+	releaseRecord()
+	if connected {
+		t.Fatal("the replacement published its connection before it noted its arrival")
+	}
+	receiveTestMoveValue(t, old.Done(), "the old transport did not close after the replacement connected")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := generator.CloseTransportCreationAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	generator.transportLock.Lock()
+	current := state.current
+	generator.transportLock.Unlock()
+	if current != next || !next.IsConnected() {
+		t.Fatal("the connected replacement is not the window's transport")
+	}
+	if !settings.ResidentMoveTracker.MovedWithin(time.Minute, time.Now()) {
+		t.Fatal("the compulsory move that arrived does not count for the client interval")
+	}
+	if got := settings.ResidentMoveTracker.preferredTargetIps(testMoveHost, 0, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
+		t.Fatalf("preference after the compulsory move = %v", got)
 	}
 	requireTestMoveReports(t, reports)
 }

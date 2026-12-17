@@ -121,9 +121,33 @@ func platformWebSocketWriteBatchNextReady(
 	}
 }
 
+// The public UDP/53 destinations of H3DnsPump (PlatformTransportSettings.DnsPumpHost).
+// A pump host is only where a client's own pump datagrams go: no listener, lb
+// or certificate checks the name, since the queries carry the encoding tld and
+// the QUIC sni is the platform host. Each must answer with the lb set's IPv4
+// addresses (the pump is IPv4 only) and must not be proxied.
 const (
-	DefaultDnsPumpHost = "whodis.bringyour.com"
+	// The pump host of every build before WhodisDnsPumpHost: a Route 53 alias
+	// of the lb set, under connect's expose aliases (warp services.yml). Its
+	// records stay while such builds exist.
+	LegacyDnsPumpHost = "whodis.bringyour.com"
+	// The whodis domain's pump host (owner, 2026-12-16): DNS-only A records in
+	// the ww.dev Cloudflare zone, kept by hand with the lb set's IPv4
+	// addresses, since warp derives no record under ww.dev for connect.
+	WhodisDnsPumpHost = "whodis.ww.dev"
+	// The pump host clients dial. It switches with DefaultDnsTld, and only
+	// once WhodisDnsPumpHost answers: a build with LegacyDnsPumpHost here
+	// changes nothing on the wire. Staged on LegacyDnsPumpHost with
+	// DefaultDnsTld (whodis deploy order, step 1).
+	DefaultDnsPumpHost = LegacyDnsPumpHost
 )
+
+// Whether the host is one of the operator's live public pump hosts, which no
+// connect test may resolve or dial (dialPublicDnsPumpHost).
+func publicDnsPumpHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return host == LegacyDnsPumpHost || host == WhodisDnsPumpHost
+}
 
 func transportTypeFromMode(mode TransportMode) TransportType {
 	switch mode {
@@ -607,6 +631,25 @@ type PlatformTransportSettings struct {
 	// PlatformTransportBudget is shared across window transports. Reservations
 	// remain held through reconnects so socket churn cannot escape the cap.
 	PlatformTransportBudget *PlatformTransportBudget
+	// The owner's ledger of carrier dials in flight (transport_dial_memory.go),
+	// shared by every transport the owner builds. A dial reserves
+	// H1DialMemoryByteCount or H3DialMemoryByteCount from it before it starts
+	// and gives it back when the dial ends, connected or not; while the ledger
+	// is full the dial waits its turn. Nil: dials reserve nothing, as before.
+	// Default nil.
+	DialMemoryBudget *TransferMemoryBudget
+	// What one h1 dial reserves from DialMemoryBudget: the client memory of one
+	// attempt in the worst case, measured (storm_memory_experiment_test.go):
+	// a TLS 1.3 handshake with the X25519MLKEM768 key share whose ECH config is
+	// rejected and retried (184 KiB), the websocket upgrade over it (19 KiB)
+	// and an ML-DSA-87 platform certificate and proof check (54 KiB). 256 KiB.
+	// Non-positive reserves nothing.
+	H1DialMemoryByteCount ByteCount
+	// What one h3 dial reserves from DialMemoryBudget: a QUIC handshake with
+	// the hybrid key share (129 KiB), the second handshake of a rejected ECH
+	// config (124 KiB more) and the platform certificate and proof check
+	// (54 KiB). 320 KiB. Non-positive reserves nothing.
+	H3DialMemoryByteCount ByteCount
 	// Non-positive carrier/socket values resolve to the memory-scaled defaults.
 	// H3BudgetByteCount covers the inner carrier; admission also reserves any
 	// required DNS translation and selected outer extender as one complete graph.
@@ -665,8 +708,65 @@ type PlatformTransportSettings struct {
 	// Zero falls back at the first refusal. Negative never falls back: the
 	// transport waits for its h3 claim for as long as it takes.
 	H3BudgetFallbackTimeout time.Duration
-	// it smoothes out the h3 transition to not start/stop h1 if h3 connects in this time
+	// The step between Auto's preference tiers: a lower tier starts this long
+	// after the one above it, at the transport's start and after a network
+	// change. An h3 carrier ranked below h1 instead waits on h1's progress
+	// (transport_h1_dial_progress.go), where this is the least of each of
+	// h1's budgets and a dns carrier's lead behind direct H3. Two seconds.
 	ModeInitialDelay time.Duration
+	// How many round trips h1's tcp may take to connect before an Auto
+	// transport's h3 carriers start (transport_h1_dial_progress.go): of the
+	// round trip of h1's last tcp connection on this network, from the dial's
+	// first tcp attempt. Two: one for the connect and one for a lost SYN's
+	// retransmission. Never less than ModeInitialDelay, which is also the
+	// budget before h1 has measured a round trip. Non-positive takes
+	// ModeInitialDelay alone.
+	H1TcpStallRoundTrips int
+	// How many round trips h1's tls and upgrade may take once its tcp
+	// connected before an Auto transport's h3 carriers start: of that
+	// connection's own round trip. Four: tls and the upgrade take two, and a
+	// hello retry or a lost segment one more each. Never less than
+	// ModeInitialDelay. Non-positive takes ModeInitialDelay alone.
+	H1HandshakeStallRoundTrips int
+	// Caps what the round trips add to either of h1's budgets, so a round trip
+	// measured in a bad moment holds the h3 carriers no longer than this, and
+	// is the most h1's name resolution holds them. Ten seconds, twice the
+	// strategy's handshake timeout, which ends any one h1 attempt first.
+	// Non-positive leaves the round trips uncapped, and the resolution holds
+	// the carriers ModeInitialDelay at most.
+	H1DialStallMaxTimeout time.Duration
+	// How many round trips of its own tcp connection each handshake of an h1
+	// dial may take for its tls and upgrade once that connection is up
+	// (http_upgrade_deadline.go). A handshake's deadline is the strategy's
+	// HandshakeTimeout from its start, which every dial on a fast link keeps,
+	// or HandshakeTimeout from its name's answer, or this many round trips
+	// from its tcp connect, whichever is latest, and before the connect this
+	// many and H1TcpStallRoundTrips of the round trip h1 measured last on the
+	// network. A fixed 5 s left a round trip over 1.67 s no time for tcp, tls
+	// and the upgrade, and a very poor link none for them behind a cold DoH
+	// lookup. Eight: tls and the upgrade take two, the retransmissions of two
+	// lost segments about four (a cellular link's retransmission timeout is
+	// about two of its round trips), a hello retry one, and the jitter of the
+	// one round trip measured one. The h3 carriers read the same deadline
+	// (h1StallTime). Non-positive keeps HandshakeTimeout alone.
+	H1DialRoundTrips int
+	// The latest the round trips extend a handshake's deadline to, from its
+	// start. Fifteen seconds, the strategy's RequestTimeout, which bounds the
+	// whole dial: an attempt may take what its link needs, and no more.
+	// Non-positive bounds it by the dial's own deadline alone.
+	H1DialMaxTimeout time.Duration
+	// An h1 dial makes one attempt at a time, and starts a spare beside it
+	// only when it stalls (net_http_dial_spare.go): its tcp has not connected
+	// within H1TcpStallRoundTrips of the round trip, or its tls and upgrade
+	// have not ended within H1HandshakeStallRoundTrips of its tcp's, each at
+	// least this long. The strategy raced four attempts at once, four
+	// upgrades against the platform's limit of a carrier NAT's shared address
+	// and four times the bytes on a slow uplink. One second: three round
+	// trips of a poor LTE link, so a healthy attempt is on its way to its
+	// upgrade first, and short enough that a path that drops an attempt's
+	// packets reaches the next dialer about as soon as the race did.
+	// Non-positive races the strategy's ParallelBlockSize at once.
+	H1DialSpareMinTimeout time.Duration
 	// H3RaceStagger is the Happy Eyeballs delay between the candidate
 	// addresses of a direct H3 dial (raceH3Dial): the next candidate launches
 	// when the attempts out have neither connected nor failed within it, and
@@ -772,7 +872,14 @@ type PlatformTransportSettings struct {
 	// space with no alt deployment.
 	AltUrl string
 
-	// FIXME
+	// The encoding tlds of the dns carriers (h3dns, h3dnspump), one picked
+	// at random per attempt (randomDnsTld). The default is DefaultDnsTld;
+	// the operator's listeners decode it and LegacyDnsTld both
+	// (DefaultDnsListenerTlds), and each carrier also decodes replies under
+	// either (PacketTranslationSettings.DnsResponseTlds). A tld is only an
+	// encoding: the carriers send to the listener's address, so a tld needs
+	// no delegation, and DnsPumpHost stays the pump's destination whatever
+	// the tld. Empty takes DefaultDnsTld.
 	DnsTlds        [][]byte
 	V2H1Auth       bool
 	FramerSettings *FramerSettings
@@ -965,6 +1072,9 @@ type PlatformTransportSettings struct {
 	// a strictly better mode is active, right before it waits, with the
 	// runner's context.
 	h1StandDownForTest func(ctx context.Context)
+	// Nil outside package tests. Called each time a mode runner waits for its
+	// dial's memory (waitDialMemory), right before it waits.
+	dialMemoryWaitForTest func()
 	// Nil outside package tests. Replaces time.After for the end of a pinned
 	// transport's no-route hold (runFamilyHoldWatcher), given the hold, so a
 	// test decides when the hold runs out.
@@ -986,24 +1096,35 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		panic(err)
 	}
 	settings := &PlatformTransportSettings{
-		HttpConnectTimeout:        15 * time.Second,
-		WsHandshakeTimeout:        15 * time.Second,
-		QuicConnectTimeout:        15 * time.Second,
-		QuicHandshakeTimeout:      15 * time.Second,
-		QuicTlsConfig:             tlsConfig,
-		AuthTimeout:               5 * time.Second,
-		ReconnectTimeout:          5 * time.Second,
-		PingTimeout:               5 * time.Second,
-		WriteTimeout:              10 * time.Second,
-		ReadTimeout:               30 * time.Second, // also MultiClientSettings.BlackholeTimeout's default
-		TransportBufferSize:       32,
-		InactiveDrainTimeout:      30 * time.Second,
-		InactiveDrainMaxTimeout:   60 * time.Second,
-		ModeInitialDelay:          2 * time.Second,
-		H3RaceStagger:             250 * time.Millisecond,
-		H3DnsRaceStagger:          1 * time.Second,
-		H3DnsRaceStallTimeout:     2 * time.Second,
-		H3BudgetFallbackTimeout:   2 * time.Second,
+		HttpConnectTimeout:      15 * time.Second,
+		WsHandshakeTimeout:      15 * time.Second,
+		QuicConnectTimeout:      15 * time.Second,
+		QuicHandshakeTimeout:    15 * time.Second,
+		QuicTlsConfig:           tlsConfig,
+		AuthTimeout:             5 * time.Second,
+		ReconnectTimeout:        5 * time.Second,
+		PingTimeout:             5 * time.Second,
+		WriteTimeout:            10 * time.Second,
+		ReadTimeout:             30 * time.Second, // also MultiClientSettings.BlackholeTimeout's default
+		TransportBufferSize:     32,
+		InactiveDrainTimeout:    30 * time.Second,
+		InactiveDrainMaxTimeout: 60 * time.Second,
+		ModeInitialDelay:        2 * time.Second,
+		// at a 1.5 s round trip, 3 s for h1's tcp and 6 s for its tls and
+		// upgrade, where the old fixed 2 s raced QUIC beside every h1 dial
+		H1TcpStallRoundTrips:       2,
+		H1HandshakeStallRoundTrips: 4,
+		H1DialStallMaxTimeout:      10 * time.Second,
+		H1DialRoundTrips:           8,
+		H1DialMaxTimeout:           15 * time.Second,
+		H1DialSpareMinTimeout:      time.Second,
+		H3RaceStagger:              250 * time.Millisecond,
+		H3DnsRaceStagger:           1 * time.Second,
+		H3DnsRaceStallTimeout:      2 * time.Second,
+		H3BudgetFallbackTimeout:    2 * time.Second,
+		// reserved only from an owner's DialMemoryBudget (see the fields)
+		H1DialMemoryByteCount:     256 * 1024,
+		H3DialMemoryByteCount:     320 * 1024,
 		ModePreferences:           DefaultTransportModePreferences(),
 		PinnedReconnectMaxTimeout: 5 * time.Minute,
 		// a family with no route sleeps 5, 10, 20, 40 minutes, then hourly,
@@ -1024,8 +1145,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		H3Port:          443,
 		DnsPort:         DefaultDnsPort,
 		DnsPumpHost:     DefaultDnsPumpHost,
-		// FIXME
-		DnsTlds: [][]byte{[]byte("ur.xyz.")},
+		DnsTlds:         [][]byte{[]byte(DefaultDnsTld)},
 		// servers are migrated on 2025-06-12. We can remove this and always use true.
 		V2H1Auth: true,
 		// H1+ is opt-out (H1PLUS.md)
@@ -1298,12 +1418,10 @@ type PlatformTransport struct {
 	// h1's last dial on this network failed, which lets a dns carrier take the
 	// h3 gate from a blackholed dial (platform_h3_gate.go)
 	h1DialFailed atomic.Bool
-	// when an h1 connection whose peer was heard to the end was last lost, zero
-	// before the first and after a network change, and when h1 last began to
-	// dial, for the dns carriers' hold while h1 dials again (holdAfterH1Loss).
-	// Guarded by stateLock.
-	h1LossTime time.Time
-	h1DialTime time.Time
+	// what h1 does about connecting, which the h3 carriers of an Auto
+	// transport wait on (transport_h1_dial_progress.go). Nil only for a
+	// fixture that skipped the constructor.
+	h1Progress *MonitorValue[h1DialProgress]
 	// Set when the target is an h3 mode with a budget and
 	// H3BudgetFallbackTimeout is not negative: the h1 the transport carries
 	// its client on while the budget cannot admit its h3 claim. Immutable.
@@ -1407,6 +1525,10 @@ type PlatformTransport struct {
 	// the platform definitively refused. The constructor always sets it; read
 	// it through credentialRefused. See transport_credential_refusal.go.
 	credentialRefusalHold *credentialRefusalHold
+	// what each mode runner does about connecting, which reads the transport
+	// refused while the runners wait out the platform's refusals. The
+	// constructor always sets it. See transport_refusal_hold.go.
+	runnerPhases *platformRunnerPhases
 
 	// the move memory of this transport's client, shared when the settings
 	// carry one. The constructor always sets it. See transport_move.go.
@@ -1508,8 +1630,9 @@ func (self *PlatformTransport) Kick() {
 	// before the notify, so the hold watcher's refresh reads the new path's
 	// evidence
 	self.routeHold.reset()
-	// h1 dials the new path at once, and holdAfterKick holds the lower modes
-	self.clearH1Loss()
+	// h1 dials the new path at once, and the lower modes wait on its progress
+	// there (waitH1DialProgress) or hold for their tier (holdAfterKick)
+	self.noteH1NetworkChange()
 	// generation before notify: a runner that fetched the notify channel
 	// first sees it close, and one that fetches it later sees the generation
 	self.lastKickNanos.Store(time.Now().UnixNano())
@@ -1578,10 +1701,12 @@ func (self *PlatformTransport) cancelOnKick(
 // traffic until the preferred mode reconnects and then drains. The runners
 // call it only when they were standing down: a lower mode that was itself
 // carrying traffic (the preferred one does not work on this network)
-// re-dials at once. Returns false when ctx ends, and true when the hold is
-// over or a better mode became active (the caller re-checks stand down).
+// re-dials at once. An h3 carrier ranked below h1 waits on h1's progress on
+// the new path instead (waitH1DialProgress), and holds nothing here. Returns
+// false when ctx ends, and true when the hold is over or a better mode became
+// active (the caller re-checks stand down).
 func (self *PlatformTransport) holdAfterKick(ctx context.Context, mode TransportMode) bool {
-	if self.targetMode != TransportModeAuto {
+	if self.targetMode != TransportModeAuto || self.waitsForH1(mode) {
 		return true
 	}
 	delay := self.modeInitialDelay(mode)
@@ -1605,61 +1730,6 @@ func (self *PlatformTransport) holdAfterKick(ctx context.Context, mode Transport
 		case <-ctx.Done():
 			return false
 		case <-notify:
-		case <-time.After(remaining):
-		}
-	}
-}
-
-// holdAfterH1Loss parks a dns carrier that was standing down while h1 dials
-// again a connection it lost on a path that works, as when a server restarts or
-// drains. The carrier waits for its ModeInitialDelay from h1's dial, exactly as
-// at startup, where h1 first waits out its re-dial spread (ReconnectJitter),
-// and no longer than until h1 fails on this network. Direct H3 takes over at
-// once, so only a transport that H3 cannot carry waits. Without the hold the
-// dns carriers, which connect in about a second, beat the spread whenever the
-// front refused direct H3, and then kept half of the client's messages beside
-// an h1 that worked (2026-12-03).
-//
-// Returns false when ctx ends, and true when the hold is over, a better mode
-// became active (the caller re-checks stand down) or the network changed (the
-// caller holds for the kick).
-func (self *PlatformTransport) holdAfterH1Loss(ctx context.Context, mode TransportMode) bool {
-	if self.targetMode != TransportModeAuto || !isDnsTransportMode(mode) {
-		return true
-	}
-	delay := self.modeInitialDelay(mode)
-	if delay <= 0 {
-		return true
-	}
-	for {
-		// the gate announces h1's dial and its outcome, and the kick monitor a
-		// network change
-		gateNotify := self.h3Gate.changeNotify()
-		kickNotify := self.kickMonitor.NotifyChannel()
-		h1LossTime, h1DialTime := self.h1LossAndDialTimes()
-		if h1LossTime.IsZero() || self.h1Failed() {
-			return true
-		}
-		remaining := delay
-		if h1DialTime.Before(h1LossTime) {
-			// not yet, and at most the spread after the loss
-			remaining += max(0, self.settings.ReconnectJitter) - time.Since(h1LossTime)
-		} else {
-			remaining -= time.Since(h1DialTime)
-		}
-		if remaining <= 0 {
-			return true
-		}
-		standDown, notify := self.standDown(mode)
-		if standDown {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-notify:
-		case <-gateNotify:
-		case <-kickNotify:
 		case <-time.After(remaining):
 		}
 	}
@@ -1694,45 +1764,6 @@ func (self *PlatformTransport) waitH3ExtenderPath(ctx context.Context, mode Tran
 		case <-notify:
 		}
 	}
-}
-
-// Notes the loss of an h1 connection whose peer had been silent for silence.
-// One whose peer was heard until about its end died with the peer, and its path
-// works, unless a hold or a network change closed it, which the caller knows.
-// One whose path went silent is no such loss: an h1 that a filter freezes
-// connects again as readily, so it is no reason for a dns carrier to wait. Call
-// it before the election hears of the loss, which wakes the lower modes.
-func (self *PlatformTransport) noteH1Loss(silence time.Duration) {
-	// a write that a frozen path blocks fails after this long
-	if self.settings.WriteTimeout <= silence {
-		return
-	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	self.h1LossTime = time.Now()
-}
-
-// Forgets a lost h1 connection, for a network change.
-func (self *PlatformTransport) clearH1Loss() {
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	self.h1LossTime = time.Time{}
-}
-
-// Notes that h1 begins to dial.
-func (self *PlatformTransport) noteH1Dial() {
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		self.h1DialTime = time.Now()
-	}()
-	self.h3Gate.notifyChanged()
-}
-
-func (self *PlatformTransport) h1LossAndDialTimes() (h1LossTime time.Time, h1DialTime time.Time) {
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	return self.h1LossTime, self.h1DialTime
 }
 
 // IsConnected reports whether the transport has a connection with routes
@@ -1812,7 +1843,9 @@ func (self *PlatformTransport) CanMakeBeforeBreakFrom(previous *PlatformTranspor
 }
 
 // ConnectedNotify returns a channel that closes on the next connect state
-// change. Capture the channel before checking `IsConnected`.
+// change, which includes the start and the end of a wait out of the
+// platform's refusal (PlatformTransportStateRefused). Capture the channel
+// before checking `IsConnected` or `State`.
 func (self *PlatformTransport) ConnectedNotify() <-chan struct{} {
 	return self.connectedMonitor.NotifyChannel()
 }
@@ -2116,6 +2149,7 @@ func NewPlatformTransportWithTargetMode(
 		mode:                 NewMonitorValue(TransportModeNone),
 		connectedMonitor:     NewMonitor(),
 		kickMonitor:          NewMonitor(),
+		h1Progress:           newH1DialProgress(),
 		extenderIpCounts:     map[netip.Addr]int{},
 		extenderIpsMonitor:   settings.ExtenderIpsMonitor,
 		pingOffset:           wakeupOffset(settings.PingJitter),
@@ -2131,6 +2165,10 @@ func NewPlatformTransportWithTargetMode(
 	if transport.credentialRefusalHold == nil {
 		transport.credentialRefusalHold = newCredentialRefusalHold()
 	}
+	// a change of State, for the connect watchers
+	transport.runnerPhases = newPlatformRunnerPhases(func() {
+		transport.connectedMonitor.NotifyAll()
+	})
 	transport.residentMoveTracker = settings.ResidentMoveTracker
 	if transport.residentMoveTracker == nil {
 		transport.residentMoveTracker = NewResidentMoveTracker()
@@ -2886,6 +2924,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			self.cancel()
 		}
 	}()
+	// what the runner does about connecting (transport_refusal_hold.go)
+	runner := self.runnerPhases.register()
+	defer runner.close()
 
 	if 0 < initialTimeout {
 		select {
@@ -2909,6 +2950,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 	moveTargetAttempted := false
 
 	for {
+		// parked until the dial's pacing (transport_refusal_hold.go)
+		runner.set(platformRunnerIdle)
 		// stand down while a strictly better mode is active
 		func() {
 			for {
@@ -2942,7 +2985,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				continue
 			}
 		}
-		admitted, parked := self.waitDialAdmissionParked(ctx)
+		admitted, parked := self.waitDialAdmissionParked(ctx, runner)
 		if !admitted {
 			return
 		}
@@ -3093,6 +3136,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// serializing staircase; see waitDialPacing. The release frees the
 		// fast-path slot as soon as the dial attempt completes, on every exit
 		// path. A pinned transport paces itself.
+		runner.set(platformRunnerTrying)
 		var prepared *replacementH1Socket
 		var pacing dialWait
 		releaseReconnect := func() {}
@@ -3126,6 +3170,25 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// and the pacing was given back
 			continue
 		}
+		// the dial's memory, from the owner's dial ledger, waiting its turn
+		// while the ledger is full (transport_dial_memory.go)
+		dialMemory, dialMemoryWait := self.waitDialAttemptMemory(ctx, TransportModeH1)
+		releaseDialMemory := dialMemory.endDial
+		if dialMemoryWait != dialWaitElapsed {
+			releaseReconnect()
+			if prepared != nil {
+				prepared.close()
+			}
+			if dialMemoryWait == dialWaitClosed {
+				return
+			}
+			continue
+		}
+		if self.kicked(kickGeneration) {
+			// a kick during the wait: the dial is made on the new path now
+			self.noteKick()
+			kickGeneration = self.kickGeneration.Load()
+		}
 
 		// The dial has its own context so that a kick can cancel it: it was
 		// started on the path that just changed, and would otherwise run to
@@ -3138,7 +3201,21 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		if prepared != nil {
 			dialCtx = context.WithValue(dialCtx, replacementH1SocketKey{}, prepared)
 		}
-		self.noteH1Dial()
+		// each of the strategy's attempts of the dial holds its memory in the
+		// ledger too (net_http_dial_attempt_memory.go)
+		dialCtx = withDialAttemptMemory(dialCtx, dialMemory)
+		// the strategy's dialer reports the dial's tcp attempts, which the h3
+		// carriers wait on (transport_h1_dial_progress.go)
+		h1DialGeneration, h1DialRoundTrip := self.noteH1DialStart()
+		h1DialObserver := self.h1DialObserver(h1DialGeneration)
+		dialCtx = WithTunDialObserver(dialCtx, h1DialObserver)
+		// and its handshakes take the round trips of a slow link
+		// (http_upgrade_deadline.go)
+		dialCtx = withH1DialTiming(dialCtx, self.h1DialTiming(h1DialRoundTrip))
+		if prepared != nil {
+			// a replacement's prepared socket is connected already
+			h1DialObserver(TunDialTcpConnected)
+		}
 		var ws H1MessageConn
 		var err error
 		if self.log.V(2).Enabled() {
@@ -3148,11 +3225,13 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		} else {
 			ws, err = connect(dialCtx)
 		}
+		self.noteH1DialEnd(h1DialGeneration, err == nil)
 		stopDialKickWatch()
 		if prepared != nil {
 			prepared.close()
 		}
 		releaseReconnect()
+		releaseDialMemory()
 		// a kick during the dial: the attempt was made on the path that changed
 		kickedDuringDial := self.kicked(kickGeneration)
 		if err != nil {
@@ -3183,6 +3262,10 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if keyExchangeRefused(err) {
 				self.noteKeyExchangeRefusal(TransportModeH1)
 			}
+			// a 429 is the platform's answer, so no network failure: h1 is not
+			// failed, and the carriers wait on its next dial rather than start
+			// at once (transport_retry_after.go)
+			rateLimited := platformRateLimited(err)
 			// a canceled dial is local teardown -- this transport or its owner
 			// shutting down mid-connect -- not a backend signal. Without this
 			// carve-out, closing a multi-client window cancels many transports
@@ -3194,7 +3277,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// neither does one the owner's or the family's hold canceled.
 			if ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial {
 				self.noteDialFailure(err)
-				self.setH1DialFailed(true)
+				if !rateLimited {
+					self.setH1DialFailed(true)
+				}
 			}
 			// err here is the strategy's exhaustion, whose own message names
 			// no cause; a pinned transport also classified each dialer
@@ -3209,7 +3294,16 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				afterKick = true
 				continue
 			}
-			switch self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration) {
+			// a dial the platform refused waits out the platform, not the
+			// network (transport_refusal_hold.go)
+			if rateLimited || platformDialRefused(err) || refusal != 0 {
+				runner.set(platformRunnerRefused)
+			}
+			retryDelay := self.dialRetryDelay(reconnect, err)
+			if rateLimited {
+				self.noteH1DialDue(h1DialGeneration, time.Now().Add(retryDelay))
+			}
+			switch self.waitDial(ctx, afterDelay(retryDelay), kickGeneration) {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:
@@ -3281,11 +3375,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			self.setModeAvailable(TransportModeH1, true)
 			defer func() {
 				silence := time.Since(startTime) - time.Duration(readStartNanos.Load())
-				if !closedByHold.Load() && !self.kicked(kickGeneration) {
-					self.noteH1Loss(silence)
-				}
+				self.noteH1ConnectionEnd(silence, !closedByHold.Load() && !self.kicked(kickGeneration))
 				// heard, and until about the end: a write that a frozen path
-				// blocks fails after WriteTimeout (see noteH1Loss)
+				// blocks fails after WriteTimeout (see noteH1ConnectionEnd)
 				carried := peerHeard.Load() && silence < self.settings.WriteTimeout
 				self.h3PathHold().noteCarrierDown(carrierToken, carried, time.Now())
 				self.setModeAvailable(TransportModeH1, false)
@@ -3445,13 +3537,18 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if framed, ok := unobservedH1MessageConn(ws).(*FramedMessageConn); ok {
 				framed.progress = h1Progress
 			}
-			self.setRegistered(true)
-			// a move's replacement arrived at its target once its connection
-			// is published (transport_move.go)
+			// a move's replacement arrives at its target with this connection
+			// (transport_move.go). The arrival is noted before the connection
+			// is published, so a reader that sees the connection sees the
+			// arrival, and is published after it, so a strict move resolves
+			// only on a published connection.
 			if moveAttempt.dialedTargets() {
 				moveTargetAttempted = moveTargetAttempted || moveAttempt.dial != nil
-				self.noteMoveDialArrived(moveAttempt, dialRelayed, dialOverrideIp)
 			}
+			publishMoveArrival := self.noteMoveDialArrived(moveAttempt, dialRelayed)
+			self.setRegistered(true)
+			publishMoveArrival()
+			self.notePlacementDialConnected(moveAttempt, dialRelayed, dialOverrideIp)
 
 			defer func() {
 				self.setRegistered(false)
@@ -3852,6 +3949,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					if !peerHeard.Load() {
 						peerHeard.Store(true)
 					}
+					// every read, the platform's heartbeats included, is the
+					// carrier's receive evidence (transfer_route_carrier_receive.go)
+					self.routeManager.noteCarrierReceive()
 					readProgress := h1Progress.event("h1_read", message, true, nil)
 
 					switch messageType {
@@ -4005,8 +4105,13 @@ func (self *PlatformTransport) runH3(
 	if slowMultiple < 1 {
 		panic(fmt.Errorf("Bad slow multiple: %d", slowMultiple))
 	}
+	// what the runner does about connecting (transport_refusal_hold.go)
+	runner := self.runnerPhases.register()
+	defer runner.close()
 
-	if 0 < initialTimeout {
+	// a carrier ranked below h1 waits on h1's progress instead of a fixed head
+	// start, in its first iteration (waitH1DialProgress)
+	if 0 < initialTimeout && !self.waitsForH1(ptMode) {
 		select {
 		case <-ctx.Done():
 			return
@@ -4030,6 +4135,8 @@ func (self *PlatformTransport) runH3(
 	quicServerName, _ := connectHost(self.platformUrl)
 
 	for {
+		// parked until the dial's pacing (transport_refusal_hold.go)
+		runner.set(platformRunnerIdle)
 		// wait until we are back in the specific pt mode or auto mode
 		// stand down while a strictly better mode is active
 		func() {
@@ -4068,16 +4175,17 @@ func (self *PlatformTransport) runH3(
 			continue
 		}
 		if !hadConnection {
-			// see the h1 loop: only a mode that was standing down holds. A kick
-			// ends the hold of an h1 loss, and has its own
-			if !self.holdAfterH1Loss(ctx, ptMode) || !self.holdAfterKick(ctx, ptMode) {
+			// see the h1 loop: only a mode that was standing down holds. A
+			// carrier ranked below h1 waits on h1's progress, at the start, after
+			// a network change and after a lost h1 connection alike
+			if !self.waitH1DialProgress(ctx, ptMode) || !self.holdAfterKick(ctx, ptMode) {
 				return
 			}
 			if standDown, _ := self.standDown(ptMode); standDown {
 				continue
 			}
 		}
-		admitted, parked := self.waitDialAdmissionParked(ctx)
+		admitted, parked := self.waitDialAdmissionParked(ctx, runner)
 		if !admitted {
 			return
 		}
@@ -4353,6 +4461,7 @@ func (self *PlatformTransport) runH3(
 		// waitDialPacing. cancelConnect gives the staircase reservation back
 		// if this runner gives up before the dial happens; it must NOT be
 		// called once the dial proceeds -- see NextConnectTime.
+		runner.set(platformRunnerTrying)
 		pacing, releaseReconnect, cancelConnect := self.waitDialPacing(ctx, hadConnection, afterKick, &kickGeneration)
 		hadConnection = false
 		afterKick = false
@@ -4378,6 +4487,25 @@ func (self *PlatformTransport) runH3(
 			cancelConnect()
 			continue
 		}
+		// the dial's memory, from the owner's dial ledger, waiting its turn
+		// while the ledger is full (transport_dial_memory.go). The wait ends
+		// with the gate's lease too: another mode that takes the gate needs no
+		// memory of this dial
+		releaseDialMemory, dialMemoryWait := self.waitDialMemory(attemptCtx, ptMode)
+		if dialMemoryWait != dialWaitElapsed {
+			releaseAttempt()
+			releaseReconnect()
+			cancelConnect()
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		if self.kicked(kickGeneration) {
+			// a kick during the wait: the dial is made on the new path now
+			self.noteKick()
+			kickGeneration = self.kickGeneration.Load()
+		}
 
 		// a kick cancels the dial, as in the h1 loop; the connection keeps
 		// the context until this iteration ends
@@ -4402,6 +4530,7 @@ func (self *PlatformTransport) runH3(
 		}
 		stopDialKickWatch()
 		releaseReconnect()
+		releaseDialMemory()
 		// a kick during the dial: the attempt was made on the path that changed
 		kickedDuringDial := self.kicked(kickGeneration)
 		if err != nil {
@@ -4487,6 +4616,11 @@ func (self *PlatformTransport) runH3(
 				afterKick = true
 				continue
 			}
+			// a dial the platform refused waits out the platform, not the
+			// network (transport_refusal_hold.go)
+			if platformDialRefused(err) || refusal != 0 {
+				runner.set(platformRunnerRefused)
+			}
 			switch self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration) {
 			case dialWaitClosed:
 				return
@@ -4535,6 +4669,9 @@ func (self *PlatformTransport) runH3(
 		// set once a frame or datagram arrived after the auth
 		var peerHeard atomic.Bool
 		notePeerHeard := func() {
+			// every read, the platform's heartbeats included, is the
+			// carrier's receive evidence (transfer_route_carrier_receive.go)
+			self.routeManager.noteCarrierReceive()
 			if !peerHeard.Load() {
 				peerHeard.Store(true)
 			}
@@ -4737,13 +4874,16 @@ func (self *PlatformTransport) runH3(
 			// lifetime, as the h1 loop does (transport_move.go)
 			relayed := connStream.attempt.relayed
 			releaseRelayedConnection := self.holdRelayedConnection(relayed)
-			self.setRegistered(true)
-			// a move's replacement arrived at its target once its connection
-			// is published (transport_move.go)
+			// a move's replacement arrives at its target with this connection,
+			// noted before the connection is published and published after
+			// it, as the h1 loop does (transport_move.go)
 			if moveAttempt.dialedTargets() {
 				moveTargetAttempted = moveTargetAttempted || moveAttempt.dial != nil
-				self.noteMoveDialArrived(moveAttempt, relayed, netip.Addr{})
 			}
+			publishMoveArrival := self.noteMoveDialArrived(moveAttempt, relayed)
+			self.setRegistered(true)
+			publishMoveArrival()
+			self.notePlacementDialConnected(moveAttempt, relayed, netip.Addr{})
 
 			defer func() {
 				platformOwner.retire()
@@ -5177,6 +5317,10 @@ func (self *PlatformTransport) runH3(
 
 					var message []byte
 					if connStream.useH3Datagrams {
+						if delayH3 != nil {
+							// a DATAGRAM already queued gives no delay sample
+							delayH3.beginDatagramRead()
+						}
 						datagram, err := conn.ReceiveDatagram(handleCtx)
 						if err != nil {
 							return

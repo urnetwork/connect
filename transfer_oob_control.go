@@ -28,6 +28,16 @@ import (
 
 type OobResultFunction = func(resultFrames []*protocol.Frame, err error)
 
+// Joined into the error of a local control request whose answer, a contract
+// result with a contract or an error, arrived after the request ended. The
+// answer was discarded, and every contract in it closed unused
+// (closeUndeliveredLocalContracts), so the request was answered: a caller that
+// keys its requests by id (CreateContract.request_id) must not send that id
+// again, or a platform that dedupes it answers with the closed contracts. A
+// late result with neither, which says an earlier copy of the id is still
+// creating, answered nothing and is not marked.
+var errOobResultDiscarded = errors.New("control answer arrived after its request ended and was discarded")
+
 type OutOfBandControl interface {
 	SendControl(frames []*protocol.Frame, callback OobResultFunction)
 }
@@ -315,7 +325,24 @@ func (self *ApiOutOfBandControl) SendControlWithCtx(
 				}, func(recovered error) {
 					cleanupErr = fmt.Errorf("local undelivered contract cleanup failed: %w", recovered)
 				})
+				// Answered only by a contract result with a contract or an
+				// error: a repeat of the request's id would be answered with
+				// the contracts just closed. A result with neither answered
+				// nothing, and a pack that does not decode closed nothing.
+				discarded := false
+				if result != nil && result.Pack != "" {
+					if packBytes, decodeErr := DecodeBase64(base64.StdEncoding, result.Pack); decodeErr == nil {
+						pack := &protocol.Pack{}
+						if ProtoUnmarshal(packBytes, pack) == nil {
+							discarded = createContractResultAnswered(pack.Frames)
+						}
+						MessagePoolReturn(packBytes)
+					}
+				}
 				result, err = nil, errors.Join(requestCtx.Err(), cleanupErr)
+				if discarded {
+					err = errors.Join(errOobResultDiscarded, err)
+				}
 			}
 			apiCallback.Result(result, err)
 		}()

@@ -502,6 +502,9 @@ func testTransportDelayP2pLaneRoundTrip(
 	if activeDelay == nil || passiveDelay == nil {
 		t.Fatal("the association did not negotiate the delay header")
 	}
+	// readers that wait for each message rather than find it already queued
+	activeDelay.delay.clockForTest = testTransportDelayWaitingClock()
+	passiveDelay.delay.clockForTest = testTransportDelayWaitingClock()
 
 	settings := DefaultP2pTransportSettings()
 	settings.DataPlaneMode = mode
@@ -921,6 +924,9 @@ func TestTransportDelayP2pPrefetchedFrameIsStrippedAndCensored(t *testing.T) {
 	// only the prefetch censors; route handoff in this test never does
 	delaySettings.ReceiverLimitedThreshold = time.Minute
 	receiveDelay := newP2pTransportDelay(newTransportDelay(delaySettings, NewId(), TransportTypeP2p, nil))
+	// a reader that waits for the steady-state frame rather than find it
+	// already queued (TestTransportDelayP2pReadersMarkTheirReads)
+	receiveDelay.delay.clockForTest = testTransportDelayWaitingClock()
 
 	prefetchedPayload := transportDelayP2pTestMessage(500, 1)
 	prefetched := MessagePoolGet(transportDelayHeaderByteCount + len(prefetchedPayload))
@@ -1155,6 +1161,9 @@ func testTransportDelayP2pTransportGeneration(t *testing.T, edgeAccepted bool) {
 	newSettings := func() *P2pTransportSettings {
 		settings := DefaultP2pTransportSettings()
 		settings.DataPlaneMode = P2pDataPlaneModeLegacyOnly
+		// readers that wait for each message rather than find it already
+		// queued, however promptly the other end of this host answers
+		settings.transportDelayClockForTest = testTransportDelayWaitingClock()
 		settings.RouteStateObserver = func(state P2pRouteState) {
 			if state.Connected {
 				select {

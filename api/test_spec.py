@@ -209,6 +209,26 @@ class SpecTest(unittest.TestCase):
         defaults = settings["get"]["responses"]["200"]["content"]["application/json"]["examples"]["defaults"]["value"]
         self.assertEqual([], defaults["charging"])
 
+    def test_gamma_purchases_document_outcome_unknown_after_a_lost_commit(self):
+        # server controller/gamma_controller.go gammaPurchaseStart.issue: a
+        # purchase whose commit reply was lost reads whether it committed, and
+        # answers idempotency_outcome_unknown itself, with a key or without
+        # one, when it cannot
+        paths = self.spec["paths"]
+        for path in ("/pay/gamma/intent", "/pay/gift/gamma-intent"):
+            with self.subTest(path=path):
+                post = paths[path]["post"]
+                description = " ".join(post["description"].split())
+                self.assertIn("the request reads whether", description)
+                self.assertIn("409 `idempotency_outcome_unknown`", description)
+                self.assertIn("with a key or without one", description)
+                self.assertEqual(
+                    "#/components/responses/IdempotencyConflict",
+                    post["responses"]["409"]["$ref"],
+                )
+        key = " ".join(self.spec["components"]["parameters"]["IdempotencyKey"]["description"].split())
+        self.assertIn("answers it only when the database's reply to its own commit was lost", key)
+
     def test_sn_artifact_documents_the_final_404(self):
         # server api/handlers/sn_handlers.go SnArtifact: a hash the store holds
         # no payout artifact under is 404, not 502. The v1 carry sweep's root
@@ -233,6 +253,31 @@ class SpecTest(unittest.TestCase):
         self.assertIn("renews the caller's own session", description)
         self.assertIn("leaves the code unused", description)
         self.assertIn("never refused here", description)
+
+    def test_adopt_routes_take_the_adopt_secret(self):
+        # server model/device_association_model.go: adopt-status, like
+        # confirm-adopt and remove-adopt-code, answers only with the
+        # adopt_secret create-adopt-code returned; a missing or wrong one
+        # gets "Invalid adopt code."
+        schemas = self.spec["components"]["schemas"]
+        for name in (
+            "DeviceAdoptStatusArgs",
+            "DeviceConfirmAdoptArgs",
+            "DeviceRemoveAdoptCodeArgs",
+        ):
+            with self.subTest(schema=name):
+                args = schemas[name]
+                self.assertIn("adopt_code", args["required"])
+                self.assertIn("adopt_secret", args["required"])
+                self.assertEqual("string", args["properties"]["adopt_secret"]["type"])
+        status = self.spec["paths"]["/device/adopt-status"]["post"]
+        self.assertEqual(
+            "#/components/schemas/DeviceAdoptStatusArgs",
+            status["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        )
+        description = " ".join(status["description"].split())
+        self.assertIn("adopt_secret", description)
+        self.assertIn('"Invalid adopt code."', description)
 
     def test_hosted_proxy_residential_lock_and_strict_mode(self):
         # server model/proxy_exit_class_model.go and the unique-exit strict
@@ -370,6 +415,72 @@ class SpecTest(unittest.TestCase):
         for claim in ("offline for more than 120 seconds", "at once"):
             self.assertNotIn(claim, replace)
 
+    def test_strict_held_exit_keeps_its_slot_for_a_day(self):
+        # server 5c05bf51a (model proxyExitSlotCountsSql,
+        # UniqueExitSettings.StrictHeldReserve, owner decision 2026-12-13): a
+        # strict proxy's held exit that its device had confirmed counts toward
+        # its provider's 3 slots for 24 hours from when it went down
+        # (failing_since), so other networks' draws cannot fill the provider
+        # and the same address can reopen. Past the day it takes no slot, and
+        # it reopens only if its address answers while the provider has a slot
+        # free. Before, a held exit took no slot, and the text did not say.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        state = description(schemas["ProxyExit"]["properties"]["state"])
+        self.assertIn(
+            "While a `strict` proxy's confirmed exit is down, the proxy keeps "
+            "its slot on that exit (a provider serves at most 3 unique-exit "
+            "proxies) for up to 24 hours from when the exit was marked "
+            "failing, so no other proxy can take the slot and the same IP can "
+            "reopen. After that the slot is released: the proxy goes back to "
+            "`assigned` only if the exit still has a slot free when it answers "
+            "again.",
+            state,
+        )
+        replace = description(proxy_config["unique_exit_replace"])
+        self.assertIn(
+            "While its confirmed exit is down, the proxy keeps its slot on that "
+            "exit for up to 24 hours from when it went down, so no other proxy "
+            "can take the slot and the same IP can start again. After that the "
+            "slot is released, and the proxy starts again only if the exit "
+            "still has a slot free.",
+            replace,
+        )
+        # the slot count the text names is the provider cap unique_exit states
+        self.assertIn(
+            "Each provider serves at most 3 unique-exit proxies across all networks",
+            description(proxy_config["unique_exit"]),
+        )
+
+    def test_unlocked_unique_exits_prefer_non_residential_exits(self):
+        # server 338de64a0 (model drawUniqueExitCandidates, owner decision
+        # 2026-12-13): a unique exit drawn without exit_class, a hosted
+        # proxy's or a device's own, takes the exits the residential lock
+        # admits last, and a residential one only when too few others
+        # qualify. Before, the text said only that any exit was allowed.
+        schemas = self.spec["components"]["schemas"]
+        proxy_config = schemas["AuthNetworkClientArgs"]["properties"]["proxy_config"]["properties"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        self.assertIn(
+            "Absent allows any exit, but a `unique_exit` proxy then prefers "
+            "exits that are not residential and takes a residential one only "
+            "when no other exit is available.",
+            description(proxy_config["exit_class"]),
+        )
+        self.assertIn(
+            "Absent, the exit is drawn from providers that are not residential "
+            "first, and is a residential one only when no other exit is "
+            "available.",
+            description(schemas["ClientExitArgs"]["properties"]["exit_class"]),
+        )
+
     def test_find_providers2_refuses_exit_class_as_auth_client_does(self):
         # server api/handlers findProviders2WithExitClassGate and
         # model.FindProviders2ExitClassRefusal: a caller not on UR Pro gets a
@@ -388,6 +499,123 @@ class SpecTest(unittest.TestCase):
         self.assertIn("No other request reads a credential.", description)
         self.assertIn("Residential-only exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.", description)
         self.assertIn("A credential that does not verify is a 401", description)
+
+    def test_find_providers2_answers_every_request_from_modern_providers(self):
+        # server d2665177b (model.FindProviders2ForLookup): the platform sets
+        # require_modern_provider on every lookup it answers, whatever the
+        # request sent, so an unset field no longer keeps the
+        # capability-blind answer the spec described. A named device of the
+        # caller's own network is answered without the requirement only on a
+        # lookup that has a caller (model readFindProviders2NamedModern): a
+        # hosted proxy's, or an exit_class request, the one request the http
+        # route authenticates. Strict post-quantum identity still reads the
+        # request's own field (findProviders2RequestedModernProvider).
+        schemas = self.spec["components"]["schemas"]
+
+        def description(node):
+            return " ".join(node["description"].split())
+
+        find = description(self.spec["paths"]["/network/find-providers2"]["post"])
+        self.assertIn(
+            "Every request is answered from modern providers only, in every "
+            "draw, whether or not it sets `require_modern_provider`",
+            find,
+        )
+        args = schemas["FindProviders2Args"]["properties"]
+        modern = description(args["require_modern_provider"])
+        self.assertIn(
+            "The platform applies this to every request it answers, whether or "
+            "not the request sets it: unset, the answer is the same modern "
+            "providers, never a capability-blind one.",
+            modern,
+        )
+        self.assertIn(
+            "is answered without the requirement on a request answered for a "
+            "caller: a hosted proxy's discovery, or a request with "
+            "`exit_class` and an `Authorization` header.",
+            modern,
+        )
+        self.assertIn(
+            "unset, the answer is still modern providers only, never "
+            "capability-blind.",
+            description(args["post_quantum_encryption"]),
+        )
+        self.assertIn(
+            "The platform's own requirement of modern providers on every "
+            "request does not count",
+            description(args["require_post_quantum_identity"]),
+        )
+        for name in ("post_quantum_encryption", "require_modern_provider"):
+            with self.subTest(field=name):
+                self.assertNotIn("keeps the capability-blind answer", description(args[name]))
+        locations = description(schemas["FindLocationsArgs"]["properties"]["require_modern_provider"])
+        self.assertIn(
+            "the providers `/network/find-providers2` draws from: it answers "
+            "every request from modern providers only",
+            locations,
+        )
+        self.assertIn(
+            "it answers every request from modern providers only",
+            description(self.spec["paths"]["/network/find-provider-locations"]["post"]),
+        )
+
+    def test_verify_evidence_indexes_need_sign_in(self):
+        # server api/handlers/verify_handlers.go: the operator's monitor or an
+        # admitted validator; originals for the monitor only
+        paths = self.spec["paths"]
+        schemes = self.spec["components"]["securitySchemes"]
+        self.assertEqual("X-UR-Validator-Class", schemes["ValidatorClass"]["name"])
+        self.assertEqual("header", schemes["ValidatorClass"]["in"])
+        for path in ("/verify/stats", "/verify/proofs"):
+            with self.subTest(path=path):
+                operation = paths[path]["get"]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+        proofs = paths["/verify/proofs"]["get"]
+        self.assertIn("403", proofs["responses"])
+        self.assertIn("originals", [parameter["name"] for parameter in proofs["parameters"]])
+
+    def test_wallet_histories_need_sign_in(self):
+        # server api/handlers/sn_wallet_history_readers.go: the operator's
+        # monitor or an admitted validator (owner decision 53, 2026-12-12)
+        paths = self.spec["paths"]
+        for path in (
+            "/sn/wallet/consent/history",
+            "/sn/wallet/network-consent/history",
+            "/sn/wallet/hotkey-consent/history",
+            "/sn/wallet/hotkey-delegation/history",
+        ):
+            with self.subTest(path=path):
+                operation = paths[path]["post"]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+                self.assertIn("503", operation["responses"])
+                self.assertIn("private, no-store", " ".join(operation["description"].split()))
+                self.assertNotIn("no authentication", operation["description"].lower())
+
+    def test_attempt_artifact_reads_sign_in(self):
+        # server api/handlers/sn_attempt_artifact_readers.go: the operator's
+        # monitor or an admitted validator once st.yml closes the reads
+        # (owner decision 51, 2026-12-12)
+        operations = self.spec["paths"]["/sn/attempt-artifact"]
+        for method in ("get", "head"):
+            with self.subTest(method=method):
+                operation = operations[method]
+                self.assertEqual(
+                    [{"OperatorSecret": []}, {"BearerAuth": [], "ValidatorClass": []}],
+                    operation["security"],
+                )
+                self.assertIn("401", operation["responses"])
+                description = " ".join(operation["description"].split())
+                self.assertIn("private, no-store", " ".join(operations["get"]["description"].split()))
+                self.assertIn("attempt_artifact_reads", " ".join(operations["get"]["description"].split()))
+                self.assertNotIn("public, immutable", description)
 
     def test_local_references_resolve(self):
         def visit(value):
@@ -496,6 +724,121 @@ class SpecTest(unittest.TestCase):
         description = " ".join(self.spec["paths"]["/client/events"]["post"]["description"].split())
         self.assertIn("once per network and surface", description)
         self.assertIn("urnetwork_onboarding_client_events_total", description)
+
+    def test_welcome_offer_is_issued_from_out_of_data(self):
+        # server model/onboarding_offer_model.go OnboardingOfferSurfaceOutOfData
+        # and controller/onboarding_controller.go onboardingOfferIssueSurface;
+        # the sdk's OfferSurfaceOutOfData
+        schemas = self.spec["components"]["schemas"]
+        self.assertEqual(
+            ["", "intro_step", "final_screen", "account", "out_of_data"],
+            schemas["OnboardingOfferIssueArgs"]["properties"]["surface"]["enum"],
+        )
+        # offer.screen.shown's surface (server EventOfferSurfaces)
+        self.assertEqual(
+            ["intro_step", "final_screen", "email_link", "account", "out_of_data"],
+            schemas["OfferSurface"]["enum"],
+        )
+        description = " ".join(
+            self.spec["paths"]["/onboarding/offer/issue"]["post"]["description"].split()
+        )
+        self.assertIn("`surface: out_of_data`", description)
+        self.assertIn('"Unknown surface."', description)
+
+    def client_event_props(self, name):
+        schemas = self.spec["components"]["schemas"]
+        event = schemas["ClientEvent"]
+        reference = event["discriminator"]["mapping"][name]
+        self.assertIn({"$ref": reference}, event["oneOf"])
+        variant = schemas[reference.split("/")[-1]]["allOf"]
+        self.assertEqual({"$ref": "#/components/schemas/ClientEventBase"}, variant[0])
+        self.assertEqual(name, variant[1]["properties"]["name"]["const"])
+        props = variant[1]["properties"]["props"]
+        self.assertFalse(props["additionalProperties"])
+        return variant[1], props
+
+    def test_client_events_take_the_out_of_data_upsell_and_alerts(self):
+        # server model/onboarding_event_schema.go (owner 2026-12-15); the
+        # sdk's client_events_out_of_data.go
+        schemas = self.spec["components"]["schemas"]
+        for name in ("alert.data_low.shown", "alert.pro_ending.shown"):
+            with self.subTest(name=name):
+                variant, props = self.client_event_props(name)
+                self.assertEqual(["name"], variant["required"])
+                self.assertEqual([], props["required"])
+                self.assertEqual({}, props["properties"])
+        for name in ("upsell.out_of_data.shown", "upsell.out_of_data.tapped"):
+            with self.subTest(name=name):
+                variant, props = self.client_event_props(name)
+                self.assertEqual(["name", "props"], variant["required"])
+                self.assertEqual(["plan", "offer"], props["required"])
+                self.assertEqual({"plan", "offer"}, set(props["properties"]))
+                self.assertEqual(
+                    "#/components/schemas/UpsellOutOfDataPlan",
+                    props["properties"]["plan"]["$ref"],
+                )
+                self.assertEqual(
+                    "#/components/schemas/UpsellOutOfDataOffer",
+                    props["properties"]["offer"]["$ref"],
+                )
+        self.assertEqual(["free", "pro"], schemas["UpsellOutOfDataPlan"]["enum"])
+        self.assertEqual(
+            ["welcome", "trial", "data"], schemas["UpsellOutOfDataOffer"]["enum"]
+        )
+
+    def test_client_events_take_the_in_app_reengagement_events(self):
+        # server model/onboarding_event_schema.go (since 2026-11-30); the
+        # sdk's reengage_in_app.go sends them
+        cases = {
+            "reengage.reminder.scheduled": (
+                ["day", "fire_in_s"],
+                {"experiment", "variant", "day", "fire_in_s", "permission", "enabled", "highlight"},
+            ),
+            "reengage.reminder.opened": (["day"], {"day", "highlight"}),
+            "reengage.reminder.setting_changed": (["enabled"], {"enabled"}),
+            "reengage.welcome_back.shown": ([], {"quiet_days", "highlights"}),
+            "reengage.welcome_back.connect": ([], {"quiet_days"}),
+            "reengage.welcome_back.dismissed": ([], {"quiet_days"}),
+            "reengage.reason.submitted": (["reason"], {"reason", "surface"}),
+            "reengage.auto_connect.shown": (["kind"], {"kind"}),
+            "reengage.auto_connect.accepted": (["kind"], {"kind"}),
+            "reengage.auto_connect.dismissed": (["kind"], {"kind"}),
+            "product_updates.prompt.shown": ([], {"connected_days"}),
+            "product_updates.prompt.opened": ([], {"connected_days"}),
+            "product_updates.prompt.dismissed": ([], {"connected_days"}),
+        }
+        for name, (required, keys) in cases.items():
+            with self.subTest(name=name):
+                variant, props = self.client_event_props(name)
+                self.assertEqual(required, props["required"])
+                self.assertEqual(keys, set(props["properties"]))
+                self.assertEqual(
+                    ["name", "props"] if required else ["name"], variant["required"]
+                )
+        _, props = self.client_event_props("reengage.reminder.scheduled")
+        self.assertEqual(1, props["properties"]["day"]["minimum"])
+        self.assertEqual(366, props["properties"]["day"]["maximum"])
+        self.assertEqual(366 * 24 * 60 * 60, props["properties"]["fire_in_s"]["maximum"])
+        _, props = self.client_event_props("reengage.reason.submitted")
+        self.assertEqual(
+            ["stopped", "slow", "not_needed", "switched", "other"],
+            props["properties"]["reason"]["enum"],
+        )
+        self.assertEqual(["welcome_back"], props["properties"]["surface"]["enum"])
+        self.assertEqual(
+            ["on_demand", "always_on", "launch_at_startup"],
+            self.spec["components"]["schemas"]["ReengageAutoConnectKind"]["enum"],
+        )
+
+    def test_client_event_variants_are_all_listed(self):
+        # every variant is in oneOf and in the discriminator, once: the 34
+        # client events of the server's closed schema
+        event = self.spec["components"]["schemas"]["ClientEvent"]
+        one_of = [ref["$ref"] for ref in event["oneOf"]]
+        mapping = event["discriminator"]["mapping"]
+        self.assertEqual(len(one_of), len(set(one_of)))
+        self.assertEqual(sorted(one_of), sorted(mapping.values()))
+        self.assertEqual(34, len(mapping))
 
 
 if __name__ == "__main__":

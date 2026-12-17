@@ -155,9 +155,20 @@ func (self *clientNetworkQualityState) dispatchLocal(at time.Time, pathGeneratio
 	self.worker.Dispatch()
 }
 
-// Every inbound peer is remembered before subprotocol dispatch. A provider
-// can therefore notify a receive-only client even when it has no return send
-// sequence yet.
+// Inbound peers are remembered before subprotocol dispatch, with the reply
+// lane of the lane each arrived on. A provider can therefore notify a
+// receive-only client even when it has no return send sequence yet: its
+// companion reply answers the contract the client opened toward it.
+//
+// A peer that reached this client on its own companion lane is not
+// remembered. It is answering traffic this client paid for, as an exit
+// answers its window client, and a companion back to it needs a contract that
+// peer holds open toward this client, which this client cannot see. It hears
+// this client's quality changes only on a live send sequence (the forward
+// lane), and while that lane is idle it hears none. Remembered, an idle window
+// sent the hint toward its exit as a companion contract request, and the
+// platform answered Reliability whenever the exit had no contract open toward
+// the window (2026-12-09).
 func (self *Client) observeNetworkQualityPeer(source TransferPath, peer Peer) {
 	if self == nil || self.networkQuality == nil {
 		return
@@ -175,6 +186,11 @@ func (self *clientNetworkQualityState) observePeer(source TransferPath, peer Pee
 		provideMode = protocol.ProvideMode_Network
 	}
 	transferKey := providerReplyTransferKey(peer.TransferKey, provideMode)
+	if transferKey.CompanionContract && peer.TransferKey.CompanionContract {
+		// the peer answers a lane this client paid for: see
+		// observeNetworkQualityPeer
+		return
+	}
 	transferOptions := providerReturnTransferOptions(
 		self.client.settings.DefaultTransferOpts,
 		provideMode,
@@ -315,7 +331,9 @@ func (self *clientNetworkQualityState) queuePeerNotifications(generation uint64)
 	// A live send sequence is what this client already has permission for: a
 	// window client hears its exit on the exit's return lane, and replying there
 	// asks for a companion contract the exit may refuse (see
-	// CompanionRefusalHoldMin) while the forward lane is right there.
+	// CompanionRefusalHoldMin) while the forward lane is right there. With the
+	// forward lane idle there is no hint at all: the exit's return lane is not
+	// remembered (observeNetworkQualityPeer).
 	for destinationId, peer := range self.observedPeers {
 		if _, found := peerByDestinationId[destinationId]; !found {
 			peerByDestinationId[destinationId] = peer

@@ -146,6 +146,9 @@ type IcmpBufferSettings struct {
 	// Tests count the arms of a flow's idle timer. Runs on the flow's send
 	// loop; nil is a production no-op.
 	afterIdleTimerArmForTest func()
+	// Nil in production. Orders a flow's close after index lookup but before
+	// the echo's handoff without racing the flow's egress.
+	beforeSequenceSendForTest func(*IcmpSequence)
 }
 
 const defaultIcmpFlowBufferSize = 64
@@ -345,6 +348,11 @@ func newIcmpBuffer[BufferId comparable](
 	}
 }
 
+// Hands the echo to its flow, opening one when none is live. A flow found in
+// the index that closed before the handoff is replaced once. A flow this send
+// opened is never replaced: it closes that early when its egress did not open
+// (or the nat or the source is retiring), and a replacement would open an
+// egress to the same destination again for the same echo.
 func (self *IcmpBuffer[BufferId]) icmpSend(
 	bufferId BufferId,
 	source TransferPath,
@@ -356,6 +364,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	ipPacket []byte,
 ) (bool, error) {
 	source = source.LocalMask()
+	var createdSequence *IcmpSequence
 	initSequence := func(skip *IcmpSequence) *IcmpSequence {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -427,6 +436,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 		if sequence == nil {
 			return nil
 		}
+		createdSequence = sequence
 		sequence.receiveTransferPacketsCallback = self.receiveTransferPacketsCallback
 		flowMemory := sequence.memory
 		sequence.memory = natMemoryReservation{}
@@ -483,9 +493,15 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	if sequence == nil {
 		return false, nil
 	}
+	if before := self.icmpBufferSettings.beforeSequenceSendForTest; before != nil {
+		before(sequence)
+	}
 	if success, err := sequence.send(sendItem, timeout); err == nil {
 		accepted = success
 		return success, nil
+	} else if sequence == createdSequence {
+		// the flow this echo opened has closed; drop the echo
+		return false, err
 	} else {
 		// sequence closed
 		sequence = initSequence(sequence)

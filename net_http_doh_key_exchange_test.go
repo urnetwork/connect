@@ -1,16 +1,18 @@
 package connect
 
 // The DoH lookups of a client whose post quantum setting is on
-// (DohSettings.PostQuantumRequired, owner 2026-12-09 D3): a resolver that
-// settles on a plain key exchange is refused before a query reaches it, and
-// left out of the lookup's next pass and of the next lookups, while a hybrid
-// one answers; a list none of whose resolvers offers the hybrid is carried
-// plain rather than not at all, and counted; with the setting off the plain
-// resolver answers as before; a lookup made with the setting on is never
+// (DohSettings.PostQuantumRequired, owner 2026-12-09 D3): a built-in resolver
+// that settles on a plain key exchange is refused before a query reaches it,
+// and left out of the lookup's next pass and of the next lookups, while a
+// hybrid one answers; a list none of whose resolvers offers the hybrid is
+// carried plain rather than not at all, and counted; with the setting off the
+// plain resolver answers as before; a lookup made with the setting on is never
 // carried by a connection pooled while it was off. The servers are local tls
-// servers whose groups each test picks, and every fan-out takes one server, in
-// an order the test forces, so each step is decided before the next begins.
-// Only .example names and documentation addresses appear.
+// servers whose groups each test picks, standing for built-in resolvers here
+// (DohSettings.testingBuiltInDohUrl); net_http_doh_key_exchange_user_test.go
+// has the resolvers a user chose. Every fan-out takes one server, in an order
+// the test forces, so each step is decided before the next begins. Only
+// .example names and documentation addresses appear.
 
 import (
 	"context"
@@ -106,7 +108,9 @@ func (self *testDohKeyExchangeServer) seen() (int, []tls.CurveID) {
 // A plain DoH server and a second one, hybrid unless the test configures it
 // otherwise, and a cache over both, host dialed, that asks one server per
 // fan-out, the plain one first while it is in the order, and requires
-// post-quantum while required reports true (nil: no setting).
+// post-quantum while required reports true (nil: no setting). Each server
+// stands for a built-in resolver (dohEndpointBuiltIn) unless the test makes it
+// one the user chose (newTestDohKeyExchangeHarnessOf).
 type testDohKeyExchangeHarness struct {
 	plain  *testDohKeyExchangeServer
 	hybrid *testDohKeyExchangeServer
@@ -122,6 +126,21 @@ func newTestDohKeyExchangeHarness(t *testing.T, plainConfigure func(config *tls.
 
 func newTestDohKeyExchangeHarnessWithSecond(t *testing.T, plainConfigure func(config *tls.Config), secondConfigure func(config *tls.Config), required func() bool) *testDohKeyExchangeHarness {
 	t.Helper()
+	return newTestDohKeyExchangeHarnessOf(t, plainConfigure, secondConfigure, required, true, true)
+}
+
+// The harness, with the plain server and the second each standing for a
+// built-in resolver when its flag is set, and for a resolver the user chose
+// otherwise.
+func newTestDohKeyExchangeHarnessOf(
+	t *testing.T,
+	plainConfigure func(config *tls.Config),
+	secondConfigure func(config *tls.Config),
+	required func() bool,
+	plainBuiltIn bool,
+	secondBuiltIn bool,
+) *testDohKeyExchangeHarness {
+	t.Helper()
 	rootCas, certificate := newTestTlsHelloCertificates(t, testDohKeyExchangeServerName)
 	plain := newTestDohKeyExchangeServer(t, certificate, testDocAddr(4, 31), plainConfigure)
 	hybrid := newTestDohKeyExchangeServer(t, certificate, testDocAddr(4, 32), secondConfigure)
@@ -135,6 +154,16 @@ func newTestDohKeyExchangeHarnessWithSecond(t *testing.T, plainConfigure func(co
 		TlsConfig:         &tls.Config{RootCAs: rootCas, ServerName: testDohKeyExchangeServerName},
 	}
 	settings.PostQuantumRequired = required
+	settings.testingBuiltInDohUrl = func(dohUrl string) bool {
+		switch dohUrl {
+		case plain.url():
+			return plainBuiltIn
+		case hybrid.url():
+			return secondBuiltIn
+		default:
+			return dohEndpointBuiltIn(dohUrl)
+		}
+	}
 	cache := NewDohCache(settings)
 	t.Cleanup(cache.Close)
 	// the plain server first, whatever the scores
@@ -314,7 +343,7 @@ func TestDohPostQuantumNeverCarriesALookupOnAPlainPooledConnection(t *testing.T)
 }
 
 // A one-shot lookup over a caller's http client, which cannot hold its key
-// exchange, carries nothing while the setting is on.
+// exchange, carries nothing to a built-in resolver while the setting is on.
 func TestDohPostQuantumRefusesACallersClient(t *testing.T) {
 	harness := newTestDohKeyExchangeHarness(t, testDohPlainServers[0].configure, func() bool { return true })
 	settings := *harness.cache.settings
@@ -332,8 +361,42 @@ func TestDohPostQuantumRefusesACallersClient(t *testing.T) {
 		t.Errorf("the hybrid resolver got %d hellos", hybridHellos)
 	}
 	client := &dohClient{httpClient: httpClient, postQuantumRequired: func() bool { return true }}
-	if _, err := client.requestHttpClient(context.Background()); !errors.Is(err, errDohKeyExchangeUnheldClient) {
+	builtInDohUrl := DefaultDnsResolverSettings().RemoteDohUrlsIpv4[0]
+	if _, err := client.requestHttpClient(context.Background(), builtInDohUrl); !errors.Is(err, errDohKeyExchangeUnheldClient) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// With the setting on, the verification probe (DohCache.probe), which asks
+// each server outside a lookup's passes, reports a plain built-in resolver as
+// refused for its key exchange, and leaves it out of the next lookups, while
+// the hybrid one answers. The refusal of a request outside a pass dereferenced
+// the pass it does not have, a panic HandleError recovered, so the probe
+// reported no answer and no error for the server.
+func TestDohPostQuantumProbeReportsARefusedBuiltInResolver(t *testing.T) {
+	harness := newTestDohKeyExchangeHarness(t, testDohPlainServers[0].configure, func() bool { return true })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	results := harness.cache.probe(ctx, "verify.example")
+	if len(results) != 2 {
+		t.Fatalf("the probe asked %d urls, want 2", len(results))
+	}
+	for _, result := range results {
+		switch result.Url {
+		case harness.plain.url():
+			if result.Answered || !errors.Is(result.Err, ErrKeyExchangeNotPostQuantum) {
+				t.Errorf("the plain resolver: answered %t, err %v; want refused for its key exchange", result.Answered, result.Err)
+			}
+		case harness.hybrid.url():
+			if !result.Answered || !slices.Equal(result.Addrs, []netip.Addr{harness.hybrid.record}) {
+				t.Errorf("the hybrid resolver: answered %t, addrs %v, err %v", result.Answered, result.Addrs, result.Err)
+			}
+		default:
+			t.Errorf("the probe asked %s", DohUrlForLog(result.Url))
+		}
+	}
+	if kept := harness.cache.remoteClient.stats.withoutPlain([]string{harness.plain.url(), harness.hybrid.url()}, time.Now()); !slices.Equal(kept, []string{harness.hybrid.url()}) {
+		t.Errorf("after the probe the lookups ask %v, want the hybrid resolver alone", kept)
 	}
 }
 
@@ -436,10 +499,12 @@ func TestUpgradeMuxDohFollowsThePostQuantumSetting(t *testing.T) {
 	defer cancel()
 	mux := newUpgradeMuxState(ctx, cancel, TransferPath{}, protocol.ProvideMode_Network, settings, NewNoopLogger())
 	tunnelDohSettings := mux.tunnelDohSettings(settings)
-	fallback := buildFallbackDohCache(&DnsResolverSettings{
+	fallbackDns := DefaultUpgradeMuxSettings().Dns
+	fallbackDns.Fallback = &DnsResolverSettings{
 		EnableLocalDoh:   true,
 		LocalDohUrlsIpv4: []string{"https://192.0.2.53/dns-query"},
-	}, nil, nil, mux.postQuantumRequired)
+	}
+	fallback := buildFallbackDohCache(fallbackDns, mux.postQuantumRequired)
 	defer fallback.Close()
 	if fallback.localClient.postQuantumHttpClient == nil {
 		t.Fatal("the fallback has no post-quantum client")

@@ -71,8 +71,25 @@ type DnsUpgradeSettings struct {
 	// it waited on are demoted (DohSettings.DohServerStallDemotion), and the
 	// flight retries at once through the others, until ResolveTimeout ends
 	// it. While cold, one attempt may use the whole ResolveTimeout, as a
-	// tunnel that is still forming needs. Non-positive disables the cap.
+	// tunnel that is still forming needs, except after a mid-session network
+	// change (NetworkChangeAttemptTimeout). Non-positive disables the cap.
 	WarmAttemptTimeout time.Duration
+	// The caps on one tunnel DoH attempt, and on one in-tunnel DoH connect,
+	// after a mid-session network change (UpgradeMux.NetworkChanged once the
+	// tunnel DoH has answered on this mux) until the new path answers. The
+	// tunnel DoH is cold then, like a first connect, but unlike a first
+	// connect it rides a tunnel that already formed once, and a stalled exit
+	// is the likely cause of a slow answer: without a cap one attempt held a
+	// request slot for the whole ResolveTimeout, and its dial for the tun's
+	// 30s dial timeout, and a few such attempts held every slot (owner,
+	// 2026-12-16). Longer than the warm caps, for a
+	// tunnel that is re-forming, and far below ResolveTimeout, so a flight
+	// retries through new connections several times. A first connect keeps
+	// no cap: there the tunnel itself may take tens of seconds to carry
+	// anything, and a dial parks until it does. Non-positive disables either
+	// cap, leaving that phase as a first connect's.
+	NetworkChangeAttemptTimeout time.Duration
+	NetworkChangeDohDialTimeout time.Duration
 	// How long a tunnel DoH answer keeps the tunnel DoH warm (see
 	// WarmAttemptTimeout). It also keeps the full LocalFallbackTimeout
 	// handicap and the warm server stagger. Expiry is read only when DNS work
@@ -114,9 +131,11 @@ type DnsUpgradeSettings struct {
 	// The in-tunnel DoH connection timers: one tcp connect through the
 	// tunnel while the tunnel DoH is warm (DohDialTimeout, read live; a cold
 	// connect keeps the tun's 30s, which parks it until a forming tunnel can
-	// carry it), its tls handshake (DohTlsTimeout), and the HTTP/2 health
-	// check of a pooled connection (DohHttp2ReadIdleTimeout, then
-	// DohHttp2PingTimeout; see DohSettings.Http2ReadIdleTimeout). The last
+	// carry it, except after a mid-session network change,
+	// NetworkChangeDohDialTimeout), its tls handshake (DohTlsTimeout), and
+	// the HTTP/2 health check of a pooled connection
+	// (DohHttp2ReadIdleTimeout, then DohHttp2PingTimeout; see
+	// DohSettings.Http2ReadIdleTimeout). The last
 	// three are read when the mux is built, and a settings swap keeps them. A
 	// connect or handshake through a dead exit ends at its timer and the
 	// flight retries over a new dial. Zero or negative keeps the tun's and
@@ -125,6 +144,40 @@ type DnsUpgradeSettings struct {
 	DohTlsTimeout           time.Duration
 	DohHttp2ReadIdleTimeout time.Duration
 	DohHttp2PingTimeout     time.Duration
+	// The tunnel DoH's request slots (DohSettings.MaxConcurrentHttpRequests,
+	// and twice as many resolutions): what the MemoryTarget's capacity allows
+	// over a request's reservation, at least DohHttpConcurrencyFloor, which
+	// is the count without a target, capped at DohHttpWaveSize, one wave of
+	// HTTP/2 streams over the device's one shared tunnel. So the byte target
+	// stays the memory governor and the wave the pipe's. Read when the mux is
+	// built, and a settings swap keeps them. A non-positive wave leaves the
+	// count uncapped; a non-positive floor leaves the target's count alone,
+	// the wave's without a target, and with neither the DoH cache's default.
+	DohHttpWaveSize         int
+	DohHttpConcurrencyFloor int
+	// The tunnel DoH's stagger between its servers once the tunnel DoH is
+	// warm (DohSettings.DohServerWarmStagger); a cold tunnel keeps
+	// DohSettings.DohServerStagger. Read when the mux is built, and a
+	// settings swap keeps it. Non-positive keeps the DoH default.
+	DohServerWarmStagger time.Duration
+	// The tunnel DoH's hedging: how many concurrent lookups race their
+	// servers without the stagger (DohSettings.DohServerRaceMaxInFlight), the
+	// request slots a warm path keeps from first-wave requests for the
+	// stagger's hedges (DohSettings.DohServerHedgeReserve), and how many
+	// servers one lookup asks at most (DohSettings.MaxServersPerQuery). Read
+	// when the mux is built, and a settings swap keeps them. Non-positive
+	// keeps the DoH default of each: 4, 4, and every server.
+	DohServerRaceMaxInFlight int
+	DohServerHedgeReserve    int
+	DohMaxServersPerQuery    int
+	// The host fallback's request slots and fan-out, as the tunnel DoH's
+	// (DohHttpWaveSize, DohHttpConcurrencyFloor, DohMaxServersPerQuery), for
+	// the cache built from Fallback with the same MemoryTarget. Read when the
+	// fallback is built, at construction and at each settings swap, with the
+	// same non-positive meanings.
+	FallbackDohHttpWaveSize         int
+	FallbackDohHttpConcurrencyFloor int
+	FallbackDohMaxServersPerQuery   int
 	// ReverseTtl bounds how long an IP→hostname affinity record (used for ServerName path
 	// affinity) is retained after its last use. Refreshed whenever the IP is resolved or
 	// looked up; an active maintenance goroutine evicts records idle longer than this so the
@@ -234,8 +287,10 @@ type DnsUpgradeSettings struct {
 	// PostQuantumRequired, when set, reports the owner's post quantum
 	// setting. While it reports true, every DoH resolver of the mux, the
 	// tunnel's, the failover's and the host-side fallback's, holds its
-	// connections to a post-quantum key exchange and leaves out a server that
-	// answers with a plain one (DohSettings.PostQuantumRequired,
+	// connections to the built-in servers to a post-quantum key exchange and
+	// leaves out a built-in server that answers with a plain one, while a
+	// server the user chose, by a custom list, a preset or a personal
+	// profile, is used whatever its key exchange (DohSettings.PostQuantumRequired,
 	// net_http_doh_key_exchange.go). It is read from the live settings at
 	// each lookup, so a change holds from the next lookup without a rebuild.
 	// The device stamps its setting here. nil is off.
@@ -290,6 +345,12 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			// leaves room for a slow exit's round trips and gets the retry's
 			// answer to the client within 5s
 			WarmAttemptTimeout: 4 * time.Second,
+			// twice the warm caps' 4s, for a tunnel re-forming after the
+			// change; the dial as long as the attempt, so a connect that
+			// completes late is pooled for the retry. Seven attempts fit in
+			// a 60s ResolveTimeout where one did
+			NetworkChangeAttemptTimeout: 8 * time.Second,
+			NetworkChangeDohDialTimeout: 8 * time.Second,
 			// a pooled h2 connection and its NAT mapping can die while the
 			// browser is idle; one historical success is not proof for long
 			WarmLease: 30 * time.Second,
@@ -314,6 +375,46 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			DohTlsTimeout:           8 * time.Second,
 			DohHttp2ReadIdleTimeout: 10 * time.Second,
 			DohHttp2PingTimeout:     5 * time.Second,
+			// a browser origin wave is commonly A + AAAA + HTTPS for several
+			// names in parallel; admitting 32 requests let those records (and
+			// their server hedges) compete with the page's TCP handshakes and
+			// payload on the same P2P congestion window. Twelve keeps four
+			// complete three-record origins moving per wave without turning
+			// the resolver into a second bulk workload
+			DohHttpWaveSize: 12,
+			// deliberately above a healthy selected-peer DNS RTT: the former
+			// 100 ms fired a redundant second-server request for nearly every
+			// real-device query once a multi-origin page put modest load on
+			// the shared pipe. The first interactive lookup still races
+			// immediately (DohSettings.DohServerRaceMaxInFlight)
+			DohServerWarmStagger: 350 * time.Millisecond,
+			// the tunnel DoH's slots without a memory target: the
+			// conservative count, which a device's target opens up to the
+			// wave
+			DohHttpConcurrencyFloor: 8,
+			// only the leading interactive lookup races its servers: a
+			// synchronized browser wave must not make its first four
+			// questions each fan out to two servers before the shared
+			// active-query counter shows the burst
+			DohServerRaceMaxInFlight: 1,
+			// a warm path's stagger hedges keep two of the wave's slots
+			DohServerHedgeReserve: 2,
+			// a lookup asks two servers at most: on a dead path every launched
+			// request holds its memory until the deadline, and the weighted
+			// rotation across lookups explores the others
+			DohMaxServersPerQuery: 2,
+			// one complete browser origin bundle wave may use the host
+			// fallback: unlike tunnel DoH its requests do not share the
+			// selected peer's congestion window, and the shared MemoryTarget
+			// stays the byte governor. Eight slots made a measured
+			// post-connect fallback cohort queue for another 1.4s after its
+			// 1s handicap expired
+			FallbackDohHttpWaveSize: 12,
+			// the fallback only bridges tunnel startup: without a memory
+			// target its in-flight footprint stays small on top of the
+			// tunnel DoH's
+			FallbackDohHttpConcurrencyFloor: 4,
+			FallbackDohMaxServersPerQuery:   2,
 			// server names are stable and the map is capped + memory-shed, so retain
 			// affinity records well past the OS resolver's own cache lifetime: a client
 			// that dials from its DNS cache (long-TTL records like pbs.com's 24h) emits no
@@ -404,26 +505,6 @@ const (
 	// prober, so the long steady-state cap does not sit on an active path.
 	dnsColdProbeInitialInterval = 2 * time.Second
 	dnsColdProbeMaxInterval     = 5 * time.Minute
-	// muxDohHttpWaveSize bounds the number of DoH HTTP/2 streams admitted
-	// onto the device's one shared tunnel at once. A browser origin wave is
-	// commonly A + AAAA + HTTPS for several names in parallel; admitting 32
-	// requests let those records (and their server hedges) compete with the
-	// page's TCP handshakes and payload on the same P2P congestion window.
-	// Twelve keeps four complete three-record origins moving per wave without
-	// turning the resolver into a second bulk workload.
-	muxDohHttpWaveSize = 12
-	// muxFallbackDohHttpWaveSize lets one complete browser origin bundle wave
-	// use the local rescue path. Unlike tunnel DoH, these requests do not
-	// share the selected peer's congestion window; the shared MemoryTarget
-	// remains the byte governor. Eight slots made a measured post-connect
-	// fallback cohort queue for another 1.4s after its 1s handicap expired.
-	muxFallbackDohHttpWaveSize = 12
-	// muxDohWarmServerStagger is deliberately above a healthy selected-peer
-	// DNS RTT. The former 100 ms delay fired a redundant second-server request
-	// for nearly every real-device query once a multi-origin page put modest
-	// load on the shared pipe. The first interactive lookup still races
-	// immediately through DohServerRaceMaxInFlight below.
-	muxDohWarmServerStagger = 350 * time.Millisecond
 	// maxDnsTcpConnections bounds locally terminated TCP/53 connections. DNS
 	// TCP is a truncation fallback, so a small cap is enough even for a browser
 	// fan-out and keeps gVisor sockets, goroutines, and query buffers bounded.
@@ -523,6 +604,9 @@ type UpgradeMux struct {
 	tunnelDohFailureGeneration atomic.Uint64
 	tunnelDohLastSuccessNanos  atomic.Int64
 	tunnelDohFailures          atomic.Int32
+	// the generation a mid-session network change started: until it is
+	// proven, the network change caps apply (tunnelDohNetworkChanged)
+	tunnelDohNetworkChangeGeneration atomic.Uint64
 
 	// dnsProberRunning guards the single cold-phase warm-probe goroutine.
 	// Explicit warm/network-change requests are coalesced through one buffered
@@ -613,29 +697,11 @@ func dnsResolverSettings(settings *UpgradeMuxSettings) *DnsResolverSettings {
 	return nil
 }
 
-// fallbackResolverSettings extracts the local-egress fallback resolver config from the mux
-// settings (nil = no fallback).
-func fallbackResolverSettings(settings *UpgradeMuxSettings) *DnsResolverSettings {
-	if settings != nil && settings.Dns != nil {
-		return settings.Dns.Fallback
-	}
-	return nil
-}
-
-// dnsUpgradeMemoryTarget extracts the owner's dns byte budget from the mux
-// settings (nil = no byte bound).
-func dnsUpgradeMemoryTarget(settings *UpgradeMuxSettings) *MemoryTarget {
-	if settings != nil && settings.Dns != nil {
-		return settings.Dns.MemoryTarget
-	}
-	return nil
-}
-
-// dnsUpgradeServerStatsSeed extracts the persisted per-server score seed from the mux
-// settings (nil = no seed).
-func dnsUpgradeServerStatsSeed(settings *UpgradeMuxSettings) map[string]float64 {
-	if settings != nil && settings.Dns != nil {
-		return settings.Dns.ServerStatsSeed
+// dnsUpgradeSettings extracts the DNS settings from the mux settings (nil = no DNS
+// interception, and no fallback).
+func dnsUpgradeSettings(settings *UpgradeMuxSettings) *DnsUpgradeSettings {
+	if settings != nil {
+		return settings.Dns
 	}
 	return nil
 }
@@ -650,35 +716,55 @@ func dohRequestTimeout(settings *UpgradeMuxSettings) time.Duration {
 	return 0
 }
 
+// The request slots of one of the mux's DoH caches: what the memory target's
+// capacity allows over a request's reservation, at least floor, capped at
+// waveSize (DnsUpgradeSettings.DohHttpWaveSize, DohHttpConcurrencyFloor). A
+// non-positive waveSize caps nothing; zero, with a non-positive floor, no
+// target and no wave, leaves the DoH cache its default.
+func muxDohHttpConcurrency(capacity ByteCount, floor int, waveSize int) int {
+	concurrency := dnsTargetHttpConcurrency(capacity, floor)
+	if 0 < waveSize && (concurrency <= 0 || waveSize < concurrency) {
+		concurrency = waveSize
+	}
+	return concurrency
+}
+
 // buildFallbackDohCache builds a DoH resolver that egresses the LOCAL host network (not the tun),
-// used as the handicapped local fallback when the tunnel-DoH is slow to come up. A nil rs (no
+// used as the handicapped local fallback when the tunnel-DoH is slow to come up, from dns's
+// Fallback, MemoryTarget, ServerStatsSeed and fallback slots. A nil dns or Fallback (no
 // Fallback configured) disables it. The resolver dials the host net dialer (DefaultDohSettings
-// leaves DialContextSettings nil) and queries rs's local DoH servers (EnableLocalDoh). Its
-// lookups follow postQuantumRequired as the tunnel's do (DohSettings.PostQuantumRequired).
-func buildFallbackDohCache(rs *DnsResolverSettings, memoryTarget *MemoryTarget, serverStatsSeed map[string]float64, postQuantumRequired func() bool) *DohCache {
-	if rs == nil {
+// leaves DialContextSettings nil) and queries the Fallback's local DoH servers
+// (EnableLocalDoh). Its lookups follow postQuantumRequired as the tunnel's do
+// (DohSettings.PostQuantumRequired).
+func buildFallbackDohCache(dns *DnsUpgradeSettings, postQuantumRequired func() bool) *DohCache {
+	if dns == nil || dns.Fallback == nil {
 		return nil
 	}
+	memoryTarget := dns.MemoryTarget
 	dohSettings := DefaultDohSettings()
-	dohSettings.DnsResolverSettings = rs
+	dohSettings.DnsResolverSettings = dns.Fallback
 	// Seed the fallback from the tunnel ranking as the only persisted
 	// baseline available at construction. The fallback learns independently
 	// after that: DNS anycast routing and RTT can differ substantially between
 	// the host egress and the selected tunnel provider. DnsServerScores
 	// deliberately does not feed those local-path results back into the next
 	// tunnel ranking.
-	dohSettings.ServerStatsSeed = serverStatsSeed
+	dohSettings.ServerStatsSeed = dns.ServerStatsSeed
 	// the fallback only bridges tunnel startup; keep its in-flight footprint and cache small
 	// so it adds little to the (memory-constrained) extension on top of the primary
 	// tunnel-DoH cache. with a dns memory target set the count caps open up — the fallback
 	// then draws from the same owner byte target as the primary (see DohSettings.MemoryTarget)
 	// — but stay wave-capped like the primary (the shared-pipe bound; see NewUpgradeMux).
 	dohSettings.MemoryTarget = memoryTarget
-	fallbackHttpConcurrency := min(muxFallbackDohHttpWaveSize, dnsTargetHttpConcurrency(memoryTarget.Capacity(), 4))
+	fallbackHttpConcurrency := muxDohHttpConcurrency(memoryTarget.Capacity(), dns.FallbackDohHttpConcurrencyFloor, dns.FallbackDohHttpWaveSize)
 	dohSettings.MaxConcurrentHttpRequests = fallbackHttpConcurrency
 	dohSettings.MaxConcurrentResolutions = 2 * fallbackHttpConcurrency
-	dohSettings.MaxServersPerQuery = 2
+	if 0 < dns.FallbackDohMaxServersPerQuery {
+		dohSettings.MaxServersPerQuery = dns.FallbackDohMaxServersPerQuery
+	}
 	dohSettings.CacheMaxEntries = dnsTargetCacheEntries(memoryTarget.Capacity(), 1024) / 4
+	// an eighth of the dns target, beside the primary's half
+	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(memoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 8)
 	dohSettings.PostQuantumRequired = postQuantumRequired
 	return NewDohCache(dohSettings)
 }
@@ -695,12 +781,6 @@ func NewUpgradeMux(
 	cancelCtx, cancel := context.WithCancel(ctx)
 	tunSettings := upgradeMuxTunSettings(settings, log)
 	self := newUpgradeMuxState(cancelCtx, cancel, source, provideMode, settings, log)
-	var dnsMemoryTarget *MemoryTarget
-	var serverStatsSeed map[string]float64
-	if settings != nil && settings.Dns != nil {
-		dnsMemoryTarget = settings.Dns.MemoryTarget
-		serverStatsSeed = settings.Dns.ServerStatsSeed
-	}
 	tunSettings.DohSettings = self.tunnelDohSettings(settings)
 	// ResolveTimeout is the single DNS-resolution timeout: it bounds each handleDns attempt (the
 	// query context) and the underlying DoH request through the tun alike. SetSettings re-derives
@@ -711,7 +791,7 @@ func NewUpgradeMux(
 		cancel()
 		return nil, err
 	}
-	self.fallbackDohCache.Store(buildFallbackDohCache(fallbackResolverSettings(settings), dnsMemoryTarget, serverStatsSeed, self.postQuantumRequired))
+	self.fallbackDohCache.Store(buildFallbackDohCache(dnsUpgradeSettings(settings), self.postQuantumRequired))
 	self.failoverDohCache.Store(buildFailoverDohCache(tun, settings))
 	// one mux per connect, so the first-load timeline's activation is the connect start
 	self.firstLoad = newFirstLoadTimeline(log)
@@ -826,22 +906,41 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// DefaultDohSettings); the mux resolves a device's queries, not a data plane's.
 	// with a dns memory target set (the device's per-instance target) the count
 	// caps derive from it, BUT http concurrency is additionally capped at a wave
-	// size the shared h2 pipe can actually carry: all concurrent streams multiplex
+	// size the shared h2 pipe can actually carry (DnsUpgradeSettings.
+	// DohHttpWaveSize): all concurrent streams multiplex
 	// over one tls connection per server through the (possibly cold) tunnel, and
 	// an uncapped burst (a first page load) queues on that pipe instead of
 	// completing in waves — measured as real first-load slowness on device. The
 	// byte budget remains the memory governor. (see DohSettings.MemoryTarget)
 	var dnsMemoryTarget *MemoryTarget
 	var serverStatsSeed map[string]float64
+	waveSize := 0
+	concurrencyFloor := 0
 	dohSettings := DefaultDohSettings()
 	if settings != nil && settings.Dns != nil {
 		dnsMemoryTarget = settings.Dns.MemoryTarget
 		serverStatsSeed = settings.Dns.ServerStatsSeed
+		waveSize = settings.Dns.DohHttpWaveSize
+		concurrencyFloor = settings.Dns.DohHttpConcurrencyFloor
+		// only the leading interactive lookups race their servers, and a
+		// warm path's hedges keep their slots (see the settings)
+		if 0 < settings.Dns.DohServerRaceMaxInFlight {
+			dohSettings.DohServerRaceMaxInFlight = settings.Dns.DohServerRaceMaxInFlight
+		}
+		if 0 < settings.Dns.DohServerHedgeReserve {
+			dohSettings.DohServerHedgeReserve = settings.Dns.DohServerHedgeReserve
+		}
+		if 0 < settings.Dns.DohMaxServersPerQuery {
+			dohSettings.MaxServersPerQuery = settings.Dns.DohMaxServersPerQuery
+		}
 		if 0 < settings.Dns.DohHttp2ReadIdleTimeout {
 			dohSettings.Http2ReadIdleTimeout = settings.Dns.DohHttp2ReadIdleTimeout
 		}
 		if 0 < settings.Dns.DohHttp2PingTimeout {
 			dohSettings.Http2PingTimeout = settings.Dns.DohHttp2PingTimeout
+		}
+		if 0 < settings.Dns.DohServerWarmStagger {
+			dohSettings.DohServerWarmStagger = settings.Dns.DohServerWarmStagger
 		}
 	}
 	dohSettings.MemoryTarget = dnsMemoryTarget
@@ -854,25 +953,33 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	}
 	// a fan-out on a warm path ends at the live settings' attempt cap, so a
 	// stalled exit costs a few seconds instead of the flight's budget
-	// (DnsUpgradeSettings.WarmAttemptTimeout); a cold path keeps the budget
+	// (DnsUpgradeSettings.WarmAttemptTimeout); so does one after a
+	// mid-session network change, at its own cap, until the new path answers
+	// (NetworkChangeAttemptTimeout); a first connect's cold path keeps the
+	// budget
 	dohSettings.DohRequestCap = func() time.Duration {
-		if self.tunnelDohCold() {
-			return 0
-		}
 		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
-			return settings.Dns.WarmAttemptTimeout
+			if self.tunnelDohNetworkChanged() {
+				return settings.Dns.NetworkChangeAttemptTimeout
+			}
+			if !self.tunnelDohCold() {
+				return settings.Dns.WarmAttemptTimeout
+			}
 		}
 		return 0
 	}
 	// likewise a dial: through a live exit a connect takes a round trip or
-	// two, while a cold tunnel parks the dial until it can carry it
-	// (DnsUpgradeSettings.DohDialTimeout)
+	// two (DnsUpgradeSettings.DohDialTimeout), through a tunnel re-forming
+	// after a network change a few more (NetworkChangeDohDialTimeout), while a
+	// first connect's cold tunnel parks the dial until it can carry it
 	dohSettings.DohDialCap = func() time.Duration {
-		if self.tunnelDohCold() {
-			return 0
-		}
 		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
-			return settings.Dns.DohDialTimeout
+			if self.tunnelDohNetworkChanged() {
+				return settings.Dns.NetworkChangeDohDialTimeout
+			}
+			if !self.tunnelDohCold() {
+				return settings.Dns.DohDialTimeout
+			}
 		}
 		return 0
 	}
@@ -882,19 +989,16 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// the owner's post quantum setting, from the live settings: the tun's
 	// cache and the failover's, both built from these, follow it
 	dohSettings.PostQuantumRequired = self.postQuantumRequired
-	dohSettings.DohServerWarmStagger = muxDohWarmServerStagger
-	// Only the leading interactive lookup bypasses the stagger. A synchronized
-	// browser wave must not make its first four questions each fan out to two
-	// servers before the shared active-query counter becomes visible.
-	dohSettings.DohServerRaceMaxInFlight = 1
-	dohSettings.DohServerHedgeReserve = 2
 	// carry the last session's per-server ordering into the first fan-outs
 	dohSettings.ServerStatsSeed = serverStatsSeed
 	dohSettings.CacheMaxEntries = dnsTargetCacheEntries(dnsMemoryTarget.Capacity(), 1024)
-	muxHttpConcurrency := min(muxDohHttpWaveSize, dnsTargetHttpConcurrency(dnsMemoryTarget.Capacity(), 8))
+	// half the dns target: the cached answers, the fallback's eighth and the
+	// in-flight requests' reservations stay inside the target together
+	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(dnsMemoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 2)
+	// the wave caps what the byte target allows (DnsUpgradeSettings.DohHttpWaveSize)
+	muxHttpConcurrency := muxDohHttpConcurrency(dnsMemoryTarget.Capacity(), concurrencyFloor, waveSize)
 	dohSettings.MaxConcurrentResolutions = 2 * muxHttpConcurrency
 	dohSettings.MaxConcurrentHttpRequests = muxHttpConcurrency
-	dohSettings.MaxServersPerQuery = 2
 	// record doh server name resolutions into the ip→hostname reverse index,
 	// so the block action ignore matcher (which lists the server names)
 	// also matches the resolved server addresses
@@ -1535,8 +1639,9 @@ func (self *UpgradeMux) isIpv6Unroutable() bool {
 // has failed DnsUpgradeSettings.ColdFailureCount consecutive resolutions. Warm
 // is the opposite. While cold, dns pipelines use the short
 // ColdLocalFallbackTimeout handicap, a fan-out may use the whole
-// ResolveTimeout (no WarmAttemptTimeout cap), and the warm probe runs (see
-// ensureColdProber).
+// ResolveTimeout (no WarmAttemptTimeout cap) unless a mid-session network
+// change started the generation (tunnelDohNetworkChanged), and the warm probe
+// runs (see ensureColdProber).
 func (self *UpgradeMux) tunnelDohCold() bool {
 	generation := self.tunnelDohGeneration.Load()
 	if self.tunnelDohProvenGeneration.Load() != generation {
@@ -1550,6 +1655,20 @@ func (self *UpgradeMux) tunnelDohCold() bool {
 	return (0 < warmLease && warmLease < time.Since(time.Unix(0, lastSuccessNanos))) ||
 		(self.tunnelDohFailureGeneration.Load() == generation &&
 			0 < coldFailureCount && int32(coldFailureCount) <= self.tunnelDohFailures.Load())
+}
+
+// tunnelDohNetworkChanged reports whether the tunnel DoH is cold after a
+// mid-session network change: NetworkChanged started the current generation
+// after the tunnel DoH had answered on an earlier one, and nothing has
+// answered on it yet. Then the network change caps apply
+// (DnsUpgradeSettings.NetworkChangeAttemptTimeout) where a first connect's
+// cold tunnel has none. Its first answer ends it for good: a later cold
+// phase of the same generation (WarmLease, ColdFailureCount) is an ordinary
+// one.
+func (self *UpgradeMux) tunnelDohNetworkChanged() bool {
+	generation := self.tunnelDohGeneration.Load()
+	return self.tunnelDohNetworkChangeGeneration.Load() == generation &&
+		self.tunnelDohProvenGeneration.Load() != generation
 }
 
 // The live warm lease and cold failure count (DnsUpgradeSettings.WarmLease
@@ -1601,10 +1720,27 @@ func (self *UpgradeMux) markTunnelDohProvenForGeneration(generation uint64) bool
 // health starts over with the generation, cold on the resolver, so a network
 // change or a settings swap ends a failover (see resetResolverHealth).
 func (self *UpgradeMux) markTunnelDohUnproven() uint64 {
+	return self.advanceTunnelDohGeneration(false)
+}
+
+// markTunnelDohUnproven for a network change: once an earlier generation was
+// proven, the new one is a mid-session one (tunnelDohNetworkChanged).
+func (self *UpgradeMux) markTunnelDohNetworkChanged() uint64 {
+	return self.advanceTunnelDohGeneration(true)
+}
+
+// Starts the next generation (markTunnelDohUnproven), mid-session for a
+// network change after a proven generation, published with the generation so
+// no reader sees the new generation without it.
+func (self *UpgradeMux) advanceTunnelDohGeneration(networkChange bool) uint64 {
 	generation := func() uint64 {
 		self.tunnelDohStateLock.Lock()
 		defer self.tunnelDohStateLock.Unlock()
-		generation := self.tunnelDohGeneration.Add(1)
+		generation := self.tunnelDohGeneration.Load() + 1
+		if networkChange && self.tunnelDohProvenGeneration.Load() != 0 {
+			self.tunnelDohNetworkChangeGeneration.Store(generation)
+		}
+		self.tunnelDohGeneration.Store(generation)
 		self.tunnelDohLastSuccessNanos.Store(0)
 		self.tunnelDohFailures.Store(0)
 		self.tunnelDohFailureGeneration.Store(generation)
@@ -1811,21 +1947,36 @@ func (self *UpgradeMux) WarmDns() {
 	self.warmFallbackDns()
 }
 
-// NetworkChanged reacts to a host network path change: the pooled DoH
-// connections ride sockets that may be bound to the dead path, so drop them
-// (the answer caches are kept — resolved records stay valid across a path
-// change) and re-warm in the background; the tunnel-DoH is treated as
+// NetworkChanged reacts to a host network path change: the DoH work of the
+// old path rides sockets that may be bound to the dead path, so every DoH
+// cache of the mux withdraws it (DohCache.NetworkChanged): its in-flight
+// requests and dials, those net/http detached included, are canceled and its
+// connections closed, idle or in use, and each question they served asks
+// again on the new path within its own deadline. A lookup of the host
+// fallback does not ask again: it may ask the host only within its connect
+// window, and the question's tunnel lookup goes on. The answer caches are
+// kept: resolved records stay valid across a path change. Until the withdrawn
+// requests return their slots, the new path's requests, the cold prober's
+// warm first among them, take the caches' recovery slots
+// (DohSettings.NetworkChangeRecoverySlots). The tunnel-DoH is treated as
 // unproven again so lookups race the short cold fallback until it re-proves
-// over the new path (see tunnelDohCold). A failed over mux starts again on its
-// resolver (see markTunnelDohUnproven).
+// over the new path (see tunnelDohCold), and its attempts and dials keep the
+// network change caps meanwhile (tunnelDohNetworkChanged). A failed over mux
+// starts again on its resolver (see markTunnelDohUnproven).
 func (self *UpgradeMux) NetworkChanged() {
-	self.markTunnelDohUnproven()
-	self.mux.Tun().DohCache().CloseIdleConnections()
+	// the new generation, with its caps, before the withdrawn questions ask
+	// again
+	self.markTunnelDohNetworkChanged()
+	self.mux.Tun().DohCache().NetworkChanged()
 	if failover := self.failoverDohCache.Load(); failover != nil {
-		failover.CloseIdleConnections()
+		failover.NetworkChanged()
 	}
 	if fallback := self.fallbackDohCache.Load(); fallback != nil {
-		fallback.CloseIdleConnections()
+		// the host fallback's work is withdrawn too, but its lookups do not
+		// ask the host again: by then its connect window may have closed
+		// (FallbackUntilTunnelReady), and the question's tunnel worker goes
+		// on
+		fallback.networkChangedWithoutRetry()
 	}
 	self.wakeColdProber()
 	self.warmFallbackDns()
@@ -3585,6 +3736,13 @@ func (self *UpgradeMux) AddPacketsReceiver(receiver ReceivePacketsFunction) func
 	return self.mux.AddPacketsReceiver(receiver)
 }
 
+// LocalAddresses are the addresses of the mux's internal tun, the source of
+// its own upstream connections, for the device's tunnel nat (tunnel_nat.go).
+// Callers must not mutate it.
+func (self *UpgradeMux) LocalAddresses() []netip.Addr {
+	return self.mux.Tun().LocalAddresses()
+}
+
 // SetUpstream wires the wrapped upstream send (the remote UserNat).
 func (self *UpgradeMux) SetUpstream(upstream IpMuxSend) {
 	self.upstreamMultiClient.Store(nil)
@@ -3652,7 +3810,7 @@ func (self *UpgradeMux) SetSettings(settings *UpgradeMuxSettings) {
 	if replaced := self.failoverDohCache.Swap(buildFailoverDohCache(self.mux.Tun(), settings)); replaced != nil {
 		replaced.Close()
 	}
-	if replaced := self.fallbackDohCache.Swap(buildFallbackDohCache(fallbackResolverSettings(settings), dnsUpgradeMemoryTarget(settings), dnsUpgradeServerStatsSeed(settings), self.postQuantumRequired)); replaced != nil {
+	if replaced := self.fallbackDohCache.Swap(buildFallbackDohCache(dnsUpgradeSettings(settings), self.postQuantumRequired)); replaced != nil {
 		// release the replaced cache's pooled connections now instead of holding them
 		// (and their keepalive pings) until the idle timeout
 		replaced.Close()

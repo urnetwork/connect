@@ -801,23 +801,29 @@ func (self *earlyIdleRefusalFixture) requireLate(t *testing.T, publication <-cha
 	reraceAssertNoErrorDelivered(t, self.h, self.path)
 }
 
-// Holds the reaper's publication visit to this source until release. The visit
+// Holds the reaper's publication visit to this source until release.
+func (self *earlyIdleRefusalFixture) holdPublicationVisit(t *testing.T) (<-chan struct{}, func()) {
+	t.Helper()
+	return holdSynPublicationVisit(t, self.h, self.update)
+}
+
+// Holds the reaper's publication visit to update until release. The visit
 // only tries the flow lock and defers a contended visit by
 // SynRetryPublicationRetryDelay, and the pass that publishes the provider then
 // takes that lock in finishServiceRefresh. Settle while the visit waits.
-func (self *earlyIdleRefusalFixture) holdPublicationVisit(t *testing.T) (<-chan struct{}, func()) {
+func holdSynPublicationVisit(t *testing.T, h *reraceHarness, update *multiClientChannelUpdate) (<-chan struct{}, func()) {
 	t.Helper()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var enteredOnce, releaseOnce sync.Once
 	releaseVisit := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseVisit)
-	self.h.multiClient.beforeSynPublicationQueueForTest = func(current *multiClientChannelUpdate) {
-		if current == self.update {
+	h.multiClient.beforeSynPublicationQueueForTest = func(current *multiClientChannelUpdate) {
+		if current == update {
 			enteredOnce.Do(func() {
 				close(entered)
 				select {
 				case <-release:
-				case <-self.h.multiClient.ctx.Done():
+				case <-h.multiClient.ctx.Done():
 				}
 			})
 		}

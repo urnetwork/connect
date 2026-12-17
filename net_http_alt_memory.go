@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,8 +52,23 @@ type altQuicConnection struct {
 // and FIN or RESET_STREAM acknowledgment. http.Client owns redirects;
 // ClientStrategy owns retries, with no implicit replay of API mutations here.
 // Request trailers, CONNECT, and explicit 0-RTT pseudo-methods are refused.
-// Full httptrace transport-lifecycle parity is not provided; the API callers
-// use none of these features. RequestStream's own tracing hooks still run.
+//
+// A request that starts its write reports it once to the request's httptrace
+// WroteRequest, as net/http's transports do: nil once its send side ends
+// normally, else the error that failed its headers, body or FIN. The send
+// side ends normally with the headers, body and FIN handed to QUIC, or when a
+// normal stop ends the upload first: the peer's H3_NO_ERROR, by which the
+// server says it has what it needs of the request (a bodiless request's FIN
+// can lose that race to an answer already sent), or this response's close.
+// ClientStrategy keeps a written request on its route for the request's
+// whole deadline on that report (preferredHttpAttemptContext,
+// parallelEvalWithRouteHedge); without it, a slow but live POST on an alt
+// route was canceled at the route's share and sent again on the next route
+// (2026-12-10). A RoundTrip that fails has reported before it returns; one
+// that returns a response before its upload ends reports when it ends, as
+// HTTP/1 can. RequestStream's own hooks (WroteHeaders and
+// GotFirstResponseByte) still run; GetConn, GotConn and the dial and TLS
+// hooks are not reported.
 type altQuicBoundedTransport struct {
 	transport   *http3.Transport
 	slot        chan struct{}
@@ -270,6 +286,13 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 	} else {
 		headerRequest.Body = nil
 	}
+	// the write's one report to the request's trace (see the type doc)
+	trace := httptrace.ContextClientTrace(ctx)
+	wroteRequest := func(err error) {
+		if trace != nil && trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+		}
+	}
 	if err := stream.SendRequestHeader(headerRequest); err != nil {
 		stopRequest()
 		body.Close()
@@ -278,6 +301,7 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 		flight.retireWriter(writer)
 		cancel()
 		<-self.slot
+		wroteRequest(err)
 		return nil, err
 	}
 	uploadDone := make(chan struct{})
@@ -322,6 +346,9 @@ func (self *altQuicBoundedTransport) RoundTrip(request *http.Request) (*http.Res
 		} else {
 			sendFinished.Store(true)
 		}
+		// the send side's verdict, before uploadDone, which a failed RoundTrip
+		// joins before it returns
+		wroteRequest(uploadErr)
 	}
 	if request.Body != nil && request.Body != http.NoBody {
 		go sendBody()

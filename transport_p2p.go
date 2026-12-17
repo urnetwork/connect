@@ -310,6 +310,8 @@ type P2pTransportSettings struct {
 	// Nil test barrier pauses a low-level receive worker before it replaces the
 	// inherited handshake deadline with its steady-state deadline.
 	beforeReceiveSteadyStateDeadlineClearForTest func()
+	// Nil, or the transport clock of each generation's delay state.
+	transportDelayClockForTest func() int64
 }
 
 type P2pTransport struct {
@@ -2302,6 +2304,9 @@ func (self *P2pReceiveTransport) run() {
 		if self.ctx.Err() != nil {
 			return
 		}
+		if self.delay != nil {
+			self.delay.beginLegacyRead()
+		}
 		transferFrameBytes, err := readP2pMessage(
 			self.conn,
 			initialReadByteCount,
@@ -2356,6 +2361,9 @@ func (self *P2pReceiveTransport) run() {
 func (self *P2pReceiveTransport) runFast(conn webRtcFastPathConn) {
 	messages := conn.FastPathMessages()
 	for {
+		if self.delay != nil {
+			self.delay.beginFastRead()
+		}
 		select {
 		case <-self.ctx.Done():
 			return

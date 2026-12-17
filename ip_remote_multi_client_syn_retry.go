@@ -117,9 +117,12 @@ func (self *tcpSynRetry) validGenerationWithLock(update *multiClientChannelUpdat
 		(!update.synGenerationSeen || update.synGenerationNumber == self.sequence)
 }
 
-// Reuse and dispatch retain every existing pending-control fence.
+// Reuse and dispatch retain every existing pending-control fence. Only the
+// source's current SYN is served: a later native SYN with another sequence
+// ends this attempt even when its own offer never reaches an exit.
 func (self *tcpSynRetry) validWithLock(update *multiClientChannelUpdate) bool {
-	return self.validGenerationWithLock(update) && !self.pendingConflictingControlWithLock(update)
+	return self.validGenerationWithLock(update) && (!update.dialFailedSynSeen || update.dialFailedSyn == self.sequence) &&
+		!self.pendingConflictingControlWithLock(update)
 }
 
 // A queued sibling SYN from this same retained attempt does not introduce a

@@ -73,7 +73,8 @@ Clarifications given during review, which the decisions below implement:
   wraps a udp 53 listener. `handleDnsOther` receives queries that are not
   the translation and currently ignores them. The server's `listenH3Dns`
   in `server/connect/transport.go` runs a QUIC transport over the decode53
-  translation with tld `ur.xyz.`; the client's `h3DialCandidates` in
+  translation with tlds `ur.xyz.` and `ww.dev.` (`DefaultDnsListenerTlds`;
+  clients encode with `ww.dev.` since 2026-12-16); the client's `h3DialCandidates` in
   `transport_family.go` builds the matching client side.
 - quic-go v0.61 `http3` exposes both halves of a stream takeover:
   `HTTPStreamer.HTTPStream()` on the server response writer and
@@ -114,7 +115,11 @@ one reliable byte stream from the client:
   QUIC to the extender ip, exactly `h3DialCandidates` for the h3dns mode,
   on both 53 and 4053 in one staggered race (L2). The client talks to the
   extender ip directly, so the pump variant does not apply. The encoding
-  tld is carried in the record (B2) and defaults to `ur.xyz.`.
+  tld is carried in the record (B2). An extender since 2026-12-16
+  advertises `ww.dev.` and decodes `ur.xyz.` too (`ExtenderDnsTlds`); one
+  before decodes `ur.xyz.` alone. A record that carries none, and an
+  extender with no record, take `ur.xyz.` (`DefaultExtenderDnsTld`), the one
+  every extender decodes.
 
 In every carrier the client sends one HTTP request carrying the extender
 header (A3). On acceptance the stream is taken over and carries the inner
@@ -4028,6 +4033,49 @@ networks, whose extenders are gated; every other activation is open. A gated
 activation inserts no publish row and `network_extender.directory_tier`
 holds the tier.
 
+The volunteer share (owner, 2026-12-12). Asked "why can't we use the existing
+pool of extenders and edges?", the owner set the goal of the gated tier: "to
+segment some of the extenders to slow release them, so not every extender
+would be released to the open extenders by default. Only a smaller portion
+would be open, and the rest gated." The owner chose "Half gated, then more":
+half of new volunteer activations, on fresh addresses never published, go
+gated now; the gated share is a config value, raised as updated apps spread;
+published addresses stay open; no operator fleet is needed. This revises the
+rule above that the gated tier is operator hosts and the open tier volunteers
+only: the gated tier now also holds volunteers, and the durable networks stay
+the operator's fleet. The rule, in the server:
+
+- The share is `directory.volunteer_gated_share` in `extender.yml`, from 0 to 1,
+  unset 0 (server `controller/extender_config.go`). A key's place in the share
+  is the first 53 bits of SHA-256 over a fixed domain and the key, a number in
+  [0, 1) that depends on the key alone; the share selects the keys below it. No
+  restart, deploy or root key rotation moves an extender, and a larger share
+  selects every key a smaller one does.
+- The store decides in the activation's transaction (server
+  `model/network_extender_volunteer_gated.go`). A key it already holds keeps its
+  tier, so a published extender stays open however the share grows, and a gated
+  one stays gated while the share selects it; a gated key the share no longer
+  selects is signed open at its next activation, which publishes it, so the
+  share is only ever raised and rollback is the kill switch. A new key is gated only on an
+  address no open record listed (an address row of an open extender or a canary
+  of any network, active or not; an IPv6 address by its /64), and only from a
+  build that names its run (G3, connect a90821a0, 2026-11-02), since an older
+  build would serve its own gated record in its feed sample. Two families of one
+  new key that decide apart conflict on the upsert at repeatable read, and the
+  retry keeps the tier the first stored.
+- A gated volunteer earns as an open one does: the pools' E5 marks the durable
+  networks, not the tier (server `model/extender_eligibility.go`).
+- Clients reach the gated tier through a release (R3). The sdk turns the gated
+  preference on by default for the official main space a build bundles (sdk
+  `extender_release_space.go`), so every app's next release asks with no app
+  code; the camouflage report sender stays on the space's own value.
+- The operator's kill switch for the release and the block report routes is
+  `directory.release_disabled` (server `controller/extender_release_controller.go`).
+  It is the rollback. It keeps every gated record hidden, where a lower share
+  would publish them.
+- Until an app release with the sdk default reaches users, no client asks for a
+  release, so at a share of 0.5 half of new extenders serve no one.
+
 R2. Keyed partitions on the open channels (`net_extender_directory_partition.go`),
 in the shape of Psiphon's classic discovery. A channel pool of n records has
 `ExtenderPartitionCount(n)` partitions: the power of two at or above
@@ -6467,3 +6515,36 @@ Known limits, which would change the wire or the order of the carriers:
 - a resolver that forwards only needs the carrier's name delegated to the front;
 - where DoH is blackholed, the plain dns fallback leaves about two of a request's
   15 s.
+
+## Design note: release receipts on devices (owner, 2026-12-12)
+
+The gated release keeps no link from a device to the records it was released.
+This replaces R3's ledger of identities and records for every client that
+keeps receipts; a request without them is answered `update_required`.
+
+- Receipt (`net_extender_directory_receipt.go`): a record's key, the epoch the
+  record was last released to the device in, and the day the device was last
+  counted for it. XChaCha20-Poly1305 under the operator's secret, with the
+  network and client ids as associated data, so it opens for that device alone
+  and only the operator can read or make one. It holds the record for the
+  country cap until the end of the day the client window after its day, and is
+  a ticket to the record for the rest of its epoch. About 120 characters; a
+  request carries at most 16.
+- Release (`ExtenderReleasePolicy.ReleaseWithReceipts`,
+  `net_extender_directory_release_receipt.go`): the same partition, count,
+  probation, request limits, cap and outcomes as `Release`. This epoch's
+  receipts are dealt again for nothing; a receipt that holds its record is never
+  refused it at the cap and not counted again; new records are drawn at random
+  within the partition, not in an order the identity keys.
+- Ledger (`ExtenderReleaseReceiptLedger`): a device's requests and its epoch's
+  disclosures are numbers, a record's countings in a country name no device,
+  and the two are written apart. The budget is reserved before the country's
+  counts and the unused part given back after, so no device is dealt past its
+  count, whatever it sends or keeps back. A device that keeps back a receipt
+  loses that record's place and is counted again for it, which errs toward the
+  cap. Receipts the operator makes from its own rows of a device before receipts
+  (`HeldReceipts`) count as the device's.
+- Server: the counters are Redis keys named by HMACs under a random key drawn
+  each epoch and deleted a day after it; a release writes only count rows,
+  under the country's lock. Client: the sdk keeps the receipts with the release
+  schedule and sends them with each release and block report.

@@ -472,9 +472,10 @@ func (self *multiClientWindow) notifyNetworkChanged() {
 	self.errorStreak.Store(0)
 	// a discovery window's expansion backoff grew on the old path too
 	self.clearDiscoveryExpandRetry()
-	// and the providers it found failing failed on the old path
+	// and the providers it found failing failed on the old path, but for a
+	// verdict whose failure already outlived an earlier change
 	// (ip_remote_multi_client_cooloff.go)
-	self.clearCooloff("network_change")
+	self.clearCooloffForNetworkChange()
 	if self.networkChangeMonitor != nil {
 		self.networkChangeMonitor.NotifyAll()
 	}

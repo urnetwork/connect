@@ -21,7 +21,9 @@ package connect
 //     evidence about the server's protocols, so it never falls back to a
 //     fresh WebSocket negotiation at once, and the strategy tries no other
 //     route and no next round of the same dial, as it would for a failed
-//     route, before the transport's wait;
+//     route, before the transport's wait. A 429 without Retry-After ends
+//     its logical dial alike (httpUpgradeTerminalCauses), though h1+ still
+//     falls back to WebSocket within its attempt;
 //   - for a 0x1001 close, a draw uniform in [5 s, 30 s), so the clients behind
 //     one address that the cap refused together come back apart, and not
 //     before the five seconds an alt reconnect already took to come round;
@@ -33,6 +35,16 @@ package connect
 // still applies, as do the pacing and the admission before the next dial; a
 // network change still re-dials at once on the new path. A 429 without
 // Retry-After, and every other refusal and status, waits as it did.
+//
+// A 429, with or without Retry-After, is a refusal and no network failure
+// (platformRateLimited): the device's network reached the platform, which
+// answered. So it counts toward no degraded backend (noteDialFailure) and
+// against no dialer's health, and it marks no failed h1 dial, which would
+// start an Auto transport's h3 carriers at once; they wait on h1's next dial,
+// due when its wait ends (transport_h1_dial_progress.go). The runner waits it
+// out refused (transport_refusal_hold.go). It still feeds the runner's own
+// backoff, so repeated refusals without Retry-After space its dials as they
+// did.
 
 import (
 	"net/http"
@@ -92,6 +104,28 @@ func platformDialRefusalWait(err error, draw func(maxJitter time.Duration) time.
 		wait = max(wait, keyExchangeRetryMinTimeout+uniformJitter(keyExchangeRetryJitter, draw))
 	}
 	return wait
+}
+
+// Whether err is a refusal whose wait holds the next dial
+// (platformDialRefusalWait): the runner then waits out the platform, not its
+// network (transport_refusal_hold.go). A 429 without Retry-After is none.
+func platformDialRefused(err error) bool {
+	return 0 < platformDialRefusalWait(err, func(time.Duration) time.Duration { return 0 })
+}
+
+// Whether the platform refused the dial with 429 Too Many Requests, with or
+// without Retry-After: any of err's causes is a 429 upgrade refusal, h1+ and
+// WebSocket alike.
+func platformRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, cause := range flattenHttpRequestCauses(err) {
+		if upgradeErr, ok := cause.err.(*HTTPUpgradeError); ok && upgradeErr != nil && upgradeErr.StatusCode == http.StatusTooManyRequests {
+			return true
+		}
+	}
+	return false
 }
 
 // Whether err's tree holds the platform's QUIC connection cap close, from

@@ -111,7 +111,7 @@ func relEvent(name string, keyValues ...any) string {
 // integers (a field capture compares numbers, and "1.5s" vs "1500ms" vs "1s500ms"
 // are three spellings of one number), bools as 1/0 (so a settings blob greps as
 // `busyprobe=1` rather than matching the substring of `busyprobe=true` in
-// `busyprobefalse`), client ids as their 8-char tail, and everything else as
+// `busyprobefalse`), client ids whole (relExitId), and everything else as
 // text quoted only when it could contain a space.
 func relValue(value any) string {
 	switch typed := value.(type) {
@@ -200,23 +200,18 @@ func relQuote(value string) string {
 	return sb.String()
 }
 
-// relExitIdLength is how much of a client id the grammar carries. A full uuid
-// is 36 characters and would dominate every line; the last 8 hex characters are
-// enough to identify one exit within a session by eye and to grep for, and they
-// are the same tail the existing "[%s]" lines print in full so a capture can
-// still be joined back to them.
-const relExitIdLength = 8
-
-// relExitId renders a client id as its 8-character tail. The zero id (a bare
-// fixture channel, or a channel whose underlying client is gone) renders as its
-// own tail rather than as an error: a log line must never be the thing that
-// panics.
+// relExitId renders a client id whole, in its canonical text. Every boundary a
+// log leaves through recognizes an id by that text and hashes it whole (the
+// server's descriptor scrubber, the sdk's upload: log_id_scrub.go), so a
+// capture can still join an exit's [rel] lines to one another and to the
+// "[%s]" lines that print the same id. The 8-character tail these lines used
+// to print was a fragment no boundary could recognize, and it still named one
+// provider's device (owner 2026-12-08: "logs should not include unhashed
+// ids"). The zero id (a bare fixture channel, or a channel whose underlying
+// client is gone) renders as itself rather than as an error: a log line must
+// never be the thing that panics.
 func relExitId(clientId Id) string {
-	s := clientId.String()
-	if len(s) <= relExitIdLength {
-		return s
-	}
-	return s[len(s)-relExitIdLength:]
+	return clientId.String()
 }
 
 // relRemovalReason compresses a removal error into one greppable token for the
@@ -798,20 +793,25 @@ func (self *RemoteUserNatMultiClient) logAction(name string, keyValues ...any) {
 	))
 }
 
-// ProbeAllExits schedules one qualification probe pass against every exit
-// currently in the windows, and reports how many were scheduled.
+// ProbeAllExits schedules a qualification probe pass at every exit currently
+// in the windows that has none queued or in flight, and reports how many it
+// scheduled.
 //
 // This is the connect-side seam for the developer menu's "probe all exits now"
 // button. The prober's own loop only probes what its plan selects (never-probed
 // exits, idle stale ones) which is right for the background sweep and useless
 // when someone is standing in front of a misbehaving pool wanting an answer now.
 //
-// NON-BLOCKING by contract: a pass waits on the network for up to ~2x
+// Non-blocking by contract: a pass waits on the network for up to ~2x
 // ProbeTimeout per exit, and this is called from a ui thread through the sdk.
-// It gathers the client list, logs, and returns; the passes run on their own
-// goroutines behind the same bounded semaphore the prober loop uses, so a full
-// window cannot put more probe traffic on the wire than the background sweep
-// would.
+// It gathers the client list, schedules, logs, and returns; the passes run on
+// their own goroutines. They share the prober loop's schedule
+// (probePassSchedule): an exit whose pass is already queued or in flight, from
+// the loop or an earlier call, is not scheduled again, since that pass answers
+// this call too, and every pass waits its turn on the loop's semaphore. So
+// however often this is called, it holds at most one pass per exit and puts no
+// more probe traffic on the wire than the background sweep would
+// (ProberConcurrency passes in flight).
 //
 // Safe when ProviderProbe is off: it logs the refusal and no-ops rather than
 // running passes the setting says are not wanted (probeProviderPass would
@@ -835,11 +835,6 @@ func (self *RemoteUserNatMultiClient) ProbeAllExits() int {
 		clients = append(clients, window.unorderedClients()...)
 	}
 
-	self.logAction("probe_all", "exits", len(clients))
-	if len(clients) == 0 {
-		return 0
-	}
-
 	pass := self.probePassFunc
 	if pass == nil {
 		pass = self.probeProviderPassIgnoringResult
@@ -850,23 +845,26 @@ func (self *RemoteUserNatMultiClient) ProbeAllExits() int {
 		done = self.ctx.Done()
 	}
 
-	// one goroutine per exit, each waiting its turn on the semaphore -- the same
-	// shape runProber uses, so a "probe all" costs no more concurrent probe
-	// traffic than a background sweep. The waiting happens in the goroutines,
-	// never here: this loop only spawns, so the caller is released immediately.
-	sem := make(chan struct{}, proberConcurrency)
+	// one goroutine per admitted exit, each waiting its turn on the shared
+	// semaphore. The waiting happens in the goroutines, never here: this loop
+	// only spawns, so the caller is released immediately.
+	schedule := self.probePasses()
+	scheduled := 0
 	for _, client := range clients {
+		if !schedule.start(client) {
+			continue
+		}
+		scheduled += 1
+		var clientDone <-chan struct{}
+		if client.ctx != nil {
+			clientDone = client.ctx.Done()
+		}
 		go HandleError(func() {
-			// the semaphore wait respects teardown, so a closing parent releases
-			// the queued passes instead of holding them
-			select {
-			case sem <- struct{}{}:
-			case <-done:
+			defer schedule.end(client)
+			if !schedule.acquire(done, clientDone) {
 				return
 			}
-			defer func() {
-				<-sem
-			}()
+			defer schedule.release()
 			if client.IsDone() {
 				return
 			}
@@ -874,7 +872,8 @@ func (self *RemoteUserNatMultiClient) ProbeAllExits() int {
 		})
 	}
 
-	return len(clients)
+	self.logAction("probe_all", "exits", len(clients), "scheduled", scheduled)
+	return scheduled
 }
 
 // probeProviderPassIgnoringResult adapts the pass to the scheduling seam's

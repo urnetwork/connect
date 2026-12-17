@@ -49,6 +49,15 @@ import (
 // 2 MiB total, the small excess being the documented overdraft of up to one
 // message per sequence past an admission that saw headroom.
 //
+// Where the third is read. The bounded paths contend the pool only while the
+// senders outrun them. With the race detector on a loaded machine they do
+// not: every queue sits at about its floor, the pool is all but unborrowed,
+// and each sequence rightly reports nearly the whole of it as obtainable, so
+// a reading taken there says nothing about contention. The row therefore ends
+// by holding every path while the sequences keep offering, and reads
+// obtainable once the pool is spent. The measurements above are taken before
+// the hold.
+//
 // What this row does not settle. First-come still wins: a sequence that starts
 // while the pool is free may borrow deeply and hold it, and the others wait at
 // their floors until it drains. That is the shared budget's stated design
@@ -64,7 +73,14 @@ func TestManySequencesSizingAgainstOneBudget(t *testing.T) {
 	const bytesPerSecond = ByteCount(100 * 1000 * 1000 / 8)
 	const payloadByteCount = 4 * 1024
 	const offerWindow = 3 * time.Second
-	const floorByteCount = ByteCount(256 * 1024)
+	// Small enough to leave the pool something to lend. Every queue attached
+	// to the pool is promised its floor out of it (THROUGHPUTFIX §38.9), and
+	// three attach per lane: the sender's data and control sequences and the
+	// receiver's control sequence. Twenty-four floors of 64 KiB leave each
+	// sequence a 576 KiB share. Floors of 256 KiB took more than the whole
+	// pool, which leaves every window at its floor, and this row's sequences
+	// borrowed only while the ceiling read that share of nothing as the pool.
+	const floorByteCount = ByteCount(64 * 1024)
 	// deliberately smaller than the sequences could want together, which is
 	// the regime the row is about
 	budget := NewTransferMemoryBudget(ByteCount(2 * 1024 * 1024))
@@ -106,6 +122,14 @@ func TestManySequencesSizingAgainstOneBudget(t *testing.T) {
 		leastCeiling[i] = &atomic.Int64{}
 		leastCeiling[i].Store(int64(1) << 62)
 	}
+	lowerLeastCeiling := func(i int, ceiling int64) {
+		for {
+			old := leastCeiling[i].Load()
+			if old <= ceiling || leastCeiling[i].CompareAndSwap(old, ceiling) {
+				return
+			}
+		}
+	}
 	watching := make(chan struct{})
 	go func() {
 		defer close(watching)
@@ -135,12 +159,7 @@ func TestManySequencesSizingAgainstOneBudget(t *testing.T) {
 					if ceiling <= 0 {
 						continue
 					}
-					for {
-						old := leastCeiling[i].Load()
-						if old <= ceiling || leastCeiling[i].CompareAndSwap(old, ceiling) {
-							break
-						}
-					}
+					lowerLeastCeiling(i, ceiling)
 				}
 			}
 		}
@@ -172,15 +191,63 @@ func TestManySequencesSizingAgainstOneBudget(t *testing.T) {
 		windows = append(windows, estimate.Window)
 		ceilings = append(ceilings, estimate.Ceiling)
 	}
+	boundedPeakUsed := peakUsed.Load()
+
+	// Hold every path while the same sequences keep offering. A held path
+	// drains nothing, so however fast the host runs the queues fill until the
+	// pool is spent, and each sequence's obtainable is read there.
+	for _, l := range lanes {
+		// one byte a second: the frame in service departs, and the next waits
+		// past the end of the test
+		l.harness.bytesPerSecond.Store(1)
+	}
+	holdCtx, holdCancel := context.WithCancel(ctx)
+	var holding sync.WaitGroup
+	for _, l := range lanes {
+		holding.Add(1)
+		go func(l *lane) {
+			defer holding.Done()
+			l.harness.offerWithCtx(t, holdCtx, payloadByteCount)
+		}(l)
+	}
+	// Spent: no further message fits. Admission refuses a message the
+	// unreserved remainder cannot hold, so the remainder settles below one
+	// message with its framing, under twice the payload, rather than at zero.
+	const spentAvailableByteCount = ByteCount(2 * payloadByteCount)
+	for deadline := time.Now().Add(time.Minute); spentAvailableByteCount <= budget.Available() &&
+		time.Now().Before(deadline); {
+		<-time.After(5 * time.Millisecond)
+	}
+	heldAvailable := budget.Available()
+	held := make([]ByteCount, 0, sequenceCount)
+	for i, l := range lanes {
+		obtainable := l.harness.sender.DestinationSendStats(l.harness.receiverId).SendWindow.Obtainable
+		held = append(held, obtainable)
+		if 0 < obtainable {
+			lowerLeastCeiling(i, int64(obtainable))
+		}
+	}
+	holdCancel()
+	holding.Wait()
 	cancel()
 	<-watching
 
 	t.Logf(
 		"%d sequences, budget %d: peak used %d, delivered %d total, least %d most %d (%.2fx spread); windows %v; ceilings %v",
-		sequenceCount, budget.TotalByteCount(), peakUsed.Load(),
+		sequenceCount, budget.TotalByteCount(), boundedPeakUsed,
 		total, least, most, float64(most)/float64(max(least, 1)),
 		windows, ceilings,
 	)
+	t.Logf(
+		"every path held: %d unreserved, peak used %d; obtainable %v",
+		heldAvailable, peakUsed.Load(), held,
+	)
+	if spentAvailableByteCount <= heldAvailable {
+		t.Errorf(
+			"a minute with every path held left %d of the %d byte pool unreserved; held paths drain nothing, so the offered sequences should have spent it, and the held reading was not taken under contention",
+			heldAvailable, budget.TotalByteCount(),
+		)
+	}
 
 	if least == 0 {
 		t.Errorf(

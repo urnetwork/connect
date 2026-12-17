@@ -139,7 +139,7 @@ func TestSpoofResourcePathNamesTheCountryList(t *testing.T) {
 		}
 	}
 	// the global list is read from the same embedded set by that name
-	if len(extenderSpoofResource) == 0 {
+	if len(extenderSpoofResource()) == 0 {
 		t.Fatal("the global resource was not read from the embedded set")
 	}
 }

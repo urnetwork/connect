@@ -366,6 +366,9 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 			read.cancelH1Preparation(self)
 		}
 	}()
+	// the request names the window list
+	// (ip_remote_multi_client_window_destinations.go)
+	windowDestinations := self.windowListDestinations()
 	destinations, err := callDiscoveryDemand(self, read, timeout, func(ctx context.Context) (map[MultiHopId]DestinationStats, error) {
 		if err := read.ctx.Err(); err != nil {
 			return nil, &discoveryDemandLocalCancel{cause: err}
@@ -377,15 +380,25 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 		if self.serviceRefreshSnapshot().owner != nil {
 			ctx = context.WithValue(ctx, windowDiscoveryHttpKey{}, true)
 		}
+		windowGenerator, windowDiscovery := windowDiscoveryGenerator(self.generator)
 		// selector mode where the generator has it, with the window's
 		// `select` (server FP2-PROTOCOL.md §7.4)
 		if generator, ok := self.generator.(MultiClientGeneratorWithCapabilities); ok {
-			destinations, _, err := generator.NextDestinationsWithCapabilitiesContext(ctx, 1, excluded, self.requestRankMode(), family, self.providerSelect())
+			providerSelect := self.providerSelect()
+			if windowDiscovery {
+				destinations, _, err := windowGenerator.nextDestinationsForWindowContext(ctx, 1, excluded, windowDestinations, self.requestRankMode(), family, &providerSelect)
+				return destinations, err
+			}
+			destinations, _, err := generator.NextDestinationsWithCapabilitiesContext(ctx, 1, excluded, self.requestRankMode(), family, providerSelect)
 			return destinations, err
 		}
 		if self.windowType == WindowTypeLimited {
 			// no labels, so no tcp provider to give
 			return nil, nil
+		}
+		if windowDiscovery {
+			destinations, _, err := windowGenerator.nextDestinationsForWindowContext(ctx, 1, excluded, windowDestinations, self.requestRankMode(), family, nil)
+			return destinations, err
 		}
 		if generator, ok := self.generator.(multiClientGeneratorFamilyDiscoveryContext); ok {
 			return generator.NextDestinationsWithIpFamilyContext(ctx, 1, excluded, self.requestRankMode(), family)

@@ -167,7 +167,9 @@ func (self *TransportDelayH3) WriteBatchWithStorage(
 
 // Read reads one stream frame and accounts its header on the stream lane. The
 // returned message is pooled, as from Framer.Read, and never holds the header.
+// A frame that was already buffered when the read began gives no delay sample.
 func (self *TransportDelayH3) Read(r io.Reader) ([]byte, error) {
+	self.streamReadLane.beginRead()
 	var header transportDelayHeader
 	message, err := self.framer.ReadWithHeader(r, header[:])
 	if err != nil {
@@ -209,6 +211,14 @@ func (self *TransportDelayH3) SendHybrid(
 		)
 	}
 	return useStream, nextMaxDatagramByteCount, err
+}
+
+// beginDatagramRead marks the moment the DATAGRAM receive pump asks for its
+// next DATAGRAM. A message whose completing DATAGRAM was already queued then
+// gives no delay sample. A pump that never calls it, such as the server's,
+// keeps every sample.
+func (self *TransportDelayH3) beginDatagramRead() {
+	self.datagramReadLane.beginRead()
 }
 
 // Accept accepts one DATAGRAM through reassembler and accounts the header of a

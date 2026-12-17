@@ -361,15 +361,28 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 // first (see net_dial_race.go). An ip literal, or a datagram network, goes
 // straight to the dialer: the former has no family choice left, the latter
 // cannot be raced meaningfully.
+//
+// The dial reports its progress to the request-local observer
+// (tun_dial_observation.go), as a DoH-resolved one does: a hostname's
+// resolution, though not the connections the resolver itself makes, and the
+// TCP of the target, a literal's as well as a raced one's.
 func (self *ConnectSettings) raceDialContext(netDialer *net.Dialer) DialContextFunction {
 	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil || !isRaceableDialNetwork(network) || isIPLiteralDialAddr(host) || isZonedIPLiteralDialHost(host) {
-			return netDialer.DialContext(ctx, network, addr)
+			ctx, dial := observeTunStreamDial(ctx, network, netDialer.DialContext)
+			return dial(ctx, network, addr)
 		}
-		addrs, err := resolveDialAddrs(ctx, dialResolver(self.Resolver), network, host)
+		observer := tunDialObserver(ctx)
+		if observer != nil {
+			observer(TunDialDnsStarted)
+		}
+		addrs, err := resolveDialAddrs(WithTunDialObserver(ctx, nil), dialResolver(self.Resolver), network, host)
 		if err != nil {
 			return nil, err
+		}
+		if observer != nil && ctx.Err() == nil {
+			observer(TunDialDnsAnswered)
 		}
 		return dialHostPortRace(ctx, network, port, addrs, DefaultDialFallbackDelay, netDialer.DialContext)
 	}

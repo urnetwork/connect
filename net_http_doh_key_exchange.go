@@ -6,14 +6,30 @@ package connect
 // A DoH connection whose key exchange has no ML-KEM part can be read later from
 // a recording, by whoever breaks its curve, and with it the names the client
 // looked up. So while the owner of a DoH cache requires post-quantum
-// (DohSettings.PostQuantumRequired), every lookup goes out only on a
-// connection that settled on a hybrid: a connection that settled on any other
-// group, a plain curve or tls 1.2, is closed after its handshake, before the
-// query is written, and is counted under its dial path. The hello is Go's,
-// unchanged: it offers the hybrid first, and nothing of the client's is on a
-// connection that is refused.
+// (DohSettings.PostQuantumRequired), every lookup to a built-in resolver goes
+// out only on a connection that settled on a hybrid: a connection that settled
+// on any other group, a plain curve or tls 1.2, is closed after its handshake,
+// before the query is written, and is counted under its dial path. The hello
+// is Go's, unchanged: it offers the hybrid first, and nothing of the client's
+// is on a connection that is refused.
 //
-// The resolver that answered plain is left out of the fan-outs for
+// Only the resolvers connect ships are held (dohBuiltInEndpoints): the
+// defaults, the regional bootstrap presets, and the lists made of them, the
+// failover and the fast dns fallback. A resolver the user chose, in a custom
+// list, by a preset or a personal profile they picked, or as a bootstrap DoH
+// server they named, is used whatever its key exchange, and is never left out
+// of a lookup here: its requests go out on the client that accepts any key
+// exchange (owner, 2026-12-15: "the postquantum dns should be the defaults.
+// however if a user adds a custom dns, we must use it, even if it's not post
+// quantum and pq is on"). A user who names a built-in endpoint gets the hold
+// for that endpoint, because it is the same endpoint, as with the
+// policy-filter guard. Before that rule, a user's resolver that answered plain
+// was refused and left out while a built-in hybrid one was in the list, as a
+// bootstrap DoH server always is, so a network that blocks the defaults left
+// the user's names unresolved; and the verification of a plain personal
+// profile was refused at every probe.
+//
+// The built-in resolver that answered plain is left out of the fan-outs for
 // DohServerPlainHoldoff, so a lookup does not pay a refused handshake each time,
 // and is dialed again after that, so a resolver that adds the hybrid comes back
 // by itself. A lookup runs in passes (dohKeyExchangePasses): a pass whose
@@ -21,23 +37,22 @@ package connect
 // at once by a pass over the resolvers left, so the first lookup after the
 // setting turned on is answered by a hybrid resolver of the list if it has one.
 //
-// A list none of whose resolvers offers the hybrid (on 2026-12-09: Quad9,
-// DNS.SB, DNS4EU, ControlD, OpenDNS, Yandex and DNSPod, which settle on P-384,
-// or tls 1.2) carries its lookups plain rather than not at all, each counted
-// under its dial path and logged: a user who chose such a resolver, a family or
-// malware filter above all, which has no failover by design, would otherwise
-// have no names at all. Whether such a list should fail instead is the owner's
-// to decide; the count says how often it happens.
+// A list of built-in resolvers none of which offers the hybrid (on 2026-12-09:
+// Quad9, DNS.SB, Yandex and DNSPod, which settle on P-384, or tls 1.2), with
+// no resolver of the user's, carries its lookups plain rather than not at all,
+// each counted under its dial path and logged. Whether such a list should fail
+// instead is the owner's to decide; the count says how often it happens.
 //
 // Each dial path of a cache has two http clients (newDohHttpClients): the one
 // every lookup used before, which accepts any key exchange, and one that holds
-// its connections to a hybrid. A lookup takes the held one while the setting
-// is on, read at each request, so a change holds from the next lookup, and a
-// lookup made while it is on is never carried by a connection pooled while it
-// was off. The two keep separate pools and session tickets. The held one is
-// made at its first use, so an owner whose setting stays off, a hosted device
-// on a cloud host above all, pays nothing for it, and settings without the
-// setting (servers, proxies, the extender) have none.
+// its connections to a hybrid. A request to a built-in resolver takes the held
+// one while the setting is on, read at each request, so a change holds from
+// the next lookup, and a lookup made while it is on is never carried to a
+// built-in resolver by a connection pooled while it was off. The two keep
+// separate pools and session tickets. The held one is made at its first use,
+// so an owner whose setting stays off, a hosted device on a cloud host above
+// all, pays nothing for it, and settings without the setting (servers,
+// proxies, the extender) have none.
 //
 // The platform's own dials are held by the key exchange policy, which follows
 // the same setting (net_key_exchange.go, KeyExchangePolicy.SetPostQuantumRequired).
@@ -47,6 +62,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -192,17 +208,28 @@ func (self *dohClient) postQuantumRequiredNow() bool {
 	return self.postQuantumRequired != nil && self.postQuantumRequired()
 }
 
-// The http client a request goes out on now: the post-quantum one while the
-// pass of its lookup holds to the hybrid (dohKeyExchangePass), or, for a
-// request outside a pass, while the owner requires it; else the other. A
-// caller's client, which has no post-quantum one, carries no request that must
-// hold.
-func (self *dohClient) requestHttpClient(ctx context.Context) (*http.Client, error) {
+// Whether a request to dohUrl holds to the hybrid while post-quantum is
+// required: a built-in resolver's does (dohEndpointBuiltIn), and the request
+// to a resolver the user chose never does.
+func (self *dohClient) postQuantumHeld(dohUrl string) bool {
+	if self.testingBuiltInDohUrl != nil {
+		return self.testingBuiltInDohUrl(dohUrl)
+	}
+	return dohEndpointBuiltIn(dohUrl)
+}
+
+// The http client a request to dohUrl goes out on now: the post-quantum one
+// for a built-in resolver (postQuantumHeld) while the pass of its lookup holds
+// to the hybrid (dohKeyExchangePass), or, for a request outside a pass, while
+// the owner requires it; else the other, which a resolver the user chose
+// always takes. A caller's client, which has no post-quantum one, carries no
+// request that must hold.
+func (self *dohClient) requestHttpClient(ctx context.Context, dohUrl string) (*http.Client, error) {
 	postQuantum := self.postQuantumRequiredNow()
 	if pass := dohKeyExchangePassOf(ctx); pass != nil {
 		postQuantum = pass.postQuantum
 	}
-	if !postQuantum {
+	if !postQuantum || !self.postQuantumHeld(dohUrl) {
 		return self.httpClient, nil
 	}
 	if self.postQuantumHttpClient == nil {
@@ -211,9 +238,9 @@ func (self *dohClient) requestHttpClient(ctx context.Context) (*http.Client, err
 	return self.postQuantumHttpClient.get(), nil
 }
 
-// One pass of a lookup (dohKeyExchangePasses): whether its requests hold to
-// the hybrid, and the servers the lookup's passes so far refused for a plain
-// key exchange.
+// One pass of a lookup (dohKeyExchangePasses): whether its requests to
+// built-in servers hold to the hybrid, and the servers the lookup's passes so
+// far refused for a plain key exchange.
 type dohKeyExchangePass struct {
 	postQuantum bool
 	refusals    *dohPlainRefusals
@@ -279,18 +306,28 @@ func (self *dohPlainRefusals) without(dohUrls []string) []string {
 	return kept
 }
 
-// The next pass of a lookup over dohUrls, and the servers it asks. While the
-// owner requires post-quantum, the pass holds to the hybrid and asks the
-// servers that neither a plain answer holds off (serverStats.recordPlain) nor
-// an earlier pass of the lookup refused. When none is left, none of the list
-// offers the hybrid, and the pass carries the lookup plain over all of them,
-// counted and logged, rather than not at all (net_http_doh_key_exchange.go).
-// Otherwise the pass asks all of them, as before.
+// The next pass of a lookup over dohUrls, and the servers it asks, in order.
+// While the owner requires post-quantum, the pass holds its requests to
+// built-in servers to the hybrid, and asks every server the user chose and
+// the built-in servers that neither a plain answer holds off
+// (serverStats.recordPlain) nor an earlier pass of the lookup refused. When
+// none is left, the list has no server of the user's and none of its built-in
+// servers offers the hybrid, and the pass carries the lookup plain over all of
+// them, counted and logged, rather than not at all
+// (net_http_doh_key_exchange.go). Otherwise the pass asks all of them, as
+// before.
 func (self *dohClient) keyExchangePass(dohUrls []string, refusals *dohPlainRefusals) (*dohKeyExchangePass, []string) {
 	if !self.postQuantumRequiredNow() {
 		return &dohKeyExchangePass{refusals: refusals}, dohUrls
 	}
-	servers := refusals.without(self.stats.withoutPlain(dohUrls, time.Now()))
+	unrefusedDohUrls := refusals.without(self.stats.withoutPlain(dohUrls, time.Now()))
+	servers := make([]string, 0, len(dohUrls))
+	for _, dohUrl := range dohUrls {
+		// a server the user chose is never left out, whatever it answered
+		if !self.postQuantumHeld(dohUrl) || slices.Contains(unrefusedDohUrls, dohUrl) {
+			servers = append(servers, dohUrl)
+		}
+	}
 	if len(servers) == 0 && 0 < len(dohUrls) {
 		dohKeyExchangePlainLookupCounts[self.path].Add(1)
 		if emit, suppressed := controlDialThrottle("doh key exchange plain|" + self.path.String()).Allow(time.Now()); emit {

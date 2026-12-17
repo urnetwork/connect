@@ -117,7 +117,7 @@ A7. Budget and modes. Both pinned transports register at
 precede optional H3, so the second degrades to H1 under pressure. Verify
 `MaxTransportCount` admits the extra provider transport. The QUIC socket in
 `transport.go` binds `udp4`/`udp6` per family instead of `IPv4zero`. The v6
-transport excludes `h3dnspump` (`whodis.bringyour.com` has no AAAA).
+transport excludes `h3dnspump` (`whodis.bringyour.com` and `whodis.ww.dev` have no AAAA).
 `migratePlatformTransportWithPolicy` replaces both pinned transports.
 
 A8. Server storage and categorization.

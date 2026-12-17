@@ -172,6 +172,12 @@ func contractErrorTestSettings() *ClientSettings {
 	settings.SendBufferSettings.CreateContractTimeout = 20 * time.Second
 	settings.SendBufferSettings.CreateContractRetryInterval = 100 * time.Millisecond
 	settings.SendBufferSettings.CreateContractRetryMaxInterval = 200 * time.Millisecond
+	// the out-of-balance hold on the same scale as the retries: the balance
+	// refusals these tests answer pace the next request through it
+	// (transfer_contract_balance_hold.go), and the wait still has to survive
+	// them
+	settings.ContractManagerSettings.OutOfBalanceHoldMin = 100 * time.Millisecond
+	settings.ContractManagerSettings.OutOfBalanceHoldMax = 200 * time.Millisecond
 	settings.SendBufferSettings.AckTimeout = 60 * time.Second
 	return settings
 }

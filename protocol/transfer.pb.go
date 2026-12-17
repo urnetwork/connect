@@ -2548,7 +2548,25 @@ type CreateContract struct {
 	// contract. This is diagnostic capability metadata only: it does not
 	// select or alter a route, contract, or encryption session. Presence
 	// proves the sender can report the lane; absence remains unknown.
-	SenderRole    *SequenceRole `protobuf:"varint,9,opt,name=sender_role,json=senderRole,proto3,enum=bringyour.SequenceRole,oneof" json:"sender_role,omitempty"`
+	SenderRole *SequenceRole `protobuf:"varint,9,opt,name=sender_role,json=senderRole,proto3,enum=bringyour.SequenceRole,oneof" json:"sender_role,omitempty"`
+	// ulid. Identity of one operation for one contract need: kept across the
+	// transport's resends of a request and the requester's retries of the
+	// need while their outcome is unknown, until the need gets a contract or
+	// an error, or reaches its deadline, which ends before the backend's
+	// record of the id expires; new for every other request. A backend that
+	// dedupes it keeps, per authenticated client and for a bounded time, the
+	// contract each id created, and answers a repeat with that contract
+	// instead of creating another. Empty keeps legacy semantics, where every
+	// request creates; older backends ignore the field.
+	// A request that repeats an id carries the same content as the id's first
+	// request, every field but `used_contract_ids`, which a retry may update.
+	// A backend that dedupes refuses an id repeated with other content as
+	// `Invalid`, and creates nothing for it.
+	// A second request for the same need under another id, or with none, such
+	// as a new operation after a failed one's deadline, makes a second
+	// contract: each is escrowed on its own, and one left unused expires and
+	// is closed by the backend, which returns its escrow.
+	RequestId     []byte `protobuf:"bytes,10,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2639,6 +2657,16 @@ func (x *CreateContract) GetSenderRole() SequenceRole {
 	return SequenceRole_SequenceRoleUnknown
 }
 
+func (x *CreateContract) GetRequestId() []byte {
+	if x != nil {
+		return x.RequestId
+	}
+	return nil
+}
+
+// A result with neither `error` nor `contract` answers a request whose
+// `request_id` an earlier copy is still creating: the requester asks again
+// with the same `request_id`. Only a request that carries one gets it.
 type CreateContractResult struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Error *ContractError         `protobuf:"varint,1,opt,name=error,proto3,enum=bringyour.ContractError,oneof" json:"error,omitempty"`
@@ -2829,13 +2857,6 @@ type StoredContract struct {
 	DestinationId []byte `protobuf:"bytes,4,opt,name=destination_id,json=destinationId,proto3,oneof" json:"destination_id,omitempty"`
 	// ulid
 	StreamId []byte `protobuf:"bytes,5,opt,name=stream_id,json=streamId,proto3,oneof" json:"stream_id,omitempty"`
-	// relative priority
-	// 0 (missing) is least priority
-	// any positive priority value is 100% more than 0
-	// generally only positive priority data will matter for the community payouts,
-	// and priority will scale the payout amount,
-	// so it is in a provider's interest to prioritize data with positive priority
-	Priority *uint32 `protobuf:"varint,6,opt,name=priority,proto3,oneof" json:"priority,omitempty"`
 	// PEM-encoded X.509 certificate chain (leaf first) committed by the
 	// destination at provide time. Each entry is one PEM block. Sealed into
 	// the platform-signed contract bytes so the sender can rely on the
@@ -2933,13 +2954,6 @@ func (x *StoredContract) GetStreamId() []byte {
 		return x.StreamId
 	}
 	return nil
-}
-
-func (x *StoredContract) GetPriority() uint32 {
-	if x != nil && x.Priority != nil {
-		return *x.Priority
-	}
-	return 0
 }
 
 func (x *StoredContract) GetProvideTlsCertificate() [][]byte {
@@ -4290,7 +4304,7 @@ const file_transfer_proto_rawDesc = "" +
 	"\x03sdp\x18\x04 \x01(\fH\x00R\x03sdp\x88\x01\x01\x12(\n" +
 	"\rice_candidate\x18\x05 \x01(\fH\x01R\ficeCandidate\x88\x01\x01B\x06\n" +
 	"\x04_sdpB\x10\n" +
-	"\x0e_ice_candidate\"\xcc\x03\n" +
+	"\x0e_ice_candidate\"\xeb\x03\n" +
 	"\x0eCreateContract\x12*\n" +
 	"\x0edestination_id\x18\x01 \x01(\fH\x00R\rdestinationId\x88\x01\x01\x12.\n" +
 	"\x13transfer_byte_count\x18\x02 \x01(\x04R\x11transferByteCount\x12\x1c\n" +
@@ -4300,7 +4314,10 @@ const file_transfer_proto_rawDesc = "" +
 	"\fforce_stream\x18\a \x01(\bH\x01R\vforceStream\x88\x01\x01\x12*\n" +
 	"\x0estream_version\x18\b \x01(\rH\x02R\rstreamVersion\x88\x01\x01\x12=\n" +
 	"\vsender_role\x18\t \x01(\x0e2\x17.bringyour.SequenceRoleH\x03R\n" +
-	"senderRole\x88\x01\x01B\x11\n" +
+	"senderRole\x88\x01\x01\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\n" +
+	" \x01(\fR\trequestIdB\x11\n" +
 	"\x0f_destination_idB\x0f\n" +
 	"\r_force_streamB\x11\n" +
 	"\x0f_stream_versionB\x0e\n" +
@@ -4320,29 +4337,27 @@ const file_transfer_proto_rawDesc = "" +
 	"\x1ddestination_client_public_key\x18\x05 \x01(\fR\x1adestinationClientPublicKey\x12_\n" +
 	"-destination_client_key_signed_tls_certificate\x18\x06 \x01(\fR(destinationClientKeySignedTlsCertificate\x12;\n" +
 	"\x17stream_forwarding_offer\x18\x0f \x01(\fH\x00R\x15streamForwardingOffer\x88\x01\x01B\x1a\n" +
-	"\x18_stream_forwarding_offer\"\x9f\x05\n" +
+	"\x18_stream_forwarding_offer\"\x81\x05\n" +
 	"\x0eStoredContract\x12\x1f\n" +
 	"\vcontract_id\x18\x01 \x01(\fR\n" +
 	"contractId\x12.\n" +
 	"\x13transfer_byte_count\x18\x02 \x01(\x04R\x11transferByteCount\x12 \n" +
 	"\tsource_id\x18\x03 \x01(\fH\x00R\bsourceId\x88\x01\x01\x12*\n" +
 	"\x0edestination_id\x18\x04 \x01(\fH\x01R\rdestinationId\x88\x01\x01\x12 \n" +
-	"\tstream_id\x18\x05 \x01(\fH\x02R\bstreamId\x88\x01\x01\x12\x1f\n" +
-	"\bpriority\x18\x06 \x01(\rH\x03R\bpriority\x88\x01\x01\x126\n" +
+	"\tstream_id\x18\x05 \x01(\fH\x02R\bstreamId\x88\x01\x01\x126\n" +
 	"\x17provide_tls_certificate\x18\a \x03(\fR\x15provideTlsCertificate\x12A\n" +
 	"\x1ddestination_client_public_key\x18\b \x01(\fR\x1adestinationClientPublicKey\x12_\n" +
 	"-destination_client_key_signed_tls_certificate\x18\t \x01(\fR(destinationClientKeySignedTlsCertificate\x12\x14\n" +
 	"\x05roles\x18\n" +
 	" \x03(\tR\x05roles\x12\x1c\n" +
 	"\tprincipal\x18\v \x01(\tR\tprincipal\x12@\n" +
-	"\x1aexpiration_time_unix_milli\x18\f \x01(\x03H\x04R\x17expirationTimeUnixMilli\x88\x01\x01B\f\n" +
+	"\x1aexpiration_time_unix_milli\x18\f \x01(\x03H\x03R\x17expirationTimeUnixMilli\x88\x01\x01B\f\n" +
 	"\n" +
 	"_source_idB\x11\n" +
 	"\x0f_destination_idB\f\n" +
 	"\n" +
-	"_stream_idB\v\n" +
-	"\t_priorityB\x1d\n" +
-	"\x1b_expiration_time_unix_milli\"\x9d\x02\n" +
+	"_stream_idB\x1d\n" +
+	"\x1b_expiration_time_unix_milliJ\x04\b\x06\x10\aR\bpriority\"\x9d\x02\n" +
 	"\rCloseContract\x12\x1f\n" +
 	"\vcontract_id\x18\x01 \x01(\fR\n" +
 	"contractId\x12(\n" +

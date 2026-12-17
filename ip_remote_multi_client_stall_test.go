@@ -978,7 +978,9 @@ func TestContractStatusObserverStallIsBoundedAndNonBlocking(t *testing.T) {
 			latestKey = ContractKey{Destination: DestinationId(NewId())}
 			worker.Dispatch(&ContractStatus{Key: latestKey})
 		}
-		worker.Dispatch(&ContractStatus{Key: latestKey, Premium: true})
+		// the latest value for the key is the one with an error
+		latestError := protocol.ContractError_InsufficientBalance
+		worker.Dispatch(&ContractStatus{Key: latestKey, Error: &latestError})
 	}, "blocked contract-status observer stalled its control-plane producer")
 
 	worker.stateLock.Lock()
@@ -989,7 +991,7 @@ func TestContractStatusObserverStallIsBoundedAndNonBlocking(t *testing.T) {
 	if pendingCount > 3 || orderCount > 3 {
 		t.Fatalf("status backlog exceeded bound: pending=%d order=%d", pendingCount, orderCount)
 	}
-	if latest == nil || !latest.Premium {
+	if latest == nil || latest.Error == nil || *latest.Error != protocol.ContractError_InsufficientBalance {
 		t.Fatal("status coalescing did not retain the latest value for a contract key")
 	}
 	gate.Release()

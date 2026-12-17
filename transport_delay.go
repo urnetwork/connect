@@ -11,6 +11,14 @@ package connect
 // write), and measures the standing queue on the path from the one-way delay
 // above its running minimum. A client publishes one TransportDelayStats per
 // active interval; a server or a provider peer only stamps and echoes.
+//
+// The standing queue describes the user's own link, so a write group gives a
+// delay sample only when nothing on our side held it (DELAY.md §4.2): the
+// sender wrote it into a transport that was not full, and our reader was
+// waiting for it when it arrived. Otherwise its delay counts our own
+// buffering: the sender's socket, the load balancer and the congestion window
+// behind a write that blocked, or the receive buffers our reader had not
+// drained.
 
 import (
 	"encoding/binary"
@@ -69,6 +77,14 @@ type TransportDelaySettings struct {
 	// ReceiverLimitedThreshold censors a delay sample when the reader was
 	// held up handing the previous message onward for longer than this.
 	ReceiverLimitedThreshold time.Duration
+	// ReaderIdleThreshold censors a delay sample unless the reader had been
+	// waiting at least this long when the message arrived, from the moment it
+	// asked the transport for it. A message that was already buffered when
+	// the reader asked, in the socket, the TLS layer or the reader's own
+	// buffer, waited for our reader rather than the network. Reading what is
+	// buffered takes microseconds, while a wait on the network lasts until
+	// the next packet arrives.
+	ReaderIdleThreshold time.Duration
 }
 
 func DefaultTransportDelaySettings() *TransportDelaySettings {
@@ -82,6 +98,7 @@ func DefaultTransportDelaySettings() *TransportDelaySettings {
 		BaseHistoryCount:         10,
 		BaseHistoryInterval:      1 * time.Minute,
 		ReceiverLimitedThreshold: 5 * time.Millisecond,
+		ReaderIdleThreshold:      1 * time.Millisecond,
 	}
 }
 
@@ -120,6 +137,9 @@ func (self *TransportDelaySettings) resolved() *TransportDelaySettings {
 	}
 	if settings.ReceiverLimitedThreshold <= 0 {
 		settings.ReceiverLimitedThreshold = defaults.ReceiverLimitedThreshold
+	}
+	if settings.ReaderIdleThreshold <= 0 {
+		settings.ReaderIdleThreshold = defaults.ReaderIdleThreshold
 	}
 	return &settings
 }
@@ -406,6 +426,10 @@ type transportDelayReadLane struct {
 	groupSendStart uint32
 	groupByteCount int
 	lastHandoff    time.Duration
+	// the transport clock when the reader last asked for a message, while
+	// readStarted. A reader that never marks its reads is not judged by it
+	readStartMicros int64
+	readStarted     bool
 }
 
 // noteHandoff records how long the reader was held handing the previous
@@ -417,17 +441,43 @@ func (self *transportDelayReadLane) noteHandoff(handoff time.Duration) {
 	self.lastHandoff = max(self.lastHandoff, handoff)
 }
 
-// receive accounts one message of byteCount wire bytes and its header.
+// beginRead marks the moment the reader asks its transport for the next
+// message. The next receive gives a delay sample only if the reader then
+// waited ReaderIdleThreshold or longer for it: a message that was already
+// buffered waited for our reader, not the network.
+func (self *transportDelayReadLane) beginRead() {
+	readStartMicros := self.delay.clockMicros()
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.readStartMicros = readStartMicros
+	self.readStarted = true
+}
+
+// receive accounts one message of byteCount wire bytes and its header. The
+// first frame of a write group gives a delay sample, and the echo, unless
+// something on our side held the group (DELAY.md §4.2):
+//   - the reader was held handing its previous message onward for longer
+//     than ReceiverLimitedThreshold (noteHandoff);
+//   - the reader asked for it (beginRead) less than ReaderIdleThreshold before
+//     it arrived, so it was already buffered and waited for our reader;
+//   - the sender's previous write on the lane blocked, at least
+//     BlockedWriteMinDuration, so this write queued behind the sender's own
+//     unsent bytes: its socket, the load balancer's buffers or the
+//     congestion window.
 func (self *transportDelayReadLane) receive(header []byte, byteCount int) {
 	if len(header) < transportDelayHeaderByteCount {
 		return
 	}
 	sendStart, previousWrite, echo := parseTransportDelayHeader(header)
 	arrivalMicros := self.delay.clockMicros()
+	settings := self.delay.settings
 
 	self.stateLock.Lock()
-	receiverLimited := self.delay.settings.ReceiverLimitedThreshold < self.lastHandoff
+	censored := settings.ReceiverLimitedThreshold < self.lastHandoff ||
+		(self.readStarted && arrivalMicros-self.readStartMicros < settings.ReaderIdleThreshold.Microseconds()) ||
+		settings.BlockedWriteMinDuration.Microseconds() <= int64(previousWrite)
 	self.lastHandoff = 0
+	self.readStarted = false
 	newGroup := !self.groupOpen || sendStart != self.groupSendStart
 	closedByteCount := 0
 	closedMicros := uint32(0)
@@ -451,7 +501,7 @@ func (self *transportDelayReadLane) receive(header []byte, byteCount int) {
 	}
 	self.stateLock.Unlock()
 
-	self.delay.recordReceive(newGroup, sendStart, arrivalMicros, echo, byteCount, closedByteCount, closedMicros, receiverLimited)
+	self.delay.recordReceive(newGroup, sendStart, arrivalMicros, echo, byteCount, closedByteCount, closedMicros, censored)
 }
 
 // addReceiveByteCount adds bytes to the message the lane last received, for a
@@ -469,7 +519,8 @@ func (self *transportDelayReadLane) addReceiveByteCount(byteCount int) {
 }
 
 // recordReceive applies one received message to the echo and, when measuring,
-// to the interval.
+// to the interval. censored: something on our side held the message, so its
+// one-way delay is no sample of the link (transportDelayReadLane.receive).
 func (self *transportDelay) recordReceive(
 	newGroup bool,
 	sendStart uint32,
@@ -478,12 +529,12 @@ func (self *transportDelay) recordReceive(
 	byteCount int,
 	closedByteCount int,
 	closedMicros uint32,
-	receiverLimited bool,
+	censored bool,
 ) {
 	if newGroup {
 		// the first frame of a write group carries its one-way delay. The peer
 		// learns its up direction from this echo (DELAY.md §4.2).
-		if receiverLimited {
+		if censored {
 			self.echo.Store(0)
 		} else {
 			oneWay := uint32(arrivalMicros) - sendStart
@@ -515,7 +566,7 @@ func (self *transportDelay) recordReceive(
 				self.peerSendStart = int64(sendStart)
 				self.hasPeerSendStart = true
 			}
-			if !receiverLimited {
+			if !censored {
 				oneWay := arrivalMicros - self.peerSendStart
 				self.downBase.add(oneWay, now)
 				self.interval.downQueue.add(oneWay - self.downBase.min())

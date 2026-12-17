@@ -1,26 +1,40 @@
 //go:build urnetwork_synthetic_fixture
 
-// These finite controls exercise observation availability and lock independence.
-// Counter values are isolated test inputs, never packet or contract authority.
+// These finite controls exercise observation availability and lock independence
+// through the counter readers a provider accounting capture uses:
+// Client.ReceiveStats, Client.SendRecoveryStats and
+// RemoteUserNatMultiClient.ClientTransferStats. Counter values are isolated
+// test inputs, never packet or contract authority.
 package connect
 
 import (
 	"context"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
-// A missing endpoint serializes nil groups, while a real zero counter remains
-// available. Client/provider values must not be interchanged or summed.
+// A window channel without a client has no counter row, while a real zero
+// counter is a row of zeros. Client/provider values must not be interchanged
+// or summed.
 func TestProviderAccountingPerfCountersDistinguishUnavailableFromZero(t *testing.T) {
-	missing := PrivateCopyProviderAccountingPerfCounters(nil)
-	if missing.Available || missing.UnavailableReason == "" || missing.Receive != nil || missing.Recovery != nil || missing.PackHandoff != nil || missing.AckHandoff != nil || missing.Admission != nil || missing.AckRoute != nil {
-		t.Fatal("unavailable endpoint became observed zero counters")
-	}
 	client := &Client{clientId: NewId(), ctx: context.Background()}
 	provider := &Client{clientId: NewId(), ctx: context.Background()}
-	zero := PrivateCopyProviderAccountingPerfCounters(client)
-	if !zero.Available || zero.Receive == nil || zero.Recovery == nil || zero.PackHandoff == nil || zero.AckHandoff == nil || zero.Admission == nil || zero.AckRoute == nil || zero.PackHandoff.DropCount != 0 || zero.AckHandoff.DropCount != 0 || zero.Admission.DecodePressureDropCount != 0 {
+	destination := RequireMultiHopId(NewId())
+	multiClient := &RemoteUserNatMultiClient{windows: map[WindowType]*multiClientWindow{
+		WindowTypeQuality: {clients: map[Id]*multiClientChannel{
+			NewId():           {args: &multiClientChannelArgs{Destination: RequireMultiHopId(NewId())}},
+			client.ClientId(): {client: client, args: &multiClientChannelArgs{Destination: destination}},
+		}},
+	}}
+	zero := multiClient.ClientTransferStats()
+	// the channel without a client must contribute no row at all
+	for _, row := range zero {
+		if row.Destination != destination {
+			t.Fatal("unavailable endpoint became observed zero counters")
+		}
+	}
+	if len(zero) != 1 || zero[0].WindowType != WindowTypeQuality || zero[0].Receive.PackHandoffDropCount != 0 || zero[0].Receive.AckHandoffDropCount != 0 || zero[0].Receive.ReceiveDecodePressureDropCount != 0 {
 		t.Fatal("actual endpoint zero counters were unavailable")
 	}
 	client.receivePackHandoffDropCount.Store(17)
@@ -39,45 +53,54 @@ func TestProviderAccountingPerfCountersDistinguishUnavailableFromZero(t *testing
 	provider.receiveQueueDropCount.Store(71)
 	provider.receiveQueueCommitShortfallCount.Store(73)
 	provider.receiveAckRouteWriteErrorCount.Store(79)
-	consumerCut, providerCut := PrivateCopyProviderAccountingPerfCounters(client), PrivateCopyProviderAccountingPerfCounters(provider)
-	if consumerCut.ClientId != client.ClientId() || providerCut.ClientId != provider.ClientId() || consumerCut.ClientId == providerCut.ClientId ||
-		consumerCut.PackHandoff.DropCount != 17 || consumerCut.PackHandoff.DropByteCount != 1700 || consumerCut.AckHandoff.DropCount != 19 || consumerCut.AckHandoff.QueueFullCount != 23 || consumerCut.Admission.DecodePressureDropCount != 29 || consumerCut.Admission.QueueDropCount != 31 || consumerCut.Admission.CommitShortfallCount != 37 || consumerCut.AckRoute.ErrorCount != 41 ||
-		providerCut.PackHandoff.DropCount != 53 || providerCut.PackHandoff.DropByteCount != 5300 || providerCut.AckHandoff.DropCount != 59 || providerCut.AckHandoff.QueueFullCount != 61 || providerCut.Admission.DecodePressureDropCount != 67 || providerCut.Admission.QueueDropCount != 71 || providerCut.Admission.CommitShortfallCount != 73 || providerCut.AckRoute.ErrorCount != 79 {
+	rows := multiClient.ClientTransferStats()
+	consumerCut, providerCut := client.ReceiveStats(), provider.ReceiveStats()
+	if len(rows) != 1 || rows[0].Destination != destination || rows[0].Receive.PackHandoffDropCount != 17 || rows[0].Receive.AckRouteWriteErrorCount != 41 ||
+		consumerCut.PackHandoffDropCount != 17 || consumerCut.PackHandoffDropByteCount != 1700 || consumerCut.AckHandoffDropCount != 19 || consumerCut.AckHandoffQueueFullCount != 23 || consumerCut.ReceiveDecodePressureDropCount != 29 || consumerCut.ReceiveQueueDropCount != 31 || consumerCut.ReceiveQueueCommitShortfallCount != 37 || consumerCut.AckRouteWriteErrorCount != 41 ||
+		providerCut.PackHandoffDropCount != 53 || providerCut.PackHandoffDropByteCount != 5300 || providerCut.AckHandoffDropCount != 59 || providerCut.AckHandoffQueueFullCount != 61 || providerCut.ReceiveDecodePressureDropCount != 67 || providerCut.ReceiveQueueDropCount != 71 || providerCut.ReceiveQueueCommitShortfallCount != 73 || providerCut.AckRouteWriteErrorCount != 79 {
 		t.Fatal("client/provider ingress boundaries lost their separate exact counters")
 	}
 }
 
 // The ordinary pump/queue locks stay held at real barriers while the capture
-// finishes; no timer or sleep lets a blocking implementation pass.
+// finishes; no timer or sleep lets a blocking implementation pass. synctest
+// does not count a mutex wait as durably blocked, so a capture that waited on
+// one of these locks would stall synctest.Wait and the bubble's clock forever.
+// The test waits instead on a real-clock bound made outside the bubble, which
+// only turns that hang into a prompt failure. Waiting on it is not durable
+// either, so the bubble's clock stands still and a capture that waits on a
+// timer cannot finish. A correct capture returns at once with the locks held.
 func TestProviderAccountingPerfCounterCaptureDoesNotWaitForPumpLocks(t *testing.T) {
+	// made outside the bubble, so it fires on the real clock
+	captureDeadline := time.After(10 * time.Second)
 	synctest.Test(t, func(t *testing.T) {
 		client := &Client{clientId: NewId(), ctx: context.Background(), sendBuffer: &SendBuffer{}, receiveBuffer: &ReceiveBuffer{}}
+		client.receivePackHandoffDropCount.Store(17)
+		client.timeoutResendWriteCount.Store(19)
 		queue := newResendQueue(nil, 0)
 		sequence := &SendSequence{resendQueue: queue}
 		client.sendBuffer.activeSendSequences = map[*SendSequence]bool{sequence: true}
 		client.sendBuffer.mutex.Lock()
 		client.receiveBuffer.mutex.Lock()
 		queue.stateLock.Lock()
-		captured := make(chan PrivateProviderAccountingPerfCounterSnapshot, 1)
-		go func() { captured <- PrivateCopyProviderAccountingPerfCounters(client) }()
-		synctest.Wait()
-		var result PrivateProviderAccountingPerfCounterSnapshot
-		completed := false
+		var receive ClientReceiveStatsSnapshot
+		var recovery ClientSendRecoveryStatsSnapshot
+		captured := make(chan struct{})
+		go func() {
+			receive, recovery = client.ReceiveStats(), client.SendRecoveryStats()
+			close(captured)
+		}()
 		select {
-		case result = <-captured:
-			completed = true
-		default:
+		case <-captured:
+		case <-captureDeadline:
 			t.Error("counter capture waited for packet-needed locks")
 		}
 		queue.stateLock.Unlock()
 		client.receiveBuffer.mutex.Unlock()
 		client.sendBuffer.mutex.Unlock()
-		synctest.Wait()
-		if !completed {
-			result = <-captured
-		}
-		if !result.Available || result.ClientId != client.ClientId() {
-			t.Fatal("counter capture lost actual endpoint availability")
+		<-captured
+		if receive.PackHandoffDropCount != 17 || recovery.TimeoutResendWriteCount != 19 {
+			t.Fatal("counter capture lost actual endpoint counters")
 		}
 	})
 }
@@ -90,11 +113,11 @@ func TestProviderAccountingPerfRetiredClientCountersRemainAvailable(t *testing.T
 	client := &Client{clientId: NewId(), ctx: ctx}
 	client.receivePackHandoffDropCount.Store(17)
 	client.receiveAckHandoffQueueFullCount.Store(23)
-	prior := []PrivateProviderAccountingPerfWindow{{ClientId: client.ClientId(), ProviderId: NewId(), Active: true, client: client}}
 	cancel()
 	var closed *RemoteUserNatMultiClient
-	rows, complete := closed.PrivateProviderAccountingPerfWindowStats(prior)
-	if complete || len(rows) != 1 || rows[0].Active || !rows[0].Counters.Available || !rows[0].Counters.ContextCanceled || rows[0].ClientId != client.ClientId() || rows[0].Receive == nil || rows[0].Receive.PackHandoffDropCount != 17 || rows[0].Counters.AckHandoff.QueueFullCount != 23 || rows[0].SenderUnavailableReason != "send_buffer_unavailable" {
+	rows := closed.ClientTransferStats()
+	receive := client.ReceiveStats()
+	if rows != nil || client.ctx.Err() == nil || receive.PackHandoffDropCount != 17 || receive.AckHandoffQueueFullCount != 23 {
 		t.Fatal("retired endpoint became unavailable/zero or was mislabeled as active membership")
 	}
 }

@@ -2310,6 +2310,9 @@ type UdpBufferSettings struct {
 	// Tests count the arms of a flow's idle timer. Runs on the flow's send
 	// loop; nil is a production no-op.
 	afterIdleTimerArmForTest func()
+	// Nil in production. Orders a flow's close after index lookup but before
+	// the datagram's handoff without racing the flow's dial.
+	beforeSequenceSendForTest func(*UdpSequence)
 
 	ConnectSettings
 }
@@ -3053,6 +3056,11 @@ func (self *UdpBuffer[BufferId]) applyPathMtu(bufferId BufferId, mtu int) bool {
 	return true
 }
 
+// Hands the datagram to its flow, opening one when none is live. A flow found
+// in the index that closed before the handoff is replaced once. A flow this
+// send opened is never replaced: it closes that early when its socket did not
+// open (or the nat or the source is retiring), and a replacement would dial
+// the same destination again for the same datagram.
 func (self *UdpBuffer[BufferId]) udpSend(
 	bufferId BufferId,
 	source TransferPath,
@@ -3064,6 +3072,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	ipPacket []byte,
 ) (bool, error) {
 	source = source.LocalMask()
+	var createdSequence *UdpSequence
 	initSequence := func(skip *UdpSequence) *UdpSequence {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -3140,6 +3149,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		if sequence == nil {
 			return nil
 		}
+		createdSequence = sequence
 		// Shared lifecycle opens the socket here, before any send item exists.
 		sequence.egressTarget = newProviderEgressTarget(
 			self.udpBufferSettings.EgressTtlMode, udp.ttl, ipProtocolNumberUdp, self.egressRealism,
@@ -3233,9 +3243,15 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	if sequence == nil {
 		return false, nil
 	}
+	if before := self.udpBufferSettings.beforeSequenceSendForTest; before != nil {
+		before(sequence)
+	}
 	if success, err := sequence.send(sendItem, timeout); err == nil {
 		accepted = success
 		return success, nil
+	} else if sequence == createdSequence {
+		// the flow this datagram opened has closed; drop the datagram
+		return false, err
 	} else {
 		// sequence closed
 		sequence = initSequence(sequence)
@@ -5513,7 +5529,7 @@ func newTcpSequenceWithTransferKey(
 		max(initialWindowSize, tcpBufferSettings.MinWindowSize),
 		tcpBufferSettings.MaxWindowSize,
 	)
-	timestampOffset := mathrand.Uint32()
+	timestampOffset := newTcpTimestampOffset()
 
 	sequence := &TcpSequence{
 		memory:            memory,
@@ -8111,6 +8127,9 @@ type sourceAckEvidence struct {
 	// when a parked producer last found the provider without a transport,
 	// since the provider's own silence is no evidence about the client
 	carrierAbsentNanos atomic.Int64
+	// runs in the admitting producer once outstanding includes its item;
+	// nil in production, and fixed when the evidence is created
+	afterAdmittedCountForTest func()
 }
 
 // `sendAckTarget` for the source's socket-owned returns: one fewer
@@ -8131,10 +8150,23 @@ func (self *sourceAckEvidence) sendAckResult(value ByteCount, err error) {
 	}
 }
 
-// One more socket-owned return admitted to Transfer.
+// One more socket-owned return admitted to Transfer. A rise from zero stores
+// its stamp before the count that makes silence read it. Published the other
+// way round, a parked sibling's check between the two measured from the
+// previous rise, or from zero, the process start, and released a live source
+// on its first admission.
 func (self *sourceAckEvidence) admitted(nowNanos int64) {
-	if self.outstanding.Add(1) == 1 {
-		self.outstandingSinceNanos.Store(nowNanos)
+	for {
+		count := self.outstanding.Load()
+		if count <= 0 {
+			self.outstandingSinceNanos.Store(nowNanos)
+		}
+		if self.outstanding.CompareAndSwap(count, count+1) {
+			break
+		}
+	}
+	if self.afterAdmittedCountForTest != nil {
+		self.afterAdmittedCountForTest()
 	}
 	self.parkedSinceNanos.Store(0)
 }
@@ -8302,6 +8334,11 @@ type RemoteUserNatProvider struct {
 	afterReceiveSourceRetirementForTest func(Id)
 	afterSendSourceRetirementForTest    func(Id)
 	afterSourceRetirementForTest        func(Id)
+
+	// Runs in an admitted socket-owned return's producer once the source's
+	// outstanding count includes it. Nil in production; a source's evidence
+	// copies it when created, so set it before the source's first return.
+	afterReturnAdmissionCountForTest func()
 
 	afterUnreachableSourceReleaseForTest func(Id)
 	backendDegradedForTest               func() bool
@@ -8854,7 +8891,9 @@ func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourc
 			break
 		}
 	}
-	evidence := &sourceAckEvidence{}
+	evidence := &sourceAckEvidence{
+		afterAdmittedCountForTest: self.afterReturnAdmissionCountForTest,
+	}
 	self.sourceAckEvidences[sourceId] = evidence
 	return evidence
 }

@@ -117,6 +117,9 @@ func newAltHttpClient(
 			InitialPacketSize: H3InitialPacketByteCount,
 		},
 	}
+	// streams stopped mid body while their answers wait for the body share
+	// leave the turn's holder its window (net_http_body_ledger.go)
+	clientStrategy.boundResponseBodyQuicStreamWindows(transport.QUICConfig)
 	bounded := newAltQuicBoundedTransport(transport)
 	transport.Dial = func(
 		ctx context.Context,
@@ -358,7 +361,7 @@ func altDnsTld(settings *ClientStrategySettings) []byte {
 	if 0 < len(settings.DnsTlds) {
 		return settings.DnsTlds[mathrand.IntN(len(settings.DnsTlds))]
 	}
-	return []byte(DefaultExtenderDnsTld)
+	return []byte(DefaultDnsTld)
 }
 
 // dialAltQuicAttempt opens the endpoint for one candidate address, wraps it for

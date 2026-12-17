@@ -964,6 +964,12 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// evidence for one missing Pack. Recovery is limited to one immediate
 		// retransmit per item; ordinary timeout/backoff owns any further loss.
 		SelectiveAckGapThreshold: 3,
+		// A Pack written before the destination reported a network change went
+		// toward the path a handover took down, so one later delivery proves
+		// it lost and the handover's loss heals one round trip after the
+		// destination is back, not at a resend timer that backed off through
+		// the outage.
+		PeerNetworkChangeGapThreshold: 1,
 		// Recover a small scoreboard of proven holes per ACK round. QUIC still
 		// paces these writes; the cap prevents a window-wide retry burst.
 		SelectiveAckGapBurstSize: 4,
@@ -1687,6 +1693,16 @@ type ClientSettings struct {
 	EnableAckRouteWriteDiagnostics bool
 	// Set by a multi-client window before construction, never by packet callbacks.
 	ackRouteWriteFailureOwner *ackRouteWriteFailureCounters
+	// The owner's evidence about the device's own link, which the exit timers
+	// of a window client read (transfer_link_evidence.go). Set by a
+	// multi-client window before construction; nil keeps wall-time timers.
+	linkEvidence linkEvidenceFunction
+	// A gap between a carrier's reads longer than this ends its run of reads,
+	// so the carrier no longer counts as delivering
+	// (transfer_route_carrier_receive.go). Set by a multi-client window before
+	// construction (MultiClientSettings.CarrierReceiveRunBreak); non-positive
+	// leaves the carrier's reads out of the exit timers.
+	carrierReceiveRunBreak time.Duration
 
 	SendBufferSize    int
 	ForwardBufferSize int
@@ -2241,6 +2257,10 @@ type Client struct {
 	// (transfer_window_latency.go).
 	pathLatencyLock sync.Mutex
 	pathLatencies   map[Id]*pathLatencyState
+	// When a frame from each peer last arrived, in unix nanos (an
+	// *atomic.Int64 by peer Id), for a client that follows peer progress
+	// (transfer_peer_progress.go). Written by the receive pump.
+	peerArrivals sync.Map
 
 	clientId  Id
 	clientTag string
@@ -2544,6 +2564,7 @@ func NewClientWithTag(
 	// route/contract/stream/peer and ICE work survive Client.Close, overlap a
 	// subsequent connect, and produce the macOS reconnect CPU/pause pattern.
 	routeManager := NewRouteManagerWithLogger(client.ctx, clientTag, log)
+	routeManager.carrierReceiveRunBreak = settings.carrierReceiveRunBreak
 	contractManager := NewContractManager(client.ctx, client, settings.ContractManagerSettings)
 	webRtcManager := NewWebRtcManager(client.ctx, NewClientSignalSender(client), settings.WebRtcSettings)
 	streamManager := NewStreamManager(client.ctx, client, webRtcManager, settings.StreamManagerSettings)
@@ -5146,6 +5167,10 @@ func (self *Client) run() {
 				continue
 			}
 
+			// the peer is there and its path delivers, an acknowledgement or a
+			// resend included (transfer_peer_progress.go)
+			self.notePeerArrival(source.SourceId)
+
 			if ack != nil {
 				c := func() bool {
 					defer MessagePoolReturn(transferFrameBytes)
@@ -5826,6 +5851,15 @@ type SendBufferSettings struct {
 
 	// on ack timeout, no longer attempt to retransmit and notify of ack failure
 	AckTimeout time.Duration
+	// A shorter send-ack lifetime that ends a window client's sequence only
+	// while its owner's evidence shows the device's link delivers
+	// (transfer_link_evidence.go): an exit silent while the tunnel receives
+	// from others has stopped, and leaves at this bound, counted from no
+	// earlier than the start of that run of traffic. Without that evidence the
+	// sequence keeps AckTimeout. It does not shorten an item an unreliable
+	// carrier extended (UnreliableAckTimeout). Zero, the default, or a value at
+	// or past AckTimeout leaves only AckTimeout.
+	WarmAckTimeout time.Duration
 	// UnreliableAckTimeout extends (never shortens) an item's delivery lifetime
 	// after it has used a carrier without payload retransmission. Zero preserves
 	// AckTimeout. The extension is sticky per item across route changes.
@@ -5860,6 +5894,18 @@ type SendBufferSettings struct {
 	// recover the earliest missing Pack before its resend timeout. Zero disables
 	// gap recovery; each item can trigger it at most once.
 	SelectiveAckGapThreshold int
+	// The number of distinct later selectively acknowledged Packs that prove a
+	// Pack lost when the Pack was first written before the destination's
+	// latest network change notice (its network quality notification,
+	// transfer_peer_network_change.go). Such a Pack went toward the path the
+	// destination had before the change, which a handover takes down with
+	// what is on it: it is not late behind a later Pack the destination
+	// acknowledged, it is lost, and the reordering allowance of
+	// SelectiveAckGapThreshold does not apply. The recovery is the gap
+	// recovery's: one immediate write per item, inside
+	// SelectiveAckGapBurstSize. Non-positive, or not below
+	// SelectiveAckGapThreshold, keeps SelectiveAckGapThreshold.
+	PeerNetworkChangeGapThreshold int
 	// WindowLatencyBudget bounds the admitted window to twice what the
 	// destination delivers within its path round trip plus this budget, so a
 	// window grown on a queue-inflated round trip cannot stand as queue
@@ -7584,6 +7630,10 @@ type SendSequence struct {
 	// Owned by the send worker. Once applied, selective evidence stays known
 	// for the sequence lifetime even after cumulative progress clears it.
 	selectiveAckObserved bool
+	// When the destination's latest network change notice arrived, unix
+	// nanos, zero for none (transfer_peer_network_change.go). Written by the
+	// client's network quality worker, read by the send worker.
+	peerNetworkChangeNanos atomic.Int64
 	// Nil in production; deterministically observes full-flight recovery work.
 	beforeSelectiveAckRecoveryForTest func()
 
@@ -7654,6 +7704,9 @@ type SendSequence struct {
 	// networkQualityChangedOnPath); guarded by windowQualityLock
 	windowQualityPathGeneration  uint64
 	beforeWindowRetentionForTest func()
+	// Nil in production; counts receiver timing reads, so a regression pins
+	// one ring scan per window estimate without a timing assertion.
+	beforeReceiverWindowTimingForTest func()
 	// Protected by deliveredBytesMutex with the generation's checkpoints.
 	windowQualityAfterNanos int64
 	// the receiver's latest advertised hold (THROUGHPUTFIX §37.3)
@@ -7853,6 +7906,11 @@ func newSendSequenceWithLogicalLane(
 		protocolAdmission: newSendPackAdmission(max(1, sequenceBufferSize)),
 		ackWindow:         newSequenceAckWindow(),
 		resendQueue:       newResendQueue(resendQueueBudget, resendQueueMinByteCount),
+		// each entry's earliest end, the short bound included
+		ackLifetimes: sendAckLifetimes{
+			timeout:     sendBufferSettings.AckTimeout,
+			warmTimeout: sendBufferSettings.WarmAckTimeout,
+		},
 		// Immutable before publication; legacy control leases reuse this wake.
 		retainedAdmissionWake:  make(chan struct{}, 1),
 		sendItems:              []*sendItem{},
@@ -9277,7 +9335,7 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 		if 0 < threshold && gapRecoveryCount < burstSize && !lateNotLost &&
 			!item.selectiveGapRecovered &&
 			(item.ackTailProbeCount == 0 || item.recoveryKind != sendRecoveryNone) &&
-			threshold <= provingAckCount {
+			self.selectiveAckGapThresholdFor(item, threshold) <= provingAckCount {
 			item.selectiveGapRecovered = true
 			self.selectiveGapRecoveryActive = true
 			// New proof can accelerate recovery, but cannot postpone an
@@ -10610,10 +10668,9 @@ sendSequenceLoop:
 				)
 				self.ackLifetimes.update(item)
 				retainPastAckTimeout := item.acks.retainPastAckTimeout()
-				itemAckTimeout := item.sendTime.Add(item.ackTimeout).Sub(sendTime)
-				if progressTimeout := self.ackProgressDeadline(item).Sub(sendTime); itemAckTimeout < progressTimeout {
-					itemAckTimeout = progressTimeout
-				}
+				// the lifetime the index judges, head progress and the
+				// window's link evidence included (ackLifetimeDeadline)
+				itemAckTimeout := self.ackLifetimeDeadline(item, sendTime).Sub(sendTime)
 				if self.sendBuffer != nil && self.sendBuffer.forceAckTimeoutForTest != nil &&
 					self.sendBuffer.forceAckTimeoutForTest(self.id()) {
 					itemAckTimeout = 0
@@ -10626,7 +10683,7 @@ sendSequenceLoop:
 						// index removal alone cannot retire callbacks/credit/pools.
 						continue sendSequenceLoop
 					}
-					if self.ackLifetimeDisposition(item, item.sendTime.Add(item.ackTimeout)) == errSendAckLifetime {
+					if self.ackLifetimeDisposition(item, sendTime.Add(itemAckTimeout)) == errSendAckLifetime {
 						self.expireSendItem(item, sendTime)
 						continue sendSequenceLoop
 					}
@@ -10976,7 +11033,12 @@ sendSequenceLoop:
 							self.sendContractAcked &&
 							0 < len(self.sendItems) &&
 							self.sendContractCanUpdate(nextMessageByteCount))
-					compatible := sendPack.DeliverImmediately == nextSendPack.DeliverImmediately &&
+					// A logical group serializes only through processLogicalGroupChunk,
+					// which reports its range disposition before the write and checks
+					// that the group is still current. Coalesced here, it would reach
+					// the wire with neither.
+					compatible := !nextSendPack.logicalGroup &&
+						sendPack.DeliverImmediately == nextSendPack.DeliverImmediately &&
 						sendPack.NoBudget == nextSendPack.NoBudget &&
 						sendPack.Ack == nextSendPack.Ack &&
 						sendPack.ForceUnwrapped == nextSendPack.ForceUnwrapped &&
@@ -11883,6 +11945,19 @@ func (self *SendSequence) updateContractForMode(
 			return true
 		}
 
+		// This wait is one operation for its contract need: its requests carry
+		// the need's request id. Once it ends, with a contract, at its
+		// deadline, or with its sequence, the operation is over and its id
+		// with it, so a later wait for the same need is a new operation with a
+		// new id (ContractManagerSettings.CreateContractRequestIdTimeout).
+		needSeqIndex := self.contractSeqIndex
+		needKeys := map[ContractKey]bool{}
+		defer func() {
+			for needKey := range needKeys {
+				self.client.ContractManager().endCreateContractNeed(needKey, needSeqIndex)
+			}
+		}()
+
 		for {
 			if errors.Is(contractErr, errSendPackH1Envelope) {
 				return false
@@ -11915,6 +11990,7 @@ func (self *SendSequence) updateContractForMode(
 			// round-trip clears the degraded state.
 			degraded := self.backendDegraded()
 			if !degraded {
+				needKeys[metadata.key] = true
 				self.client.ContractManager().CreateContract(
 					metadata.key,
 					self.contractSeqIndex,
@@ -12074,11 +12150,14 @@ func (self *SendSequence) maybeRequestSuccessorContract(messageByteCount ByteCou
 	due, checkRemainingByteCount := self.successorContractDue(contract)
 	if due {
 		manager := self.client.ContractManager()
-		// While the client's rate-limit hold runs the request would only be
-		// dropped. Leave the successor due for the first write after the
-		// hold, without the queue and admission locks on every write until
-		// then. Lock-free: a hold this read misses, admission still drops.
-		if manager.createContractRateLimitHeld(time.Now()) {
+		// While the client's rate-limit hold, or for a contract it pays for
+		// its out-of-balance hold, runs the request would only be dropped.
+		// Leave the successor due for the first write after the hold, without
+		// the queue and admission locks on every write until then. Lock-free:
+		// a hold this read misses, admission still drops.
+		now := time.Now()
+		if manager.createContractRateLimitHeld(now) ||
+			(!self.companionContract && manager.outOfBalanceHeld(now)) {
 			contract.successorCheckRemainingByteCount.Store(int64(checkRemainingByteCount))
 			return
 		}
@@ -13590,18 +13669,23 @@ func (self *SendSequence) deliveredBytesSampleIntervalAt(at time.Time) time.Dura
 	if 0 < self.sendBufferSettings.DeliverySizedWindowScale {
 		interval := deliverySizedWindowSampleInterval
 		if self.rttWindow != nil {
-			// Keep two acknowledgement cycles in the fixed ring even at
-			// long RTTs. Leave two slots for checkpoint quantization.
 			_, residence, sampled := self.receiverWindowTiming(at)
 			if !sampled {
 				residence = self.rttWindow.estimate(at).Min + self.ackCompressionResidence()
 			}
-			slots := time.Duration(max(1, len(self.deliveredBytes)-2))
-			interval = max(interval, (2*residence+slots-1)/slots)
+			interval = self.deliveredBytesSampleIntervalForResidence(residence)
 		}
 		return interval
 	}
 	return self.sendBufferSettings.RttMinResendInterval / 4
+}
+
+// The window rule's cadence for a flight residence the caller already read.
+// Keep two acknowledgement cycles in the fixed ring even at long RTTs, and
+// leave two slots for checkpoint quantization.
+func (self *SendSequence) deliveredBytesSampleIntervalForResidence(residence time.Duration) time.Duration {
+	slots := time.Duration(max(1, len(self.deliveredBytes)-2))
+	return max(deliverySizedWindowSampleInterval, (2*residence+slots-1)/slots)
 }
 
 // deliveredRate reports the bytes acknowledged between the newest sample and
@@ -13661,8 +13745,19 @@ func (self *SendSequence) deliveryServiceEstimate(horizon time.Duration, now tim
 				residence += self.rttWindow.estimate(now).Min
 			}
 		}
-		horizon = min(horizon, max(4*interval, residence+2*interval))
+		horizon = standaloneDeliveryServiceHorizon(horizon, interval, residence)
 	}
+	return self.standaloneDeliveryServiceEstimate(horizon, now)
+}
+
+// A standalone history spans a few checkpoints past one flight residence,
+// never more than the caller's horizon.
+func standaloneDeliveryServiceHorizon(horizon, interval, residence time.Duration) time.Duration {
+	return min(horizon, max(4*interval, residence+2*interval))
+}
+
+// Reads the standalone checkpoint history over a horizon the caller bounded.
+func (self *SendSequence) standaloneDeliveryServiceEstimate(horizon time.Duration, now time.Time) (ByteCount, ByteCount, ByteCount) {
 	self.deliveredBytesMutex.Lock()
 	defer self.deliveredBytesMutex.Unlock()
 	rate, latest := deliveryServiceRates(self.deliveredBytes, self.deliveredBytesHead, self.deliveredBytesCount, horizon, now)
@@ -14051,7 +14146,7 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 	}
 	// The share: what this queue's pool would lend it at full demand, read now
 	// rather than frozen when the settings were built. The static permission
-	// ceiling (THROUGHPUTFIX §37.24).
+	// ceiling (THROUGHPUTFIX §38.9).
 	//
 	// Two things this deliberately is not. It is not the initial size: the
 	// initial is a starting value the rule climbs away from and never a bound,
@@ -14061,10 +14156,13 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 	// reserved elsewhere at that instant, and reading a transient as a limit
 	// pins the window at its floor for reasons that have nothing to do with
 	// the path. Obtainable is reported below for diagnosis and clamps nothing.
+	//
+	// A share of nothing is not the absence of a pool, which returned above. It
+	// is a pool the other attached queues' floors take whole, which lends this
+	// sequence nothing past its own floor, so the ceiling is the floor. Read as
+	// no pool, it took the whole pool instead, and the queue whose floor filled
+	// the pool raised every window from its floor to the pool.
 	ceiling := self.resendQueue.LendableByteCount()
-	if ceiling <= 0 {
-		ceiling = budget.TotalByteCount()
-	}
 	ceiling = max(ceiling, floor)
 	configuredCeiling := self.sendBufferSettings.DeliverySizedWindowCeilingByteCount
 	if 0 < configuredCeiling {
@@ -14217,14 +14315,22 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 		}
 	}
 	estimate.SampleCount = self.deliveredSampleCount()
-	serviceHorizon := max(2*estimate.WindowRoundTrip, 4*self.deliveredBytesSampleIntervalAt(now))
+	// The cadence and the standalone horizon size from the same receiver
+	// timing read above, rather than each scanning the ring again.
+	sampleResidence := receiverResidence
+	if !receiverSampled {
+		sampleResidence = roundTrip.Min + self.ackCompressionResidence()
+	}
+	sampleInterval := self.deliveredBytesSampleIntervalForResidence(sampleResidence)
+	serviceHorizon := max(2*estimate.WindowRoundTrip, 4*sampleInterval)
 	var service, serviceSupported, latestService ByteCount
 	var serviceProofAtNanos int64
 	if sharedService := self.windowPacer.service; sharedService != nil {
 		service, serviceSupported, latestService, serviceProofAtNanos = sharedService.measureCapacityEvidence(serviceHorizon, now, retainService)
 	} else {
 		// Standalone checkpoint histories have no shared physical epochs.
-		service, serviceSupported, latestService = self.deliveryServiceEstimate(serviceHorizon, now, retainService)
+		service, serviceSupported, latestService = self.standaloneDeliveryServiceEstimate(
+			standaloneDeliveryServiceHorizon(serviceHorizon, sampleInterval, sampleResidence), now)
 	}
 	estimate.ServiceByteRate = service
 	// A few complete data frames establish serialization even when the
@@ -14278,7 +14384,7 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 	// of round trips where those are long
 	minSpan := max(
 		2*estimate.WindowRoundTrip,
-		4*self.deliveredBytesSampleIntervalAt(now),
+		4*sampleInterval,
 	)
 	delivered, span, spanStartNanos, ok := self.deliveredRate(minSpan)
 	if !ok {
@@ -15940,7 +16046,14 @@ type ReceiveBufferSettings struct {
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
 	GapTimeout       time.Duration
-	IdleTimeout      time.Duration
+	// A shorter gap timeout that ends a window client's sequence only while
+	// its owner's evidence shows the device's link delivers
+	// (transfer_link_evidence.go): a hole an exit has not repaired while the
+	// tunnel receives from others is the exit's. Without that evidence the
+	// sequence keeps GapTimeout. Zero, the default, or a value at or past
+	// GapTimeout leaves only GapTimeout.
+	WarmGapTimeout time.Duration
+	IdleTimeout    time.Duration
 	// Physical escrow reserved before acknowledging a retained original. One
 	// exact same-identity promoted head may borrow it; nonpositive withholds
 	// those commitments. The default covers a 16-KiB proof root plus the inline
@@ -18407,7 +18520,7 @@ func (self *ReceiveSequence) Run() {
 					if gapHandoff.active && gapHandoff.next != self.nextSequenceNumber {
 						gapHandoff.active = false
 					}
-					itemGapDeadline := item.receiveTime.Add(self.receiveBufferSettings.GapTimeout)
+					itemGapDeadline := self.gapTimeoutDeadline(item.receiveTime, time.Now())
 					itemGapTimeout := time.Until(itemGapDeadline)
 					if itemGapTimeout <= 0 || gapHandoff.active {
 						if !gapHandoff.active {
@@ -21362,6 +21475,9 @@ func (self *SendSequence) ContractWaitTime() (time.Duration, int64) {
 // Shared receiver evidence describes confirmed H1 delivery. Other current
 // carrier policies use this lane's paired samples without erasing H1 siblings.
 func (self *SendSequence) receiverWindowTiming(at time.Time) (time.Duration, time.Duration, bool) {
+	if self.beforeReceiverWindowTimingForTest != nil {
+		self.beforeReceiverWindowTimingForTest()
+	}
 	if service := self.windowPacer.service; service != nil && self.transferFlightPolicy().h1Only {
 		if adjusted, residence, sampled := service.receiverWindowEstimate(at); sampled {
 			return adjusted, residence, true

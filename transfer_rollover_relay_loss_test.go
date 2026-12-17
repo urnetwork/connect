@@ -193,8 +193,10 @@ func exerciseRolloverRelayLoss(t *testing.T, loss rolloverRelayLoss, messageCoun
 			at   time.Time
 		}
 		var workers sync.WaitGroup
+		var lines []chan delayed
 		relay := func(in <-chan []byte, out chan<- []byte, forward bool) {
 			line := make(chan delayed, 8192)
+			lines = append(lines, line)
 			workers.Add(2)
 			go func() {
 				defer workers.Done()
@@ -292,6 +294,12 @@ func exerciseRolloverRelayLoss(t *testing.T, loss rolloverRelayLoss, messageCoun
 			for _, route := range []chan []byte{forwardIn, forwardOut, reverseIn, reverseOut} {
 				for len(route) != 0 {
 					MessagePoolReturn(<-route)
+				}
+			}
+			// frames still on the simulated wire when the relays stopped
+			for _, line := range lines {
+				for len(line) != 0 {
+					MessagePoolReturn((<-line).wire)
 				}
 			}
 		}()

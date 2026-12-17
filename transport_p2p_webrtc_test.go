@@ -5748,6 +5748,29 @@ func TestWebRtcNetworkChangeDispatchDoesNotBlockHostCallback(t *testing.T) {
 	releaseFastPathConfiguration()
 }
 
+// testingWaitingForOfferSignalSender consumes signals and closes waiting once
+// a batch asks for an offer, as a passive's Run does when its setup is done.
+type testingWaitingForOfferSignalSender struct {
+	waiting chan struct{}
+	once    sync.Once
+}
+
+// SendSignal consumes one owned signaling frame.
+func (self *testingWaitingForOfferSignalSender) SendSignal(_ Id, frame *protocol.Frame, _ ...any) {
+	defer MessagePoolReturn(frame.MessageBytes)
+	signals := &protocol.ExchangeSignals{}
+	if err := ProtoUnmarshal(frame.MessageBytes, signals); err != nil {
+		panic(err)
+	}
+	for _, signal := range signals.Signals {
+		if signal.GetSignalType() == protocol.SignalType_WaitingForSdpOffer {
+			self.once.Do(func() {
+				close(self.waiting)
+			})
+		}
+	}
+}
+
 func TestWebRtcInvalidSdpAndEarlyCandidateDoNotPoisonRetransmit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -5756,7 +5779,8 @@ func TestWebRtcInvalidSdpAndEarlyCandidateDoNotPoisonRetransmit(t *testing.T) {
 	settings.Log = NewNoopLogger()
 	settings.IceServerUrls = nil
 	settings.UseLoopbackOnlyIceInterfaces = true
-	manager := newTestWebRtcManager(t, ctx, &testing_noopSignalSender{}, settings)
+	sender := &testingWaitingForOfferSignalSender{waiting: make(chan struct{})}
+	manager := newTestWebRtcManager(t, ctx, sender, settings)
 
 	streamId := NewId()
 	passiveWebRtcConn, err := manager.NewP2pConnPassive(
@@ -5765,6 +5789,15 @@ func TestWebRtcInvalidSdpAndEarlyCandidateDoNotPoisonRetransmit(t *testing.T) {
 	)
 	AssertEqual(t, err, nil)
 	passive := passiveWebRtcConn.(*peerConn)
+	// An offer that arrives before the passive's Run has set up waits for it
+	// (TestWebRtcOfferBeforePassiveSetupNegotiatesTheFastPath). This test
+	// reads each offer's result as it returns, so it offers once Run, set up,
+	// asks for one.
+	select {
+	case <-sender.waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the passive did not ask for an offer")
+	}
 
 	invalidSdp, err := json.Marshal(&webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,

@@ -38,7 +38,7 @@ import (
 //     handshake bound (30 s). Until h1 has failed the lower family waits, so a
 //     transport whose h1 is reconnecting dials no dns carrier meanwhile. Nor
 //     does it once direct H3 has failed: the dns carriers come to the gate only
-//     after PlatformTransport.holdAfterH1Loss.
+//     after PlatformTransport.waitH1DialProgress.
 //
 // A lease carries a receive clock in its context, which its dial's packet
 // conns and QUIC trace report to (quic_dial_race.go). A dial without a clock
@@ -449,9 +449,11 @@ func (self *PlatformTransport) h1Failed() bool {
 }
 
 // Records an h1 dial's outcome, or a network change, after which none has
-// failed.
+// failed. The h3 carriers that wait on h1's progress read it there too
+// (transport_h1_dial_progress.go).
 func (self *PlatformTransport) setH1DialFailed(failed bool) {
 	if self.h1DialFailed.Swap(failed) != failed {
 		self.h3Gate.notifyChanged()
 	}
+	self.noteH1DialFailed(failed)
 }

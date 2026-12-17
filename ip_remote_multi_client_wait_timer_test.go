@@ -106,6 +106,7 @@ func TestResizeWaitsOnOneTimer(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		nil,
 	)
 	time.Sleep(5 * settings.WindowResizeTimeout)
 

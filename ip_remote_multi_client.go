@@ -283,10 +283,19 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		SequenceBufferSize:            32,
 		SynRetryPublicationBatchSize:  32,
 		SynRetryPublicationRetryDelay: 100 * time.Millisecond,
-		SequenceIdleTimeout:           5 * time.Minute,
+		// the longest wait of a mainstream stack that still waits on its SYN:
+		// Linux at tcp_syn_retries 6 sends its last SYN at 63 s and gives up 64 s
+		// later
+		SynRetryPublicationMaxSourceSilence: 64 * time.Second,
+		SequenceIdleTimeout:                 5 * time.Minute,
 		// tcp connections are routinely idle between requests and users still
 		// consider them open; traditional vpns hold nat state for 5-30 minutes
 		TcpSequenceIdleTimeout: 600 * time.Second,
+		// the tunnel nat's default cap (TunnelNatMaxFlowCount); a tunnel nat's
+		// own cap lowers it
+		MaxFlowCount: 16 * 1024,
+		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
+		MaxFlowCountTcpLiveTimeout: 300 * time.Second,
 
 		// a window's ipv6 minimum from dualstack providers, dualproto
 		// providers before tcp ones, and the limited window for the tcp
@@ -353,17 +362,35 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// bounded phases; slow platform setup cannot spend the ping interval.
 		WindowClientSetupTimeout: 30 * time.Second,
 		PingTimeout:              30 * time.Second,
-		CPingTimeout:             30 * time.Second,
+		// the idle ping's ack wait, past the 30 s send-ack lifetime
+		// (AckTimeout) by a ping rest. An unanswered ping convicts nothing by
+		// itself; its lifetime does, when it ends the ping's sequence. At 30 s
+		// the wait and the lifetime ran out together and the wait won, since
+		// the lifetime starts at the ping's write, after the wait began: an
+		// idle exit whose provider was gone was never convicted unless
+		// something showed the device's link delivers. A ping still
+		// unanswered here was held by the device's own silence
+		// (transfer_link_evidence.go), and only the ping loop ends.
+		CPingTimeout: 40 * time.Second,
 		// a minute between asks for Fixed IP's fixed exit while on its backup
 		StickyPrimaryRecheckInterval: 60 * time.Second,
 		// the providers of a backup place tried before discovery
 		StickyBackupPlaceTryCount: 3,
 		// the rest between continuous pings. decoupled from `CPingTimeout` (the
 		// ack wait) so a dead idle client is detected within
-		// ~CPingRestTimeout+CPingTimeout instead of ~2x CPingTimeout
+		// ~CPingRestTimeout plus its ping's send-ack lifetime, inside
+		// CPingTimeout, instead of ~2x CPingTimeout
 		CPingRestTimeout: 10 * time.Second,
 		// a lower ack timeout helps cycle through bad providers faster
 		AckTimeout: 30 * time.Second,
+		// no shorter bound while the link delivers; the apps set one (sdk
+		// app_window_exit_timers.go)
+		WarmAckTimeout: 0,
+		// two of the platform's heartbeats, which follow the transport's 5 s
+		// pings (PlatformTransportSettings.PingTimeout)
+		CarrierReceiveRunBreak: 10 * time.Second,
+		// three heartbeats, half the platform transport's ReadTimeout
+		CarrierSilenceTimeout: 15 * time.Second,
 		// the platform transport's default ReadTimeout
 		// (DefaultPlatformTransportSettings), which the API generator uses per
 		// client instead
@@ -475,6 +502,12 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// drawn again every round, short enough that a provider that was only
 		// briefly failing is back within minutes
 		EvaluationFailureCooloff: 5 * time.Minute,
+		// half the 30 s ping budget: at a 1.5 s round trip, 15 s is ten round
+		// trips, room for the contract, the post-quantum seal (two round trips
+		// and the key history fetch), the ping, and one lost round trip's 3 s
+		// resend. A carrier that came up for less of the budget than this
+		// gave the provider too little to answer.
+		EvaluationMinCarrierShare: 0.5,
 		// the egress-dial lines' cadence (controlDialLogInterval)
 		EvaluationFailureLogInterval: 5 * time.Second,
 		// a connect server restart's transport reconnect ends well inside it
@@ -570,6 +603,10 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		DegradedMode:            &atomic.Bool{},
 		DegradedLivenessScale:   3.0,
 		RemovalReceiveQueueSize: 256,
+		// the teardown packets of a few exits ended at once, past what a
+		// small queue takes: the 2026-12-16 Pixel trace tore down 23 and 59
+		// flows of single exits into the mobile policy's 16 slots
+		RemovalTeardownBacklogSize: 256,
 		// One native bridge batch is at most 64 packets / 96 KiB. Keep the
 		// default ownership transaction no larger than that; mobile profiles can
 		// select smaller chunks without changing bridge acceptance.
@@ -646,6 +683,9 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// see the field comments
 		ProberAttemptMinInterval: time.Minute,
 		ProberReprobeInterval:    10 * time.Minute,
+		// a cold-start sweep of a full window inside a few scans, with never
+		// more than a few kilobytes of probe traffic outstanding
+		ProberConcurrency: 4,
 		// a tcp handshake through a provider to a live site completes well
 		// inside this on any network worth keeping; past it the answer is not
 		// coming, and a probe that waits longer only delays a sweep
@@ -730,6 +770,19 @@ type MultiClientSettings struct {
 	// A client with no local route (NeverRouteLocally) dials nothing: its local
 	// nat has no egress (LocalUserNatSettings.NoEgress), and this is not used.
 	LocalDialContextSettings *DialContextSettings
+	// LocalUserNatSettings, when set, is the internal local user nat's profile
+	// from the client's owner: flow caps, buffers and memory ledger
+	// (MemoryBudget). An owner with a ledger passes it so that the flows this
+	// client routes locally are charged to it. A full ledger refuses a new
+	// local flow, and the packet drops, as in the owner's other nats; it never
+	// moves to a provider. The client builds the nat from a copy and keeps its
+	// own rules: no per-source cap (every local flow is this client's), its Log
+	// when the settings have none, LocalDialContextSettings when set, and no
+	// egress when NeverRouteLocally. A nat the ledger refuses at construction
+	// is admitted by a later local send once the ledger has released capacity;
+	// until then the local route drops. Nil builds DefaultLocalUserNatSettings,
+	// sized from the process target, with no ledger.
+	LocalUserNatSettings *LocalUserNatSettings
 
 	SequenceBufferSize int
 	// Maximum paid SYN owners or empty publication events examined per reaper
@@ -742,12 +795,37 @@ type MultiClientSettings struct {
 	// to ten retry passes per second without delaying uncontended work.
 	// Nonpositive disables publication work and index admission.
 	SynRetryPublicationRetryDelay time.Duration
-	SequenceIdleTimeout           time.Duration
+	// A newly published provider replays a flow's paid SYN only while its
+	// source sent a native SYN less than this long ago. The paid copy stands in
+	// for the source's next retransmission; a source silent this long has given
+	// up its connect, and a SYN replayed then reaches a destination for a
+	// connection nobody waits on. Nonpositive disables the bound.
+	SynRetryPublicationMaxSourceSilence time.Duration
+	SequenceIdleTimeout                 time.Duration
 	// TcpSequenceIdleTimeout is the idle timeout for tcp flows specifically.
 	// 0 falls back to SequenceIdleTimeout, restoring the previous single-value
 	// behavior. See `sequenceIdleTimeout`.
 	TcpSequenceIdleTimeout time.Duration
-	WindowSizes            map[WindowType]WindowSizeSettings
+	// The most flow generations the multi client holds
+	// (ip_remote_multi_client_flow_table_cap.go). A new flow at the cap first
+	// retires one held generation, the cheapest to lose as the tunnel nat ranks
+	// its flows, least recently active first, so the table follows this count
+	// and not the rate of new flows times the idle timeouts above. With a
+	// TunnelNat the cap is the lower of this and the nat's MaxFlowCount (4,096
+	// on the iOS extension): every flow crosses the nat, so a generation past
+	// its cap is one the nat has dropped. 16,384, the tunnel nat's own default
+	// cap, bounds a client without one at about 100 MB, at about 6 KB a
+	// generation with its indexes. Non-positive sets no cap of its own: the
+	// tunnel nat's holds when one is set, and none otherwise.
+	MaxFlowCount int
+	// At the cap, a TCP connection answered by its last packet and active within
+	// this is live, retired only when every generation held is one (see
+	// MaxFlowCount). 300 s, the provider's TCP idle reaper
+	// (DefaultTcpBufferSettings), as the tunnel nat ranks its connections: one
+	// idle past it is gone at its provider. Non-positive keeps every answered
+	// connection live until its idle timeout.
+	MaxFlowCountTcpLiveTimeout time.Duration
+	WindowSizes                map[WindowType]WindowSizeSettings
 	// Positive limits cap only default windows; explicit profiles and fixed
 	// destinations keep their caller-selected topology. Zero is unchanged.
 	WindowSizeLimit int
@@ -762,8 +840,10 @@ type MultiClientSettings struct {
 	// window's rank mode alone. Such a multi client builds no limited window,
 	// whatever LimitedWindowSizeFraction or SetLimitedWindowSizeFraction say:
 	// its normal windows hold the tcp providers themselves. A flow still races
-	// only the exits whose labels carry it, so udp never reaches a tcp exit,
-	// and a udp flow with none in its windows is answered as unroutable.
+	// only the exits whose labels carry it, so udp never reaches a tcp exit;
+	// the window a udp flow asks first keeps one exit that carries udp
+	// (UdpSwapDemandHold), and a udp flow with none in its windows is answered
+	// as unroutable.
 	//
 	// An empty member reads as the default, and a protocol other than any as
 	// dualproto: tcp is the limited window's.
@@ -937,7 +1017,39 @@ type MultiClientSettings struct {
 	// evaluated alone, as a re-dial is. 3 (owner, 2026-12-08: "Try others
 	// there first"). Below 1 tries one.
 	StickyBackupPlaceTryCount int
-	AckTimeout                time.Duration
+	// The send-ack lifetime of a window client
+	// (SendBufferSettings.AckTimeout): how long an exit may go without
+	// acknowledging anything it was sent before its sequence closes and the
+	// window removes it. A window client never counts the time the device's
+	// own link is silent: while its carrier is down, the tunnel is silent, or
+	// the host just resumed, and before a network change
+	// (transfer_link_evidence.go).
+	AckTimeout time.Duration
+	// The shorter send-ack lifetime of a window client while the device's
+	// link delivers: the tunnel received return traffic within
+	// ReliabilitySettings.UplinkStalenessGate, so an exit that acknowledges
+	// nothing has stopped, and leaves at this bound instead of AckTimeout
+	// (SendBufferSettings.WarmAckTimeout). Zero, the default, or a value at or
+	// past AckTimeout gives every exit AckTimeout.
+	WarmAckTimeout time.Duration
+	// How long a window client's carrier may go without reading anything
+	// from the platform, its heartbeats included, and still count as
+	// delivering (transfer_route_carrier_receive.go). While it reads within
+	// this bound the device's link delivers even with one exit or an idle
+	// tunnel, so an exit that acknowledges nothing leaves at the short
+	// bounds (WarmAckTimeout). Two of the platform's heartbeats, which follow
+	// the transport's pings every PlatformTransportSettings.PingTimeout, 5 s.
+	// Non-positive leaves the carrier's reads out of the exit timers.
+	CarrierReceiveRunBreak time.Duration
+	// How long a window client's carrier that read from the platform before
+	// may read nothing, not even the heartbeats, before the window re-dials
+	// it (MultiClientGeneratorCarrierRedial). A fade or a carrier NAT rebind
+	// the device never reports black-holes a carrier that stays registered;
+	// the exit timers and the channel's verdicts hold from
+	// CarrierReceiveRunBreak on, so the dead connection is replaced before any
+	// exit is judged on it, ahead of the transport's own ReadTimeout (30 s).
+	// Three heartbeats. Non-positive never re-dials.
+	CarrierSilenceTimeout time.Duration
 	// BlackholeTimeout is the fallback no-send-ACK liveness interval for a
 	// generator without MultiClientGeneratorReadTimeout. The API generator
 	// uses its effective per-client transport ReadTimeout instead, so a
@@ -1298,12 +1410,13 @@ type MultiClientSettings struct {
 	// How long a udp flow that no exit could carry keeps the first window it
 	// would use, when that window asks for any protocol
 	// (NormalWindowSelectors), looking for an exit that can, each such flow
-	// restarting it (ip_remote_multi_client_udp_swap.go). While it lasts and
-	// the window holds no exit labelled dualproto, the window probes for a
-	// dualproto provider and, at capacity, gives a flowless tcp-only exit's
-	// slot to it, as the ipv6 family swap does. The user's Fixed IP never
-	// swaps. Default 5 minutes. Non-positive: no udp swap. A window that asks
-	// for dualproto ignores it.
+	// restarting it (ip_remote_multi_client_udp_swap.go). While it lasts, and
+	// always for the window a udp flow asks first (quality in auto), a window
+	// that holds no exit labelled dualproto probes for a dualproto provider
+	// and, at capacity, gives a flowless tcp-only exit's slot to it, as the
+	// ipv6 family swap does. The user's Fixed IP never swaps. Default 5
+	// minutes. Non-positive: no udp swap. A window that asks for dualproto
+	// ignores it.
 	UdpSwapDemandHold time.Duration
 	// How long the udp swap waits before asking again once the platform
 	// offered no dualproto provider, or after UdpSwapStarveAfterFailures
@@ -1335,6 +1448,15 @@ type MultiClientSettings struct {
 	// verdict removed (ip_remote_multi_client_cooloff.go). Non-positive
 	// disables the cool-off: the next round may offer the same provider again.
 	EvaluationFailureCooloff time.Duration
+	// The share of a candidate's evaluation, its ping budget (PingTimeout) at
+	// the ping's deadline, that its own carrier must have been up, and the
+	// device's link neither silent nor rebased, before an unanswered
+	// evaluation ping counts against the provider (candidateLinkLate). A carrier that came up late, on a phone whose
+	// carrier budget was full or a slow link, sent the provider too little to
+	// be answered in time; the failure is local and cools nothing off.
+	// Non-positive judges every candidate whose carrier registered at all;
+	// above 1 is 1.
+	EvaluationMinCarrierShare float64
 	// EvaluationFailureLogInterval is the per-line-shape emission floor for a
 	// window's unconditional evaluation-failure lines: client create, ping,
 	// budget and empty-enumerate failures. A hung window retries
@@ -1437,6 +1559,11 @@ type MultiClientSettings struct {
 	// call carries nothing of the packet: no address, port or content. It runs
 	// on the send path and must not block. Nil calls nothing.
 	NeverLocalSmtpAttempt func()
+	// TunnelNat is the device's tunnel nat (tunnel_nat.go), shared by every
+	// multi client the device builds: packets from its mapped tuns leave from
+	// their entries, and returns are restored before delivery
+	// (ip_remote_multi_client_tunnel_nat.go). Nil passes packets as they are.
+	TunnelNat *TunnelNat
 
 	// used when reconnect scale is not set in a custom performance profile
 	DefaultReconnectScale float64
@@ -1473,6 +1600,22 @@ type MultiClientSettings struct {
 	// window maintenance, and repeated removals must not grow memory without
 	// bound.
 	RemovalReceiveQueueSize int
+	// RemovalTeardownBacklogSize bounds the teardown packets, in packets,
+	// held for the removal receive worker while its queue
+	// (RemovalReceiveQueueSize) is full: the reset or unreachable a removal,
+	// the idle reaper, a quarantine or a send error synthesizes for each flow
+	// it ends. A removal offers one per flow of its exit at once, which a
+	// small queue cannot take even while the worker drains it (the mobile
+	// memory policy sizes it to the sequence buffers, 16), and a source that
+	// misses its reset waits out its own retransmission backoff on a flow
+	// that is gone. The producers never wait, so window maintenance never
+	// waits on the device's consumer; a packet past the backlog is dropped
+	// and counted (removalReceiveDropCount), as a packet past the queue was.
+	// Each held packet costs its queue entry, a synthesized packet of a few
+	// dozen bytes and its ended flow's state until delivered; the backlog
+	// holds nothing once it drains. Non-positive turns it off: a full queue
+	// drops.
+	RemovalTeardownBacklogSize int
 	// beforeRaceCommitDeliveryForTest observes the race-commit burst before it
 	// is handed to the removal receive worker.
 	beforeRaceCommitDeliveryForTest func(client *multiClientChannel, packetCount int)
@@ -1697,6 +1840,12 @@ type MultiClientSettings struct {
 	// progress refreshes them for free (see touchQualificationOnReceive).
 	// Non-positive asks again as often as ProberAttemptMinInterval allows.
 	ProberReprobeInterval time.Duration
+	// How many qualification probe passes may be in flight at once, those of
+	// the prober loop and of ProbeAllExits together (probePassSchedule). A
+	// pass is a handful of packets but up to about 2x ProbeTimeout of
+	// waiting; the others wait their turn, at most one pass per exit. Fixed
+	// for the multi client's life. Non-positive runs one pass at a time.
+	ProberConcurrency int
 
 	// DataOnlyProviderProbe lets an application-owned, finite probe evaluate
 	// one explicitly fixed provider with its real traffic. It is effective
@@ -2171,9 +2320,13 @@ type RemoteUserNatMultiClient struct {
 	// Native ready-only offers can refuse unavailable routes or admission
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
+	// the generations the flow table's cap retired
+	// (ip_remote_multi_client_flow_table_cap.go)
+	flowTableCapRetiredCount atomic.Uint64
 	// Best-effort removal-generated packets are delivered by one isolated
 	// worker. A permanently blocked downstream therefore cannot wedge the
-	// maintenance paths; the fixed queue caps retained packets and memory.
+	// maintenance paths; the fixed queue and the teardown backlog below cap
+	// retained packets and memory.
 	removalReceiveQueue         chan receivePacket
 	removalReceiveDone          chan struct{}
 	removalReceiveDropCount     atomic.Uint64
@@ -2182,6 +2335,14 @@ type RemoteUserNatMultiClient struct {
 	// worker's exit so pooled bytes handed to it are always returned.
 	removalReceiveOwnedLock   sync.Mutex
 	removalReceiveOwnedClosed bool
+	// The teardown packets the full queue could not take, oldest first, at
+	// most RemovalTeardownBacklogSize, for the worker to deliver after the
+	// queue (enqueueRemovalReceive); nil while empty. removalTeardownLock is a
+	// leaf lock. removalTeardownWake, capacity one, tells the worker the
+	// backlog has packets; nil (bare fixtures) holds no backlog.
+	removalTeardownLock    sync.Mutex
+	removalTeardownBacklog []receivePacket
+	removalTeardownWake    chan struct{}
 	// Executing timer callbacks can own race replies after the flow ledger
 	// has surrendered them. Pending timers own no detached packets.
 	raceCompletions *lifecycleAdmission
@@ -2266,7 +2427,11 @@ type RemoteUserNatMultiClient struct {
 	// old generation still needs its client/affinity cleanup without deleting
 	// the replacement. Provider probes deliberately stay out and retain their
 	// explicit unregister lifecycle.
-	flowUpdates      map[*multiClientChannelUpdate]bool
+	flowUpdates map[*multiClientChannelUpdate]bool
+	// flowUpdates' generations by their class at their last packet, each least
+	// recently active first, for the cap
+	// (ip_remote_multi_client_flow_table_cap.go).
+	flowOrders       [multiClientFlowOrderCount]multiClientFlowOrder
 	affinityIp4Paths map[Ip4Path]map[Ip4Path]time.Time
 	affinityIp6Paths map[Ip6Path]map[Ip6Path]time.Time
 	// The affinity index entries that no longer name their tuple's current
@@ -2348,8 +2513,12 @@ type RemoteUserNatMultiClient struct {
 	// developer-menu action is rare enough that serializing it costs nothing.
 	reliabilitySettingsLock sync.Mutex
 
-	localUserNat      *LocalUserNat
-	localUserNatUnsub func()
+	// Set at construction and never changed, so the send paths read it
+	// unlocked; nil when the ledger refused it, and localUserNatAdmission
+	// admits it later (localNat).
+	localUserNat          *LocalUserNat
+	localUserNatUnsub     func()
+	localUserNatAdmission *multiClientLocalNatAdmission
 
 	// nil when `IpAssocSettings` is not set
 	ipAssoc *IpAssoc
@@ -2489,6 +2658,9 @@ type RemoteUserNatMultiClient struct {
 	// a real one cannot be made to do without transports. Production leaves it
 	// nil, and the real pass (probeProviderPass) is used.
 	probePassFunc func(client *multiClientChannel)
+	// the probe passes of the prober loop and ProbeAllExits; see probePasses
+	probePassScheduleOnce sync.Once
+	probePassSchedule     *probePassSchedule
 
 	// uplinkLastIngressNanos is the unix-nano time the local uplink last
 	// proved it delivers: the last provider-originated packet to arrive, or
@@ -2497,6 +2669,12 @@ type RemoteUserNatMultiClient struct {
 	// uplinkStampCoarseness so a download does not rewrite it per packet. See
 	// stampUplinkIngress and uplinkGate.
 	uplinkLastIngressNanos atomic.Int64
+	// The unix-nano time the current run of ingress began: the first stamp
+	// after a break longer than the uplink freshness bar. The exit timers
+	// count their short bound from it (linkEvidence), so an exit that just
+	// came through a silence of ours is not judged on traffic that resumed a
+	// moment ago. Written beside uplinkLastIngressNanos.
+	uplinkWarmSinceNanos atomic.Int64
 	// The unix-nano time the device last handed the tunnel a user packet,
 	// coarsened to UserSendStampCoarseness. A window whose balance came back
 	// reads it to tell an idle device from one a user is waiting on
@@ -3279,18 +3457,13 @@ func NewRemoteUserNatMultiClient(
 
 	securityPolicyStats := DefaultSecurityPolicyStatsCollector()
 
-	localUserNatSettings := DefaultLocalUserNatSettings()
-	// no ulimit for local traffic
-	localUserNatSettings.UdpBufferSettings.UserLimit = 0
-	localUserNatSettings.TcpBufferSettings.UserLimit = 0
-	localUserNatSettings.Log = log
-	if settings.LocalDialContextSettings != nil {
-		localUserNatSettings.UdpBufferSettings.DialContextSettings = settings.LocalDialContextSettings
-		localUserNatSettings.TcpBufferSettings.DialContextSettings = settings.LocalDialContextSettings
+	localUserNatSettings := multiClientLocalUserNatSettings(settings, log)
+	var localUserNatCapacity <-chan struct{}
+	if localUserNatSettings.MemoryBudget != nil {
+		// taken before the admission, so a release after a refusal is not lost
+		localUserNatCapacity = localUserNatSettings.MemoryBudget.CapacityNotify()
 	}
-	// a client with no local route has a local nat with no egress, so no
-	// path that reaches the nat sends from this host
-	localUserNatSettings.NoEgress = settings.NeverRouteLocally
+	// nil only when the ledger refuses the nat (localUserNatAdmission)
 	localUserNat := NewLocalUserNat(cancelCtx, "multi local", localUserNatSettings)
 
 	multiClient := &RemoteUserNatMultiClient{
@@ -3327,6 +3500,13 @@ func NewRemoteUserNatMultiClient(
 		flowReaperDone:               make(chan struct{}),
 		raceCompletions:              newLifecycleAdmission(),
 		removalReceiveDone:           make(chan struct{}),
+		removalTeardownWake:          make(chan struct{}, 1),
+	}
+	if localUserNat == nil {
+		log.Warningf("[multi]local nat refused by its ledger; the local route drops until the ledger has room\n")
+		multiClient.localUserNatAdmission = newMultiClientLocalNatAdmission(
+			cancelCtx, localUserNatSettings, localUserNatCapacity, multiClient.localReceivePacket, log,
+		)
 	}
 	// every count recorded through the counters wakes a parked event epoch
 	multiClient.packetStatsCounters.changed = multiClient.eventEpochChange
@@ -3404,6 +3584,7 @@ func NewRemoteUserNatMultiClient(
 		multiClient.reliabilitySettings,
 		multiClient.uplinkGate,
 		multiClient.uplinkLastIngress,
+		multiClient.linkEvidence,
 		multiClient.reliabilityMetricsRef,
 		multiClient.clientFlowCount,
 		multiClient.providerQualified,
@@ -3434,6 +3615,7 @@ func NewRemoteUserNatMultiClient(
 			multiClient.reliabilitySettings,
 			multiClient.uplinkGate,
 			multiClient.uplinkLastIngress,
+			multiClient.linkEvidence,
 			multiClient.reliabilityMetricsRef,
 			multiClient.clientFlowCount,
 			multiClient.providerQualified,
@@ -3469,6 +3651,7 @@ func NewRemoteUserNatMultiClient(
 				multiClient.reliabilitySettings,
 				multiClient.uplinkGate,
 				multiClient.uplinkLastIngress,
+				multiClient.linkEvidence,
 				multiClient.reliabilityMetricsRef,
 				multiClient.clientFlowCount,
 				multiClient.providerQualified,
@@ -3503,7 +3686,9 @@ func NewRemoteUserNatMultiClient(
 		limitedWindow.resizeMonitor.NotifyAll()
 	}
 
-	multiClient.localUserNatUnsub = localUserNat.AddReceivePacketCallback(multiClient.localReceivePacket)
+	if localUserNat != nil {
+		multiClient.localUserNatUnsub = localUserNat.AddReceivePacketCallback(multiClient.localReceivePacket)
+	}
 
 	// the apps' status reads the normal windows: the limited window adds its
 	// address-family and udp availability only, never its size, readiness,
@@ -5824,14 +6009,16 @@ func sequenceIdleTimeoutWithSettings(ipPath *IpPath, reliabilitySettings *Reliab
 }
 
 // retiredMultiClientFlow carries the leaf-lock work out of stateLock. The
-// reaper removes routing ownership atomically under the parent lock, then
-// records rewards, constructs any teardown packet, and closes race state with
-// no parent lock held.
+// reaper, and the flow table's cap, remove routing ownership atomically under
+// the parent lock, then record rewards, construct any teardown packet, and
+// close race state with no parent lock held.
 type retiredMultiClientFlow struct {
 	update       *multiClientChannelUpdate
 	client       *multiClientChannel
 	shouldSignal bool
 	stickyTrim   bool
+	// retired by the flow table's cap (ip_remote_multi_client_flow_table_cap.go)
+	flowTableCap bool
 }
 
 // notifyFlowReaper is an edge-triggered wake. It is nil-safe for the small
@@ -5870,11 +6057,20 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	rememberDeadline := func(deadline time.Time) {
+		if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
+			nextDeadline = deadline
+		}
+	}
+
 	// Affinity may deliberately grow one site's exit past the ordinary flow
 	// cap to preserve a stable egress IP. Bound the retained H1 state without
 	// changing that IP: select only the oldest idle excess TCP flows on each
 	// overloaded exit. Active flows are never selected, so a burst can exceed
-	// the steady bound temporarily and settle as connections go idle.
+	// the steady bound temporarily and settle as connections go idle. When
+	// part of the excess is not idle yet, the reaper wakes when the newest of
+	// it is, the excess-th oldest live TCP flow, rather than at the flows' own
+	// longer idle deadline: on a quiet window nothing else wakes it.
 	stickyTrim := map[*multiClientChannelUpdate]bool{}
 	stickyLimit := reliabilitySettings.MaxStickyFlowsPerExit
 	stickyIdle := reliabilitySettings.StickyFlowIdleTimeout
@@ -5884,11 +6080,10 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 			if excess <= 0 {
 				continue
 			}
-			candidates := make([]*multiClientChannelUpdate, 0, excess)
+			candidates := make([]*multiClientChannelUpdate, 0, len(updates))
 			for update := range updates {
 				if update == nil || update.IsDone() || update.ipPath == nil ||
-					update.ipPath.Protocol != IpProtocolTcp ||
-					now.Sub(update.activityTime) < stickyIdle {
+					update.ipPath.Protocol != IpProtocolTcp {
 					continue
 				}
 				candidates = append(candidates, update)
@@ -5896,42 +6091,16 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 			slices.SortFunc(candidates, func(a, b *multiClientChannelUpdate) int {
 				return a.activityTime.Compare(b.activityTime)
 			})
-			for _, update := range candidates[:min(excess, len(candidates))] {
+			trimCount := min(excess, len(candidates))
+			for _, update := range candidates[:trimCount] {
+				if now.Sub(update.activityTime) < stickyIdle {
+					rememberDeadline(candidates[trimCount-1].activityTime.Add(stickyIdle))
+					break
+				}
 				stickyTrim[update] = true
 			}
 		}
 	}
-
-	rememberDeadline := func(deadline time.Time) {
-		if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
-			nextDeadline = deadline
-		}
-	}
-	retire := func(update *multiClientChannelUpdate) {
-		shouldSignal := !update.IsDone()
-		// Mark the generation done before releasing the routing lock. An
-		// in-flight send that acquired the update just before this scan can then
-		// neither start another race nor re-add the detached generation to
-		// clientUpdates after the reaper removed it.
-		update.cancel()
-		client := update.client.Load()
-		update.client.Store(nil)
-		if client != nil {
-			if updates, ok := self.clientUpdates[client]; ok {
-				delete(updates, update)
-				if len(updates) == 0 {
-					delete(self.clientUpdates, client)
-				}
-			}
-		}
-		retired = append(retired, retiredMultiClientFlow{
-			update:       update,
-			client:       client,
-			shouldSignal: shouldSignal,
-			stickyTrim:   stickyTrim[update],
-		})
-	}
-
 	for update := range self.flowUpdates {
 		if update == nil {
 			delete(self.flowUpdates, update)
@@ -5951,31 +6120,9 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 			continue
 		}
 
-		delete(self.flowUpdates, update)
-		if update.ipPath != nil {
-			switch update.ipPath.Version {
-			case 4:
-				ip4Path := update.ipPath.ToIp4Path()
-				// A completed generation can already have been replaced at this
-				// tuple. Remove routing and affinity state only when it is still
-				// ours; client bookkeeping below remains generation-specific.
-				if current := self.ip4PathUpdates[ip4Path]; current == update {
-					self.deleteIp4PathUpdateWithLock(ip4Path)
-					for affinityIp4Path := range update.affinityIp4Paths {
-						self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
-					}
-				}
-			case 6:
-				ip6Path := update.ipPath.ToIp6Path()
-				if current := self.ip6PathUpdates[ip6Path]; current == update {
-					self.deleteIp6PathUpdateWithLock(ip6Path)
-					for affinityIp6Path := range update.affinityIp6Paths {
-						self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
-					}
-				}
-			}
-		}
-		retire(update)
+		flow := self.detachFlowWithLock(update)
+		flow.stickyTrim = stickyTrim[update]
+		retired = append(retired, flow)
 	}
 
 	if !nextDeadline.IsZero() {
@@ -5984,10 +6131,67 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 	return retired, 0, false
 }
 
+// Detaches one generation from the flow table, for the reaper and the flow
+// table's cap: its flowUpdates entry and activity order, its tuple's route and
+// affinity entries while the tuple is still its own, and its client's entry.
+// The caller finishes it with no lock held (finishRetiredFlows).
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChannelUpdate) retiredMultiClientFlow {
+	self.removeFlowUpdateWithLock(update)
+	if update.ipPath != nil {
+		switch update.ipPath.Version {
+		case 4:
+			ip4Path := update.ipPath.ToIp4Path()
+			// A completed generation can already have been replaced at this
+			// tuple. Remove routing and affinity state only when it is still
+			// ours; client bookkeeping below remains generation-specific.
+			if current := self.ip4PathUpdates[ip4Path]; current == update {
+				self.deleteIp4PathUpdateWithLock(ip4Path)
+				for affinityIp4Path := range update.affinityIp4Paths {
+					self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
+				}
+			}
+		case 6:
+			ip6Path := update.ipPath.ToIp6Path()
+			if current := self.ip6PathUpdates[ip6Path]; current == update {
+				self.deleteIp6PathUpdateWithLock(ip6Path)
+				for affinityIp6Path := range update.affinityIp6Paths {
+					self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
+				}
+			}
+		}
+	}
+	shouldSignal := !update.IsDone()
+	// Mark the generation done before releasing the routing lock. An
+	// in-flight send that acquired the update just before this scan can then
+	// neither start another race nor re-add the detached generation to
+	// clientUpdates after the reaper removed it.
+	update.cancel()
+	client := update.client.Load()
+	update.client.Store(nil)
+	if client != nil {
+		if updates, ok := self.clientUpdates[client]; ok {
+			delete(updates, update)
+			if len(updates) == 0 {
+				delete(self.clientUpdates, client)
+			}
+		}
+	}
+	return retiredMultiClientFlow{
+		update:       update,
+		client:       client,
+		shouldSignal: shouldSignal,
+	}
+}
+
 func (self *RemoteUserNatMultiClient) finishRetiredFlows(retired []retiredMultiClientFlow) {
 	for _, flow := range retired {
 		if flow.stickyTrim {
 			self.reliabilityMetrics.stickyFlowRetired()
+		}
+		if flow.flowTableCap {
+			self.addFlowTableCapRetiredCount(1)
 		}
 		if flow.client != nil {
 			self.recordAffinityPerformance(flow.update, flow.client)
@@ -6152,6 +6356,13 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 		return nil, nil, nil
 	}
 
+	// The generations the flow table's cap retires for a new one finish once
+	// the parent lock is released: deferred first, this runs after the unlock
+	// below (ip_remote_multi_client_flow_table_cap.go).
+	var retired []retiredMultiClientFlow
+	defer func() {
+		self.finishRetiredFlows(retired)
+	}()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -6167,13 +6378,11 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.affinityDeliveryActiveWithLock(ipPath) {
 				return nil, nil, nil
 			}
+			retired = self.makeFlowRoomWithLock(time.Now())
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			self.reliabilityMetrics.flowOpened()
 			self.setIp4PathUpdateWithLock(ip4Path, update)
-			if self.flowUpdates == nil {
-				self.flowUpdates = map[*multiClientChannelUpdate]bool{}
-			}
-			self.flowUpdates[update] = true
+			self.addFlowUpdateWithLock(update)
 			self.notifyFlowReaper()
 
 			var affinityIpPaths []*IpPath
@@ -6288,7 +6497,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			previousClient = update.client.Load()
 		}
 
-		update.activityTime = time.Now()
+		self.touchFlowUpdateWithLock(update, time.Now())
 		return update, previousClient, update.client.Load()
 	case 6:
 		ip6Path := ipPath.ToIp6Path()
@@ -6301,13 +6510,11 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.affinityDeliveryActiveWithLock(ipPath) {
 				return nil, nil, nil
 			}
+			retired = self.makeFlowRoomWithLock(time.Now())
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			self.reliabilityMetrics.flowOpened()
 			self.setIp6PathUpdateWithLock(ip6Path, update)
-			if self.flowUpdates == nil {
-				self.flowUpdates = map[*multiClientChannelUpdate]bool{}
-			}
-			self.flowUpdates[update] = true
+			self.addFlowUpdateWithLock(update)
 			self.notifyFlowReaper()
 
 			var affinityIpPaths []*IpPath
@@ -6393,7 +6600,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			previousClient = update.client.Load()
 		}
 
-		update.activityTime = time.Now()
+		self.touchFlowUpdateWithLock(update, time.Now())
 		return update, previousClient, update.client.Load()
 	default:
 		panic(fmt.Errorf("Bad protocol version %d", ipPath.Version))
@@ -6418,14 +6625,14 @@ func (self *RemoteUserNatMultiClient) receiveUpdate(ipPath *IpPath) *multiClient
 		ip4Path := ipPath.ToIp4Path()
 		update := self.ip4PathUpdates[ip4Path]
 		if update != nil {
-			update.activityTime = time.Now()
+			self.touchFlowUpdateWithLock(update, time.Now())
 			return update
 		}
 	case 6:
 		ip6Path := ipPath.ToIp6Path()
 		update := self.ip6PathUpdates[ip6Path]
 		if update != nil {
-			update.activityTime = time.Now()
+			self.touchFlowUpdateWithLock(update, time.Now())
 			return update
 		}
 	default:
@@ -6879,7 +7086,7 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 						self.deleteIp6PathUpdateWithLock(path)
 					}
 				}
-				delete(self.flowUpdates, update)
+				self.removeFlowUpdateWithLock(update)
 				delete(updates, update)
 				update.discoveryAttemptStamp.Add(1)
 				update.sourceReset.Store(true)
@@ -7347,6 +7554,15 @@ type MultiClientGeneratorTransportMigrator interface {
 	MigrateClientTransport(client *Client, args *MultiClientGeneratorClientArgs, migrateTime time.Time)
 }
 
+// An optional generator capability: it replaces a window client's carrier
+// that has gone silent (MultiClientSettings.CarrierSilenceTimeout) with a new
+// connection, as a network change does. Returns whether a re-dial started.
+// Implementations must return promptly. A generator without it leaves a
+// silent carrier to the transport's own ReadTimeout.
+type MultiClientGeneratorCarrierRedial interface {
+	RedialClientCarrier(client *Client) bool
+}
+
 // An optional capability of a transport migrator for server-directed moves
 // (server/connect/MOVE.md): it receives the whole `ResidentMigrate` -- kind,
 // targets, deadline and preference -- instead of the migrate time alone. A
@@ -7464,10 +7680,14 @@ func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 		}
 		return false
 	}
-	if !local || self.localUserNat == nil {
+	if !local {
 		return false
 	}
-	success := self.localUserNat.SendPacket(source, provideMode, packet, 0)
+	localUserNat := self.localNat()
+	if localUserNat == nil {
+		return false
+	}
+	success := localUserNat.SendPacket(source, provideMode, packet, 0)
 	if success {
 		self.packetStatsCounters.localEgressPacketCount.Add(1)
 		self.packetStatsCounters.localEgressByteCount.Add(int64(byteCount))
@@ -7599,8 +7819,13 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 	timeout time.Duration,
 	nativeIngress bool,
 ) bool {
-	self.stampUserSend()
 	if isIpFragmentPacket(packet) {
+		// a fragment leaves with its datagram, from the datagram's flow
+		// (tunnelNatEgressFragments)
+		if !self.tunnelNatAdmitFragment(packet) {
+			return false
+		}
+		self.stampUserSend()
 		result := self.egressIpv4Fragments.processOwned(
 			source,
 			TransferKey{},
@@ -7608,7 +7833,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 			packet,
 		)
 		if result.packet != nil {
-			if self.sendReassembledUdpFragmentsWithPolicy(
+			if self.tunnelNatEgressFragments(source, provideMode, result.packet, result.fragments) && self.sendReassembledUdpFragmentsWithPolicy(
 				source,
 				provideMode,
 				result.packet,
@@ -7624,6 +7849,10 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		// the completed datagram is later rejected by security policy.
 		return true
 	}
+	if !self.tunnelNatEgress(source, provideMode, packet) {
+		return false
+	}
+	self.stampUserSend()
 
 	relationship := egressRelationship(provideMode, self.provideMode)
 
@@ -7722,7 +7951,11 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		return false
 	}
 	if local {
-		success := self.localUserNat.SendPacket(source, provideMode, packet, 0)
+		localUserNat := self.localNat()
+		if localUserNat == nil {
+			return false
+		}
+		success := localUserNat.SendPacket(source, provideMode, packet, 0)
 		if success {
 			self.packetStatsCounters.localEgressPacketCount.Add(1)
 			self.packetStatsCounters.localEgressByteCount.Add(int64(byteCount))
@@ -7852,7 +8085,8 @@ func (self *RemoteUserNatMultiClient) sendReassembledUdpFragmentsWithPolicy(
 		return false
 	}
 	if local {
-		if self.localUserNat == nil || !self.localUserNat.SendPackets(
+		localUserNat := self.localNat()
+		if localUserNat == nil || !localUserNat.SendPackets(
 			source,
 			provideMode,
 			fragments,
@@ -8122,6 +8356,9 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 		len(group.payloads) != len(group.packets) {
 		return false
 	}
+	if !self.tunnelNatEgressGroup(source, provideMode, group) {
+		return false
+	}
 
 	ipPath := group.ipPath
 	if ipPath.Protocol == IpProtocolIcmp && !self.settings.EnableIcmp {
@@ -8253,7 +8490,8 @@ func (self *RemoteUserNatMultiClient) sendPreparedPacketGroup(
 	completeObservations bool,
 ) bool {
 	if local {
-		if self.localUserNat == nil || !self.localUserNat.SendPackets(
+		localUserNat := self.localNat()
+		if localUserNat == nil || !localUserNat.SendPackets(
 			source, provideMode, group.packets, timeout,
 		) {
 			return false
@@ -9679,11 +9917,17 @@ const (
 
 // stampUplinkIngress records proof that the local uplink delivers. Called
 // wherever a provider-originated packet is known to have arrived; see the
-// uplinkStampCoarseness comment for why most calls store nothing.
+// uplinkStampCoarseness comment for why most calls store nothing. A stamp
+// after a break longer than the freshness bar starts a new run of ingress
+// (uplinkWarmSinceNanos); the same benign race applies to it.
 func (self *RemoteUserNatMultiClient) stampUplinkIngress() {
 	nowNanos := time.Now().UnixNano()
-	if lastNanos := self.uplinkLastIngressNanos.Load(); nowNanos-lastNanos < int64(uplinkStampCoarseness) {
+	lastNanos := self.uplinkLastIngressNanos.Load()
+	if nowNanos-lastNanos < int64(uplinkStampCoarseness) {
 		return
+	}
+	if lastNanos == 0 || int64(uplinkFreshnessBar(self.reliabilitySettings())) <= nowNanos-lastNanos {
+		self.uplinkWarmSinceNanos.Store(nowNanos)
 	}
 	self.uplinkLastIngressNanos.Store(nowNanos)
 }
@@ -10423,17 +10667,32 @@ func (self *RemoteUserNatMultiClient) clientFlowCount(client *multiClientChannel
 // clientReceivePacketFunction
 // runRemovalReceive isolates best-effort packets produced by client teardown
 // from the maintenance paths. Normal ingress keeps its direct low-latency
-// path; only synthetic teardown traffic pays this queue hop.
+// path; only synthetic teardown traffic pays this queue hop. The teardown
+// backlog comes after the queue: a teardown packet enters it only while the
+// queue is full or the backlog holds packets, so every teardown packet queued
+// is older. A race-commit response skips the backlog and may pass its
+// packets (deliverRaceCommitPackets).
 func (self *RemoteUserNatMultiClient) runRemovalReceive() {
 	if self.removalReceiveDone != nil {
 		defer close(self.removalReceiveDone)
 	}
 	defer func() {
 		// nothing owned by this worker may outlive it: mark the queue closed
-		// to owned enqueues and return every pooled buffer still queued
+		// to owned enqueues and return every pooled buffer still queued or
+		// held in the backlog
 		self.removalReceiveOwnedLock.Lock()
 		defer self.removalReceiveOwnedLock.Unlock()
 		self.removalReceiveOwnedClosed = true
+		func() {
+			self.removalTeardownLock.Lock()
+			defer self.removalTeardownLock.Unlock()
+			for _, packet := range self.removalTeardownBacklog {
+				if packet.releaseAfterDelivery {
+					MessagePoolReturn(packet.Packet)
+				}
+			}
+			self.removalTeardownBacklog = nil
+		}()
 		for {
 			select {
 			case packet := <-self.removalReceiveQueue:
@@ -10445,26 +10704,65 @@ func (self *RemoteUserNatMultiClient) runRemovalReceive() {
 			}
 		}
 	}()
+	deliver := func(packet receivePacket) bool {
+		if self.ctx.Err() != nil {
+			if packet.releaseAfterDelivery {
+				MessagePoolReturn(packet.Packet)
+			}
+			return false
+		}
+		HandleError(func() {
+			if self.deliverAffinityReceivePacket(&packet) && packet.generation != nil &&
+				packet.generation.observeTcpControl(packet.tcpControl, true) {
+				self.retireCompletedTcpFlow(packet.generation)
+			}
+		})
+		if packet.releaseAfterDelivery {
+			MessagePoolReturn(packet.Packet)
+		}
+		return true
+	}
+	// the oldest packet of the teardown backlog; an emptied backlog lets go
+	// of its array
+	takeBacklog := func() (receivePacket, bool) {
+		self.removalTeardownLock.Lock()
+		defer self.removalTeardownLock.Unlock()
+		if len(self.removalTeardownBacklog) == 0 {
+			return receivePacket{}, false
+		}
+		packet := self.removalTeardownBacklog[0]
+		if len(self.removalTeardownBacklog) == 1 {
+			self.removalTeardownBacklog = nil
+		} else {
+			self.removalTeardownBacklog[0] = receivePacket{}
+			self.removalTeardownBacklog = self.removalTeardownBacklog[1:]
+		}
+		return packet, true
+	}
 	for {
+		// the queue first, then the backlog, which only holds newer packets
+		select {
+		case packet := <-self.removalReceiveQueue:
+			if !deliver(packet) {
+				return
+			}
+			continue
+		default:
+		}
+		if packet, ok := takeBacklog(); ok {
+			if !deliver(packet) {
+				return
+			}
+			continue
+		}
 		select {
 		case <-self.ctx.Done():
 			return
 		case packet := <-self.removalReceiveQueue:
-			if self.ctx.Err() != nil {
-				if packet.releaseAfterDelivery {
-					MessagePoolReturn(packet.Packet)
-				}
+			if !deliver(packet) {
 				return
 			}
-			HandleError(func() {
-				if self.deliverAffinityReceivePacket(&packet) && packet.generation != nil &&
-					packet.generation.observeTcpControl(packet.tcpControl, true) {
-					self.retireCompletedTcpFlow(packet.generation)
-				}
-			})
-			if packet.releaseAfterDelivery {
-				MessagePoolReturn(packet.Packet)
-			}
+		case <-self.removalTeardownWake:
 		}
 	}
 }
@@ -10516,8 +10814,9 @@ func (self *RemoteUserNatMultiClient) deliverRaceCommitPackets(
 		select {
 		case self.removalReceiveQueue <- *packet:
 		default:
-			// bounded loss, the same rule as teardown resets: the exit will
-			// retransmit, and blocking here would recreate the cycle
+			// bounded loss: the exit will retransmit, and blocking here would
+			// recreate the cycle. Unlike a teardown reset, which nothing
+			// retransmits, a race response gets no backlog
 			MessagePoolReturn(packet.Packet)
 			self.raceCommitDeliveryDropCount.Add(1)
 			self.addRemovalReceiveDrops(1)
@@ -10532,6 +10831,14 @@ func (self *RemoteUserNatMultiClient) RaceCommitDeliveryDropCount() uint64 {
 	return self.raceCommitDeliveryDropCount.Load()
 }
 
+// Hands one teardown packet to the removal receive worker without waiting:
+// to its queue, or, while the queue is full or the backlog holds packets, to
+// the backlog, up to RemovalTeardownBacklogSize. A teardown burst (one packet
+// per flow of a removed exit) is larger than a small queue even while the
+// worker drains it, and a source that misses its reset waits out its own
+// retransmission backoff. The callers are maintenance and egress paths, which
+// must not wait on the device's consumer, so a packet past the backlog is
+// dropped and counted. In order: no packet overtakes one in the backlog.
 func (self *RemoteUserNatMultiClient) enqueueRemovalReceive(packet *receivePacket) {
 	if packet == nil {
 		return
@@ -10542,10 +10849,35 @@ func (self *RemoteUserNatMultiClient) enqueueRemovalReceive(packet *receivePacke
 		self.deliverAffinityReceivePacket(packet)
 		return
 	}
-	select {
-	case <-self.ctx.Done():
-	case self.removalReceiveQueue <- *packet:
-	default:
+	if self.ctx.Err() != nil {
+		return
+	}
+	// a fixture with no settings or no worker wake holds no backlog
+	backlogSize := 0
+	if self.settings != nil && self.removalTeardownWake != nil {
+		backlogSize = self.settings.RemovalTeardownBacklogSize
+	}
+	held := func() bool {
+		self.removalTeardownLock.Lock()
+		defer self.removalTeardownLock.Unlock()
+		if len(self.removalTeardownBacklog) == 0 {
+			select {
+			case self.removalReceiveQueue <- *packet:
+				return true
+			default:
+			}
+		}
+		if len(self.removalTeardownBacklog) < backlogSize {
+			self.removalTeardownBacklog = append(self.removalTeardownBacklog, *packet)
+			select {
+			case self.removalTeardownWake <- struct{}{}:
+			default:
+			}
+			return true
+		}
+		return false
+	}()
+	if !held {
 		// A reset is advisory; bounded loss is preferable to either blocking
 		// maintenance or retaining every dead flow while the receiver is stuck.
 		// Log at powers of two so a persistent stall is visible without spam.
@@ -10602,6 +10934,10 @@ func (self *RemoteUserNatMultiClient) deliverReceivePacket(
 	ipPath *IpPath,
 	packet []byte,
 ) {
+	ipPath, delivered := self.tunnelNatIngress(ipPath, packet)
+	if !delivered {
+		return
+	}
 	if holder := self.receivePacketCallback.Load(); holder != nil {
 		// Deliberate device-TUN exception from CODESTYLE.md. This is the final
 		// synchronous injection boundary; Transfer does not ACK the borrowed
@@ -10693,7 +11029,9 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 		// The batch may span flows: the advisory per-flow ipPath is nil. This
 		// is the batched form of the documented synchronous device-TUN
 		// exception in deliverReceivePacket.
-		holder.callback(source, provideMode, nil, batchPackets)
+		if batchPackets = self.tunnelNatIngressPackets(batchPackets); 0 < len(batchPackets) {
+			holder.callback(source, provideMode, nil, batchPackets)
+		}
 		for _, pending := range batchControls {
 			if pending.update.observeTcpControl(pending.control, true) {
 				completeLater(pending.update)
@@ -10780,7 +11118,9 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 				self.clearDestinationServiceFailure(sourceClient, update.ipPath)
 				self.logSmtpProviderOutcome(update.ipPath, sourceClient, "connected")
 			}
-			batchPackets = append(batchPackets, packet)
+			if self.tunnelNatIngressFragment(ipPath, packet) {
+				batchPackets = append(batchPackets, packet)
+			}
 			if tcpControl.valid {
 				batchControls = append(batchControls, pendingIngressTcpControl{update: update, control: tcpControl})
 			}
@@ -11913,6 +12253,7 @@ func (self *RemoteUserNatMultiClient) Close() {
 	if self.raceCompletions != nil {
 		self.raceCompletions.close()
 	}
+	self.probePasses().close()
 	self.blockActionCache.close()
 	self.cancel()
 	self.egressIpv4Fragments.close()
@@ -11951,6 +12292,7 @@ func (self *RemoteUserNatMultiClient) Close() {
 			appendUpdate(transition.next)
 		}
 		clear(self.flowUpdates)
+		self.clearFlowOrdersWithLock()
 		clear(self.ip4PathUpdates)
 		clear(self.ip6PathUpdates)
 		clear(self.affinityIp4Paths)
@@ -12003,12 +12345,16 @@ func (self *RemoteUserNatMultiClient) Close() {
 		window.Close()
 	}
 
-	self.localUserNat.Close()
-	self.localUserNatUnsub()
+	if self.localUserNat != nil {
+		self.localUserNat.Close()
+		self.localUserNatUnsub()
+	}
+	self.localUserNatAdmission.close()
 }
 
 // Joins detached flow drains, the local packet dispatcher, the flow reaper,
-// and asynchronous race reply owners. The generator owns its network clients.
+// asynchronous race reply owners and the probe passes. The generator owns its
+// network clients.
 // An owned receive callback must use nonjoining Close and let a separate
 // owner wait, otherwise it could wait for itself.
 func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
@@ -12033,15 +12379,20 @@ func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := waitForLifecycleDone(ctx, self.probePasses().Done(), "multi-client probe passes"); err != nil {
+		return err
+	}
 	if self.removalReceiveDone != nil {
 		if err := waitForLifecycleDone(ctx, self.removalReceiveDone, "multi-client removal receive"); err != nil {
 			return err
 		}
 	}
-	if self.localUserNat == nil {
+	// closed above, so this admits nothing
+	localUserNat := self.localNat()
+	if localUserNat == nil {
 		return nil
 	}
-	return self.localUserNat.CloseAndWait(ctx)
+	return localUserNat.CloseAndWait(ctx)
 }
 
 type multiClientChannelUpdate struct {
@@ -12166,6 +12517,9 @@ type multiClientChannelUpdate struct {
 	// Source-observed attempt time/version, independent of collapse replay.
 	discoveryAttemptStarted time.Time
 	discoveryAttemptStamp   atomic.Uint64
+	// The source's latest native SYN, a same-ISN retransmission included, and
+	// never a paid replay. Publication reads its silence. Guarded by stateLock.
+	nativeSynOfferTime      time.Time
 	serviceRefreshRequested bool
 	// Exact optional acquisition lineage survives metadata successors and
 	// receive-cache release; a new native attempt invalidates it.
@@ -12190,7 +12544,14 @@ type multiClientChannelUpdate struct {
 	// activityTime is guarded by the parent stateLock (written during the path
 	// map lookup in send/receiveUpdate).
 	activityTime time.Time
-	ipPath       *IpPath
+	// The parent's activity order this generation is linked in while
+	// flowUpdates holds it, and its neighbours there
+	// (ip_remote_multi_client_flow_table_cap.go). Guarded by the parent
+	// stateLock.
+	flowOrder     *multiClientFlowOrder
+	flowOrderPrev *multiClientChannelUpdate
+	flowOrderNext *multiClientChannelUpdate
+	ipPath        *IpPath
 
 	sequencePacketCount int // guarded by stateLock
 	// ackPerformance observes cumulative inner-TCP ACK sequence progress on
@@ -12973,6 +13334,7 @@ func (self *multiClientChannelUpdate) noteConnectAttempt(ipPath *IpPath) {
 	if !ipPath.Syn || ipPath.Ack {
 		return
 	}
+	self.nativeSynOfferTime = time.Now()
 	end := tcpPacketNextSequenceNumberWithPayloadByteCount(ipPath, ipPath.TcpPayloadByteCount)
 	if self.dialFailedSynSeen && self.dialFailedSyn == ipPath.SequenceNumber {
 		if 0 < int32(end-self.dialFailedSynEnd) {
@@ -13655,6 +14017,11 @@ type multiClientWindow struct {
 	// in the dark from one against the provider (classifyRecentExit). nil
 	// (bare fixtures) remembers no verdict.
 	uplinkLastIngressFunc func() time.Time
+	// The parent's evidence about the device's link
+	// (RemoteUserNatMultiClient.linkEvidence), handed to the client of every
+	// channel the window builds for its exit timers. nil (bare fixtures)
+	// leaves them on wall time.
+	linkEvidenceFunc linkEvidenceFunction
 	// reliabilityMetricsFunc hands the parent's shared counters to the
 	// channels. nil (bare fixtures) loses the counts, never the traffic --
 	// every counter method tolerates a nil receiver.
@@ -13716,6 +14083,9 @@ type multiClientWindow struct {
 	stateLock          sync.Mutex
 	clients            map[Id]*multiClientChannel
 	performanceProfile *PerformanceProfile
+	// the destinations of the candidates the window is evaluating, each with
+	// its number of candidates (windowCandidateName)
+	candidateDestinations map[MultiHopId]int
 	// Counts the profile changes the window's clients cannot carry
 	// (performanceProfileRetiresClients), changed with performanceProfile under
 	// stateLock. A listing is made under one generation, and a pass plans and
@@ -13970,6 +14340,9 @@ func newMultiClientWindow(
 	reliabilitySettingsFunc func() *ReliabilitySettings,
 	uplinkGateFunc func(now time.Time) (stale bool, freshSince time.Time),
 	uplinkLastIngressFunc func() time.Time,
+	// the parent's evidence about the device's link, for the exit timers of
+	// every client the window builds; nil in bare fixtures
+	linkEvidenceFunc linkEvidenceFunction,
 	reliabilityMetricsFunc func() *reliabilityMetrics,
 	flowCountFunc func(*multiClientChannel) int,
 	providerQualifiedFunc func(MultiHopId) bool,
@@ -14020,6 +14393,7 @@ func newMultiClientWindow(
 		reliabilitySettingsFunc:      reliabilitySettingsFunc,
 		uplinkGateFunc:               uplinkGateFunc,
 		uplinkLastIngressFunc:        uplinkLastIngressFunc,
+		linkEvidenceFunc:             linkEvidenceFunc,
 		reliabilityMetricsFunc:       reliabilityMetricsFunc,
 		flowCountFunc:                flowCountFunc,
 		providerQualifiedFunc:        providerQualifiedFunc,
@@ -14456,6 +14830,8 @@ func (self *multiClientWindow) convictSendStalls(stallTimeout time.Duration) boo
 			if verdict.pendingEpisode && (client.pendingSendGeneration != verdict.pendingGeneration || (client.ctx != nil && client.ctx.Err() != nil)) {
 				return false
 			}
+			// the evidence began with the unacked run the verdict judged
+			client.recordVerdictEvidenceWithLock(client.pendingSendTime)
 			client.addErrorWithLock(fmt.Errorf("send stalled: %s", reason))
 			return true
 		}()
@@ -14531,8 +14907,17 @@ func contractStatusMatchesClient(client *multiClientChannel, status *ContractSta
 // ordinary resize path to remove it, migrate eligible flows, and backfill the
 // window. Other contract errors are account, policy, setup, or trust results;
 // they remain observable but cannot poison provider selection.
+//
+// Only an answer to a forward request says that. A window client is the paying
+// side toward its destination, and its companion requests there (a network
+// quality hint, a subprotocol answer, a passive p2p signal) chain on a contract
+// the destination holds open toward the window. Reliability to one of them says
+// the destination had none open, or the destination is gone, which the
+// forward lane's own next answer reports. So it stays observable and leaves
+// the destination in place. Before, a window excluded a healthy exit on it.
 func (self *multiClientWindow) contractStatusFromClient(client *multiClientChannel, status *ContractStatus) {
 	if contractStatusMatchesClient(client, status) &&
+		!status.Key.CompanionContract &&
 		status.Error != nil &&
 		*status.Error == protocol.ContractError_Reliability {
 		client.contractReliabilityOnce.Do(func() {
@@ -15299,11 +15684,11 @@ func (self *windowErrorRemoval) cause() windowRemovalCause {
 func (self *windowErrorRemoval) finish() {
 	if self.rememberLostExit {
 		self.window.rememberRecentExit(self.client, self.lostExit, self.lostExitMaxCount)
-	} else if !self.stickyExit && providerVerdictErr(self.err) && self.window.verdictJudgeable(self.client) {
+	} else if !self.stickyExit {
 		// a verdict against the provider that the recent-exit memory did not
-		// keep as an outage of ours, judged while another exit receives:
-		// discovery leaves it out for a while
-		self.window.noteFailedDestination(self.client.Destination(), cooloffReasonVerdict)
+		// keep as an outage of ours, judged while another exit receives or
+		// spanning a network change: discovery leaves it out for a while
+		self.window.cooloffVerdictRemoval(self.client, self.err)
 	}
 }
 
@@ -15855,10 +16240,10 @@ func (self *multiClientWindow) resize() {
 			inactive,
 			ipv6CapableCount,
 		)
-		// one while a udp flow that found no exit keeps a window that asks
-		// for any protocol looking for an exit that carries udp
+		// one while a window that asks for any protocol holds no exit that
+		// carries udp and a udp flow asks it first, or one found no exit
 		// (ip_remote_multi_client_udp_swap.go)
-		udpShortfall := self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpCapableCount)
+		udpShortfall := self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpLeadWindow(self.windowType, fixedWindowType), udpCapableCount)
 
 		var windowSizeMin int
 		var targetWindowSize int
@@ -16031,11 +16416,14 @@ func (self *multiClientWindow) resize() {
 		}
 		// the udp swap (ip_remote_multi_client_udp_swap.go), the family swap
 		// above on the protocol axis: a window that asks for any protocol, at
-		// capacity, whose udp flow found no exit gives a flowless tcp-only
-		// exit's slot to a candidate that carries udp, with the same probe,
-		// ceiling and limits. It never takes a slot that carries flows.
+		// capacity, with a udp shortfall gives a flowless tcp-only exit's slot
+		// to a candidate that carries udp, with the same probe, ceiling and
+		// limits. It never takes a slot that carries flows. The window of an
+		// idle device (IdleRefillHold) neither probes nor gives up an exit for
+		// it, as it refills nothing, until its next user traffic; a udp flow
+		// that found no exit is such traffic.
 		if !degraded && 0 < udpShortfall && targetWindowSize <= len(clients) &&
-			!self.udpStarved(startTime) && !self.hasUdpSwapVictim() {
+			!self.udpStarved(startTime) && !self.hasUdpSwapVictim() && !self.idleRefillHeld(startTime) {
 			victim := self.selectUdpSwapVictim(clients, weights)
 			if victim != nil && !self.hasUdpCandidateReady() {
 				// ask before giving anything up: the enumerator probes for
@@ -16652,6 +17040,8 @@ func (self *multiClientWindow) expand(
 				// above and here can never leak an uncancelled channel
 				replacedClient = self.clients[clientId]
 				self.clients[clientId] = client
+				// named from here as an exit the window holds
+				args.candidateName.releaseWithLock()
 				self.installExtenderIpsGenerationWithLock(client)
 				if self.resizeMonitor != nil {
 					self.resizeMonitor.NotifyAll()
@@ -16878,6 +17268,18 @@ func (self *multiClientWindow) expand(
 		}
 	}
 
+	// Every candidate the pass takes is named in the window list until it is
+	// admitted or dropped (windowCandidateName). Each admission or drop below
+	// ends its name, and the pass end ends any left: registered before the
+	// cleanup below, this runs after it, when every candidate is admitted or
+	// dropped.
+	passCandidateNames := []*windowCandidateName{}
+	defer func() {
+		for _, name := range passCandidateNames {
+			name.release()
+		}
+	}()
+
 	// the surplus MUST be released on every terminal exit path -- including the
 	// pass safety deadline -- so the cleanup is a defer, not a tail.
 	// Registered after the returnPingSuccess defer above (LIFO), so an
@@ -16902,7 +17304,11 @@ func (self *multiClientWindow) expand(
 		for _, pendingFailure := range pendingPingFailures {
 			localContract := pendingFailure.args.providerEvaluation.localContractUnavailable()
 			// read before fail cancels the client and its generator forgets it
-			localCarrier := !localContract && self.candidateCarrierNeverRegistered(pendingFailure.client)
+			carrierReason := ""
+			if !localContract {
+				carrierReason = self.candidateDeadlineLocalReason(pendingFailure.client, pendingFailure.startedAt, time.Now())
+			}
+			localCarrier := carrierReason != ""
 			deadlineOwned := evaluationBudgetDeadlineOwned(
 				passDeadlineExpired,
 				self.ctx,
@@ -16920,7 +17326,7 @@ func (self *multiClientWindow) expand(
 				continue
 			}
 			if localCarrier {
-				self.recordLocalCarrierFailure(pendingFailure.args)
+				self.recordLocalCarrierFailure(pendingFailure.args, carrierReason)
 				continue
 			}
 			deadlineFailureCount += 1
@@ -16980,6 +17386,12 @@ func (self *multiClientWindow) expand(
 		}
 	}()
 
+	// The name of the candidate the pass received last, until it builds the
+	// candidate's channel, which then carries the name (windowCandidateName).
+	// A candidate dropped unbuilt for the next one loses its name at
+	// awaitCandidate; one dropped as the pass ends, at the pass end.
+	var unbuiltName *windowCandidateName
+
 requestCandidates:
 	for i := 0; i < requestCount; i += 1 {
 		timeout := requestEndTime.Sub(time.Now())
@@ -17003,6 +17415,9 @@ requestCandidates:
 		self.generatorMonitor.NotifyAll()
 		requestExpired := time.After(timeout)
 	awaitCandidate:
+		// a candidate received and dropped unbuilt is no longer named
+		unbuiltName.release()
+		unbuiltName = nil
 		resizeChanged := self.resizeMonitor.NotifyChannel()
 		if pass.serviceRefresh == nil {
 			self.requestReadyServiceRefresh()
@@ -17039,6 +17454,10 @@ requestCandidates:
 			if !ok {
 				return
 			}
+			if args.candidateName != nil {
+				passCandidateNames = append(passCandidateNames, args.candidateName)
+			}
+			unbuiltName = args.candidateName
 			if !self.serviceRefreshLive(pass.serviceRefresh) {
 				if !args.deferredClientArgs {
 					self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
@@ -17070,6 +17489,7 @@ requestCandidates:
 				if !args.deferredClientArgs {
 					self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
 				}
+				args.candidateName.release()
 				self.log.V(2).Infof("[multi]expand window timeout before candidate evaluation\n")
 				break requestCandidates
 			}
@@ -17136,6 +17556,7 @@ requestCandidates:
 			args.providerPolicyPreference = self.providerPolicyPreference
 			args.sendStallWake = self.sendStallWake
 			args.uplinkLastIngress = self.uplinkLastIngressFunc
+			args.linkEvidence = self.linkEvidenceFunc
 			args.deferPeriodicPing = true
 			args.providerEvaluation = &providerEvaluationAttempt{
 				owner:             &self.providerEvaluation,
@@ -17159,9 +17580,11 @@ requestCandidates:
 			}
 			// the pass tries a provider (see expandPassOnlyRefusedMints)
 			self.expandCandidateCount.Add(1)
-			// the candidate's carrier rides with its channel from here
+			// the candidate's carrier rides with its channel from here, as
+			// does its name
 			args.carrierRelease = pendingCarrierRelease
 			pendingCarrierRelease = nil
+			unbuiltName = nil
 			client, err := newMultiClientChannel(
 				evaluationCtx,
 				args,
@@ -17199,6 +17622,10 @@ requestCandidates:
 			if err != nil && args.carrierRelease != nil {
 				// no channel holds the candidate's carrier
 				args.carrierRelease()
+			}
+			if err != nil {
+				// nor its name: the candidate is dropped
+				args.candidateName.release()
 			}
 			if err != nil {
 				providerFailure := self.recordChannelCreationFailure(evaluationCtx, args, err)
@@ -17369,8 +17796,15 @@ requestCandidates:
 						// A client whose carrier never registered sent the
 						// provider nothing in the whole budget: its frames
 						// waited for a route (candidateCarrierNeverRegistered).
-						// Read before fail cancels it.
-						localCarrier := !localContract && self.candidateCarrierNeverRegistered(client)
+						// One whose carrier came up late, or was lost, or
+						// whose device's link went silent, gave the provider
+						// too little of it (candidateLinkLate). Read before
+						// fail cancels it.
+						carrierReason := ""
+						if !localContract {
+							carrierReason = self.candidateDeadlineLocalReason(client, pingStartedAt, time.Now())
+						}
+						localCarrier := carrierReason != ""
 						if !fail(!localContract && !localCarrier, initialPingExpired) {
 							return
 						}
@@ -17379,7 +17813,7 @@ requestCandidates:
 							return
 						}
 						if localCarrier {
-							self.recordLocalCarrierFailure(args)
+							self.recordLocalCarrierFailure(args, carrierReason)
 							return
 						}
 						// unconditional (V0), was V(2): the unanswered
@@ -17699,7 +18133,7 @@ func (self *multiClientWindow) recordEvaluationPingFailure(
 		return false
 	}
 	if evaluationCtx.Err() == nil && self.candidateCarrierNeverRegistered(client) {
-		self.recordLocalCarrierFailure(args)
+		self.recordLocalCarrierFailure(args, "carrier never registered")
 		return false
 	}
 	// unconditional (V0), was V(1): a ping-ack error is an
@@ -18482,6 +18916,10 @@ type multiClientChannelArgs struct {
 	// (ip_remote_multi_client_carrier.go), once its channel ends; nil for a
 	// candidate built without one. May be called more than once.
 	carrierRelease func()
+	// The window's naming of this candidate in its window list
+	// (windowCandidateName), from its hand-out until it is admitted or
+	// dropped; nil for a candidate the window does not name.
+	candidateName *windowCandidateName
 
 	Destination MultiHopId
 	DestinationStats
@@ -18548,6 +18986,10 @@ type multiClientChannelArgs struct {
 	// The parent's tunnel-wide ingress stamp (uplinkLastIngressFunc on the
 	// channel). nil (directly constructed channels) reads as a cold window.
 	uplinkLastIngress func() time.Time
+	// The parent's evidence about the device's link, which the channel's
+	// client reads for its exit timers (transfer_link_evidence.go). nil
+	// (directly constructed channels) keeps them on wall time.
+	linkEvidence linkEvidenceFunction
 	// The parent's, shared by every channel: armed from this channel's provider
 	// diagnostics, read by effectiveTier. nil (bare fixtures, or disabled)
 	// leaves the channel at its rank.
@@ -18633,6 +19075,12 @@ type clientWindowStats struct {
 	pendingSendTime     time.Time
 	sendProgressKnown   bool
 	peerSendAckInWindow bool
+	// When anything from the exit last arrived: return traffic (addReceiveAck)
+	// or, on the window's client, any frame of the exit, an acknowledgement or
+	// a resend included (transfer_peer_progress.go). A lifetime stamp like
+	// pendingSendTime: an exit that is heard from is there, so the no-send-ack
+	// clock runs from no earlier (blackholeReasonFromStats).
+	receiveProgressTime time.Time
 	// firstUnansweredSendSynTime is the start of the CURRENT unanswered
 	// connect attempt: set when a SYN goes out and no attempt is pending,
 	// left alone by SYN retransmits (the device stack retransmits at 1s, 2s,
@@ -18733,7 +19181,10 @@ type multiClientChannel struct {
 	ingressIpv4Fragments        ipv4FragmentGate
 	// optional owner of this client's platform transport. Captured once at
 	// construction so ordinary receive frames do not pay a type assertion.
-	transportMigrator  MultiClientGeneratorTransportMigrator
+	transportMigrator MultiClientGeneratorTransportMigrator
+	// re-dials this client's carrier once it has gone silent; nil when the
+	// generator cannot. Captured once at construction.
+	carrierRedial      MultiClientGeneratorCarrierRedial
 	performanceProfile *PerformanceProfile
 	createTime         time.Time
 
@@ -18892,6 +19343,12 @@ type multiClientChannel struct {
 	// Whether endErr came while the channel's route set was empty: whatever
 	// ended it then, an outage of ours (lostToOurOutage).
 	endErrRouteSetEmpty bool
+	// When endErr was written, and when the evidence of the verdict that
+	// wrote it began (recordVerdictEvidenceWithLock); zero evidence for any
+	// other end. The cool-off reads both against the window's last network change
+	// (multiClientWindow.verdictSpansNetworkChange).
+	endErrTime          time.Time
+	endErrEvidenceSince time.Time
 
 	healthy              bool
 	lastHealthyTime      time.Time
@@ -19198,6 +19655,11 @@ func newMultiClientChannel(
 		clientSettings.ackRouteWriteFailureOwner = args.ackRouteWriteFailureOwner.load(true)
 	}
 	clientSettings.SendBufferSettings.AckTimeout = settings.AckTimeout
+	clientSettings.SendBufferSettings.WarmAckTimeout = settings.WarmAckTimeout
+	// the exit timers never count the device's own silence against the exit
+	clientSettings.linkEvidence = args.linkEvidence
+	// and know a carrier that reads the platform's heartbeats delivers
+	clientSettings.carrierReceiveRunBreak = settings.CarrierReceiveRunBreak
 	clientSettings.SendBufferSettings.providerEvaluation = args.providerEvaluation
 	// This client is dedicated to the selected destination. Stamp every send
 	// with the authenticated relationship before NewClient can emit its
@@ -19264,6 +19726,10 @@ func newMultiClientChannel(
 		transportMigrator: func() MultiClientGeneratorTransportMigrator {
 			migrator, _ := generator.(MultiClientGeneratorTransportMigrator)
 			return migrator
+		}(),
+		carrierRedial: func() MultiClientGeneratorCarrierRedial {
+			redial, _ := generator.(MultiClientGeneratorCarrierRedial)
+			return redial
 		}(),
 		log:                         loggerOrDefault(settings.Log),
 		args:                        args,
@@ -19349,6 +19815,9 @@ func newMultiClientChannel(
 			if args.carrierRelease != nil {
 				args.carrierRelease()
 			}
+			// a dropped candidate is no longer named in its window's list; an
+			// admitted one's name ended at its admission (windowCandidateName)
+			args.candidateName.release()
 			// Fire the contract-close events for this client's still-open
 			// contracts while the stats listener is still attached, or a removed
 			// peer's contracts linger open forever in the contract-details UI.
@@ -21668,6 +22137,11 @@ const (
 //   - Outstanding sends make no peer-ACK progress for the carrier read
 //     interval. Before that deadline a reliable H1 carrier can still be
 //     recovering TCP loss; one resend is not proof that the provider is gone.
+//     The interval counts from no earlier than the last arrival of anything
+//     from the provider: a provider that is heard from is there, and on a slow
+//     downlink its acknowledgements queue behind its own traffic. Nor from
+//     before the end of the carrier's last silence while registered, which the
+//     window re-dialed (blackholeGates.sendFreshSince).
 //   - The provider acknowledges our sends but no destination data comes back.
 //     It is demonstrably alive, and may simply be carrying a flow waiting on a
 //     slow origin. Removing an exit destroys every flow pinned to it, not just
@@ -21716,6 +22190,12 @@ type blackholeGates struct {
 	// failure mode, one held verdict maturing after another during one
 	// continuous silence. Zero means never gated and changes nothing.
 	receiveFreshSince time.Time
+	// When this channel's carrier last ended a silence while registered
+	// (ip_remote_multi_client_carrier_silence.go): nothing sent during it
+	// could be answered, and the window re-dialed it, so the no-send-ack age
+	// counts from no earlier. An empty route set does not move it. Zero
+	// changes nothing.
+	sendFreshSince time.Time
 	// minReceiveAckDestinations is the corroboration bar for the
 	// no-receive-ack verdict: the window must contain sends toward at least
 	// this many corroborating destinations (windowStats.receiveAckDestinationCount)
@@ -21956,6 +22436,15 @@ func blackholeReasonFromStats(
 	}
 
 	if pendingSince := unacknowledgedSendSince(windowStats); !pendingSince.IsZero() {
+		// an exit that is heard from is there: on a slow downlink its
+		// acknowledgements of our sends queue behind its own traffic, so the
+		// clock runs from its last arrival (transfer_peer_progress.go)
+		if pendingSince.Before(windowStats.receiveProgressTime) {
+			pendingSince = windowStats.receiveProgressTime
+		}
+		if pendingSince.Before(gates.sendFreshSince) {
+			pendingSince = gates.sendFreshSince
+		}
 		if 0 < blackholeTimeout && blackholeTimeout <= now.Sub(pendingSince) {
 			return verdict(blackholeNoSendAck, false)
 		}
@@ -22272,6 +22761,7 @@ func (self *multiClientChannel) commitBlackholeVerdict(reason blackholeReason, s
 		// endErr is first-write-wins: only the verdict that ends the channel
 		// removes it
 		removed := self.endErr == nil
+		self.recordVerdictEvidenceWithLock(blackholeEvidenceSince(stats))
 		self.addErrorWithLock(err)
 		return true, removed
 	}()
@@ -22327,6 +22817,8 @@ func (self *multiClientChannel) detectBlackhole() {
 	// the tunnel-wide uplink freshSince does.
 	var transportDownSince time.Time
 	var transportFreshSince time.Time
+	// this loop's record of its carrier's silences
+	var carrierSilence carrierSilenceWatch
 
 	// a held verdict is counted once per hold episode, not once per
 	// evaluation pass: the counters answer "how many verdicts did the gates
@@ -22374,6 +22866,11 @@ func (self *multiClientChannel) detectBlackhole() {
 			uplinkStale, uplinkFreshSince := self.uplinkGate(now)
 
 			transportDown := !self.hasActiveTransport()
+			// a carrier black-holed while registered holds the verdicts as an
+			// empty route set does, and is re-dialed before any is judged
+			if self.watchCarrierSilence(now, uplinkFreshSince, &carrierSilence) {
+				transportDown = true
+			}
 			unreliableSendTransport := self.hasActiveUnreliableSendTransport()
 			var enteredTransportDown bool
 			var restoredTransport bool
@@ -22454,6 +22951,7 @@ func (self *multiClientChannel) detectBlackhole() {
 					unreliableSendTransport: unreliableSendTransport,
 					uplinkStale:             uplinkStale,
 					receiveFreshSince:       receiveFreshSince,
+					sendFreshSince:          carrierSilence.endedAt,
 					// the G-6 load scaling: the busier the exit, the broader
 					// the silence must be before the soft verdict is
 					// admissible
@@ -23363,10 +23861,44 @@ func (self *multiClientChannel) endedInOurOutage() bool {
 	return self.endErr != nil && self.endErrRouteSetEmpty
 }
 
+// addError for a verdict against the provider whose evidence began at
+// evidenceSince (see recordVerdictEvidenceWithLock).
+func (self *multiClientChannel) addVerdictError(err error, evidenceSince time.Time) {
+	// read with no channel lock held: the route manager takes its own
+	routeSetEmpty := !self.hasActiveTransport()
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.endErr == nil {
+		self.endErrRouteSetEmpty = routeSetEmpty
+	}
+	self.recordVerdictEvidenceWithLock(evidenceSince)
+	self.addErrorWithLock(err)
+}
+
+// Records when the evidence of the verdict about to write the end error began:
+// the hole of a receive gap eviction, the unacked run of a send stall, the
+// earliest clock of a blackhole verdict. Called just before addErrorWithLock,
+// and recorded only while there is no end error, so a later verdict on an
+// ended channel changes nothing.
+func (self *multiClientChannel) recordVerdictEvidenceWithLock(evidenceSince time.Time) {
+	if self.endErr == nil {
+		self.endErrEvidenceSince = evidenceSince
+	}
+}
+
+// When the evidence of the verdict that ended the channel began, and when the
+// verdict came; zero evidence when no verdict with recorded evidence ended it.
+func (self *multiClientChannel) verdictEvidence() (evidenceSince time.Time, verdictTime time.Time) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.endErrEvidenceSince, self.endErrTime
+}
+
 // Commits the existing error and event accounting under the channel lock.
 func (self *multiClientChannel) addErrorWithLock(err error) {
 	if self.endErr == nil {
 		self.endErr = err
+		self.endErrTime = time.Now()
 		select {
 		case self.blackholeErrorWake <- struct{}{}:
 		default:
@@ -23485,11 +24017,24 @@ func (self *multiClientChannel) windowStatsWithCoalesce(coalesce bool) (*clientW
 	return stats, err
 }
 
+// When any frame of the exit last arrived at the window's client, an
+// acknowledgement or a resend included (transfer_peer_progress.go). Zero for a
+// channel without a client or a destination, and for a client that does not
+// follow peer progress.
+func (self *multiClientChannel) exitArrivedAt() time.Time {
+	if self.client == nil || self.args == nil || self.args.Destination.Len() == 0 {
+		return time.Time{}
+	}
+	return self.client.peerArrivedAt(self.args.Destination.Tail())
+}
+
 // windowStatsInto is windowStatsWithCoalesce writing into stats, which it
 // overwrites whole. A loop that judges one pass at a time (detectBlackhole,
 // ping) reuses one value instead of allocating one per pass; the caller must
 // not keep the value past its pass.
 func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWindowStats) error {
+	exitArrivalTime := self.exitArrivedAt()
+
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -23603,6 +24148,10 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		}
 	}
 
+	receiveProgressTime := self.lastReceiveAckTime
+	if receiveProgressTime.Before(exitArrivalTime) {
+		receiveProgressTime = exitArrivalTime
+	}
 	*stats = clientWindowStats{
 		log:            log,
 		sourceCount:    maxSourceCount,
@@ -23628,6 +24177,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		pendingSendTime:            self.pendingSendTime,
 		sendProgressKnown:          true,
 		peerSendAckInWindow:        !self.lastSendAckTime.IsZero() && time.Since(self.lastSendAckTime) <= self.settings.StatsWindowDuration,
+		receiveProgressTime:        receiveProgressTime,
 		firstSendSynTime:           firstSendSynTime,
 		firstUnansweredSendSynTime: self.packetStats.firstUnansweredSendSynTime,
 		connectProgressKnown:       true,
