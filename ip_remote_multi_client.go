@@ -471,7 +471,13 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		UserSendStampCoarseness:  100 * time.Millisecond,
 		// an app's windows refill whether or not its user is sending; the
 		// proxy service holds the refill of its idle hosted devices
-		IdleRefillHold:                 0,
+		IdleRefillHold: 0,
+		// On Main on 2026-12-17 a hosted device's first exit came within
+		// 0.25 s at the median and 0.74 s at the 90th percentile, the first
+		// of its full window's candidates: a lead candidate that has not
+		// answered in a second is the slow tail the cold hold's hedge covers
+		// (UserTrafficCarried, which apps leave nil, turns the hold on)
+		ColdHoldHedgeTimeout:           time.Second,
 		DiscoveryDemandListingsPerPass: 3,
 		DiscoveryDemandListingInterval: time.Second,
 		// long enough for a slow-but-alive platform API round trip; a hung
@@ -964,6 +970,27 @@ type MultiClientSettings struct {
 	// 15 minutes after the last lookup, so their packets alone never look idle.
 	// Nil reads the device's packets. Safe for concurrent use.
 	UserActivitySince func(since time.Time) bool
+	// The host's record of whether the device has carried user traffic since
+	// it opened (see ip_remote_multi_client_cold_hold.go). When set, the
+	// discovery windows of a device that has carried none hold one exit
+	// between them (the cold hold), and the host calls
+	// RemoteUserNatMultiClient.NoteUserActivity at the device's first user
+	// traffic, which expands every window to its target at once. An open of
+	// the device is not traffic: the proxy service reports a relayed byte, a
+	// WireGuard packet or an attached device-rpc session. Once true it stays
+	// true.
+	//
+	// Nil, as apps keep it, forms every window in full from its start. The
+	// proxy service sets it for its hosted devices: on 2026-12-17 about a
+	// fifth of them never carried a byte, yet each built its full windows
+	// (server docs/DB-GROWTH-1217.md, L1). Safe for concurrent use.
+	UserTrafficCarried func() bool
+	// How long a window the cold hold keeps empty waits for the device's
+	// first exit before it builds one itself: the hedge against a lead
+	// candidate that is slow to answer or fails, so a cold device's first
+	// request does not wait out one candidate's evaluation (see
+	// ip_remote_multi_client_cold_hold.go). Nonpositive builds no hedge.
+	ColdHoldHedgeTimeout time.Duration
 	// When set, the process's counters of what the windows do with their
 	// window clients (see
 	// ip_remote_multi_client_window_client_stats.go). A host that runs many
@@ -3718,6 +3745,16 @@ func NewRemoteUserNatMultiClient(
 			window.limitedHooks.Store(limitedHooks)
 		}
 		limitedWindow.resizeMonitor.NotifyAll()
+	}
+	// the cold hold's read of the device's exits, for the window that hedges
+	// the lead's (ip_remote_multi_client_cold_hold.go)
+	if settings.UserTrafficCarried != nil {
+		coldHoldHooks := &windowColdHoldHooks{
+			exitHeld: multiClient.coldHoldExitHeld,
+		}
+		for _, window := range multiClient.windows {
+			window.coldHoldHooks.Store(coldHoldHooks)
+		}
 	}
 
 	if localUserNat != nil {
@@ -10022,21 +10059,27 @@ func (self *RemoteUserNatMultiClient) stampUserSend() {
 }
 
 // NoteUserActivity is the host's signal that it recorded user activity on the
-// device (MultiClientSettings.UserActivitySince): a window whose restored
-// refill waits, or whose idle refill is held, wakes, reads the host's record,
-// and expands. Lock-free while no window waits; safe from any goroutine.
+// device (MultiClientSettings.UserActivitySince, UserTrafficCarried): a window
+// whose restored refill waits, whose idle refill is held, or whose device's
+// first user traffic it waits for (the cold hold), wakes, reads the host's
+// record, and expands. Lock-free while no window waits; safe from any
+// goroutine.
 func (self *RemoteUserNatMultiClient) NoteUserActivity() {
 	self.wakeActivityWaits()
 }
 
 // Wakes every window waiting for user activity: a restored refill's spread
-// wait (ip_remote_multi_client_balance_hold.go) or an idle device's held
-// refill (ip_remote_multi_client_idle_refill.go).
+// wait (ip_remote_multi_client_balance_hold.go), an idle device's held refill
+// (ip_remote_multi_client_idle_refill.go) or a cold device's held window
+// (ip_remote_multi_client_cold_hold.go). A cold window rereads the host's
+// record of user traffic, so a packet of the device's own upkeep that wakes
+// it leaves it held.
 func (self *RemoteUserNatMultiClient) wakeActivityWaits() {
 	for _, window := range self.windows {
 		if window != nil {
 			window.wakeBalanceRestore()
 			window.wakeIdleRefill()
+			window.wakeColdHold()
 		}
 	}
 }
@@ -14203,6 +14246,17 @@ type multiClientWindow struct {
 	// keeps the window from expanding. See ip_remote_multi_client_idle_refill.go.
 	idleRefillSince time.Time
 	idleRefillWake  atomic.Bool
+	// The cold hold: when the window was created, which starts its hedge
+	// wait, the wake flag the host's activity signal reads while the hold
+	// keeps the window from expanding, and the parent's read of the device's
+	// exits, set once the windows map is complete. See
+	// ip_remote_multi_client_cold_hold.go.
+	coldHoldSince time.Time
+	coldHoldWake  atomic.Bool
+	coldHoldHooks atomic.Pointer[windowColdHoldHooks]
+	// the last pass's cold target plus one, which the enumerator reads; zero
+	// while the window is not held
+	coldHoldTarget atomic.Int32
 	// The parent's userSentSince, set at construction like clientMigrateFunc:
 	// whether the device sent a user packet at or after a time. Lock-free.
 	// nil (bare test windows) reads as sending.
@@ -14450,6 +14504,7 @@ func newMultiClientWindow(
 		windowType:                   windowType,
 		balanceRestoreKey:            NewId(),
 		idleRefillSince:              time.Now(),
+		coldHoldSince:                time.Now(),
 		performanceProfile:           initialPerformanceProfile,
 		windowSizeLimit:              settings.WindowSizeLimit,
 		settings:                     settings,
@@ -14480,6 +14535,12 @@ func newMultiClientWindow(
 		enumerateZeroThrottle:        newLogThrottle(settings.EvaluationFailureLogInterval),
 	}
 	window.evalEpochCtx, window.evalEpochCancel = context.WithCancel(ctx)
+	// a cold window builds nothing until its first resize pass sizes it, so
+	// its enumerator lists and mints nothing before that pass asks
+	// (ip_remote_multi_client_cold_hold.go)
+	if _, fixedDestination := generator.FixedDestinationSize(); window.coldHoldEnabled(fixedDestination) {
+		window.coldHoldTarget.Store(1)
+	}
 	// the enumerator's first round can list before the first resize pass
 	window.initRequestSizing()
 	if carrierPolicy != nil {
@@ -15360,9 +15421,11 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 			// a window the payer's balance holds lists and mints nothing
 			// either; the probe in its expansion step releases it. Nor does
 			// the window of an idle device whose refill is held; its next
-			// user packet wakes the expansion that asks again. Nor does the
-			// limited window while it has nothing to fill (limitedListingHeld)
-			if !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld() || self.limitedListingHeld()) {
+			// user packet wakes the expansion that asks again. Nor does a
+			// cold device's window that holds what the cold hold lets it
+			// (coldHoldListingHeld). Nor does the limited window while it has
+			// nothing to fill (limitedListingHeld)
+			if !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld() || self.coldHoldListingHeld() || self.limitedListingHeld()) {
 				demandRead = self.waitDiscoveryDemand(generatorNotify, true)
 				if self.ctx.Err() != nil {
 					return
@@ -15508,7 +15571,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					continue
 				}
 
-				if demandRead == nil && !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld() || self.limitedListingHeld()) {
+				if demandRead == nil && !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld() || self.coldHoldListingHeld() || self.limitedListingHeld()) {
 					return
 				}
 				refresh := self.serviceRefreshSnapshot()
@@ -16293,8 +16356,12 @@ func (self *multiClientWindow) resize() {
 		}
 		fixedDestinationSize, fixedDestination := self.generator.FixedDestinationSize()
 		inactive := !fixedDestination && fixedWindowType != nil && self.windowType != *fixedWindowType
+		// a device that has carried no user traffic holds one exit between
+		// its windows, and asks for no v6-capable or udp exit beyond it
+		// (ip_remote_multi_client_cold_hold.go)
+		coldHold := self.coldHoldPlan(startTime, fixedDestination, inactive, udpLeadWindow(self.windowType, fixedWindowType))
 		dualstackTargetCount := requestDualstackTargetCount(self.windowType, fixedWindowType, windowSize, self.providerSelectors())
-		if fixedDestination || inactive {
+		if fixedDestination || inactive || coldHold.held {
 			dualstackTargetCount = 0
 		}
 		ipv6Shortfall := ipv6CapableShortfall(
@@ -16306,7 +16373,10 @@ func (self *multiClientWindow) resize() {
 		// one while a window that asks for any protocol holds no exit that
 		// carries udp and a udp flow asks it first, or one found no exit
 		// (ip_remote_multi_client_udp_swap.go)
-		udpShortfall := self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpLeadWindow(self.windowType, fixedWindowType), udpCapableCount)
+		udpShortfall := 0
+		if !coldHold.held {
+			udpShortfall = self.udpSwapShortfall(startTime, fixedDestination, inactive, stickyExit, udpLeadWindow(self.windowType, fixedWindowType), udpCapableCount)
+		}
 
 		var windowSizeMin int
 		var targetWindowSize int
@@ -16353,6 +16423,11 @@ func (self *multiClientWindow) resize() {
 				),
 			)
 			windowSizeMin = windowSize.WindowSizeMin
+		}
+		// the cold hold's target is also the window's minimum, so the one
+		// exit it holds is ready
+		if coldHold.held {
+			targetWindowSize, windowSizeMin = coldHold.targets(targetWindowSize, windowSizeMin)
 		}
 
 		// the target before the standing reserve is what this window's
@@ -16401,6 +16476,10 @@ func (self *multiClientWindow) resize() {
 		// window (contractRateLimitHeldChannels).
 		degraded := self.backendDegraded() || contractRateLimitHeldChannels(self.unorderedClients(), time.Now())
 		targetWindowSize = degradedWindowTarget(targetWindowSize, len(clients), degraded)
+		// nor does a cold window hold a spare
+		if coldHold.held {
+			targetWindowSize, _ = coldHold.targets(targetWindowSize, windowSizeMin)
+		}
 
 		// publish the shortfall for the enumerator (it asks for v6-capable
 		// candidates first while one is open) and, at capacity, make room:
@@ -16784,6 +16863,10 @@ func (self *multiClientWindow) resize() {
 		}
 		if restoreDeferred {
 			timeout = min(timeout, time.Until(restoreTime))
+		}
+		// a cold window that may hedge looks again when its hedge is due
+		if coldHold.held && !coldHold.hedgeTime.IsZero() {
+			timeout = min(timeout, time.Until(coldHold.hedgeTime))
 		}
 		if timeout <= 0 {
 			select {

@@ -668,6 +668,21 @@ func newReraceHarnessWithLink(
 	link *reraceDeviceLink,
 ) *reraceHarness {
 	t.Helper()
+	return newReraceHarnessFormingExits(t, specs, configure, wrap, link, len(specs))
+}
+
+// newReraceHarnessWithLink that waits until the quality window holds
+// formedCount exits, none for zero, before it returns. The harness's start is
+// then.
+func newReraceHarnessFormingExits(
+	t *testing.T,
+	specs []reraceExitSpec,
+	configure func(*MultiClientSettings),
+	wrap func(*reraceGenerator) MultiClientGenerator,
+	link *reraceDeviceLink,
+	formedCount int,
+) *reraceHarness {
+	t.Helper()
 	resetBackendDegraded()
 	// registered first, so it runs last: after the clients below have closed
 	t.Cleanup(resetBackendDegraded)
@@ -728,7 +743,7 @@ func newReraceHarnessWithLink(
 		harness.exitWorkers.Wait()
 	})
 
-	harness.waitForExits(len(specs))
+	harness.waitForExits(formedCount)
 	harness.start = time.Now()
 	return harness
 }
