@@ -2706,6 +2706,88 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /early-access/request:
+    post:
+      tags: [Network]
+      summary: Request early access
+      description: |
+        Use the signed-in network's token. A repeat keeps the current place or membership.
+        Read the account's current state on GET /subscription/balance.
+        Send the same idempotency key on retries to spend one action attempt.
+      operationId: requestEarlyAccess
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EarlyAccessArgs"
+      responses:
+        "200":
+          description: Empty on success or a refusal with a code.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EarlyAccessResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          description: A client credential cannot manage a network's beta access.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+
+  /early-access/leave:
+    post:
+      tags: [Network]
+      summary: Leave the waitlist or beta
+      description: |
+        Use the signed-in network's token. Leaving deletes the row. Repeating it has no effect. A later request joins at the end.
+        Read the account's current state on GET /subscription/balance.
+        Send the same idempotency key on retries to spend one action attempt.
+      operationId: leaveEarlyAccess
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EarlyAccessArgs"
+      responses:
+        "200":
+          description: Empty on success or a refusal with a code.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EarlyAccessResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          description: A client credential cannot manage a network's beta access.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+
   /network/embed/request:
     post:
       tags: [Network]
@@ -30345,6 +30427,69 @@ components:
           description: The network's active top-level clients that count toward `client_limit`; authoritative while active.
           type: integer
 
+    EarlyAccessArgs:
+      type: object
+      required: [program]
+      properties:
+        program:
+          type: string
+          enum: [sidecar]
+
+    EarlyAccessResult:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [guest, closed, rate_limited, not_sign_in_token]
+            message:
+              type: string
+
+    EarlyAccessPlan:
+      type: object
+      required: [sidecar]
+      properties:
+        sidecar:
+          type: object
+          required: [state, paused]
+          properties:
+            state:
+              type: string
+              enum: [out, guest, waitlisted, admitted]
+            request_time:
+              type: string
+              format: date-time
+              description: Present if the account requested early access.
+            paused:
+              type: boolean
+            pause_reason:
+              type: string
+              enum: [capacity, fixing, review]
+            position:
+              type: integer
+              minimum: 1
+              description: The account's current place while waitlisted.
+            waiting:
+              type: integer
+              minimum: 1
+              description: Only while waitlisted. Cached for up to a minute.
+            links:
+              type: object
+              description: Available only to admitted accounts.
+              properties:
+                testflight:
+                  type: string
+                  format: uri
+                play:
+                  type: string
+                  format: uri
+                desktop:
+                  type: string
+                  format: uri
+
     NetworkEmbedRequestArgs:
       type: object
       required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes]
@@ -32996,6 +33141,8 @@ components:
             at the caller's price tier (checkout would not apply it), and
             from older servers.
           $ref: "#/components/schemas/WinbackOffer"
+        early_access:
+          $ref: "#/components/schemas/EarlyAccessPlan"
         experiments:
           type: object
           description: |
