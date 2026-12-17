@@ -342,3 +342,85 @@ func TestMemoryBoundIosSecurityStatsFitTheUnledgeredAllowance(t *testing.T) {
 	}
 	judgeMemoryBoundIosSecurityDnsRounds(t, "security statistics destinations", "securityPolicyStatsMaxDestinationsPerResult", rounds)
 }
+
+// While the tunnel's DoH stalls, the upgrade mux holds every question it
+// claimed as a flight (UpgradeMux.inflight) for up to ResolveTimeout (60 s):
+// at most DnsUpgradeSettings.MaxInflightQueries (96, which the iOS policy
+// leaves) flights, each with up to maxDnsRespondersPerQuestion (32) client
+// queries waiting on it and its pipeline goroutines. Only the DoH requests
+// under them reserve from the dns memory target. Rounds of 12 questions with 4
+// queries each, 96 with 32 and 128 with 40, A, AAAA and HTTPS in turn, from
+// local apps through the mux against servers on a stalled exit: the flights
+// are exactly min(questions, MaxInflightQueries), each with min(queries,
+// maxDnsRespondersPerQuestion) responders, and the flights, their responders
+// (each with its reversed path) and the goroutines the bubble gained
+// (memoryBoundIosSecurityDnsGoroutineStackByteCount each) must fit
+// memoryBoundIosUnledgeredByteCount, as must the cap times one flight's.
+func TestMemoryBoundIosDnsFlightsFitTheUnledgeredAllowance(t *testing.T) {
+	t.Skip("UNBOUNDED on main: MaxInflightQueries (96) stalled dns flights with maxDnsRespondersPerQuestion (32) " +
+		"queries each, and their pipeline goroutines, charge no ledger")
+	cases := []struct {
+		questionCount  int
+		responderCount int
+	}{
+		{questionCount: 12, responderCount: 4},
+		{questionCount: defaultMaxInflightDnsQueries, responderCount: maxDnsRespondersPerQuestion},
+		{questionCount: defaultMaxInflightDnsQueries + 32, responderCount: maxDnsRespondersPerQuestion + 8},
+	}
+	rounds := []memoryBoundIosSecurityDnsRound{}
+	for _, c := range cases {
+		maxResponderCount := 0
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			servers := newDnsFailoverServers(t)
+			servers.ride(dnsFailoverServerA, dnsFailoverStalledExit)
+			servers.ride(dnsFailoverServerB, dnsFailoverStalledExit)
+			servers.stall(dnsFailoverStalledExit)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, nil)
+			defer func() {
+				servers.restore(dnsFailoverStalledExit)
+				harness.close()
+			}()
+			mux := harness.mux
+			synctest.Wait()
+			goroutineCount := memoryBoundIosSecurityDnsBubbleGoroutineCount(t)
+			id := uint16(0)
+			for questionIndex := range c.questionCount {
+				name := fmt.Sprintf("flight-%03d.example", questionIndex)
+				qType := []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA, dnsTypeHttps}[questionIndex%3]
+				for range c.responderCount {
+					id += 1
+					harness.send(name, qType, id)
+				}
+			}
+			synctest.Wait()
+			goroutineGain := memoryBoundIosSecurityDnsBubbleGoroutineCount(t) - goroutineCount
+			round := memoryBoundIosSecurityDnsRound{
+				inputCount: c.questionCount,
+				limit:      mux.settings.Load().Dns.MaxInflightQueries,
+			}
+			func() {
+				mux.inflightLock.Lock()
+				defer mux.inflightLock.Unlock()
+				round.ownerCount = len(mux.inflight)
+				for _, flight := range mux.inflight {
+					maxResponderCount = max(maxResponderCount, len(flight.responders))
+					round.retainedByteCount += int64(unsafe.Sizeof(dnsFlight{})) +
+						int64(cap(flight.responders))*int64(unsafe.Sizeof(dnsResponder{}))
+					for _, responder := range flight.responders {
+						round.retainedByteCount += int64(unsafe.Sizeof(IpPath{})) +
+							int64(cap(responder.reverse.SourceIp)+cap(responder.reverse.DestinationIp))
+					}
+				}
+			}()
+			round.retainedByteCount += int64(goroutineGain) * memoryBoundIosSecurityDnsGoroutineStackByteCount
+			t.Logf("[memory-bound-ios] dns flights questions=%d queries=%d goroutines=%d max_responders=%d",
+				c.questionCount, c.responderCount, goroutineGain, maxResponderCount)
+			rounds = append(rounds, round)
+		})
+		if maxResponderCount != min(c.responderCount, maxDnsRespondersPerQuestion) {
+			t.Errorf("%d responders on one flight for %d queries a question under a cap of %d",
+				maxResponderCount, c.responderCount, maxDnsRespondersPerQuestion)
+		}
+	}
+	judgeMemoryBoundIosSecurityDnsRounds(t, "dns flights", "MaxInflightQueries", rounds)
+}
