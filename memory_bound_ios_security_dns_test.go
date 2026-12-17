@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
@@ -208,4 +209,62 @@ func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *te
 		rounds = append(rounds, round)
 	}
 	judgeMemoryBoundIosSecurityDnsRounds(t, "negotiating smtp flows", "smtpMaxFlowCount", rounds)
+}
+
+// The multi client's security policy (MultiClientSettings.SecurityPolicyGenerator,
+// DefaultSecurityPolicyWithStats) keeps a dmca flow state for every TCP or UDP
+// flow to a destination port of 1024 or more, decided or not, for FlowTtl
+// (five minutes) after its last packet; only DmcaSecurityPolicySettings.MaxFlows
+// evicts earlier, and it scales with the process memory budget, so under the
+// packet tunnel's 32 MiB it is 32768. Rounds of 1024, 8192 and 65536 UDP flows
+// from local apps, one packet each, through the policy as the multi client
+// inspects its egress (inspectEgressDetailed, then RefreshEgress): the flows
+// kept are exactly min(flows, MaxFlows), and their states with their map slots
+// must fit memoryBoundIosUnledgeredByteCount, as must MaxFlows times one
+// flow's. The destination is the public resolver the security tests use; the
+// bytes here leave out the maps' own overhead (431 bytes a flow in all by heap).
+func TestMemoryBoundIosDmcaClientFlowsFitTheUnledgeredAllowance(t *testing.T) {
+	t.Skip("UNBOUNDED on main: the client dmca MaxFlows scales to 32768 under the iOS 32-MiB process budget, " +
+		"and no ledger charges a flow's state")
+	GetMessagePoolAggregateStats()
+	payload := make([]byte, 64)
+	for i := range payload {
+		payload[i] = byte(7 * i)
+	}
+	rounds := []memoryBoundIosSecurityDnsRound{}
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		for _, flowCount := range []int{1024, 8192, 65536} {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				policy := DefaultMultiClientSettings().SecurityPolicyGenerator(ctx, DefaultSecurityPolicyStatsCollector())
+				detector := policy.(*securityPolicy).dmca
+				relationship := egressRelationship(protocol.ProvideMode_Public, protocol.ProvideMode_Public)
+				for flowIndex := range flowCount {
+					ipPath := &IpPath{
+						Version:         4,
+						Protocol:        IpProtocolUdp,
+						SourceIp:        net.ParseIP("192.0.2.7").To4(),
+						SourcePort:      1024 + flowIndex%60000,
+						DestinationIp:   net.ParseIP(testPublicResolver(4)).To4(),
+						DestinationPort: 50000 + flowIndex/60000,
+					}
+					if _, _, err := inspectEgressDetailed(policy, relationship, ipPath, payload); err != nil {
+						t.Fatalf("flow %d: %v", flowIndex, err)
+					}
+					policy.RefreshEgress(ipPath)
+				}
+				flowStateByteCount := int64(unsafe.Sizeof(dmcaFlowState{}) + unsafe.Sizeof(dmcaFlowKey{}) + unsafe.Sizeof(uintptr(0)))
+				ownerCount := detector.flowCount()
+				rounds = append(rounds, memoryBoundIosSecurityDnsRound{
+					inputCount:        flowCount,
+					limit:             detector.settings.MaxFlows,
+					ownerCount:        ownerCount,
+					retainedByteCount: int64(ownerCount) * flowStateByteCount,
+				})
+				cancel()
+				synctest.Wait()
+			})
+		}
+	})
+	judgeMemoryBoundIosSecurityDnsRounds(t, "dmca flows", "DmcaSecurityPolicySettings.MaxFlows", rounds)
 }
