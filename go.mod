@@ -110,8 +110,8 @@ replace github.com/pion/sctp => ./sctp
 // go-yamux v5.1.0 with an incoming stream refused by the resource manager
 // reset on its own instead of closing the session (yamux/URNETWORK.md). Go
 // ignores a dependency's replacements, so each main module that builds the
-// gossip node selects this directory too. Drop it for an upstream release
-// that carries the fix.
+// gossip node selects this directory too. Drop it only as "When to drop it"
+// in yamux/URNETWORK.md says.
 replace github.com/libp2p/go-yamux/v5 => ./yamux
 
 replace gvisor.dev/gvisor => ../gvisor

@@ -59,13 +59,25 @@ and finishes the span on both refusals.
 
 Go ignores a dependency's replacements, so every main module that builds
 connect's gossip node replaces `github.com/libp2p/go-yamux/v5` with this
-directory, as it does `github.com/pion/sctp` with `../sctp`: connect, sdk
-(main, build, cgo, js), server and sn. A module that left it out would build
-the gossip node with the unmodified v5.1.0 again.
+directory, as each does `github.com/pion/sctp` with connect's `sctp`:
+connect (`./yamux`), sdk (main, build, cgo, js), server, sn and openwrt
+(`../connect/yamux`, or `../../connect/yamux` one level down). A module that
+left it out would build the gossip node with the unmodified v5.1.0 again. A
+module that requires a published connect or sdk version instead of the
+sibling checkout gets v5.1.0, since a replace never travels with a module.
+
+The release build keeps this directory beside the versioned module, as it
+does `sctp`: a directory with its own go.mod is not moved into `vNNNN`, and
+the builder rebases the relative replacements
+(`go_mod_fork_rebase_local_replaces` in the build repository).
 
 ## When to drop it
 
 Drop this directory and every `replace github.com/libp2p/go-yamux/v5` when a
-go-yamux release resets a stream whose memory reservation is refused instead
-of returning the error from `incomingStream`, and connect requires that
-release: run both tests above against it first.
+go-yamux release does both: resets an incoming stream whose memory
+reservation is refused instead of returning the error from
+`incomingStream`, and gives back the inflight SYN slot when `OpenStream`'s
+reservation is refused. Before dropping, run `refusal_test.go` against that
+release's source and the gossip test above with connect requiring it; both
+must pass. Until then, a go-yamux upgrade means re-applying this change to
+the new release's checksum-verified source here.
