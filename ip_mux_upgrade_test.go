@@ -621,7 +621,8 @@ func TestDefaultUpgradeMuxFallbackBudgets(t *testing.T) {
 }
 
 func TestFallbackDohCacheAdmitsOneBrowserWave(t *testing.T) {
-	const queryCount = muxFallbackDohHttpWaveSize
+	dns := DefaultUpgradeMuxSettings().Dns
+	queryCount := dns.FallbackDohHttpWaveSize
 
 	requestStarted := make(chan struct{}, queryCount)
 	releaseRequests := make(chan struct{})
@@ -640,12 +641,13 @@ func TestFallbackDohCacheAdmitsOneBrowserWave(t *testing.T) {
 
 	tlsPool := x509.NewCertPool()
 	tlsPool.AddCert(server.Certificate())
-	memoryTarget := NewMemoryTarget(mib(2))
-	cache := buildFallbackDohCache(&DnsResolverSettings{
+	dns.MemoryTarget = NewMemoryTarget(mib(2))
+	dns.Fallback = &DnsResolverSettings{
 		EnableLocalDoh:   true,
 		LocalDohUrlsIpv4: []string{server.URL},
 		TlsConfig:        &tls.Config{RootCAs: tlsPool},
-	}, memoryTarget, nil, nil)
+	}
+	cache := buildFallbackDohCache(dns, nil)
 	defer cache.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

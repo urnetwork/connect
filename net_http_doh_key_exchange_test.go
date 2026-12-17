@@ -499,10 +499,12 @@ func TestUpgradeMuxDohFollowsThePostQuantumSetting(t *testing.T) {
 	defer cancel()
 	mux := newUpgradeMuxState(ctx, cancel, TransferPath{}, protocol.ProvideMode_Network, settings, NewNoopLogger())
 	tunnelDohSettings := mux.tunnelDohSettings(settings)
-	fallback := buildFallbackDohCache(&DnsResolverSettings{
+	fallbackDns := DefaultUpgradeMuxSettings().Dns
+	fallbackDns.Fallback = &DnsResolverSettings{
 		EnableLocalDoh:   true,
 		LocalDohUrlsIpv4: []string{"https://192.0.2.53/dns-query"},
-	}, nil, nil, mux.postQuantumRequired)
+	}
+	fallback := buildFallbackDohCache(fallbackDns, mux.postQuantumRequired)
 	defer fallback.Close()
 	if fallback.localClient.postQuantumHttpClient == nil {
 		t.Fatal("the fallback has no post-quantum client")
