@@ -279,6 +279,86 @@ func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
 	memoryBoundIosP2pJudgeRounds(t, "fast-path messages", "DatagramFastPathReceiveBufferSize", connectionCount, rounds)
 }
 
+// The native datagram lane reassembles a message in one of
+// p2pFastPathReassemblySlotCount (64) slots, and allocates the slot's whole
+// message, up to MaxMessageSize, at the first fragment it sees. A slot's
+// reassembly timeout is checked only when a later fragment lands on the same
+// slot, so an incomplete message stays until a collision or the connection's
+// end. Rounds of 8, 64 and 128 messages, one first fragment each, hold exactly
+// min(messages, 64) incomplete messages, and what they hold must fit
+// memoryBoundIosUnledgeredByteCount, as must the slot count times one message
+// on every connection an iOS device admits. Past the timeout, a complete
+// message on slot 0 must leave no expired incomplete message held.
+func TestMemoryBoundIosP2pFastPathIncompleteReassembly(t *testing.T) {
+	t.Skip("UNBOUNDED on main: the native lane allocates each of its 64 reassembly slots at the message's full length " +
+		"from one fragment and frees it only on a collision: 64 first fragments hold 4 MB on one connection, past the timeout")
+	connectionCount := memoryBoundIosP2pDeviceConnectionCount(t)
+	rounds := []memoryBoundIosP2pRound{}
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		for _, messageCount := range []int{8, 64, 128} {
+			settings := DefaultWebRtcSettings()
+			reassembler := newP2pFastPathReassembler(int(settings.MaxMessageSize))
+			packet := make([]byte, p2pFastPathFragmentHeaderByteCount+p2pFastPathFragmentPayloadByteCount)
+			receiveTime := time.Unix(0, 0)
+			for messageIndex := range messageCount {
+				fragmentByteCount := memoryBoundIosP2pWriteFragment(
+					t,
+					packet,
+					uint32(messageIndex+1),
+					int(settings.MaxMessageSize),
+					0,
+				)
+				message, err := reassembler.accept(packet[:fragmentByteCount], receiveTime)
+				if err != nil || message != nil {
+					t.Fatalf("first fragment %d: complete=%t err=%v", messageIndex, message != nil, err)
+				}
+			}
+			held := func() (int, int64) {
+				heldCount := 0
+				heldByteCount := int64(0)
+				for slotIndex := range reassembler.slots {
+					if message := reassembler.slots[slotIndex].message; message != nil {
+						heldCount += 1
+						heldByteCount += int64(cap(message))
+					}
+				}
+				return heldCount, heldByteCount
+			}
+			round := memoryBoundIosP2pRound{
+				offeredCount: messageCount,
+				limit:        p2pFastPathReassemblySlotCount,
+			}
+			round.heldCount, round.heldByteCount = held()
+			// a complete one-fragment message on slot 0, past every slot's timeout
+			fragmentByteCount := memoryBoundIosP2pWriteFragment(
+				t,
+				packet,
+				uint32(p2pFastPathReassemblySlotCount*1024),
+				p2pFastPathFragmentPayloadByteCount,
+				0,
+			)
+			message, err := reassembler.accept(
+				packet[:fragmentByteCount],
+				receiveTime.Add(2*p2pFastPathReassemblyTimeout),
+			)
+			if err != nil || message == nil {
+				t.Fatalf("complete message past the timeout: complete=%t err=%v", message != nil, err)
+			}
+			MessagePoolReturn(message)
+			expiredHeldCount, expiredHeldByteCount := held()
+			t.Logf("[memory-bound-ios] fast-path reassembly offered=%d past_timeout_held=%d past_timeout_held_bytes=%d",
+				messageCount, expiredHeldCount, expiredHeldByteCount)
+			if expiredHeldCount != 0 {
+				t.Errorf("%d incomplete messages (%d bytes) are still held past p2pFastPathReassemblyTimeout",
+					expiredHeldCount, expiredHeldByteCount)
+			}
+			reassembler.close()
+			rounds = append(rounds, round)
+		}
+	})
+	memoryBoundIosP2pJudgeRounds(t, "incomplete fast-path messages", "p2pFastPathReassemblySlotCount", connectionCount, rounds)
+}
+
 // A p2p connection's data channel and native datagram lane, as the receive
 // route reads them: the data channel blocks until its read deadline is set,
 // and the datagram lane has a fixed set of complete messages ready.
