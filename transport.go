@@ -2555,7 +2555,13 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 			if self.h3NestedBudget != nil {
 				groupCtx = context.WithValue(groupCtx, platformTransportNestedBudgetContextKey{}, self.h3NestedBudget)
 			}
+			// groupDone closes when the last runner returns: a count of the
+			// runners still running, not a goroutine parked on the wait group
+			// for the group's life. The wait group joins them below.
 			var waitGroup sync.WaitGroup
+			var runningCount atomic.Int64
+			runningCount.Store(int64(len(modes)))
+			groupDone := make(chan struct{})
 			for _, mode := range modes {
 				mode := mode
 				initialDelay := time.Duration(0)
@@ -2564,7 +2570,12 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 				}
 				waitGroup.Add(1)
 				go HandleError(func() {
-					defer waitGroup.Done()
+					defer func() {
+						waitGroup.Done()
+						if runningCount.Add(-1) == 0 {
+							close(groupDone)
+						}
+					}()
 					self.runH3Mode(groupCtx, mode, initialDelay)
 					// A carrier runner is normally process-lifetime. Preserve the old
 					// fail-closed behavior for an unexpected return, but not for an
@@ -2574,11 +2585,6 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 					}
 				}, self.cancel)
 			}
-			groupDone := make(chan struct{})
-			go func() {
-				waitGroup.Wait()
-				close(groupDone)
-			}()
 
 			var preempt <-chan struct{}
 			if reservation != nil {
