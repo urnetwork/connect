@@ -21,6 +21,8 @@ import (
 	"testing/synctest"
 	"unsafe"
 
+	"golang.org/x/net/dns/dnsmessage"
+
 	"github.com/urnetwork/connect/protocol"
 )
 
@@ -267,4 +269,69 @@ func TestMemoryBoundIosDmcaClientFlowsFitTheUnledgeredAllowance(t *testing.T) {
 		}
 	})
 	judgeMemoryBoundIosSecurityDnsRounds(t, "dmca flows", "DmcaSecurityPolicySettings.MaxFlows", rounds)
+}
+
+// The upgrade mux keeps the names it answered for each address in its reverse
+// index (UpgradeMux.reverse) for DnsUpgradeSettings.ReverseTtl (an hour) after
+// the address was last active; only ReverseMaxEntries (4096, which the iOS
+// policy leaves) evicts earlier, at maxServerNamesPerIp names an address.
+// Local apps choose the names, and a name that encodes an address resolves to
+// one address each. Rounds of 256, 4096 and 4608 addresses, each the AAAA
+// answer of four distinct 253-byte names, asked through the mux: the addresses
+// kept are exactly min(addresses, ReverseMaxEntries), and their records (the
+// address, the entry, the name slots and each name's bytes once) must fit
+// memoryBoundIosUnledgeredByteCount, as must the cap times one address's.
+func TestMemoryBoundIosDnsReverseIndexFitsTheUnledgeredAllowance(t *testing.T) {
+	t.Skip("UNBOUNDED on main: the iOS policy leaves ReverseMaxEntries at 4096, " +
+		"and an address keeps up to four 253-byte names that no ledger charges")
+	rounds := []memoryBoundIosSecurityDnsRound{}
+	for _, addressCount := range []int{256, defaultReverseMaxEntries, defaultReverseMaxEntries + 512} {
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			servers := newDnsFailoverServers(t)
+			servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+			servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, nil)
+			defer harness.close()
+			mux := harness.mux
+			id := uint16(0)
+			for addressIndex := range addressCount {
+				address := netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 14: byte(addressIndex >> 8), 15: byte(addressIndex)})
+				for nameIndex := range maxServerNamesPerIp {
+					name := memoryBoundIosSecurityDnsLongName(addressIndex, nameIndex)
+					servers.answer(name, dnsFailoverAnswer{
+						addrs: []netip.Addr{address},
+						ttl:   300,
+					})
+					id += 1
+					harness.send(name, dnsmessage.TypeAAAA, id)
+				}
+				if addressIndex%16 == 15 {
+					synctest.Wait()
+				}
+			}
+			synctest.Wait()
+			round := memoryBoundIosSecurityDnsRound{
+				inputCount: addressCount,
+				limit:      mux.reverseMaxEntries(),
+			}
+			func() {
+				mux.reverse.lock.Lock()
+				defer mux.reverse.lock.Unlock()
+				names := map[*byte]bool{}
+				round.ownerCount = len(mux.reverse.entries)
+				for _, entry := range mux.reverse.entries {
+					round.retainedByteCount += int64(unsafe.Sizeof(netip.Addr{})+unsafe.Sizeof(reverseEntry{})) +
+						int64(cap(entry.serverNames))*int64(unsafe.Sizeof(""))
+					for _, name := range entry.serverNames {
+						if data := unsafe.StringData(name); !names[data] {
+							names[data] = true
+							round.retainedByteCount += int64(len(name))
+						}
+					}
+				}
+			}()
+			rounds = append(rounds, round)
+		})
+	}
+	judgeMemoryBoundIosSecurityDnsRounds(t, "reverse index addresses", "ReverseMaxEntries", rounds)
 }
