@@ -935,10 +935,18 @@ type PlatformTransportSettings struct {
 	H3DatagramSettings *H3DatagramSettings
 	H3DatagramStats    *H3DatagramStats
 	// H3QuicPacketStats, when non-nil, enables packet-level qlog reduction. The
-	// default collector makes PTO and sent-with-zero-response handshakes visible
-	// in production and also distinguishes SendDatagram queue admission from
-	// actual QUIC DATAGRAM frame emission and application dequeue. Set nil on a
-	// custom settings value only when tracing overhead is intentionally disabled.
+	// default collector records each connection's handshake only
+	// (H3QuicPacketStats.HandshakeOnly): it makes PTO and sent-with-zero-response
+	// handshakes visible in production, and it is what a direct h3 dial's
+	// receive clock and the unanswered-path hold hear (h3DialStallTimeout,
+	// quicHandshakeOutcome), while an established connection builds no qlog
+	// events, unless the send flight of retained byte accounting traces it
+	// (installQuicSendFlightWithLimits). A diagnostic or benchmark that
+	// distinguishes SendDatagram queue admission from actual QUIC DATAGRAM
+	// frame emission and application dequeue supplies a collector that
+	// records the whole connection (HandshakeOnly false). Set nil on a custom
+	// settings value only when tracing overhead is intentionally disabled,
+	// which also leaves direct h3 dials unheard.
 	H3QuicPacketStats *H3QuicPacketStats
 	// Borrows one complete routed Transfer message after its successful H3
 	// carrier write. datagram distinguishes the packet lane from the reliable
@@ -1194,7 +1202,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		EnableH3Datagrams:                         true,
 		QuicVersionPolicy:                         QuicVersionPolicyPreferV2,
 		H3DatagramSettings:                        DefaultH3DatagramSettings(),
-		H3QuicPacketStats:                         &H3QuicPacketStats{},
+		H3QuicPacketStats:                         &H3QuicPacketStats{HandshakeOnly: true},
 
 		// enough ready messages per stream write to amortize it, in a buffer
 		// that fits the mobile ledger's application row with the route queues
