@@ -31503,6 +31503,14 @@ components:
               client_id:
                 description: udid
                 type: string
+              sidecar_ids:
+                description: |
+                  Current active sidecars bound to this device or its direct
+                  child clients in this network. Only on the devices list.
+                  A display hint for the local pairing list, never authority.
+                type: array
+                items:
+                  type: string
               source_client_id:
                 description: udid
                 type: string
