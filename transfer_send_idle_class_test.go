@@ -1,7 +1,7 @@
 // Send sequences retire by class (SendBufferSettings.IdleTimeout), with the
-// defaults every platform shares: a sequence to the platform after 30 s, a data
-// lane of either role and a server-role lane zero after 120 s, and a
-// client-role lane zero after 300 s (owner, 2026-12-17).
+// defaults every platform shares: a sequence to the platform, a data lane of
+// either role and a server-role lane zero after 120 s, and a client-role lane
+// zero after 300 s (owner, 2026-12-17).
 //
 // Real clients run inside a synctest bubble on one in-memory route the test
 // drains. Each sequence is idle from the instant of its one NoAck send, and
@@ -32,9 +32,9 @@ func liveSendSequenceIds(client *Client) map[sendSequenceId]bool {
 }
 
 // Each class is live at the instant before its idle timeout and gone at it,
-// while every class with a longer timeout stays: the platform at 30 s, the
-// data lanes and the server-role lane zero at 120 s, and the client-role lane
-// zero at 300 s. Before the classes, every sequence stayed 300 s.
+// while every class with a longer timeout stays: the platform, the data lanes
+// and the server-role lane zero at 120 s, and the client-role lane zero at
+// 300 s. Before the classes, every sequence stayed 300 s.
 func TestSendSequenceIdleTimeoutPerClass(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -53,7 +53,7 @@ func TestSendSequenceIdleTimeoutPerClass(t *testing.T) {
 				name:        "platform",
 				id:          sendSequenceId{Destination: ControlId},
 				opts:        []any{NoBudget()},
-				idleTimeout: 30 * time.Second,
+				idleTimeout: 120 * time.Second,
 			},
 			{
 				name:        "client data lane",
@@ -115,7 +115,7 @@ func TestSendSequenceIdleTimeoutPerClass(t *testing.T) {
 			}
 		}
 		requireLive(0)
-		for _, idleTimeout := range []time.Duration{30 * time.Second, 120 * time.Second, 300 * time.Second} {
+		for _, idleTimeout := range []time.Duration{120 * time.Second, 300 * time.Second} {
 			time.Sleep(time.Until(start.Add(idleTimeout - time.Millisecond)))
 			synctest.Wait()
 			requireLive(idleTimeout - time.Millisecond)

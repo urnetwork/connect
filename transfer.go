@@ -991,7 +991,7 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		RetainedAckTimeout: 240 * time.Second,
 		// per class (sequenceIdleTimeout); the fields' comments give the reasons
 		IdleTimeout:         300 * time.Second,
-		ControlIdleTimeout:  30 * time.Second,
+		ControlIdleTimeout:  120 * time.Second,
 		DataLaneIdleTimeout: 120 * time.Second,
 		ServerIdleTimeout:   120 * time.Second,
 		// see the fields' comments for how these were sized
@@ -6039,11 +6039,12 @@ type SendBufferSettings struct {
 	// A sequence to the platform (ControlId). It holds no contract and no
 	// session, so reopening one costs only the sequence. It carries close
 	// reports and the key and provide syncs; contracts are created out of
-	// band. 30 s outlasts a burst of them. The platform's resident receives
-	// with its own idle timeout (ReceiveBufferSettings.IdleTimeout, 120 s):
-	// a sequence reopened before that ends has its first Pack dropped by the
-	// resident's receive (ReceiveBuffer.Pack) and resent at the cold resend
-	// floor (MinResendInterval, 2 s), a control message late but never lost.
+	// band. 120 s is the platform resident's own receive idle timeout
+	// (ReceiveBufferSettings.IdleTimeout): a sequence that retired sooner and
+	// reopened while the resident's receive sequence lived would have its
+	// first Pack dropped by the resident's receive (ReceiveBuffer.Pack) and
+	// resent at the cold resend floor (MinResendInterval, 2 s), a close report
+	// or key or provide sync 2 s late (owner, 2026-12-17: 120 s over 30 s).
 	// Non-positive uses IdleTimeout.
 	ControlIdleTimeout time.Duration
 	// A nonzero logical lane, of either role. Reopening one creates and
