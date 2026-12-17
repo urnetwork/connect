@@ -220,13 +220,13 @@ func (self *memoryBoundIosP2pPeerTrack) SetReadDeadline(time.Time) error {
 // SRTP track, earlier, so a peer that withholds the header leaves the queue
 // with no consumer until the deadline closes the connection, and the p2p
 // transport then reconnects. WebRtcSettings.DatagramFastPathReceiveBufferSize
-// (1024) counts the queue's messages and nothing bounds their bytes: rounds of
-// 16, 1024 and 2048 messages of MaxMessageSize hold exactly min(messages,
-// 1024), and what they hold must fit memoryBoundIosUnledgeredByteCount, as
-// must the cap times one message on every connection an iOS device admits.
+// counts the queue's messages, DatagramFastPathReceiveQueueByteCount bounds
+// their pooled bytes and DatagramFastPathReceiveBeforeRouteMessageCount their
+// count before the route: rounds of 16, 1024 and 2048 messages of
+// MaxMessageSize hold exactly min(messages, the bounds' limit), and what they
+// hold must fit memoryBoundIosUnledgeredByteCount, as must the limit times one
+// message on every connection an iOS device admits.
 func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
-	t.Skip("UNBOUNDED on main: DatagramFastPathReceiveBufferSize counts the native lane's messages but not their bytes, " +
-		"and nothing drains the queue until the peer's ready header: 2048 messages of 64 KiB hold 1024, 67 MB on one connection")
 	connectionCount := memoryBoundIosP2pDeviceConnectionCount(t)
 	GetMessagePoolAggregateStats()
 	rounds := []memoryBoundIosP2pRound{}
@@ -246,12 +246,14 @@ func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
 						chan p2pFastPathReceivedMessage,
 						max(1, settings.DatagramFastPathReceiveBufferSize),
 					),
-					receiveDone:    make(chan struct{}),
-					ready:          make(chan struct{}),
-					warmupVersion:  p2pFastPathWarmupVersionForSettings(settings),
-					warmupInterval: settings.DatagramFastPathWarmupInterval,
-					warmupTimeout:  settings.DatagramFastPathWarmupTimeout,
-					warmupRequests: make(chan struct{}, 1),
+					receiveQueueByteLimit:   int64(settings.DatagramFastPathReceiveQueueByteCount),
+					beforeRouteMessageLimit: settings.DatagramFastPathReceiveBeforeRouteMessageCount,
+					receiveDone:             make(chan struct{}),
+					ready:                   make(chan struct{}),
+					warmupVersion:           p2pFastPathWarmupVersionForSettings(settings),
+					warmupInterval:          settings.DatagramFastPathWarmupInterval,
+					warmupTimeout:           settings.DatagramFastPathWarmupTimeout,
+					warmupRequests:          make(chan struct{}, 1),
 				}
 				fastPath.startReceive(&memoryBoundIosP2pPeerTrack{
 					t:                t,
@@ -260,10 +262,18 @@ func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
 					readDeadline:     make(chan struct{}),
 				})
 				synctest.Wait()
+				// a message's pooled capacity, as the lane charges it
+				message := MessagePoolGet(int(settings.MaxMessageSize))
+				messageByteCount := cap(message)
+				MessagePoolReturn(message)
 				round := memoryBoundIosP2pRound{
 					offeredCount: messageCount,
-					limit:        settings.DatagramFastPathReceiveBufferSize,
-					heldCount:    len(fastPath.messages),
+					limit: min(
+						settings.DatagramFastPathReceiveBufferSize,
+						settings.DatagramFastPathReceiveBeforeRouteMessageCount,
+						max(1, int(settings.DatagramFastPathReceiveQueueByteCount)/messageByteCount),
+					),
+					heldCount: len(fastPath.messages),
 				}
 				for range round.heldCount {
 					received := <-fastPath.messages
@@ -276,7 +286,7 @@ func TestMemoryBoundIosP2pFastPathQueueBeforeTheReceiveRoute(t *testing.T) {
 			})
 		}
 	})
-	memoryBoundIosP2pJudgeRounds(t, "fast-path messages", "DatagramFastPathReceiveBufferSize", connectionCount, rounds)
+	memoryBoundIosP2pJudgeRounds(t, "fast-path messages", "the fast-path queue's bounds before the route", connectionCount, rounds)
 }
 
 // A p2p connection's data channel and native datagram lane, as the receive
