@@ -4,20 +4,25 @@ import (
 	"crypto/ed25519"
 	"crypto/mldsa"
 	"encoding/base64"
+	"strconv"
+	"strings"
+	"time"
 )
 
 // What every updater built from this code trusts and demands. One constant per
 // release; TestBuiltInPolicy holds them, so a change is always on purpose.
 //
-// Roll-out (design H4, section 4): release A (2026.12.10) was the first
-// release signed with both keys, and its updaters only log ML-DSA-87
-// (State0). From the release after it, A+1, updaters demand a good Ed25519
-// signature (State1) and still only log ML-DSA-87, and a release dated
-// RequireBothFrom or later needs both: release A's date plus 28 days. Only an
-// updater from A+1 on applies the date, and it installs only releases newer
-// than itself, so the first release that must carry both is at least the
-// second after A ("after 4 weeks and 2 releases"). A later release moves to
-// State2.
+// Roll-out (design H4, section 4): release A is the first store release whose
+// updaters check ML-DSA-87, and they only log it (State0). It is
+// v2026.12.16-1126789500 (the 12-10 build never shipped). From the release
+// after it, A+1, updaters demand a good Ed25519 signature (State1) and still
+// only log ML-DSA-87, and a release dated RequireBothFrom or later needs both.
+// RequireBothFrom is never written by hand: it is ReleaseA plus
+// BothAfterReleaseADays (owner 2026-12-17: "A + 28 days, from A's real
+// date"). Only an updater from A+1 on applies the date, and it installs only
+// releases newer than itself, so the first release that must carry both is at
+// least the second after A ("after 4 weeks and 2 releases"). A later release
+// moves to State2.
 
 // The built-in keys: for each kind a daily key and a spare. Today's Ed25519
 // key is the daily one, the only key older updaters know. The other three
@@ -45,10 +50,52 @@ var NoticeKeys = Keys{
 	MlDsa87: []*mldsa.PublicKey{mlDsa87Spare},
 }
 
+// ReleaseA is the day release A landed, as yyyy.m.d (UTC, unpadded): the
+// later of the App Store's approval of 2026.12.16 (iOS and macOS) and Play
+// production reaching 100%. It is the only date the policy names. Fill it in
+// when A lands, before this release (A+1) merges; while it is empty
+// TestBuiltInPolicy fails, so A+1 cannot merge without it. factury
+// release/STORE-PLAN-1217.md (section 3) says where to read the day.
+const ReleaseA = ""
+
+// BothAfterReleaseADays is how long after release A both signatures are
+// demanded.
+const BothAfterReleaseADays = 28
+
 // DefaultPolicy is what updaters demand now.
 var DefaultPolicy = Policy{
 	State:           State1,
-	RequireBothFrom: "2027.1.7",
+	RequireBothFrom: requireBothFrom(ReleaseA),
+}
+
+// requireBothFrom is the day releaseA names plus BothAfterReleaseADays, as a
+// release version (yyyy.m.d, unpadded, as warpctl writes it). It is "" when
+// releaseA is not a day written that way. It reads the digits by hand rather
+// than with versionPattern, so nothing compiles at init (lazy_init_test.go).
+func requireBothFrom(releaseA string) string {
+	parts := strings.Split(releaseA, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	var numbers [3]int
+	for i, part := range parts {
+		if part == "" || len(part) > 4 || (i > 0 && (len(part) > 2 || part[0] == '0')) {
+			return ""
+		}
+		for _, c := range part {
+			if c < '0' || '9' < c {
+				return ""
+			}
+		}
+		numbers[i], _ = strconv.Atoi(part)
+	}
+	day := time.Date(numbers[0], time.Month(numbers[1]), numbers[2], 0, 0, 0, 0, time.UTC)
+	if day.Year() != numbers[0] || int(day.Month()) != numbers[1] || day.Day() != numbers[2] || len(parts[0]) != 4 {
+		// not a calendar day (2026.2.30, 2026.13.1)
+		return ""
+	}
+	both := day.AddDate(0, 0, BothAfterReleaseADays)
+	return strconv.Itoa(both.Year()) + "." + strconv.Itoa(int(both.Month())) + "." + strconv.Itoa(both.Day())
 }
 
 func mustEd25519(encoded string) ed25519.PublicKey {

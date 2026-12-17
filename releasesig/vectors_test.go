@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -331,28 +332,134 @@ func TestRenderParseRoundTrip(t *testing.T) {
 	}
 }
 
-// releaseA is the date of release A, the first release signed with both keys
-// (the 2026.12.10 build, owner 2026-12-10).
-const releaseA = "2026.12.10"
+// builtInReleaseA is ReleaseA, or the test stops: release A+1 merges only once
+// release A has landed and its day is filled in (owner 2026-12-17: "A + 28
+// days, from A's real date").
+func builtInReleaseA(t *testing.T) string {
+	t.Helper()
+	if ReleaseA == "" {
+		t.Fatal("ReleaseA is empty: fill in the day release A landed (App Store approval and Play 100%, factury release/STORE-PLAN-1217.md section 3) before release A+1 merges")
+	}
+	return ReleaseA
+}
 
 // TestBuiltInPolicy holds what updaters built from this code demand.
 func TestBuiltInPolicy(t *testing.T) {
 	if DefaultPolicy.State != State1 {
 		t.Fatalf("state %d: from release A+1 updaters demand Ed25519 (State1); moving to State2 is a release of its own (design H4, section 4)", DefaultPolicy.State)
 	}
-	if DefaultPolicy.RequireBothFrom != "2027.1.7" {
-		t.Fatalf("RequireBothFrom %q: release A+1 demands both signatures from release A's date plus 28 days, 2027.1.7", DefaultPolicy.RequireBothFrom)
-	}
 	if len(ReleaseKeys.Ed25519) == 0 || base64.StdEncoding.EncodeToString(ReleaseKeys.Ed25519[0]) != "Qm4V/UTZcuIRMFJuAzDhxf2CK6ycwxF0HFOcFhXBIYQ=" {
 		t.Fatal("the Ed25519 key older updaters know must stay built in, first")
 	}
 	// without a built-in ML-DSA-87 key, demanding it would refuse every release
-	if (DefaultPolicy.RequireBothFrom != "" || DefaultPolicy.State >= State2) && len(ReleaseKeys.MlDsa87) < 2 {
+	if len(ReleaseKeys.MlDsa87) < 2 {
 		t.Fatal("demanding ML-DSA-87 needs the daily and the spare key built in")
 	}
-	// both are demanded no sooner than four weeks after release A
-	if gap := versionDate(t, DefaultPolicy.RequireBothFrom).Sub(versionDate(t, releaseA)); gap < 28*24*time.Hour {
-		t.Fatalf("RequireBothFrom %s is %s after release A %s, under four weeks", DefaultPolicy.RequireBothFrom, gap, releaseA)
+	if BothAfterReleaseADays != 28 {
+		t.Fatalf("both signatures %d days after release A; the owner's rule is 28", BothAfterReleaseADays)
+	}
+	releaseA := builtInReleaseA(t)
+	// release A is the 2026.12.16 store release, so it landed no earlier
+	if versionDate(t, releaseA).Before(versionDate(t, "2026.12.16")) {
+		t.Fatalf("ReleaseA %s is before release A's build, 2026.12.16", releaseA)
+	}
+	// both are demanded from exactly release A's day plus 28 days
+	want := dateVersion(versionDate(t, releaseA).AddDate(0, 0, 28))
+	if DefaultPolicy.RequireBothFrom != want {
+		t.Fatalf("RequireBothFrom %q: release A+1 demands both signatures from release A's day %s plus 28 days, %s", DefaultPolicy.RequireBothFrom, releaseA, want)
+	}
+}
+
+// requireBothFrom adds 28 days to the day it is given, across months, years
+// and leap days, and gives nothing for anything that is not a day written
+// yyyy.m.d.
+func TestRequireBothFromIsReleaseAPlus28Days(t *testing.T) {
+	// years far from release A, so no row can be the built-in day
+	for releaseA, want := range map[string]string{
+		"2030.12.16": "2031.1.13",
+		"2030.12.23": "2031.1.20",
+		"2030.12.31": "2031.1.28",
+		"2031.1.4":   "2031.2.1",
+		"2031.2.1":   "2031.3.1",
+		"2032.2.1":   "2032.2.29",
+		"2032.2.10":  "2032.3.9",
+		// not a day written yyyy.m.d
+		"":                      "",
+		"2030.12":               "",
+		"2030.12.23.1":          "",
+		"v2030.12.23":           "",
+		"2030.12.23-1127000000": "",
+		"2030.12.03":            "",
+		"2030.2.30":             "",
+		"2030.13.1":             "",
+		"2030.0.1":              "",
+		"2030.12.+3":            "",
+		"30.12.23":              "",
+		"2030.12.a":             "",
+	} {
+		if got := requireBothFrom(releaseA); got != want {
+			t.Errorf("requireBothFrom(%q) = %q, want %q", releaseA, got, want)
+		}
+	}
+}
+
+// The policy names one date, ReleaseA; RequireBothFrom and every test date
+// follow from it. Nothing else in the module writes the built-in date by hand:
+//   - this package's sources hold no release-day literal but ReleaseA's;
+//   - no source in the module sets a Policy's RequireBothFrom to a literal;
+//   - no Go file in the module names the both-signatures day the 12-10 plan
+//     assumed (release A on 12-10), ReleaseA's day outside its constant, or
+//     the day ReleaseA gives.
+func TestNoOtherHardCodedReleaseDate(t *testing.T) {
+	day := regexp.MustCompile(`"v?\d{4}\.\d{1,2}\.\d{1,2}`)
+	literal := regexp.MustCompile(`RequireBothFrom:\s*"`)
+	stale := []string{"2027.1.7"}
+	if ReleaseA != "" {
+		stale = append(stale, `"`+ReleaseA+`"`, `"`+DefaultPolicy.RequireBothFrom+`"`)
+	}
+	var checked int
+	err := filepath.WalkDir("..", func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if name := entry.Name(); path != ".." && (strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		checked++
+		source := string(data)
+		isTest := strings.HasSuffix(path, "_test.go")
+		inPackage := filepath.Dir(path) == filepath.Join("..", "releasesig")
+		for i, line := range strings.Split(source, "\n") {
+			where := fmt.Sprintf("%s:%d", path, i+1)
+			if inPackage && !isTest && day.MatchString(line) && !strings.HasPrefix(line, "const ReleaseA = ") {
+				t.Errorf("%s: a release day other than ReleaseA's: %s", where, strings.TrimSpace(line))
+			}
+			if !isTest && literal.MatchString(line) {
+				t.Errorf("%s: RequireBothFrom set by hand; it follows from ReleaseA: %s", where, strings.TrimSpace(line))
+			}
+			for _, date := range stale {
+				if strings.Contains(line, date) && !strings.Contains(line, "stale := ") && !strings.HasPrefix(line, "const ReleaseA = ") {
+					t.Errorf("%s: names %s; derive it from ReleaseA", where, date)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked < 100 {
+		t.Fatalf("checked %d Go files; the walk did not reach the module", checked)
 	}
 }
 
@@ -400,7 +507,8 @@ func builtInPolicyRelease(keys vectorKeys, version string, ed bool, ml bool) (Re
 // only logged until RequireBothFrom.
 func TestBuiltInPolicyDemandsEd25519(t *testing.T) {
 	keys := newVectorKeys()
-	const version = "2026.12.24-1121000000"
+	// a release the day after release A
+	version := dateVersion(versionDate(t, builtInReleaseA(t)).AddDate(0, 0, 1)) + "-1121000000"
 	unsigned, file := builtInPolicyRelease(keys, version, false, false)
 	mlOnly, _ := builtInPolicyRelease(keys, version, false, true)
 	for name, release := range map[string]Release{
@@ -427,6 +535,7 @@ func TestBuiltInPolicyDemandsEd25519(t *testing.T) {
 // day before is not. The date is the release's version, build number or not.
 func TestBuiltInPolicyDemandsBothFromItsDate(t *testing.T) {
 	keys := newVectorKeys()
+	builtInReleaseA(t)
 	from := DefaultPolicy.RequireBothFrom
 	dayBefore := dateVersion(versionDate(t, from).AddDate(0, 0, -1))
 	later := dateVersion(versionDate(t, from).AddDate(0, 1, 0))
