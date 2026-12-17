@@ -1066,7 +1066,9 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// default. Receivers always understand and advertise bounded lanes, so a
 		// rollout can enable senders independently without breaking legacy peers.
 		LogicalDataLaneCount: 0,
-		ProtocolVersion:      DefaultProtocolVersion,
+		// a transfer's mark, as for the successor prefetch above
+		LogicalLaneOpenByteCount: kib(64),
+		ProtocolVersion:          DefaultProtocolVersion,
 	}
 	settings.WindowSizing = DefaultWindowSizing()
 	settings.applyWindowSizingForMemoryTarget(memoryTargetByteCount)
@@ -6299,6 +6301,18 @@ type SendBufferSettings struct {
 	// delivery Ack. Zero disables lane selection; values above eight are clamped.
 	// Lane zero remains the compatibility/control lane in every configuration.
 	LogicalDataLaneCount int
+	// Message bytes a destination's flows offer lane zero, once it holds its
+	// opening contract, before the destination's data lanes open. Every lane is
+	// its own send sequence and takes its own opening contract, so until then
+	// the pair's flows share lane zero and its one opening contract
+	// (SendBuffer.logicalLaneOpeningHolds). The default is the mark at which a
+	// sequence counts as a transfer rather than a ping or a short exchange
+	// (ContractPrefetchMinUsedByteCount): a light pair's lanes would each carry
+	// a SYN or a TLS hello on a contract of their own. Lanes also open at lane
+	// zero's first loss resend and when it moves off its opening contract.
+	// Non-positive opens the lanes with the receiver's capability, as before
+	// the hold.
+	LogicalLaneOpenByteCount ByteCount
 
 	ProtocolVersion int
 }
@@ -6472,6 +6486,14 @@ type SendBuffer struct {
 	// fixture at zero, with nothing else on the packet path differing
 	// (THROUGHPUTFIX §30.3).
 	logicalLaneVersionSnapshot atomic.Pointer[map[sendSequenceId]uint32]
+	// logicalLaneOpeningHolds is keyed like `logicalLaneVersions`: the opening
+	// hold of each class's live lane-zero generation, placed when it takes its
+	// first contract. While it holds, the class's data lanes stay closed and its
+	// flows ride lane zero (SendSequence.holdLogicalLanesBehindOpeningContract).
+	logicalLaneOpeningHolds map[sendSequenceId]*logicalLaneOpeningHold
+	// An immutable copy of `logicalLaneOpeningHolds` for the per-Pack lane
+	// gate, published with it under the buffer mutex.
+	logicalLaneOpeningHoldSnapshot atomic.Pointer[map[sendSequenceId]*logicalLaneOpeningHold]
 	// reports what the lane gate saw on each Pack; nil is a production no-op
 	// The lane gate's decision, for a cell that needs to read which gate bound
 	// rather than infer it from the lane. Atomic because a cell installs it on
@@ -6524,6 +6546,7 @@ func NewSendBuffer(ctx context.Context,
 		sendSequenceDestinations:              map[*SendSequence]map[Id]bool{},
 		activeSendSequences:                   map[*SendSequence]bool{},
 		logicalLaneVersions:                   map[sendSequenceId]uint32{},
+		logicalLaneOpeningHolds:               map[sendSequenceId]*logicalLaneOpeningHold{},
 		beforeCreateSendSequenceForTest:       sendBufferSettings.beforeCreateSendSequenceForTest,
 		beforeRunSendSequenceForTest:          sendBufferSettings.beforeRunSendSequenceForTest,
 		beforeCloseWaitForTest:                sendBufferSettings.beforeCloseWaitForTest,
@@ -6622,6 +6645,18 @@ func (self *SendBuffer) selectLogicalLane(sendPack *SendPack) uint32 {
 	if version < transferLogicalLaneVersion {
 		return observe("unadvertised version", version, 0)
 	}
+	if holds := self.logicalLaneOpeningHoldSnapshot.Load(); holds != nil {
+		if hold := (*holds)[base]; hold.holds() {
+			// the class's flows ride lane zero's opening contract until they
+			// have offered a transfer's worth; the Pack that reaches the mark
+			// takes its own lane
+			if hold.admittedByteCount.Add(int64(sendPack.serializedMessageByteCount())) <
+				int64(self.sendBufferSettings.LogicalLaneOpenByteCount) {
+				return observe("opening contract", version, 0)
+			}
+			hold.lifted.Store(true)
+		}
+	}
 	return observe("hashed", version, sendPack.schedulingKey.logicalLaneForCount(count))
 }
 
@@ -6646,6 +6681,33 @@ func (self *SendBuffer) publishLogicalLaneVersionsWithLock() {
 	snapshot := make(map[sendSequenceId]uint32, len(self.logicalLaneVersions))
 	maps.Copy(snapshot, self.logicalLaneVersions)
 	self.logicalLaneVersionSnapshot.Store(&snapshot)
+}
+
+// Publishes an immutable copy of the opening holds for the lock-free gate.
+// Called with the buffer mutex held, from every site that changes the map.
+func (self *SendBuffer) publishLogicalLaneOpeningHoldsWithLock() {
+	snapshot := make(map[sendSequenceId]*logicalLaneOpeningHold, len(self.logicalLaneOpeningHolds))
+	maps.Copy(snapshot, self.logicalLaneOpeningHolds)
+	self.logicalLaneOpeningHoldSnapshot.Store(&snapshot)
+}
+
+// Places `hold` on the class of a lane-zero `sequence`
+// (SendSequence.holdLogicalLanesBehindOpeningContract). Only the class's live
+// lane-zero generation may: false for a retired one. A hold is placed before
+// the receiver's lane capability can arrive, so no data lane exists then.
+func (self *SendBuffer) placeLogicalLaneOpeningHold(sequence *SendSequence, hold *logicalLaneOpeningHold) bool {
+	id := sequence.id()
+	if id.LogicalLane != 0 {
+		return false
+	}
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.sendSequences[id] != sequence {
+		return false
+	}
+	self.logicalLaneOpeningHolds[id] = hold
+	self.publishLogicalLaneOpeningHoldsWithLock()
+	return true
 }
 
 // observeLogicalLaneVersion accepts capability evidence only from the live
@@ -6727,7 +6789,8 @@ func (self *SendBuffer) createSendSequence(id sendSequenceId, sendPack *SendPack
 		return sendSequence
 	}
 	if id.LogicalLane != 0 && !sendPack.logicalLaneExplicit &&
-		self.logicalLaneVersions[id.logicalLaneBase()] < transferLogicalLaneVersion {
+		(self.logicalLaneVersions[id.logicalLaneBase()] < transferLogicalLaneVersion ||
+			self.logicalLaneOpeningHolds[id.logicalLaneBase()].holds()) {
 		return nil
 	}
 	var logicalLaneBaseSequence *SendSequence
@@ -6845,6 +6908,10 @@ func (self *SendBuffer) closeSendSequence(
 		base := id.logicalLaneBase()
 		delete(self.logicalLaneVersions, base)
 		self.publishLogicalLaneVersionsWithLock()
+		if _, ok := self.logicalLaneOpeningHolds[base]; ok {
+			delete(self.logicalLaneOpeningHolds, base)
+			self.publishLogicalLaneOpeningHoldsWithLock()
+		}
 		for candidateId, candidate := range self.sendSequences {
 			if candidateId.LogicalLane != 0 &&
 				candidateId.logicalLaneBase() == base {
@@ -7414,6 +7481,11 @@ type SendSequence struct {
 	// releases it exactly once after removing the data lane from public indexes.
 	logicalLaneBaseSequence *SendSequence
 	logicalLaneBasePinned   bool
+	// The opening hold lane zero placed on its class, nil before its first
+	// contract or when it holds nothing; settled once it has placed one or
+	// has had cause not to. Owned by the send worker.
+	logicalLaneOpeningHold        *logicalLaneOpeningHold
+	logicalLaneOpeningHoldSettled bool
 	// networkPeer is immutable contract policy captured from the first Pack.
 	// It is intentionally absent from sendSequenceId/wire identity: changing a
 	// local sizing hint must never fork two receiver-indistinguishable
@@ -11684,6 +11756,8 @@ func (self *SendSequence) updateContractForMode(
 			self.sendContract = nil
 			self.preparedContractByteCount.Store(0)
 		}
+		// lanes cost a pair without contracts nothing, so nothing holds them
+		self.releaseLogicalLaneOpeningHold()
 		return true, false, nil
 	}
 
@@ -12587,10 +12661,74 @@ func (self *SendSequence) setAheadContract(messageByteCount ByteCount) bool {
 	return true
 }
 
+// One lane-zero generation's hold on its class's data lanes
+// (SendBuffer.logicalLaneOpeningHolds). Lifted once, by the lane gate at the
+// transfer's mark or by the lane-zero worker, and never placed again. Safe for
+// concurrent use.
+type logicalLaneOpeningHold struct {
+	// message bytes the class's flows offered lane zero under the hold
+	admittedByteCount atomic.Int64
+	lifted            atomic.Bool
+}
+
+// Whether the hold keeps its class's data lanes closed. Nil holds nothing.
+func (self *logicalLaneOpeningHold) holds() bool {
+	return self != nil && !self.lifted.Load()
+}
+
+// Whether this sequence's first contract holds its class's data lanes: lane
+// zero of a client whose lanes can open (SendBufferSettings.LogicalDataLaneCount,
+// LogicalLaneOpenByteCount).
+func (self *SendSequence) logicalLaneOpeningHoldApplies() bool {
+	return self.logicalLane == 0 && self.sendBuffer != nil &&
+		0 < self.sendBufferSettings.LogicalDataLaneCount &&
+		0 < self.sendBufferSettings.LogicalLaneOpenByteCount &&
+		!self.client.settings.ContractManagerSettings.LegacyCreateContract
+}
+
+// Each data lane is its own send sequence and takes its own opening contract,
+// so a page's six connections to one destination opened six or seven 1 MiB
+// contracts at once, each carrying a SYN or a TLS hello. Lane zero's first
+// contract therefore holds the class's data lanes closed, and every flow
+// rides lane zero, until the pair shows that lanes pay: its flows offer a
+// transfer's worth (the lane gate, SendBuffer.selectLogicalLane), lane zero
+// loses a Pack (releaseLogicalLaneOpeningHold from the resend), or lane zero
+// moves off its opening contract (`rolled`). A pair that takes no contract
+// never holds. Called by the send worker each time it sets a contract.
+func (self *SendSequence) holdLogicalLanesBehindOpeningContract(rolled bool) {
+	if self.logicalLaneOpeningHold != nil {
+		if rolled {
+			self.logicalLaneOpeningHold.lifted.Store(true)
+		}
+		return
+	}
+	if self.logicalLaneOpeningHoldSettled || !self.logicalLaneOpeningHoldApplies() {
+		return
+	}
+	self.logicalLaneOpeningHoldSettled = true
+	hold := &logicalLaneOpeningHold{}
+	if self.sendBuffer.placeLogicalLaneOpeningHold(self, hold) {
+		self.logicalLaneOpeningHold = hold
+	}
+}
+
+// Lifts the opening hold for the rest of this generation's life. A sequence
+// that has not placed one never will. Owned by the send worker.
+func (self *SendSequence) releaseLogicalLaneOpeningHold() {
+	self.logicalLaneOpeningHoldSettled = true
+	if self.logicalLaneOpeningHold != nil {
+		self.logicalLaneOpeningHold.lifted.Store(true)
+	}
+}
+
 func (self *SendSequence) setContract(
 	nextSendContract *sequenceContract,
 	metadataGeneration uint64,
 ) {
+	// a contract taken while another is current rolls off it; a contract
+	// retired first (a route promotion, a deadline) is replaced, not rolled
+	rolled := self.sendContract != nil && self.sendContract != nextSendContract
+	defer self.holdLogicalLanesBehindOpeningContract(rolled)
 	// do not close the current contract unless it has no pending data
 	// the contract is tracked in `openSendContracts` and will be closed on ack
 	if self.sendContract != nil && self.sendContract != nextSendContract {

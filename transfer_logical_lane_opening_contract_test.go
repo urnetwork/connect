@@ -1,0 +1,689 @@
+// A client's data lanes to one destination open behind the pair's opening
+// contract (SendBuffer.logicalLaneOpeningHolds). These tests run a real sender
+// and receiver in a synctest bubble with contracts required from time zero,
+// signed by an in-memory control service that counts every contract request,
+// over a delayed in-memory link that can drop chosen Packs.
+package connect
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/urnetwork/connect/protocol"
+	"google.golang.org/protobuf/proto"
+)
+
+// One-way delay of the lane contract link: a 60 ms round trip.
+const laneContractOneWay = 30 * time.Millisecond
+
+// Answer delay of the lane contract control service.
+const laneContractControlDelay = 50 * time.Millisecond
+
+// One contract request as the lane contract control service saw it.
+type laneContractRequest struct {
+	destinationId     Id
+	companion         bool
+	transferByteCount uint64
+}
+
+// Counts each contract request, then grants it after the control delay,
+// signed for the receiver. Takes the frames, like every OutOfBandControl.
+type laneContractOob struct {
+	ctx      context.Context
+	granting *grantingClientOob
+
+	stateLock sync.Mutex
+	requests  []laneContractRequest
+}
+
+func (self *laneContractOob) SendControl(frames []*protocol.Frame, callback func([]*protocol.Frame, error)) {
+	for _, frame := range frames {
+		message, err := FromFrame(frame)
+		if err != nil {
+			continue
+		}
+		if create, ok := message.(*protocol.CreateContract); ok {
+			func() {
+				self.stateLock.Lock()
+				defer self.stateLock.Unlock()
+				self.requests = append(self.requests, laneContractRequest{
+					destinationId:     RequireIdFromBytes(create.DestinationId),
+					companion:         create.Companion,
+					transferByteCount: create.TransferByteCount,
+				})
+			}()
+		}
+	}
+	go func() {
+		select {
+		case <-self.ctx.Done():
+			for _, frame := range frames {
+				MessagePoolReturn(frame.MessageBytes)
+			}
+			if callback != nil {
+				callback(nil, self.ctx.Err())
+			}
+			return
+		case <-time.After(laneContractControlDelay):
+		}
+		self.granting.SendControl(frames, callback)
+	}()
+}
+
+// How many requests for `destinationId` asked for an opening contract: a
+// regular contract at the first size of the ramp.
+func (self *laneContractOob) openingRequestCount(destinationId Id, openingByteCount ByteCount) int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	count := 0
+	for _, request := range self.requests {
+		if request.destinationId == destinationId && !request.companion &&
+			request.transferByteCount == uint64(openingByteCount) {
+			count += 1
+		}
+	}
+	return count
+}
+
+func (self *laneContractOob) requestCount(destinationId Id) int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	count := 0
+	for _, request := range self.requests {
+		if request.destinationId == destinationId {
+			count += 1
+		}
+	}
+	return count
+}
+
+// A five-tuple flow from documentation addresses.
+func laneContractFlowKey(sourcePort int) sendSchedulingKey {
+	return ipSendSchedulingKey(&IpPath{
+		Version:         4,
+		Protocol:        IpProtocolTcp,
+		SourceIp:        net.IPv4(192, 0, 2, 17),
+		SourcePort:      sourcePort,
+		DestinationIp:   net.IPv4(198, 51, 100, 23),
+		DestinationPort: 443,
+	})
+}
+
+// The first flow key, from `fromPort`, that hashes to `lane` of eight.
+func laneContractFlowKeyForLane(t *testing.T, lane uint32, fromPort int) sendSchedulingKey {
+	t.Helper()
+	for port := fromPort; port < 65000; port++ {
+		key := laneContractFlowKey(port)
+		if key.logicalLaneForCount(maxLogicalDataLaneCount) == lane {
+			return key
+		}
+	}
+	t.Fatalf("no flow key for lane %d", lane)
+	return sendSchedulingKey{}
+}
+
+type laneContractReceived struct {
+	content string
+	lane    uint32
+}
+
+type laneContractAck struct {
+	content string
+	err     error
+}
+
+// A sender and a receiver joined by a delayed link, with contracts required
+// and data lanes enabled on both. Built and closed inside one bubble.
+type laneContractPair struct {
+	t        *testing.T
+	ctx      context.Context
+	cancel   context.CancelFunc
+	oob      *laneContractOob
+	sender   *Client
+	receiver *Client
+	links    sync.WaitGroup
+	received chan laneContractReceived
+	acks     chan laneContractAck
+	// the sender's opening contract size
+	openingByteCount ByteCount
+}
+
+type laneContractPairSettings struct {
+	// called with each sender->receiver Pack; true drops it
+	drop func(pack *protocol.Pack) bool
+	// the sender's opening contract size; zero keeps the default
+	openingByteCount ByteCount
+	// the sender's settings, after the pair's own
+	senderSettings func(settings *ClientSettings)
+}
+
+func newLaneContractPair(t *testing.T, pairSettings laneContractPairSettings) *laneContractPair {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	newSettings := func() *ClientSettings {
+		settings := DefaultClientSettingsWithBufferSize(64)
+		settings.Log = NewNoopLogger()
+		settings.ControlPingTimeout = 0
+		settings.ContractManagerSettings = DefaultContractManagerSettingsNoNetworkEvents()
+		settings.SendBufferSettings.LogicalDataLaneCount = maxLogicalDataLaneCount
+		settings.SendBufferSettings.backendDegradedForTest = func() bool { return false }
+		applyTestEncryptionSettings(settings, encryptionModeOff)
+		return settings
+	}
+	senderSettings := newSettings()
+	if 0 < pairSettings.openingByteCount {
+		senderSettings.ContractManagerSettings.InitialContractTransferByteCount = pairSettings.openingByteCount
+	}
+	if pairSettings.senderSettings != nil {
+		pairSettings.senderSettings(senderSettings)
+	}
+
+	senderId := NewId()
+	receiverId := NewId()
+	var receiver *Client
+	oob := &laneContractOob{
+		ctx: ctx,
+		granting: &grantingClientOob{
+			sourceId: senderId,
+			settings: DefaultContractManagerSettingsNoNetworkEvents(),
+			destSecretKey: func(destinationId Id) ([]byte, bool) {
+				if destinationId != receiverId {
+					return nil, false
+				}
+				return receiver.ContractManager().GetProvideSecretKey(protocol.ProvideMode_Network)
+			},
+		},
+	}
+	sender := NewClient(ctx, senderId, oob, senderSettings)
+	receiver = NewClient(ctx, receiverId, NewNoContractClientOob(), newSettings())
+	receiver.ContractManager().SetProvideModes(map[protocol.ProvideMode]bool{protocol.ProvideMode_Network: true})
+
+	pair := &laneContractPair{
+		t:                t,
+		ctx:              ctx,
+		cancel:           cancel,
+		oob:              oob,
+		sender:           sender,
+		receiver:         receiver,
+		received:         make(chan laneContractReceived, 1024),
+		acks:             make(chan laneContractAck, 1024),
+		openingByteCount: sender.ContractManager().contractByteCount(ContractKey{Destination: DestinationId(receiverId)}, 0, 0),
+	}
+
+	senderOut := make(chan []byte)
+	receiverIn := make(chan []byte)
+	receiverOut := make(chan []byte)
+	senderIn := make(chan []byte)
+	sender.RouteManager().UpdateTransport(NewSendGatewayTransportWithType(TransportTypeH1), []Route{senderOut})
+	sender.RouteManager().UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{senderIn})
+	receiver.RouteManager().UpdateTransport(NewSendGatewayTransportWithType(TransportTypeH1), []Route{receiverOut})
+	receiver.RouteManager().UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{receiverIn})
+
+	conditioned := make(chan []byte)
+	pair.links.Add(4)
+	go func() {
+		defer pair.links.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case wire := <-senderOut:
+				if pairSettings.drop != nil {
+					var frame protocol.TransferFrame
+					if err := proto.Unmarshal(wire, &frame); err == nil && frame.Pack != nil && pairSettings.drop(frame.Pack) {
+						MessagePoolReturn(wire)
+						continue
+					}
+				}
+				select {
+				case <-ctx.Done():
+					MessagePoolReturn(wire)
+					return
+				case conditioned <- wire:
+				}
+			}
+		}
+	}()
+	go func() {
+		defer pair.links.Done()
+		runFreshRouteDelayLine(ctx, laneContractOneWay, conditioned, receiverIn)
+	}()
+	go func() {
+		defer pair.links.Done()
+		runFreshRouteDelayLine(ctx, laneContractOneWay, receiverOut, senderIn)
+	}()
+	// the sender's own return path is unused; drain anything addressed back
+	go func() {
+		defer pair.links.Done()
+		<-ctx.Done()
+	}()
+
+	receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, peer Peer) {
+		for _, frame := range frames {
+			message, err := FromFrame(frame)
+			if err != nil {
+				continue
+			}
+			simple, ok := message.(*protocol.SimpleMessage)
+			if !ok {
+				continue
+			}
+			select {
+			case pair.received <- laneContractReceived{content: strings.TrimRight(simple.Content, "\x00"), lane: peer.TransferKey.LogicalLane}:
+			default:
+			}
+		}
+	})
+	return pair
+}
+
+// Queues one message of `content` on the flow `key`.
+func (self *laneContractPair) send(content string, key sendSchedulingKey) {
+	self.t.Helper()
+	frame := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: content})
+	if !self.sender.SendWithTimeout(
+		frame,
+		self.receiver.ClientId(),
+		func(err error) {
+			select {
+			case self.acks <- laneContractAck{content: content, err: err}:
+			default:
+			}
+		},
+		-1,
+		sendSchedulingKeyOption{key: key},
+	) {
+		MessagePoolReturn(frame.MessageBytes)
+		self.t.Fatalf("send %q was not admitted", content)
+	}
+}
+
+// Waits for `count` acknowledgements, each without an error.
+func (self *laneContractPair) waitForAcks(count int, timeout time.Duration) {
+	self.t.Helper()
+	deadline := time.After(timeout)
+	for range count {
+		select {
+		case ack := <-self.acks:
+			if ack.err != nil {
+				self.t.Fatalf("ack %q = %v", ack.content, ack.err)
+			}
+		case <-deadline:
+			self.t.Fatalf("timed out waiting for %d acks", count)
+		}
+	}
+}
+
+// The lane each received message arrived on, by content.
+func (self *laneContractPair) receivedLanes() map[string]uint32 {
+	lanes := map[string]uint32{}
+	for {
+		select {
+		case received := <-self.received:
+			lanes[received.content] = received.lane
+		default:
+			return lanes
+		}
+	}
+}
+
+func (self *laneContractPair) close() {
+	self.cancel()
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer closeCancel()
+	if err := self.sender.CloseAndWait(closeCtx); err != nil {
+		self.t.Errorf("close sender: %v", err)
+	}
+	if err := self.receiver.CloseAndWait(closeCtx); err != nil {
+		self.t.Errorf("close receiver: %v", err)
+	}
+	self.links.Wait()
+	// the bubble's remaining contract answers and delay lines finish here
+	time.Sleep(time.Minute)
+	synctest.Wait()
+}
+
+// Parallel flows to one destination share its opening contract. With data
+// lanes on, each flow hashed onto its own lane, each lane was its own send
+// sequence, and each sequence requested its own opening contract the moment
+// its first Pack arrived: a page's six connections to an exit opened six or
+// seven 1 MiB contracts at the same instant, each carrying a SYN or a TLS
+// hello (Main, 12-16: 36% of hosted window contracts opened inside 50 ms of
+// a sibling to the same provider). The pair now holds one opening contract;
+// its data lanes wait behind it.
+func TestParallelFlowsHoldOneOpeningContractPerPair(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		pair := newLaneContractPair(t, laneContractPairSettings{})
+		defer pair.close()
+		receiverId := pair.receiver.ClientId()
+
+		// lane zero opens the pair and learns that the receiver reads lanes
+		pair.send("bootstrap", laneContractFlowKeyForLane(t, 1, 40000))
+		pair.waitForAcks(1, 10*time.Second)
+		if got := pair.oob.openingRequestCount(receiverId, pair.openingByteCount); got != 1 {
+			t.Fatalf("bootstrap opening contract requests = %d, want 1", got)
+		}
+
+		// eight new flows at once, one hashed onto each data lane
+		var wg sync.WaitGroup
+		for lane := uint32(1); lane <= maxLogicalDataLaneCount; lane++ {
+			key := laneContractFlowKeyForLane(t, lane, 41000+int(lane)*100)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				pair.send(fmt.Sprintf("flow %d", lane), key)
+			}()
+		}
+		wg.Wait()
+		pair.waitForAcks(maxLogicalDataLaneCount, 10*time.Second)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+
+		if got := pair.oob.openingRequestCount(receiverId, pair.openingByteCount); got != 1 {
+			t.Fatalf("opening contract requests for one pair = %d, want 1 (requests %d)", got, pair.oob.requestCount(receiverId))
+		}
+		lanes := pair.receivedLanes()
+		for lane := uint32(1); lane <= maxLogicalDataLaneCount; lane++ {
+			content := fmt.Sprintf("flow %d", lane)
+			if got, ok := lanes[content]; !ok || got != 0 {
+				t.Fatalf("%q received=%t on lane %d, want lane zero behind the opening contract", content, ok, got)
+			}
+		}
+	})
+}
+
+// Sends `count` messages of `size` bytes on each of `keys`, all at once, and
+// returns the virtual time until every one is acknowledged.
+func (self *laneContractPair) sendAll(name string, keys []sendSchedulingKey, count int, size int) time.Duration {
+	self.t.Helper()
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i, key := range keys {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range count {
+				content := fmt.Sprintf("%s %d %d ", name, i, j)
+				if len(content) < size {
+					content += string(make([]byte, size-len(content)))
+				}
+				self.send(content, key)
+			}
+		}()
+	}
+	wg.Wait()
+	self.waitForAcks(len(keys)*count, 10*time.Minute)
+	return time.Since(start)
+}
+
+// The lanes each of `contents` arrived on.
+func requireLaneContractLanes(t *testing.T, lanes map[string]uint32, contents []string, laneZero bool) {
+	t.Helper()
+	for _, content := range contents {
+		lane, ok := lanes[content]
+		if !ok {
+			t.Fatalf("%q was not received", content)
+		}
+		if laneZero != (lane == 0) {
+			t.Fatalf("%q arrived on lane %d, want lane zero=%t", content, lane, laneZero)
+		}
+	}
+}
+
+// One new flow on each data lane, at once, from `fromPort`. Returns the
+// contents sent.
+func (self *laneContractPair) sendFlowPerLane(name string, fromPort int) []string {
+	self.t.Helper()
+	contents := []string{}
+	var wg sync.WaitGroup
+	for lane := uint32(1); lane <= maxLogicalDataLaneCount; lane++ {
+		content := fmt.Sprintf("%s %d", name, lane)
+		contents = append(contents, content)
+		key := laneContractFlowKeyForLane(self.t, lane, fromPort+int(lane)*100)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			self.send(content, key)
+		}()
+	}
+	wg.Wait()
+	self.waitForAcks(len(contents), 10*time.Second)
+	return contents
+}
+
+// A pair whose lane zero carries a transfer's worth opens its lanes: later
+// flows take their own lanes, each with its own opening contract.
+func TestLogicalLanesOpenOnceLaneZeroCarriesATransfer(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		pair := newLaneContractPair(t, laneContractPairSettings{})
+		defer pair.close()
+		receiverId := pair.receiver.ClientId()
+
+		mark := DefaultSendBufferSettings().LogicalLaneOpenByteCount
+		pair.send("bootstrap", laneContractFlowKeyForLane(t, 1, 40000))
+		pair.waitForAcks(1, 10*time.Second)
+		// one flow offers the mark on lane zero; its Packs from the mark on
+		// take its own lane, which opens its own contract
+		transferCount := int(mark/(8*1024)) + 2
+		pair.sendAll("transfer", []sendSchedulingKey{laneContractFlowKeyForLane(t, 2, 40000)}, transferCount, 8*1024)
+		lanes := pair.receivedLanes()
+		requireLaneContractLanes(t, lanes, []string{"bootstrap", "transfer 0 0 "}, true)
+		requireLaneContractLanes(t, lanes, []string{fmt.Sprintf("transfer 0 %d ", transferCount-1)}, false)
+		if got := pair.oob.openingRequestCount(receiverId, pair.openingByteCount); got != 2 {
+			t.Fatalf("opening contract requests once lane zero carried a transfer = %d, want 2", got)
+		}
+
+		contents := pair.sendFlowPerLane("after", 42000)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		requireLaneContractLanes(t, pair.receivedLanes(), contents, false)
+		if got := pair.oob.openingRequestCount(receiverId, pair.openingByteCount); got != 1+maxLogicalDataLaneCount {
+			t.Fatalf("opening contract requests after the lanes open = %d, want %d", got, 1+maxLogicalDataLaneCount)
+		}
+	})
+}
+
+// A Pack lane zero loses opens the lanes: the flows behind it waited for its
+// resend, which is what lanes prevent.
+func TestLogicalLanesOpenOnLaneZeroLossResend(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		var dropLock sync.Mutex
+		dropped := false
+		pair := newLaneContractPair(t, laneContractPairSettings{
+			drop: func(pack *protocol.Pack) bool {
+				for _, frame := range pack.Frames {
+					if frame.MessageType != protocol.MessageType_TestSimpleMessage {
+						continue
+					}
+					message, err := FromFrame(frame)
+					if err != nil {
+						continue
+					}
+					if message.(*protocol.SimpleMessage).Content != "lost" {
+						continue
+					}
+					dropLock.Lock()
+					defer dropLock.Unlock()
+					if !dropped {
+						dropped = true
+						return true
+					}
+				}
+				return false
+			},
+		})
+		defer pair.close()
+
+		pair.send("bootstrap", laneContractFlowKeyForLane(t, 1, 40000))
+		pair.waitForAcks(1, 10*time.Second)
+		pair.send("lost", laneContractFlowKeyForLane(t, 2, 40000))
+		pair.waitForAcks(1, time.Minute)
+		dropLock.Lock()
+		wasDropped := dropped
+		dropLock.Unlock()
+		if !wasDropped {
+			t.Fatal("the link never dropped the lane-zero Pack")
+		}
+		requireLaneContractLanes(t, pair.receivedLanes(), []string{"bootstrap", "lost"}, true)
+
+		contents := pair.sendFlowPerLane("after", 42000)
+		requireLaneContractLanes(t, pair.receivedLanes(), contents, false)
+	})
+}
+
+// A pair that takes no contract has nothing to hold: its flows take their
+// lanes as soon as the receiver's capability arrives, as before the hold.
+func TestLogicalLanesOpenAtOnceWithoutContracts(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		pair := newLaneContractPair(t, laneContractPairSettings{})
+		defer pair.close()
+		pair.sender.ContractManager().AddNoContractPeer(pair.receiver.ClientId())
+		pair.receiver.ContractManager().AddNoContractPeer(pair.sender.ClientId())
+
+		pair.send("bootstrap", laneContractFlowKeyForLane(t, 1, 40000))
+		pair.waitForAcks(1, 10*time.Second)
+		contents := pair.sendFlowPerLane("flow", 41000)
+		requireLaneContractLanes(t, pair.receivedLanes(), contents, false)
+		if got := pair.oob.requestCount(pair.receiver.ClientId()); got != 0 {
+			t.Fatalf("contract requests = %d, want none", got)
+		}
+	})
+}
+
+// The hold against no hold (LogicalLaneOpenByteCount 0, the behaviour before
+// it) for one workload, each arm in its own bubble. Returns both virtual
+// completion times and both arms' opening contract requests.
+func laneContractHoldArms(
+	t *testing.T,
+	drop func() func(pack *protocol.Pack) bool,
+	workload func(pair *laneContractPair) time.Duration,
+) (held time.Duration, open time.Duration, heldOpenings int, openOpenings int) {
+	t.Helper()
+	for _, holdOn := range []bool{true, false} {
+		GetMessagePoolAggregateStats()
+		synctest.Test(t, func(t *testing.T) {
+			pairSettings := laneContractPairSettings{}
+			if drop != nil {
+				pairSettings.drop = drop()
+			}
+			if !holdOn {
+				pairSettings.senderSettings = func(settings *ClientSettings) {
+					settings.SendBufferSettings.LogicalLaneOpenByteCount = 0
+				}
+			}
+			pair := newLaneContractPair(t, pairSettings)
+			defer pair.close()
+			pair.send("bootstrap", laneContractFlowKeyForLane(t, 1, 40000))
+			pair.waitForAcks(1, 10*time.Second)
+			elapsed := workload(pair)
+			openings := pair.oob.openingRequestCount(pair.receiver.ClientId(), pair.openingByteCount)
+			if holdOn {
+				held, heldOpenings = elapsed, openings
+			} else {
+				open, openOpenings = elapsed, openings
+			}
+		})
+	}
+	return
+}
+
+// Drops every `period`th Pack of the sender's first transmissions of messages.
+func laneContractPeriodicDrop(period int) func() func(pack *protocol.Pack) bool {
+	return func() func(pack *protocol.Pack) bool {
+		var dropLock sync.Mutex
+		seen := map[string]bool{}
+		count := 0
+		return func(pack *protocol.Pack) bool {
+			for _, frame := range pack.Frames {
+				if frame.MessageType != protocol.MessageType_TestSimpleMessage {
+					continue
+				}
+				message, err := FromFrame(frame)
+				if err != nil {
+					continue
+				}
+				content := message.(*protocol.SimpleMessage).Content
+				dropLock.Lock()
+				first := !seen[content]
+				seen[content] = true
+				drop := false
+				if first {
+					count += 1
+					drop = count%period == 0
+				}
+				dropLock.Unlock()
+				if drop {
+					return true
+				}
+			}
+			return false
+		}
+	}
+}
+
+// Bulk flows finish as fast with the hold as without it, on a clean link and on
+// a lossy one: lane zero carries the transfer's mark within the first round
+// trips, or loses a Pack, and the lanes open.
+func TestLogicalLaneOpeningHoldKeepsBulkThroughput(t *testing.T) {
+	keys := func(t *testing.T) []sendSchedulingKey {
+		keys := []sendSchedulingKey{}
+		for lane := uint32(1); lane <= 4; lane++ {
+			keys = append(keys, laneContractFlowKeyForLane(t, lane, 50000))
+		}
+		return keys
+	}
+	for _, c := range []struct {
+		name string
+		drop func() func(pack *protocol.Pack) bool
+	}{
+		{name: "clean", drop: nil},
+		{name: "lossy 1 in 25", drop: laneContractPeriodicDrop(25)},
+	} {
+		held, open, heldOpenings, openOpenings := laneContractHoldArms(t, c.drop, func(pair *laneContractPair) time.Duration {
+			// four flows of 512 KiB each
+			return pair.sendAll("bulk", keys(t), 64, 8*1024)
+		})
+		t.Logf("%s bulk 4x512KiB: hold %s (%d opening contracts), no hold %s (%d opening contracts)", c.name, held, heldOpenings, open, openOpenings)
+		if open+open/20+2*laneContractOneWay < held {
+			t.Errorf("%s bulk: hold %s, more than 5%% over no hold %s", c.name, held, open)
+		}
+	}
+}
+
+// Light parallel flows, a page's connections, finish as fast with the hold as
+// without it and open one contract instead of one per lane.
+func TestLogicalLaneOpeningHoldKeepsLightFlowLatency(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		drop func() func(pack *protocol.Pack) bool
+	}{
+		{name: "clean", drop: nil},
+		{name: "lossy 1 in 10", drop: laneContractPeriodicDrop(10)},
+	} {
+		held, open, heldOpenings, openOpenings := laneContractHoldArms(t, c.drop, func(pair *laneContractPair) time.Duration {
+			keys := []sendSchedulingKey{}
+			for lane := uint32(1); lane <= maxLogicalDataLaneCount; lane++ {
+				keys = append(keys, laneContractFlowKeyForLane(t, lane, 51000))
+			}
+			// eight flows, each a 1 KB request and two short follow-ups
+			return pair.sendAll("light", keys, 3, 1024)
+		})
+		t.Logf("%s light 8x3: hold %s (%d opening contracts), no hold %s (%d opening contracts)", c.name, held, heldOpenings, open, openOpenings)
+		if open+open/20+2*laneContractOneWay < held {
+			t.Errorf("%s light: hold %s, more than 5%% over no hold %s", c.name, held, open)
+		}
+		if c.drop == nil && heldOpenings != 1 {
+			t.Errorf("%s light: hold opened %d opening contracts, want 1", c.name, heldOpenings)
+		}
+	}
+}

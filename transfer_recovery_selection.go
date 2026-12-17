@@ -456,6 +456,14 @@ func (self *SendSequence) writeSelectedRecovery(item *sendItem, selection sendRe
 		self.observeCarrierWrite(item, resendDisposition)
 		self.resendWriteCount.Add(1)
 		self.resendWriteByteCount.Add(uint64(len(transferFrameBytes)))
+		switch recoveryKind {
+		case sendRecoveryNone, sendRecoverySelectiveGap, sendRecoveryCarrierChange:
+			// the receiver did not get a Pack, and the flows behind it on
+			// lane zero wait for this write: what data lanes are for
+			if self.logicalLane == 0 {
+				self.releaseLogicalLaneOpeningHold()
+			}
+		}
 	}
 	self.client.recordSendRecovery(recoveryKind, resendErr)
 	if recoveryKind == sendRecoverySelectiveGap && 0 < item.timeoutDeferCount {
