@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"path"
-	"slices"
 	"strings"
 	"sync"
 )
@@ -59,24 +59,107 @@ func extenderSpoofResource() []byte {
 var (
 	spoofDomainsOnce      sync.Once
 	spoofDomainsStateLock sync.Mutex
-	spoofDomainsValues    []string
+	spoofDomainsValues    *spoofDomainList
 	// the files the country lists are read from: the embedded resources,
 	// unless a test installed others
 	spoofCountryResources fs.FS = extenderSpoofResources
 	// the decoded country lists by country code, read on first use. A country
 	// with no resource, or one that does not decode, holds an empty list, so
 	// it is looked up once
-	spoofCountryDomainsValues = map[string][]string{}
+	spoofCountryDomainsValues = map[string]*spoofDomainList{}
 )
+
+// A decoded domain list as it stays in memory: the domains back to back in
+// one string, and the end offset of each, sliced on demand. The global list is
+// held for the whole process, and a string header per domain cost 16 bytes,
+// more than most domains: an end offset costs 2 bytes while the text fits in
+// 64 KiB, 4 beyond. Immutable once made, so safe for concurrent use.
+type spoofDomainList struct {
+	text string
+	// one of the two holds an end offset per domain: ends when text fits in
+	// a uint16 offset, wideEnds otherwise
+	ends     []uint16
+	wideEnds []uint32
+}
+
+// Packs spoofDomains, in order.
+func newSpoofDomainList(spoofDomains []string) *spoofDomainList {
+	textByteCount := 0
+	for _, spoofDomain := range spoofDomains {
+		textByteCount += len(spoofDomain)
+	}
+	var text strings.Builder
+	text.Grow(textByteCount)
+	list := &spoofDomainList{}
+	if textByteCount <= math.MaxUint16 {
+		list.ends = make([]uint16, len(spoofDomains))
+	} else {
+		list.wideEnds = make([]uint32, len(spoofDomains))
+	}
+	for i, spoofDomain := range spoofDomains {
+		text.WriteString(spoofDomain)
+		if list.ends != nil {
+			list.ends[i] = uint16(text.Len())
+		} else {
+			list.wideEnds[i] = uint32(text.Len())
+		}
+	}
+	list.text = text.String()
+	return list
+}
+
+// The number of domains.
+func (self *spoofDomainList) count() int {
+	if self.wideEnds != nil {
+		return len(self.wideEnds)
+	}
+	return len(self.ends)
+}
+
+// The end offset of domain i in text.
+func (self *spoofDomainList) end(i int) int {
+	if self.wideEnds != nil {
+		return int(self.wideEnds[i])
+	}
+	return int(self.ends[i])
+}
+
+// Domain i, a slice of the shared text.
+func (self *spoofDomainList) domain(i int) string {
+	start := 0
+	if 0 < i {
+		start = self.end(i - 1)
+	}
+	return self.text[start:self.end(i)]
+}
+
+// The domains as a new slice the caller may keep. The strings share the
+// list's text.
+func (self *spoofDomainList) domains() []string {
+	spoofDomains := make([]string, self.count())
+	for i := range spoofDomains {
+		spoofDomains[i] = self.domain(i)
+	}
+	return spoofDomains
+}
+
+// Decodes a resource into its packed list.
+func decodeSpoofDomainList(resource []byte) (*spoofDomainList, error) {
+	spoofDomains, err := DecodeSpoofDomainsResource(resource)
+	if err != nil {
+		return nil, err
+	}
+	return newSpoofDomainList(spoofDomains), nil
+}
 
 // The bundled spoof domain list, decoded on first use. The result is a copy
 // the caller may keep. An unreadable resource yields an empty list rather than
 // failing a dial: a missing spoof list only disables random discovery.
 func SpoofDomains() []string {
 	spoofDomainsOnce.Do(func() {
-		spoofDomains, err := DecodeSpoofDomainsResource(extenderSpoofResource())
+		spoofDomains, err := decodeSpoofDomainList(extenderSpoofResource())
 		if err != nil {
-			spoofDomains = []string{}
+			spoofDomains = newSpoofDomainList(nil)
 		}
 		spoofDomainsStateLock.Lock()
 		defer spoofDomainsStateLock.Unlock()
@@ -86,7 +169,7 @@ func SpoofDomains() []string {
 	})
 	spoofDomainsStateLock.Lock()
 	defer spoofDomainsStateLock.Unlock()
-	return slices.Clone(spoofDomainsValues)
+	return spoofDomainsValues.domains()
 }
 
 // Installs a synthetic list in place of the bundled one and returns the
@@ -100,7 +183,7 @@ func setSpoofDomainsForTest(spoofDomains []string) func() {
 	spoofDomainsStateLock.Lock()
 	defer spoofDomainsStateLock.Unlock()
 	previousSpoofDomains := spoofDomainsValues
-	spoofDomainsValues = slices.Clone(spoofDomains)
+	spoofDomainsValues = newSpoofDomainList(spoofDomains)
 	return func() {
 		spoofDomainsStateLock.Lock()
 		defer spoofDomainsStateLock.Unlock()
@@ -167,15 +250,15 @@ func countrySpoofDomains(countryCode string) []string {
 
 	spoofDomains, ok := spoofCountryDomainsValues[countryCode]
 	if !ok {
-		spoofDomains = []string{}
+		spoofDomains = newSpoofDomainList(nil)
 		if resource, err := fs.ReadFile(spoofCountryResources, SpoofResourcePath(countryCode)); err == nil {
-			if decodedSpoofDomains, err := DecodeSpoofDomainsResource(resource); err == nil {
+			if decodedSpoofDomains, err := decodeSpoofDomainList(resource); err == nil {
 				spoofDomains = decodedSpoofDomains
 			}
 		}
 		spoofCountryDomainsValues[countryCode] = spoofDomains
 	}
-	return slices.Clone(spoofDomains)
+	return spoofDomains.domains()
 }
 
 // The countries with a bundled list, in order.
@@ -236,7 +319,7 @@ func setSpoofCountryResourcesForTest(resources fs.FS) func() {
 	previousResources := spoofCountryResources
 	previousSpoofDomainsValues := spoofCountryDomainsValues
 	spoofCountryResources = resources
-	spoofCountryDomainsValues = map[string][]string{}
+	spoofCountryDomainsValues = map[string]*spoofDomainList{}
 	return func() {
 		spoofDomainsStateLock.Lock()
 		defer spoofDomainsStateLock.Unlock()
@@ -293,6 +376,15 @@ func EncodeSpoofDomainsResource(spoofDomains []string) ([]byte, error) {
 
 // Recovers the domain list from the embedded resource form.
 func DecodeSpoofDomainsResource(resource []byte) ([]string, error) {
+	plainText, err := spoofDomainsResourcePlainText(resource)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSpoofDomains(plainText), nil
+}
+
+// Unmasks and decompresses the resource form into its plain text.
+func spoofDomainsResourcePlainText(resource []byte) ([]byte, error) {
 	if len(resource) < extenderSpoofMaskByteCount {
 		return nil, fmt.Errorf("spoof resource is %d bytes, expected at least %d", len(resource), extenderSpoofMaskByteCount)
 	}
@@ -307,9 +399,5 @@ func DecodeSpoofDomainsResource(resource []byte) ([]string, error) {
 		return nil, err
 	}
 	defer reader.Close()
-	plainText, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, err
-	}
-	return ParseSpoofDomains(plainText), nil
+	return io.ReadAll(reader)
 }
