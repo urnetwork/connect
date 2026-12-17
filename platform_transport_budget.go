@@ -101,6 +101,13 @@ type PlatformTransportBudget struct {
 	handoffAcquisitionCount uint64
 	reservations            map[*platformTransportBudgetReservation]bool
 	nextSequence            uint64
+
+	// the capacity its owner withholds from admission (SetWithheld): claims
+	// the owner has decided not to spend, such as a provider's family
+	// carriers while it does not provide. Admission sees the limits less
+	// these; the configured limits and the live claims stay as they are.
+	withheldByteCount      ByteCount
+	withheldTransportCount int
 }
 
 type platformTransportBudgetClass uint8
@@ -158,11 +165,15 @@ type platformTransportBudgetReservation struct {
 // PlatformTransportBudgetStats projects byte sums into the public signed
 // range. Byte counters saturate at MaxInt64; live/pending accounting remains
 // exact internally, so saturated cumulative counters are not a balance proof.
+// TotalByteCount and MaxTransportCount are the configured limits; the withheld
+// counts are what the owner keeps from admission beside them (SetWithheld).
 type PlatformTransportBudgetStats struct {
 	TotalByteCount              ByteCount
 	UsedByteCount               ByteCount
 	MaxTransportCount           int
 	UsedTransportCount          int
+	WithheldByteCount           ByteCount
+	WithheldTransportCount      int
 	PendingH1ByteCount          ByteCount
 	PendingH1Count              int
 	ReservedByteCount           ByteCount
@@ -347,6 +358,8 @@ func (self *PlatformTransportBudget) statsLocked() PlatformTransportBudgetStats 
 		UsedByteCount:           self.usedByteCount.statsByteCount(),
 		MaxTransportCount:       self.maxTransportCount,
 		UsedTransportCount:      self.usedTransportCount,
+		WithheldByteCount:       self.withheldByteCount,
+		WithheldTransportCount:  self.withheldTransportCount,
 		PendingH1ByteCount:      self.pendingH1ByteCount.statsByteCount(),
 		PendingH1Count:          self.pendingH1SlotCount,
 		ReservedByteCount:       self.reservedByteCount,
@@ -370,6 +383,43 @@ func (self *PlatformTransportBudget) statsLocked() PlatformTransportBudgetStats 
 		stats.ActiveHandoffH1ByteCount = pair.H1ByteCount
 	}
 	return stats
+}
+
+// Withholds capacity of this limit from admission, in place of what it
+// withheld before: claims are admitted against its bytes less byteCount and,
+// when its carrier slots are capped, its slots less transportCount. Nothing is
+// revoked: a withholding larger than what is free
+// leaves the live claims as they are, and new claims wait until enough is
+// released. Withholding less wakes the claims waiting for capacity.
+// Nonpositive values withhold nothing.
+func (self *PlatformTransportBudget) SetWithheld(byteCount ByteCount, transportCount int) {
+	if self == nil {
+		return
+	}
+	self.root.mutex.Lock()
+	defer self.root.mutex.Unlock()
+	byteCount = max(0, byteCount)
+	transportCount = max(0, transportCount)
+	if self.withheldByteCount == byteCount && self.withheldTransportCount == transportCount {
+		return
+	}
+	self.withheldByteCount = byteCount
+	self.withheldTransportCount = transportCount
+	self.notifyChangedLocked()
+}
+
+// The bytes admission may fill: the total less what the owner withholds.
+func (self *PlatformTransportBudget) admissionByteCountLocked() ByteCount {
+	return max(0, self.totalByteCount-self.withheldByteCount)
+}
+
+// The carrier slots admission may fill, and whether the slots are capped at
+// all: a cap less what the owner withholds, at least none.
+func (self *PlatformTransportBudget) admissionTransportCountLocked() (int, bool) {
+	if self.maxTransportCount <= 0 {
+		return 0, false
+	}
+	return max(0, self.maxTransportCount-self.withheldTransportCount), true
 }
 
 func (self *PlatformTransportBudget) notifyChangedLocked() {
@@ -512,11 +562,12 @@ func (self *platformTransportBudgetReservation) pendingH1CapacityLocked(
 	baseTransportCount int,
 ) (byteCount platformTransportBudgetBytes, transportCount int) {
 	budget := self.budget
-	if budget.maxTransportCount <= 0 {
+	admissionTransportCount, capped := budget.admissionTransportCountLocked()
+	if !capped {
 		return budget.pendingH1ByteCount, budget.pendingH1SlotCount
 	}
 
-	availableSlots := max(0, budget.maxTransportCount-baseTransportCount)
+	availableSlots := max(0, admissionTransportCount-baseTransportCount)
 	slotByteCounts := []ByteCount{}
 	for candidate := range budget.reservations {
 		if candidate.closed || candidate.acquired || !candidate.pending ||
@@ -582,10 +633,10 @@ func (self *platformTransportBudgetReservation) capacityFitsLocked(
 	transportCount int,
 ) bool {
 	budget := self.budget
-	if !byteCount.fits(budget.totalByteCount) || transportCount < 0 {
+	if !byteCount.fits(budget.admissionByteCountLocked()) || transportCount < 0 {
 		return false
 	}
-	if 0 < budget.maxTransportCount && budget.maxTransportCount < transportCount {
+	if admissionTransportCount, capped := budget.admissionTransportCountLocked(); capped && admissionTransportCount < transportCount {
 		return false
 	}
 	return true
@@ -789,10 +840,10 @@ func (self *platformTransportBudgetReservation) preemptionPlanLocked(
 		requiredTransports = handoffTransports
 		discounted = self.handoffFrom
 	}
-	byteDeficit := requiredBytes.subtractDeficit(budget.totalByteCount)
+	byteDeficit := requiredBytes.subtractDeficit(budget.admissionByteCountLocked())
 	transportDeficit := 0
-	if 0 < budget.maxTransportCount {
-		transportDeficit = max(0, requiredTransports-budget.maxTransportCount)
+	if admissionTransportCount, capped := budget.admissionTransportCountLocked(); capped {
+		transportDeficit = max(0, requiredTransports-admissionTransportCount)
 	}
 	if byteDeficit.fits(0) && transportDeficit == 0 {
 		return nil, true

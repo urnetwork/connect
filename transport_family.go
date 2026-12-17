@@ -1916,12 +1916,22 @@ func (self *FamilyPlatformTransportGroup) IsWaitingForBudget() bool {
 // CanMakeBeforeBreakFrom pairs each transport with its counterpart in the
 // group it replaces, so a policy migration keeps the old group alive until
 // the new one connects without a second full working set escaping the budget.
+// A group of one carrier that replaces a family group, as when its provider
+// stops providing, may pair its carrier with a pinned transport it retires
+// instead: the standby it replaces may never have claimed the budget
+// (PlatformTransportSettings.AcquireH1ClaimWhileDisabled).
 func (self *FamilyPlatformTransportGroup) CanMakeBeforeBreakFrom(previous *FamilyPlatformTransportGroup) bool {
 	if self == nil || previous == nil {
 		return true
 	}
 	if !self.standbyTransport.CanMakeBeforeBreakFrom(previous.standbyTransport) {
-		return false
+		hasPinned := self.ipv4Transport != nil || self.ipv6Transport != nil
+		pairsPinned := func(pinned *PlatformTransport) bool {
+			return pinned != nil && self.standbyTransport.CanMakeBeforeBreakFrom(pinned)
+		}
+		if hasPinned || !(pairsPinned(previous.ipv4Transport) || pairsPinned(previous.ipv6Transport)) {
+			return false
+		}
 	}
 	if self.ipv4Transport != nil && previous.ipv4Transport != nil &&
 		!self.ipv4Transport.CanMakeBeforeBreakFrom(previous.ipv4Transport) {
