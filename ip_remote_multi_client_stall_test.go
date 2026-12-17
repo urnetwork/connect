@@ -252,15 +252,16 @@ func TestMergedMultiClientMonitorResetIncludesEveryWindow(t *testing.T) {
 	first.AddProviderEvent(firstId, ProviderStateAdded, firstId, nil, IpFamilyLegacy)
 	waitForStallStart(t, gate)
 	second.AddProviderEvent(secondId, ProviderStateAdded, secondId, nil, IpFamilyLegacy)
-	// Inject the bounded reset that an underlying listener produces on
-	// overflow. Call its merge adapter directly so the test does not depend
-	// on scheduler timing between two asynchronous callback workers.
-	underlyingWorkers := first.monitorEventCallbacks.Get()
-	if len(underlyingWorkers) != 1 {
-		t.Fatalf("underlying merged callback workers = %d, want 1", len(underlyingWorkers))
+	// Inject a window's reset, the bounded reset a monitor that relays
+	// through a callback worker produces on overflow. Dispatch it to the
+	// window's relay directly so the test does not depend on scheduler
+	// timing.
+	underlyingRelays := first.monitorEventCallbacks.Get()
+	if len(underlyingRelays) != 1 {
+		t.Fatalf("underlying merged relays = %d, want 1", len(underlyingRelays))
 	}
 	firstWindow, firstProviders := first.Events()
-	underlyingWorkers[0].callback(firstWindow, firstProviders, true)
+	underlyingRelays[0].Dispatch(firstWindow, firstProviders, true)
 
 	gate.Release()
 	var resetEvent monitorCallbackEvent
