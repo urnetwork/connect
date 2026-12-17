@@ -4259,8 +4259,13 @@ paths:
         of the header's exact selection once (`503` `capacity`).
 
         The answer is server-sent events, with a comment every 15 s under the
-        load balancer's stall timeouts (§14.2): the provider's frames byte for
-        byte, then one `ur_usage` event, whose data is unpadded base64url of
+        load balancer's stall timeouts (§14.2): for a streamed call (the
+        header's `stream` true) the provider's frames byte for byte; for a
+        buffered call (`stream` false, QD-1832) the provider's answer read
+        whole within the broker's answer bound and sent as one `e2e_buffered`
+        event, whose data is that answer's unpadded base64url, which the
+        device decodes before its envelope opens it; then one `ur_usage`
+        event, whose data is unpadded base64url of
         deterministic `InferInvokeUsage`, the charge booked from the
         provider's authenticated usage once the ledgers confirmed it, which
         the device compares with the usage sealed in the answer (§6.7). The
@@ -4283,8 +4288,9 @@ paths:
           description: |
             The call's `ComputeInferHeader`: unpadded base64url of its
             deterministic protobuf encoding, sent once, at most the broker's
-            header bound (4 KiB of text by default), asking for a stream with
-            the nonce, instance and request id a prepare granted. A missing,
+            header bound (4 KiB of text by default), asking for a streamed or
+            a buffered answer with the nonce, instance and request id a
+            prepare granted. A missing,
             repeated, padded, non-canonical or oversized value is refused
             before it is decoded.
           schema:
@@ -4300,7 +4306,7 @@ paths:
               format: binary
       responses:
         "200":
-          description: The provider's frames byte for byte, then one `ur_usage` event, as server-sent events.
+          description: The provider's frames byte for byte, or a buffered call's one `e2e_buffered` event, then one `ur_usage` event, as server-sent events.
           content:
             text/event-stream:
               schema:
