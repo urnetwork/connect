@@ -17083,6 +17083,51 @@ paths:
         "503":
           description: The revocation mark could not be set yet, or charge grants are not available. Call again.
 
+  /oauth/endpoint-charges-end:
+    post:
+      tags: [Other]
+      summary: End every visitor charge at one of the network's endpoints
+      description: |
+        Stops every visitor paying for one of the caller's network's public
+        names (sidecar DESIGN.md §7.8, §13.7): the last step of turning a
+        published name's visitors-pay switch off (DESIGN-UI.md's BR5), once
+        the publishing device's approved re-file is current. `host` is the
+        name the visitors' browsers reach, and `port` its port.
+
+        Every charge grant of that endpoint not past its expiry is revoked,
+        whoever's it is, and each is stopped at the TLS edge within 5 seconds:
+        the answer comes only once every grant's revocation mark is set, and
+        `grant_ids` names each. Each visitor's remembered sign-in and consent
+        stay as they are. A call that could not set every mark answers 503,
+        and calling again finishes it. Calling again is always safe.
+
+        Only the network's own credential ends its endpoint's charges: a
+        client token is refused 403. 400 for a host or port that is no site's.
+      operationId: oauthEndpointChargesEnd
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OauthEndpointChargesEndArgs"
+      responses:
+        "200":
+          description: The endpoint's charges, ended.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthEndpointChargesEndResult"
+        "400":
+          description: A host or port that is no site's.
+        "401":
+          description: No signed-in URnetwork session.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: A revocation mark could not be set yet, or charge grants are not available. Call again.
+
   # The sidecar's routes (sidecar DESIGN.md §7, §8, §11). Each is planned until a
   # service serves it: `x-status: planned` keeps the server's conformance test and
   # check-routes.sh from failing on it, and `x-internal` keeps it out of the public
@@ -41050,6 +41095,29 @@ components:
               type: string
             message:
               type: string
+
+    OauthEndpointChargesEndArgs:
+      type: object
+      required:
+        - host
+        - port
+      properties:
+        host:
+          description: The endpoint's name as its visitors reach it, lowercase.
+          type: string
+        port:
+          type: integer
+
+    OauthEndpointChargesEndResult:
+      type: object
+      required:
+        - grant_ids
+      properties:
+        grant_ids:
+          description: The endpoint's grants not past their expiry, each stopped at the edge by now.
+          type: array
+          items:
+            type: string
 
     OauthAuthorizeResult:
       type: object
