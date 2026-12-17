@@ -87,16 +87,23 @@ type IpAssocSettings struct {
 	MaxComponentNodeCount int
 }
 
+// No ledger charges the matrix, so its caps are low-tier counts
+// (MemoryLowTierCount). Unscaled, 8 blocks of 2048 entities and 16384 pairs
+// hold 11 to 16 MiB at their caps; in the low-memory tier (the iOS packet
+// tunnel's 32 MiB), 4 blocks (20 minutes) of 512 entities and 4096 pairs
+// hold 1.4 to 1.9 MiB (TestMemoryBoundIosIpAssocFitsTheUnledgeredAllowance).
+// Browsing touches 100 to 400 endpoints a block, and 4096 pairs is the full
+// co-activity of 90 endpoints.
 func DefaultIpAssocSettings() *IpAssocSettings {
 	return &IpAssocSettings{
 		AssociationBlockDuration:   300 * time.Second,
-		AssociationBlockCount:      8,
+		AssociationBlockCount:      MemoryLowTierCount(8, 4),
 		PacketAssociationTime:      1 * time.Second,
 		ActivityGranule:            1 * time.Second,
 		MinMeanAssociation:         0.9,
 		ClusterEpoch:               1 * time.Second,
-		MaxEntityCount:             2048,
-		MaxAssociationCount:        16384,
+		MaxEntityCount:             MemoryLowTierCount(2048, 512),
+		MaxAssociationCount:        MemoryLowTierCount(16384, 4096),
 		MaxPairPartnersPerActivity: defaultMaxPairPartnersPerActivity,
 		MaxComponentNodeCount:      defaultMaxComponentNodeCount,
 	}

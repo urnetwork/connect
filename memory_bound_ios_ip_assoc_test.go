@@ -116,8 +116,10 @@ func memoryBoundIosIpAssocKnownByteCount(ipAssoc *IpAssoc) int64 {
 
 // The settings are the multi client's default under the packet tunnel's
 // process memory budget, as the iOS device builds them. Rounds of 128, 2048
-// (MaxEntityCount) and 4096 distinct addresses in each of the
-// AssociationBlockCount blocks, every block's addresses new. "burst" sends
+// and 4096 distinct addresses in each of the AssociationBlockCount blocks
+// (the low-tier caps there are 4 blocks of 512 entities and 4096 pairs; the
+// unscaled 8 of 2048 and 16384 held 11 to 16 MiB), every block's addresses
+// new. "burst" sends
 // a block's addresses at once, so each pairs with the most partners and the
 // pairs reach MaxAssociationCount; "cliques" sends them in groups of
 // MaxPairPartnersPerActivity a little over PacketAssociationTime apart, so
@@ -128,8 +130,6 @@ func memoryBoundIosIpAssocKnownByteCount(ipAssoc *IpAssoc) int64 {
 // sizes times lengths and capacities) and the live heap of the bubble; the
 // rounds past the caps grow the heap by megabytes, far above the noise.
 func TestMemoryBoundIosIpAssocFitsTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the iOS multi client keeps connect's IpAssoc caps (8 blocks of 2048 entities and 16384 pairs) " +
-		"and no ledger charges the matrix: at the caps it holds 16384 entities, 131072 pairs and about 11 to 15 MiB")
 	GetMessagePoolAggregateStats()
 	var settings *IpAssocSettings
 	rounds := []memoryBoundIosIpAssocRound{}
