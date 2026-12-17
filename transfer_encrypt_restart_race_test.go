@@ -1195,3 +1195,53 @@ func TestRestartedClientsFirstSealedOpenFollowsItsIdentityProof(t *testing.T) {
 	}
 	t.Logf("the restarted edge's first sealed open reached the listener %s after the restart", time.Since(startTime))
 }
+
+// A new outbound epoch may establish while the send worker still holds its
+// proof. A Hello must wait for that epoch to seal, even when a prior epoch
+// or a reverse session can carry traffic. An inbound frame names its own epoch.
+func TestSessionExporterWaitsForOutboundProofHandOff(t *testing.T) {
+	for _, withPrior := range []bool{false, true} {
+		peerId := NewId()
+		settings := DefaultEncryptionSettings()
+		settings.Mode = EncryptionModeRequired
+		manager := &EncryptionSessionManager{
+			settings:                    settings,
+			sessions:                    map[sessionKey]*peerEncryptionSession{},
+			peerIdentityChangeCallbacks: NewCallbackList[func()](),
+		}
+		client := &Client{encryptionSessionManager: manager}
+		session := &peerEncryptionSession{peerId: peerId, role: sequenceTlsRoleClient, settings: settings, manager: manager}
+		reverse := &peerEncryptionSession{peerId: peerId, role: sequenceTlsRoleServer, settings: settings, manager: manager}
+		manager.sessions[sessionKey{peerId: peerId, role: session.role}] = session
+		manager.sessions[sessionKey{peerId: peerId, role: reverse.role}] = reverse
+		export := func(label string, context []byte, length int) ([]byte, error) {
+			return make([]byte, length), nil
+		}
+		establishTestEpoch(reverse, false).exportKeyingMaterial = export
+		if withPrior {
+			establishTestEpoch(session, false).exportKeyingMaterial = export
+		}
+		e := establishTestEpoch(session, true)
+		e.exportKeyingMaterial = export
+		if _, epochId, err := client.SessionExporter(peerId, testExporterLabel, nil, 32); err != ErrSessionExporterUnavailable || epochId != (Id{}) {
+			t.Errorf("prior %t: advertised outbound epoch %v before handoff, error %v", withPrior, epochId, err)
+		}
+		if _, err := client.SessionExporterForEpoch(peerId, e.epochId, testExporterLabel, nil, 32); err != nil {
+			t.Fatalf("prior %t: received frame's established epoch unavailable: %v", withPrior, err)
+		}
+		changes := 0
+		remove := manager.AddPeerIdentityChangeCallback(func() {
+			changes++
+			_, epochId, err := client.SessionExporter(peerId, testExporterLabel, nil, 32)
+			if err != nil || epochId != e.epochId || session.Cipher() != e.derivedTlsCipher {
+				t.Errorf("prior %t: handoff reported epoch %v, error %v, want the sealing epoch %v", withPrior, epochId, err, e.epochId)
+			}
+		})
+		session.markIdentityProofHandedOff(e)
+		session.markIdentityProofHandedOff(e)
+		remove()
+		if changes != 1 {
+			t.Errorf("prior %t: got %d handoff notifications, want one", withPrior, changes)
+		}
+	}
+}
