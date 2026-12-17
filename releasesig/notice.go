@@ -81,7 +81,7 @@ func ParseKeyNotice(notice []byte) (*KeyNotice, error) {
 	parsed := &KeyNotice{Number: number}
 	seen := map[string]bool{}
 	for _, line := range lines[2:] {
-		match := sigLinePattern.FindStringSubmatch(line)
+		match := sigLinePattern().FindStringSubmatch(line)
 		if match == nil {
 			return nil, fmt.Errorf("bad key line %q", truncate(line, 40))
 		}

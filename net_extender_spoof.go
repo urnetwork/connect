@@ -47,8 +47,14 @@ const extenderSpoofMaskByteCount = 8
 //go:embed res/extender_spoof*.bin
 var extenderSpoofResources embed.FS
 
-// The bundled global list in its resource form.
-var extenderSpoofResource, _ = extenderSpoofResources.ReadFile(SpoofResourcePath(""))
+// The bundled global list in its resource form: a copy read from the embedded
+// set on each call, nil when it cannot be read. SpoofDomains reads it once, on
+// first use, and keeps only the decoded list, so no process holds the resource
+// from init (the ios network extension's memory budget).
+func extenderSpoofResource() []byte {
+	resource, _ := extenderSpoofResources.ReadFile(SpoofResourcePath(""))
+	return resource
+}
 
 var (
 	spoofDomainsOnce      sync.Once
@@ -68,7 +74,7 @@ var (
 // failing a dial: a missing spoof list only disables random discovery.
 func SpoofDomains() []string {
 	spoofDomainsOnce.Do(func() {
-		spoofDomains, err := DecodeSpoofDomainsResource(extenderSpoofResource)
+		spoofDomains, err := DecodeSpoofDomainsResource(extenderSpoofResource())
 		if err != nil {
 			spoofDomains = []string{}
 		}
