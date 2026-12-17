@@ -266,12 +266,28 @@ func (self *TransferMemoryBudget) TryReserve(byteCount ByteCount) bool {
 }
 
 func (self *TransferMemoryBudget) tryReserveWithLock(byteCount ByteCount) bool {
+	return self.tryReserveLeavingWithLock(byteCount, 0)
+}
+
+// As TryReserve, but only when every budget in the chain keeps at least
+// leaveByteCount free after it. An owner that holds bytes ahead of another
+// charge on the same ledger uses it, so it cannot take that charge's last
+// room: the P2P receive route's datagram queue leaves the Pack handoff room
+// for the message the shared reader takes next.
+func (self *TransferMemoryBudget) tryReserveLeaving(byteCount ByteCount, leaveByteCount ByteCount) bool {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	return self.tryReserveLeavingWithLock(byteCount, max(0, leaveByteCount))
+}
+
+func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount, leaveByteCount ByteCount) bool {
 	if byteCount < 0 {
 		return false
 	}
 	for budget := self; budget != nil; budget = budget.parent {
 		total := budget.totalByteCount.Load()
-		used := budget.usedByteCount.Load() + budget.quotaByteCount.Load()
+		used := budget.usedByteCount.Load() + budget.quotaByteCount.Load() + leaveByteCount
 		if total < byteCount || total-byteCount < used {
 			return false
 		}
