@@ -89,6 +89,8 @@ type webRtcFastPath struct {
 	ctx                       context.Context
 	log                       Logger
 	maximumMessageByteCount   int
+	reassemblyByteCount       int
+	reassemblyTimeout         time.Duration
 	dataPlaneStats            *P2pDataPlaneStats
 	track                     *webRtcFastPathTrack
 	messages                  chan p2pFastPathReceivedMessage
@@ -188,6 +190,8 @@ func (self *peerConn) configureFastPath() error {
 		ctx:                     self.ctx,
 		log:                     self.log,
 		maximumMessageByteCount: int(self.settings.MaxMessageSize),
+		reassemblyByteCount:     int(self.settings.DatagramFastPathReassemblyByteCount),
+		reassemblyTimeout:       self.settings.DatagramFastPathReassemblyTimeout,
 		dataPlaneStats:          self.settings.DataPlaneStats,
 		track: &webRtcFastPathTrack{
 			track:      track,
@@ -526,7 +530,11 @@ func (self *webRtcFastPath) writeWarmupPacket(reply bool) error {
 // readTrack drains decrypted SRTP packets, validates the RTP header, and
 // passes only complete bounded messages to the P2P route worker.
 func (self *webRtcFastPath) readTrack(reader p2pFastPathPacketReader) {
-	reassembler := newP2pFastPathReassembler(self.maximumMessageByteCount)
+	reassembler := newP2pFastPathReassembler(
+		self.maximumMessageByteCount,
+		self.reassemblyByteCount,
+		self.reassemblyTimeout,
+	)
 	reassembler.afterMessageAllocatedForTest = self.afterReceiveMessageAllocatedForTest
 	reassembler.dataPlaneStats = self.dataPlaneStats
 	defer reassembler.close()

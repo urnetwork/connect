@@ -6765,6 +6765,11 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 		}
 		self.retireSynPublicationClientWithLock(client)
 		self.clearDestinationServiceFailuresWithLock(client)
+		// likewise above the early return: a DoH answer the exit carried named
+		// it in the dns exit hints whether or not a flow was ever bound to it,
+		// and a hint would keep the removed channel reachable for up to
+		// dnsExitHintTtl
+		self.forgetDnsExitHintsWithLock(client)
 		// likewise above the early return: drop the exit from every flow's
 		// record of the exits that failed it, whatever the flow is bound to,
 		// so a long-lived flow (a udp stream may never idle) does not keep
@@ -6981,18 +6986,7 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 		quarantine := cause == "bench"
 
 		if quarantine {
-			for name, hint := range self.dnsExitHints {
-				if hint.client == client {
-					delete(self.dnsExitHints, name)
-					affinityInvalidations += 1
-				}
-			}
-			for addr, hint := range self.dnsAddressExitHints {
-				if hint.client == client {
-					delete(self.dnsAddressExitHints, addr)
-					affinityInvalidations += 1
-				}
-			}
+			affinityInvalidations += self.forgetDnsExitHintsWithLock(client)
 			for appId, pinned := range self.appPinClients {
 				if pinned == client {
 					delete(self.appPinClients, appId)

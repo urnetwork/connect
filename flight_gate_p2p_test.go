@@ -217,7 +217,7 @@ func measureFastPathMessageLoss(
 		time.Sleep(200 * time.Microsecond)
 	}
 	// wait past the reassembly timeout for stragglers
-	time.Sleep(p2pFastPathReassemblyTimeout / 2)
+	time.Sleep(DefaultWebRtcSettings().DatagramFastPathReassemblyTimeout / 2)
 	drainCancel()
 	<-drainDone
 	return 1 - float64(len(received))/float64(count)

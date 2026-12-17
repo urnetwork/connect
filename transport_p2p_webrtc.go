@@ -912,6 +912,19 @@ func defaultWebRtcSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *Web
 		EnableDatagramFastPath:         true,
 		DatagramFastPathWarmupInterval: 25 * time.Millisecond,
 		DatagramFastPathWarmupTimeout:  5 * time.Second,
+		// A message's fragments arrive within a round trip or are lost, and a
+		// lost fragment loses its message (the transfer layer resends the
+		// frame): two seconds outlasts reordering by far.
+		DatagramFastPathReassemblyTimeout: 2 * time.Second,
+		// Each incomplete message holds its whole pooled buffer from its first
+		// fragment, so the bound is in bytes: about one full-size message and a
+		// few ordinary ones in flight at once. Honest messages are 3 to 12 KiB
+		// and sent in order, so only reordering and loss leave any incomplete,
+		// and a lost fragment's message is dead weight to evict first. 96 KiB
+		// on each of the 18 connections an iOS device admits is 1.7 MiB, inside
+		// the 2 MiB an unledgered count may hold there; the 64 slots alone
+		// allowed 4 MiB on one connection (memory_bound_ios_p2p_test.go).
+		DatagramFastPathReassemblyByteCount: kib(96),
 		// At one gigabit, a 64-message queue covers only about 1.5 ms of
 		// ordinary two-packet Transfer messages. That made a normal scheduler
 		// turn or short GC pause look like network loss on the device receive
@@ -1027,6 +1040,18 @@ type WebRtcSettings struct {
 	// DatagramFastPathWarmupTimeout bounds periodic readiness probes; non-positive
 	// disables probes. The default gives ICE/DTLS/SRTP setup five seconds.
 	DatagramFastPathWarmupTimeout time.Duration
+	// DatagramFastPathReassemblyTimeout is how long the native lane keeps an
+	// incomplete message for its missing fragments. Every fragment the lane
+	// accepts frees the messages past it. Non-positive keeps an incomplete
+	// message until its slot is reused or DatagramFastPathReassemblyByteCount
+	// evicts it.
+	DatagramFastPathReassemblyTimeout time.Duration
+	// DatagramFastPathReassemblyByteCount bounds the bytes the native lane's
+	// incomplete messages hold together, each its whole pooled message from
+	// its first fragment; past it the oldest incomplete message is evicted
+	// first, and a message larger than the bound is kept alone. Non-positive
+	// is no byte bound (the lane's 64 slots still bound the count).
+	DatagramFastPathReassemblyByteCount ByteCount
 	// DatagramFastPathWriteQueueSize bounds the native WebRTC socket's copied
 	// userspace send buffer. A full queue blocks the carrier writer, preserving
 	// backpressure instead of dropping before the kernel socket.
