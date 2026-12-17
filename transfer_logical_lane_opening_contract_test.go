@@ -594,13 +594,17 @@ func laneContractResendCount(client *Client) uint64 {
 
 // One arm of a hold comparison over its rounds: the virtual time until each
 // round's workload was acknowledged, the most opening contract requests a
-// round made, and the sender's writes again and the Packs the link dropped on
-// purpose, over all rounds.
+// round made, the most a round without a resend made and how many such rounds
+// there were, the requests in all, and the sender's writes again and the Packs
+// the link dropped on purpose, over all rounds.
 type laneContractArm struct {
-	samples  []time.Duration
-	openings int
-	resends  uint64
-	drops    int64
+	samples       []time.Duration
+	openings      int
+	quietOpenings int
+	quietRounds   int
+	openingsTotal int
+	resends       uint64
+	drops         int64
 }
 
 func (self *laneContractArm) mean() time.Duration {
@@ -632,9 +636,10 @@ func (self *laneContractArm) standardError() float64 {
 
 func (self *laneContractArm) String() string {
 	return fmt.Sprintf(
-		"mean %s ± %s, median %s over %d rounds (%d opening contracts, %d resends, %d dropped)",
-		self.mean(), time.Duration(self.standardError()).Round(time.Millisecond), self.median(),
-		len(self.samples), self.openings, self.resends, self.drops,
+		"mean %s ± %s, median %s over %d rounds (opening contracts: %d at most, %d at most in the %d rounds without a resend, %d in all; %d resends, %d dropped)",
+		self.mean().Round(time.Millisecond), time.Duration(self.standardError()).Round(time.Millisecond),
+		self.median().Round(time.Millisecond), len(self.samples), self.openings, self.quietOpenings, self.quietRounds,
+		self.openingsTotal, self.resends, self.drops,
 	)
 }
 
@@ -691,8 +696,15 @@ func laneContractHoldArms(
 				pair.waitForAcks(1, time.Minute)
 				resendsBefore := laneContractResendCount(pair.sender)
 				arm.samples = append(arm.samples, workload(pair))
-				arm.openings = max(arm.openings, pair.oob.openingRequestCount(pair.receiver.ClientId(), pair.openingByteCount))
-				arm.resends += laneContractResendCount(pair.sender) - resendsBefore
+				openings := pair.oob.openingRequestCount(pair.receiver.ClientId(), pair.openingByteCount)
+				arm.openings = max(arm.openings, openings)
+				arm.openingsTotal += openings
+				resends := laneContractResendCount(pair.sender) - resendsBefore
+				arm.resends += resends
+				if resends == 0 {
+					arm.quietOpenings = max(arm.quietOpenings, openings)
+					arm.quietRounds += 1
+				}
 				arm.drops += drops.Load()
 			})
 		}
@@ -808,6 +820,20 @@ func TestLogicalLaneOpeningHoldKeepsBulkThroughput(t *testing.T) {
 	}
 }
 
+// A page's flows under the hold open one contract in every round in which lane
+// zero wrote nothing again, and fewer in all than without the hold. A loss
+// resend on lane zero opens the lanes (TestLogicalLanesOpenOnLaneZeroLossResend),
+// which on a very poor link happens before some rounds' flows have all started.
+func requireLaneContractLightOpenings(t *testing.T, name string, held *laneContractArm, open *laneContractArm) {
+	t.Helper()
+	if 0 < held.quietRounds && held.quietOpenings != 1 {
+		t.Errorf("%s light: hold opened %d opening contracts in a round without a resend, want 1", name, held.quietOpenings)
+	}
+	if open.openingsTotal <= held.openingsTotal {
+		t.Errorf("%s light: hold opened %d opening contracts in all, no hold %d", name, held.openingsTotal, open.openingsTotal)
+	}
+}
+
 // Light parallel flows, a page's connections, finish as fast with the hold as
 // without it and open one contract instead of one per lane.
 func TestLogicalLaneOpeningHoldKeepsLightFlowLatency(t *testing.T) {
@@ -820,9 +846,7 @@ func TestLogicalLaneOpeningHoldKeepsLightFlowLatency(t *testing.T) {
 		if laneContractHoldSlower(held, open, open.mean()/20+2*laneContractOneWay) {
 			t.Errorf("%s light: hold mean %s, more than 5%% over no hold %s beyond the noise", c.name, held.mean(), open.mean())
 		}
-		if c.drop == nil && held.openings != 1 {
-			t.Errorf("%s light: hold opened %d opening contracts, want 1", c.name, held.openings)
-		}
+		requireLaneContractLightOpenings(t, c.name, held, open)
 	}
 }
 
@@ -850,8 +874,8 @@ func TestCellularLogicalLaneOpeningHoldKeepsThroughputAndLatency(t *testing.T) {
 			if laneContractHoldSlower(held, open, open.mean()/20+profile.rtt+profile.rttJitter) {
 				t.Errorf("%s %s: hold mean %s, more than 5%% and a round trip over no hold %s beyond the noise", profile.name, c.name, held.mean(), open.mean())
 			}
-			if c.light && held.openings != 1 {
-				t.Errorf("%s %s: hold opened %d opening contracts, want 1", profile.name, c.name, held.openings)
+			if c.light {
+				requireLaneContractLightOpenings(t, profile.name, held, open)
 			}
 		}
 	}
