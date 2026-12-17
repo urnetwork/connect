@@ -235,7 +235,10 @@ type smtpTlsScratch struct {
 // smtpEgressGuard keeps only the bounded, pre-encryption prefix of each SMTP
 // flow. Once TLS is identified the prefix is discarded and all later sequence
 // space stays opaque. A fresh SYN replaces the marker on tuple reuse, while
-// RST and FIN retire it.
+// RST and FIN retire it. Only a SYN or a payload opens a flow: a bare ACK,
+// FIN or RST of a tuple the guard does not hold, such as the last ACK of a
+// closed connection, passes with nothing to inspect, so a closed connection
+// holds no slot of the flow bounds (SmtpGuardSettings).
 //
 // One lock is intentionally sufficient: it is touched only by ports 465/587,
 // and a single SMTP stream's packets are ordered through the lock. The map and
@@ -322,6 +325,13 @@ func (self *smtpEgressGuard) inspectForOwnerResult(
 			flow.baseSet = true
 		}
 	} else if flow == nil {
+		if len(payload) == 0 {
+			// a bare ACK or FIN of a tuple the guard does not hold, such as
+			// the last ACK after a FIN or RST retired it, has nothing to
+			// inspect. A flow opened for it would hold its slots until the
+			// idle reap; the tuple's next SYN or payload opens one.
+			return smtpEgressInspection{verdict: smtpEgressAllow}
+		}
 		var admitted bool
 		flow, admitted = self.newFlowWithLock(key, ipPath.DestinationPort, now)
 		if !admitted {

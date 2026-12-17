@@ -223,6 +223,68 @@ func TestMemoryBoundIosSmtpClientNegotiatingFlowsFitTheUnledgeredAllowance(t *te
 	judgeMemoryBoundIosSecurityDnsRounds(t, "negotiating smtp flows", "SmtpGuardSettings.MaxNegotiatingFlowCount", rounds)
 }
 
+// A mail client's connections through the multi client's SendPacket, built
+// as the iOS device builds it, each closed by the app first: SYN, the ACK of
+// the server's SYN-ACK, a TLS ClientHello on 465 (EHLO, STARTTLS, then a
+// ClientHello on 587), the app's FIN, then its last ACK, of the server's FIN,
+// which arrives after the FIN ended the smtp guard's flow. One more
+// connection than SmtpGuardSettings.MaxNegotiatingFlowCount must pass the
+// guard with no refusal (sendSmtpDropCount), and the guard holds no flow of a
+// closed connection. The destinations are documentation addresses, which the
+// device's default policy refuses after the guard, so nothing leaves.
+func TestMemoryBoundIosSmtpClientClosedConnectionsAdmitTheNext(t *testing.T) {
+	var settings *MultiClientSettings
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		settings = DefaultMultiClientSettings()
+	})
+	settings.HeartbeatInterval = 0
+	settings.ProviderProbe = false
+	settings.IpAssocSettings = nil
+	settings.LocalDialContextSettings, _ = testRefusingLocalDialContextSettings()
+	multi := NewRemoteUserNatMultiClient(
+		context.Background(),
+		&testingEmptyMultiClientGenerator{},
+		func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {},
+		protocol.ProvideMode_Public,
+		settings,
+	)
+	defer multi.Close()
+	source := SourceId(NewId())
+	limit := settings.SmtpGuardSettings.MaxNegotiatingFlowCount
+	for index := range limit + 1 {
+		serverPort := uint16(smtpImplicitTlsPort)
+		if index%2 == 1 {
+			serverPort = smtpStartTlsPort
+		}
+		app := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), uint16(33000+index))
+		destination := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.25"), serverPort)
+		sequence := uint32(1000)
+		send := func(flags byte, payload []byte) {
+			multi.SendPacket(source, protocol.ProvideMode_Public, memoryBoundIosSecurityDnsTcpPacket(app, destination, flags, sequence, payload), 0)
+			sequence += uint32(len(payload))
+			if flags&(tcpFlagSyn|tcpFlagFin) != 0 {
+				sequence += 1
+			}
+		}
+		send(tcpFlagSyn, nil)
+		send(tcpFlagAck, nil)
+		if serverPort == smtpStartTlsPort {
+			send(tcpFlagAck|tcpFlagPsh, []byte("EHLO device.example\r\n"))
+			send(tcpFlagAck|tcpFlagPsh, []byte("STARTTLS\r\n"))
+		}
+		send(tcpFlagAck|tcpFlagPsh, smtpTestClientHello)
+		send(tcpFlagFin|tcpFlagAck, nil)
+		send(tcpFlagAck, nil)
+		if dropCount := multi.sendSmtpDropCount.Load(); dropCount != 0 {
+			t.Fatalf("connection %d of %d (%d negotiating at most): the smtp guard refused %d packets",
+				index+1, limit+1, limit, dropCount)
+		}
+	}
+	if flowCount, negotiatingFlowCount := smtpTestGuardFlowCounts(&multi.smtpEgressGuard); flowCount != 0 || negotiatingFlowCount != 0 {
+		t.Fatalf("the smtp guard holds %d flows, %d negotiating, of closed connections", flowCount, negotiatingFlowCount)
+	}
+}
+
 // The multi client's security policy (MultiClientSettings.SecurityPolicyGenerator,
 // DefaultSecurityPolicyWithStats) keeps a dmca flow state for every TCP or UDP
 // flow to a destination port of 1024 or more, decided or not, for FlowTtl
