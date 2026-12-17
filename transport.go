@@ -3432,20 +3432,10 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// is what unblocks a reader/writer parked in a socket call that
 			// handleCancel alone cannot wake. The watch is armed from the
 			// iteration's generation, so a kick that landed after the dial
-			// check is not missed.
+			// check is not missed. It runs on this goroutine once the
+			// connection's workers have started, where the iteration
+			// otherwise only waited for the connection to end (below).
 			kick := self.kickedSince(kickGeneration)
-			startConnectionWorker(func() {
-				self.runConnectionWatch(handleCtx, kick, func(reason string) {
-					// The kick monitor also fires when the transport becomes
-					// held, so a network change close with no kick is a hold's
-					// that lifted before the watch read it.
-					if reason != connectionCloseNetworkChange || !self.kicked(kickGeneration) {
-						closedByHold.Store(true)
-					}
-					handleCancel()
-					ws.Close()
-				})
-			})
 
 			var readCounter atomic.Uint64
 			var writeCounter atomic.Uint64
@@ -4083,9 +4073,19 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				drain(controlSend, controlLane)
 			})
 
-			select {
-			case <-handleCtx.Done():
-			}
+			// the connection watch (above) returns when the connection ends
+			// or once it closed the connection, which ends it
+			self.runConnectionWatch(handleCtx, kick, func(reason string) {
+				// The kick monitor also fires when the transport becomes
+				// held, so a network change close with no kick is a hold's
+				// that lifted before the watch read it.
+				if reason != connectionCloseNetworkChange || !self.kicked(kickGeneration) {
+					closedByHold.Store(true)
+				}
+				handleCancel()
+				ws.Close()
+			})
+			<-handleCtx.Done()
 		}
 
 		reconnect = NewReconnect(self.settings.ReconnectTimeout)
