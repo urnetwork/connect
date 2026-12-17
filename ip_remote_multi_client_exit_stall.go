@@ -22,6 +22,14 @@ package connect
 //     filled hole clears the gap, and nothing is latched. The last-resort
 //     offer still holds it, so a window whose every exit is stalled keeps
 //     placing flows.
+//   - One frozen sequence. The send stall clock restarts on any ack, so an
+//     exit that kept acknowledging some sends while one of its sequences sat
+//     behind a hole at its head was never held: the Android phone storms of
+//     2026-12-16/17 had such exits in the offer for a minute and more, until
+//     the exit's own 60 s gap timeout withdrew what it held. An exit that has
+//     acknowledged a sequence's later items and not its head for
+//     SendStallTimeout (transfer_send_hole.go) is held like a stalled one, and
+//     is back when the head moves.
 //   - The hole. A receive gap that outlives GapTimeout ends its sequence, and
 //     the stream behind it never resumes on that sequence. The Client's notice
 //     (Client.receiveGapTimedOut) now errors the channel, and the resize pass
@@ -62,6 +70,10 @@ const (
 	exitStallAck
 	// a receive hole open past ReceiveGapStallTimeout
 	exitStallGap
+	// a send hole at the exit open past SendStallTimeout: the exit
+	// acknowledged a sequence's later items and not its head
+	// (transfer_send_hole.go)
+	exitStallHole
 )
 
 // The error a channel ends with when a receive hole from its exit outlived
@@ -111,12 +123,14 @@ func (self *multiClientWindow) windowWarm(now time.Time) bool {
 // Whether this exit has stopped making progress, and how, in a window the
 // caller judged warm: outstanding sends with no ack progress for
 // SendStallTimeout, measured from the start of the unacked run (a busy-probe
-// answer is not delivery), or a receive hole open for ReceiveGapStallTimeout.
+// answer is not delivery), a send hole at the exit open for SendStallTimeout
+// (it acknowledged a sequence's later items and not its head, however much
+// else it acknowledges), or a receive hole open for ReceiveGapStallTimeout.
 // A cold window holds no exit stalled. A channel whose own carrier is down is
 // not stalled: its silence is ours, and sendStalled rebases its clock for the
-// outage. Takes this channel's stateLock, the client's gap registry leaf lock
-// and the route manager's lock, one at a time; callable with the parent
-// stateLock held, never with this channel's.
+// outage. Takes this channel's stateLock, the client's hole and gap registry
+// leaf locks and the route manager's lock, one at a time; callable with the
+// parent stateLock held, never with this channel's.
 func (self *multiClientChannel) exitStall(now time.Time, warm bool) exitStallKind {
 	if !warm || self.dataOnlyProviderProbe {
 		return exitStallNone
@@ -137,6 +151,15 @@ func (self *multiClientChannel) exitStall(now time.Time, warm bool) exitStallKin
 		}()
 		if ackStalled && self.hasActiveTransport() {
 			return exitStallAck
+		}
+		// the exit acknowledges the sends past a hole and not the hole: every
+		// flow on that sequence waits while acks of the rest keep restarting
+		// the clock above
+		if self.client != nil {
+			if holeSince := self.client.oldestSendHole(); !holeSince.IsZero() &&
+				ackStallTimeout <= now.Sub(holeSince) && self.hasActiveTransport() {
+				return exitStallHole
+			}
 		}
 	}
 	if 0 < gapStallTimeout && self.client != nil {

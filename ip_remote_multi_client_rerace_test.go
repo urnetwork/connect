@@ -89,6 +89,10 @@ type reraceExitSpec struct {
 	// client, in place of the hold, for a test that drops or delays some of
 	// them. Nil keeps the direct route.
 	providerRelay reraceProviderRelay
+	// Optional test-owned relay of each source client's frames to this
+	// provider, for a test that drops or delays some of what the device
+	// sends. Nil keeps the direct route.
+	sourceRelay reraceProviderRelay
 	// How long after a source client is built its carrier registers, as a
 	// phone's does while its carrier budget is full or its dial is slow. Zero
 	// registers it with the client.
@@ -576,6 +580,11 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	if relay != nil {
 		providerRoute = make(chan []byte)
 		go relay.relay(ctx, providerRoute, towardClient)
+	}
+	if exit.sourceRelay != nil {
+		fromClient := providerReceive
+		providerReceive = make(chan []byte)
+		go exit.sourceRelay.relay(ctx, fromClient, providerReceive)
 	}
 	exit.provider.RouteManager().UpdateTransport(providerTransportReceive, []Route{providerReceive})
 	exit.provider.RouteManager().UpdateTransport(providerTransportSend, []Route{providerRoute})
