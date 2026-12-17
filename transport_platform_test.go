@@ -717,6 +717,13 @@ func TestPlatformTransportActiveModeIsNotDrained(t *testing.T) {
 
 		platform, upgrades := newTestingPlatformServerHoldingUpgrades(t, ipVersion)
 		settings := testingPlatformTransportSettings()
+		// a mode ranked above h1, so h1 can be superseded and its carrier runs
+		// the watchdog: a carrier of the best mode runs none (canBeSuperseded).
+		// The transport's target is h1, so only h1 runs and is elected.
+		settings.ModePreferences = map[TransportMode]int{
+			TransportModeH3: 1,
+			TransportModeH1: 2,
+		}
 		connections := observeTestingTransportConnections(settings)
 		type drainDecision struct {
 			activeMode TransportMode

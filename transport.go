@@ -2745,6 +2745,25 @@ func (self *PlatformTransport) isBetterMode(mode TransportMode, other TransportM
 	return self.modePreference(mode) < self.modePreference(other)
 }
 
+// canBeSuperseded reports whether some mode is strictly preferred over mode,
+// so that an active mode could supersede it (isBetterMode). The preferences
+// are fixed once the constructor returns, and a mode outside them ranks worse
+// than every mode in them, so with none preferred over mode, isBetterMode(
+// activeMode, mode) is false for every active mode the transport can elect.
+func (self *PlatformTransport) canBeSuperseded(mode TransportMode) bool {
+	preferences := self.modePreferences
+	if preferences == nil {
+		preferences = transportModePreferences
+	}
+	preference := self.modePreference(mode)
+	for _, otherPreference := range preferences {
+		if otherPreference < preference {
+			return true
+		}
+	}
+	return false
+}
+
 // standDown reports whether a transport running mode should stand down because a
 // strictly better mode is currently active, along with the channel that closes
 // when the active mode changes. A transport runs when it is the active mode, or
@@ -2812,7 +2831,9 @@ func (self *PlatformTransport) h3StreamDeadlineInstalledForTest(write bool, dead
 }
 
 // runInactiveDrain bounds a carrier only after a strictly better mode has
-// superseded it. Control frames and keepalives never reset the quiet interval;
+// superseded it. A carrier of a mode nothing can supersede (canBeSuperseded)
+// starts none: the drain would wait out every active mode change and never
+// end the carrier. Control frames and keepalives never reset the quiet interval;
 // callers increment the counters only for routed payload. Even continuous
 // payload cannot retain the fallback beyond the absolute deadline. Every
 // carrier has the same bounds: the slow multiple of the dns carriers is for
@@ -3593,15 +3614,17 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				drain(send, sendLane)
 				drain(ackPrioritySend, priorityLane)
 			}()
-			startConnectionWorker(func() {
-				self.runInactiveDrain(
-					handleCtx,
-					TransportModeH1,
-					&readCounter,
-					&writeCounter,
-					handleCancel,
-				)
-			}, handleCancel)
+			if self.canBeSuperseded(TransportModeH1) {
+				startConnectionWorker(func() {
+					self.runInactiveDrain(
+						handleCtx,
+						TransportModeH1,
+						&readCounter,
+						&writeCounter,
+						handleCancel,
+					)
+				}, handleCancel)
+			}
 
 			startConnectionWorker(func() {
 				defer handleCancel()
@@ -5063,15 +5086,17 @@ func (self *PlatformTransport) runH3(
 				}
 			}
 
-			startConnectionWorker(func() {
-				self.runInactiveDrain(
-					handleCtx,
-					ptMode,
-					&readCounter,
-					&writeCounter,
-					handleCancel,
-				)
-			}, handleCancel)
+			if self.canBeSuperseded(ptMode) {
+				startConnectionWorker(func() {
+					self.runInactiveDrain(
+						handleCtx,
+						ptMode,
+						&readCounter,
+						&writeCounter,
+						handleCancel,
+					)
+				}, handleCancel)
+			}
 
 			startConnectionWorker(func() {
 				defer func() {
