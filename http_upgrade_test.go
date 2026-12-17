@@ -526,7 +526,7 @@ func TestDialH1MessagesFreshFallbackAndCachedUnsupportedOrigin(t *testing.T) {
 			dialer := &websocket.Dialer{HandshakeTimeout: 3 * time.Second}
 			stats := &H1PlusStats{}
 			for range 2 {
-				conn, err := DialH1Messages(context.Background(), address, header, dialer, protocol, 65535, true, stats)
+				conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), address, header, dialer, protocol, 65535, true, stats)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -560,7 +560,7 @@ func TestDialH1MessagesTransientFailureDoesNotSuppressLaterProbe(t *testing.T) {
 			defer server.Close()
 			address := "ws" + strings.TrimPrefix(server.URL, "http")
 			for range 2 {
-				conn, err := DialH1Messages(context.Background(), address, http.Header{"Authorization": []string{"Bearer synthetic-test"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, nil)
+				conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), address, http.Header{"Authorization": []string{"Bearer synthetic-test"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -600,7 +600,7 @@ func TestDialH1MessagesSelectionAndCallerKillSwitch(t *testing.T) {
 			server := httptest.NewServer(h1UpgradeTestEchoServer(test.protocol, observation, 101))
 			defer server.Close()
 			stats := &H1PlusStats{}
-			conn, err := DialH1Messages(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http"), http.Header{"Authorization": []string{"Bearer synthetic-test"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, test.protocol, 65535, test.enabled, stats)
+			conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), "ws"+strings.TrimPrefix(server.URL, "http"), http.Header{"Authorization": []string{"Bearer synthetic-test"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, test.protocol, 65535, test.enabled, stats)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -637,7 +637,7 @@ func TestDialH1MessagesAuthorizationFailureDoesNotFallbackOrCache(t *testing.T) 
 	defer server.Close()
 	address := "ws" + strings.TrimPrefix(server.URL, "http")
 	stats := &H1PlusStats{}
-	conn, err := DialH1Messages(context.Background(), address, http.Header{"Authorization": []string{"Bearer wrong"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, stats)
+	conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), address, http.Header{"Authorization": []string{"Bearer wrong"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, stats)
 	if conn != nil || err == nil || HTTPUpgradeAllowsFallback(err) {
 		t.Fatalf("authorization rejection: conn=%v err=%v", conn, err)
 	}
@@ -668,7 +668,7 @@ func TestDialH1MessagesDoesNotReplayAfterSuccessfulUpgrade(t *testing.T) {
 	defer server.Close()
 	address := "ws" + strings.TrimPrefix(server.URL, "http")
 	stats := &H1PlusStats{}
-	conn, err := DialH1Messages(context.Background(), address, nil, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, stats)
+	conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), address, nil, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, stats)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -697,7 +697,7 @@ func TestDialH1MessagesTLSValidationAndHTTP1ALPN(t *testing.T) {
 		dials.Add(1)
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}}
-	conn, err := DialH1Messages(context.Background(), address, header, dialer, H1FramerProtocol, 65535, true, nil)
+	conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), address, header, dialer, H1FramerProtocol, 65535, true, nil)
 	if conn != nil || err == nil || HTTPUpgradeAllowsFallback(err) || dials.Load() != 1 {
 		t.Fatalf("certificate failure downgraded: conn=%v err=%v dials=%d", conn, err, dials.Load())
 	}
@@ -707,7 +707,7 @@ func TestDialH1MessagesTLSValidationAndHTTP1ALPN(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
 	dialer.TLSClientConfig = &tls.Config{RootCAs: roots, NextProtos: []string{"h2", "http/1.1"}}
-	conn, err = DialH1Messages(context.Background(), address, header, dialer, H1FramerProtocol, 65535, true, nil)
+	conn, err = DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), address, header, dialer, H1FramerProtocol, 65535, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

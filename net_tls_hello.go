@@ -39,8 +39,11 @@ package connect
 //
 // A configuration the Chrome hello cannot carry exactly keeps Go's hello too:
 // client certificates, an ech configuration, or a restriction of the cipher
-// suites, groups or versions, each of which the Chrome hello would drop or
-// widen.
+// suites, groups or newest version, each of which the Chrome hello would drop
+// or widen. An oldest version of TLS 1.3 it carries: the hello still lists
+// TLS 1.2, as Chrome's does, so its bytes are Chrome's, and the dial refuses a
+// server that picks TLS 1.2 with a protocol_version alert, before anything of
+// the client's but the hello is sent (setChromeClientHelloMinVersion).
 //
 // A Chrome-hello dial that verifies against connect's pinned roots verifies
 // its chain through the process verified-chain cache (net_tls_chain_cache.go),
@@ -85,11 +88,12 @@ func chromeClientHelloApplies(fingerprint string, config *tls.Config, readsTlsCo
 	if len(config.EncryptedClientHelloConfigList) != 0 {
 		return false
 	}
-	// the hello offers its own suites and groups, and tls 1.2 and 1.3
+	// the hello offers its own suites and groups, and tls 1.2 and 1.3; a dial
+	// may refuse tls 1.2 (setChromeClientHelloMinVersion)
 	if len(config.CipherSuites) != 0 || len(config.CurvePreferences) != 0 {
 		return false
 	}
-	if tls.VersionTLS12 < config.MinVersion || (config.MaxVersion != 0 && config.MaxVersion < tls.VersionTLS13) {
+	if tls.VersionTLS13 < config.MinVersion || (config.MaxVersion != 0 && config.MaxVersion < tls.VersionTLS13) {
 		return false
 	}
 	if slices.Contains(config.NextProtos, "h2") && !readsTlsConnectionState {
@@ -127,6 +131,20 @@ func chromeClientHelloSpec(nextProtos []string) (*utls.ClientHelloSpec, error) {
 	extensions = append(extensions, &utls.UtlsPreSharedKeyExtension{})
 	spec.Extensions = extensions
 	return &spec, nil
+}
+
+// Holds a Chrome hello's dial to minVersion when that is TLS 1.3, while the
+// hello keeps listing every version Chrome's lists, TLS 1.2 included: uTLS
+// takes the versions it accepts from the spec's bounds, and writes the hello's
+// supported_versions from the spec's extension. A server that picks TLS 1.2 is
+// then refused with a protocol_version alert, before the client sends anything
+// past its hello. An older minVersion leaves the spec as Chrome's.
+func setChromeClientHelloMinVersion(spec *utls.ClientHelloSpec, minVersion uint16) {
+	if minVersion < tls.VersionTLS13 {
+		return
+	}
+	spec.TLSVersMin = tls.VersionTLS13
+	spec.TLSVersMax = tls.VersionTLS13
 }
 
 // The uTLS form of a dial's crypto/tls configuration: its server name, its
@@ -187,16 +205,28 @@ type chromeTlsConn struct {
 	// these are the chains the cache verified or reused
 	chainCacheVerified bool
 	verifiedChains     [][]*x509.Certificate
+	// the key exchange group the server chose; 0 for a tls 1.2 handshake. uTLS
+	// keeps it only in the handshake's own state.
+	keyExchange tls.CurveID
 }
 
 // The handshake's state in crypto/tls's type (`tlsConnectionState`), with
 // the verified chains wherever they were verified.
 func (self *chromeTlsConn) ConnectionState() tls.ConnectionState {
 	state := tlsConnectionState(self.UConn.ConnectionState())
+	state.CurveID = self.keyExchange
 	if self.chainCacheVerified {
 		state.VerifiedChains = self.verifiedChains
 	}
 	return state
+}
+
+// The keying material exporter of the connection (RFC 8446 §7.5), which its
+// crypto/tls form (ConnectionState) cannot carry: from uTLS's own state. An
+// error before the handshake completes, and for a TLS 1.2 connection.
+func (self *chromeTlsConn) ExportKeyingMaterial(label string, context []byte, length int) ([]byte, error) {
+	state := self.UConn.ConnectionState()
+	return platformAuthExportWith(state.HandshakeComplete, label, context, length, state.ExportKeyingMaterial)
 }
 
 // The Chrome hello's session cache of one dial path: a bounded cache of the
@@ -274,6 +304,11 @@ type clientTlsHandshaker struct {
 	// verifies the Chrome hello's chains where it serves the dial; nil for Go's
 	// hello, which verifies as crypto/tls does
 	chainCache *tlsVerifiedChainCache
+	// counts how far the Chrome hello gets to the policy's hosts
+	// (net_key_exchange.go); nil counts nothing
+	keyExchangePolicy *KeyExchangePolicy
+	// the path's dialer cuts the hello into pieces
+	fragmented bool
 }
 
 // The handshaker of a dial path with config, presenting the hello the
@@ -307,6 +342,7 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 		conn.Close()
 		return nil, err
 	}
+	setChromeClientHelloMinVersion(spec, config.MinVersion)
 	chromeConfig := newChromeTlsConfig(config, self.chromeSessionCache)
 	chainVerification := self.chainCache.verification(config)
 	if chainVerification != nil {
@@ -329,7 +365,9 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 			}
 		}
 	}
-	if err := uconn.HandshakeContext(ctx); err != nil {
+	err = uconn.HandshakeContext(ctx)
+	self.keyExchangePolicy.noteHello(ctx, config.ServerName, self.fragmented, uconn.HandshakeState.ServerHello != nil, err)
+	if err != nil {
 		uconn.Close()
 		// crypto/tls's type where it has one, so a refused certificate or a
 		// peer that does not speak tls reads the same whichever hello was sent
@@ -350,16 +388,29 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 	}
 	// a server that settled on a group the hello shared no key for asked for a
 	// retry; the session key is the server name (uTLS keys tickets by it)
-	if serverHello := uconn.HandshakeState.ServerHello; serverHello != nil && serverHello.ServerShare.Group != 0 &&
-		!slices.Contains(keyShareGroups, serverHello.ServerShare.Group) {
-		self.chromeSessionCache.markHelloRetry(config.ServerName)
+	keyExchange := tls.CurveID(0)
+	if serverHello := uconn.HandshakeState.ServerHello; serverHello != nil && serverHello.ServerShare.Group != 0 {
+		keyExchange = tls.CurveID(serverHello.ServerShare.Group)
+		if !slices.Contains(keyShareGroups, serverHello.ServerShare.Group) {
+			self.chromeSessionCache.markHelloRetry(config.ServerName)
+		}
+	}
+	// TLS 1.3 has no renegotiation, but the Chrome hello's renegotiation_info
+	// extension leaves the config's Renegotiation set, and uTLS then withholds
+	// the keying material exporter, as crypto/tls does. The platform's
+	// post-quantum check signs the exporter (platform_auth.go), so a TLS 1.3
+	// connection's own config is set back to never. Nothing on the wire
+	// changes: no renegotiation can happen in TLS 1.3, and this config is the
+	// dial's alone.
+	if uconn.ConnectionState().Version == utls.VersionTLS13 {
+		chromeConfig.Renegotiation = utls.RenegotiateNever
 	}
 	// only the handshake reads the hello's extensions and its key share
 	// private keys; release them, as crypto/tls does, rather than keep about
 	// 10 KiB and ephemeral keys for the life of the connection
 	uconn.Extensions = nil
 	uconn.HandshakeState.State13.KeyShareKeys = nil
-	chromeConn := &chromeTlsConn{UConn: uconn}
+	chromeConn := &chromeTlsConn{UConn: uconn, keyExchange: keyExchange}
 	if chainVerification != nil {
 		chromeConn.chainCacheVerified = true
 		chromeConn.verifiedChains = chainVerification.verifiedChains

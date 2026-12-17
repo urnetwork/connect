@@ -532,7 +532,7 @@ func TestUdpDialAddrPrefersV4(t *testing.T) {
 	}
 }
 
-func TestLocalIpv6AddressAllocatorAndRandomLocalIpv6(t *testing.T) {
+func TestLocalIpv6AddressAllocator(t *testing.T) {
 	first, ok := TakeLocalIpv6Address()
 	if !ok {
 		t.Fatal("no v6 address")
@@ -556,18 +556,6 @@ func TestLocalIpv6AddressAllocatorAndRandomLocalIpv6(t *testing.T) {
 	}
 	ReturnLocalIpv6Address(first)
 	ReturnLocalIpv6Address(again)
-
-	seen := map[netip.Addr]bool{}
-	for range 16 {
-		addr := RandomLocalIpv6()
-		if !LocalIpv6Prefix.Contains(addr) || localIpv6AllocatorPrefix.Contains(addr) {
-			t.Fatalf("RandomLocalIpv6 = %s, want inside %s and outside the tun pool %s", addr, LocalIpv6Prefix, localIpv6AllocatorPrefix)
-		}
-		seen[addr] = true
-	}
-	if len(seen) < 2 {
-		t.Fatal("RandomLocalIpv6 is not random")
-	}
 }
 
 func TestTunDialContextRejectsUnsupportedNetwork(t *testing.T) {

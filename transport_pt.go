@@ -71,10 +71,51 @@ const (
 	PacketTranslationModeDecode53RequireDnsPump PacketTranslationMode = "decode53pumpreq"
 )
 
+// The whodis tlds: the name suffix a dns carrier's queries and answers are
+// encoded under. A tld is only an encoding. Every dns carrier sends its
+// queries to the listener's own address, on udp 53 or 4053, directly or
+// through an extender that relays the datagrams, and never through a
+// resolver, so no tld needs a delegation to the operator's listeners.
+const (
+	// The whodis domain (owner, 2026-12-16). Every listener and extender of
+	// this build decodes it beside LegacyDnsTld.
+	WhodisDnsTld = "ww.dev."
+	// The tld of every build before WhodisDnsTld. Those clients encode and
+	// decode only it, and those extenders decode only it, so every listener
+	// keeps decoding it, and names the replies no request pairs with under
+	// it (DefaultDnsListenerTlds), while such builds exist.
+	LegacyDnsTld = "ur.xyz."
+	// The tld this build's clients encode with on the platform dns carriers
+	// (h3dns, h3dnspump) and the api's alt whodis dialer, and the one its
+	// extenders advertise in their records. It is the one switch of the
+	// change: a build with LegacyDnsTld here already decodes both, so it can
+	// reach the operator's listeners before they decode WhodisDnsTld, and
+	// a build with WhodisDnsTld here must reach users only after they do.
+	// Staged on LegacyDnsTld until every listener decodes WhodisDnsTld
+	// (whodis deploy order, step 1); the client flip is a later step.
+	DefaultDnsTld = LegacyDnsTld
+)
+
+// The tlds an operator listener decodes: connect's h3dns listener and the
+// lb_alt front's whodis. The legacy tld is first, since a decode53 listener
+// names a reply no request pairs with under its first tld (encodeDns), and
+// every client decodes the legacy tld: an old one because it knows no other,
+// a new one through DnsResponseTlds.
+func DefaultDnsListenerTlds() [][]byte {
+	return [][]byte{[]byte(LegacyDnsTld), []byte(WhodisDnsTld)}
+}
+
+// The tlds a client decodes replies under besides the ones it encodes with
+// (PacketTranslationSettings.DnsResponseTlds): both well-known tlds.
+func DefaultDnsResponseTlds() [][]byte {
+	return [][]byte{[]byte(WhodisDnsTld), []byte(LegacyDnsTld)}
+}
+
 // note the caller must set DnsTld
 func DefaultPacketTranslationSettings() *PacketTranslationSettings {
 	return &PacketTranslationSettings{
-		DnsTlds: [][]byte{},
+		DnsTlds:         [][]byte{},
+		DnsResponseTlds: DefaultDnsResponseTlds(),
 		// a good baseline is 100 pumps per second
 		DnsPumpTimeout: 1 * time.Second / time.Duration(100),
 		// DnsReadTimeout: 1 * time.Second:
@@ -100,7 +141,17 @@ type PacketTranslationSettings struct {
 	// nil resolves to `DefaultLogger()`.
 	Log Logger
 
+	// The client modes encode each query under one of these, and the server
+	// modes decode the queries under any of them. A server mode names a reply
+	// under the tld of the query it pairs with, a reply no query pairs with
+	// under the tld of the peer's latest query, and one to a peer it has no
+	// query from under the first of these.
 	DnsTlds [][]byte
+	// The client modes only: the tlds besides DnsTlds a reply may be named
+	// under. A server names a reply to a peer it has no query from under a
+	// tld of its own list, which during a tld change need not be the one
+	// this client encodes with. Empty decodes replies under DnsTlds alone.
+	DnsResponseTlds [][]byte
 	// DnsAddr        *net.UDPAddr
 	DnsPumpTimeout time.Duration
 	// DnsReadTimeout time.Duration
@@ -164,18 +215,23 @@ type packetTranslation struct {
 
 	settings *PacketTranslationSettings
 
-	dnsClient      bool
-	dnsPumpQueue   *pumpQueue
-	dnsRequirePump bool
+	dnsClient bool
+	// the client modes' reply tlds: DnsTlds, then any DnsResponseTlds not
+	// among them
+	dnsResponseTlds [][]byte
+	dnsPumpQueue    *pumpQueue
+	dnsRequirePump  bool
 
 	in      chan *packet
 	out     chan *packet
 	forward chan *packet
 
 	// what the server modes logged of a datagram they dropped and of a read
-	// they retried, at most a line an interval
-	writeDropLog *logThrottle
-	readRetryLog *logThrottle
+	// they retried, and what any mode did of a fragment it dropped, at most a
+	// line an interval
+	writeDropLog   *logThrottle
+	readRetryLog   *logThrottle
+	combineDropLog *logThrottle
 	// the first failure that ended a server mode (EndError)
 	endError atomic.Pointer[error]
 
@@ -191,6 +247,9 @@ type packetTranslation struct {
 	// queue, so a test can wait for the exact items a request produced
 	// instead of polling the queue. nil in production.
 	pumpAddedForTest func(item *pumpItem, limit bool)
+	// runs on the pump consumer before pumpAddedForTest, with how many times
+	// it has armed the pump queue's expiry so far. nil in production.
+	pumpExpiryArmsForTest func(arms int)
 }
 
 func NewPacketTranslation(
@@ -231,7 +290,7 @@ func NewPacketTranslationWithPrefix(
 	if settings.DnsMaxPumpHostsPerAddress <= 0 || settings.DnsMaxPumpHosts <= 0 {
 		return nil, fmt.Errorf("DNS pump limits must be positive")
 	}
-	for _, tld := range settings.DnsTlds {
+	for _, tld := range slices.Concat(settings.DnsTlds, settings.DnsResponseTlds) {
 		if len(tld) >= dnsCarrierFragmentBudget-18 {
 			return nil, fmt.Errorf("DNS suffix leaves no room for payload")
 		}
@@ -258,6 +317,7 @@ func NewPacketTranslationWithPrefix(
 		forward:              make(chan *packet, settings.SequenceBufferSize),
 		writeDropLog:         newLogThrottle(packetTranslationErrorLogInterval),
 		readRetryLog:         newLogThrottle(packetTranslationErrorLogInterval),
+		combineDropLog:       newLogThrottle(packetTranslationErrorLogInterval),
 		readDeadlineMonitor:  NewMonitor(),
 		writeDeadlineMonitor: NewMonitor(),
 	}
@@ -265,6 +325,12 @@ func NewPacketTranslationWithPrefix(
 	switch ptMode {
 	case PacketTranslationModeDns, PacketTranslationModeDnsPump:
 		pt.dnsClient = true
+		pt.dnsResponseTlds = slices.Clone(settings.DnsTlds)
+		for _, tld := range settings.DnsResponseTlds {
+			if !slices.ContainsFunc(pt.dnsResponseTlds, func(other []byte) bool { return slices.Equal(tld, other) }) {
+				pt.dnsResponseTlds = append(pt.dnsResponseTlds, tld)
+			}
+		}
 		pt.startWorker(pt.encodeDns)
 		pt.startWorker(pt.decodeDns)
 	case PacketTranslationModeDecode53:
@@ -544,16 +610,25 @@ func (self *packetTranslation) encodeDns() {
 					}
 				} else {
 					var fillEdns bool
-					pumpItems, fillEdns = self.dnsPumpQueue.RemoveAvailable(p.addr, c)
+					var fillTld []byte
+					pumpItems, fillEdns, fillTld = self.dnsPumpQueue.RemoveAvailable(p.addr, c)
 					// All synthesized fragments use one latest-request snapshot,
 					// even when its paired header was consumed by an earlier write.
+					// Its tld is one the peer decodes, since the peer encoded
+					// with it. A peer with no request in the state timeout gets
+					// the first tld, which a listener lists as the one every
+					// client decodes (DefaultDnsListenerTlds); a tld at random
+					// would lose to an old client every reply named under a tld
+					// it does not know.
+					if fillTld == nil {
+						fillTld = self.settings.DnsTlds[0]
+					}
 					for len(pumpItems) < c {
 						header := self.newHeader()
-						tld := self.settings.DnsTlds[mathrand.IntN(len(self.settings.DnsTlds))]
 						item := &pumpItem{
 							id:     id,
 							header: header,
-							tld:    tld,
+							tld:    fillTld,
 							edns:   fillEdns,
 						}
 						pumpItems = append(pumpItems, item)
@@ -712,15 +787,17 @@ func packetTranslationReadRetries(err error) bool {
 // A pending timer is never moved. Moving a timer in a P's timer heap makes the
 // runtime walk that whole heap once the new deadline arrives (Go 1.23+
 // timers.adjust), and the translation re-arms on every packet, so a server
-// translating DNS walked its heaps continually (server LBALTOPT2 §3.4). The
-// oldest entry only gets younger, so a pending deadline is never later than
-// the one wanted: it fires, at worst early, the loop removes what has expired
-// and arms again from there. A fired timer is in no heap, so arming it again
-// only adds it.
+// translating DNS walked its heaps continually (server LBALTOPT2 §3.4). Both
+// the combine queue and the pump queue expire this way. The oldest entry only
+// gets younger, so a pending deadline is never later than the one wanted: it
+// fires, at worst early, the loop removes what has expired and arms again from
+// there. A fired timer is in no heap, so arming it again only adds it.
 type dnsExpiryTimer struct {
 	timer *time.Timer
 	// the deadline armed and not yet fired; zero when none is
 	deadline time.Time
+	// how many times the timer was armed, read by the tests
+	arms int
 }
 
 func newDnsExpiryTimer() *dnsExpiryTimer {
@@ -741,6 +818,7 @@ func (self *dnsExpiryTimer) armBy(deadline time.Time) <-chan time.Time {
 	}
 	self.timer.Reset(max(time.Duration(0), time.Until(deadline)))
 	self.deadline = deadline
+	self.arms++
 	return self.timer.C
 }
 
@@ -829,18 +907,16 @@ func (self *packetTranslation) decodeDns() {
 
 				out, limit, err := dnsCombineQueue.Combine(r.addr, r.header, r.data)
 				resetExpiry()
-				if err != nil {
-					// drop the packet
+				if err != nil || limit {
+					// drop the fragment, which is anyone's to send, so one line an
+					// interval says as much as one a fragment
 					MessagePoolReturn(r.data)
-					self.log.Errorf("[pt]combine err = %s\n", err)
-					continue
-				}
-
-				if limit {
-					// drop the packet
-					MessagePoolReturn(r.data)
-					// fmt.Printf("PACKET READ ONE DROP LIMIT\n")
-					self.log.Errorf("[pt]combine limit\n")
+					if allowed, suppressed := self.combineDropLog.Allow(time.Now()); allowed {
+						if err == nil {
+							err = errors.New("over a limit")
+						}
+						self.log.Errorf("[pt]dropped a fragment, %d more since the last line: %s\n", suppressed, err)
+					}
 					continue
 				}
 
@@ -867,26 +943,15 @@ func (self *packetTranslation) decodeDns() {
 			<-self.ctx.Done()
 			return
 		}
-		expiryTimer := time.NewTimer(time.Hour)
-		if !expiryTimer.Stop() {
-			<-expiryTimer.C
-		}
-		defer expiryTimer.Stop()
+		expiryTimer := newDnsExpiryTimer()
+		defer expiryTimer.stop()
 		var expiry <-chan time.Time
 		resetExpiry := func() {
-			if !expiryTimer.Stop() && expiry != nil {
-				select {
-				case <-expiryTimer.C:
-				default:
-				}
-			}
 			if oldest, ok := self.dnsPumpQueue.OldestUpdateTime(); ok {
-				delay := time.Until(oldest.Add(self.settings.DnsStateTimeout))
-				expiryTimer.Reset(max(time.Duration(0), delay))
-				expiry = expiryTimer.C
-			} else {
-				expiry = nil
+				expiry = expiryTimer.armBy(oldest.Add(self.settings.DnsStateTimeout))
 			}
+			// with nothing to expire, a pending timer fires once more and
+			// finds nothing
 		}
 
 		for {
@@ -894,6 +959,8 @@ func (self *packetTranslation) decodeDns() {
 			case <-self.ctx.Done():
 				return
 			case <-expiry:
+				expiryTimer.fired()
+				expiry = nil
 				self.dnsPumpQueue.RemoveOlder(time.Now().Add(-self.settings.DnsStateTimeout))
 				resetExpiry()
 			case item := <-pumpPipeline:
@@ -902,6 +969,9 @@ func (self *packetTranslation) decodeDns() {
 				// if limit, drop the pump header but continue to process the packet
 				limit := self.dnsPumpQueue.Add(item)
 				resetExpiry()
+				if self.pumpExpiryArmsForTest != nil {
+					self.pumpExpiryArmsForTest(expiryTimer.arms)
+				}
 				if self.pumpAddedForTest != nil {
 					self.pumpAddedForTest(item, limit)
 				}
@@ -924,16 +994,17 @@ func (self *packetTranslation) decodeDns() {
 			}
 			retries := packetTranslationReadRetries(err)
 			err = socketErrorWithoutAddress(err)
-			if self.dnsClient {
-				self.log.Infof("[pt]read err = %s\n", err)
-				return
-			}
 			if errors.Is(err, packetTranslationReadTooLong) {
-				// a lost datagram, with nothing to wait out
+				// a lost datagram, with nothing to wait out. A client's socket takes
+				// one from anyone who knows its port, as a server's does
 				if allowed, suppressed := self.readRetryLog.Allow(time.Now()); allowed {
 					self.log.Errorf("[pt]dropped a datagram too long to read, %d more since the last line\n", suppressed)
 				}
 				continue
+			}
+			if self.dnsClient {
+				self.log.Infof("[pt]read err = %s\n", err)
+				return
 			}
 			if !retries {
 				self.log.Errorf("[pt]read err = %s\n", err)
@@ -965,7 +1036,7 @@ func (self *packetTranslation) decodeDns() {
 			_, _, header, data, err = decodeDnsResponse(
 				packetData[:n],
 				buf,
-				self.settings.DnsTlds,
+				self.dnsResponseTlds,
 			)
 			if err != nil {
 				continue

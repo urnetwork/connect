@@ -517,6 +517,59 @@ func TestExtenderSeedBootstrapVerifiesTheIntendedServerName(t *testing.T) {
 	requireNothingDialable(t, bootstrap.directory)
 }
 
+// A mirror that refuses the handshake with an alert of its own, here the
+// handshake_failure of a mirror that shares no suite with the pass, is
+// refused as tls, once, with nothing made dialable: another attempt gets the
+// same answer. Before the change it read as a fetch failure and was tried
+// again. A mirror of tls 1.2 is still taken: a mirror may be any operator's
+// server, and only the platform's own names are held to tls 1.3.
+func TestExtenderSeedBootstrapRefusesAMirrorThatAlertsOnce(t *testing.T) {
+	bootstrap := newTestSeedBootstrap(t)
+	server := httptest.NewUnstartedServer(testSeedArtifactHandler(bootstrap.artifact(t, 1)))
+	server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{bootstrap.certificate},
+		MaxVersion:   tls.VersionTLS12,
+		// an RSA key exchange, which the pass doesn't offer
+		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256},
+	}
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	settings := bootstrap.settings(
+		&ExtenderSeedMirror{Url: "https://seed-a.example/seed", Address: server.Listener.Addr().String()},
+	)
+	result, err, _ := bootstrap.run(t, t.Context(), settings)
+	requireExtenderSeedCode(t, err, ExtenderSeedCodeFetch)
+	if result.Mirrors[0].Outcome != ExtenderSeedMirrorOutcomeTls || result.Mirrors[0].AttemptCount != 1 {
+		t.Fatalf("outcome = %s after %d attempts, expected one tls refusal", result.Mirrors[0].Outcome, result.Mirrors[0].AttemptCount)
+	}
+	requireNothingDialable(t, bootstrap.directory)
+}
+
+// A mirror of tls 1.2 at most serves its bundle: the pass keeps Go's floor,
+// since a mirror may be any operator's server.
+func TestExtenderSeedBootstrapTakesAMirrorOfTls12(t *testing.T) {
+	bootstrap := newTestSeedBootstrap(t)
+	server := httptest.NewUnstartedServer(testSeedArtifactHandler(bootstrap.artifact(t, 1)))
+	server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{bootstrap.certificate},
+		MaxVersion:   tls.VersionTLS12,
+	}
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	settings := bootstrap.settings(
+		&ExtenderSeedMirror{Url: "https://seed-a.example/seed", Address: server.Listener.Addr().String()},
+	)
+	result, err, _ := bootstrap.run(t, t.Context(), settings)
+	if err != nil {
+		t.Fatalf("the pass failed: %v", err)
+	}
+	if result.Mirrors[0].Outcome != ExtenderSeedMirrorOutcomeAccepted {
+		t.Fatalf("outcome = %s, expected accepted", result.Mirrors[0].Outcome)
+	}
+}
+
 // A mirror that is overloaded or mid-update is tried again after a backoff;
 // one that answers that it has nothing is not.
 func TestExtenderSeedBootstrapRetries(t *testing.T) {

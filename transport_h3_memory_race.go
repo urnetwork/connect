@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"time"
 )
 
@@ -21,7 +22,8 @@ import (
 // a refused speculative dial must not permanently hide a working fallback.
 // Direct H3 ends the preceding attempt at the stagger for it. A dns carrier
 // (a whodis race) keeps the preceding attempt while it hears from alt, and
-// starts the candidate once that attempt fails or stalls (quic_dial_race.go).
+// starts the candidate once that attempt fails or stalls. A candidate that
+// stalled goes again behind the others (quic_dial_race.go).
 func raceH3DialWithMemory(
 	ctx context.Context,
 	candidates []*net.UDPAddr,
@@ -53,6 +55,7 @@ func raceH3DialWithMemoryProgressive(
 	}
 	type result struct {
 		index   int
+		address *net.UDPAddr
 		attempt *h3DialAttempt
 		claim   *platformTransportBudgetReservation
 		err     error
@@ -60,7 +63,26 @@ func raceH3DialWithMemoryProgressive(
 	results := make(chan result, len(candidates))
 	attempts := &quicDialRaceAttempts{schedule: schedule}
 	launched, pending := 0, 0
+	// whether a candidate waits to launch, less those that go no more
+	waiting := func() bool {
+		for launched < len(candidates) && attempts.dropped(candidates[launched].String()) {
+			launched++
+		}
+		return launched < len(candidates)
+	}
 	launch := func() bool {
+		if schedule.quicRefuses(candidates[launched]) {
+			// the QUIC hold refuses its path: the candidate fails at once,
+			// with no claim, and ends no attempt out
+			address := candidates[launched]
+			_, index := attempts.launch(ctx, address.String())
+			launched++
+			pending++
+			go func() {
+				results <- result{index: index, address: address, err: errQuicHeld}
+			}()
+			return true
+		}
 		var claim *platformTransportBudgetReservation
 		dialCtx := ctx
 		if pending != 0 {
@@ -73,13 +95,13 @@ func raceH3DialWithMemoryProgressive(
 				dialCtx = context.WithValue(dialCtx, platformTransportNestedBudgetContextKey{}, NewPlatformTransportBudget(nestedByteCount, 0))
 			}
 		}
-		attemptCtx, index := attempts.launch(dialCtx)
 		address := candidates[launched]
+		attemptCtx, index := attempts.launch(dialCtx, address.String())
 		launched++
 		pending++
 		go func() {
 			attempt, err := dial(attemptCtx, address)
-			results <- result{index: index, attempt: attempt, claim: claim, err: err}
+			results <- result{index: index, address: address, attempt: attempt, claim: claim, err: err}
 		}()
 		return true
 	}
@@ -95,7 +117,7 @@ func raceH3DialWithMemoryProgressive(
 		}
 	}
 	// Armed while a dns carrier candidate the budget refused waits for an
-	// attempt out to stall.
+	// attempt out to stall, and once a peer has refused one.
 	stall := time.NewTimer(0)
 	stall.Stop()
 	defer stall.Stop()
@@ -124,6 +146,13 @@ func raceH3DialWithMemoryProgressive(
 		// blackholed first endpoint until the long QUIC handshake timeout.
 		attempts.cancelAll()
 	}
+	// A peer that refused one attempt ends the others once they stall, with no
+	// candidate waiting for a claim.
+	endStalledAfterRefusal := func() {
+		if attempts.refused && !waiting() {
+			armStall(attempts.cancelStalled(time.Now()))
+		}
+	}
 	launch()
 	stagger := time.NewTimer(schedule.stagger)
 	defer stagger.Stop()
@@ -133,7 +162,7 @@ func raceH3DialWithMemoryProgressive(
 		select {
 		case completed := <-results:
 			pending--
-			attempts.ended(completed.index)
+			attempts.ended(completed.index, completed.err)
 			if completed.err == nil {
 				finish()
 				completed.claim.Release()
@@ -141,10 +170,13 @@ func raceH3DialWithMemoryProgressive(
 			}
 			completed.attempt.close()
 			completed.claim.Release()
-			if firstErr == nil {
+			if quicRaceErrorReplaces(firstErr, completed.err) {
 				firstErr = completed.err
 			}
-			if launched < len(candidates) {
+			if attempts.retries(completed.index) {
+				candidates = append(slices.Clip(candidates), completed.address)
+			}
+			if waiting() {
 				advance()
 				staggerReady = false
 				stagger.Reset(schedule.stagger)
@@ -152,21 +184,24 @@ func raceH3DialWithMemoryProgressive(
 				finish()
 				return nil, firstErr
 			}
+			endStalledAfterRefusal()
 		case <-stagger.C:
 			staggerReady = true
-			if launched < len(candidates) {
+			if waiting() {
 				advance()
 				staggerReady = false
 				stagger.Reset(schedule.stagger)
 			}
+			endStalledAfterRefusal()
 		case <-stall.C:
-			if launched < len(candidates) {
+			if waiting() {
 				armStall(attempts.cancelStalled(time.Now()))
 			}
+			endStalledAfterRefusal()
 		case resolved := <-resolution:
 			candidates = source.appendReady(candidates, resolved)
 			resolution = source.resultChannel()
-			if launched < len(candidates) && (pending == 0 || staggerReady) {
+			if waiting() && (pending == 0 || staggerReady) {
 				advance()
 				staggerReady = false
 				stagger.Reset(schedule.stagger)

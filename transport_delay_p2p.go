@@ -165,13 +165,17 @@ func (self *P2pTransport) newP2pTransportDelay(conn net.Conn) *p2pTransportDelay
 	if routeManager := self.client.RouteManager(); routeManager != nil {
 		publish = routeManager.publishTransportDelayStats
 	}
-	return newP2pTransportDelayForConn(
+	delay := newP2pTransportDelayForConn(
 		conn,
 		self.peerType == PeerTypeDestination,
 		self.client.settings.TransportDelay,
 		self.client.ClientId(),
 		publish,
 	)
+	if delay != nil && self.settings.transportDelayClockForTest != nil {
+		delay.delay.clockForTest = self.settings.transportDelayClockForTest
+	}
+	return delay
 }
 
 // The bytes the header adds to each physical message.
@@ -243,6 +247,18 @@ func (self *p2pTransportDelay) receiveLegacy(message []byte, prefetched bool) []
 // its route. A long wait censors the next delay sample.
 func (self *p2pTransportDelay) noteLegacyHandoff(handoff time.Duration) {
 	self.legacyRead.noteHandoff(handoff)
+}
+
+// Marks the moment the SCTP reader asks for its next message. A message that
+// was already queued gives no delay sample.
+func (self *p2pTransportDelay) beginLegacyRead() {
+	self.legacyRead.beginRead()
+}
+
+// Marks the moment the fast-path reader waits for its next message. A message
+// that was already queued gives no delay sample.
+func (self *p2pTransportDelay) beginFastRead() {
+	self.fastRead.beginRead()
 }
 
 // Accounts and strips the header of one reassembled fast-path message of

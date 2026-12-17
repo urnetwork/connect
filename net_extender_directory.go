@@ -95,6 +95,10 @@ const ExtenderDirectoryStoreVersion = 1
 // version is skipped alone: the records and addresses beside it still load.
 const extenderDirectoryStoreCountryHintVersion = 1
 
+// Version of the operator's stored platform location, a section of its own
+// in the same way (extenderDirectoryStorePlatformHint).
+const extenderDirectoryStorePlatformHintVersion = 1
+
 // The answer to a record or revocation whose verification began before a
 // reset and ended after it (Reset): it is not applied.
 var errExtenderDirectoryReset = errors.New("the extender directory was reset while the message was verified")
@@ -505,6 +509,10 @@ type ExtenderDirectory struct {
 	// and its write, where a reset and its own save can land
 	saveReadHook func()
 
+	// the post-quantum check of what the directory applies (G8,
+	// SetPostQuantumPolicy); nil checks nothing
+	postQuantumPolicy atomic.Pointer[PlatformAuthPolicy]
+
 	stateLock  sync.Mutex
 	rootKeySet *ExtenderRootKeySet
 	// whether candidates carry the webrtc carrier their records list
@@ -545,6 +553,14 @@ type ExtenderDirectory struct {
 	countryHint        string
 	countryHintTime    time.Time
 	countryHintCurrent bool
+	// where that answer placed this client's address, nil when it placed it at
+	// no point: it pairs with countryHint and goes stale with it, and it is
+	// never stored, so a start places this client at the stored country's
+	// point until the operator answers again (EXTENDER.md E8)
+	countryHintCoordinates *LocationCoordinates
+	// where the operator's platform is, from its hint, nil until an operator
+	// that says has answered; stored (E8)
+	platformCoordinates *LocationCoordinates
 	// verified identities by hex public key
 	keyHexRecords map[string]*extenderDirectoryRecord
 	// every known address
@@ -848,7 +864,60 @@ func (self *ExtenderDirectory) ApplyRecord(
 		return false, fmt.Errorf("extender record carries no public key")
 	}
 	self.verified()
+	if err := self.checkPostQuantumRecord(record, body); err != nil {
+		return false, err
+	}
 	return self.applyVerifiedRecord(record, body, keySet, resetVersion, source)
+}
+
+// Sets the post-quantum check of the records and revocations the directory
+// applies from now on (G8, PLATFORM-AUTH.md §12): the client strategy's
+// platform-auth policy, which checks the operator's ML-DSA-87 proof beside the
+// root signature for a PQ-on client and counts what it found. Nil checks
+// nothing. The network client sets it from its strategy.
+func (self *ExtenderDirectory) SetPostQuantumPolicy(policy *PlatformAuthPolicy) {
+	self.postQuantumPolicy.Store(policy)
+}
+
+// Checks the post-quantum proof of a record whose root signature verified,
+// when the record would change the directory: a record no newer than the one
+// held for its key is the same record again, or an older one, which the apply
+// drops, so it is not checked or counted again. An error only when the policy
+// refuses (PlatformExtenderDirectoryRefuseFromRelease); in log mode a failure
+// is counted and the record applies as before.
+func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderRecord, body *protocol.ExtenderRecordBody) error {
+	policy := self.postQuantumPolicy.Load()
+	if policy == nil || !policy.PostQuantum() {
+		return nil
+	}
+	held := func() bool {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		keyRecord := self.keyHexRecords[hex.EncodeToString(body.PublicKey)]
+		return keyRecord != nil && keyRecord.recordBody != nil && body.IssueTimeMs <= keyRecord.recordBody.IssueTimeMs
+	}()
+	if held {
+		return nil
+	}
+	return policy.CheckExtenderDirectoryProof(protocol.ExtenderDirectoryKindRecord, record.Body, record.PostQuantumProof)
+}
+
+// As checkPostQuantumRecord, for a revocation.
+func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.ExtenderRevocation, body *protocol.ExtenderRevocationBody) error {
+	policy := self.postQuantumPolicy.Load()
+	if policy == nil || !policy.PostQuantum() {
+		return nil
+	}
+	held := func() bool {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		keyRecord := self.keyHexRecords[hex.EncodeToString(body.PublicKey)]
+		return keyRecord != nil && keyRecord.revocationBody != nil && body.IssueTimeMs <= keyRecord.revocationBody.IssueTimeMs
+	}()
+	if held {
+		return nil
+	}
+	return policy.CheckExtenderDirectoryProof(protocol.ExtenderDirectoryKindRevocation, revocation.Body, revocation.PostQuantumProof)
 }
 
 // Applies one record whose body has been verified under keySet and whose
@@ -990,6 +1059,9 @@ func (self *ExtenderDirectory) ApplyRevocationSource(
 		return false, fmt.Errorf("extender revocation carries no public key")
 	}
 	self.verified()
+	if err := self.checkPostQuantumRevocation(revocation, body); err != nil {
+		return false, err
+	}
 	return self.applyVerifiedRevocation(revocation, body, keySet, resetVersion, source)
 }
 
@@ -1601,26 +1673,58 @@ func (self *ExtenderDirectory) ContinentHint() string {
 // start has it (CountryHintMaxAge). An empty answer is an operator that could
 // not place the client, or one that predates the country: it leaves the last
 // country in place, stale, and does not renew it. Reports whether the country
-// changed.
+// changed. It is SetLocationHint with no coordinates.
 func (self *ExtenderDirectory) SetCountryHint(countryCode string) (changed bool) {
+	return self.SetLocationHint(countryCode, nil, nil)
+}
+
+// Records the operator's whole hint (GetExtenderHint): its country as
+// SetCountryHint describes, the coordinates it placed this client's address
+// at, and where its platform is, which the path weight measures by
+// (EXTENDER.md E8). The coordinates pair with the country: an answer with a
+// country sets them, nil when it has none, so a country never keeps another
+// answer's point; an empty country leaves both as they were. They are never
+// stored. The platform is set whenever the answer has one, with a country or
+// without, and is stored. An invalid point is none. Reports whether the
+// country changed.
+func (self *ExtenderDirectory) SetLocationHint(
+	countryCode string,
+	coordinates *LocationCoordinates,
+	platformCoordinates *LocationCoordinates,
+) (changed bool) {
 	countryCode = NormalizeSpoofCountryCode(countryCode)
+	coordinates = extenderValidCoordinates(coordinates)
+	platformCoordinates = extenderValidCoordinates(platformCoordinates)
 	// the wall clock alone, as the store keeps it: the monotonic clock stops
 	// while the host sleeps, and a journey slept through must count
 	now := self.settings.Now().Round(0)
 
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
+	platformChanged := false
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
 
-	if countryCode == "" {
-		self.countryHintCurrent = false
-		return false
+		if platformCoordinates != nil &&
+			(self.platformCoordinates == nil || *self.platformCoordinates != *platformCoordinates) {
+			self.platformCoordinates = platformCoordinates
+			platformChanged = true
+			self.changedWithLock()
+		}
+		if countryCode == "" {
+			self.countryHintCurrent = false
+			return
+		}
+		changed = self.countryHint != countryCode
+		self.countryHint = countryCode
+		self.countryHintCoordinates = coordinates
+		self.countryHintTime = now
+		self.countryHintCurrent = true
+		// the renewed time is saved whether or not the country changed
+		self.changedWithLock()
+	}()
+	if platformChanged {
+		self.log.Infof("[extender]platform location (operator)\n")
 	}
-	changed = self.countryHint != countryCode
-	self.countryHint = countryCode
-	self.countryHintTime = now
-	self.countryHintCurrent = true
-	// the renewed time is saved whether or not the country changed
-	self.changedWithLock()
 	return changed
 }
 
@@ -1831,7 +1935,9 @@ func (self *ExtenderDirectory) Expire(now time.Time) (changed bool) {
 // consecutive failures, then the most recent success, then the address --
 // because the strategy does its own weighting on top and a stable order makes
 // the policy testable. With no hint and no samples it is the order it always
-// was.
+// was. While the path weight carries a direction (EXTENDER.md E8) it takes the
+// hinted continent's place: within each class the greater path weight comes
+// first, and measured latency orders the addresses it places alike.
 //
 // After every active address and every manual one comes the last tier: the
 // unheld addresses of the retained expired identities (MaxExpiredRecordCount),
@@ -1886,6 +1992,11 @@ func (self *ExtenderDirectory) candidates(
 // each tier, lowest first, and leaves out every address it gives a negative
 // class: the gated preference's order (connectCandidatesWithLock). Nil is the
 // order of `Candidates`.
+//
+// The path weight (EXTENDER.md E8, owner 2026-11-29: "Within each class") is
+// weighed over every address the draw orders, and while it carries a direction
+// it orders each class in the hinted continent's place: the class, verified
+// before unverified, and an expired identity's recency still lead it.
 func (self *ExtenderDirectory) candidatesWithLock(
 	ipVersion int,
 	count int,
@@ -1894,6 +2005,9 @@ func (self *ExtenderDirectory) candidatesWithLock(
 	now time.Time,
 	class func(address *extenderDirectoryAddress) int,
 ) []*ExtenderCandidate {
+	// set below, once the addresses the draw orders are known; nil is the
+	// hinted continent's order
+	var drawPathWeights map[netip.Addr]float32
 	compareClass := func(a *extenderDirectoryAddress, b *extenderDirectoryAddress) int {
 		if class == nil {
 			return 0
@@ -1907,7 +2021,7 @@ func (self *ExtenderDirectory) candidatesWithLock(
 		if c := compareExtenderVerified(a, b); c != 0 {
 			return c
 		}
-		return self.compareCandidateWithLock(a, b, now)
+		return self.compareCandidateWithLock(a, b, now, drawPathWeights)
 	}
 	compareExpired := func(a *extenderDirectoryAddress, b *extenderDirectoryAddress) int {
 		if c := compareClass(a, b); c != 0 {
@@ -1921,7 +2035,7 @@ func (self *ExtenderDirectory) candidatesWithLock(
 		); c != 0 {
 			return c
 		}
-		return self.compareCandidateWithLock(a, b, now)
+		return self.compareCandidateWithLock(a, b, now, drawPathWeights)
 	}
 	// a limited address comes after every healthy one, whatever its latency
 	// or continent, and the one whose backoff ends first leads them (A12)
@@ -1947,6 +2061,13 @@ func (self *ExtenderDirectory) candidatesWithLock(
 		}
 		usable = slices.DeleteFunc(usable, withheld)
 		expired = slices.DeleteFunc(expired, withheld)
+	}
+	drawIps := []netip.Addr{}
+	for _, address := range slices.Concat(usable, expired) {
+		drawIps = append(drawIps, address.ip)
+	}
+	if pathWeights, biased := self.pathWeightsWithLock(drawIps, now, NetworkCountryCode()); biased {
+		drawPathWeights = pathWeights
 	}
 	usableAddresses, limitedUsableAddresses := splitExtenderLimitedAddresses(usable, now)
 	expiredAddresses, limitedExpiredAddresses := splitExtenderLimitedAddresses(expired, now)
@@ -1992,13 +2113,16 @@ func splitExtenderLimitedAddresses(
 }
 
 // The candidate order after the tier: proximity, then fewest consecutive
-// failures, then the most recent success, then the address.
+// failures, then the most recent success, then the address. `pathWeights`,
+// when set, leads proximity in the hinted continent's place (the draw's,
+// candidatesWithLock); nil is the hinted continent's order.
 func (self *ExtenderDirectory) compareCandidateWithLock(
 	a *extenderDirectoryAddress,
 	b *extenderDirectoryAddress,
 	now time.Time,
+	pathWeights map[netip.Addr]float32,
 ) int {
-	if c := self.compareProximityWithLock(a, b, now, false, false); c != 0 {
+	if c := self.compareProximityWithLock(a, b, now, false, false, pathWeights); c != 0 {
 		return c
 	}
 	if a.consecutiveFailureCount != b.consecutiveFailureCount {
@@ -2092,18 +2216,29 @@ func compareExtenderVerified(a *extenderDirectoryAddress, b *extenderDirectoryAd
 // stands. `explore` is the probe pass asking for what to measure: the samples
 // due a refresh first, ascending, since they lead the order until they are
 // measured again, then the unmeasured, then the rest; `attesting` counts only
-// an attested sample as a measurement.
+// an attested sample as a measurement. `pathWeights`, when set, takes the
+// continent tier's place: the greater path weight first (EXTENDER.md E8).
 func (self *ExtenderDirectory) compareProximityWithLock(
 	a *extenderDirectoryAddress,
 	b *extenderDirectoryAddress,
 	now time.Time,
 	explore bool,
 	attesting bool,
+	pathWeights map[netip.Addr]float32,
 ) int {
-	aTier := self.continentTierWithLock(a)
-	bTier := self.continentTierWithLock(b)
-	if aTier != bTier {
-		return aTier - bTier
+	if pathWeights != nil {
+		if aWeight, bWeight := pathWeights[a.ip], pathWeights[b.ip]; aWeight != bWeight {
+			if bWeight < aWeight {
+				return -1
+			}
+			return 1
+		}
+	} else {
+		aTier := self.continentTierWithLock(a)
+		bTier := self.continentTierWithLock(b)
+		if aTier != bTier {
+			return aTier - bTier
+		}
 	}
 	aLatency, aMeasured := self.latencyWithLock(a, now, attesting)
 	bLatency, bMeasured := self.latencyWithLock(b, now, attesting)
@@ -2190,7 +2325,7 @@ func (self *ExtenderDirectory) ProbeCandidates(
 		if c := compareExtenderVerified(a, b); c != 0 {
 			return c
 		}
-		if c := self.compareProximityWithLock(a, b, now, true, attesting); c != 0 {
+		if c := self.compareProximityWithLock(a, b, now, true, attesting, nil); c != 0 {
 			return c
 		}
 		if a.consecutiveFailureCount != b.consecutiveFailureCount {
@@ -3092,7 +3227,8 @@ func (self *ExtenderDirectory) changedWithLock() {
 // and revocations from the feed, the mesh, the dns bootstrap, an activation's
 // sample and a share, every address with its local evidence -- successes,
 // failures, holds, limits, latency samples -- the manual addresses, the
-// continent hint and the operator's last country. `rootKeySet` replaces the
+// continent hint, the operator's last country with its coordinates, and the
+// platform location of its hint (E8). `rootKeySet` replaces the
 // root keys in force, which drops whatever a hello installed; nil or empty is
 // the unconfigured state, which waits for the first hello. The store is
 // written before this returns, so a process that ends right after it starts
@@ -3171,6 +3307,8 @@ func (self *ExtenderDirectory) Reset(rootKeySet *ExtenderRootKeySet) {
 		self.countryHint = ""
 		self.countryHintTime = time.Time{}
 		self.countryHintCurrent = false
+		self.countryHintCoordinates = nil
+		self.platformCoordinates = nil
 		clear(self.eventTimes)
 		self.eventTimes = self.eventTimes[:0]
 		self.eventHead = 0
@@ -3227,6 +3365,18 @@ type extenderDirectoryStoreState struct {
 	// client. Kept raw and decoded on its own, so a section this build cannot
 	// read is dropped alone (extenderDirectoryStoreCountryHint).
 	CountryHint json.RawMessage `json:"country_hint,omitempty"`
+	// Where the operator's platform is, absent until an operator that says
+	// has answered; raw for the same reason (extenderDirectoryStorePlatformHint).
+	PlatformHint json.RawMessage `json:"platform_hint,omitempty"`
+}
+
+// The operator's platform location as the store keeps it (EXTENDER.md E8): the
+// point and nothing else. It is the operator's, not this client's, so it is
+// kept whatever the client's country does, and it has a version of its own for
+// the reason the country's section has one.
+type extenderDirectoryStorePlatformHint struct {
+	Version     int                  `json:"version"`
+	Coordinates *LocationCoordinates `json:"coordinates"`
 }
 
 // The operator's last country as the store keeps it (SpoofCountryCode): the
@@ -3353,6 +3503,16 @@ func (self *ExtenderDirectory) save() {
 				return err
 			}
 			state.CountryHint = countryHintBytes
+		}
+		if self.platformCoordinates != nil {
+			platformHintBytes, err := json.Marshal(&extenderDirectoryStorePlatformHint{
+				Version:     extenderDirectoryStorePlatformHintVersion,
+				Coordinates: self.platformCoordinates,
+			})
+			if err != nil {
+				return err
+			}
+			state.PlatformHint = platformHintBytes
 		}
 		var err error
 		stateBytes, err = json.Marshal(state)
@@ -3523,6 +3683,23 @@ func (self *ExtenderDirectory) load() {
 			countryCode,
 			now.Sub(countryHintTime).Round(time.Minute),
 		)
+	}()
+	// The operator's platform location, a section of its own: one that is
+	// absent, of another version, does not decode or holds no valid point
+	// leaves none, and the rest of the store loads as it would.
+	func() {
+		if len(state.PlatformHint) == 0 {
+			return
+		}
+		storePlatformHint := &extenderDirectoryStorePlatformHint{}
+		if err := json.Unmarshal(state.PlatformHint, storePlatformHint); err != nil {
+			self.log.Infof("[extender]directory platform load err = %s\n", err)
+			return
+		}
+		if storePlatformHint.Version != extenderDirectoryStorePlatformHintVersion {
+			return
+		}
+		self.platformCoordinates = extenderValidCoordinates(storePlatformHint.Coordinates)
 	}()
 	self.pruneKeyRecordsWithLock()
 	// a load is the state the store already holds, so it is not a change to

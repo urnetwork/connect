@@ -151,6 +151,9 @@ type IcmpBufferSettings struct {
 	// (LocalUserNat construction): an echo socket is this host's, outside the
 	// proxy, which carries no icmp, so no echo flow opens one.
 	proxiedEgress bool
+	// Set by the nat on its own copy when it has no egress from this host
+	// (LocalUserNatSettings.NoEgress): no echo flow opens a socket.
+	noEgress bool
 	// Tests replace the platform echo backend. Nil is a production no-op.
 	newEgressForTest func(ctx context.Context, ipVersion int, destinationIp net.IP, settings *IcmpBufferSettings) (icmpEgress, error)
 	// Tests count the arms of a flow's idle timer. Runs on the flow's send
@@ -369,6 +372,11 @@ func newIcmpBuffer[BufferId comparable](
 	}
 }
 
+// Hands the echo to its flow, opening one when none is live. A flow found in
+// the index that closed before the handoff is replaced once. A flow this send
+// opened is never replaced: it closes that early when its egress did not open
+// (or the nat or the source is retiring), and a replacement would open an
+// egress to the same destination again for the same echo.
 func (self *IcmpBuffer[BufferId]) icmpSend(
 	bufferId BufferId,
 	source TransferPath,
@@ -380,6 +388,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	ipPacket []byte,
 ) (bool, error) {
 	source = source.LocalMask()
+	var createdSequence *IcmpSequence
 	initSequence := func(skip *IcmpSequence) *IcmpSequence {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -456,6 +465,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 		if sequence == nil {
 			return nil
 		}
+		createdSequence = sequence
 		sequence.receiveTransferPacketsCallback = self.receiveTransferPacketsCallback
 		sequence.egressFlow.nat = self.egress
 		sequence.egressFlow.source = newEgressSource(icmp.egressPeer)
@@ -522,6 +532,9 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	if success, err := sequence.send(sendItem, timeout); err == nil {
 		accepted = success
 		return success, nil
+	} else if sequence == createdSequence {
+		// the flow this echo opened has closed; drop the echo
+		return false, err
 	} else {
 		// sequence closed
 		if sequence.egressFlow.closed.Load() {
@@ -862,6 +875,11 @@ func (self *IcmpSequence) Run() {
 		// flow drops, as it does where the platform has no echo socket
 		// (net_proxy_packet_path.go)
 		self.log.V(1).Infof("[init]icmp connect refused: the exit's egress is a proxy, which carries no icmp\n")
+		return
+	}
+	if self.icmpBufferSettings.noEgress {
+		// a nat with no egress from this host opens no echo socket
+		self.log.V(1).Infof("[init]icmp connect refused: the nat has no egress from this host\n")
 		return
 	}
 	newEgress := newIcmpEgress

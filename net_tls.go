@@ -176,7 +176,10 @@ func DefaultTlsConfig() (*tls.Config, error) {
 	}
 
 	tlsConfig := &tls.Config{
-		RootCAs:    certPool,
+		RootCAs: certPool,
+		// Go's floor for any host: a host of another operator or company may
+		// not speak TLS 1.3. The platform's own names are held to TLS 1.3 by
+		// the space's KeyExchangePolicy (net_key_exchange.go)
 		MinVersion: tls.VersionTLS12,
 		// Session resumption across re-dials (C4). Without a cache every
 		// reconnect pays a full handshake -- an extra round trip plus the

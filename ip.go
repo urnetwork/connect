@@ -22,6 +22,8 @@ import (
 
 	// "google.golang.org/protobuf/proto"
 
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+
 	"github.com/urnetwork/connect/protocol"
 )
 
@@ -785,6 +787,14 @@ type LocalUserNatSettings struct {
 	// support keep working
 	IcmpBufferSettings *IcmpBufferSettings
 
+	// NoEgress, when true, gives the nat no egress from this host: every tcp
+	// and udp dial is refused with ErrNatNoEgress, whatever dialer or proxy
+	// the buffer settings name, and no icmp echo socket opens. A client with
+	// no local route (MultiClientSettings.NeverRouteLocally) builds its local
+	// nat this way, so nothing it routes there leaves from this host. False
+	// keeps the buffer settings' egress.
+	NoEgress bool
+
 	// Log, when set, is used by the local user nat and its udp/tcp/icmp
 	// buffers and sequences (used for a buffer whose settings `Log` is nil,
 	// via a private copy — the caller's settings are never mutated).
@@ -818,6 +828,19 @@ type LocalUserNatSettings struct {
 	// Tests count the egress state lock's acquisitions. Nil is a production
 	// no-op.
 	afterEgressStateLockForTest func()
+}
+
+// ErrNatNoEgress is the error of every dial of a nat with no egress
+// (LocalUserNatSettings.NoEgress).
+var ErrNatNoEgress = errors.New("the local nat has no egress from this host")
+
+// noEgressDialContextSettings refuse every dial with ErrNatNoEgress.
+func noEgressDialContextSettings() *DialContextSettings {
+	return &DialContextSettings{
+		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
+			return nil, ErrNatNoEgress
+		},
+	}
 }
 
 // Forwards packets using user-space sockets. Transfer is expected to remain
@@ -970,6 +993,18 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		}
 		if copied.EgressDeliverSettings == nil {
 			copied.EgressDeliverSettings = DefaultEgressDeliverSettings()
+		}
+		// a nat with no egress refuses every tcp and udp dial, through no
+		// proxy either, and opens no icmp echo socket
+		if copied.NoEgress {
+			noEgress := noEgressDialContextSettings()
+			udpNoEgress, tcpNoEgress := *copied.UdpBufferSettings, *copied.TcpBufferSettings
+			udpNoEgress.ProxySettings, tcpNoEgress.ProxySettings = nil, nil
+			udpNoEgress.DialContextSettings, tcpNoEgress.DialContextSettings = noEgress, noEgress
+			copied.UdpBufferSettings, copied.TcpBufferSettings = &udpNoEgress, &tcpNoEgress
+			icmpNoEgress := *copied.IcmpBufferSettings
+			icmpNoEgress.noEgress = true
+			copied.IcmpBufferSettings = &icmpNoEgress
 		}
 		settings = &copied
 	}
@@ -2654,15 +2689,15 @@ func checksumFinish(sum uint32) uint16 {
 	return ^uint16(sum)
 }
 
-// computes the transport checksum with the ipv4 or ipv6 pseudo header.
-// the two pseudo headers sum identically for transport lengths that fit
-// in 16 bits.
+// Computes the transport checksum with the ipv4 or ipv6 pseudo header.
+// Use the word-at-a-time sum for the segment, starting from the folded
+// pseudo-header sum. Complement only after adding the segment.
 func transportChecksum(ipProtocol ipProtocolNumber, packetSourceIp net.IP, packetDestinationIp net.IP, transport []byte) uint16 {
 	sum := checksumAdd(0, packetSourceIp)
 	sum = checksumAdd(sum, packetDestinationIp)
 	sum += uint32(ipProtocol)
 	sum += uint32(len(transport))
-	return checksumFinish(checksumAdd(sum, transport))
+	return ^checksum.Checksum(transport, ^checksumFinish(sum))
 }
 
 // writes an ipv4 header with no options.
@@ -3132,6 +3167,11 @@ func (self *UdpBuffer[BufferId]) applyPathMtu(bufferId BufferId, mtu int) bool {
 	return true
 }
 
+// Hands the datagram to its flow, opening one when none is live. A flow found
+// in the index that closed before the handoff is replaced once. A flow this
+// send opened is never replaced: it closes that early when its socket did not
+// open (or the nat or the source is retiring), and a replacement would dial
+// the same destination again for the same datagram.
 func (self *UdpBuffer[BufferId]) udpSend(
 	bufferId BufferId,
 	source TransferPath,
@@ -3143,6 +3183,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	ipPacket []byte,
 ) (bool, error) {
 	source = source.LocalMask()
+	var createdSequence *UdpSequence
 	initSequence := func(skip *UdpSequence) *UdpSequence {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -3224,6 +3265,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		if sequence == nil {
 			return nil
 		}
+		createdSequence = sequence
 		// Shared lifecycle opens the socket here, before any send item exists.
 		sequence.egressTarget = newProviderEgressTarget(
 			self.udpBufferSettings.EgressTtlMode, udp.ttl, ipProtocolNumberUdp, self.egressRealism,
@@ -3332,6 +3374,9 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	if success, err := sequence.send(sendItem, timeout); err == nil {
 		accepted = success
 		return success, nil
+	} else if sequence == createdSequence {
+		// the flow this datagram opened has closed; drop the datagram
+		return false, err
 	} else {
 		// sequence closed
 		if sequence.egressFlow.closed.Load() {
@@ -4933,6 +4978,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	var orphanDestinationIp net.IP
 	handledTerminalControl := false
 	var connectedRaceReset uint32
+	var queuedOpeningCancellation *queuedOpeningCancellation
 	obsoleteGeneration := false
 	initSequence := func() *TcpSequence {
 		self.mutex.Lock()
@@ -4951,6 +4997,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			if tcp.rst && !delivering {
 				if sequence.connectedRace != nil && sequence.ctx.Err() == nil {
 					connectedRaceReset = sequence.connectedRace.cancelByReset(self.ctx, terminalOwner, tcp)
+					if connectedRaceReset == 0 {
+						queuedOpeningCancellation = sequence.connectedRace.cancelQueuedOpening(self.ctx, terminalOwner, tcp)
+					}
 				}
 				// drop the packet
 				sequence.Cancel()
@@ -5110,6 +5159,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 				sequence.connectedRace = &providerRaceOpening{
 					source: receipt.queue.sequence.ctx.Done(), ordinal: receipt.ack.sequenceNumber, cancel: sequence.cancel,
 				}
+				if receipt.queuedOpeningFeedback {
+					sequence.connectedRace.generation = NewId()
+				}
 				sequence.cancel = sequence.connectedRace.cancelNormally
 			}
 		}
@@ -5155,10 +5207,11 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return sequence
 	}
 	finishNoSequence := func() (bool, error) {
-		if connectedRaceReset != 0 {
+		if connectedRaceReset != 0 || queuedOpeningCancellation != nil {
 			receipt := terminalOwner.connectedRaceReceipt()
 			receipt.queue.mutex.Lock()
 			receipt.ack.connectedRaceReset = connectedRaceReset
+			receipt.ack.setQueuedOpeningCancellation(queuedOpeningCancellation)
 			receipt.queue.mutex.Unlock()
 		}
 		if obsoleteGeneration {
@@ -5292,6 +5345,9 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	}
 	if accepted && credit != nil {
 		*credit = natMemoryReservation{}
+	}
+	if accepted && tcp.syn && terminalOwner != nil {
+		terminalOwner.publishQueuedOpeningOwned(sequence)
 	}
 	return accepted, err
 }
@@ -5694,7 +5750,7 @@ func newTcpSequenceWithTransferKey(
 		max(initialWindowSize, tcpBufferSettings.MinWindowSize),
 		tcpBufferSettings.MaxWindowSize,
 	)
-	timestampOffset := mathrand.Uint32()
+	timestampOffset := newTcpTimestampOffset()
 
 	sequence := &TcpSequence{
 		memory:            memory,
@@ -6100,6 +6156,11 @@ func (self *TcpSequence) Run() {
 	var err error
 	var egressDial *providerEgressDial
 	var dialDuration time.Duration
+	if opening := self.connectedRace; opening != nil && opening.generation != (Id{}) &&
+		!opening.dialStage.CompareAndSwap(queuedOpeningPending, queuedOpeningDialing) {
+		MessagePoolReturn(packet)
+		return
+	}
 	// the address the flow dials, after its hook's map, decides: a
 	// benchmarking address is served or refused, never dialed
 	synthetic := isSyntheticSpeedIp(dialIp)
@@ -8382,6 +8443,9 @@ type sourceAckEvidence struct {
 	// when a parked producer last found the provider without a transport,
 	// since the provider's own silence is no evidence about the client
 	carrierAbsentNanos atomic.Int64
+	// runs in the admitting producer once outstanding includes its item;
+	// nil in production, and fixed when the evidence is created
+	afterAdmittedCountForTest func()
 }
 
 // `sendAckTarget` for the source's socket-owned returns: one fewer
@@ -8402,10 +8466,23 @@ func (self *sourceAckEvidence) sendAckResult(value ByteCount, err error) {
 	}
 }
 
-// One more socket-owned return admitted to Transfer.
+// One more socket-owned return admitted to Transfer. A rise from zero stores
+// its stamp before the count that makes silence read it. Published the other
+// way round, a parked sibling's check between the two measured from the
+// previous rise, or from zero, the process start, and released a live source
+// on its first admission.
 func (self *sourceAckEvidence) admitted(nowNanos int64) {
-	if self.outstanding.Add(1) == 1 {
-		self.outstandingSinceNanos.Store(nowNanos)
+	for {
+		count := self.outstanding.Load()
+		if count <= 0 {
+			self.outstandingSinceNanos.Store(nowNanos)
+		}
+		if self.outstanding.CompareAndSwap(count, count+1) {
+			break
+		}
+	}
+	if self.afterAdmittedCountForTest != nil {
+		self.afterAdmittedCountForTest()
 	}
 	self.parkedSinceNanos.Store(0)
 }
@@ -8573,6 +8650,11 @@ type RemoteUserNatProvider struct {
 	afterReceiveSourceRetirementForTest func(Id)
 	afterSendSourceRetirementForTest    func(Id)
 	afterSourceRetirementForTest        func(Id)
+
+	// Runs in an admitted socket-owned return's producer once the source's
+	// outstanding count includes it. Nil in production; a source's evidence
+	// copies it when created, so set it before the source's first return.
+	afterReturnAdmissionCountForTest func()
 
 	afterUnreachableSourceReleaseForTest func(Id)
 	backendDegradedForTest               func() bool
@@ -9125,7 +9207,9 @@ func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourc
 			break
 		}
 	}
-	evidence := &sourceAckEvidence{}
+	evidence := &sourceAckEvidence{
+		afterAdmittedCountForTest: self.afterReturnAdmissionCountForTest,
+	}
 	self.sourceAckEvidences[sourceId] = evidence
 	return evidence
 }

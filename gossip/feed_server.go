@@ -22,6 +22,11 @@
 // the directory's bounded subscription closes underneath it -- because one
 // slow client must never hold up an apply.
 //
+// The operator's post-quantum proof of each record and revocation (G8,
+// connect PLATFORM-AUTH.md §12) is sent only to a client that asks for it
+// (`ExtenderFeedRequest.PostQuantum`, a client with post quantum on); every
+// other client gets the records as they were before the proof.
+//
 // The server is safe for concurrent use.
 
 package gossip
@@ -179,11 +184,21 @@ func (self *FeedServer) Serve(conn net.Conn) {
 	// for the sample and the stream alike (Q2)
 	vantage := connect.ExtenderVantageKeyOfAddr(conn.RemoteAddr())
 
+	// what the client gets of each message: with the post-quantum proofs only
+	// when it asked for them
+	forClient := func(message *protocol.ExtenderGossipMessage) *protocol.ExtenderGossipMessage {
+		if request.PostQuantum {
+			return message
+		}
+		return connect.ExtenderGossipMessageWithoutPostQuantumProof(message)
+	}
+
 	sampleCount := int(request.SampleCount)
 	if self.settings.MaxSampleCount < sampleCount {
 		sampleCount = self.settings.MaxSampleCount
 	}
 	for _, message := range self.directory.SampleRecords(sampleCount, self.ownPublicKey, vantage) {
+		message = forClient(message)
 		frame := &protocol.ExtenderFeedFrame{}
 		switch {
 		case message.GetRecord() != nil:
@@ -247,6 +262,7 @@ func (self *FeedServer) Serve(conn net.Conn) {
 					}
 					return
 				}
+				message = forClient(message)
 				frame = &protocol.ExtenderFeedFrame{}
 				switch {
 				case message.GetRecord() != nil:

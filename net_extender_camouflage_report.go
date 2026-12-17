@@ -553,17 +553,6 @@ func (self *ExtenderCamouflageReporter) accountGeneration() (uint64, chan struct
 	return self.settings.AccountMonitor.Get()
 }
 
-// Whether the account moved on since the generation `accountChange` came with;
-// never, for the nil channel of an identity that never changes.
-func (self *ExtenderCamouflageReporter) accountMovedOn(accountChange chan struct{}) bool {
-	select {
-	case <-accountChange:
-		return true
-	default:
-		return false
-	}
-}
-
 // The loop: look whether a report is due, make it, or wait for the earliest of the
 // due time, a change of the account and a change of the control.
 func (self *ExtenderCamouflageReporter) run() {
@@ -578,12 +567,11 @@ func (self *ExtenderCamouflageReporter) run() {
 		accountGeneration, accountChange := self.accountGeneration()
 
 		wait, due, active := self.next(accountGeneration)
-		if self.accountMovedOn(accountChange) {
-			// the account moved on during the look, so the token it read may be the
-			// next identity's and what it decided is the last one's: a post would
-			// carry the last identity's counts under the next one's token, and a
-			// park would be taken again at once. The next look is under the new
-			// generation.
+		if extenderCamouflageChanged(wake) || extenderCamouflageChanged(accountChange) {
+			// the look is stale: the account or the control changed under it, so it
+			// may have read the next account's token against the last account's
+			// generation. It neither posts nor sets a timer, and the next look,
+			// which sees the change, decides: one change, one start.
 			continue
 		}
 		if due {
@@ -651,6 +639,17 @@ func (self *ExtenderCamouflageReporter) next(accountGeneration uint64) (wait tim
 		}
 	}
 	return 0, true, true
+}
+
+// Whether a change the loop subscribed to has come: a nil channel, an identity
+// that never changes, never has.
+func extenderCamouflageChanged(changed chan struct{}) bool {
+	select {
+	case <-changed:
+		return true
+	default:
+		return false
+	}
 }
 
 // Drops the report on its way and everything counted so far.
@@ -728,9 +727,10 @@ func (self *ExtenderCamouflageReporter) post(wake chan struct{}, accountChange c
 		// the next look finds no identity
 		return
 	}
-	if self.accountMovedOn(accountChange) {
-		// read after the account moved on, so it may be the next identity's token,
-		// and the report is the last one's; the next look starts over
+	if extenderCamouflageChanged(wake) || extenderCamouflageChanged(accountChange) {
+		// a token read after the account or the control changed may be the next
+		// account's, and the report is the last one's: nothing goes out, and the
+		// next look decides
 		return
 	}
 	pending := self.pending

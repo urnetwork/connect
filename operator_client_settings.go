@@ -18,6 +18,15 @@ import (
 	"fmt"
 )
 
+// ClientKeyHistoryRegistrationV2Query is the query a history request adds to
+// say it reads registration v2 records (no network_id), which this package
+// verifies (transfer_key_history.go). An api that has moved a peer to v2
+// serves its v2 generations only to a request that asks for them, and answers
+// any other request with an error status: an older verifier would refuse v2
+// bytes as a contradiction, while an error is an availability failure that
+// falls back to the contract key under its pin (DESIGNNOTES3 §5.3, §11).
+const ClientKeyHistoryRegistrationV2Query = "registration=v2"
+
 // Returns a copy of `settings`, or of `DefaultClientSettings()` when nil,
 // completed and wired to verify peer identity keys against the operator api at
 // `apiUrl`. The caller's settings are never modified.
@@ -45,9 +54,20 @@ import (
 //     the signed registration history that `EncryptionModeRequired` enforces
 //     (DESIGNNOTES3). A failed fetch returns its error: the session treats that
 //     as an availability failure, never as evidence of substitution.
+//   - `NewPeerClientKeyListingFetcher` reads `<apiUrl>/key/<peer_id>` for the
+//     post-quantum key the platform lists beside the Ed25519 key, which
+//     `EncryptionModeRequired` checks (PQ-IDENTITY.md). A failed read returns
+//     its error: the session retries it and never reads it as "no key".
+//   - `NewPeerClientKeyHistoryResultFetcher` reads the same history route as
+//     the whole answer, which for a PQ-on client asks for the platform's
+//     post-quantum attestation of the history's head (G6, PLATFORM-AUTH.md
+//     §11); installed only when the caller set neither history fetcher, and
+//     used in place of `NewPeerClientKeyHistoryFetcher`. With it,
+//     `PlatformAuthPolicy` is the strategy's, which checks the attestation.
 //
-// Both are unauthenticated GETs through `clientStrategy`, made only when a
-// session runs the fetcher.
+// All are unauthenticated GETs through `clientStrategy`, made only when a
+// session runs the fetcher. Both history fetchers ask for registration v2
+// (ClientKeyHistoryRegistrationV2Query).
 //
 // The core sdk's private `newDeviceClientSettings` (device_local_provider.go)
 // is a copy of this function with the same body. The sdk keeps it until it
@@ -136,6 +156,11 @@ func NewOperatorClientSettings(
 		}
 	}
 
+	// a caller's own history fetcher is kept as the one the sessions use
+	callerHistoryFetcher := clientSettings.EncryptionSettings != nil &&
+		(clientSettings.EncryptionSettings.NewPeerClientKeyHistoryFetcher != nil ||
+			clientSettings.EncryptionSettings.NewPeerClientKeyHistoryResultFetcher != nil)
+
 	// Install the signed-identity resolver when none is configured. Unlike the
 	// cross-check above this one is enforcing under `EncryptionModeRequired`:
 	// it withholds the session cipher until the contract-supplied identity key
@@ -144,7 +169,7 @@ func NewOperatorClientSettings(
 	if clientSettings.EncryptionSettings != nil &&
 		clientSettings.EncryptionSettings.NewPeerClientKeyHistoryFetcher == nil {
 		clientSettings.EncryptionSettings.NewPeerClientKeyHistoryFetcher = func(peerId Id) func(context.Context) ([][]byte, error) {
-			url := fmt.Sprintf("%s/key/%s/history", apiUrl, peerId)
+			url := fmt.Sprintf("%s/key/%s/history?%s", apiUrl, peerId, ClientKeyHistoryRegistrationV2Query)
 			return func(fetchCtx context.Context) ([][]byte, error) {
 				r, err := HttpGetWithStrategy(
 					fetchCtx,
@@ -163,5 +188,82 @@ func NewOperatorClientSettings(
 		}
 	}
 
+	// The same resolver as the whole answer, with the post-quantum attestation
+	// of the history's head for a PQ-on client (G6), which the strategy's
+	// policy checks.
+	if clientSettings.EncryptionSettings != nil && !callerHistoryFetcher {
+		clientSettings.EncryptionSettings.NewPeerClientKeyHistoryResultFetcher = NewApiPeerClientKeyHistoryResultFetcher(apiUrl, clientStrategy)
+	}
+	if clientSettings.EncryptionSettings != nil &&
+		clientSettings.EncryptionSettings.PlatformAuthPolicy == nil &&
+		clientStrategy != nil {
+		clientSettings.EncryptionSettings.PlatformAuthPolicy = clientStrategy.PlatformAuthPolicy()
+	}
+
+	// Install the post-quantum identity listing when none is configured. Under
+	// `EncryptionModeRequired` a session seals only once it holds the
+	// platform's listing for the peer's Ed25519 key, and then checks the
+	// post-quantum key listed beside it (PQ-IDENTITY.md). A failed read returns
+	// its error, which the session retries and never reads as "no key".
+	if clientSettings.EncryptionSettings != nil &&
+		clientSettings.EncryptionSettings.NewPeerClientKeyListingFetcher == nil {
+		clientSettings.EncryptionSettings.NewPeerClientKeyListingFetcher = NewApiPeerClientKeyListingFetcher(apiUrl, clientStrategy)
+	}
+
 	return &clientSettings
+}
+
+// A `NewPeerClientKeyHistoryResultFetcher` that reads
+// `<apiUrl>/key/<peer_id>/history`, an unauthenticated GET through
+// clientStrategy, made only when a session runs it. A PQ-on client (the
+// strategy's PlatformAuthPolicy) asks for the post-quantum attestation of the
+// history's head, naming the key-history signer certificates it holds; a
+// PQ-off client asks for nothing.
+func NewApiPeerClientKeyHistoryResultFetcher(apiUrl string, clientStrategy *ClientStrategy) func(peerId Id) func(context.Context) (*GetClientKeyHistoryResult, error) {
+	return func(peerId Id) func(context.Context) (*GetClientKeyHistoryResult, error) {
+		return func(fetchCtx context.Context) (*GetClientKeyHistoryResult, error) {
+			url := fmt.Sprintf("%s/key/%s/history?%s", apiUrl, peerId, ClientKeyHistoryRegistrationV2Query)
+			if clientStrategy != nil {
+				if query := clientStrategy.PlatformAuthPolicy().SignatureRequestQuery(PlatformSignatureCheckKeyHistory); query != "" {
+					url += "&" + query
+				}
+			}
+			r, err := HttpGetWithStrategy(
+				fetchCtx,
+				clientStrategy,
+				url,
+				"",
+				&GetClientKeyHistoryResult{},
+				NewNoopApiCallback[*GetClientKeyHistoryResult](),
+			)
+			if err != nil {
+				// an availability failure, never evidence of substitution
+				return nil, err
+			}
+			return r, nil
+		}
+	}
+}
+
+// A `NewPeerClientKeyListingFetcher` that reads `<apiUrl>/key/<peer_id>`, an
+// unauthenticated GET through clientStrategy, made only when a session runs it.
+func NewApiPeerClientKeyListingFetcher(apiUrl string, clientStrategy *ClientStrategy) func(peerId Id) func(context.Context) (*PeerClientKeyListing, error) {
+	return func(peerId Id) func(context.Context) (*PeerClientKeyListing, error) {
+		url := fmt.Sprintf("%s/key/%s", apiUrl, peerId)
+		return func(fetchCtx context.Context) (*PeerClientKeyListing, error) {
+			r, err := HttpGetWithStrategy(
+				fetchCtx,
+				clientStrategy,
+				url,
+				"",
+				&GetClientKeyResult{},
+				NewNoopApiCallback[*GetClientKeyResult](),
+			)
+			if err != nil {
+				// an availability failure, never "no key"
+				return nil, err
+			}
+			return NewPeerClientKeyListing(r)
+		}
+	}
 }

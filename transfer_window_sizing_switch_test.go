@@ -726,6 +726,12 @@ func TestTheCeilingReadsABudgetAttachedAfterApply(t *testing.T) {
 // A sequence that has heard nothing takes the blind bet, which is correct and
 // is not what these rows are about.
 func windowEstimateForSettings(settings *SendBufferSettings) SendWindowEstimate {
+	return windowSequenceForSettings(settings).sendWindowEstimate(time.Now())
+}
+
+// The sequence behind windowEstimateForSettings, for a row that also drives its
+// resend queue. Its queue attaches to the settings' budget with their floor.
+func windowSequenceForSettings(settings *SendBufferSettings) *SendSequence {
 	sequence := &SendSequence{
 		sendBufferSettings: settings,
 		resendQueue: newResendQueue(
@@ -746,7 +752,7 @@ func windowEstimateForSettings(settings *SendBufferSettings) SendWindowEstimate 
 	sequence.ackSeen.Store(true)
 	sequence.receiveWindowByteCount.Store(uint64(mib(4096)))
 	sequence.receiveWindowSet.Store(true)
-	return sequence.sendWindowEstimate(time.Now())
+	return sequence
 }
 
 // The same interval defect, found in a second admission bound while tracing

@@ -707,9 +707,9 @@ func TestQuarantineMigrationIsDrivenByTheVerdict(t *testing.T) {
 	if !ok {
 		t.Fatal("could not find detectBlackhole")
 	}
-	at := strings.Index(body, "if self.setQuarantined(reason) {")
+	at := strings.Index(body, "if self.commitBlackholeVerdict(reason, windowStats, nil) {")
 	if at < 0 {
-		t.Fatal("could not find the setQuarantined block in detectBlackhole")
+		t.Fatal("could not find the quarantine commit block in detectBlackhole")
 	}
 	block := body[at:]
 	if end := strings.Index(block, "\n\t\t\t\t}"); 0 <= end {

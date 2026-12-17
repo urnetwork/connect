@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -336,5 +337,32 @@ func TestANonPositiveInterfaceReadReuseTimeoutReadsForEveryProbe(t *testing.T) {
 	}
 	if n := source.readCount.Load(); n != 3 {
 		t.Fatalf("read the table %d times for 3 probes, expected 3", n)
+	}
+}
+
+// The settings of the shared read in this package's tests, which TestMain
+// installs: every probe reads the table itself. The clock of every synctest
+// bubble starts at the same instant, so a read that one bubble began looked
+// fresh to the next bubble's probes, which waited on the first bubble's
+// channel, and the test binary died ("receive on synctest channel from outside
+// bubble"). The tests of the shared read install their own settings
+// (testSwapControlFamilyRead); a process outside the tests shares one read per
+// window (defaultControlFamilyProbeSettings).
+func testingControlFamilyProbeSettings() *controlFamilyProbeSettings {
+	return &controlFamilyProbeSettings{
+		InterfaceReadReuseTimeout: 0,
+		Now:                       time.Now,
+	}
+}
+
+// Two synctest bubbles probe the families at the same instant of their own
+// clocks. Under the shared read's own settings, the second probe took the
+// read the first bubble began and waited on that bubble's channel, and the
+// test binary died; under the tests' settings each probe reads for itself.
+func TestFamilyProbesOfTwoSynctestBubblesShareNoRead(t *testing.T) {
+	for range 2 {
+		synctest.Test(t, func(t *testing.T) {
+			probeFamilySupport(4)
+		})
 	}
 }

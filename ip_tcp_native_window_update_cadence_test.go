@@ -796,11 +796,14 @@ func checkNativeWindowUpdateCadence(t *testing.T, replayAfterOneSlot bool, super
 		t.Fatalf("protocol recovery acquired DATA permission: %+v", drained)
 	}
 	// The six original token/receipt pairs above are all terminal. A distinct
-	// automatic reopening may already own a new raw or reliable slot here.
-	// Resume all spontaneous native traffic before the discriminating wait.
+	// automatic reopening may already own a new raw or reliable slot here: join
+	// its wire, then resume all spontaneous native traffic before the
+	// discriminating wait. Its terminal snapshots the applied frontier, which a
+	// later native ACK the resumed bridge offered first would move, and its
+	// receipt is not the receipt of the bridge's next offer.
 	// The sole remaining condition is TCP's actual unreceived window update.
-	for len(f.serialAcks) != 0 {
-		<-f.serialAcks
+	if !f.joinSourceWire() {
+		t.Fatal("the automatic reopening's wire did not retire", f.ctx.Err())
 	}
 	f.resumeDo.Do(func() { close(f.resumeBridge) })
 	penalty := false

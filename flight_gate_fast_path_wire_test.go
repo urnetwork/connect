@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/transport/v4/vnet"
+	"github.com/pion/transport/v5/vnet"
 )
 
 func TestFastPathWiresOnlyFragmentsAndWarmup(t *testing.T) {

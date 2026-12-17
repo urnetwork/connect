@@ -354,6 +354,7 @@ func TestPlatformTransportH1RefusalHoldsTheRefusedCredential(t *testing.T) {
 			platform := newTestingCredentialRefusalPlatform(t, TransportCloseReasonCredentialRejected)
 			settings := testingPlatformTransportSettings()
 			settings.EnableH1Plus = carrier.framed
+			settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 			settings.V2H1Auth = !carrier.frameAuth
 			owner := newTestingCredentialRefusalOwner(settings)
 			transport := newTestingCredentialRefusalTransport(t, ctx, platform.url, settings, TransportModeH1)
@@ -364,6 +365,11 @@ func TestPlatformTransportH1RefusalHoldsTheRefusedCredential(t *testing.T) {
 			owner.waitRefusalHeld(t, carrier.name, platform.dials)
 			if refused, _ := transport.credentialRefused(); !refused {
 				t.Fatalf("%s: the parked transport holds no refusal", carrier.name)
+			}
+			// it waits out the platform, not the network
+			// (transport_refusal_hold.go)
+			if state := transport.State(); state != PlatformTransportStateRefused {
+				t.Fatalf("%s: the parked transport reads %s", carrier.name, state)
 			}
 
 			transport.SetAuth(&ClientAuth{ByJwt: testingRenewedCredential, InstanceId: NewId(), AppVersion: "testing"})

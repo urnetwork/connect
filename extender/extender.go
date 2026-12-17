@@ -102,7 +102,7 @@ func DefaultExtenderSettings() *ExtenderSettings {
 		DnsForwardWorkerCount:     64,
 		DnsForwardTimeout:         5 * time.Second,
 
-		DnsTlds: []string{connect.DefaultExtenderDnsTld},
+		DnsTlds: connect.ExtenderDnsTlds(connect.DefaultDnsTld),
 
 		ProbeRttTolerance:       20 * time.Millisecond,
 		ProbeAttestationTimeout: 5 * time.Second,
@@ -268,7 +268,9 @@ type ExtenderSettings struct {
 	DohSettings *connect.DohSettings
 
 	// Encoding tlds of the dns carrier. A query that does not use one of them
-	// is not part of the translation.
+	// is not part of the translation. The first names a reply to a peer the
+	// carrier has no query from, so it is the tld the extender advertises
+	// (connect.ExtenderDnsTlds). Empty takes connect.ExtenderDnsTlds("").
 	DnsTlds []string
 
 	// DnsPrivilegedPort also binds the dns carrier on 53, beside the
@@ -1331,7 +1333,9 @@ func (self *ExtenderServer) serveQuicCarrier(
 			dnsTlds = append(dnsTlds, []byte(dnsTld))
 		}
 		if len(dnsTlds) == 0 {
-			dnsTlds = append(dnsTlds, []byte(connect.DefaultExtenderDnsTld))
+			for _, dnsTld := range connect.ExtenderDnsTlds("") {
+				dnsTlds = append(dnsTlds, []byte(dnsTld))
+			}
 		}
 		ptSettings.DnsTlds = dnsTlds
 		// every query that is not the translation is resolved and answered on
@@ -1381,6 +1385,9 @@ func (self *ExtenderServer) serveQuicCarrier(
 	}
 	quicConfig := &quic.Config{
 		MaxIdleTimeout: self.settings.QuicIdleTimeout,
+		// the size every QUIC path carries: quic-go's own 1280 doesn't fit a
+		// path with IPv6's least MTU, and the certificate flight is this size
+		InitialPacketSize: connect.H3InitialPacketByteCount,
 		// accept the version 2 Initial a client past the filters sends first,
 		// and version 1 from an older client (A13)
 		Versions: self.settings.QuicVersionPolicy.Versions(),

@@ -34,7 +34,9 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-// The exit timers of an app window (sdk app_window_exit_timers.go).
+// The short exit timers of an app window (sdk app_window_exit_timers.go),
+// which the window applies while the device's link delivers; these tests set
+// them as the windows' only bounds, to pin what a bound does.
 const (
 	exitStallTestAppAckTimeout = 12 * time.Second
 	exitStallTestAppGapTimeout = 15 * time.Second
@@ -379,8 +381,10 @@ func (self *exitStallExclusionGenerator) NewClient(ctx context.Context, args *Mu
 // none of them holds every flow on it until the window's send-ack lifetime
 // closes its sequence: 30 s in the owner's logs, where the busy probe held the
 // stall verdict each time ("liveness probe unanswered"). The app windows now
-// run a 12 s lifetime (the sdk's TestAppWindowsRunTheShortSendAckLifetime pins
-// the value and fails on the old one); this pins what the value buys. The exit
+// run a 12 s lifetime while the device's link delivers (the sdk's
+// TestAppWindowsRunTheShortSendAckLifetimeWhileTheLinkDelivers pins the value;
+// TestAppWindowDeadProviderOnHealthyLinkLeavesAtTheShortLifetime runs it on
+// that evidence); this pins what the value buys as a bound. The exit
 // stays until the lifetime, is gone at it, and its flows re-home: the
 // established quic flow moves to the healthy exit, the tcp flow gets its
 // reset, and the app's reconnect lands on the healthy exit at once.
@@ -451,8 +455,9 @@ func TestNeverAckingExitIsEvictedAtTheWindowAckTimeoutAndItsFlowsRehome(t *testi
 // exit: in the owner's logs four exits held one for the whole 60 s
 // GapTimeout, one of them carrying 65 flows, and stayed in their window after
 // the timeout ended the sequence, because nothing told the window. The app
-// windows run a 15 s GapTimeout (the sdk's
-// TestAppWindowClientsRunTheShortGapTimeout pins it), and the timeout is now
+// windows run a 15 s gap timeout while the device's link delivers (the sdk's
+// TestAppWindowClientsRunTheShortGapTimeoutWhileTheLinkDelivers pins it), and
+// the timeout is now
 // an eviction notice: the exit leaves its window at the timeout, while the
 // tunnel receives from another exit, and its flows re-home.
 func TestGapWedgedExitIsEvictedAtTheGapTimeoutAndItsFlowsRehome(t *testing.T) {

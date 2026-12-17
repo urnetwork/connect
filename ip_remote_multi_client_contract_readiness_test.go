@@ -63,6 +63,26 @@ type evaluationContractCase struct {
 	// contract wait, so the pings stay queued: the cancellation then closes
 	// the sequence on them instead of failing them in the wait
 	pingQueued bool
+	// the window's generator carries the carrier witness the API generator
+	// has (MultiClientGeneratorCarrierWitness)
+	carrierWitness bool
+	// with carrierWitness: the witness reports that the candidate's platform
+	// transports never registered, and its client gets no route at all, as a
+	// phone's candidate waiting for a slot of its full carrier budget
+	carrierNeverRegistered bool
+}
+
+// The expansion fixture's generator with the API generator's carrier witness.
+type carrierWitnessExpandGenerator struct {
+	*multiClientExpandLifecycleGenerator
+	mayHaveConnected bool
+	// the clients the witness was asked about
+	asked atomic.Int64
+}
+
+func (self *carrierWitnessExpandGenerator) ClientMayHaveConnected(client *Client) bool {
+	self.asked.Add(1)
+	return self.mayHaveConnected
 }
 
 // Exercises the production timer/error callback without replacing its contract
@@ -90,7 +110,16 @@ func checkEvaluationContractBoundary(t *testing.T, test evaluationContractCase) 
 		}
 		expirePass := make(chan struct{})
 		fixture.window.expireExpandPassForTest = expirePass
-		generator := fixture.window.generator.(*multiClientExpandLifecycleGenerator).TestMultiClientGenerator
+		lifecycleGenerator := fixture.window.generator.(*multiClientExpandLifecycleGenerator)
+		generator := lifecycleGenerator.TestMultiClientGenerator
+		var witness *carrierWitnessExpandGenerator
+		if test.carrierWitness {
+			witness = &carrierWitnessExpandGenerator{
+				multiClientExpandLifecycleGenerator: lifecycleGenerator,
+				mayHaveConnected:                    !test.carrierNeverRegistered,
+			}
+			fixture.window.generator = witness
+		}
 		candidate := <-fixture.window.clientChannelArgs
 		destination := candidate.Destination.Tail()
 		fixture.window.clientChannelArgs <- candidate
@@ -117,19 +146,21 @@ func checkEvaluationContractBoundary(t *testing.T, test evaluationContractCase) 
 			}
 			oob.grant = &contractErrorOob{clientId: args.ClientId}
 			client := NewClient(ctx, args.ClientId, oob, settings)
-			packets := make(chan []byte, 128)
-			client.RouteManager().UpdateTransport(NewSendClientTransport(DestinationId(destination)), []Route{packets})
-			go func() {
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case packet := <-packets:
-						wireFrames.Add(1)
-						MessagePoolReturn(packet)
+			if !test.carrierNeverRegistered {
+				packets := make(chan []byte, 128)
+				client.RouteManager().UpdateTransport(NewSendClientTransport(DestinationId(destination)), []Route{packets})
+				go func() {
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case packet := <-packets:
+							wireFrames.Add(1)
+							MessagePoolReturn(packet)
+						}
 					}
-				}
-			}()
+				}()
+			}
 			if test.pingQueued {
 				client.SendWithTimeout(RequireToFrameWithDefaultProtocolVersion(&protocol.IpPing{}), destination, func(error) {}, -1)
 				<-oob.requested
@@ -152,8 +183,19 @@ func checkEvaluationContractBoundary(t *testing.T, test evaluationContractCase) 
 		if oob.requests.Load() == 0 {
 			t.Fatal("real contract acquisition was not exercised")
 		}
-		if got := wireFrames.Load(); (got > 0) != test.grant {
+		if got := wireFrames.Load(); (got > 0) != (test.grant && !test.carrierNeverRegistered) {
 			t.Fatalf("authorization did not gate carrier: grant=%t frames=%d", test.grant, got)
+		}
+		if test.carrierNeverRegistered {
+			// The contract was granted and the ping's frames were attempted,
+			// as on the phone, so the contract wait no longer explains the
+			// unanswered ping: only the carrier that never came does.
+			if candidate.providerEvaluation.localContractUnavailable() {
+				t.Fatal("a granted contract still reads as a local contract wait")
+			}
+			if client.RouteManager().HasActiveTransport() {
+				t.Fatal("the candidate's client has a carrier")
+			}
 		}
 		if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 0 {
 			t.Fatalf("provider failure before expiry=%d", got)
@@ -201,6 +243,10 @@ func checkEvaluationContractBoundary(t *testing.T, test evaluationContractCase) 
 		wantProvider, wantPlatform := 0, 1
 		if test.cancelOwner {
 			wantPlatform = 0
+		} else if test.grant && test.carrierNeverRegistered {
+			// no frame left the device, and the platform answered the
+			// contract: neither the provider's failure nor the platform's
+			wantPlatform = 0
 		} else if test.grant {
 			wantProvider, wantPlatform = 1, 0
 		}
@@ -221,6 +267,24 @@ func checkEvaluationContractBoundary(t *testing.T, test evaluationContractCase) 
 		_, events := fixture.window.monitor.Events()
 		if event := events[candidate.ClientId]; event != nil && wantProvider == 0 && event.State == ProviderStateEvaluationFailed {
 			t.Errorf("local or canceled candidate emitted provider-failure event: %s", event.State)
+		}
+		if test.carrierWitness {
+			if witness.asked.Load() == 0 {
+				t.Error("the evaluation never asked the generator's carrier witness")
+			}
+			// the provider is cooled off exactly when the failure is its own
+			excluded := map[MultiHopId]bool{}
+			fixture.window.cooloff.addExclusions(excluded, time.Now(), fixture.window.cooloffTimeout())
+			if excluded[candidate.Destination] != (wantProvider == 1) {
+				t.Errorf("provider cooled off=%t want=%t", excluded[candidate.Destination], wantProvider == 1)
+			}
+			lines := fixture.log.linesWith("[multi]evaluation carrier never registered")
+			if (len(lines) != 0) != test.carrierNeverRegistered {
+				t.Errorf("carrier diagnostics=%d, carrier never registered=%t", len(lines), test.carrierNeverRegistered)
+			}
+			if lines := fixture.log.linesWith("[multi]evaluation ping timeout"); (len(lines) != 0) != (wantProvider == 1 && !test.expirePass) {
+				t.Errorf("provider timeout diagnostics=%d, provider failure=%t", len(lines), wantProvider == 1)
+			}
 		}
 		fixture.assertNoDirectArgsRemoval(t)
 	})

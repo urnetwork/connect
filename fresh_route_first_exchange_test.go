@@ -14,9 +14,12 @@ package connect
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,6 +39,17 @@ type freshRouteSettings struct {
 	windowControlDelay time.Duration
 	// the provider's contracts toward the window client, through the api
 	providerControlDelay time.Duration
+	// Optional: the device's access link, which carries each window client's
+	// frames to and from its resident (up is toward the resident) in place of
+	// the direct route; stream names the client, stably across runs.
+	windowLink func(ctx context.Context, stream string, up bool, in <-chan []byte, out chan<- []byte)
+	// Optional: a window client's control round trip over that link, in
+	// place of windowControlDelay; false when the request is lost with the
+	// link. index counts the client's requests.
+	windowControl func(ctx context.Context, stream string, index uint64) bool
+	// How long the window may take to admit the provider, and the exchange to
+	// finish; zero is the probe's freshRouteExchangeBudget.
+	budget time.Duration
 }
 
 // FIFO delivery after a fixed delay. A zero delay delivers in order at once.
@@ -76,20 +90,36 @@ type freshRouteDelayedOob struct {
 	ctx   context.Context
 	delay time.Duration
 	inner *grantingClientOob
+	// Optional: the request's round trip, in place of delay; false fails the
+	// request, as one lost with its connection does (freshRouteSettings).
+	roundTrip func(ctx context.Context, index uint64) bool
+	// the requests so far
+	requestCount atomic.Uint64
 }
 
 func (self *freshRouteDelayedOob) SendControl(frames []*protocol.Frame, callback func([]*protocol.Frame, error)) {
+	index := self.requestCount.Add(1) - 1
 	go func() {
-		select {
-		case <-self.ctx.Done():
+		fail := func(err error) {
 			for _, frame := range frames {
 				MessagePoolReturn(frame.MessageBytes)
 			}
 			if callback != nil {
-				callback(nil, self.ctx.Err())
+				callback(nil, err)
 			}
-			return
-		case <-time.After(self.delay):
+		}
+		if self.roundTrip != nil {
+			if !self.roundTrip(self.ctx, index) {
+				fail(errors.New("the control request was lost with its connection"))
+				return
+			}
+		} else {
+			select {
+			case <-self.ctx.Done():
+				fail(self.ctx.Err())
+				return
+			case <-time.After(self.delay):
+			}
 		}
 		self.inner.SendControl(frames, callback)
 	}()
@@ -112,6 +142,14 @@ type freshRoutePlatform struct {
 // Attaches the client's resident with the given one-way link delay. The
 // resident's forward resolves its destination's resident per frame.
 func (self *freshRoutePlatform) attach(client *Client, oneWay time.Duration) *Client {
+	return self.attachOverLink(client, func(ctx context.Context, up bool, in <-chan []byte, out chan<- []byte) {
+		runFreshRouteDelayLine(ctx, oneWay, in, out)
+	})
+}
+
+// attach with the client's link to its resident carried by link each way (up
+// is toward the resident).
+func (self *freshRoutePlatform) attachOverLink(client *Client, link func(ctx context.Context, up bool, in <-chan []byte, out chan<- []byte)) *Client {
 	residentSettings := DefaultClientSettingsWithBufferSize(64)
 	residentSettings.Log = NewNoopLogger()
 	resident := NewClient(self.ctx, ControlId, NewNoContractClientOob(), residentSettings)
@@ -128,11 +166,11 @@ func (self *freshRoutePlatform) attach(client *Client, oneWay time.Duration) *Cl
 	self.workers.Add(2)
 	go func() {
 		defer self.workers.Done()
-		runFreshRouteDelayLine(self.ctx, oneWay, clientSend, residentReceive)
+		link(self.ctx, true, clientSend, residentReceive)
 	}()
 	go func() {
 		defer self.workers.Done()
-		runFreshRouteDelayLine(self.ctx, oneWay, residentSend, clientReceive)
+		link(self.ctx, false, residentSend, clientReceive)
 	}()
 
 	queue := make(chan freshRouteForward, 1024)
@@ -262,7 +300,10 @@ func runFreshRouteFirstExchange(t *testing.T, settings freshRouteSettings) fresh
 	generator := testMultiClientGenerator(provider)
 	generator.newClientSettings = clientSettings
 	generator.newClient = func(clientCtx context.Context, args *MultiClientGeneratorClientArgs, windowSettings *ClientSettings) (*Client, error) {
-		client := NewClient(clientCtx, args.ClientId, &freshRouteDelayedOob{
+		clientLock.Lock()
+		stream := fmt.Sprintf("window/%d", len(windowClients))
+		clientLock.Unlock()
+		oob := &freshRouteDelayedOob{
 			ctx:   ctx,
 			delay: settings.windowControlDelay,
 			inner: &grantingClientOob{
@@ -272,13 +313,25 @@ func runFreshRouteFirstExchange(t *testing.T, settings freshRouteSettings) fresh
 					return provider.ContractManager().GetProvideSecretKey(protocol.ProvideMode_Network)
 				},
 			},
-		}, windowSettings)
+		}
+		if settings.windowControl != nil {
+			oob.roundTrip = func(ctx context.Context, index uint64) bool {
+				return settings.windowControl(ctx, stream, index)
+			}
+		}
+		client := NewClient(clientCtx, args.ClientId, oob, windowSettings)
 		client.ContractManager().SetProvideModes(provideModes)
 		clientLock.Lock()
 		windowClients[args.ClientId] = client
 		clients = append(clients, client)
 		clientLock.Unlock()
-		platform.attach(client, 0)
+		if settings.windowLink != nil {
+			platform.attachOverLink(client, func(ctx context.Context, up bool, in <-chan []byte, out chan<- []byte) {
+				settings.windowLink(ctx, stream, up, in, out)
+			})
+		} else {
+			platform.attach(client, 0)
+		}
 		return client, nil
 	}
 	generator.removeClientWithArgs = func(*Client, *MultiClientGeneratorClientArgs) {}
@@ -328,6 +381,10 @@ func runFreshRouteFirstExchange(t *testing.T, settings freshRouteSettings) fresh
 		platform.workers.Wait()
 	}()
 
+	budget := settings.budget
+	if budget == 0 {
+		budget = freshRouteExchangeBudget
+	}
 	var result freshRouteResult
 	start := time.Now()
 	// the probe's route wait: a provider event that is active (waitProviderRoute)
@@ -338,7 +395,7 @@ func runFreshRouteFirstExchange(t *testing.T, settings freshRouteSettings) fresh
 		default:
 		}
 	})
-	budget := time.After(freshRouteExchangeBudget)
+	admissionDeadline := time.After(budget)
 	admitted := false
 	for !admitted {
 		_, providers := multi.Monitor().Events()
@@ -352,9 +409,9 @@ func runFreshRouteFirstExchange(t *testing.T, settings freshRouteSettings) fresh
 		}
 		select {
 		case <-changed:
-		case <-budget:
+		case <-admissionDeadline:
 			unwatch()
-			t.Fatalf("the window did not admit the provider in %s", freshRouteExchangeBudget)
+			t.Fatalf("the window did not admit the provider in %s", budget)
 		}
 	}
 	unwatch()
@@ -370,7 +427,7 @@ func runFreshRouteFirstExchange(t *testing.T, settings freshRouteSettings) fresh
 	const window = 65535
 	const initial = uint32(1000)
 	exchangeStart := time.Now()
-	deadline := time.After(freshRouteExchangeBudget)
+	deadline := time.After(budget)
 	send(groupRecoveryPacket(initial, 0, window, tcpFlagSyn, nil))
 	var serverNext uint32
 	acked := false

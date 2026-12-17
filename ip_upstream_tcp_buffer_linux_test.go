@@ -420,12 +420,23 @@ func TestUpstreamTcpReceiveBufferGrowsUnderLoad(t *testing.T) {
 // the flow at whatever the clamped request happened to be. Left alone the
 // buffer grows to tcp_wmem's maximum, which is the ceiling an upload through
 // the provider can fill; this drives a flow until it gets there.
+//
+// The flow is driven into the state the kernel grows a buffer in, rather than
+// left to reach it by chance. After establishment Linux expands an unlocked
+// send buffer only once a writer has run out of it, on an acknowledgement
+// that leaves the congestion window room, and only to twice what the window's
+// segments occupy under cubic (tcp_check_space, tcp_should_expand_sndbuf,
+// tcp_sndbuf_expand). On loopback that reaches a stock 4 MiB maximum at 16
+// segments. A peer draining from its own goroutine leaves it to the scheduler
+// whether the writer ever runs out. On a loaded host the peer kept pace with
+// every write, so 512 MiB went through with the window at 19 to 47 segments
+// and the buffer at or near its establishment value. So one goroutine takes
+// turns. It writes until the kernel refuses for want of send buffer, then
+// reads the peer until its receive queue is empty, which acknowledges the
+// queued writes and lets the window grow.
 func TestUpstreamTcpSendBufferGrowsUnderLoad(t *testing.T) {
 	sendAutotuneMax := upstreamSysctlValues(t, "net/ipv4/tcp_wmem")[2]
 	tcpConn, peer := dialUpstreamTestTcpConnWithPeer(t)
-	// the peer drains continuously, so the flow's congestion window can grow
-	// and the send buffer with it
-	go io.Copy(io.Discard, peer)
 	// read before the setup, not after: a tree that pins the buffer has
 	// already replaced the establishment value by then, and a pin above the
 	// tcp_wmem maximum would make the skip below swallow the failure
@@ -439,15 +450,83 @@ func TestUpstreamTcpSendBufferGrowsUnderLoad(t *testing.T) {
 	}
 	configureUpstreamTcpConn(tcpConn, int(DefaultTcpBufferSettings().MaxWindowSize), socketBufferPolicy{}, false)
 
-	// enough writes to take the congestion window past the point where the
+	rawConn, err := tcpConn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerRawConn, err := peer.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := make([]byte, 1024*1024)
+	// one write; with wait it waits for room for part of the block, without
+	// it it returns false once the kernel refuses part or all of the block for
+	// want of send buffer
+	write := func(wait bool) (int, bool) {
+		var n int
+		var writeErr error
+		if err := rawConn.Write(func(fd uintptr) bool {
+			for {
+				if n, writeErr = syscall.Write(int(fd), block); writeErr != syscall.EINTR {
+					return !wait || writeErr != syscall.EAGAIN
+				}
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if writeErr == syscall.EAGAIN {
+			return 0, false
+		}
+		if writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		return n, n == len(block)
+	}
+	// one read of the peer; with wait it waits for data, without it it
+	// returns false once the peer's receive queue is empty
+	read := func(wait bool) bool {
+		var n int
+		var readErr error
+		if err := peerRawConn.Read(func(fd uintptr) bool {
+			for {
+				if n, readErr = syscall.Read(int(fd), block); readErr != syscall.EINTR {
+					return !wait || readErr != syscall.EAGAIN
+				}
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if readErr == syscall.EAGAIN {
+			return false
+		}
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if n == 0 {
+			t.Fatal("the upstream test peer saw the flow end")
+		}
+		return true
+	}
+
+	// enough turns to take the congestion window past the point where the
 	// kernel's own sizing exceeds the maximum; it stops there, so the loop
 	// stops there too rather than writing a fixed volume
 	const maxWriteByteCount = 512 * 1024 * 1024
-	block := make([]byte, 1024*1024)
 	sendBufferSize := establishment
-	for writtenByteCount := 0; writtenByteCount < maxWriteByteCount; writtenByteCount += len(block) {
-		if _, err := tcpConn.Write(block); err != nil {
-			t.Fatal(err)
+	writtenByteCount := 0
+	for writtenByteCount < maxWriteByteCount {
+		// each turn's first write waits for room and its first read for data,
+		// so every turn moves bytes and none waits on a peer with nothing
+		// coming; the writes after it stop at the refusal and the reads after
+		// it at an empty queue
+		for wait := true; writtenByteCount < maxWriteByteCount; wait = false {
+			n, more := write(wait)
+			writtenByteCount += n
+			if !more {
+				break
+			}
+		}
+		for wait := true; read(wait); wait = false {
 		}
 		if sendBufferSize = tcpSocketSendBufferSize(t, tcpConn); sendBufferSize == sendAutotuneMax {
 			return
@@ -458,7 +537,7 @@ func TestUpstreamTcpSendBufferGrowsUnderLoad(t *testing.T) {
 		"upstream socket send buffer settled at %d from %d over %d bytes written, want the net.ipv4.tcp_wmem maximum %d; an explicit SO_SNDBUF locks the buffer at its clamped request and the flow can never hold more than that unacknowledged",
 		sendBufferSize,
 		establishment,
-		maxWriteByteCount,
+		writtenByteCount,
 		sendAutotuneMax,
 	)
 }

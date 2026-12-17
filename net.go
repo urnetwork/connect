@@ -102,12 +102,17 @@ func DefaultConnectSettings() *ConnectSettings {
 		ControlFamilyFirstHandshakeTimeout: 8 * time.Second,
 		ControlFamilyRetryReserve:          5 * time.Second,
 
+		AbortedDialRedialCount:   1,
+		AbortedDialRedialTimeout: 2 * time.Second,
+
 		QuicVersionPolicy: QuicVersionPolicyPreferV2,
 
 		ExtenderFormatSettings:      DefaultExtenderFormatSettings(),
 		ExtenderLimitedSettings:     DefaultExtenderLimitedSettings(),
 		ExtenderDnsRaceStagger:      1 * time.Second,
 		ExtenderDnsRaceStallTimeout: 2 * time.Second,
+
+		DialPreferenceTimeout: 1 * time.Second,
 
 		TlsConfig:                 tlsConfig,
 		TlsClientHelloFingerprint: TlsClientHelloFingerprintChrome,
@@ -182,6 +187,20 @@ type ConnectSettings struct {
 	// <= 0 disables the bound.
 	ControlFamilyRetryReserve time.Duration
 
+	// How many times a control dial, the tls dial of an api request or of a
+	// platform transport, that this host aborted ("software caused connection
+	// abort", ECONNABORTED) is dialed again (control_dial_abort.go). A phone
+	// aborts the app's sockets as its vpn is established or torn down; the
+	// abort says nothing about the destination, and the dial used to fail its
+	// request outright. One: a second abort in a row is the dial's answer.
+	// Non-positive dials nothing again.
+	AbortedDialRedialCount int
+	// How long a control dial this host aborted waits before it is dialed
+	// again, so the redial goes out once the vpn is up, over the routing it
+	// left. Two seconds: in the field each abort came within two seconds of
+	// the vpn's establish. Non-positive dials again at once.
+	AbortedDialRedialTimeout time.Duration
+
 	// The QUIC versions the extender udp and dns carriers and the alt api
 	// dialers offer (A13, net_quic_version.go). The zero value and an unknown
 	// value offer version 2 first with version 1 behind it.
@@ -233,10 +252,33 @@ type ConnectSettings struct {
 	// and alt dialers, DoH and the streaming post keep their own hellos.
 	TlsClientHelloFingerprint string
 
+	// Holds the dials to its hosts, the platform's own servers, to a hybrid key
+	// exchange (net_key_exchange.go). Nil, the default, holds none: the owner of
+	// a network space sets it for the names of a platform that has the hybrid.
+	KeyExchangePolicy *KeyExchangePolicy
+
+	// Checks that the dials to its hosts, the platform's own servers, end at a
+	// server key the pinned post-quantum roots certified (platform_auth.go).
+	// Nil, the default, checks none: the owner of a network space sets it for
+	// the platform's names, and only a PQ-on client asks.
+	PlatformAuthPolicy *PlatformAuthPolicy
+
 	ProxySettings *ProxySettings
 	Resolver      *net.Resolver
 
 	DialContextSettings *DialContextSettings
+
+	// When set, names addresses that a stream dial of a host tries before it
+	// resolves the name (net_dial_preference.go): a process that runs beside
+	// a platform service prefers its own host's address of it. Nil, which
+	// every app is, resolves every name.
+	DialPreference DialPreference
+	// How long a preferred address may take to connect before the dial
+	// resolves the name. One second by default: a preferred address is on the
+	// dialing host, where a connect takes well under a millisecond, so only
+	// one that drops the dial reaches it. Non-positive leaves the dial's own
+	// bounds.
+	DialPreferenceTimeout time.Duration
 
 	// DialNetworkHook, when set, is called at the top of DialContext with the
 	// network string this dial will actually use -- AFTER controlDialNetwork
@@ -309,7 +351,7 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 	if moveOverride != nil {
 		noteMoveDialOverrideUsed(ctx)
 		conn, err = moveOverride.dialTargets(ctx, network, addr, dialContext)
-	} else {
+	} else if conn = self.dialPreferred(ctx, network, addr, dialContext); conn == nil {
 		conn, err = dialContext(ctx, network, addr)
 	}
 	if log := loggerOrDefault(self.Log).V(2); log.Enabled() {
@@ -328,15 +370,28 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 // first (see net_dial_race.go). An ip literal, or a datagram network, goes
 // straight to the dialer: the former has no family choice left, the latter
 // cannot be raced meaningfully.
+//
+// The dial reports its progress to the request-local observer
+// (tun_dial_observation.go), as a DoH-resolved one does: a hostname's
+// resolution, though not the connections the resolver itself makes, and the
+// TCP of the target, a literal's as well as a raced one's.
 func (self *ConnectSettings) raceDialContext(netDialer *net.Dialer) DialContextFunction {
 	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil || !isRaceableDialNetwork(network) || isIPLiteralDialAddr(host) || isZonedIPLiteralDialHost(host) {
-			return netDialer.DialContext(ctx, network, addr)
+			ctx, dial := observeTunStreamDial(ctx, network, netDialer.DialContext)
+			return dial(ctx, network, addr)
 		}
-		addrs, err := resolveDialAddrs(ctx, dialResolver(self.Resolver), network, host)
+		observer := tunDialObserver(ctx)
+		if observer != nil {
+			observer(TunDialDnsStarted)
+		}
+		addrs, err := resolveDialAddrs(WithTunDialObserver(ctx, nil), dialResolver(self.Resolver), network, host)
 		if err != nil {
 			return nil, err
+		}
+		if observer != nil && ctx.Err() == nil {
+			observer(TunDialDnsAnswered)
 		}
 		return dialHostPortRace(ctx, network, port, addrs, DefaultDialFallbackDelay, netDialer.DialContext)
 	}

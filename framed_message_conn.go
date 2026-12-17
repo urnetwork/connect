@@ -120,6 +120,10 @@ func (c *FramedMessageConn) NextReader() (int, io.Reader, error) {
 			return 0, nil, err
 		}
 	}
+	if c.delayRead != nil {
+		// a message that is already buffered gives no delay sample
+		c.delayRead.beginRead()
+	}
 	var length int
 	var err error
 	headerLen := 0

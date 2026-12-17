@@ -4,6 +4,9 @@ package connect
 // evaluation has consumed or canceled its response. Retirement drains that
 // owner, not a snapshot of whichever connections happen to be idle. A client
 // built for one request is the same owner, retired when its call returns.
+//
+// Each registered socket stamps when it last received data, which is how a
+// request tells that its route went silent (net_http_silent_route.go).
 
 import (
 	"context"
@@ -11,7 +14,23 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
+	"time"
 )
+
+// The zero of the monotonic readings pooled sockets stamp. Fixed at start.
+var httpPoolClockBase = time.Now()
+
+// The monotonic time since httpPoolClockBase and the wall clock in unix
+// nanoseconds, read together. The monotonic clock stops while a device sleeps
+// on some platforms and the wall clock can be set back, so silence is judged
+// on both. Inside a test bubble (testing/synctest) time.Now carries no
+// monotonic reading, and the first falls back to the bubble's wall clock,
+// which can put it below zero: still a consistent reading within the bubble.
+func httpPoolClock() (time.Duration, int64) {
+	now := time.Now()
+	return now.Sub(httpPoolClockBase), now.UnixNano()
+}
 
 // Pool state is separate from the dialer so a reusable reset can publish a
 // new pool while responses and detached dials still belong to the old one.
@@ -163,8 +182,11 @@ func (self *clientHttpPool) dialContext(dialContext DialContextFunction, secure 
 
 // Registration precedes handing a raw stream to TLS. A concurrent drain
 // either owns it in the set or refuses and closes it before publication.
+// The socket is stamped as received now: its connect completed on the route's
+// answer, and its handshake's answers stamp it again.
 func (self *clientHttpPool) register(conn net.Conn) (net.Conn, error) {
 	owned := &clientHttpPoolConn{Conn: conn, pool: self}
+	owned.stampReceive()
 	admitted := func() bool {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -193,6 +215,23 @@ func ownClientHttpPoolConn(ctx context.Context, conn net.Conn) (net.Conn, error)
 	return conn, nil
 }
 
+// The pool's sockets that had received nothing within timeout before the
+// reading (monotonic, wall) of httpPoolClock, on either clock, each with the
+// stamps it was judged by, so a later look can tell whether it received
+// since (clientHttpPoolConnStamp.receivedSince). None for a pool without a
+// socket: a request on it dials, and the dial shows the route.
+func (self *clientHttpPool) silentConnStamps(monotonic time.Duration, wall int64, timeout time.Duration) []clientHttpPoolConnStamp {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	var silentConnStamps []clientHttpPoolConnStamp
+	for conn := range self.conns {
+		if stamp := conn.stamp(); stamp.silentAt(monotonic, wall, timeout) {
+			silentConnStamps = append(silentConnStamps, stamp)
+		}
+	}
+	return silentConnStamps
+}
+
 // Closed streams unregister, so a long-lived live pool retains only live
 // connections rather than every connection it has ever established.
 type clientHttpPoolConn struct {
@@ -200,6 +239,68 @@ type clientHttpPoolConn struct {
 	pool *clientHttpPool
 	once sync.Once
 	err  error
+	// When the socket last received data, on httpPoolClock, from its connect
+	// on (register). Every transport above reads through Read; data a
+	// WriteTo copies out is not stamped, which only ever makes the socket
+	// look silent.
+	receiveMonotonic atomic.Int64
+	receiveWall      atomic.Int64
+}
+
+// Stamps the time data arrived.
+func (self *clientHttpPoolConn) Read(b []byte) (int, error) {
+	n, err := self.Conn.Read(b)
+	if 0 < n {
+		self.stampReceive()
+	}
+	return n, err
+}
+
+// Records that the socket received data now.
+func (self *clientHttpPoolConn) stampReceive() {
+	monotonic, wall := httpPoolClock()
+	self.receiveMonotonic.Store(int64(monotonic))
+	self.receiveWall.Store(wall)
+}
+
+// One reading of the socket's receive stamps.
+func (self *clientHttpPoolConn) stamp() clientHttpPoolConnStamp {
+	return clientHttpPoolConnStamp{
+		conn:             self,
+		receiveMonotonic: self.receiveMonotonic.Load(),
+		receiveWall:      self.receiveWall.Load(),
+	}
+}
+
+// One reading of a pooled socket's receive stamps (receiveMonotonic,
+// receiveWall).
+type clientHttpPoolConnStamp struct {
+	conn             *clientHttpPoolConn
+	receiveMonotonic int64
+	receiveWall      int64
+}
+
+// Whether the stamps show nothing received within timeout before the reading
+// (monotonic, wall) of httpPoolClock, on either clock: the monotonic clock
+// misses a device's sleep, and the wall clock can be set back. Data received
+// after the reading counts as received within it. A socket never stamped is
+// silent.
+func (self clientHttpPoolConnStamp) silentAt(monotonic time.Duration, wall int64, timeout time.Duration) bool {
+	if self.receiveWall == 0 {
+		return true
+	}
+	monotonicAge := monotonic - time.Duration(self.receiveMonotonic)
+	wallAge := time.Duration(wall - self.receiveWall)
+	return timeout <= monotonicAge || timeout <= wallAge
+}
+
+// Whether the socket has received data since the stamps were read. Every
+// receive rewrites the stamps, so they are compared rather than aged: a
+// receive after the wall clock was set back stamps a wall time before the
+// reading, and by its age would look as old as the silence it ends.
+func (self clientHttpPoolConnStamp) receivedSince() bool {
+	return self.conn.receiveMonotonic.Load() != self.receiveMonotonic ||
+		self.conn.receiveWall.Load() != self.receiveWall
 }
 
 // Deregistration and the underlying close never hold the same lock scope.

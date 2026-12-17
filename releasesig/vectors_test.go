@@ -1,0 +1,408 @@
+package releasesig
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// testdata/vectors.json is the one set of cases every implementation of these
+// rules runs: this package, the release program's copy, and the Windows
+// updater's C++ check. It is made with throwaway keys from fixed seeds, so it
+// is the same on every run; TestVectorsFileIsCurrent keeps it equal to
+// makeVectors, and `go test -run TestVectorsFileIsCurrent -update` rewrites it.
+
+var update = flag.Bool("update", false, "rewrite testdata/vectors.json")
+
+const vectorsPath = "testdata/vectors.json"
+
+type vectorFile struct {
+	Format string              `json:"format"`
+	Keys   map[string][]string `json:"keys"`
+	Cases  []vectorCase        `json:"cases"`
+}
+
+// vectorCase is one release as an updater sees it. Want maps each state
+// ("0".."3") to accept, accept-unsigned or refuse; RequireBothFrom applies to
+// every state.
+type vectorCase struct {
+	Name            string            `json:"name"`
+	Version         string            `json:"version"`
+	File            string            `json:"file"`
+	RequireBothFrom string            `json:"require_both_from,omitempty"`
+	Sha256Sums      *string           `json:"sha256sums"`
+	Sig             *string           `json:"sig"`
+	Sigs            *string           `json:"sigs"`
+	Want            map[string]string `json:"want"`
+	Sha256          string            `json:"sha256,omitempty"`
+}
+
+func seed(label string) []byte {
+	return bytes.Repeat([]byte(label), 32)[:32]
+}
+
+type vectorKeys struct {
+	ed, otherEd    ed25519.PrivateKey
+	daily, offline *mldsa.PrivateKey
+	otherMl        *mldsa.PrivateKey
+}
+
+func newVectorKeys() vectorKeys {
+	ml := func(label string) *mldsa.PrivateKey {
+		key, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), seed(label))
+		if err != nil {
+			panic(err)
+		}
+		return key
+	}
+	return vectorKeys{
+		ed:      ed25519.NewKeyFromSeed(seed("ed25519-daily")),
+		otherEd: ed25519.NewKeyFromSeed(seed("ed25519-other")),
+		daily:   ml("ml-dsa-87-daily"),
+		offline: ml("ml-dsa-87-offline"),
+		otherMl: ml("ml-dsa-87-other"),
+	}
+}
+
+// trusted: the keys a test updater has built in (not otherEd, not otherMl)
+func (self vectorKeys) trusted() Keys {
+	return Keys{
+		Ed25519: []ed25519.PublicKey{self.ed.Public().(ed25519.PublicKey)},
+		MlDsa87: []*mldsa.PublicKey{self.daily.PublicKey(), self.offline.PublicKey()},
+	}
+}
+
+func edLine(key ed25519.PrivateKey, sums []byte) SigLine {
+	return SigLine{Name: Ed25519Name, KeyId: KeyId(Ed25519Name, key.Public().(ed25519.PublicKey)), Signature: ed25519.Sign(key, sums)}
+}
+
+func mlLine(key *mldsa.PrivateKey, sums []byte, context string) SigLine {
+	sig, err := key.SignDeterministic(sums, &mldsa.Options{Context: context})
+	if err != nil {
+		panic(err)
+	}
+	return SigLine{Name: MlDsa87Name, KeyId: KeyId(MlDsa87Name, key.PublicKey().Bytes()), Signature: sig}
+}
+
+func sigFile(key ed25519.PrivateKey, sums []byte) []byte {
+	return []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(key, sums)) + "\n")
+}
+
+func b64(b []byte) *string {
+	if b == nil {
+		return nil
+	}
+	s := base64.StdEncoding.EncodeToString(b)
+	return &s
+}
+
+func sumLine(content, name string) string {
+	return fmt.Sprintf("%x  %s\n", sha256Of(content), name)
+}
+
+func sha256Of(content string) [32]byte {
+	return sha256.Sum256([]byte(content))
+}
+
+func makeVectors() vectorFile {
+	keys := newVectorKeys()
+	const version = "2026.12.4-1112000000"
+	const file = "urnetwork-provider-2026.12.4-1112000000-linux-amd64.tar.gz"
+	other := "urnetwork-provider-2026.12.4-1112000000-darwin-arm64.tar.gz"
+	sums := []byte(sumLine("darwin build", other) + sumLine("linux build", file))
+	want := fmt.Sprintf("%x", sha256Of("linux build"))
+
+	oldVersion := "2026.11.28-1111314070"
+	oldSums := []byte(sumLine("old linux build", "urnetwork-provider-2026.11.28-1111314070-linux-amd64.tar.gz"))
+	productSums := []byte(sumLine("app", "URnetwork-2026.12.4-1112000000-macos.zip"))
+	altered := bytes.Replace(sums, []byte("linux-amd64"), []byte("linux-amd65"), 1)
+	twice := append(bytes.Clone(sums), []byte(sumLine("linux build", file))...)
+
+	both := func(s []byte) []byte {
+		return RenderSigs([]SigLine{edLine(keys.ed, s), mlLine(keys.daily, s, ReleaseContext)})
+	}
+	sigsOnly := func(lines ...SigLine) []byte { return RenderSigs(lines) }
+	good := both(sums)
+
+	shortMl := mlLine(keys.daily, sums, ReleaseContext)
+	shortMl.Signature = shortMl.Signature[:len(shortMl.Signature)-1]
+	ourIdOtherKey := mlLine(keys.otherMl, sums, ReleaseContext)
+	ourIdOtherKey.KeyId = KeyId(MlDsa87Name, keys.daily.PublicKey().Bytes())
+	swappedEd, swappedMl := edLine(keys.ed, sums), mlLine(keys.daily, sums, ReleaseContext)
+	swappedEd.Signature, swappedMl.Signature = swappedMl.Signature, swappedEd.Signature
+	huge := append([]byte(SigsHeader+"\n"), bytes.Repeat([]byte("x"), SigsMaxSize)...)
+	huge = append(huge, '\n')
+	unknownKind := append(bytes.Clone(good), []byte("slh-dsa-256s 0011223344556677 "+base64.StdEncoding.EncodeToString([]byte("a future kind"))+"\n")...)
+
+	accept, unsigned, refuse := "accept", "accept-unsigned", "refuse"
+	states := func(s0, s1, s2, s3 string) map[string]string {
+		return map[string]string{"0": s0, "1": s1, "2": s2, "3": s3}
+	}
+	c := func(name string, sums, sig, sigs []byte, want map[string]string) vectorCase {
+		return vectorCase{Name: name, Version: version, File: file, Sha256Sums: b64(sums), Sig: b64(sig), Sigs: b64(sigs), Want: want}
+	}
+	cases := []vectorCase{
+		c("both signatures right", sums, sigFile(keys.ed, sums), good, states(accept, accept, accept, accept)),
+		c("both, offline ml-dsa key instead of the daily one", sums, sigFile(keys.ed, sums),
+			sigsOnly(edLine(keys.ed, sums), mlLine(keys.offline, sums, ReleaseContext)), states(accept, accept, accept, accept)),
+		c("ml-dsa stripped from the .sigs file", sums, sigFile(keys.ed, sums), sigsOnly(edLine(keys.ed, sums)), states(accept, accept, refuse, refuse)),
+		c(".sigs file missing (an old release)", sums, sigFile(keys.ed, sums), nil, states(accept, accept, refuse, refuse)),
+		c("ed25519 stripped everywhere", sums, nil, sigsOnly(mlLine(keys.daily, sums, ReleaseContext)), states(accept, refuse, refuse, accept)),
+		c(".sig missing, .sigs has both", sums, nil, good, states(accept, accept, accept, accept)),
+		c("no signatures at all", sums, nil, nil, states(unsigned, refuse, refuse, refuse)),
+		c("no files at all", nil, nil, nil, states(unsigned, refuse, refuse, refuse)),
+		c("signatures but no SHA256SUMS", nil, sigFile(keys.ed, sums), good, states(refuse, refuse, refuse, refuse)),
+		c("list altered", altered, sigFile(keys.ed, sums), good, states(refuse, refuse, refuse, refuse)),
+		c("older release replayed whole", oldSums, sigFile(keys.ed, oldSums), both(oldSums), states(refuse, refuse, refuse, refuse)),
+		c("older signatures on this list", sums, sigFile(keys.ed, oldSums), both(oldSums), states(refuse, refuse, refuse, refuse)),
+		c("another product's list and signatures", productSums, sigFile(keys.ed, productSums), both(productSums), states(refuse, refuse, refuse, refuse)),
+		c("ml-dsa from another key under our id", sums, sigFile(keys.ed, sums), sigsOnly(edLine(keys.ed, sums), ourIdOtherKey), states(accept, accept, refuse, refuse)),
+		c("ml-dsa from another key under its own id", sums, sigFile(keys.ed, sums),
+			sigsOnly(edLine(keys.ed, sums), mlLine(keys.otherMl, sums, ReleaseContext)), states(accept, accept, refuse, refuse)),
+		c("ed25519 .sig from another key", sums, sigFile(keys.otherEd, sums), good, states(refuse, refuse, refuse, accept)),
+		c("signatures swapped between lines", sums, sigFile(keys.ed, sums), sigsOnly(swappedEd, swappedMl), states(refuse, refuse, refuse, refuse)),
+		c("ml-dsa signature cut short", sums, sigFile(keys.ed, sums), sigsOnly(edLine(keys.ed, sums), shortMl), states(accept, accept, refuse, refuse)),
+		c("repeated line", sums, sigFile(keys.ed, sums), append(bytes.Clone(good), good[len(SigsHeader)+1:]...), states(accept, accept, refuse, refuse)),
+		c("empty .sigs file", sums, sigFile(keys.ed, sums), []byte{}, states(accept, accept, refuse, refuse)),
+		c(".sigs file over 64 KiB", sums, sigFile(keys.ed, sums), huge, states(accept, accept, refuse, refuse)),
+		c("another first line", sums, sigFile(keys.ed, sums), append([]byte("urnetwork-signatures 2\n"), good[len(SigsHeader)+1:]...), states(accept, accept, refuse, refuse)),
+		c("right key, label of another purpose", sums, sigFile(keys.ed, sums),
+			sigsOnly(edLine(keys.ed, sums), mlLine(keys.daily, sums, "urnetwork-keys-1")), states(accept, accept, refuse, refuse)),
+		c("right key, no label", sums, sigFile(keys.ed, sums), sigsOnly(edLine(keys.ed, sums), mlLine(keys.daily, sums, "")), states(accept, accept, refuse, refuse)),
+		c("a third, unknown kind added", sums, sigFile(keys.ed, sums), unknownKind, states(accept, accept, accept, accept)),
+		c("the list names the file twice", twice, sigFile(keys.ed, twice), both(twice), states(refuse, refuse, refuse, refuse)),
+	}
+	pinned := c("ml-dsa stripped, release at or above RequireBothFrom", sums, sigFile(keys.ed, sums), sigsOnly(edLine(keys.ed, sums)), states(refuse, refuse, refuse, refuse))
+	pinned.RequireBothFrom = "2026.12.4"
+	notYet := c("ml-dsa stripped, release below RequireBothFrom", sums, sigFile(keys.ed, sums), sigsOnly(edLine(keys.ed, sums)), states(accept, accept, refuse, refuse))
+	notYet.RequireBothFrom = "2026.12.5"
+	pinnedGood := c("both right, release at or above RequireBothFrom", sums, sigFile(keys.ed, sums), good, states(accept, accept, accept, accept))
+	pinnedGood.RequireBothFrom = "2026.1.1"
+	noVersion := c("file name without the release version", sums, sigFile(keys.ed, sums), good, states(refuse, refuse, refuse, refuse))
+	noVersion.Version = oldVersion
+	cases = append(cases, pinned, notYet, pinnedGood, noVersion)
+	for i := range cases {
+		for _, w := range cases[i].Want {
+			if w == accept {
+				cases[i].Sha256 = want
+			}
+		}
+	}
+
+	return vectorFile{
+		Format: "urnetwork-releasesig-vectors 1",
+		Keys: map[string][]string{
+			Ed25519Name: {base64.StdEncoding.EncodeToString(keys.ed.Public().(ed25519.PublicKey))},
+			MlDsa87Name: {base64.StdEncoding.EncodeToString(keys.daily.PublicKey().Bytes()), base64.StdEncoding.EncodeToString(keys.offline.PublicKey().Bytes())},
+		},
+		Cases: cases,
+	}
+}
+
+func encodeVectors(v vectorFile) []byte {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		panic(err)
+	}
+	return append(b, '\n')
+}
+
+func TestVectorsFileIsCurrent(t *testing.T) {
+	want := encodeVectors(makeVectors())
+	if *update {
+		if err := os.MkdirAll(filepath.Dir(vectorsPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(vectorsPath, want, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(vectorsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s is not what makeVectors makes; run go test -run TestVectorsFileIsCurrent -update", vectorsPath)
+	}
+}
+
+func decodeOptional(t *testing.T, s *string) []byte {
+	t.Helper()
+	if s == nil {
+		return nil
+	}
+	b, err := base64.StdEncoding.DecodeString(*s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestVectors runs every case of the shared file in every state.
+func TestVectors(t *testing.T) {
+	raw, err := os.ReadFile(vectorsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v vectorFile
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	keys := Keys{}
+	for _, k := range v.Keys[Ed25519Name] {
+		b, _ := base64.StdEncoding.DecodeString(k)
+		keys.Ed25519 = append(keys.Ed25519, ed25519.PublicKey(b))
+	}
+	for _, k := range v.Keys[MlDsa87Name] {
+		b, _ := base64.StdEncoding.DecodeString(k)
+		key, err := mldsa.NewPublicKey(mldsa.MLDSA87(), b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys.MlDsa87 = append(keys.MlDsa87, key)
+	}
+	if len(v.Cases) < 25 {
+		t.Fatalf("only %d cases", len(v.Cases))
+	}
+	for _, vc := range v.Cases {
+		release := Release{Version: vc.Version, Sha256Sums: decodeOptional(t, vc.Sha256Sums), Sig: decodeOptional(t, vc.Sig), Sigs: decodeOptional(t, vc.Sigs)}
+		for _, state := range []State{State0, State1, State2, State3} {
+			want := vc.Want[fmt.Sprint(int(state))]
+			verdict, err := Check(Policy{State: state, RequireBothFrom: vc.RequireBothFrom}, keys, release, vc.File)
+			got := "refuse"
+			switch {
+			case err != nil:
+			case verdict.Sha256 == "":
+				got = "accept-unsigned"
+			default:
+				got = "accept"
+				if verdict.Sha256 != vc.Sha256 {
+					t.Errorf("%s, state %d: sha256 %s, want %s", vc.Name, state, verdict.Sha256, vc.Sha256)
+				}
+			}
+			if got != want {
+				t.Errorf("%s, state %d: %s (%v), want %s", vc.Name, state, got, err, want)
+			}
+		}
+	}
+}
+
+// The log is the only place State0 and State1 show a missing or bad ML-DSA-87.
+func TestLogSaysWhatWasChecked(t *testing.T) {
+	keys := newVectorKeys()
+	sums := []byte(sumLine("x", "a-2026.12.4-1.zip"))
+	verdict, err := Check(Policy{State: State0}, keys.trusted(), Release{Version: "2026.12.4-1", Sha256Sums: sums, Sig: sigFile(keys.ed, sums), Sigs: RenderSigs([]SigLine{edLine(keys.ed, sums)})}, "a-2026.12.4-1.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verdict.Ed25519 != Good || verdict.MlDsa87 != Missing || !strings.Contains(strings.Join(verdict.Log, "\n"), "ed25519 good, ml-dsa-87 missing (state 0)") {
+		t.Fatalf("%+v", verdict)
+	}
+}
+
+func TestRenderParseRoundTrip(t *testing.T) {
+	keys := newVectorKeys()
+	sums := []byte("x")
+	lines := []SigLine{edLine(keys.ed, sums), mlLine(keys.daily, sums, ReleaseContext)}
+	rendered := RenderSigs(lines)
+	if len(rendered) > 6400 {
+		t.Fatalf("SHA256SUMS.sigs is %d bytes", len(rendered))
+	}
+	parsed, err := ParseSigs(rendered)
+	if err != nil || len(parsed) != 2 || parsed[1].KeyId != lines[1].KeyId || !bytes.Equal(parsed[1].Signature, lines[1].Signature) {
+		t.Fatalf("%v %+v", err, parsed)
+	}
+	for _, bad := range []string{"", "urnetwork-signatures 1", "urnetwork-signatures 1\n\n", "urnetwork-signatures 1\r\n",
+		"urnetwork-signatures 1\ned25519 00112233445566 AAAA\n", "urnetwork-signatures 1\nED25519 0011223344556677 AAAA\n",
+		"urnetwork-signatures 1\ned25519 0011223344556677 AA AA\n", "urnetwork-signatures 1\ned25519 0011223344556677 A\n"} {
+		if _, err := ParseSigs([]byte(bad)); err == nil {
+			t.Errorf("%q parsed", bad)
+		}
+	}
+}
+
+// TestBuiltInPolicy holds what updaters built from this code demand.
+func TestBuiltInPolicy(t *testing.T) {
+	if DefaultPolicy.State != State0 {
+		t.Fatalf("state %d: moving to State2 is a release of its own (design H4, section 4)", DefaultPolicy.State)
+	}
+	if DefaultPolicy.RequireBothFrom != "" {
+		t.Fatal("RequireBothFrom is set only after release A, the first release that checks ML-DSA-87")
+	}
+	if len(ReleaseKeys.Ed25519) == 0 || base64.StdEncoding.EncodeToString(ReleaseKeys.Ed25519[0]) != "Qm4V/UTZcuIRMFJuAzDhxf2CK6ycwxF0HFOcFhXBIYQ=" {
+		t.Fatal("the Ed25519 key older updaters know must stay built in, first")
+	}
+	// without a built-in ML-DSA-87 key, demanding it would refuse every release
+	if (DefaultPolicy.RequireBothFrom != "" || DefaultPolicy.State >= State2) && len(ReleaseKeys.MlDsa87) < 2 {
+		t.Fatal("demanding ML-DSA-87 needs the daily and the spare key built in")
+	}
+	if DefaultPolicy.RequireBothFrom != "" {
+		if _, err := parseVersion(DefaultPolicy.RequireBothFrom); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The built-in keys are the key ceremony's public lines: testdata/public-keys.txt
+// is a copy of the file the ceremony saved. Each line is "role kind keyid
+// publickey", and each key id must be its key's.
+func TestBuiltInKeysMatchCeremony(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "public-keys.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 4 {
+			t.Fatalf("not a public line: %q", line)
+		}
+		raw, err := base64.StdEncoding.DecodeString(fields[3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if KeyId(fields[1], raw) != fields[2] {
+			t.Fatalf("%s %s: the key id is not the key's", fields[0], fields[1])
+		}
+		lines[fields[0]+" "+fields[1]] = fields[3]
+	}
+	b64 := base64.StdEncoding.EncodeToString
+	if len(ReleaseKeys.Ed25519) != 2 || b64(ReleaseKeys.Ed25519[1]) != lines["spare ed25519"] {
+		t.Fatal("ReleaseKeys.Ed25519 must be today's key, then the spare of testdata/public-keys.txt")
+	}
+	if len(ReleaseKeys.MlDsa87) != 2 || b64(ReleaseKeys.MlDsa87[0].Bytes()) != lines["daily ml-dsa-87"] || b64(ReleaseKeys.MlDsa87[1].Bytes()) != lines["spare ml-dsa-87"] {
+		t.Fatal("ReleaseKeys.MlDsa87 must be the daily, then the spare key of testdata/public-keys.txt")
+	}
+	// notices are signed by the two spares, and only by them
+	if len(NoticeKeys.Ed25519) != 1 || b64(NoticeKeys.Ed25519[0]) != lines["spare ed25519"] ||
+		len(NoticeKeys.MlDsa87) != 1 || b64(NoticeKeys.MlDsa87[0].Bytes()) != lines["spare ml-dsa-87"] {
+		t.Fatal("NoticeKeys must be the spare Ed25519 and the spare ML-DSA-87 key of testdata/public-keys.txt")
+	}
+	// the build machine's key signs only the builder's own list, never a
+	// release: updaters must not trust it
+	if lines["build ml-dsa-87"] == "" {
+		t.Fatal("testdata/public-keys.txt has no build ml-dsa-87 line")
+	}
+	for _, key := range append(append([]*mldsa.PublicKey{}, ReleaseKeys.MlDsa87...), NoticeKeys.MlDsa87...) {
+		if b64(key.Bytes()) == lines["build ml-dsa-87"] {
+			t.Fatal("the build machine's key must not be a release or notice key")
+		}
+	}
+	// the build key made in the nightly's launchd context (2026-12-04); the
+	// one made before it in a terminal could not sign there and is retired
+	if !strings.Contains(string(data), "\nbuild ml-dsa-87 f16e7e1d7bd53451 ") || strings.Contains(string(data), "dffce3700fc77f9b") {
+		t.Fatal("testdata/public-keys.txt must have the launchd-made build key f16e7e1d7bd53451, and not the retired dffce3700fc77f9b")
+	}
+}

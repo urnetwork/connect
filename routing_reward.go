@@ -94,12 +94,9 @@ func (r *rewardAccumulator) add(class TrafficClass, exitId string, goodputBytes 
 // Built on relEvent (ip_remote_multi_client_observability.go) like every
 // other structured line in this codebase, rather than a hand-rolled format
 // string, so a future grammar change (a new field, a rendering fix) lands
-// here for free. exit= is truncated to relExitId's 8-char tail purely for
-// display -- the SAME truncation every other [rel] exit= field uses -- so a
-// capture can `grep 'exit=a1b2c3d4'` across a demote line, a classify line,
-// and a reward line and get one provider's story. The untruncated id is what
-// actually keys the map and what foldInto persists; only the log line is
-// shortened.
+// here for free. exit= is the whole id, as every other [rel] exit= field
+// renders it (relExitId), so a capture can grep one exit across a demote line,
+// a classify line and a reward line and get one provider's story.
 func (r *rewardAccumulator) drainLines() []string {
 	var lines []string
 	if 0 < len(r.m) {
@@ -110,7 +107,7 @@ func (r *rewardAccumulator) drainLines() []string {
 			lines = append(lines, relEvent(
 				"reward",
 				"class", k.Class,
-				"exit", rewardExitDisplay(k.ExitId),
+				"exit", k.ExitId,
 				"samples", s.samples,
 				"goodput", avg,
 				"stallfree", frac,
@@ -127,18 +124,6 @@ func (r *rewardAccumulator) drainLines() []string {
 	r.m = map[rewardKey]*rewardStat{}
 	r.droppedSamples = 0
 	return lines
-}
-
-// rewardExitDisplay shortens a raw exit id string to relExitId's convention
-// for the log line only -- the accumulator and provider-priors keys stay the
-// untruncated string, so two different providers whose ids happen to share
-// an 8-character tail can never be confused with each other in the data,
-// only look similar in a human-scanned line.
-func rewardExitDisplay(exitId string) string {
-	if len(exitId) <= relExitIdLength {
-		return exitId
-	}
-	return exitId[len(exitId)-relExitIdLength:]
 }
 
 // rewardScore turns one interval's raw goodput/stall-free stats into the

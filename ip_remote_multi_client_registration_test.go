@@ -89,7 +89,7 @@ func newGeneratorRegistrationFixtureWithSettings(t *testing.T, ipVersion int, be
 			return
 		}
 		if key, ok := message.(*protocol.ClientKey); ok {
-			attempt := clientKeyRegistrationHttpAttempt{key: key.PublicKey, response: make(chan string, 1), done: make(chan struct{})}
+			attempt := clientKeyRegistrationHttpAttempt{key: key.PublicKey, postQuantumKey: key.PostQuantumKey, response: make(chan string, 1), done: make(chan struct{})}
 			defer close(attempt.done)
 			select {
 			case attempts <- attempt:
@@ -256,12 +256,42 @@ func testApiMultiClientGeneratorWaitsForKeyRegistrationOfRequiredSessions(t *tes
 	}
 }
 
+// A post-quantum window client registers its Ed25519 key alone: its provider
+// checks it with Ed25519 only, so the 7.3 KB post-quantum binding and its
+// signing would only slow the registration its setup waits for
+// (PQ-IDENTITY.md §3.1).
+func TestApiMultiClientGeneratorWindowClientsPublishNoPostQuantumKey(t *testing.T) {
+	_, client, _, callCtx, callCancel, result, attempts := newGeneratorRegistrationFixtureWithSettings(t, 4, nil, func(settings *ClientSettings) {
+		// as newMultiClientChannel leaves a post-quantum window client's settings
+		settings.EncryptionSettings.Mode = EncryptionModeRequired
+	})
+	defer callCancel()
+	waitForGeneratedKeyRegistration(t, callCtx, result)
+	attempt := nextClientKeyRegistrationAttempt(t, attempts)
+	if !bytes.Equal(attempt.key, client.ClientKeyManager().PublicKey()) {
+		t.Fatal("registration did not carry the client's own key")
+	}
+	if attempt.postQuantumKey != nil {
+		t.Fatal("a window client published its post-quantum key")
+	}
+	attempt.response <- `{"pack":"","error":null}`
+	select {
+	case got := <-result:
+		if got.err != nil || got.client != client {
+			t.Fatalf("setup: %v", got.err)
+		}
+	case <-callCtx.Context.Done():
+		t.Fatal(callCtx.Err())
+	}
+}
+
 // A window client without post-quantum encryption runs no session: the window
 // of every profile that leaves PostQuantumEncryption unset, hosted proxy
 // devices included (TestMultiClientChannelPqe). The required sessions' wait
 // for a processed key registration must not reach it: setup returns it after
-// the provide registration alone, with no processed key registration asked
-// for, as before the wait existed.
+// the provide registration alone, as before the wait existed. Its native
+// publication goes to the same api control, where the fixture holds it
+// unanswered, so setup returning proves setup does not wait for it.
 func TestApiMultiClientGeneratorDoesNotWaitForKeyRegistrationWithoutSessions(t *testing.T) {
 	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
 		testApiMultiClientGeneratorDoesNotWaitForKeyRegistrationWithoutSessions(t, ipVersion)
@@ -275,18 +305,29 @@ func testApiMultiClientGeneratorDoesNotWaitForKeyRegistrationWithoutSessions(t *
 		settings.EncryptionSettings.Mode = EncryptionModeOff
 		clientSettings = settings
 	})
-	select {
-	case got := <-result:
-		if got.err != nil || got.client != client {
-			t.Fatalf("setup did not return the exact client: %v", got.err)
+	held := []clientKeyRegistrationHttpAttempt{}
+	for returned := false; !returned; {
+		select {
+		case got := <-result:
+			if got.err != nil || got.client != client {
+				t.Fatalf("setup did not return the exact client: %v", got.err)
+			}
+			returned = true
+		case attempt := <-attempts:
+			// the native publication, unanswered until setup has returned
+			held = append(held, attempt)
+		case <-callCtx.Context.Done():
+			t.Fatal(callCtx.Err())
 		}
-	case <-attempts:
-		t.Fatal("a client without sessions asked for a processed key registration")
-	case <-callCtx.Context.Done():
-		t.Fatal(callCtx.Err())
 	}
 	AssertEqual(t, false, clientSettings.ClientKeyRegistrationRequired)
 	AssertEqual(t, true, client.ClientKeyManager().registrationSync == nil)
+	if client.ClientKeyManager().Published() {
+		t.Fatal("an unanswered native publication reads published")
+	}
+	for _, attempt := range held {
+		attempt.response <- `{"pack":""}`
+	}
 	callCancel()
 	if client.Ctx().Err() != nil {
 		t.Fatal("completed setup context canceled the long-lived client")

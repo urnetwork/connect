@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ var testingWhodisRaceSchedule = quicDialRaceSchedule{
 	stagger:      1 * time.Second,
 	whodis:       true,
 	stallTimeout: 2 * time.Second,
+	retryTimeout: 120 * time.Second,
 }
 
 // A dns carrier races as whodis and every other H3 mode as direct H3, on the
@@ -31,7 +33,7 @@ func TestQuicDialRaceDefaultSchedules(t *testing.T) {
 		if mode != TransportModeH3 {
 			want = testingWhodisRaceSchedule
 		}
-		if got := transport.h3DialRaceSchedule(mode); got != want {
+		if got := transport.h3DialRaceSchedule(mode, newPlatformQuicConfig(transport.settings, 4).HandshakeIdleTimeout); got != want {
 			t.Errorf("%s schedule=%+v, want %+v", mode, got, want)
 		}
 	}
@@ -134,7 +136,7 @@ func TestQuicDialRaceAttemptClocksMoveTheDialClock(t *testing.T) {
 		dialClock := newQuicDialReceiveClock(nil)
 		ctx := withQuicDialReceiveClock(t.Context(), dialClock)
 		attempts := &quicDialRaceAttempts{schedule: testingWhodisRaceSchedule}
-		attemptCtx, index := attempts.launch(ctx)
+		attemptCtx, index := attempts.launch(ctx, "attempt")
 		attemptClock := quicDialReceiveClockFromContext(attemptCtx)
 		if attemptClock == dialClock || attemptClock.parent != dialClock || attempts.attempts[index].clock != attemptClock {
 			t.Fatal("the attempt's clock is not under the dial's")
@@ -151,7 +153,7 @@ func TestQuicDialRaceAttemptClocksMoveTheDialClock(t *testing.T) {
 		attempts.cancelAll()
 
 		direct := &quicDialRaceAttempts{schedule: testingDirectRaceSchedule}
-		directCtx, _ := direct.launch(ctx)
+		directCtx, _ := direct.launch(ctx, "direct")
 		if quicDialReceiveClockFromContext(directCtx) != dialClock {
 			t.Fatal("a direct H3 attempt lost the dial's clock")
 		}
@@ -165,10 +167,10 @@ func TestQuicDialRaceAttemptClocksMoveTheDialClock(t *testing.T) {
 func TestQuicDialRaceAttemptsCancelOnlyStalledAttempts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		attempts := &quicDialRaceAttempts{schedule: testingWhodisRaceSchedule}
-		silentCtx, silent := attempts.launch(t.Context())
-		hearingCtx, _ := attempts.launch(t.Context())
-		endedCtx, ended := attempts.launch(t.Context())
-		attempts.ended(ended)
+		silentCtx, silent := attempts.launch(t.Context(), "silent")
+		hearingCtx, _ := attempts.launch(t.Context(), "hearing")
+		endedCtx, ended := attempts.launch(t.Context(), "ended")
+		attempts.ended(ended, errors.New("synthetic failure"))
 		hearingClock := hearingCtx.Value(quicDialReceiveClockContextKey{}).(*quicDialReceiveClock)
 
 		time.Sleep(1500 * time.Millisecond)
@@ -202,7 +204,7 @@ func TestQuicDialRaceAttemptsCancelOnlyStalledAttempts(t *testing.T) {
 		}
 
 		direct := &quicDialRaceAttempts{schedule: testingDirectRaceSchedule}
-		directCtx, _ := direct.launch(t.Context())
+		directCtx, _ := direct.launch(t.Context(), "direct")
 		if directCtx.Value(quicDialReceiveClockContextKey{}) != nil {
 			t.Fatal("a direct H3 attempt carries a receive clock")
 		}
@@ -412,4 +414,226 @@ func TestWhodisRaceLaunchesBesideWithASecondClaim(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Runs a whodis race of each budgeted kind over 53 and 4053 with one claim,
+// and returns what it launched, in order.
+type whodisTestLaunch struct {
+	port  int
+	after time.Duration
+}
+
+type whodisTestLaunches struct {
+	startTime time.Time
+	stateLock sync.Mutex
+	launches  []whodisTestLaunch
+}
+
+// Records a launch, and returns how often the port had launched before.
+func (self *whodisTestLaunches) add(port int) int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	count := 0
+	for _, launch := range self.launches {
+		if launch.port == port {
+			count += 1
+		}
+	}
+	self.launches = append(self.launches, whodisTestLaunch{port: port, after: time.Since(self.startTime)})
+	return count
+}
+
+func (self *whodisTestLaunches) all() []whodisTestLaunch {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return slices.Clone(self.launches)
+}
+
+// A dial that hears nothing and ends with its context.
+func whodisTestSilentDial(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+	attempt := &h3DialAttempt{udpAddr: address, budgetReservation: claim}
+	<-ctx.Done()
+	attempt.close()
+	return nil, context.Cause(ctx)
+}
+
+// A candidate that stalled goes again behind the others, so the one that the
+// path passes wins once the path is up: 53 launches at 0 s and 4 s, 4053
+// between, and 53 again while 4053, which the path does not pass, is silent.
+// The claim moved on once, and stayed with 4053 to its handshake bound.
+func TestWhodisRaceTriesAStalledCandidateAgain(t *testing.T) {
+	stallTimeout := testingWhodisRaceSchedule.stallTimeout
+	for _, kind := range []string{"alt", "platform"} {
+		synctest.Test(t, func(t *testing.T) {
+			launches := &whodisTestLaunches{startTime: time.Now()}
+			winner, err := runWhodisTestRace(t.Context(), kind, 1, whodisTestCandidates,
+				func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+					if launched := launches.add(address.Port); address.Port == 53 && launched == 1 {
+						return &h3DialAttempt{udpAddr: address, budgetReservation: claim}, nil
+					}
+					return whodisTestSilentDial(ctx, address, claim)
+				})
+			want := []whodisTestLaunch{{port: 53}, {port: 4053, after: stallTimeout}, {port: 53, after: 2 * stallTimeout}}
+			if err != nil || winner.udpAddr.Port != 53 || !slices.Equal(launches.all(), want) {
+				t.Fatalf("%s: %v launched %v, want %v", kind, err, launches.all(), want)
+			}
+			winner.close()
+		})
+	}
+}
+
+// Each time a candidate goes again it may hear nothing for twice as long, so a
+// path slower than the stall timeout completes: here one whose first packet
+// takes three seconds.
+func TestWhodisRaceGivesACandidateLongerEachTime(t *testing.T) {
+	stallTimeout := testingWhodisRaceSchedule.stallTimeout
+	for _, kind := range []string{"alt", "platform"} {
+		synctest.Test(t, func(t *testing.T) {
+			launches := &whodisTestLaunches{startTime: time.Now()}
+			winner, err := runWhodisTestRace(t.Context(), kind, 1, whodisTestCandidates,
+				func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+					launches.add(address.Port)
+					if address.Port == 53 {
+						select {
+						case <-time.After(3 * stallTimeout / 2):
+							return &h3DialAttempt{udpAddr: address, budgetReservation: claim}, nil
+						case <-ctx.Done():
+						}
+					}
+					return whodisTestSilentDial(ctx, address, claim)
+				})
+			want := []whodisTestLaunch{{port: 53}, {port: 4053, after: stallTimeout}, {port: 53, after: 2 * stallTimeout}}
+			if err != nil || winner.udpAddr.Port != 53 || !slices.Equal(launches.all(), want) {
+				t.Fatalf("%s: %v launched %v, want %v", kind, err, launches.all(), want)
+			}
+			winner.close()
+		})
+	}
+}
+
+// A peer that refuses an attempt ends the retries: its answer is the path's,
+// and the silent candidate is the one the path does not pass. The race ends
+// with it, as it did before any went again.
+func TestWhodisRaceTriesNoCandidateAgainAfterARefusal(t *testing.T) {
+	stallTimeout := testingWhodisRaceSchedule.stallTimeout
+	refusal := errors.New("synthetic refusal")
+	for _, kind := range []string{"alt", "platform"} {
+		synctest.Test(t, func(t *testing.T) {
+			launches := &whodisTestLaunches{startTime: time.Now()}
+			_, err := runWhodisTestRace(t.Context(), kind, 1, whodisTestCandidates,
+				func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+					launches.add(address.Port)
+					if address.Port == 4053 {
+						quicDialReceiveClockFromContext(ctx).received()
+						attempt := &h3DialAttempt{udpAddr: address, budgetReservation: claim}
+						attempt.close()
+						return nil, refusal
+					}
+					return whodisTestSilentDial(ctx, address, claim)
+				})
+			launched := launches.all()
+			if err == nil || len(launched) < 2 || 3 < len(launched) || launched[1] != (whodisTestLaunch{port: 4053, after: stallTimeout}) {
+				t.Fatalf("%s: %v launched %v", kind, err, launched)
+			}
+			if len(launched) == 3 {
+				t.Fatalf("%s: 53 went again after 4053 refused: %v", kind, launched)
+			}
+		})
+	}
+}
+
+// A refusal on one port ends the race once the other has stalled, rather than at
+// the handshake bound of a port that the path does not pass.
+func TestWhodisRaceEndsWithARefusalOnceTheOthersStall(t *testing.T) {
+	stallTimeout := testingWhodisRaceSchedule.stallTimeout
+	refusal := errors.New("synthetic refusal")
+	for _, kind := range []string{"alt", "platform"} {
+		for _, claims := range []int{1, 2} {
+			synctest.Test(t, func(t *testing.T) {
+				launches := &whodisTestLaunches{startTime: time.Now()}
+				_, err := runWhodisTestRace(t.Context(), kind, claims, whodisTestCandidates,
+					func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+						launches.add(address.Port)
+						if address.Port == 53 {
+							quicDialReceiveClockFromContext(ctx).received()
+							attempt := &h3DialAttempt{udpAddr: address, budgetReservation: claim}
+							attempt.close()
+							return nil, refusal
+						}
+						return whodisTestSilentDial(ctx, address, claim)
+					})
+				want := []whodisTestLaunch{{port: 53}, {port: 4053}}
+				if took := time.Since(launches.startTime); !errors.Is(err, refusal) || took != stallTimeout || !slices.Equal(launches.all(), want) {
+					t.Fatalf("%s, %d claims: %v after %s, launched %v", kind, claims, err, took, launches.all())
+				}
+			})
+		}
+	}
+}
+
+// The retries end one handshake bound after the race's start, each within its
+// own stall, so a blackholed dial ends about when one attempt's would.
+func TestWhodisRaceTriesForOneHandshakeBound(t *testing.T) {
+	for _, kind := range []string{"alt", "platform"} {
+		synctest.Test(t, func(t *testing.T) {
+			launches := &whodisTestLaunches{startTime: time.Now()}
+			bound := testingWhodisRaceSchedule.retryTimeout
+			_, err := runWhodisTestRace(t.Context(), kind, 1, whodisTestCandidates,
+				func(ctx context.Context, address *net.UDPAddr, claim *platformTransportBudgetReservation) (*h3DialAttempt, error) {
+					launches.add(address.Port)
+					ctx, cancel := context.WithTimeout(ctx, bound)
+					defer cancel()
+					return whodisTestSilentDial(ctx, address, claim)
+				})
+			took := time.Since(launches.startTime)
+			launched := launches.all()
+			if err == nil || took < bound || 2*bound+time.Minute < took || len(launched) < 8 || 12 < len(launched) {
+				t.Fatalf("%s: %v after %s, launched %v", kind, err, took, launched)
+			}
+			if last := launched[len(launched)-1]; bound+time.Minute < last.after {
+				t.Fatalf("%s: launched again %s after the start", kind, last.after)
+			}
+		})
+	}
+}
+
+// A candidate that goes again moves no clock but its own until it hears
+// something, so a dial that hears nothing is as silent as after its last first
+// launch, and the platform's gate can end it (platform_h3_gate.go).
+func TestQuicDialRaceRetryLeavesTheDialSilent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dialClock := newQuicDialReceiveClock(nil)
+		ctx := withQuicDialReceiveClock(t.Context(), dialClock)
+		attempts := &quicDialRaceAttempts{schedule: testingWhodisRaceSchedule}
+		stallTimeout := testingWhodisRaceSchedule.stallTimeout
+		time.Sleep(time.Second)
+		_, first := attempts.launch(ctx, "candidate")
+		launchTime := time.Now()
+		if !dialClock.silentSince().Equal(launchTime) {
+			t.Fatal("a first launch did not start the dial's clock")
+		}
+		time.Sleep(stallTimeout)
+		attempts.cancelStalled(time.Now())
+		attempts.ended(first, errQuicDialStalled)
+		if !attempts.retries(first) {
+			t.Fatal("a stalled candidate does not go again")
+		}
+		retryCtx, retry := attempts.launch(ctx, "candidate")
+		if !dialClock.silentSince().Equal(launchTime) {
+			t.Fatal("a retry started the dial's clock again")
+		}
+		quicDialReceiveClockFromContext(retryCtx).launch()
+		if !dialClock.silentSince().Equal(launchTime) {
+			t.Fatal("a retry's packets started the dial's clock again")
+		}
+		time.Sleep(2*stallTimeout - time.Nanosecond)
+		if next := attempts.cancelStalled(time.Now()); retryCtx.Err() != nil || !next.Equal(time.Now().Add(time.Nanosecond)) {
+			t.Fatalf("the retry ended within twice the stall timeout, next stall %s", time.Until(next))
+		}
+		quicDialReceiveClockFromContext(retryCtx).received()
+		if !dialClock.silentSince().Equal(time.Now()) || attempts.attempts[retry].stalled {
+			t.Fatal("what a retry heard did not move the dial's clock")
+		}
+		attempts.cancelAll()
+	})
 }

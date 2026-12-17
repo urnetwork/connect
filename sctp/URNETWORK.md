@@ -1,10 +1,18 @@
 # Local SCTP dependency
 
 This directory is the unmodified source distribution of
-`github.com/pion/sctp v1.11.1`, except for the narrowly scoped change in
-`association.go`, the added `association_cwnd_limited_test.go`, and the
-removed upstream `.github/` directory (pion's GitHub workflows and git hook
-scripts; we do not use GitHub Actions).
+`github.com/pion/sctp v1.12.2`, except for:
+
+- the flight-state change in `association.go`, described below;
+- `reassembly_queue.go`, which clears the references to chunks it has
+  delivered or dropped, so a slice's backing array doesn't keep them;
+- `go.mod`'s go version;
+- the added tests `association_cwnd_limited_test.go`,
+  `association_service_window_test.go`, `reassembly_queue_retention_test.go`
+  and `toolchain_compatibility_test.go`;
+- the removed upstream `.github/` directory (pion's GitHub workflows and git
+  hook scripts; we do not use GitHub Actions) and `AGENTS.md`.
+
 The upstream MIT license and source headers are preserved.
 
 Blocking SCTP writes admit one message at a time. A writer scheduling gap can
@@ -13,8 +21,9 @@ backlog. Using only that instantaneous queue as the slow-start growth signal
 suppresses growth under normal per-write service costs. The local change
 records the last actually sent TSN when sending is blocked by cwnd (not rwnd),
 retains that observation through its cumulative acknowledgement, and clears
-it when cwnd decreases. It changes no initial/minimum cwnd, ACK policy,
-reliability, packet format, congestion-avoidance increment, or loss timer.
+it when cwnd decreases and when the peer restarts the association. It changes
+no initial/minimum cwnd, ACK policy, reliability, packet format,
+congestion-avoidance increment, or loss timer.
 
 Every main module consuming Connect must explicitly replace
 `github.com/pion/sctp` with this directory; Go does not inherit replacements

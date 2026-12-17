@@ -6,7 +6,7 @@ package connect
 import (
 	"net"
 
-	"github.com/pion/transport/v4"
+	"github.com/pion/transport/v5"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )

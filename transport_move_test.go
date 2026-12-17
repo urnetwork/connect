@@ -30,12 +30,19 @@ type testMoveH1Request struct {
 // A local TLS WebSocket server standing in for a platform edge. It presents a
 // certificate for `certificateHosts` and records the server name each client
 // hello asked for and each upgrade's host and move header. The tests reach it
-// only through a dial seam that maps a documentation address onto it.
+// only through a dial seam that maps a documentation address onto it. It can
+// hold its upgrades before their 101 (holdUpgrades).
 type testMoveH1Server struct {
 	address     string
 	roots       *x509.CertPool
 	serverNames chan string
 	requests    chan testMoveH1Request
+
+	stateLock sync.Mutex
+	// while holding, each upgrade request is offered on `heldRequests` and
+	// waits for `upgradeGate` to close before its 101
+	heldRequests chan testMoveH1Request
+	upgradeGate  chan struct{}
 }
 
 func newTestMoveH1Server(t *testing.T, certificateHosts ...string) *testMoveH1Server {
@@ -66,6 +73,27 @@ func newTestMoveH1ServerWithCertificate(t *testing.T, certPem []byte, keyPem []b
 	}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		// a held upgrade has reached this edge, but no connection to the edge
+		// exists until the gate opens and the 101 is sent
+		heldRequests, upgradeGate := func() (chan testMoveH1Request, chan struct{}) {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			return self.heldRequests, self.upgradeGate
+		}()
+		if upgradeGate != nil {
+			select {
+			case heldRequests <- testMoveH1Request{
+				host:        request.Host,
+				moveVersion: request.Header.Get(HeaderResidentMoveVersion),
+			}:
+			default:
+			}
+			select {
+			case <-upgradeGate:
+			case <-request.Context().Done():
+				return
+			}
+		}
 		conn, err := upgrader.Upgrade(w, request, nil)
 		if err != nil {
 			return
@@ -96,6 +124,23 @@ func newTestMoveH1ServerWithCertificate(t *testing.T, certPem []byte, keyPem []b
 	t.Cleanup(server.Close)
 	self.address = server.Listener.Addr().String()
 	return self
+}
+
+// Holds each later upgrade before its 101 until the returned release, so a
+// test can look at the client while an upgrade request has reached this edge
+// and no connection to the edge can exist yet. Each held request is sent,
+// without a connection, on the returned channel. The release lets every held
+// and later upgrade go, and may be called more than once.
+func (self *testMoveH1Server) holdUpgrades() (<-chan testMoveH1Request, func()) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	heldRequests := make(chan testMoveH1Request, 64)
+	upgradeGate := make(chan struct{})
+	self.heldRequests = heldRequests
+	self.upgradeGate = upgradeGate
+	return heldRequests, sync.OnceFunc(func() {
+		close(upgradeGate)
+	})
 }
 
 // A client strategy whose every stream dial goes through `dial`, and whose
@@ -261,6 +306,80 @@ func TestPlatformTransportH1MoveDialKeepsTheHostname(t *testing.T) {
 	}
 	if got := tracker.preferredTargetIps(testMoveHost, 0, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
 		t.Fatalf("preference after the arrival = %v", got)
+	}
+}
+
+// Holds the first record `tracker` makes -- a move's preference or a failed
+// target -- on the recording goroutine until the returned release, which the
+// test's cleanup also calls. The returned channel closes once the record is
+// reached.
+func holdTestMoveRecord(t *testing.T, tracker *ResidentMoveTracker) (<-chan struct{}, func()) {
+	t.Helper()
+	recording := make(chan struct{})
+	release := make(chan struct{})
+	var holdOnce sync.Once
+	tracker.recordTargetsForTest = func() {
+		holdOnce.Do(func() {
+			close(recording)
+			<-release
+		})
+	}
+	releaseRecord := sync.OnceFunc(func() {
+		close(release)
+	})
+	t.Cleanup(releaseRecord)
+	return recording, releaseRecord
+}
+
+// An H1 replacement notes its arrival at the move's target before it publishes
+// its connection, so a reader that sees the connection sees the arrival and
+// its preference: a compulsory move, which resolves on the connection, counts
+// the arrival. The tracker holds the replacement at its arrival's record, and
+// the test looks at the transport there.
+func TestPlatformTransportH1ArrivalIsNotedBeforeTheConnectionIsPublished(t *testing.T) {
+	server := newTestMoveH1Server(t, testMoveHost)
+	seam := newTestMoveDialSeam(server.address, testMoveTargetAddress(testMoveTargetIpv4))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	strategy := newTestMoveStrategy(t, ctx, server.roots, seam.dial)
+
+	settings := testingPlatformTransportSettings()
+	tracker := NewResidentMoveTracker()
+	plan := PlanResidentMove(
+		testCompulsoryMove(testMoveTargetIpv4),
+		[]ResidentMoveTransport{testDirectMoveTransport(0)},
+		settings,
+		tracker,
+		time.Now(),
+	)
+	recording, releaseRecord := holdTestMoveRecord(t, tracker)
+	settings.ResidentMoveTracker = tracker
+	settings.ResidentMoveDial = plan.Dial
+	transport := NewPlatformTransportWithTargetMode(
+		ctx,
+		strategy,
+		NewRouteManager(ctx, "move-h1-arrival"),
+		"wss://"+testMoveHost,
+		testingFamilyAuth(),
+		TransportModeH1,
+		settings,
+	)
+	defer transport.Close()
+
+	receiveTestMoveValue(t, recording, "the H1 replacement noted no arrival")
+	connected := transport.IsConnected()
+	releaseRecord()
+	if connected {
+		t.Fatal("the H1 replacement published its connection before it noted its arrival")
+	}
+	if resolution := plan.Dial.Wait(ctx, transport, 10*time.Second); resolution != ResidentMoveResolutionConnected {
+		t.Fatalf("resolution = %d, want connected", resolution)
+	}
+	if !plan.Dial.Arrived() {
+		t.Fatal("the compulsory move resolved on a connection whose arrival was not noted")
+	}
+	if got := tracker.preferredTargetIps(testMoveHost, 0, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
+		t.Fatalf("preference at the connection = %v", got)
 	}
 }
 
@@ -791,6 +910,57 @@ func TestPlatformTransportH3MoveDialKeepsTheServerName(t *testing.T) {
 	}
 }
 
+// An H3 replacement notes its arrival at the move's target before it publishes
+// its connection, as an H1 one does
+// (TestPlatformTransportH1ArrivalIsNotedBeforeTheConnectionIsPublished). The
+// tracker holds the replacement at its arrival's record, and the test looks at
+// the transport there.
+func TestPlatformTransportH3ArrivalIsNotedBeforeTheConnectionIsPublished(t *testing.T) {
+	server := newTestMoveH3Server(t, testMoveHost)
+	settings, _ := testMoveH3Settings(t, server, testMoveTargetIpv4)
+	tracker := NewResidentMoveTracker()
+	h3Transport := testDirectMoveTransport(0)
+	h3Transport.activeMode = TransportModeH3
+	plan := PlanResidentMove(
+		testCompulsoryMove(testMoveTargetIpv4),
+		[]ResidentMoveTransport{h3Transport},
+		settings,
+		tracker,
+		time.Now(),
+	)
+	recording, releaseRecord := holdTestMoveRecord(t, tracker)
+	settings.ResidentMoveTracker = tracker
+	settings.ResidentMoveDial = plan.Dial
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	transport := NewPlatformTransportWithTargetMode(
+		ctx,
+		NewClientStrategyWithDefaults(ctx),
+		NewRouteManager(ctx, "move-h3-arrival"),
+		"https://"+testMoveHost,
+		testingFamilyAuth(),
+		TransportModeH3,
+		settings,
+	)
+	defer transport.Close()
+
+	receiveTestMoveValue(t, recording, "the H3 replacement noted no arrival")
+	connected := transport.IsConnected()
+	releaseRecord()
+	if connected {
+		t.Fatal("the H3 replacement published its connection before it noted its arrival")
+	}
+	if resolution := plan.Dial.Wait(ctx, transport, 10*time.Second); resolution != ResidentMoveResolutionConnected {
+		t.Fatalf("resolution = %d, want connected", resolution)
+	}
+	if !plan.Dial.Arrived() {
+		t.Fatal("the compulsory move resolved on a connection whose arrival was not noted")
+	}
+	if got := tracker.preferredTargetIps(testMoveHost, 4, time.Now()); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
+		t.Fatalf("preference at the H3 connection = %v", got)
+	}
+}
+
 // QUIC verifies the platform hostname at the target: a target with another
 // name's certificate fails the move with a TLS reason.
 func TestPlatformTransportH3MoveDialVerifiesTheServerNameCertificate(t *testing.T) {
@@ -1018,10 +1188,10 @@ func TestMoveDialOverrideMatchesOnlyItsHost(t *testing.T) {
 	if none.matches(testMoveHostAddress()) {
 		t.Fatal("a nil override matched")
 	}
-	if got := override.targetIpsForNetwork("tcp4"); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
+	if got := override.dialIpsForNetwork("tcp4"); !slices.Equal(got, []netip.Addr{testMoveTargetIpv4}) {
 		t.Fatalf("tcp4 targets = %v", got)
 	}
-	if got := override.targetIpsForNetwork("tcp6"); !slices.Equal(got, []netip.Addr{testMoveTargetIpv6}) {
+	if got := override.dialIpsForNetwork("tcp6"); !slices.Equal(got, []netip.Addr{testMoveTargetIpv6}) {
 		t.Fatalf("tcp6 targets = %v", got)
 	}
 	if got := override.udpAddrs(6, 443); len(got) != 1 || got[0].String() != "[2001:db8::10]:443" {

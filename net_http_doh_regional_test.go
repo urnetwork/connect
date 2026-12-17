@@ -58,10 +58,103 @@ func TestRegionalRemoteDohUrls(t *testing.T) {
 		t.Fatalf("cn default v4 = %v, expected %v", tunnelUrls, defaults.RemoteDohUrlsIpv4)
 	}
 
-	for _, countryCode := range []string{"us", "ru", ""} {
+	for _, countryCode := range []string{"us", "ir", ""} {
 		if urls := remoteDohUrls(IngressDohSettings(countryCode, nil, nil), 4); !slices.Equal(urls, defaults.RemoteDohUrlsIpv4) {
 			t.Fatalf("%q control v4 = %v, expected %v", countryCode, urls, defaults.RemoteDohUrlsIpv4)
 		}
+	}
+}
+
+// ru was a connection region with plain resolvers only, which a lookup
+// reaches last, so a ru ingress lookup on a network that black-holes the
+// default DoH servers had no encrypted server of its own to ask (a gap found
+// for monitor alert 217). ru now has bootstrap DoH presets, which lead its
+// control lookups as cn's do: with every other server black-holed, a lookup
+// resolves through a ru preset. The transport answers only the preset hosts,
+// so nothing leaves the process.
+func TestRuIngressResolvesThroughItsDohPresetsWhenDefaultsBlocked(t *testing.T) {
+	presetsIpv4, _ := RegionalControlDohUrls("ru")
+	if len(presetsIpv4) == 0 {
+		t.Fatal("ru has no bootstrap DoH presets")
+	}
+	presetHosts := map[string]bool{}
+	for _, presetUrl := range presetsIpv4 {
+		_, addr, err := ParseControlDohUrl(presetUrl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		presetHosts[addr.String()] = true
+	}
+	answer := netip.MustParseAddr("192.0.2.11")
+	transport := dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if !presetHosts[request.URL.Hostname()] {
+			return nil, errors.New("blocked")
+		}
+		recorder := httptest.NewRecorder()
+		writeDohWire(recorder, request, []netip.Addr{answer}, 60, false)
+		response := recorder.Result()
+		response.Request = request
+		return response, nil
+	})
+	client := &http.Client{Transport: transport}
+
+	settings := IngressDohSettings("ru", nil, nil)
+	settings.DohServerStagger = 0
+	addrs := DohQueryWithClient(context.Background(), client, 4, "A", settings, "api.example.test")
+	if _, ok := addrs[answer]; !ok {
+		t.Fatalf("ru lookup = %v, expected %v from a ru preset", addrs, answer)
+	}
+
+	// an undisclosed region never asks them
+	settings = IngressDohSettings("", nil, nil)
+	settings.DohServerStagger = 0
+	if addrs := DohQueryWithClient(context.Background(), client, 4, "A", settings, "api.example.test"); len(addrs) != 0 {
+		t.Fatalf("undisclosed lookup = %v, expected none", addrs)
+	}
+}
+
+// The ru presets lead the ru control lookups ahead of the defaults, v4 only,
+// and keep the plain fallback behind them. Each is addressed by ip and is an
+// address of an operator whose DoH name the dial sends (dohOperatorTlsNames).
+// Its operator's certificate names its v4 addresses and none of its v6 ones
+// (checked 2026-12-07), so a v6 preset could not take the nameless retry a
+// censor that stops the name forces (net_http_doh_tls_name.go).
+func TestRuBootstrapDohPresetsAreNamedV4(t *testing.T) {
+	presetsIpv4, presetsIpv6 := RegionalControlDohUrls("ru")
+	if len(presetsIpv4) == 0 {
+		t.Fatal("ru has no bootstrap DoH presets")
+	}
+	if len(presetsIpv6) != 0 {
+		t.Errorf("ru v6 presets = %v, want none", presetsIpv6)
+	}
+	for _, presetUrl := range presetsIpv4 {
+		parsedUrl, addr, err := ParseControlDohUrl(presetUrl)
+		if err != nil || parsedUrl != presetUrl || !addr.Is4() {
+			t.Errorf("ru preset %s parses as %q %v (%v), want itself at a v4 address", presetUrl, parsedUrl, addr, err)
+			continue
+		}
+		if tlsServerName, ok := DohTlsServerName(addr.String()); !ok || !testIsTlsHostName(tlsServerName) {
+			t.Errorf("ru preset %s dials with name %q (operator known %t), want its operator's host name", presetUrl, tlsServerName, ok)
+		}
+	}
+
+	defaults := DefaultDnsResolverSettings()
+	if urls := remoteDohUrls(IngressDohSettings("ru", nil, nil), 4); !slices.Equal(urls, slices.Concat(presetsIpv4, defaults.RemoteDohUrlsIpv4)) {
+		t.Errorf("ru control v4 = %v, want the ru presets ahead of %v", urls, defaults.RemoteDohUrlsIpv4)
+	}
+	if urls := remoteDohUrls(IngressDohSettings("ru", nil, nil), 6); !slices.Equal(urls, defaults.RemoteDohUrlsIpv6) {
+		t.Errorf("ru control v6 = %v, want the defaults %v", urls, defaults.RemoteDohUrlsIpv6)
+	}
+	strategy := IngressDnsStrategyForCountry("ru")
+	if !slices.Equal(strategy.DohUrlsIpv4, presetsIpv4) || len(strategy.DohUrlsIpv6) != 0 {
+		t.Errorf("ru ingress doh = %v %v, want the presets", strategy.DohUrlsIpv4, strategy.DohUrlsIpv6)
+	}
+	if !slices.Equal(strategy.PlainDnsIpv4, RegionalDnsServerIps("ru")) || !slices.Equal(strategy.PlainDnsIpv6, RegionalDnsServerIpv6s("ru")) {
+		t.Errorf("ru ingress plain dns = %v %v, want the recommendation", strategy.PlainDnsIpv4, strategy.PlainDnsIpv6)
+	}
+	// the tunnel's resolver never takes them
+	if urls := remoteDohUrls(DefaultDohSettings(), 4); !slices.Equal(urls, defaults.RemoteDohUrlsIpv4) {
+		t.Errorf("default v4 = %v, want %v", urls, defaults.RemoteDohUrlsIpv4)
 	}
 }
 

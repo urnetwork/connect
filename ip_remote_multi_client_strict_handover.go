@@ -123,14 +123,15 @@ func (self *multiClientWindow) strictAdmissionCapacity(windowSizeHardMax int) in
 	return self.strictAdmissionCapacityWithLock(windowSizeHardMax)
 }
 
-// The window size resize and selection read, under the same lock.
+// The window size resize and selection read, under the same lock, within
+// the window's carrier share (ip_remote_multi_client_carrier.go).
 //
 // must be called with stateLock
 func (self *multiClientWindow) windowSizeWithLock() WindowSizeSettings {
 	if _, profileWindowSize, ok := self.performanceProfile.FixedWindow(); ok {
-		return profileWindowSize
+		return self.carrierCappedWindowSizeWithLock(profileWindowSize)
 	}
-	return self.defaultWindowSizeWithLock()
+	return self.carrierCappedWindowSizeWithLock(self.defaultWindowSizeWithLock())
 }
 
 // Whether the enumerator may list or mint for this window now. A strict
@@ -168,6 +169,10 @@ func (self *multiClientWindow) offerPassCandidate(
 	expirationTime time.Time,
 	serviceOwners ...*tcpSynRetry,
 ) bool {
+	// The window names the candidate from its hand-out until it is admitted
+	// or dropped (windowCandidateName). Named before the offer: once taken,
+	// the args are the expansion's.
+	args.candidateName = self.nameCandidate(args.Destination)
 	var offered bool
 	if demandRead == nil {
 		offered = self.offerClientArgs(args, expirationTime, serviceOwners...)
@@ -176,6 +181,8 @@ func (self *multiClientWindow) offerPassCandidate(
 	}
 	if offered {
 		self.noteStrictPassCandidateOffered()
+	} else {
+		args.candidateName.release()
 	}
 	return offered
 }

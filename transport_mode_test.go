@@ -28,7 +28,6 @@ func TestInactiveDrainIgnoresEqualPriorityMode(t *testing.T) {
 	go transport.runInactiveDrain(
 		ctx,
 		TransportModeH1,
-		1,
 		&atomic.Uint64{},
 		&atomic.Uint64{},
 		func() {
@@ -59,7 +58,6 @@ func TestInactiveDrainHasAbsoluteDeadlineDespitePayload(t *testing.T) {
 	go transport.runInactiveDrain(
 		ctx,
 		TransportModeH3Dns,
-		1,
 		&reads,
 		&writes,
 		func() { close(canceled) },

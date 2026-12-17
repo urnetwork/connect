@@ -122,12 +122,15 @@ func (self *testProviderLocalClock) next(t *testing.T) testProviderLocalWait {
 	}
 }
 
+// testProviderLocalNetworksSettings is the default snapshot settings, the
+// interface-prefix caps included, with an interval and a settle delay the
+// tests fire by hand.
 func testProviderLocalNetworksSettings() *providerLocalNetworksSettings {
-	return &providerLocalNetworksSettings{
-		RefreshInterval:         time.Minute,
-		NetworkChangeDelay:      time.Second,
-		MaxObservedAddressCount: 16,
-	}
+	settings := defaultProviderLocalNetworksSettings()
+	settings.RefreshInterval = time.Minute
+	settings.NetworkChangeDelay = time.Second
+	settings.MaxObservedAddressCount = 16
+	return settings
 }
 
 // newTestProviderLocalNetworks is a snapshot over an injected read and clock.
@@ -184,29 +187,40 @@ func assertProviderLocal(t *testing.T, guard *providerLocalGuard, literal string
 	}
 }
 
-// What counts as local: each public interface address and its interface
-// prefix, every IPv6 one widened to the guard's width even from a /128, a
-// wider IPv6 interface prefix kept as reported, the IPv4-mapped form of a
-// local IPv4 address, and nothing from a non-public interface address.
+// What counts as local: each public interface address, the subnet of an IPv4
+// one only when it is /28 or narrower, every IPv6 one widened to the guard's
+// width even from a /128, a wider IPv6 interface prefix kept as reported down
+// to /48 and a wider one capped to the guard's width, the IPv4-mapped form of
+// a local IPv4 address, and nothing from a non-public interface address.
+//
+// The public IPv6 addresses in these tests are from ORCHIDv2 (2001:20::/28)
+// and DRIP (2001:30::/28): reserved blocks the special-purpose registry marks
+// globally reachable, so the public rule admits them as it does a real
+// global address. The IPv6 documentation block is not public, so an
+// interface address from it would add nothing.
 func TestProviderLocalSnapshotCoversHostAndLinks(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	read := newTestProviderLocalRead(t,
 		// slaac on the provider's /64
-		"2a01:4f8:c17:1234::10/64",
+		"2001:20:0:1234::10/64",
 		// a dhcpv6 /128 in another delegation
-		"2a02:8070:aa00:1::7/128",
-		// a public ipv4 address on a /29
+		"2001:30:aa00:1::7/128",
+		// a public ipv4 address on a /29 (a static block)
 		"198.51.100.20/29",
 		// a public ipv4 address on a /32 (a vps)
 		"203.0.113.10/32",
-		// an interface prefix wider than the guard's width, as reported
-		"2a03:2000::5/40",
-		// non-public: a lan, cgnat, a ula, link-local, tailscale
+		// a public ipv4 address on a shared /24
+		"192.0.2.10/24",
+		// an interface prefix wider than the guard's width, within a site's /48
+		"2001:30:5000::5/50",
+		// an interface prefix wider than a site's
+		"2001:30:8000::5/40",
+		// non-public: a lan, cgnat, a ula, link-local
 		"192.168.1.20/24",
-		"100.101.102.103/10",
-		"fd7a:115c:a1e0::5/48",
+		"100.64.0.5/10",
+		"fd00:5::5/48",
 		"fe80::1/64",
 	)
 	networks, _ := newTestProviderLocalNetworks(t, read)
@@ -217,25 +231,30 @@ func TestProviderLocalSnapshotCoversHostAndLinks(t *testing.T) {
 		want    providerLocalVerdict
 	}{
 		// the host's own ipv6, its router and another host on its /64
-		{"2a01:4f8:c17:1234::10", providerLocalYes},
-		{"2a01:4f8:c17:1234::1", providerLocalYes},
-		{"2a01:4f8:c17:1234::beef", providerLocalYes},
+		{"2001:20:0:1234::10", providerLocalYes},
+		{"2001:20:0:1234::1", providerLocalYes},
+		{"2001:20:0:1234::beef", providerLocalYes},
 		// the household's other subnets in the /56
-		{"2a01:4f8:c17:12ab::5", providerLocalYes},
-		{"2a01:4f8:c17:1200::", providerLocalYes},
-		{"2a01:4f8:c17:12ff:ffff:ffff:ffff:ffff", providerLocalYes},
+		{"2001:20:0:12ab::5", providerLocalYes},
+		{"2001:20:0:1200::", providerLocalYes},
+		{"2001:20:0:12ff:ffff:ffff:ffff:ffff", providerLocalYes},
 		// just outside the /56
-		{"2a01:4f8:c17:11ff:ffff:ffff:ffff:ffff", providerLocalNo},
-		{"2a01:4f8:c17:1300::", providerLocalNo},
+		{"2001:20:0:11ff:ffff:ffff:ffff:ffff", providerLocalNo},
+		{"2001:20:0:1300::", providerLocalNo},
 		// the dhcpv6 /128 still covers its /56
-		{"2a02:8070:aa00:1::7", providerLocalYes},
-		{"2a02:8070:aa00:ff::1", providerLocalYes},
-		{"2a02:8070:aa01::1", providerLocalNo},
-		// the /40 interface prefix (2a03:2000::/40) is kept as reported
-		{"2a03:2000::5", providerLocalYes},
-		{"2a03:2000:ff:ffff::1", providerLocalYes},
-		{"2a03:2000:100::1", providerLocalNo},
-		{"2a03:2001::1", providerLocalNo},
+		{"2001:30:aa00:1::7", providerLocalYes},
+		{"2001:30:aa00:ff::1", providerLocalYes},
+		{"2001:30:aa01::1", providerLocalNo},
+		// the /50 interface prefix (2001:30:5000::/50) is kept as reported
+		{"2001:30:5000::5", providerLocalYes},
+		{"2001:30:5000:3fff:ffff::1", providerLocalYes},
+		{"2001:30:5000:4000::1", providerLocalNo},
+		{"2001:30:5001::1", providerLocalNo},
+		// the /40 adds only the /56 around its address
+		{"2001:30:8000::5", providerLocalYes},
+		{"2001:30:8000:ff::1", providerLocalYes},
+		{"2001:30:8000:100::1", providerLocalNo},
+		{"2001:30:80ff:ffff::1", providerLocalNo},
 		// the ipv4 /29 and its neighbors
 		{"198.51.100.16", providerLocalYes},
 		{"198.51.100.20", providerLocalYes},
@@ -246,13 +265,18 @@ func TestProviderLocalSnapshotCoversHostAndLinks(t *testing.T) {
 		{"203.0.113.10", providerLocalYes},
 		{"203.0.113.9", providerLocalNo},
 		{"203.0.113.11", providerLocalNo},
+		// the shared /24 adds its address alone
+		{"192.0.2.10", providerLocalYes},
+		{"192.0.2.11", providerLocalNo},
+		{"192.0.2.1", providerLocalNo},
 		// the mapped form of a local ipv4 address is local too
 		{"::ffff:203.0.113.10", providerLocalYes},
 		{"::ffff:198.51.100.17", providerLocalYes},
 		{"::ffff:203.0.113.11", providerLocalNo},
+		{"::ffff:192.0.2.11", providerLocalNo},
 		// ordinary public destinations
-		{"2001:4860:4860::8888", providerLocalNo},
-		{"8.8.8.8", providerLocalNo},
+		{"2001:20:ffff::1", providerLocalNo},
+		{"203.0.113.200", providerLocalNo},
 	} {
 		assertProviderLocal(t, guard, c.literal, c.want)
 	}
@@ -261,18 +285,177 @@ func TestProviderLocalSnapshotCoversHostAndLinks(t *testing.T) {
 	if snapshot == nil {
 		t.Fatal("no snapshot after the first guard")
 	}
-	// the non-public interface addresses contribute nothing
-	if len(snapshot.ipv4Ranges) != 2 || len(snapshot.ipv6Subnets) != 2 || len(snapshot.ipv6Prefixes) != 1 {
-		t.Fatalf("snapshot = %+v, want two ipv4 ranges, two ipv6 subnets and one wider ipv6 prefix", snapshot)
+	// the non-public interface addresses contribute nothing, and the /40 is
+	// one more subnet, not a prefix
+	if len(snapshot.ipv4Ranges) != 3 || len(snapshot.ipv6Subnets) != 3 || len(snapshot.ipv6Prefixes) != 1 {
+		t.Fatalf("snapshot = %+v, want three ipv4 ranges, three ipv6 subnets and one wider ipv6 prefix", snapshot)
 	}
 
 	// the width is the policy's: /64 keeps the household's other subnets public
 	guard64 := testProviderLocalGuard(ctx, networks, 64)
-	assertProviderLocal(t, guard64, "2a01:4f8:c17:1234::beef", providerLocalYes)
-	assertProviderLocal(t, guard64, "2a01:4f8:c17:12ab::5", providerLocalNo)
-	// a wider interface prefix is kept at any width
-	assertProviderLocal(t, guard64, "2a03:2000:ff:ffff::1", providerLocalYes)
-	assertProviderLocal(t, guard64, "2a03:2000:100::1", providerLocalNo)
+	assertProviderLocal(t, guard64, "2001:20:0:1234::beef", providerLocalYes)
+	assertProviderLocal(t, guard64, "2001:20:0:12ab::5", providerLocalNo)
+	// a kept interface prefix is kept at any width
+	assertProviderLocal(t, guard64, "2001:30:5000:3fff:ffff::1", providerLocalYes)
+	assertProviderLocal(t, guard64, "2001:30:5000:4000::1", providerLocalNo)
+	// and a capped one gives the policy's width
+	assertProviderLocal(t, guard64, "2001:30:8000::ffff", providerLocalYes)
+	assertProviderLocal(t, guard64, "2001:30:8000:ff::1", providerLocalNo)
+}
+
+// An IPv4 interface subnet is local whole only when it is /28 or narrower: a
+// static block one operator holds, or a point-to-point uplink whose far end
+// is the ISP's router. A wider one adds the address alone. On a host, a
+// public IPv4 address with a wider subnet sits on a shared segment, a hosting
+// provider's or an ISP's customer segment, whose other addresses are other
+// customers' hosts and their gateway, and refusing them refused unrelated
+// public destinations. The boundary is /28 against /27.
+func TestProviderLocalIpv4InterfaceSubnetOnlyWhenSmall(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	read := newTestProviderLocalRead(t,
+		// a vps on a shared /24
+		"203.0.113.10/24",
+		// a static block on a /28, and a /27, just wider
+		"198.51.100.20/28",
+		"198.51.100.70/27",
+		// a point-to-point uplink
+		"192.0.2.100/31",
+	)
+	networks, _ := newTestProviderLocalNetworks(t, read)
+	guard := testProviderLocalGuard(ctx, networks, 56)
+
+	for _, c := range []struct {
+		literal string
+		want    providerLocalVerdict
+	}{
+		// the vps: its address, not its neighbors or the segment's gateway
+		{"203.0.113.10", providerLocalYes},
+		{"203.0.113.11", providerLocalNo},
+		{"203.0.113.1", providerLocalNo},
+		{"203.0.113.254", providerLocalNo},
+		// the /28 is local whole
+		{"198.51.100.16", providerLocalYes},
+		{"198.51.100.20", providerLocalYes},
+		{"198.51.100.31", providerLocalYes},
+		{"198.51.100.15", providerLocalNo},
+		{"198.51.100.32", providerLocalNo},
+		// the /27 adds its address alone
+		{"198.51.100.70", providerLocalYes},
+		{"198.51.100.64", providerLocalNo},
+		{"198.51.100.71", providerLocalNo},
+		{"198.51.100.95", providerLocalNo},
+		// the /31 is this host and the far end
+		{"192.0.2.100", providerLocalYes},
+		{"192.0.2.101", providerLocalYes},
+		{"192.0.2.99", providerLocalNo},
+		{"192.0.2.102", providerLocalNo},
+		// the mapped forms follow
+		{"::ffff:203.0.113.10", providerLocalYes},
+		{"::ffff:203.0.113.11", providerLocalNo},
+		{"::ffff:198.51.100.31", providerLocalYes},
+	} {
+		assertProviderLocal(t, guard, c.literal, c.want)
+	}
+}
+
+// An IPv6 interface prefix wider than the guard's /56 is kept as reported
+// only down to /48, a site's allocation. A wider one, an ISP's prefix on a
+// tunnel or a bogus mask, adds only the guard's width around the address, at
+// any width. The boundary is /48 against /47.
+func TestProviderLocalIpv6InterfacePrefixKeptOnlyToSiteAllocation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	read := newTestProviderLocalRead(t,
+		"2001:30:5000::5/48",
+		"2001:30:2::5/47",
+		"2001:20:0:1::5/40",
+	)
+	networks, _ := newTestProviderLocalNetworks(t, read)
+	guard := testProviderLocalGuard(ctx, networks, 56)
+
+	for _, c := range []struct {
+		literal string
+		want    providerLocalVerdict
+	}{
+		// the /48 is kept past the /56, to its own end
+		{"2001:30:5000::5", providerLocalYes},
+		{"2001:30:5000:ff00::1", providerLocalYes},
+		{"2001:30:5000:ffff:ffff:ffff:ffff:ffff", providerLocalYes},
+		{"2001:30:4fff:ffff::1", providerLocalNo},
+		{"2001:30:5001::1", providerLocalNo},
+		// the /47 adds only the /56 around its address
+		{"2001:30:2::5", providerLocalYes},
+		{"2001:30:2:ff::1", providerLocalYes},
+		{"2001:30:2:100::1", providerLocalNo},
+		{"2001:30:3::1", providerLocalNo},
+		// and so does the /40
+		{"2001:20:0:1::5", providerLocalYes},
+		{"2001:20:0:ff::1", providerLocalYes},
+		{"2001:20:0:100::1", providerLocalNo},
+		{"2001:20:ff:ffff::1", providerLocalNo},
+	} {
+		assertProviderLocal(t, guard, c.literal, c.want)
+	}
+
+	guard64 := testProviderLocalGuard(ctx, networks, 64)
+	// the /48 at any width
+	assertProviderLocal(t, guard64, "2001:30:5000:ff00::1", providerLocalYes)
+	// the capped /47 gives the policy's width, here the address's /64
+	assertProviderLocal(t, guard64, "2001:30:2::ffff", providerLocalYes)
+	assertProviderLocal(t, guard64, "2001:30:2:ff::1", providerLocalNo)
+}
+
+// A very short interface mask, which an overlay network or a misconfigured
+// tunnel can carry, never makes a large part of the internet local: an IPv4
+// /8 or /0 adds the address alone, and an IPv6 /16 or /0 the /56 around the
+// address.
+func TestProviderLocalShortInterfacePrefixAddsOnlyTheAddress(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	read := newTestProviderLocalRead(t,
+		"198.51.100.200/8",
+		"192.0.2.50/0",
+		"2001:30:8000::5/16",
+		"2001:20:4000::5/0",
+	)
+	networks, _ := newTestProviderLocalNetworks(t, read)
+	guard := testProviderLocalGuard(ctx, networks, 56)
+
+	for _, c := range []struct {
+		literal string
+		want    providerLocalVerdict
+	}{
+		{"198.51.100.200", providerLocalYes},
+		{"198.51.100.201", providerLocalNo},
+		{"198.51.100.1", providerLocalNo},
+		{"192.0.2.50", providerLocalYes},
+		{"192.0.2.51", providerLocalNo},
+		{"203.0.113.1", providerLocalNo},
+		{"::ffff:192.0.2.50", providerLocalYes},
+		{"::ffff:203.0.113.1", providerLocalNo},
+		{"2001:30:8000::5", providerLocalYes},
+		{"2001:30:8000:ff::1", providerLocalYes},
+		{"2001:30:8001::1", providerLocalNo},
+		{"2001:30:1::1", providerLocalNo},
+		{"2001:20:4000::5", providerLocalYes},
+		{"2001:20:4000:ff::1", providerLocalYes},
+		{"2001:20:4001::1", providerLocalNo},
+		{"2001:20:1::1", providerLocalNo},
+	} {
+		assertProviderLocal(t, guard, c.literal, c.want)
+	}
+
+	snapshot := networks.snapshot.Load()
+	if snapshot == nil {
+		t.Fatal("no snapshot after the first guard")
+	}
+	if len(snapshot.ipv4Ranges) != 2 || len(snapshot.ipv6Subnets) != 2 || len(snapshot.ipv6Prefixes) != 0 {
+		t.Fatalf("snapshot = %+v, want two ipv4 addresses, two ipv6 subnets and no wider ipv6 prefix", snapshot)
+	}
 }
 
 // The width setting: the default is /56, and values outside 1 to 64 mean 64.
@@ -416,7 +599,9 @@ func TestProviderLocalRefreshOnNetworkChange(t *testing.T) {
 
 // Before the first read succeeds the guard fails closed: every otherwise
 // public destination is a drop with its own reason, not an incident. The
-// loop retries on its interval, and the first good read ends it.
+// loop retries on its interval, and the first good read ends it. After it, a
+// provider-local destination is a drop with the reason provider-local, also
+// not an incident, while a non-public one stays an incident throughout.
 func TestProviderLocalFailsClosedBeforeFirstRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -452,7 +637,7 @@ func TestProviderLocalFailsClosedBeforeFirstRead(t *testing.T) {
 		t.Fatal("an observed address published a snapshot before the first read")
 	}
 
-	read.set(t, "2a01:4f8:c17:1234::10/64")
+	read.set(t, "2001:20:0:1234::10/64")
 	wait.fire <- time.Time{}
 	clock.next(t)
 	other := testEgressPath(4, "198.51.100.8")
@@ -461,8 +646,13 @@ func TestProviderLocalFailsClosedBeforeFirstRead(t *testing.T) {
 		t.Fatalf("a public destination after the first good read: %s, want allow", r)
 	}
 	// and the observed address kept before the read now counts
-	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, testEgressPath(4, "203.0.113.10"), nil); r != SecurityPolicyResultIncident {
-		t.Fatalf("the observed address after the first good read: %s, want incident", r)
+	observed := testEgressPath(4, "203.0.113.10")
+	observed.DestinationPort = 8080
+	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, observed, nil); r != SecurityPolicyResultDrop {
+		t.Fatalf("the observed address after the first good read: %s, want drop", r)
+	}
+	if count := stats.Reasons(false)[SecurityPolicyReasonProviderLocal][newSecurityDestinationPort(observed)]; count != 1 {
+		t.Fatalf("provider-local count for the observed address = %d, want 1; reasons = %v", count, stats.Reasons(false))
 	}
 }
 
@@ -729,19 +919,20 @@ func TestProviderConstructionPathsInstallProviderLocalGuard(t *testing.T) {
 }
 
 // The client role is unchanged: DefaultSecurityPolicy, used directly, allows
-// the public destinations the provider role refuses because they are inside
-// the provider host's prefixes. The guard belongs to the provider role only.
+// the public destinations the provider role refuses, as drops, because they
+// are inside the provider host's prefixes. The guard belongs to the provider
+// role only.
 func TestClientPolicyAllowsProviderLocalDestinations(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	read := newTestProviderLocalRead(t, "2a01:4f8:c17:1234::10/64", "203.0.113.10/32")
+	read := newTestProviderLocalRead(t, "2001:20:0:1234::10/64", "203.0.113.10/32")
 	networks, _ := newTestProviderLocalNetworks(t, read)
 	provider := newTestProviderSecurityPolicy(ctx, networks, DefaultSecurityPolicyStatsCollector())
 	client := DefaultSecurityPolicy(ctx)
 
 	sourcePort := 41000
-	for _, literal := range []string{"2a01:4f8:c17:1234::10", "2a01:4f8:c17:1234::1", "2a01:4f8:c17:12ab::5", "203.0.113.10", "::ffff:203.0.113.10"} {
+	for _, literal := range []string{"2001:20:0:1234::10", "2001:20:0:1234::1", "2001:20:0:12ab::5", "203.0.113.10", "::ffff:203.0.113.10"} {
 		for _, service := range []struct {
 			protocol IpProtocol
 			port     int
@@ -764,38 +955,41 @@ func TestClientPolicyAllowsProviderLocalDestinations(t *testing.T) {
 			if r, _ := client.InspectEgress(protocol.ProvideMode_Public, path, service.payload); r != SecurityPolicyResultAllow {
 				t.Errorf("client %s %s/%d = %s, want allow", literal, service.protocol, service.port, r)
 			}
-			if r, _ := provider.InspectIngress(protocol.ProvideMode_Public, path, service.payload); r != SecurityPolicyResultIncident {
-				t.Errorf("provider %s %s/%d = %s, want incident", literal, service.protocol, service.port, r)
+			if r, _ := provider.InspectIngress(protocol.ProvideMode_Public, path, service.payload); r != SecurityPolicyResultDrop {
+				t.Errorf("provider %s %s/%d = %s, want drop", literal, service.protocol, service.port, r)
 			}
 		}
 	}
 }
 
-// A provider-local refusal is counted under its own reason, apart from
-// not-public, on the per-packet and the group paths.
+// A provider-local refusal is a drop counted under its own reason, apart
+// from not-public, which stays an incident, on the per-packet and the group
+// paths.
 func TestSecurityPolicyReasonProviderLocal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	read := newTestProviderLocalRead(t, "2a01:4f8:c17:1234::10/64")
+	read := newTestProviderLocalRead(t, "2001:20:0:1234::10/64")
 	networks, _ := newTestProviderLocalNetworks(t, read)
 	stats := DefaultSecurityPolicyStatsCollector()
 	policy := newTestProviderSecurityPolicy(ctx, networks, stats)
 
-	local := testEgressPath(6, "2a01:4f8:c17:1234::1")
+	local := testEgressPath(6, "2001:20:0:1234::1")
 	local.DestinationPort = 8080
-	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, local, nil); r != SecurityPolicyResultIncident {
-		t.Fatalf("local destination = %s, want incident", r)
+	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, local, nil); r != SecurityPolicyResultDrop {
+		t.Fatalf("local destination = %s, want drop", r)
 	}
 	group := *local
 	group.DestinationPort = 8081
 	inner := policy.(*reverseSecurityPolicy).policy.(*securityPolicy)
-	if r, decision, _ := inner.inspectAndRefreshEgressGroupDetailedBorrowed(protocol.ProvideMode_Public, []IpPath{group, group}, [][]byte{nil, nil}); r != SecurityPolicyResultIncident || decision.reason != SecurityPolicyReasonProviderLocal {
-		t.Fatalf("group to a local destination = %s, %s; want incident, provider-local", r, decision.reason)
+	if r, decision, _ := inner.inspectAndRefreshEgressGroupDetailedBorrowed(protocol.ProvideMode_Public, []IpPath{group, group}, [][]byte{nil, nil}); r != SecurityPolicyResultDrop || decision.reason != SecurityPolicyReasonProviderLocal {
+		t.Fatalf("group to a local destination = %s, %s; want drop, provider-local", r, decision.reason)
 	}
 	private := testEgressPath(6, "fd00::5")
 	private.DestinationPort = 8082
-	policy.InspectIngress(protocol.ProvideMode_Public, private, nil)
+	if r, _ := policy.InspectIngress(protocol.ProvideMode_Public, private, nil); r != SecurityPolicyResultIncident {
+		t.Fatalf("private destination = %s, want incident", r)
+	}
 
 	reasons := stats.Reasons(false)
 	if count := reasons[SecurityPolicyReasonProviderLocal][newSecurityDestinationPort(local)]; count != 1 {
@@ -806,6 +1000,13 @@ func TestSecurityPolicyReasonProviderLocal(t *testing.T) {
 	}
 	if count := reasons[SecurityPolicyReasonNotPublic][newSecurityDestinationPort(private)]; count != 1 {
 		t.Errorf("not-public count = %d, want 1; reasons = %v", count, reasons)
+	}
+	results := stats.Stats(false)
+	if count := results[SecurityPolicyResultDrop][newSecurityDestinationPort(local)]; count != 1 {
+		t.Errorf("drop count for 8080 = %d, want 1; results = %v", count, results)
+	}
+	if count := results[SecurityPolicyResultIncident][newSecurityDestinationPort(local)]; count != 0 {
+		t.Errorf("incident count for 8080 = %d, want 0; results = %v", count, results)
 	}
 	if SecurityPolicyReasonProviderLocal.String() != "provider-local" || SecurityPolicyReasonProviderLocalUnknown.String() != "provider-local-unknown" {
 		t.Errorf("reason names = %q, %q", SecurityPolicyReasonProviderLocal, SecurityPolicyReasonProviderLocalUnknown)

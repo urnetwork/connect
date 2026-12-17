@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -526,5 +527,44 @@ func TestAuthFailureSourceGuardRejectsUnsafeMutants(t *testing.T) {
 		if err := authFailureSourceGuards(source, "runH1", []string{"self.ctx.Err() == nil", "refusal == 0"}); err == nil {
 			t.Fatal("missing or malformed runner passed the guard check")
 		}
+	}
+}
+
+// A dial that fails beside a live connection of its strategy is no evidence
+// about the backend, which that connection reaches: on a network that passes
+// only dns, h1 and direct H3 fail at every retry for as long as the dns
+// carrier carries the client. The transport's own backoff still grows, and
+// with no connection left the failures count again.
+func TestBackendDegraded_DialFailureBesideAConnectionDoesNotCount(t *testing.T) {
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+
+	strategy := &ClientStrategy{}
+	newTransport := func() *PlatformTransport {
+		return &PlatformTransport{
+			clientStrategy:   strategy,
+			settings:         testingDefaultPlatformTransportSettings(),
+			failBackoff:      newDialFailureBackoff(time.Second, time.Minute),
+			connectedMonitor: NewMonitor(),
+		}
+	}
+	transport := newTransport()
+	connected := newTransport()
+	connected.setRegistered(true)
+	for i := 0; i < backendDegradedFailThreshold+5; i++ {
+		transport.noteDialFailure(errors.New("synthetic dial failure"))
+	}
+	if got := consecutiveBackendFails.Load(); got != 0 || isBackendDegraded() {
+		t.Fatalf("dials failing beside a connection counted %d backend failures, degraded=%t", got, isBackendDegraded())
+	}
+	if transport.failBackoff.delay() <= 0 {
+		t.Fatal("the failures did not grow the transport's own backoff")
+	}
+	connected.setRegistered(false)
+	for i := 0; i < backendDegradedFailThreshold; i++ {
+		transport.noteDialFailure(errors.New("synthetic dial failure"))
+	}
+	if !isBackendDegraded() {
+		t.Fatal("dials failing with no connection left did not count")
 	}
 }

@@ -43,6 +43,13 @@ import (
 //   connected components of the co-association graph with at most
 //   `MaxComponentNodeCount` nodes — a larger component is a degenerate burst clique
 //   with quadratic split cost and little affinity value, and is skipped.
+// - a pass keeps two things for the next one, and publishes exactly what a pass that
+//   reads everything again would publish. The pair list stays summed and sorted: a
+//   block never changes after a newer one starts, so only the newest block's changed
+//   pairs are sorted and merged in. And a connected component keeps its clusters when
+//   none of its entities was active since the last pass. Both are dropped when a block
+//   starts, when the matrix is shed, when an entity that was already read gets names,
+//   and when a pass is aborted.
 // - a clustering pass checks the assoc ctx between phases, so teardown aborts an
 //   in-flight pass instead of letting it run out over a large matrix. the run loop
 //   drops the matrix and unregisters the memory shedder on exit (Close or parent
@@ -147,6 +154,8 @@ func ipAssocPackNodePair(a uint32, b uint32) uint64 {
 // pair is a packed index pair — a few bytes per pair instead of two addresses.
 // An entity holds an index (and counts toward `MaxEntityCount`) once it records
 // activity or appears as a pair partner.
+// Only the newest block is ever written. A clustering pass relies on that, and on this:
+// entities are only added at the end, and counts only rise.
 type ipAssocBlock struct {
 	endTime time.Time
 	// entity -> dense index into addrs/counts
@@ -212,7 +221,9 @@ type IpAssoc struct {
 	lastActive map[netip.Addr]time.Time
 	// entity -> server base names (eTLD+1), bounded small
 	baseNames map[netip.Addr][]string
-	dirty     bool
+	// increments when an entity gets names, so a pass knows to compare the names it kept
+	baseNamesVersion uint64
+	dirty            bool
 	// signaled when `dirty` rises, so the parked run loop resumes
 	dirtyWake chan struct{}
 	// generation increments when the matrix is dropped (shed or teardown), so an
@@ -342,6 +353,8 @@ func (self *IpAssoc) addActivity(addr netip.Addr) {
 			// the block is at entity capacity
 			return
 		}
+		// a pair count only ever rises together with the count of one of its entities.
+		// The clustering pass finds what changed by the counts alone
 		block.counts[idx] += 1
 
 		// pair with a bounded sample of the entities active within the association
@@ -395,6 +408,7 @@ func (self *IpAssoc) addActivity(addr netip.Addr) {
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 			self.baseNames[addr] = baseNames
+			self.baseNamesVersion += 1
 		}
 	}
 }
@@ -539,70 +553,63 @@ func (self *IpAssoc) updateClusters() {
 		}
 		self.dirty = false
 		generation = self.generation
-
-		// aggregate all available time blocks into the reusable scratch: the matrix
-		// summed on dense aggregate indexes, base names carried by reference. pairs
-		// collect as a flat slice here (cheap under the lock, and several times
+		// pairs collect as a flat slice here (cheap under the lock, and several times
 		// smaller than a map); the clustering pass sorts and coalesces them outside
 		// the lock.
-		scratch.resetAggregate()
-		for _, block := range self.blocks {
-			remap := scratch.remap[:0]
-			for i, addr := range block.addrs {
-				aggIdx := scratch.index(addr)
-				scratch.counts[aggIdx] += uint64(block.counts[i])
-				scratch.baseNames[aggIdx] = self.baseNames[addr]
-				remap = append(remap, aggIdx)
-			}
-			scratch.remap = remap
-			for packed, coCount := range block.coCounts {
-				i := remap[uint16(packed>>16)]
-				j := remap[uint16(packed)]
-				scratch.pairs = append(scratch.pairs, ipAssocAggPair{
-					key:   ipAssocPackNodePair(i, j),
-					count: coCount,
-				})
-			}
-		}
+		scratch.readMatrixWithLock(self.blocks, self.baseNames, self.baseNamesVersion)
 		return true
 	}()
 	if !dirty {
 		return
 	}
 
-	// Coalescing history and merging same-site addresses compact pairs in place.
+	// Coalescing and merging same-site addresses compact pairs in place.
 	// The next pass still needs the raw input capacity, not that smaller output.
 	rawPairCount := len(scratch.pairs)
-	members := clusterIpAssocScratch(self.ctx, scratch, self.settings.MinMeanAssociation, self.maxComponentNodes())
+	previous := self.clusters.Load()
+	clusters := clusterIpAssocScratch(self.ctx, scratch, previous, self.settings.MinMeanAssociation, self.maxComponentNodes())
 	scratch.finishPass(rawPairCount)
-	if members == nil {
+	if clusters == nil {
 		// aborted by teardown
 		return
 	}
 
-	previous := self.clusters.Load()
-	if ipAssocClustersEqual(previous.members, members) {
-		return
+	if clusters != previous {
+		// do not publish over a shed/teardown that raced this pass
+		published := func() bool {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			if generation != self.generation {
+				return false
+			}
+			self.clusters.Store(clusters)
+			return true
+		}()
+		if !published {
+			return
+		}
 	}
-	// do not publish over a shed/teardown that raced this pass
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	if generation != self.generation {
-		return
+	if clusters != previous || len(clusters.members) == 0 {
+		// the next pass may keep clusters only out of a publication built here
+		scratch.clusters = clusters
 	}
-	self.clusters.Store(&ipAssocClusters{
-		version: previous.version + 1,
-		members: members,
-	})
+	scratch.complete = true
 }
 
-// ipAssocAggPair is one aggregated pair observation: a packed pair key and its
-// summed co-occurrence count. The aggregate keeps pairs as a flat slice, sorted and
-// coalesced outside the state lock — the clustering only ever iterates pairs, and a
-// slice is several times smaller than a map at the same fill.
+// ipAssocAggPair is one aggregated pair: a packed pair key and its co-occurrence count
+// in two parts, what the ended blocks hold and what the newest block holds. The ended
+// part stays while the newest block is the same. The aggregate keeps pairs as flat
+// slices: the clustering only ever iterates pairs, and a slice is several times smaller
+// than a map at the same fill.
 type ipAssocAggPair struct {
-	key   uint64
-	count uint32
+	key         uint64
+	endedCount  uint32
+	newestCount uint32
+}
+
+// count is the pair's count over all blocks.
+func (self ipAssocAggPair) count() uint32 {
+	return self.endedCount + self.newestCount
 }
 
 // ipAssocScratch is the reusable aggregation and clustering workspace: the map is
@@ -610,28 +617,55 @@ type ipAssocAggPair struct {
 // steady-state clustering pass allocates almost nothing. finishPass shrinks storage
 // whose fill collapsed well below its high water, so one burst does not pin its
 // peak footprint.
+//
+// The aggregate also carries over from one pass to the next (kept), so a pass only does
+// the work that the activity since the last one calls for.
 type ipAssocScratch struct {
 	// aggregate matrix: entity -> dense aggregate index
 	indexes map[netip.Addr]uint32
-	// aggregate index -> entity / summed count / base names (shared, read-only)
-	addrs     []netip.Addr
-	counts    []uint64
+	// aggregate index -> entity / summed count
+	addrs  []netip.Addr
+	counts []uint64
+	// aggregate index -> base names (shared, read-only). The entities past the end have
+	// none, so without any names this is empty
 	baseNames [][]string
-	// pair observations on packed aggregate index pairs; sorted and coalesced by the
-	// clustering pass, and remapped in place onto node pairs after the name merge
+	// aggregate index -> is in a cluster of `clusters`
+	clustered []bool
+	// the newest block's pairs as this pass read them, on packed aggregate index pairs;
+	// the clustering pass remaps them onto node pairs, sorts and coalesces them in
+	// place, and merges them into nodePairs
 	pairs []ipAssocAggPair
-	// block index -> aggregate index, reused per block
-	remap []uint32
+	// the pairs of all blocks on packed node pairs, sorted and coalesced. A pass that
+	// keeps nothing starts with the ended blocks' pairs here, as pairs are read
+	nodePairs []ipAssocAggPair
+	// newest block index -> aggregate index / count as last read / whether the count
+	// rose since the last pass
+	remap         []uint32
+	newestCounts  []uint32
+	newestChanged []bool
 
-	// clustering workspace, sized to the aggregate per pass
-	parent         []uint32
+	// what the last pass read and published. Nothing carries over unless it completed
+	complete           bool
+	newestBlock        *ipAssocBlock
+	baseNamesVersion   uint64
+	clusters           *ipAssocClusters
+	minMeanAssociation float64
+	maxComponentNodes  int
+	// whether this pass continues from the last one
+	kept bool
+
+	// the nodes of the entities. They stay until there is a new entity
+	merged         bool
 	nodeIds        []int32
-	nodeCounts     []uint64
 	nodeMemberInit []int32
 	nodeMembers    []uint32
+
+	// clustering workspace, sized to the aggregate per pass
+	nodeCounts     []uint64
 	memberFill     []int32
-	compParent     []uint32
+	parent         []uint32
 	compSizes      []int32
+	compChanged    []bool
 	compIds        []int32
 	compInit       []int32
 	compNodes      []uint32
@@ -653,7 +687,12 @@ func (self *ipAssocScratch) resetAggregate() {
 	self.addrs = self.addrs[:0]
 	self.counts = self.counts[:0]
 	self.baseNames = self.baseNames[:0]
+	self.clustered = self.clustered[:0]
 	self.pairs = self.pairs[:0]
+	self.nodePairs = self.nodePairs[:0]
+	self.remap = self.remap[:0]
+	self.newestCounts = self.newestCounts[:0]
+	self.newestChanged = self.newestChanged[:0]
 }
 
 // index returns the dense aggregate index for addr, interning it on first use.
@@ -665,8 +704,130 @@ func (self *ipAssocScratch) index(addr netip.Addr) uint32 {
 	self.indexes[addr] = i
 	self.addrs = append(self.addrs, addr)
 	self.counts = append(self.counts, 0)
-	self.baseNames = append(self.baseNames, nil)
+	self.clustered = append(self.clustered, false)
 	return i
+}
+
+// setBaseNames gives an entity its base names.
+func (self *ipAssocScratch) setBaseNames(i uint32, baseNames []string) {
+	if len(baseNames) == 0 {
+		return
+	}
+	for len(self.baseNames) <= int(i) {
+		self.baseNames = append(self.baseNames, nil)
+	}
+	self.baseNames[i] = baseNames
+}
+
+// readMatrixWithLock brings the aggregate up to the current matrix: the matrix summed on
+// dense aggregate indexes, base names carried by reference. While the newest block is
+// the one that the last pass read, every other block is too, and as that pass read it
+// (a block never changes after a newer one starts), so only the newest block is read.
+// Otherwise all blocks are read again, oldest first. The order of the entities is the
+// same either way: the newest block only ever adds entities at its end.
+func (self *ipAssocScratch) readMatrixWithLock(
+	blocks []*ipAssocBlock,
+	baseNames map[netip.Addr][]string,
+	baseNamesVersion uint64,
+) {
+	var newestBlock *ipAssocBlock
+	if n := len(blocks); 0 < n {
+		newestBlock = blocks[n-1]
+	}
+
+	self.kept = self.complete && newestBlock != nil && self.newestBlock == newestBlock
+	if self.kept && self.baseNamesVersion != baseNamesVersion {
+		// an entity got names. Drop everything if it is one that was read without them
+		for i, addr := range self.addrs {
+			var readNames []string
+			if i < len(self.baseNames) {
+				readNames = self.baseNames[i]
+			}
+			names := baseNames[addr]
+			if len(readNames) != len(names) || 0 < len(names) && &readNames[0] != &names[0] {
+				self.kept = false
+				break
+			}
+		}
+	}
+	self.complete = false
+	self.newestBlock = newestBlock
+	self.baseNamesVersion = baseNamesVersion
+
+	indexEntity := func(addr netip.Addr) uint32 {
+		if aggIdx, ok := self.indexes[addr]; ok {
+			return aggIdx
+		}
+		aggIdx := self.index(addr)
+		self.setBaseNames(aggIdx, baseNames[addr])
+		return aggIdx
+	}
+
+	self.pairs = self.pairs[:0]
+	if newestBlock == nil {
+		self.resetAggregate()
+		return
+	}
+	if !self.kept {
+		self.resetAggregate()
+		endedBlocks := blocks[:len(blocks)-1]
+		endedPairCount := 0
+		for _, block := range endedBlocks {
+			endedPairCount += len(block.coCounts)
+		}
+		if cap(self.nodePairs) < endedPairCount {
+			// let go of the old list before the new one is allocated
+			self.nodePairs = nil
+			self.nodePairs = make([]ipAssocAggPair, 0, endedPairCount)
+		}
+		for _, block := range endedBlocks {
+			remap := self.remap[:0]
+			for i, addr := range block.addrs {
+				aggIdx := indexEntity(addr)
+				self.counts[aggIdx] += uint64(block.counts[i])
+				remap = append(remap, aggIdx)
+			}
+			self.remap = remap
+			for packed, coCount := range block.coCounts {
+				self.nodePairs = append(self.nodePairs, ipAssocAggPair{
+					key:        ipAssocPackNodePair(remap[uint16(packed>>16)], remap[uint16(packed)]),
+					endedCount: coCount,
+				})
+			}
+		}
+		self.remap = self.remap[:0]
+	}
+
+	for _, addr := range newestBlock.addrs[len(self.remap):] {
+		self.remap = append(self.remap, indexEntity(addr))
+		self.newestCounts = append(self.newestCounts, 0)
+	}
+	self.newestChanged = growBool(self.newestChanged, len(newestBlock.counts))
+	for i, count := range newestBlock.counts {
+		lastCount := self.newestCounts[i]
+		self.newestChanged[i] = count != lastCount
+		if count != lastCount {
+			self.counts[self.remap[i]] += uint64(count) - uint64(lastCount)
+			self.newestCounts[i] = count
+		}
+	}
+	// A pair whose entities both kept their counts kept its count too (see addActivity),
+	// and nodePairs has it. With names a node pair sums several entity pairs, so then
+	// all of them are read.
+	everyPair := !self.kept || 0 < len(self.baseNames)
+	if everyPair {
+		self.pairs = growIpAssocPairs(self.pairs, len(newestBlock.coCounts))
+	}
+	for packed, coCount := range newestBlock.coCounts {
+		i := uint16(packed >> 16)
+		j := uint16(packed)
+		if everyPair || self.newestChanged[i] || self.newestChanged[j] {
+			self.pairs = append(self.pairs, ipAssocAggPair{
+				key:         ipAssocPackNodePair(self.remap[i], self.remap[j]),
+				newestCount: coCount,
+			})
+		}
+	}
 }
 
 // finishPass tracks fill high water and shrinks storage whose fill collapsed well
@@ -705,7 +866,8 @@ func coalesceIpAssocPairs(pairs []ipAssocAggPair) []ipAssocAggPair {
 	coalesced := pairs[:0]
 	for _, pair := range pairs {
 		if n := len(coalesced); 0 < n && coalesced[n-1].key == pair.key {
-			coalesced[n-1].count += pair.count
+			coalesced[n-1].endedCount += pair.endedCount
+			coalesced[n-1].newestCount += pair.newestCount
 		} else {
 			coalesced = append(coalesced, pair)
 		}
@@ -713,7 +875,71 @@ func coalesceIpAssocPairs(pairs []ipAssocAggPair) []ipAssocAggPair {
 	return coalesced
 }
 
-// find is path-compressing union-find over the aggregate indexes.
+// remapIpAssocPairs moves each pair onto the new ids of its two ends, in place, and
+// drops the pairs whose ends are now the same. The result is not sorted.
+func remapIpAssocPairs(pairs []ipAssocAggPair, newIds []int32) []ipAssocAggPair {
+	remapped := pairs[:0]
+	for _, pair := range pairs {
+		a := newIds[uint32(pair.key>>32)]
+		b := newIds[uint32(pair.key)]
+		if a == b {
+			continue
+		}
+		pair.key = ipAssocPackNodePair(uint32(a), uint32(b))
+		remapped = append(remapped, pair)
+	}
+	return remapped
+}
+
+// growIpAssocPairs makes room for pairCount pairs. The pair lists are most of the
+// workspace, so they grow with less to spare than append leaves.
+func growIpAssocPairs(pairs []ipAssocAggPair, pairCount int) []ipAssocAggPair {
+	if pairCount <= cap(pairs) {
+		return pairs
+	}
+	return append(make([]ipAssocAggPair, 0, pairCount+pairCount/32), pairs...)
+}
+
+// mergePairs puts the newest block's pairs into the list of all pairs, both sorted and
+// coalesced. A pair that the list has takes its new newest count; the others are
+// inserted.
+func (self *ipAssocScratch) mergePairs() {
+	nodePairs := self.nodePairs
+	insertPairs := self.pairs[:0]
+	k := 0
+	for _, pair := range self.pairs {
+		for k < len(nodePairs) && nodePairs[k].key < pair.key {
+			k += 1
+		}
+		if k < len(nodePairs) && nodePairs[k].key == pair.key {
+			nodePairs[k].newestCount = pair.newestCount
+		} else {
+			insertPairs = append(insertPairs, pair)
+		}
+	}
+	if len(insertPairs) == 0 {
+		return
+	}
+
+	k = len(nodePairs) - 1
+	nodePairs = growIpAssocPairs(nodePairs, len(nodePairs)+len(insertPairs))
+	nodePairs = append(nodePairs, insertPairs...)
+	// from the end down, so that each pair of the list moves at most once
+	for w := len(nodePairs) - 1; 0 < len(insertPairs); w -= 1 {
+		last := len(insertPairs) - 1
+		if 0 <= k && insertPairs[last].key < nodePairs[k].key {
+			nodePairs[w] = nodePairs[k]
+			k -= 1
+		} else {
+			nodePairs[w] = insertPairs[last]
+			insertPairs = insertPairs[:last]
+		}
+	}
+	self.nodePairs = nodePairs
+}
+
+// find is path-compressing union-find, over the aggregate indexes for the name merge and
+// then over the nodes for the components.
 func (self *ipAssocScratch) find(i uint32) uint32 {
 	for self.parent[i] != i {
 		self.parent[i] = self.parent[self.parent[i]]
@@ -787,7 +1013,7 @@ func clusterIpAssoc(
 	for addr, count := range counts {
 		i := scratch.index(addr)
 		scratch.counts[i] += uint64(count)
-		scratch.baseNames[i] = baseNames[addr]
+		scratch.setBaseNames(i, baseNames[addr])
 	}
 	for pair, coCount := range coCounts {
 		// pairs for entities without counts are dropped (they aged out of all blocks)
@@ -797,111 +1023,162 @@ func clusterIpAssoc(
 			continue
 		}
 		scratch.pairs = append(scratch.pairs, ipAssocAggPair{
-			key:   ipAssocPackNodePair(i, j),
-			count: coCount,
+			key:         ipAssocPackNodePair(i, j),
+			newestCount: coCount,
 		})
 	}
-	return clusterIpAssocScratch(context.Background(), scratch, minMeanAssociation, defaultMaxComponentNodeCount)
+	return clusterIpAssocScratch(
+		context.Background(),
+		scratch,
+		&ipAssocClusters{},
+		minMeanAssociation,
+		defaultMaxComponentNodeCount,
+	).members
 }
 
 // clusterIpAssocScratch runs the clustering pass over the filled aggregate scratch.
-// It checks ctx between phases and returns nil when aborted (teardown), so a pass
-// over a large matrix stops promptly instead of running out.
+// It returns the clusters to publish after `previous`, or `previous` itself when the
+// clusters did not change. It checks ctx between phases and returns nil when aborted
+// (teardown), so a pass over a large matrix stops promptly instead of running out.
+//
+// A pass that continues from the last one (kept) has its nodes and its pair list, and
+// splits only the components that changed. What it returns is what a pass over the
+// whole matrix returns.
 func clusterIpAssocScratch(
 	ctx context.Context,
 	scratch *ipAssocScratch,
+	previous *ipAssocClusters,
 	minMeanAssociation float64,
 	maxComponentNodes int,
-) map[netip.Addr][]netip.Addr {
+) *ipAssocClusters {
+	// clusters stay only while they are the published ones and were split the same way
+	keepClusters := scratch.kept && scratch.clusters == previous &&
+		scratch.minMeanAssociation == minMeanAssociation &&
+		scratch.maxComponentNodes == maxComponentNodes
+	scratch.minMeanAssociation = minMeanAssociation
+	scratch.maxComponentNodes = maxComponentNodes
+
 	entityCount := len(scratch.addrs)
-	members := map[netip.Addr][]netip.Addr{}
 	if entityCount == 0 {
-		return members
+		if len(previous.members) == 0 {
+			return previous
+		}
+		return &ipAssocClusters{
+			version: previous.version + 1,
+			members: map[netip.Addr][]netip.Addr{},
+		}
 	}
 
-	// aggregate duplicate pair observations (the same pair seen in several blocks)
-	scratch.pairs = coalesceIpAssocPairs(scratch.pairs)
-	if ctx.Err() != nil {
-		return nil
+	keptEntityCount := 0
+	if scratch.kept {
+		keptEntityCount = len(scratch.nodeIds)
 	}
-
-	// merge entities that share a base name (union-find; transitive across names)
-	scratch.parent = growUint32(scratch.parent, entityCount)
-	for i := range entityCount {
-		scratch.parent[i] = uint32(i)
-	}
-	merged := false
-	nameFirst := map[string]uint32{}
-	for i := range entityCount {
-		for _, baseName := range scratch.baseNames[i] {
-			if first, ok := nameFirst[baseName]; ok {
-				scratch.union(first, uint32(i))
-				merged = true
-			} else {
-				nameFirst[baseName] = uint32(i)
+	if keptEntityCount < entityCount {
+		// merge entities that share a base name (union-find; transitive across names)
+		scratch.parent = growUint32(scratch.parent, entityCount)
+		for i := range entityCount {
+			scratch.parent[i] = uint32(i)
+		}
+		scratch.merged = false
+		nameFirst := map[string]uint32{}
+		for i, baseNames := range scratch.baseNames {
+			for _, baseName := range baseNames {
+				if first, ok := nameFirst[baseName]; ok {
+					scratch.union(first, uint32(i))
+					scratch.merged = true
+				} else {
+					nameFirst[baseName] = uint32(i)
+				}
 			}
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		// dense node ids per union root. The component ids of the last pass are done
+		// with, so their storage takes the new node ids
+		keptNodeIds := scratch.nodeIds
+		scratch.nodeIds = growInt32(scratch.compIds, entityCount)
+		scratch.compIds = keptNodeIds
+		for i := range entityCount {
+			scratch.nodeIds[i] = -1
+		}
+		nodeCount := 0
+		for i := range entityCount {
+			root := scratch.find(uint32(i))
+			if scratch.nodeIds[root] < 0 {
+				scratch.nodeIds[root] = int32(nodeCount)
+				nodeCount += 1
+			}
+			scratch.nodeIds[i] = scratch.nodeIds[root]
+		}
+		if !slices.Equal(keptNodeIds[:keptEntityCount], scratch.nodeIds[:keptEntityCount]) {
+			// a new entity's names join nodes that were apart. Each old node is now
+			// one new node or a part of one, so the kept pairs move over
+			newNodeIds := growInt32(scratch.memberFill, keptEntityCount)
+			for i, node := range keptNodeIds[:keptEntityCount] {
+				newNodeIds[node] = scratch.nodeIds[i]
+			}
+			scratch.memberFill = newNodeIds
+			scratch.nodePairs = coalesceIpAssocPairs(remapIpAssocPairs(scratch.nodePairs, newNodeIds))
+			keepClusters = false
+		}
+
+		// node -> member entities (csr)
+		// nodeMemberInit doubles as the running fill cursor while nodeMembers is built
+		scratch.nodeMemberInit = growInt32(scratch.nodeMemberInit, nodeCount+1)
+		clear(scratch.nodeMemberInit)
+		for _, node := range scratch.nodeIds {
+			scratch.nodeMemberInit[node+1] += 1
+		}
+		for node := range nodeCount {
+			scratch.nodeMemberInit[node+1] += scratch.nodeMemberInit[node]
+		}
+		scratch.nodeMembers = growUint32(scratch.nodeMembers, entityCount)
+		scratch.memberFill = growInt32(scratch.memberFill, nodeCount)
+		copy(scratch.memberFill, scratch.nodeMemberInit[:nodeCount])
+		for i, node := range scratch.nodeIds {
+			scratch.nodeMembers[scratch.memberFill[node]] = uint32(i)
+			scratch.memberFill[node] += 1
+		}
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
 
-	// dense node ids per union root, node counts, and node -> member entities (csr)
-	scratch.nodeIds = growInt32(scratch.nodeIds, entityCount)
-	for i := range entityCount {
-		scratch.nodeIds[i] = -1
-	}
-	nodeCount := 0
-	for i := range entityCount {
-		root := scratch.find(uint32(i))
-		if scratch.nodeIds[root] < 0 {
-			scratch.nodeIds[root] = int32(nodeCount)
-			nodeCount += 1
-		}
-		scratch.nodeIds[i] = scratch.nodeIds[root]
-	}
+	// node counts
+	nodeCount := len(scratch.nodeMemberInit) - 1
 	scratch.nodeCounts = growUint64(scratch.nodeCounts, nodeCount)
 	clear(scratch.nodeCounts)
-	// nodeMemberInit doubles as the running fill cursor while nodeMembers is built
-	scratch.nodeMemberInit = growInt32(scratch.nodeMemberInit, nodeCount+1)
-	clear(scratch.nodeMemberInit)
-	for i := range entityCount {
-		node := scratch.nodeIds[i]
+	for i, node := range scratch.nodeIds {
 		scratch.nodeCounts[node] += scratch.counts[i]
-		scratch.nodeMemberInit[node+1] += 1
-	}
-	for node := range nodeCount {
-		scratch.nodeMemberInit[node+1] += scratch.nodeMemberInit[node]
-	}
-	scratch.nodeMembers = growUint32(scratch.nodeMembers, entityCount)
-	scratch.memberFill = growInt32(scratch.memberFill, nodeCount)
-	copy(scratch.memberFill, scratch.nodeMemberInit[:nodeCount])
-	for i := range entityCount {
-		node := scratch.nodeIds[i]
-		scratch.nodeMembers[scratch.memberFill[node]] = uint32(i)
-		scratch.memberFill[node] += 1
-	}
-	if ctx.Err() != nil {
-		return nil
 	}
 
-	// remap the pairs onto node pairs. without a name merge the node ids are the
-	// identity, so the coalesced entity pairs already are the node pairs
-	if merged {
-		remapped := scratch.pairs[:0]
-		for _, pair := range scratch.pairs {
-			a := scratch.nodeIds[uint32(pair.key>>32)]
-			b := scratch.nodeIds[uint32(pair.key)]
-			if a == b {
-				continue
-			}
-			remapped = append(remapped, ipAssocAggPair{
-				key:   ipAssocPackNodePair(uint32(a), uint32(b)),
-				count: pair.count,
-			})
+	// remap the pairs that were read onto node pairs, and aggregate duplicate
+	// observations (the same pair seen in several blocks or between several entities of
+	// two nodes). Without a name merge the node ids are the identity, so the entity
+	// pairs already are the node pairs
+	if !scratch.kept {
+		if scratch.merged {
+			scratch.nodePairs = remapIpAssocPairs(scratch.nodePairs, scratch.nodeIds)
 		}
-		scratch.pairs = coalesceIpAssocPairs(remapped)
+		scratch.nodePairs = coalesceIpAssocPairs(scratch.nodePairs)
+		if len(scratch.nodePairs)*4 < cap(scratch.nodePairs)*3 {
+			// the raw pairs need no room again before the next block starts
+			scratch.nodePairs = append(
+				make([]ipAssocAggPair, 0, len(scratch.nodePairs)),
+				scratch.nodePairs...,
+			)
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
 	}
+	if scratch.merged {
+		scratch.pairs = remapIpAssocPairs(scratch.pairs, scratch.nodeIds)
+	}
+	scratch.pairs = coalesceIpAssocPairs(scratch.pairs)
+	scratch.mergePairs()
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -909,109 +1186,68 @@ func clusterIpAssocScratch(
 	// connected components via union-find over the node pairs, discovered before any
 	// adjacency is built: a degenerate component (a burst clique beyond
 	// maxComponentNodes) is then skipped without paying for its edges at all
-	scratch.compParent = growUint32(scratch.compParent, nodeCount)
+	scratch.parent = growUint32(scratch.parent, nodeCount)
 	for node := range nodeCount {
-		scratch.compParent[node] = uint32(node)
-	}
-	compFind := func(i uint32) uint32 {
-		for scratch.compParent[i] != i {
-			scratch.compParent[i] = scratch.compParent[scratch.compParent[i]]
-			i = scratch.compParent[i]
-		}
-		return i
+		scratch.parent[node] = uint32(node)
 	}
 	pairNodes := func(pair ipAssocAggPair) (uint32, uint32, bool) {
 		a := uint32(pair.key >> 32)
 		b := uint32(pair.key)
-		return a, b, 0 < pair.count && 0 < min(scratch.nodeCounts[a], scratch.nodeCounts[b])
+		return a, b, 0 < pair.count() && 0 < min(scratch.nodeCounts[a], scratch.nodeCounts[b])
 	}
-	for _, pair := range scratch.pairs {
+	for _, pair := range scratch.nodePairs {
 		if a, b, ok := pairNodes(pair); ok {
-			ra := compFind(a)
-			rb := compFind(b)
-			if ra != rb {
-				scratch.compParent[rb] = ra
-			}
+			scratch.union(a, b)
 		}
 	}
+	// from here on each node's parent is the root of its component
 	scratch.compSizes = growInt32(scratch.compSizes, nodeCount)
 	clear(scratch.compSizes)
 	for node := range nodeCount {
-		scratch.compSizes[compFind(uint32(node))] += 1
-	}
-	keepNode := func(node uint32) bool {
-		size := int(scratch.compSizes[compFind(node)])
-		return 2 <= size && size <= maxComponentNodes
-	}
-	if ctx.Err() != nil {
-		return nil
+		root := scratch.find(uint32(node))
+		scratch.parent[node] = root
+		scratch.compSizes[root] += 1
 	}
 
-	// association edges as csr adjacency (node -> (neighbor, p)), kept components only
-	scratch.degrees = growInt32(scratch.degrees, nodeCount)
-	clear(scratch.degrees)
-	edgeCount := 0
-	for _, pair := range scratch.pairs {
-		if a, b, ok := pairNodes(pair); ok && keepNode(a) {
-			scratch.degrees[a] += 1
-			scratch.degrees[b] += 1
-			edgeCount += 1
-		}
-	}
-	scratch.adjInit = growInt32(scratch.adjInit, nodeCount+1)
-	scratch.adjInit[0] = 0
+	// Counts and pairs only rise while the blocks stay the same, and whatever rises or
+	// joins a component comes with a changed entity in it. So a component without one
+	// has the nodes, counts and pairs of the last pass, and its clusters stay.
+	scratch.compChanged = growBool(scratch.compChanged, nodeCount)
 	for node := range nodeCount {
-		scratch.adjInit[node+1] = scratch.adjInit[node] + scratch.degrees[node]
+		scratch.compChanged[node] = !keepClusters
 	}
-	scratch.adjNodes = growUint32(scratch.adjNodes, 2*edgeCount)
-	scratch.adjPs = growFloat64(scratch.adjPs, 2*edgeCount)
-	adjFill := scratch.degrees
-	clear(adjFill)
-	for _, pair := range scratch.pairs {
-		a, b, ok := pairNodes(pair)
-		if !ok || !keepNode(a) {
-			continue
-		}
-		// coalesced counts can overlap; cap at 1
-		p := min(float64(pair.count)/float64(min(scratch.nodeCounts[a], scratch.nodeCounts[b])), 1.0)
-		ai := scratch.adjInit[a] + adjFill[a]
-		scratch.adjNodes[ai] = b
-		scratch.adjPs[ai] = p
-		adjFill[a] += 1
-		bi := scratch.adjInit[b] + adjFill[b]
-		scratch.adjNodes[bi] = a
-		scratch.adjPs[bi] = p
-		adjFill[b] += 1
-	}
-	if ctx.Err() != nil {
-		return nil
-	}
-
-	emit := func(clusterNodes []uint32) {
-		clusterAddrs := []netip.Addr{}
-		for _, node := range clusterNodes {
-			for m := scratch.nodeMemberInit[node]; m < scratch.nodeMemberInit[node+1]; m += 1 {
-				clusterAddrs = append(clusterAddrs, scratch.addrs[scratch.nodeMembers[m]])
+	if keepClusters {
+		for i, changed := range scratch.newestChanged {
+			if changed {
+				scratch.compChanged[scratch.parent[scratch.nodeIds[scratch.remap[i]]]] = true
 			}
 		}
-		// This new backing is canonical before any immutable reader receives it.
-		slices.SortFunc(clusterAddrs, func(a, b netip.Addr) int { return a.Compare(b) })
-		for _, addr := range clusterAddrs {
-			members[addr] = clusterAddrs
+		for _, node := range scratch.nodeIds[keptEntityCount:] {
+			scratch.compChanged[scratch.parent[node]] = true
 		}
 	}
+	changedNode := func(node uint32) bool {
+		return scratch.compChanged[scratch.parent[node]]
+	}
+	splitNode := func(node uint32) bool {
+		size := int(scratch.compSizes[scratch.parent[node]])
+		return 2 <= size && size <= maxComponentNodes && changedNode(node)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 
-	// gather the kept components (csr by dense component id)
+	// gather the components to split (csr by dense component id)
 	scratch.compIds = growInt32(scratch.compIds, nodeCount)
 	for node := range nodeCount {
 		scratch.compIds[node] = -1
 	}
 	compCount := 0
 	for node := range nodeCount {
-		if !keepNode(uint32(node)) {
+		if !splitNode(uint32(node)) {
 			continue
 		}
-		root := compFind(uint32(node))
+		root := scratch.parent[node]
 		if scratch.compIds[root] < 0 {
 			scratch.compIds[root] = int32(compCount)
 			compCount += 1
@@ -1038,6 +1274,100 @@ func clusterIpAssocScratch(
 		}
 	}
 
+	// association edges as csr adjacency (node -> (neighbor, p)), components to split only
+	if 0 < compCount {
+		scratch.degrees = growInt32(scratch.degrees, nodeCount)
+		clear(scratch.degrees)
+		edgeCount := 0
+		for _, pair := range scratch.nodePairs {
+			if a, b, ok := pairNodes(pair); ok && 0 <= scratch.compIds[a] {
+				scratch.degrees[a] += 1
+				scratch.degrees[b] += 1
+				edgeCount += 1
+			}
+		}
+		scratch.adjInit = growInt32(scratch.adjInit, nodeCount+1)
+		scratch.adjInit[0] = 0
+		for node := range nodeCount {
+			scratch.adjInit[node+1] = scratch.adjInit[node] + scratch.degrees[node]
+		}
+		scratch.adjNodes = growUint32(scratch.adjNodes, 2*edgeCount)
+		scratch.adjPs = growFloat64(scratch.adjPs, 2*edgeCount)
+		adjFill := scratch.degrees
+		clear(adjFill)
+		for _, pair := range scratch.nodePairs {
+			a, b, ok := pairNodes(pair)
+			if !ok || scratch.compIds[a] < 0 {
+				continue
+			}
+			// coalesced counts can overlap; cap at 1
+			p := min(float64(pair.count())/float64(min(scratch.nodeCounts[a], scratch.nodeCounts[b])), 1.0)
+			ai := scratch.adjInit[a] + adjFill[a]
+			scratch.adjNodes[ai] = b
+			scratch.adjPs[ai] = p
+			adjFill[a] += 1
+			bi := scratch.adjInit[b] + adjFill[b]
+			scratch.adjNodes[bi] = a
+			scratch.adjPs[bi] = p
+			adjFill[b] += 1
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	// the entities of the changed components start without a cluster
+	clusteredCount := 0
+	if keepClusters {
+		clusteredCount = len(previous.members)
+	}
+	for i, node := range scratch.nodeIds {
+		if changedNode(uint32(node)) {
+			if keepClusters && scratch.clustered[i] {
+				clusteredCount -= 1
+			}
+			scratch.clustered[i] = false
+		}
+	}
+	var newClusters [][]netip.Addr
+	emit := func(clusterNodes []uint32) {
+		clusterSize := 0
+		for _, node := range clusterNodes {
+			clusterSize += int(scratch.nodeMemberInit[node+1] - scratch.nodeMemberInit[node])
+		}
+		clusteredCount += clusterSize
+
+		// it stays as published if all of its entities, and no others, share one
+		// published slice
+		same := keepClusters
+		var sameAddr *netip.Addr
+		for _, node := range clusterNodes {
+			for _, i := range scratch.nodeMembers[scratch.nodeMemberInit[node]:scratch.nodeMemberInit[node+1]] {
+				scratch.clustered[i] = true
+				if same {
+					publishedAddrs := previous.members[scratch.addrs[i]]
+					same = len(publishedAddrs) == clusterSize && (sameAddr == nil || sameAddr == &publishedAddrs[0])
+					if same {
+						sameAddr = &publishedAddrs[0]
+					}
+				}
+			}
+		}
+		if same {
+			return
+		}
+
+		clusterAddrs := make([]netip.Addr, 0, clusterSize)
+		for _, node := range clusterNodes {
+			for _, i := range scratch.nodeMembers[scratch.nodeMemberInit[node]:scratch.nodeMemberInit[node+1]] {
+				clusterAddrs = append(clusterAddrs, scratch.addrs[i])
+			}
+		}
+		// This new backing is canonical before any immutable reader receives it.
+		slices.SortFunc(clusterAddrs, func(a, b netip.Addr) int { return a.Compare(b) })
+		newClusters = append(newClusters, clusterAddrs)
+	}
+
 	// greedy split within each component, re-clustering the split-off pool
 	for comp := range compCount {
 		if ctx.Err() != nil {
@@ -1058,17 +1388,39 @@ func clusterIpAssocScratch(
 	}
 
 	// base-name merged nodes are a cluster on their own if not already clustered
-	for node := range nodeCount {
-		first := scratch.nodeMemberInit[node]
-		end := scratch.nodeMemberInit[node+1]
-		if 2 <= end-first {
-			if _, ok := members[scratch.addrs[scratch.nodeMembers[first]]]; !ok {
+	if scratch.merged {
+		for node := range nodeCount {
+			first := scratch.nodeMemberInit[node]
+			end := scratch.nodeMemberInit[node+1]
+			if 2 <= end-first && !scratch.clustered[scratch.nodeMembers[first]] {
 				emit([]uint32{uint32(node)})
 			}
 		}
 	}
 
-	return members
+	if keepClusters && len(newClusters) == 0 && clusteredCount == len(previous.members) {
+		return previous
+	}
+	members := make(map[netip.Addr][]netip.Addr, clusteredCount)
+	if keepClusters {
+		for addr, clusterAddrs := range previous.members {
+			if scratch.clustered[scratch.indexes[addr]] {
+				members[addr] = clusterAddrs
+			}
+		}
+	}
+	for _, clusterAddrs := range newClusters {
+		for _, addr := range clusterAddrs {
+			members[addr] = clusterAddrs
+		}
+	}
+	if !keepClusters && ipAssocClustersEqual(previous.members, members) {
+		return previous
+	}
+	return &ipAssocClusters{
+		version: previous.version + 1,
+		members: members,
+	}
 }
 
 // splitIpAssocCluster removes the member with the lowest mean association until all
@@ -1083,52 +1435,66 @@ func splitIpAssocCluster(
 ) (cluster []uint32, rest []uint32) {
 	scratch.splitInCluster = growBool(scratch.splitInCluster, len(scratch.nodeCounts))
 	scratch.splitSums = growFloat64(scratch.splitSums, len(scratch.nodeCounts))
+	// most of a pass is in these loops, so they run over local slices
+	inCluster := scratch.splitInCluster
+	sums := scratch.splitSums
+	edges := func(node uint32) (neighbors []uint32, ps []float64) {
+		start, end := scratch.adjInit[node], scratch.adjInit[node+1]
+		return scratch.adjNodes[start:end], scratch.adjPs[start:end]
+	}
 	for _, node := range pool {
-		scratch.splitInCluster[node] = true
-		scratch.splitSums[node] = 0
+		inCluster[node] = true
 	}
 	// sum of associations to other members
 	for _, node := range pool {
-		for ai := scratch.adjInit[node]; ai < scratch.adjInit[node+1]; ai += 1 {
-			if scratch.splitInCluster[scratch.adjNodes[ai]] {
-				scratch.splitSums[node] += scratch.adjPs[ai]
+		neighbors, ps := edges(node)
+		sum := 0.0
+		for i, neighbor := range neighbors {
+			if inCluster[neighbor] {
+				sum += ps[i]
 			}
 		}
+		sums[node] = sum
 	}
 
 	activeCount := len(pool)
 	for 2 <= activeCount {
+		// the means all divide by the same count, and dividing keeps the order, so only a
+		// lower sum can have a lower mean
 		minIndex := 0
-		minMean := 0.0
+		minSum := sums[pool[0]]
+		minMean := minSum / float64(activeCount-1)
 		for i, node := range pool[:activeCount] {
-			mean := scratch.splitSums[node] / float64(activeCount-1)
-			if i == 0 || mean < minMean {
-				minIndex = i
-				minMean = mean
+			if sum := sums[node]; sum < minSum {
+				minSum = sum
+				if mean := sum / float64(activeCount-1); mean < minMean {
+					minIndex = i
+					minMean = mean
+				}
 			}
 		}
 		if minMeanAssociation <= minMean {
 			// all members satisfy the threshold
 			slices.Reverse(pool[activeCount:])
 			for _, node := range pool[:activeCount] {
-				scratch.splitInCluster[node] = false
+				inCluster[node] = false
 			}
 			return pool[:activeCount], pool[activeCount:]
 		}
 		// split off the weakest member
 		minNode := pool[minIndex]
-		scratch.splitInCluster[minNode] = false
-		for ai := scratch.adjInit[minNode]; ai < scratch.adjInit[minNode+1]; ai += 1 {
-			neighbor := scratch.adjNodes[ai]
-			if scratch.splitInCluster[neighbor] {
-				scratch.splitSums[neighbor] -= scratch.adjPs[ai]
+		inCluster[minNode] = false
+		neighbors, ps := edges(minNode)
+		for i, neighbor := range neighbors {
+			if inCluster[neighbor] {
+				sums[neighbor] -= ps[i]
 			}
 		}
 		copy(pool[minIndex:activeCount-1], pool[minIndex+1:activeCount])
 		activeCount -= 1
 		pool[activeCount] = minNode
 	}
-	scratch.splitInCluster[pool[0]] = false
+	inCluster[pool[0]] = false
 	slices.Reverse(pool)
 	return nil, pool
 }

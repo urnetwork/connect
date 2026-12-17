@@ -123,6 +123,41 @@ func TestH3ExtenderDestinationMatchesTheDirectSelection(t *testing.T) {
 	}
 }
 
+// The pump through an extender goes where h3dns goes, never to the pump host:
+// the extender resolves the name itself, and a pump host outside the space's
+// names (WhodisDnsPumpHost) is one every extender's destination allowlist
+// refuses. A direct pump still dials its pump host.
+func TestH3ExtenderDestinationSendsThePumpToTheDnsHost(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		altUrl string
+		want   string
+	}{
+		{name: "no alt", altUrl: "", want: "connect.example:53"},
+		{name: "alt", altUrl: "https://alt.example", want: "alt.example:53"},
+	} {
+		transport := newH3DestinationTransport(c.altUrl, 53, 443)
+		// a synthetic pump host for the direct pump, since this package's
+		// tests never name a live one there (dialPublicDnsPumpHost)
+		transport.settings.DnsPumpHost = "pump.example"
+		host, _, err := transport.h3CarrierDestination(TransportModeH3DnsPump, "connect.example")
+		if err != nil || host != "pump.example" {
+			t.Errorf("%s: the direct pump dials %q, %v; want the pump host", c.name, host, err)
+		}
+		// the extender path never names the pump host, so the live one is safe
+		transport.settings.DnsPumpHost = WhodisDnsPumpHost
+		transport.clientStrategy = extenderOnlyStrategy()
+		_, pumpDestination, err := transport.h3ExtenderDestination(TransportModeH3DnsPump, "connect.example")
+		if err != nil || pumpDestination != c.want {
+			t.Errorf("%s: the pump through an extender goes to %q, %v; want %q", c.name, pumpDestination, err, c.want)
+		}
+		_, dnsDestination, err := transport.h3ExtenderDestination(TransportModeH3Dns, "connect.example")
+		if err != nil || dnsDestination != pumpDestination {
+			t.Errorf("%s: h3dns through an extender goes to %q, %v; want the pump's %q", c.name, dnsDestination, err, pumpDestination)
+		}
+	}
+}
+
 // A strategy with any direct path keeps dialing h3 exactly as before, so this
 // cannot regress an ordinary client.
 func TestH3ExtenderDestinationIsEmptyWithADirectPath(t *testing.T) {

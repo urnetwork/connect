@@ -111,7 +111,7 @@ func relEvent(name string, keyValues ...any) string {
 // integers (a field capture compares numbers, and "1.5s" vs "1500ms" vs "1s500ms"
 // are three spellings of one number), bools as 1/0 (so a settings blob greps as
 // `busyprobe=1` rather than matching the substring of `busyprobe=true` in
-// `busyprobefalse`), client ids as their 8-char tail, and everything else as
+// `busyprobefalse`), client ids whole (relExitId), and everything else as
 // text quoted only when it could contain a space.
 func relValue(value any) string {
 	switch typed := value.(type) {
@@ -200,23 +200,18 @@ func relQuote(value string) string {
 	return sb.String()
 }
 
-// relExitIdLength is how much of a client id the grammar carries. A full uuid
-// is 36 characters and would dominate every line; the last 8 hex characters are
-// enough to identify one exit within a session by eye and to grep for, and they
-// are the same tail the existing "[%s]" lines print in full so a capture can
-// still be joined back to them.
-const relExitIdLength = 8
-
-// relExitId renders a client id as its 8-character tail. The zero id (a bare
-// fixture channel, or a channel whose underlying client is gone) renders as its
-// own tail rather than as an error: a log line must never be the thing that
-// panics.
+// relExitId renders a client id whole, in its canonical text. Every boundary a
+// log leaves through recognizes an id by that text and hashes it whole (the
+// server's descriptor scrubber, the sdk's upload: log_id_scrub.go), so a
+// capture can still join an exit's [rel] lines to one another and to the
+// "[%s]" lines that print the same id. The 8-character tail these lines used
+// to print was a fragment no boundary could recognize, and it still named one
+// provider's device (owner 2026-12-08: "logs should not include unhashed
+// ids"). The zero id (a bare fixture channel, or a channel whose underlying
+// client is gone) renders as itself rather than as an error: a log line must
+// never be the thing that panics.
 func relExitId(clientId Id) string {
-	s := clientId.String()
-	if len(s) <= relExitIdLength {
-		return s
-	}
-	return s[len(s)-relExitIdLength:]
+	return clientId.String()
 }
 
 // relRemovalReason compresses a removal error into one greppable token for the
@@ -500,6 +495,9 @@ type heartbeatState struct {
 	removals        uint64
 	groupsFollowed  uint64
 	groupsScattered uint64
+	// the blackhole verdicts that removed an exit, by reason, destinations
+	// and signal (ReliabilityMetricsSnapshot.VerdictRemovals)
+	verdictRemovals VerdictRemovalCounts
 	// pinnedApps is how many pinned apps currently have a placement, and
 	// pinnedExits how many distinct exits hold them. pinned/exits equal and
 	// both non-zero is the healthy shape (each app on one exit); a jump in
@@ -596,6 +594,7 @@ func heartbeatStateFrom(exits []*ExitInfo, metrics *ReliabilityMetricsSnapshot, 
 		state.removals = metrics.ExitLossEvents
 		state.groupsFollowed = metrics.GroupsFollowed
 		state.groupsScattered = metrics.GroupsScattered
+		state.verdictRemovals = metrics.VerdictRemovals
 	}
 	if 0 < len(telemetry) {
 		var goodputSum float64
@@ -654,7 +653,27 @@ func relHeartbeatLine(state heartbeatState, uptime time.Duration) string {
 		// never engaged.
 		"pins", pair(state.pinnedApps, state.pinnedExits),
 		"removals", state.removals,
+		// the exits blackhole verdicts removed, one token per verdict: for one
+		// (or no), two, and three or more distinct destinations of the
+		// evidence, silent/signaled -- whether the provider signaled a dial
+		// failure on the exit meanwhile. vsyn=3/1,0/0,0/0 is four removals for
+		// single-destination unanswered connects, one of them refused
+		"vsend", relVerdictRemovals(state.verdictRemovals, VerdictRemovalNoSendAck),
+		"vack", relVerdictRemovals(state.verdictRemovals, VerdictRemovalNoReceiveAck),
+		"vsyn", relVerdictRemovals(state.verdictRemovals, VerdictRemovalNoReceiveSyn),
 		"uptime", int64(uptime/time.Second),
+	)
+}
+
+// One verdict's removal counts for the heartbeat: silent/signaled for one,
+// two, and three or more destinations, comma separated.
+func relVerdictRemovals(counts VerdictRemovalCounts, reason VerdictRemovalReason) string {
+	buckets := counts[reason]
+	return fmt.Sprintf(
+		"%d/%d,%d/%d,%d/%d",
+		buckets[0][0], buckets[0][1],
+		buckets[1][0], buckets[1][1],
+		buckets[2][0], buckets[2][1],
 	)
 }
 

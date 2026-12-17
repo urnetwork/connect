@@ -19,7 +19,7 @@ import (
 
 	"github.com/pion/datachannel"
 	"github.com/pion/logging"
-	"github.com/pion/transport/v4"
+	"github.com/pion/transport/v5"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/urnetwork/connect/protocol"
@@ -3158,6 +3158,14 @@ type peerConn struct {
 	connectedGeneration uint64
 	offer               *protocol.ExchangeSignal
 	answer              *protocol.ExchangeSignal
+	// A passive generation applies no remote offer before Run has installed
+	// its Pion callbacks and the fast path's track. Pion answers with the
+	// tracks a connection has when it answers, so an answer built before the
+	// track never sends on the fast path, and neither end becomes ready.
+	// Set at construction and cleared by Run; while set, the latest offer
+	// waits in pendingOffer for Run to apply. Both are guarded by signalLock.
+	setupPending bool
+	pendingOffer *peerConnPendingOffer
 	// signalGeneration identifies this PeerConnection generation in every
 	// outbound signal batch. remoteSignalGeneration is learned from a valid
 	// offer/answer and lets WaitingForSdpOffer distinguish delayed startup
@@ -3223,6 +3231,17 @@ type remoteIceCandidate struct {
 	senderGenerationSet bool
 }
 
+// An offer that reached a passive generation before Run's setup, with what
+// its batch carried.
+type peerConnPendingOffer struct {
+	signal                *protocol.ExchangeSignal
+	senderGenerationId    Id
+	senderGenerationSet   bool
+	transportDelayVersion uint32
+	transferKey           TransferKey
+	transferKeySet        bool
+}
+
 func newPeerConn(
 	ctx context.Context,
 	key peerConnKey,
@@ -3264,6 +3283,7 @@ func newPeerConn(
 		immediateReconnect: make(chan struct{}),
 		teardownDone:       make(chan struct{}),
 		workers:            newLifecycleAdmission(),
+		setupPending:       true,
 	}
 	return conn, nil
 }
@@ -3414,6 +3434,29 @@ func (self *peerConn) Run() {
 	if self.afterPionCallbacksRegisteredForTest != nil {
 		self.afterPionCallbacksRegisteredForTest()
 	}
+	// the callbacks and the fast path are in place: apply an offer that
+	// arrived before them
+	var pendingOffer *peerConnPendingOffer
+	func() {
+		self.signalLock.Lock()
+		defer self.signalLock.Unlock()
+		self.setupPending = false
+		pendingOffer = self.pendingOffer
+		self.pendingOffer = nil
+	}()
+	if pendingOffer != nil {
+		err := self.receiveBatchSignalFromPeer(
+			pendingOffer.signal,
+			pendingOffer.senderGenerationId,
+			pendingOffer.senderGenerationSet,
+			pendingOffer.transportDelayVersion,
+			pendingOffer.transferKey,
+			pendingOffer.transferKeySet,
+		)
+		if err != nil {
+			self.log.Infof("[peerconn]early offer err = %s\n", err)
+		}
+	}
 
 	if self.active {
 		var offer webrtc.SessionDescription
@@ -3455,11 +3498,12 @@ func (self *peerConn) Run() {
 		// generation from an ordinary duplicate/replay of our cached offer.
 		self.sendSignalsWithReset([]*protocol.ExchangeSignal{startupSignal}, true)
 	} else {
-		// Signal receive can legitimately win the scheduler race and process an
-		// offer before this Run goroutine starts. Avoid the now-redundant
-		// startup frame in that common case. A remaining check/send race is
-		// harmless because the generation marker lets the active peer identify
-		// it as belonging to the answer it already accepted.
+		// Signal receive can legitimately win the scheduler race and deliver an
+		// offer before this Run goroutine starts; it was applied above. Avoid
+		// the now-redundant startup frame in that common case. A remaining
+		// check/send race is harmless because the generation marker lets the
+		// active peer identify it as belonging to the answer it already
+		// accepted.
 		self.signalLock.Lock()
 		shouldSendWaiting := self.offerSignal() == nil
 		self.signalLock.Unlock()
@@ -3871,6 +3915,19 @@ func (self *peerConn) receiveSignalFromPeerLocked(
 				if answerSignal := self.answerSignal(); answerSignal != nil {
 					toSend = []*protocol.ExchangeSignal{answerSignal}
 				}
+			}
+			return
+		}
+		if self.setupPending {
+			// Run applies it once its callbacks and the fast path's track are
+			// in place; a later offer replaces it
+			self.pendingOffer = &peerConnPendingOffer{
+				signal:                signal,
+				senderGenerationId:    senderGenerationId,
+				senderGenerationSet:   senderGenerationSet,
+				transportDelayVersion: transportDelayVersion,
+				transferKey:           transferKey,
+				transferKeySet:        transferKeySet,
 			}
 			return
 		}

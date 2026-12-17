@@ -206,11 +206,14 @@ func TestFamilyPinnedTransportSleepsWhenItsFamilyHasNoRoute(t *testing.T) {
 }
 
 // A network change ends a no-route hold at once and forgets its doubling: the
-// refusals were the old path's.
+// refusals were the old path's. With no grace after the change, the first
+// refusal on the new path holds again, at the base.
 func TestFamilyPinnedTransportNoRouteHoldEndsOnNetworkChange(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	fixture := newPinnedRouteFixture(t, ctx, TransportModeH1, noRouteDialError, nil)
+	fixture := newPinnedRouteFixture(t, ctx, TransportModeH1, noRouteDialError, func(settings *PlatformTransportSettings) {
+		settings.PinnedNoRouteHoldGraceTimeout = 0
+	})
 
 	first := fixture.requireSleep(t, false)
 	first.end <- time.Now()
@@ -225,6 +228,82 @@ func TestFamilyPinnedTransportNoRouteHoldEndsOnNetworkChange(t *testing.T) {
 	third := fixture.requireSleep(t, true)
 	if third.hold != time.Hour {
 		t.Fatalf("hold after a network change = %s, want the %s base", third.hold, time.Hour)
+	}
+}
+
+// A refusal within the grace after a network change starts no hold, and once
+// the grace has passed a refusal holds again, at the base: the change forgot
+// the doubling.
+func TestFamilyPinnedTransportHoldsNoRouteOnceTheGraceHasPassed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type pacingWait struct {
+		delay time.Duration
+		end   chan time.Time
+	}
+	pacingWaits := make(chan pacingWait, 16)
+	fixture := newPinnedRouteFixture(t, ctx, TransportModeH1, noRouteDialError, func(settings *PlatformTransportSettings) {
+		settings.PinnedNoRouteHoldGraceTimeout = time.Hour
+		// each pre-dial wait ends when the test says
+		settings.pacingAfterForTest = func(delay time.Duration) <-chan time.Time {
+			end := make(chan time.Time, 1)
+			pacingWaits <- pacingWait{delay: delay, end: end}
+			return end
+		}
+	})
+	nextPacing := func() pacingWait {
+		t.Helper()
+		select {
+		case wait := <-pacingWaits:
+			return wait
+		case hold := <-fixture.holds:
+			t.Fatalf("a %s hold where a dial was due", hold.hold)
+		case <-time.After(15 * time.Second):
+			t.Fatalf("no dial paced: state %s", fixture.transport.State())
+		}
+		return pacingWait{}
+	}
+
+	// before any network change: a refusal holds, and one after the hold ran
+	// out doubles it
+	first := fixture.requireSleep(t, false)
+	first.end <- time.Now()
+	nextPacing().end <- time.Now()
+	select {
+	case second := <-fixture.holds:
+		if second.hold != 2*time.Hour {
+			t.Fatalf("second hold = %s, want %s", second.hold, 2*time.Hour)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("no second hold: state %s", fixture.transport.State())
+	}
+
+	// within the grace after a network change, refusals hold nothing: the
+	// runner paces dial after dial
+	changeDialCount := fixture.dialCount.Load()
+	NetworkChanged()
+	parked := nextPacing()
+	for fixture.dialCount.Load() <= changeDialCount {
+		parked.end <- time.Now()
+		parked = nextPacing()
+	}
+	select {
+	case hold := <-fixture.holds:
+		t.Fatalf("a refusal within the grace started a %s hold", hold.hold)
+	default:
+	}
+
+	// the grace passes while the runner waits to dial: its next refusal holds,
+	// at the base
+	fixture.transport.lastKickNanos.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	parked.end <- time.Now()
+	select {
+	case hold := <-fixture.holds:
+		if hold.hold != time.Hour {
+			t.Fatalf("hold after the grace = %s, want the %s base", hold.hold, time.Hour)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("no hold for a refusal after the grace: state %s", fixture.transport.State())
 	}
 }
 

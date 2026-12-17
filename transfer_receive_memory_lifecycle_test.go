@@ -61,7 +61,7 @@ func TestReceiveMemoryRefusalReturnsDecodedRoots(t *testing.T) {
 			if state.item != nil {
 				state.messageId = state.item.messageId
 				state.due = state.item.resendTime
-				state.deadline = sourceSequence.ackLifetimeDeadline(state.item)
+				state.deadline = sourceSequence.ackLifetimeDeadline(state.item, time.Now())
 				state.selective = state.item.selectiveAcked
 			}
 			sourceEntered <- state

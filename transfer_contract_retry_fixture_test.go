@@ -31,11 +31,19 @@ const (
 	// a completed round trip that answers no permission, as a companion request
 	// to a destination that registered no stream provide key is
 	contractRetryNoPermission
+	// a completed round trip that answers reliability, as a companion request
+	// whose destination has no contract open toward its source is once the
+	// platform's wait for that origin ends (server contractResultError)
+	contractRetryReliability
+	// a completed round trip that answers insufficient balance, as a request
+	// whose payer has nothing left is
+	contractRetryInsufficientBalance
 )
 
 // One contract request as the control service saw it.
 type contractRetryRequest struct {
 	destinationId Id
+	companion     bool
 	time          time.Time
 }
 
@@ -79,6 +87,7 @@ func (self *contractRetryOob) SendControl(frames []*protocol.Frame, callback Oob
 			defer self.stateLock.Unlock()
 			self.requests = append(self.requests, contractRetryRequest{
 				destinationId: destinationId,
+				companion:     createContract.Companion,
 				time:          time.Now(),
 			})
 			return len(self.requests) - 1
@@ -119,6 +128,22 @@ func (self *contractRetryOob) SendControl(frames []*protocol.Frame, callback Oob
 			if resultFrame, err := ToFrame(result, DefaultProtocolVersion); err == nil {
 				resultFrames = append(resultFrames, resultFrame)
 			}
+		case contractRetryInsufficientBalance:
+			contractError := protocol.ContractError_InsufficientBalance
+			result := &protocol.CreateContractResult{
+				Error: &contractError,
+			}
+			if resultFrame, err := ToFrame(result, DefaultProtocolVersion); err == nil {
+				resultFrames = append(resultFrames, resultFrame)
+			}
+		case contractRetryReliability:
+			contractError := protocol.ContractError_Reliability
+			result := &protocol.CreateContractResult{
+				Error: &contractError,
+			}
+			if resultFrame, err := ToFrame(result, DefaultProtocolVersion); err == nil {
+				resultFrames = append(resultFrames, resultFrame)
+			}
 		default:
 			contractError := protocol.ContractError_Setup
 			result := &protocol.CreateContractResult{
@@ -134,6 +159,24 @@ func (self *contractRetryOob) SendControl(frames []*protocol.Frame, callback Oob
 		return
 	}
 	callback(resultFrames, nil)
+}
+
+// How many requests for `destinationId` asked for a companion contract, and
+// how many for a regular one.
+func (self *contractRetryOob) requestCounts(destinationId Id) (companionCount int, regularCount int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, request := range self.requests {
+		if request.destinationId != destinationId {
+			continue
+		}
+		if request.companion {
+			companionCount += 1
+		} else {
+			regularCount += 1
+		}
+	}
+	return
 }
 
 // The times of the requests for `destinationId`, as offsets from `start`.

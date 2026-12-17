@@ -38,7 +38,7 @@ func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decoded
 	}
 	if scan.ack {
 		if scan.ackLegacy {
-			if err := ProtoUnmarshal(carrier[scan.ackOffset:scan.ackOffset+scan.ackByteCount], &decoded.ack); err != nil {
+			if err := decodeLegacyAck(carrier[scan.ackOffset:scan.ackOffset+scan.ackByteCount], &decoded.ack); err != nil {
 				return false, false
 			}
 		} else if scan.ackNeedsMerge {

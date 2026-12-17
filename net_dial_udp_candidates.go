@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 )
 
@@ -13,9 +14,12 @@ import (
 // its one caller then consumes pending results and closes this owner on return.
 // Closing cancels and joins only these query workers, not a shared cache.
 type udpDialCandidateSource struct {
-	results      <-chan dohDialQueryResult
-	pending      int
-	ports        []int
+	results <-chan dohDialQueryResult
+	pending int
+	ports   []int
+	// Orders each family's answer (orderResolvedDialAddrs): the dial's
+	// source. Nil draws from the global generator.
+	random       dialAddrRandom
 	cancel       context.CancelFunc
 	queryWorkers sync.WaitGroup
 }
@@ -59,6 +63,7 @@ func (self *ClientStrategy) startControlUdpCandidates(
 		results: results,
 		pending: len(recordTypes),
 		ports:   []int{port},
+		random:  dialAddrRandomFromContext(ctx),
 		cancel:  cancel,
 	}
 	for _, recordType := range recordTypes {
@@ -103,10 +108,15 @@ func (self *ClientStrategy) startControlUdpCandidates(
 	return nil, nil, &net.DNSError{Err: "DoH resolution failed", Name: host, IsTemporary: true}
 }
 
-// Converts one ready family to candidates in the owning carrier's port order.
-// The planner sets the port list before returning this source to its caller.
+// Converts one ready family to candidates in the owning carrier's port order,
+// the family's addresses in an order drawn for this answer. The planner sets
+// the port list before returning this source to its caller.
 func (self *udpDialCandidateSource) candidates(result dohDialQueryResult) []*net.UDPAddr {
-	addrs := orderDialAddrs(result.addrs)
+	random := self.random
+	if random == nil {
+		random = dialAddrGlobalRandom{}
+	}
+	addrs := orderResolvedDialAddrs(result.addrs, random)
 	candidates := make([]*net.UDPAddr, 0, len(addrs)*len(self.ports))
 	for _, port := range self.ports {
 		for _, addr := range addrs {
@@ -118,6 +128,35 @@ func (self *udpDialCandidateSource) candidates(result dohDialQueryResult) []*net
 		}
 	}
 	return candidates
+}
+
+// Takes the ports of the first family's candidates, in their order, for the
+// families still to come. Nil-safe, for a list with none to come.
+func (self *udpDialCandidateSource) setPorts(candidates []*net.UDPAddr) {
+	if self == nil {
+		return
+	}
+	self.ports = nil
+	for _, candidate := range candidates {
+		if !slices.Contains(self.ports, candidate.Port) {
+			self.ports = append(self.ports, candidate.Port)
+		}
+	}
+}
+
+// Each address on each port, every address on a port before the next port.
+func udpAddrsOnPorts(udpAddrs []*net.UDPAddr, ports []int) []*net.UDPAddr {
+	portUdpAddrs := make([]*net.UDPAddr, 0, len(udpAddrs)*len(ports))
+	for _, port := range ports {
+		for _, udpAddr := range udpAddrs {
+			portUdpAddrs = append(portUdpAddrs, &net.UDPAddr{
+				IP:   udpAddr.IP,
+				Port: port,
+				Zone: udpAddr.Zone,
+			})
+		}
+	}
+	return portUdpAddrs
 }
 
 // Joins the bounded request workers before their dial owner can finish.

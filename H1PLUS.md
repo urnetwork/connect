@@ -284,7 +284,15 @@ caller deadline. After TCP/TLS, the HTTP exchange also has a short probe cap
 (at most half the native handshake timeout and half the original remaining
 caller budget), retaining prompt fallback for low-RTT peers that ignore H1+.
 TCP/TLS is not charged against this phase cap: three healthy 1000ms RTTs must
-fit in a five-second handshake. Strategy negotiation shares the existing total
+fit in a five-second handshake. The five seconds are
+`H1UpgradeSettings.Timeout`, which a dial's context carries: a platform
+transport's dials carry its own `PlatformTransportSettings.H1Upgrade`, and
+every other dial takes `DefaultH1UpgradeSettings`. A non-positive timeout takes
+no probe, so only the caller deadline bounds the custom attempt and a slow
+answer never falls back. Tests that need a platform's own answer to an H1+
+upgrade on a loaded machine set it: there the probe can give up an answer
+their platform is slow to send, and leave that platform a socket the client no
+longer reads. Strategy negotiation shares the existing total
 request/preferred-route deadline (15 seconds per request by default), with a
 native handshake budget for each fresh custom or WS attempt. The standalone
 `DialH1Messages` entry point still treats `HandshakeTimeout` as the total bound

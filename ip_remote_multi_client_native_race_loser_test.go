@@ -15,7 +15,19 @@ func TestNativeRaceLoserBeforeOrdinalRetractsConnectClock(t *testing.T) {
 	testNativeRaceLoserOrdinal(t, nativeRaceLoserOrdinalCase{})
 }
 
+// A loser past its ordinal is on the wire. Unless its provider confirms
+// that the queued generation was canceled before dialing, the connect clock
+// stays: here the provider's real pre-dial cancellation never reaches the
+// client, as from a provider that does not report it.
 func TestNativeRaceLoserAfterOrdinalKeepsConnectClock(t *testing.T) {
+	testNativeRaceLoserOrdinal(t, nativeRaceLoserOrdinalCase{alreadyRetained: true, cancellationUnconfirmed: true})
+}
+
+// 7363e54c ("Preserve native opening deadlines until queued cancellation is
+// confirmed"): the same loser, whose provider confirms both its ownership of
+// the queued generation and that generation's cancellation before any dial,
+// retires the clock, though its SYN and ownership arrive after the winner.
+func TestNativeRaceLoserAfterOrdinalConfirmedPreDialCancellationRetiresConnectClock(t *testing.T) {
 	testNativeRaceLoserOrdinal(t, nativeRaceLoserOrdinalCase{alreadyRetained: true})
 }
 
@@ -31,6 +43,60 @@ type nativeRaceLoserOrdinalCase struct {
 	closeWinnerBeforeOrdinal bool
 	alreadyRetained          bool
 	independent              bool
+	// The provider still cancels the queued generation before dialing, but
+	// its queued-opening cancellation result is stripped from every ACK on
+	// the way back, so the client never holds the confirmation.
+	cancellationUnconfirmed bool
+}
+
+// Forwards one provider's frames to its source client in order, stripping
+// the optional queued-opening cancellation result from each ACK; the
+// ordinary cumulative ACK is otherwise unchanged.
+type queuedOpeningCancellationStrip struct {
+	stripped atomic.Int32
+}
+
+func (self *queuedOpeningCancellationStrip) relay(ctx context.Context, provider <-chan []byte, source chan<- []byte) {
+	for {
+		var packet []byte
+		select {
+		case <-ctx.Done():
+			return
+		case packet = <-provider:
+		}
+		var transfer protocol.TransferFrame
+		if ProtoUnmarshal(packet, &transfer) == nil {
+			ack := transfer.Ack
+			if ack == nil && transfer.Frame != nil && transfer.Frame.MessageType == protocol.MessageType_TransferAck {
+				var legacy protocol.Ack
+				if ProtoUnmarshal(transfer.Frame.MessageBytes, &legacy) == nil {
+					ack = &legacy
+				}
+			}
+			if ack != nil && ack.QueuedOpeningCancellation != nil {
+				self.stripped.Add(1)
+				ack.QueuedOpeningCancellation = nil
+				var body []byte
+				if transfer.Ack == nil {
+					body, _ = ProtoMarshal(ack)
+					transfer.Frame.MessageBytes = body
+				}
+				stripped, err := ProtoMarshal(&transfer)
+				MessagePoolReturn(body)
+				if err != nil {
+					panic(err)
+				}
+				MessagePoolReturn(packet)
+				packet = stripped
+			}
+		}
+		select {
+		case source <- packet:
+		case <-ctx.Done():
+			MessagePoolReturn(packet)
+			return
+		}
+	}
 }
 
 type nativeRaceLoserWirePack struct {
@@ -62,10 +128,17 @@ func testNativeRaceLoserOrdinal(t *testing.T, mode nativeRaceLoserOrdinalCase) {
 				<-sourceRelease
 			}
 		}
+		var cancellationStrip *queuedOpeningCancellationStrip
+		var slowRelay reraceProviderRelay
+		if mode.cancellationUnconfirmed {
+			cancellationStrip = &queuedOpeningCancellationStrip{}
+			slowRelay = cancellationStrip
+		}
 		harness := newReraceHarness(t, []reraceExitSpec{
 			{
-				name:   "slow",
-				answer: reraceAlways(reraceSilent),
+				name:          "slow",
+				answer:        reraceAlways(reraceSilent),
+				providerRelay: slowRelay,
 				clientSettings: func(settings *ClientSettings) {
 					if !mode.alreadyRetained {
 						settings.SendBufferSettings.beforeGroupRetainForTest = parkSource
@@ -348,9 +421,23 @@ func testNativeRaceLoserOrdinal(t *testing.T, mode nativeRaceLoserOrdinalCase) {
 		clock := unansweredConnectSince(stats)
 		timeout := harness.multiClient.settings.BlackholeConnectTimeout
 		reason, _ := blackholeReasonFromStats(slowestOfferedAt.Add(timeout), stats, 0, 0, timeout, blackholeGates{})
-		if mode.alreadyRetained {
-			if len(slowSyns) != 1 || !clock.Equal(slowestOfferedAt) || reason != blackholeNoReceiveSyn {
+		if mode.alreadyRetained && mode.cancellationUnconfirmed {
+			if cancellationStrip.stripped.Load() == 0 {
+				t.Fatal("the unconfirmed control withheld no genuine pre-dial cancellation")
+			}
+			if len(slowSyns) != 1 || !clock.Equal(slowestOfferedAt) || reason != blackholeNoReceiveSyn ||
+				original.connectSynOffer.orderedAnswer.Load() {
 				t.Fatalf("already-retained original lost its unanswered evidence: SYNs=%d clock=%s verdict=%q", len(slowSyns), clock, reason)
+			}
+			return
+		}
+		if mode.alreadyRetained {
+			// 7363e54c: only the provider's confirmed pre-dial cancellation of
+			// the generation it owns retires this wire-written opening
+			if len(slowSyns) != 1 || !clock.IsZero() || reason != blackholeNone ||
+				!original.connectSynOffer.orderedAnswer.Load() {
+				t.Fatalf("NATIVE_CONFIRMED_PRE_DIAL_CANCELLATION_RETAINED: SYNs=%d clock=%s verdict=%q answered=%t",
+					len(slowSyns), clock, reason, original.connectSynOffer.orderedAnswer.Load())
 			}
 			return
 		}

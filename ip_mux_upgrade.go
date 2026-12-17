@@ -93,7 +93,7 @@ type DnsUpgradeSettings struct {
 	RetryBackoffs []time.Duration
 	// The RFC 8767 client response timer: when a flight's live lookup has
 	// not answered within it and the resolver keeps an expired answer still
-	// stale-usable (dohStaleServeBound), the flight answers with that answer
+	// stale-usable (DohSettings.StaleServeBound), the flight answers with that answer
 	// at StaleAnswerTtl, while the live lookup goes on and refreshes the
 	// cache; queries of the name that arrive meanwhile get the stale answer
 	// at once. Non-positive serves stale answers only when the live lookup
@@ -231,6 +231,17 @@ type DnsUpgradeSettings struct {
 	// capacity. The device stamps its per-instance target here. nil keeps
 	// the conservative fixed caps.
 	MemoryTarget *MemoryTarget
+	// PostQuantumRequired, when set, reports the owner's post quantum
+	// setting. While it reports true, every DoH resolver of the mux, the
+	// tunnel's, the failover's and the host-side fallback's, holds its
+	// connections to the built-in servers to a post-quantum key exchange and
+	// leaves out a built-in server that answers with a plain one, while a
+	// server the user chose, by a custom list, a preset or a personal
+	// profile, is used whatever its key exchange (DohSettings.PostQuantumRequired,
+	// net_http_doh_key_exchange.go). It is read from the live settings at
+	// each lookup, so a change holds from the next lookup without a rebuild.
+	// The device stamps its setting here. nil is off.
+	PostQuantumRequired func() bool
 }
 
 // UpgradeMuxSettings holds the DNS and HTTP upgrade policies. Each consumer (apps,
@@ -603,6 +614,14 @@ type UpgradeMux struct {
 	upstreamMultiClient atomic.Pointer[RemoteUserNatMultiClient]
 }
 
+// Whether the owner requires post-quantum now (DnsUpgradeSettings.PostQuantumRequired),
+// read from the live settings, so a settings swap carries it. Every DoH cache of the mux
+// reads it at each lookup.
+func (self *UpgradeMux) postQuantumRequired() bool {
+	settings := self.settings.Load()
+	return settings != nil && settings.Dns != nil && settings.Dns.PostQuantumRequired != nil && settings.Dns.PostQuantumRequired()
+}
+
 // dnsResolverSettings extracts the resolver config from the mux settings (nil = no DNS
 // interception).
 func dnsResolverSettings(settings *UpgradeMuxSettings) *DnsResolverSettings {
@@ -652,8 +671,9 @@ func dohRequestTimeout(settings *UpgradeMuxSettings) time.Duration {
 // buildFallbackDohCache builds a DoH resolver that egresses the LOCAL host network (not the tun),
 // used as the handicapped local fallback when the tunnel-DoH is slow to come up. A nil rs (no
 // Fallback configured) disables it. The resolver dials the host net dialer (DefaultDohSettings
-// leaves DialContextSettings nil) and queries rs's local DoH servers (EnableLocalDoh).
-func buildFallbackDohCache(rs *DnsResolverSettings, memoryTarget *MemoryTarget, serverStatsSeed map[string]float64) *DohCache {
+// leaves DialContextSettings nil) and queries rs's local DoH servers (EnableLocalDoh). Its
+// lookups follow postQuantumRequired as the tunnel's do (DohSettings.PostQuantumRequired).
+func buildFallbackDohCache(rs *DnsResolverSettings, memoryTarget *MemoryTarget, serverStatsSeed map[string]float64, postQuantumRequired func() bool) *DohCache {
 	if rs == nil {
 		return nil
 	}
@@ -677,6 +697,9 @@ func buildFallbackDohCache(rs *DnsResolverSettings, memoryTarget *MemoryTarget, 
 	dohSettings.MaxConcurrentResolutions = 2 * fallbackHttpConcurrency
 	dohSettings.MaxServersPerQuery = 2
 	dohSettings.CacheMaxEntries = dnsTargetCacheEntries(memoryTarget.Capacity(), 1024) / 4
+	// an eighth of the dns target, beside the primary's half
+	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(memoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 8)
+	dohSettings.PostQuantumRequired = postQuantumRequired
 	return NewDohCache(dohSettings)
 }
 
@@ -708,7 +731,7 @@ func NewUpgradeMux(
 		cancel()
 		return nil, err
 	}
-	self.fallbackDohCache.Store(buildFallbackDohCache(fallbackResolverSettings(settings), dnsMemoryTarget, serverStatsSeed))
+	self.fallbackDohCache.Store(buildFallbackDohCache(fallbackResolverSettings(settings), dnsMemoryTarget, serverStatsSeed, self.postQuantumRequired))
 	self.failoverDohCache.Store(buildFailoverDohCache(tun, settings))
 	// one mux per connect, so the first-load timeline's activation is the connect start
 	self.firstLoad = newFirstLoadTimeline(log)
@@ -876,6 +899,9 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// no exit carries ipv6: the ipv6 servers are left out rather than dialed
 	// into a timeout (see SetIpv6Unroutable)
 	dohSettings.RemoteIpv6Unroutable = self.isIpv6Unroutable
+	// the owner's post quantum setting, from the live settings: the tun's
+	// cache and the failover's, both built from these, follow it
+	dohSettings.PostQuantumRequired = self.postQuantumRequired
 	dohSettings.DohServerWarmStagger = muxDohWarmServerStagger
 	// Only the leading interactive lookup bypasses the stagger. A synchronized
 	// browser wave must not make its first four questions each fan out to two
@@ -885,6 +911,9 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// carry the last session's per-server ordering into the first fan-outs
 	dohSettings.ServerStatsSeed = serverStatsSeed
 	dohSettings.CacheMaxEntries = dnsTargetCacheEntries(dnsMemoryTarget.Capacity(), 1024)
+	// half the dns target: the cached answers, the fallback's eighth and the
+	// in-flight requests' reservations stay inside the target together
+	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(dnsMemoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 2)
 	muxHttpConcurrency := min(muxDohHttpWaveSize, dnsTargetHttpConcurrency(dnsMemoryTarget.Capacity(), dohSettings.ResponseMaxByteCount, 8))
 	dohSettings.MaxConcurrentResolutions = 2 * muxHttpConcurrency
 	dohSettings.MaxConcurrentHttpRequests = muxHttpConcurrency
@@ -3634,6 +3663,13 @@ func (self *UpgradeMux) AddPacketsReceiver(receiver ReceivePacketsFunction) func
 	return self.mux.AddPacketsReceiver(receiver)
 }
 
+// LocalAddresses are the addresses of the mux's internal tun, the source of
+// its own upstream connections, for the device's tunnel nat (tunnel_nat.go).
+// Callers must not mutate it.
+func (self *UpgradeMux) LocalAddresses() []netip.Addr {
+	return self.mux.Tun().LocalAddresses()
+}
+
 // SetUpstream wires the wrapped upstream send (the remote UserNat).
 func (self *UpgradeMux) SetUpstream(upstream IpMuxSend) {
 	self.upstreamMultiClient.Store(nil)
@@ -3701,7 +3737,7 @@ func (self *UpgradeMux) SetSettings(settings *UpgradeMuxSettings) {
 	if replaced := self.failoverDohCache.Swap(buildFailoverDohCache(self.mux.Tun(), settings)); replaced != nil {
 		replaced.Close()
 	}
-	if replaced := self.fallbackDohCache.Swap(buildFallbackDohCache(fallbackResolverSettings(settings), dnsUpgradeMemoryTarget(settings), dnsUpgradeServerStatsSeed(settings))); replaced != nil {
+	if replaced := self.fallbackDohCache.Swap(buildFallbackDohCache(fallbackResolverSettings(settings), dnsUpgradeMemoryTarget(settings), dnsUpgradeServerStatsSeed(settings), self.postQuantumRequired)); replaced != nil {
 		// release the replaced cache's pooled connections now instead of holding them
 		// (and their keepalive pings) until the idle timeout
 		replaced.Close()

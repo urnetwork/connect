@@ -14,4 +14,10 @@ glue="$goroot/lib/wasm/wasm_exec_node.js"
 if [[ ! -f "$glue" ]]; then
     glue="$goroot/misc/wasm/wasm_exec_node.js"
 fi
+# The glue hands node's environment to the program, and wasm has one thread: a
+# GOMAXPROCS above 1, as a shared host caps each run's test processes, gives
+# its runtime idle Ps, and the first goroutine it starts then asks for a
+# thread it cannot make ("fatal error: newosproc: not implemented"). A browser
+# passes no environment, so the program runs as there, on its one P.
+unset GOMAXPROCS
 exec -a wasm-browser-test node --stack-size=8192 "$glue" "$@"

@@ -15,6 +15,12 @@ package connect
 //
 // See DESIGNNOTES3 §5 for the policy this implements and §8 for what it does
 // and does not close.
+//
+// For a PQ-on client the history's head also carries the platform's
+// post-quantum attestation (G6, PLATFORM-AUTH.md §11). It is checked once per
+// resolution, after the classical chain verified, by the settings'
+// PlatformAuthPolicy: counted in log mode, and refusing the peer only in a
+// release at or after PlatformKeyHistoryRefuseFromRelease.
 
 import (
 	"bytes"
@@ -22,6 +28,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // clientKeyHistoryState is the per-session signed-identity gate.
@@ -134,7 +142,7 @@ type AtomicPeerClientKeyPinStore interface {
 // operator wanted, so enforcement is only meaningful where fail-closed already
 // holds (DESIGNNOTES2 §4).
 func (self *peerEncryptionSession) keyHistoryRequiredWithLock() bool {
-	return self.peerClientKeyHistoryFetcher != nil &&
+	return (self.peerClientKeyHistoryFetcher != nil || self.peerClientKeyHistoryResultFetcher != nil) &&
 		self.settings != nil &&
 		self.settings.Mode == EncryptionModeRequired
 }
@@ -178,6 +186,15 @@ func (self *peerEncryptionSession) resolvePeerClientKeyHistory(contractPub ed255
 			self.stateLock.Unlock()
 		}()
 
+		if self.peerClientKeyHistoryResultFetcher != nil {
+			result, err := self.peerClientKeyHistoryResultFetcher(self.ctx)
+			if err != nil {
+				self.applyPeerClientKeyHistoryFetchError(contractPub, err)
+				return
+			}
+			self.applyPeerClientKeyHistoryResult(contractPub, result)
+			return
+		}
 		encodedHistory, err := self.peerClientKeyHistoryFetcher(self.ctx)
 		if err != nil {
 			self.applyPeerClientKeyHistoryFetchError(contractPub, err)
@@ -193,7 +210,7 @@ func (self *peerEncryptionSession) applyPeerClientKeyHistoryFetchError(
 	contractPub ed25519.PublicKey,
 	fetchErr error,
 ) {
-	self.applyPeerClientKeyHistoryResolution(contractPub, nil, fetchErr)
+	self.applyPeerClientKeyHistoryResolution(contractPub, nil, nil, fetchErr)
 }
 
 // Resolves signed or explicitly absent evidence against the current ratchet.
@@ -201,7 +218,46 @@ func (self *peerEncryptionSession) applyPeerClientKeyHistory(
 	contractPub ed25519.PublicKey,
 	encodedHistory [][]byte,
 ) {
-	self.applyPeerClientKeyHistoryResolution(contractPub, encodedHistory, nil)
+	self.applyPeerClientKeyHistoryResolution(contractPub, encodedHistory, nil, nil)
+}
+
+// Resolves a whole history answer: the signed history, and the post-quantum
+// attestation of its head when the answer carries one. A nil answer is an
+// empty history.
+func (self *peerEncryptionSession) applyPeerClientKeyHistoryResult(
+	contractPub ed25519.PublicKey,
+	result *GetClientKeyHistoryResult,
+) {
+	if result == nil {
+		result = &GetClientKeyHistoryResult{}
+	}
+	self.applyPeerClientKeyHistoryResolution(contractPub, result.History, result.PostQuantum, nil)
+}
+
+// Checks the post-quantum attestation of a verified history's head (G6) with
+// the settings' policy, which counts the outcome: an error only when the
+// policy refuses. Nil without a policy.
+func (self *peerEncryptionSession) checkPeerClientKeyHistoryPostQuantum(
+	head ClientKeyRegistration,
+	pin ClientKeyPin,
+	postQuantum *ClientKeyHistoryPostQuantum,
+) error {
+	policy := self.settings.PlatformAuthPolicy
+	if policy == nil {
+		return nil
+	}
+	headHash, err := head.ContentHash()
+	if err != nil {
+		// not after a chain that verified; an attestation of nothing fails as
+		// malformed, so log mode still goes on as before
+		return policy.CheckKeyHistoryAttestation(&protocol.KeyHistoryAttestation{}, postQuantum)
+	}
+	return policy.CheckKeyHistoryAttestation(&protocol.KeyHistoryAttestation{
+		DomainDigest: pin.DomainDigest,
+		ClientId:     head.ClientID,
+		Generation:   head.Generation,
+		HeadHash:     headHash,
+	}, postQuantum)
 }
 
 // Verifies without store or session locks, then conditionally admits the result.
@@ -212,6 +268,7 @@ func (self *peerEncryptionSession) applyPeerClientKeyHistory(
 func (self *peerEncryptionSession) applyPeerClientKeyHistoryResolution(
 	contractPub ed25519.PublicKey,
 	encodedHistory [][]byte,
+	postQuantum *ClientKeyHistoryPostQuantum,
 	fetchErr error,
 ) {
 	if self.ctx.Err() != nil {
@@ -241,6 +298,11 @@ func (self *peerEncryptionSession) applyPeerClientKeyHistoryResolution(
 			return
 		}
 	}
+
+	// the attestation is checked, and counted, once per resolution: every
+	// attempt verifies the same history, so it has the same head
+	postQuantumChecked := false
+	var postQuantumErr error
 
 	var previousSnapshot ClientKeyPinSnapshot
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -297,6 +359,13 @@ func (self *peerEncryptionSession) applyPeerClientKeyHistoryResolution(
 			}
 			if !bytes.Equal(head.ClientKeyRegistrationPublicKey(), contractPub) {
 				return clientKeyHistoryRejected, "contract identity key contradicts the signed registration head", nil
+			}
+			if !postQuantumChecked {
+				postQuantumChecked = true
+				postQuantumErr = self.checkPeerClientKeyHistoryPostQuantum(head, pin, postQuantum)
+			}
+			if postQuantumErr != nil {
+				return clientKeyHistoryRejected, errors.Join(errors.New("signed identity evidence has no verified post-quantum attestation"), postQuantumErr).Error(), nil
 			}
 			return clientKeyHistoryVerified, "", &pin
 		}()

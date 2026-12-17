@@ -1,7 +1,8 @@
 // Ack.nothing_delivered and Ack.connected_race_reset_predecessors were each
 // given field 17 on a branch of its own. The predecessors kept 17 and
-// nothing_delivered took 18: one Ack carries both, and a peer that does not
-// know 18 reads the rest of the Ack as it was sent.
+// nothing_delivered took 18; main then gave 18 to queued_opening_cancellation,
+// so nothing_delivered took 19 (main-merge-core-1216): one Ack carries both,
+// and a peer that does not know 19 reads the rest of the Ack as it was sent.
 package connect
 
 import (
@@ -82,16 +83,16 @@ func TestAckCarriesNothingDeliveredAndResetPredecessorsTogether(t *testing.T) {
 			if wireType != protowire.BytesType || n < 0 || !bytes.Equal(value, raw) {
 				t.Fatalf("field 17 (wire type %d) is not the reset predecessors", wireType)
 			}
-		case 18:
+		case 19:
 			value, n := protowire.ConsumeVarint(rest)
 			if wireType != protowire.VarintType || n < 0 || !protowire.DecodeBool(value) {
-				t.Fatalf("field 18 (wire type %d) is not nothing_delivered", wireType)
+				t.Fatalf("field 19 (wire type %d) is not nothing_delivered", wireType)
 			}
 		}
 		rest = rest[valueByteCount:]
 	}
-	if counts[17] != 1 || counts[18] != 1 {
-		t.Fatalf("the ack wrote field 17 %d times and field 18 %d times, want each once", counts[17], counts[18])
+	if counts[17] != 1 || counts[19] != 1 {
+		t.Fatalf("the ack wrote field 17 %d times and field 19 %d times, want each once", counts[17], counts[19])
 	}
 
 	var decodedByProtobuf protocol.TransferFrame
@@ -118,7 +119,7 @@ func TestAckCarriesNothingDeliveredAndResetPredecessorsTogether(t *testing.T) {
 	}
 }
 
-// A peer without field 18, or without 17 and 18, skips what it does not know
+// A peer without field 19, or without 17 and 19, skips what it does not know
 // and reads every other field as it was sent.
 func TestAckFieldsAnOldPeerDoesNotKnowAreIgnored(t *testing.T) {
 	frame, _ := ackWithNothingDeliveredAndResetPredecessors()
@@ -128,7 +129,7 @@ func TestAckFieldsAnOldPeerDoesNotKnowAreIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	deterministic := proto.MarshalOptions{Deterministic: true}
-	for _, unknown := range [][]int32{{18}, {17, 18}} {
+	for _, unknown := range [][]int32{{19}, {17, 19}} {
 		// the old peer's schema: today's without the fields it does not know
 		descriptor := protodesc.ToFileDescriptorProto(protocol.File_transfer_proto)
 		removed := 0
@@ -180,28 +181,31 @@ func TestAckFieldsAnOldPeerDoesNotKnowAreIgnored(t *testing.T) {
 	}
 }
 
-// Field 17 as a varint, the number nothing_delivered had before the
-// predecessors took it, is neither field to either decoder.
+// Field 17 or 18 as a varint, the numbers nothing_delivered had before the
+// predecessors and then queued_opening_cancellation took them, is none of
+// those fields to either decoder, and neither refuses the ack.
 func TestAckVarintField17IsNeitherField(t *testing.T) {
-	wire, err := proto.Marshal(&protocol.Ack{
-		MessageId: NewId().Bytes(), SequenceId: NewId().Bytes(), Selective: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire = protowire.AppendTag(wire, 17, protowire.VarintType)
-	wire = protowire.AppendVarint(wire, 1)
-	direct, ok := decodeAck(wire)
-	if !ok {
-		t.Fatal("the ack decoder refused a varint field 17")
-	}
-	var owned decodedTransferFrame
-	if !decodeAckOwned(wire, &owned) {
-		t.Fatal("the owned ack decoder refused a varint field 17")
-	}
-	for _, ack := range []*protocol.Ack{direct, &owned.ack} {
-		if !ack.Selective || ack.NothingDelivered || ack.ConnectedRaceResetPredecessors != nil {
-			t.Errorf("a varint field 17 was read as %v", ack)
+	for _, number := range []protowire.Number{17, 18} {
+		wire, err := proto.Marshal(&protocol.Ack{
+			MessageId: NewId().Bytes(), SequenceId: NewId().Bytes(), Selective: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire = protowire.AppendTag(wire, number, protowire.VarintType)
+		wire = protowire.AppendVarint(wire, 1)
+		direct, ok := decodeAck(wire)
+		if !ok {
+			t.Fatalf("the ack decoder refused a varint field %d", number)
+		}
+		var owned decodedTransferFrame
+		if !decodeAckOwned(wire, &owned) {
+			t.Fatalf("the owned ack decoder refused a varint field %d", number)
+		}
+		for _, ack := range []*protocol.Ack{direct, &owned.ack} {
+			if !ack.Selective || ack.NothingDelivered || ack.ConnectedRaceResetPredecessors != nil || ack.QueuedOpeningCancellation != nil {
+				t.Errorf("a varint field %d was read as %v", number, ack)
+			}
 		}
 	}
 }

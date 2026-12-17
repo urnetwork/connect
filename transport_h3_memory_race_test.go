@@ -61,7 +61,7 @@ func TestPlatformH3MemoryRaceAdmitsEveryConcurrentSocketAndClosesLoser(t *testin
 			var peakBytes atomic.Int64
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			winner, err := raceH3DialWithMemory(ctx, candidates, budget, settings.h3DialTransientByteCount(), 0, transport.h3DialRaceSchedule(mode), func(ctx context.Context, address *net.UDPAddr) (*h3DialAttempt, error) {
+			winner, err := raceH3DialWithMemory(ctx, candidates, budget, settings.h3DialTransientByteCount(), 0, transport.h3DialRaceSchedule(mode, time.Minute), func(ctx context.Context, address *net.UDPAddr) (*h3DialAttempt, error) {
 				if address == candidates[1] && budget.Stats().UsedByteCount < settings.H3BudgetByteCount+settings.h3DialTransientByteCount() {
 					t.Error("second socket opened before its transient claim")
 				}

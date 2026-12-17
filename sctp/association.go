@@ -6,6 +6,9 @@ package sctp
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,7 +22,7 @@ import (
 
 	"github.com/pion/logging"
 	"github.com/pion/randutil"
-	"github.com/pion/transport/v4/deadline"
+	"github.com/pion/transport/v5/deadline"
 )
 
 // Port 5000 shows up in examples for SDPs used by WebRTC. Since this implementation
@@ -66,6 +69,9 @@ var (
 	ErrHandshakeInitAck           = errors.New("handshake failed (INIT ACK)")
 	ErrHandshakeCookieEcho        = errors.New("handshake failed (COOKIE ECHO)")
 	ErrTooManyReconfigRequests    = errors.New("too many outstanding reconfig requests")
+
+	// ErrAssociationRestarted reports a write interrupted by a peer restart.
+	ErrAssociationRestarted = errors.New("remote SCTP association restarted")
 )
 
 const (
@@ -283,6 +289,8 @@ type Association struct {
 	myMaxNumInboundStreams  uint16
 	myMaxNumOutboundStreams uint16
 	myCookie                *paramStateCookie
+	restartCookieKey        []byte
+	restartGeneration       uint64
 	payloadQueue            *receivePayloadQueue
 	inflightQueue           *payloadQueue
 	pendingQueue            *pendingQueue
@@ -404,10 +412,11 @@ type snapConfig struct {
 // Config collects the arguments to createAssociation construction into
 // a single structure.
 type Config struct {
-	LoggerFactory      logging.LoggerFactory
-	Name               string
-	NetConn            net.Conn
-	BlockWrite         bool
+	LoggerFactory logging.LoggerFactory
+	Name          string
+	NetConn       net.Conn
+	BlockWrite    bool
+	// EnableZeroChecksum enables RFC 9653 and should only be used when SCTP is carried over DTLS.
 	EnableZeroChecksum bool
 	MTU                uint32
 
@@ -431,6 +440,10 @@ type Config struct {
 
 	// Reassembly queue config options
 	maxReassemblyQueueEntries uint32
+
+	// Minimum retransmission timeout in milliseconds, set with WithRTOMin.
+	// Zero keeps the default of 1000 ms.
+	rtoMin float64
 
 	// SNAP/sctp-init
 	snapConfig *snapConfig
@@ -475,14 +488,17 @@ func Client(config Config) (*Association, error) {
 
 // ClientWithOptions opens a SCTP stream over a conn.
 func ClientWithOptions(opts ...ClientOption) (*Association, error) {
-	return createClientWithOptionsWithContext(context.Background(), opts...)
+	return ClientContext(context.Background(), opts...)
 }
 
-func createClientWithContext(ctx context.Context, config Config) (*Association, error) {
-	return createClientWithOptionsWithContext(ctx, config)
+// snapEnabled reports whether both SNAP tokens are present, i.e. the handshake was
+// negotiated out of band.
+func (c *Config) snapEnabled() bool {
+	return c.snapConfig != nil && len(c.snapConfig.remoteInit) != 0 && len(c.snapConfig.localInit) != 0
 }
 
-func createSNAPAssociation(config *Config) (*Association, error) {
+// createSNAPAssociation establishes an association using out-of-band handshake tokens.
+func createSNAPAssociation(ctx context.Context, config *Config) (*Association, error) {
 	// SNAP, aka sctp-init in the SDP.
 	remote := &chunkInit{}
 	err := remote.unmarshal(config.snapConfig.remoteInit)
@@ -496,21 +512,37 @@ func createSNAPAssociation(config *Config) (*Association, error) {
 	}
 	assoc := createAssociationFromConfigWithTsn(config, local.initialTSN)
 	if err = assoc.initWithOutOfBandTokens(local, remote); err != nil {
+		assoc.closeAsync()
+
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		assoc.closeAsync()
+
 		return nil, err
 	}
 
 	return assoc, nil
 }
 
-func createClientWithOptionsWithContext(ctx context.Context, opts ...ClientOption) (*Association, error) {
+// ClientContext opens a SCTP stream over a conn.
+// The context controls establishment only; canceling it after this function
+// returns successfully does not close the association.
+// If ctx is already done, no association is started and the conn is left open.
+// If ctx is done during establishment, ctx.Err() is returned and the association
+// is closed in the background so a blocking conn cannot stall the caller.
+func ClientContext(ctx context.Context, opts ...ClientOption) (*Association, error) {
 	config, err := buildClientConfig(opts...)
 	if err != nil {
 		return nil, err
 	}
-	if config.snapConfig != nil && len(config.snapConfig.remoteInit) != 0 && len(config.snapConfig.localInit) != 0 {
-		return createSNAPAssociation(config)
+	if err = ctx.Err(); err != nil {
+		return nil, err
 	}
-	assoc, err := createClientAssociation(opts...)
+	if config.snapEnabled() {
+		return createSNAPAssociation(ctx, config)
+	}
+	assoc, err := createAssociationFromConfig(config)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +552,7 @@ func createClientWithOptionsWithContext(ctx context.Context, opts ...ClientOptio
 	select {
 	case <-ctx.Done():
 		assoc.log.Errorf("[%s] client handshake canceled: state=%s", assoc.name, getAssociationStateString(assoc.getState()))
-		assoc.Close() // nolint:errcheck,gosec
+		assoc.closeAsync()
 
 		return nil, ctx.Err()
 	case err := <-assoc.handshakeCompletedCh:
@@ -609,6 +641,9 @@ func (c Config) applyServer(cfg *Config) error { //nolint:dupl,cyclop
 	if c.RTOMax != 0 {
 		cfg.RTOMax = c.RTOMax
 	}
+	if c.rtoMin != 0 {
+		cfg.rtoMin = c.rtoMin
+	}
 	if c.MinCwnd != 0 {
 		cfg.MinCwnd = c.MinCwnd
 	}
@@ -649,15 +684,6 @@ func buildServerConfig(opts ...ServerOption) (*Config, error) {
 	}
 
 	return cfg, nil
-}
-
-func createClientAssociation(opts ...ClientOption) (*Association, error) {
-	cfg, err := buildClientConfig(opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	return createAssociationFromConfig(cfg)
 }
 
 func (a *Association) initClient() {
@@ -727,6 +753,9 @@ func (c Config) applyClient(cfg *Config) error { //nolint:dupl,cyclop
 	}
 	if c.RTOMax != 0 {
 		cfg.RTOMax = c.RTOMax
+	}
+	if c.rtoMin != 0 {
+		cfg.rtoMin = c.rtoMin
 	}
 	if c.MinCwnd != 0 {
 		cfg.MinCwnd = c.MinCwnd
@@ -831,7 +860,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		myNextRSN:               tsn,
 		minTSN2MeasureRTT:       tsn,
 		state:                   closed,
-		rtoMgr:                  newRTOManager(rtoMax),
+		rtoMgr:                  newRTOManager(cfg.rtoMin, rtoMax),
 		streams:                 map[uint16]*Stream{},
 		reconfigs:               map[uint32]*chunkReconfig{},
 		reconfigRequests:        map[uint32]*paramOutgoingResetRequest{},
@@ -887,6 +916,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 	assoc.t1Cookie = newRTXTimer(timerT1Cookie, assoc, maxInitRetrans, rtoMax)
 	assoc.t2Shutdown = newRTXTimer(timerT2Shutdown, assoc, noMaxRetrans, rtoMax)
 	assoc.t3RTX = newRTXTimer(timerT3RTX, assoc, noMaxRetrans, rtoMax)
+	assoc.t3RTX.rtoMgr = assoc.rtoMgr
 	assoc.tReconfig = newRTXTimer(timerReconfig, assoc, noMaxRetrans, rtoMax)
 	assoc.ackTimer = newAckTimer(assoc)
 
@@ -900,18 +930,14 @@ func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *
 	go a.readLoop()
 	go a.writeLoop()
 
-	a.payloadQueue.init(remoteInit.initialTSN - 1)
 	a.myMaxNumInboundStreams = min16(localInit.numInboundStreams, remoteInit.numInboundStreams)
 	a.myMaxNumOutboundStreams = min16(localInit.numOutboundStreams, remoteInit.numOutboundStreams)
-	a.setRWND(remoteInit.advertisedReceiverWindowCredit)
-	a.peerVerificationTag = remoteInit.initiateTag
 	a.sourcePort = defaultSCTPSrcDstPort
 	a.destinationPort = defaultSCTPSrcDstPort
 
 	localExtensions := getSupportedExtensions(localInit.params)
 	a.localInterleaving = localExtensions.interleaving
-	a.setPeerSupportedExtensions(getSupportedExtensions(remoteInit.params))
-	a.setSendZeroChecksum(remoteInit.params)
+	a.setPeerInit(&remoteInit.chunkInitCommon)
 
 	a.ssthresh = a.RWND()
 
@@ -922,18 +948,27 @@ func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *
 	return nil
 }
 
-func (a *Association) setPeerSupportedExtensions(extensions supportedExtensions) {
+func (a *Association) setPeerInit(init *chunkInitCommon) {
+	a.peerVerificationTag = init.initiateTag
+	a.payloadQueue.init(init.initialTSN - 1)
+	a.setRWND(init.advertisedReceiverWindowCredit)
+	a.log.Debugf("[%s] initial rwnd=%d", a.name, a.RWND())
+	extensions := getSupportedExtensions(init.params)
 	a.peerForwardTSN = extensions.forwardTSN
 	a.peerInterleaving = extensions.interleaving
 	a.peerIForwardTSN = extensions.iForwardTSN
+	a.sendZeroChecksum = supportsZeroChecksum(init.params)
 }
 
-func (a *Association) setSendZeroChecksum(params []param) {
+func supportsZeroChecksum(params []param) bool {
+	var supported bool
 	for _, param := range params {
 		if zeroChecksum, ok := param.(*paramZeroChecksumAcceptable); ok {
-			a.sendZeroChecksum = zeroChecksum.edmid == dtlsErrorDetectionMethod
+			supported = zeroChecksum.edmid == dtlsErrorDetectionMethod
 		}
 	}
+
+	return supported
 }
 
 func (a *Association) logNegotiatedExtensions(stage string) {
@@ -953,6 +988,10 @@ func (a *Association) logNegotiatedExtensions(stage string) {
 // establish finalizes negotiated options and transitions the association to ESTABLISHED.
 // The caller should hold the lock.
 func (a *Association) establish(stage string) error {
+	a.t1Init.stop()
+	a.t1Cookie.stop()
+	a.storedInit, a.storedCookieEcho = nil, nil
+
 	if err := a.updateInterleavingState(); err != nil {
 		return err
 	}
@@ -1061,6 +1100,20 @@ func (a *Association) Close() error {
 	a.log.Debugf("[%s] stats nFastRetrans: %d", a.name, a.stats.getNumFastRetrans())
 
 	return err
+}
+
+// closeAsync closes the association without waiting for the underlying connection.
+// The deadlines unblock pending I/O and shutdown writes performed by Close.
+func (a *Association) closeAsync() {
+	go func() {
+		deadline := time.Now()
+		_ = a.netConn.SetReadDeadline(deadline)
+		_ = a.netConn.SetWriteDeadline(deadline)
+
+		if err := a.Close(); err != nil {
+			a.log.Warnf("[%s] failed to close association: %v", a.name, err)
+		}
+	}()
 }
 
 func (a *Association) close() error {
@@ -1256,10 +1309,6 @@ func (a *Association) awakeWriteLoop() {
 	}
 }
 
-func (a *Association) isBlockWrite() bool {
-	return a.blockWrite
-}
-
 // Mark the association is writable and unblock the waiting write,
 // the caller should hold the association write lock.
 func (a *Association) notifyBlockWritable() {
@@ -1305,11 +1354,18 @@ func chunkMandatoryChecksum(cc []chunk) bool {
 }
 
 func (a *Association) marshalPacket(p *packet) ([]byte, error) {
-	return p.marshal(!a.sendZeroChecksum || chunkMandatoryChecksum(p.chunks))
+	// Replies to a restarting peer cannot use the old peer's checksum negotiation.
+	// INIT and COOKIE ECHO also always carry a real CRC32c checksum.
+	// https://www.rfc-editor.org/rfc/rfc9653.html#section-5.2
+	return p.marshal(p.verificationTag != a.peerVerificationTag || !a.sendZeroChecksum || chunkMandatoryChecksum(p.chunks))
 }
 
 func (a *Association) unmarshalPacket(raw []byte) (*packet, error) {
 	p := &packet{}
+	// If we advertised ZCA via (recvZeroChecksum), accept packets that
+	// carry a zero checksum (skip CRC32c verification). Packets that
+	// still carry a non-zero checksum are verified anyways.
+	// Note that INIT / COOKIE ECHO always force verification inside `packet.unmarshal()`.
 	if err := p.unmarshal(!a.recvZeroChecksum, raw); err != nil {
 		return nil, err
 	}
@@ -2007,14 +2063,11 @@ func supportedExtensionsFromChunkTypes(chunkTypes []chunkType) supportedExtensio
 
 func (a *Association) updateInterleavingState() error {
 	useInterleaving := a.localInterleaving && a.peerInterleaving
-	if useInterleaving != a.useInterleaving {
-		if err := a.pendingQueue.setInterleaving(useInterleaving); err != nil {
-			return err
-		}
-
-		a.useInterleaving = useInterleaving
-		a.maxPayloadSize = maxPayloadSizeForMTU(a.mtu, useInterleaving)
+	if err := a.pendingQueue.setInterleaving(useInterleaving); err != nil {
+		return err
 	}
+	a.useInterleaving = useInterleaving
+	a.maxPayloadSize = maxPayloadSizeForMTU(a.mtu, useInterleaving)
 
 	if useInterleaving {
 		a.useIForwardTSN = a.peerIForwardTSN && a.localInterleaving
@@ -2078,6 +2131,22 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 	// responding, the endpoint MUST send the INIT ACK back to the same
 	// address that the original INIT (sent by this endpoint) was sent.
 
+	if state == established &&
+		a.sourcePort == pkt.destinationPort &&
+		a.destinationPort == pkt.sourcePort &&
+		a.peerVerificationTag == initChunk.initiateTag {
+		// An INIT retransmitted by the peer can arrive after its COOKIE ECHO
+		// established this association. It belongs to the current handshake,
+		// so it must not tear down or mutate the live TCB.
+		a.log.Debugf("[%s] ignoring duplicate INIT for established association", a.name)
+
+		return nil, nil
+	}
+
+	if state == established || state == shutdownPending || state == shutdownSent || state == shutdownReceived {
+		return a.handleRestartInit(pkt, initChunk)
+	}
+
 	if state != closed && state != cookieWait && state != cookieEchoed {
 		// 5.2.2.  Unexpected INIT in States Other than CLOSED, COOKIE-ECHOED,
 		//        COOKIE-WAIT, and SHUTDOWN-ACK-SENT
@@ -2090,62 +2159,15 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 	//  https://www.rfc-editor.org/rfc/rfc9260#sec_handle_stream_parameters
 	a.myMaxNumInboundStreams = min16(initChunk.numInboundStreams, a.myMaxNumInboundStreams)
 	a.myMaxNumOutboundStreams = min16(initChunk.numOutboundStreams, a.myMaxNumOutboundStreams)
-	a.peerVerificationTag = initChunk.initiateTag
 	a.sourcePort = pkt.destinationPort
 	a.destinationPort = pkt.sourcePort
 
-	// 13.2 This is the last TSN received in sequence.  This value
-	// is set initially by taking the peer's initial TSN,
-	// received in the INIT or INIT ACK chunk, and
-	// subtracting one from it.
-	a.payloadQueue.init(initChunk.initialTSN - 1)
-
-	a.setRWND(initChunk.advertisedReceiverWindowCredit)
-	a.log.Debugf("[%s] initial rwnd=%d", a.name, a.RWND())
-
-	a.peerInterleaving = false
-	a.peerForwardTSN = false
-	a.peerIForwardTSN = false
-
-	for _, param := range initChunk.params {
-		switch val := param.(type) { // nolint:gocritic
-		case *paramSupportedExtensions:
-			extensions := supportedExtensionsFromChunkTypes(val.ChunkTypes)
-			a.peerForwardTSN = a.peerForwardTSN || extensions.forwardTSN
-			a.peerInterleaving = a.peerInterleaving || extensions.interleaving
-			a.peerIForwardTSN = a.peerIForwardTSN || extensions.iForwardTSN
-		case *paramZeroChecksumAcceptable:
-			a.sendZeroChecksum = val.edmid == dtlsErrorDetectionMethod
-		}
-	}
+	a.setPeerInit(&initChunk.chunkInitCommon)
 
 	if err := a.updateInterleavingState(); err != nil {
 		return nil, err
 	}
-	if a.useInterleaving { //nolint:nestif,gocritic
-		a.log.Debugf("[%s] use interleaving (on init)", a.name)
-		if !a.useIForwardTSN {
-			a.log.Warnf("[%s] not using I-ForwardTSN (on init)", a.name)
-		}
-	} else if a.useForwardTSN {
-		a.log.Debugf("[%s] use ForwardTSN (on init)", a.name)
-	} else {
-		a.log.Warnf("[%s] not using ForwardTSN (on init)", a.name)
-	}
-
-	outbound := &packet{}
-	outbound.verificationTag = a.peerVerificationTag
-	outbound.sourcePort = a.sourcePort
-	outbound.destinationPort = a.destinationPort
-
-	initAck := &chunkInitAck{}
-	a.log.Debug("sending INIT ACK")
-
-	initAck.initialTSN = a.myNextTSN
-	initAck.numOutboundStreams = a.myMaxNumOutboundStreams
-	initAck.numInboundStreams = a.myMaxNumInboundStreams
-	initAck.initiateTag = a.myVerificationTag
-	initAck.advertisedReceiverWindowCredit = a.maxReceiveBufferSize
+	a.logNegotiatedExtensions("init")
 
 	if a.myCookie == nil {
 		var err error
@@ -2156,18 +2178,204 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 		}
 	}
 
-	initAck.params = []param{a.myCookie}
+	return pack(a.createInitAck(a.peerVerificationTag, chunkInitCommon{
+		initialTSN: a.myNextTSN, initiateTag: a.myVerificationTag,
+		numInboundStreams: a.myMaxNumInboundStreams, numOutboundStreams: a.myMaxNumOutboundStreams,
+	}, a.myCookie)), nil
+}
 
+// Build INIT ACK identically for an initial handshake and a peer restart.
+func (a *Association) createInitAck(peerTag uint32, local chunkInitCommon, cookie *paramStateCookie) *packet {
+	local.advertisedReceiverWindowCredit = a.maxReceiveBufferSize
+	local.params = []param{cookie}
 	if a.recvZeroChecksum {
-		initAck.params = append(initAck.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
+		local.params = append(local.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
 	}
-	a.log.Debugf("[%s] sendZeroChecksum=%t (on init)", a.name, a.sendZeroChecksum)
+	setSupportedExtensions(&local, a.localInterleaving)
 
-	setSupportedExtensions(&initAck.chunkInitCommon, a.localInterleaving)
+	return &packet{
+		sourcePort: a.sourcePort, destinationPort: a.destinationPort, verificationTag: peerTag,
+		chunks: []chunk{&chunkInitAck{chunkInitCommon: local}},
+	}
+}
 
-	outbound.chunks = []chunk{initAck}
+const restartCookieLifetime = time.Minute
 
-	return pack(outbound), nil
+// restartCookie precedes the peer's wire-format INIT in an authenticated cookie.
+// Tie-tags bind it to the current association until COOKIE ECHO confirms restart.
+// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.2
+// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.4
+type restartCookie struct {
+	IssuedAt                int64
+	LocalTieTag, PeerTieTag uint32
+	LocalTag, LocalTSN      uint32
+}
+
+//nolint:cyclop
+func (a *Association) handleRestartInit(pkt *packet, init *chunkInit) ([]*packet, error) {
+	if pkt.destinationPort != a.sourcePort || pkt.sourcePort != a.destinationPort {
+		return nil, ErrHandleInitState
+	}
+	// This single-transport implementation does not negotiate additional SCTP
+	// addresses. Reject attempts to add them during restart.
+	// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.2
+	for _, p := range init.unrecognizedParams {
+		if p.typ == ipV4Addr || p.typ == ipV6Addr || p.typ == hostNameAddr {
+			return pack(&packet{
+				sourcePort: a.sourcePort, destinationPort: a.destinationPort,
+				verificationTag: init.initiateTag, chunks: []chunk{&chunkAbort{errorCauses: []errorCause{
+					&errorCauseHeader{code: restartOfAnAssociationWithNewAddresses},
+				}}},
+			}), nil
+		}
+	}
+	if a.restartCookieKey == nil {
+		a.restartCookieKey = make([]byte, sha256.Size)
+		if _, err := rand.Read(a.restartCookieKey); err != nil {
+			a.restartCookieKey = nil
+
+			return nil, err
+		}
+	}
+	tag := generateInitiateTag()
+	for tag == a.myVerificationTag {
+		tag = generateInitiateTag()
+	}
+	candidate := restartCookie{
+		IssuedAt: time.Now().UnixNano(), LocalTieTag: a.myVerificationTag, PeerTieTag: a.peerVerificationTag,
+		LocalTag: tag, LocalTSN: a.myNextTSN,
+	}
+	raw, err := binary.Append(nil, binary.BigEndian, candidate)
+	if err != nil {
+		return nil, err
+	}
+	peerInit, err := init.chunkInitCommon.marshal()
+	if err != nil {
+		return nil, err
+	}
+	raw = append(raw, peerInit...)
+	mac := hmac.New(sha256.New, a.restartCookieKey)
+	_, _ = mac.Write(raw)
+	cookie := &paramStateCookie{cookie: mac.Sum(raw)}
+
+	return pack(a.createInitAck(init.initiateTag, chunkInitCommon{
+		initiateTag: candidate.LocalTag, initialTSN: candidate.LocalTSN,
+		numInboundStreams:  min16(a.myMaxNumInboundStreams, init.numOutboundStreams),
+		numOutboundStreams: min16(a.myMaxNumOutboundStreams, init.numInboundStreams),
+	}, cookie)), nil
+}
+
+func (a *Association) restartAssociation(candidate restartCookie, init *chunkInitCommon, cookie []byte) error {
+	// Validate the new scheduler before discarding the live association state.
+	pending := newPendingQueue(a.pendingQueue.newStreamScheduler)
+	if err := pending.setInterleaving(a.localInterleaving && getSupportedExtensions(init.params).interleaving); err != nil {
+		return err
+	}
+
+	a.t2Shutdown.stop()
+	a.t3RTX.stop()
+	a.tReconfig.stop()
+	a.ackTimer.stop()
+	a.stopRackTimer()
+	a.stopPTOTimer()
+
+	a.restartGeneration++
+	var callbacks []func()
+	for sid, stream := range a.streams {
+		stream.lock.Lock()
+		// Reset protocol state without closing the application's open stream.
+		// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.4
+		// https://www.rfc-editor.org/rfc/rfc9260.html#section-6.5
+		stream.reassemblyQueue = newReassemblyQueue(stream.streamIdentifier, a.maxReassemblyQueueEntries)
+		stream.sequenceNumber, stream.nextOrderedMID, stream.nextUnorderedMID = 0, 0, 0
+		stream.associationGeneration = a.restartGeneration
+		if stream.bufferedAmount > stream.bufferedAmountLow && stream.onBufferedAmountLow != nil {
+			callbacks = append(callbacks, stream.onBufferedAmountLow)
+		}
+		stream.bufferedAmount = 0
+		if stream.state != StreamStateOpen {
+			// A pending stream reset belongs to the previous association.
+			stream.state = StreamStateClosed
+			stream.readErr = io.EOF
+			stream.readNotifier.Broadcast()
+			delete(a.streams, sid)
+		}
+		stream.lock.Unlock()
+	}
+
+	a.unblockPendingWrites()
+	a.payloadQueue = newReceivePayloadQueue(getMaxTSNOffset(a.maxReceiveBufferSize))
+	a.inflightQueue = newPayloadQueue()
+	a.pendingQueue = pending
+	a.controlQueue = newControlQueue()
+	clear(a.reconfigs)
+	clear(a.reconfigRequests)
+
+	a.myVerificationTag = candidate.LocalTag
+	a.initialTSN, a.myNextTSN = candidate.LocalTSN, candidate.LocalTSN
+	a.myNextRSN, a.minTSN2MeasureRTT = candidate.LocalTSN, candidate.LocalTSN
+	a.cumulativeTSNAckPoint, a.advancedPeerTSNAckPoint = candidate.LocalTSN-1, candidate.LocalTSN-1
+	a.myMaxNumInboundStreams = min16(a.myMaxNumInboundStreams, init.numOutboundStreams)
+	a.myMaxNumOutboundStreams = min16(a.myMaxNumOutboundStreams, init.numInboundStreams)
+	a.myCookie = &paramStateCookie{cookie: append([]byte(nil), cookie...)}
+	a.willSendForwardTSN, a.willRetransmitFast, a.willRetransmitReconfig = false, false, false
+	a.willSendShutdown, a.willSendShutdownAck = false, false
+	a.willSendShutdownComplete, a.shutdownCompletePending = false, false
+	a.ackState, a.delayedAckTriggered, a.immediateAckTriggered = ackStateIdle, false, false
+
+	a.setPeerInit(init)
+
+	a.rtoMgr.reset()
+	a.srtt.Store(float64(0))
+	a.setCWND(min32(4*a.MTU(), max32(2*a.MTU(), 4380)))
+	// The limited flight was the previous association's. setCWND clears its
+	// mark only when it lowers the window, which a restart may also raise.
+	a.cwndLimitedFlight = false
+	a.ssthresh = a.RWND()
+	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
+
+	a.rackHead, a.rackTail = nil, nil
+	a.rackReoWnd, a.rackMinRTT, a.rackKeepInflatedRecoveries = 0, 0, 0
+	a.rackDeliveredTime, a.rackHighestDeliveredOrigTSN, a.rackReorderingSeen = time.Time{}, 0, false
+	a.rack.rackMinRTTWnd = newWindowedMin(a.rack.rackMinRTTWnd.rackMinRTTWnd)
+
+	a.tlrActive, a.tlrFirstRTT, a.tlrHadAdditionalLoss = false, false, false
+	a.tlrEndTSN, a.tlrGoodOps, a.tlrStartTime = 0, 0, time.Time{}
+	a.tlrBurstFirstRTTUnits, a.tlrBurstLaterRTTUnits = tlrBurstDefaultFirstRTT, tlrBurstDefaultLaterRTT
+
+	err := a.establish("restart")
+	if len(callbacks) != 0 {
+		a.lock.Unlock()
+		for _, callback := range callbacks {
+			callback()
+		}
+		a.lock.Lock()
+	}
+
+	return err
+}
+
+// Reflected tags are permitted on ABORT and SHUTDOWN COMPLETE.
+// https://www.rfc-editor.org/rfc/rfc9260.html#section-8.5.1
+func (a *Association) validRestartPacket(pkt *packet, received chunk) bool {
+	if pkt.sourcePort != a.destinationPort || pkt.destinationPort != a.sourcePort {
+		return false
+	}
+	expected := a.myVerificationTag
+	switch received := received.(type) {
+	case *chunkInit, *chunkCookieEcho:
+		return true // INIT uses zero.
+	case *chunkAbort:
+		if received.flags&1 != 0 {
+			expected = a.peerVerificationTag
+		}
+	case *chunkShutdownComplete:
+		if received.flags&1 != 0 {
+			expected = a.peerVerificationTag
+		}
+	}
+
+	return pkt.verificationTag == expected
 }
 
 // The caller should hold the lock.
@@ -2186,8 +2394,6 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 
 	a.myMaxNumInboundStreams = min16(initChunkAck.numInboundStreams, a.myMaxNumInboundStreams)
 	a.myMaxNumOutboundStreams = min16(initChunkAck.numOutboundStreams, a.myMaxNumOutboundStreams)
-	a.peerVerificationTag = initChunkAck.initiateTag
-	a.payloadQueue.init(initChunkAck.initialTSN - 1)
 	if a.sourcePort != pkt.destinationPort ||
 		a.destinationPort != pkt.sourcePort {
 		a.log.Warnf("[%s] handleInitAck: port mismatch", a.name)
@@ -2195,8 +2401,7 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 		return nil
 	}
 
-	a.setRWND(initChunkAck.advertisedReceiverWindowCredit)
-	a.log.Debugf("[%s] initial rwnd=%d", a.name, a.RWND())
+	a.setPeerInit(&initChunkAck.chunkInitCommon)
 
 	// RFC 4960 Sec 7.2.1
 	//  o  The initial value of ssthresh MAY be arbitrarily high (for
@@ -2209,39 +2414,18 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 	a.t1Init.stop()
 	a.storedInit = nil
 
-	a.peerInterleaving = false
-	a.peerForwardTSN = false
-	a.peerIForwardTSN = false
-
-	var cookieParam *paramStateCookie
-	for _, param := range initChunkAck.params {
-		switch val := param.(type) {
-		case *paramStateCookie:
-			cookieParam = val
-		case *paramSupportedExtensions:
-			extensions := supportedExtensionsFromChunkTypes(val.ChunkTypes)
-			a.peerForwardTSN = a.peerForwardTSN || extensions.forwardTSN
-			a.peerInterleaving = a.peerInterleaving || extensions.interleaving
-			a.peerIForwardTSN = a.peerIForwardTSN || extensions.iForwardTSN
-		case *paramZeroChecksumAcceptable:
-			a.sendZeroChecksum = val.edmid == dtlsErrorDetectionMethod
-		}
-	}
-
 	a.log.Debugf("[%s] sendZeroChecksum=%t (on initAck)", a.name, a.sendZeroChecksum)
 
 	if err := a.updateInterleavingState(); err != nil {
 		return err
 	}
-	if a.useInterleaving { //nolint:gocritic
-		a.log.Tracef("[%s] use interleaving (on initAck)", a.name)
-		if !a.useIForwardTSN {
-			a.log.Warnf("[%s] not using I-ForwardTSN (on initAck)", a.name)
+	a.logNegotiatedExtensions("initAck")
+
+	var cookieParam *paramStateCookie
+	for _, param := range initChunkAck.params {
+		if cookie, ok := param.(*paramStateCookie); ok {
+			cookieParam = cookie
 		}
-	} else if a.useForwardTSN {
-		a.log.Tracef("[%s] use ForwardTSN (on initAck)", a.name)
-	} else {
-		a.log.Warnf("[%s] not using ForwardTSN (on initAck)", a.name)
 	}
 	if cookieParam == nil {
 		return ErrInitAckNoCookie
@@ -2336,53 +2520,104 @@ func (a *Association) handleHeartbeatAck(c *chunkHeartbeatAck) {
 }
 
 // The caller should hold the lock.
-func (a *Association) handleCookieEcho(cookieEcho *chunkCookieEcho) []*packet {
+//
+//nolint:cyclop
+func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*packet {
+	if a.willSendAbort {
+		return nil
+	}
 	state := a.getState()
 	a.log.Debugf("[%s] COOKIE-ECHO received in state '%s'", a.name, getAssociationStateString(state))
 
-	if a.myCookie == nil {
-		a.log.Debugf("[%s] COOKIE-ECHO received before initialization", a.name)
+	if a.myCookie != nil && bytes.Equal(a.myCookie.cookie, echo.cookie) {
+		// A completed restart uses a new verification tag, including on retransmissions.
+		if a.restartGeneration != 0 && (state == closed ||
+			pkt.verificationTag != a.myVerificationTag ||
+			pkt.sourcePort != a.destinationPort || pkt.destinationPort != a.sourcePort) {
+			return nil
+		}
+		switch state {
+		case established:
+		case closed, cookieWait, cookieEchoed:
+			if err := a.establish("cookieEcho"); err != nil {
+				a.completeHandshake(err)
 
+				return nil
+			}
+			if !a.completeHandshake(nil) {
+				return nil
+			}
+		default:
+			return nil
+		}
+
+		return pack(a.createPacket([]chunk{&chunkCookieAck{}}))
+	}
+
+	var candidate restartCookie
+	size := binary.Size(candidate)
+	if len(echo.cookie) < size+initChunkMinLength+sha256.Size || a.restartCookieKey == nil {
 		return nil
 	}
 	switch state {
+	case established, shutdownPending, shutdownSent, shutdownReceived, shutdownAckSent:
 	default:
 		return nil
-	case established:
-		if !bytes.Equal(a.myCookie.cookie, cookieEcho.cookie) {
-			return nil
-		}
-	case closed, cookieWait, cookieEchoed:
-		if !bytes.Equal(a.myCookie.cookie, cookieEcho.cookie) {
-			return nil
-		}
+	}
+	raw := echo.cookie[:len(echo.cookie)-sha256.Size]
+	mac := hmac.New(sha256.New, a.restartCookieKey)
+	_, _ = mac.Write(raw)
+	if !hmac.Equal(mac.Sum(nil), echo.cookie[len(raw):]) {
+		return nil
+	}
+	if _, err := binary.Decode(raw, binary.BigEndian, &candidate); err != nil {
+		return nil
+	}
+	var init chunkInitCommon
+	if err := init.unmarshal(raw[size:]); err != nil {
+		return nil
+	}
+	if pkt.verificationTag != candidate.LocalTag ||
+		pkt.destinationPort != a.sourcePort || pkt.sourcePort != a.destinationPort {
+		return nil
+	}
+	// Only Action A: both verification tags differ and both tie-tags match.
+	// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.4
+	// Old cookies, including cookies from competing INITs, cannot roll back state.
+	if candidate.LocalTieTag != a.myVerificationTag || candidate.PeerTieTag != a.peerVerificationTag ||
+		candidate.LocalTag == a.myVerificationTag || init.initiateTag == a.peerVerificationTag {
+		return nil
+	}
+	response := a.createPacket(nil)
+	response.verificationTag = init.initiateTag
+	age := time.Since(time.Unix(0, candidate.IssuedAt))
+	if age < 0 || age > restartCookieLifetime {
+		stale := make([]byte, 4)
+		staleness := min(max((age-restartCookieLifetime).Microseconds(), 0), math.MaxUint32)
+		binary.BigEndian.PutUint32(stale, uint32(staleness)) //nolint:gosec // clamped to uint32 above.
 
-		// RFC wise, these do not seem to belong here, but removing them
-		// causes TestCookieEchoRetransmission to break
-		a.t1Init.stop()
-		a.storedInit = nil
+		response.chunks = []chunk{&chunkError{errorCauses: []errorCause{
+			&errorCauseHeader{code: staleCookieError, raw: stale},
+		}}}
 
-		a.t1Cookie.stop()
-		a.storedCookieEcho = nil
+		return pack(response)
+	}
+	if state == shutdownAckSent {
+		a.retransmitShutdownAck()
 
-		if err := a.establish("cookieEcho"); err != nil {
-			a.completeHandshake(err)
+		response.chunks = []chunk{&chunkError{errorCauses: []errorCause{
+			&errorCauseHeader{code: cookieReceivedWhileShuttingDown},
+		}}}
 
-			return nil
-		}
-		if !a.completeHandshake(nil) {
-			return nil
-		}
+		return pack(response)
+	}
+	if err := a.restartAssociation(candidate, &init, echo.cookie); err != nil {
+		a.log.Errorf("Failed to restart association: %v", err)
+
+		return nil
 	}
 
-	p := &packet{
-		verificationTag: a.peerVerificationTag,
-		sourcePort:      a.sourcePort,
-		destinationPort: a.destinationPort,
-		chunks:          []chunk{&chunkCookieAck{}},
-	}
-
-	return pack(p)
+	return pack(a.createPacket([]chunk{&chunkCookieAck{}}))
 }
 
 // The caller should hold the lock.
@@ -2396,9 +2631,6 @@ func (a *Association) handleCookieAck() {
 		//   discard a received COOKIE ACK chunk.
 		return
 	}
-
-	a.t1Cookie.stop()
-	a.storedCookieEcho = nil
 
 	if err := a.establish("cookieAck"); err != nil {
 		a.completeHandshake(err)
@@ -2532,12 +2764,17 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) 
 	//   if possible
 	// Meaning, if peerLastTSN+1 points to a chunk that is received,
 	// advance peerLastTSN until peerLastTSN+1 points to unreceived chunk.
-	for {
-		if popOk := a.payloadQueue.pop(false); !popOk {
-			break
-		}
+	previousTSN := a.peerLastTSN()
+	for a.payloadQueue.pop(false) {
+	}
 
+	if a.peerLastTSN() != previousTSN {
+		// Revisit pending resets once after advancing the cumulative TSN.
+		// Requests that are still pending already received an In Progress reply.
 		for _, rstReq := range a.reconfigRequests {
+			if !sna32LTE(rstReq.senderLastTSN, a.peerLastTSN()) {
+				continue
+			}
 			resp := a.resetStreamsIfAny(rstReq)
 			if resp != nil {
 				a.log.Debugf("[%s] RESET RESPONSE: %+v", a.name, resp)
@@ -2616,8 +2853,9 @@ func (a *Association) AcceptStream() (*Stream, error) {
 // createStream creates a stream. The caller should hold the lock and check no stream exists for this id.
 func (a *Association) createStream(streamIdentifier uint16, accept bool) *Stream {
 	stream := &Stream{
-		association:      a,
-		streamIdentifier: streamIdentifier,
+		association:           a,
+		associationGeneration: a.restartGeneration,
+		streamIdentifier:      streamIdentifier,
 		reassemblyQueue: newReassemblyQueue(
 			streamIdentifier,
 			a.maxReassemblyQueueEntries,
@@ -2672,15 +2910,17 @@ func (a *Association) getOrCreateStream(
 //
 //nolint:gocognit,cyclop
 func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) (
-	bytesAckedPerStream map[uint16]int,
+	bytesAckedPerStream map[*Stream]int,
 	htna uint32,
 	newestDeliveredSendTime time.Time,
 	newestDeliveredOrigTSN uint32,
 	deliveredFound bool,
 	err error,
 ) {
-	bytesAckedPerStream = map[uint16]int{}
+	bytesAckedPerStream = map[*Stream]int{}
 	now := time.Now() // capture the time for this SACK
+	earliest := a.inflightQueue.earliestOutstanding()
+	stopT3 := earliest != nil && sna32LTE(earliest.tsn, selectiveAckChunk.cumulativeTSNAck)
 
 	// Validate that full range exists in the inflight queue to prevent partial pops
 	// left over from an invalid SACK that causes the cumulativeTSNAckPoint to be updated
@@ -2705,6 +2945,11 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 				fmt.Errorf("%w: invalid Gap Ack Block %d-%d", ErrTSNRequestNotExist, gap.start, gap.end)
 		}
 
+		if earliest != nil {
+			offset := earliest.tsn - selectiveAckChunk.cumulativeTSNAck
+			stopT3 = stopT3 || (offset >= uint32(gap.start) && offset <= uint32(gap.end))
+		}
+
 		firstTSN := selectiveAckChunk.cumulativeTSNAck + uint32(gap.start)
 		if _, ok := a.inflightQueue.get(firstTSN); !ok {
 			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, firstTSN)
@@ -2716,6 +2961,12 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 					fmt.Errorf("%w: %v", ErrTSNRequestNotExist, lastTSN)
 			}
 		}
+	}
+
+	// RFC 9260 section 6.3.2 R3: cancel the old deadline before updating RTT.
+	// After processing this valid SACK, the caller restarts T3 if DATA remains.
+	if stopT3 {
+		a.t3RTX.stop()
 	}
 
 	// New ack point, so pop all ACKed packets from inflightQueue
@@ -2731,51 +2982,16 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 		a.rackRemove(chunkPayload)
 
 		if !chunkPayload.acked { //nolint:nestif
-			// RFC 4960 sec 6.3.2.  Retransmission Timer Rules
-			//   R3)  Whenever a SACK is received that acknowledges the DATA chunk
-			//        with the earliest outstanding TSN for that address, restart the
-			//        T3-rtx timer for that address with its current RTO (if there is
-			//        still outstanding data on that address).
-			if idx == a.cumulativeTSNAckPoint+1 {
-				// T3 timer needs to be reset. Stop it for now.
-				a.t3RTX.stop()
-			}
-
 			nBytesAcked := len(chunkPayload.userData)
 
-			// Sum the number of bytes acknowledged per stream
-			if amount, ok := bytesAckedPerStream[chunkPayload.streamIdentifier]; ok {
-				bytesAckedPerStream[chunkPayload.streamIdentifier] = amount + nBytesAcked
-			} else {
-				bytesAckedPerStream[chunkPayload.streamIdentifier] = nBytesAcked
+			// Sum acknowledged bytes against the stream generation that sent
+			// the chunk. A reset can remove that stream and allow the same ID to
+			// name a new stream before a delayed SACK arrives.
+			if stream := a.streamForAcknowledgedChunk(chunkPayload); stream != nil {
+				bytesAckedPerStream[stream] += nBytesAcked
 			}
 
-			// RFC 4960 sec 6.3.1.  RTO Calculation
-			//   C4)  When data is in flight and when allowed by rule C5 below, a new
-			//        RTT measurement MUST be made each round trip.  Furthermore, new
-			//        RTT measurements SHOULD be made no more than once per round trip
-			//        for a given destination transport address.
-			//   C5)  Karn's algorithm: RTT measurements MUST NOT be made using
-			//        packets that were retransmitted (and thus for which it is
-			//        ambiguous whether the reply was for the first instance of the
-			//        chunk or for a later instance)
-			if sna32GTE(chunkPayload.tsn, a.minTSN2MeasureRTT) {
-				// Only original transmissions for classic RTT measurement (Karn's rule)
-				if chunkPayload.nSent == 1 {
-					a.minTSN2MeasureRTT = a.myNextTSN
-					rtt := now.Sub(chunkPayload.since).Seconds() * 1000.0
-					srtt := a.rtoMgr.setNewRTT(rtt)
-					a.srtt.Store(srtt)
-
-					// use a window to determine minRtt instead of a global min
-					// as the RTT can fluctuate, which can cause problems if going from a
-					// high RTT to a low RTT.
-					a.rack.rackMinRTTWnd.Push(now, now.Sub(chunkPayload.since))
-
-					a.log.Tracef("[%s] SACK: measured-rtt=%f srtt=%f new-rto=%f",
-						a.name, rtt, srtt, a.rtoMgr.getRTO())
-				}
-			}
+			a.measureRTT(chunkPayload, now)
 
 			// RFC 8985 (RACK) sec 5.2: RACK.segment is the most recently sent
 			// segment that has been delivered, including retransmissions.
@@ -2809,30 +3025,15 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 			if !chunkPayload.acked { //nolint:nestif
 				nBytesAcked := a.inflightQueue.markAsAcked(tsn)
 
-				// Sum the number of bytes acknowledged per stream
-				if amount, ok := bytesAckedPerStream[chunkPayload.streamIdentifier]; ok {
-					bytesAckedPerStream[chunkPayload.streamIdentifier] = amount + nBytesAcked
-				} else {
-					bytesAckedPerStream[chunkPayload.streamIdentifier] = nBytesAcked
+				// Sum acknowledged bytes against the stream generation that sent
+				// the chunk, not a later stream that reused its identifier.
+				if stream := a.streamForAcknowledgedChunk(chunkPayload); stream != nil {
+					bytesAckedPerStream[stream] += nBytesAcked
 				}
 
 				a.log.Tracef("[%s] tsn=%d has been sacked", a.name, chunkPayload.tsn)
 
-				// RTT / RTO and RACK updates
-				if sna32GTE(chunkPayload.tsn, a.minTSN2MeasureRTT) {
-					// Only original transmissions for classic RTT measurement
-					if chunkPayload.nSent == 1 {
-						a.minTSN2MeasureRTT = a.myNextTSN
-						rtt := now.Sub(chunkPayload.since).Seconds() * 1000.0
-						srtt := a.rtoMgr.setNewRTT(rtt)
-						a.srtt.Store(srtt)
-
-						a.rack.rackMinRTTWnd.Push(now, now.Sub(chunkPayload.since))
-
-						a.log.Tracef("[%s] SACK: measured-rtt=%f srtt=%f new-rto=%f",
-							a.name, rtt, srtt, a.rtoMgr.getRTO())
-					}
-				}
+				a.measureRTT(chunkPayload, now)
 
 				if chunkPayload.since.After(newestDeliveredSendTime) {
 					newestDeliveredSendTime = chunkPayload.since
@@ -2848,6 +3049,31 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 	}
 
 	return bytesAckedPerStream, htna, newestDeliveredSendTime, newestDeliveredOrigTSN, deliveredFound, nil
+}
+
+// measureRTT applies RFC 9260 section 6.3.1 C4/C5: sample once per round trip
+// and exclude retransmitted DATA (Karn's algorithm). The caller holds the lock.
+func (a *Association) measureRTT(c *chunkPayloadData, now time.Time) {
+	if c.nSent != 1 || sna32LT(c.tsn, a.minTSN2MeasureRTT) {
+		return
+	}
+	a.minTSN2MeasureRTT = a.myNextTSN
+	rtt := now.Sub(c.since)
+	srtt := a.rtoMgr.setNewRTT(rtt.Seconds() * 1000)
+	a.srtt.Store(srtt)
+	// Keep a windowed minimum so RACK can adapt when the path RTT changes.
+	a.rack.rackMinRTTWnd.Push(now, rtt)
+	a.log.Tracef("[%s] SACK: measured-rtt=%f srtt=%f new-rto=%f",
+		a.name, rtt.Seconds()*1000, srtt, a.rtoMgr.getRTO())
+}
+
+// The caller should hold the association lock.
+func (a *Association) streamForAcknowledgedChunk(chunk *chunkPayloadData) *Stream {
+	if chunk.stream != nil {
+		return chunk.stream
+	}
+
+	return a.streams[chunk.streamIdentifier]
 }
 
 // The caller should hold the lock.
@@ -3045,12 +3271,10 @@ func (a *Association) processAcknowledgement(
 		a.onCumulativeTSNAckPointAdvanced(totalBytesAcked)
 	}
 
-	for si, nBytesAcked := range bytesAckedPerStream {
-		if s, ok := a.streams[si]; ok {
-			a.lock.Unlock()
-			s.onBufferReleased(nBytesAcked)
-			a.lock.Lock()
-		}
+	for stream, nBytesAcked := range bytesAckedPerStream {
+		a.lock.Unlock()
+		stream.onBufferReleased(nBytesAcked)
+		a.lock.Lock()
 	}
 
 	return acknowledgementResult{
@@ -3359,33 +3583,43 @@ func (a *Association) handleShutdownComplete(_ *chunkShutdownComplete) error {
 
 func (a *Association) handleAbort(c *chunkAbort) error {
 	var errStr strings.Builder
+	hasUserInitiatedAbort := false
 	for _, e := range c.errorCauses {
 		fmt.Fprintf(&errStr, "(%s)", e)
+		if e.errorCauseCode() == userInitiatedAbort {
+			hasUserInitiatedAbort = true
+		}
 	}
 
 	_ = a.close()
 
+	if hasUserInitiatedAbort {
+		return fmt.Errorf("[%s] %w: %w: %s", a.name, ErrChunk, ErrUserInitiatedAbort, errStr.String())
+	}
+
 	return fmt.Errorf("[%s] %w: %s", a.name, ErrChunk, errStr.String())
 }
 
-// createForwardTSN generates ForwardTSN chunk.
-// This method will be be called if useForwardTSN is set to false.
+// createForwardTSN generates a FORWARD TSN chunk reporting ordered streams only.
 // The caller should hold the lock.
 func (a *Association) createForwardTSN() *chunkForwardTSN {
-	// RFC 3758 Sec 3.5 C4
+	// RFC 3758: report the highest SSN per ordered stream (3.5 C4); unordered is excluded (3.2).
 	streamMap := map[uint16]uint16{} // to report only once per SI
 	for i := a.cumulativeTSNAckPoint + 1; sna32LTE(i, a.advancedPeerTSNAckPoint); i++ {
-		c, ok := a.inflightQueue.get(i)
+		chunkPayload, ok := a.inflightQueue.get(i)
 		if !ok {
 			break
 		}
+		if chunkPayload.unordered {
+			continue
+		}
 
-		ssn, ok := streamMap[c.streamIdentifier]
+		ssn, ok := streamMap[chunkPayload.streamIdentifier]
 		if !ok {
-			streamMap[c.streamIdentifier] = c.streamSequenceNumber
-		} else if sna16LT(ssn, c.streamSequenceNumber) {
+			streamMap[chunkPayload.streamIdentifier] = chunkPayload.streamSequenceNumber
+		} else if sna16LT(ssn, chunkPayload.streamSequenceNumber) {
 			// to report only once with greatest SSN
-			streamMap[c.streamIdentifier] = c.streamSequenceNumber
+			streamMap[chunkPayload.streamIdentifier] = chunkPayload.streamSequenceNumber
 		}
 	}
 
@@ -3639,7 +3873,7 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 	switch par := raw.(type) {
 	case *paramOutgoingResetRequest:
 		a.log.Tracef("[%s] handleReconfigParam (OutgoingResetRequest)", a.name)
-		if a.peerLastTSN() < par.senderLastTSN && len(a.reconfigRequests) >= maxReconfigRequests {
+		if !sna32LTE(par.senderLastTSN, a.peerLastTSN()) && len(a.reconfigRequests) >= maxReconfigRequests {
 			// We have too many reconfig requests outstanding. Drop the request and let
 			// the peer retransmit. A well behaved peer should only have 1 outstanding
 			// reconfig request.
@@ -3921,37 +4155,55 @@ func (a *Association) bundleDataChunksIntoPackets(chunks []*chunkPayloadData) []
 	return packets
 }
 
+// validatePayloadData checks whether chunks can be sent.
+func (a *Association) validatePayloadData(chunks []*chunkPayloadData) error {
+	if state := a.getState(); state != established {
+		return fmt.Errorf("%w: state=%s", ErrPayloadDataStateNotExist,
+			getAssociationStateString(state))
+	}
+	for _, c := range chunks {
+		if c.associationGeneration != a.restartGeneration {
+			return ErrAssociationRestarted
+		}
+	}
+
+	// Stream.Close changes the state before it queues the reset under a.lock,
+	// so a check made here, under a.lock, orders this write before the reset or
+	// refuses it. The check in WriteSCTP alone does not: a write queued after
+	// the reset reaches the peer past senderLastTSN and is taken there as a
+	// new stream.
+	if len(chunks) > 0 && chunks[0].stream != nil {
+		if chunks[0].stream.State() != StreamStateOpen {
+			return ErrStreamClosed
+		}
+	}
+
+	return nil
+}
+
 // sendPayloadData sends the data chunks.
 func (a *Association) sendPayloadData(ctx context.Context, chunks []*chunkPayloadData) error {
 	a.lock.Lock()
 
-	state := a.getState()
-	if state != established {
-		a.lock.Unlock()
-
-		return fmt.Errorf("%w: state=%s", ErrPayloadDataStateNotExist,
-			getAssociationStateString(state))
-	}
-
-	if a.blockWrite {
-		for a.writePending {
-			writeNotify := a.writeNotify
+	for {
+		if err := a.validatePayloadData(chunks); err != nil {
 			a.lock.Unlock()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-writeNotify:
-			}
-			a.lock.Lock()
 
-			state = a.getState()
-			if state != established {
-				a.lock.Unlock()
-
-				return fmt.Errorf("%w: state=%s", ErrPayloadDataStateNotExist,
-					getAssociationStateString(state))
-			}
+			return err
 		}
+		if !a.blockWrite || !a.writePending {
+			break
+		}
+		writeNotify := a.writeNotify
+		a.lock.Unlock()
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-writeNotify:
+		}
+		a.lock.Lock()
+	}
+	if a.blockWrite {
 		a.writePending = true
 	}
 
@@ -3985,7 +4237,10 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 	if stream, ok := a.streams[chunkPayload.streamIdentifier]; ok { //nolint:nestif
 		stream.lock.RLock()
 		if stream.reliabilityType == ReliabilityTypeRexmit {
-			if chunkPayload.nSent >= stream.reliabilityValue {
+			// nSent counts transmissions, the first one included. Once it exceeds
+			// the limit, every allowed retransmission has been used, and the next
+			// one "would exceed the provided limit" (RFC 7496 Sec 3.1).
+			if chunkPayload.nSent > stream.reliabilityValue {
 				chunkPayload.setAbandoned(true)
 				a.rackRemove(chunkPayload)
 				a.log.Tracef(
@@ -4111,8 +4366,19 @@ func (a *Association) createSelectiveAckChunk() *chunkSelectiveAck {
 	sack := &chunkSelectiveAck{}
 	sack.cumulativeTSNAck = a.peerLastTSN()
 	sack.advertisedReceiverWindowCredit = a.getMyReceiverWindowCredit()
-	sack.duplicateTSN = a.payloadQueue.popDuplicates()
-	sack.gapAckBlocks = a.payloadQueue.getGapAckBlocks()
+	const headerSize = commonHeaderSize + chunkHeaderSize + selectiveAckHeaderSize
+	maxEntries := 0
+	if mtu := a.MTU(); mtu > headerSize {
+		// Chunk Length: 16 bits
+		// https://www.rfc-editor.org/rfc/rfc9260.html#section-3.2
+		// "Gap Ack Block Start: 16 bits"
+		// "Gap Ack Block End: 16 bits", and "Duplicate TSN: 32 bits.
+		// https://www.rfc-editor.org/rfc/rfc9260.html#section-3.3.4
+		maxEntries = int(min(mtu-headerSize, 65535-chunkHeaderSize-selectiveAckHeaderSize) / 4)
+	}
+	sack.gapAckBlocks = a.payloadQueue.getGapAckBlocks(maxEntries)
+	duplicates := a.payloadQueue.popDuplicates()
+	sack.duplicateTSN = duplicates[:min(len(duplicates), maxEntries-len(sack.gapAckBlocks))]
 
 	return sack
 }
@@ -4149,6 +4415,10 @@ func (a *Association) handleChunksEnd() {
 func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) error { //nolint:cyclop
 	a.lock.Lock()
 	defer a.lock.Unlock()
+
+	if a.restartGeneration != 0 && !a.validRestartPacket(receivedPacket, receivedChunk) {
+		return nil
+	}
 
 	var packets []*packet
 	var err error
@@ -4195,7 +4465,7 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 		a.handleHeartbeatAck(receivedChunk)
 
 	case *chunkCookieEcho:
-		packets = a.handleCookieEcho(receivedChunk)
+		packets = a.handleCookieEcho(receivedPacket, receivedChunk)
 
 	case *chunkCookieAck:
 		a.handleCookieAck()
@@ -4414,6 +4684,10 @@ func (a *Association) onRetransmissionFailure(id int) {
 func (a *Association) onAckTimeout() {
 	a.lock.Lock()
 	defer a.lock.Unlock()
+
+	if a.ackState != ackStateDelay {
+		return
+	}
 
 	a.log.Tracef("[%s] ack timed out (ackState: %d)", a.name, a.ackState)
 	a.stats.incAckTimeouts()

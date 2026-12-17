@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"time"
 )
 
@@ -11,9 +12,9 @@ import (
 // permits only one, keep the next address queued until a claim frees. Alt h3
 // ends the preceding dial at the family/port stagger and joins its teardown
 // before trying that address. Alt whodis keeps the preceding dial while it
-// hears from alt, and tries the next address once that dial fails or stalls
-// (quic_dial_race.go). A local refusal is not evidence that a healthy
-// fallback is unreachable.
+// hears from alt, and tries the next address once that dial fails or stalls,
+// and one that stalled again behind the others (quic_dial_race.go). A local
+// refusal is not evidence that a healthy fallback is unreachable.
 func raceAltQuicDial(
 	ctx context.Context,
 	candidates []*net.UDPAddr,
@@ -41,6 +42,7 @@ func raceAltQuicDialProgressive(
 	}
 	type result struct {
 		index   int
+		address *net.UDPAddr
 		attempt *h3DialAttempt
 		claim   *platformTransportBudgetReservation
 		err     error
@@ -48,18 +50,43 @@ func raceAltQuicDialProgressive(
 	results := make(chan result, len(candidates))
 	attempts := &quicDialRaceAttempts{schedule: schedule}
 	launched, pending := 0, 0
+	// whether a candidate waits to launch, less those that go no more
+	waiting := func() bool {
+		for launched < len(candidates) && attempts.dropped(candidates[launched].String()) {
+			launched++
+		}
+		return launched < len(candidates)
+	}
 	launch := func() error {
-		claim, err := policy.acquire(ctx)
+		if schedule.quicRefuses(candidates[launched]) {
+			// the QUIC hold refuses its path: the candidate fails at once,
+			// with no claim, and ends no attempt out
+			address := candidates[launched]
+			_, index := attempts.launch(ctx, address.String())
+			launched++
+			pending++
+			go func() {
+				results <- result{index: index, address: address, err: errQuicHeld}
+			}()
+			return nil
+		}
+		timeout := time.Duration(0)
+		if schedule.whodis && pending == 0 {
+			// the api's last carrier waits a stall for its claim, which the
+			// connection of an ended request gives back in a moment
+			timeout = schedule.stallTimeout
+		}
+		claim, err := policy.acquireWithin(ctx, timeout)
 		if err != nil {
 			return err
 		}
-		attemptCtx, index := attempts.launch(ctx)
 		address := candidates[launched]
+		attemptCtx, index := attempts.launch(ctx, address.String())
 		launched++
 		pending++
 		go func() {
 			attempt, err := dial(attemptCtx, address, claim)
-			results <- result{index: index, attempt: attempt, claim: claim, err: err}
+			results <- result{index: index, address: address, attempt: attempt, claim: claim, err: err}
 		}()
 		return nil
 	}
@@ -74,7 +101,7 @@ func raceAltQuicDialProgressive(
 	}
 	defer finish()
 	// Armed while a whodis candidate the budget refused waits for an attempt
-	// out to stall.
+	// out to stall, and once a peer has refused one.
 	stall := time.NewTimer(0)
 	stall.Stop()
 	defer stall.Stop()
@@ -99,6 +126,13 @@ func raceAltQuicDialProgressive(
 		stall.Stop()
 		return err
 	}
+	// A peer that refused one attempt ends the others once they stall, with no
+	// candidate waiting for a claim.
+	endStalledAfterRefusal := func() {
+		if attempts.refused && !waiting() {
+			armStall(attempts.cancelStalled(time.Now()))
+		}
+	}
 	if err := advance(); err != nil {
 		return nil, err
 	}
@@ -110,7 +144,7 @@ func raceAltQuicDialProgressive(
 		select {
 		case completed := <-results:
 			pending--
-			attempts.ended(completed.index)
+			attempts.ended(completed.index, completed.err)
 			if completed.err == nil {
 				// The returned attempt retains its claim. Deferred finish joins
 				// every loser before the caller begins its application graph.
@@ -118,10 +152,13 @@ func raceAltQuicDialProgressive(
 			}
 			completed.attempt.close()
 			completed.claim.Release()
-			if firstErr == nil && !errors.Is(completed.err, context.Canceled) {
+			if !errors.Is(completed.err, context.Canceled) && quicRaceErrorReplaces(firstErr, completed.err) {
 				firstErr = completed.err
 			}
-			if launched < len(candidates) {
+			if attempts.retries(completed.index) {
+				candidates = append(slices.Clip(candidates), completed.address)
+			}
+			if waiting() {
 				if err := advance(); err != nil {
 					return nil, err
 				}
@@ -133,23 +170,26 @@ func raceAltQuicDialProgressive(
 				}
 				return nil, firstErr
 			}
+			endStalledAfterRefusal()
 		case <-stagger.C:
 			staggerReady = true
-			if launched < len(candidates) {
+			if waiting() {
 				if err := advance(); err != nil {
 					return nil, err
 				}
 				staggerReady = false
 				stagger.Reset(schedule.stagger)
 			}
+			endStalledAfterRefusal()
 		case <-stall.C:
-			if launched < len(candidates) {
+			if waiting() {
 				armStall(attempts.cancelStalled(time.Now()))
 			}
+			endStalledAfterRefusal()
 		case resolved := <-resolution:
 			candidates = source.appendReady(candidates, resolved)
 			resolution = source.resultChannel()
-			if launched < len(candidates) && (pending == 0 || staggerReady) {
+			if waiting() && (pending == 0 || staggerReady) {
 				if err := advance(); err != nil {
 					return nil, err
 				}

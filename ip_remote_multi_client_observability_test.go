@@ -74,21 +74,29 @@ func TestRelEventEscaping(t *testing.T) {
 	AssertEqual(t, line, `[rel] event=busy_probe exit=a1b2c3d4 detail="probe timed out after 1.5s" bar=3000`)
 }
 
-// The exit key is the join column across every line in a capture. It must be
-// the id's tail, must be stable, and must not panic on a zero id.
+// The exit key is the join column across every line in a capture. It is the
+// whole id, which every log boundary hashes whole (log_id_scrub.go), is
+// stable, and does not panic on a zero id.
 func TestRelExitId(t *testing.T) {
 	clientId, err := ParseId("01234567-89ab-cdef-0123-456789abcdef")
 	if err != nil {
 		t.Fatal(err)
 	}
-	AssertEqual(t, relExitId(clientId), "89abcdef")
+	AssertEqual(t, relExitId(clientId), "01234567-89ab-cdef-0123-456789abcdef")
 	// the same value the grammar renders for an Id argument
-	AssertEqual(t, relValue(clientId), "89abcdef")
+	AssertEqual(t, relValue(clientId), "01234567-89ab-cdef-0123-456789abcdef")
 
 	// the zero id (a bare fixture channel, or one whose client is gone) is a
 	// value, not a crash
-	zero := relExitId(Id{})
-	AssertEqual(t, len(zero), relExitIdLength)
+	AssertEqual(t, relExitId(Id{}), "00000000-0000-0000-0000-000000000000")
+
+	// a [rel] line leaves a process with no fragment of the id: the boundary
+	// hasher replaces the whole id
+	hasher := testingLogIdHasher()
+	line := relEvent("drop", "provider", clientId)
+	if scrubbed := string(hasher.Scrub([]byte(line), testingLogIdNow)); strings.Contains(scrubbed, "89abcdef") || !strings.Contains(scrubbed, "provider="+hasher.HashId(clientId, testingLogIdNow)) {
+		t.Fatalf("a scrubbed [rel] line kept a fragment of the id: %q", scrubbed)
+	}
 }
 
 // The removal twin's reason token is what makes `grep 'reason=no-receive-ack'`
@@ -359,6 +367,12 @@ func TestHeartbeatContentFromFixture(t *testing.T) {
 		GroupsFollowed:            6,
 		GroupsScattered:           1,
 	}
+	// the verdict removals: three silent and one signaled single-destination
+	// unanswered connect, two silent ones across three or more destinations,
+	// and one silent no-receive-ack across three or more
+	metrics.VerdictRemovals[VerdictRemovalNoReceiveSyn][0] = [2]uint64{3, 1}
+	metrics.VerdictRemovals[VerdictRemovalNoReceiveSyn][2] = [2]uint64{2, 0}
+	metrics.VerdictRemovals[VerdictRemovalNoReceiveAck][2] = [2]uint64{1, 0}
 
 	// three exits' worth of telemetry: two with a completed RTT sample, one
 	// (still forming, no acks yet) with none -- the NaN it reports per
@@ -394,7 +408,8 @@ func TestHeartbeatContentFromFixture(t *testing.T) {
 
 	line := relHeartbeatLine(state, 125*time.Second)
 	want := "[rel] event=heartbeat exits=3 proven=2 quarantined=1 warned=2 flows=6 " +
-		"tiers=0/3 goodput=300 rtt=30/2 held=7/2 fate=0 deferred=1 rebinds=9/3 probes=40/38 follow=6/1 pins=2/1 removals=5 uptime=125"
+		"tiers=0/3 goodput=300 rtt=30/2 held=7/2 fate=0 deferred=1 rebinds=9/3 probes=40/38 follow=6/1 pins=2/1 removals=5 " +
+		"vsend=0/0,0/0,0/0 vack=0/0,0/0,1/0 vsyn=3/1,0/0,2/0 uptime=125"
 	AssertEqual(t, line, want)
 }
 
@@ -467,6 +482,9 @@ func TestHeartbeatSignatureSuppression(t *testing.T) {
 		"goodput":     func(s *heartbeatState) { s.goodputBps += 1 },
 		"rtt":         func(s *heartbeatState) { s.rttMillis += 1 },
 		"rttMeasured": func(s *heartbeatState) { s.rttMeasured += 1 },
+		"verdictRemovals": func(s *heartbeatState) {
+			s.verdictRemovals[VerdictRemovalNoReceiveSyn][0][1] += 1
+		},
 	} {
 		changed := first
 		mutate(&changed)
@@ -572,8 +590,8 @@ func TestActionLinesAreLogged(t *testing.T) {
 	mc.ResetReliabilityMetrics()
 
 	for _, want := range []string{
-		"[rel] event=action name=drop_exit exit=89abcdef",
-		"[rel] event=action name=stall_exit exit=89abcdef stalled=1",
+		"[rel] event=action name=drop_exit exit=01234567-89ab-cdef-0123-456789abcdef",
+		"[rel] event=action name=stall_exit exit=01234567-89ab-cdef-0123-456789abcdef stalled=1",
 		"[rel] event=action name=shuffle",
 		"[rel] event=action name=reset_metrics",
 	} {

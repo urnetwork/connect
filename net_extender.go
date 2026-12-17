@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -126,8 +127,34 @@ const (
 // Content type of both the extender request and its response (A3).
 const ExtenderContentType = "application/x-ur-extender"
 
-// Encoding tld of the dns carrier when a record does not carry one (A1).
-const DefaultExtenderDnsTld = "ur.xyz."
+// Encoding tld of the dns carrier toward an extender whose record does not
+// carry one (A1): a custom extender, a connectctl hop, an address no record
+// covers, or a record from a server that sent none. It stays the legacy tld,
+// the one every extender decodes, since an extender from before
+// WhodisDnsTld decodes nothing else. A record carries the tld its extender
+// advertised (DefaultDnsTld for this build's extenders), and a client encodes
+// with that. Move this to WhodisDnsTld only once no extender before
+// WhodisDnsTld is left in the directory.
+const DefaultExtenderDnsTld = LegacyDnsTld
+
+// The tlds an extender advertising `advertisedTld` decodes, in order: the
+// advertised tld first, since a decode53 server names a reply to a peer it
+// has no query from under its first tld, and every client of the extender's
+// record encodes with the advertised one; then both well-known tlds, so a
+// client with no record (DefaultExtenderDnsTld) or a record from before the
+// change reaches it. Empty advertises DefaultDnsTld.
+func ExtenderDnsTlds(advertisedTld string) []string {
+	if advertisedTld == "" {
+		advertisedTld = DefaultDnsTld
+	}
+	dnsTlds := []string{advertisedTld}
+	for _, dnsTld := range []string{WhodisDnsTld, LegacyDnsTld} {
+		if !slices.Contains(dnsTlds, dnsTld) {
+			dnsTlds = append(dnsTlds, dnsTld)
+		}
+	}
+	return dnsTlds
+}
 
 // The extender protocol's limits (A3): the protocol's values, which the client
 // and the extender share. Changing one is a protocol change no deployment makes
@@ -454,6 +481,9 @@ func newExtenderDialTlsContext(
 			err = tlsServerConn.HandshakeContext(innerCtx)
 		}()
 		if err != nil {
+			return nil, err
+		}
+		if err := connectSettings.KeyExchangePolicy.checkState(innerTlsConfig.ServerName, tlsServerConn.ConnectionState()); err != nil {
 			return nil, err
 		}
 		innerSuccess = true

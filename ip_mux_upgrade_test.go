@@ -645,7 +645,7 @@ func TestFallbackDohCacheAdmitsOneBrowserWave(t *testing.T) {
 		EnableLocalDoh:   true,
 		LocalDohUrlsIpv4: []string{server.URL},
 		TlsConfig:        &tls.Config{RootCAs: tlsPool},
-	}, memoryTarget, nil)
+	}, memoryTarget, nil, nil)
 	defer cache.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

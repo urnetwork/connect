@@ -192,7 +192,7 @@ func TestHttpUpgradeExhaustionPreservesSocketFailure(t *testing.T) {
 		address := "ws" + strings.TrimPrefix(server.URL, "http")
 		go func() {
 			if custom {
-				connection, info, err := strategy.H1DialContextWithDialer(ctx, address, nil, 65535, true, nil)
+				connection, info, err := strategy.H1DialContextWithDialer(testingWithoutH1UpgradeProbe(ctx), address, nil, 65535, true, nil)
 				if connection != nil || info != nil {
 					t.Error("failed upgrade fabricated a winning connection or dialer")
 				}

@@ -176,6 +176,15 @@ type PacketStats struct {
 	BlockEgressByteCount     ByteCount
 	BlockIngressPacketCount  int64
 	BlockIngressByteCount    ByteCount
+	// Packets the device's tunnel nat dropped, unsent, because no tun mapped
+	// their source (TunnelNat.Egress, MultiClientSettings.TunnelNat), by the
+	// source's family: IPv4, IPv6, and anything that is neither. A tun that
+	// skipped its Map drops everything it sends, so a nonzero count reads as
+	// a local fault, not a provider that never answered. Zero for a multi
+	// client without a tunnel nat, and for a provider.
+	TunnelNatUnheldIpv4DropPacketCount  int64
+	TunnelNatUnheldIpv6DropPacketCount  int64
+	TunnelNatUnheldOtherDropPacketCount int64
 	// TransportStats partitions only the remote ingress/egress totals by the
 	// physical carrier. Local and blocked traffic never entered a carrier.
 	// Every TransportTypes entry is present in snapshots, including unknown.
@@ -199,7 +208,10 @@ func packetStatsEqual(a *PacketStats, b *PacketStats) bool {
 		a.BlockEgressPacketCount != b.BlockEgressPacketCount ||
 		a.BlockEgressByteCount != b.BlockEgressByteCount ||
 		a.BlockIngressPacketCount != b.BlockIngressPacketCount ||
-		a.BlockIngressByteCount != b.BlockIngressByteCount {
+		a.BlockIngressByteCount != b.BlockIngressByteCount ||
+		a.TunnelNatUnheldIpv4DropPacketCount != b.TunnelNatUnheldIpv4DropPacketCount ||
+		a.TunnelNatUnheldIpv6DropPacketCount != b.TunnelNatUnheldIpv6DropPacketCount ||
+		a.TunnelNatUnheldOtherDropPacketCount != b.TunnelNatUnheldOtherDropPacketCount {
 		return false
 	}
 	for _, transportType := range TransportTypes() {
@@ -241,6 +253,11 @@ type packetStatsCounters struct {
 	// counter above signals the owner at its own site. Set before the
 	// counters are shared; nil signals nothing.
 	changed func()
+
+	// packets the tunnel nat dropped from a source it does not hold, by the
+	// family of tunnelNatUnheldFamily, added directly as the counters above
+	// are, and signalled at the site
+	tunnelNatUnheldDropPacketCounts [3]atomic.Int64
 }
 
 func (self *packetStatsCounters) change() {
@@ -265,7 +282,12 @@ func (self *packetStatsCounters) snapshot() *PacketStats {
 		BlockEgressByteCount:     ByteCount(self.blockEgressByteCount.Load()),
 		BlockIngressPacketCount:  self.blockIngressPacketCount.Load(),
 		BlockIngressByteCount:    ByteCount(self.blockIngressByteCount.Load()),
-		TransportStats:           map[TransportType]*PacketStats{},
+
+		TunnelNatUnheldIpv4DropPacketCount:  self.tunnelNatUnheldDropPacketCounts[0].Load(),
+		TunnelNatUnheldIpv6DropPacketCount:  self.tunnelNatUnheldDropPacketCounts[1].Load(),
+		TunnelNatUnheldOtherDropPacketCount: self.tunnelNatUnheldDropPacketCounts[2].Load(),
+
+		TransportStats: map[TransportType]*PacketStats{},
 	}
 	for _, transportType := range TransportTypes() {
 		transportStats := &PacketStats{}
@@ -300,7 +322,10 @@ func (self *packetStatsCounters) unchangedSince(last *PacketStats) bool {
 		self.blockEgressPacketCount.Load() != last.BlockEgressPacketCount ||
 		ByteCount(self.blockEgressByteCount.Load()) != last.BlockEgressByteCount ||
 		self.blockIngressPacketCount.Load() != last.BlockIngressPacketCount ||
-		ByteCount(self.blockIngressByteCount.Load()) != last.BlockIngressByteCount {
+		ByteCount(self.blockIngressByteCount.Load()) != last.BlockIngressByteCount ||
+		self.tunnelNatUnheldDropPacketCounts[0].Load() != last.TunnelNatUnheldIpv4DropPacketCount ||
+		self.tunnelNatUnheldDropPacketCounts[1].Load() != last.TunnelNatUnheldIpv6DropPacketCount ||
+		self.tunnelNatUnheldDropPacketCounts[2].Load() != last.TunnelNatUnheldOtherDropPacketCount {
 		return false
 	}
 	for _, transportType := range TransportTypes() {
@@ -600,7 +625,12 @@ func (self *blockActionMatch) merge(override *BlockActionOverride) {
 //  4. drop-classified traffic never egresses to a provider: un-blocking it
 //     routes it locally. an un-blocked blocker match (allow-classified)
 //     egresses remotely as normal
-func blockActionApply(r SecurityPolicyResult, localSecurityBypass bool, blockerBlock bool, match *blockActionMatch) (block bool, local bool) {
+//  5. a client with no local route (neverLocal, a hosted device's
+//     MultiClientSettings.NeverRouteLocally) takes none of the local routes
+//     above: allow-classified traffic egresses to a provider, and
+//     drop-classified traffic stays blocked, so neither the bypass nor an
+//     override un-blocks a safety drop there
+func blockActionApply(r SecurityPolicyResult, localSecurityBypass bool, neverLocal bool, blockerBlock bool, match *blockActionMatch) (block bool, local bool) {
 	switch r {
 	case SecurityPolicyResultAllow:
 	case SecurityPolicyResultDrop:
@@ -633,6 +663,15 @@ func blockActionApply(r SecurityPolicyResult, localSecurityBypass bool, blockerB
 		}
 		if block {
 			local = false
+		}
+	}
+
+	if neverLocal && local {
+		// no local route: allow-classified traffic egresses to a provider, and
+		// drop-classified traffic, which never egresses to one, stays blocked
+		local = false
+		if r == SecurityPolicyResultDrop {
+			block = true
 		}
 	}
 	return

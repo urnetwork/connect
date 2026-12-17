@@ -156,33 +156,66 @@ func isIPLiteralDialAddr(addr string) bool {
 	return net.ParseIP(host) != nil
 }
 
-const (
-	// A demotion has to outlast the reconnect storm that follows a failure,
-	// and a persistent path problem has to stop costing the user anything
-	// within a couple of strikes. Five minutes doubling to six hours does
-	// both: the second strike already covers a ten-minute session, and a
-	// genuinely broken tunnel settles at the cap.
-	controlFamilyDemotionBase = 5 * time.Minute
-	controlFamilyDemotionMax  = 6 * time.Hour
-)
+// Tunes the demotion ledger (controlFamilyDemote).
+type controlFamilyLedgerSettings struct {
+	// How long the first strike against a family demotes it. Each further
+	// strike doubles it, up to DemotionMaxBackoff. A demotion has to outlast
+	// the reconnect storm that follows a failure, and a persistent path
+	// problem has to stop costing the user anything within a couple of
+	// strikes. Five minutes doubling to six hours does both: the second strike
+	// already covers a ten-minute session, and a genuinely broken tunnel
+	// settles at the cap. Non-positive demotes for DemotionMaxBackoff from the
+	// first strike.
+	DemotionMinBackoff time.Duration
+	// The longest one demotion lasts, however many strikes it has.
+	// Non-positive records strikes that are never in force.
+	DemotionMaxBackoff time.Duration
+	// How long after a strike a failure of the same family is the same event,
+	// and counts as that strike rather than as one of its own. One second. A
+	// strike needs a handshake that ran into its own timeout while its caller
+	// still had budget (dialControlTlsWithFamilyFallback), at least
+	// ConnectSettings.ControlFamilyFirstHandshakeTimeout (8s) after the
+	// handshake began, and a family-agnostic dial that begins after a strike
+	// goes to the other family. So failures of one family less than a second
+	// apart were out together when the path stalled: in the field, seven
+	// handshakes timed out within 90 ms. A second is ten times that spread and
+	// an eighth of the shortest handshake that can strike, so it does not fold
+	// a later, separate failure into the event. Non-positive counts every
+	// failure as its own strike.
+	StrikeCoalesceWindow time.Duration
+}
+
+// A new instance on every call.
+func defaultControlFamilyLedgerSettings() *controlFamilyLedgerSettings {
+	return &controlFamilyLedgerSettings{
+		DemotionMinBackoff:   5 * time.Minute,
+		DemotionMaxBackoff:   6 * time.Hour,
+		StrikeCoalesceWindow: 1 * time.Second,
+	}
+}
 
 type controlFamilyDemotion struct {
 	until   time.Time
 	strikes int
+	// when the last strike was counted, which began its event
+	strikeTime time.Time
 }
 
 // the learned half of the policy. Guarded by its own mutex rather than folded
 // into an atomic: an entry is three fields and every read is off the hot path
-// of an already-blocking dial.
+// of an already-blocking dial. At most one family has a live demotion
+// (controlFamilyDemote).
 var controlFamilyLedger = struct {
-	mu      sync.Mutex
-	demoted map[int]controlFamilyDemotion
-	now     func() time.Time
-	probe   func(family int) bool
+	mu       sync.Mutex
+	demoted  map[int]controlFamilyDemotion
+	now      func() time.Time
+	probe    func(family int) bool
+	settings *controlFamilyLedgerSettings
 }{
-	demoted: map[int]controlFamilyDemotion{},
-	now:     time.Now,
-	probe:   probeFamilySupport,
+	demoted:  map[int]controlFamilyDemotion{},
+	now:      time.Now,
+	probe:    probeFamilySupport,
+	settings: defaultControlFamilyLedgerSettings(),
 }
 
 func init() {
@@ -193,12 +226,32 @@ func init() {
 }
 
 // controlFamilyDemote records that `family` connected and then failed. It
-// reports whether the demotion took.
+// reports whether the family is demoted, which is whether the caller's retry
+// over the other family has somewhere to go.
 //
 // It is REFUSED when the other family is not usable on this device. On an
 // IPv6-only network with no CLAT there is no IPv4 to fall back to, and
 // demoting IPv6 there would take the user from a slow control plane to no
 // control plane at all.
+//
+// One event is one strike. A path that stalls stalls every handshake out on
+// it, and the dials a reconnect storm sends together time out together: in the
+// field seven did within 90 ms, and as seven strikes they demoted IPv4 for
+// 5h20m. A failure inside StrikeCoalesceWindow of the family's last strike is
+// part of that strike's event. It adds no strike and leaves the expiry as it
+// was, and it reports the family demoted, so its dial retries over the other
+// family as the first one did. A failure after the window is a new event, and
+// doubles the demotion.
+//
+// Never both families. A failure of the family a live demotion steers onto is
+// evidence against both, and a failure over both families says the moment is
+// bad, not the family (controlFamilyUndemote). So the live demotion is dropped
+// as contradicted, this failure demotes nothing, and the platform races the
+// two again: neither family is kept, because narrowing to a family we also
+// believe is broken is worse than letting the platform race them
+// (controlFamilyDemotedFamily). Nor is the dial retried over the family that
+// was demoted until now; like a retry that fails, the request is left to the
+// caller's other dialers.
 func controlFamilyDemote(family int) bool {
 	// The developer setting and the learned memory are independent state and
 	// must never mix, and this is where they would. Under a force
@@ -223,27 +276,72 @@ func controlFamilyDemote(family int) bool {
 		other = 6
 	}
 
-	controlFamilyLedger.mu.Lock()
+	refused := false
+	contradicted := false
+	coalesced := false
+	var entry controlFamilyDemotion
+	func() {
+		controlFamilyLedger.mu.Lock()
+		defer controlFamilyLedger.mu.Unlock()
 
-	if !controlFamilyLedger.probe(other) {
-		controlFamilyLedger.mu.Unlock()
+		if !controlFamilyLedger.probe(other) {
+			refused = true
+			return
+		}
+
+		settings := controlFamilyLedger.settings
+		now := controlFamilyLedger.now()
+
+		if otherEntry, ok := controlFamilyLedger.demoted[other]; ok && now.Before(otherEntry.until) {
+			delete(controlFamilyLedger.demoted, other)
+			contradicted = true
+			return
+		}
+
+		entry = controlFamilyLedger.demoted[family]
+		if 0 < entry.strikes {
+			// a clock that went back does not extend an event
+			age := now.Sub(entry.strikeTime)
+			if 0 <= age && age < settings.StrikeCoalesceWindow {
+				coalesced = true
+				return
+			}
+		}
+		entry.strikes += 1
+		// doubled per strike after the first, and capped
+		backoff := settings.DemotionMaxBackoff
+		if 0 < settings.DemotionMinBackoff {
+			backoff = settings.DemotionMinBackoff
+			for i := 1; i < entry.strikes && backoff < settings.DemotionMaxBackoff; i += 1 {
+				if settings.DemotionMaxBackoff/2 < backoff {
+					backoff = settings.DemotionMaxBackoff
+				} else {
+					backoff *= 2
+				}
+			}
+			backoff = min(backoff, settings.DemotionMaxBackoff)
+		}
+		entry.until = now.Add(backoff)
+		entry.strikeTime = now
+		controlFamilyLedger.demoted[family] = entry
+	}()
+
+	if refused {
 		return false
 	}
-
-	now := controlFamilyLedger.now()
-	entry := controlFamilyLedger.demoted[family]
-	entry.strikes += 1
-	backoff := controlFamilyDemotionBase << (entry.strikes - 1)
-	if backoff > controlFamilyDemotionMax || backoff <= 0 {
-		backoff = controlFamilyDemotionMax
+	if contradicted {
+		loggerOrDefault(nil).Infof(
+			"[family]undemote family=%d (contradicted: ipv%d failed too)\n", other, family)
+		return false
 	}
-	entry.until = now.Add(backoff)
-	controlFamilyLedger.demoted[family] = entry
-	strikes := entry.strikes
-	controlFamilyLedger.mu.Unlock()
-
+	backoff := entry.until.Sub(entry.strikeTime)
+	if coalesced {
+		loggerOrDefault(nil).Infof(
+			"[family]demote family=%d strikes=%d for=%s (same event)\n", family, entry.strikes, backoff)
+		return true
+	}
 	loggerOrDefault(nil).Infof(
-		"[family]demote family=%d strikes=%d for=%s\n", family, strikes, backoff)
+		"[family]demote family=%d strikes=%d for=%s\n", family, entry.strikes, backoff)
 	return true
 }
 
@@ -287,10 +385,9 @@ func controlFamilyClear() {
 }
 
 // controlFamilyDemotedFamily returns the family currently demoted, or 0.
-// A demotion of BOTH families is impossible by construction -- demoting one
-// requires the other to be usable -- but if it somehow occurred, neither is
-// reported, because narrowing to a family we also believe is broken is worse
-// than letting the platform race them.
+// controlFamilyDemote never leaves both families demoted, but if both somehow
+// were, neither is reported, because narrowing to a family we also believe is
+// broken is worse than letting the platform race them.
 func controlFamilyDemotedFamily() int {
 	family, _, _ := controlFamilyLiveDemotion()
 	return family
@@ -531,6 +628,21 @@ func controlFamilyInterfaces() ([]controlFamilyInterface, error) {
 	return read.interfaces, read.err
 }
 
+// The interface table, enumerated now through the seam the probes share but
+// without their shared read. For a caller that reads the table once, as a
+// device does to choose its tunnel address as it is built
+// (LocalIpv4Networks): it needs no reuse, and a shared read's channel belongs
+// to the synctest bubble that made it, which a device built in another bubble
+// may not touch.
+func controlFamilyInterfacesNow() ([]controlFamilyInterface, error) {
+	enumerate := func() func() ([]controlFamilyInterface, error) {
+		controlFamilyProbeSource.stateLock.Lock()
+		defer controlFamilyProbeSource.stateLock.Unlock()
+		return controlFamilyProbeSource.interfaces
+	}()
+	return enumerate()
+}
+
 // Drops the shared read, so the next probe reads the table again. Wired to
 // NetworkChanged: the addresses of the old path are no evidence about the new
 // one. A read that is out still answers the probes waiting on it.
@@ -546,7 +658,7 @@ func controlFamilyInterfaceReadClear() {
 // windows app (net.Interfaces names an adapter by its friendly name), plus the
 // ipsec/ppp/wg shapes another vpn on the device may present. Matching by NAME
 // rather than by address range is deliberate:
-// RandomLocalIpv4 (tun.go) hands the tun a 10.a.b.h address chosen precisely
+// TunnelLocalIpv4 (tun.go) hands the tun a 10.a.b.150 address chosen precisely
 // so it does NOT overlap any real local subnet, so it is indistinguishable
 // from an ordinary home-lan lease by range alone. Matching by the
 // FlagPointToPoint bit is not an option either -- cellular interfaces carry it
@@ -576,7 +688,7 @@ var controlFamilyReservedPrefixes = []*net.IPNet{
 // family THAT IS NOT THIS PRODUCT'S OWN TUNNEL.
 //
 // The distinction is the whole guard. The app's tun carries a global-unicast
-// IPv4 address by default -- RandomLocalIpv4's 10.a.b.h (tun.go), or
+// IPv4 address by default -- TunnelLocalIpv4's 10.a.b.150 (tun.go), or
 // 192.0.2.1 in android's escape mode -- and net.IP.IsGlobalUnicast is true for
 // both. An "is there any IsGlobalUnicast IPv4 address" probe therefore answers
 // YES on an IPv6-only iphone with the tunnel up (ios has no CLAT; NAT64/DNS64
@@ -936,6 +1048,18 @@ func swapControlFamilyProbeSettings(settings *controlFamilyProbeSettings) func()
 		defer controlFamilyProbeSource.stateLock.Unlock()
 		controlFamilyProbeSource.settings = prev
 		controlFamilyProbeSource.read = nil
+	}
+}
+
+func swapControlFamilyLedgerSettings(settings *controlFamilyLedgerSettings) func() {
+	controlFamilyLedger.mu.Lock()
+	defer controlFamilyLedger.mu.Unlock()
+	prev := controlFamilyLedger.settings
+	controlFamilyLedger.settings = settings
+	return func() {
+		controlFamilyLedger.mu.Lock()
+		defer controlFamilyLedger.mu.Unlock()
+		controlFamilyLedger.settings = prev
 	}
 }
 

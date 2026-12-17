@@ -17,10 +17,12 @@ package connect
 // Deliberately public although the registry marks them not globally
 // reachable: the IPv4 documentation blocks 192.0.2.0/24, 198.51.100.0/24 and
 // 203.0.113.0/24. No network routes them, so a public relationship reaches
-// nothing through them except a network that numbers itself from them, and
-// in the provider role such a network is on one of the provider's links,
-// which the provider-local guard refuses (ip_security_local.go). Android's
-// escape-mode tunnel numbers itself from 192.0.2.0/24, and the tests use
+// nothing through them except a network that numbers itself from them. In the
+// provider role the provider-local guard refuses the provider's own addresses
+// there and its link when the link is /28 or narrower, as for any public
+// address (ip_security_local.go); a wider link numbered from them is a
+// documented limit, like a wider public IPv4 LAN. Android's escape-mode
+// tunnel numbers itself 192.0.2.1/32 from 192.0.2.0/24, and the tests use
 // these blocks as their public destinations, as CODESTYLE.md requires. The
 // IPv6 documentation blocks are not public: 2001:db8::/32 never was, and no
 // test uses 3fff::/20 as a public destination.

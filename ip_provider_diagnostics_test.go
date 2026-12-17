@@ -194,7 +194,9 @@ func TestProviderDiagnosticsReportSecurityPolicyGeneration(t *testing.T) {
 // SecurityPolicyHash identifies them. From generation 3 it also holds the
 // provider-local guard's defaults (the policy's and the process snapshot's)
 // and the special-purpose registry tables of the public-destination rule,
-// and from generation 4 the guard's service anycast addresses.
+// from generation 4 the guard's service anycast addresses, and from
+// generation 6 the snapshot's interface-prefix caps, which are fields of the
+// process snapshot's defaults.
 func securityPolicyRulesPreimage(t *testing.T) []byte {
 	t.Helper()
 	dmca := DefaultDmcaSecurityPolicySettings()
@@ -249,7 +251,8 @@ func securityPolicyRulesDigest(t *testing.T) string {
 // own default settings (connect 4138f101). Generation 3's pin is of the
 // preimage that also holds the provider-local defaults and the
 // special-purpose registry tables; generations 1 and 2 had neither.
-// Generation 4's also holds the service anycast addresses.
+// Generation 4's also holds the service anycast addresses, and generation
+// 6's the snapshot's interface-prefix caps.
 var securityPolicyRulesPins = map[uint64]string{
 	1: "265961a0f2b445d75fd5a851ec49198f580e3778f4bbe27315af7f3290c7e8c9",
 	2: "2798a1cef586738de34759ff274f084e950cbd09b9c17b35a3baeba57d80141f",
@@ -257,6 +260,8 @@ var securityPolicyRulesPins = map[uint64]string{
 	4: "c800071a98af8523400e22c9b0212d353ecb21589a97873bab2baff4bfd3dd32",
 	// Socket-time enforcement changes admission with the same address tables.
 	5: "c800071a98af8523400e22c9b0212d353ecb21589a97873bab2baff4bfd3dd32",
+	// The provider-local guard's interface-prefix caps, and its refusals as drops.
+	6: "e77d4d255d9c1fdc7dfb8c34ec5266222909597a7668378d2db7bc88e7ef5e97",
 }
 
 // A change to the default settings or a hand-maintained exception table must

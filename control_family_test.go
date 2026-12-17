@@ -205,7 +205,7 @@ func TestControlFamilyDemoteRefusedWhenOtherFamilyUnusable(t *testing.T) {
 //
 // The device this pins is the one the guard exists for: an IPv6-only handset
 // (ios has no CLAT; NAT64/DNS64 is the App Store-required configuration) with
-// this product's tunnel up. The tun carries RandomLocalIpv4's 10.a.b.h, which
+// this product's tunnel up. The tun carries TunnelLocalIpv4's 10.a.b.150, which
 // is IsGlobalUnicast, so a probe that accepts any global-unicast address
 // answers "IPv4 is available" on a device that has no IPv4 whatsoever -- and
 // the demotion of IPv6 that follows takes the control plane offline for five
@@ -216,7 +216,7 @@ func TestProbeFamilySupportIgnoresOurOwnTunnel(t *testing.T) {
 		flags: net.FlagUp | net.FlagLoopback,
 		addrs: []net.Addr{ipNet("127.0.0.1/8"), ipNet("::1/128")},
 	}
-	// the ios/darwin shape: PacketTunnelProvider installs RandomLocalIpv4
+	// the ios/darwin shape: PacketTunnelProvider installs TunnelLocalIpv4
 	utun := controlFamilyInterface{
 		name:  "utun4",
 		flags: net.FlagUp | net.FlagPointToPoint,
@@ -311,7 +311,7 @@ func TestProbeFamilySupportIgnoresOurOwnTunnel(t *testing.T) {
 }
 
 // The linux and windows apps name their tunnels themselves, urnet0 and the
-// URnetwork adapter, and carry the same addresses: a 10.a.b.h and a ULA from the
+// URnetwork adapter, and carry the same addresses: a 10.a.b.150 and a ULA from the
 // sdk's /48, both of them IsGlobalUnicast. Read as a path, the ipv6 half wakes
 // the pinned ipv6 transport on an ipv4-only host and lets a failure of ipv4
 // demote the only family it has, and the ipv4 half does the same on an
@@ -577,29 +577,35 @@ func TestForceBeatsDemotion(t *testing.T) {
 	}
 }
 
+// Separate events double the demotion, up to its cap. Each strike here is its
+// own event, a StrikeCoalesceWindow after the one before: failures at one
+// instant are one event and count as one strike
+// (TestFamilyFallbackCountsABurstOfTimeoutsAsOneStrike).
 func TestControlFamilyBackoffDoublesAndCaps(t *testing.T) {
+	settings := defaultControlFamilyLedgerSettings()
 	restore := swapControlFamilyProbe(func(int) bool { return true })
 	defer restore()
-	base := time.Unix(1750000000, 0)
-	now := base
+	now := time.Unix(1750000000, 0)
 	restoreClock := swapControlFamilyClock(func() time.Time { return now })
 	defer restoreClock()
 	controlFamilyClear()
 	defer controlFamilyClear()
 
 	controlFamilyDemote(6)
-	if got := controlFamilyDemotedUntil(6).Sub(base); got != controlFamilyDemotionBase {
-		t.Fatalf("first demotion lasts %s, want %s", got, controlFamilyDemotionBase)
+	if got := controlFamilyDemotedUntil(6).Sub(now); got != settings.DemotionMinBackoff {
+		t.Fatalf("first demotion lasts %s, want %s", got, settings.DemotionMinBackoff)
 	}
+	now = now.Add(settings.StrikeCoalesceWindow)
 	controlFamilyDemote(6)
-	if got := controlFamilyDemotedUntil(6).Sub(base); got != 2*controlFamilyDemotionBase {
-		t.Fatalf("second demotion lasts %s, want %s", got, 2*controlFamilyDemotionBase)
+	if got := controlFamilyDemotedUntil(6).Sub(now); got != 2*settings.DemotionMinBackoff {
+		t.Fatalf("second demotion lasts %s, want %s", got, 2*settings.DemotionMinBackoff)
 	}
 	for i := 0; i < 20; i += 1 {
+		now = now.Add(settings.StrikeCoalesceWindow)
 		controlFamilyDemote(6)
 	}
-	if got := controlFamilyDemotedUntil(6).Sub(base); got != controlFamilyDemotionMax {
-		t.Fatalf("demotion lasts %s, want the %s cap", got, controlFamilyDemotionMax)
+	if got := controlFamilyDemotedUntil(6).Sub(now); got != settings.DemotionMaxBackoff {
+		t.Fatalf("demotion lasts %s, want the %s cap", got, settings.DemotionMaxBackoff)
 	}
 }
 
@@ -613,7 +619,7 @@ func TestControlFamilyDemotionExpires(t *testing.T) {
 	defer controlFamilyClear()
 
 	controlFamilyDemote(6)
-	now = now.Add(controlFamilyDemotionBase + time.Second)
+	now = now.Add(defaultControlFamilyLedgerSettings().DemotionMinBackoff + time.Second)
 	network, err := controlDialNetwork("tcp", "api.example:443")
 	if err != nil {
 		t.Fatal(err)
@@ -623,6 +629,154 @@ func TestControlFamilyDemotionExpires(t *testing.T) {
 	}
 	if controlFamilyStatus() != "" {
 		t.Fatal("expected an empty status once the demotion expired")
+	}
+}
+
+// The strike count the ledger holds for a family, 0 when it holds none.
+func controlFamilyStrikes(family int) int {
+	controlFamilyLedger.mu.Lock()
+	defer controlFamilyLedger.mu.Unlock()
+	return controlFamilyLedger.demoted[family].strikes
+}
+
+// One event is one strike, and separate events still escalate. A failure
+// inside StrikeCoalesceWindow of the last strike is that strike's event: it
+// adds nothing and leaves the expiry where the strike put it. One that comes a
+// whole window after the strike, the boundary included, is a new event and
+// doubles the demotion, so a family that keeps failing still reaches the cap.
+func TestControlFamilyStrikesOfSeparateEventsStillDouble(t *testing.T) {
+	settings := defaultControlFamilyLedgerSettings()
+	window := settings.StrikeCoalesceWindow
+	minBackoff := settings.DemotionMinBackoff
+	restore := swapControlFamilyProbe(func(int) bool { return true })
+	defer restore()
+	base := time.Unix(1750000000, 0)
+	now := base
+	restoreClock := swapControlFamilyClock(func() time.Time { return now })
+	defer restoreClock()
+	controlFamilyClear()
+	defer controlFamilyClear()
+
+	steps := []struct {
+		at          time.Duration
+		wantStrikes int
+		// the expiry, from base
+		wantUntil time.Duration
+	}{
+		{at: 0, wantStrikes: 1, wantUntil: minBackoff},
+		{at: window / 2, wantStrikes: 1, wantUntil: minBackoff},
+		{at: window - time.Nanosecond, wantStrikes: 1, wantUntil: minBackoff},
+		{at: window, wantStrikes: 2, wantUntil: window + 2*minBackoff},
+		{at: window + window/2, wantStrikes: 2, wantUntil: window + 2*minBackoff},
+		{at: 3 * window, wantStrikes: 3, wantUntil: 3*window + 4*minBackoff},
+	}
+	for _, step := range steps {
+		now = base.Add(step.at)
+		if !controlFamilyDemote(6) {
+			t.Fatalf("+%s: the failure did not leave ipv6 demoted", step.at)
+		}
+		if got := controlFamilyStrikes(6); got != step.wantStrikes {
+			t.Fatalf("+%s: %d strikes, want %d", step.at, got, step.wantStrikes)
+		}
+		if got := controlFamilyDemotedUntil(6).Sub(base); got != step.wantUntil {
+			t.Fatalf("+%s: demoted until +%s, want +%s", step.at, got, step.wantUntil)
+		}
+	}
+}
+
+// The window is a setting. Non-positive counts every failure as its own
+// strike, and a longer window folds failures further apart into one event.
+func TestControlFamilyStrikeCoalesceWindowFollowsItsSetting(t *testing.T) {
+	restore := swapControlFamilyProbe(func(int) bool { return true })
+	defer restore()
+	base := time.Unix(1750000000, 0)
+	now := base
+	restoreClock := swapControlFamilyClock(func() time.Time { return now })
+	defer restoreClock()
+	defer controlFamilyClear()
+
+	cases := []struct {
+		window      time.Duration
+		gap         time.Duration
+		wantStrikes int
+	}{
+		{window: 0, gap: 0, wantStrikes: 2},
+		{window: -time.Second, gap: 0, wantStrikes: 2},
+		{window: 10 * time.Second, gap: 5 * time.Second, wantStrikes: 1},
+		{window: 10 * time.Second, gap: 10 * time.Second, wantStrikes: 2},
+	}
+	for _, c := range cases {
+		settings := defaultControlFamilyLedgerSettings()
+		settings.StrikeCoalesceWindow = c.window
+		restoreSettings := swapControlFamilyLedgerSettings(settings)
+		controlFamilyClear()
+
+		now = base
+		controlFamilyDemote(6)
+		now = base.Add(c.gap)
+		controlFamilyDemote(6)
+		if got := controlFamilyStrikes(6); got != c.wantStrikes {
+			t.Errorf("window %s, failures %s apart: %d strikes, want %d",
+				c.window, c.gap, got, c.wantStrikes)
+		}
+		restoreSettings()
+	}
+}
+
+// Both families are never demoted at once. In the field a Galaxy on a stalling
+// cellular path had IPv4 and IPv6 demoted together, which the ledger's own
+// reader treats as neither and which leaves the longer sentence to steer every
+// control dial onto a family that failed once the shorter one expires.
+//
+// A failure of the family a live demotion steers onto is evidence against
+// both, and a failure over both says the moment is bad, not the family: the
+// demotion is dropped and nothing is demoted in its place. In both orders, at
+// the instant of the first strike and long after it while it is still live.
+func TestControlFamilyNeverDemotesBothFamilies(t *testing.T) {
+	settings := defaultControlFamilyLedgerSettings()
+	restore := swapControlFamilyProbe(func(int) bool { return true })
+	defer restore()
+	base := time.Unix(1750000000, 0)
+	now := base
+	restoreClock := swapControlFamilyClock(func() time.Time { return now })
+	defer restoreClock()
+	defer controlFamilyClear()
+	SetControlIpFamilyPolicy(IpFamilyAuto)
+
+	cases := []struct {
+		first  int
+		second int
+		gap    time.Duration
+	}{
+		{first: 4, second: 6, gap: 0},
+		{first: 6, second: 4, gap: 0},
+		{first: 4, second: 6, gap: settings.DemotionMinBackoff / 2},
+		{first: 6, second: 4, gap: settings.DemotionMinBackoff / 2},
+	}
+	for _, c := range cases {
+		controlFamilyClear()
+		now = base
+		if !controlFamilyDemote(c.first) {
+			t.Fatalf("precondition: demoting ipv%d on a dual-stack path was refused", c.first)
+		}
+		now = base.Add(c.gap)
+		if controlFamilyDemote(c.second) {
+			t.Errorf("ipv%d then ipv%d %s later: the second failure reported ipv%d demoted "+
+				"while ipv%d was", c.first, c.second, c.gap, c.second, c.first)
+		}
+		for _, family := range []int{4, 6} {
+			if until := controlFamilyDemotedUntil(family); until.After(now) {
+				t.Errorf("ipv%d then ipv%d %s later: ipv%d is demoted until +%s",
+					c.first, c.second, c.gap, family, until.Sub(now))
+			}
+		}
+		if network, err := controlDialNetwork("tcp", "api.example:443"); err != nil || network != "tcp" {
+			t.Errorf("ipv%d then ipv%d %s later: controlDialNetwork = %q, %v, want tcp",
+				c.first, c.second, c.gap, network, err)
+		}
+		if got := controlFamilyStatus(); got != "" {
+			t.Errorf("ipv%d then ipv%d %s later: status %q, want none", c.first, c.second, c.gap, got)
+		}
 	}
 }
 

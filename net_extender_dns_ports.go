@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -39,7 +40,9 @@ import (
 //     attempt has stalled once its socket has delivered nothing from the
 //     extender for the stall timeout (ExtenderDnsRaceStallTimeout, 2 s), since
 //     its launch or its last packet. Then, and only to free its claim for the
-//     refused port, the race ends it;
+//     refused port, the race ends it. Its port goes again behind the others,
+//     for twice as long each time, within the handshake bound of one attempt
+//     and while the extender has refused none;
 //   - the first to answer wins, and every other attempt is canceled and joined
 //     before the dial returns.
 //
@@ -63,6 +66,7 @@ func (self *ConnectSettings) extenderDnsRaceSchedule() quicDialRaceSchedule {
 		stagger:      self.ExtenderDnsRaceStagger,
 		whodis:       true,
 		stallTimeout: self.ExtenderDnsRaceStallTimeout,
+		retryTimeout: self.extenderQuicHandshakeTimeout(),
 	}
 }
 
@@ -144,7 +148,7 @@ type extenderDnsPortAttempt struct {
 // Every other attempt is canceled and joined before the race returns, and a
 // loser that connected anyway is closed, so no loser holds its carrier memory
 // past the race. With every port failed the errors are joined in the order the
-// attempts ended. `schedule` is a whodis schedule
+// attempts ended, less those of the attempts whose port went again. `schedule` is a whodis schedule
 // (ConnectSettings.extenderDnsRaceSchedule). `dialPort` is the dial, which a
 // test replaces: it reports what it hears from the extender to the receive
 // clock its context carries (dialExtenderQuic).
@@ -195,7 +199,7 @@ func raceExtenderDnsPorts(
 	errs := []error{}
 
 	launch := func() {
-		attemptCtx, index := attemptClocks.launch(raceCtx)
+		attemptCtx, index := attemptClocks.launch(raceCtx, strconv.Itoa(queuedDnsPorts[0]))
 		attempt := &extenderDnsPortAttempt{
 			dnsPort:        queuedDnsPorts[0],
 			index:          index,
@@ -227,12 +231,18 @@ func raceExtenderDnsPorts(
 			}
 		}()
 	}
-	// the stagger runs only while a queued port may launch on it
+	// the stagger runs only while a queued port may launch on it. A port that
+	// goes again was silent for the stall timeout, so it waits as long before it
+	// takes a claim that another port's first attempt may need
 	var staggerC <-chan time.Time
 	armStagger := func() {
 		staggerC = nil
 		if 0 < len(queuedDnsPorts) && !waitForCapacity {
-			staggerC = time.After(schedule.stagger)
+			stagger := schedule.stagger
+			if 0 < attemptClocks.stallCounts[strconv.Itoa(queuedDnsPorts[0])] {
+				stagger = max(stagger, schedule.stallTimeout)
+			}
+			staggerC = time.After(stagger)
 		}
 	}
 	// the stall check runs only while the queue's head waits for capacity: it
@@ -261,7 +271,7 @@ func raceExtenderDnsPorts(
 			checkStalled()
 		case attempt := <-attempts:
 			pendingCount -= 1
-			attemptClocks.ended(attempt.index)
+			attemptClocks.ended(attempt.index, attempt.err)
 			if attempt.err != nil && attempt.conn != nil {
 				// ownership transfers for every non-nil result, including a
 				// rejected one
@@ -291,12 +301,19 @@ func raceExtenderDnsPorts(
 				armStagger()
 				checkStalled()
 			default:
-				errs = append(errs, attempt.err)
+				if attemptClocks.retries(attempt.index) {
+					queuedDnsPorts = append(queuedDnsPorts, attempt.dnsPort)
+				} else {
+					errs = append(errs, attempt.err)
+				}
 				if !errors.Is(attempt.err, errExtenderMemoryBudget) {
 					endCount += 1
 				}
 				waitForCapacity = false
 				stallC = nil
+				queuedDnsPorts = slices.DeleteFunc(queuedDnsPorts, func(dnsPort int) bool {
+					return attemptClocks.dropped(strconv.Itoa(dnsPort))
+				})
 				if 0 < len(queuedDnsPorts) {
 					// a failure launches the next port at once
 					launch()

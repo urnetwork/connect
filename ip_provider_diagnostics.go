@@ -40,7 +40,14 @@ import (
 // TURN and DNS-SD service registration, are provider-local
 // (ip_security_local.go, providerLocalAnycastAddrs).
 // Generation 5 rechecks the numeric destination when a provider opens its egress socket.
-const SecurityPolicyRulesGeneration uint64 = 5
+//
+// Generation 6 (2026-12-08): the provider-local guard covers what is the
+// provider's own, not what is next to it. An IPv4 interface subnet is local
+// only when it is /28 or narrower, otherwise the address alone; an IPv6
+// interface prefix wider than the guard's /56 is kept only down to /48; and a
+// provider-local or service anycast destination is a drop, not an incident
+// (ip_security_local.go, providerLocalNetworksSettings).
+const SecurityPolicyRulesGeneration uint64 = 6
 
 // The rules generation a policy enforces:
 // SecurityPolicyRulesGeneration for the built-in policy in either direction,

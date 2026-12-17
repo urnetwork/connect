@@ -26,16 +26,24 @@ const ExtenderHintPath = "/network/extender-hint"
 // country, the ISO 3166-1 alpha-2 code a dial picks its spoof list by
 // (SpoofDomainsForCountry). Each is empty when the operator cannot place the
 // caller, and an operator that predates the country answers none.
+//
+// The path weight (EXTENDER.md E8) reads the two points: where the operator
+// places the caller's address, which pairs with the country, and where the
+// operator's platform is. Each is nil when the operator does not say, as one
+// that predates the fields does not.
 type ExtenderHintResult struct {
-	ContinentCode string `json:"continent_code"`
-	CountryCode   string `json:"country_code"`
+	ContinentCode       string               `json:"continent_code"`
+	CountryCode         string               `json:"country_code"`
+	Coordinates         *LocationCoordinates `json:"coordinates,omitempty"`
+	PlatformCoordinates *LocationCoordinates `json:"platform_coordinates,omitempty"`
 }
 
 // Reads the hint (DESIGNNOTES4.md §4), the continent upper case and the country
-// lower case, each empty when the operator did not place the caller. It carries
-// no credential: the answer is derived from the caller's address, which the
-// operator sees on every request anyway, and a client needs it before it has
-// logged in.
+// lower case, each empty when the operator did not place the caller, and the
+// two points of the path weight (EXTENDER.md E8), each nil when the operator
+// gave none or one that is not a wgs84 point. It carries no credential: the
+// answer is derived from the caller's address, which the operator sees on
+// every request anyway, and a client needs it before it has logged in.
 //
 // For the same reason it is read through direct dialers only, never through
 // an extender, a VLESS server or a proxy: through any of those the address the
@@ -49,6 +57,14 @@ type ExtenderHintResult struct {
 // instead (ExtenderDirectory.SpoofCountryCode). A strategy that relays every
 // request, through a manual extender or a proxy, has no direct path to read
 // through, so there the read fails without a dial.
+//
+// A strategy that always uses extenders (EXTENDER.md E9) reads it through
+// them instead, and never directly: where the platform is does not depend on
+// the path that asks, so the answer's platform point is kept, and the rest of
+// it, which placed the extender's address, is dropped. This client is then
+// placed as when the operator cannot be asked (SpoofCountryCode,
+// pathWeightsWithLock), and the path weight still has the platform's point on
+// a network where no direct read ever answered.
 func GetExtenderHint(
 	ctx context.Context,
 	clientStrategy *ClientStrategy,
@@ -67,6 +83,19 @@ func GetExtenderHint(
 		// is not the one request that does
 		return nil, fmt.Errorf("the extender hint has no direct path: the strategy relays every request")
 	}
+	if clientStrategy.AlwaysUseExtenders() {
+		bodyBytes, err := HttpGetWithStrategyRaw(ctx, clientStrategy, apiUrl+ExtenderHintPath, "")
+		if err != nil {
+			return nil, err
+		}
+		result := &ExtenderHintResult{}
+		if err := json.Unmarshal(bodyBytes, result); err != nil {
+			return nil, err
+		}
+		return &ExtenderHintResult{
+			PlatformCoordinates: extenderValidCoordinates(result.PlatformCoordinates),
+		}, nil
+	}
 	directClientStrategy := clientStrategy.newDirectClientStrategy(ctx)
 	defer directClientStrategy.Close()
 	bodyBytes, err := HttpGetWithStrategyRaw(ctx, directClientStrategy, apiUrl+ExtenderHintPath, "")
@@ -78,8 +107,10 @@ func GetExtenderHint(
 		return nil, err
 	}
 	return &ExtenderHintResult{
-		ContinentCode: strings.ToUpper(strings.TrimSpace(result.ContinentCode)),
-		CountryCode:   NormalizeSpoofCountryCode(result.CountryCode),
+		ContinentCode:       strings.ToUpper(strings.TrimSpace(result.ContinentCode)),
+		CountryCode:         NormalizeSpoofCountryCode(result.CountryCode),
+		Coordinates:         extenderValidCoordinates(result.Coordinates),
+		PlatformCoordinates: extenderValidCoordinates(result.PlatformCoordinates),
 	}, nil
 }
 

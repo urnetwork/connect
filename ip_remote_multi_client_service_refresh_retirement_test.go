@@ -92,7 +92,15 @@ func (self *serviceRefreshRetirementFixture) triggerLate(t *testing.T) {
 	if self.h.update(self.path) != self.update || self.update.IsDone() {
 		t.Fatal("full-exhaustion native offer replaced its source before actual publication")
 	}
+	// The pass that publishes the provider can hold the flow lock when the
+	// paid SYN's publication visit arrives; hold the visit until it settles.
+	visit, releaseVisit := holdSynPublicationVisit(t, self.h, self.update)
 	close(self.generator.availableRelease)
+	if !discoveryDemandTestAwaitPublication(t, visit, self.started.Add(2500*time.Millisecond)) {
+		t.Fatal("published provider never reached the paid source's publication visit")
+	}
+	self.h.settle()
+	releaseVisit()
 }
 
 // Completion is observed after the caller has released any held retirement.

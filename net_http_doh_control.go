@@ -145,9 +145,13 @@ func ParseControlDohUrl(dohUrl string) (string, netip.Addr, error) {
 // among the lead servers. The seed decays like any score, so after the first
 // minutes the servers that actually answer lead.
 //
-// In an ingress country with regional presets (cn) those are queried as well, ahead of
+// In an ingress country with regional presets (cn, ru) those are queried as well, ahead of
 // the lists and as lead servers (`DohSettings.RegionalRemoteDoh`), whether or not any
 // are named.
+//
+// With post quantum on (`DohSettings.PostQuantumRequired`) the named servers are asked
+// whatever their key exchange, while the defaults and the regional presets, which connect
+// ships, are held to a post-quantum one (net_http_doh_key_exchange.go).
 //
 // The urls are used as given: `ParseControlDohUrl` is the rule a caller reads
 // them by.

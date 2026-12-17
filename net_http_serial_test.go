@@ -9,6 +9,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -856,6 +857,48 @@ func TestParallelEvalReturnsWhenCanceledHttpLoserCloseWouldBlock(t *testing.T) {
 		t.Fatal("parallel evaluation synchronously closed the canceled HTTP loser")
 	case <-testCtx.Done():
 		t.Fatalf("parallel evaluation made no completion decision: %v", testCtx.Err())
+	}
+}
+
+// A parallel attempt's worker hands its result back as it came: the receiver
+// selects the first response, and reads the body of that one alone
+// (evalResult.materialize). A worker that read its own body first made the
+// first body read the winner instead of the first response, and read every
+// losing body in full. Here the losing response comes back only once the
+// winner's body is read, so a worker that reads bodies reads the losing one.
+func TestParallelEvalReadsTheBodyOfTheSelectedResponseAlone(t *testing.T) {
+	strategy, winnerDialer, strategyCancel := newParallelEvalCancellationTestStrategy()
+	defer strategyCancel()
+
+	winnerRead := make(chan struct{})
+	var loserReadCount atomic.Int32
+	result := strategy.parallelEval(context.Background(), false, func(
+		_ context.Context,
+		dialer *clientDialer,
+	) *evalResult {
+		if dialer == winnerDialer {
+			return &evalResult{
+				materialize: func() error {
+					close(winnerRead)
+					return nil
+				},
+			}
+		}
+		<-winnerRead
+		return &evalResult{
+			materialize: func() error {
+				loserReadCount.Add(1)
+				return nil
+			},
+		}
+	})
+
+	if result == nil || result.dialer != winnerDialer {
+		t.Fatalf("selected result = %#v, expected the first response", result)
+	}
+	// parallelEval joined the losing attempt's worker before it returned
+	if readCount := loserReadCount.Load(); readCount != 0 {
+		t.Fatalf("the losing response's body was read %d time(s)", readCount)
 	}
 }
 

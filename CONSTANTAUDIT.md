@@ -16,6 +16,8 @@ Already migrated (2026-08-08, with the fail-closed encryption work):
 `contractWaitLogThreshold` → `SendBufferSettings.ContractWaitLogThreshold`;
 the new Required-gate poll interval was introduced directly as
 `EncryptionSettings.RequiredCipherPollInterval` (never shipped as a const).
+And (2026-12-07, with the DoH verified-chain cache):
+`dohTlsSessionCacheCapacity` → `DohSettings.TlsSessionCacheCapacity`.
 
 Migrated 2026-11-17, with `DohCache.ForwardDnssec` (QD-702): net_http_doh.go's
 `maxDohResponseBytes` and `dohQueryReserveByteCount` → `DohSettings.ResponseMaxByteCount`,

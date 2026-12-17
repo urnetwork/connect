@@ -21,12 +21,23 @@ package connect
 // crown the first address rather than a working path; UDP callers pick one
 // address and rely on their own reply timeouts.
 //
+// The addresses of a DNS answer are dialed in a random order within each
+// family, drawn anew for each resolution (orderResolvedDialAddrs). A name that
+// answers several addresses of a family, such as a platform name that answers
+// a set of fronts, would otherwise send every client's first dial to the
+// lowest of them. Only the order within a family is drawn: the families keep
+// their interleave and first-family rules, and a failed address still
+// launches the next. Addresses that were chosen rather than resolved -- a DoH
+// server's pins, a move's or a placement's targets, a caller's resolved list
+// -- keep the stable order of orderDialAddrs.
+//
 // Every function here is pure or safe for concurrent use.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"sort"
@@ -103,7 +114,8 @@ func dialAddrsMatchNetwork(network string, addrs []netip.Addr) []netip.Addr {
 // orderDialAddrs makes the launch order stable: unmapped, deduplicated,
 // sorted within each family, and interleaved v6 first so a dead IPv6 or IPv4
 // path can consume at most one fallback delay before the other family is
-// tried.
+// tried. This is the order of addresses that were chosen; a DNS answer is
+// ordered by orderResolvedDialAddrs.
 func orderDialAddrs(addrs []netip.Addr) []netip.Addr {
 	ipv4 := make([]netip.Addr, 0, len(addrs))
 	ipv6 := make([]netip.Addr, 0, len(addrs))
@@ -134,6 +146,65 @@ func orderDialAddrs(addrs []netip.Addr) []netip.Addr {
 	return ordered
 }
 
+// The launch order of the addresses of a DNS answer: orderDialAddrs's order,
+// with each family's addresses permuted by random among that family's places.
+// The places keep their families, so the interleave and the first-family
+// rules are unchanged, and every address is still in the list for the race to
+// fall back to. The answer itself is not modified, since it may be a cache's.
+func orderResolvedDialAddrs(addrs []netip.Addr, random dialAddrRandom) []netip.Addr {
+	ordered := orderDialAddrs(addrs)
+	for _, ipv6 := range []bool{false, true} {
+		familyIndexes := []int{}
+		for i, addr := range ordered {
+			if addr.Is6() == ipv6 {
+				familyIndexes = append(familyIndexes, i)
+			}
+		}
+		random.Shuffle(len(familyIndexes), func(i int, j int) {
+			ordered[familyIndexes[i]], ordered[familyIndexes[j]] = ordered[familyIndexes[j]], ordered[familyIndexes[i]]
+		})
+	}
+	return ordered
+}
+
+// The random source of the dial order of DNS answers. Production draws from
+// the top-level math/rand/v2 generator (dialAddrGlobalRandom); a test puts a
+// deterministic one in the dial's context to pin the order it checks. A
+// test's source is used by one dial at a time.
+type dialAddrRandom interface {
+	// Permutes n elements through swap.
+	Shuffle(n int, swap func(i int, j int))
+	// Draws where a rotation starts (internalDohResolver.resolveUDPAddr).
+	Uint64() uint64
+}
+
+// The top-level math/rand/v2 functions, which read the runtime's per-thread
+// ChaCha8 generator, seeded from the system's entropy, and are safe for
+// concurrent use.
+type dialAddrGlobalRandom struct{}
+
+func (dialAddrGlobalRandom) Shuffle(n int, swap func(i int, j int)) {
+	mathrand.Shuffle(n, swap)
+}
+
+func (dialAddrGlobalRandom) Uint64() uint64 {
+	return mathrand.Uint64()
+}
+
+// A private context key: only this package's tests set one.
+type dialAddrRandomContextKey struct{}
+
+// The random source for the answers a dial resolves: the one in ctx, which
+// only a test sets, else the global generator.
+func dialAddrRandomFromContext(ctx context.Context) dialAddrRandom {
+	if ctx != nil {
+		if random, ok := ctx.Value(dialAddrRandomContextKey{}).(dialAddrRandom); ok && random != nil {
+			return random
+		}
+	}
+	return dialAddrGlobalRandom{}
+}
+
 // resolveDialAddrs resolves a hostname through a net.Resolver for the families
 // the dial network permits, ordered for racing. The resolver must not be nil;
 // callers pass dialResolver(custom) so the platform's egress-bound resolver is
@@ -143,7 +214,7 @@ func resolveDialAddrs(ctx context.Context, resolver *net.Resolver, network strin
 	if err != nil {
 		return nil, err
 	}
-	ordered := orderDialAddrs(dialAddrsMatchNetwork(network, addrs))
+	ordered := orderResolvedDialAddrs(dialAddrsMatchNetwork(network, addrs), dialAddrRandomFromContext(ctx))
 	if len(ordered) == 0 {
 		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 	}
@@ -187,7 +258,7 @@ func resolveDohDialAddrs(ctx context.Context, cache *DohCache, network string, h
 		}
 	}
 	if 0 < len(addrs) {
-		return orderDialAddrs(dialAddrsMatchNetwork(network, addrs)), nil
+		return orderResolvedDialAddrs(dialAddrsMatchNetwork(network, addrs), dialAddrRandomFromContext(ctx)), nil
 	}
 	if authoritativeCount == len(recordTypes) {
 		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
@@ -231,7 +302,7 @@ func resolveFirstDohDialAddrs(ctx context.Context, cache *DohCache, network stri
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			addrs := orderDialAddrs(dialAddrsMatchNetwork(network, result.addrs))
+			addrs := orderResolvedDialAddrs(dialAddrsMatchNetwork(network, result.addrs), dialAddrRandomFromContext(ctx))
 			if 0 < len(addrs) {
 				return addrs, nil
 			}
@@ -350,7 +421,8 @@ func dialAddrsRace(
 
 // The same TCP race accepts late DNS-family answers without waiting for an
 // unrelated query; only a named first family is waited for, at most one
-// fallback delay. Static callers retain their supplied address order. A
+// fallback delay. Static callers retain their supplied address order; each
+// DNS-family answer joins in the order of orderResolvedDialAddrs. A
 // progressive caller cancels and joins every launched TCP worker before return.
 func dialAddrsRaceWithResolution(
 	ctx context.Context,
@@ -488,7 +560,7 @@ func dialAddrsRaceWithResolution(
 			if result.authoritative {
 				authoritativeCount++
 			}
-			for _, addr := range orderDialAddrs(result.addrs) {
+			for _, addr := range orderResolvedDialAddrs(result.addrs, dialAddrRandomFromContext(ctx)) {
 				if !seenAddrs[addr] {
 					seenAddrs[addr] = true
 					pendingAddrs = append(pendingAddrs, addr)

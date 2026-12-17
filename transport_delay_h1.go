@@ -255,6 +255,8 @@ func writeH1MessageWithHeader(conn H1MessageConn, header []byte, message []byte)
 // readPooledMessage strips the header of one binary message. The returned
 // message is a pooled buffer of the payload alone.
 func (self *transportDelayWebSocketConn) readPooledMessage(limit int64) (int, []byte, error) {
+	// a message that is already buffered gives no delay sample
+	self.readLane.beginRead()
 	kind, reader, err := self.H1MessageConn.NextReader()
 	if err != nil || kind != websocket.BinaryMessage {
 		return kind, nil, err
@@ -286,6 +288,8 @@ func (self *transportDelayWebSocketConn) ReadMessage() (int, []byte, error) {
 
 // NextReader strips the header and returns a reader of the payload.
 func (self *transportDelayWebSocketConn) NextReader() (int, io.Reader, error) {
+	// a message that is already buffered gives no delay sample
+	self.readLane.beginRead()
 	kind, reader, err := self.H1MessageConn.NextReader()
 	if err != nil || kind != websocket.BinaryMessage {
 		return kind, reader, err

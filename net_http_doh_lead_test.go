@@ -47,8 +47,10 @@ type dohLeadTestNetwork struct {
 }
 
 // Serves the DoH servers of dohUrls, https urls of ip literals on the default
-// port, each answering with handler. The certificate is valid at the bubble's
-// time, so the network is built inside the bubble.
+// port, each answering with handler. The certificate names each server as the
+// DoH client dials it (DohTlsServerName: its operator's name for a known
+// operator's address, else the address), and is valid at the bubble's time,
+// so the network is built inside the bubble.
 func newDohLeadTestNetwork(t *testing.T, dohUrls []string, handler func(w http.ResponseWriter, r *http.Request)) *dohLeadTestNetwork {
 	t.Helper()
 	servedAddresses := map[string]bool{}
@@ -59,7 +61,8 @@ func newDohLeadTestNetwork(t *testing.T, dohUrls []string, handler func(w http.R
 			t.Fatal(err)
 		}
 		servedAddresses[net.JoinHostPort(addr.String(), "443")] = true
-		hosts = append(hosts, addr.String())
+		tlsServerName, _ := DohTlsServerName(addr.String())
+		hosts = append(hosts, tlsServerName)
 	}
 	certPem, keyPem, err := selfSign(hosts, "lead server test", time.Hour, 2*time.Hour)
 	if err != nil {

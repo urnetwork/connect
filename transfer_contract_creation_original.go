@@ -116,9 +116,11 @@ func (self *ContractManager) captureOriginalContractAdmission(requestRaw []byte,
 		}, keyOwner.privateKey)
 	}()
 	if err != nil {
-		// Explicit rejections have no earned reservation to bind.
+		// Explicit rejections have no earned reservation to bind, and neither
+		// has an answer that the request id is still being created, which
+		// carries no contract and no error.
 		var response protocol.CreateContractResult
-		if frames[0].MessageType == protocol.MessageType_TransferCreateContractResult && ProtoUnmarshal(frames[0].MessageBytes, &response) == nil && response.Error != nil && response.Contract == nil {
+		if frames[0].MessageType == protocol.MessageType_TransferCreateContractResult && ProtoUnmarshal(frames[0].MessageBytes, &response) == nil && response.Contract == nil {
 			return
 		}
 		self.client.log.Errorf("[contract]original admission unavailable: %v", err)

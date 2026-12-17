@@ -2,12 +2,19 @@
 
 Status: designed and built 2026-11-28 (owner decision on connect#36 and
 connect#33: "Build ECH first"). The client side (connect `ech.go`,
-`net_ech.go`; sdk `ech.go`) is on main and inert: no app holds a config list
-until the edge has keys and says so. The edge side (server `nginx/ech.go`, the
-front's TLS configs, `echctl`), the dashboards (server
-`grafana/dashboards/lbalt.json`) and the alerts (warp
-`grafana/alerting/ech.yml`) are on branches `feat/ech-1128`. Nothing is
-deployed, and no DNS record or vault file exists yet (§8).
+`net_ech.go`; sdk `ech.go`) is on main since app 11.28 and inert: no app
+holds a config list until the edge has keys and says so. The edge side
+(server `nginx/ech.go`, the front's TLS configs, `echctl`), the dashboards
+(server `grafana/dashboards/lbalt.json`), the alerts (warp
+`grafana/alerting/ech.yml`) and the DNS records (warp `warpctl dns`, §4)
+reached main on 2026-12-07 (owner, 2026-12-07: "Yes, next roll"). The public
+name is `cdn.ww.dev` (owner, 2026-11-29). Since 2026-12-07 every front holds
+one key, accepted only, of the first kem, X25519: nothing is advertised, no
+api response carries a list and no DNS record exists, so no app offers ECH
+(checked 2026-12-09 22:00Z). The edge's keys are of the hybrid kem
+MLKEM768-X25519 from the first publish on (owner, 2026-12-09: "Hybrid from
+the start", §2), so the X25519 key is replaced before anything is published
+(§8).
 
 The decision, in short:
 
@@ -54,6 +61,15 @@ from Ubuntu 24.04, no ECH) no longer serves these interfaces, and stays the
 rollback (D18). So ECH is a Go server feature here: Go 1.27.4's
 `tls.Config.EncryptedClientHelloKeys`.
 
+**Which names get ECH.** The keys sit on the front's base TLS configs, TCP
+and QUIC (whodis included), which open a hello before `GetConfigForClient`
+picks the config of the name inside. So every name the front serves gets
+ECH: `api`, `connect`, `gossip`, the family names, and the `alt.*` names,
+which the alt dialers dial with the api name inside. Every lb interface that
+is in the lb set runs this front (lb_alt); the transparent ones are not in
+the lb set, and no app name resolves to them. No other front needs ECH: an
+interface moved back to nginx is the rollback, and serves none (§6).
+
 **Certificates.** The front loads every served name's pair once at start by
 warpctl's `findLatestTls` rule over the vault's `tls/<version>/<name>/`
 (server `nginx/tls.go`); a new certificate takes effect on the next connect
@@ -75,7 +91,7 @@ TLS endpoint. Certificate Transparency shows Let's Encrypt certificates for
 for `main-<service>.ww.dev` (2026-09-03): ww.dev is already one of the
 fronted domains (server LBALT.md D6), served but not published in DNS.
 
-**Go 1.27.4.**
+**Go (1.27.4 for the apps of 11.28, 1.27.5 since 2026-12-09).**
 
 - Client: `Config.EncryptedClientHelloConfigList` makes the handshake succeed
   only with ECH accepted. A rejection returns `*tls.ECHRejectionError` with
@@ -84,15 +100,26 @@ fronted domains (server LBALT.md D6), served but not published in DNS.
   and VerifyConnection are not used on that path). An empty retry list is "a
   secure signal from the server" that it has no ECH. MinVersion must be TLS
   1.3. QUIC clients take the same field; quic-go wraps the error so
-  `errors.As` finds the rejection.
+  `errors.As` finds the rejection. The client offers the first config of the
+  list whose kem, kdf and aead it implements (crypto/tls `pickECHConfig`).
 - Server: `EncryptedClientHelloKeys` on the listener's base config decrypts,
   trying every key, before `GetConfigForClient` runs, which then sees the
   inner hello and its real name. On a rejection the retry configs come from
   the keys marked `SendAsRetry` of the config `GetConfigForClient` returned,
-  whose name is the outer (public) one. Supported kems include
-  DHKEM(X25519) and the ML-KEM hybrids.
+  whose name is the outer (public) one. Go sends them to any client whose
+  ECH extension it could not open, grease included, when that config holds
+  keys; the front's configs for its served names hold none (server
+  `nginx/tls.go`), so only a hello under a public name gets them.
+- Kems: both sides take crypto/hpke's (`hpke.NewKEM`): the DHKEMs of P-256,
+  P-384, P-521 and X25519, ML-KEM-768 and -1024, and the hybrids
+  MLKEM768-X25519 (0x647a), MLKEM768-P256 and MLKEM1024-P384. That holds
+  since Go 1.26 (read in the sources of 1.26.5, 1.27.3, 1.27.4 and 1.27.5).
+  1.27.5's `tlskex` GODEBUG setting allows 0x647a under every value, and its
+  default allows every kem.
 - connect's Chrome hello (uTLS 1.8.2) can carry ECH too, but connect keeps
-  Go's hello for every ECH dial (§5).
+  Go's hello for every ECH dial (§5). Without a list it carries grease ECH,
+  as Chrome's does: an outer extension with an X25519-sized encapsulation
+  that no key opens.
 
 ## 2. Keys
 
@@ -110,12 +137,34 @@ keys:
 
 Every key decrypts. Only `retry: true` keys are advertised: as a rejection's
 retry configs, and in the `X-UR-Ech-Config-List` header of the api names'
-responses (§4). A key is DHKEM(X25519, HKDF-SHA256) with HKDF-SHA256 and
-AES-128-GCM, then ChaCha20-Poly1305, the suites browsers offer, so the DNS
-records serve browsers calling the api too. `maximum_name_length` is 32, so
-api and connect hellos pad to the same length. The ML-KEM hybrid kem is a
-later change: no common client sends it yet, and an odd encapsulation size
-would set our hellos apart.
+responses (§4). `maximum_name_length` is 32, so api and connect hellos pad
+to the same length.
+
+**Kem: the hybrid, MLKEM768-X25519 (0x647a, X-Wing)**, with HKDF-SHA256 and
+AES-128-GCM, then ChaCha20-Poly1305 (owner, 2026-12-09: "Hybrid from the
+start"). ECH hides the inner name. With an X25519 key, a hello recorded
+today opens once X25519 falls; with the hybrid it stays closed unless
+ML-KEM-768 falls too. `echctl generate` makes hybrid keys
+(connect `GenerateEchKey`), and `--kem=x25519` an X25519 key, the way back
+(`GenerateEchKeyWithKem`). A change of kem is a rotation like any other.
+
+- **Who can use it**: Go's crypto/tls, client and server, since Go 1.26, so
+  every app with the ECH client (11.28 on). A client that implements ECH but
+  not the kem finds no config it can use in the list and connects without
+  ECH, its name in the clear, as it would to an edge without keys (RFC 9849
+  §6.1). As of 2026-12 that includes the common browsers, as far as known:
+  Chrome (BoringSSL) and Firefox (NSS) are not known to offer ECH with
+  0x647a. No browser was tried here; `TestEchHybridEdgeServesClientsWithoutEch`
+  pins the edge's side, Go's hello without ECH and the Chrome hello's grease.
+- **Sizes**: a config is 1,249 bytes with the 10-byte public name (X25519:
+  65), its list 1,251, base64 1,668 characters (X25519: 92). A hello's
+  encapsulation is 1,120 bytes (X25519: 32). Go's inner hello refers to the
+  outer one's extensions (`ech_outer_extensions`), so the hybrid key share
+  goes once: connect's ECH hello measured 2,840 bytes, 144 of them the
+  encrypted inner hello, where an X25519 key's would be about 1,750
+  (`TestEchHybridKemDialAcceptedAndHidesTheEdgeName` logs it). Over QUIC it
+  spans one more initial packet. A rejection's retry configs, sent only
+  under a public name, are 1.25 KB. The api header's cost is in §4.
 
 **Public names' certificates.** Each public name needs a certificate the
 pinned roots verify (Let's Encrypt), since clients check a rejection against
@@ -123,32 +172,68 @@ it: `vault/<env>/ech/<name>.pem` (leaf, then issuer) and `.key`, else the
 pair the tls/ tree holds for the name by `findLatestTls`, such as a
 `star.ww.dev` wildcard. The ech/ pair is outside tls/ so nothing else can pick
 it up. A public name may not be a name the route table serves exactly; the
-front refuses to start then.
+front refuses to start then. The vault (2026-12-07) holds no `star.ww.dev`
+pair, and the `ww.dev` pair `findLatestTls` falls back to is issued for the
+served ww.dev hosts, so `cdn.ww.dev` gets its own pair in ech/ (§8 step 1).
+A key file whose public name no pair covers fails connect's start, so
+`echctl check` runs before every delivery.
 
 **Tool.** `echctl` (server `echctl/`), run by the owner on their vault
-checkout. It never prints a private key.
+checkout. It never prints a private key. A file or pair it creates is
+created create-only (O_EXCL), mode 0600, in a folder made 0700; an edit of
+an existing file goes through a private temporary file and a rename.
 
-- `generate --file --public-name [--maximum-name-length]`: adds a key,
-  accepted only, creating the file if needed.
-- `publish --file --config-id`: advertises that key alone.
-- `retire --file --config-id`: removes an accepted-only key.
-- `status`, `records`, `bundle`, `probe` (§8).
+- `generate --file --public-name [--maximum-name-length] [--kem]`: adds a
+  key, accepted only, creating the file if there is none. The key is of the
+  hybrid kem; `--kem=x25519` makes an X25519 key. It prints the key's kem,
+  as `status` does for every key (`kem 0x647a (mlkem768x25519)`).
+- `certificate --file --public-name --from`: copies the public name's pair
+  beside the file, from a folder holding `<name>.pem` (leaf, then chain) and
+  `.key`, or the tls tree `warpctl certs issue --names` writes
+  (`all/tls.pending`), taking the pair valid longest; a renewal replaces the
+  copy only with a pair valid longer.
+- `check --vault --env`: loads the env's key file and certificates exactly
+  as a front starts from them, and reports what would fail connect's start.
+- `publish --file (--config-id | --newest)`: advertises that key alone.
+- `retire --file (--config-id | --older | --all)`: removes an accepted-only
+  key, or every one older than the advertised key, or, the rollback, every
+  key, keeping the public names.
+- `probe --address --server-name (--file [--config-id | --newest] |
+  --config-list) [--quic]`: dials an edge address once with ECH and prints
+  the key it offered and what the edge did. Of a file it offers one key's
+  config with `--config-id` or `--newest`, else every key's, of which Go's
+  client offers the first, the oldest: probe a rotation's new key with
+  `--newest`.
+- `status`, `records`, `bundle` (§8).
 
-**Rotation**, monthly (EchKeyRotationOverdue warns at 45 days):
+**Rotation**, monthly, by the owner (EchKeyRotationOverdue warns when the
+newest key is 45 days old; EchCertificateExpiring 21 days before the public
+name's certificate lapses). Each step is a vault commit, a delivery of
+`ech/` to the edges and a connect roll, so a step rides the next roll:
 
-1. `generate` the new key (accepted only), deliver the vault, deploy connect.
-   Every block now accepts both keys; clients still use the old one.
-2. `publish` the new key, deliver, deploy. Blocks advertise the new key: api
+1. `generate` the new key (accepted only), `check`, deliver, roll connect.
+   Every block now accepts both keys; clients still use the old one. Probe
+   the new key on each edge address with `probe --newest`, over tcp and
+   quic.
+2. `publish --newest`, deliver, roll. Blocks advertise the new key: api
    responses carry it, and a client whose config a block can't open is
    rejected with it as retry configs. The old key is still accepted, so no
-   client pays a retry during the overlap.
-3. After the overlap, a week, `retire` the old key, deliver, deploy. A client
-   that still holds it pays one rejection and retry, then holds the new list.
+   client pays a retry during the overlap. Then `warpctl dns sync` moves the
+   HTTPS records to it (§4).
+3. After the overlap, a week, `retire --older`, deliver, roll. A client that
+   still holds the old key pays one rejection and retry, then holds the new
+   list.
 
 A rolling deploy is safe at every step: a block advertises only keys every
 block already accepts (step 1 came first), and a stale or mixed list costs at
 most one retry. A leaked key exposes the inner names of the hellos recorded
 under it; rotating bounds that window.
+
+A change of kem is the same rotation, the new key generated with the new
+kem (`TestEchKemSwitchIsARotation`, `TestKemSwitchFromX25519IsARotation`,
+`TestFrontEchSwitchFromX25519ToTheHybridKem`). A key never advertised, as
+the X25519 key of 2026-12-07 was not, is held by no client and can go in the
+step that adds its successor: `retire --all`, then `generate` (§8).
 
 ## 3. The outer name, and what a censor still sees
 
@@ -164,11 +249,15 @@ censor still sees:
   extension, stops ECH. Clients then judge ECH blocked and dial as before
   (§5);
 - Go's hello fingerprint with an ECH extension (§5), and the hello's size;
+- the encapsulation's size, 1,120 bytes for the hybrid kem where X25519's,
+  which browsers and Cloudflare's ECH use, is 32: an ECH hello of ours is
+  told apart from a browser's by it, as it already is by the public name and
+  Go's fingerprint;
 - whatever the client leaks elsewhere: plain DNS for the edge names when DoH
   fails (`BootstrapPlainDnsReserve`), and the inner name to an extender.
 
-**Recommendation for the owner, not decided:** a dedicated label under
-ww.dev rather than the apex. The apex is already in a served certificate and
+**Decided (owner, 2026-11-29): `cdn.ww.dev`.** The recommendation was a
+dedicated label under ww.dev rather than the apex. The apex is already in a served certificate and
 may be a fronted name; a dedicated name can be changed, or moved to another
 domain, without touching anything else; and its certificate can be issued and
 renewed alone. A plain label is better than one that says `ech`. It needs no
@@ -185,23 +274,37 @@ also lets it be replaced alone if it is blocked.
 
 ## 4. Distribution
 
-- **DNS HTTPS records** (`echctl records`): `api`, `connect` and
-  `gossip.bringyour.com` (and the family names, if wanted) get
-  `HTTPS 1 . ech="<advertised list>"` in Route 53, TTL 300. Browsers and other
-  standard clients use them: ur.io's api calls from Chrome or Firefox with
-  secure DNS get ECH from these alone. warpctl's Route 53 reconcile manages
-  only A, AAAA and CNAME, so it leaves them alone. Our apps do not read DNS
-  for configs: where it matters DoH is filtered, and an unauthenticated
-  record adds nothing the next two channels don't give.
+- **DNS HTTPS records** (warp `warpctl dns`): each name in services.yml
+  `dns.ech_names`, here `api`, `connect` and `gossip.bringyour.com`, gets
+  `HTTPS 1 . ech="<advertised list>"` beside its address records in Route
+  53, at the dns ttl. The list is that of the keys the vault's ech/ech.yml
+  advertises, which `warpctl dns plan|sync` reads, so run them after each
+  publish has reached every block. A name must resolve to the lb set, and
+  only while every lb set member is lb_alt: a browser that read the record
+  and reached nginx, which has no ECH, would fail its handshake. While
+  nothing is advertised no name carries one, and a sync removes the records:
+  the rollback. Browsers and other standard clients read them, ur.io's api
+  calls from Chrome or Firefox with secure DNS among them, but with the
+  hybrid kem only a client that implements 0x647a can use the list (§2),
+  which as of 2026-12 the common browsers are not known to. The record's
+  data is about 1,260 bytes, over the 1,232-byte EDNS buffer most resolvers
+  use over udp, so its answers come truncated and are asked again over tcp;
+  DoH is not affected. Until a common browser implements the kem the records
+  serve no client we know of, so §8 step 7 is optional. Our apps do not read
+  DNS for configs: where it matters DoH is filtered, and an unauthenticated
+  record adds nothing the next two channels don't give. (`echctl records`
+  prints the same records by hand.)
 - **The edge's own header**: every response of an api name carries the
   advertised list in `X-UR-Ech-Config-List` (server
   `nginx/response_headers.go`), so a client learns the edge's current list
   from its first api response, whatever dialer carried it, plain, extender or
   ECH. The store takes it only from an edge name over a connection whose
-  chain verified (`EchConfigStore.observeResponse`). The header is free over
-  h2 and h3 after the first response (header compression). The front sends
-  it only while it advertises a key, so nothing reaches a client before the
-  edge is ready.
+  chain verified (`EchConfigStore.observeResponse`). Over h2 it is indexed
+  after a connection's first response (HPACK). HTTP/1.1 and h3 carry it
+  whole on every response, since quic-go's QPACK has no dynamic table: 1,692
+  bytes a response with the hybrid kem's list (116 with X25519's), browsers'
+  included. The front sends it only while it advertises a key, so nothing
+  reaches a client before the edge is ready.
 - **Retry configs**: a rejection's retry configs, authenticated by the public
   name's certificate, replace the stored list at once.
 - **The cache**: the space's `.ech_config` (sdk `ech.go`) restores the list at
@@ -290,21 +393,34 @@ left.
 (45 days), EchCertificateExpiring (21 days), EchKeysUneven (blocks disagree
 for 3 hours).
 
-**Canary order**: keys accepted only on the beta block, then every block;
-probe each edge address with `echctl probe`; publish on beta, then every
-block; then the DNS records; the client releases are already inert on main.
+**Canary order**: keys accepted only on every block (the code and the keys
+ride one connect roll, beta first); probe each edge address with `echctl
+probe`; publish, which rides the next connect roll; then the DNS records;
+the client releases are already inert on main.
+
+**Is it working**: before the DNS records exist, only our apps (and probes)
+can offer a key the edge advertises, since they learn it from the api
+header. So once the publish roll is done, a rising
+`sum(rate(urnetwork_front_ech_handshakes_total{result="accepted"}[10m]))`,
+the lb_alt dashboard's ECH share, is apps on 11.28 or later using ECH. The
+app's own counts (`EchConfigStore.Stats()`) are only logged, when a judgment
+changes.
 
 **Rollback**:
 
 - Keep `ech/ech.yml` and the public names' certificates on the edge for as
-  long as any client may hold a config. Empty `keys:` instead: every block
+  long as any client may hold a config. Empty `keys:` instead (`echctl
+  retire --all`): every block
   then rejects ECH with no retry configs, which each client takes as the
-  edge's word, clears its list and dials as before. Remove the DNS records.
+  edge's word, clears its list and dials as before. `warpctl dns sync` then
+  removes the HTTPS records, since nothing is advertised; run it first, so
+  no browser reads a record for a key the edge no longer holds.
 - Reverting connect to a release without ECH also works, more slowly: such a
   front answers the public name with the default certificate, which clients
   fail to verify, and each judges ECH blocked after three failures. The same
   holds for an interface moved back to nginx (`lb_alt: false`), whose
-  OpenSSL has no ECH.
+  OpenSSL has no ECH; the next `warpctl dns sync` drops the HTTPS records
+  then, since a member is not lb_alt.
 - There is no client switch: the edge's word is the switch (no hidden
   settings).
 
@@ -325,84 +441,123 @@ quic-go server holding keys):
   `TestEchConnectFailureAndCancelCountNothing`;
 - `TestEchStoreTakesConfigListFromVerifiedEdgeResponse`,
   `TestEchStoreSourcePrecedence`,
-  `TestEchQuicTlsConfigOffersTheListAndKeepsRetryConfigs`, and the codec.
+  `TestEchQuicTlsConfigOffersTheListAndKeepsRetryConfigs`, and the codec;
+- the hybrid kem: `TestEchGeneratedConfigsUseTheHybridKem`,
+  `TestEchGenerateKeyWithKemKeepsX25519ForTheWayBack`,
+  `TestEchHybridKemDialAcceptedAndHidesTheEdgeName` (the hello's
+  encapsulation is the hybrid's, 1,120 bytes, and the edge name is nowhere
+  in it), `TestEchHybridEdgeServesClientsWithoutEch` (Go's hello without ECH,
+  and the Chrome hello with grease), `TestEchKemSwitchIsARotation` (X25519
+  to the hybrid and back). Every other test here runs with hybrid keys, as
+  `GenerateEchKey` makes them, `TestEchQuicHandshakeAccepted` included.
 
 sdk (`ech_test.go`): the edge names, a space without state, persistence,
 the bundle's precedence. server (`nginx/ech_test.go`, `echctl/main_test.go`):
 the key file's checks, TCP and QUIC acceptance through the front's configs,
 rejection under the public name with retry configs, the overlap, a file with
 no keys, a front without the file, the header, the counter, the vault
-layout, the public name conflict, and every echctl command including a probe.
-warp (`grafana/ech_alerts_test.go`): the rules' shape and promtool
-evaluations.
+layout, the public name conflict, and every echctl command including a probe,
+the create-only first write, the certificate copy, the check and a rotation
+by `--newest` and `--older`. server `connect/front_ech_test.go` starts the
+real front as a block does, from a vault in the layout echctl writes, and
+dials it: ECH with the vault key reaches the inner name over tcp and quic; a
+client without ECH is served and learns the list from an api response; a
+stale or unknown config gets the retry configs, and the retry is served.
+The hybrid kem there: `TestGenerateMakesHybridKeysAndX25519OnRequest`,
+`TestKemSwitchFromX25519IsARotation` (with `probe --newest`), and
+`TestFrontEchSwitchFromX25519ToTheHybridKem` through the real front. The
+sdk's lists are hybrid too. warp (`grafana/ech_alerts_test.go`): the rules'
+shape and promtool evaluations; (`warpctl/dns_ech_test.go`): the HTTPS
+records of the dns ech_names, from the advertised keys only, refused for a
+name the edge can't serve, compared in one spelling, removed once nothing is
+advertised.
 
 ## 8. Owner steps
 
-Placeholders: `PUBLIC_NAME` is the ww.dev name chosen (§3); `VAULT` is the
-vault checkout; run echctl from a server checkout that has
-`feat/ech-1128` merged (`go run ./echctl ...`).
+Run echctl from a server checkout of main with connect's main beside it,
+both of 2026-12-09 or later, so it makes hybrid keys (`go run ./echctl
+...`; its `generate` prints the kem), and warpctl from a warp checkout of
+main, against the vault checkout `~/urnetwork/vault`. Steps 1 to 5 ran on
+2026-12-07 with an X25519 key; step 5b replaces it with a hybrid key before
+anything is published. echctl never prints a private key. A
+vault change is pushed only once the committed copy is checked encrypted
+(git-crypt), and reaches the edges as one folder, `main/ech/` to
+`/srv/warp/main/vault/ech/` (the container's `/srv/warp/vault/ech/`), by an
+ad hoc ansible copy, never by `run-edges.sh`, which restarts every unit.
+Keys and certificates load when connect starts, so each change of them
+rides a connect roll.
 
-1. **Certificate for PUBLIC_NAME.** If the vault's tls/ tree has a pair
-   covering it (a `star.ww.dev` pair; CT shows a `*.ww.dev` certificate
-   issued 2026-10-12), nothing to do: the front uses it. Otherwise issue one
-   for this name alone, never with `warpctl certs issue` (it reissues every
-   certificate, bringyour.com's and so the JWT key included):
-
-   ```
-   docker run --rm -e CF_DNS_API_TOKEN=<the ww.dev token> -v "$PWD/lego:/.lego" \
-     goacme/lego:v4.35.2 --accept-tos --key-type ec256 --dns cloudflare \
-     --email admin@ww.dev --dns.resolvers 1.1.1.1:53 --dns.propagation-wait 20s \
-     --domains PUBLIC_NAME run
-   cat lego/certificates/PUBLIC_NAME.crt lego/certificates/PUBLIC_NAME.issuer.crt > VAULT/main/ech/PUBLIC_NAME.pem
-   cp lego/certificates/PUBLIC_NAME.key VAULT/main/ech/PUBLIC_NAME.key
-   ```
-
-   Renew it every 30 days with the other certificates (EchCertificateExpiring
-   warns at 21 days left).
-2. **ww.dev at the registrar and Cloudflare.** The registration (Squarespace)
+1. **Keys**, accepted only, and the public name's certificate:
+   `go run ./echctl generate --file=$HOME/urnetwork/vault/main/ech/ech.yml
+   --public-name=cdn.ww.dev` creates the file; `warpctl certs issue main
+   --names=cdn.ww.dev` issues a certificate for that name alone into
+   `all/tls.pending` (dns-01 on ww.dev's Cloudflare zone; no other
+   certificate is reissued); `go run ./echctl certificate
+   --file=$HOME/urnetwork/vault/main/ech/ech.yml --public-name=cdn.ww.dev
+   --from=$HOME/urnetwork/vault/all/tls.pending` copies it beside the key
+   file; then remove the `tls.pending` copy, so its key lives in ech/ alone.
+2. **Check**: `go run ./echctl check --vault=$HOME/urnetwork/vault
+   --env=main` must end `ok: a front of main starts with 1 keys, 0
+   advertised`. Anything else would fail connect's start: stop.
+3. **Commit and push** `main/ech/ech.yml`, `cdn.ww.dev.pem` and
+   `cdn.ww.dev.key`, pushing only if `git cat-file blob HEAD:<file>` starts
+   with `\0GITCRYPT` for each.
+4. **Deliver** `main/ech/` to every edge with `ansible.builtin.copy`
+   (`owner=root group=root mode=0700 directory_mode=0700`, as
+   playbook-edges installs the vault; checksums after; never `--diff`),
+   before the connect roll that brings the code.
+5. **Roll connect** with server's ECH (on main since 2026-12-07): beta, then
+   g1 to g4. Each block logs `[front]ech: 1 keys, 0 advertised, for public
+   names cdn.ww.dev`, and `urnetwork_front_ech_keys{retry="false"}` is 1
+   everywhere. Probe each edge address: `go run ./echctl probe
+   --file=$HOME/urnetwork/vault/main/ech/ech.yml --newest
+   --address=<address>:443 --server-name=api.bringyour.com`, and with
+   `--quic`: both print `accepted: ech true`. Clients see nothing yet:
+   nothing is advertised.
+5b. **The hybrid kem** (owner, 2026-12-09), before step 6. The X25519 key
+   was never advertised, so no client holds it, and it goes in the same
+   step: `go run ./echctl retire
+   --file=$HOME/urnetwork/vault/main/ech/ech.yml --all`, then `go run
+   ./echctl generate --file=$HOME/urnetwork/vault/main/ech/ech.yml
+   --public-name=cdn.ww.dev`, which must print `kem 0x647a
+   (mlkem768x25519)`; any other output, or none naming the kem, is an older
+   echctl: stop. The public name and its certificate stay. Then check as in
+   step 2, commit and push as in step 3, deliver as in step 4, and let a
+   connect roll carry it: `urnetwork_front_ech_newest_key_timestamp_seconds`
+   moves to the new key's created time on every block, and the probes of
+   step 5 print `kem 0x647a (mlkem768x25519)` and `accepted: ech true`.
+6. **Publish**: `go run ./echctl publish --file=... --newest`, check, commit
+   and push as in steps 2 and 3, deliver as in step 4, and let the next
+   connect roll carry it. Check `curl -sD- -o /dev/null
+   https://api.bringyour.com/clock` shows `X-UR-Ech-Config-List`, 1,668
+   characters for the hybrid key, and the ECH share rises (§6 "Is it
+   working").
+7. **DNS HTTPS records**, optional while no common browser implements the
+   hybrid kem (§4): add `ech_names: [api.bringyour.com,
+   connect.bringyour.com, gossip.bringyour.com]` under services.yml `dns`,
+   then `warpctl dns plan main`, which must show only `+ HTTPS` changes for
+   those names, then `warpctl dns sync main`. Check `dig +short
+   api.bringyour.com TYPE65 @1.1.1.1`. Re-run the sync after every publish.
+8. **Alerts**: on warp main since 2026-12-07; deploy grafana if it has not
+   run since, with the version guard (never over a newer build).
+9. **ww.dev at the registrar and Cloudflare.** The registration (Squarespace)
    runs to 2027-02-17: confirm it renews automatically, since the public
    name's certificate can't be renewed once it lapses. At Cloudflare: no A,
-   AAAA or HTTPS record for PUBLIC_NAME and nothing proxied under it (clients
-   reach the edge by the edge names' addresses); optionally
-   `CAA 0 issue "letsencrypt.org"` at the apex. The zone is signed at
-   Cloudflare but the registry holds no DS record; adding one is optional and
-   not needed for ECH.
-3. **Keys**: `go run ./echctl generate --file=VAULT/main/ech/ech.yml
-   --public-name=PUBLIC_NAME`; commit the vault (git-crypt).
-4. **Deliver and deploy, accepted only**: deliver `VAULT/main/ech/` to
-   `/srv/warp/vault/ech/` on every edge that runs connect blocks, the
-   single-file way (checksum first; no `run-edges.sh` restart of every unit),
-   merge server `feat/ech-1128`, and deploy connect: beta, then g1 to g4.
-   Check each block logs `[front]ech: 1 keys, 0 advertised` and
-   `urnetwork_front_ech_keys{retry="false"}` is 1 everywhere. Probe each edge
-   address: `go run ./echctl probe --file=VAULT/main/ech/ech.yml
-   --address=<interface address>:443 --server-name=api.bringyour.com`, and
-   with `--quic`: both print `accepted: ech true`.
-5. **Publish**: `go run ./echctl publish --file=VAULT/main/ech/ech.yml
-   --config-id=<id>`; commit, deliver, deploy connect (beta first). Check
-   `curl -sD- -o /dev/null https://api.bringyour.com/clock` shows
-   `X-UR-Ech-Config-List`, and the ECH share panel starts to rise.
-6. **DNS HTTPS records (Route 53, bringyour.com)**: `go run ./echctl records
-   --file=VAULT/main/ech/ech.yml --host=api.bringyour.com
-   --host=connect.bringyour.com --host=gossip.bringyour.com > ech-records.txt`,
-   then apply the printed change batch:
-   `aws route53 change-resource-record-sets --hosted-zone-id <bringyour.com
-   zone> --change-batch file://<the batch>` (the console's record types
-   should list HTTPS; if the zone refuses the type, skip this step: the apps
-   don't need it). Check `dig +short api.bringyour.com TYPE65 @1.1.1.1`.
-   Re-run after every publish.
-7. **Alerts**: merge warp `feat/ech-1128` and deploy grafana, with the
-   version guard (never over a newer build).
-8. **Clients**: connect and sdk are on main; the nightly ships them. Later,
-   optionally, build the list in: `go run ./echctl bundle
-   --file=VAULT/main/ech/ech.yml --space-host=bringyour.com` into sdk
-   `bundledEchConfigLists`, re-run at each rotation's publish.
-9. **Watch** the lb_alt ECH panels and the four alerts: the ECH share should
-   rise over days as clients make api calls; rejections should stay near zero
-   outside a publish; a network where ECH is blocked shows as today's
-   handshakes, not as errors.
-10. **Roll back** as in §6: `keys: []` with the file and certificates kept,
-    deliver, deploy connect; then remove the DNS records.
+   AAAA or HTTPS record for cdn.ww.dev and nothing proxied under it
+   (clients reach the edge by the edge names' addresses); optionally
+   `CAA 0 issue "letsencrypt.org"` at the apex.
+10. **Clients**: connect and sdk are on main; the nightly ships them. Later,
+    optionally, build the list in: `go run ./echctl bundle --file=...
+    --space-host=bringyour.com` into sdk `bundledEchConfigLists`, re-run at
+    each rotation's publish.
+11. **Watch** the lb_alt ECH panels and the four alerts: the ECH share should
+    rise over days as clients make api calls; rejections should stay near
+    zero outside a publish; a network where ECH is blocked shows as today's
+    handshakes, not as errors.
+12. **Roll back** as in §6: `go run ./echctl retire --file=...
+    --all` (`keys: []`, the file and certificates kept), check, commit and
+    push, then `warpctl dns sync main` (the records go), deliver, roll
+    connect.
 
 ## 9. Not done here
 
@@ -416,3 +571,9 @@ vault checkout; run echctl from a server checkout that has
   names' certificates do.
 - connect#33's dialers, and ECH on the extenders' inner hello (the extender
   sees the name there, a censor does not).
+- A smaller api header with the hybrid kem: the list goes whole on every
+  HTTP/1.1 and h3 response (§4); sending it only on connections that did not
+  use the advertised key would spare the clients that hold it.
+- ECH for browsers: the hybrid list serves them once they implement 0x647a.
+  Publishing an X25519 key beside it for them was considered on 2026-12-09
+  and not taken (owner: hybrid from the start).

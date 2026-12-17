@@ -112,7 +112,7 @@ func TestDialH1MessagesTLSRefusalPeerClose(t *testing.T) {
 					return probe, nil
 				}}
 				address := "wss" + strings.TrimPrefix(server.URL, "https")
-				conn, err := DialH1Messages(t.Context(), address, nil, dialer, H1FramerProtocol, 1024, true, nil)
+				conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(t.Context()), address, nil, dialer, H1FramerProtocol, 1024, true, nil)
 				if probe == nil || probe.barrierErr != nil {
 					if conn != nil {
 						conn.Close()

@@ -156,6 +156,11 @@ func (self *ContractManager) beginOriginalWorkCreate() {
 
 // An ambiguous response can conceal an admitted server contract. Only explicit
 // parsed result/error frames resolve the request; later success cannot erase it.
+// A result with neither a contract nor an error, which says an earlier copy of
+// the request's id (CreateContract.request_id) is still creating, resolves
+// nothing either: that copy may admit a contract this answer does not carry,
+// as with a lost answer. A retry of the id may deliver it later, as another
+// request, and that cannot erase this one.
 func (self *ContractManager) finishOriginalWorkCreate(frames []*protocol.Frame, resultErr error) {
 	if self.closeReportDomainHash == ([32]byte{}) {
 		return
@@ -167,7 +172,16 @@ func (self *ContractManager) finishOriginalWorkCreate(frames []*protocol.Frame, 
 			continue
 		}
 		var result protocol.CreateContractResult
-		if ProtoUnmarshal(frame.MessageBytes, &result) != nil || (result.Contract == nil) == (result.Error == nil) {
+		if ProtoUnmarshal(frame.MessageBytes, &result) != nil {
+			complete = false
+			continue
+		}
+		if result.Contract == nil && result.Error == nil {
+			// in progress under its id: unresolved, as above
+			complete = false
+			continue
+		}
+		if result.Contract != nil && result.Error != nil {
 			complete = false
 			continue
 		}

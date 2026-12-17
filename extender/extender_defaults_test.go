@@ -81,8 +81,11 @@ func TestDefaultExtenderSettingsValues(t *testing.T) {
 		}
 	}
 
-	if !slices.Equal(settings.DnsTlds, []string{connect.DefaultExtenderDnsTld}) {
-		t.Errorf("DnsTlds = %v, expected the connect default alone", settings.DnsTlds)
+	// the advertised tld first, then both well-known ones, so a client with a
+	// record from before ww.dev., or with none, reaches the extender
+	if !slices.Equal(settings.DnsTlds, connect.ExtenderDnsTlds(connect.DefaultDnsTld)) ||
+		!slices.Contains(settings.DnsTlds, connect.LegacyDnsTld) || !slices.Contains(settings.DnsTlds, connect.WhodisDnsTld) {
+		t.Errorf("DnsTlds = %v, expected the advertised tld then both well-known ones", settings.DnsTlds)
 	}
 	if settings.DnsPrivilegedPort {
 		t.Error("DnsPrivilegedPort is set by default; only a platform that can take 53 sets it (L2)")

@@ -1,11 +1,15 @@
 // Quality notifications retire measurement evidence, never message ownership,
-// delivery lifetimes, peer permissions, or the bytes already spent pacing.
+// delivery lifetimes, peer permissions, or the bytes already spent pacing. A
+// destination's own notice also dates its network change, which decides what
+// proves a Pack written before it lost (transfer_peer_network_change.go).
 package connect
 
 import "time"
 
 // An exact peer affects its logical services only; a local network event
 // affects every live service. Snapshot under the map lock, reset outside it.
+// An exact peer's notice is also its network change notice to the sequences
+// toward it (transfer_peer_network_change.go).
 func (self *SendBuffer) networkQualityChanged(peerId Id, at time.Time) {
 	self.networkQualityChangedOnPath(peerId, at, 0)
 }
@@ -28,6 +32,9 @@ func (self *SendBuffer) networkQualityChangedOnPath(peerId Id, at time.Time, pat
 	}
 	self.mutex.Unlock()
 	for _, sequence := range sequences {
+		if peerId != (Id{}) {
+			sequence.notePeerNetworkChange(at)
+		}
 		sequence.networkQualityChangedOnPath(at, pathGeneration)
 	}
 }

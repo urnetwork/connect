@@ -229,7 +229,7 @@ func TestQuarantineDetectBlackholeConsultsVerdictAction(t *testing.T) {
 	if !strings.Contains(body, "self.flowCount()") {
 		t.Error("detectBlackhole does not read the live flow count, so the demote cannot see blast radius")
 	}
-	if !strings.Contains(body, "setQuarantined(") {
+	if !strings.Contains(body, "self.commitBlackholeVerdict(reason, windowStats, nil)") {
 		t.Error("detectBlackhole cannot quarantine, so a demote decision has no effect")
 	}
 	if !strings.Contains(body, "quarantine expired") {

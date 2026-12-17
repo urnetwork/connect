@@ -68,13 +68,14 @@ func newGroupDispositionQueueFixture(
 	settings.SendBufferSettings.ResendQueueRetainedByteAccounting = budget != nil
 	settings.SendBufferSettings.PrewarmOpeningContract = false
 	var enteredOnce sync.Once
+	// Only unpark releases the source. Canceling ctx closes its Done before
+	// the cancel reaches the client's contexts, so a source woken by ctx could
+	// start Run live and write ahead of the teardown it belongs to. closeClient
+	// cancels before it unparks, so a released source sees its cancellation.
 	settings.SendBufferSettings.beforeRunSendSequenceForTest = func(id sendSequenceId) {
 		if id.Destination == f.peer {
 			enteredOnce.Do(func() { close(f.entered) })
-			select {
-			case <-f.release:
-			case <-ctx.Done():
-			}
+			<-f.release
 		}
 	}
 	settings.SendBufferSettings.SendPackLifecycleObserver = func(event SendPackLifecycleObservation) {
@@ -1032,6 +1033,66 @@ func TestTcpGroupRecoveryDataBeforeSameSynKeepsRetainedPrefix(t *testing.T) {
 			f.parent.TcpCollapseDropCount() != beforeDrops+1 || f.started.Load() != 2 || f.terminal.Load() != 2 ||
 			f.offer(data) != 0 || f.offer(syn) != 0 {
 			t.Fatal("identical SYN reset its cohort or erased the retained data prefix")
+		}
+	})
+}
+
+// A native SYN queued behind its channel's ping on a fresh send sequence still
+// publishes its materialized SYN, so the app's same-ISN retransmission is
+// collapsed. The ready drain used to write the SYN inside the ping's Pack with
+// no range disposition, and the retransmission reached the provider again.
+func TestTcpGroupRecoverySynQueuedBehindAPingCollapsesItsRetransmission(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newGroupDispositionQueueFixture(t, nil, nil)
+		pinged := make(chan error, 1)
+		if ok, err := f.selected.SendDetailedMessage(&protocol.IpPing{}, 0, func(err error) { pinged <- err }); !ok || err != nil {
+			t.Fatalf("the channel's ping was not admitted: %t %v", ok, err)
+		}
+		syn := groupDispositionControlPacket(500, 0, 64, tcpFlagSyn)
+		if f.offer(syn) != 1 {
+			t.Fatal("the native SYN was not admitted")
+		}
+		f.requireParked()
+		f.unpark()
+
+		// Acknowledge every physical Pack, as the provider does.
+		synctest.Wait()
+		wireSyns := 0
+		for len(f.route) != 0 {
+			wire := <-f.route
+			pack := decodeSendPackLifecycleWirePack(t, wire)
+			for _, frame := range pack.Frames {
+				if bytes.Equal(frame.MessageBytes, syn) {
+					wireSyns++
+				}
+			}
+			accepted := f.client.sendBuffer.Ack(f.peer, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}, 0)
+			MessagePoolReturn(wire)
+			if !accepted {
+				t.Fatal("actual peer acknowledgement refused")
+			}
+		}
+		synctest.Wait()
+		select {
+		case err := <-pinged:
+			if err != nil {
+				t.Fatalf("the ping completed with %v", err)
+			}
+		default:
+			t.Fatal("the ping never completed")
+		}
+		if wireSyns != 1 {
+			t.Fatalf("the native SYN reached the wire %d times, want 1", wireSyns)
+		}
+
+		// The provider answered; the app retransmits the same SYN.
+		f.update.receivedInbound.Store(true)
+		beforeDrops := f.parent.TcpCollapseDropCount()
+		accepted := f.offer(syn)
+		synctest.Wait()
+		if accepted != 0 || f.parent.TcpCollapseDropCount() != beforeDrops+1 || len(f.route) != 0 {
+			t.Fatalf("the same-ISN retransmission was not collapsed: accepted=%d collapse_delta=%d wires=%d", accepted, f.parent.TcpCollapseDropCount()-beforeDrops, len(f.route))
 		}
 	})
 }

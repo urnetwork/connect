@@ -6,8 +6,8 @@ import (
 	"net"
 	"syscall"
 
-	"github.com/pion/transport/v4"
-	"github.com/pion/transport/v4/stdnet"
+	"github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
 )
 
 // egressNet is a pion transport.Net that binds the UDP sockets pion creates for

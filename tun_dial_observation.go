@@ -57,3 +57,24 @@ func observeTunTcpDial(ctx context.Context, dial dialAddrFunction) (context.Cont
 		return conn, err
 	}
 }
+
+// observeTunTcpDial for one literal target that no race reports, a stream
+// dial of `network`; any other network reports nothing. The platform
+// transport's h1 dials read it (PlatformTransport.h1DialObserver), as a move's
+// or a placement's single target reaches it.
+func observeTunStreamDial(ctx context.Context, network string, dial DialContextFunction) (context.Context, DialContextFunction) {
+	observer := tunDialObserver(ctx)
+	if observer == nil || !isRaceableDialNetwork(network) {
+		return ctx, dial
+	}
+	return WithTunDialObserver(ctx, nil), func(ctx context.Context, network string, address string) (net.Conn, error) {
+		if ctx.Err() == nil {
+			observer(TunDialTcpStarted)
+		}
+		conn, err := dial(ctx, network, address)
+		if err == nil && conn != nil && ctx.Err() == nil {
+			observer(TunDialTcpConnected)
+		}
+		return conn, err
+	}
+}

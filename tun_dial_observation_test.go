@@ -125,3 +125,56 @@ func TestTunDialObservationKeepsFirstAnswerProgress(t *testing.T) {
 		t.Errorf("target progress includes resolver/loser work or lost caller scope: %d/%d/%d/%d", events[0].Load(), events[1].Load(), events[2].Load(), events[3].Load())
 	}
 }
+
+// The direct dial path reports the progress of its target as a DoH-resolved
+// dial does: a literal's tcp, and a hostname's resolution before its tcp. The
+// platform transport's h3 carriers wait on what h1's dial reports
+// (transport_h1_dial_progress.go).
+func TestRaceDialContextReportsTargetProgress(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := DefaultConnectSettings().raceDialContext(&net.Dialer{})
+	firstEvents := func(addr string) []TunDialEvent {
+		t.Helper()
+		var events []TunDialEvent
+		eventsLock := make(chan struct{}, 1)
+		ctx := WithTunDialObserver(context.Background(), func(event TunDialEvent) {
+			eventsLock <- struct{}{}
+			defer func() { <-eventsLock }()
+			for _, seen := range events {
+				if seen == event {
+					return
+				}
+			}
+			events = append(events, event)
+		})
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		conn, err := dial(ctx, "tcp", addr)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		conn.Close()
+		eventsLock <- struct{}{}
+		defer func() { <-eventsLock }()
+		return append([]TunDialEvent(nil), events...)
+	}
+	AssertEqual(t, firstEvents(net.JoinHostPort("127.0.0.1", port)), []TunDialEvent{TunDialTcpStarted, TunDialTcpConnected})
+	AssertEqual(t, firstEvents(net.JoinHostPort("localhost", port)), []TunDialEvent{TunDialDnsStarted, TunDialDnsAnswered, TunDialTcpStarted, TunDialTcpConnected})
+}

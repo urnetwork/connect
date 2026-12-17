@@ -5,7 +5,7 @@
 // with Transfer and encryption work.
 package connect
 
-import "github.com/pion/transport/v4"
+import "github.com/pion/transport/v5"
 
 // newP2pUdpBatchWriter creates the sequential platform implementation.
 func newP2pUdpBatchWriter(

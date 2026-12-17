@@ -822,7 +822,7 @@ func TestSecurityPolicyRefusesAServiceSource(t *testing.T) {
 // An incident has no route: not local under the bypass, and not by an override,
 // either of which would carry a mere drop out the device.
 func TestServiceRefusalCannotBeRoutedLocally(t *testing.T) {
-	block, local := blockActionApply(SecurityPolicyResultIncident, true, false, nil)
+	block, local := blockActionApply(SecurityPolicyResultIncident, true, false, false, nil)
 	if !block || local {
 		t.Fatalf("block=%t local=%t, want block and no local route", block, local)
 	}

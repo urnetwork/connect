@@ -100,6 +100,11 @@ func testAffinityRenewalCanceledRetention(t *testing.T, budgeted bool) {
 			budget = NewTransferMemoryBudget(kib(64))
 		}
 		f := newGroupDispositionQueueFixture(t, budget, func(settings *ClientSettings) {
+			// Nothing here reads the client's key. A publication parked until
+			// the fixture's ctx is canceled can run before that cancel reaches
+			// the client, and its control sequence, which needs no route to get
+			// this far, would run the hooks below a second time.
+			settings.SkipClientKeyPublication = true
 			observe := settings.SendBufferSettings.SendPackLifecycleObserver
 			settings.SendBufferSettings.SendPackLifecycleObserver = func(event SendPackLifecycleObservation) {
 				observe(event)

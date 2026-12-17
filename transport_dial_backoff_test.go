@@ -177,7 +177,9 @@ func TestPlatformTransportFailBackoffSettings(t *testing.T) {
 }
 
 // Both mode runners must wait on dialRetryAfter after a failed dial, with the
-// dial's error, so a refusal's wait holds the retry.
+// dial's error, so a refusal's wait holds the retry. h1 takes the wait's delay
+// itself (dialRetryDelay, which dialRetryAfter waits out), as it notes when it
+// is due to dial again after a 429 (noteH1DialDue), and waits it out alike.
 func TestDialRetryAfterSourceAnchor(t *testing.T) {
 	source, err := readSource("transport.go")
 	if err != nil {
@@ -192,7 +194,10 @@ func TestDialRetryAfterSourceAnchor(t *testing.T) {
 			t.Fatalf("could not find %s", signature)
 		}
 		// the wait also ends on a kick or a hold (waitDial)
-		if !strings.Contains(body, "self.dialRetryAfter(reconnect, err)") {
+		waitsRetryAfter := strings.Contains(body, "self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration)")
+		waitsRetryDelay := strings.Contains(body, "retryDelay := self.dialRetryDelay(reconnect, err)") &&
+			strings.Contains(body, "self.waitDial(ctx, afterDelay(retryDelay), kickGeneration)")
+		if !waitsRetryAfter && !waitsRetryDelay {
 			t.Errorf("%s does not back off after a failed dial", signature)
 		}
 	}

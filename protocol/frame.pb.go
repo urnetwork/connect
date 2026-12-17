@@ -129,6 +129,8 @@ const (
 	// reported. An older platform drops the unknown message type, which leaves
 	// the contract to its expiry sweep, as a silent party does.
 	MessageType_TransferContractsNoRecord MessageType = 38
+	// Optional custody feedback for an explicitly opted-in native TCP opening.
+	MessageType_TransferQueuedOpeningOwned MessageType = 39
 	// ── URmessage (beta/message). Block 1000-1099 reserved so parallel beta
 	// branches do not collide. Every operation lives in a oneof inside
 	// MessageServerRequest/Response/Push, NOT as its own MessageType.
@@ -195,6 +197,7 @@ var (
 		36:   "TransferCloseSequences",
 		37:   "TransferObservedAddresses",
 		38:   "TransferContractsNoRecord",
+		39:   "TransferQueuedOpeningOwned",
 		1000: "MessageMessageServerRequest",
 		1001: "MessageMessageServerResponse",
 		1002: "MessageMessageServerPush",
@@ -240,6 +243,7 @@ var (
 		"TransferCloseSequences":          36,
 		"TransferObservedAddresses":       37,
 		"TransferContractsNoRecord":       38,
+		"TransferQueuedOpeningOwned":      39,
 		"MessageMessageServerRequest":     1000,
 		"MessageMessageServerResponse":    1001,
 		"MessageMessageServerPush":        1002,
@@ -344,7 +348,7 @@ const file_frame_proto_rawDesc = "" +
 	"\x05Frame\x129\n" +
 	"\fmessage_type\x18\x01 \x01(\x0e2\x16.bringyour.MessageTypeR\vmessageType\x12#\n" +
 	"\rmessage_bytes\x18\x02 \x01(\fR\fmessageBytes\x12\x10\n" +
-	"\x03raw\x18\x03 \x01(\bR\x03raw*\xa3\t\n" +
+	"\x03raw\x18\x03 \x01(\bR\x03raw*\xc3\t\n" +
 	"\vMessageType\x12\x10\n" +
 	"\fTransferPack\x10\x00\x12\x0f\n" +
 	"\vTransferAck\x10\x01\x12\x14\n" +
@@ -385,7 +389,8 @@ const file_frame_proto_rawDesc = "" +
 	"\x1aTransferResidentMoveResult\x10#\x12\x1a\n" +
 	"\x16TransferCloseSequences\x10$\x12\x1d\n" +
 	"\x19TransferObservedAddresses\x10%\x12\x1d\n" +
-	"\x19TransferContractsNoRecord\x10&\x12 \n" +
+	"\x19TransferContractsNoRecord\x10&\x12\x1e\n" +
+	"\x1aTransferQueuedOpeningOwned\x10'\x12 \n" +
 	"\x1bMessageMessageServerRequest\x10\xe8\a\x12!\n" +
 	"\x1cMessageMessageServerResponse\x10\xe9\a\x12\x1d\n" +
 	"\x18MessageMessageServerPush\x10\xea\a\x12!\n" +

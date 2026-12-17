@@ -124,6 +124,7 @@ func TestPlatformTransportH1VerifiedReceiveProvenance(t *testing.T) {
 			settings := testingPlatformTransportSettings()
 			settings.V2H1Auth = !testCase.legacy
 			settings.EnableH1Plus = testCase.plus
+			settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 			transport := NewPlatformTransportWithTargetMode(
 				ctx, strategy, routes, "wss"+strings.TrimPrefix(server.URL, "https"),
 				&ClientAuth{ByJwt: testJwt, InstanceId: NewId()}, TransportModeH1, settings,

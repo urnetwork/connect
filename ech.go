@@ -20,10 +20,16 @@ package connect
 // that pass and refuses a list without one, so a list the store holds never
 // fails a dial before its ClientHello is written.
 //
-// The edge's keys use DHKEM(X25519, HKDF-SHA256) with HKDF-SHA256 and
-// AES-128-GCM or ChaCha20-Poly1305, the suites browsers and other ECH
-// deployments offer, so the configs the DNS records publish serve browsers
-// too (`GenerateEchKey`).
+// The edge's keys use the hybrid kem MLKEM768-X25519 (0x647a, X-Wing) with
+// HKDF-SHA256 and AES-128-GCM or ChaCha20-Poly1305 (`GenerateEchKey`; owner,
+// 2026-12-09): a recorded hello keeps its inner name hidden unless both
+// ML-KEM-768 and X25519 are broken, where with X25519 alone the recording
+// opens once X25519 falls. Go's crypto/tls client and server implement it
+// since Go 1.26, so every app with the ECH client uses it. A client that
+// doesn't, which as of 2026-12 includes the common browsers, finds no config
+// it can use in the list and connects without ECH, as it would to an edge
+// without keys. `GenerateEchKeyWithKem` still makes X25519 keys, the way
+// back.
 
 import (
 	"crypto/hpke"
@@ -42,7 +48,10 @@ const (
 	// the ECHConfig version of RFC 9849
 	EchConfigVersion uint16 = 0xfe0d
 
-	EchKemX25519HkdfSha256  uint16 = 0x0020
+	EchKemX25519HkdfSha256 uint16 = 0x0020
+	// ML-KEM-768 and X25519 together (X-Wing): an encapsulation key of 1,216
+	// bytes and an encapsulation of 1,120, where X25519's are 32 each
+	EchKemMlkem768X25519    uint16 = 0x647a
 	EchKdfHkdfSha256        uint16 = 0x0001
 	EchAeadAes128Gcm        uint16 = 0x0001
 	EchAeadChaCha20Poly1305 uint16 = 0x0003
@@ -50,8 +59,9 @@ const (
 	// the export-only aead, which cannot seal a ClientHello
 	echAeadExportOnly uint16 = 0xffff
 
-	// the largest ECHConfigList a store or a header holds. A list of a few
-	// configs is a few hundred bytes; a post-quantum key is about 1.2 KiB.
+	// the largest ECHConfigList a store or a header holds. An X25519 config
+	// is under a hundred bytes; a hybrid one is about 1.2 KiB, so a list
+	// holds a rotation's few.
 	EchConfigListMaxByteCount = 8 * 1024
 )
 
@@ -62,6 +72,10 @@ var (
 	echSupportedKdfIds  = []uint16{0x0001, 0x0002, 0x0003}
 	echSupportedAeadIds = []uint16{0x0001, 0x0002, 0x0003}
 )
+
+// The kems an edge key may have: the hybrid, which the edge's keys use, and
+// X25519, the way back (GenerateEchKeyWithKem).
+var echKeyKemIds = []uint16{EchKemMlkem768X25519, EchKemX25519HkdfSha256}
 
 // One hpke kdf and aead pair of a config.
 type EchCipherSuite struct {
@@ -307,18 +321,28 @@ func MarshalEchConfigList(configs [][]byte) ([]byte, error) {
 	return configList, nil
 }
 
-// A new edge key: a DHKEM(X25519, HKDF-SHA256) key pair and its marshalled
-// config, with HKDF-SHA256 and AES-128-GCM, then ChaCha20-Poly1305.
-// maximumNameLength pads every inner name to at least this many bytes, so
-// the encrypted hello's length does not tell the platform's names apart
-// (RFC 9849 §6.1.3); zero pads by Go's rounding alone. privateKey is the
-// hpke private key in RFC 9180's serialization, as
-// tls.EncryptedClientHelloKey.PrivateKey takes it.
+// A new edge key of the hybrid kem MLKEM768-X25519, the kem of the edge's
+// keys, as GenerateEchKeyWithKem makes it.
 func GenerateEchKey(configId uint8, publicName string, maximumNameLength uint8) (config []byte, privateKey []byte, err error) {
+	return GenerateEchKeyWithKem(EchKemMlkem768X25519, configId, publicName, maximumNameLength)
+}
+
+// A new edge key of kemId, the hybrid or X25519 (echKeyKemIds): an hpke key
+// pair and its marshalled config, with HKDF-SHA256 and AES-128-GCM, then
+// ChaCha20-Poly1305. maximumNameLength pads every inner name to at least
+// this many bytes, so the encrypted hello's length does not tell the
+// platform's names apart (RFC 9849 §6.1.3); zero pads by Go's rounding
+// alone. privateKey is the hpke private key in RFC 9180's serialization, as
+// tls.EncryptedClientHelloKey.PrivateKey takes it: for the hybrid, its
+// 32 byte seed.
+func GenerateEchKeyWithKem(kemId uint16, configId uint8, publicName string, maximumNameLength uint8) (config []byte, privateKey []byte, err error) {
+	if !slices.Contains(echKeyKemIds, kemId) {
+		return nil, nil, fmt.Errorf("ech key: kem %#04x is not a kem of the edge's keys", kemId)
+	}
 	if !EchPublicNameValid(publicName) {
 		return nil, nil, fmt.Errorf("ech key: public name %q is not a dotted dns name", publicName)
 	}
-	kem, err := hpke.NewKEM(EchKemX25519HkdfSha256)
+	kem, err := hpke.NewKEM(kemId)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -332,7 +356,7 @@ func GenerateEchKey(configId uint8, publicName string, maximumNameLength uint8) 
 	}
 	echConfig := &EchConfig{
 		ConfigId:  configId,
-		KemId:     EchKemX25519HkdfSha256,
+		KemId:     kemId,
 		PublicKey: key.PublicKey().Bytes(),
 		CipherSuites: []EchCipherSuite{
 			{KdfId: EchKdfHkdfSha256, AeadId: EchAeadAes128Gcm},

@@ -32,6 +32,10 @@ type replacementH1Preparation struct {
 	budget      *PlatformTransportBudget
 	byteCount   ByteCount
 	reservation *platformTransportBudgetReservation
+	// the tls dial's memory in the owner's dial ledger
+	// (transport_dial_memory.go), given back when the dial ends; nil without
+	// a ledger
+	releaseDialMemory func()
 }
 
 func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint string, transportSettings *PlatformTransportSettings) *replacementH1Preparation {
@@ -53,7 +57,8 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 	address := net.JoinHostPort(target.Hostname(), port)
 	self.mutex.Lock()
 	settings := self.settings
-	if self.closed || len(self.dialers) != 1 || len(self.extenderIpSecrets) != 0 ||
+	// the one dialer prepared is direct, which always use extenders rules out
+	if self.closed || self.AlwaysUseExtenders() || len(self.dialers) != 1 || len(self.extenderIpSecrets) != 0 ||
 		!settings.EnableNormal || settings.EnableResilient || settings.ExtenderDirectory != nil ||
 		settings.AltUrl != "" || settings.ConnectSettings.ProxySettings != nil ||
 		len(settings.ExtenderConfigs) != 0 || len(settings.VlessConfigs) != 0 ||
@@ -88,6 +93,25 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 			return nil
 		}
 	}
+	// the preparation's tls dial is a dial's handshake: it holds a dial's
+	// memory in the owner's dial ledger while it dials. A preparation the
+	// ledger cannot hold now is not made; the replacement dials in its turn
+	if dialBudget := transportSettings.DialMemoryBudget; dialBudget != nil {
+		dialByteCount := min(transportSettings.dialMemoryByteCount(TransportModeH1), dialBudget.TotalByteCount())
+		if 0 < dialByteCount {
+			if !dialBudget.TryReserve(dialByteCount) {
+				preparation.reservation.Release()
+				cancel()
+				return nil
+			}
+			var releaseOnce sync.Once
+			preparation.releaseDialMemory = func() {
+				releaseOnce.Do(func() {
+					dialBudget.Release(dialByteCount)
+				})
+			}
+		}
+	}
 	stopNetworkChange := AddNetworkChangeListener(cancel)
 	context.AfterFunc(dialCtx, func() {
 		stopNetworkChange()
@@ -110,6 +134,10 @@ func (self *replacementH1Preparation) current() bool {
 func (self *replacementH1Preparation) run() {
 	var prepared bool
 	defer func() {
+		// the dial ended: a prepared connection is the carrier claim's
+		if self.releaseDialMemory != nil {
+			self.releaseDialMemory()
+		}
 		close(self.done)
 		if !prepared {
 			self.cancel()

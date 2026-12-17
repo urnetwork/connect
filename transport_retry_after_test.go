@@ -117,7 +117,7 @@ func TestDialH1MessagesHonorsA429RetryAfterWithoutFallback(t *testing.T) {
 	defer server.Close()
 	address := "ws" + strings.TrimPrefix(server.URL, "http")
 	stats := &H1PlusStats{}
-	conn, err := DialH1Messages(context.Background(), address, http.Header{"Authorization": []string{"Bearer synthetic-test"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, stats)
+	conn, err := DialH1Messages(testingWithoutH1UpgradeProbe(context.Background()), address, http.Header{"Authorization": []string{"Bearer synthetic-test"}}, &websocket.Dialer{HandshakeTimeout: 3 * time.Second}, H1FramerProtocol, 65535, true, stats)
 	if conn != nil || err == nil {
 		t.Fatalf("conn %v, err %v: want the refusal", conn, err)
 	}
@@ -171,18 +171,22 @@ func TestDialH1MessagesWebSocketRefusalCarriesItsRetryAfter(t *testing.T) {
 	}
 }
 
-// A 429 with Retry-After ends the strategy's logical dial at once, where a
-// failed route would be raced again each round until the request timeout:
-// the platform hears one upgrade, and the dial returns the refusal. A 429
-// without one is retried round after round, as before.
+// A 429 ends the strategy's logical dial at once, where a failed route would
+// be raced again each round until the request timeout: with Retry-After the
+// platform hears one upgrade, and without, h1+'s and the WebSocket fallback's
+// within the attempt, and the dial returns the refusal. A 429 without
+// Retry-After was retried round after round, a stalled dial to the carriers
+// waiting on h1 (transport_h1_dial_progress.go), and an upgrade each round
+// against the address's limit.
 func TestH1DialContextWithDialerEndsTheDialOnA429RetryAfter(t *testing.T) {
 	resetH1UpgradeTestState(t)
 	for _, c := range []struct {
 		retryAfter   string
-		manyUpgrades bool
+		upgradeCount int
+		wait         time.Duration
 	}{
-		{retryAfter: "5", manyUpgrades: false},
-		{retryAfter: "", manyUpgrades: true},
+		{retryAfter: "5", upgradeCount: 1, wait: 5 * time.Second},
+		{retryAfter: "", upgradeCount: 2, wait: 0},
 	} {
 		func() {
 			platform := newTestingRetryAfterPlatform(t, c.retryAfter)
@@ -197,24 +201,18 @@ func TestH1DialContextWithDialerEndsTheDialOnA429RetryAfter(t *testing.T) {
 			defer strategy.Close()
 
 			start := time.Now()
-			conn, _, err := strategy.H1DialContextWithDialer(ctx, platform.url, http.Header{}, 65535, true, nil)
+			conn, _, err := strategy.H1DialContextWithDialer(testingWithoutH1UpgradeProbe(ctx), platform.url, http.Header{}, 65535, true, nil)
 			if conn != nil {
 				conn.Close()
 				t.Fatalf("Retry-After %q: dialed", c.retryAfter)
 			}
 			elapsed := time.Since(start)
 			upgradeCount := len(platform.upgrades)
-			if c.manyUpgrades {
-				if upgradeCount < 3 {
-					t.Fatalf("without Retry-After: %d upgrades over the request timeout, want the rounds of a failed route", upgradeCount)
-				}
-				return
+			if upgradeCount != c.upgradeCount || time.Second < elapsed {
+				t.Fatalf("Retry-After %q: %d upgrades in %s, want %d and the refusal at once", c.retryAfter, upgradeCount, elapsed, c.upgradeCount)
 			}
-			if upgradeCount != 1 || time.Second < elapsed {
-				t.Fatalf("Retry-After %q: %d upgrades in %s, want one and the refusal at once", c.retryAfter, upgradeCount, elapsed)
-			}
-			if wait := platformDialRefusalWait(err, nil); wait != 5*time.Second {
-				t.Fatalf("Retry-After %q: err %v, wait %s, want 5s", c.retryAfter, err, wait)
+			if wait := platformDialRefusalWait(err, nil); wait != c.wait || !platformRateLimited(err) {
+				t.Fatalf("Retry-After %q: err %v, wait %s, want a 429 and %s", c.retryAfter, err, wait, c.wait)
 			}
 		}()
 	}
@@ -318,6 +316,47 @@ func TestDialRetryDelayHoldsTheRefusalsWait(t *testing.T) {
 	}
 }
 
+// A 429 is the platform's answer, with Retry-After or without, however the
+// strategy wrapped it beside other causes: the backend is reachable, so a dial
+// it refused counts toward no degraded backend, where three in a row read as
+// the backend's outage. It still backs the transport's next dial off, and a
+// dial that failed on the network still counts.
+func TestDialFailureOfA429IsNoBackendFailure(t *testing.T) {
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+	transport := newDialBackoffTestTransport(time.Hour, 4*time.Hour)
+	for _, refusal := range []error{
+		&HTTPUpgradeError{StatusCode: http.StatusTooManyRequests, Reason: "rejected", RetryAfter: 2 * time.Second, Terminal: true},
+		&HTTPUpgradeError{StatusCode: http.StatusTooManyRequests, Reason: "rejected"},
+		fmt.Errorf("h1 dial: %w", errors.Join(context.DeadlineExceeded, &HTTPUpgradeError{StatusCode: http.StatusTooManyRequests, Reason: "rejected"})),
+	} {
+		if !platformRateLimited(refusal) {
+			t.Fatalf("%v: not a 429", refusal)
+		}
+		for range backendDegradedFailThreshold {
+			transport.noteDialFailure(refusal)
+		}
+		if fails := consecutiveBackendFails.Load(); fails != 0 || isBackendDegraded() {
+			t.Fatalf("%v: counted %d backend failures, degraded %t", refusal, fails, isBackendDegraded())
+		}
+	}
+	if delay := transport.dialRetryDelay(NewReconnect(0), nil); delay < 30*time.Minute {
+		t.Fatalf("after the refusals the next dial waits %s, want the backoff's", delay)
+	}
+	for _, failure := range []error{
+		context.DeadlineExceeded,
+		&HTTPUpgradeError{StatusCode: http.StatusServiceUnavailable, Reason: "rejected"},
+	} {
+		if platformRateLimited(failure) {
+			t.Fatalf("%v: read as a 429", failure)
+		}
+	}
+	transport.noteDialFailure(context.DeadlineExceeded)
+	if fails := consecutiveBackendFails.Load(); fails != 1 {
+		t.Fatalf("a failed dial counted %d backend failures, want 1", fails)
+	}
+}
+
 // One upgrade request the testing platform refused.
 type testingRetryAfterUpgrade struct {
 	arrived time.Time
@@ -386,6 +425,7 @@ func TestPlatformTransportH1WaitsOutA429RetryAfter(t *testing.T) {
 			platform := newTestingRetryAfterPlatform(t, "2")
 			settings := testingPlatformTransportSettings()
 			settings.EnableH1Plus = carrier.framed
+			settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 			newTestingCredentialRefusalTransport(t, ctx, platform.url, settings, TransportModeH1)
 
 			first, ok := platform.nextUpgrade(t, 15*time.Second)
@@ -411,6 +451,7 @@ func TestPlatformTransportH1WaitsOutA429RetryAfter(t *testing.T) {
 	platform := newTestingRetryAfterPlatform(t, "")
 	settings := testingPlatformTransportSettings()
 	settings.EnableH1Plus = true
+	settings.H1Upgrade = testingH1UpgradeWithoutProbe()
 	newTestingCredentialRefusalTransport(t, ctx, platform.url, settings, TransportModeH1)
 	first, ok := platform.nextUpgrade(t, 15*time.Second)
 	if !ok || !first.framed {

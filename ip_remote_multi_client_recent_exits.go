@@ -18,8 +18,11 @@ package connect
 // when the loss says nothing against the provider. It is classified before the
 // removal and held only after it (rememberRecentExit), so a round never finds
 // a fresh entry's exit still in the window.
-//   - Transport loss (errTransportDownTimeout): the exit's own route set stayed
-//     empty for the whole migration grace. A local fact, remembered always.
+//   - Transport loss (lostToOurOutage): the exit's own route set stayed empty
+//     for the whole migration grace (errTransportDownTimeout), or the exit
+//     ended while its route set was empty, which a send into the outage does
+//     once the send-ack lifetime closes its sequence, well before the grace.
+//     A local fact, remembered always.
 //   - A blackhole verdict collected in the dark, judged at the removal: the
 //     tunnel-wide uplink gate is holding (an open uplink-stale epoch inside its
 //     hold cap, or the scheduler-pause recovery hold), and nothing has arrived
@@ -311,11 +314,12 @@ func (self *multiClientWindow) recentExitGenerator() (MultiClientGeneratorWithCl
 	return clientIdGenerator, capable
 }
 
-// Classifies one removal for the memory: transport loss always, a blackhole
-// verdict only when it was collected in the dark, anything else never. See the
-// file header for why.
-func (self *multiClientWindow) recentExitLossReason(err error, stats *clientWindowStats, now time.Time) (reason string, ok bool) {
-	if errors.Is(err, errTransportDownTimeout) {
+// Classifies one removal for the memory: transport loss always (an outage of
+// ours, lostToOurOutage, whatever ended the channel while its route set was
+// empty), a blackhole verdict only when it was collected in the dark, anything
+// else never. See the file header for why.
+func (self *multiClientWindow) recentExitLossReason(client *multiClientChannel, err error, stats *clientWindowStats, now time.Time) (reason string, ok bool) {
+	if lostToOurOutage(client, err) {
 		return recentExitTransportLoss, true
 	}
 	if blackholeVerdictErr(err) && stats != nil && self.recentExitVerdictInTheDark(blackholeEvidenceSince(stats), now) {
@@ -361,7 +365,7 @@ func (self *multiClientWindow) classifyRecentExit(
 		return recentExit{}, 0, false
 	}
 	now := time.Now()
-	reason, ok := self.recentExitLossReason(err, stats, now)
+	reason, ok := self.recentExitLossReason(client, err, stats, now)
 	if !ok {
 		return recentExit{}, 0, false
 	}
@@ -396,28 +400,32 @@ func (self *multiClientWindow) rememberRecentExit(client *multiClientChannel, ex
 func (self *multiClientWindow) enumerateRecentExits(
 	excludeDestinations []MultiHopId,
 	rankMode string,
-	discover func(excludeDestinations []MultiHopId) ([]enumeratedDestination, error),
+	discover func(excludeDestinations []MultiHopId, askedDestinations []MultiHopId) ([]enumeratedDestination, error),
 ) ([]enumeratedDestination, error) {
 	timeout := self.recentExitMemoryTimeout()
 	clientIdGenerator, capable := self.recentExitGenerator()
 	if timeout <= 0 || !capable || self.stickyExit() {
-		return discover(excludeDestinations)
+		return discover(excludeDestinations, nil)
 	}
 	exits, generation := self.takeRecentExits(time.Now(), timeout)
 	if len(exits) == 0 {
-		return discover(excludeDestinations)
+		return discover(excludeDestinations, nil)
 	}
 
-	// discovery fills the rest of the round with other providers
+	// discovery fills the rest of the round with other providers. The exits
+	// asked for come back in this round, so discovery names them as the
+	// window's (ip_remote_multi_client_window_destinations.go).
 	discoverExcludeDestinations := slices.Clone(excludeDestinations)
+	askedDestinations := []MultiHopId{}
 	for _, exit := range exits {
 		discoverExcludeDestinations = append(discoverExcludeDestinations, exit.destination)
+		askedDestinations = append(askedDestinations, exit.destination)
 	}
 
 	if !self.platformAnswering() {
 		// the last generator call failed: one call per retry, as before, and the
 		// lookups only once discovery answered
-		discovered, err := discover(discoverExcludeDestinations)
+		discovered, err := discover(discoverExcludeDestinations, askedDestinations)
 		if err != nil {
 			self.restoreRecentExits(exits, generation)
 			return nil, err
@@ -431,7 +439,7 @@ func (self *multiClientWindow) enumerateRecentExits(
 
 	// the lookups and discovery in flight together: one round trip
 	wait := self.lookupRecentExits(clientIdGenerator, exits, excludeDestinations, rankMode)
-	discovered, err := discover(discoverExcludeDestinations)
+	discovered, err := discover(discoverExcludeDestinations, askedDestinations)
 	recovered := self.resolveRecentExits(wait(), generation)
 	if err != nil {
 		if len(recovered) == 0 {
@@ -506,8 +514,18 @@ func (self *multiClientWindow) lookupRecentExits(
 	rankMode string,
 ) (wait func() []recentExitAnswer) {
 	answers := make([]recentExitAnswer, len(exits))
+	// each lookup names the window list
+	// (ip_remote_multi_client_window_destinations.go), and the remembered
+	// exits looked up before it, which come back in the same round: of two
+	// exits of one party, only the first can be answered
+	windowDestinations := slices.Clip(self.windowListDestinations())
 	lookups := sync.WaitGroup{}
 	for i, exit := range exits {
+		// a list of its own: appending to the clipped list copies it
+		lookupWindowDestinations := windowDestinations
+		for _, earlier := range exits[:i] {
+			lookupWindowDestinations = append(lookupWindowDestinations, earlier.destination)
+		}
 		// a goroutine that ends without an answer reads as unanswered
 		answers[i] = recentExitAnswer{exit: exit, err: errRecentExitLookupIncomplete}
 		lookups.Add(1)
@@ -521,6 +539,7 @@ func (self *multiClientWindow) lookupRecentExits(
 						clientIdGenerator,
 						exit.destination.Tail(),
 						excludeDestinations,
+						lookupWindowDestinations,
 						rankMode,
 					)
 				},

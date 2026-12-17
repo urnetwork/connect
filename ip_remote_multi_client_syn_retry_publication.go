@@ -248,7 +248,7 @@ func (self *RemoteUserNatMultiClient) enqueuePublishedSynOwner(client *multiClie
 		self.affinityUpdateWithLock(update.ipPath) != update || self.affinityTransitions[update] != nil ||
 		!client.supportsIpPath(update.ipPath) || !owner.validWithLock(update) || update.client.Load() != nil ||
 		!update.synRetryHasRemoteRefusalWithLock() || update.synRetryRemoteTailRefusedWithLock(client) ||
-		slices.Contains(update.dialFailedClients, client) {
+		slices.Contains(update.dialFailedClients, client) || self.synRetrySourceSilentWithLock(update) {
 		return true
 	}
 	order := uint64(0)
@@ -265,6 +265,14 @@ func (self *RemoteUserNatMultiClient) enqueuePublishedSynOwner(client *multiClie
 	}
 	self.queueSynRetryWithLock(owner, order)
 	return true
+}
+
+// The paid copy stands in for the source's next retransmission. A source that
+// has sent no native SYN for the bound has given up its connect, so a newly
+// published provider gets no replay. The caller holds the flow lock.
+func (self *RemoteUserNatMultiClient) synRetrySourceSilentWithLock(update *multiClientChannelUpdate) bool {
+	bound := self.settings.SynRetryPublicationMaxSourceSilence
+	return 0 < bound && !update.nativeSynOfferTime.IsZero() && bound <= time.Since(update.nativeSynOfferTime)
 }
 
 // The deferred FIFO is ordered by one immutable per-owner delay. Its head is

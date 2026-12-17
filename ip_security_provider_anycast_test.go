@@ -116,15 +116,16 @@ func testAnycastPath(d testAnycastDestination, sourcePort int) *IpPath {
 }
 
 // A consumer's packets to the service anycast addresses, each service's own
-// request and anything else, are provider-local incidents on every entry the
+// request and anything else, are provider-local drops on every entry the
 // provider takes and for every relationship but a same-network one, in both
-// families and the IPv4-mapped form.
+// families and the IPv4-mapped form. A drop, not an incident: the consumer
+// cannot know which network is in front of the provider.
 func TestProviderPolicyRefusesServiceAnycast(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	stats := DefaultSecurityPolicyStatsCollector()
-	networks, _ := newTestProviderLocalNetworks(t, newTestProviderLocalRead(t, "2a01:4f8:c17:1234::10/64", "198.51.100.20/32"))
+	networks, _ := newTestProviderLocalNetworks(t, newTestProviderLocalRead(t, "2001:20:0:1234::10/64", "198.51.100.20/32"))
 	policy := newTestProviderSecurityPolicy(ctx, networks, stats)
 	inner := policy.(*reverseSecurityPolicy).policy.(*securityPolicy)
 	anycast := testServiceAnycastDestinations()
@@ -157,7 +158,7 @@ func TestProviderPolicyRefusesServiceAnycast(t *testing.T) {
 		protocol.ProvideMode_Stream,
 		protocol.ProvideMode_PublicStream,
 	} {
-		check(mode, SecurityPolicyResultIncident)
+		check(mode, SecurityPolicyResultDrop)
 	}
 	// a user's own devices may still use their own network's services
 	check(protocol.ProvideMode_Network, SecurityPolicyResultAllow)
@@ -174,8 +175,8 @@ func TestProviderPolicyRefusesServiceAnycast(t *testing.T) {
 }
 
 // Service anycast is local before any read of this host's addresses has
-// succeeded: an incident with the reason provider-local, not the fail-closed
-// drop the guard gives every other public destination then.
+// succeeded: a drop with the reason provider-local, not provider-local-unknown,
+// the fail-closed reason the guard gives every other public destination then.
 func TestProviderPolicyRefusesServiceAnycastBeforeTheFirstRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -194,11 +195,14 @@ func TestProviderPolicyRefusesServiceAnycastBeforeTheFirstRead(t *testing.T) {
 			continue
 		}
 		request := testAnycastPath(d, 47000+i)
-		if r, err := policy.InspectIngress(protocol.ProvideMode_Public, request, d.payload); err != nil || r != SecurityPolicyResultIncident {
-			t.Errorf("udp/%d to %s before the first read = %s (%v), want incident", d.port, d.ip, r, err)
+		if r, err := policy.InspectIngress(protocol.ProvideMode_Public, request, d.payload); err != nil || r != SecurityPolicyResultDrop {
+			t.Errorf("udp/%d to %s before the first read = %s (%v), want drop", d.port, d.ip, r, err)
 		}
 		if count := stats.Reasons(false)[SecurityPolicyReasonProviderLocal][newSecurityDestinationPort(request)]; count == 0 {
 			t.Errorf("udp/%d to %s before the first read: no provider-local count; reasons = %v", d.port, d.ip, stats.Reasons(false))
+		}
+		if count := stats.Reasons(false)[SecurityPolicyReasonProviderLocalUnknown][newSecurityDestinationPort(request)]; count != 0 {
+			t.Errorf("udp/%d to %s before the first read: counted as provider-local-unknown; reasons = %v", d.port, d.ip, stats.Reasons(false))
 		}
 	}
 }

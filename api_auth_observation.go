@@ -94,11 +94,15 @@ func WithAuthNetworkClientObservations(ctx context.Context, observations *AuthNe
 
 type authPostProgress struct {
 	phase atomic.Int32
+	// the observation whose last post this attempt is
+	observation *authRequestObservation
 }
 
 // A new POST replaces the previous attempt's progress. Its trace owns a
 // separate cell, so a late callback from an earlier route cannot advance the
-// current attempt. Hello discovery never receives one of these traces.
+// current attempt. Hello discovery never receives one of these traces. When
+// attempts overlap (a silent-route copy beside the attempt it copies), the
+// attempt whose result the request takes is the last post (answered).
 type authRequestObservation struct {
 	counts      *AuthNetworkClientObservations
 	lastPost    atomic.Pointer[authPostProgress]
@@ -122,7 +126,7 @@ func traceAuthPostAttempt(ctx context.Context) (context.Context, *authPostProgre
 	if observation == nil {
 		return ctx, nil
 	}
-	progress := &authPostProgress{}
+	progress := &authPostProgress{observation: observation}
 	progress.phase.Store(int32(authPreWrite))
 	observation.lastPost.Store(progress)
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
@@ -132,6 +136,15 @@ func traceAuthPostAttempt(ctx context.Context) (context.Context, *authPostProgre
 			}
 		},
 	}), progress
+}
+
+// The request takes this attempt's result, though another attempt began
+// after it: its progress is the request's again. Called once the other
+// attempts are joined, so none replaces it after.
+func (self *authPostProgress) answered() {
+	if self != nil {
+		self.observation.lastPost.Store(self)
+	}
 }
 
 func (self *authPostProgress) responseHeaders(response *http.Response, err error) {

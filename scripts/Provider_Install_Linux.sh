@@ -283,9 +283,12 @@ file_sha256 ()
     fi
 }
 
-# The release signs SHA256SUMS ("<sha256>  <name>" lines) with this Ed25519
-# key; SHA256SUMS.sig holds the base64 signature. Staged: until every
-# release carries it, a missing signature or a missing verifier only warns.
+# The release signs SHA256SUMS ("<sha256>  <name>" lines) twice:
+# SHA256SUMS.sig holds the Ed25519 signature (this key), and SHA256SUMS.sigs
+# holds Ed25519 and ML-DSA-87. A shell script can't check ML-DSA-87, so the
+# installed provider checks both (provider check-release); without one,
+# OpenSSL 3 checks the Ed25519 signature. Staged: until every release carries
+# them, a missing signature or a missing checker only warns.
 # URNETWORK_TEST_RELEASE_SIG_KEY exists for the tests, which sign with a
 # key they generate.
 release_sig_key="${URNETWORK_TEST_RELEASE_SIG_KEY:-Qm4V/UTZcuIRMFJuAzDhxf2CK6ycwxF0HFOcFhXBIYQ=}"
@@ -304,9 +307,23 @@ sig_openssl ()
     return 1
 }
 
-# release_sig_check FILE NAME SUMS SIG: checks SIG over SUMS with the release
-# key, then FILE's sha256 against the SUMS line for NAME. SUMS and SIG are
-# downloaded files, or empty when the release has none.
+# sig_provider: prints the installed provider program when it has
+# `check-release' (older ones don't); it checks ML-DSA-87 too. Only the exact
+# answer counts: an older program may exit 0 on a command it doesn't know.
+sig_provider ()
+{
+    sp_bin="${install_path:-}/bin/urnetwork"
+    [ -n "${install_path:-}" ] && [ -x "$sp_bin" ] || return 1
+    [ "$("$sp_bin" check-release --probe 2> /dev/null < /dev/null)" = "check-release 1" ] || return 1
+    echo "$sp_bin"
+}
+
+# release_sig_check FILE NAME SUMS SIG [SIGS VERSION]: checks FILE against the
+# release's signed SHA256SUMS. The installed provider checks both signatures
+# when it can (VERSION is the release's, which NAME carries); else OpenSSL 3
+# checks SIG over SUMS with the release key, then FILE's sha256 against the
+# SUMS line for NAME. SUMS, SIG and SIGS are downloaded files, or empty when
+# the release has none.
 # Returns 0 verified, 1 refuse (reason on stderr), 2 not checked (warned).
 release_sig_check ()
 {
@@ -314,7 +331,27 @@ release_sig_check ()
     rs_name="$2"
     rs_sums="$3"
     rs_sig="$4"
-    if [ -z "$rs_sums" ] || [ ! -s "$rs_sums" ] || [ -z "$rs_sig" ] || [ ! -s "$rs_sig" ]; then
+    rs_sigs="${5:-}"
+    rs_version="${6:-}"
+    if [ -n "$rs_version" ] && [ -n "$rs_sums" ] && [ -s "$rs_sums" ] && rs_provider="$(sig_provider)"; then
+        set -- check-release --release="$rs_version" --name="$rs_name" --file="$rs_file" --sums="$rs_sums"
+        [ -n "$rs_sig" ] && set -- "$@" --sig="$rs_sig"
+        [ -n "$rs_sigs" ] && set -- "$@" --sigs="$rs_sigs"
+        rs_status=0
+        "$rs_provider" "$@" > /dev/null < /dev/null || rs_status=$?
+        case "$rs_status" in
+            0)
+                return 0
+                ;;
+            3)
+                rs_why="the release has no signed SHA256SUMS"
+                ;;
+            *)
+                echo "the installed provider refused the download (provider check-release)" >&2
+                return 1
+                ;;
+        esac
+    elif [ -z "$rs_sums" ] || [ ! -s "$rs_sums" ] || [ -z "$rs_sig" ] || [ ! -s "$rs_sig" ]; then
         rs_why="the release has no signed SHA256SUMS"
     elif ! rs_ssl="$(sig_openssl)"; then
         rs_why="no OpenSSL 3 here to check the release signature"
@@ -1244,9 +1281,54 @@ valid_tools_script ()
         sh -n "$1" 2>/dev/null
 }
 
+# signed_tools_script OUT: puts the release's copy of this script
+# (Provider_Install_Linux-<version>.sh, listed in its signed SHA256SUMS) in
+# OUT and checks it. Returns release_sig_check's status (0 checked, 1 refused,
+# 2 not checked), or 3 when the release has no copy.
+signed_tools_script ()
+{
+    st_out="$1"
+    st_version="${version_to_install#v}"
+    st_name="Provider_Install_Linux-$st_version.sh"
+    st_url=""
+    st_sums_url=""
+    st_sig_url=""
+    st_sigs_url=""
+    tab="$(printf '\t')"
+
+    while IFS="$tab" read -r a_name a_url a_digest; do
+        case "$a_name" in
+            "$st_name") st_url="$a_url" ;;
+            SHA256SUMS) st_sums_url="$a_url" ;;
+            SHA256SUMS.sig) st_sig_url="$a_url" ;;
+            SHA256SUMS.sigs) st_sigs_url="$a_url" ;;
+        esac
+    done <<EOF
+$(release_assets "$release_json")
+EOF
+
+    [ -n "$st_url" ] && download_quiet "$st_url" "$st_out" || return 3
+    st_sums=""
+    st_sig=""
+    st_sigs=""
+    [ -n "$st_sums_url" ] && download_quiet "$st_sums_url" "$workdir/tools.SHA256SUMS" && st_sums="$workdir/tools.SHA256SUMS"
+    [ -n "$st_sig_url" ] && download_quiet "$st_sig_url" "$workdir/tools.SHA256SUMS.sig" && st_sig="$workdir/tools.SHA256SUMS.sig"
+    [ -n "$st_sigs_url" ] && download_quiet "$st_sigs_url" "$workdir/tools.SHA256SUMS.sigs" && st_sigs="$workdir/tools.SHA256SUMS.sigs"
+    st_status=0
+    release_sig_check "$st_out" "$st_name" "$st_sums" "$st_sig" "$st_sigs" "$st_version" || st_status=$?
+    return "$st_status"
+}
+
 # Picks the urnet-tools to install into $workdir/tools.sh before anything is
-# changed. An update takes the newest one from $script_url, so installer fixes
-# reach existing installs; `curl | sh' has no file of its own and must fetch too.
+# changed. A fresh install run from this file installs this file. Otherwise
+# it takes the copy in the release it installs from, so installer fixes reach
+# existing installs, and only when that copy passes the signature check; a
+# copy the check refuses is never used, and with an installed provider that
+# can check, an unchecked copy isn't either. Staged: while there is no such
+# provider (none yet, or one too old) and no OpenSSL 3, the copy is taken
+# unchecked, with a warning; the provider it installs checks the next one.
+# A URL set by hand (URNETWORK_TOOLS_URL: a fork or a test) is used as before,
+# with a warning that it is not signed.
 prepare_tools_script ()
 {
     tools_file="$workdir/tools.sh"
@@ -1257,29 +1339,63 @@ prepare_tools_script ()
         self_file="$0"
     fi
 
-    if [ "$operation" != "install" ] || [ -z "$self_file" ]; then
-        if network_fetch "$script_url" > "$fetched_file" 2>/dev/null && valid_tools_script "$fetched_file"; then
-            if [ "$(script_tools_version "$fetched_file")" -ge "$tools_version" ]; then
-                cp "$fetched_file" "$tools_file"
-                return 0
-            fi
+    if [ "$operation" = "install" ] && [ -n "$self_file" ]; then
+        cp "$self_file" "$tools_file"
+        return 0
+    fi
 
-            fetch_problem="is older than this one"
+    use_fetched=0
+    fetch_problem=""
+
+    if [ "$script_url" != "$default_script_url" ]; then
+        if network_fetch "$script_url" > "$fetched_file" 2>/dev/null; then
+            pr_err "warning: the urnet-tools at %s is not signed; using it as set" "$script_url"
+            use_fetched=1
+        else
+            fetch_problem="could not be downloaded from $script_url"
+        fi
+    else
+        st_status=0
+        signed_tools_script "$fetched_file" || st_status=$?
+
+        if [ "$st_status" -eq 0 ]; then
+            use_fetched=1
+        elif [ "$st_status" -eq 1 ]; then
+            fetch_problem="was refused by the signature check"
+        elif sig_provider > /dev/null; then
+            fetch_problem="could not be checked against the release's signatures"
+        elif [ "$st_status" -eq 2 ]; then
+            pr_err "warning: Nothing here can check the release's urnet-tools; taking it unchecked this once"
+            use_fetched=1
+        elif network_fetch "$script_url" > "$fetched_file" 2>/dev/null; then
+            pr_err "warning: The release has no signed urnet-tools; taking the one at %s unchecked this once" "$script_url"
+            use_fetched=1
         else
             fetch_problem="could not be downloaded"
         fi
+    fi
 
-        if [ -z "$self_file" ]; then
-            pr_err "Could not get urnet-tools: the one at %s %s" "$script_url" "$fetch_problem"
-            pr_err "Installing from a fork or branch? Pass the same URL to sh:"
-            pr_err "  curl -fsSL <url> | URNETWORK_TOOLS_URL=<url> sh"
-            pr_err "Nothing was changed"
-            exit 1
+    if [ "$use_fetched" -eq 1 ]; then
+        if ! valid_tools_script "$fetched_file"; then
+            fetch_problem="is not a whole urnet-tools"
+        elif [ "$(script_tools_version "$fetched_file")" -lt "$tools_version" ]; then
+            fetch_problem="is older than this one"
+        else
+            cp "$fetched_file" "$tools_file"
+            return 0
         fi
+    fi
 
-        if [ "$operation" != "install" ]; then
-            pr_err "warning: Keeping this urnet-tools; the one at %s %s" "$script_url" "$fetch_problem"
-        fi
+    if [ -z "$self_file" ]; then
+        pr_err "Could not get urnet-tools: the release's copy %s" "$fetch_problem"
+        pr_err "Installing from a fork or branch? Pass the same URL to sh:"
+        pr_err "  curl -fsSL <url> | URNETWORK_TOOLS_URL=<url> sh"
+        pr_err "Nothing was changed"
+        exit 1
+    fi
+
+    if [ "$operation" != "install" ]; then
+        pr_err "warning: Keeping this urnet-tools; the release's copy %s" "$fetch_problem"
     fi
 
     cp "$self_file" "$tools_file"
@@ -1567,7 +1683,6 @@ do_install ()
     trap 'exit 1' INT TERM HUP
 
     take_lock
-    prepare_tools_script
 
     if [ "$tag" = "latest" ]; then
         api_url="$api_base/releases/latest"
@@ -1591,6 +1706,9 @@ do_install ()
         pr_err "Could not read the release information for tag: %s" "$tag"
         exit 1
     fi
+
+    # the urnet-tools to install, before anything is changed
+    prepare_tools_script
 
     if [ "$operation" = "update" ]; then
         current="$(installed_version)"
@@ -1627,6 +1745,7 @@ do_install ()
     all_digest=""
     sums_url=""
     sums_sig_url=""
+    sums_sigs_url=""
     tab="$(printf '\t')"
 
     assets="$(release_assets "$release_json")"
@@ -1648,6 +1767,10 @@ do_install ()
 
             SHA256SUMS.sig)
                 sums_sig_url="$a_url"
+                ;;
+
+            SHA256SUMS.sigs)
+                sums_sigs_url="$a_url"
                 ;;
 
             urnetwork-provider-*.tar.gz)
@@ -1711,19 +1834,22 @@ EOF
     # the signed SHA256SUMS, when the release has one
     sums_file=""
     sums_sig_file=""
-    if [ -n "$sums_url" ] && [ -n "$sums_sig_url" ]; then
+    sums_sigs_file=""
+    if [ -n "$sums_url" ] && { [ -n "$sums_sig_url" ] || [ -n "$sums_sigs_url" ]; }; then
         if download_quiet "$sums_url" "$workdir/SHA256SUMS" &&
-            download_quiet "$sums_sig_url" "$workdir/SHA256SUMS.sig"; then
+            { [ -z "$sums_sig_url" ] || download_quiet "$sums_sig_url" "$workdir/SHA256SUMS.sig"; } &&
+            { [ -z "$sums_sigs_url" ] || download_quiet "$sums_sigs_url" "$workdir/SHA256SUMS.sigs"; }; then
             sums_file="$workdir/SHA256SUMS"
-            sums_sig_file="$workdir/SHA256SUMS.sig"
+            [ -n "$sums_sig_url" ] && sums_sig_file="$workdir/SHA256SUMS.sig"
+            [ -n "$sums_sigs_url" ] && sums_sigs_file="$workdir/SHA256SUMS.sigs"
         else
-            pr_err "Failed to download the release's SHA256SUMS and its signature"
+            pr_err "Failed to download the release's SHA256SUMS and its signatures"
             exit 1
         fi
     fi
 
     sig_status=0
-    release_sig_check "$tarball" "$dl_name" "$sums_file" "$sums_sig_file" || sig_status=$?
+    release_sig_check "$tarball" "$dl_name" "$sums_file" "$sums_sig_file" "$sums_sigs_file" "${version_to_install#v}" || sig_status=$?
     if [ "$sig_status" -eq 1 ]; then
         pr_err "Nothing was installed; try again later"
         exit 1

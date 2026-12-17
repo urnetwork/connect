@@ -124,6 +124,8 @@ func HttpPostOnceWithStrategyRaw(
 		attemptContext,
 		clientStrategy.settings.RequestTimeout,
 		nil,
+		// a mutation goes out once: never a hedged copy on another route
+		false,
 	)
 	if result == nil {
 		cause := ctx.Err()

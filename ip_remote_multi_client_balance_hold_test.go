@@ -168,6 +168,9 @@ func newBalanceHoldTestHarness(t *testing.T, configure ...func(*MultiClientSetti
 		emptyEntered: make(chan struct{}), emptyRelease: make(chan struct{}),
 		availableEntered: make(chan struct{}), availableRelease: make(chan struct{})}}
 	t.Cleanup(func() {
+		// Channel and enumerator retirement may finish after CloseAndWait (a
+		// channel retires its identity on a context.AfterFunc cleanup).
+		h.settle()
 		_, _, mints, retired := g.counts()
 		if mints != retired {
 			t.Errorf("joined public fixture retired %d of %d actual minted identities", retired, mints)

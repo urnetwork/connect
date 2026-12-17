@@ -433,7 +433,7 @@ func (self *ExtenderDirectory) nearPeerKeyHexes(count int, ownKeyHex string) ([]
 			if address == nil || address.publicKeyHex != keyHex || extenderBefore(now, address.holdUntilTime) {
 				continue
 			}
-			if bestAddress == nil || self.compareCandidateWithLock(address, bestAddress, now) < 0 {
+			if bestAddress == nil || self.compareCandidateWithLock(address, bestAddress, now, nil) < 0 {
 				bestAddress = address
 			}
 		}
@@ -444,7 +444,7 @@ func (self *ExtenderDirectory) nearPeerKeyHexes(count int, ownKeyHex string) ([]
 	if 0 < count && count < len(nearPeers) {
 		// only a pool larger than what is asked needs the order
 		slices.SortFunc(nearPeers, func(a nearPeer, b nearPeer) int {
-			if c := self.compareCandidateWithLock(a.address, b.address, now); c != 0 {
+			if c := self.compareCandidateWithLock(a.address, b.address, now, nil); c != 0 {
 				return c
 			}
 			return strings.Compare(a.keyHex, b.keyHex)
@@ -596,7 +596,7 @@ func (self *ExtenderDirectory) peerCandidate(keyHex string, ipVersion int) *Exte
 		if extenderBefore(now, address.holdUntilTime) || extenderBefore(now, address.limitedUntilTime) {
 			continue
 		}
-		if bestAddress == nil || self.compareCandidateWithLock(address, bestAddress, now) < 0 {
+		if bestAddress == nil || self.compareCandidateWithLock(address, bestAddress, now, nil) < 0 {
 			bestAddress = address
 		}
 	}

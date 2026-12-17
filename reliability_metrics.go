@@ -200,8 +200,58 @@ type reliabilityMetrics struct {
 	groupsFollowed  atomic.Uint64
 	groupsScattered atomic.Uint64
 
+	// the blackhole verdicts that removed an exit, by reason, by the distinct
+	// destinations of their evidence, and by whether the provider signaled a
+	// dial failure on the exit while the evidence built up or said nothing
+	// (VerdictRemovalCounts). Written once per removal, never per packet.
+	verdictRemovals [verdictRemovalReasonCount][verdictRemovalDestinationBucketCount][2]atomic.Uint64
+
 	pendingLock sync.Mutex
 	pending     map[recoveryKey]pendingRecovery
+}
+
+// A blackhole verdict reason, as the removal counters break removals down.
+type VerdictRemovalReason int
+
+const (
+	// nothing the exit was sent is acknowledged (no-send-ack)
+	VerdictRemovalNoSendAck VerdictRemovalReason = iota
+	// sends are acknowledged and nothing comes back (no-receive-ack)
+	VerdictRemovalNoReceiveAck
+	// connects go unanswered and the exit has established nothing
+	// (no-receive-syn)
+	VerdictRemovalNoReceiveSyn
+	verdictRemovalReasonCount
+)
+
+// The destination buckets of the removal counters: one (or none), two, and
+// three or more distinct destinations.
+const verdictRemovalDestinationBucketCount = 3
+
+// VerdictRemovalCounts are the blackhole verdicts that removed an exit:
+// [reason][destinations][signaled]. destinations is the bucket of the distinct
+// destinations of the evidence (0: one or none, 1: two, 2: three or more): of
+// the unanswered connect attempt for no-receive-syn, of the stats window's
+// unanswered receive offers for no-receive-ack and of its sends for
+// no-send-ack. signaled is 1 when the provider signaled a dial failure on the
+// exit while the evidence built up, 0 when it said nothing.
+type VerdictRemovalCounts [verdictRemovalReasonCount][verdictRemovalDestinationBucketCount][2]uint64
+
+// The removal count of the reason, destination bucket and signal.
+func (self VerdictRemovalCounts) Count(reason VerdictRemovalReason, destinations int, signaled bool) uint64 {
+	if reason < 0 || verdictRemovalReasonCount <= reason {
+		return 0
+	}
+	signal := 0
+	if signaled {
+		signal = 1
+	}
+	return self[reason][verdictRemovalDestinationBucket(destinations)][signal]
+}
+
+// The bucket of a distinct destination count: one or none, two, three or more.
+func verdictRemovalDestinationBucket(destinations int) int {
+	return min(max(destinations, 1), verdictRemovalDestinationBucketCount) - 1
 }
 
 func newReliabilityMetrics() *reliabilityMetrics {
@@ -297,6 +347,19 @@ func (self *reliabilityMetrics) removalDeferred() {
 		return
 	}
 	self.removalsDeferred.Add(1)
+}
+
+// verdictRemoval counts one exit removed by a blackhole verdict
+// (VerdictRemovalCounts).
+func (self *reliabilityMetrics) verdictRemoval(reason VerdictRemovalReason, destinations int, signaled bool) {
+	if self == nil || reason < 0 || verdictRemovalReasonCount <= reason {
+		return
+	}
+	signal := 0
+	if signaled {
+		signal = 1
+	}
+	self.verdictRemovals[reason][verdictRemovalDestinationBucket(destinations)][signal].Add(1)
 }
 
 func (self *reliabilityMetrics) probeSent() {
@@ -605,6 +668,13 @@ func (self *reliabilityMetrics) reset() {
 	self.schedulerPausesDetected.Store(0)
 	self.groupsFollowed.Store(0)
 	self.groupsScattered.Store(0)
+	for reason := range self.verdictRemovals {
+		for bucket := range self.verdictRemovals[reason] {
+			for signal := range self.verdictRemovals[reason][bucket] {
+				self.verdictRemovals[reason][bucket][signal].Store(0)
+			}
+		}
+	}
 
 	self.pendingLock.Lock()
 	defer self.pendingLock.Unlock()
@@ -690,6 +760,11 @@ type ReliabilityMetricsSnapshot struct {
 	// egress ip split on suspicion.
 	GroupsFollowed  uint64
 	GroupsScattered uint64
+
+	// VerdictRemovals are the blackhole verdicts that removed an exit, by
+	// reason, by the distinct destinations of their evidence and by whether
+	// the provider signaled a dial failure on the exit (VerdictRemovalCounts).
+	VerdictRemovals VerdictRemovalCounts
 }
 
 func (self *reliabilityMetrics) snapshot() *ReliabilityMetricsSnapshot {
@@ -739,6 +814,13 @@ func (self *reliabilityMetrics) snapshot() *ReliabilityMetricsSnapshot {
 
 		GroupsFollowed:  self.groupsFollowed.Load(),
 		GroupsScattered: self.groupsScattered.Load(),
+	}
+	for reason := range self.verdictRemovals {
+		for bucket := range self.verdictRemovals[reason] {
+			for signal := range self.verdictRemovals[reason][bucket] {
+				snapshot.VerdictRemovals[reason][bucket][signal] = self.verdictRemovals[reason][bucket][signal].Load()
+			}
+		}
 	}
 
 	if 0 < exitLossEvents {

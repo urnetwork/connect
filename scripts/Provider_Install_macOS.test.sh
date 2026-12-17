@@ -275,6 +275,80 @@ sig_tests ()
     unset URNETWORK_TEST_RELEASE_SIG_KEY
 }
 
+# signed_tools_tests: the installed provider checks both signatures (provider
+# check-release), also without OpenSSL 3, and urnet-tools replaces itself only
+# with the release's copy, only when the check passes
+signed_tools_tests ()
+{
+    awk '/^(say|warn|fetch|release_named_url|sig_openssl|sig_provider|release_sig_check|valid_tools_script|signed_tools_script|get_tools_script) \(\)$/ { on=1 } on { print } on && /^}$/ { on=0 }' \
+        "$script" > "$run_dir/tools-funcs.sh"
+    st="$run_dir/signed-tools"
+    mkdir -p "$st/install/bin" "$st/none" "$st/old/bin"
+    cat > "$st/install/bin/urnetwork" <<STUB
+#!/bin/sh
+[ "\$1" = check-release ] || exit 1
+[ "\$2" = --probe ] && { echo "check-release 1"; exit 0; }
+echo "\$*" >> "$st/calls"
+exit "\$(cat "$st/code")"
+STUB
+    # an older provider: exits 0 for any command, and has no check-release
+    printf '#!/bin/sh\nexit 0\n' > "$st/old/bin/urnetwork"
+    chmod +x "$st/install/bin/urnetwork" "$st/old/bin/urnetwork"
+    printf '%s\n' "#!/bin/sh" "# urnet-tools for macOS" "echo release copy" > "$st/release-copy.sh"
+    printf '%s\n' "#!/bin/sh" "# urnet-tools for macOS" "echo main copy" > "$st/main-copy.sh"
+    printf '%s\n' "#!/bin/sh" "# urnet-tools for macOS" '. "$FUNCS"' 'get_tools_script "$OUT" || echo none > "$OUT"' > "$st/self.sh"
+    echo sums > "$st/SHA256SUMS"
+    echo sig > "$st/SHA256SUMS.sig"
+    echo sigs > "$st/SHA256SUMS.sigs"
+    # $1 the provider ('' none, old, or its check-release answer), $2 whether
+    # the release has its copy; prints which urnet-tools was picked
+    st_case ()
+    {
+        rm -f "$run_dir/fixtures/Provider_Install_macOS-1.2.3-4.sh" "$st/out.sh"
+        : > "$st/calls"
+        st_assets='{"name": "x", "browser_download_url": "https://dl.test/x"}'
+        if [ "$2" = yes ]; then
+            cp "$st/release-copy.sh" "$run_dir/fixtures/Provider_Install_macOS-1.2.3-4.sh"
+            st_assets="$st_assets, {\"name\": \"Provider_Install_macOS-1.2.3-4.sh\", \"browser_download_url\": \"https://dl.test/Provider_Install_macOS-1.2.3-4.sh\"}"
+        fi
+        cp "$st/main-copy.sh" "$run_dir/fixtures/tools.sh"
+        st_install="$st/install"
+        st_sig="$st/SHA256SUMS.sig"
+        case "$1" in
+            "") st_install="$st/none"; st_sig="" ;;
+            old) st_install="$st/old"; st_sig="" ;;
+            *) echo "$1" > "$st/code" ;;
+        esac
+        release="{\"tag_name\": \"v1.2.3-4\", \"assets\": [$st_assets]}" FUNCS="$run_dir/tools-funcs.sh" OUT="$st/out.sh" \
+            me=urnet-tools from_installer=0 URNETWORK_TOOLS_URL=x URNETWORK_TOOLS_NO_SELF_UPDATE= \
+            tools_url=https://raw.test/Provider_Install_macOS.sh default_tools_url=https://raw.test/Provider_Install_macOS.sh \
+            version=v1.2.3-4 install_path="$st_install" sums_file="$st/SHA256SUMS" sums_sig_file="$st_sig" \
+            sums_sigs_file="$st/SHA256SUMS.sigs" release_sig_required=0 release_sig_key=x \
+            $sh_cmd "$st/self.sh" 2> "$st/err"
+        rm -f "$run_dir/fixtures/tools.sh"
+        if grep -q "echo release copy" "$st/out.sh"; then
+            echo release
+        elif grep -q "echo main copy" "$st/out.sh"; then
+            echo main
+        elif grep -q "^none" "$st/out.sh"; then
+            echo none
+        else
+            echo self
+        fi
+    }
+    [ "$(st_case 0 yes)" = release ] || fail "a checked release copy was not taken: $(cat "$st/err")"
+    grep -q -- "--name=Provider_Install_macOS-1.2.3-4.sh .*--sigs=$st/SHA256SUMS.sigs" "$st/calls" || fail "check-release got: $(cat "$st/calls")"
+    [ "$(st_case 10 yes)" = self ] || fail "a copy the check refused replaced urnet-tools"
+    grep -q "refused by the signature check" "$st/err" || fail "refused reason: $(cat "$st/err")"
+    [ "$(st_case 3 yes)" = self ] || fail "an unsigned copy replaced urnet-tools although the provider can check"
+    [ "$(st_case 0 no)" = self ] || fail "urnet-tools was replaced from main although the provider can check"
+    [ "$(st_case "" yes)" = release ] || fail "the staged update did not take the release copy: $(cat "$st/err")"
+    grep -q "unchecked this once" "$st/err" || fail "no staged warning: $(cat "$st/err")"
+    [ "$(st_case "" no)" = main ] || fail "the staged update without a release copy did not fall back: $(cat "$st/err")"
+    [ "$(st_case old yes)" = release ] || fail "an older provider was taken as a checker: $(cat "$st/err")"
+    grep -q "unchecked this once" "$st/err" || fail "older provider: no staged warning: $(cat "$st/err")"
+}
+
 install_dir () { echo "$HOME/.local/share/urnetwork-provider"; }
 tools () { URNETWORK_PROVIDER_INSTALL="" $sh_cmd "$(install_dir)/bin/urnet-tools" "$@"; }
 loaded () { [ -f "$run_dir/launchd/$1" ]; }
@@ -620,6 +694,7 @@ run_tests ()
     grep -q "Provider_Install_Linux.sh" "$run_dir/out" || fail "Linux refusal does not point to the Linux installer"
 
     sig_tests
+    signed_tools_tests
 
     rm -rf "$run_dir"
 }
