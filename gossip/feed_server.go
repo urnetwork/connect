@@ -25,7 +25,11 @@
 // The operator's post-quantum proof of each record and revocation (G8,
 // connect PLATFORM-AUTH.md §12) is sent only to a client that asks for it
 // (`ExtenderFeedRequest.PostQuantum`, a client with post quantum on); every
-// other client gets the records as they were before the proof.
+// other client gets the records as they were before the proof. A directory
+// drops each proof once its message is checked unless a feed serves it, so
+// the server marks its directory served from construction to Close
+// (connect.ExtenderDirectory.ServePostQuantumProofs): this is the role whose
+// directory keeps them.
 //
 // The server is safe for concurrent use.
 
@@ -86,6 +90,9 @@ type FeedServer struct {
 	directory *connect.ExtenderDirectory
 	// the identity whose record is served first, empty on a node that has none
 	ownPublicKey []byte
+	// ends the directory's keeping of the post-quantum proofs this server
+	// sends (connect.ExtenderDirectory.ServePostQuantumProofs)
+	releasePostQuantumProofs func()
 
 	stateLock       sync.Mutex
 	subscriberCount int
@@ -102,19 +109,22 @@ func NewFeedServer(
 	}
 	cancelCtx, cancel := context.WithCancel(ctx)
 	return &FeedServer{
-		ctx:          cancelCtx,
-		cancel:       cancel,
-		log:          loggerOrDefault(settings.Log),
-		settings:     settings,
-		directory:    directory,
-		ownPublicKey: append([]byte(nil), ownPublicKey...),
+		ctx:                      cancelCtx,
+		cancel:                   cancel,
+		log:                      loggerOrDefault(settings.Log),
+		settings:                 settings,
+		directory:                directory,
+		ownPublicKey:             append([]byte(nil), ownPublicKey...),
+		releasePostQuantumProofs: directory.ServePostQuantumProofs(),
 	}
 }
 
 // Ends every open stream by cancelling the serves, which return and let the
-// extender close their connections.
+// extender close their connections, and ends the directory's keeping of the
+// proofs for this server.
 func (self *FeedServer) Close() {
 	self.cancel()
+	self.releasePostQuantumProofs()
 }
 
 // What the log says of a request that could not be read: which kind of failure it was,

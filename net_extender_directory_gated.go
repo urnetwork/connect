@@ -571,10 +571,11 @@ func (self *ExtenderDirectory) ApplyReleaseRecord(
 		}
 	}
 	self.verified()
-	if err := self.checkPostQuantumRecord(record, body); err != nil {
+	postQuantumOutcome, err := self.checkPostQuantumRecord(record, body)
+	if err != nil {
 		return false, err
 	}
-	return self.applyVerifiedRecord(record, body, keySet, generation, ExtenderSourceRelease)
+	return self.applyVerifiedRecord(record, body, keySet, generation, ExtenderSourceRelease, postQuantumOutcome)
 }
 
 // Drops every gated record the directory holds, with the addresses only they
