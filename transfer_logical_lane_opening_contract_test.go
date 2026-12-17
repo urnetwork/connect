@@ -828,8 +828,12 @@ func TestLogicalLaneOpeningHoldKeepsLightFlowLatency(t *testing.T) {
 
 // The same comparison over the cellular suite's slow links (poor LTE and very
 // poor, cellular_link_model_test.go), carried as a hosted device's h1 stream:
-// the hold costs a page's flows and a bulk transfer no time on a slow, lossy
-// cell link, and the page still opens one contract.
+// the hold costs a page's flows and a transfer past the mark no time on a slow,
+// lossy cell link, and the page still opens one contract. The model puts every
+// segment on the air at once, with no congestion window, so a transfer far past
+// what its radio queue holds collapses into retransmission backoff in both arms
+// (4x128 KiB on poor LTE: ack lifetimes expire with the hold and without it);
+// 4x32 KiB crosses the mark and stays within what the model carries.
 func TestCellularLogicalLaneOpeningHoldKeepsThroughputAndLatency(t *testing.T) {
 	for _, profile := range cellularProfiles() {
 		pairSettings := laneContractPairSettings{cellular: &profile}
@@ -839,9 +843,9 @@ func TestCellularLogicalLaneOpeningHoldKeepsThroughputAndLatency(t *testing.T) {
 			light    bool
 		}{
 			{name: "light 8x3", workload: laneContractLight(t), light: true},
-			{name: "bulk 4x128KiB", workload: laneContractBulk(t, 16)},
+			{name: "transfer 4x32KiB", workload: laneContractBulk(t, 4)},
 		} {
-			held, open := laneContractHoldArms(t, pairSettings, nil, 8, c.workload)
+			held, open := laneContractHoldArms(t, pairSettings, nil, 16, c.workload)
 			t.Logf("%s %s: hold %s; no hold %s", profile.name, c.name, held, open)
 			if laneContractHoldSlower(held, open, open.mean()/20+profile.rtt+profile.rttJitter) {
 				t.Errorf("%s %s: hold mean %s, more than 5%% and a round trip over no hold %s beyond the noise", profile.name, c.name, held.mean(), open.mean())
