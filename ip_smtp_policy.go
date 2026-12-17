@@ -12,6 +12,7 @@ import (
 )
 
 var errSmtpEncryptionRequired = errors.New("SMTP encryption required")
+var errSmtpConnectionLimit = errors.New("SMTP connection limit")
 
 // SMTP routing and encryption policy is enforced before the general CFAA
 // policy. Port 25 is deliberately local-only. Port 465 must begin with a TLS
@@ -52,6 +53,27 @@ type SmtpGuardSettings struct {
 	// ledger (natSmtpFlowBytes), which bounds them. Nonpositive disables the
 	// bound.
 	MaxNegotiatingFlowCount int
+
+	// The rolling window of MaxOwnerConnectionCount. Nonpositive disables the
+	// connection limit.
+	OwnerConnectionWindow time.Duration
+	// The most mail connections one owner opens in any OwnerConnectionWindow.
+	// A connection is a SYN to TCP 465 or 587 that opens a flow; a
+	// retransmitted SYN is the same connection. On a provider an owner is one
+	// remote client (the authenticated source), so this limits each client on
+	// each provider it uses, which is all a provider can see. A client's own
+	// guard has one owner, the device, so it limits the device across all its
+	// providers. Past the limit the connection is refused with a reset, and
+	// the owner may connect again once its oldest connection in the window is
+	// older than the window. Nonpositive disables the limit.
+	MaxOwnerConnectionCount int
+	// The most owners whose connection times the guard keeps. An owner's
+	// times are kept until they leave the window, across its flows,
+	// reconnects and disconnects, so reconnecting does not reset its count.
+	// With the table full a new owner's connection is refused, never another
+	// owner's times dropped; times are expired at the idle reap
+	// (smtpFlowIdleReapInterval). Nonpositive disables the bound.
+	MaxConnectionOwnerCount int
 }
 
 // The bounds the multi client's guard, and a guard built without settings,
@@ -66,6 +88,19 @@ func DefaultSmtpGuardSettings() *SmtpGuardSettings {
 		// and completes in one round trip, after which the guard frees the
 		// prefix, so 8 at once (0.6 MiB at most) is ample.
 		MaxNegotiatingFlowCount: MemoryLowTierCount(1024, 8),
+		// Mail through providers is for people's own mail apps, not bulk
+		// sending (owner decision, 2026-12-17; docs/IP_SECURITY.md "Mail
+		// connection limit"). A mail app opens one submission connection per
+		// message it sends, two when IPv4 and IPv6 race on a slow path, plus
+		// a few to set up an account or retry. A busy office worker sends a
+		// few dozen messages a day, so even a whole day's mail sent in one
+		// hour stays under 60. The bulk mail that got a provider's host to
+		// warn it was 349 and then 2,491 connections an hour, to 114 and 569
+		// servers: 6 and 40 times this limit.
+		OwnerConnectionWindow:   time.Hour,
+		MaxOwnerConnectionCount: 60,
+		// as many owners as MaxFlowCount has flows
+		MaxConnectionOwnerCount: 1024,
 	}
 }
 
@@ -83,6 +118,9 @@ type smtpEgressInspection struct {
 	verdict        smtpEgressVerdict
 	becameSecure   bool
 	becameRejected bool
+	// the rejection is the owner's connection limit
+	// (SmtpGuardSettings.MaxOwnerConnectionCount)
+	connectionLimited bool
 }
 
 func smtpRoutesLocally(ipPath *IpPath) bool {
@@ -182,6 +220,8 @@ func (self *smtpEgressGuard) retireReturn(ipPath *IpPath) {
 }
 
 // retireOwner removes every tuple owned by an authenticated provider sender.
+// It keeps the sender's connection times, so a sender that disconnects and
+// reconnects keeps its count toward MaxOwnerConnectionCount.
 func (self *smtpEgressGuard) retireOwner(ownerId Id) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -240,6 +280,12 @@ type smtpTlsScratch struct {
 // closed connection, passes with nothing to inspect, so a closed connection
 // holds no slot of the flow bounds (SmtpGuardSettings).
 //
+// The guard also limits how many mail connections each owner opens in a
+// rolling window (SmtpGuardSettings.MaxOwnerConnectionCount), so a client
+// cannot send bulk mail from a provider's address. It counts the SYNs that
+// open a flow, as the provider's nat opens an upstream connection only on a
+// SYN, and keeps each owner's connection times apart from its flows.
+//
 // One lock is intentionally sufficient: it is touched only by ports 465/587,
 // and a single SMTP stream's packets are ordered through the lock. The map and
 // every field have useful zero values, which keeps fixture-built clients safe:
@@ -254,6 +300,38 @@ type smtpEgressGuard struct {
 	clock                uint64
 	timeNow              func() time.Time
 	nextIdleReapTime     time.Time
+	// each owner's mail connections in the window
+	ownerConnections map[Id]*smtpOwnerConnections
+	// the time the connection offsets count from, the guard's first
+	// connection check; it keeps the clock's monotonic reading
+	connectionTimeOrigin time.Time
+}
+
+// One owner's mail connections in the window: their start times as offsets
+// from the guard's connectionTimeOrigin, oldest first. The offsets have the
+// capacity of SmtpGuardSettings.MaxOwnerConnectionCount from the start, and the
+// record is charged to the guard's memory budget for as long as it is kept.
+type smtpOwnerConnections struct {
+	memory       natMemoryReservation
+	startOffsets []time.Duration
+}
+
+// Drops the start times that are window or more before nowOffset.
+func (self *smtpOwnerConnections) expire(nowOffset time.Duration, window time.Duration) {
+	expiredCount := 0
+	for expiredCount < len(self.startOffsets) && window <= nowOffset-self.startOffsets[expiredCount] {
+		expiredCount += 1
+	}
+	if 0 < expiredCount {
+		keptCount := copy(self.startOffsets, self.startOffsets[expiredCount:])
+		self.startOffsets = self.startOffsets[:keptCount]
+	}
+}
+
+// What one owner's record is charged: the record and its map slot, and its
+// offsets.
+func smtpOwnerConnectionsByteCount(maxOwnerConnectionCount int) ByteCount {
+	return natSmtpOwnerConnectionsFixedBytes + ByteCount(maxOwnerConnectionCount)*8
 }
 
 func (self *smtpEgressGuard) inspect(ipPath *IpPath, payload []byte) smtpEgressVerdict {
@@ -311,9 +389,25 @@ func (self *smtpEgressGuard) inspectForOwnerResult(
 	if ipPath.Syn {
 		segmentSequence += 1
 		if flow == nil || !flow.synSeen || flow.synSeq != ipPath.SequenceNumber {
+			// a new connection, which counts toward the owner's limit only
+			// once it is admitted
+			if !self.connectionAllowedWithLock(key.ownerId, now) {
+				return smtpEgressInspection{
+					verdict:           smtpEgressReject,
+					becameRejected:    true,
+					connectionLimited: true,
+				}
+			}
 			var admitted bool
 			flow, admitted = self.newFlowWithLock(key, ipPath.DestinationPort, now)
 			if !admitted {
+				return smtpEgressInspection{
+					verdict:        smtpEgressReject,
+					becameRejected: true,
+				}
+			}
+			if !self.recordConnectionWithLock(key.ownerId, now) {
+				self.deleteFlowWithLock(key)
 				return smtpEgressInspection{
 					verdict:        smtpEgressReject,
 					becameRejected: true,
@@ -408,7 +502,77 @@ func (self *smtpEgressGuard) reapIdleFlowsWithLock(now time.Time) {
 			self.deleteFlowWithLock(key)
 		}
 	}
+	if 0 < len(self.ownerConnections) {
+		// an owner whose connections have all left the window frees its slot
+		nowOffset := self.connectionOffsetWithLock(now)
+		window := self.settingsWithLock().OwnerConnectionWindow
+		for ownerId, connections := range self.ownerConnections {
+			connections.expire(nowOffset, window)
+			if len(connections.startOffsets) == 0 {
+				connections.memory.release()
+				delete(self.ownerConnections, ownerId)
+			}
+		}
+	}
 	self.nextIdleReapTime = now.Add(smtpFlowIdleReapInterval)
+}
+
+// connectionOffsetWithLock returns now as an offset from the guard's
+// connection time origin, which the first call sets. Caller holds stateLock.
+func (self *smtpEgressGuard) connectionOffsetWithLock(now time.Time) time.Duration {
+	if self.connectionTimeOrigin.IsZero() {
+		self.connectionTimeOrigin = now
+	}
+	return now.Sub(self.connectionTimeOrigin)
+}
+
+// connectionAllowedWithLock reports whether ownerId may open another mail
+// connection at now: fewer than MaxOwnerConnectionCount in the window, and a
+// slot for a new owner's times. It only expires the owner's old times, and
+// allocates nothing, so a refused SYN costs nothing. Caller holds stateLock.
+func (self *smtpEgressGuard) connectionAllowedWithLock(ownerId Id, now time.Time) bool {
+	settings := self.settingsWithLock()
+	if settings.OwnerConnectionWindow <= 0 || settings.MaxOwnerConnectionCount <= 0 {
+		return true
+	}
+	connections := self.ownerConnections[ownerId]
+	if connections == nil {
+		return settings.MaxConnectionOwnerCount <= 0 ||
+			len(self.ownerConnections) < settings.MaxConnectionOwnerCount
+	}
+	connections.expire(self.connectionOffsetWithLock(now), settings.OwnerConnectionWindow)
+	return len(connections.startOffsets) < settings.MaxOwnerConnectionCount
+}
+
+// recordConnectionWithLock counts an admitted connection of ownerId at now,
+// after connectionAllowedWithLock allowed it. A new owner's record is charged
+// to the memory budget; false means the charge was refused, and the caller
+// refuses the connection. Caller holds stateLock.
+func (self *smtpEgressGuard) recordConnectionWithLock(ownerId Id, now time.Time) bool {
+	settings := self.settingsWithLock()
+	if settings.OwnerConnectionWindow <= 0 || settings.MaxOwnerConnectionCount <= 0 {
+		return true
+	}
+	connections := self.ownerConnections[ownerId]
+	if connections == nil {
+		memory, admitted := reserveNatMemory(
+			self.memoryBudget,
+			smtpOwnerConnectionsByteCount(settings.MaxOwnerConnectionCount),
+		)
+		if !admitted {
+			return false
+		}
+		connections = &smtpOwnerConnections{
+			memory:       memory,
+			startOffsets: make([]time.Duration, 0, settings.MaxOwnerConnectionCount),
+		}
+		if self.ownerConnections == nil {
+			self.ownerConnections = map[Id]*smtpOwnerConnections{}
+		}
+		self.ownerConnections[ownerId] = connections
+	}
+	connections.startOffsets = append(connections.startOffsets, self.connectionOffsetWithLock(now))
+	return true
 }
 
 // ownerFlowCountWithLock returns the number of provider-side flows belonging
@@ -488,6 +652,10 @@ func (self *smtpEgressGuard) close() {
 		self.deleteFlowWithLock(key)
 	}
 	self.flows = nil
+	for _, connections := range self.ownerConnections {
+		connections.memory.release()
+	}
+	self.ownerConnections = nil
 }
 
 func (self *smtpFlowState) inspectPayload(sequence uint32, payload []byte) bool {

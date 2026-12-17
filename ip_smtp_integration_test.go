@@ -1246,3 +1246,176 @@ func tcpPortName(port int) string {
 	}
 	return "587"
 }
+
+// setSmtpTestGuardClock moves guard onto clock, under the guard's lock, before
+// a test's first packet.
+func setSmtpTestGuardClock(guard *smtpEgressGuard, clock *smtpTestConnectionClock) {
+	guard.stateLock.Lock()
+	defer guard.stateLock.Unlock()
+	guard.timeNow = func() time.Time { return clock.now }
+}
+
+// smtpTestMailSyn is the SYN of a test's mail connection index from the app's
+// own port: to 465, or to 587 for an odd index.
+func smtpTestMailSyn(index int) []byte {
+	destinationPort := smtpImplicitTlsPort
+	if index%2 == 1 {
+		destinationPort = smtpStartTlsPort
+	}
+	return smtpTestTcp4PacketBetweenPorts(
+		30000+index,
+		destinationPort,
+		byte(tcpFlagSyn),
+		uint32(200000+index),
+		0,
+		nil,
+	)
+}
+
+// A provider limits each remote client's mail connections per hour through
+// its real ingress path (owner decision 2026-12-17, alert 234): before, a
+// client could open any number of TCP/465 and 587 connections through a
+// provider one after another, as the bulk mail that got a provider's host to
+// warn it did. The client's first MaxOwnerConnectionCount SYNs in an hour reach
+// the provider's nat; the next is refused before the nat and answered with a
+// reset. Another client still connects, and TCP/25 stays refused for a client
+// under its limit. An hour after its first connection the client may connect
+// again.
+func TestProviderLimitsEachClientsMailConnectionsPerHour(t *testing.T) {
+	provider, client, localUserNat := newProviderTransferKeyTestFixture(t)
+	clock := &smtpTestConnectionClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	setSmtpTestGuardClock(&provider.smtpIngressGuard, clock)
+	settings := DefaultSmtpGuardSettings()
+	limit := settings.MaxOwnerConnectionCount
+	spacing := settings.OwnerConnectionWindow / time.Duration(2*limit)
+	peerId := NewId()
+	sequence := installProviderReturnTestSequence(t, provider, client, sendSequenceId{
+		Destination:       peerId,
+		CompanionContract: true,
+	})
+
+	for index := range limit {
+		syn := smtpTestMailSyn(index)
+		sendSmtpProviderPacket(t, provider, SourceId(peerId), syn)
+		requireSmtpProviderNatPacket(t, localUserNat, syn)
+		clock.advance(spacing)
+	}
+
+	refused := smtpTestMailSyn(limit)
+	sendSmtpProviderPacket(t, provider, SourceId(peerId), refused)
+	requireNoSmtpProviderNatPacket(t, localUserNat)
+	// the accepted connections may send other returns to the client first;
+	// the reset is the first raw packet
+	var queued *SendPack
+	for range 16 {
+		queued = waitProviderReturnTestPack(t, sequence)
+		if queued.Frame != nil && queued.Frames == nil && queued.Frame.Raw {
+			break
+		}
+		queued.returnFrames()
+		queued = nil
+	}
+	if queued == nil {
+		t.Fatal("the provider returned no raw packet for the refused mail connection")
+	}
+	reset := providerCallbackQueuePacketBytes(t, queued)
+	_, sourceIp, destinationIp, transport, ok := parseIpv4(reset)
+	var tcp parsedTcp
+	if !ok || !parseTcpPacket(sourceIp, destinationIp, transport, &tcp) {
+		queued.returnFrames()
+		t.Fatal("the refused mail connection's reset is not valid IPv4/TCP")
+	}
+	queued.returnFrames()
+	if !tcp.rst || tcp.sourcePort != smtpImplicitTlsPort || int(tcp.destinationPort) != 30000+limit {
+		t.Fatalf("the refused mail connection's reply rst:%t %d -> %d, want a reset from %d to %d",
+			tcp.rst, tcp.sourcePort, tcp.destinationPort, smtpImplicitTlsPort, 30000+limit)
+	}
+	stats := provider.PacketStats()
+	if stats.BlockIngressPacketCount != 1 || stats.RemoteIngressPacketCount != int64(limit) {
+		t.Fatalf("provider mail ingress blocked=%d remote=%d, want 1/%d",
+			stats.BlockIngressPacketCount, stats.RemoteIngressPacketCount, limit)
+	}
+
+	otherSource := SourceId(NewId())
+	otherSyn := smtpTestMailSyn(0)
+	sendSmtpProviderPacket(t, provider, otherSource, otherSyn)
+	requireSmtpProviderNatPacket(t, localUserNat, otherSyn)
+	sendSmtpProviderPacket(t, provider, otherSource, smtpTestTcp4PacketBetweenPorts(
+		30100,
+		smtpLocalPort,
+		byte(tcpFlagSyn),
+		300000,
+		0,
+		nil,
+	))
+	requireNoSmtpProviderNatPacket(t, localUserNat)
+	if blocked := provider.PacketStats().BlockIngressPacketCount; blocked != 2 {
+		t.Fatalf("provider blocked ingress after a TCP/25 SYN = %d, want 2", blocked)
+	}
+
+	// the client's first connection leaves the window an hour after it opened
+	clock.advance(settings.OwnerConnectionWindow - spacing*time.Duration(limit))
+	again := smtpTestMailSyn(limit + 1)
+	sendSmtpProviderPacket(t, provider, SourceId(peerId), again)
+	requireSmtpProviderNatPacket(t, localUserNat, again)
+}
+
+// The multi client limits the device's own mail connections per hour, across
+// all its providers, before any provider sees them: the first
+// MaxOwnerConnectionCount SYNs to 465 and 587 in an hour go on to the general
+// policy, and the next is reset to the app as an smtp block. TCP/25 still
+// never goes to a provider: it routes locally, past the limit too.
+func TestMultiClientLimitsTheDevicesMailConnectionsPerHour(t *testing.T) {
+	policy := &smtpCountingSecurityPolicy{
+		stats: DefaultSecurityPolicyStatsCollector(),
+		// the general policy drops every packet the smtp guard passes, so no
+		// provider is needed
+		result: SecurityPolicyResultIncident,
+	}
+	var resetCount atomic.Int64
+	multi := newSmtpIntegrationMulti(t, policy, func(
+		_ TransferPath,
+		_ protocol.ProvideMode,
+		_ *IpPath,
+		packet []byte,
+	) {
+		var ipPath IpPath
+		if _, err := parseIpPathWithPayloadBorrowed(packet, &ipPath); err == nil && ipPath.Rst {
+			resetCount.Add(1)
+		}
+	})
+	defer multi.Close()
+	clock := &smtpTestConnectionClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	setSmtpTestGuardClock(&multi.smtpEgressGuard, clock)
+	settings := DefaultSmtpGuardSettings()
+	limit := settings.MaxOwnerConnectionCount
+	source := SourceId(NewId())
+
+	for index := range limit {
+		multi.SendPacket(source, protocol.ProvideMode_Network, smtpTestMailSyn(index), 0)
+		clock.advance(time.Second)
+	}
+	if calls := policy.egressCalls.Load(); calls != int64(limit) {
+		t.Fatalf("device mail connections that reached the general policy = %d, want %d", calls, limit)
+	}
+	if got := resetCount.Load(); got != 0 {
+		t.Fatalf("device mail connections under the limit got %d resets", got)
+	}
+
+	if multi.SendPacket(source, protocol.ProvideMode_Network, smtpTestMailSyn(limit), 0) {
+		t.Fatal("the device's mail connection past the limit was accepted")
+	}
+	if calls := policy.egressCalls.Load(); calls != int64(limit) {
+		t.Fatalf("the device's mail connection past the limit reached the general policy (%d calls)", calls)
+	}
+	if got := resetCount.Load(); got != 1 {
+		t.Fatalf("the device's mail connection past the limit got %d resets, want 1", got)
+	}
+
+	port25 := smtpTestTcp4PacketBetweenPorts(30100, smtpLocalPort, byte(tcpFlagSyn), 300000, 0, nil)
+	multi.SendPacket(source, protocol.ProvideMode_Network, port25, 0)
+	stats := multi.PacketStats()
+	if stats.LocalEgressPacketCount != 1 || stats.RemoteEgressPacketCount != 0 {
+		t.Fatalf("TCP/25 egress local=%d remote=%d, want 1/0", stats.LocalEgressPacketCount, stats.RemoteEgressPacketCount)
+	}
+}

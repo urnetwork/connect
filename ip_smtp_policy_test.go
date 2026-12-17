@@ -795,8 +795,12 @@ func TestSmtpGuardNamespacesProviderFlowsBySource(t *testing.T) {
 }
 
 func TestSmtpGuardRejectsProviderOwnerOverflowWithoutEviction(t *testing.T) {
-	var guard smtpEgressGuard
 	settings := DefaultSmtpGuardSettings()
+	// one owner opens more connections than its connection limit allows in a
+	// window (TestProviderLimitsEachClientsMailConnectionsPerHour), so the
+	// limit is off to reach the flow bound
+	settings.MaxOwnerConnectionCount = 0
+	guard := smtpEgressGuard{settings: settings}
 	maxOwnerFlowCount := settings.MaxOwnerFlowCount
 	ownerId := NewId()
 	for index := 0; index < maxOwnerFlowCount; index++ {
@@ -934,8 +938,11 @@ func TestSmtpGuardIdleReaperKeepsRecentlyActiveFlow(t *testing.T) {
 }
 
 func TestSmtpGuardBoundsFlowTable(t *testing.T) {
-	var guard smtpEgressGuard
 	settings := DefaultSmtpGuardSettings()
+	// the device opens more connections than its connection limit allows in a
+	// window, so the limit is off to reach the flow bound
+	settings.MaxOwnerConnectionCount = 0
+	guard := smtpEgressGuard{settings: settings}
 	maxFlowCount := settings.MaxFlowCount
 	for index := 0; index < maxFlowCount; index++ {
 		requireSmtpVerdict(t, smtpEgressAllow, guard.inspect(
@@ -1039,12 +1046,25 @@ func smtpTestTcp4Packet(flags byte, sequence uint32, ack uint32, payload []byte)
 }
 
 func smtpTestTcp4PacketToPort(destinationPort int, flags byte, sequence uint32, ack uint32, payload []byte) []byte {
+	return smtpTestTcp4PacketBetweenPorts(47001, destinationPort, flags, sequence, ack, payload)
+}
+
+// smtpTestTcp4PacketBetweenPorts is smtpTestTcp4PacketToPort from the app's
+// sourcePort, so each connection of a test has its own tuple.
+func smtpTestTcp4PacketBetweenPorts(
+	sourcePort int,
+	destinationPort int,
+	flags byte,
+	sequence uint32,
+	ack uint32,
+	payload []byte,
+) []byte {
 	sourceIp := net.IPv4(10, 0, 0, 2).To4()
 	destinationIp := net.IPv4(203, 0, 113, 10).To4()
 	packet := make([]byte, Ipv4HeaderSizeWithoutExtensions+TcpHeaderSizeWithoutExtensions+len(payload))
 	writeIpv4Header(packet, ipProtocolNumberTcp, sourceIp, destinationIp)
 	tcp := packet[Ipv4HeaderSizeWithoutExtensions:]
-	binary.BigEndian.PutUint16(tcp[0:2], 47001)
+	binary.BigEndian.PutUint16(tcp[0:2], uint16(sourcePort))
 	binary.BigEndian.PutUint16(tcp[2:4], uint16(destinationPort))
 	binary.BigEndian.PutUint32(tcp[4:8], sequence)
 	binary.BigEndian.PutUint32(tcp[8:12], ack)
@@ -1459,9 +1479,167 @@ func TestSmtpGuardLatePacketsOfAClosedConnectionOpenNoFlow(t *testing.T) {
 				}
 			}
 		}
-		if ledger.UsedByteCount() != 0 {
-			t.Fatalf("%s: the provider's ledger holds %d bytes for a closed connection", c.name, ledger.UsedByteCount())
+		// the owner's connection times outlive the connection, to hold its
+		// connection limit for the window; no flow's bytes do
+		ownerConnectionsByteCount := smtpOwnerConnectionsByteCount(DefaultSmtpGuardSettings().MaxOwnerConnectionCount)
+		if ledger.UsedByteCount() != ownerConnectionsByteCount {
+			t.Fatalf("%s: the provider's ledger holds %d bytes for a closed connection, want the owner's connection times (%d)",
+				c.name, ledger.UsedByteCount(), ownerConnectionsByteCount)
 		}
 		providerGuard.close()
+		if ledger.UsedByteCount() != 0 {
+			t.Fatalf("%s: the provider's ledger holds %d bytes after the guard closed", c.name, ledger.UsedByteCount())
+		}
+	}
+}
+
+// smtpTestConnectionClock is a guard clock a test moves by hand.
+type smtpTestConnectionClock struct {
+	now time.Time
+}
+
+func (self *smtpTestConnectionClock) advance(duration time.Duration) {
+	self.now = self.now.Add(duration)
+}
+
+// smtpTestMailConnection opens connection index of ownerId through guard: a
+// SYN to 465, or to 587 for an odd index, from its own app port.
+func smtpTestMailConnection(guard *smtpEgressGuard, ownerId Id, index int) smtpEgressInspection {
+	destinationPort := smtpImplicitTlsPort
+	if index%2 == 1 {
+		destinationPort = smtpStartTlsPort
+	}
+	return guard.inspectForOwnerResult(
+		ownerId,
+		smtpTestSyn(20000+index, destinationPort, uint32(100000+index)),
+		nil,
+	)
+}
+
+// smtpTestCloseMailConnection resets connection index of ownerId, so the
+// guard holds no flow of it.
+func smtpTestCloseMailConnection(t *testing.T, guard *smtpEgressGuard, ownerId Id, index int) {
+	t.Helper()
+	destinationPort := smtpImplicitTlsPort
+	if index%2 == 1 {
+		destinationPort = smtpStartTlsPort
+	}
+	rst := smtpTestPath(20000+index, destinationPort, uint32(100000+index+1))
+	rst.Rst = true
+	requireSmtpVerdict(t, smtpEgressAllow, guard.inspectForOwner(ownerId, rst, nil))
+}
+
+// A provider limits each remote client's mail connections, not only its
+// concurrent flows (owner decision 2026-12-17, alert 234): a client that opens
+// and closes one connection after another stayed under the flow bounds
+// (MaxOwnerFlowCount) however many it opened, so a provider sent its bulk mail.
+// Each connection here closes before the next. The client's first
+// MaxOwnerConnectionCount connections in an hour are allowed; the next is
+// refused as connection limited, and so is every retry while the window is
+// full. A retransmitted SYN is the same connection, a refused one is not
+// counted, and another client keeps its own count. An hour after its first
+// connection the client may open one more.
+func TestSmtpGuardLimitsEachOwnersMailConnectionsPerHour(t *testing.T) {
+	settings := DefaultSmtpGuardSettings()
+	limit := settings.MaxOwnerConnectionCount
+	if limit <= 0 || settings.OwnerConnectionWindow != time.Hour {
+		t.Fatalf("default mail connection limit = %d per %s, want a limit per hour", limit, settings.OwnerConnectionWindow)
+	}
+	clock := &smtpTestConnectionClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	guard := smtpEgressGuard{settings: settings, timeNow: func() time.Time { return clock.now }}
+	ownerId := NewId()
+	// the connections are spread over half the window, all inside it
+	spacing := settings.OwnerConnectionWindow / time.Duration(2*limit)
+	for index := range limit {
+		inspection := smtpTestMailConnection(&guard, ownerId, index)
+		if inspection.verdict != smtpEgressAllow {
+			t.Fatalf("mail connection %d of %d in the hour was refused", index+1, limit)
+		}
+		// a retransmitted SYN is the same connection
+		if retransmit := smtpTestMailConnection(&guard, ownerId, index); retransmit.verdict != smtpEgressAllow {
+			t.Fatalf("the retransmitted SYN of mail connection %d was refused", index+1)
+		}
+		smtpTestCloseMailConnection(t, &guard, ownerId, index)
+		clock.advance(spacing)
+	}
+	if flowCount, _ := smtpTestGuardFlowCounts(&guard); flowCount != 0 {
+		t.Fatalf("the guard holds %d flows of closed connections", flowCount)
+	}
+
+	for retry := range 3 {
+		inspection := smtpTestMailConnection(&guard, ownerId, limit+retry)
+		if inspection.verdict != smtpEgressReject || !inspection.connectionLimited {
+			t.Fatalf("mail connection %d in the hour: verdict %d, connection limited %t; want refused by the limit",
+				limit+1+retry, inspection.verdict, inspection.connectionLimited)
+		}
+	}
+	// a client that disconnects and reconnects keeps its count
+	guard.retireOwner(ownerId)
+	if inspection := smtpTestMailConnection(&guard, ownerId, limit+3); inspection.verdict != smtpEgressReject {
+		t.Fatal("a reconnected client's mail connection past the limit was allowed")
+	}
+
+	otherOwnerId := NewId()
+	if inspection := smtpTestMailConnection(&guard, otherOwnerId, 0); inspection.verdict != smtpEgressAllow {
+		t.Fatal("another client's first mail connection was refused")
+	}
+
+	// the first connection leaves the window an hour after it opened; the
+	// refused ones were not counted, so exactly one more is allowed
+	clock.advance(settings.OwnerConnectionWindow - spacing*time.Duration(limit))
+	if inspection := smtpTestMailConnection(&guard, ownerId, limit+4); inspection.verdict != smtpEgressAllow {
+		t.Fatal("the client's mail connection an hour after its first was refused")
+	}
+	if inspection := smtpTestMailConnection(&guard, ownerId, limit+5); inspection.verdict != smtpEgressReject {
+		t.Fatal("the client's second mail connection an hour after its first was allowed")
+	}
+}
+
+// The device's own guard (the multi client's, one owner) limits the device's
+// mail connections across all its providers the same way.
+func TestSmtpGuardLimitsTheDevicesMailConnectionsPerHour(t *testing.T) {
+	settings := DefaultSmtpGuardSettings()
+	limit := settings.MaxOwnerConnectionCount
+	clock := &smtpTestConnectionClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	guard := smtpEgressGuard{settings: settings, timeNow: func() time.Time { return clock.now }}
+	for index := range limit {
+		if inspection := smtpTestMailConnection(&guard, Id{}, index); inspection.verdict != smtpEgressAllow {
+			t.Fatalf("device mail connection %d of %d in the hour was refused", index+1, limit)
+		}
+		smtpTestCloseMailConnection(t, &guard, Id{}, index)
+		clock.advance(time.Second)
+	}
+	inspection := smtpTestMailConnection(&guard, Id{}, limit)
+	if inspection.verdict != smtpEgressReject || !inspection.connectionLimited {
+		t.Fatal("the device's mail connection past the limit was not refused by the limit")
+	}
+}
+
+// The guard keeps connection times for at most MaxConnectionOwnerCount
+// clients. With the table full a new client's mail connection is refused,
+// and no other client's times are dropped to make room; once a client's
+// connections have all left the window, the idle reap frees its slot.
+func TestSmtpGuardConnectionOwnerTableRefusesNewOwnersWithoutDroppingOthers(t *testing.T) {
+	settings := DefaultSmtpGuardSettings()
+	settings.MaxConnectionOwnerCount = 2
+	settings.MaxOwnerConnectionCount = 1
+	clock := &smtpTestConnectionClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	guard := smtpEgressGuard{settings: settings, timeNow: func() time.Time { return clock.now }}
+	firstOwnerId, secondOwnerId, thirdOwnerId := NewId(), NewId(), NewId()
+	for _, ownerId := range []Id{firstOwnerId, secondOwnerId} {
+		if inspection := smtpTestMailConnection(&guard, ownerId, 0); inspection.verdict != smtpEgressAllow {
+			t.Fatal("a client's first mail connection was refused with room in the table")
+		}
+	}
+	if inspection := smtpTestMailConnection(&guard, thirdOwnerId, 0); inspection.verdict != smtpEgressReject {
+		t.Fatal("a new client's mail connection was allowed with the table full")
+	}
+	// the first client's time was kept: its next connection is still limited
+	if inspection := smtpTestMailConnection(&guard, firstOwnerId, 1); !inspection.connectionLimited {
+		t.Fatal("a full table dropped another client's connection times")
+	}
+	clock.advance(settings.OwnerConnectionWindow + smtpFlowIdleReapInterval)
+	if inspection := smtpTestMailConnection(&guard, thirdOwnerId, 1); inspection.verdict != smtpEgressAllow {
+		t.Fatal("the table kept clients whose connections had all left the window")
 	}
 }
