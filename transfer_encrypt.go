@@ -2396,6 +2396,7 @@ func (self *peerEncryptionSession) sendIdentityProofOnce(e *tlsHandshakeEpoch) {
 // here, since what it writes again now seals under the epoch the peer holds.
 // Runs on the send worker.
 func (self *peerEncryptionSession) markIdentityProofHandedOff(e *tlsHandshakeEpoch) {
+	outboundReady := false
 	generation := func() uint8 {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -2407,6 +2408,7 @@ func (self *peerEncryptionSession) markIdentityProofHandedOff(e *tlsHandshakeEpo
 			return 0
 		}
 		self.notifyRequiredCipherChangedWithLock()
+		outboundReady = self.role == sequenceTlsRoleClient
 		if !self.resealOwed.Load() || !self.peerSealsEstablished.Load() {
 			return 0
 		}
@@ -2414,6 +2416,10 @@ func (self *peerEncryptionSession) markIdentityProofHandedOff(e *tlsHandshakeEpo
 	}()
 	if generation != 0 {
 		self.requestReseal(generation)
+	}
+	// Establishment may have woken the outbound exporter reader too early.
+	if outboundReady && self.manager != nil {
+		self.manager.peerIdentityChanged()
 	}
 }
 
@@ -5353,6 +5359,11 @@ func (self *peerEncryptionSession) sessionExporter(epoch Id, label string, conte
 		e.epochId == (Id{}) || (epoch != (Id{}) && e.epochId != epoch) {
 		return nil, Id{}, false, nil
 	}
+	// A proof made now would travel under the prior epoch. Keep the caller
+	// waiting for this session even if a reverse session is available.
+	if epoch == (Id{}) && self.role == sequenceTlsRoleClient && e.awaitingProofHandOff {
+		return nil, Id{}, false, ErrSessionExporterUnavailable
+	}
 	exporter, err := e.exportKeyingMaterial(label, context, byteCount)
 	if err != nil {
 		return nil, Id{}, true, err
@@ -5369,7 +5380,8 @@ func (self *peerEncryptionSession) sessionExporter(epoch Id, label string, conte
 // non-companion first: the one this client's own sends to the peer seal under.
 // A caller checking a frame it received uses `SessionExporterForEpoch` with
 // that frame's `Peer.SessionEpoch` instead. Connect's own labels are refused.
-// Returns `ErrSessionExporterUnavailable` when no such session exists.
+// Returns `ErrSessionExporterUnavailable` while the initiating epoch waits
+// for its proof to reach the send path, or when no such session exists.
 func (self *Client) SessionExporter(clientId Id, label string, context []byte, byteCount int) ([]byte, Id, error) {
 	return self.sessionExporter(clientId, Id{}, label, context, byteCount)
 }
@@ -5442,8 +5454,8 @@ func (self *EncryptionSessionManager) PeerIdentities() []*PeerIdentity {
 }
 
 // AddPeerIdentityChangeCallback registers a callback fired whenever the
-// established + identity-verified peer set may have changed. Consumers
-// re-read `PeerIdentities`. Returns an unsubscribe function.
+// established and identity-verified peer set or the availability of its
+// outbound exporters may have changed. Returns an unsubscribe function.
 func (self *EncryptionSessionManager) AddPeerIdentityChangeCallback(callback func()) func() {
 	callbackId := self.peerIdentityChangeCallbacks.Add(callback)
 	return func() {
