@@ -3890,6 +3890,10 @@ paths:
                         declared_id:
                           type: string
                           description: The declared model when the served id differs.
+                        binding_budget:
+                          type: string
+                          description: The category and period that limited a direct call's reservation, if known for an overrun.
+                          enum: [agent_day, agent_month, device_day, device_month, tagged_day, tagged_month, ceiling_day, ceiling_month, policy_day, policy_month]
                         amount_nano_usd:
                           type: integer
                           format: int64
