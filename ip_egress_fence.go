@@ -118,16 +118,17 @@ func (self *egressFlowState) recheck(
 			return true
 		}
 		flow := EgressFlow{
-			Source:        source,
-			ProvideMode:   provideMode,
-			ContractClass: self.source.contractClass,
-			SourceSubject: self.source.sourceSubject,
-			SourceNetwork: self.source.sourceNetwork,
-			Principal:     registration.principal,
-			Sealed:        self.source.verifiedClientKey != nil,
-			Protocol:      ipPath.Protocol,
-			From:          egressAddrPort(ipPath.SourceIp, ipPath.SourcePort, ipPath.Protocol),
-			To:            egressAddrPort(ipPath.DestinationIp, ipPath.DestinationPort, ipPath.Protocol),
+			Source:                   source,
+			ProvideMode:              provideMode,
+			ContractClass:            self.source.contractClass,
+			SourceSubject:            self.source.sourceSubject,
+			SourceSubjectSidecarHeld: self.source.sourceSubjectSidecarHeld,
+			SourceNetwork:            self.source.sourceNetwork,
+			Principal:                registration.principal,
+			Sealed:                   self.source.verifiedClientKey != nil,
+			Protocol:                 ipPath.Protocol,
+			From:                     egressAddrPort(ipPath.SourceIp, ipPath.SourcePort, ipPath.Protocol),
+			To:                       egressAddrPort(ipPath.DestinationIp, ipPath.DestinationPort, ipPath.Protocol),
 		}
 		decision := registration.box.hook.ResolveEgress(&flow)
 		dial, ok := egressDial(&flow, decision, ipPath.Version)

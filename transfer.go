@@ -622,9 +622,9 @@ const (
 // service. A service source's frames are only those `ClientSettings.ServiceSubprotocolIds` lists.
 // `Roles` and `Principal` are the source client's identity from the active contract,
 // set only when the provide mode is network; nil roles and empty principal otherwise.
-// `ContractClass`, `SourceSubject`, `SourceNetwork` and `WindowDelegation` are the
-// seals of the contract these frames arrived under, in every provide mode. They come
-// from the same verified parse as `Roles`, so they are the platform's statements: a
+// `ContractClass`, `SourceSubject`, `SourceSubjectSidecarHeld`, `SourceNetwork`
+// and `WindowDelegation` come from the same verified contract as `Roles` in
+// every provide mode. These seals are the platform's statements: a
 // consistency check on a customer signature, never a substitute for one. A contract
 // older than the seals, and a no-contract source, leaves them all empty. On a
 // companion contract they are the forward contract's, so they name the side that
@@ -662,6 +662,8 @@ type Peer struct {
 	// the peer reachable, not that its ordered stream moved; exit health and
 	// readiness must not read it as progress (multiClientChannel.clientReceive).
 	aheadOfGap bool
+	// The signer marks a sidecar subject. False for contracts predating this seal.
+	SourceSubjectSidecarHeld bool
 	// Local observation only. A transport label can outlive its provenance.
 	receiveCarrier ReceiveCarrier
 	// Identifies this receive worker's reliable dispatch after its first
@@ -20275,19 +20277,20 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 		receiveContract := self.openReceiveContracts[*item.contractId]
 		receiveContract.ack(item.messageByteCount)
 		peer = Peer{
-			ProvideMode:       receiveContract.provideMode,
-			Roles:             receiveContract.roles,
-			Principal:         receiveContract.principal,
-			SourceSubject:     receiveContract.sourceSubject,
-			SourceNetwork:     receiveContract.sourceNetwork,
-			ContractClass:     receiveContract.contractClass,
-			WindowDelegation:  receiveContract.windowDelegation,
-			TransferKey:       self.transferKey,
-			TransportType:     item.transportType,
-			verifiedClientKey: verifiedClientKey,
-			sessionEpoch:      sessionEpoch,
-			contractId:        receiveContract.contractId,
-			aheadOfGap:        item.aheadOfGap,
+			ProvideMode:              receiveContract.provideMode,
+			Roles:                    receiveContract.roles,
+			Principal:                receiveContract.principal,
+			SourceSubject:            receiveContract.sourceSubject,
+			SourceSubjectSidecarHeld: receiveContract.sourceSubjectSidecarHeld,
+			SourceNetwork:            receiveContract.sourceNetwork,
+			ContractClass:            receiveContract.contractClass,
+			WindowDelegation:         receiveContract.windowDelegation,
+			TransferKey:              self.transferKey,
+			TransportType:            item.transportType,
+			verifiedClientKey:        verifiedClientKey,
+			sessionEpoch:             sessionEpoch,
+			contractId:               receiveContract.contractId,
+			aheadOfGap:               item.aheadOfGap,
 		}
 	} else {
 		// no contract peers are considered in network
@@ -20359,6 +20362,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 		return a.ProvideMode == b.ProvideMode &&
 			a.Principal == b.Principal &&
 			a.SourceSubject == b.SourceSubject &&
+			a.SourceSubjectSidecarHeld == b.SourceSubjectSidecarHeld &&
 			a.SourceNetwork == b.SourceNetwork &&
 			a.ContractClass == b.ContractClass &&
 			a.TransferKey == b.TransferKey &&
@@ -21230,10 +21234,11 @@ type sequenceContract struct {
 
 	// The seals, from the same signed bytes and honored in every provide mode.
 	// Zero or empty when the contract seals none. See `Peer`.
-	sourceSubject    Id
-	sourceNetwork    Id
-	contractClass    protocol.ContractClass
-	windowDelegation []byte
+	sourceSubject            Id
+	sourceSubjectSidecarHeld bool
+	sourceNetwork            Id
+	contractClass            protocol.ContractClass
+	windowDelegation         []byte
 }
 
 func newSequenceContract(log Logger, tag string, contract *protocol.Contract, minUpdateByteCount ByteCount, contractFillFraction float32) (*sequenceContract, error) {
@@ -21331,6 +21336,7 @@ func newSequenceContract(log Logger, tag string, contract *protocol.Contract, mi
 		roles:                                    roles,
 		principal:                                principal,
 		sourceSubject:                            sourceSubject,
+		sourceSubjectSidecarHeld:                 storedContract.GetSourceSubjectSidecarHeld(),
 		sourceNetwork:                            sourceNetwork,
 		contractClass:                            contractClass,
 		windowDelegation:                         storedContract.WindowDelegation,

@@ -40,13 +40,14 @@ func newEgressLanePeer() *egressLanePeer {
 
 func (self *egressLanePeer) peer(contractClass protocol.ContractClass) Peer {
 	return Peer{
-		ProvideMode:       protocol.ProvideMode_Network,
-		ContractClass:     contractClass,
-		SourceSubject:     self.subject,
-		SourceNetwork:     self.network,
-		WindowDelegation:  self.delegation,
-		verifiedClientKey: &self.key,
-		contractId:        self.contractId,
+		ProvideMode:              protocol.ProvideMode_Network,
+		ContractClass:            contractClass,
+		SourceSubject:            self.subject,
+		SourceSubjectSidecarHeld: true,
+		SourceNetwork:            self.network,
+		WindowDelegation:         self.delegation,
+		verifiedClientKey:        &self.key,
+		contractId:               self.contractId,
 	}
 }
 
@@ -54,7 +55,7 @@ func (self *egressLanePeer) peer(contractClass protocol.ContractClass) Peer {
 func (self *egressLanePeer) checkFlow(t *testing.T, flow EgressFlow, source TransferPath, ipProtocol IpProtocol) {
 	t.Helper()
 	if flow.Source != source || flow.ProvideMode != protocol.ProvideMode_Network ||
-		flow.SourceSubject != self.subject || flow.SourceNetwork != self.network ||
+		!flow.SourceSubjectSidecarHeld || flow.SourceSubject != self.subject || flow.SourceNetwork != self.network ||
 		flow.ContractClass != ContractClassData || !flow.Sealed || flow.Protocol != ipProtocol {
 		t.Fatalf("a %s flow reached the hook without its seals: %+v", ipProtocol, flow)
 	}
@@ -63,7 +64,7 @@ func (self *egressLanePeer) checkFlow(t *testing.T, flow EgressFlow, source Tran
 // Checks that an egress source carries this contract's seals.
 func (self *egressLanePeer) checkSource(t *testing.T, source *egressSource) {
 	t.Helper()
-	if source.sourceSubject != self.subject || source.sourceNetwork != self.network ||
+	if !source.sourceSubjectSidecarHeld || source.sourceSubject != self.subject || source.sourceNetwork != self.network ||
 		source.contractId != self.contractId || source.contractClass != ContractClassData ||
 		source.verifiedClientKey == nil || *source.verifiedClientKey != self.key ||
 		string(source.windowDelegation) != string(self.delegation) {
@@ -213,7 +214,7 @@ func TestEgressHookOrdinaryLaneCarriesSeals(t *testing.T) {
 	}
 	verified := hook.verifyPeers[0]
 	if key, ok := verified.VerifiedClientPublicKey(); !ok || key != sealed.key ||
-		string(verified.WindowDelegation) != string(sealed.delegation) || verified.SourceSubject != sealed.subject {
+		string(verified.WindowDelegation) != string(sealed.delegation) || verified.SourceSubject != sealed.subject || !verified.SourceSubjectSidecarHeld {
 		t.Fatalf("the hook verified %+v, not the contract's delegation and key", verified)
 	}
 	rig.checkNoIncident(t)
