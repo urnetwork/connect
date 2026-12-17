@@ -335,3 +335,68 @@ func TestMemoryBoundIosDnsReverseIndexFitsTheUnledgeredAllowance(t *testing.T) {
 	}
 	judgeMemoryBoundIosSecurityDnsRounds(t, "reverse index addresses", "ReverseMaxEntries", rounds)
 }
+
+// The multi client's security statistics (DefaultSecurityPolicyStatsCollector,
+// as NewRemoteUserNatMultiClient builds it) count every egress packet by
+// destination port under its result and under its reason, at most
+// securityPolicyStatsMaxDestinationsPerResult ports a result or reason, and the
+// iOS app never reads or resets them, so they last the multi client's life. A
+// port sweep from a local app fills the inspecting and allow maps, and private
+// and privileged destinations their own; payloads shaped for each detector fill
+// the rest. Rounds of 64, 1024 and 1280 ports under every result and reason,
+// through addDestinationReason as the policy's egress inspection records them:
+// the destinations kept are exactly min(ports, the cap) a map, and what the
+// maps retain must fit memoryBoundIosUnledgeredByteCount, as must the cap
+// times one destination's. A map's slots have no structural measure, so the
+// bytes are the heap the collector keeps, about 4 MiB at the cap and far above
+// this process's noise.
+func TestMemoryBoundIosSecurityStatsFitTheUnledgeredAllowance(t *testing.T) {
+	t.Skip("UNBOUNDED on main: the client's security statistics keep up to 1024 destination ports " +
+		"under each of 36 results and reasons, never reset on iOS")
+	results := []SecurityPolicyResult{
+		SecurityPolicyResultAllow,
+		SecurityPolicyResultDrop,
+		SecurityPolicyResultIncident,
+	}
+	mapCount := len(results) + int(securityPolicyReasonEnd)
+	rounds := []memoryBoundIosSecurityDnsRound{}
+	for _, portCount := range []int{64, securityPolicyStatsMaxDestinationsPerResult, securityPolicyStatsMaxDestinationsPerResult + 256} {
+		before := readMemoryBoundIosRetained()
+		collector := DefaultSecurityPolicyStatsCollector()
+		for reason := SecurityPolicyReasonUnknown; reason < securityPolicyReasonEnd; reason += 1 {
+			for _, result := range results {
+				for portIndex := range portCount {
+					ipPath := &IpPath{
+						Version:         4,
+						Protocol:        IpProtocolUdp,
+						SourceIp:        net.ParseIP("192.0.2.7").To4(),
+						SourcePort:      40000,
+						DestinationIp:   net.ParseIP("203.0.113.9").To4(),
+						DestinationPort: 1024 + portIndex,
+					}
+					collector.addDestinationReason(ipPath, result, reason, 1)
+				}
+			}
+		}
+		retained := readMemoryBoundIosRetained().since(before)
+		maxDestinationCount := func() int {
+			collector.stateLock.Lock()
+			defer collector.stateLock.Unlock()
+			return collector.maxDestinationsWithLock()
+		}()
+		round := memoryBoundIosSecurityDnsRound{
+			inputCount:        mapCount * portCount,
+			limit:             mapCount * maxDestinationCount,
+			retainedByteCount: retained.heapByteCount,
+		}
+		for _, destinationCounts := range collector.Stats(false) {
+			round.ownerCount += len(destinationCounts)
+		}
+		for _, destinationCounts := range collector.Reasons(false) {
+			round.ownerCount += len(destinationCounts)
+		}
+		runtime.KeepAlive(collector)
+		rounds = append(rounds, round)
+	}
+	judgeMemoryBoundIosSecurityDnsRounds(t, "security statistics destinations", "securityPolicyStatsMaxDestinationsPerResult", rounds)
+}
