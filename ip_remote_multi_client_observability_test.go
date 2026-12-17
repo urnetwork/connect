@@ -623,10 +623,11 @@ func TestProbeAllExitsIsNonBlocking(t *testing.T) {
 	started := make(chan struct{}, len(clients))
 
 	mc := &RemoteUserNatMultiClient{
-		ctx:      ctx,
-		cancel:   cancel,
-		log:      log,
-		settings: &MultiClientSettings{ProviderProbe: true},
+		ctx:    ctx,
+		cancel: cancel,
+		log:    log,
+		// a turn for every pass, so all of them start
+		settings: &MultiClientSettings{ProviderProbe: true, ProberConcurrency: len(clients)},
 		windows:  map[WindowType]*multiClientWindow{WindowTypeQuality: window},
 		probePassFunc: func(client *multiClientChannel) {
 			started <- struct{}{}

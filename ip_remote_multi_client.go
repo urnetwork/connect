@@ -683,6 +683,9 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// see the field comments
 		ProberAttemptMinInterval: time.Minute,
 		ProberReprobeInterval:    10 * time.Minute,
+		// a cold-start sweep of a full window inside a few scans, with never
+		// more than a few kilobytes of probe traffic outstanding
+		ProberConcurrency: 4,
 		// a tcp handshake through a provider to a live site completes well
 		// inside this on any network worth keeping; past it the answer is not
 		// coming, and a probe that waits longer only delays a sweep
@@ -1824,6 +1827,12 @@ type MultiClientSettings struct {
 	// progress refreshes them for free (see touchQualificationOnReceive).
 	// Non-positive asks again as often as ProberAttemptMinInterval allows.
 	ProberReprobeInterval time.Duration
+	// How many qualification probe passes may be in flight at once, those of
+	// the prober loop and of ProbeAllExits together (probePassSchedule). A
+	// pass is a handful of packets but up to about 2x ProbeTimeout of
+	// waiting; the others wait their turn, at most one pass per exit. Fixed
+	// for the multi client's life. Non-positive runs one pass at a time.
+	ProberConcurrency int
 
 	// DataOnlyProviderProbe lets an application-owned, finite probe evaluate
 	// one explicitly fixed provider with its real traffic. It is effective
@@ -2632,6 +2641,9 @@ type RemoteUserNatMultiClient struct {
 	// a real one cannot be made to do without transports. Production leaves it
 	// nil, and the real pass (probeProviderPass) is used.
 	probePassFunc func(client *multiClientChannel)
+	// the probe passes of the prober loop and ProbeAllExits; see probePasses
+	probePassScheduleOnce sync.Once
+	probePassSchedule     *probePassSchedule
 
 	// uplinkLastIngressNanos is the unix-nano time the local uplink last
 	// proved it delivers: the last provider-originated packet to arrive, or
@@ -12211,6 +12223,7 @@ func (self *RemoteUserNatMultiClient) Close() {
 	if self.raceCompletions != nil {
 		self.raceCompletions.close()
 	}
+	self.probePasses().close()
 	self.blockActionCache.close()
 	self.cancel()
 	self.egressIpv4Fragments.close()
@@ -12307,7 +12320,8 @@ func (self *RemoteUserNatMultiClient) Close() {
 }
 
 // Joins detached flow drains, the local packet dispatcher, the flow reaper,
-// and asynchronous race reply owners. The generator owns its network clients.
+// asynchronous race reply owners and the probe passes. The generator owns its
+// network clients.
 // An owned receive callback must use nonjoining Close and let a separate
 // owner wait, otherwise it could wait for itself.
 func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
@@ -12331,6 +12345,9 @@ func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 		if err := waitForLifecycleDone(ctx, self.raceCompletions.Done(), "multi-client race completions"); err != nil {
 			return err
 		}
+	}
+	if err := waitForLifecycleDone(ctx, self.probePasses().Done(), "multi-client probe passes"); err != nil {
+		return err
 	}
 	if self.removalReceiveDone != nil {
 		if err := waitForLifecycleDone(ctx, self.removalReceiveDone, "multi-client removal receive"); err != nil {
