@@ -1,3 +1,5 @@
+//go:build !js
+
 package connect
 
 // Count caps of a p2p connection's receive path that the sdk's iOS policy

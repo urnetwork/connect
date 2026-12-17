@@ -1,3 +1,5 @@
+//go:build unix || windows
+
 package connect
 
 import (
