@@ -24,12 +24,14 @@ func TestTelegramCallReflectorRanges(t *testing.T) {
 			t.Fatalf("range %d overlaps, is unsorted, or should be merged", i)
 		}
 		for endpoint := r.lo; endpoint <= r.hi; endpoint++ {
-			// The reflector snapshot and reputation feeds update independently.
-			// Matching the exception never overrides an IP reputation drop.
-			want, wantReason := cfaaAllow, SecurityPolicyReasonCfaaAllow
+			// The exception never overrides an IP reputation drop, so the
+			// generator keeps every published endpoint out of the table
+			// (CfaaReputationExemptAddrs); a table that holds one ends calls
+			// through it on every provider.
 			if cfaaBlockedIp4(endpoint) {
-				want, wantReason = cfaaDrop, SecurityPolicyReasonCfaaDropIp
+				t.Fatalf("published Telegram reflector %s is in the reputation table; block precedence would disable calls", telegramTestIp(endpoint))
 			}
+			want, wantReason := cfaaAllow, SecurityPolicyReasonCfaaAllow
 			for port := 596; port <= 599; port++ {
 				for _, transport := range []IpProtocol{IpProtocolUdp, IpProtocolTcp} {
 					if !isTelegramCallReflector(telegramTestIp(endpoint), port, transport, 4) {
@@ -84,10 +86,10 @@ func TestTelegramCallV12TcpFallback(t *testing.T) {
 	if !isTelegramCallReflector(ip, 595, IpProtocolTcp, 4) {
 		t.Fatal("official protocol-v12 TCP fallback did not match")
 	}
-	want, wantReason := cfaaAllow, SecurityPolicyReasonCfaaAllow
 	if cfaaBlockedIp4(telegramCallV12TcpFallbackIpv4) {
-		want, wantReason = cfaaDrop, SecurityPolicyReasonCfaaDropIp
+		t.Fatal("official protocol-v12 TCP fallback is in the reputation table; block precedence would disable it")
 	}
+	want, wantReason := cfaaAllow, SecurityPolicyReasonCfaaAllow
 	detector := newCfaaDetector(DefaultCfaaSecurityPolicySettings())
 	if got, reason := detector.inspectReason(ip, 595, IpProtocolTcp, 4); got != want || reason != wantReason {
 		t.Fatalf("protocol-v12 TCP fallback = %s/%v, want %s/%v", cfaaVerdictName(got), reason, cfaaVerdictName(want), wantReason)
@@ -102,9 +104,7 @@ func TestCfaaTelegramCallException(t *testing.T) {
 		for _, addressRange := range telegramCallReflectorIpv4Ranges {
 			for endpoint := addressRange.lo; endpoint <= addressRange.hi; endpoint++ {
 				want, wantReason := cfaaAllow, SecurityPolicyReasonCfaaAllow
-				if cfaaBlockedIp4(endpoint) {
-					want, wantReason = cfaaDrop, SecurityPolicyReasonCfaaDropIp
-				} else if !allowCalls {
+				if !allowCalls {
 					want, wantReason = cfaaDrop, SecurityPolicyReasonCfaaDropPort
 				}
 				for port := 596; port <= 599; port++ {
@@ -117,9 +117,7 @@ func TestCfaaTelegramCallException(t *testing.T) {
 			}
 		}
 		want, wantReason := cfaaAllow, SecurityPolicyReasonCfaaAllow
-		if cfaaBlockedIp4(telegramCallV12TcpFallbackIpv4) {
-			want, wantReason = cfaaDrop, SecurityPolicyReasonCfaaDropIp
-		} else if !allowCalls {
+		if !allowCalls {
 			want, wantReason = cfaaDrop, SecurityPolicyReasonCfaaDropPort
 		}
 		if got, reason := detector.inspectReason(telegramTestIp(telegramCallV12TcpFallbackIpv4), 595, IpProtocolTcp, 4); got != want || reason != wantReason {
@@ -141,9 +139,6 @@ func TestSecurityPolicyAllowsTelegramCallReflectors(t *testing.T) {
 	for _, addressRange := range telegramCallReflectorIpv4Ranges {
 		for endpoint := addressRange.lo; endpoint <= addressRange.hi; endpoint++ {
 			want := SecurityPolicyResultAllow
-			if cfaaBlockedIp4(endpoint) {
-				want = SecurityPolicyResultDrop
-			}
 			for port := 596; port <= 599; port++ {
 				for _, transport := range []IpProtocol{IpProtocolUdp, IpProtocolTcp} {
 					egress := dmcaPath(transport, 41000, port, transport == IpProtocolTcp)
@@ -165,9 +160,6 @@ func TestSecurityPolicyAllowsTelegramCallReflectors(t *testing.T) {
 	fallback.DestinationIp = net.ParseIP("91.108.9.38")
 	result, err := policy.InspectEgress(protocol.ProvideMode_Public, fallback, encryptedPayload(512))
 	want := SecurityPolicyResultAllow
-	if cfaaBlockedIp4(telegramCallV12TcpFallbackIpv4) {
-		want = SecurityPolicyResultDrop
-	}
 	if err != nil || result != want {
 		t.Fatalf("Telegram protocol-v12 fallback egress = (%v, %v), want %v", result, err, want)
 	}
