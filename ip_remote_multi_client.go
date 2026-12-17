@@ -2438,7 +2438,9 @@ type RemoteUserNatMultiClient struct {
 	// generation, by group: the entry's writer was replaced or removed, so the
 	// generation the donor scan resolves it to may be newer than the entry
 	// (setIp4PathUpdateWithLock). Always a subset of the group's entries; nil
-	// until an entry goes stale.
+	// until an entry goes stale. The reaper and the flow table's cap remove a
+	// replaced writer's stale entries when they retire the writer
+	// (detachFlowWithLock).
 	staleAffinityIp4Paths map[Ip4Path]map[Ip4Path]bool
 	staleAffinityIp6Paths map[Ip6Path]map[Ip6Path]bool
 	// Each group's entry writes in join time order, for the donor scan
@@ -4476,8 +4478,10 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 // scan resolves an entry to the tuple's current generation, which may now be
 // newer than the entry, so a stale entry is always read in full
 // (inheritAffinityGroupClient4WithLock). An entry is unmarked only when the
-// tuple's current generation writes it (joinAffinityIp4WithLock). A generation
-// writes entries only in the groups it records in its affinityIp4Paths.
+// tuple's current generation writes it (joinAffinityIp4WithLock), and an entry
+// still stale when its writer is retired leaves the index with it
+// (detachFlowWithLock). A generation writes entries only in the groups it
+// records in its affinityIp4Paths.
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) setIp4PathUpdateWithLock(path Ip4Path, update *multiClientChannelUpdate) {
@@ -6146,10 +6150,19 @@ func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChan
 			// A completed generation can already have been replaced at this
 			// tuple. Remove routing and affinity state only when it is still
 			// ours; client bookkeeping below remains generation-specific.
+			// Once replaced, its entries that are still stale are the ones the
+			// later generation did not write again (it joined other groups),
+			// and they leave with it; the later generation's own entries stay.
 			if current := self.ip4PathUpdates[ip4Path]; current == update {
 				self.deleteIp4PathUpdateWithLock(ip4Path)
 				for affinityIp4Path := range update.affinityIp4Paths {
 					self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
+				}
+			} else {
+				for affinityIp4Path := range update.affinityIp4Paths {
+					if self.staleAffinityIp4Paths[affinityIp4Path][ip4Path] {
+						self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
+					}
 				}
 			}
 		case 6:
@@ -6158,6 +6171,12 @@ func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChan
 				self.deleteIp6PathUpdateWithLock(ip6Path)
 				for affinityIp6Path := range update.affinityIp6Paths {
 					self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
+				}
+			} else {
+				for affinityIp6Path := range update.affinityIp6Paths {
+					if self.staleAffinityIp6Paths[affinityIp6Path][ip6Path] {
+						self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
+					}
 				}
 			}
 		}
