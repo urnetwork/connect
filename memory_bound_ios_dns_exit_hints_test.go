@@ -3,12 +3,13 @@ package connect
 // Retention of removed window channels by the multi client's DNS exit hints
 // (ip_remote_multi_client_dns_affinity.go). A hint names the channel that
 // carried a DoH answer, by name and by each answered address, for up to
-// dnsExitHintTtl. removeClient releases a departing channel from the other
-// tables that name channels (demotion streaks, destination service failures,
-// every flow's dial-failed list), so a removed channel's graph, its closed
-// client and its stats buckets, stays reachable from nowhere else. The hints
-// drop a channel only when it is benched, when a later flow looks up the same
-// name or address, or past the ttl when a new name finds the table full.
+// dnsExitHintTtl. removeClient releases a departing channel from every table
+// that names channels (demotion streaks, destination service failures, every
+// flow's dial-failed list, and the hints, forgetDnsExitHintsWithLock), so a
+// removed channel's graph, its closed client and its stats buckets, stays
+// reachable from nowhere else. Otherwise a hint would drop its channel only
+// when the channel is benched, when a later flow looks up the same name or
+// address, or past the ttl when a new name finds the table full.
 
 import (
 	"context"
@@ -22,8 +23,6 @@ import (
 // one address hint, the way bindDnsResultToExit records a DoH answer. After
 // removeClient no hint may name a removed channel.
 func TestMemoryBoundIosDnsExitHintsReleaseRemovedChannels(t *testing.T) {
-	t.Skip("UNBOUNDED on main: removeClient leaves a removed window channel in dnsExitHints and dnsAddressExitHints, " +
-		"so each hint keeps a removed channel and its closed client reachable for up to an hour")
 	type round struct {
 		channelCount     int
 		nameHintCount    int
