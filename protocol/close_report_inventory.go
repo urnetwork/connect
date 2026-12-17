@@ -69,7 +69,7 @@ func (self OriginalCloseInventory) Bytes() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !ed25519.Verify(self.PublicKey[:], data, self.Signature[:]) {
+	if !VerifyEd25519(self.PublicKey[:], data, self.Signature[:]) {
 		return nil, errors.New("original close inventory signature differs")
 	}
 	return append(data, self.Signature[:]...), nil

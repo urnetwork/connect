@@ -135,7 +135,7 @@ func (self OriginalWorkCut) Verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(self.PublicKey[:], raw, self.Signature[:]) {
+	if !VerifyEd25519(self.PublicKey[:], raw, self.Signature[:]) {
 		return errors.New("whole-work cut signature differs")
 	}
 	return ctx.Err()
