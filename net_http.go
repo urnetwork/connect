@@ -99,6 +99,7 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ReconnectFastPathMaxDelay: 250 * time.Millisecond,
 		KickReconnectLimit:        12,
 		H3PathHold:                *DefaultH3PathHoldSettings(),
+		StrategyScore:             *DefaultStrategyScoreSettings(),
 
 		Http2SendPingTimeout: 10 * time.Second,
 		Http2PingTimeout:     5 * time.Second,
@@ -538,6 +539,9 @@ type ClientStrategySettings struct {
 	// a network that ends its connections right after their handshake
 	// (transport_h3_path_hold.go).
 	H3PathHold H3PathHoldSettings
+	// How the strategy scores what each dialer delivered on each network, and
+	// how many of those records it keeps (net_strategy_score.go).
+	StrategyScore StrategyScoreSettings
 
 	// PlatformApiHosts are the hosts of the platform's own api, normalized
 	// (PlatformApiHostNames). The Date of a response from one of them whose tls
@@ -992,8 +996,10 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 	// set is complete and before any external callback can read it. The config
 	// hash baseline is the live dialer set plus the tls fingerprint, so a later
 	// config change clears learned winners (net_strategy_score.go).
-	clientStrategy.scores = newNetworkStrategyScores()
+	clientStrategy.scores = newNetworkStrategyScoresWithSettings(&settings.StrategyScore)
 	clientStrategy.scores.setConfigHash(clientStrategy.strategyConfigHashWithLock())
+	// the first network is private generation 0 until a host names it
+	clientStrategy.setCurrentNetworkIdWithLock(clientStrategy.currentNetworkId, true)
 	// a host network path change drops the dialers' pooled http connections:
 	// they are bound to the old path, and the next api call (auth,
 	// find-providers) would otherwise stall on a dead socket until its
@@ -1083,7 +1089,7 @@ func (self *ClientStrategy) networkChanged() {
 		// transition. This generation is private and never sent to a server.
 		self.networkGeneration++
 		self.findProvidersNetworkGeneration++
-		self.currentNetworkId = deriveNetworkId("network-change", fmt.Sprint(self.networkGeneration))
+		self.setCurrentNetworkIdWithLock(deriveNetworkId("network-change", fmt.Sprint(self.networkGeneration)), true)
 	}()
 	// a strategy registers for network changes before any transport dialing
 	// with it, so the transports' kicks find every path open
