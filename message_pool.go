@@ -54,11 +54,10 @@ const (
 var InitialMessagePoolByteCount = mib(2)
 
 const (
-	// Four shards cut the measured pool-return convoy while adding only about
-	// 96 KiB of fixed per-tag counter state across the four existing classes;
-	// the fifth class adds 24 KiB without increasing their free-list byte budget.
-	// The count is a power of two because the immutable buffer id carries the
-	// shard in its low bits.
+	// Four shards cut the measured pool-return convoy. Per-tag counters are
+	// allocated only while tag stats are on (SetMessagePoolTagStats), so the
+	// shards add no fixed per-tag state. The count is a power of two because
+	// the immutable buffer id carries the shard in its low bits.
 	messagePoolShardCount = 4
 	messagePoolShardBits  = 2
 	messagePoolShardMask  = messagePoolShardCount - 1
@@ -77,10 +76,66 @@ type messagePoolShard struct {
 	// the SDK after acquisition and follows the root through read-only shares,
 	// allowing mobile ACK admission to ignore unrelated inbound packet roots.
 	deviceTunEgressOutstanding uint64
-	takenTags                  [256]uint64
-	returnedTags               [256]uint64
-	createdTags                [256]uint64
-	nextId                     uint64
+	// Cumulative since process start or ResetMessagePoolStats, kept on every
+	// platform: pool balance (MessagePoolCounts, the outstanding
+	// reconciliation) and the class stats read them.
+	taken    uint64
+	returned uint64
+	created  uint64
+	// The per-tag split of the three counts, nil unless tag stats are on.
+	tagCounts *messagePoolTagCounts
+	nextId    uint64
+}
+
+// The per-tag split of a shard's taken/returned/created counts: 6 KiB a shard,
+// 120 KiB over the five classes, that only the per-tag diagnostics read
+// (MessagePoolStats and the V(1) pool log). The tag is the caller's uint8.
+type messagePoolTagCounts struct {
+	taken    [256]uint64
+	returned [256]uint64
+	created  [256]uint64
+}
+
+// Whether pools keep per-tag counters, guarded by messagePoolTagStatsLock.
+// The pools are a process resource, so their diagnostics switch is too. The
+// lock orders before every shard lock.
+var (
+	messagePoolTagStatsLock    sync.Mutex
+	messagePoolTagStatsEnabled bool
+)
+
+// SetMessagePoolTagStats turns the per-tag split of the pool counters on or
+// off and returns whether it was on. Off by default: the split costs 120 KiB
+// that a mobile extension cannot spare, and only diagnostics read it
+// (MessagePoolStats and the pool log, which turns it on when its V(1) level is
+// enabled). Turning it on starts every tag at zero; turning it off drops the
+// split. The aggregate counts are kept either way.
+func SetMessagePoolTagStats(enabled bool) bool {
+	// create the pools before taking the lock: their creation takes it
+	pools := orderedMessagePools()
+	messagePoolTagStatsLock.Lock()
+	defer messagePoolTagStatsLock.Unlock()
+	previous := messagePoolTagStatsEnabled
+	messagePoolTagStatsEnabled = enabled
+	setMessagePoolTagStatsWithLock(pools, enabled)
+	return previous
+}
+
+// Allocates or drops the per-tag counters of pools.
+func setMessagePoolTagStatsWithLock(pools []*messagePool, enabled bool) {
+	for _, pool := range pools {
+		for shardIndex := range messagePoolShardCount {
+			shard := &pool.shards[shardIndex]
+			shard.stateLock.Lock()
+			switch {
+			case enabled && shard.tagCounts == nil:
+				shard.tagCounts = &messagePoolTagCounts{}
+			case !enabled:
+				shard.tagCounts = nil
+			}
+			shard.stateLock.Unlock()
+		}
+	}
 }
 
 type messagePool struct {
@@ -96,6 +151,11 @@ type messagePool struct {
 func newMessagePool(size int, maxCount int) *messagePool {
 	mp := &messagePool{size: size}
 	mp.Resize(maxCount)
+	messagePoolTagStatsLock.Lock()
+	defer messagePoolTagStatsLock.Unlock()
+	if messagePoolTagStatsEnabled {
+		setMessagePoolTagStatsWithLock([]*messagePool{mp}, true)
+	}
 	return mp
 }
 
@@ -142,9 +202,9 @@ type messagePoolSnapshot struct {
 	capacity                   int
 	retained                   int
 	deviceTunEgressOutstanding uint64
-	takenTags                  [256]uint64
-	returnedTags               [256]uint64
-	createdTags                [256]uint64
+	taken                      uint64
+	returned                   uint64
+	created                    uint64
 }
 
 // snapshot samples one shard at a time. Fields within a shard describe one
@@ -160,23 +220,47 @@ func (self *messagePool) snapshot() messagePoolSnapshot {
 		snapshot.capacity += shard.maxCount
 		snapshot.retained += shard.count
 		snapshot.deviceTunEgressOutstanding += shard.deviceTunEgressOutstanding
-		for tag := range 256 {
-			snapshot.takenTags[tag] += shard.takenTags[tag]
-			snapshot.returnedTags[tag] += shard.returnedTags[tag]
-			snapshot.createdTags[tag] += shard.createdTags[tag]
-		}
+		snapshot.taken += shard.taken
+		snapshot.returned += shard.returned
+		snapshot.created += shard.created
 		shard.stateLock.Unlock()
 	}
 	return snapshot
+}
+
+// The per-tag counts summed over the shards, one shard at a time as snapshot
+// samples. False when tag stats are off in any shard: a split that covers only
+// some shards would read as low counts.
+func (self *messagePool) tagSnapshot() (*messagePoolTagCounts, bool) {
+	tagCounts := &messagePoolTagCounts{}
+	for shardIndex := range messagePoolShardCount {
+		shard := &self.shards[shardIndex]
+		shard.stateLock.Lock()
+		shardTagCounts := shard.tagCounts
+		if shardTagCounts == nil {
+			shard.stateLock.Unlock()
+			return nil, false
+		}
+		for tag := range 256 {
+			tagCounts.taken[tag] += shardTagCounts.taken[tag]
+			tagCounts.returned[tag] += shardTagCounts.returned[tag]
+			tagCounts.created[tag] += shardTagCounts.created[tag]
+		}
+		shard.stateLock.Unlock()
+	}
+	return tagCounts, true
 }
 
 func (self *messagePool) resetStats() {
 	for shardIndex := range messagePoolShardCount {
 		shard := &self.shards[shardIndex]
 		shard.stateLock.Lock()
-		clear(shard.takenTags[:])
-		clear(shard.returnedTags[:])
-		clear(shard.createdTags[:])
+		shard.taken = 0
+		shard.returned = 0
+		shard.created = 0
+		if shard.tagCounts != nil {
+			*shard.tagCounts = messagePoolTagCounts{}
+		}
 		shard.stateLock.Unlock()
 	}
 }
@@ -283,10 +367,17 @@ func (self *messagePool) take(n int, tag uint8) []byte {
 			DefaultLogger().Errorf("[mp]%s", ErrorJson(err, debug.Stack()))
 			panic(err)
 		}
+		tagCounts := shard.tagCounts
 		if poolMessage[self.size+8] == 255 {
-			shard.createdTags[tag] += 1
+			shard.created += 1
+			if tagCounts != nil {
+				tagCounts.created[tag] += 1
+			}
 		}
-		shard.takenTags[tag] += 1
+		shard.taken += 1
+		if tagCounts != nil {
+			tagCounts.taken[tag] += 1
+		}
 		if messagePoolTrackPacketOutstanding && isPacketPoolSize(self.size) {
 			shard.outstanding += 1
 		}
@@ -302,8 +393,12 @@ func (self *messagePool) take(n int, tag uint8) []byte {
 	// runtime allocator or a GC assist.
 	shard.nextId += 1
 	id := shard.nextId<<messagePoolShardBits | uint64(shardIndex)
-	shard.createdTags[tag] += 1
-	shard.takenTags[tag] += 1
+	shard.created += 1
+	shard.taken += 1
+	if tagCounts := shard.tagCounts; tagCounts != nil {
+		tagCounts.created[tag] += 1
+		tagCounts.taken[tag] += 1
+	}
 	if messagePoolTrackPacketOutstanding && isPacketPoolSize(self.size) {
 		shard.outstanding += 1
 	}
@@ -344,7 +439,10 @@ func (self *messagePool) release(poolMessage []byte) bool {
 	poolMessage[self.size+8] = 0
 	poolMessage[self.size+9] = 0
 	binary.BigEndian.PutUint16(poolMessage[self.size+10:], 0)
-	shard.returnedTags[tag] += 1
+	shard.returned += 1
+	if tagCounts := shard.tagCounts; tagCounts != nil {
+		tagCounts.returned[tag] += 1
+	}
 	if messagePoolTrackPacketOutstanding && isPacketPoolSize(self.size) {
 		shard.outstanding -= 1
 	}
@@ -453,6 +551,17 @@ var orderedMessagePools = sync.OnceValue(func() []*messagePool {
 		)
 	}
 
+	// The per-tag pool log reads the split: an operator who enables it gets
+	// counts from pool creation on.
+	if DefaultLogger().V(1).Enabled() {
+		func() {
+			messagePoolTagStatsLock.Lock()
+			defer messagePoolTagStatsLock.Unlock()
+			messagePoolTagStatsEnabled = true
+			setMessagePoolTagStatsWithLock(pools, true)
+		}()
+	}
+
 	go HandleError(func() {
 		poolStats(pools)
 	})
@@ -470,12 +579,25 @@ func poolStats(pools []*messagePool) {
 		// paid for either. Embedders that need the aggregate without the
 		// volume read `MessagePoolCounts`/`MessagePoolUnpooledCounts`.
 		if v := DefaultLogger().V(1); v.Enabled() {
+			// The split is off by default. A level enabled later turns it on,
+			// and the lines start with the next pass.
+			func() {
+				messagePoolTagStatsLock.Lock()
+				defer messagePoolTagStatsLock.Unlock()
+				if !messagePoolTagStatsEnabled {
+					messagePoolTagStatsEnabled = true
+					setMessagePoolTagStatsWithLock(pools, true)
+				}
+			}()
 			for _, pool := range pools {
-				snapshot := pool.snapshot()
+				tagCounts, ok := pool.tagSnapshot()
+				if !ok {
+					continue
+				}
 				for tag := range 256 {
-					taken := snapshot.takenTags[tag]
-					returned := snapshot.returnedTags[tag]
-					created := snapshot.createdTags[tag]
+					taken := tagCounts.taken[tag]
+					returned := tagCounts.returned[tag]
+					created := tagCounts.created[tag]
 					if 0 < taken {
 						ratio := float32(returned) / float32(taken)
 						reuse := float32(taken-created) / float32(taken)
@@ -703,7 +825,8 @@ func ResetMessagePoolStats() {
 // by consumers: it returns to a stable baseline when every taken buffer is eventually
 // returned, so growth across a load-then-teardown cycle attributes a lost return (a buffer
 // leak) even though the heap does not move (the GC quietly collects lost buffers). This is
-// always tracked (independent of debugTags), so tests can assert pool balance in any build.
+// always tracked (independent of debugTags and of tag stats), so tests can assert pool
+// balance in any build.
 func MessagePoolCounts() (taken uint64, returned uint64, created uint64) {
 	stats := GetMessagePoolAggregateStats()
 	return stats.Taken, stats.Returned, stats.Created
@@ -730,15 +853,9 @@ func messagePoolPacketOutstandingSnapshot(fast bool) (uint64, ByteCount) {
 			shard.stateLock.Lock()
 			owned := shard.outstanding
 			if !fast {
-				var taken uint64
-				var returned uint64
-				for tag := range 256 {
-					taken += shard.takenTags[tag]
-					returned += shard.returnedTags[tag]
-				}
 				owned = 0
-				if returned < taken {
-					owned = taken - returned
+				if shard.returned < shard.taken {
+					owned = shard.taken - shard.returned
 				}
 			}
 			shard.stateLock.Unlock()
@@ -804,7 +921,7 @@ func messagePoolViolation(err error, stack []byte) {
 // Outstanding roots over every size class, not only the packet classes: a
 // large-object leak is invisible to the packet-only counter, and the leak that
 // motivated this instrument was 1,504 buffers of one non-packet class. Always
-// computed from the cumulative take and return tags, which every pool keeps
+// computed from the cumulative take and return counts, which every pool keeps
 // unconditionally on every platform, so it adds nothing to the hot path.
 //
 // It is a reconciliation, not an ownership record: a buffer whose return is
@@ -816,13 +933,9 @@ func messagePoolOutstandingSnapshot() (uint64, ByteCount) {
 	for _, pool := range orderedMessagePools() {
 		for shardIndex := range messagePoolShardCount {
 			shard := &pool.shards[shardIndex]
-			var taken uint64
-			var returned uint64
 			shard.stateLock.Lock()
-			for tag := range 256 {
-				taken += shard.takenTags[tag]
-				returned += shard.returnedTags[tag]
-			}
+			taken := shard.taken
+			returned := shard.returned
 			shard.stateLock.Unlock()
 			if returned < taken {
 				owned := taken - returned
@@ -1005,11 +1118,9 @@ func GetMessagePoolAggregateStats() MessagePoolAggregateStats {
 	var stats MessagePoolAggregateStats
 	for _, pool := range orderedMessagePools() {
 		snapshot := pool.snapshot()
-		for tag := range 256 {
-			stats.Taken += snapshot.takenTags[tag]
-			stats.Returned += snapshot.returnedTags[tag]
-			stats.Created += snapshot.createdTags[tag]
-		}
+		stats.Taken += snapshot.taken
+		stats.Returned += snapshot.returned
+		stats.Created += snapshot.created
 		retainedByteCount := ByteCount(snapshot.retained * pool.size)
 		stats.RetainedCount += snapshot.retained
 		stats.RetainedByteCount += retainedByteCount
@@ -1050,32 +1161,36 @@ func GetMessagePoolClassStats() []*MessagePoolClassStats {
 			Size:     pool.size,
 			Capacity: snapshot.capacity,
 			Retained: snapshot.retained,
-		}
-		for tag := range 256 {
-			classStats.Taken += snapshot.takenTags[tag]
-			classStats.Returned += snapshot.returnedTags[tag]
-			classStats.Created += snapshot.createdTags[tag]
+			Taken:    snapshot.taken,
+			Returned: snapshot.returned,
+			Created:  snapshot.created,
 		}
 		stats = append(stats, classStats)
 	}
 	return stats
 }
 
+// MessagePoolStats returns each size class's returned/taken ratio by tag, for
+// the tags taken since tag stats were turned on (SetMessagePoolTagStats) or
+// ResetMessagePoolStats. With tag stats off each class maps to no tags.
 func MessagePoolStats() map[int]map[int]float32 {
 	sizeTagRatios := map[int]map[int]float32{}
 	for _, pool := range orderedMessagePools() {
-		snapshot := pool.snapshot()
 		tagRatios := map[int]float32{}
+		sizeTagRatios[pool.size] = tagRatios
+		tagCounts, ok := pool.tagSnapshot()
+		if !ok {
+			continue
+		}
 		for tag := range 256 {
-			taken := snapshot.takenTags[tag]
-			returned := snapshot.returnedTags[tag]
+			taken := tagCounts.taken[tag]
+			returned := tagCounts.returned[tag]
 
 			if 0 < taken {
 				ratio := float32(returned) / float32(taken)
 				tagRatios[tag] = ratio
 			}
 		}
-		sizeTagRatios[pool.size] = tagRatios
 	}
 	return sizeTagRatios
 }
