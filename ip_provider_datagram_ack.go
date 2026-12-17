@@ -63,7 +63,7 @@ func (ack *providerDatagramAck) admitted() {
 		return
 	}
 	if ack.evidence != nil {
-		ack.evidence.admitted(monotonicNanos())
+		ack.evidence.admitted(ack.evidence.nowNanos())
 	}
 	ack.accepted = true
 	terminal, err := ack.terminal, ack.err

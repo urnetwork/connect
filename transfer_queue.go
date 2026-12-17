@@ -254,18 +254,31 @@ func (self *transferQueue[T]) CanAddWithQueueByteCountAndCredit(
 	maxByteCount ByteCount,
 	creditByteCount ByteCount,
 ) bool {
+	admit, _ := self.canAddOutcome(byteCount, queueByteCount, maxByteCount, creditByteCount)
+	return admit
+}
+
+// The CanAddWithQueueByteCountAndCredit test, and whether the queue's own
+// window admits the arrival. A refusal the window admits is the shared
+// budget's alone: the pool has no room for what this queue would hold.
+func (self *transferQueue[T]) canAddOutcome(
+	byteCount ByteCount,
+	queueByteCount ByteCount,
+	maxByteCount ByteCount,
+	creditByteCount ByteCount,
+) (admit bool, windowAdmits bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
 	// always allow at least one item
 	if len(self.orderedItems) == 0 && !self.lifetimeBudget {
-		return true
+		return true, true
 	}
 	if !transferQueueWindowAdmits(self.windowByteCountWithLock(), byteCount, maxByteCount) {
-		return false
+		return false, false
 	}
 	if self.budget == nil {
-		return true
+		return true, true
 	}
 	// probe at least one byte above the current size, so a zero byteCount
 	// still requires headroom to grow above the floor
@@ -276,9 +289,9 @@ func (self *transferQueue[T]) CanAddWithQueueByteCountAndCredit(
 	borrowTargetByteCount := max(0, probeByteCount-self.minByteCount)
 	needByteCount := borrowTargetByteCount - self.borrowedByteCount
 	if needByteCount <= creditByteCount {
-		return true
+		return true, true
 	}
-	return needByteCount-creditByteCount <= self.budget.Available()
+	return needByteCount-creditByteCount <= self.budget.Available(), true
 }
 
 // transferQueueWindowAdmits is the per-sequence window test: a queue holding
