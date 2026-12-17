@@ -249,6 +249,9 @@ type DnsUpgradeSettings struct {
 type UpgradeMuxSettings struct {
 	Dns  *DnsUpgradeSettings
 	Http *HttpUpgradeSettings
+	// Sni bounds the capture of TLS server names from ClientHellos split
+	// across segments (ip_sni.go). nil uses DefaultSniSettings.
+	Sni *SniSettings
 }
 
 // DefaultUpgradeMuxSettings is the app/device default: DNS (UDP/TCP 53) is intercepted and resolved
@@ -366,6 +369,7 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			LookupEpochMaxCount: 1024,
 		},
 		Http: &HttpUpgradeSettings{Mode: HttpUpgradeUnencrypted},
+		Sni:  DefaultSniSettings(),
 	}
 }
 
@@ -812,8 +816,10 @@ func newUpgradeMuxState(
 	// SetSettings change to ReverseMaxEntries applies without rebuilding the index
 	self.reverse = newReverseIndex(self.reverseMaxEntries)
 	// captured TLS SNIs feed the same reverse index as DNS resolutions (firing the
-	// learned callbacks that invalidate stale block-action decisions)
-	self.sni = newSniSniffer(func(dstAddr netip.Addr, serverName string) {
+	// learned callbacks that invalidate stale block-action decisions); its bounds
+	// are read from the live settings, so a SetSettings change applies at the next
+	// segment
+	self.sni = newSniSniffer(self.sniSettings, func(dstAddr netip.Addr, serverName string) {
 		self.reverse.record([]netip.Addr{dstAddr}, serverName)
 	})
 	// the lookup log reads its epoch and cap from the live settings
@@ -3507,6 +3513,15 @@ func (self *UpgradeMux) ServerNames(ip string) []string {
 // a new server name was just learned (implements ServerNamesLearnedNotifier).
 func (self *UpgradeMux) AddServerNamesLearnedCallback(callback ServerNamesLearnedFunction) func() {
 	return self.reverse.addLearnedCallback(callback)
+}
+
+// sniSettings is the live sni capture settings; nil when the settings carry none,
+// which the sniffer reads as its defaults.
+func (self *UpgradeMux) sniSettings() *SniSettings {
+	if settings := self.settings.Load(); settings != nil {
+		return settings.Sni
+	}
+	return nil
 }
 
 // reverseTtl is the configured IP→hostname affinity TTL (0 if unset/disabled).

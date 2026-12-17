@@ -40,15 +40,44 @@ const (
 	// post-quantum ClientHellos can legitimately exceed 8 KiB. Keep the complete
 	// record ceiling while preserving a fixed bound for malformed input.
 	sniMaxClientHelloBytes = 16*1024 + 5
-	// sniMaxFlows hard-caps concurrent partial-ClientHello reassemblies (the memory
-	// bound: sniMaxFlows * sniMaxClientHelloBytes worst case). Partials are transient
-	// (a ClientHello completes within a round trip), so this is a DoS ceiling, not a
-	// working-set size.
-	sniMaxFlows = 128
-	// sniFlowTtl bounds how long a partial reassembly is retained: a flow whose
-	// ClientHello never completes (dropped / reset) is dropped after this.
-	sniFlowTtl = 10 * time.Second
 )
+
+// SniSettings bounds the reassembly of ClientHellos split across segments,
+// which the upgrade mux's sni capture does to read their server names
+// (UpgradeMuxSettings.Sni). Nothing else bounds what the partials hold: a local
+// app chooses how much of a ClientHello it sends, and whether it ever finishes.
+type SniSettings struct {
+	// MaxFlows caps the flows whose split ClientHello is reassembled at once;
+	// a new partial past it drops the oldest. 128: a ClientHello completes
+	// within a round trip, so partials are transient, and a page load opens a
+	// few dozen TLS flows at once. Non-positive reassembles none (a split
+	// ClientHello goes unnamed).
+	MaxFlows int
+	// MaxBufferedByteCount bounds what the partials hold together (the
+	// capacity of each partial's buffer, up to sniMaxClientHelloBytes of
+	// record grown by append to about 21 KiB); past it the oldest partials
+	// are dropped first, then a partial that alone passes it. 512 KiB: an
+	// honest partial is one or two segments (a post-quantum ClientHello spans
+	// two that arrive together), so MaxFlows of them fit in about 384 KiB,
+	// while partials stalled at the full record fit about 24, not 128 (2.7
+	// MiB). Non-positive is no byte bound.
+	MaxBufferedByteCount ByteCount
+	// FlowTimeout is how long a partial waits for the rest of its ClientHello.
+	// Every segment the sniffer takes its lock for drops the partials past it,
+	// once the oldest is, so abandoned partials go with the next TLS traffic,
+	// and MaxBufferedByteCount bounds them until then. 10 seconds: far past a
+	// round trip. Non-positive keeps a partial until it is evicted.
+	FlowTimeout time.Duration
+}
+
+// The sni capture's defaults, a new instance on every call.
+func DefaultSniSettings() *SniSettings {
+	return &SniSettings{
+		MaxFlows:             128,
+		MaxBufferedByteCount: kib(512),
+		FlowTimeout:          10 * time.Second,
+	}
+}
 
 // sniFlowKey identifies a client TCP flow (the 4-tuple) for ClientHello reassembly.
 type sniFlowKey struct {
@@ -73,24 +102,45 @@ type sniPartial struct {
 
 // sniSniffer extracts the TLS SNI from the ClientHello of egress TCP/443 flows and
 // records dst_ip -> server_name via record. Self-contained + independently testable: it
-// holds no tun/mux, reassembles split ClientHellos in a bounded buffer, and never
-// retains a reference to a packet buffer.
+// holds no tun/mux, reassembles split ClientHellos in a buffer bounded by its settings,
+// and never retains a reference to a packet buffer.
 type sniSniffer struct {
+	// settings returns the live settings, read at each locked segment; a nil
+	// result uses defaultSettings (DefaultSniSettings).
+	settings        func() *SniSettings
+	defaultSettings *SniSettings
 	// record is called with a captured (dstAddr, serverName), outside the sniffer lock.
 	record func(dstAddr netip.Addr, serverName string)
 
 	lock     sync.Mutex
 	partials map[sniFlowKey]*sniPartial
+	// what the partials hold, the capacity of each buffer
+	bufferedByteCount int
+	// the earliest time (unix nanos) a partial passes FlowTimeout, or earlier:
+	// a locked segment past it drops every expired partial. Zero when none can
+	// expire.
+	nextSweepNanos int64
 	// partialCount mirrors len(partials) for a lock-free fast path: a non-ClientHello
 	// segment with no reassembly in flight is ignored without taking the lock.
 	partialCount atomic.Int64
 }
 
-func newSniSniffer(record func(dstAddr netip.Addr, serverName string)) *sniSniffer {
+func newSniSniffer(settings func() *SniSettings, record func(dstAddr netip.Addr, serverName string)) *sniSniffer {
 	return &sniSniffer{
-		record:   record,
-		partials: map[sniFlowKey]*sniPartial{},
+		settings:        settings,
+		defaultSettings: DefaultSniSettings(),
+		record:          record,
+		partials:        map[sniFlowKey]*sniPartial{},
 	}
+}
+
+func (self *sniSniffer) currentSettings() *SniSettings {
+	if self.settings != nil {
+		if settings := self.settings(); settings != nil {
+			return settings
+		}
+	}
+	return self.defaultSettings
 }
 
 // observe inspects one egress TCP/443 packet: if it starts (or continues) a ClientHello,
@@ -120,12 +170,10 @@ func (self *sniSniffer) observeSegment(seg tlsSegment) {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 
+		settings := self.currentSettings()
+		nowNanos := time.Now().UnixNano()
+		self.sweepExpiredLocked(settings, nowNanos)
 		partial := self.partials[seg.flow]
-		if partial != nil && sniExpired(partial.firstNanos) {
-			delete(self.partials, seg.flow)
-			self.partialCount.Store(int64(len(self.partials)))
-			partial = nil
-		}
 		if partial == nil && !isHello {
 			// a continuation for a flow we aren't reassembling (or an expired one)
 			return
@@ -140,7 +188,12 @@ func (self *sniSniffer) observeSegment(seg tlsSegment) {
 				if room < len(add) {
 					add = add[:room]
 				}
+				previousCap := cap(partial.buf)
 				partial.buf = append(partial.buf, add...)
+				self.bufferedByteCount += cap(partial.buf) - previousCap
+				if !self.fitLocked(settings, seg.flow) {
+					return
+				}
 			}
 			record = partial.buf
 			recordTotal = partial.total
@@ -151,8 +204,8 @@ func (self *sniSniffer) observeSegment(seg tlsSegment) {
 
 		if len(record) < recordTotal && len(record) < sniMaxClientHelloBytes {
 			// the record isn't complete yet — buffer this flow for the continuation
-			if partial == nil {
-				if sniMaxFlows <= len(self.partials) {
+			if partial == nil && 0 < settings.MaxFlows {
+				if settings.MaxFlows <= len(self.partials) {
 					self.evictOldestLocked()
 				}
 				buf := make([]byte, len(seg.payload))
@@ -160,17 +213,23 @@ func (self *sniSniffer) observeSegment(seg tlsSegment) {
 				self.partials[seg.flow] = &sniPartial{
 					buf:        buf,
 					total:      total,
-					firstNanos: time.Now().UnixNano(),
+					firstNanos: nowNanos,
 				}
+				self.bufferedByteCount += cap(buf)
 				self.partialCount.Store(int64(len(self.partials)))
+				if 0 < settings.FlowTimeout {
+					if deadlineNanos := nowNanos + int64(settings.FlowTimeout); self.nextSweepNanos == 0 || deadlineNanos < self.nextSweepNanos {
+						self.nextSweepNanos = deadlineNanos
+					}
+				}
+				self.fitLocked(settings, seg.flow)
 			}
 			return
 		}
 
 		// the record is complete (or hit the cap): parse it and retire the flow
 		if partial != nil {
-			delete(self.partials, seg.flow)
-			self.partialCount.Store(int64(len(self.partials)))
+			self.deleteLocked(seg.flow, partial)
 		}
 		parseLen := recordTotal
 		if len(record) < parseLen {
@@ -196,26 +255,71 @@ func (self *sniSniffer) observeSegment(seg tlsSegment) {
 	}
 }
 
-func sniExpired(firstNanos int64) bool {
-	return int64(sniFlowTtl) < time.Now().UnixNano()-firstNanos
+// deleteLocked retires one partial reassembly and what it held.
+func (self *sniSniffer) deleteLocked(key sniFlowKey, partial *sniPartial) {
+	delete(self.partials, key)
+	self.bufferedByteCount -= cap(partial.buf)
+	self.partialCount.Store(int64(len(self.partials)))
+}
+
+// sweepExpiredLocked drops every partial past FlowTimeout, once nowNanos is past
+// the earliest deadline, so an abandoned partial does not wait for a newer one to
+// evict it. Most segments compare one time.
+func (self *sniSniffer) sweepExpiredLocked(settings *SniSettings, nowNanos int64) {
+	if self.nextSweepNanos == 0 || nowNanos <= self.nextSweepNanos {
+		return
+	}
+	self.nextSweepNanos = 0
+	if settings.FlowTimeout <= 0 {
+		return
+	}
+	for key, partial := range self.partials {
+		deadlineNanos := partial.firstNanos + int64(settings.FlowTimeout)
+		if deadlineNanos < nowNanos {
+			self.deleteLocked(key, partial)
+		} else if self.nextSweepNanos == 0 || deadlineNanos < self.nextSweepNanos {
+			self.nextSweepNanos = deadlineNanos
+		}
+	}
+}
+
+// fitLocked drops the oldest partials other than keep until what the partials hold
+// fits MaxBufferedByteCount, then keep itself if it alone does not fit. Returns
+// whether keep is still reassembled.
+func (self *sniSniffer) fitLocked(settings *SniSettings, keep sniFlowKey) bool {
+	for 0 < settings.MaxBufferedByteCount && int(settings.MaxBufferedByteCount) < self.bufferedByteCount {
+		var oldestKey sniFlowKey
+		var oldest *sniPartial
+		for key, partial := range self.partials {
+			if key != keep && (oldest == nil || partial.firstNanos < oldest.firstNanos) {
+				oldestKey = key
+				oldest = partial
+			}
+		}
+		if oldest == nil {
+			if partial := self.partials[keep]; partial != nil {
+				self.deleteLocked(keep, partial)
+			}
+			return false
+		}
+		self.deleteLocked(oldestKey, oldest)
+	}
+	return true
 }
 
 // evictOldestLocked drops the least-recently-started partial reassembly (approximate:
 // the one that has waited longest for its continuation, most likely abandoned).
 func (self *sniSniffer) evictOldestLocked() {
 	var oldestKey sniFlowKey
-	var oldestNanos int64
-	found := false
+	var oldest *sniPartial
 	for key, partial := range self.partials {
-		if !found || partial.firstNanos < oldestNanos {
+		if oldest == nil || partial.firstNanos < oldest.firstNanos {
 			oldestKey = key
-			oldestNanos = partial.firstNanos
-			found = true
+			oldest = partial
 		}
 	}
-	if found {
-		delete(self.partials, oldestKey)
-		self.partialCount.Store(int64(len(self.partials)))
+	if oldest != nil {
+		self.deleteLocked(oldestKey, oldest)
 	}
 }
 
@@ -225,6 +329,8 @@ func (self *sniSniffer) shed() {
 	self.lock.Lock()
 	defer self.lock.Unlock()
 	clear(self.partials)
+	self.bufferedByteCount = 0
+	self.nextSweepNanos = 0
 	self.partialCount.Store(0)
 }
 

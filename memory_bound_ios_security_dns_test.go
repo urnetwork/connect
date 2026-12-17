@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 	"unsafe"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -403,16 +404,17 @@ func TestMemoryBoundIosSecurityStatsFitTheUnledgeredAllowance(t *testing.T) {
 
 // The upgrade mux reassembles each TCP/443 ClientHello split across segments
 // to read its sni (UpgradeMux.sni), up to sniMaxClientHelloBytes a flow, for at
-// most sniMaxFlows flows; a partial that never completes stays until a newer
-// partial evicts it or memory is shed, with no idle sweep. Rounds of 16, 128
-// and 160 flows from local apps through the mux, each a ClientHello record
-// that declares 65535 bytes, sent in 1448-byte segments to one byte short of
-// the cap: the partials kept are exactly min(flows, sniMaxFlows), and their
-// buffers (cap of each, with its state and map slot) must fit
-// memoryBoundIosUnledgeredByteCount, as must sniMaxFlows times one partial's.
+// most SniSettings.MaxFlows flows, and what the partials hold together is
+// bounded by SniSettings.MaxBufferedByteCount, oldest dropped first; a partial
+// past SniSettings.FlowTimeout goes at the next segment the sniffer locks for.
+// Rounds of 16, MaxFlows and MaxFlows+32 flows from local apps through the
+// mux, each a ClientHello record that declares 65535 bytes, sent in 1448-byte
+// segments to one byte short of the cap: the partials kept are exactly as
+// many as MaxFlows and the byte budget admit at one partial's capacity, and
+// their buffers (cap of each, with its state and map slot) must fit
+// memoryBoundIosUnledgeredByteCount, as must that count times one partial's.
+// Past FlowTimeout, a new flow's first segment must leave none of them held.
 func TestMemoryBoundIosSniPartialsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: sniMaxFlows (128) abandoned ClientHello reassemblies of up to 16 KiB each " +
-		"stay until a newer one evicts them")
 	const segmentByteCount = 1448
 	first := make([]byte, segmentByteCount)
 	first[0] = tlsRecordTypeHandshake
@@ -423,9 +425,13 @@ func TestMemoryBoundIosSniPartialsFitTheUnledgeredAllowance(t *testing.T) {
 	first[5] = tlsHandshakeClientHello
 	continuation := make([]byte, segmentByteCount)
 	destination := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.43"), 443)
+	// the iOS device's mux starts from connect's defaults (sdk
+	// DeviceLocal.upgradeMuxSettings)
+	settings := DefaultUpgradeMuxSettings().Sni
 
 	rounds := []memoryBoundIosSecurityDnsRound{}
-	for _, flowCount := range []int{16, sniMaxFlows, sniMaxFlows + 32} {
+	expiredHeldCounts := []int{}
+	for _, flowCount := range []int{16, settings.MaxFlows, settings.MaxFlows + 32} {
 		dnsFailoverSynctest(t, func(t *testing.T) {
 			servers := newDnsFailoverServers(t)
 			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA}, nil, nil)
@@ -450,19 +456,51 @@ func TestMemoryBoundIosSniPartialsFitTheUnledgeredAllowance(t *testing.T) {
 			synctest.Wait()
 			round := memoryBoundIosSecurityDnsRound{
 				inputCount: flowCount,
-				limit:      sniMaxFlows,
 			}
 			func() {
 				mux.sni.lock.Lock()
 				defer mux.sni.lock.Unlock()
+				muxSettings := mux.sni.currentSettings()
+				partialCapacity := 0
 				round.ownerCount = len(mux.sni.partials)
 				for _, partial := range mux.sni.partials {
+					partialCapacity = max(partialCapacity, cap(partial.buf))
 					round.retainedByteCount += int64(cap(partial.buf)) +
 						int64(unsafe.Sizeof(sniPartial{})+unsafe.Sizeof(sniFlowKey{})+unsafe.Sizeof(uintptr(0)))
 				}
+				// the partials MaxFlows and the byte budget admit, each holding
+				// what one of these holds
+				round.limit = muxSettings.MaxFlows
+				if 0 < muxSettings.MaxBufferedByteCount && 0 < partialCapacity {
+					round.limit = min(round.limit, int(muxSettings.MaxBufferedByteCount)/partialCapacity)
+				}
+			}()
+			// past the flow timeout, one new flow's first segment
+			time.Sleep(settings.FlowTimeout + time.Second)
+			newApp := netip.AddrPortFrom(netip.MustParseAddr(dnsFailoverClientIp), uint16(40000+flowCount))
+			send(newApp, 0, first)
+			synctest.Wait()
+			expiredHeldCount := func() int {
+				mux.sni.lock.Lock()
+				defer mux.sni.lock.Unlock()
+				count := 0
+				for key := range mux.sni.partials {
+					if key.srcPort != newApp.Port() {
+						count += 1
+					}
+				}
+				return count
 			}()
 			rounds = append(rounds, round)
+			expiredHeldCounts = append(expiredHeldCounts, expiredHeldCount)
 		})
 	}
-	judgeMemoryBoundIosSecurityDnsRounds(t, "sni partials", "sniMaxFlows", rounds)
+	judgeMemoryBoundIosSecurityDnsRounds(t, "sni partials", "SniSettings.MaxFlows and MaxBufferedByteCount", rounds)
+	for roundIndex, expiredHeldCount := range expiredHeldCounts {
+		t.Logf("[memory-bound-ios] sni partials input=%d past_timeout_held=%d", rounds[roundIndex].inputCount, expiredHeldCount)
+		if expiredHeldCount != 0 {
+			t.Errorf("%d abandoned sni partials of %d flows are still held past SniSettings.FlowTimeout",
+				expiredHeldCount, rounds[roundIndex].inputCount)
+		}
+	}
 }
