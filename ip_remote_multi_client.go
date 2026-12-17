@@ -727,6 +727,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		BlockActionAggMaxCount:      1024,
 		IpAssocSettings:             DefaultIpAssocSettings(),
 
+		SecurityPolicyStatsSettings: *DefaultSecurityPolicyStatsSettings(),
+
 		RemoteUserNatMultiClientMonitorSettings: *DefaultRemoteUserNatMultiClientMonitorSettings(),
 
 		// Smart routing (Phase 2), turned on by default -- see the
@@ -2001,6 +2003,11 @@ type MultiClientSettings struct {
 	IpAssocSettings *IpAssocSettings
 	// Nil in production; installed before the owned association worker starts.
 	afterIpAssocShedForTest func(closed bool)
+
+	// sizes the statistics the multi client keeps of its security policy's
+	// verdicts (SecurityPolicyStats, SecurityPolicyReasonStats), which the
+	// policy SecurityPolicyGenerator makes records into
+	SecurityPolicyStatsSettings SecurityPolicyStatsSettings
 
 	RemoteUserNatMultiClientMonitorSettings
 }
@@ -3366,7 +3373,7 @@ func NewRemoteUserNatMultiClient(
 
 	log := loggerOrDefault(settings.Log)
 
-	securityPolicyStats := DefaultSecurityPolicyStatsCollector()
+	securityPolicyStats := NewSecurityPolicyStatsCollector(&settings.SecurityPolicyStatsSettings)
 
 	localUserNatSettings := DefaultLocalUserNatSettings()
 	// no ulimit for local traffic
