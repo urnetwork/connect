@@ -562,64 +562,83 @@ var orderedMessagePools = sync.OnceValue(func() []*messagePool {
 		}()
 	}
 
-	go HandleError(func() {
-		poolStats(pools)
-	})
+	startPoolStats(pools, poolStatsInterval, poolStats)
 
 	return pools
 })
 
+// The pause between two pool stats passes.
+const poolStatsInterval = 60 * time.Second
+
+// startPoolStats runs pass over the pools now, then again interval after each
+// pass ends, for the life of the process. Each pass runs on a timer callback,
+// so no goroutine waits between passes: a parked loop held about 16 KiB of
+// stack for a log that is off unless the operator raises the level. The level
+// is read by each pass, as the loop read it, so a level raised at runtime
+// (sdk SetLogVerbosity) starts the lines with the next pass. A pass that
+// panics ends the passes, as it ended the loop.
+//
+// Inside a synctest bubble (a test whose first pool use is in one), the timer
+// belongs to the bubble, and time stops once the bubble's main goroutine
+// exits, so the passes end with the bubble instead of leaving a goroutine in
+// it.
+func startPoolStats(pools []*messagePool, interval time.Duration, pass func(pools []*messagePool)) {
+	var schedule func()
+	schedule = func() {
+		HandleError(func() {
+			pass(pools)
+			time.AfterFunc(interval, schedule)
+		})
+	}
+	time.AfterFunc(0, schedule)
+}
+
+// poolStats is one pass: the per-tag pool lines, when the default logger's
+// V(1) is enabled.
 func poolStats(pools []*messagePool) {
-	// print stats from all pools on a regular interval
-	for {
-		// Per-tag pool efficiency is developer diagnostics: one line per pool
-		// per tag per cycle, which made this the largest single log source in
-		// the embedding services. Skip the whole pass unless the operator opts
-		// in, so the snapshots, the caller joins, and the debug lock are not
-		// paid for either. Embedders that need the aggregate without the
-		// volume read `MessagePoolCounts`/`MessagePoolUnpooledCounts`.
-		if v := DefaultLogger().V(1); v.Enabled() {
-			// The split is off by default. A level enabled later turns it on,
-			// and the lines start with the next pass.
-			func() {
-				messagePoolTagStatsLock.Lock()
-				defer messagePoolTagStatsLock.Unlock()
-				if !messagePoolTagStatsEnabled {
-					messagePoolTagStatsEnabled = true
-					setMessagePoolTagStatsWithLock(pools, true)
-				}
-			}()
-			for _, pool := range pools {
-				tagCounts, ok := pool.tagSnapshot()
-				if !ok {
-					continue
-				}
-				for tag := range 256 {
-					taken := tagCounts.taken[tag]
-					returned := tagCounts.returned[tag]
-					created := tagCounts.created[tag]
-					if 0 < taken {
-						ratio := float32(returned) / float32(taken)
-						reuse := float32(taken-created) / float32(taken)
-						var caller string
-						func() {
-							debugStateLock.Lock()
-							defer debugStateLock.Unlock()
-							caller = strings.Join(slices.Collect(maps.Keys(tagCallers[uint8(tag)])), "/")
-						}()
-
-						v.Infof("pool[%d] tag=%d [%s] r=%d/t=%d/c=%d = %.2f%% return / %.2f%% reuse\n", pool.size, tag, caller, returned, taken, created, 100*ratio, 100*reuse)
-					}
-				}
+	// Per-tag pool efficiency is developer diagnostics: one line per pool
+	// per tag per cycle, which made this the largest single log source in
+	// the embedding services. Skip the whole pass unless the operator opts
+	// in, so the snapshots, the caller joins, and the debug lock are not
+	// paid for either. Embedders that need the aggregate without the
+	// volume read `MessagePoolCounts`/`MessagePoolUnpooledCounts`.
+	if v := DefaultLogger().V(1); v.Enabled() {
+		// The split is off by default. A level enabled later turns it on,
+		// and the lines start with the next pass.
+		func() {
+			messagePoolTagStatsLock.Lock()
+			defer messagePoolTagStatsLock.Unlock()
+			if !messagePoolTagStatsEnabled {
+				messagePoolTagStatsEnabled = true
+				setMessagePoolTagStatsWithLock(pools, true)
 			}
+		}()
+		for _, pool := range pools {
+			tagCounts, ok := pool.tagSnapshot()
+			if !ok {
+				continue
+			}
+			for tag := range 256 {
+				taken := tagCounts.taken[tag]
+				returned := tagCounts.returned[tag]
+				created := tagCounts.created[tag]
+				if 0 < taken {
+					ratio := float32(returned) / float32(taken)
+					reuse := float32(taken-created) / float32(taken)
+					var caller string
+					func() {
+						debugStateLock.Lock()
+						defer debugStateLock.Unlock()
+						caller = strings.Join(slices.Collect(maps.Keys(tagCallers[uint8(tag)])), "/")
+					}()
 
-			if taken, byteCount := MessagePoolUnpooledCounts(); 0 < taken {
-				v.Infof("pool[unpooled] t=%d bytes=%d\n", taken, byteCount)
+					v.Infof("pool[%d] tag=%d [%s] r=%d/t=%d/c=%d = %.2f%% return / %.2f%% reuse\n", pool.size, tag, caller, returned, taken, created, 100*ratio, 100*reuse)
+				}
 			}
 		}
 
-		select {
-		case <-time.After(60 * time.Second):
+		if taken, byteCount := MessagePoolUnpooledCounts(); 0 < taken {
+			v.Infof("pool[unpooled] t=%d bytes=%d\n", taken, byteCount)
 		}
 	}
 }
