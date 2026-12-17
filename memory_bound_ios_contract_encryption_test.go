@@ -1,14 +1,15 @@
 package connect
 
-// A count on an iOS client that no ledger charges and the iOS policy does
+// Two counts on an iOS client that no ledger charges and the iOS policy does
 // not scale: the encryption sessions an undecryptable wrap creates to carry
-// its nack. Each test builds a client with the settings the iOS device gives
-// its own client (which its provider client copies), grows the input in
-// rounds, each in its own synctest bubble with no transport, and reads at the
-// bubble's quiescence the owners' counts and the bytes they retain (the live
-// heap after two collections plus the goroutine stacks). The heap is read in
-// the test's process with inputs of hundreds of owners that retain megabytes,
-// so the noise of a few KiB is negligible.
+// its nack, and the contract close reports a client keeps until the platform
+// acknowledges them. Each test builds a client with the settings the iOS
+// device gives its own client (which its provider client copies), grows the
+// input in rounds, each in its own synctest bubble with no transport, and
+// reads at the bubble's quiescence the owners' counts and the bytes they
+// retain (the live heap after two collections plus the goroutine stacks).
+// The heap is read in the test's process with inputs of hundreds of owners
+// that retain megabytes, so the noise of a few KiB is negligible.
 
 import (
 	"context"
@@ -110,17 +111,17 @@ func (self memoryBoundIosUnknownWrapNackRound) perCarrierByteCount() int64 {
 // create the session the peer's re-handshake will drive and send the peer a
 // nack on it (EncryptionSessionManager.NotifyUndecryptableWrap). The sessions
 // this path creates are bounded only by min(UnknownWrapNackMaxSessionCount,
-// MaxSessionCount/4), which the iOS policy leaves at min(1024, 4096/4). On an
-// iOS provider every client with an active contract to it can drive one each,
-// and a provider that restarts hears from every client that was sealing to it.
+// MaxSessionCount/4), and nothing charges them to a ledger. On an iOS provider
+// every client with an active contract to it can drive one each, and a
+// provider that restarts hears from every client that was sealing to it.
 // Rounds of 64, 512 and 1536 peers hold exactly min(peers, limit) nack
 // sessions, and what those sessions retain must fit
 // memoryBoundIosUnledgeredByteCount, as must the limit times what one retains.
 // Each nack also opens a carrier send sequence to its peer; send sequences have
 // their own fix, so the carriers are counted and logged here, not judged.
+// Before the phone's memory target took its own counts, the limit was
+// min(1024, 4096/4) and 1024 sessions retained 6.6 MB.
 func TestMemoryBoundIosUnknownWrapNackSessionsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the iOS policy leaves the unknown-wrap nack sessions at min(UnknownWrapNackMaxSessionCount, MaxSessionCount/4) = 1024, " +
-		"and nothing charges a session to a ledger")
 	GetMessagePoolAggregateStats()
 	rounds := []memoryBoundIosUnknownWrapNackRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
@@ -201,6 +202,88 @@ func TestMemoryBoundIosUnknownWrapNackSessionsFitTheUnledgeredAllowance(t *testi
 		if bound := int64(round.limit) * round.perSessionByteCount(); memoryBoundIosUnledgeredByteCount < bound {
 			t.Errorf("min(UnknownWrapNackMaxSessionCount, MaxSessionCount/4) %d allows %d bytes of unknown-wrap nack sessions (%d each, without carriers), past the %d an unledgered count may hold on iOS",
 				round.limit, bound, round.perSessionByteCount(), memoryBoundIosUnledgeredByteCount)
+		}
+	}
+}
+
+// One round of contract closes the platform does not acknowledge.
+type memoryBoundIosPendingCloseRound struct {
+	closeCount         int
+	syncMaxCount       int
+	pendingReportCount int
+	controlSyncCount   int
+	goroutineCount     int
+	retained           memoryBoundIosRetained
+}
+
+func (self memoryBoundIosPendingCloseRound) perReportByteCount() int64 {
+	return self.retained.byteCount() / int64(max(1, self.pendingReportCount))
+}
+
+// A client reports each contract it closes or checkpoints to the platform
+// through a ControlSync of its own (ContractManager.deliverCloseReport): a
+// retry worker that resends the report until the platform acknowledges it, a
+// worker of the manager that waits for it, and the report's frame. The sends
+// are NoBudget, so while the platform does not answer (a network change, an
+// outage) every contract that closes adds a report, and nothing charges them
+// to a ledger. Rounds of 64, 512 and 2048 closes on a client with the iOS
+// device's settings and no transport keep every report pending (none may be
+// dropped: reports settle escrow), deliver at most
+// ContractManagerSettings.CloseReportSyncMaxCount through ControlSyncs at
+// once, and what they retain must fit memoryBoundIosUnledgeredByteCount.
+// Before the bound, every report had its ControlSync: 2048 retained 34-36 MB.
+func TestMemoryBoundIosPendingCloseReportsFitTheUnledgeredAllowance(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	rounds := []memoryBoundIosPendingCloseRound{}
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		for _, closeCount := range []int{64, 512, 2048} {
+			synctest.Test(t, func(t *testing.T) {
+				settings := memoryBoundIosContractEncryptionClientSettings()
+				client := newMemoryBoundIosContractEncryptionClient(t, settings)
+				contractManager := client.contractManager
+				contractIds := make([]Id, closeCount)
+				for i := range contractIds {
+					contractIds[i] = NewId()
+				}
+				goroutineCount := memoryBoundIosContractEncryptionBubbleGoroutineCount(t)
+				before := readMemoryBoundIosRetained()
+				for _, contractId := range contractIds {
+					contractManager.CloseContract(contractId, kib(1), 0)
+				}
+				synctest.Wait()
+				after := readMemoryBoundIosRetained()
+				round := memoryBoundIosPendingCloseRound{
+					closeCount:     closeCount,
+					syncMaxCount:   settings.ContractManagerSettings.CloseReportSyncMaxCount,
+					goroutineCount: memoryBoundIosContractEncryptionBubbleGoroutineCount(t) - goroutineCount,
+					retained:       after.since(before),
+				}
+				contractManager.mutex.Lock()
+				round.pendingReportCount = len(contractManager.pendingCloseReportKVs)
+				round.controlSyncCount = len(contractManager.closeControlSyncs)
+				contractManager.mutex.Unlock()
+				rounds = append(rounds, round)
+			})
+		}
+	})
+	for _, round := range rounds {
+		t.Logf("[memory-bound-ios] pending close reports closes=%d sync_max=%d pending_reports=%d control_syncs=%d goroutines=%d heap=%d stack=%d retained=%d per_report=%d allowance=%d",
+			round.closeCount, round.syncMaxCount, round.pendingReportCount, round.controlSyncCount, round.goroutineCount,
+			round.retained.heapByteCount, round.retained.stackByteCount, round.retained.byteCount(),
+			round.perReportByteCount(), memoryBoundIosUnledgeredByteCount)
+	}
+	for _, round := range rounds {
+		if round.pendingReportCount != round.closeCount {
+			t.Errorf("%d pending close reports for %d unacknowledged closes: a report was dropped",
+				round.pendingReportCount, round.closeCount)
+		}
+		if round.syncMaxCount <= 0 || round.controlSyncCount != min(round.closeCount, round.syncMaxCount) {
+			t.Errorf("%d ControlSyncs deliver %d unacknowledged closes under a bound of %d",
+				round.controlSyncCount, round.closeCount, round.syncMaxCount)
+		}
+		if memoryBoundIosUnledgeredByteCount < round.retained.byteCount() {
+			t.Errorf("%d unacknowledged close reports retain %d bytes (%d each), past the %d an unledgered count may hold on iOS",
+				round.closeCount, round.retained.byteCount(), round.perReportByteCount(), memoryBoundIosUnledgeredByteCount)
 		}
 	}
 }

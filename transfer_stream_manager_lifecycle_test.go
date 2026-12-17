@@ -931,7 +931,7 @@ func TestManagedStreamOpenRegistrySurvivesSequentialUniqueChurn(t *testing.T) {
 		processedStreamIds <- request.streamId
 	}
 
-	for index := 0; index < maxManagedStreamOpenRequests+1; index += 1 {
+	for index := 0; index < streamBuffer.managedOpenRequestLimit+1; index += 1 {
 		streamId := NewId()
 		adjacentId := NewId()
 		if _, err := streamBuffer.OpenStream(nil, &adjacentId, streamId); err != nil {
@@ -1025,10 +1025,10 @@ func TestStalledReplacementDoesNotBlockUnrelatedOpen(t *testing.T) {
 	pendingCount := len(streamBuffer.pendingOpenRequests)
 	workerCount := len(streamBuffer.openWorkers)
 	streamBuffer.managementStateLock.Unlock()
-	if maxManagedStreamOpenRequests < managedCount || maxPendingStreamOpenRequests < pendingCount {
+	if streamBuffer.managedOpenRequestLimit < managedCount || streamBuffer.pendingOpenRequestLimit < pendingCount {
 		t.Fatalf("lifecycle registry exceeded bounds: managed=%d pending=%d", managedCount, pendingCount)
 	}
-	if maxManagedStreamOpenRequests < workerCount {
+	if streamBuffer.managedOpenRequestLimit < workerCount {
 		t.Fatalf("per-stream worker registry exceeded its bound: workers=%d", workerCount)
 	}
 
@@ -1086,10 +1086,10 @@ func TestLiveStreamLimitRejectsAndRecovers(t *testing.T) {
 	defer cancel()
 	defer client.Close()
 	streamBuffer := client.streamManager.streamBuffer
-	fakeSequences := make([]*StreamSequence, 0, maxLiveStreamSequences)
+	fakeSequences := make([]*StreamSequence, 0, streamBuffer.liveSequenceLimit)
 
 	streamBuffer.mutex.Lock()
-	for index := 0; index < maxLiveStreamSequences; index += 1 {
+	for index := 0; index < streamBuffer.liveSequenceLimit; index += 1 {
 		streamId := NewId()
 		sourceId := NewId()
 		destinationId := NewId()
@@ -1150,7 +1150,7 @@ func TestLiveStreamLimitRejectsAndRecovers(t *testing.T) {
 	for _, sequence := range fakeSequences {
 		sequence.Cancel()
 	}
-	if managedCount != 0 || pendingCount != 0 || maxLiveStreamSequences < liveCount {
+	if managedCount != 0 || pendingCount != 0 || streamBuffer.liveSequenceLimit < liveCount {
 		t.Fatalf(
 			"released lifecycle state exceeded bounds: managed=%d pending=%d live=%d",
 			managedCount,
@@ -1158,4 +1158,137 @@ func TestLiveStreamLimitRejectsAndRecovers(t *testing.T) {
 			liveCount,
 		)
 	}
+}
+
+// streamLifecycleTestClientWithLimits is streamLifecycleTestClient with its
+// live stream caps set.
+func streamLifecycleTestClientWithLimits(t *testing.T, liveLimit int, intermediaryLimit int) (*Client, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	settings := streamManagerTestSettings()
+	settings.Log = NewNoopLogger()
+	settings.StreamManagerSettings.StreamBufferSettings.MaxLiveSequenceCount = liveLimit
+	settings.StreamManagerSettings.StreamBufferSettings.MaxIntermediarySequenceCount = intermediaryLimit
+	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+	return client, cancel
+}
+
+// TestRetiredStreamGenerationCountsTowardLiveLimit holds a replacement's join
+// of the generation it retires at a live limit of one: the retired sequence is
+// out of the indexes but still exists, so a new stream id is refused until the
+// join ends, and the replacement then takes the one place. Without the count,
+// held joins let a client keep retired sequences beside a full live index.
+func TestRetiredStreamGenerationCountsTowardLiveLimit(t *testing.T) {
+	client, cancel := streamLifecycleTestClientWithLimits(t, 1, 0)
+	defer cancel()
+	defer client.Close()
+	streamBuffer := client.streamManager.streamBuffer
+
+	streamId := NewId()
+	oldAdjacentId := NewId()
+	newAdjacentId := NewId()
+	oldSequence := installStreamLifecycleSequence(t, client, nil, &oldAdjacentId, streamId, nil)
+	joinEntered := make(chan struct{})
+	joinRelease := make(chan struct{})
+	releaseOnce := sync.Once{}
+	defer releaseOnce.Do(func() { close(joinRelease) })
+	streamBuffer.beforeRetiredStreamJoinForTest = func(sequence *StreamSequence) {
+		if sequence == oldSequence {
+			close(joinEntered)
+			<-joinRelease
+		}
+	}
+	replacementPublished := make(chan struct{})
+	streamBuffer.afterStreamSequencePublishForTest = func(sequence *StreamSequence) {
+		if sequence.streamId == streamId {
+			close(replacementPublished)
+		}
+	}
+
+	// a replacement of a live stream id is admissible at the limit
+	if opened, err := streamBuffer.OpenStream(nil, &newAdjacentId, streamId); err != nil || !opened {
+		t.Fatalf("replacement at the live limit refused: opened=%t err=%v", opened, err)
+	}
+	waitForStreamLifecycleSignal(t, joinEntered, "replacement did not enter its held join")
+
+	otherStreamId := NewId()
+	otherAdjacentId := NewId()
+	if opened, err := streamBuffer.OpenStream(nil, &otherAdjacentId, otherStreamId); err == nil || opened {
+		t.Fatalf("new stream admitted beside a retired generation at the live limit: opened=%t err=%v", opened, err)
+	}
+
+	releaseOnce.Do(func() { close(joinRelease) })
+	waitForStreamLifecycleSignal(t, replacementPublished, "replacement was not published after its join")
+	streamBuffer.mutex.Lock()
+	retiringCount := len(streamBuffer.retiringStreamSequences)
+	liveCount := len(streamBuffer.streamSequencesByStreamId)
+	streamBuffer.mutex.Unlock()
+	if retiringCount != 0 || liveCount != 1 {
+		t.Fatalf("after the join: retiring=%d live=%d, expected 0 and 1", retiringCount, liveCount)
+	}
+	if opened, err := streamBuffer.OpenStream(nil, &otherAdjacentId, otherStreamId); err == nil || opened {
+		t.Fatalf("new stream admitted beside the published replacement at the live limit: opened=%t err=%v", opened, err)
+	}
+	streamBuffer.CloseStream(streamId)
+}
+
+// TestIntermediaryStreamLimitRefusesRelayedHops relays one hop under an
+// intermediary limit of one: a second relayed stream id is refused, an
+// endpoint stream is still admitted, and a replacement of the relayed id by
+// another relayed hop stays admissible.
+func TestIntermediaryStreamLimitRefusesRelayedHops(t *testing.T) {
+	client, cancel := streamLifecycleTestClientWithLimits(t, 16, 1)
+	defer cancel()
+	defer client.Close()
+	streamBuffer := client.streamManager.streamBuffer
+	published := make(chan *StreamSequence, 4)
+	streamBuffer.afterStreamSequencePublishForTest = func(sequence *StreamSequence) {
+		published <- sequence
+	}
+	waitPublished := func(streamId Id, intermediary bool) {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case sequence := <-published:
+			if sequence.streamId != streamId || sequence.intermediary() != intermediary {
+				t.Fatalf("published s(%s) intermediary=%t, expected s(%s) intermediary=%t",
+					sequence.streamId, sequence.intermediary(), streamId, intermediary)
+			}
+		case <-timer.C:
+			t.Fatalf("s(%s) was not published", streamId)
+		}
+	}
+
+	relayStreamId := NewId()
+	relaySourceId := NewId()
+	relayDestinationId := NewId()
+	if opened, err := streamBuffer.OpenStream(&relaySourceId, &relayDestinationId, relayStreamId); err != nil || !opened {
+		t.Fatalf("first relayed stream refused: opened=%t err=%v", opened, err)
+	}
+	waitPublished(relayStreamId, true)
+
+	secondRelayStreamId := NewId()
+	secondRelaySourceId := NewId()
+	secondRelayDestinationId := NewId()
+	if opened, err := streamBuffer.OpenStream(&secondRelaySourceId, &secondRelayDestinationId, secondRelayStreamId); err == nil || opened {
+		t.Fatalf("second relayed stream admitted past the intermediary limit: opened=%t err=%v", opened, err)
+	}
+
+	endpointStreamId := NewId()
+	endpointAdjacentId := NewId()
+	if opened, err := streamBuffer.OpenStream(nil, &endpointAdjacentId, endpointStreamId); err != nil || !opened {
+		t.Fatalf("endpoint stream refused under the intermediary limit: opened=%t err=%v", opened, err)
+	}
+	waitPublished(endpointStreamId, false)
+
+	replacementSourceId := NewId()
+	replacementDestinationId := NewId()
+	if opened, err := streamBuffer.OpenStream(&replacementSourceId, &replacementDestinationId, relayStreamId); err != nil || !opened {
+		t.Fatalf("replacement of the relayed stream refused: opened=%t err=%v", opened, err)
+	}
+	waitPublished(relayStreamId, true)
+
+	streamBuffer.CloseStream(relayStreamId)
+	streamBuffer.CloseStream(endpointStreamId)
 }

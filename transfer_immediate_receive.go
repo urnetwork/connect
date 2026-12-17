@@ -11,8 +11,17 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-const receiveImmediateHistoryCapacity = 1024
+// The default of ReceiveBufferSettings.ImmediateHistoryMaxCount, and the
+// count a nonpositive setting from an older configuration gets.
+const defaultReceiveImmediateHistoryLimit = 1024
 const receiveImmediateRangeCapacity = 32
+
+func (self *ReceiveBufferSettings) immediateHistoryLimit() int {
+	if 0 < self.ImmediateHistoryMaxCount {
+		return self.ImmediateHistoryMaxCount
+	}
+	return defaultReceiveImmediateHistoryLimit
+}
 
 // A pending receipt has one exact ordinal. Secured adjacent ordinals under the
 // same verified contract merge; deterministic IDs authenticate interior retries.
@@ -29,8 +38,11 @@ type receiveImmediateRange struct {
 }
 
 // This buffer-owned history survives a worker's ordinary gap/idle exit. It is
-// never evicted while replay authority remains live. Saturation refuses new
-// early admission; it grants neither byte permission nor cumulative progress.
+// never evicted while a receipt is pending or a sequence of its head runs, and
+// while its replay authority remains live only once its head has run no
+// sequence for the receive IdleTimeout: by then an honest sender's retries,
+// bounded by its ack timeouts, are over. Saturation refuses new early
+// admission; it grants neither byte permission nor cumulative progress.
 type receiveImmediateHistory struct {
 	stateLock     sync.Mutex
 	sequenceId    Id
@@ -43,6 +55,9 @@ type receiveImmediateHistory struct {
 	cumulative    sequenceAck
 	hasCumulative bool
 	everSecured   bool
+	// when the last sequence of its head exited; zero before one has. Guarded
+	// by the ReceiveBuffer's mutex, not stateLock.
+	sequenceExitTime time.Time
 }
 
 func (self *ReceiveSequence) immediateHeadKey() receiveSequenceHeadKey {
@@ -88,11 +103,15 @@ func (self *ReceiveSequence) ensureImmediateHistory() *receiveImmediateHistory {
 		self.publishImmediateHistory(history)
 		return history
 	}
-	if len(buffer.immediateHistories) >= receiveImmediateHistoryCapacity {
+	limit := buffer.receiveBufferSettings.immediateHistoryLimit()
+	if limit <= len(buffer.immediateHistories) {
 		now := time.Now()
+		idleTimeout := buffer.receiveBufferSettings.IdleTimeout
 		for headKey, history := range buffer.immediateHistories {
+			_, live := buffer.headReceiveSequenceIds[headKey]
+			idle := !live && !history.sequenceExitTime.IsZero() && idleTimeout <= now.Sub(history.sequenceExitTime)
 			history.stateLock.Lock()
-			expired := history.pendingCount == 0 && (!history.everSecured ||
+			expired := history.pendingCount == 0 && (!history.everSecured || idle ||
 				!history.noExpiry && !history.expires.IsZero() && !now.Before(history.expires))
 			history.stateLock.Unlock()
 			if expired {
@@ -100,7 +119,7 @@ func (self *ReceiveSequence) ensureImmediateHistory() *receiveImmediateHistory {
 			}
 		}
 	}
-	if len(buffer.immediateHistories) >= receiveImmediateHistoryCapacity {
+	if limit <= len(buffer.immediateHistories) {
 		return nil
 	}
 	if buffer.immediateHistories == nil {
