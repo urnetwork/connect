@@ -576,7 +576,9 @@ and allows at most 60 in any rolling hour (`SmtpGuardSettings`
 `MaxOwnerConnectionCount` and `OwnerConnectionWindow`, the same for everyone):
 on the device for all its providers together, and on each provider again for
 each remote client (the authenticated source), which is all a provider can see
-and holds against a modified client. Past the limit the connection is reset at
+and holds against a modified client. The device's guard runs before routing,
+as its encryption rule does, so a 465/587 connection a block rule routes
+locally counts toward the device's limit too. Past the limit the connection is reset at
 once (block action `security-smtp`, log `smtp connection limit`) and the app
 retries later. A refused connection is not counted, so retrying does not
 lengthen the wait; the client may connect again once its oldest connection in
