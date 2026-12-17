@@ -2,7 +2,8 @@
 // contract (SendBuffer.logicalLaneOpeningHolds). These tests run a real sender
 // and receiver in a synctest bubble with contracts required from time zero,
 // signed by an in-memory control service that counts every contract request,
-// over a delayed in-memory link that can drop chosen Packs.
+// over a delayed in-memory link, or the cellular suite's model of a slow cell
+// link, that can drop chosen Packs.
 package connect
 
 import (
@@ -11,6 +12,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -157,6 +159,10 @@ type laneContractPair struct {
 type laneContractPairSettings struct {
 	// called with each sender->receiver Pack; true drops it
 	drop func(pack *protocol.Pack) bool
+	// carries the frames both ways as an h1 stream over this cellular link
+	// profile (cellular_link_model_test.go) instead of the fixed delay; nil
+	// keeps the delay
+	cellular *cellularLinkProfile
 	// the sender's opening contract size; zero keeps the default
 	openingByteCount ByteCount
 	// the sender's settings, after the pair's own
@@ -225,6 +231,18 @@ func newLaneContractPair(t *testing.T, pairSettings laneContractPairSettings) *l
 	receiver.RouteManager().UpdateTransport(NewSendGatewayTransportWithType(TransportTypeH1), []Route{receiverOut})
 	receiver.RouteManager().UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{receiverIn})
 
+	var link *cellularLink
+	if pairSettings.cellular != nil {
+		link = newCellularLink(ctx, *pairSettings.cellular, 1)
+	}
+	relay := func(up bool, in <-chan []byte, out chan<- []byte) {
+		if link != nil {
+			link.relayFrames(ctx, "lanes", up, in, out)
+			return
+		}
+		runFreshRouteDelayLine(ctx, laneContractOneWay, in, out)
+	}
+
 	conditioned := make(chan []byte)
 	pair.links.Add(4)
 	go func() {
@@ -252,11 +270,11 @@ func newLaneContractPair(t *testing.T, pairSettings laneContractPairSettings) *l
 	}()
 	go func() {
 		defer pair.links.Done()
-		runFreshRouteDelayLine(ctx, laneContractOneWay, conditioned, receiverIn)
+		relay(true, conditioned, receiverIn)
 	}()
 	go func() {
 		defer pair.links.Done()
-		runFreshRouteDelayLine(ctx, laneContractOneWay, receiverOut, senderIn)
+		relay(false, receiverOut, senderIn)
 	}()
 	// the sender's own return path is unused; drain anything addressed back
 	go func() {
@@ -560,41 +578,87 @@ func TestLogicalLanesOpenAtOnceWithoutContracts(t *testing.T) {
 	})
 }
 
+// One arm of a hold comparison: the virtual time until the workload was
+// acknowledged, the pair's opening contract requests, and the Packs the link
+// dropped on purpose.
+type laneContractArm struct {
+	elapsed  time.Duration
+	openings int
+	drops    int64
+}
+
+func (self laneContractArm) String() string {
+	return fmt.Sprintf("%s (%d opening contracts, %d dropped)", self.elapsed, self.openings, self.drops)
+}
+
 // The hold against no hold (LogicalLaneOpenByteCount 0, the behaviour before
-// it) for one workload, each arm in its own bubble. Returns both virtual
-// completion times and both arms' opening contract requests.
+// it) for one workload, each arm in its own bubble on a pair built from
+// `pairSettings` and its drop factory `drop`, nil for none.
 func laneContractHoldArms(
 	t *testing.T,
+	pairSettings laneContractPairSettings,
 	drop func() func(pack *protocol.Pack) bool,
 	workload func(pair *laneContractPair) time.Duration,
-) (held time.Duration, open time.Duration, heldOpenings int, openOpenings int) {
+) (held laneContractArm, open laneContractArm) {
 	t.Helper()
 	for _, holdOn := range []bool{true, false} {
 		GetMessagePoolAggregateStats()
 		synctest.Test(t, func(t *testing.T) {
-			pairSettings := laneContractPairSettings{}
+			armSettings := pairSettings
+			var drops atomic.Int64
 			if drop != nil {
-				pairSettings.drop = drop()
+				armDrop := drop()
+				armSettings.drop = func(pack *protocol.Pack) bool {
+					if armDrop(pack) {
+						drops.Add(1)
+						return true
+					}
+					return false
+				}
 			}
 			if !holdOn {
-				pairSettings.senderSettings = func(settings *ClientSettings) {
+				armSettings.senderSettings = func(settings *ClientSettings) {
 					settings.SendBufferSettings.LogicalLaneOpenByteCount = 0
 				}
 			}
-			pair := newLaneContractPair(t, pairSettings)
+			pair := newLaneContractPair(t, armSettings)
 			defer pair.close()
 			pair.send("bootstrap", laneContractFlowKeyForLane(t, 1, 40000))
-			pair.waitForAcks(1, 10*time.Second)
-			elapsed := workload(pair)
-			openings := pair.oob.openingRequestCount(pair.receiver.ClientId(), pair.openingByteCount)
+			pair.waitForAcks(1, time.Minute)
+			arm := laneContractArm{elapsed: workload(pair)}
+			arm.openings = pair.oob.openingRequestCount(pair.receiver.ClientId(), pair.openingByteCount)
+			arm.drops = drops.Load()
 			if holdOn {
-				held, heldOpenings = elapsed, openings
+				held = arm
 			} else {
-				open, openOpenings = elapsed, openings
+				open = arm
 			}
 		})
 	}
 	return
+}
+
+// Four flows of `count` messages of 8 KiB each, at once.
+func laneContractBulk(t *testing.T, count int) func(pair *laneContractPair) time.Duration {
+	return func(pair *laneContractPair) time.Duration {
+		keys := []sendSchedulingKey{}
+		for lane := uint32(1); lane <= 4; lane++ {
+			keys = append(keys, laneContractFlowKeyForLane(t, lane, 50000))
+		}
+		return pair.sendAll("bulk", keys, count, 8*1024)
+	}
+}
+
+// Eight flows, one per data lane, each a 1 KB request and two short follow-ups:
+// a page's connections.
+func laneContractLight(t *testing.T) func(pair *laneContractPair) time.Duration {
+	return func(pair *laneContractPair) time.Duration {
+		keys := []sendSchedulingKey{}
+		for lane := uint32(1); lane <= maxLogicalDataLaneCount; lane++ {
+			keys = append(keys, laneContractFlowKeyForLane(t, lane, 51000))
+		}
+		return pair.sendAll("light", keys, 3, 1024)
+	}
 }
 
 // Drops every `period`th Pack of the sender's first transmissions of messages.
@@ -635,13 +699,6 @@ func laneContractPeriodicDrop(period int) func() func(pack *protocol.Pack) bool 
 // a lossy one: lane zero carries the transfer's mark within the first round
 // trips, or loses a Pack, and the lanes open.
 func TestLogicalLaneOpeningHoldKeepsBulkThroughput(t *testing.T) {
-	keys := func(t *testing.T) []sendSchedulingKey {
-		keys := []sendSchedulingKey{}
-		for lane := uint32(1); lane <= 4; lane++ {
-			keys = append(keys, laneContractFlowKeyForLane(t, lane, 50000))
-		}
-		return keys
-	}
 	for _, c := range []struct {
 		name string
 		drop func() func(pack *protocol.Pack) bool
@@ -649,13 +706,14 @@ func TestLogicalLaneOpeningHoldKeepsBulkThroughput(t *testing.T) {
 		{name: "clean", drop: nil},
 		{name: "lossy 1 in 25", drop: laneContractPeriodicDrop(25)},
 	} {
-		held, open, heldOpenings, openOpenings := laneContractHoldArms(t, c.drop, func(pair *laneContractPair) time.Duration {
-			// four flows of 512 KiB each
-			return pair.sendAll("bulk", keys(t), 64, 8*1024)
-		})
-		t.Logf("%s bulk 4x512KiB: hold %s (%d opening contracts), no hold %s (%d opening contracts)", c.name, held, heldOpenings, open, openOpenings)
-		if open+open/20+2*laneContractOneWay < held {
-			t.Errorf("%s bulk: hold %s, more than 5%% over no hold %s", c.name, held, open)
+		// four flows of 512 KiB each
+		held, open := laneContractHoldArms(t, laneContractPairSettings{}, c.drop, laneContractBulk(t, 64))
+		t.Logf("%s bulk 4x512KiB: hold %s, no hold %s", c.name, held, open)
+		if c.drop != nil && (held.drops == 0 || open.drops == 0) {
+			t.Errorf("%s bulk: the link dropped nothing (hold %d, no hold %d)", c.name, held.drops, open.drops)
+		}
+		if open.elapsed+open.elapsed/20+2*laneContractOneWay < held.elapsed {
+			t.Errorf("%s bulk: hold %s, more than 5%% over no hold %s", c.name, held.elapsed, open.elapsed)
 		}
 	}
 }
@@ -670,20 +728,43 @@ func TestLogicalLaneOpeningHoldKeepsLightFlowLatency(t *testing.T) {
 		{name: "clean", drop: nil},
 		{name: "lossy 1 in 10", drop: laneContractPeriodicDrop(10)},
 	} {
-		held, open, heldOpenings, openOpenings := laneContractHoldArms(t, c.drop, func(pair *laneContractPair) time.Duration {
-			keys := []sendSchedulingKey{}
-			for lane := uint32(1); lane <= maxLogicalDataLaneCount; lane++ {
-				keys = append(keys, laneContractFlowKeyForLane(t, lane, 51000))
-			}
-			// eight flows, each a 1 KB request and two short follow-ups
-			return pair.sendAll("light", keys, 3, 1024)
-		})
-		t.Logf("%s light 8x3: hold %s (%d opening contracts), no hold %s (%d opening contracts)", c.name, held, heldOpenings, open, openOpenings)
-		if open+open/20+2*laneContractOneWay < held {
-			t.Errorf("%s light: hold %s, more than 5%% over no hold %s", c.name, held, open)
+		held, open := laneContractHoldArms(t, laneContractPairSettings{}, c.drop, laneContractLight(t))
+		t.Logf("%s light 8x3: hold %s, no hold %s", c.name, held, open)
+		if c.drop != nil && (held.drops == 0 || open.drops == 0) {
+			t.Errorf("%s light: the link dropped nothing (hold %d, no hold %d)", c.name, held.drops, open.drops)
 		}
-		if c.drop == nil && heldOpenings != 1 {
-			t.Errorf("%s light: hold opened %d opening contracts, want 1", c.name, heldOpenings)
+		if open.elapsed+open.elapsed/20+2*laneContractOneWay < held.elapsed {
+			t.Errorf("%s light: hold %s, more than 5%% over no hold %s", c.name, held.elapsed, open.elapsed)
+		}
+		if c.drop == nil && held.openings != 1 {
+			t.Errorf("%s light: hold opened %d opening contracts, want 1", c.name, held.openings)
+		}
+	}
+}
+
+// The same comparison over the cellular suite's slow links (poor LTE and very
+// poor, cellular_link_model_test.go), carried as a hosted device's h1 stream:
+// the hold costs a page's flows and a bulk transfer no time on a slow, lossy
+// cell link, and the page still opens one contract.
+func TestCellularLogicalLaneOpeningHoldKeepsThroughputAndLatency(t *testing.T) {
+	for _, profile := range cellularProfiles() {
+		pairSettings := laneContractPairSettings{cellular: &profile}
+		for _, c := range []struct {
+			name     string
+			workload func(pair *laneContractPair) time.Duration
+			light    bool
+		}{
+			{name: "light 8x3", workload: laneContractLight(t), light: true},
+			{name: "bulk 4x128KiB", workload: laneContractBulk(t, 16)},
+		} {
+			held, open := laneContractHoldArms(t, pairSettings, nil, c.workload)
+			t.Logf("%s %s: hold %s, no hold %s", profile.name, c.name, held, open)
+			if open.elapsed+open.elapsed/20+profile.rtt+profile.rttJitter < held.elapsed {
+				t.Errorf("%s %s: hold %s, more than 5%% and a round trip over no hold %s", profile.name, c.name, held.elapsed, open.elapsed)
+			}
+			if c.light && held.openings != 1 {
+				t.Errorf("%s %s: hold opened %d opening contracts, want 1", profile.name, c.name, held.openings)
+			}
 		}
 	}
 }
