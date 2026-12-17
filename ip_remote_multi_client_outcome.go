@@ -601,6 +601,17 @@ func (self *multiClientWindow) watchPlatformUnreachable() {
 	}
 }
 
+// windowOutcomeArms reports whether a window of the type ever arms its outcome
+// clock. The limited window does not: the clock exists for the user's
+// connection, which the normal windows carry, and a location with no tcp
+// provider leaves the limited window empty by design. Its clock never armed,
+// a watchOutcome would only poll, never publish a stall status, rebuild or
+// fail (windowOutcomeAction decides nothing unarmed, and only watchOutcome's
+// own rebuild re-arms), so the limited window gets none.
+func windowOutcomeArms(windowType WindowType) bool {
+	return windowType != WindowTypeLimited
+}
+
 // outcomeAction is what one watchdog pass decided.
 type outcomeAction int
 

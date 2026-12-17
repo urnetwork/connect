@@ -14475,8 +14475,11 @@ func newMultiClientWindow(
 	go HandleError(window.watchSendStalls, cancel)
 	// deliberately NOT wired to `cancel`, like the heartbeat and the prober: a
 	// watchdog that exists to describe and rescue the window must never be
-	// able to tear down the tunnel
-	go HandleError(window.watchOutcome)
+	// able to tear down the tunnel. A window whose outcome clock never arms
+	// (the limited window) has nothing for it to do, so it gets none.
+	if windowOutcomeArms(windowType) {
+		go HandleError(window.watchOutcome)
+	}
 
 	return window
 }
@@ -16516,11 +16519,9 @@ func (self *multiClientWindow) resize() {
 		hardMinimumCount := hardMinimumCount(clients, fixedDestination)
 
 		// the outcome clock arms the first time this window actually tries to
-		// form (see watchOutcome); a disabled window (target 0) never arms.
-		// Nor does the limited window: the clock exists for the user's
-		// connection, which the normal windows carry, and a location with no
-		// tcp provider leaves the limited window empty by design
-		if 0 < targetWindowSize && self.windowType != WindowTypeLimited {
+		// form (see watchOutcome); a disabled window (target 0) never arms,
+		// nor does the limited window (windowOutcomeArms)
+		if 0 < targetWindowSize && windowOutcomeArms(self.windowType) {
 			self.armOutcome()
 		}
 		minSatisfied := func(clientCount int) bool {
