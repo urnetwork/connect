@@ -1179,6 +1179,15 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		MaxOpenReceiveContract: 4,
 		ProtocolVersion:        DefaultProtocolVersion,
 	}
+	// A phone provider serves at most 16 sources at its nat
+	// (natProviderSourceLimit), each with lane zero and a stream's head,
+	// and eight more cover one explicit H1 source's data lanes or
+	// retiring generations; a window client hears one provider, its nine
+	// lanes and their companion heads. Nothing charges a sequence to a
+	// ledger: its struct, Pack channels, ack window and two goroutines'
+	// stacks retain 43-48 KiB, so 40 retain at most 1.9 MB, where the
+	// default's 4096 allowed 160 MB.
+	settings.MaxPeerSequenceCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.MaxPeerSequenceCount, 40)
 	settings.WindowSizing = DefaultWindowSizing()
 	settings.applyWindowSizingForMemoryTarget(memoryTargetByteCount)
 	return settings
@@ -16042,6 +16051,9 @@ const defaultPeerReceiveSequenceLimit = 4096
 type ReceiveBufferSettings struct {
 	// Live ordinary peer workers, including retiring generations. A nonpositive
 	// value uses the default. Platform control can still close or repair peers.
+	// A head past it is dropped and its sender resends. Nothing charges a
+	// sequence to a ledger, so a phone's memory target takes 40
+	// (defaultReceiveBufferSettingsWithMemoryTarget).
 	MaxPeerSequenceCount int
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
