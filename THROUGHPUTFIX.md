@@ -761,6 +761,63 @@ client registers no transport. The scratch file is not a delivered test;
 its shapes are the rows of 10.9 and a copy is in the scratchpad for the
 test stream.
 
+### 10.11 Under contention: a shorter bound, and the evidence it needs (2026-12-17)
+
+A window client lost without its final reports (an iOS extension killed for
+memory, a phone offline at a restart) leaves socket-owned returns
+unacknowledged, retained past the ack timeout. Every nonzero lane of a
+provider client borrows from one resend budget (the sdk's
+`ResendQueueBudget`, or connect's lazily made lane pool), so the orphans
+hold it, and every other client of the provider gets the one item an empty
+lane queue admits per round trip, or nothing under retained accounting,
+until the 120 s bound, which also only ran while one of the orphan's returns
+was parked. In the host harness this was every forced re-pick stall
+(lanestall diagnosis, 2026-12-17). The owner chose release under contention.
+
+Transfer marks a send loop budget-bound when it waits with something to
+admit, room for it in its window, no room in the shared budget and no other
+gate. The client counts those waits (`ResendBudgetRefusalCount`), keeps the
+destinations held that way with a coalesced notice, and the window estimate
+names `budget-bound` as its reason, where it used to name the peer's
+advertisement.
+
+The provider then applies `ReturnSendContendedAbandonTimeout` (10 s): a
+source with returns outstanding and no acknowledgement for that long is
+released (`releaseUnreachableSource`), parked or not, while the budget holds
+a destination that is not itself silent. The guards are 10.4's: no carrier,
+no silence; degraded backend, no release. The live-contender condition is
+what keeps the bound from reading the provider's own stall as its clients'
+deaths: when every held destination is silent, releasing one frees the
+budget for no one.
+
+The evidence needed one change for this bound to be safe. A logical return
+group's target heard only the group's result, and under a full budget a group
+goes out one chunk per round trip, so a client acknowledging every round trip
+read as silent between results: 16 chunks at a 1 s round trip is 16 s. The
+target now also hears each acknowledged chunk (`sendAckProgressTarget`).
+Without it the slow-client row below releases a client acknowledging every
+2.5 s within 17.5 to 37.5 s of contention.
+
+| Test | Pins | Fails on |
+|---|---|---|
+| `TestProviderReturnContendedSilentSourceReleasesSharedResendBudget` | the composed path: a provider client with 8 lanes and a 256 KiB budget, provider and NAT, real window clients on in-memory routes; a vanished client fills the budget, a live one is refused, the evidence clock passes 10 s and stays below 120 s; the silent client is released and readmitted, the budget drops to the live client's holdings, its lane holds more than one item and it finishes | main, 10 of 10: never released, the live lane holds one item every round |
+| `TestProviderReturnContendedSlowSourceThatAcknowledgesIsNotReleased` | a slow client holding the budget and acknowledging one item per 2.5 s beside a refused live client, for 40 s: never released | this tree without per-chunk evidence |
+| `TestProviderReturnContendedReleaseNeedsALiveContender` | a silent source with nothing parked and no live generation: not released while nothing contends, or only itself; released when a live destination is held | |
+
+On the host memh harness (one exit provider every window generation
+re-picks, 8 lanes, the sdk's provider memory for a 64 MiB Android device,
+so a 2.74 MiB shared resend budget; iOS 28/32 device, quarter window;
+n = 3 each), a window client removed without the platform's close (a
+killed extension) stalled the provider until the run ended before this
+change, at 100 ms and at 300 ms with 1% loss alike: storm and recovery
+0 Mbit/s, 23 to 34 s of the 55 s of loaded phases without progress. With it,
+each window generation change costs about 10 s, the bound, and the run
+recovers: storm 15.4 and 4.5 Mbit/s, recovery 30.4 and 7.5, 8 to 12 s
+without progress. The harness's own verdict still calls these stalls, since
+its 8 s restart phase is shorter than the bound. With the
+platform's close emulated nothing changes: storm 31.4 against 30.7 Mbit/s
+at 100 ms, 8.7 against 8.7 at 300 ms with loss, no stall on either tree.
+
 ## 11. The memory-scaled window: what a mobile provider asked for, and what each kernel did with it
 
 Design, 2026-09-13. H3. The numbers are from `scaledPow2WindowSize` and

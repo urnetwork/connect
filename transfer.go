@@ -88,6 +88,14 @@ type sendAckTarget interface {
 	sendAckResult(value ByteCount, err error)
 }
 
+// A target that also hears each acknowledged chunk of a logical group, before
+// the group's one result. Under a full resend budget a group goes out one
+// chunk per round trip, and a target that only heard results would read a
+// destination acknowledging every round trip as silent between them.
+type sendAckProgressTarget interface {
+	sendAckProgress()
+}
+
 type sendAckRecord struct {
 	callback               AckFunction
 	target                 sendAckTarget
@@ -386,7 +394,11 @@ func (self *sendGroupCompletion) terminal(err error) {
 	self.terminalCount += 1
 	self.terminalErr = errors.Join(self.terminalErr, err)
 	if self.terminalCount < self.chunkCount {
+		target := self.ack.target
 		self.mutex.Unlock()
+		if progress, ok := target.(sendAckProgressTarget); ok && err == nil {
+			progress.sendAckProgress()
+		}
 		return
 	}
 	self.terminalDone = true
@@ -2304,6 +2316,12 @@ type ClientSendRecoveryStatsSnapshot struct {
 	ReliableAdmissionWaitCount        uint64
 	ReliableAdmissionWaitDuration     time.Duration
 	ReliableAdmissionByteLimitMinimum uint64
+	// Waits a send sequence started because the shared resend budget had no
+	// room for what its own window would admit, with no other gate holding
+	// it: one per wait, however long it lasts. A provider releases a silent
+	// source under these (RemoteUserNatProviderSettings
+	// .ReturnSendContendedAbandonTimeout).
+	ResendBudgetRefusalCount uint64
 	// Age of the newest acknowledgement of an item carried by an unreliable
 	// lane; zero when none was ever acknowledged (feeds a lane watchdog, M6).
 	UnreliableCarrierLastAckAge time.Duration
@@ -2485,6 +2503,15 @@ type Client struct {
 	receiveAckRouteWriteCountByTransport        [ackTransportSlotCount]atomic.Uint64
 	receiveAckRouteWriteWaitNanosByTransport    [ackTransportSlotCount]atomic.Uint64
 	receiveAckRouteWriteTimeoutByTransport      [ackTransportSlotCount]atomic.Uint64
+
+	// The destinations whose send sequences wait on the shared resend budget
+	// alone, how many of their sequences each, and the notice of a sequence
+	// starting such a wait (resendBudgetBoundChanged). A provider reads them
+	// to tell a client the budget starves from one that holds it silently.
+	resendBudgetContentionLock           sync.Mutex
+	resendBudgetBoundDestinationIdCounts map[Id]int
+	resendBudgetContentionMonitor        *Monitor
+	resendBudgetRefusalCount             atomic.Uint64
 
 	routeManager             *RouteManager
 	contractManager          *ContractManager
@@ -2956,8 +2983,62 @@ func (self *Client) SendRecoveryStats() ClientSendRecoveryStatsSnapshot {
 		ReliableAdmissionWaitCount:        self.reliableAdmissionWaitCount.Load(),
 		ReliableAdmissionWaitDuration:     time.Duration(self.reliableAdmissionWaitNanos.Load()),
 		ReliableAdmissionByteLimitMinimum: self.reliableAdmissionByteLimitMinimum.Load(),
+		ResendBudgetRefusalCount:          self.resendBudgetRefusalCount.Load(),
 		UnreliableCarrierLastAckAge:       self.unreliableCarrierLastAckAge(),
 	}
+}
+
+// A send sequence of this client started or ended a wait on the shared resend
+// budget alone (SendSequence.setResendBudgetBound). A start is counted and
+// notified in the same locked scope as the change.
+func (self *Client) resendBudgetBoundChanged(destinationId Id, bound bool) {
+	self.resendBudgetContentionLock.Lock()
+	defer self.resendBudgetContentionLock.Unlock()
+	if bound {
+		if self.resendBudgetBoundDestinationIdCounts == nil {
+			self.resendBudgetBoundDestinationIdCounts = map[Id]int{}
+		}
+		self.resendBudgetBoundDestinationIdCounts[destinationId] += 1
+		self.resendBudgetRefusalCount.Add(1)
+		self.resendBudgetContentionMonitorWithLock().NotifyAll()
+		return
+	}
+	if count := self.resendBudgetBoundDestinationIdCounts[destinationId]; count <= 1 {
+		delete(self.resendBudgetBoundDestinationIdCounts, destinationId)
+	} else {
+		self.resendBudgetBoundDestinationIdCounts[destinationId] = count - 1
+	}
+}
+
+// How many destinations the shared resend budget alone holds now, with a
+// notice armed at the same instant. The notice fires when a sequence next
+// starts such a wait, so one wake covers every start since.
+func (self *Client) resendBudgetContention() (notify <-chan struct{}, destinationCount int) {
+	self.resendBudgetContentionLock.Lock()
+	defer self.resendBudgetContentionLock.Unlock()
+	notify = self.resendBudgetContentionMonitorWithLock().NotifyChannel()
+	destinationCount = len(self.resendBudgetBoundDestinationIdCounts)
+	return
+}
+
+// The destinations the shared resend budget alone holds now.
+func (self *Client) resendBudgetBoundDestinationIds() []Id {
+	self.resendBudgetContentionLock.Lock()
+	defer self.resendBudgetContentionLock.Unlock()
+	destinationIds := make([]Id, 0, len(self.resendBudgetBoundDestinationIdCounts))
+	for destinationId := range self.resendBudgetBoundDestinationIdCounts {
+		destinationIds = append(destinationIds, destinationId)
+	}
+	return destinationIds
+}
+
+// Created on first use, so a client a fixture builds without its constructor
+// can still run send sequences.
+func (self *Client) resendBudgetContentionMonitorWithLock() *Monitor {
+	if self.resendBudgetContentionMonitor == nil {
+		self.resendBudgetContentionMonitor = NewMonitor()
+	}
+	return self.resendBudgetContentionMonitor
 }
 
 func (self *Client) unreliableCarrierLastAckAge() time.Duration {
@@ -8142,6 +8223,12 @@ type SendSequence struct {
 	// cannot hide received progress from the owner's lifetime checks.
 	ackWindow *sequenceAckWindow
 
+	// The loop's last wait was on the shared resend budget alone: something
+	// to admit, room for it in the window, no other gate, and no room in the
+	// pool. Written only by the send loop, through setResendBudgetBound;
+	// atomic for the window estimate's readers.
+	resendBudgetBound atomic.Bool
+
 	resendQueue *resendQueue
 	// Bounded exact terminal coverage; protected by resendQueue.stateLock.
 	immediateTerminals []immediateOrdinalRange
@@ -10868,6 +10955,7 @@ func (self *SendSequence) Run() {
 		self.cancel()
 		self.resendCapacityUnavailable.close()
 		self.preparedFlightUnavailable.close()
+		self.setResendBudgetBound(false)
 		if ackWorkerStarted {
 			<-ackWorkerDone
 		}
@@ -11331,14 +11419,18 @@ sendSequenceLoop:
 			minimumRetainedByteCount = (&sendItem{}).retainedMemoryByteCount(
 				self.retainedSendFrameByteCount(0, 0), 0, self.sendBufferSettings.ProtocolVersion < 2)
 		}
-		resendCapacity := self.resendQueue.CanAddWithQueueByteCount(
+		resendCapacity, resendWindowAdmits := self.resendQueue.canAddOutcome(
 			0,
 			minimumRetainedByteCount,
 			self.sendWindowEstimate(sendTime).Window,
+			0,
 		)
+		// the window admits what the shared pool has no room for
+		resendBudgetRefused := resendWindowAdmits && !resendCapacity
 		if !resendCapacity && 0 < self.resendMemoryGrant &&
 			minimumRetainedByteCount <= self.resendQueue.budget.Available()+self.resendMemoryGrant {
 			// The bytes reserved for this loop's turn are headroom only it can use.
+			resendBudgetRefused = false
 			resendCapacity = self.resendQueue.preparedWindowAvailable(self.sendWindowEstimate(sendTime).Window)
 		}
 		self.observeRouteStall(sendTime)
@@ -11478,6 +11570,8 @@ sendSequenceLoop:
 			}
 		}
 		if sendPack != nil {
+			// a wait the budget alone held ends at the next selection
+			self.setResendBudgetBound(false)
 			if self.liveDiagnostics != nil && self.liveDiagnostics.requested.Load() {
 				self.publishSendLiveSnapshot("ready", time.Now(), false)
 			}
@@ -11869,6 +11963,7 @@ sendSequenceLoop:
 		if flightBlocked {
 			flightWaitStart = time.Now()
 		}
+		retainedMemoryShort := false
 		if budget := self.resendQueue.budget; self.resendQueue.lifetimeBudget && budget != nil {
 			blocked := !resendCapacity || scheduler.Len() > 0
 			producerWaiting := self.resendCapacityUnavailable.waiterCount.Load() != 0
@@ -11891,6 +11986,7 @@ sendSequenceLoop:
 				need = minimumRetainedByteCount
 			}
 			memoryShort := 0 < need && budget.Available()+self.resendMemoryGrant < need
+			retainedMemoryShort = memoryShort
 			if memoryShort && memoryWaiter == nil {
 				// Retained bytes hold this loop: wait in the budget's line,
 				// where a release reserves them for the oldest waiter it fits
@@ -12007,6 +12103,15 @@ sendSequenceLoop:
 		if deadlineTimer.armBy(wakeDeadline) && self.sendBufferSettings.afterDeadlineTimerArmForTest != nil {
 			self.sendBufferSettings.afterDeadlineTimerArmForTest(self.id())
 		}
+		// The shared budget alone holds this wait: something is waiting to be
+		// admitted, the window would admit it, the pool has no room for it,
+		// and no other gate holds it.
+		self.setResendBudgetBound(
+			(resendBudgetRefused || resendWindowAdmits && retainedMemoryShort) &&
+				reliableAdmission && cohortAdmission && !flightBlocked &&
+				(0 < scheduler.Len() || 0 < len(self.packs) ||
+					self.resendCapacityUnavailable.waiterCount.Load() != 0),
+		)
 		if self.liveDiagnostics != nil && self.liveDiagnostics.requested.Load() {
 			reason := "awaiting_work_or_ack"
 			switch {
@@ -14718,19 +14823,42 @@ type SendWindowEstimate struct {
 // propagation; the mean raw RTT also contains that queue. Without a memory
 // budget the configured constant is retained within known byte limits.
 func (self *SendSequence) sendWindowEstimate(now time.Time) SendWindowEstimate {
-	return self.boundWindowByLatency(self.estimateSendWindow(now, true, false), now)
+	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, false), now))
 }
 
 // Report current evidence without allowing a statistics consumer to change
 // which service rate a later physical drain probe will preserve.
 func (self *SendSequence) sendWindowSnapshot(now time.Time) SendWindowEstimate {
-	return self.boundWindowByLatencyWithObservation(self.estimateSendWindow(now, false, false), now, false)
+	return self.reasonResendBudgetBound(self.boundWindowByLatencyWithObservation(self.estimateSendWindow(now, false, false), now, false))
 }
 
 // A generation-bound H1-only write uses physical pacing evidence even when
 // the aggregate route set must retain mixed-carrier window and group bounds.
 func (self *SendSequence) sendWindowPacingEstimate(now time.Time) SendWindowEstimate {
-	return self.boundWindowByLatency(self.estimateSendWindow(now, true, true), now)
+	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, true), now))
+}
+
+// A sequence the shared resend budget alone holds names the budget as its
+// binding term. The window still reads what the sequence may hold, often the
+// peer's whole advertisement, while the pool lends it nothing past one item.
+func (self *SendSequence) reasonResendBudgetBound(estimate SendWindowEstimate) SendWindowEstimate {
+	if self.resendBudgetBound.Load() {
+		estimate.Reason = "budget-bound"
+	}
+	return estimate
+}
+
+// The loop starts or ends a wait on the shared resend budget alone. Only the
+// send loop calls this; the client counts each start and notifies its
+// provider (Client.resendBudgetBoundChanged).
+func (self *SendSequence) setResendBudgetBound(bound bool) {
+	if self.resendBudgetBound.Load() == bound {
+		return
+	}
+	self.resendBudgetBound.Store(bound)
+	if self.client != nil {
+		self.client.resendBudgetBoundChanged(self.destination, bound)
+	}
 }
 
 // Admission and statistics share one window rule. Only admission retains

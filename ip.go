@@ -7755,6 +7755,12 @@ func DefaultRemoteUserNatProviderSettingsWithMemoryTarget(targetByteCount ByteCo
 		// .AckTimeout`), and above every acknowledgement gap the shipped tree
 		// has been measured to produce (THROUGHPUTFIX §10.3)
 		ReturnSendAbandonTimeout: 120 * time.Second,
+		// a client lost without its final reports (an iOS extension killed
+		// for memory, a phone offline at a restart) otherwise holds the
+		// shared resend budget for ReturnSendAbandonTimeout, and every other
+		// client of the provider gets one message per round trip meanwhile;
+		// a live client acknowledges well within this on any working path
+		ReturnSendContendedAbandonTimeout: 10 * time.Second,
 	}
 }
 
@@ -7786,6 +7792,29 @@ type RemoteUserNatProviderSettings struct {
 	// up to WriteTimeout later. A non-positive value retries until the
 	// source or provider closes.
 	ReturnSendAbandonTimeout time.Duration
+	// ReturnSendContendedAbandonTimeout is the same release with a shorter
+	// bound, for when the source's silence costs other clients: the shared
+	// resend budget of the provider's client alone holds a send sequence to
+	// a destination that is not silent itself, one with room in its window
+	// and none in the pool (ClientSendRecoveryStatsSnapshot
+	// .ResendBudgetRefusalCount counts those waits). Then a source with
+	// socket-owned returns outstanding whose acknowledgements have been
+	// silent this long is released and readmitted as above, parked or not,
+	// since a client that vanished holds its share of the budget until it is
+	// released. The clock is the same per source evidence, so any
+	// acknowledgement restarts it and a slow client that acknowledges is never
+	// released. A source contending only with itself or with other silent
+	// sources, as when the provider's own path stalls, and every source while
+	// nothing contends, keeps ReturnSendAbandonTimeout. Time without a
+	// transport is not counted, and nothing is released while the backend is
+	// degraded. The client's notice wakes the check and, while contention
+	// lasts, so does the time the next silent source reaches this bound, so a
+	// release lands this long after a source's last acknowledgement or when
+	// contention starts, whichever is later. Ten seconds is far beyond a live
+	// client's acknowledgement gaps and far below the two minutes the other
+	// clients would otherwise get one message per round trip for. A
+	// non-positive value disables it.
+	ReturnSendContendedAbandonTimeout time.Duration
 
 	// ReturnSendWorkerCount is the number of datagram sender shards used after
 	// the local NAT's borrowed-packet callback. Zero retains the default.
@@ -8168,7 +8197,8 @@ type sourceAckEvidence struct {
 	// outstanding, which is the only silence there is then; cleared by an
 	// admission
 	parkedSinceNanos atomic.Int64
-	// when the destination last acknowledged one of the source's returns
+	// when the destination last acknowledged one of the source's returns, or
+	// a chunk of one
 	lastAckNanos atomic.Int64
 	// when a parked producer last found the provider without a transport,
 	// since the provider's own silence is no evidence about the client
@@ -8176,6 +8206,9 @@ type sourceAckEvidence struct {
 	// runs in the admitting producer once outstanding includes its item;
 	// nil in production, and fixed when the evidence is created
 	afterAdmittedCountForTest func()
+	// the provider's returnSendNowForTest when the evidence was created, so
+	// every stamp and every check read one clock; nil in production
+	nowForTest func() time.Time
 }
 
 // `sendAckTarget` for the source's socket-owned returns: one fewer
@@ -8192,8 +8225,25 @@ func (self *sourceAckEvidence) sendAckResult(value ByteCount, err error) {
 		}
 	}
 	if err == nil {
-		self.lastAckNanos.Store(monotonicNanos())
+		self.lastAckNanos.Store(self.nowNanos())
 	}
+}
+
+// `sendAckProgressTarget`: the destination acknowledged a chunk of one of the
+// source's returns, so it is reachable now, though the return is not done.
+func (self *sourceAckEvidence) sendAckProgress() {
+	if self == nil {
+		return
+	}
+	self.lastAckNanos.Store(self.nowNanos())
+}
+
+// The evidence clock: monotonicNanos, or the test clock it was created with.
+func (self *sourceAckEvidence) nowNanos() int64 {
+	if self.nowForTest != nil {
+		return int64(self.nowForTest().Sub(monotonicEpoch))
+	}
+	return monotonicNanos()
 }
 
 // One more socket-owned return admitted to Transfer. A rise from zero stores
@@ -8337,6 +8387,8 @@ type RemoteUserNatProvider struct {
 	// sources with an unreachable release in progress
 	unreachableSourceReleases       map[Id]bool
 	unreachableSourceReleaseWorkers sync.WaitGroup
+	// runContendedSourceRelease, when ReturnSendContendedAbandonTimeout is on
+	contendedSourceReleaseWorker sync.WaitGroup
 	// transient retirement owners of sources that turned terminal during
 	// their release, kept for the generation like the terminal tombstone
 	unreachableTerminalOwnerIds []uint64
@@ -8389,8 +8441,9 @@ type RemoteUserNatProvider struct {
 	afterUnreachableSourceReleaseForTest func(Id)
 	backendDegradedForTest               func() bool
 	hasActiveTransportForTest            func() bool
-	// returnSendNowForTest replaces the clock used to evaluate a source's
-	// acknowledgement silence against ReturnSendAbandonTimeout.
+	// returnSendNowForTest replaces the clock a source's acknowledgement
+	// silence is stamped and measured on, against ReturnSendAbandonTimeout
+	// and ReturnSendContendedAbandonTimeout. Set it before the first source.
 	returnSendNowForTest func() time.Time
 	// Observes each wake of the packet stats epoch worker. Set before the
 	// first stats callback starts it; nil in production.
@@ -8556,6 +8609,13 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 			userNatProvider.contractStatus(status)
 		},
 	)
+	if 0 < settings.ReturnSendContendedAbandonTimeout {
+		userNatProvider.contendedSourceReleaseWorker.Add(1)
+		go HandleError(func() {
+			defer userNatProvider.contendedSourceReleaseWorker.Done()
+			userNatProvider.runContendedSourceRelease()
+		})
+	}
 	return userNatProvider
 }
 
@@ -8668,15 +8728,7 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *provider
 			self.stateLock.Unlock()
 			return nil
 		}
-		sourceCtx, cancel := context.WithCancel(self.ctx)
-		sourceLifecycle = &providerSourceLifecycle{
-			sourceId:   sourceId,
-			ctx:        sourceCtx,
-			cancel:     cancel,
-			admissions: newLifecycleAdmission(),
-			evidence:   self.sourceAckEvidenceWithLock(sourceId),
-		}
-		self.sourceLifecycles[sourceId] = sourceLifecycle
+		sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
 	}
 	admitted := sourceLifecycle.admissions.start()
 	self.stateLock.Unlock()
@@ -8686,6 +8738,21 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *provider
 	if self.afterSourceAdmissionForTest != nil {
 		self.afterSourceAdmissionForTest(sourceId)
 	}
+	return sourceLifecycle
+}
+
+// A new healthy generation for the source, indexed. The caller checked the
+// closed, saturated and count bounds.
+func (self *RemoteUserNatProvider) newSourceLifecycleWithLock(sourceId Id) *providerSourceLifecycle {
+	sourceCtx, cancel := context.WithCancel(self.ctx)
+	sourceLifecycle := &providerSourceLifecycle{
+		sourceId:   sourceId,
+		ctx:        sourceCtx,
+		cancel:     cancel,
+		admissions: newLifecycleAdmission(),
+		evidence:   self.sourceAckEvidenceWithLock(sourceId),
+	}
+	self.sourceLifecycles[sourceId] = sourceLifecycle
 	return sourceLifecycle
 }
 
@@ -8834,11 +8901,13 @@ func (self *RemoteUserNatProvider) retireSourceLifecycle(
 }
 
 // releaseUnreachableSource ends a source whose socket-owned TCP return made no
-// Transfer admission progress for ReturnSendAbandonTimeout. Nothing else ends
-// it: Reliability retirement needs the platform's answer to a new contract,
-// which a sequence with a full window never requests, so without this the
-// source's flows retry and retransmit until the provider restarts, and they
-// throttle every other source of the provider while they do.
+// Transfer admission progress for ReturnSendAbandonTimeout, or whose returns
+// went unacknowledged for ReturnSendContendedAbandonTimeout while the shared
+// resend budget refused a live client (releaseContendedSilentSources). Nothing
+// else ends it: Reliability retirement needs the platform's answer to a new
+// contract, which a sequence with a full window never requests, so without
+// this the source's flows retry and retransmit until the provider restarts,
+// and they throttle every other source of the provider while they do.
 //
 // It is the non-terminal counterpart of retireSourceLifecycle. The stalled
 // generation closes its admissions and is cancelled exactly as a terminal one,
@@ -8856,12 +8925,26 @@ func (self *RemoteUserNatProvider) releaseUnreachableSource(
 		return
 	}
 	self.stateLock.Lock()
+	begun := self.beginUnreachableSourceReleaseWithLock(sourceId, sourceLifecycle)
+	self.stateLock.Unlock()
+	if begun {
+		self.joinUnreachableSourceRelease(sourceId, sourceLifecycle)
+	}
+}
+
+// Closes the generation's admissions and cancels it, under the provider lock
+// that admission and terminal status take. False when the provider is
+// closing, the generation is terminal or no longer the source's, or a release
+// of the source is already in progress.
+func (self *RemoteUserNatProvider) beginUnreachableSourceReleaseWithLock(
+	sourceId Id,
+	sourceLifecycle *providerSourceLifecycle,
+) bool {
 	if self.sourceLifecycleClosed ||
 		sourceLifecycle.terminal ||
 		self.sourceLifecycles[sourceId] != sourceLifecycle ||
 		self.unreachableSourceReleases[sourceId] {
-		self.stateLock.Unlock()
-		return
+		return false
 	}
 	if self.unreachableSourceReleases == nil {
 		self.unreachableSourceReleases = map[Id]bool{}
@@ -8870,8 +8953,14 @@ func (self *RemoteUserNatProvider) releaseUnreachableSource(
 	sourceLifecycle.admissions.close()
 	sourceLifecycle.cancel()
 	self.unreachableSourceReleaseWorkers.Add(1)
-	self.stateLock.Unlock()
+	return true
+}
 
+// Retires a begun release's flows and sequences and readmits the source.
+func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
+	sourceId Id,
+	sourceLifecycle *providerSourceLifecycle,
+) {
 	// The caller is a producer of this generation and one of the flows being
 	// retired, so the join runs apart from it. Close joins this worker; a
 	// provider close cancels every wait.
@@ -8904,6 +8993,117 @@ func (self *RemoteUserNatProvider) releaseUnreachableSource(
 	})
 }
 
+// Applies ReturnSendContendedAbandonTimeout. While the client's shared resend
+// budget alone holds some send sequence, it checks when the next silent
+// source would reach the bound, and on the client's notice of a sequence
+// starting such a wait if a silent source is only waiting for a live client
+// to be refused; nothing else wakes it, so a provider whose budget refuses no
+// one does no work here. Each check returns a later time to check again, so
+// the timer cannot spin, and a notice checks at most once per wake. Started
+// by the constructor when the bound is positive; Close joins it.
+func (self *RemoteUserNatProvider) runContendedSourceRelease() {
+	nextCheckNanos := int64(0)
+	checkOnNotice := false
+	noticed := false
+	for {
+		notify, boundDestinationCount := self.client.resendBudgetContention()
+		var due <-chan time.Time
+		if 0 < boundDestinationCount {
+			nowNanos := self.returnSendNowNanos()
+			if nextCheckNanos <= nowNanos || noticed && checkOnNotice {
+				nextCheckNanos, checkOnNotice = self.releaseContendedSilentSources(nowNanos)
+				noticed = false
+				continue
+			}
+			due = time.After(time.Duration(nextCheckNanos - nowNanos))
+		}
+		noticed = false
+		select {
+		case <-self.ctx.Done():
+			return
+		case <-notify:
+			noticed = true
+		case <-due:
+		}
+	}
+}
+
+// Releases every source with socket-owned returns outstanding whose
+// acknowledgements have been silent for ReturnSendContendedAbandonTimeout,
+// while the shared resend budget alone holds a destination that is not silent
+// itself, under abandonSilentSource's guards. A silent source is one with
+// returns outstanding and no acknowledgement for the bound; a held destination
+// with nothing outstanding is starved, not silent. When every held destination
+// is silent, as when the provider's own path stalls, releasing one frees the
+// budget for no one, so ReturnSendAbandonTimeout governs. A source with no
+// live generation, whose returns were all admitted and none is parked, gets
+// one to release, so its flows and sequences retire as a parked source's do.
+// Returns when to check next, when the next outstanding source would reach
+// the bound or one bound from now, and whether a silent source is waiting only
+// for a live contender, which the next notice may bring.
+func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64) (nextCheckNanos int64, checkOnNotice bool) {
+	abandonTimeout := self.settings.ReturnSendContendedAbandonTimeout
+	nextCheckNanos = nowNanos + int64(abandonTimeout)
+	if !self.hasActiveTransport() {
+		// nothing could be acknowledged, so no source's silence counts
+		self.stateLock.Lock()
+		for _, evidence := range self.sourceAckEvidences {
+			evidence.carrierAbsentNanos.Store(nowNanos)
+		}
+		self.stateLock.Unlock()
+		return
+	}
+	if self.backendDegraded() {
+		return
+	}
+	boundDestinationIds := self.client.resendBudgetBoundDestinationIds()
+	var releaseSourceIds []Id
+	var releaseLifecycles []*providerSourceLifecycle
+	self.stateLock.Lock()
+	silent := func(evidence *sourceAckEvidence) bool {
+		return evidence != nil && 0 < evidence.outstanding.Load() &&
+			abandonTimeout <= evidence.silence(nowNanos)
+	}
+	liveContender := false
+	for _, destinationId := range boundDestinationIds {
+		if !silent(self.sourceAckEvidences[destinationId]) {
+			liveContender = true
+			break
+		}
+	}
+	for sourceId, evidence := range self.sourceAckEvidences {
+		if evidence.outstanding.Load() <= 0 || self.unreachableSourceReleases[sourceId] {
+			continue
+		}
+		silence := evidence.silence(nowNanos)
+		if silence < abandonTimeout {
+			nextCheckNanos = min(nextCheckNanos, nowNanos+int64(abandonTimeout-silence))
+			continue
+		}
+		if !liveContender {
+			checkOnNotice = true
+			continue
+		}
+		sourceLifecycle := self.sourceLifecycles[sourceId]
+		if sourceLifecycle == nil {
+			if self.sourceLifecycleClosed || self.sourceLifecycleSaturated ||
+				self.sourceLifecycleMaxCount() <= len(self.sourceLifecycles) {
+				continue
+			}
+			sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
+		}
+		if self.beginUnreachableSourceReleaseWithLock(sourceId, sourceLifecycle) {
+			releaseSourceIds = append(releaseSourceIds, sourceId)
+			releaseLifecycles = append(releaseLifecycles, sourceLifecycle)
+		}
+	}
+	self.stateLock.Unlock()
+	for index, sourceId := range releaseSourceIds {
+		self.joinUnreachableSourceRelease(sourceId, releaseLifecycles[index])
+	}
+	return
+}
+
 // backendDegraded reports the process-wide backend state that gates releases.
 func (self *RemoteUserNatProvider) backendDegraded() bool {
 	if self.backendDegradedForTest != nil {
@@ -8919,6 +9119,15 @@ func (self *RemoteUserNatProvider) hasActiveTransport() bool {
 		return self.hasActiveTransportForTest()
 	}
 	return self.client.RouteManager().HasActiveTransport()
+}
+
+// The clock a source's acknowledgement silence is measured on:
+// monotonicNanos, or returnSendNowForTest.
+func (self *RemoteUserNatProvider) returnSendNowNanos() int64 {
+	if self.returnSendNowForTest != nil {
+		return int64(self.returnSendNowForTest().Sub(monotonicEpoch))
+	}
+	return monotonicNanos()
 }
 
 // The source's acknowledgement evidence, created on first use. Called with
@@ -8940,6 +9149,7 @@ func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourc
 	}
 	evidence := &sourceAckEvidence{
 		afterAdmittedCountForTest: self.afterReturnAdmissionCountForTest,
+		nowForTest:                self.returnSendNowForTest,
 	}
 	self.sourceAckEvidences[sourceId] = evidence
 	return evidence
@@ -8987,10 +9197,7 @@ func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem)
 	if abandonTimeout <= 0 || evidence == nil {
 		return false
 	}
-	nowNanos := monotonicNanos()
-	if self.returnSendNowForTest != nil {
-		nowNanos = int64(self.returnSendNowForTest().Sub(monotonicEpoch))
-	}
+	nowNanos := self.returnSendNowNanos()
 	if !self.hasActiveTransport() {
 		evidence.carrierAbsentNanos.Store(nowNanos)
 		return false
@@ -9767,7 +9974,7 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 		}
 		if sent {
 			if evidence := self.returnSendAckEvidence(item); evidence != nil {
-				evidence.admitted(monotonicNanos())
+				evidence.admitted(evidence.nowNanos())
 			}
 			return true
 		}
@@ -11006,6 +11213,8 @@ func (self *RemoteUserNatProvider) Close() {
 		self.packetStatsWorkers.Wait()
 		waitNatProviderSecurityPolicy(self.securityPolicy)
 		self.sourceRetirementWorkers.Wait()
+		// the contended worker begins releases, so it stops before their join
+		self.contendedSourceReleaseWorker.Wait()
 		self.unreachableSourceReleaseWorkers.Wait()
 		self.stateLock.Lock()
 		unreachableTerminalOwnerIds := self.unreachableTerminalOwnerIds
