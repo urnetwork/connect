@@ -35,8 +35,9 @@ package connect
 // every one of them within the list's maximum measurement age.
 //
 // Everything here is a pure function of its arguments and safe for concurrent
-// use; the lists are read through extenderCamouflageBorrowLists, which tests
-// replace.
+// use; the lists are read through extenderCamouflageBorrowListsSource, which
+// tests replace. The bundled lists are built once and shared, so a dial's
+// selection builds and copies none of them.
 
 import (
 	"bytes"
@@ -119,6 +120,20 @@ func (self *ExtenderBorrowList) SelectableNames(version int) []string {
 		}
 	}
 	return names
+}
+
+// Whether the clients of one list version select any name: whether
+// SelectableNames is not empty, without building it.
+func (self *ExtenderBorrowList) hasSelectableName(version int) bool {
+	if self == nil {
+		return false
+	}
+	for _, borrowName := range self.Names {
+		if borrowName.selectableAt(version) && normalizeExtenderBorrowName(borrowName.Name) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Every name of the list an extender accepts and verifies — selectable, staged
@@ -326,19 +341,44 @@ func directoryBorrowCountryCode(directory *ExtenderDirectory) string {
 // The source of the bundled borrow lists, replaced in tests. The default reads
 // the bundled resources (net_extender_borrow.go): the global list and each
 // country's, as unversioned, unmeasured lists until the measured resource
-// carries its manifest.
+// carries its manifest. The lists a source returns are shared: their readers
+// never change them.
 var (
 	extenderCamouflageBorrowListsStateLock sync.Mutex
 	extenderCamouflageBorrowListsSource    = bundledExtenderCamouflageBorrowLists
+	// the bundled lists as last built, and the generation of the borrow
+	// domains they were built from (borrowDomainsGeneration). guarded by
+	// extenderCamouflageBorrowListsStateLock.
+	bundledExtenderCamouflageBorrowListsValues     []*ExtenderBorrowList
+	bundledExtenderCamouflageBorrowListsGeneration uint64
 )
 
 // The bundled lists: the global list first, then each country's in country
-// order.
+// order. Built on first use and then shared, and built again only once a test
+// has changed the borrow domains (borrowDomainsGeneration).
 func bundledExtenderCamouflageBorrowLists() []*ExtenderBorrowList {
-	borrowLists := []*ExtenderBorrowList{unversionedExtenderBorrowList("", BorrowDomains())}
+	generation := currentBorrowDomainsGeneration()
+	borrowLists := func() []*ExtenderBorrowList {
+		extenderCamouflageBorrowListsStateLock.Lock()
+		defer extenderCamouflageBorrowListsStateLock.Unlock()
+		if bundledExtenderCamouflageBorrowListsGeneration != generation {
+			return nil
+		}
+		return bundledExtenderCamouflageBorrowListsValues
+	}()
+	if borrowLists != nil {
+		return borrowLists
+	}
+	borrowLists = []*ExtenderBorrowList{unversionedExtenderBorrowList("", BorrowDomains())}
 	for _, countryCode := range borrowCountryCodes() {
 		borrowLists = append(borrowLists, unversionedExtenderBorrowList(countryCode, countryBorrowDomains(countryCode)))
 	}
+	func() {
+		extenderCamouflageBorrowListsStateLock.Lock()
+		defer extenderCamouflageBorrowListsStateLock.Unlock()
+		bundledExtenderCamouflageBorrowListsValues = borrowLists
+		bundledExtenderCamouflageBorrowListsGeneration = generation
+	}()
 	return borrowLists
 }
 
@@ -354,16 +394,22 @@ func unversionedExtenderBorrowList(countryCode string, names []string) *Extender
 	return borrowList
 }
 
-// ExtenderCamouflageBorrowLists is every bundled borrow list: the global list
-// first, then each country's. The lists are copies the caller may keep.
-func ExtenderCamouflageBorrowLists() []*ExtenderBorrowList {
+// The lists of the source (extenderCamouflageBorrowListsSource), shared: the
+// caller reads them and never changes them. nil entries included.
+func sharedExtenderCamouflageBorrowLists() []*ExtenderBorrowList {
 	source := func() func() []*ExtenderBorrowList {
 		extenderCamouflageBorrowListsStateLock.Lock()
 		defer extenderCamouflageBorrowListsStateLock.Unlock()
 		return extenderCamouflageBorrowListsSource
 	}()
+	return source()
+}
+
+// ExtenderCamouflageBorrowLists is every bundled borrow list: the global list
+// first, then each country's. The lists are copies the caller may keep.
+func ExtenderCamouflageBorrowLists() []*ExtenderBorrowList {
 	borrowLists := []*ExtenderBorrowList{}
-	for _, borrowList := range source() {
+	for _, borrowList := range sharedExtenderCamouflageBorrowLists() {
 		if borrowList != nil {
 			borrowLists = append(borrowLists, cloneExtenderBorrowList(borrowList))
 		}
@@ -374,18 +420,32 @@ func ExtenderCamouflageBorrowLists() []*ExtenderBorrowList {
 // ExtenderCamouflageBorrowListForCountry is the list a client in countryCode
 // selects from: that country's list when one is bundled with a selectable name,
 // else the global list, as BorrowDomainsForCountry chooses. Nil when there is
-// no list at all.
+// no list at all. The list is a copy the caller may keep.
 func ExtenderCamouflageBorrowListForCountry(countryCode string) *ExtenderBorrowList {
+	borrowList := extenderCamouflageBorrowListForCountry(countryCode)
+	if borrowList == nil {
+		return nil
+	}
+	return cloneExtenderBorrowList(borrowList)
+}
+
+// ExtenderCamouflageBorrowListForCountry's list, shared rather than copied, for
+// a caller that only reads it, as a dial's front name selection does: the
+// selection builds and copies no list.
+func extenderCamouflageBorrowListForCountry(countryCode string) *ExtenderBorrowList {
 	countryCode = NormalizeSpoofCountryCode(countryCode)
 	var globalList *ExtenderBorrowList
-	for _, borrowList := range ExtenderCamouflageBorrowLists() {
+	for _, borrowList := range sharedExtenderCamouflageBorrowLists() {
+		if borrowList == nil {
+			continue
+		}
 		switch borrowList.CountryCode {
 		case "":
 			if globalList == nil {
 				globalList = borrowList
 			}
 		case countryCode:
-			if countryCode != "" && 0 < len(borrowList.SelectableNames(borrowList.Version)) {
+			if countryCode != "" && borrowList.hasSelectableName(borrowList.Version) {
 				return borrowList
 			}
 		}
