@@ -604,8 +604,8 @@ func TestAppPinJoinsAppGroup(t *testing.T) {
 	// the app group REPLACES the domain groups: a pinned flow that also
 	// joined youtube.com would donate its app-chosen exit to unrelated
 	// youtube traffic
-	if strings.Contains(body, "append([]*IpPath{{ServerName: appAffinityName") {
-		t.Error("the app group is prepended to the domain groups instead of replacing them: a pinned flow contaminates every domain group it joins")
+	if got := strings.Count(body, "affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})"); got < 2 {
+		t.Errorf("the app group replaces the domain groups in %d ip version(s), want 2: a pinned flow contaminates every domain group it joins", got)
 	}
 
 	// ORDER: the app donor must be consulted BEFORE the destination bridge,
@@ -614,7 +614,7 @@ func TestAppPinJoinsAppGroup(t *testing.T) {
 	// stranger's exit -- letting it win both scattered the pinned app and
 	// rewrote the app's canonical exit to the stranger's.
 	donorAt := strings.Index(body, "self.appPinDonorWithLock(")
-	bridgeAt := strings.Index(body, "affinityFallbackIpPathsWithLock(")
+	bridgeAt := strings.Index(body, "self.appendAffinityFallbackIpPathsWithLock(")
 	if donorAt < 0 || bridgeAt < 0 {
 		t.Fatal("could not find both the app donor and the destination bridge in sendUpdate")
 	}
@@ -634,6 +634,63 @@ func TestAppPinJoinsAppGroup(t *testing.T) {
 	}
 	if !strings.Contains(bindBody, "recordAppPinWithLock(update.pinAppId") {
 		t.Error("bindClientFlow does not record app-pinned placements: a dual-stack pinned app takes one exit per ip version")
+	}
+}
+
+// The order TestAppPinJoinsAppGroup reads in the source, as a flow sees it in
+// each ip version: an ordinary flow to a destination whose server name was
+// learned late takes the exit the destination's established flow is on (the
+// destination bridge); an app-pinned one there does not, and records no
+// placement for its app; once the app has an exit, its flow takes that one.
+func TestAppPinnedFlowSkipsTheDestinationBridge(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, version := range []int{4, 6} {
+		sourceIp, destinationIp := "192.0.2.10", "198.51.100.34"
+		if version == 6 {
+			sourceIp, destinationIp = "2001:db8::10", "2001:db8:1::34"
+		}
+		path := func(sourcePort int) *IpPath {
+			return &IpPath{
+				Version:         version,
+				Protocol:        IpProtocolTcp,
+				SourceIp:        net.ParseIP(sourceIp),
+				SourcePort:      sourcePort,
+				DestinationIp:   net.ParseIP(destinationIp),
+				DestinationPort: 443,
+			}
+		}
+		lookup := newTestingLearningServerNameLookup()
+		mc := lateNameClient(ctx, lookup, true)
+		dualstackExit := func() *multiClientChannel {
+			return &multiClientChannel{
+				ctx:     ctx,
+				healthy: true,
+				args:    &multiClientChannelArgs{DestinationStats: DestinationStats{IpFamily: IpFamilyDualstack}},
+			}
+		}
+		strangerExit := dualstackExit()
+		established, _, _ := mc.sendUpdate(path(40000), flowPin{})
+		established.selectAffinityClient(strangerExit)
+		lookup.learn(destinationIp, "stranger.example")
+
+		if _, _, client := mc.sendUpdate(path(40001), flowPin{}); client != strangerExit {
+			t.Fatalf("ipv%d: an ordinary flow was not bridged to its destination's exit, so the app's case shows nothing", version)
+		}
+		pin := flowPin{appId: "app.example"}
+		if _, _, client := mc.sendUpdate(path(40002), pin); client != nil {
+			t.Errorf("ipv%d: a pinned app's flow took its destination's exit", version)
+		}
+		if placed := mc.appPinClients[pin.appId]; placed != nil {
+			t.Errorf("ipv%d: the destination's exit was recorded as the app's", version)
+		}
+		appExit := dualstackExit()
+		mc.stateLock.Lock()
+		mc.recordAppPinWithLock(pin.appId, appExit)
+		mc.stateLock.Unlock()
+		if _, _, client := mc.sendUpdate(path(40003), pin); client != appExit {
+			t.Errorf("ipv%d: a pinned app's flow is not on its app's exit", version)
+		}
 	}
 }
 
