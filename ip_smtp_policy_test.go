@@ -94,7 +94,13 @@ func TestSmtpPortClassification(t *testing.T) {
 		t.Fatal("TCP/25 entered the encrypted SMTP inspector")
 	}
 
-	for _, port := range []int{smtpImplicitTlsPort, smtpStartTlsPort} {
+	for _, port := range []int{
+		smtpImplicitTlsPort,
+		smtpStartTlsPort,
+		smtpAlternateImplicitTlsPort,
+		smtpAlternateStartTlsPort,
+		smtpSecondAlternateStartTlsPort,
+	} {
 		path.DestinationPort = port
 		if smtpRoutesLocally(path) || !smtpNeedsEncryptionInspection(path) || !smtpNeedsOrderedSend(path) {
 			t.Fatalf("TCP/%d SMTP classification is wrong", port)
@@ -1334,13 +1340,13 @@ func (self *smtpTestConnection) server(flags byte) {
 }
 
 // SYN, the ACK of the server's SYN-ACK, the bytes that make the flow secure (a
-// TLS ClientHello on 465; EHLO, STARTTLS, then a ClientHello on 587), and an
-// opaque TLS record, each allowed.
+// TLS ClientHello on 465 and its alternate; EHLO, STARTTLS, then a ClientHello
+// on 587 and its alternates), and an opaque TLS record, each allowed.
 func (self *smtpTestConnection) open() {
 	self.t.Helper()
 	requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagSyn, nil))
 	requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagAck, nil))
-	if self.serverPort == smtpStartTlsPort {
+	if smtpStandardPort(self.serverPort) == smtpStartTlsPort {
 		requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagAck|tcpFlagPsh, []byte("EHLO device.example\r\n")))
 		requireSmtpVerdict(self.t, smtpEgressAllow, self.app(tcpFlagAck|tcpFlagPsh, []byte("STARTTLS\r\n")))
 	}
@@ -1641,5 +1647,127 @@ func TestSmtpGuardConnectionOwnerTableRefusesNewOwnersWithoutDroppingOthers(t *t
 	clock.advance(settings.OwnerConnectionWindow + smtpFlowIdleReapInterval)
 	if inspection := smtpTestMailConnection(&guard, thirdOwnerId, 1); inspection.verdict != smtpEgressAllow {
 		t.Fatal("the table kept clients whose connections had all left the window")
+	}
+}
+
+// The alternate submission ports mail services offer, and the standard port
+// whose rules each takes (owner decision 2026-12-18: "treat like 587").
+var smtpTestAlternateSubmissionPorts = []struct {
+	port         int
+	standardPort int
+}{
+	{port: smtpAlternateStartTlsPort, standardPort: smtpStartTlsPort},
+	{port: smtpSecondAlternateStartTlsPort, standardPort: smtpStartTlsPort},
+	{port: smtpAlternateImplicitTlsPort, standardPort: smtpImplicitTlsPort},
+}
+
+// Each alternate submission port gets the encryption rule of its standard
+// port. Before, the guard inspected only 465 and 587, so TCP/2525, 2587 and
+// 2465 had no rule. Each script here, a new connection's SYN, its ACK and
+// then the app's segments, gets the same verdict on every segment as on the
+// standard port: plaintext mail commands are refused before encryption, and
+// EHLO, STARTTLS and a ClientHello on the STARTTLS ports, or a ClientHello on
+// the TLS ports, secure the connection.
+func TestSmtpAlternateSubmissionPortsTakeTheirStandardPortsEncryptionRule(t *testing.T) {
+	opaque := []byte{0x17, 0x03, 0x03, 0x00, 0x02, 0xaa, 0xbb}
+	scripts := []struct {
+		name     string
+		payloads [][]byte
+		// the plaintext mail command of the last segment is refused on
+		// every port
+		refused bool
+	}{
+		{name: "auth first", payloads: [][]byte{[]byte("AUTH PLAIN c2VjcmV0\r\n")}, refused: true},
+		{name: "mail first", payloads: [][]byte{[]byte("MAIL FROM:<sender@example.com>\r\n")}, refused: true},
+		{name: "auth after ehlo", payloads: [][]byte{
+			[]byte("EHLO client.example\r\n"),
+			[]byte("AUTH LOGIN\r\n"),
+		}, refused: true},
+		{name: "mail after starttls", payloads: [][]byte{
+			[]byte("EHLO client.example\r\n"),
+			[]byte("STARTTLS\r\n"),
+			[]byte("MAIL FROM:<sender@example.com>\r\n"),
+		}, refused: true},
+		{name: "starttls then tls", payloads: [][]byte{
+			[]byte("EHLO client.example\r\n"),
+			[]byte("STARTTLS\r\n"),
+			smtpTestClientHello,
+			opaque,
+		}},
+		{name: "tls first", payloads: [][]byte{smtpTestClientHello, opaque}},
+	}
+	verdicts := func(guard *smtpEgressGuard, serverPort int, appPort int, payloads [][]byte) []smtpEgressVerdict {
+		connection := newSmtpTestConnection(t, guard, Id{}, appPort, serverPort)
+		result := []smtpEgressVerdict{
+			connection.app(tcpFlagSyn, nil),
+			connection.app(tcpFlagAck, nil),
+		}
+		for _, payload := range payloads {
+			result = append(result, connection.app(tcpFlagAck|tcpFlagPsh, payload))
+		}
+		return result
+	}
+	for _, alternate := range smtpTestAlternateSubmissionPorts {
+		for index, script := range scripts {
+			var standardGuard smtpEgressGuard
+			var alternateGuard smtpEgressGuard
+			want := verdicts(&standardGuard, alternate.standardPort, 33000+index, script.payloads)
+			got := verdicts(&alternateGuard, alternate.port, 33000+index, script.payloads)
+			for segment := range want {
+				if got[segment] != want[segment] {
+					t.Errorf("TCP/%d %s: segment %d verdict %d, want %d as on TCP/%d",
+						alternate.port, script.name, segment, got[segment], want[segment], alternate.standardPort)
+				}
+			}
+			if script.refused && got[len(got)-1] != smtpEgressReject {
+				t.Errorf("TCP/%d %s: the plaintext mail command was not refused", alternate.port, script.name)
+			}
+		}
+	}
+}
+
+// Every submission port counts toward one mail connection limit per owner.
+// Before, the guard counted only 465 and 587, so the alternates had no limit.
+// An owner that fills its hour on 587 alone is refused on each alternate, and
+// one that fills it on the alternates is refused on 465 and 587, on a
+// provider (a client's owner id) and on the device (the zero owner).
+func TestSmtpAlternateSubmissionPortsShareTheMailConnectionLimit(t *testing.T) {
+	settings := DefaultSmtpGuardSettings()
+	limit := settings.MaxOwnerConnectionCount
+	alternatePorts := []int{}
+	for _, alternate := range smtpTestAlternateSubmissionPorts {
+		alternatePorts = append(alternatePorts, alternate.port)
+	}
+	fills := []struct {
+		name      string
+		fillPorts []int
+		nextPorts []int
+	}{
+		{name: "587", fillPorts: []int{smtpStartTlsPort}, nextPorts: alternatePorts},
+		{name: "alternates", fillPorts: alternatePorts, nextPorts: []int{smtpImplicitTlsPort, smtpStartTlsPort}},
+	}
+	for _, ownerId := range []Id{NewId(), {}} {
+		for _, fill := range fills {
+			clock := &smtpTestConnectionClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+			guard := smtpEgressGuard{settings: settings, timeNow: func() time.Time { return clock.now }}
+			for index := range limit {
+				port := fill.fillPorts[index%len(fill.fillPorts)]
+				connection := newSmtpTestConnection(t, &guard, ownerId, 34000+index, port)
+				if verdict := connection.app(tcpFlagSyn, nil); verdict != smtpEgressAllow {
+					t.Fatalf("filling on %s: mail connection %d of %d (TCP/%d) verdict %d, want allowed",
+						fill.name, index+1, limit, port, verdict)
+				}
+				requireSmtpVerdict(t, smtpEgressAllow, connection.app(tcpFlagRst|tcpFlagAck, nil))
+				clock.advance(time.Second)
+			}
+			for index, port := range fill.nextPorts {
+				path := smtpTestSyn(35000+index, port, uint32(500000+index))
+				inspection := guard.inspectForOwnerResult(ownerId, path, nil)
+				if inspection.verdict != smtpEgressReject || !inspection.connectionLimited {
+					t.Errorf("after %d mail connections on %s, TCP/%d: verdict %d, connection limited %t; want refused by the limit",
+						limit, fill.name, port, inspection.verdict, inspection.connectionLimited)
+				}
+			}
+		}
 	}
 }

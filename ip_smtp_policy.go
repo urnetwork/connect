@@ -18,28 +18,38 @@ var errSmtpConnectionLimit = errors.New("SMTP connection limit")
 // policy. Port 25 is deliberately local-only. Port 465 must begin with a TLS
 // ClientHello; port 587 may send only bounded SMTP negotiation until STARTTLS
 // is immediately followed by a TLS ClientHello.
+//
+// Mail services also offer submission on alternate ports, for networks that
+// block 465 and 587. Each alternate takes the rules of the standard port it
+// stands in for (smtpStandardPort) and counts toward the same mail connection
+// limit (owner decision, 2026-12-18): 2525, which most mail services offer,
+// and 2587 negotiate STARTTLS as 587 does; 2465 opens with TLS as 465 does.
+// Amazon SES documents 2587 and 2465.
 const (
-	smtpLocalPort                  = 25
-	smtpImplicitTlsPort            = 465
-	smtpStartTlsPort               = 587
-	smtpTlsRecordHeaderBytes       = 5
-	smtpTlsHandshakeHeaderBytes    = 4
-	smtpMaxTlsRecordBytes          = 16 * 1024
-	smtpMaxTlsClientHelloBodyBytes = 64 * 1024
-	smtpMaxTlsClientHelloWireBytes = 68 * 1024
-	smtpMaxNegotiationBytes        = 2048
-	smtpMaxCommandLineBytes        = 510 // RFC 5321's 512 includes CRLF.
-	smtpFlowIdleTimeout            = 5 * time.Minute
-	smtpFlowIdleReapInterval       = time.Minute
+	smtpLocalPort                   = 25
+	smtpImplicitTlsPort             = 465
+	smtpStartTlsPort                = 587
+	smtpAlternateImplicitTlsPort    = 2465
+	smtpAlternateStartTlsPort       = 2525
+	smtpSecondAlternateStartTlsPort = 2587
+	smtpTlsRecordHeaderBytes        = 5
+	smtpTlsHandshakeHeaderBytes     = 4
+	smtpMaxTlsRecordBytes           = 16 * 1024
+	smtpMaxTlsClientHelloBodyBytes  = 64 * 1024
+	smtpMaxTlsClientHelloWireBytes  = 68 * 1024
+	smtpMaxNegotiationBytes         = 2048
+	smtpMaxCommandLineBytes         = 510 // RFC 5321's 512 includes CRLF.
+	smtpFlowIdleTimeout             = 5 * time.Minute
+	smtpFlowIdleReapInterval        = time.Minute
 )
 
 // The bounds of an smtp guard's flow table (smtpEgressGuard). A flow keeps
 // about 200 bytes once it is secure or rejected; until then it is negotiating
 // and keeps every byte of its pre-encryption prefix, up to
-// smtpMaxTlsClientHelloWireBytes (68 KiB, 2 KiB more on 587), until it
-// completes, ends (FIN, RST) or is idle for smtpFlowIdleTimeout. Past a bound a
-// new flow is refused, never an admitted one evicted, and the app's connection
-// is reset; it retries.
+// smtpMaxTlsClientHelloWireBytes (68 KiB, 2 KiB more on 587 and its
+// alternates), until it completes, ends (FIN, RST) or is idle for
+// smtpFlowIdleTimeout. Past a bound a new flow is refused, never an admitted
+// one evicted, and the app's connection is reset; it retries.
 type SmtpGuardSettings struct {
 	// The most flows the guard tracks, in any state. Nonpositive disables the
 	// bound.
@@ -58,14 +68,15 @@ type SmtpGuardSettings struct {
 	// connection limit.
 	OwnerConnectionWindow time.Duration
 	// The most mail connections one owner opens in any OwnerConnectionWindow.
-	// A connection is a SYN to TCP 465 or 587 that opens a flow; a
-	// retransmitted SYN is the same connection. On a provider an owner is one
-	// remote client (the authenticated source), so this limits each client on
-	// each provider it uses, which is all a provider can see. A client's own
-	// guard has one owner, the device, so it limits the device across all its
-	// providers. Past the limit the connection is refused with a reset, and
-	// the owner may connect again once its oldest connection in the window is
-	// older than the window. Nonpositive disables the limit.
+	// A connection is a SYN to TCP 465 or 587, or one of their alternates
+	// (smtpStandardPort), that opens a flow; a retransmitted SYN is the same
+	// connection. All the ports count toward one limit. On a provider an
+	// owner is one remote client (the authenticated source), so this limits
+	// each client on each provider it uses, which is all a provider can see.
+	// A client's own guard has one owner, the device, so it limits the device
+	// across all its providers. Past the limit the connection is refused with
+	// a reset, and the owner may connect again once its oldest connection in
+	// the window is older than the window. Nonpositive disables the limit.
 	MaxOwnerConnectionCount int
 	// The most owners whose connection times the guard keeps. An owner's
 	// times are kept until they leave the window, across its flows,
@@ -129,12 +140,25 @@ func smtpRoutesLocally(ipPath *IpPath) bool {
 		ipPath.DestinationPort == smtpLocalPort
 }
 
+// smtpStandardPort returns the standard submission port whose rules a TCP
+// destination port takes: 465 for 465 and its alternate, 587 for 587 and its
+// alternates, and 0 for a port that is not a mail submission port.
+func smtpStandardPort(port int) int {
+	switch port {
+	case smtpImplicitTlsPort, smtpAlternateImplicitTlsPort:
+		return smtpImplicitTlsPort
+	case smtpStartTlsPort, smtpAlternateStartTlsPort, smtpSecondAlternateStartTlsPort:
+		return smtpStartTlsPort
+	default:
+		return 0
+	}
+}
+
 func smtpNeedsEncryptionInspection(ipPath *IpPath) bool {
 	if ipPath == nil || ipPath.Protocol != IpProtocolTcp {
 		return false
 	}
-	return ipPath.DestinationPort == smtpImplicitTlsPort ||
-		ipPath.DestinationPort == smtpStartTlsPort
+	return smtpStandardPort(ipPath.DestinationPort) != 0
 }
 
 func smtpNeedsOrderedSend(ipPath *IpPath) bool {
@@ -286,10 +310,11 @@ type smtpTlsScratch struct {
 // open a flow, as the provider's nat opens an upstream connection only on a
 // SYN, and keeps each owner's connection times apart from its flows.
 //
-// One lock is intentionally sufficient: it is touched only by ports 465/587,
-// and a single SMTP stream's packets are ordered through the lock. The map and
-// every field have useful zero values, which keeps fixture-built clients safe:
-// nil settings take DefaultSmtpGuardSettings at the first inspection.
+// One lock is intentionally sufficient: it is touched only by the submission
+// ports (465, 587 and their alternates), and a single SMTP stream's packets
+// are ordered through the lock. The map and every field have useful zero
+// values, which keeps fixture-built clients safe: nil settings take
+// DefaultSmtpGuardSettings at the first inspection.
 type smtpEgressGuard struct {
 	memoryBudget *TransferMemoryBudget
 	settings     *SmtpGuardSettings
@@ -687,8 +712,9 @@ func (self *smtpFlowState) inspectPayload(sequence uint32, payload []byte) bool 
 	}
 
 	newBytes := payload[overlap:]
+	standardPort := smtpStandardPort(self.destinationPort)
 	limit := smtpMaxTlsClientHelloWireBytes
-	if self.destinationPort == smtpStartTlsPort {
+	if standardPort == smtpStartTlsPort {
 		limit += smtpMaxNegotiationBytes
 	}
 	remainingCapacity := limit - len(self.stream)
@@ -706,7 +732,7 @@ func (self *smtpFlowState) inspectPayload(sequence uint32, payload []byte) bool 
 	self.stream = append(self.stream, retainedBytes...)
 
 	var valid bool
-	switch self.destinationPort {
+	switch standardPort {
 	case smtpImplicitTlsPort:
 		valid, self.secure = tlsClientHelloStreamWithScratch(self.stream, self.tlsScratch)
 	case smtpStartTlsPort:
