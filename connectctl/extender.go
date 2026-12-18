@@ -880,6 +880,23 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	activatorSettings.Carriers = run.server.Carriers
 	activatorSettings.Directory = run.directory
 	activatorSettings.OnActivated = run.activated
+	if keyFile := run.identityKeyFile(); keyFile != "" {
+		// a kept identity keeps its activations beside it, and a restarted
+		// process posts a family the operator still holds at the identity's slot
+		// rather than with the rest of a fleet that restarted together
+		// (net_extender_activate_slot.go)
+		activationsFile := keyFile + ".activations"
+		saved, err := connect.ReadExtenderSavedActivationsFile(activationsFile)
+		if err != nil {
+			Out.Printf("extender: saved activations: %s", err)
+		}
+		activatorSettings.SavedActivations = saved
+		activatorSettings.SaveActivations = func(saved *connect.ExtenderSavedActivations) {
+			if err := connect.WriteExtenderSavedActivationsFile(activationsFile, saved); err != nil {
+				Out.Printf("extender: save activations: %s", err)
+			}
+		}
+	}
 	if options.configureActivator != nil {
 		options.configureActivator(activatorSettings)
 	}
