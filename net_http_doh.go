@@ -1565,8 +1565,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	servers := newDohServerLists(settings)
 
 	return &DohCache{
-		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
-		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
+		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers, header: newDohRequestHeader()},
+		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers, header: newDohRequestHeader()},
 		remoteResolver:        remoteResolver,
 		localResolver:         localResolver,
 		bootstrapLookupIP:     newBootstrapPlainDnsLookup(settings, lifecycle, netDialer),
@@ -2784,6 +2784,7 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 		lifecycle:             lifecycle,
 		siblings:              dohServerSiblings(settings.DnsResolverSettings),
 		leadDohUrls:           leadDohUrls,
+		header:                newDohRequestHeader(),
 	}
 	// both families' servers: a txt answer has no family of its own
 	result := c.queryResult(ctx, remoteDohUrls(settings, 0), "TXT", settings, name)
@@ -2891,6 +2892,7 @@ func dohQueryWithClient(
 		lifecycle:             lifecycle,
 		siblings:              dohServerSiblings(settings.DnsResolverSettings),
 		leadDohUrls:           leadDohUrls,
+		header:                newDohRequestHeader(),
 	}
 	result := c.queryResult(ctx, remoteDohUrls(settings, ipVersion), recordType, settings, domains...)
 	observation.finish(settings.Log, dohFinalResolverOutcome(callerCtx, 0 < len(result.AddrTtls), result.Miss, false))
@@ -3153,6 +3155,8 @@ type dohClient struct {
 	// the owner's server lists and their urls' parses (dohServerLists); nil
 	// outside a cache, which parses a url when it asks
 	servers *dohServerLists
+	// the header of the client's requests (requestHeader), never written
+	header http.Header
 }
 
 // knownDohUrlPairs are the v4/v6 endpoint pairs of well known DoH operators:
@@ -4051,46 +4055,27 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 		ctx = linkedCtx
 	}
 
-	dnsName, err := dnsmessage.NewName(name + ".")
+	dnsName, err := dohQueryName(name)
 	if err != nil {
 		return nil, nil, fmt.Errorf("build name: %w", err)
 	}
-	// an EDNS(0) OPT record (DO clear, no options) asks for extended dns
-	// errors: Cloudflare and AdGuard attach them only to a query that has one,
-	// and the policy-filter guard reads them (see parseDohWire)
-	var optHeader dnsmessage.ResourceHeader
-	if err := optHeader.SetEDNS0(dohEdnsUdpPayloadSize, dnsmessage.RCodeSuccess, false); err != nil {
-		return nil, nil, fmt.Errorf("build opt: %w", err)
-	}
-	// id 0 is recommended for DoH (RFC 8484 §4.1); recursion desired
-	msg := dnsmessage.Message{
-		Header:      dnsmessage.Header{RecursionDesired: true},
-		Questions:   []dnsmessage.Question{{Name: dnsName, Type: qType, Class: dnsmessage.ClassINET}},
-		Additionals: []dnsmessage.Resource{{Header: optHeader, Body: &dnsmessage.OPTResource{}}},
-	}
-	wire, err := msg.Pack()
+	wire, err := dohQueryWire(dnsName, qType)
 	if err != nil {
-		return nil, nil, fmt.Errorf("pack query: %w", err)
+		return nil, nil, err
 	}
-	requestUrl := fmt.Sprintf("%s?dns=%s", dohUrl, base64.RawURLEncoding.EncodeToString(wire))
+	requestUrl := dohQueryUrl(dohUrl, wire)
 	// errors name the server by scheme and host only: the path can hold a
 	// personal configuration id, and the query encodes the looked up name
 	// (ADBLOCK3RD B7)
 	logUrl := self.servers.logUrl(dohUrl)
 
-	// not under the trace of the request whose dial looks the name up
-	request, err := http.NewRequestWithContext(untracedContext(ctx), "GET", requestUrl, nil)
-	if err != nil {
-		var urlError *url.Error
-		if errors.As(err, &urlError) {
-			err = urlError.Err
-		}
-		return nil, nil, fmt.Errorf("build request for %s: %w", logUrl, err)
-	}
 	var route atomic.Pointer[DohRoute]
 	// the cache's connection the request rode (dohPathConnOf), nil for none
 	var usedConn atomic.Pointer[dohPathConn]
-	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+	// not under the trace of the request whose dial looks the name up. The
+	// request is built on its traced context, not given it after (a second
+	// copy of the request, Request.WithContext's).
+	requestCtx := httptrace.WithClientTrace(untracedContext(ctx), &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			usedConn.Store(dohPathConnOf(info.Conn))
 			if !self.captureRoute {
@@ -4100,8 +4085,16 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 				route.Store(observed)
 			}
 		},
-	}))
-	request.Header.Set("Accept", "application/dns-message")
+	})
+	request, err := http.NewRequestWithContext(requestCtx, "GET", requestUrl, nil)
+	if err != nil {
+		var urlError *url.Error
+		if errors.As(err, &urlError) {
+			err = urlError.Err
+		}
+		return nil, nil, fmt.Errorf("build request for %s: %w", logUrl, err)
+	}
+	request.Header = self.requestHeader()
 
 	// the post-quantum client while the pass, or the owner, requires it and
 	// the server is built in
@@ -4160,11 +4153,148 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	if response.StatusCode != http.StatusOK {
 		return nil, nil, fmt.Errorf("request %s: HTTP status %s", logUrl, response.Status)
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxDohResponseBytes))
+	data, err := readDohResponseBody(response.Body, response.ContentLength)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
 	}
 	return data, route.Load(), nil
+}
+
+// The name of a query for name, with its root dot. A name too long for one
+// fails as dnsmessage.NewName fails it; any other is copied in place, where
+// name + "." was a concatenation, allocated for a name past its 32-byte stack
+// buffer.
+func dohQueryName(name string) (dnsmessage.Name, error) {
+	var dnsName dnsmessage.Name
+	if len(dnsName.Data) <= len(name) {
+		return dnsmessage.NewName(name + ".")
+	}
+	dnsName.Length = uint8(copy(dnsName.Data[:], name))
+	dnsName.Data[dnsName.Length] = '.'
+	dnsName.Length += 1
+	return dnsName, nil
+}
+
+// The wire of one RFC 8484 query for name of qType: id 0, as RFC 8484 §4.1
+// recommends, recursion desired, and an EDNS(0) OPT record (DO clear, no
+// options), which asks for extended dns errors: Cloudflare and AdGuard attach
+// them only to a query that has one, and the policy-filter guard reads them
+// (see parseDohWire). Built into a buffer of its exact size, without
+// dnsmessage.Message.Pack's 512-byte buffer and compression map: a query's one
+// name, the question's, is the first name of the message and the OPT record's
+// is the root, so compression has nothing to compress and the bytes are
+// Pack's. A name that does not pack fails with Pack's error.
+func dohQueryWire(name dnsmessage.Name, qType dnsmessage.Type) ([]byte, error) {
+	var optHeader dnsmessage.ResourceHeader
+	if err := optHeader.SetEDNS0(dohEdnsUdpPayloadSize, dnsmessage.RCodeSuccess, false); err != nil {
+		return nil, fmt.Errorf("build opt: %w", err)
+	}
+	header := dnsmessage.Header{RecursionDesired: true}
+	question := dnsmessage.Question{Name: name, Type: qType, Class: dnsmessage.ClassINET}
+	// the header (12 bytes), the question's name (its labels' lengths and
+	// bytes, and the root's zero), type and class (4), and the OPT record's
+	// root name, type, class, ttl and empty data length (11)
+	size := 12 + int(name.Length) + 1 + 4 + 11
+	builder := dnsmessage.NewBuilder(make([]byte, 0, size), header)
+	wire, err := func() ([]byte, error) {
+		if err := builder.StartQuestions(); err != nil {
+			return nil, err
+		}
+		if err := builder.Question(question); err != nil {
+			return nil, err
+		}
+		if err := builder.StartAdditionals(); err != nil {
+			return nil, err
+		}
+		if err := builder.OPTResource(optHeader, dnsmessage.OPTResource{}); err != nil {
+			return nil, err
+		}
+		return builder.Finish()
+	}()
+	if err != nil {
+		// the message Pack packed, for its error
+		msg := dnsmessage.Message{
+			Header:      header,
+			Questions:   []dnsmessage.Question{question},
+			Additionals: []dnsmessage.Resource{{Header: optHeader, Body: &dnsmessage.OPTResource{}}},
+		}
+		if _, packErr := msg.Pack(); packErr != nil {
+			err = packErr
+		}
+		return nil, fmt.Errorf("pack query: %w", err)
+	}
+	return wire, nil
+}
+
+// dohUrl with wire as its dns parameter (RFC 8484 §4.1, base64url without
+// padding), in one allocation of its exact size: the encoding is written to
+// a stack buffer first.
+func dohQueryUrl(dohUrl string, wire []byte) string {
+	// a query's wire is at most 283 bytes (dohQueryWire: a 255-byte name), 378
+	// encoded
+	var encodedBuffer [512]byte
+	var encoded []byte
+	if n := base64.RawURLEncoding.EncodedLen(len(wire)); n <= len(encodedBuffer) {
+		encoded = encodedBuffer[:n]
+	} else {
+		encoded = make([]byte, n)
+	}
+	base64.RawURLEncoding.Encode(encoded, wire)
+	const dnsParameter = "?dns="
+	var requestUrl strings.Builder
+	requestUrl.Grow(len(dohUrl) + len(dnsParameter) + len(encoded))
+	requestUrl.WriteString(dohUrl)
+	requestUrl.WriteString(dnsParameter)
+	requestUrl.Write(encoded)
+	return requestUrl.String()
+}
+
+// A new header for a client's DoH requests: Accept application/dns-message
+// (RFC 8484 §4.1).
+func newDohRequestHeader() http.Header {
+	return http.Header{"Accept": []string{"application/dns-message"}}
+}
+
+// The header of the client's requests, the one it was built with
+// (newDohRequestHeader), shared by its requests and never written: net/http
+// and HTTP/2 only read a request's header, and the http client clones it for
+// a redirect (Client.makeHeadersCopier). A client built without one, a test's,
+// builds one for each request.
+func (self *dohClient) requestHeader() http.Header {
+	if self.header != nil {
+		return self.header
+	}
+	return newDohRequestHeader()
+}
+
+// A DoH response body, at most maxDohResponseBytes of it, as
+// io.ReadAll(io.LimitReader(body, maxDohResponseBytes)) reads it, into a
+// buffer of the size the response declares (contentLength), with the byte the
+// read that finds the end needs: io.ReadAll's first buffer is 512 bytes for an
+// answer that is often a tenth of it. A response that declares no length, or
+// one past the limit, starts at io.ReadAll's 512 bytes; one longer than it
+// declares grows as io.ReadAll grows. The limit's reader is the stack's.
+func readDohResponseBody(body io.Reader, contentLength int64) ([]byte, error) {
+	limited := io.LimitedReader{R: body, N: maxDohResponseBytes}
+	size := 512
+	if 0 <= contentLength && contentLength < maxDohResponseBytes {
+		size = int(contentLength) + 1
+	}
+	data := make([]byte, 0, size)
+	for {
+		n, err := limited.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return data, err
+		}
+		if len(data) == cap(data) {
+			// io.ReadAll's growth
+			data = append(data, 0)[:len(data)]
+		}
+	}
 }
 
 // One raw forward's outcome (dohClient.forwardRaw).
