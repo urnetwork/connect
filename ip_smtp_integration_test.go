@@ -1423,8 +1423,8 @@ func TestMultiClientLimitsTheDevicesMailConnectionsPerHour(t *testing.T) {
 // The multi client holds the alternate submission ports to their standard
 // ports' encryption rule before the general policy (owner decision
 // 2026-12-18). Before, its guard inspected only 465 and 587, and a plaintext
-// AUTH to TCP/2525, 2587 or 2465 went on to the general policy. Now each is
-// reset to the app and never reaches the general policy.
+// AUTH to an alternate went on to the general policy. Now each is reset to
+// the app and never reaches the general policy.
 func TestMultiClientRejectsPlaintextOnAlternateSubmissionPortsBeforeCFAA(t *testing.T) {
 	policy := &smtpCountingSecurityPolicy{
 		stats:  DefaultSecurityPolicyStatsCollector(),
@@ -1518,7 +1518,7 @@ func TestMultiClientCountsAlternateSubmissionPortsTowardTheDevicesMailLimit(t *t
 // A provider holds a client's alternate submission ports to their standard
 // ports' encryption rule through its real ingress path, before its reversed
 // general policy; before, its guard inspected only 465 and 587. A plaintext
-// AUTH to TCP/2525, 2587 or 2465 never reaches the provider's nat.
+// AUTH to an alternate never reaches the provider's nat.
 func TestProviderRefusesPlaintextMailOnAlternateSubmissionPorts(t *testing.T) {
 	provider, _, localUserNat := newProviderTransferKeyTestFixture(t)
 	source := SourceId(NewId())

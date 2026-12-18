@@ -100,6 +100,7 @@ func TestSmtpPortClassification(t *testing.T) {
 		smtpAlternateImplicitTlsPort,
 		smtpAlternateStartTlsPort,
 		smtpSecondAlternateStartTlsPort,
+		smtpRelayAlternateStartTlsPort,
 	} {
 		path.DestinationPort = port
 		if smtpRoutesLocally(path) || !smtpNeedsEncryptionInspection(path) || !smtpNeedsOrderedSend(path) {
@@ -1658,12 +1659,13 @@ var smtpTestAlternateSubmissionPorts = []struct {
 }{
 	{port: smtpAlternateStartTlsPort, standardPort: smtpStartTlsPort},
 	{port: smtpSecondAlternateStartTlsPort, standardPort: smtpStartTlsPort},
+	{port: smtpRelayAlternateStartTlsPort, standardPort: smtpStartTlsPort},
 	{port: smtpAlternateImplicitTlsPort, standardPort: smtpImplicitTlsPort},
 }
 
 // Each alternate submission port gets the encryption rule of its standard
-// port. Before, the guard inspected only 465 and 587, so TCP/2525, 2587 and
-// 2465 had no rule. Each script here, a new connection's SYN, its ACK and
+// port. Before, the guard inspected only 465 and 587 (and then not 3535), so
+// the alternates had no rule. Each script here, a new connection's SYN, its ACK and
 // then the app's segments, gets the same verdict on every segment as on the
 // standard port: plaintext mail commands are refused before encryption, and
 // EHLO, STARTTLS and a ClientHello on the STARTTLS ports, or a ClientHello on
