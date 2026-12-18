@@ -1,6 +1,7 @@
 package connect
 
-// Passive TLS SNI capture for egress TCP/443 flows: the mux observes the ClientHello
+// Passive TLS SNI capture for egress TCP/443 flows (QUIC's UDP/443 Initials are
+// ip_sni_quic.go's): the mux observes the ClientHello
 // of each new HTTPS flow, extracts the Server Name Indication, and records the
 // destination ip -> server name into the reverse index (firing the learned callbacks
 // that invalidate stale block-action decisions). It never claims a flow — the packet
@@ -44,8 +45,9 @@ const (
 
 // SniSettings bounds the reassembly of ClientHellos split across segments,
 // which the upgrade mux's sni capture does to read their server names
-// (UpgradeMuxSettings.Sni). Nothing else bounds what the partials hold: a local
-// app chooses how much of a ClientHello it sends, and whether it ever finishes.
+// (UpgradeMuxSettings.Sni), and of the ClientHellos QUIC Initials carry
+// (ip_sni_quic.go). Nothing else bounds what the partials hold: a local app
+// chooses how much of a ClientHello it sends, and whether it ever finishes.
 type SniSettings struct {
 	// MaxFlows caps the flows whose split ClientHello is reassembled at once;
 	// a new partial past it drops the oldest. 128: a ClientHello completes
@@ -68,14 +70,29 @@ type SniSettings struct {
 	// and MaxBufferedByteCount bounds them until then. 10 seconds: far past a
 	// round trip. Non-positive keeps a partial until it is evicted.
 	FlowTimeout time.Duration
+	// QuicMaxPackets caps the client Initials of one QUIC flow decrypted to
+	// read its ClientHello (ip_sni_quic.go); past it the flow is done, named
+	// or not, and its later Initials are not read. The QUIC flows are held in
+	// their own table, under MaxFlows, MaxBufferedByteCount and FlowTimeout
+	// like the partials. 4: a ClientHello with a post-quantum key share spans
+	// two Initials, a large one three, and a lost one's retransmission one
+	// more. Non-positive reads no QUIC Initial (QUIC destinations go unnamed).
+	QuicMaxPackets int
+	// QuicMaxClientHelloByteCount bounds the ClientHello reassembled from one
+	// QUIC flow's CRYPTO frames; a longer hello is left unnamed. 8 KiB: about
+	// four times a post-quantum hello, and more than QuicMaxPackets Initials
+	// carry on a 1500-byte path. Non-positive reads no QUIC Initial.
+	QuicMaxClientHelloByteCount ByteCount
 }
 
 // The sni capture's defaults, a new instance on every call.
 func DefaultSniSettings() *SniSettings {
 	return &SniSettings{
-		MaxFlows:             128,
-		MaxBufferedByteCount: kib(512),
-		FlowTimeout:          10 * time.Second,
+		MaxFlows:                    128,
+		MaxBufferedByteCount:        kib(512),
+		FlowTimeout:                 10 * time.Second,
+		QuicMaxPackets:              4,
+		QuicMaxClientHelloByteCount: kib(8),
 	}
 }
 
@@ -87,8 +104,9 @@ type sniFlowKey struct {
 	dstPort uint16
 }
 
-// tlsSegment is a TCP/443 segment's flow identity and payload, extracted from a raw
-// packet without allocation. payload aliases the packet buffer — copy before retaining.
+// tlsSegment is a TCP/443 segment's flow identity and payload, or a UDP/443
+// datagram's (a QUIC Initial, ip_sni_quic.go), extracted from a raw packet without
+// allocation. payload aliases the packet buffer — copy before retaining.
 type tlsSegment struct {
 	flow    sniFlowKey
 	payload []byte
@@ -123,6 +141,16 @@ type sniSniffer struct {
 	// partialCount mirrors len(partials) for a lock-free fast path: a non-ClientHello
 	// segment with no reassembly in flight is ignored without taking the lock.
 	partialCount atomic.Int64
+
+	// the QUIC flows whose Initials are read (ip_sni_quic.go): in progress,
+	// or done and kept so their later Initials are not read again
+	quicFlows map[sniFlowKey]*quicSniFlow
+	// what the QUIC flows hold, the capacity of each buffer
+	quicBufferedByteCount int
+	// as nextSweepNanos, for the QUIC flows
+	quicNextSweepNanos int64
+	// the decrypted Initial, reused by each one under the lock
+	quicScratch []byte
 }
 
 func newSniSniffer(settings func() *SniSettings, record func(dstAddr netip.Addr, serverName string)) *sniSniffer {
@@ -131,6 +159,7 @@ func newSniSniffer(settings func() *SniSettings, record func(dstAddr netip.Addr,
 		defaultSettings: DefaultSniSettings(),
 		record:          record,
 		partials:        map[sniFlowKey]*sniPartial{},
+		quicFlows:       map[sniFlowKey]*quicSniFlow{},
 	}
 }
 
@@ -235,16 +264,7 @@ func (self *sniSniffer) observeSegment(seg tlsSegment) {
 		if len(record) < parseLen {
 			parseLen = len(record)
 		}
-		var ech bool
-		name, ech, _ = sniFromClientHello(record[:parseLen])
-		if ech && name != "" {
-			// ECH: the cleartext name is the OUTER (client-facing) server
-			// name. The exact destination host is encrypted; the outer name
-			// must still be under a domain the destination controls, so
-			// record only its registrable (eTLD+1) trust domain and never
-			// the outer name as if it were the precise destination host.
-			name = registrableDomain(name)
-		}
+		name = sniRecordName(sniFromClientHello(record[:parseLen]))
 		dstAddr = seg.flow.dstAddr
 	}()
 
@@ -332,6 +352,10 @@ func (self *sniSniffer) shed() {
 	self.bufferedByteCount = 0
 	self.nextSweepNanos = 0
 	self.partialCount.Store(0)
+	clear(self.quicFlows)
+	self.quicBufferedByteCount = 0
+	self.quicNextSweepNanos = 0
+	self.quicScratch = nil
 }
 
 // peekTlsSegment extracts the flow 4-tuple and TCP payload of an egress TCP/443 packet
@@ -439,8 +463,15 @@ func sniFromClientHello(record []byte) (name string, ech bool, ok bool) {
 	if len(record) < 9 || record[0] != tlsRecordTypeHandshake {
 		return "", false, false
 	}
-	b := record[5:]
-	if b[0] != tlsHandshakeClientHello {
+	return sniFromHandshakeClientHello(record[5:])
+}
+
+// sniFromHandshakeClientHello is sniFromClientHello for the bare handshake
+// message (its 4-byte type and length header, then the body), as QUIC's CRYPTO
+// frames carry it with no record layer (ip_sni_quic.go). A message shorter than
+// its declared length is read as far as it goes.
+func sniFromHandshakeClientHello(b []byte) (name string, ech bool, ok bool) {
+	if len(b) < 4 || b[0] != tlsHandshakeClientHello {
 		return "", false, false
 	}
 	hsLen := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
@@ -522,6 +553,22 @@ func sniFromClientHello(record []byte) (name string, ech bool, ok bool) {
 		return "", false, false
 	}
 	return name, ech, true
+}
+
+// sniRecordName is the name a captured hello records (sniFromClientHello's
+// results): its server name, or with ECH only the outer name's registrable
+// (eTLD+1) trust domain. The exact destination host is encrypted; the outer
+// name must still be under a domain the destination controls, so it is never
+// recorded as if it were the precise destination host. Empty when there is no
+// name.
+func sniRecordName(name string, ech bool, ok bool) string {
+	if !ok || name == "" {
+		return ""
+	}
+	if ech {
+		return registrableDomain(name)
+	}
+	return name
 }
 
 // registrableDomain reduces a hostname to its registrable (effective-TLD+1)

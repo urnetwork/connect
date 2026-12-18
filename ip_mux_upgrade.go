@@ -699,10 +699,11 @@ type UpgradeMux struct {
 	// ServerNameLookup / ServerNamesLearnedNotifier methods delegate to it.
 	reverse *reverseIndex
 
-	// sni passively captures the TLS SNI of egress TCP/443 ClientHellos into the reverse
-	// index, naming flows the DNS path can't (a client dialing an ip from its own DNS
-	// cache emits no query the mux sees). Observation only — the flow always passes
-	// through. Self-contained + independently testable (see sniSniffer).
+	// sni passively captures the TLS SNI of egress TCP/443 ClientHellos, and of the
+	// ClientHellos in UDP/443 QUIC client Initials, into the reverse index, naming flows
+	// the DNS path can't (a client dialing an ip from its own DNS cache emits no query
+	// the mux sees). Observation only — the flow always passes through. Self-contained +
+	// independently testable (see sniSniffer).
 	sni *sniSniffer
 
 	// upstreamMultiClient resolves a successful DoH connection's exact socket
@@ -1452,7 +1453,8 @@ func (self *UpgradeMux) onPump(packet []byte) bool {
 
 // Claims and terminates intercepted DNS (UDP/TCP 53) and HTTP (TCP/80), and refuses
 // TCP/853 toward the DNS stand-in (refuseStandInDot); everything else passes through to the
-// upstream. TCP/443 passes through too, but is first observed for its TLS SNI (never claimed).
+// upstream. TCP/443 passes through too, but is first observed for its TLS SNI (never claimed),
+// and so does a UDP/443 QUIC client Initial.
 // The claim decision is a pure function of (protocol, dst port), plus the destination address
 // for TCP/853, so it is read from a cheap, allocation-free header peek — only a claimed flow
 // (or a header the peek can't classify, e.g. IPv6 extension headers) needs the allocating full
@@ -1473,6 +1475,10 @@ func (self *UpgradeMux) onSend(source TransferPath, provideMode protocol.Provide
 		// claimed, only named. peekClaim already extracted the flow/payload while classifying,
 		// so the sniffer reassembles from that segment without re-walking the L4 headers.
 		self.sni.observeSegment(tls)
+		return false
+	case peekQuic:
+		// likewise the ClientHello a QUIC client Initial carries (ip_sni_quic.go)
+		self.sni.observeQuic(tls)
 		return false
 	case peekDot:
 		// DoT is claimed only toward the DNS stand-in, and only to refuse it
@@ -1528,6 +1534,15 @@ func (self *UpgradeMux) onSendGroup(
 			var segment tlsSegment
 			if peekClaim(packet, &segment) == peekTls {
 				self.sni.observeSegment(segment)
+			}
+		}
+		return false
+	case ipPath.Protocol == IpProtocolUdp && ipPath.DestinationPort == 443:
+		// the group's QUIC client Initials, in order; every datagram passes through
+		for _, packet := range group.packets {
+			var segment tlsSegment
+			if peekClaim(packet, &segment) == peekQuic {
+				self.sni.observeQuic(segment)
 			}
 		}
 		return false
@@ -2044,6 +2059,7 @@ const (
 	peekTls                         // TCP/443 (observed for SNI, never claimed)
 	peekUndecided                   // header can't be classified cheaply → full parse
 	peekDot                         // TCP/853 (DoT: refused only toward the DNS stand-in)
+	peekQuic                        // UDP/443 QUIC client Initial (observed for SNI, never claimed)
 )
 
 // peekClaim classifies a packet from the fixed IP/L4 header offsets without allocating
@@ -2052,8 +2068,11 @@ const (
 // short/unsupported header — and the caller must fall back to the full parse.
 //
 // For a TCP/443 packet (peekTls) it also fills *seg with the flow 4-tuple and TCP payload, so
-// the SNI sniffer can reassemble without re-walking the L4 headers; seg is left untouched for
-// every other result. Pass a throwaway *tlsSegment when only the classification is wanted.
+// the SNI sniffer can reassemble without re-walking the L4 headers, and likewise with the UDP
+// payload for a UDP/443 datagram that starts with a QUIC client Initial (peekQuic, see
+// ip_sni_quic.go); any other UDP/443 datagram, the 1-RTT bulk of QUIC, is peekOther after one
+// byte compare. seg is left untouched for every other result. Pass a throwaway *tlsSegment when
+// only the classification is wanted.
 func peekClaim(packet []byte, seg *tlsSegment) peekResult {
 	if len(packet) < 20 {
 		return peekUndecided
@@ -2088,8 +2107,28 @@ func peekClaim(packet []byte, seg *tlsSegment) peekResult {
 			}
 			return peekOther
 		case 17: // udp
-			if 53 == int(packet[ihl+2])<<8|int(packet[ihl+3]) {
+			switch int(packet[ihl+2])<<8 | int(packet[ihl+3]) {
+			case 53:
 				return peekDns
+			case 443:
+				totalLen := int(packet[2])<<8 | int(packet[3])
+				if totalLen < ihl || len(packet) < totalLen {
+					totalLen = len(packet)
+				}
+				if srcPort, payload, ok := quicInitialDatagram443(packet, ihl, totalLen); ok {
+					src, _ := netip.AddrFromSlice(packet[12:16])
+					dst, _ := netip.AddrFromSlice(packet[16:20])
+					*seg = tlsSegment{
+						flow: sniFlowKey{
+							srcAddr: src,
+							srcPort: srcPort,
+							dstAddr: dst,
+							dstPort: 443,
+						},
+						payload: payload,
+					}
+					return peekQuic
+				}
 			}
 			return peekOther
 		case 1: // icmp: passthrough, never claimed
@@ -2131,8 +2170,24 @@ func peekClaim(packet []byte, seg *tlsSegment) peekResult {
 			}
 			return peekOther
 		case ipProtocolNumberUdp:
-			if 53 == int(packet[transportOffset+2])<<8|int(packet[transportOffset+3]) {
+			switch int(packet[transportOffset+2])<<8 | int(packet[transportOffset+3]) {
+			case 53:
 				return peekDns
+			case 443:
+				if srcPort, payload, ok := quicInitialDatagram443(packet, transportOffset, end); ok {
+					src, _ := netip.AddrFromSlice(packet[8:24])
+					dst, _ := netip.AddrFromSlice(packet[24:40])
+					*seg = tlsSegment{
+						flow: sniFlowKey{
+							srcAddr: src.Unmap(),
+							srcPort: srcPort,
+							dstAddr: dst.Unmap(),
+							dstPort: 443,
+						},
+						payload: payload,
+					}
+					return peekQuic
+				}
 			}
 			return peekOther
 		case ipProtocolNumberIcmp6: // passthrough, never claimed
