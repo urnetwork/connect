@@ -8294,6 +8294,10 @@ type SendSequence struct {
 	// budget's line came, until its next item reservation takes them. Owned by
 	// Run (see its retained-memory wait).
 	resendMemoryGrant ByteCount
+	// The scratch and growth of a rewrite of one retained Pack, which each
+	// Pack's admission pays and moves here once its wire is built
+	// (sendRewriteReserve); made with the first, nil until then.
+	rewriteReserve atomic.Pointer[sendRewriteReserve]
 	// Only the sequence worker reads the mutable contract. Caller-side
 	// prepared admission uses its atomically published serialized size.
 	preparedContractByteCount atomic.Int64
@@ -11197,6 +11201,9 @@ func (self *SendSequence) Run() {
 			self.resendQueue.budget.Release(self.resendMemoryGrant)
 			self.resendMemoryGrant = 0
 		}
+		if reserve := self.rewriteReserve.Load(); reserve != nil {
+			reserve.drain()
+		}
 	}()
 	disposeScheduledPack := func(sendPack *SendPack) {
 		err := errors.New("Send sequence closed.")
@@ -14073,6 +14080,8 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 	self.client.initialSendFrameCount.Add(uint64(len(sendFrames)))
 	self.client.initialSendMessageByteCount.Add(uint64(messageByteCount))
 	if ack {
+		// the wire is built: the item keeps what it holds
+		self.settleRetainedSendItem(item, len(sendFrames))
 		if ledger := self.client.payloadOwnerLedger; ledger != nil {
 			ledger.update(transferPayloadOwnerSendAck, self.sequenceId[15], 1, int64(cap(item.transferFrameBytes)))
 		}
@@ -14249,7 +14258,7 @@ func (self *SendSequence) setHead(
 		transferFrame.Frame.MessageBytes = packBytes
 	}
 
-	if !item.reserveFrameRewrite(ByteCount(proto.Size(&transferFrame)), len(pack.Frames), self.sendBufferSettings.ProtocolVersion < 2) {
+	if !item.reserveFrameRewrite(self.rewriteReserve.Load(), ByteCount(proto.Size(&transferFrame))) {
 		return nil, false, ErrSendPackNotAdmitted
 	}
 	transferFrameBytesWithHead, err := ProtoMarshal(&transferFrame)
@@ -15894,6 +15903,9 @@ func (self *SendSequence) releaseRetainedSendItems(err error) {
 		item.acks.invoke(err)
 		self.returnSendItem(item)
 	}
+	if reserve := self.rewriteReserve.Load(); reserve != nil {
+		reserve.drain()
+	}
 	self.publishSendLiveSnapshot("closed", time.Now(), true)
 }
 
@@ -16782,6 +16794,10 @@ type sendItem struct {
 	// below it dropped. Such an item is excluded from lane attribution and
 	// keeps merged's timer (FLIGHTGATEFIX §32.6).
 	carrierChanged bool
+	// The item's admission was settled to what it holds and its sequence's
+	// rewrite reserve counts it (settleRetainedSendItem); in spare flag
+	// padding, so the item gains no bytes.
+	rewriteSettled bool
 	// Two captured/current receiver-withdrawal bits, under queue.stateLock.
 	pendingEvictionPhases uint8
 	schedulingKey         sendSchedulingKey

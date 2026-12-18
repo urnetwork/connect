@@ -129,12 +129,18 @@ func TestProviderFlowLanesKeepProtocolIndependentOfFullExactTx(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture, tx, first, sibling, _ := providerFlowTxFixture(t)
 		var resident protocolPressureCompletion
+		reservedBefore, _ := tx.Counts()
 		data := providerFlowTxWrite(t, fixture, first, tcpFlagAck, bytes.Repeat([]byte{0x71}, 1200), false, &resident)
 		// Derive the controlled ceiling from one actual retained original,
-		// rather than filling the budget with anonymous reservations.
-		tx.SetTotalByteCount(tx.UsedByteCount())
+		// rather than filling the budget with anonymous reservations: what its
+		// admission reserved. Its Pack and its sequence's rewrite reserve keep
+		// part of it, and no second original's admission fits beside them.
+		reservedAfter, _ := tx.Counts()
+		admission := reservedAfter - reservedBefore
+		tx.SetTotalByteCount(admission)
 		before := tx.Stats()
-		if before.UsedByteCount <= 0 || before.UsedByteCount != before.TotalByteCount || tx.floorByteCount.Load() != 0 {
+		if before.UsedByteCount <= 0 || before.TotalByteCount != admission ||
+			admission <= before.TotalByteCount-before.UsedByteCount || tx.floorByteCount.Load() != 0 {
 			t.Fatal("actual provider data did not saturate an exact zero-floor TX ceiling")
 		}
 		fixture.sender.sendBuffer.mutex.Lock()
@@ -144,7 +150,12 @@ func TestProviderFlowLanesKeepProtocolIndependentOfFullExactTx(t *testing.T) {
 			t.Fatal("actual retained provider DATA lost its live send generation")
 		}
 		owner := sequence.resendQueue.GetByMessageId(RequireIdFromBytes(data.pack.MessageId))
-		if owner == nil || owner.noBudget || owner.memoryBudget != tx || owner.QueueByteCount() != before.UsedByteCount || !sequence.resendQueue.lifetimeBudget {
+		// beside it, the ceiling holds its sequence's rewrite reserve
+		reserved := ByteCount(0)
+		if reserve := sequence.rewriteReserve.Load(); reserve != nil {
+			reserved = reserve.ReservedByteCount()
+		}
+		if owner == nil || owner.noBudget || owner.memoryBudget != tx || owner.QueueByteCount()+reserved != before.UsedByteCount || !sequence.resendQueue.lifetimeBudget {
 			t.Fatal("actual data original was not the exact lifetime owner of the shared TX ceiling")
 		}
 		// Republish the unchanged route so every live lane observes the test's

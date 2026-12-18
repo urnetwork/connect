@@ -77,16 +77,33 @@ func TestReliableReadyCoalescerRestoresEveryOriginalInOrderAfterReservationRace(
 		resumeRun()
 		<-selected
 		var held []*windowRoundFrame
-		wire, cost := reliableCustodyHold(t, sibling, root, DefaultMtu)
+		// Each sibling Pack holds a 12-KiB-class root, so the first one's
+		// release frees room for the whole cohort's admission at once. The
+		// first hold also fills its sequence's rewrite reserve; each later
+		// identical hold costs what its Pack holds.
+		const fillerSize = 6 * DefaultMtu
+		wire, _ := reliableCustodyHold(t, sibling, root, fillerSize)
 		held = append(held, wire)
-		for n := 0; root.Available() >= cost; n++ {
-			if n == 512 {
+		wire, cost := reliableCustodyHold(t, sibling, root, fillerSize)
+		held = append(held, wire)
+		// a sibling is admitted while its admission is free
+		for n := 0; root.Available() >= reliableCustodyAdmission(fillerSize); n++ {
+			if n == int(root.TotalByteCount()/cost) {
 				t.Fatal("bounded genuine sibling reservations did not fill the parent")
 			}
-			wire, nextCost := reliableCustodyHold(t, sibling, root, DefaultMtu)
+			wire, nextCost := reliableCustodyHold(t, sibling, root, fillerSize)
 			if nextCost != cost {
 				t.Fatal("same sibling shape changed retained cost")
 			}
+			held = append(held, wire)
+		}
+		// one-MTU siblings close the gap below a large one's admission, so
+		// no original of the cohort fits until the first release
+		for n := 0; root.Available() >= reliableCustodyAdmission(DefaultMtu); n++ {
+			if n == int(root.TotalByteCount()/cost) {
+				t.Fatal("bounded genuine sibling reservations did not fill the parent")
+			}
+			wire, _ := reliableCustodyHold(t, sibling, root, DefaultMtu)
 			held = append(held, wire)
 		}
 		resumePrepare()

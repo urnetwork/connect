@@ -140,7 +140,7 @@ func TestReliableRawContractGrowthRetainsOriginalAndRollsBackOnlyDataDebit(t *te
 		wire, cost := reliableCustodyHold(t, sibling, root, DefaultMtu)
 		held = append(held, wire)
 		for n := 0; root.Available()+source.resendMemoryGrant-cost >= beforeContract; n++ {
-			if n == 512 {
+			if n == int(root.TotalByteCount()/cost) {
 				t.Fatal("bounded actual sibling census did not isolate contract headroom")
 			}
 			wire, nextCost := reliableCustodyHold(t, sibling, root, DefaultMtu)

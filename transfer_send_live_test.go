@@ -49,11 +49,16 @@ func TestSendLiveSnapshotActualSelectiveAndCumulativeOwnership(t *testing.T) {
 		encoded := ByteCount(len(first.bytes))
 		sequence := fixture.sequence()
 		initial := requireSendLiveSample(t, fixture.sender, fixture.receiver.ClientId())
+		// the budget also holds the sequence's rewrite reserve
+		reserved := ByteCount(0)
+		if reserve := sequence.rewriteReserve.Load(); reserve != nil {
+			reserved = reserve.ReservedByteCount()
+		}
 		if initial.SequenceId != sequence.sequenceId || initial.SourceId != fixture.sender.ClientId() ||
 			initial.DestinationId != fixture.receiver.ClientId() || initial.OriginalItemCount != 1 ||
 			initial.UnacknowledgedItemCount != 1 || initial.OriginalEncodedByteCount != encoded ||
 			!initial.MonotonicTimeBase || !initial.RetainedAccountingEnabled ||
-			initial.OriginalRetainedChargeByteCount != senderBudget.UsedByteCount() ||
+			initial.OriginalRetainedChargeByteCount != senderBudget.UsedByteCount()-reserved ||
 			initial.OriginalRetainedChargeByteCount <= encoded || !initial.OldestFirstWriteAgeSampled {
 			t.Fatalf("initial owner sample = %+v; encoded=%d budget=%d", initial, encoded, senderBudget.UsedByteCount())
 		}

@@ -50,6 +50,7 @@ func TestPreparedSendMemoryTransfersAtFullParentWithoutReborrow(t *testing.T) {
 		defer credit.release()
 		owner := &preparedSendMemoryTestOwner{credit: credit}
 		frame := budgetTestFrame(1000)
+		reservedBefore, releasedBefore := budget.Counts()
 		accepted, err := fixture.sender.SendWithTimeoutDetailed(frame, fixture.receiver.ClientId(), nil, 0,
 			TransferOptions{Ack: true}, sendAckTargetOption{target: owner}, sendPackRecoveryOption{upstreamRecoverable: true, retainAfterAckTimeout: true})
 		if !accepted || err != nil {
@@ -57,8 +58,12 @@ func TestPreparedSendMemoryTransfersAtFullParentWithoutReborrow(t *testing.T) {
 			t.Fatalf("prepaid Pack at full parent refused: accepted=%t err=%v", accepted, err)
 		}
 		wire := fixture.takePack(1)
-		if wire.pack.Nack || root.UsedByteCount() != root.TotalByteCount() || owner.acks != 0 {
-			t.Fatal("prepaid write lost reliable ownership or changed the root charge")
+		// the item keeps what it holds once its wire is built, and the
+		// settlement releases the rest of its prepaid admission
+		reservedAfter, releasedAfter := budget.Counts()
+		if wire.pack.Nack || reservedAfter != reservedBefore ||
+			root.UsedByteCount() != root.TotalByteCount()-(releasedAfter-releasedBefore) || owner.acks != 0 {
+			t.Fatal("prepaid write lost reliable ownership, reborrowed, or changed the root charge past its settlement")
 		}
 		fixture.forward(wire, fixture.receiverIn)
 		fixture.acknowledge()
