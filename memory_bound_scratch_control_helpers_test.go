@@ -148,7 +148,8 @@ func (self *memoryBoundScratchControlPlatform) rootPem() string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: self.server.Certificate().Raw}))
 }
 
-// Holds every later request to path until release.
+// Holds every later request to path until release, or with a path that ends
+// in "/", every later request under it.
 func (self *memoryBoundScratchControlPlatform) hold(path string) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -216,7 +217,9 @@ func (self *memoryBoundScratchControlPlatform) ServeHTTP(w http.ResponseWriter, 
 	release := func() chan struct{} {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		if self.holdPath != r.URL.Path {
+		held := self.holdPath == r.URL.Path ||
+			(strings.HasSuffix(self.holdPath, "/") && strings.HasPrefix(r.URL.Path, self.holdPath))
+		if self.holdPath == "" || !held {
 			return nil
 		}
 		self.heldCount += 1
