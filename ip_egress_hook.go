@@ -57,6 +57,9 @@ const (
 	// deliverer installed denies the flow, and so does a decision that names a
 	// `Target`, since a delivered packet keeps its destination.
 	EgressVerdictDeliver
+	// Hand a sealed same-network TCP flow to the selected in-process endpoint.
+	// A missing binding or failed accept refuses the flow without a dial.
+	EgressVerdictLocalTcp
 )
 
 func (self EgressVerdict) String() string {
@@ -69,6 +72,8 @@ func (self EgressVerdict) String() string {
 		return "map"
 	case EgressVerdictDeliver:
 		return "deliver"
+	case EgressVerdictLocalTcp:
+		return "local_tcp"
 	default:
 		return "unknown(" + strconv.Itoa(int(self)) + ")"
 	}
@@ -142,6 +147,8 @@ type EgressDecision struct {
 	// zero value writes the packets with their own source. An address of the
 	// other family than the flow's, unspecified or multicast, denies the flow.
 	DeliverSource netip.Addr
+	// Only for EgressVerdictLocalTcp. Other verdicts cannot carry an endpoint.
+	LocalTcp *EgressTcpEndpoint
 }
 
 // The policy a provider LocalUserNat consults before each new flow. Every
@@ -784,7 +791,15 @@ func (self *egressFlowState) resolve(
 // deliver that names a target or a source it cannot write from. A deliver
 // dials nothing; its answer is the destination its packets keep.
 func egressDial(flow *EgressFlow, decision EgressDecision, ipVersion int) (netip.AddrPort, bool) {
+	if decision.LocalTcp != nil && decision.Verdict != EgressVerdictLocalTcp {
+		return netip.AddrPort{}, false
+	}
 	switch decision.Verdict {
+	case EgressVerdictLocalTcp:
+		if !egressLocalTcpAllowed(flow, decision) {
+			return netip.AddrPort{}, false
+		}
+		return flow.To, true
 	case EgressVerdictPass:
 		return flow.To, true
 	case EgressVerdictMap:
