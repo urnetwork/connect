@@ -196,13 +196,14 @@ type TunnelNat struct {
 	unheldDropLoggedCounts [3]atomic.Uint64
 	log                    Logger
 	// packets Egress dropped from a held address: a TCP segment of no
-	// connection the nat holds, a new flow with no room or no address and port
-	// free, a packet of no flow, or one it could not rewrite whole
+	// connection the nat holds, a new flow with no room, no room in its
+	// ledger or no address and port free, a packet of no flow, or one it
+	// could not rewrite whole
 	mappedDropCount atomic.Uint64
 }
 
 // TunnelNatMaxFlowCount is the most flows a TunnelNat holds, by default and at
-// most (tunnel_nat_ports.go): 4.5 MiB at 288 bytes a flow.
+// most (tunnel_nat_ports.go): about 4.5 MiB at 264 to 313 bytes a flow.
 const TunnelNatMaxFlowCount = tunnelNatPortMaxFlowCount
 
 // TunnelNatSettings configures a TunnelNat. Construct with
@@ -211,8 +212,48 @@ type TunnelNatSettings struct {
 	// The most flows the nat holds, for a host that bounds a device's memory
 	// below the default: a full table evicts as one at the default does, a
 	// sixteenth of its cap, the cheapest first. A count that is not positive,
-	// or is above TunnelNatMaxFlowCount, takes TunnelNatMaxFlowCount.
+	// or is above TunnelNatMaxFlowCount, takes TunnelNatMaxFlowCount. With a
+	// MemoryBudget the cap is what the ledger holds, at most this.
 	MaxFlowCount int
+	// The ledger the nat's flows are charged to, a share of its device's
+	// memory (tunnel_nat_ports.go, "Memory"). A new flow reserves
+	// FlowOpenMemoryByteCount before it opens and keeps
+	// FlowMemoryByteCount, and FlowTableMemoryByteCount while the tables
+	// grow, so the nat's cap is the ledger's total, less an open, over
+	// their sum. A new flow the ledger refuses is dropped, as one with no
+	// room is, and its sender retries; a live flow's packets take nothing
+	// from it. The ledger's total is read once, at construction. Nil charges
+	// nothing, and MaxFlowCount alone caps the table.
+	MemoryBudget *TransferMemoryBudget
+	// The heap one flow holds for its life, its own state: the flow, 88
+	// bytes in a 96-byte allocation (TestTunnelNatFlowMemory). Given back
+	// when the flow ends: expired, evicted, ended with its tun's mapping, or
+	// replaced by a new connection on its tuple. Non-positive charges none.
+	FlowMemoryByteCount ByteCount
+	// The heap the nat's tables hold for each flow they have held at once
+	// since they were made: the flow's entry in each of the two maps, at the
+	// load a map that has just grown has, and grown again where the
+	// tombstones of evicted and expired flows grew it, and its entry in the
+	// eviction's candidates, 16 bytes. The tables are remade once a cap's
+	// worth of flows has ended (tunnel_nat_ports.go remakeTablesWithLock), so
+	// that growth is bounded: a full table at the sdk's caps of 1,022 to
+	// 2,339 flows, offered up to 128 times its cap, held 264 to 313 bytes for
+	// each flow of its cap with the flow and its candidate; at caps of 1,000
+	// to 3,300, a cap's worth of flows offered past a full table, up to 382
+	// (TestTunnelNatFlowMemory). 352 bytes, 448 with the flow's own. Go's maps
+	// keep their size once grown, so this is held until the tables are
+	// remade. Non-positive charges none.
+	FlowTableMemoryByteCount ByteCount
+	// The heap a new flow's open allocates: the flow, its map entries and
+	// their share of each map's growth, and the draws of its address, port
+	// and ids. 338 to 511 bytes measured a flow over 1,000 to 3,300 flows
+	// opened, 429 to 480 to the sdk's caps (TestTunnelNatFlowMemory; 455 at
+	// the iOS packet tunnel's sdk bound,
+	// TestMemoryBoundScratchProviderTunnelNatFlowOpenAllocation). 576 bytes.
+	// Reserved before a flow opens, what the flow keeps (FlowMemoryByteCount
+	// and FlowTableMemoryByteCount) taken from it and the rest given back
+	// once it has opened. At least the two it keeps.
+	FlowOpenMemoryByteCount ByteCount
 	// How often, at most, the nat logs the packets Egress dropped from a
 	// source it does not hold, once for each family (IPv4, IPv6, and anything
 	// that is neither), an unguarded Info line (log.go: abnormal behavior).
@@ -230,6 +271,9 @@ type TunnelNatSettings struct {
 func DefaultTunnelNatSettings() *TunnelNatSettings {
 	return &TunnelNatSettings{
 		MaxFlowCount:                TunnelNatMaxFlowCount,
+		FlowMemoryByteCount:         96,
+		FlowTableMemoryByteCount:    352,
+		FlowOpenMemoryByteCount:     576,
 		UnheldSourceDropLogInterval: 1 * time.Minute,
 	}
 }
@@ -252,8 +296,13 @@ func NewTunnelNatWithMaxFlowCount(maxFlowCount int) *TunnelNat {
 func NewTunnelNatWithSettings(settings *TunnelNatSettings) *TunnelNat {
 	self := &TunnelNat{
 		localMappings: map[netip.Addr]int{},
-		ports:         newTunnelNatPorts(settings.MaxFlowCount),
-		log:           loggerOrDefault(settings.Log),
+		ports: newTunnelNatPortsWithMemory(settings.MaxFlowCount, tunnelNatPortMemory{
+			budget:         settings.MemoryBudget,
+			flowByteCount:  settings.FlowMemoryByteCount,
+			tableByteCount: settings.FlowTableMemoryByteCount,
+			openByteCount:  settings.FlowOpenMemoryByteCount,
+		}),
+		log: loggerOrDefault(settings.Log),
 	}
 	if 0 < settings.UnheldSourceDropLogInterval {
 		for family := range self.unheldDropLogThrottles {
@@ -264,7 +313,8 @@ func NewTunnelNatWithSettings(settings *TunnelNatSettings) *TunnelNat {
 	return self
 }
 
-// MaxFlowCount returns the most flows the nat holds.
+// MaxFlowCount returns the most flows the nat holds: its settings'
+// MaxFlowCount, or with a MemoryBudget what the ledger holds, at most that.
 func (self *TunnelNat) MaxFlowCount() int {
 	if self == nil {
 		return 0
@@ -487,8 +537,9 @@ func tunnelNatRewriteDestination(packet []byte, local netip.Addr) bool {
 //     family (TunnelNatSettings.UnheldSourceDropLogInterval).
 //   - It is from a held address but belongs to no flow (a TCP segment of a
 //     connection the nat does not hold, a protocol with no ports, a fragment,
-//     which leaves by egressFragments), has no room or no address and port
-//     free, or could not be rewritten whole (MappedSourceDropCount).
+//     which leaves by egressFragments), has no room, no room in the nat's
+//     ledger (TunnelNatSettings.MemoryBudget) or no address and port free, or
+//     could not be rewritten whole (MappedSourceDropCount).
 //
 // Rewrites in place.
 func (self *TunnelNat) Egress(packet []byte) bool {
@@ -605,8 +656,9 @@ func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) t
 
 // MappedSourceDropCount returns how many packets Egress dropped from a held
 // address: a TCP segment of no connection the nat holds (a stale segment of
-// an ended one), a packet of no flow, a new flow with no room or no address
-// and port free, or a packet it could not rewrite whole.
+// an ended one), a packet of no flow, a new flow with no room, no room in the
+// nat's ledger or no address and port free, or a packet it could not rewrite
+// whole.
 func (self *TunnelNat) MappedSourceDropCount() uint64 {
 	if self == nil {
 		return 0

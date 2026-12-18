@@ -51,7 +51,8 @@ package connect
 // one, and a flow that finds none is dropped. A device holds at most
 // tunnelNatPortMaxFlowCount flows, an eighth of the pairs toward any one
 // remote, so a draw collides with at most that chance; a host may set a lower
-// cap for a device with little memory (NewTunnelNatWithMaxFlowCount).
+// cap for a device with little memory (NewTunnelNatWithMaxFlowCount), or a
+// ledger the cap follows (see "Memory" below).
 //
 // A reply is restored by its address, its port and its remote, and a packet to
 // a listed address that no live flow holds is dropped, as is an echo request
@@ -76,11 +77,29 @@ package connect
 //
 // Cost: per TCP, UDP or echo packet, one lock, one map lookup, and a 2 byte
 // rewrite with an incremental checksum repair, with no allocation once its
-// flow is open. Per flow, 288 bytes of heap measured at the cap, whatever its
-// protocol: the flow (88 bytes, in a 96-byte allocation) and an entry in each
-// of the two maps. A full table holds 4.5 MiB at the default cap of 16,384
-// flows, and about 1.13 MiB at the 4,096 the sdk sets for its low-memory
-// devices.
+// flow is open. Per flow, 220 to 380 bytes of heap measured at the cap,
+// whatever its protocol (TestTunnelNatFlowMemory): the flow (88 bytes, in a
+// 96-byte allocation) and an entry in each of the two maps, whose share
+// depends on where the cap falls between two growths of a map, and grows
+// where the tombstones of evicted and expired flows grew it, until the tables
+// are remade (remakeTablesWithLock); and once the table has been full, 16
+// bytes of eviction candidates. A full table holds about 4.5 MiB at the
+// default cap of 16,384 flows.
+//
+// Memory: with a ledger (TunnelNatSettings.MemoryBudget, the sdk's tunnel nat
+// share of its device's memory) each flow is charged its real cost, under the
+// table's lock. A new flow reserves what its open allocates
+// (FlowOpenMemoryByteCount) before it opens, and once it has opened keeps
+// its own state (FlowMemoryByteCount) for its life and gives back the rest.
+// The tables are charged for the most flows they have held at once since
+// they were made (FlowTableMemoryByteCount each), from the open that first
+// held that many: Go's maps keep their size once grown, so that charge is
+// held until the tables are remade, a cap's worth of ended flows later. The
+// cap is the ledger's total, less one open, over a flow's own and table
+// charges, so a full table that evicts always finds room in the ledger for
+// its next flow; a new flow the ledger refuses, its root full of other
+// owners, is dropped as one with no room is. A live flow's packets take
+// nothing from the ledger.
 
 import (
 	cryptorand "crypto/rand"
@@ -373,6 +392,24 @@ func (self *tunnelNatPortFlow) observe(flags byte, egress bool, now time.Time) {
 	}
 }
 
+// The ledger a table's flows are charged to (see the file comment), from
+// TunnelNatSettings. A zero budget charges nothing.
+type tunnelNatPortMemory struct {
+	budget *TransferMemoryBudget
+	// held by each flow for its life
+	flowByteCount ByteCount
+	// held for each flow the tables have held at once, at most
+	tableByteCount ByteCount
+	// reserved before a flow opens, at least flowByteCount and tableByteCount
+	openByteCount ByteCount
+}
+
+// An eviction's candidate: a flow and its rank (tunnelNatPortFlow.evictionRank).
+type tunnelNatPortEvictionCandidate struct {
+	flow *tunnelNatPortFlow
+	rank int
+}
+
 // One device's flows and their ports. Safe for concurrent use.
 type tunnelNatPorts struct {
 	stateLock sync.Mutex
@@ -380,6 +417,17 @@ type tunnelNatPorts struct {
 	returns   map[tunnelNatPortReturnKey]*tunnelNatPortFlow
 	// the most flows the table holds, at most tunnelNatPortMaxFlowCount
 	maxFlowCount int
+	memory       tunnelNatPortMemory
+	// the most flows the tables have held at once since they were made,
+	// which their ledger charge covers
+	tableChargedFlowCount int
+	// flows ended since the tables were made; a cap's worth remakes them
+	// (remakeTablesWithLock)
+	removedFlowCount int
+	// eviction's candidates, kept from one eviction to the next so that an
+	// eviction allocates nothing once the table has been full; its entries
+	// are in the tables' charge
+	evictionCandidates []tunnelNatPortEvictionCandidate
 	// the TCP connections the table holds, at most tcpMaxFlowCount
 	tcpFlowCount int
 	// whether a new connection found every connection of a full TCP share
@@ -397,14 +445,32 @@ type tunnelNatPorts struct {
 // than tunnelNatPortMaxFlowCount, which any other count takes, and at least
 // tunnelNatPortMinFlowCount.
 func newTunnelNatPorts(maxFlowCount int) *tunnelNatPorts {
+	return newTunnelNatPortsWithMemory(maxFlowCount, tunnelNatPortMemory{})
+}
+
+// A table whose flows are charged to memory's ledger, which caps it at what
+// the ledger holds (see the file comment), at most maxFlowCount as
+// newTunnelNatPorts takes it, and at least tunnelNatPortMinFlowCount.
+func newTunnelNatPortsWithMemory(maxFlowCount int, memory tunnelNatPortMemory) *tunnelNatPorts {
 	if maxFlowCount <= 0 || tunnelNatPortMaxFlowCount < maxFlowCount {
 		maxFlowCount = tunnelNatPortMaxFlowCount
+	}
+	if memory.budget != nil {
+		memory.flowByteCount = max(0, memory.flowByteCount)
+		memory.tableByteCount = max(0, memory.tableByteCount)
+		memory.openByteCount = max(memory.openByteCount, memory.flowByteCount+memory.tableByteCount)
+		if perFlow := memory.flowByteCount + memory.tableByteCount; 0 < perFlow {
+			maxFlowCount = min(maxFlowCount, int(max(0, memory.budget.TotalByteCount()-memory.openByteCount)/perFlow))
+		}
+	} else {
+		memory = tunnelNatPortMemory{}
 	}
 	maxFlowCount = max(maxFlowCount, tunnelNatPortMinFlowCount)
 	return &tunnelNatPorts{
 		flows:        map[tunnelNatPortKey]*tunnelNatPortFlow{},
 		returns:      map[tunnelNatPortReturnKey]*tunnelNatPortFlow{},
 		maxFlowCount: maxFlowCount,
+		memory:       memory,
 		random:       cryptorand.Reader,
 	}
 }
@@ -465,6 +531,7 @@ func (self *tunnelNatPorts) allocateWithLock(protocol ipProtocolNumber, remote [
 	return 0, 0, false
 }
 
+// Ends a flow, and gives back its own charge; the tables keep theirs.
 func (self *tunnelNatPorts) removeWithLock(flow *tunnelNatPortFlow) {
 	delete(self.flows, flow.key)
 	returnKey := flow.returnKey()
@@ -476,14 +543,81 @@ func (self *tunnelNatPorts) removeWithLock(flow *tunnelNatPortFlow) {
 		// a connection left, which may make room for another
 		self.noTcpRoom = false
 	}
+	self.removedFlowCount += 1
+	if self.memory.budget != nil && 0 < self.memory.flowByteCount {
+		self.memory.budget.Release(self.memory.flowByteCount)
+	}
 }
 
-// Adds a new flow to the table, which has room for it.
+// Remakes the tables at the size of the flows they hold once a cap's worth of
+// flows has ended since they were made. Go's maps keep their size once
+// grown, and the tombstones a stream of ended flows leaves in them grow them
+// further: offered thirty-two times its cap, a full table of 954 flows that
+// was never remade held 537 bytes for each flow of its cap, where remade
+// tables of 1,022 to 2,339 flows offered 128 times their cap held at most 313
+// (TestTunnelNatFlowMemory). The remade tables are charged for the flows they
+// hold, and the old tables' charge for more is given back. A copy of each
+// map, once a cap's worth of flows has ended: once in sixteen evictions of a
+// full table.
+func (self *tunnelNatPorts) remakeTablesWithLock() {
+	if self.removedFlowCount < self.maxFlowCount {
+		return
+	}
+	self.removedFlowCount = 0
+	flows := make(map[tunnelNatPortKey]*tunnelNatPortFlow, len(self.flows))
+	for key, flow := range self.flows {
+		flows[key] = flow
+	}
+	returns := make(map[tunnelNatPortReturnKey]*tunnelNatPortFlow, len(self.returns))
+	for key, flow := range self.returns {
+		returns[key] = flow
+	}
+	self.flows, self.returns = flows, returns
+	// the next eviction makes candidates for the flows the table holds then
+	self.evictionCandidates = nil
+	if self.memory.budget != nil && len(self.flows) < self.tableChargedFlowCount {
+		self.memory.budget.Release(ByteCount(self.tableChargedFlowCount-len(self.flows)) * self.memory.tableByteCount)
+	}
+	self.tableChargedFlowCount = len(self.flows)
+}
+
+// Reserves what a new flow's open allocates, before it opens; false when the
+// ledger refuses it. True without a ledger.
+func (self *tunnelNatPorts) reserveOpenWithLock() bool {
+	if self.memory.budget == nil || self.memory.openByteCount <= 0 {
+		return true
+	}
+	return self.memory.budget.TryReserve(self.memory.openByteCount)
+}
+
+// Gives back an open's reservation when no flow opened.
+func (self *tunnelNatPorts) releaseOpenWithLock() {
+	if self.memory.budget != nil && 0 < self.memory.openByteCount {
+		self.memory.budget.Release(self.memory.openByteCount)
+	}
+}
+
+// Adds a new flow to the table, which has room for it, keeping from its open's
+// reservation (reserveOpenWithLock) the flow's own charge, and the tables'
+// for one more flow when the tables hold more than they have held, and giving
+// back the rest.
 func (self *tunnelNatPorts) addWithLock(flow *tunnelNatPortFlow) {
+	self.remakeTablesWithLock()
 	self.flows[flow.key] = flow
 	self.returns[flow.returnKey()] = flow
 	if flow.key.protocol == ipProtocolNumberTcp {
 		self.tcpFlowCount += 1
+	}
+	if self.memory.budget == nil {
+		return
+	}
+	kept := self.memory.flowByteCount
+	if self.tableChargedFlowCount < len(self.flows) {
+		self.tableChargedFlowCount = len(self.flows)
+		kept += self.memory.tableByteCount
+	}
+	if given := self.memory.openByteCount - kept; 0 < given {
+		self.memory.budget.Release(given)
 	}
 }
 
@@ -524,22 +658,18 @@ func (self *tunnelNatPorts) sweepWithLock(now time.Time) {
 // soonest a connection it could not evict, a live one, may idle past the
 // provider's reaper.
 func (self *tunnelNatPorts) evictWithLock(now time.Time, tcpOnly bool) (nextEvictableTime time.Time) {
-	type candidate struct {
-		flow *tunnelNatPortFlow
-		rank int
-	}
-	candidates := make([]candidate, 0, len(self.flows))
+	candidates := self.evictionCandidates[:0]
 	for _, flow := range self.flows {
 		if tcpOnly && flow.key.protocol != ipProtocolNumberTcp {
 			continue
 		}
 		if rank, ok := flow.evictionRank(now); ok {
-			candidates = append(candidates, candidate{flow: flow, rank: rank})
+			candidates = append(candidates, tunnelNatPortEvictionCandidate{flow: flow, rank: rank})
 		} else if evictableTime := flow.activeTime.Add(tunnelNatPortTcpReapTimeout); nextEvictableTime.IsZero() || evictableTime.Before(nextEvictableTime) {
 			nextEvictableTime = evictableTime
 		}
 	}
-	slices.SortFunc(candidates, func(a candidate, b candidate) int {
+	slices.SortFunc(candidates, func(a tunnelNatPortEvictionCandidate, b tunnelNatPortEvictionCandidate) int {
 		if a.rank != b.rank {
 			return a.rank - b.rank
 		}
@@ -548,6 +678,9 @@ func (self *tunnelNatPorts) evictWithLock(now time.Time, tcpOnly bool) (nextEvic
 	for _, candidate := range candidates[:min(len(candidates), max(1, self.maxFlowCount/16))] {
 		self.removeWithLock(candidate.flow)
 	}
+	// keep the capacity, not the flows
+	clear(candidates)
+	self.evictionCandidates = candidates[:0]
 	return nextEvictableTime
 }
 
@@ -590,8 +723,8 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time, tcp bool) bool {
 // flags and seq are a TCP segment's, and needIpv4Id says the packet is an
 // IPv4 datagram without DF. Returns what the packet takes from the flow. False
 // drops the packet: a TCP segment other than an opening SYN with no flow,
-// which reports noConnection unless it is a reset, or a new flow with no room
-// or no pair free.
+// which reports noConnection unless it is a reset, or a new flow with no room,
+// no room in the ledger, or no pair free.
 func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags byte, seq uint32, needIpv4Id bool, now time.Time) (leave tunnelNatPortLeave, ok bool, noConnection bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -607,11 +740,17 @@ func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags by
 		if tcp && !opening {
 			return tunnelNatPortLeave{}, false, flags&tcpFlagRst == 0
 		}
+		// the open's charge, before anything is evicted for it
+		if !self.reserveOpenWithLock() {
+			return tunnelNatPortLeave{}, false, false
+		}
 		if !self.makeRoomWithLock(now, tcp) {
+			self.releaseOpenWithLock()
 			return tunnelNatPortLeave{}, false, false
 		}
 		entryIndex, port, ok := self.allocateWithLock(key.protocol, key.remote.addr)
 		if !ok {
+			self.releaseOpenWithLock()
 			return tunnelNatPortLeave{}, false, false
 		}
 		flow = &tunnelNatPortFlow{

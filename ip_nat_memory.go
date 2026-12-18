@@ -28,6 +28,20 @@ func reserveNatMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryR
 	return natMemoryReservation{budget: budget, bytes: bytes}, true
 }
 
+// grow adds bytes to an owner's claim on the same ledger; false, changing
+// nothing, when the ledger refuses them. True without a ledger, or for no
+// bytes.
+func (r *natMemoryReservation) grow(bytes ByteCount) bool {
+	if r.budget == nil || bytes <= 0 {
+		return true
+	}
+	if !r.budget.TryReserve(bytes) {
+		return false
+	}
+	r.bytes += bytes
+	return true
+}
+
 func (r *natMemoryReservation) release() {
 	if r.budget != nil {
 		budget, bytes := r.budget, r.bytes
@@ -176,12 +190,13 @@ func natTcpFundedFlowMemoryByteCount(s *TcpBufferSettings) ByteCount {
 	s = boundedNatTcpMemorySettings(s, s.MemoryBudget)
 	// The configured producer slots, one queued batch, one callback-held batch,
 	// and three regenerable controls. Chunking honors even MSS=1.
-	// The remaining row covers the sequence, maps, channels, timers, socket
-	// wrapper and the dedicated workers. Upload packet roots and return
-	// chunks are separately charged for their complete lifetime.
-	// The recovery worker's cursor/flight metadata is explicitly charged too.
+	// The flow's own state (the sequence, maps, channels, timers and socket
+	// wrapper) and its six goroutines' stacks are measured settings. Upload
+	// packet roots and return chunks are separately charged for their
+	// complete lifetime. The recovery worker's cursor/flight metadata is
+	// explicitly charged too.
 	packets := s.MemoryColdWriteBatchSize + min(s.SequenceBufferSize, max(1, s.WriteBatchSize)) + s.WriteBatchSize + 3
-	return kib(24) + natTcpReturnBatchWorkspaceByteCount(s) +
+	return max(0, s.FlowMemoryByteCount) + max(0, s.FlowStackByteCount) + natTcpReturnBatchWorkspaceByteCount(s) +
 		ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + ByteCount(s.ReadBufferByteCount) +
 		ByteCount(packets)*retainedMessageCapacity(ByteCount(s.Mtu)) +
 		ByteCount(s.SequenceBufferSize)*128
@@ -312,9 +327,26 @@ func (self *ConnectionState) natPacketizationByteLimit(mtu int, maximumPackets i
 	return max(1, maximumPackets) * max(1, payload)
 }
 
+// The claim a new UDP flow reserves: its own state on the shared readers, when
+// its settings run them, else on the portable reader and send loop
+// (natUdpFallbackFlowMemoryByteCount). A flow whose socket the shared readers
+// cannot take, or whose platform has none, grows its claim to the latter
+// before it starts them.
 func natUdpFlowMemoryByteCount(s *UdpBufferSettings) ByteCount {
-	// Covers the portable reader/writer fallback too, plus one complete
-	// datagram and every pool-rounded fragment coexisting during packetization.
+	if s.SharedSocketLifecycle && 0 < s.SocketReadShardCount {
+		// The shard reads into its own buffer and packetizes one datagram at a
+		// time; the packets are charged when the dispatcher queues them or the
+		// provider's return takes them (udpReceiveDispatcher.enqueue,
+		// providerUdpReadCredit).
+		return max(0, s.FlowMemoryByteCount)
+	}
+	return natUdpFallbackFlowMemoryByteCount(s)
+}
+
+// A flow on the portable reader and send loop: its own state, its read buffer,
+// one complete datagram and every pool-rounded fragment coexisting during its
+// reader's packetization, its send queue, and its two goroutines' stacks.
+func natUdpFallbackFlowMemoryByteCount(s *UdpBufferSettings) ByteCount {
 	// At a 576-byte path MTU, several small fragments each own a 2-KiB root;
 	// multiplying only the payload length undercounts this working set.
 	acceptedReadBytes := udpReadScratchByteCount(s.ReadBufferByteCount) - 1
@@ -336,7 +368,8 @@ func natUdpFlowMemoryByteCount(s *UdpBufferSettings) ByteCount {
 		packetization = max(packetization, working)
 	}
 	// Include the reader's extra detection byte in the prepaid flow claim.
-	return kib(16) + ByteCount(acceptedReadBytes+1) + packetization +
+	return max(0, s.FlowMemoryByteCount) + max(0, s.FlowStackByteCount) +
+		ByteCount(acceptedReadBytes+1) + packetization +
 		ByteCount(s.SequenceBufferSize)*16
 }
 
