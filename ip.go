@@ -7828,7 +7828,8 @@ type RemoteUserNatProviderSettings struct {
 
 	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
 	// The bounds of the provider's own smtp guard, which checks the clients'
-	// TCP/465 and 587 egress before any other policy, including each client's
+	// TCP/465 and 587 egress, and their alternate submission ports'
+	// (smtpStandardPort), before any other policy, including each client's
 	// mail connection limit (SmtpGuardSettings.MaxOwnerConnectionCount). Nil
 	// is DefaultSmtpGuardSettings at the guard's first inspection.
 	SmtpGuardSettings *SmtpGuardSettings
@@ -10941,9 +10942,10 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 			if err == nil {
 				// The provider independently enforces the same SMTP encryption
 				// boundary as the client. This must precede the reversed general
-				// policy: TCP/587 legitimately starts with a small plaintext
-				// EHLO/STARTTLS exchange, while transaction/authentication commands
-				// are forbidden until a TLS ClientHello has been observed.
+				// policy: TCP/587 (and its alternates, smtpStandardPort)
+				// legitimately starts with a small plaintext EHLO/STARTTLS
+				// exchange, while transaction/authentication commands are
+				// forbidden until a TLS ClientHello has been observed.
 				if self.smtpIngressGuard.inspectForOwner(
 					source.SourceId,
 					&ipPath,
@@ -11380,8 +11382,9 @@ func (self *RemoteUserNatClient) SendPacket(source TransferPath, provideMode pro
 	}
 	// TCP/25 is a deliberate kill-switch exception: it is routed directly
 	// before CFAA inspection so an SMTP relay attempt can never reach a
-	// provider. Ports 465/587 stay remote, but only after their per-flow SMTP
-	// state has accepted this segment.
+	// provider. Ports 465/587 and their alternates (smtpStandardPort) stay
+	// remote, but only after their per-flow SMTP state has accepted this
+	// segment.
 	if smtpRoutesLocally(&ipPath) {
 		return self.localUserNat.SendPacket(source, provideMode, packet, 0)
 	}

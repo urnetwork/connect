@@ -547,6 +547,7 @@ false, `inspect` always returns `cfaaPass`.
 | 443, 853, 465, 993, 995                | any      | `cfaaPass`  | HTTPS/QUIC, DoT, secure email → DPI's privileged-port rule (§4.0): stateless BitTorrent signatures → Incident, anything else Allow |
 | 587                                    | TCP      | `cfaaPass`  | SMTP submission → DPI's privileged-port rule (§4.0), as for 465; the SMTP guard (below) runs first and holds the flow to STARTTLS and TLS |
 | 587                                    | UDP      | `cfaaDrop`  | not SMTP |
+| 2465, 2525, 2587                       | TCP      | `cfaaPass`  | alternate SMTP submission, as any port ≥ 1024 → DPI; the SMTP guard (below) runs first and holds each to the rules of 465 (2465) or 587 (2525, 2587) |
 | 80                                     | TCP      | `cfaaPass`  | HTTP → DPI (catches HTTP-tracker announces; plaintext web passes; FIXME upgrade to HTTPS inline) |
 | 80                                     | UDP      | `cfaaDrop`  | not HTTP |
 | < 1024 (any other privileged port)     | any      | `cfaaDrop`  | e.g. 22 (SSH), 179 (BGP) — insecure low ports stay blocked |
@@ -559,7 +560,8 @@ false, `inspect` always returns `cfaaPass`.
 
 **The SMTP guard.** `ip_smtp_policy.go` runs before this policy on the client
 egress paths (`RemoteUserNatClient.SendPacket`, `RemoteUserNatMultiClient.SendPacket`)
-and, for 465 and 587, again on the provider (`RemoteUserNatProvider.ClientReceive`).
+and, for 465 and 587 and their alternates, again on the provider
+(`RemoteUserNatProvider.ClientReceive`).
 TCP/25 goes out over the device's own connection with the kill switch on or off
 (a block rule or the blocker can still stop it), so it never reaches a provider;
 a provider that is sent TCP/25 drops it here as a privileged port. TCP/465 must
@@ -567,17 +569,28 @@ open with a TLS ClientHello. TCP/587 may carry only `EHLO`, `HELO`, `QUIT` and
 `STARTTLS` (2 KiB at most) until `STARTTLS`, and then a TLS ClientHello. A
 segment that breaks these rules is dropped and the connection is reset.
 
+Mail services also offer submission on alternate ports for networks that
+block 465 and 587, and each alternate takes the rules of the standard port it
+stands in for (owner decision, 2026-12-18; `smtpStandardPort`): TCP/2525,
+which most mail services offer, and TCP/2587 follow 587's rules, and TCP/2465
+follows 465's (Amazon SES documents 2587 and 2465). They count toward the
+same mail connection limit below. Tests:
+`TestSmtpAlternateSubmissionPortsTakeTheirStandardPortsEncryptionRule`,
+`TestMultiClientRejectsPlaintextOnAlternateSubmissionPortsBeforeCFAA`,
+`TestProviderRefusesPlaintextMailOnAlternateSubmissionPorts`.
+
 **Mail connection limit.** Mail through providers is for people's own mail
 apps, not bulk sending (owner decision, 2026-12-17, after a provider's hosting
 company warned it for bulk mail: 349 and then 2,491 mail connections an hour,
 to 114 and 569 mail servers). The SMTP guard counts each connection to TCP/465
-or 587, a SYN that opens a flow (a retransmitted SYN is the same connection),
+or 587 or one of their alternates (2465, 2525, 2587), toward one count, a SYN
+that opens a flow (a retransmitted SYN is the same connection),
 and allows at most 60 in any rolling hour (`SmtpGuardSettings`
 `MaxOwnerConnectionCount` and `OwnerConnectionWindow`, the same for everyone):
 on the device for all its providers together, and on each provider again for
 each remote client (the authenticated source), which is all a provider can see
 and holds against a modified client. The device's guard runs before routing,
-as its encryption rule does, so a 465/587 connection a block rule routes
+as its encryption rule does, so a mail connection a block rule routes
 locally counts toward the device's limit too. Past the limit the connection is reset at
 once (block action `security-smtp`, log `smtp connection limit`) and the app
 retries later. A refused connection is not counted, so retrying does not
@@ -596,10 +609,15 @@ about 500 recipients, iCloud Mail 1,000 messages), so even a whole day's mail
 sent within one hour stays under 60. The bulk mail above was 6 and 40 times
 the limit. Tests: `TestSmtpGuardLimitsEachOwnersMailConnectionsPerHour`,
 `TestProviderLimitsEachClientsMailConnectionsPerHour`,
-`TestMultiClientLimitsTheDevicesMailConnectionsPerHour`.
+`TestMultiClientLimitsTheDevicesMailConnectionsPerHour`, and for the
+alternates' share of the one count
+`TestSmtpAlternateSubmissionPortsShareTheMailConnectionLimit`,
+`TestProviderCountsAlternateSubmissionPortsTowardEachClientsMailLimit`,
+`TestMultiClientCountsAlternateSubmissionPortsTowardTheDevicesMailLimit`.
 
 **Providers may refuse mail ports.** A provider may block outbound TCP 465 and
-587 (and 25, which never leaves a provider anyway) on its own host with no
+587, their alternates 2465, 2525 and 2587 (and 25, which never leaves a
+provider anyway) on its own host with no
 effect on its SN25 score, eligibility, quality pools or payout: no probe,
 check or score input dials a mail port (checked 2026-12-17). The quality and
 egress URL probes, the validator's trails and the extender probe use HTTPS on
