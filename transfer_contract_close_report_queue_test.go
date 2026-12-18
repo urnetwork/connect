@@ -1,9 +1,10 @@
 // A client delivers at most CloseReportSyncMaxCount close reports at once, each
-// through a ControlSync of its own; the rest wait as their frames, in the
-// order they were made, until an earlier report's delivery ends, and go to the
-// closed-client cleanup if the client closes first. None is dropped: close
-// reports settle escrow. The platform's acknowledgements are held at a real
-// control receiver until released, so admission and delivery are separate.
+// through a ControlSync of its own; the rest wait as what their frames are
+// built from, in the order they were made, until an earlier report's delivery
+// ends, and go to the closed-client cleanup if the client closes first. None
+// is dropped: close reports settle escrow. The platform's acknowledgements are
+// held at a real control receiver until released, so admission and delivery
+// are separate.
 package connect
 
 import (
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -108,6 +111,77 @@ func TestContractCloseReportQueueHoldsReportsPastTheBound(t *testing.T) {
 		}
 		if sent := sends.get(); !slices.Equal(sent, contractIds[:2]) {
 			t.Fatalf("sends %v, want only the first two reports %v", sent, contractIds[:2])
+		}
+	})
+}
+
+// A queued report holds what its frame is built from, not the frame: while
+// the platform does not answer, 64 reports past the bound take no message
+// pool buffer, and once it answers each goes out in the order made, with the
+// counts and the identity it was made with.
+func TestContractCloseReportQueueHoldsNoFrame(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		h := newCloseReportQueueHarness(t, 1)
+		releaseAcknowledgements := h.holdControlAcknowledgements()
+		manager := h.client.ContractManager()
+		var sentStateLock sync.Mutex
+		sent := []*protocol.CloseContract{}
+		manager.beforeCloseControlSendForTest = func(frame *protocol.Frame) {
+			message, err := FromFrame(frame)
+			report, ok := message.(*protocol.CloseContract)
+			if err != nil || !ok {
+				t.Errorf("close control send of %v (%v), want a close report", message, err)
+				return
+			}
+			sentStateLock.Lock()
+			defer sentStateLock.Unlock()
+			sent = append(sent, report)
+		}
+		contractIds := make([]Id, 65)
+		for i := range contractIds {
+			contractIds[i] = NewId()
+		}
+		manager.CloseContract(contractIds[0], 11, 3)
+		synctest.Wait()
+		outstandingCount := MessagePoolOutstandingCount()
+		for i, contractId := range contractIds[1:] {
+			manager.CloseContract(contractId, ByteCount(i+1), 3)
+		}
+		synctest.Wait()
+		if count := MessagePoolOutstandingCount(); count != outstandingCount {
+			t.Fatalf("64 queued reports moved the message pool's outstanding buffers from %d to %d, want none of their own",
+				outstandingCount, count)
+		}
+		if state := readCloseReportQueueState(manager); len(state.queuedIds) != 64 {
+			t.Fatalf("queued %d reports, want 64", len(state.queuedIds))
+		}
+		releaseAcknowledgements()
+		synctest.Wait()
+		sentStateLock.Lock()
+		defer sentStateLock.Unlock()
+		if len(sent) != len(contractIds) {
+			t.Fatalf("%d reports sent, want %d", len(sent), len(contractIds))
+		}
+		for i, report := range sent {
+			ackedByteCount := uint64(i)
+			if i == 0 {
+				ackedByteCount = 11
+			}
+			if RequireIdFromBytes(report.ContractId) != contractIds[i] || report.AckedByteCount != ackedByteCount ||
+				report.UnackedByteCount != 3 || report.Checkpoint || len(report.ReportId) != 16 {
+				t.Fatalf("send %d is %v, want contract %s with %d and 3 bytes", i, report, contractIds[i], ackedByteCount)
+			}
+		}
+		h.stateLock.Lock()
+		defer h.stateLock.Unlock()
+		if len(h.reports) != len(contractIds) {
+			t.Fatalf("%d reports made, want %d", len(h.reports), len(contractIds))
+		}
+		for i, report := range sent {
+			if !proto.Equal(report, h.reports[i]) {
+				t.Fatalf("send %d is %v, want the report as made %v", i, report, h.reports[i])
+			}
 		}
 	})
 }

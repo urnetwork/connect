@@ -486,8 +486,9 @@ func defaultContractManagerSettingsWithMemoryTarget(bufferSize int, memoryTarget
 	// closes every open and queued contract of every client at once: on an
 	// iOS device about 100-300 reports, and 2048 unanswered ones retained
 	// 34-36 MB (16.7-17.6 KiB each) in their ControlSyncs. In the low-memory
-	// tier eight deliver at once, about 0.14 MiB, and the rest wait as frames
-	// behind them; the platform acknowledges a report within a round trip
+	// tier eight deliver at once, about 0.14 MiB, and the rest wait behind
+	// them as what their frames are built from, about 190 bytes each; the
+	// platform acknowledges a report within a round trip
 	// once it answers, so eight drain hundreds in seconds. Toward 64 MiB the
 	// bound grows linearly to 1024; at and above it no bound.
 	if count := memoryTargetLowTierCount(memoryTargetByteCount, 1024, 8); count < 1024 {
@@ -716,13 +717,14 @@ type ContractManagerSettings struct {
 	// ControlSync of its own: a retry worker, a manager worker that waits
 	// for it, and the report's frame, about 17 KiB each while the platform
 	// does not answer, and a sender blocked on a full control queue beside
-	// them. Past it a report waits as its serialized frame alone, a few
-	// hundred bytes and no goroutine, and reports are admitted in the order
-	// they were made as an earlier one's delivery is acknowledged or ends.
-	// None is dropped: every report still queued when the client closes goes
-	// to the closed-client cleanup (CloseReportRetry), as an unacknowledged
-	// one does. Non-positive delivers every report at once, as before the
-	// bound. A phone's memory target takes 8
+	// them. Past it a report waits as what its frame is built from
+	// (closeReportDelivery), its counts, identity and signed original, with
+	// no frame, no message pool buffer and no goroutine, and reports are
+	// admitted in the order they were made as an earlier one's delivery is
+	// acknowledged or ends. None is dropped: every report still queued when
+	// the client closes goes to the closed-client cleanup (CloseReportRetry),
+	// as an unacknowledged one does. Non-positive delivers every report at
+	// once, as before the bound. A phone's memory target takes 8
 	// (defaultContractManagerSettingsWithMemoryTarget).
 	CloseReportSyncMaxCount int
 
@@ -786,10 +788,11 @@ type ContractManager struct {
 	workers           *lifecycleAdmission
 	closeControlSyncs map[*ControlSync]bool
 	// Protected by mutex. Close reports waiting for one of
-	// CloseReportSyncMaxCount ControlSyncs, oldest first. Each is its frame
-	// alone; a delivering report's worker admits the oldest as its own
-	// ControlSync ends, and hands every one to the closed-client cleanup once
-	// the manager has closed. Non-empty only while a ControlSync is registered.
+	// CloseReportSyncMaxCount ControlSyncs, oldest first. Each holds what its
+	// frame is built from and no frame; a delivering report's worker admits
+	// the oldest as its own ControlSync ends, and hands every one to the
+	// closed-client cleanup once the manager has closed. Non-empty only while
+	// a ControlSync is registered.
 	queuedCloseReports []*closeReportDelivery
 	// Report ownership outlives sequence indexes until delivery is acknowledged.
 	pendingCloseReportKVs map[Id]*contractCloseReports
@@ -2632,18 +2635,11 @@ func (self *ContractManager) closeContractWithPendingReport(
 	checkpoint bool,
 	pending *contractCloseReports,
 ) {
-	var completed atomic.Bool
-	complete := func(succeeded bool) {
-		if completed.CompareAndSwap(false, true) {
-			self.completeContractCloseReport(pending, succeeded)
-		}
-	}
 	// the sequence stops updating the contract at close/checkpoint,
 	// so this is final for the stats entry either way
 	self.closeContractStats(contractId)
 
-	opened := false
-	var contractKey ContractKey
+	var contractKey *ContractKey
 
 	func() {
 		self.mutex.Lock()
@@ -2651,8 +2647,8 @@ func (self *ContractManager) closeContractWithPendingReport(
 
 		if _, ok := self.localStats.ContractOpenByteCounts[contractId]; ok {
 			// opened via the contract manager
-			opened = true
-			contractKey = self.localStats.ContractOpenKeys[contractId]
+			openKey := self.localStats.ContractOpenKeys[contractId]
+			contractKey = &openKey
 			self.localStats.ContractCloseCount += 1
 			delete(self.localStats.ContractOpenByteCounts, contractId)
 			delete(self.localStats.ContractOpenKeys, contractId)
@@ -2667,68 +2663,105 @@ func (self *ContractManager) closeContractWithPendingReport(
 	// retransfers and the closed-client OOB path keep the serialized frame;
 	// another equal-byte checkpoint is a different operation with a new ID.
 	// Deploy only after every backend route supports close-report identities.
-	report := &protocol.CloseContract{
-		ContractId:       contractId.Bytes(),
-		AckedByteCount:   uint64(ackedByteCount),
-		UnackedByteCount: uint64(unackedByteCount),
-		Checkpoint:       checkpoint,
-		ReportId:         NewId().Bytes(),
+	delivery := &closeReportDelivery{
+		contractId:       contractId,
+		reportId:         NewId(),
+		ackedByteCount:   uint64(ackedByteCount),
+		unackedByteCount: uint64(unackedByteCount),
+		checkpoint:       checkpoint,
+		contractKey:      contractKey,
+		pending:          pending,
 	}
-	if self.closeReportDomainHash != ([32]byte{}) {
-		original, inventory, signErr := self.signOriginalCloseInventory(report)
-		if signErr != nil {
-			self.retainOriginalWorkClose(report)
-			// Optional evidence failure cannot erase the original close obligation.
-			// The empty envelope remains visibly unauthenticated to its consumer.
-			self.client.log.Errorf("[contract]original close evidence unavailable: %v", signErr)
-		} else {
-			report.OriginalReport = original
-			report.OriginalInventory = inventory
+	if self.closeReportDomainHash != ([32]byte{}) || self.beforeOriginalCloseFrameForTest != nil {
+		report := delivery.newMessage()
+		if self.closeReportDomainHash != ([32]byte{}) {
+			// signed now, in the order the reports are made: the inventory
+			// chain advances once per report, and its frame carries the result
+			original, inventory, signErr := self.signOriginalCloseInventory(report)
+			if signErr != nil {
+				self.retainOriginalWorkClose(report)
+				// Optional evidence failure cannot erase the original close obligation.
+				// The empty envelope remains visibly unauthenticated to its consumer.
+				self.client.log.Errorf("[contract]original close evidence unavailable: %v", signErr)
+			} else {
+				report.OriginalReport = original
+				report.OriginalInventory = inventory
+				delivery.original = &closeReportOriginal{
+					report:    original,
+					inventory: inventory,
+				}
+			}
+		}
+		if self.beforeOriginalCloseFrameForTest != nil {
+			self.beforeOriginalCloseFrameForTest(report)
 		}
 	}
-	if self.beforeOriginalCloseFrameForTest != nil {
-		self.beforeOriginalCloseFrameForTest(report)
-	}
-	frame, err := ToFrame(report, self.settings.ProtocolVersion)
-	if err != nil {
-		self.client.log.Infof("[contract]could not create close contract frame = %s\n", err)
-		complete(false)
-		return
-	}
 
-	// The report's identity makes its exact bytes safe to deliver more than
-	// once, which is what lets its cleanup retry.
-	delivery := &closeReportDelivery{
-		contractId:  contractId,
-		frame:       frame,
-		identified:  len(report.ReportId) != 0,
-		opened:      opened,
-		contractKey: contractKey,
-		complete:    complete,
-	}
 	if self.ctx.Err() != nil || self.client.IsDone() {
-		self.sendCloseReportCleanup(delivery, frame)
+		self.sendCloseReportCleanup(delivery, nil)
 		return
 	}
 	self.deliverCloseReport(delivery)
 }
 
-// One close report on its way to the platform: its serialized frame, which
-// every retransfer and the closed-client cleanup send unchanged, and what its
-// delivery completes. A report waiting for a ControlSync
-// (ContractManagerSettings.CloseReportSyncMaxCount) is this and nothing else:
-// no goroutine, no ControlSync, no frame share.
+// One close report on its way to the platform, from its close until it
+// retires: what its frame is built from, and the ownership its delivery
+// completes. The frame is built only when the report goes out, by the
+// ControlSync that delivers it (startCloseReportSyncWithLock) or by the
+// closed-client cleanup (sendCloseReportCleanup), and every retransfer and
+// the cleanup of an unacknowledged report send that frame unchanged. A report
+// waiting for a ControlSync (ContractManagerSettings.CloseReportSyncMaxCount)
+// is this and nothing else: no frame, no message pool buffer, no goroutine.
+// Every report carries its identity (reportId), which makes its exact bytes
+// safe to deliver more than once and lets its cleanup retry.
 type closeReportDelivery struct {
-	contractId Id
-	frame      *protocol.Frame
-	// the report carries its identity, so its cleanup may retry
-	identified bool
-	// opened through this manager: an acknowledgement retires the contract
-	// from its queue's used set
-	opened      bool
-	contractKey ContractKey
-	// retires the report's counted ownership exactly once
-	complete func(succeeded bool)
+	contractId       Id
+	reportId         Id
+	ackedByteCount   uint64
+	unackedByteCount uint64
+	checkpoint       bool
+	// the signed original and its inventory (closeReportDomainHash), made at
+	// the close; nil when the report is unsigned
+	original *closeReportOriginal
+	// set when the contract was opened through this manager: an
+	// acknowledgement retires it from its queue's used set
+	contractKey *ContractKey
+	// the contract's counted report ownership, retired exactly once
+	pending   *contractCloseReports
+	completed atomic.Bool
+}
+
+// The signed original of a close report and the inventory that chains it.
+type closeReportOriginal struct {
+	report    []byte
+	inventory []byte
+}
+
+// The report's message. Its bytes are the same each time it is built.
+func (self *closeReportDelivery) newMessage() *protocol.CloseContract {
+	report := &protocol.CloseContract{
+		ContractId:       self.contractId.Bytes(),
+		AckedByteCount:   self.ackedByteCount,
+		UnackedByteCount: self.unackedByteCount,
+		Checkpoint:       self.checkpoint,
+		ReportId:         self.reportId.Bytes(),
+	}
+	if self.original != nil {
+		report.OriginalReport = self.original.report
+		report.OriginalInventory = self.original.inventory
+	}
+	return report
+}
+
+func (self *closeReportDelivery) newFrame(protocolVersion int) (*protocol.Frame, error) {
+	return ToFrame(self.newMessage(), protocolVersion)
+}
+
+// Retires the report's counted ownership, once.
+func (self *ContractManager) completeCloseReportDelivery(delivery *closeReportDelivery, succeeded bool) {
+	if delivery.completed.CompareAndSwap(false, true) {
+		self.completeContractCloseReport(delivery.pending, succeeded)
+	}
 }
 
 // Hands a report to a ControlSync of its own, or queues it behind the reports
@@ -2739,12 +2772,16 @@ type closeReportDelivery struct {
 // closed-client cleanup when the manager closes.
 func (self *ContractManager) deliverCloseReport(delivery *closeReportDelivery) {
 	if self.beforeCloseControlAdmissionForTest != nil {
-		self.beforeCloseControlAdmissionForTest(delivery.frame)
+		// the frame its ControlSync or its cleanup will build
+		if frame, err := delivery.newFrame(self.settings.ProtocolVersion); err == nil {
+			self.beforeCloseControlAdmissionForTest(frame)
+			MessagePoolReturn(frame.MessageBytes)
+		}
 	}
 	self.mutex.Lock()
 	if self.closed {
 		self.mutex.Unlock()
-		self.sendCloseReportCleanup(delivery, delivery.frame)
+		self.sendCloseReportCleanup(delivery, nil)
 		return
 	}
 	if maxCount := self.settings.CloseReportSyncMaxCount; 0 < maxCount &&
@@ -2756,21 +2793,27 @@ func (self *ContractManager) deliverCloseReport(delivery *closeReportDelivery) {
 		self.mutex.Unlock()
 		return
 	}
-	send := self.startCloseReportSyncWithLock(delivery)
+	send, err := self.startCloseReportSyncWithLock(delivery)
 	self.mutex.Unlock()
+	if err != nil {
+		self.client.log.Infof("[contract]could not create close contract frame = %s\n", err)
+		self.completeCloseReportDelivery(delivery, false)
+		return
+	}
 	if send == nil {
-		self.sendCloseReportCleanup(delivery, delivery.frame)
+		self.sendCloseReportCleanup(delivery, nil)
 		return
 	}
 	send()
 }
 
-// Registers a ControlSync for the report and admits the manager worker that
-// waits for it, while the caller holds mutex. Returns the report's first
-// send, which the caller makes after it releases mutex, or nil when the
-// manager admits no more workers and the caller must hand the report to the
-// cleanup. The worker admits the next queued report when the ControlSync
-// ends.
+// Builds the report's frame, registers a ControlSync for it and admits the
+// manager worker that waits for it, while the caller holds mutex. Returns the
+// report's first send, which the caller makes after it releases mutex, or nil
+// when the manager admits no more workers and the caller must hand the report
+// to the cleanup. An error is the frame's: the report cannot be sent, and the
+// caller retires it as failed. The worker admits the next queued report when
+// the ControlSync ends.
 //
 // Reliable delivery via a per-report `ControlSync`. The previous
 // implementation called `ClientOob().SendControl(...)` once and dropped the
@@ -2783,20 +2826,24 @@ func (self *ContractManager) deliverCloseReport(delivery *closeReportDelivery) {
 // would happen on a shared `ControlSync`: its `syncCount` would abandon the
 // older report as "replaced"). Its supervisor goroutine exits on success or
 // when the manager closes it.
-func (self *ContractManager) startCloseReportSyncWithLock(delivery *closeReportDelivery) func() {
+func (self *ContractManager) startCloseReportSyncWithLock(delivery *closeReportDelivery) (func(), error) {
+	frame, err := delivery.newFrame(self.settings.ProtocolVersion)
+	if err != nil {
+		return nil, err
+	}
 	closeControlSync := NewControlSync(self.ctx, self.client, fmt.Sprintf("close-contract-%s", delivery.contractId))
 	// Keep exact bytes until native acknowledgment or a single joined cleanup
 	// handoff. Close may cancel the sync before Send admits its first worker.
 	cleanupFrame := &protocol.Frame{
-		MessageType:  delivery.frame.MessageType,
-		MessageBytes: MessagePoolShareReadOnly(delivery.frame.MessageBytes),
+		MessageType:  frame.MessageType,
+		MessageBytes: MessagePoolShareReadOnly(frame.MessageBytes),
 	}
 	var closeAcknowledged atomic.Bool
 	self.closeControlSyncs[closeControlSync] = true
 	if !self.startWorker("contract close sync", func() {
 		<-closeControlSync.workers.Done()
-		var next *closeReportDelivery
 		var nextSend func()
+		var failed []*closeReportDelivery
 		var abandoned []*closeReportDelivery
 		func() {
 			self.mutex.Lock()
@@ -2808,17 +2855,25 @@ func (self *ContractManager) startCloseReportSyncWithLock(delivery *closeReportD
 			if !self.closed && self.ctx.Err() == nil && !self.client.IsDone() {
 				// this report's place goes to the oldest queued one, so a
 				// report made meanwhile queues behind it
-				next = self.queuedCloseReports[0]
-				self.queuedCloseReports[0] = nil
-				self.queuedCloseReports = self.queuedCloseReports[1:]
-				if len(self.queuedCloseReports) == 0 {
-					self.queuedCloseReports = nil
+				for 0 < len(self.queuedCloseReports) {
+					next := self.queuedCloseReports[0]
+					self.queuedCloseReports[0] = nil
+					self.queuedCloseReports = self.queuedCloseReports[1:]
+					if len(self.queuedCloseReports) == 0 {
+						self.queuedCloseReports = nil
+					}
+					send, err := self.startCloseReportSyncWithLock(next)
+					if err != nil {
+						failed = append(failed, next)
+						continue
+					}
+					if send != nil {
+						nextSend = send
+						return
+					}
+					abandoned = append(abandoned, next)
+					break
 				}
-				nextSend = self.startCloseReportSyncWithLock(next)
-				if nextSend != nil {
-					return
-				}
-				abandoned = append(abandoned, next)
 			}
 			// Native delivery has lost its lifecycle: every queued report
 			// takes the closed-client cleanup, as a report made now does.
@@ -2828,48 +2883,63 @@ func (self *ContractManager) startCloseReportSyncWithLock(delivery *closeReportD
 		if closeAcknowledged.Load() {
 			MessagePoolReturn(cleanupFrame.MessageBytes)
 			// Retire counted ownership after the retry worker releases its frame.
-			delivery.complete(true)
+			self.completeCloseReportDelivery(delivery, true)
 		} else {
 			self.sendCloseReportCleanup(delivery, cleanupFrame)
+		}
+		for _, failedDelivery := range failed {
+			self.client.log.Infof("[contract]could not create close contract frame for %s\n", failedDelivery.contractId)
+			self.completeCloseReportDelivery(failedDelivery, false)
 		}
 		if nextSend != nil {
 			nextSend()
 		}
 		for _, abandonedDelivery := range abandoned {
-			self.sendCloseReportCleanup(abandonedDelivery, abandonedDelivery.frame)
+			self.sendCloseReportCleanup(abandonedDelivery, nil)
 		}
 	}) {
 		delete(self.closeControlSyncs, closeControlSync)
 		closeControlSync.Close()
 		MessagePoolReturn(cleanupFrame.MessageBytes)
-		return nil
+		MessagePoolReturn(frame.MessageBytes)
+		return nil, nil
 	}
 	return func() {
 		if self.beforeCloseControlSendForTest != nil {
-			self.beforeCloseControlSendForTest(delivery.frame)
+			self.beforeCloseControlSendForTest(frame)
 		}
-		closeControlSync.Send(delivery.frame, nil, func(sendErr error) {
+		closeControlSync.Send(frame, nil, func(sendErr error) {
 			defer closeControlSync.Close()
 			if sendErr == nil {
 				closeAcknowledged.Store(true)
 			}
-			if sendErr == nil && delivery.opened {
-				contractQueue := self.openContractQueue(delivery.contractKey)
+			if sendErr == nil && delivery.contractKey != nil {
+				contractQueue := self.openContractQueue(*delivery.contractKey)
 				contractQueue.RemoveUsedContract(delivery.contractId)
-				self.closeContractQueue(delivery.contractKey, contractQueue)
+				self.closeContractQueue(*delivery.contractKey, contractQueue)
 			}
 		})
-	}
+	}, nil
 }
 
 // Takes the report's frame for one cleanup request after native delivery
 // loses its lifecycle: a report made after the client closed, one still
-// unacknowledged then, and one still queued then. The external OOB owner
-// takes custody on return and retries a transient failure within
-// CloseReportRetry; server expiry remains the backstop if every attempt
-// fails.
+// unacknowledged then, and one still queued then. An unacknowledged report
+// passes the frame its ControlSync sent; the others pass nil, and the cleanup
+// builds the frame from the report. The external OOB owner takes custody on
+// return and retries a transient failure within CloseReportRetry; server
+// expiry remains the backstop if every attempt fails.
 func (self *ContractManager) sendCloseReportCleanup(delivery *closeReportDelivery, cleanupFrame *protocol.Frame) {
 	contractId := delivery.contractId
+	if cleanupFrame == nil {
+		frame, err := delivery.newFrame(self.settings.ProtocolVersion)
+		if err != nil {
+			self.client.log.Infof("[contract]could not create close contract frame = %s\n", err)
+			self.completeCloseReportDelivery(delivery, false)
+			return
+		}
+		cleanupFrame = frame
+	}
 	var stateLock sync.Mutex
 	cleanupReturned, cleanupCompleted, cleanupSucceeded := false, false, false
 	finishCleanup := func() {
@@ -2877,7 +2947,7 @@ func (self *ContractManager) sendCloseReportCleanup(delivery *closeReportDeliver
 		ready, succeeded := cleanupReturned && cleanupCompleted, cleanupSucceeded
 		stateLock.Unlock()
 		if ready {
-			delivery.complete(succeeded)
+			self.completeCloseReportDelivery(delivery, succeeded)
 		}
 	}
 	sendCallback := func(resultFrames []*protocol.Frame, sendErr error) {
@@ -2894,7 +2964,8 @@ func (self *ContractManager) sendCloseReportCleanup(delivery *closeReportDeliver
 		}
 	}
 	frames := []*protocol.Frame{cleanupFrame}
-	if retryOob, ok := self.client.ClientOob().(OutOfBandControlWithRetry); ok && delivery.identified {
+	// every report carries its identity, so its cleanup may retry
+	if retryOob, ok := self.client.ClientOob().(OutOfBandControlWithRetry); ok {
 		retry := self.settings.CloseReportRetry
 		retryOob.SendControlWithRetry(context.Background(), frames, &retry, sendCallback)
 	} else if clientOob, ok := self.client.ClientOob().(OutOfBandControlWithCtx); ok {
