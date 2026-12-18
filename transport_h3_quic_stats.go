@@ -197,12 +197,13 @@ type H3QuicPacketStats struct {
 	// the handshakes alone, and ClosedConnectionCount counts a connection
 	// when its handshake ends. A trace that wraps this one and records the
 	// whole connection keeps it recording, and the counters then count it
-	// all: the send flight of a carrier with retained byte accounting does
-	// (installQuicSendFlightWithLimits), as it releases what it retains by
-	// the connection's acknowledgements, losses and probe timeouts. False,
-	// the zero value, records each connection's whole life, for a diagnostic
-	// or a benchmark that counts the established connection's packets and
-	// frames.
+	// all. The send flight of a carrier with retained byte accounting, which
+	// releases what it retains by the connection's acknowledgements, losses
+	// and probe timeouts for the connection's whole life, hears them from
+	// quic-go's send flight hook, which builds no qlog event, and leaves this
+	// trace as it is (installQuicSendFlightWithLimits). False, the zero
+	// value, records each connection's whole life, for a diagnostic or a
+	// benchmark that counts the established connection's packets and frames.
 	HandshakeOnly bool
 
 	connectionCount       atomic.Uint64

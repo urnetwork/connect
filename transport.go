@@ -940,8 +940,9 @@ type PlatformTransportSettings struct {
 	// handshakes visible in production, and it is what a direct h3 dial's
 	// receive clock and the unanswered-path hold hear (h3DialStallTimeout,
 	// quicHandshakeOutcome), while an established connection builds no qlog
-	// events, unless the send flight of retained byte accounting traces it
-	// (installQuicSendFlightWithLimits). A diagnostic or benchmark that
+	// events, the send flight of retained byte accounting's included, which
+	// hears quic-go's send flight hook (installQuicSendFlightWithLimits). A
+	// diagnostic or benchmark that
 	// distinguishes SendDatagram queue admission from actual QUIC DATAGRAM
 	// frame emission and application dequeue supplies a collector that
 	// records the whole connection (HandshakeOnly false). Set nil on a custom

@@ -248,8 +248,8 @@ func (self *ClientStrategy) dialAltQuicUnderHold(
 		return dial(quicConfig)
 	}
 	// the handshake's counts alone are read (its outcome); the dial's send
-	// flight keeps the connection recording for itself
-	// (installQuicSendFlight)
+	// flight hears the established connection from its send flight hook, not
+	// from this trace (installQuicSendFlight)
 	packetStats := &H3QuicPacketStats{HandshakeOnly: true}
 	handshakeAttempt := packetStats.beginHandshakeAttempt()
 	attemptQuicConfig := quicConfig.Clone()
