@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// Live connections fill the TCP share of a table at the low-memory cap,
-// fifteen sixteenths of it, and the next is refused. A DNS query, and UDP
+// Live connections fill the TCP share of a table of 4,096 flows, fifteen
+// sixteenths of it, and the next is refused. A DNS query, and UDP
 // flows past the last sixteenth, still find room. A refused connection
 // allocates nothing, so it scans nothing, until a connection closes, which
 // makes room at once, or the oldest connections idle past the provider's

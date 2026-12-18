@@ -146,8 +146,10 @@ func memoryBoundDohMeasureInFlight(servers *memoryBoundDohServers, memoryTarget 
 
 // One owner's DoH state is its own (CODESTYLE, concurrency): a flood of
 // distinct names on an owner whose servers black-hole every request holds at
-// most min(MaxConcurrentHttpRequests, dns target / dohQueryReserveByteCount)
-// requests, request goroutines and reservations, and at most
+// most min(MaxConcurrentHttpRequests, dns target / dohRequestReserveByteCount)
+// requests, request goroutines and reservations (each the request's charge and
+// that of the dial it may start, which a transport that dials nothing never
+// takes), and at most
 // MaxConcurrentResolutions resolutions and launchers, whether 8 or 128
 // callers wait. A second owner keeps answering beside it with nothing in
 // flight, and closing the flooded owner joins all of its work and leaves the
@@ -158,8 +160,9 @@ func TestMemoryBoundDohInFlightRequestsPerOwner(t *testing.T) {
 		healthyServers := &memoryBoundDohServers{t: t}
 		// room for three requests' reservations: below MaxConcurrentHttpRequests,
 		// so the owner's byte target is what binds
-		stalledTarget := NewMemoryTarget(3 * dohQueryReserveByteCount)
-		healthyTarget := NewMemoryTarget(3 * dohQueryReserveByteCount)
+		requestReserveByteCount := dohRequestReserveByteCount(DefaultDohSettings())
+		stalledTarget := NewMemoryTarget(3 * requestReserveByteCount)
+		healthyTarget := NewMemoryTarget(3 * requestReserveByteCount)
 		stalled := newMemoryBoundDohCache(stalledServers, stalledTarget)
 		healthy := newMemoryBoundDohCache(healthyServers, healthyTarget)
 		defer healthy.Close()
@@ -171,7 +174,7 @@ func TestMemoryBoundDohInFlightRequestsPerOwner(t *testing.T) {
 		}()
 
 		settings := stalled.settings
-		requestBound := min(settings.MaxConcurrentHttpRequests, int(stalledTarget.Capacity()/dohQueryReserveByteCount))
+		requestBound := min(settings.MaxConcurrentHttpRequests, int(stalledTarget.Capacity()/requestReserveByteCount))
 		resolutionBound := settings.MaxConcurrentResolutions
 		const callerDeadline = 10 * time.Second
 
@@ -210,7 +213,7 @@ func TestMemoryBoundDohInFlightRequestsPerOwner(t *testing.T) {
 			if inFlight.requestGoroutineCount != requestBound || inFlight.serverRequestCount != requestBound || inFlight.resolutionCount != resolutionBound {
 				t.Errorf("%s: %d request goroutines, %d server requests and %d resolutions, want the bounds %d, %d and %d reached", label, inFlight.requestGoroutineCount, inFlight.serverRequestCount, inFlight.resolutionCount, requestBound, requestBound, resolutionBound)
 			}
-			if inFlight.launcherGoroutineCount == 0 || inFlight.reservedByteCount != ByteCount(requestBound)*dohQueryReserveByteCount {
+			if inFlight.launcherGoroutineCount == 0 || inFlight.reservedByteCount != ByteCount(requestBound)*requestReserveByteCount {
 				t.Errorf("%s: %d launchers and %d bytes reserved, want launchers waiting and %d requests' reservations", label, inFlight.launcherGoroutineCount, inFlight.reservedByteCount, requestBound)
 			}
 			t.Logf("%s: %+v (requests at most %d, resolutions at most %d)", label, inFlight, requestBound, resolutionBound)

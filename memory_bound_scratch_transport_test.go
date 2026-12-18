@@ -47,8 +47,12 @@ package connect
 //     the mode runners of Auto: ...H1ConnectedCarrierRetained,
 //     ...H3ConnectedCarrierRetained, ...AutoConnectedCarrierRetained.
 //
-// Most of this scratch is charged nothing on main, so most of these tests
-// fail there: each is skipped with its measurement
+// A dial is charged its measured worst case (H1DialMemoryByteCount,
+// H3DialMemoryByteCount, and H1DialRetryMemoryByteCount for a second
+// handshake), and a carrier past the budget's claims waits for its claim with
+// no goroutine (platformTransportBudgetReservation.whenAdmitted). The scratch
+// still charged nothing on main, the per-message frames, fails there: each of
+// those tests is skipped with its measurement
 // (memoryBoundScratchTransportSkipUnbounded), and
 // URNETWORK_TEST_SCRATCH_UNBOUNDED=1 runs it. URNETWORK_TEST_SCRATCH_PROFILE_DIR
 // writes the allocation profiles of a per-operation measure
@@ -81,10 +85,11 @@ const memoryBoundScratchTransportAllowanceByteCount = 64 * 1024
 // closed and joined. Its cost is what it allocates and the goroutine stacks
 // it holds while it dials (as many dials as the ledger admits, held at the
 // platform's 101). Charged: the dial's reservation in the dial ledger,
-// H1DialMemoryByteCount (256 KiB), while it dials. The carrier's claim
-// covers its queues once it is up, not the dial.
+// H1DialMemoryByteCount (400 KiB), while it dials. The carrier's claim
+// covers its queues once it is up, not the dial. Before the dial charges were
+// measured: 267-324 KiB/op allocated and 32-64 KiB/op of goroutine stacks (8
+// goroutines), 301-364 KiB, against 256 KiB charged.
 func TestMemoryBoundScratchTransportH1DialAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h1 dial at tunnel start: 267-324 KiB/op allocated + 32-64 KiB/op goroutine stacks (8 goroutines), 301-364 KiB; 4 in flight +354-451 KiB; charged 256 KiB (dial ledger)")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -94,10 +99,11 @@ func TestMemoryBoundScratchTransportH1DialAllocation(t *testing.T) {
 // One h3 carrier dial at a tunnel start, as the h1 one: QUIC with the
 // hybrid key share and the same chain, the platform's proof on its own
 // stream, the auth stream and the hybrid lanes, held at the auth answer for
-// its stacks. Charged: H3DialMemoryByteCount (320 KiB) in the dial ledger
-// while it dials.
+// its stacks. Charged: H3DialMemoryByteCount (448 KiB, which covers ECH as
+// well) in the dial ledger while it dials. Before: 287-292 KiB/op allocated
+// and 11-64 KiB/op of stacks (9 goroutines), 301-355 KiB, past the 320 KiB
+// charged in some runs.
 func TestMemoryBoundScratchTransportH3DialAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 dial at tunnel start: 287-291 KiB/op allocated + 21-43 KiB/op goroutine stacks (9 goroutines), 308-334 KiB, past the 320 KiB charged (dial ledger) in 13 of 20 runs; 3 in flight +379-528 KiB")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -174,9 +180,9 @@ func judgeMemoryBoundScratchTransportOp(t *testing.T, operation string, bytesPer
 // extension, its inner hello sealed to the edge's hybrid MLKEM768-X25519
 // key, and the edge accepts it. Its cost is what it allocates and the
 // goroutine stacks an h1 dial holds at the platform's 101. Charged:
-// H1DialMemoryByteCount (256 KiB).
+// H1DialMemoryByteCount (400 KiB). Before: 300-308 KiB/op allocated and
+// 32-72 KiB/op of stacks, 332-374 KiB, against 256 KiB charged.
 func TestMemoryBoundScratchTransportH1EchDialAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h1 dial with ECH accepted: 300-306 KiB/op allocated + 32-72 KiB/op goroutine stacks, 332-374 KiB; charged 256 KiB (dial ledger)")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -185,10 +191,12 @@ func TestMemoryBoundScratchTransportH1EchDialAllocation(t *testing.T) {
 
 // As TestMemoryBoundScratchTransportH1EchDialAllocation, with a stale ECH
 // config in the store: the edge rejects it with its own as the retry
-// configs, and the dial makes a second handshake with them. The dial ledger's
-// charge was sized for this worst case (H1DialMemoryByteCount, 256 KiB).
+// configs, and the dial makes a second handshake with them. Charged: the
+// dial's reservation (H1DialMemoryByteCount, 400 KiB) and the extra its
+// second handshake reserves before it starts (H1DialRetryMemoryByteCount,
+// 224 KiB). Before: 458-509 KiB/op allocated and 32-48 KiB/op of stacks,
+// 490-541 KiB, against the one 256 KiB charge.
 func TestMemoryBoundScratchTransportH1EchRejectedDialAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h1 dial with ECH rejected and retried: 458-509 KiB/op allocated + 32-48 KiB/op goroutine stacks, 490-541 KiB; charged 256 KiB (dial ledger)")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -196,7 +204,8 @@ func TestMemoryBoundScratchTransportH1EchRejectedDialAllocation(t *testing.T) {
 }
 
 // Measures an h1 dial by name with ECH, accepted or, with a stale config,
-// rejected and retried, and judges it against the h1 dial charge.
+// rejected and retried, and judges it against the h1 dial charge, and a
+// retried dial against that and the second handshake's extra.
 func testMemoryBoundScratchTransportEchDialAllocation(t *testing.T, stale bool) {
 	memoryBoundScratchTransportIosProcess(t)
 	peer := startMemoryBoundScratchTransportPeer(t, false)
@@ -233,11 +242,13 @@ func testMemoryBoundScratchTransportEchDialAllocation(t *testing.T, stale bool) 
 		}
 	}
 	operation := "h1 dial with ECH accepted"
+	charged := settings.H1DialMemoryByteCount
 	if stale {
 		operation = "h1 dial with ECH rejected and retried"
+		charged += settings.H1DialRetryMemoryByteCount
 	}
 	held := memoryBoundScratchTransportHoldDials(t, TransportModeH1, memoryBoundScratchTransportDialCapacity(settings, TransportModeH1), false, nil)
-	judgeMemoryBoundScratchTransportOp(t, operation, bytesPerOp, objectsPerOp, held, settings.H1DialMemoryByteCount)
+	judgeMemoryBoundScratchTransportOp(t, operation, bytesPerOp, objectsPerOp, held, charged)
 }
 
 // One reconnect of a live h1 carrier: the platform drops its connection, and
@@ -246,9 +257,10 @@ func testMemoryBoundScratchTransportEchDialAllocation(t *testing.T, stale bool) 
 // what it allocates and the goroutine stacks its re-dial holds beyond the
 // connection it replaces (as many kicked carriers as the ledger admits, held
 // at the platform's 101). Charged: the dial's reservation,
-// H1DialMemoryByteCount (256 KiB), while it dials.
+// H1DialMemoryByteCount (400 KiB), while it dials. Before: 223-283 KiB/op
+// allocated and 0-40 KiB/op of stacks, 233-299 KiB, past the 256 KiB charged
+// in some runs.
 func TestMemoryBoundScratchTransportH1ReconnectAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h1 reconnect: 223-283 KiB/op allocated + 8-40 KiB/op goroutine stacks, 235-299 KiB, past the 256 KiB charged (dial ledger) in 6 of 20 runs")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -256,7 +268,7 @@ func TestMemoryBoundScratchTransportH1ReconnectAllocation(t *testing.T) {
 }
 
 // One reconnect of a live h3 carrier, as the h1 one. Charged:
-// H3DialMemoryByteCount (320 KiB) while it dials.
+// H3DialMemoryByteCount (448 KiB) while it dials.
 func TestMemoryBoundScratchTransportH3ReconnectAllocation(t *testing.T) {
 	if allocationsInFreshProcess(t) {
 		return
@@ -406,6 +418,10 @@ type memoryBoundScratchTransportInFlight struct {
 	parked     int
 	dialWaits  int
 	claimWaits int
+	// what the carriers waiting for a claim hold beyond their own objects:
+	// the process less what it holds once they are closed, when each keeps
+	// only the object its caller made and holds
+	claimWaitsHeld memoryBoundScratchTransportRetained
 }
 
 // What the ledgers charge for what was held.
@@ -544,17 +560,44 @@ func memoryBoundScratchTransportHoldDials(t *testing.T, mode TransportMode, coun
 		// connected before the baseline, so in it
 		inFlight.carrierByteCount = 0
 	}
+	if 0 < inFlight.claimWaits {
+		// the carriers waiting for a claim, closed: each keeps its object
+		// (the transport, its monitors and the settings copy the window gives
+		// it), which the test holds as a window holds its carriers
+		for _, transport := range transports {
+			if transport.h1BudgetReservation.IsAcquired() {
+				continue
+			}
+			if err := transport.CloseAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		closed := readMemoryBoundScratchTransportRetained()
+		inFlight.claimWaitsHeld = retained.since(closed)
+		t.Logf("%s n=%d: the %d carriers waiting for a claim hold +%d heap +%d stacks +%d goroutines beyond their objects; closed, they hold +%d heap beyond the baseline",
+			mode, count, inFlight.claimWaits, inFlight.claimWaitsHeld.heapByteCount, inFlight.claimWaitsHeld.stackByteCount,
+			inFlight.claimWaitsHeld.goroutineCount, closed.since(baseline).heapByteCount)
+	}
 	return inFlight
 }
 
 // Judges held dials, in order of count: the bytes held beyond the baseline
 // fit what the ledgers charge for them (the dial ledger's reservations and
 // the claims the carrier budget admitted) and the allowance; and past what
-// the ledgers admit, more carriers hold nothing more: neither the heap nor the
-// goroutines grow past the measure at the ledgers' capacity, the last one
-// without a carrier waiting for a claim. The stacks follow the goroutines;
-// the runtime counts them by the span, which moves them by up to 160 KiB
-// between runs of the same carriers, so the growth is judged on the heap.
+// the ledgers admit, more carriers hold nothing more: the goroutines do not
+// grow past the measure at the ledgers' capacity, the last one without a
+// carrier waiting for a claim, and the carriers waiting for a claim hold no
+// more heap than their own objects and the allowance. The stacks follow the
+// goroutines; the runtime counts them by the span, which moves them by up to
+// 160 KiB between runs of the same carriers, so the growth is judged on the
+// heap.
+//
+// A carrier's object (the transport, its monitors and its settings copy,
+// 5-7 KiB measured) is its caller's, made by the window and held as long as
+// the window keeps the carrier, waiting or not; twelve of them alone fill the
+// allowance. So what a waiting carrier holds is judged as what goes once it
+// is closed (claimWaitsHeld), not as growth over the measure at capacity,
+// whose run built twelve fewer objects.
 func judgeMemoryBoundScratchTransportHeld(t *testing.T, operation string, inFlights []memoryBoundScratchTransportInFlight) {
 	t.Helper()
 	var atCapacity *memoryBoundScratchTransportInFlight
@@ -568,13 +611,13 @@ func judgeMemoryBoundScratchTransportHeld(t *testing.T, operation string, inFlig
 			atCapacity = &inFlights[i]
 			continue
 		}
+		if memoryBoundScratchTransportAllowanceByteCount < inFlight.claimWaitsHeld.heapByteCount {
+			t.Errorf("%s n=%d: the %d carriers waiting for a claim hold %d bytes of heap beyond their own objects, past the %d allowance",
+				operation, inFlight.count, inFlight.claimWaits, inFlight.claimWaitsHeld.heapByteCount,
+				memoryBoundScratchTransportAllowanceByteCount)
+		}
 		if atCapacity == nil {
 			continue
-		}
-		if bound := atCapacity.retained.heapByteCount + memoryBoundScratchTransportAllowanceByteCount; bound < inFlight.retained.heapByteCount {
-			t.Errorf("%s n=%d: %d bytes of heap held with %d carriers waiting for a claim, past the %d held at the budget's %d and the %d allowance",
-				operation, inFlight.count, inFlight.retained.heapByteCount, inFlight.claimWaits,
-				atCapacity.retained.heapByteCount, atCapacity.count, memoryBoundScratchTransportAllowanceByteCount)
 		}
 		if atCapacity.retained.goroutineCount < inFlight.retained.goroutineCount {
 			t.Errorf("%s n=%d: %d goroutines with %d carriers waiting for a claim, past the %d at the budget's %d",
@@ -605,13 +648,14 @@ func judgeMemoryBoundScratchTransportConnected(t *testing.T, operation string, i
 
 // The h1 dials of a tunnel start: window carriers built at once on the
 // device's strategy, the iOS dial ledger and carrier budget, the platform
-// holding their upgrades: as many as the ledger's dials (four), as many as
+// holding their upgrades: as many as the ledger's dials (two), as many as
 // the budget's claims (twelve) and twice that. The ledger's dials reach the
-// platform, the others wait for the ledger, or past the budget for a claim.
-// Charged: the dial ledger's reservations and the claims the budget
-// admitted.
+// platform, the others wait for the ledger, or past the budget for a claim,
+// with no goroutine (whenAdmitted). Charged: the dial ledger's reservations
+// and the claims the budget admitted. Before: each carrier past the claims
+// held its goroutine waiting in Acquire, +12 goroutines (60 against 48) and
+// +37-106 KiB of heap.
 func TestMemoryBoundScratchTransportH1DialsHeldInFlight(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h1 dials held: 12 carriers past the budget's 12 claims hold +12 goroutines (60 against 48) and +37-106 KiB of heap, uncharged; 4 in flight +354-451 KiB")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -626,10 +670,11 @@ func TestMemoryBoundScratchTransportH1DialsHeldInFlight(t *testing.T) {
 }
 
 // The h3 dials of a tunnel start: carriers built at once, as many as the iOS
-// dial ledger's h3 dials (three), twice that, and as many as the budget's h3
-// claims (nine), the platform holding their auth answers. The h1 fallback of
-// a carrier whose claim waits is off, so every carrier stays on h3 at the
-// barrier.
+// dial ledger's h3 dials (two), halfway from there to the budget's h3 claims
+// (five), and as many as the claims (nine), the platform holding their auth
+// answers. Every count stays within the claims, as carriers waiting for a
+// claim are the h1 test's measure. The h1 fallback of a carrier whose claim
+// waits is off, so every carrier stays on h3 at the barrier.
 func TestMemoryBoundScratchTransportH3DialsHeldInFlight(t *testing.T) {
 	if allocationsInFreshProcess(t) {
 		return
@@ -638,7 +683,7 @@ func TestMemoryBoundScratchTransportH3DialsHeldInFlight(t *testing.T) {
 	dialCount := int(settings.DialMemoryBudget.TotalByteCount() / settings.H3DialMemoryByteCount)
 	carrierCount := int(settings.PlatformTransportBudget.Stats().TotalByteCount / settings.H3BudgetByteCount)
 	inFlights := []memoryBoundScratchTransportInFlight{}
-	for _, count := range []int{dialCount, 2 * dialCount, carrierCount} {
+	for _, count := range []int{dialCount, (dialCount + carrierCount) / 2, carrierCount} {
 		inFlights = append(inFlights, memoryBoundScratchTransportHoldDials(t, TransportModeH3, count, false, func(settings *PlatformTransportSettings) {
 			settings.H3BudgetFallbackTimeout = -1
 		}))
@@ -646,7 +691,7 @@ func TestMemoryBoundScratchTransportH3DialsHeldInFlight(t *testing.T) {
 	judgeMemoryBoundScratchTransportHeld(t, "h3 dials held", inFlights)
 }
 
-// The re-dials of a network change: 4 and 12 connected h1 carriers (the
+// The re-dials of a network change: 2 and 12 connected h1 carriers (the
 // ledger's dials, and the KickReconnectLimit) kicked at once, the platform
 // holding their upgrades. They resume on the strategy's tickets. Measured
 // beyond the connected carriers they replace, whose claims they keep.
@@ -655,8 +700,10 @@ func TestMemoryBoundScratchTransportH1KickRedialsHeldInFlight(t *testing.T) {
 	if allocationsInFreshProcess(t) {
 		return
 	}
+	settings := memoryBoundScratchTransportIosSettings(t)
+	dialCount := int(settings.DialMemoryBudget.TotalByteCount() / settings.H1DialMemoryByteCount)
 	inFlights := []memoryBoundScratchTransportInFlight{}
-	for _, count := range []int{4, 12} {
+	for _, count := range []int{dialCount, 12} {
 		inFlights = append(inFlights, memoryBoundScratchTransportHoldDials(t, TransportModeH1, count, true, nil))
 	}
 	judgeMemoryBoundScratchTransportHeld(t, "h1 kick re-dials held", inFlights)

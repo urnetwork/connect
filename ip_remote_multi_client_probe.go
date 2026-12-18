@@ -521,6 +521,14 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 			return nil, false
 		}
 
+		// a probe and its questions are charged to the flows' ledger until
+		// it closes; one the ledger refuses is not asked, as one with no
+		// free port is not (ip_remote_multi_client_flow_memory.go)
+		flowMemoryByteCount, funded := self.reserveFlowProbeWithLock(len(dnsNames))
+		if !funded {
+			return nil, false
+		}
+
 		probe := &probeFlow{
 			target:      target,
 			ipPath:      ipPath,
@@ -540,6 +548,7 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 			}
 		}
 		update := newMultiClientChannelUpdate(self.probeCtx(), ipPath)
+		update.holdFlowMemory(self.flowMemoryBudget(), flowMemoryByteCount)
 		update.probe = probe
 		if len(dnsNames) != 0 {
 			probe.resolverCtx = update.ctx

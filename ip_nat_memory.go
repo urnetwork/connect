@@ -28,6 +28,20 @@ func reserveNatMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryR
 	return natMemoryReservation{budget: budget, bytes: bytes}, true
 }
 
+// grow adds bytes to an owner's claim on the same ledger; false, changing
+// nothing, when the ledger refuses them. True without a ledger, or for no
+// bytes.
+func (r *natMemoryReservation) grow(bytes ByteCount) bool {
+	if r.budget == nil || bytes <= 0 {
+		return true
+	}
+	if !r.budget.TryReserve(bytes) {
+		return false
+	}
+	r.bytes += bytes
+	return true
+}
+
 func (r *natMemoryReservation) release() {
 	if r.budget != nil {
 		budget, bytes := r.budget, r.bytes
@@ -160,36 +174,53 @@ func boundedNatTcpMemorySettings(settings *TcpBufferSettings, budget *TransferMe
 	return &tcp
 }
 
-// Cold flows retain their constructor-normalized prepaid root claim. Optional queue and
-// callback ownership is admitted separately at an actual ready-work boundary.
+// An established flow's lifetime claim, reserved before the flow is indexed
+// and held until it ends: what it holds idle. Its own state
+// (FlowMemoryByteCount), its goroutines' stacks (FlowStackByteCount), its
+// socket read buffer, which its reader keeps for the flow's life and blocks
+// in, its queues' slots, 128 bytes a sequence buffer slot, and its recovery
+// flight's cursor. With them, three regenerable controls (a SYN-ACK, a pure
+// ACK, a replay or persist probe, a FIN or a reset), which its run or
+// reader, its ack worker and its recovery worker each build one at a time:
+// they are prepaid, so recovery never waits for the ledger, since a replay
+// and its acknowledgement are what free it. The packets the flow returns are
+// its working set, each charged only while the flow holds it
+// (natTcpReturnPacketChargeByteCount); upload packet roots and return chunks
+// are charged separately for their complete lifetime.
 func natTcpFlowMemoryByteCount(s *TcpBufferSettings) ByteCount {
 	s = boundedNatTcpMemorySettings(s, s.MemoryBudget)
-	if s.MemoryBudget == nil || s.WriteBatchSize <= s.MemoryColdWriteBatchSize {
-		return natTcpFundedFlowMemoryByteCount(s)
-	}
-	cold := *s
-	cold.WriteBatchSize = s.MemoryColdWriteBatchSize
-	return natTcpFundedFlowMemoryByteCount(&cold)
+	return max(0, s.FlowMemoryByteCount) + max(0, s.FlowStackByteCount) +
+		ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + ByteCount(s.ReadBufferByteCount) +
+		ByteCount(s.SequenceBufferSize)*128 +
+		3*retainedMessageCapacity(ByteCount(s.Mtu))
 }
 
+// What each data packet a flow returns is charged, from before its reader
+// builds it until its callback returns: its pool root. The reader reserves a
+// chunk's packets before it builds them, as many as the chunk's bytes need up
+// to its cold batch (tcpReturnReadQueue.reserveChunkPackets), waiting for the
+// ledger on its own goroutine.
+func natTcpReturnPacketChargeByteCount(s *TcpBufferSettings) ByteCount {
+	return retainedMessageCapacity(ByteCount(s.Mtu))
+}
+
+// The packets at s's write batch: the configured producer slots, one queued
+// batch and one callback-held batch.
+func natTcpReturnPacketsByteCount(s *TcpBufferSettings) ByteCount {
+	packets := s.MemoryColdWriteBatchSize + min(s.SequenceBufferSize, max(1, s.WriteBatchSize)) + s.WriteBatchSize
+	return ByteCount(packets) * natTcpReturnPacketChargeByteCount(s)
+}
+
+// The most a flow holds: its lifetime claim, its packets at its hot write
+// batch and its callback workspace.
 func natTcpFundedFlowMemoryByteCount(s *TcpBufferSettings) ByteCount {
 	s = boundedNatTcpMemorySettings(s, s.MemoryBudget)
-	// The configured producer slots, one queued batch, one callback-held batch,
-	// and three regenerable controls. Chunking honors even MSS=1.
-	// The remaining row covers the sequence, maps, channels, timers, socket
-	// wrapper and the dedicated workers. Upload packet roots and return
-	// chunks are separately charged for their complete lifetime.
-	// The recovery worker's cursor/flight metadata is explicitly charged too.
-	packets := s.MemoryColdWriteBatchSize + min(s.SequenceBufferSize, max(1, s.WriteBatchSize)) + s.WriteBatchSize + 3
-	return kib(24) + natTcpReturnBatchWorkspaceByteCount(s) +
-		ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + ByteCount(s.ReadBufferByteCount) +
-		ByteCount(packets)*retainedMessageCapacity(ByteCount(s.Mtu)) +
-		ByteCount(s.SequenceBufferSize)*128
+	return natTcpFlowMemoryByteCount(s) + natTcpReturnBatchWorkspaceByteCount(s) + natTcpReturnPacketsByteCount(s)
 }
 
 // A larger callback borrows an exclusive witness after its read queue has
-// reserved the complete incremental flow claim. Equal32KiB provider slots
-// and independently regenerable controls retain their original ownership.
+// reserved the workspace's claim. Equal 32-KiB provider slots and
+// independently regenerable controls retain their original ownership.
 type tcpReturnBatchWorkspace struct {
 	ctx            context.Context
 	budget         *TransferMemoryBudget
@@ -200,8 +231,9 @@ type tcpReturnBatchWorkspace struct {
 }
 
 // The fixed-cap8 comparator includes this scratch in its funded-flow total.
-// The adaptive queue reserves that entire incremental total before it admits
-// any root beyond the configured cold count or publishes a larger callback.
+// The adaptive queue reserves it before it admits any root beyond the
+// configured cold count or publishes a larger callback; the roots themselves
+// are charged each as the reader builds them.
 func natTcpReturnBatchWorkspaceByteCount(settings *TcpBufferSettings) ByteCount {
 	if settings.MemoryBudget != nil && settings.MemoryColdWriteBatchSize < settings.WriteBatchSize {
 		return natProviderTcpReturnSlotBytes
@@ -216,8 +248,9 @@ func newTcpReturnBatchWorkspace(ctx context.Context, settings *TcpBufferSettings
 	if natTcpReturnBatchWorkspaceByteCount(settings) == 0 {
 		return nil
 	}
+	// the packets of a larger batch are charged each, as they are built
 	return &tcpReturnBatchWorkspace{ctx: ctx, budget: settings.MemoryBudget, maximumBatch: settings.WriteBatchSize,
-		incrementBytes: natTcpFundedFlowMemoryByteCount(settings) - natTcpFlowMemoryByteCount(settings)}
+		incrementBytes: natTcpReturnBatchWorkspaceByteCount(settings)}
 }
 
 // Borrowing does not release or move the queue's incremental reservation.
@@ -312,9 +345,26 @@ func (self *ConnectionState) natPacketizationByteLimit(mtu int, maximumPackets i
 	return max(1, maximumPackets) * max(1, payload)
 }
 
+// The claim a new UDP flow reserves: its own state on the shared readers, when
+// its settings run them, else on the portable reader and send loop
+// (natUdpFallbackFlowMemoryByteCount). A flow whose socket the shared readers
+// cannot take, or whose platform has none, grows its claim to the latter
+// before it starts them.
 func natUdpFlowMemoryByteCount(s *UdpBufferSettings) ByteCount {
-	// Covers the portable reader/writer fallback too, plus one complete
-	// datagram and every pool-rounded fragment coexisting during packetization.
+	if s.SharedSocketLifecycle && 0 < s.SocketReadShardCount {
+		// The shard reads into its own buffer and packetizes one datagram at a
+		// time; the packets are charged when the dispatcher queues them or the
+		// provider's return takes them (udpReceiveDispatcher.enqueue,
+		// providerUdpReadCredit).
+		return max(0, s.FlowMemoryByteCount)
+	}
+	return natUdpFallbackFlowMemoryByteCount(s)
+}
+
+// A flow on the portable reader and send loop: its own state, its read buffer,
+// one complete datagram and every pool-rounded fragment coexisting during its
+// reader's packetization, its send queue, and its two goroutines' stacks.
+func natUdpFallbackFlowMemoryByteCount(s *UdpBufferSettings) ByteCount {
 	// At a 576-byte path MTU, several small fragments each own a 2-KiB root;
 	// multiplying only the payload length undercounts this working set.
 	acceptedReadBytes := udpReadScratchByteCount(s.ReadBufferByteCount) - 1
@@ -336,7 +386,8 @@ func natUdpFlowMemoryByteCount(s *UdpBufferSettings) ByteCount {
 		packetization = max(packetization, working)
 	}
 	// Include the reader's extra detection byte in the prepaid flow claim.
-	return kib(16) + ByteCount(acceptedReadBytes+1) + packetization +
+	return max(0, s.FlowMemoryByteCount) + max(0, s.FlowStackByteCount) +
+		ByteCount(acceptedReadBytes+1) + packetization +
 		ByteCount(s.SequenceBufferSize)*16
 }
 

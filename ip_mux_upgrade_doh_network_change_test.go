@@ -201,10 +201,28 @@ func testDohSwitchReceive[T any](t *testing.T, c chan T, count int, timeout time
 	return values
 }
 
+// A dns memory target that funds the most questions the mux holds in flight,
+// each an address question's flight with its two goroutines
+// (DnsUpgradeSettings.MaxInflightQueries, FlightMemoryByteCount,
+// FlightGoroutineMemoryByteCount), beside the wave's requests, the recovery
+// slots and the flights' request headroom, each request with the dial it may
+// start (dohRequestReserveByteCount): 3,200 KiB at the defaults. A question
+// stays in flight across the network changes, its deadline an hour, so the
+// questions of a test's changes add up to the cap; a target that funds fewer
+// holds the new path's requests back in the memory target's order rather than
+// at their request slots, which is not what these tests test.
+func testDohSwitchMemoryTargetByteCount(dns *DnsUpgradeSettings) ByteCount {
+	doh := DefaultDohSettings()
+	flightByteCount := dns.FlightMemoryByteCount + 2*dns.FlightGoroutineMemoryByteCount
+	requestCount := dns.DohHttpWaveSize + doh.NetworkChangeRecoverySlots + dns.FlightRequestHeadroomCount
+	return ByteCount(dns.MaxInflightQueries)*flightByteCount + ByteCount(requestCount)*dohRequestReserveByteCount(doh)
+}
+
 // A mux with the synthetic resolver behind its tunnel DoH, no host fallback,
 // a question deadline no test reaches, and a dns memory target as a device
 // sets one, which opens the tunnel DoH's full wave of request slots
-// (DnsUpgradeSettings.DohHttpWaveSize). It is mid-session: its tunnel DoH has
+// (DnsUpgradeSettings.DohHttpWaveSize) and funds a test's every question's
+// flight beside the wave's requests (testDohSwitchMemoryTargetByteCount). It is mid-session: its tunnel DoH has
 // answered once, and the warm lease of that answer has passed, as on a phone
 // left idle, so the tunnel DoH is cold without a cap before the change, as
 // the field logs show it.
@@ -212,7 +230,7 @@ func newTestDohSwitchMux(t *testing.T, honorsCancel bool) (*UpgradeMux, *ipMuxRe
 	t.Helper()
 	mux, rec := newTestPresetMux(t, func(settings *UpgradeMuxSettings) {
 		settings.Dns.ResolveTimeout = time.Hour
-		settings.Dns.MemoryTarget = NewMemoryTarget(1024 * 1024)
+		settings.Dns.MemoryTarget = NewMemoryTarget(testDohSwitchMemoryTargetByteCount(settings.Dns))
 	})
 	resolver := newTestDohSwitchResolver(t, mux, honorsCancel)
 	// runs before the mux closes, so a request that waits past its cancel

@@ -7,13 +7,13 @@ package connect
 // it doesn't count the real memory usage).
 //
 // The device stamps its dns share on the mux (sdk DeviceLocal,
-// DnsUpgradeSettings.MemoryTarget). The only charge the path makes against
-// it is dohQueryReserveByteCount, 16 KiB, for each DoH request between its
-// admission and its release (dohClient.admitRequest), at most
-// MaxConcurrentHttpRequests (12) at a time, and 4 KiB for a plain dns lookup.
-// A query's flight, its pipeline goroutines, the resolution and fan-out
-// goroutines under it, the http client's dial, the tls handshake and every
-// per-query scratch allocation are charged nowhere.
+// DnsUpgradeSettings.MemoryTarget). The path charges against it each flight,
+// its heap and the goroutines of its pipeline, from its creation to its
+// retirement (DnsUpgradeSettings.FlightMemoryByteCount), each DoH request
+// between its admission and its release, with the dial it may start
+// (dohClient.admitRequest, DohSettings.RequestMemoryByteCount,
+// DialMemoryByteCount), at most MaxConcurrentHttpRequests (12) at a time, and
+// 4 KiB for a plain dns lookup.
 //
 // Each test builds the mux as NewUpgradeMux wires it (dnsFailoverMux, the
 // network stack aside: memory_bound_ios_dns_path_tun_test.go measures the
@@ -333,9 +333,14 @@ func memoryBoundIosDnsPathQueries(t *testing.T, prefix string, questionCount int
 
 // One held round's measures.
 type memoryBoundIosDnsHeldRound struct {
-	questionCount     int
-	flightCount       int
-	maxFlightCount    int
+	questionCount int
+	flightCount   int
+	// the flights once the questions under the cap are sent: fewer than
+	// those questions when the dns ledger refused some
+	admittedFlightCount int
+	maxFlightCount      int
+	// the request slots held, and their cap
+	httpCount         int
 	maxHttpCount      int
 	dialCount         int
 	ledgerByteCount   int64
@@ -355,9 +360,11 @@ type memoryBoundIosDnsHeldRound struct {
 // connection never reads), with the device's own http transport, its dial
 // and its tls client in place. Rounds of no question (the control), 2 (one
 // name, A and HTTPS) and 300 (150 names), held at that barrier: the flights
-// are min(questions, MaxInflightQueries), and what the round retains, the
-// live heap and the goroutine stacks it gained, must fit what the dns ledger
-// charges (MemoryTarget.Used) and memoryBoundIosDnsPathAllowanceByteCount.
+// are min(questions, MaxInflightQueries, what the dns ledger funds), the
+// ledger's refusals seen as fewer flights than the questions under the cap
+// once those are sent, and what the round retains, the live heap and the
+// goroutine stacks it gained, must fit what the dns ledger charges
+// (MemoryTarget.Used) and memoryBoundIosDnsPathAllowanceByteCount.
 // Its goroutines must be bounded by the budget's counts, not by the
 // questions: at most six a flight (a raw forward's outer, tunnel, fallback,
 // stale and waiter workers and its fan-out's launcher) and two a request slot
@@ -366,7 +373,6 @@ type memoryBoundIosDnsHeldRound struct {
 // The control round measures the reading's noise. Per-site retention, from
 // the memory profile, names what holds the bytes.
 func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
-	t.Skip("UNBOUNDED on main: 300 held queries (32 flights, 12 DoH requests in their tls handshakes) retain 1.28-1.39 MB (heap 0.49-0.50 MB, 114 goroutines' stacks 0.79-0.88 MB) where the dns ledger charges 192 KiB: 41-43 KB a flight against 6 KiB")
 	rounds := []memoryBoundIosDnsHeldRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
@@ -422,6 +428,11 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 					// the questions the flights admit, then those past the cap
 					admittedCount := min(len(packets), mux.settings.Load().Dns.MaxInflightQueries)
 					send(packets[:admittedCount])
+					round.admittedFlightCount = func() int {
+						mux.inflightLock.Lock()
+						defer mux.inflightLock.Unlock()
+						return len(mux.inflight)
+					}()
 					if admittedCount < len(packets) {
 						droppedBefore := readMemoryBoundIosDnsPathSample()
 						send(packets[admittedCount:])
@@ -443,6 +454,7 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 					round.ledgerByteCount = int64(target.Used())
 					round.maxFlightCount = mux.settings.Load().Dns.MaxInflightQueries
 					round.maxHttpCount = cap(harness.cache.remoteClient.httpSem)
+					round.httpCount = len(harness.cache.remoteClient.httpSem)
 					round.flightCount = func() int {
 						mux.inflightLock.Lock()
 						defer mux.inflightLock.Unlock()
@@ -467,8 +479,8 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 				round.questionCount, round.droppedCount, round.droppedAllocated.allocByteCount,
 				round.droppedAllocated.allocByteCount/int64(round.droppedCount), round.droppedAllocated.allocObjectCount/int64(round.droppedCount))
 		}
-		t.Logf("[memory-bound-ios] held dns questions=%d flights=%d/%d requests_reserved=%d/%d dials=%d ledger=%d heap=%d stacks=%d retained=%d goroutines=%d (fixture %d)",
-			round.questionCount, round.flightCount, round.maxFlightCount, round.ledgerByteCount/int64(dohQueryReserveByteCount), round.maxHttpCount,
+		t.Logf("[memory-bound-ios] held dns questions=%d flights=%d/%d (%d of the first %d) requests=%d/%d dials=%d ledger=%d heap=%d stacks=%d retained=%d goroutines=%d (fixture %d)",
+			round.questionCount, round.flightCount, round.maxFlightCount, round.admittedFlightCount, min(round.questionCount, round.maxFlightCount), round.httpCount, round.maxHttpCount,
 			round.dialCount, round.ledgerByteCount, round.retained.heapLiveByteCount, round.retained.stackByteCount,
 			round.retained.retainedByteCount(), round.goroutineCount, round.fixtureGoroutines)
 		if 0 < round.flightCount {
@@ -491,11 +503,24 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 		}
 	}
 	for _, round := range rounds {
-		if round.flightCount != min(round.questionCount, round.maxFlightCount) {
-			t.Errorf("%d flights for %d questions under a cap of %d", round.flightCount, round.questionCount, round.maxFlightCount)
+		// min(questions, cap, what the ledger funds): with no refusal by the
+		// ledger, every question under the cap has its flight
+		uncapped := min(round.questionCount, round.maxFlightCount)
+		ledgerRefused := round.admittedFlightCount < uncapped
+		if uncapped < round.flightCount || (!ledgerRefused && round.flightCount != uncapped) || (0 < uncapped && round.flightCount == 0) {
+			t.Errorf("%d flights for %d questions under a cap of %d (%d of the first %d funded by the dns ledger)",
+				round.flightCount, round.questionCount, round.maxFlightCount, round.admittedFlightCount, uncapped)
 		}
 		if round.questionCount == 0 {
-			if noise := max(round.retained.retainedByteCount(), -round.retained.retainedByteCount()); memoryBoundIosDnsPathAllowanceByteCount/4 < noise {
+			// the stacks are the process's: one of its own goroutines (the
+			// collector's, the testing framework's) taking a stack span moves
+			// them by 32 KiB with nothing of the round's. With no goroutine of
+			// the bubble's, only the heap is the round's noise
+			noise := round.retained.retainedByteCount()
+			if round.goroutineCount == 0 {
+				noise = round.retained.heapLiveByteCount
+			}
+			if noise = max(noise, -noise); memoryBoundIosDnsPathAllowanceByteCount/4 < noise {
 				t.Errorf("the control round's readings differ by %d bytes, past a quarter of the %d allowance", noise, memoryBoundIosDnsPathAllowanceByteCount)
 			}
 			continue
@@ -586,8 +611,8 @@ type memoryBoundIosDnsChurnRound struct {
 
 // A page's burst of new names on a warm tunnel, each answered: what the mux,
 // its resolver cache and the DoH client allocate a query, from the tun to the
-// answer it delivers, beside the 16 KiB the dns ledger charges a DoH request
-// for the lifetime of the request alone (dohQueryReserveByteCount). 300
+// answer it delivers, beside what the dns ledger charges a DoH request
+// for the lifetime of the request alone (DohSettings.RequestMemoryByteCount). 300
 // questions, A and HTTPS for 150 names, asked in rounds of the flight cap and
 // answered before the next, after a warm-up round that leaves the mux warm
 // and its lazy state built. The transport answers from prebuilt responses;
@@ -676,7 +701,7 @@ func TestMemoryBoundIosDnsQueryChurnFitsItsReservation(t *testing.T) {
 	perQuery := round.productByteCount / int64(max(1, round.answeredCount))
 	t.Logf("[memory-bound-ios] dns churn questions=%d answered=%d doh_requests=%d allocated=%d (%d objects) fixture=%d path=%d per_query=%d reserved_per_request=%d bound=%d",
 		round.questionCount, round.answeredCount, round.requestCount, round.allocated.allocByteCount, round.allocated.allocObjectCount,
-		round.fixtureByteCount, round.productByteCount, perQuery, dohQueryReserveByteCount, memoryBoundIosDnsQueryAllocationByteCount)
+		round.fixtureByteCount, round.productByteCount, perQuery, DefaultDohSettings().RequestMemoryByteCount, memoryBoundIosDnsQueryAllocationByteCount)
 	for i, site := range round.sites {
 		if 24 <= i {
 			break
