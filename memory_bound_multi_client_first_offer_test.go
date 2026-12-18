@@ -232,3 +232,44 @@ func TestMemoryBoundMultiClientFirstOfferBuildsItsAffinityKeysOnTheStack(t *test
 		}
 	}
 }
+
+// Each generation made its own context, a child of the multi client's
+// (context.WithCancel in newMultiClientChannelUpdate), whose allocations and
+// entry in the parent's children it kept for its life, though a held flow's
+// generation has no race, discovery or probe to use it. A first offer with no
+// exit on offer must make no context.
+func TestMemoryBoundMultiClientFirstOfferGenerationMakesNoContext(t *testing.T) {
+	classify := func(frames []runtime.Frame) string {
+		inContext, inGeneration := false, false
+		for _, frame := range frames {
+			if strings.HasPrefix(frame.Function, "context.") {
+				inContext = true
+			}
+			if strings.HasSuffix(frame.Function, "connect.newMultiClientChannelUpdate") {
+				inGeneration = true
+			}
+		}
+		if inContext && inGeneration {
+			return "generation context"
+		}
+		return "other"
+	}
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		if accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network,
+			memoryBoundMultiClientFirstOfferSyns(version, 8, 60000, 600), 0); accepted != 0 {
+			t.Fatalf("v%d: the multi client took %d warm-up SYNs with no exit on offer", version, accepted)
+		}
+		packets := memoryBoundMultiClientFirstOfferSyns(version, memoryBoundMultiClientFirstOfferFlowCount, 20000, 0)
+		sites := memoryBoundMultiClientFirstOfferProfile(t, multiClient, packets, classify)
+
+		flowCount := int64(memoryBoundMultiClientFirstOfferFlowCount)
+		site := sites["generation context"]
+		t.Logf("[memory-bound-multi-client] v%d first offer of %d new flows: the generations' contexts allocated %d bytes in %d objects (%d a flow), %d in use",
+			version, flowCount, site.allocByteCount, site.allocObjectCount, site.allocByteCount/flowCount, site.inUseByteCount)
+		if site.allocByteCount != 0 {
+			t.Errorf("v%d: the first offers of %d new flows made contexts for their generations: %d bytes in %d objects (%d a flow), %d still in use",
+				version, flowCount, site.allocByteCount, site.allocObjectCount, site.allocByteCount/flowCount, site.inUseByteCount)
+		}
+	}
+}

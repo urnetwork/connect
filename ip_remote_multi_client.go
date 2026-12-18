@@ -9081,7 +9081,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 	defer func() {
 		if !success && nativeReadinessRefused && batchAdmission != nil && batchAdmission.nativeIngress &&
 			!sendPacketGroup.isSynRetry() && !nativeTerminalError && self.ctx.Err() == nil &&
-			sentUpdate != nil && sentUpdate.ctx.Err() == nil {
+			sentUpdate != nil && !sentUpdate.IsDone() {
 			self.nativeAdmissionRefusalCount.Add(uint64(len(sendPacketGroup.packets)))
 		}
 		if !success {
@@ -9663,7 +9663,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				send := func(client *multiClientChannel) {
 					sent := false
 					select {
-					case <-update.ctx.Done():
+					case <-update.context().Done():
 					default:
 						if update.client.Load() == nil {
 							var sendErr error
@@ -9989,7 +9989,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					retryTimeout = min(retryTimeout, formationPoll)
 				}
 				select {
-				case <-update.ctx.Done():
+				case <-update.context().Done():
 					return
 				case <-qualityOfferChanged:
 				case <-speedOfferChanged:
@@ -10009,7 +10009,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 
 			if 0 < retryTimeout {
 				select {
-				case <-update.ctx.Done():
+				case <-update.context().Done():
 					return
 				case <-resetOrCreateTimer(&retryTimer, retryTimeout):
 				}
@@ -12555,7 +12555,17 @@ func (self *affinityGroupSet[P]) add(group P) {
 }
 
 type multiClientChannelUpdate struct {
-	ctx    context.Context
+	// The multi client's context, the parent of the generation's own, which
+	// is made at its first use (context): a held flow, one that no race,
+	// discovery or probe has used, has none. A context cost each generation
+	// its own allocations and an entry in its parent's children for as long
+	// as it lived. canceled (below, packed beside the other flags) is set
+	// before the context, if made, is canceled (cancel); a generation is done
+	// once either is (IsDone).
+	parentCtx context.Context
+	ownCtx    atomic.Pointer[multiClientChannelUpdateContext]
+	// cancelContext for a generation newMultiClientChannelUpdate made; nil in
+	// a fixture's zero-value generation.
 	cancel context.CancelFunc
 	// Delivery leases end at the app callback, not queue custody. A negative
 	// value seals an old TCP generation during/after a tuple transition.
@@ -12587,11 +12597,6 @@ type multiClientChannelUpdate struct {
 	// changes with activity, same-tuple SYN reset, setup completion or rebind.
 	client multiClientAffinityBinding
 
-	// pinned marks a flow a pin rule claimed (host pin or app pin): its
-	// affinity inheritance follows a benched donor for a multiple of the
-	// ordinary follow window. Written once at creation under the parent
-	// stateLock, read by the inherit path under the same lock.
-	pinned bool
 	// pinAppId is the pinned app that owns this flow (empty for unpinned
 	// flows and host pins). Carried on the update so EVERY placement path --
 	// including the async race, which commits through bindClientFlow long
@@ -12599,6 +12604,11 @@ type multiClientChannelUpdate struct {
 	// the cross-version convergence work for an app's FIRST flow of each ip
 	// version (review finding, 2026-08-03).
 	pinAppId string
+	// pinned marks a flow a pin rule claimed (host pin or app pin): its
+	// affinity inheritance follows a benched donor for a multiple of the
+	// ordinary follow window. Written once at creation under the parent
+	// stateLock, read by the inherit path under the same lock.
+	pinned bool
 	// exitPinned marks a flow to a destination pinned to one exit
 	// (ip_remote_multi_client_exit_pin.go): it races the exit of the provider
 	// exitPinProviderClientId alone. Written once at creation under the
@@ -12620,7 +12630,9 @@ type multiClientChannelUpdate struct {
 	// An ahead-of-gap first response establishes protocol ownership while its
 	// one health receipt waits for ordered progress. Guarded by stateLock.
 	deferredInboundHealth bool
-	connectSynReturn      tcpConnectSynReturn
+	// Set by cancel (see parentCtx).
+	canceled         atomic.Bool
+	connectSynReturn tcpConnectSynReturn
 	// Set once the flow was torn down by removeClient, a send error or
 	// quarantine, each of which offers its source a reset. The connect
 	// attempt is then dead to the app, so later inbound for it is never
@@ -12813,7 +12825,6 @@ type multiClientChannelUpdate struct {
 
 func newMultiClientChannelUpdate(ctx context.Context, ipPath *IpPath) *multiClientChannelUpdate {
 	createTime := time.Now()
-	cancelCtx, cancel := context.WithCancel(ctx)
 	// own the flow path: a caller's path may borrow (alias) packet storage
 	// (parseIpPathWithPayloadBorrowed), and the update outlives the packet
 	if ipPath != nil {
@@ -12822,12 +12833,52 @@ func newMultiClientChannelUpdate(ctx context.Context, ipPath *IpPath) *multiClie
 		owned.DestinationIp = append(net.IP(nil), ipPath.DestinationIp...)
 		ipPath = &owned
 	}
-	return &multiClientChannelUpdate{
-		ctx:      cancelCtx,
-		cancel:   cancel,
-		openTime: createTime,
-		client:   multiClientAffinityBinding{originTime: createTime},
-		ipPath:   ipPath,
+	update := &multiClientChannelUpdate{
+		parentCtx: ctx,
+		openTime:  createTime,
+		client:    multiClientAffinityBinding{originTime: createTime},
+		ipPath:    ipPath,
+	}
+	update.cancel = update.cancelContext
+	return update
+}
+
+// A generation's own context and its cancel (multiClientChannelUpdate.context).
+type multiClientChannelUpdateContext struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// The generation's context: a child of the multi client's, canceled with the
+// generation. Made at the first call; safe for concurrent use.
+func (self *multiClientChannelUpdate) context() context.Context {
+	if own := self.ownCtx.Load(); own != nil {
+		return own.ctx
+	}
+	parentCtx := self.parentCtx
+	if parentCtx == nil {
+		// a fixture's zero-value generation
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	if !self.ownCtx.CompareAndSwap(nil, &multiClientChannelUpdateContext{ctx: ctx, cancel: cancel}) {
+		cancel()
+		return self.ownCtx.Load().ctx
+	}
+	// A cancel that ran before the context was published found none: it
+	// raised canceled first, so the context is canceled here.
+	if self.canceled.Load() {
+		cancel()
+	}
+	return ctx
+}
+
+// Ends the generation: it is done from now on, and its context, if made, is
+// canceled. Safe for concurrent use, and to repeat.
+func (self *multiClientChannelUpdate) cancelContext() {
+	self.canceled.Store(true)
+	if own := self.ownCtx.Load(); own != nil {
+		own.cancel()
 	}
 }
 
@@ -13699,7 +13750,7 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 // must be called with `stateLock`
 func (self *multiClientChannelUpdate) initRaceWithLock() {
 	if self.race == nil {
-		self.race = newMultiClientChannelUpdateRace(self.ctx)
+		self.race = newMultiClientChannelUpdateRace(self.context())
 		self.race.collapseOrder = self.nextCollapseOrderWithLock()
 	}
 }
@@ -13715,17 +13766,16 @@ func (self *multiClientChannelUpdate) clearRaceWithLock() {
 
 func (self *multiClientChannelUpdate) IsDone() bool {
 	// A few routing tests build zero-value updates to exercise bookkeeping in
-	// isolation. Treat an update with no context as live; production updates
-	// always receive their child context from newMultiClientChannelUpdate.
-	if self == nil || self.ctx == nil {
+	// isolation. One with no parent context is live until it is canceled;
+	// production updates always receive the multi client's context from
+	// newMultiClientChannelUpdate.
+	if self == nil {
 		return false
 	}
-	// Err answers as a receive from Done would: non-nil exactly once the
-	// context is canceled, and its done channel is closed when it returns.
-	// The flow reaper asks every live flow on each pass, and Err of a live
-	// cancel context is one atomic load, where Done makes the context's
-	// channel on first use and the receive reads it.
-	return self.ctx.Err() != nil
+	// Done once canceled, or once the multi client is: the flag, then the
+	// parent's Err, an atomic load each. The flow reaper asks every live flow
+	// on each pass, and no generation's context is made to answer.
+	return self.canceled.Load() || self.parentCtx != nil && self.parentCtx.Err() != nil
 }
 
 func (self *multiClientChannelUpdate) Close() {
@@ -15494,7 +15544,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 				refresh := self.serviceRefreshSnapshot()
 				if refresh.hasCurrentLineage() {
 					earlyOwner = refresh.owner
-					earlyPreparation.socket, earlyPreparation.policyVersion = generator.prepareReplacementH1ForMint(refresh.update.ctx)
+					earlyPreparation.socket, earlyPreparation.policyVersion = generator.prepareReplacementH1ForMint(refresh.update.context())
 					if earlyPreparation.socket != nil && !self.trackServiceRefreshH1Preparation(earlyOwner, earlyPreparation.socket) {
 						earlyPreparation.socket.cancel()
 						earlyPreparation.socket = nil
@@ -17029,7 +17079,7 @@ func (self *multiClientWindow) expand(
 	mutex := sync.Mutex{}
 	var serviceSourceDone <-chan struct{}
 	if pass.serviceRefresh != nil {
-		serviceSourceDone = pass.serviceRefresh.update.ctx.Done()
+		serviceSourceDone = pass.serviceRefresh.update.context().Done()
 	}
 	// The pass builds every candidate under this profile generation, and only
 	// while the window holds it: a change the window's clients cannot carry
@@ -21975,7 +22025,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 	defer sendPacketGroup.finishGroupOffer()
 	opts := []any{scheduleIpFlow(sendPacketGroup.ipPath)}
 	if attempt := sendPacketGroup.nativeAckRetry; attempt != nil && attempt.replay {
-		opts = append(opts, Ctx(attempt.update.ctx))
+		opts = append(opts, Ctx(attempt.update.context()))
 	}
 	opts = multiClientProtocolTransferOpts(opts, frames)
 	if sendPacketGroup.admissionObservations != nil && self.client != nil {

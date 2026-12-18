@@ -167,13 +167,13 @@ func TestCommittedBatchTcpRstRetiresOnlyAfterDelivery(t *testing.T) {
 		packet := ipOosTcpPacket(&inbound, tcpFlagAck|tcpFlagRst, nil)
 		delivered := false
 		parent.SetReceivePacketsCallback(func(_ TransferPath, _ protocol.ProvideMode, _ *IpPath, got [][]byte) {
-			if update.ctx.Err() != nil || len(got) != 1 || !bytes.Equal(got[0], packet) {
+			if update.IsDone() || len(got) != 1 || !bytes.Equal(got[0], packet) {
 				t.Fatal("TCP RST retired before delivery")
 			}
 			delivered = true
 		})
 		parent.clientReceivePackets(client, TransferPath{}, protocol.ProvideMode_Network, TransportTypeUnknown, []*IpPath{&inbound}, [][]byte{packet})
-		if !delivered || update.ctx.Err() == nil {
+		if !delivered || !update.IsDone() {
 			t.Fatalf("IPv%d delivered reset did not signal completed flow", version)
 		}
 		// Production retirement wakes the existing shared reaper; it does not

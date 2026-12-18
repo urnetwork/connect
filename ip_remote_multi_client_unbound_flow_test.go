@@ -996,7 +996,7 @@ func TestDoneUnboundFlowIsNotAdopted(t *testing.T) {
 		if done {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			update.ctx, update.cancel = ctx, cancel
+			update.parentCtx, update.cancel = ctx, cancel
 		}
 		adopted := unboundFlowAnswer(t, parent, exit, delivered, reraceSynAck(path))
 		if adopted == done || (update.client.Load() == exit) == done {
