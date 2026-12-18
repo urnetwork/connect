@@ -1105,3 +1105,70 @@ func memoryBoundScratchTransportEncodedFrame(t *testing.T, payloadByteCount int)
 	}
 	return encoded
 }
+
+// Samples every allocation for the test, from its start. Restored at cleanup.
+func memoryBoundScratchTransportSampleEveryAllocation(t *testing.T) {
+	previous := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+	t.Cleanup(func() {
+		runtime.MemProfileRate = previous
+	})
+}
+
+// The bytes allocated over count calls of op under any function whose name
+// contains one of funcs, with every allocation sampled
+// (memoryBoundScratchTransportSampleEveryAllocation), and the stacks for a
+// failure's message. A collection before and after publishes the profile.
+func memoryBoundScratchTransportAllocatedUnder(count int, op func(), funcs ...string) (int64, string) {
+	read := func() map[[32]uintptr]runtime.MemProfileRecord {
+		runtime.GC()
+		n, _ := runtime.MemProfile(nil, true)
+		var records []runtime.MemProfileRecord
+		for {
+			records = make([]runtime.MemProfileRecord, n+64)
+			var ok bool
+			if n, ok = runtime.MemProfile(records, true); ok {
+				records = records[:n]
+				break
+			}
+		}
+		stacks := map[[32]uintptr]runtime.MemProfileRecord{}
+		for _, record := range records {
+			stacks[record.Stack0] = record
+		}
+		return stacks
+	}
+	before := read()
+	for range count {
+		op()
+	}
+	after := read()
+	var byteCount int64
+	var report []string
+	for stack, record := range after {
+		allocated := record.AllocBytes - before[stack].AllocBytes
+		if allocated <= 0 {
+			continue
+		}
+		frames := runtime.CallersFrames(record.Stack())
+		var names []string
+		matched := false
+		for {
+			frame, more := frames.Next()
+			names = append(names, frame.Function)
+			for _, f := range funcs {
+				if strings.Contains(frame.Function, f) {
+					matched = true
+				}
+			}
+			if !more {
+				break
+			}
+		}
+		if matched {
+			byteCount += allocated
+			report = append(report, fmt.Sprintf("%d B: %s", allocated, strings.Join(names[:min(len(names), 8)], " < ")))
+		}
+	}
+	return byteCount, strings.Join(report, "\n")
+}
