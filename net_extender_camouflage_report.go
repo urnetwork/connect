@@ -351,7 +351,7 @@ func DefaultExtenderCamouflageReporterSettings() *ExtenderCamouflageReporterSett
 
 // The version of the borrow list a client in a country selects from, zero for none.
 func extenderCamouflageBorrowListVersion(countryCode string) int {
-	borrowList := ExtenderCamouflageBorrowListForCountry(countryCode)
+	borrowList := extenderCamouflageBorrowListForCountry(countryCode)
 	if borrowList == nil {
 		return 0
 	}

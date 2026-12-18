@@ -218,7 +218,9 @@ func TestDohRawResponseCacheFollowsTheAddressRules(t *testing.T) {
 	settings.Log = NewNoopLogger()
 	cache := NewDohCache(settings)
 	defer cache.Close()
-	now := time.Unix(1000, 0)
+	// the real time, as the cache's stores have it: its prune timer would drop
+	// an answer stored in the past at once
+	now := time.Now()
 	question := dnsmessage.Question{Name: dnsmessage.MustNewName("raw.example."), Type: dnsTypeHttps, Class: dnsmessage.ClassINET}
 	positive := dnsFailoverResponse(t, 0, question, dnsFailoverAnswer{httpsHint: netip.MustParseAddr("192.0.2.40"), ttl: 120})
 	cache.storeForward(dnsmessage.TypeHTTPS, "raw.example", positive, "https://192.0.2.41/dns-query", now)
