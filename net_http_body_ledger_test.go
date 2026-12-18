@@ -318,9 +318,12 @@ func newBodyLedgerTestStrategy(ctx context.Context, answer func(request *http.Re
 
 // The strategy's own requests, a GET (HttpParallel) and a POST
 // (httpSerial, after its hello), read their answers into the owner's ledger:
-// each holds exactly its Content-Length while it is read and gives it back.
-// Without the owner's ledger the strategy reads as before, holding nothing.
-// Before the ledger the strategy's reads held nothing.
+// while it is read each holds its request's memory (ApiRequestMemoryByteCount,
+// net_http_api_memory.go) and its Content-Length past the part of it the
+// request covers (ApiRequestAnswerByteCount), and gives them back. Without the
+// owner's ledger the strategy reads as before, holding nothing. Before the
+// ledger the strategy's reads held nothing; before the requests' charge each
+// read held exactly its Content-Length.
 func TestClientStrategyReadsItsAnswersIntoItsOwnersLedger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const kib = 1024
@@ -370,9 +373,11 @@ func TestClientStrategyReadsItsAnswersIntoItsOwnersLedger(t *testing.T) {
 		if len(answered()) != 2 {
 			t.Fatalf("the far side answered %d requests, want the GET and the POST", len(answered()))
 		}
+		settings := strategy.settings
+		heldByteCount := settings.ApiRequestMemoryByteCount + ByteCount(len(payload)) - settings.ApiRequestAnswerByteCount
 		for i, body := range answered() {
-			if body.maxUsed != ByteCount(len(payload)) {
-				t.Fatalf("answer %d held %d in the owner's ledger while it was read, want its Content-Length %d", i, body.maxUsed, len(payload))
+			if body.maxUsed != heldByteCount {
+				t.Fatalf("answer %d held %d in the owner's ledger while it was read, want its request's %d and its Content-Length past the request's part, %d", i, body.maxUsed, settings.ApiRequestMemoryByteCount, heldByteCount)
 			}
 		}
 		if got := budget.UsedByteCount(); got != 0 {

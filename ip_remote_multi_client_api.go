@@ -74,6 +74,11 @@ func DefaultApiMultiClientGeneratorSettings() *ApiMultiClientGeneratorSettings {
 
 		// the escrow a window client's contract needs
 		BalanceProbeTransferByteCount: DefaultContractManagerSettings().StandardContractTransferByteCount,
+
+		// measured on the iOS settings (see the fields)
+		DiscoveryMemoryByteCount:            64 * 1024,
+		DiscoveryDestinationMemoryByteCount: 4 * 1024,
+		ExitSetupMemoryByteCount:            320 * 1024,
 	}
 }
 
@@ -214,6 +219,48 @@ type ApiMultiClientGeneratorSettings struct {
 	// client's platform transport and P2P streams (DELAY.md, D3). Nil offers
 	// nothing.
 	TransportDelay *TransportDelaySettings
+	// What a discovery (NextDestinations and its variants) holds in the API
+	// share of the device's connect ledger while it runs, beside
+	// DiscoveryDestinationMemoryByteCount for each destination it asks for
+	// (net_http_api_memory.go): its find-providers2 requests with their
+	// hellos, which it covers, their answers decoded, and the destinations
+	// built from them; the answers' bodies are reserved as they are read.
+	// Measured on the iOS settings (memory_bound_scratch_control_test.go,
+	// 2026-12-17): see DiscoveryDestinationMemoryByteCount. Non-positive
+	// with it charges no discovery: its requests are charged as any request.
+	DiscoveryMemoryByteCount ByteCount
+	// What a discovery holds beside DiscoveryMemoryByteCount for each
+	// destination it asks for: a provider of the answer decoded, and its
+	// destination and location built. On the iOS settings a discovery
+	// allocated 58.5 KB for one destination, 68.4 KB for 4, 116-122 KB for 16
+	// and 287 KB for 64, of them its answer's body, 0.55 KB a provider: about
+	// 54 KB and 3.5-4 KB a destination. So 64 KiB and 4 KiB a destination:
+	// 68 KiB for one, 128 KiB for 16; and 32 held at the platform retained
+	// 35-44 KB each. Non-positive charges no destination.
+	DiscoveryDestinationMemoryByteCount ByteCount
+	// What an exit's setup (NewClientContext) holds in the API share of the
+	// device's connect ledger until it ends: the window client with its
+	// encryption manager, certificate and goroutines, and its key and provide
+	// secret registrations, which it covers (net_http_api_memory.go). So at
+	// most the share over this many exits set up at once, and the rest wait
+	// their turn within their setup deadline. The exit's mint before it is a
+	// request of its own (ApiRequestMemoryByteCount). 320 KiB: on the iOS
+	// settings an exit's setup and mint allocated 285-316 KB, the mint 50-55
+	// KB of it, and a setup held at its registrations retained 194-309 KB
+	// with its 9-11 goroutines' stacks, one alone, and 241-255 KB each, 16
+	// at once (memory_bound_scratch_control_test.go, 2026-12-17). So three
+	// set up at once in the iOS share. Non-positive charges no setup: its
+	// requests are charged as any request.
+	ExitSetupMemoryByteCount ByteCount
+}
+
+// What a discovery that asks for count destinations holds in the API share
+// (DiscoveryMemoryByteCount), 0 for none.
+func (self *ApiMultiClientGeneratorSettings) discoveryMemoryByteCount(count int) ByteCount {
+	if self.DiscoveryMemoryByteCount <= 0 && self.DiscoveryDestinationMemoryByteCount <= 0 {
+		return 0
+	}
+	return max(0, self.DiscoveryMemoryByteCount) + ByteCount(max(0, count))*max(0, self.DiscoveryDestinationMemoryByteCount)
 }
 
 type apiWindowPlatformTransport interface {
@@ -976,6 +1023,15 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 	if self.destinationHold.Load() {
 		return map[MultiHopId]DestinationStats{}, false, nil
 	}
+	// the discovery's memory in the device's connect ledger, which covers its
+	// requests (net_http_api_memory.go)
+	var endMemory func()
+	var err error
+	ctx, _, endMemory, err = self.clientStrategy.beginApiOperation(ctx, self.settings.discoveryMemoryByteCount(count))
+	if err != nil {
+		return nil, false, err
+	}
+	defer endMemory()
 	excludeClientIds := self.ExcludeClientIds()
 	excludeDestinationsIds := [][]Id{}
 	for _, excludeDestination := range excludeDestinations {
@@ -1946,7 +2002,19 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 		return nil, errors.New("platform transport creation is closed")
 	}
 	defer self.transportCreation.end()
+	// The setup's memory in the device's connect ledger, reserved within its
+	// deadline and held until it ends. It covers the window client's
+	// registrations below (net_http_api_memory.go).
+	_, setupMemory, endSetupMemory, err := self.clientStrategy.beginApiOperation(callCtx, self.settings.ExitSetupMemoryByteCount)
+	if err != nil {
+		return nil, err
+	}
+	defer endSetupMemory()
 	clientOob := self.newClientOob(ctx, args.ClientAuth.ByJwt)
+	if setupMemory != nil {
+		clientOob.api.coverRequests(setupMemory)
+		defer clientOob.api.coverRequests(nil)
+	}
 	if 0 < len(args.clientKeySeed) {
 		// a reused identity keeps its registered key; the settings are this
 		// client's own copy
