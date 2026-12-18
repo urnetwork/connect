@@ -1895,42 +1895,68 @@ func (self *peerEncryptionSession) sendEncryptedControl(
 		return
 	}
 	self.startWorker("encrypted control send", func() {
-		if e.ctx == nil || !self.isCurrentEpoch(e) || e.ctx.Err() != nil {
-			return
-		}
-		// stamp this epoch's wire identity so the peer can route the control
-		// to the matching generation (zero = not yet adopted by a responder,
-		// which leaves the field unset and the legacy behavior)
-		if epochId := self.epochIdOf(e); epochId != (Id{}) {
-			ec.EpochId = epochId.Bytes()
-		}
-		// every control of a session that checks post-quantum identity asks
-		// for the peer's proof, the handshake bytes first of all
-		self.stampPostQuantumIdentityRequest(ec)
-		// Carry the EC on this session's (peer, companion, role) send sequence,
-		// keeping the session it drives referenced for the handshake. The
-		// carrier rides `carrierCompanion`'s contract, decoupled from the
-		// identity `companion` that keys the session and tags the EC.
-		// `carrierForceStream` keeps the carrier on the same send sequence as
-		// the acquiring data path (see the field doc).
-		sent := self.client.sendBuffer.SendEncryptedControl(
-			e.ctx,
-			self.peerId,
-			self.role,
-			ec,
-			self.companion,
-			self.carrierCompanion,
-			self.carrierForceStream.Load(),
-			self.carrierNetworkPeer.Load(),
-		)
-		if sent {
-			if afterSent != nil {
-				afterSent()
-			}
-		} else if e.ctx.Err() == nil && self.isCurrentEpoch(e) {
-			self.closeWithCause(tlsControlEnqueueRejected)
-		}
+		self.sendEncryptedControlOnWorker(e, ec, afterSent)
 	}, func() { self.cancelCause(tlsWorkerRecovery) })
+}
+
+// sendEncryptedControl on a worker the caller already runs, which waits for
+// the enqueue: a worker that sends one control after another, such as the
+// identity proof resend, starts none per control. A panic of the send is
+// recovered as the send worker's is.
+func (self *peerEncryptionSession) sendEncryptedControlInline(
+	e *tlsHandshakeEpoch,
+	ec *protocol.EncryptedControl,
+	afterSent func(),
+) {
+	if e == nil || self.client == nil || self.client.sendBuffer == nil {
+		return
+	}
+	HandleError(func() {
+		self.sendEncryptedControlOnWorker(e, ec, afterSent)
+	}, func() { self.cancelCause(tlsWorkerRecovery) })
+}
+
+// The send of sendEncryptedControl, on its worker.
+func (self *peerEncryptionSession) sendEncryptedControlOnWorker(
+	e *tlsHandshakeEpoch,
+	ec *protocol.EncryptedControl,
+	afterSent func(),
+) {
+	if e.ctx == nil || !self.isCurrentEpoch(e) || e.ctx.Err() != nil {
+		return
+	}
+	// stamp this epoch's wire identity so the peer can route the control
+	// to the matching generation (zero = not yet adopted by a responder,
+	// which leaves the field unset and the legacy behavior)
+	if epochId := self.epochIdOf(e); epochId != (Id{}) {
+		ec.EpochId = epochId.Bytes()
+	}
+	// every control of a session that checks post-quantum identity asks
+	// for the peer's proof, the handshake bytes first of all
+	self.stampPostQuantumIdentityRequest(ec)
+	// Carry the EC on this session's (peer, companion, role) send sequence,
+	// keeping the session it drives referenced for the handshake. The
+	// carrier rides `carrierCompanion`'s contract, decoupled from the
+	// identity `companion` that keys the session and tags the EC.
+	// `carrierForceStream` keeps the carrier on the same send sequence as
+	// the acquiring data path (see the field doc).
+	sent := self.client.sendBuffer.SendEncryptedControl(
+		e.ctx,
+		self.peerId,
+		self.role,
+		ec,
+		self.companion,
+		self.carrierCompanion,
+		self.carrierForceStream.Load(),
+		self.carrierNetworkPeer.Load(),
+	)
+	if sent {
+		if afterSent != nil {
+			afterSent()
+		}
+	} else if e.ctx.Err() == nil && self.isCurrentEpoch(e) {
+		self.closeWithCause(tlsControlEnqueueRejected)
+	}
 }
 
 // epochIdOf reads an epoch's wire identity under the state lock.
@@ -2116,6 +2142,12 @@ func (self *peerEncryptionSession) sendIdentityProofOnce(e *tlsHandshakeEpoch) {
 // receive side dedups verified proofs. Local establishment is deliberately NOT
 // a stop condition — the asymmetric case (their proof arrived, ours was lost)
 // leaves the peer waiting after we are locally established.
+//
+// Each resend is sent on this worker (sendEncryptedControlInline), so a
+// session holds one worker for the window, not one more for each resend: a
+// resend's send worker lived until its carrier took it, and a stalled carrier
+// held one for every resend of the window. A resend waits for the one before
+// it to be taken, as the next could be taken no sooner.
 func (self *peerEncryptionSession) resendIdentityProofForEstablishment(e *tlsHandshakeEpoch) {
 	interval := self.settings.IdentityProofResendInterval
 	if interval <= 0 {
@@ -2170,7 +2202,7 @@ func (self *peerEncryptionSession) resendIdentityProofForEstablishment(e *tlsHan
 		}
 		// a resend carries the same post-quantum proof as the first send
 		self.attachPostQuantumIdentityProof(e, ec)
-		self.sendEncryptedControl(e, ec, nil)
+		self.sendEncryptedControlInline(e, ec, nil)
 	}
 }
 
