@@ -77,6 +77,17 @@ const memoryBoundScratchControlIosConnectLedgerByteCount ByteCount = 2 * 1024 * 
 // two goroutines' grown stacks.
 const memoryBoundScratchControlAllowanceByteCount int64 = 128 * 1024
 
+// The goroutines of one new API connection: net/http's dial
+// (Transport.startDialConnForLocked), its TLS handshake
+// (utls UConn.handshakeContext) and, once up, its HTTP/2 reader
+// (http2 Transport.newClientConn), 3 (the creators of the goroutines a
+// measure gained). Charged apart from the operations: a dial holds its
+// handshake's charge (ApiTlsHandshakeMemoryByteCount) when the share grants
+// it, else it dials past the share on its route's handshake turn, one at a
+// time, so a measure holds at most one such dial on the fixture's one route,
+// a strategy's second connection, in either measure.
+const memoryBoundScratchControlDialGoroutineCount = 3
+
 // Set to run the measures of an operation that is unbounded on main
 // (memoryBoundScratchControlUnbounded) instead of skipping it.
 const memoryBoundScratchControlMeasureEnv = "URNETWORK_TEST_MEMORY_BOUND_SCRATCH_MEASURE"
@@ -874,7 +885,14 @@ func (self *memoryBoundScratchControlRemote) checkInFlight(
 	count int,
 ) (one memoryBoundScratchControlInFlight, many memoryBoundScratchControlInFlight) {
 	self.t.Helper()
+	// a new API connection can land in either measure: a route's dial the
+	// warm operation left in flight, or one the strategy makes past the
+	// share on its route's handshake turn. One operation is measured twice
+	// and the measure with fewer goroutines is the operation's own
 	one = self.measureInFlight(operations, 1)
+	if again := self.measureInFlight(operations, 1); again.goroutineCount < one.goroutineCount {
+		one = again
+	}
 	many = self.measureInFlight(operations, count)
 	memoryBoundScratchControlCheckInFlight(self.t, operations.name, one, many)
 	return
@@ -906,10 +924,10 @@ func memoryBoundScratchControlCheckInFlight(
 			many.chargedByteCount, memoryBoundScratchControlAllowanceByteCount,
 		)
 	}
-	if limit := bound*max(1, one.goroutineCount) + 2; limit < many.goroutineCount {
+	if limit := bound*max(1, one.goroutineCount) + 2 + memoryBoundScratchControlDialGoroutineCount; limit < many.goroutineCount {
 		t.Errorf(
-			"%d %s in flight hold %d goroutines, past the %d of the %d operations the ledger admits at once (%d each)",
-			many.count, name, many.goroutineCount, limit-2, bound, one.goroutineCount,
+			"%d %s in flight hold %d goroutines, past the %d of the %d operations the ledger admits at once (%d each) and one connection's dial",
+			many.count, name, many.goroutineCount, limit-2-memoryBoundScratchControlDialGoroutineCount, bound, one.goroutineCount,
 		)
 	}
 }

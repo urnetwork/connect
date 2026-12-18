@@ -512,7 +512,15 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 				round.flightCount, round.questionCount, round.maxFlightCount, round.admittedFlightCount, uncapped)
 		}
 		if round.questionCount == 0 {
-			if noise := max(round.retained.retainedByteCount(), -round.retained.retainedByteCount()); memoryBoundIosDnsPathAllowanceByteCount/4 < noise {
+			// the stacks are the process's: one of its own goroutines (the
+			// collector's, the testing framework's) taking a stack span moves
+			// them by 32 KiB with nothing of the round's. With no goroutine of
+			// the bubble's, only the heap is the round's noise
+			noise := round.retained.retainedByteCount()
+			if round.goroutineCount == 0 {
+				noise = round.retained.heapLiveByteCount
+			}
+			if noise = max(noise, -noise); memoryBoundIosDnsPathAllowanceByteCount/4 < noise {
 				t.Errorf("the control round's readings differ by %d bytes, past a quarter of the %d allowance", noise, memoryBoundIosDnsPathAllowanceByteCount)
 			}
 			continue
