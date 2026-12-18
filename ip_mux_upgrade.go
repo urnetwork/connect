@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -186,9 +187,11 @@ type DnsUpgradeSettings struct {
 	// ReverseMaxEntries hard-caps the IP→hostname affinity map between TTL sweeps: inserting
 	// a new IP at the cap evicts the least-recently-active of a sample first, so a resolve
 	// burst cannot grow the map without bound on a memory-constrained host. An address keeps
-	// up to maxServerNamesPerIp names of up to 253 bytes, about 1.1 KiB at worst, and no
-	// ledger charges the map. A low-tier count (MemoryLowTierCount): 4096, 1024 in the
-	// iOS packet tunnel. Non-positive uses defaultReverseMaxEntries.
+	// up to maxServerNamesPerIp names of up to 253 bytes, about 1.2 KiB at worst, so each
+	// record is also charged its estimated bytes (reverseEntryByteCount) to the
+	// MemoryTarget the mux was built with, which can keep fewer records than this. A
+	// low-tier count (MemoryLowTierCount): 4096, 1024 in the iOS packet tunnel.
+	// Non-positive uses defaultReverseMaxEntries.
 	ReverseMaxEntries int
 	// MaxInflightQueries caps the distinct DNS questions the mux resolves concurrently.
 	// Identical concurrent queries (client retransmits, duplicate lookups) coalesce onto one
@@ -299,8 +302,22 @@ type DnsUpgradeSettings struct {
 	// every DoH connection its charge from before its dial until it closes,
 	// so the owner's in-flight resolution memory, held or not, is what the
 	// target counts (see DohSettings.MemoryTarget). The concurrency caps also
-	// derive from its capacity. The device stamps its per-instance target
-	// here. nil keeps the conservative fixed caps and charges nothing.
+	// derive from its capacity. The records of the IP→hostname affinity map
+	// (ReverseMaxEntries) are charged to it too, as retained state: without
+	// waiting, and never into the headroom kept for the requests
+	// (dohCacheTargetRequestByteCount). When it lacks the room for a name,
+	// the map's least-recently-active records go, and with no room even then
+	// the name is not kept. The ClientHellos the sni capture reassembles
+	// (SniSettings) are charged the same way, the longest waiting going
+	// first. The charges of both, like the tunnel resolver's, stay with the
+	// target the mux was built with: a settings swap that carries another
+	// target moves none of them, so what is taken from a target returns to
+	// it, and only the flights started and the fallback built after the swap
+	// draw on the new one. All retained state gives way to work in flight
+	// that lacks room (MemoryTarget.AddReclaimer): the cached answers first,
+	// then the ClientHellos, then the affinity records. The device stamps its
+	// per-instance target here, the same one for its life. nil keeps the
+	// conservative fixed caps and charges nothing.
 	MemoryTarget *MemoryTarget
 	// PostQuantumRequired, when set, reports the owner's post quantum
 	// setting. While it reports true, every DoH resolver of the mux, the
@@ -321,7 +338,8 @@ type UpgradeMuxSettings struct {
 	Dns  *DnsUpgradeSettings
 	Http *HttpUpgradeSettings
 	// Sni bounds the capture of TLS server names from ClientHellos split
-	// across segments (ip_sni.go). nil uses DefaultSniSettings.
+	// across segments (ip_sni.go), which is also charged to
+	// DnsUpgradeSettings.MemoryTarget. nil uses DefaultSniSettings.
 	Sni *SniSettings
 }
 
@@ -940,14 +958,19 @@ func newUpgradeMuxState(
 	}
 	self.markTunnelDohUnproven()
 	self.settings.Store(settings)
+	// the dns target of these settings, for the mux's life (DnsUpgradeSettings.MemoryTarget)
+	var dnsMemoryTarget *MemoryTarget
+	if dns := dnsUpgradeSettings(settings); dns != nil {
+		dnsMemoryTarget = dns.MemoryTarget
+	}
 	// the reverse index reads its cap from the live settings (reverseMaxEntries), so a
 	// SetSettings change to ReverseMaxEntries applies without rebuilding the index
-	self.reverse = newReverseIndex(self.reverseMaxEntries)
+	self.reverse = newReverseIndex(self.reverseMaxEntries, dnsMemoryTarget)
 	// captured TLS SNIs feed the same reverse index as DNS resolutions (firing the
 	// learned callbacks that invalidate stale block-action decisions); its bounds
 	// are read from the live settings, so a SetSettings change applies at the next
 	// segment
-	self.sni = newSniSniffer(self.sniSettings, func(dstAddr netip.Addr, serverName string) {
+	self.sni = newSniSniffer(self.sniSettings, dnsMemoryTarget, func(dstAddr netip.Addr, serverName string) {
 		self.reverse.record([]netip.Addr{dstAddr}, serverName)
 	})
 	// the lookup log reads its epoch and cap from the live settings
@@ -3723,12 +3746,68 @@ func buildDnsResponse(id uint16, question dnsmessage.Question, addrs []netip.Add
 	return builder.Finish()
 }
 
+// Takes byteCount from an owner's dns memory target for state the mux retains
+// (the reverse index's records, what the sni capture reassembles), without
+// waiting, and only while the target keeps its requests' headroom beside it
+// (dohCacheTargetRequestByteCount, as for the cached answers). While the target
+// lacks the room, evict lets
+// go of the retainer's next entry, which gives its charge back, and returns
+// false when there is none. evictableByteCount is what those entries are
+// charged: when all of it would not make the room, as when requests in flight
+// fill the target for a moment, nothing is evicted for a charge that cannot be
+// taken. Returns whether byteCount was taken.
+func reserveDnsTargetRetained(memoryTarget *MemoryTarget, byteCount ByteCount, evictableByteCount ByteCount, evict func() bool) bool {
+	keepByteCount := dohCacheTargetRequestByteCount(memoryTarget.Capacity())
+	if memoryTarget.TryReserveLeaving(byteCount, keepByteCount) {
+		return true
+	}
+	if evictableByteCount < byteCount+keepByteCount-memoryTarget.Available() {
+		return false
+	}
+	for evict() {
+		if memoryTarget.TryReserveLeaving(byteCount, keepByteCount) {
+			return true
+		}
+	}
+	return false
+}
+
 // reverseEntry is the IP→hostname affinity record: the server names resolved to an IP and
 // the last time the IP saw activity — resolved, looked up for affinity, or seen as the
 // source of a return packet — for idle TTL eviction (see ReverseTtl).
 type reverseEntry struct {
+	// never changed in place: a new name makes a new slice (record)
 	serverNames       []string
 	lastActivityNanos int64
+	// what the record is charged to the index's memory target
+	// (reverseEntryByteCount)
+	chargeByteCount ByteCount
+}
+
+// Estimates of Go object sizes, for reverseEntryByteCount, measured as the
+// live heap of fresh processes holding 200 to 4200 records of one to four
+// names of 10 to 253 bytes: a record's slot in the entries map (its address
+// and entry) with the map at its emptiest, just after it doubled, measured up
+// to 181 bytes; a name's slot in the names slice; and the rounding of a
+// name's allocation to its size class, with the root dot a dns name is cut
+// from.
+const (
+	reverseEntryBaseByteCount ByteCount = 192
+	reverseNameSlotByteCount  ByteCount = 16
+	reverseNameSlackByteCount ByteCount = 16
+)
+
+// The bytes one affinity record with these names holds, estimated from what
+// it keeps: its map slot, the names slice and each name. The addresses of one
+// answer share their name's bytes, which each of their records counts, since
+// any one of them can outlive the others: the estimate covers what is held,
+// and passes it for an answer of many addresses.
+func reverseEntryByteCount(serverNames []string) ByteCount {
+	byteCount := reverseEntryBaseByteCount + reverseNameSlotByteCount*ByteCount(cap(serverNames))
+	for _, serverName := range serverNames {
+		byteCount += reverseNameSlackByteCount + ByteCount(len(serverName))
+	}
+	return byteCount
 }
 
 // reverseIndex maps a resolved ip to the server name(s) observed for it (from DNS
@@ -3738,20 +3817,37 @@ type reverseEntry struct {
 // owning UpgradeMux records DoH resolutions into it (record), drives its idle
 // eviction from its maintenance loop (evictIdle), and delegates its ServerNameLookup
 // / ServerNamesLearnedNotifier methods to it.
+//
+// Each record is charged to the owner's dns memory target while the index keeps it
+// (chargeLocked), and every record that goes gives its charge back (removeLocked),
+// so the target counts what the index holds. The records give way to the owner's
+// in-flight work (reclaim), and the charges end with the owner (close). The target's
+// lock is taken under the index's, never the reverse.
 type reverseIndex struct {
 	// maxEntries returns the live hard cap on the map between TTL sweeps. Read per
 	// insert (not snapshotted) so a settings change to ReverseMaxEntries applies
 	// without rebuilding the index.
 	maxEntries func() int
+	// the target the records are charged to; nil bounds nothing
+	memoryTarget *MemoryTarget
 
-	lock             sync.Mutex
-	entries          map[netip.Addr]reverseEntry
+	lock    sync.Mutex
+	entries map[netip.Addr]reverseEntry
+	// the most records entries has held since it was made, which is what its
+	// table is sized for (compactLocked)
+	peakEntryCount int
+	// the bytes the records are charged to memoryTarget: the sum of their
+	// chargeByteCount
+	chargeByteCount ByteCount
+	// the owner closed: nothing is recorded or charged any more
+	closed           bool
 	learnedCallbacks *CallbackList[ServerNamesLearnedFunction]
 }
 
-func newReverseIndex(maxEntries func() int) *reverseIndex {
+func newReverseIndex(maxEntries func() int, memoryTarget *MemoryTarget) *reverseIndex {
 	return &reverseIndex{
 		maxEntries:       maxEntries,
+		memoryTarget:     memoryTarget,
 		entries:          map[netip.Addr]reverseEntry{},
 		learnedCallbacks: NewCallbackList[ServerNamesLearnedFunction](),
 	}
@@ -3759,42 +3855,47 @@ func newReverseIndex(maxEntries func() int) *reverseIndex {
 
 // record associates domain with each of addrs (a DoH resolution), refreshing their
 // activity, and fires the learned callbacks for the ips that newly gained the name.
+// An ip the memory target has no room to name (chargeLocked) keeps the names it has.
+// A closed index records nothing.
 func (self *reverseIndex) record(addrs []netip.Addr, domain string) {
 	maxEntries := self.maxEntries()
 	now := time.Now().UnixNano()
-	// the ips for which this domain was newly recorded (took the !found branch)
+	// the ips for which this domain was newly recorded
 	var learned []netip.Addr
 	func() {
 		self.lock.Lock()
 		defer self.lock.Unlock()
+		if self.closed {
+			return
+		}
 		for _, addr := range addrs {
 			e, ok := self.entries[addr]
+			e.lastActivityNanos = now
+			if slices.Contains(e.serverNames, domain) {
+				self.entries[addr] = e
+				continue
+			}
 			if !ok && maxEntries <= len(self.entries) {
 				// at the cap: make room by evicting the least-recently-active of a sample,
 				// so a resolve burst cannot grow the map without bound between TTL sweeps
-				self.evictOldestSampleLocked()
+				self.evictOldestSampleLocked(addr)
 			}
-			found := false
-			for _, name := range e.serverNames {
-				if name == domain {
-					found = true
-					break
-				}
-			}
-			if !found {
-				if maxServerNamesPerIp <= len(e.serverNames) {
-					// keep the most recent names for a shared IP (CDN fronting many hosts):
-					// drop the oldest
-					copy(e.serverNames, e.serverNames[1:])
-					e.serverNames[len(e.serverNames)-1] = domain
-				} else {
-					e.serverNames = append(e.serverNames, domain)
-				}
+			// keep the most recent names for a shared IP (CDN fronting many hosts):
+			// drop the oldest
+			keptNames := e.serverNames[max(0, len(e.serverNames)-maxServerNamesPerIp+1):]
+			serverNames := make([]string, len(keptNames)+1)
+			copy(serverNames, keptNames)
+			serverNames[len(keptNames)] = domain
+			if self.chargeLocked(addr, &e, reverseEntryByteCount(serverNames)) {
+				e.serverNames = serverNames
 				learned = append(learned, addr)
+			} else if !ok {
+				continue
 			}
-			e.lastActivityNanos = now
 			self.entries[addr] = e
+			self.peakEntryCount = max(self.peakEntryCount, len(self.entries))
 		}
+		self.compactLocked()
 	}()
 	// notify downstream (e.g. the multi-client's block-action decision caches) of
 	// the newly-learned names, OUTSIDE the lock, so subsequent block actions for
@@ -3808,6 +3909,82 @@ func (self *reverseIndex) record(addrs []netip.Addr, domain string) {
 	}
 }
 
+// chargeLocked moves the charge of addr's record, e, to byteCount. What it gains is
+// taken from the memory target (reserveDnsTargetRetained), the least-recently-active
+// other records going while the target lacks the room. False, with e's charge as it
+// was, when letting all of them go would not make it: they then stay.
+func (self *reverseIndex) chargeLocked(addr netip.Addr, e *reverseEntry, byteCount ByteCount) bool {
+	if byteCount < e.chargeByteCount {
+		self.memoryTarget.Release(e.chargeByteCount - byteCount)
+	} else if gainByteCount := byteCount - e.chargeByteCount; 0 < gainByteCount {
+		evict := func() bool {
+			return self.evictOldestSampleLocked(addr)
+		}
+		if !reserveDnsTargetRetained(self.memoryTarget, gainByteCount, self.chargeByteCount-e.chargeByteCount, evict) {
+			return false
+		}
+	}
+	self.chargeByteCount += byteCount - e.chargeByteCount
+	e.chargeByteCount = byteCount
+	return true
+}
+
+// removeLocked drops addr's record, e, and gives its charge back.
+func (self *reverseIndex) removeLocked(addr netip.Addr, e reverseEntry) {
+	delete(self.entries, addr)
+	if 0 < e.chargeByteCount {
+		self.memoryTarget.Release(e.chargeByteCount)
+		self.chargeByteCount -= e.chargeByteCount
+	}
+}
+
+// compactLocked moves the records to a new map once fewer than three quarters of the
+// most it held are left. A map keeps its table however many records leave it, so
+// without this their slots would stay held with their charges given back; until then
+// the charges of the records left cover the table (reverseEntryBaseByteCount).
+func (self *reverseIndex) compactLocked() {
+	if 3*self.peakEntryCount <= 4*len(self.entries) {
+		return
+	}
+	entries := make(map[netip.Addr]reverseEntry, len(self.entries))
+	maps.Copy(entries, self.entries)
+	self.entries = entries
+	self.peakEntryCount = len(entries)
+}
+
+// reclaim lets the least-recently-active records go (evictOldestSampleLocked) until
+// they give at least byteCount back to the memory target, or none are left: names are
+// retained state, and in-flight dns work that lacks the room goes before them. Called
+// with no lock of the target held. A closed index holds no charge, and keeps its
+// records for the adopt.
+func (self *reverseIndex) reclaim(byteCount ByteCount) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	keepByteCount := max(0, self.chargeByteCount-byteCount)
+	for keepByteCount < self.chargeByteCount && self.evictOldestSampleLocked(netip.Addr{}) {
+	}
+	self.compactLocked()
+}
+
+// close ends the index with its owner: every charge goes back to the memory target,
+// and nothing is recorded, adopted or charged after it, so an answer that a draining
+// flight still brings cannot charge a target its owner no longer answers for. The
+// records stay readable for the index that replaces it (adoptFrom), which charges its
+// own copies, and go with the closed owner.
+func (self *reverseIndex) close() {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	self.closed = true
+	for addr, e := range self.entries {
+		e.chargeByteCount = 0
+		self.entries[addr] = e
+	}
+	if 0 < self.chargeByteCount {
+		self.memoryTarget.Release(self.chargeByteCount)
+		self.chargeByteCount = 0
+	}
+}
+
 // addLearnedCallback registers a callback fired with the ips for which a new server
 // name was just learned.
 func (self *reverseIndex) addLearnedCallback(callback ServerNamesLearnedFunction) func() {
@@ -3817,28 +3994,32 @@ func (self *reverseIndex) addLearnedCallback(callback ServerNamesLearnedFunction
 	}
 }
 
-// evictOldestSampleLocked deletes the least-recently-active record of a
-// reverseEvictSampleSize sample (map iteration starts at a random bucket, so the
-// sample is effectively random): approximate LRU at O(sample) per over-cap insert.
-func (self *reverseIndex) evictOldestSampleLocked() {
+// evictOldestSampleLocked drops the least-recently-active record, other than except's,
+// of a reverseEvictSampleSize sample (map iteration starts at a random bucket, so the
+// sample is effectively random): approximate LRU at O(sample) per eviction. False when
+// there is no other record.
+func (self *reverseIndex) evictOldestSampleLocked(except netip.Addr) bool {
 	var oldestAddr netip.Addr
-	var oldestNanos int64
-	found := false
+	var oldest reverseEntry
 	i := 0
 	for addr, e := range self.entries {
-		if !found || e.lastActivityNanos < oldestNanos {
+		if addr == except {
+			continue
+		}
+		if i == 0 || e.lastActivityNanos < oldest.lastActivityNanos {
 			oldestAddr = addr
-			oldestNanos = e.lastActivityNanos
-			found = true
+			oldest = e
 		}
 		i += 1
 		if reverseEvictSampleSize <= i {
 			break
 		}
 	}
-	if found {
-		delete(self.entries, oldestAddr)
+	if i == 0 {
+		return false
 	}
+	self.removeLocked(oldestAddr, oldest)
+	return true
 }
 
 // serverNames returns the hostname(s) recorded for the given ip, for ServerName-based
@@ -3883,9 +4064,10 @@ func (self *reverseIndex) evictIdle(ttl time.Duration) {
 		defer self.lock.Unlock()
 		for addr, e := range self.entries {
 			if e.lastActivityNanos <= cutoff {
-				delete(self.entries, addr)
+				self.removeLocked(addr, e)
 			}
 		}
+		self.compactLocked()
 	}
 }
 
@@ -3912,48 +4094,55 @@ func (self *reverseIndex) shed() {
 	cutoff := times[len(times)/2]
 	for addr, e := range self.entries {
 		if e.lastActivityNanos < cutoff {
-			delete(self.entries, addr)
+			self.removeLocked(addr, e)
 		}
 	}
+	self.compactLocked()
 }
 
 // adoptFrom copies src's records into this index (keeping the more-recently-active on a
 // key collision), so a freshly built index inherits the names a prior instance learned —
 // e.g. across a mux rebuild on reconnect. Server names outlive the physical connection,
 // so carrying them avoids blanking the host feed for every already-open flow after a
-// reconnect. Callbacks are NOT copied (the new index has its own subscribers). No-op on a
-// nil src.
+// reconnect. Callbacks are NOT copied (the new index has its own subscribers). The
+// records are charged to this index's memory target as record charges them, whether src
+// still runs or closed first and gave its own charges back; one the target has no room
+// for is not adopted. No-op on a nil src, and on a closed index.
 func (self *reverseIndex) adoptFrom(src *reverseIndex) {
 	if src == nil {
 		return
 	}
 	// snapshot src under its lock, then merge under ours, so the two locks never nest.
-	// serverNames is deep-copied in the snapshot: record mutates a capped entry's slice
-	// in place, and src may still be recording (a draining prior mux) after the merge —
-	// the adopted entries must not share backing arrays with it
+	// The names slices are shared: no index changes one in place
 	var srcEntries map[netip.Addr]reverseEntry
 	func() {
 		src.lock.Lock()
 		defer src.lock.Unlock()
-		srcEntries = make(map[netip.Addr]reverseEntry, len(src.entries))
-		for addr, e := range src.entries {
-			e.serverNames = append([]string{}, e.serverNames...)
-			srcEntries[addr] = e
-		}
+		srcEntries = maps.Clone(src.entries)
 	}()
 	maxEntries := self.maxEntries()
 	self.lock.Lock()
 	defer self.lock.Unlock()
+	if self.closed {
+		return
+	}
 	for addr, e := range srcEntries {
 		existing, ok := self.entries[addr]
 		if ok && existing.lastActivityNanos >= e.lastActivityNanos {
 			continue
 		}
 		if !ok && maxEntries <= len(self.entries) {
-			self.evictOldestSampleLocked()
+			self.evictOldestSampleLocked(addr)
+		}
+		// src's charge stays src's: this record takes over the one it replaces
+		e.chargeByteCount = existing.chargeByteCount
+		if !self.chargeLocked(addr, &e, reverseEntryByteCount(e.serverNames)) {
+			continue
 		}
 		self.entries[addr] = e
+		self.peakEntryCount = max(self.peakEntryCount, len(self.entries))
 	}
+	self.compactLocked()
 }
 
 // count returns the number of records held (observability / tests).
@@ -4180,7 +4369,8 @@ func (self *UpgradeMux) ShedMemory() {
 // AdoptServerNames seeds this mux's reverse index with the names a prior mux learned,
 // so a rebuild (e.g. on reconnect / location change) doesn't blank the IP→hostname
 // affinity — and the block-action host feed — for flows the OS keeps open across the
-// reconnect (server names outlive the physical connection). No-op on a nil prior.
+// reconnect (server names outlive the physical connection). The prior mux may have closed
+// first, as the sdk closes it: its names outlive its Close. No-op on a nil prior.
 func (self *UpgradeMux) AdoptServerNames(prior *UpgradeMux) {
 	if prior == nil {
 		return
@@ -4190,6 +4380,9 @@ func (self *UpgradeMux) AdoptServerNames(prior *UpgradeMux) {
 
 func (self *UpgradeMux) Close() {
 	self.cancel()
+	// the names stay readable for a rebuilt mux's AdoptServerNames
+	self.reverse.close()
+	self.sni.close()
 	if self.firstLoad != nil {
 		self.firstLoad.Close()
 	}

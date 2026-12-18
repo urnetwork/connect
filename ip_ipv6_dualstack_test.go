@@ -38,7 +38,7 @@ func TestSniSnifferDualstack(t *testing.T) {
 	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
 		var captured []string
 		var capturedAddr netip.Addr
-		sniffer := newSniSniffer(DefaultSniSettings, func(dstAddr netip.Addr, serverName string) {
+		sniffer := newSniSniffer(DefaultSniSettings, nil, func(dstAddr netip.Addr, serverName string) {
 			captured = append(captured, serverName)
 			capturedAddr = dstAddr
 		})
