@@ -4488,13 +4488,13 @@ func extenderDialerPriority(connectMode ExtenderConnectMode) int {
 func extenderConfigsForCandidate(
 	candidate *ExtenderCandidate,
 	secret string,
-	spoofDomains []string,
+	spoofDomains *spoofDomainList,
 	borrowCountryCode string,
 ) []*ExtenderConfig {
 	extenderConfigs := []*ExtenderConfig{}
 	appendConfig := func(profile ExtenderProfile, dnsPorts []int) {
-		if 0 < len(spoofDomains) && profile.ConnectMode != ExtenderConnectModeWebRtc {
-			profile.ServerName = spoofDomains[mathrand.IntN(len(spoofDomains))]
+		if profile.ConnectMode != ExtenderConnectModeWebRtc {
+			profile.ServerName = spoofDomains.random()
 		}
 		if profile.Port <= 0 {
 			return

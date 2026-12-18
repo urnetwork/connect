@@ -199,7 +199,7 @@ func TestExtenderWebRtcDialerComesAfterDnsWithNoOuterName(t *testing.T) {
 		DnsPorts: []int{ExtenderDnsPort},
 		DnsTld:   DefaultExtenderDnsTld,
 	}
-	spoofDomains := []string{"a.example", "b.example", "c.example"}
+	spoofDomains := newSpoofDomainList([]string{"a.example", "b.example", "c.example"})
 	// the tcp shaping is drawn at random, so enough draws that a webrtc config
 	// taking it would show it
 	for range 64 {

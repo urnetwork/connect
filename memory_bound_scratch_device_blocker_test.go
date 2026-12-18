@@ -5,11 +5,12 @@ package connect
 // blocker allocates nothing and its lookups allocate nothing. While the user
 // has the blocker on, the device's BlockerUpdater applies the cached network
 // update at its start (loadCache) and replaces it about daily (check): it
-// reads the whole signed file into memory, copies it into the string the
-// tables slice, and keeps that copy while the blocker is on. Nothing charges
-// either. These tests size the update as the embedded data set (182,025 host
-// records, 0.9 MB), the size a nightly of the same feeds publishes; the
-// settings admit up to MaxFileBytes (2 MiB).
+// reads the signed file into one buffer sized from it, or takes the fetched
+// body, and the tables slice that one copy in place while the blocker is on.
+// The updater charges it (BlockerUpdater.HeldByteCount, which the device adds
+// to its memory use). These tests size the update as the embedded data set
+// (182,025 host records, 0.9 MB), the size a nightly of the same feeds
+// publishes; the settings admit up to MaxFileBytes (2 MiB).
 
 import (
 	"context"
@@ -53,12 +54,11 @@ func scratchDeviceBlockerUpdater(t *testing.T, publicKey ed25519.PublicKey, fetc
 }
 
 // A start with the blocker on and the update cached: loading the cache
-// allocates the file read, the copy the tables slice and the check, and keeps
-// the copy. What it allocates and what it keeps are at most what the load is
-// charged, which is nothing.
+// allocates the file read, which the tables slice, and the check, and keeps
+// the file. What it allocates and what it keeps are at most what the load is
+// charged, the file it holds, and blockerUpdateMemoryTestSlackByteCount (the
+// buffer's rounding to whole pages and the load's few small objects).
 func TestMemoryBoundScratchDeviceBlockerUpdateLoad(t *testing.T) {
-	scratchDeviceSkipUnbounded(t, "the blocker update's cache load at a start with the blocker on, 10 runs: allocates 2.9 MiB (the "+
-		"file read and its string copy) and keeps 0.88 to 0.89 MiB while the blocker is on; charged 0")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -80,25 +80,24 @@ func TestMemoryBoundScratchDeviceBlockerUpdateLoad(t *testing.T) {
 	}
 	allocByteCount := int64(after.allocByteCount - before.allocByteCount)
 	keptByteCount := int64(after.liveByteCount) - int64(before.liveByteCount)
-	t.Logf("the cache load: allocated %d bytes in %d objects, kept %d", allocByteCount,
-		after.allocObjectCount-before.allocObjectCount, keptByteCount)
-	const chargedByteCount = 0
-	if chargedByteCount < allocByteCount {
+	chargedByteCount := int64(updater.HeldByteCount())
+	t.Logf("the cache load: allocated %d bytes in %d objects, kept %d, charged %d", allocByteCount,
+		after.allocObjectCount-before.allocObjectCount, keptByteCount, chargedByteCount)
+	if chargedByteCount+blockerUpdateMemoryTestSlackByteCount < allocByteCount {
 		t.Errorf("the cache load allocates %d bytes, charged %d", allocByteCount, chargedByteCount)
 	}
-	if chargedByteCount < keptByteCount {
+	if chargedByteCount+blockerUpdateMemoryTestSlackByteCount < keptByteCount {
 		t.Errorf("the cache load keeps %d bytes, charged %d", keptByteCount, chargedByteCount)
 	}
 }
 
-// The daily check with a newer update served: it allocates the copy the new
-// tables slice and the cache file's write, and keeps the new copy in place of
-// the old. What it allocates is at most what the check is charged, which is
-// nothing (the fetched body is the fetch's, charged by the api's response
-// ledger, and is not counted here).
+// The daily check with a newer update served: the fetch allocated the body
+// before the check, and the check takes it, so the tables slice it in place
+// and the check allocates only the cache file's write and the tables. The
+// body it keeps, and what it allocates and keeps beside the body, are at most
+// what the check is charged, the body it holds, and
+// blockerUpdateMemoryTestSlackByteCount.
 func TestMemoryBoundScratchDeviceBlockerUpdateCheck(t *testing.T) {
-	scratchDeviceSkipUnbounded(t, "the blocker update's daily check with a newer update, 10 runs: allocates 0.89 MiB beside the "+
-		"fetched body (the tables' string copy) and keeps it; charged 0")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -118,11 +117,15 @@ func TestMemoryBoundScratchDeviceBlockerUpdateCheck(t *testing.T) {
 	}
 	allocByteCount := int64(after.allocByteCount - before.allocByteCount)
 	keptByteCount := int64(after.liveByteCount) - int64(before.liveByteCount)
-	t.Logf("the check: allocated %d bytes in %d objects beside the %d-byte body, kept %d", allocByteCount,
-		after.allocObjectCount-before.allocObjectCount, len(file), keptByteCount)
-	const chargedByteCount = 0
-	if chargedByteCount < allocByteCount {
-		t.Errorf("the check allocates %d bytes, charged %d", allocByteCount, chargedByteCount)
+	bodyByteCount := int64(cap(file))
+	chargedByteCount := int64(updater.HeldByteCount())
+	t.Logf("the check: allocated %d bytes in %d objects beside the %d-byte body, kept %d, charged %d", allocByteCount,
+		after.allocObjectCount-before.allocObjectCount, len(file), keptByteCount, chargedByteCount)
+	if chargedByteCount+blockerUpdateMemoryTestSlackByteCount < bodyByteCount+allocByteCount {
+		t.Errorf("the check allocates %d bytes beside the %d-byte body it keeps, charged %d", allocByteCount, bodyByteCount, chargedByteCount)
+	}
+	if chargedByteCount+blockerUpdateMemoryTestSlackByteCount < bodyByteCount+keptByteCount {
+		t.Errorf("the check keeps %d bytes beside the %d-byte body it keeps, charged %d", keptByteCount, bodyByteCount, chargedByteCount)
 	}
 }
 
