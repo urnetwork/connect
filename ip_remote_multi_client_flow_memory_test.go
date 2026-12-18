@@ -95,11 +95,10 @@ func TestMultiClientFlowMemoryChargesEachGenerationWhileTheTableHoldsIt(t *testi
 	})
 }
 
-// Below the cap, when the ledger cannot fund a new flow and the first exit of
-// its race, the table retires a generation cheap to lose for it, the least
-// recently active first: here a held UDP flow no exit answered, as a
-// startup's dead QUIC Initials hold the share. The retired flow's charge
-// funds the new one.
+// Below the cap, when the ledger cannot fund a new flow, the table retires a
+// generation cheap to lose for it, the least recently active first: here a
+// held UDP flow no exit answered, as a startup's dead QUIC Initials hold the
+// share. The retired flow's charge funds the new one.
 func TestMultiClientFlowMemoryRetiresACheapFlowWhenTheLedgerIsShort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		parent, budget := flowMemoryTestParent(t.Context(), 8)
@@ -126,6 +125,41 @@ func TestMultiClientFlowMemoryRetiresACheapFlowWhenTheLedgerIsShort(t *testing.T
 		}
 		if refused := parent.FlowMemoryRefusedCount(); refused != 0 {
 			t.Fatalf("%d refusals counted, want none", refused)
+		}
+		budget.Release(raced)
+	})
+}
+
+// Below the cap, a new flow the ledger can fund keeps every other flow, also
+// when no room is left beside it for its race: the races wait for their room,
+// and retiring a flow for them would bring it back as a new one, each turn
+// leaving the retired flow's other state outside the ledger.
+func TestMultiClientFlowMemoryKeepsCheapFlowsWhenTheNewGenerationFits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, budget := flowMemoryTestParent(t.Context(), 8)
+		charge := parent.settings.FlowGenerationByteCount
+		if parent.settings.FlowRaceByteCount <= 0 && parent.settings.FlowRaceExitByteCount <= 0 {
+			t.Fatal("the flows charge no race")
+		}
+		held, _, _ := parent.sendUpdate(flowReaperTestPath(4, IpProtocolUdp, 44000), flowPin{})
+		if held == nil {
+			t.Fatal("the first flow was refused")
+		}
+		// the ledger keeps room for one more generation and nothing beside it
+		raced := budget.TotalByteCount() - 2*charge
+		if !budget.TryReserve(raced) {
+			t.Fatal("reserve the races' bytes")
+		}
+		time.Sleep(time.Second)
+		update, _, _ := parent.sendUpdate(flowReaperTestPath(4, IpProtocolUdp, 44001), flowPin{})
+		if update == nil {
+			t.Fatal("a new flow the ledger funds was refused")
+		}
+		if heldNow, count := flowTableCapTestHeld(parent, held); !heldNow || held.IsDone() || count != 2 {
+			t.Fatalf("a flow was retired for a new one the ledger funds (first held %t, %d generations)", heldNow, count)
+		}
+		if used := budget.UsedByteCount(); used != raced+2*charge {
+			t.Fatalf("the ledger holds %d, want the races' %d and two generations' %d", used, raced, 2*charge)
 		}
 		budget.Release(raced)
 	})
