@@ -1,0 +1,181 @@
+package connect
+
+// Memory bound of a new flow's first offer to the remote multi client while
+// its windows have no provider, the state of a device's packet tunnel between
+// its start and its first providers, when the OS hands it the phone's queued
+// flows at once (sdk memory_bound_ios_flow_path_test.go). The first offer of
+// each flow opens its generation (sendUpdate), which joins the flow's
+// affinity groups, and is refused; the app's stack retransmits it. The
+// generation is held until a provider takes the flow or the reaper retires
+// it, so what the offer leaves in it is retained a held flow, and what the
+// offer builds and drops is a burst's garbage, which only the collector
+// bounds.
+//
+// Each test builds a multi client from connect's defaults (destination
+// affinity with hard affinity, the server name bridge and the cluster
+// fallback, as the device's) with an empty generator, and offers each flow's
+// SYN through the native entry the device's packet tunnel uses
+// (SendNativePacketBatch), every flow to a destination address of its own on
+// 443, with every allocation in the memory profile. Each reads the bytes of
+// its own sites, a flow.
+
+import (
+	"context"
+	"net"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/urnetwork/connect/protocol"
+)
+
+// The flows each measured burst offers.
+const memoryBoundMultiClientFirstOfferFlowCount = 256
+
+// A multi client from connect's defaults with no provider. The local route
+// refuses its dials: no flow here routes locally.
+func newMemoryBoundMultiClientFirstOfferClient(t *testing.T) *RemoteUserNatMultiClient {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	settings := DefaultMultiClientSettings()
+	settings.LocalDialContextSettings, _ = testRefusingLocalDialContextSettings()
+	multiClient := NewRemoteUserNatMultiClient(
+		ctx,
+		&testingEmptyMultiClientGenerator{},
+		func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {},
+		protocol.ProvideMode_Network,
+		settings,
+	)
+	t.Cleanup(func() {
+		cancel()
+		join, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if err := multiClient.CloseAndWait(join); err != nil {
+			t.Errorf("join the multi client: %v", err)
+		}
+	})
+	return multiClient
+}
+
+// The SYNs of flowCount new flows of ip version, each from its own source
+// port from sourcePortBase, each to its own documentation address from
+// addressIndex (192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24, 254 each,
+// or 2001:db8::/32), as pooled messages the offer takes.
+func memoryBoundMultiClientFirstOfferSyns(version int, flowCount int, sourcePortBase int, addressIndex int) [][]byte {
+	packets := make([][]byte, 0, flowCount)
+	for i := range flowCount {
+		path := &IpPath{
+			Version:         version,
+			Protocol:        IpProtocolTcp,
+			SourcePort:      sourcePortBase + i,
+			DestinationPort: 443,
+			SequenceNumber:  uint32(100000 + i),
+			Syn:             true,
+		}
+		index := addressIndex + i
+		switch version {
+		case 4:
+			path.SourceIp = net.IPv4(10, 1, 0, 2).To4()
+			prefix := [][3]byte{{192, 0, 2}, {198, 51, 100}, {203, 0, 113}}[(index/254)%3]
+			path.DestinationIp = net.IPv4(prefix[0], prefix[1], prefix[2], byte(1+index%254)).To4()
+		default:
+			path.SourceIp = net.ParseIP("fd00:1::2")
+			path.DestinationIp = net.ParseIP("2001:db8::")
+			path.DestinationIp[13] = byte(index / 254)
+			path.DestinationIp[15] = byte(1 + index%254)
+		}
+		packet := reraceTcpPacket(path, tcpFlagSyn, path.SequenceNumber, 0, nil)
+		packets = append(packets, MessagePoolCopy(packet))
+	}
+	return packets
+}
+
+// Offers the SYNs at once, as the device's native ingress does, with every
+// allocation in the memory profile; returns each site's growth over the
+// offer. Every SYN must be refused: no exit is on offer.
+func memoryBoundMultiClientFirstOfferProfile(
+	t *testing.T,
+	multiClient *RemoteUserNatMultiClient,
+	packets [][]byte,
+	classify memoryBoundIosDnsPathClassifier,
+) map[string]memoryBoundIosDnsPathSite {
+	t.Helper()
+	sites := map[string]memoryBoundIosDnsPathSite{}
+	withMemoryBoundIosDnsPathProfile(func() {
+		before := readMemoryBoundIosDnsPathProfile(classify)
+		accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network, packets, 0)
+		after := readMemoryBoundIosDnsPathProfile(classify)
+		if accepted != 0 {
+			t.Fatalf("the multi client took %d of %d SYNs with no exit on offer", accepted, len(packets))
+		}
+		for _, site := range memoryBoundIosDnsPathSitesSince(after, before, false) {
+			sites[site.site] = site
+		}
+	})
+	return sites
+}
+
+// The innermost function of an allocation's stack outside the runtime: the
+// function whose own statement allocated, an inlined one included.
+func memoryBoundMultiClientFirstOfferLeafOf(frames []runtime.Frame) string {
+	for _, frame := range frames {
+		if strings.HasPrefix(frame.Function, "runtime.") || strings.HasPrefix(frame.Function, "internal/") {
+			continue
+		}
+		return strings.TrimPrefix(frame.Function, "github.com/urnetwork/connect.")
+	}
+	return "other"
+}
+
+// A key's bytes in its allocation class: 64 for an Ip4Path, 80 for an Ip6Path.
+func memoryBoundMultiClientFirstOfferKeyByteCount(version int) int64 {
+	size := unsafe.Sizeof(Ip4Path{})
+	if version == 6 {
+		size = unsafe.Sizeof(Ip6Path{})
+	}
+	return int64((size + 15) / 16 * 16)
+}
+
+// A held flow's generation records the groups it joined. It recorded them in
+// two maps, one a version, whose first entry allocates a table of eight slots
+// (576 bytes for Ip4Path keys, beside two 48-byte map headers), for the one
+// group a new flow joins. Its offer must allocate nothing in sendUpdate's own
+// statements, and its group list one key a group: one key a flow here, each
+// flow to a destination of its own on 443 (a destination group).
+func TestMemoryBoundMultiClientFirstOfferGenerationListsItsGroups(t *testing.T) {
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		// the first flows build what any flow needs once
+		if accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network,
+			memoryBoundMultiClientFirstOfferSyns(version, 8, 60000, 600), 0); accepted != 0 {
+			t.Fatalf("v%d: the multi client took %d warm-up SYNs with no exit on offer", version, accepted)
+		}
+		packets := memoryBoundMultiClientFirstOfferSyns(version, memoryBoundMultiClientFirstOfferFlowCount, 20000, 0)
+		sites := memoryBoundMultiClientFirstOfferProfile(t, multiClient, packets, memoryBoundMultiClientFirstOfferLeafOf)
+
+		sendUpdateByteCount := int64(0)
+		groupListByteCount := int64(0)
+		for name, site := range sites {
+			switch {
+			case strings.HasSuffix(name, "(*RemoteUserNatMultiClient).sendUpdate"):
+				sendUpdateByteCount += site.allocByteCount
+			case strings.Contains(name, "(*affinityGroupSet[") && strings.HasSuffix(name, "]).add"):
+				groupListByteCount += site.allocByteCount
+			}
+		}
+		flowCount := int64(memoryBoundMultiClientFirstOfferFlowCount)
+		keyByteCount := memoryBoundMultiClientFirstOfferKeyByteCount(version)
+		t.Logf("[memory-bound-multi-client] v%d first offer of %d new flows: sendUpdate's own %d bytes (%d a flow), group lists %d bytes (%d a flow, bound %d)",
+			version, flowCount, sendUpdateByteCount, sendUpdateByteCount/flowCount, groupListByteCount, groupListByteCount/flowCount, keyByteCount)
+		if sendUpdateByteCount != 0 {
+			t.Errorf("v%d: the first offers of %d new flows allocated %d bytes in sendUpdate's own statements (%d a flow): a generation's groups recorded in a map",
+				version, flowCount, sendUpdateByteCount, sendUpdateByteCount/flowCount)
+		}
+		if keyByteCount*flowCount < groupListByteCount {
+			t.Errorf("v%d: the generations of %d new flows listed their groups in %d bytes (%d a flow), past one %d-byte key a flow",
+				version, flowCount, groupListByteCount, groupListByteCount/flowCount, keyByteCount)
+		}
+	}
+}

@@ -99,7 +99,7 @@ func registerScoredDonorFlow(mc *RemoteUserNatMultiClient, ipPath *IpPath, exit 
 	mc.ip4PathUpdates[ip4Path] = update
 	for _, affinityIpPath := range mc.affinityIpPathsWithLock(ipPath) {
 		affinityIp4Path := affinityIpPath.ToIp4Path()
-		update.affinityIp4Paths[affinityIp4Path] = true
+		update.affinityIp4Paths.add(affinityIp4Path)
 		paths, ok := mc.affinityIp4Paths[affinityIp4Path]
 		if !ok {
 			paths = map[Ip4Path]time.Time{}

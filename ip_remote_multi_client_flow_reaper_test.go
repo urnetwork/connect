@@ -127,7 +127,7 @@ func TestDetachIdleFlowsCleansRoutingAndPreservesNextDeadline(t *testing.T) {
 	expired.activityTime = now.Add(-2 * time.Minute)
 	expiredKey := expiredPath.ToIp4Path()
 	affinityKey := (&IpPath{Version: 4, DestinationIp: expiredPath.DestinationIp}).ToIp4Path()
-	expired.affinityIp4Paths[affinityKey] = true
+	expired.affinityIp4Paths.add(affinityKey)
 	client := &multiClientChannel{ctx: ctx}
 	expired.client.Store(client)
 	parent.ip4PathUpdates[expiredKey] = expired

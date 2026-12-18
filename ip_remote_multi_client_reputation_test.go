@@ -34,12 +34,10 @@ func reputationTestParent(names ...string) *RemoteUserNatMultiClient {
 
 func reputationTestUpdate(path *IpPath, affinityName string) *multiClientChannelUpdate {
 	update := &multiClientChannelUpdate{
-		ipPath:           path,
-		affinityIp4Paths: map[Ip4Path]bool{},
-		affinityIp6Paths: map[Ip6Path]bool{},
+		ipPath: path,
 	}
 	if affinityName != "" {
-		update.affinityIp4Paths[(&IpPath{ServerName: affinityName}).ToIp4Path()] = true
+		update.affinityIp4Paths.add((&IpPath{ServerName: affinityName}).ToIp4Path())
 	}
 	return update
 }

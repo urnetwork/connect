@@ -4507,7 +4507,7 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 		if createTime.IsZero() {
 			createTime = update.openTime
 		}
-		for affinityPath := range update.affinityIp4Paths {
+		for _, affinityPath := range update.affinityIp4Paths {
 			paths := ip4[affinityPath]
 			if paths == nil {
 				paths = map[Ip4Path]time.Time{}
@@ -4525,7 +4525,7 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 		if createTime.IsZero() {
 			createTime = update.openTime
 		}
-		for affinityPath := range update.affinityIp6Paths {
+		for _, affinityPath := range update.affinityIp6Paths {
 			paths := ip6[affinityPath]
 			if paths == nil {
 				paths = map[Ip6Path]time.Time{}
@@ -4573,7 +4573,7 @@ func (self *RemoteUserNatMultiClient) deleteIp4PathUpdateWithLock(path Ip4Path) 
 
 // called with stateLock
 func (self *RemoteUserNatMultiClient) markStaleAffinityIp4WithLock(path Ip4Path, previous *multiClientChannelUpdate) {
-	for group := range previous.affinityIp4Paths {
+	for _, group := range previous.affinityIp4Paths {
 		if _, ok := self.affinityIp4Paths[group][path]; !ok {
 			continue
 		}
@@ -4671,7 +4671,7 @@ func (self *RemoteUserNatMultiClient) deleteIp6PathUpdateWithLock(path Ip6Path) 
 
 // called with stateLock
 func (self *RemoteUserNatMultiClient) markStaleAffinityIp6WithLock(path Ip6Path, previous *multiClientChannelUpdate) {
-	for group := range previous.affinityIp6Paths {
+	for _, group := range previous.affinityIp6Paths {
 		if _, ok := self.affinityIp6Paths[group][path]; !ok {
 			continue
 		}
@@ -6225,11 +6225,11 @@ func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChan
 			// and they leave with it; the later generation's own entries stay.
 			if current := self.ip4PathUpdates[ip4Path]; current == update {
 				self.deleteIp4PathUpdateWithLock(ip4Path)
-				for affinityIp4Path := range update.affinityIp4Paths {
+				for _, affinityIp4Path := range update.affinityIp4Paths {
 					self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
 				}
 			} else {
-				for affinityIp4Path := range update.affinityIp4Paths {
+				for _, affinityIp4Path := range update.affinityIp4Paths {
 					if self.staleAffinityIp4Paths[affinityIp4Path][ip4Path] {
 						self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
 					}
@@ -6239,11 +6239,11 @@ func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChan
 			ip6Path := update.ipPath.ToIp6Path()
 			if current := self.ip6PathUpdates[ip6Path]; current == update {
 				self.deleteIp6PathUpdateWithLock(ip6Path)
-				for affinityIp6Path := range update.affinityIp6Paths {
+				for _, affinityIp6Path := range update.affinityIp6Paths {
 					self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
 				}
 			} else {
-				for affinityIp6Path := range update.affinityIp6Paths {
+				for _, affinityIp6Path := range update.affinityIp6Paths {
 					if self.staleAffinityIp6Paths[affinityIp6Path][ip6Path] {
 						self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
 					}
@@ -6514,7 +6514,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			followWinner, sawScatter := false, false
 			for _, affinityIpPath := range affinityIpPaths {
 				affinityIp4Path := affinityIpPath.ToIp4Path()
-				update.affinityIp4Paths[affinityIp4Path] = true
+				update.affinityIp4Paths.add(affinityIp4Path)
 				if !hardAffinity {
 					// Retain only the update-local measurement key. The
 					// reverse donor index would consume map entries and a
@@ -6561,7 +6561,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
 				for _, fallbackIpPath := range self.affinityFallbackIpPathsWithLock(ipPath) {
 					fallbackIp4Path := fallbackIpPath.ToIp4Path()
-					if update.affinityIp4Paths[fallbackIp4Path] {
+					if update.affinityIp4Paths.has(fallbackIp4Path) {
 						// already joined and scanned above
 						continue
 					}
@@ -6632,7 +6632,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			followWinner, sawScatter := false, false
 			for _, affinityIpPath := range affinityIpPaths {
 				affinityIp6Path := affinityIpPath.ToIp6Path()
-				update.affinityIp6Paths[affinityIp6Path] = true
+				update.affinityIp6Paths.add(affinityIp6Path)
 				if !hardAffinity {
 					continue
 				}
@@ -6667,7 +6667,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
 				for _, fallbackIpPath := range self.affinityFallbackIpPathsWithLock(ipPath) {
 					fallbackIp6Path := fallbackIpPath.ToIp6Path()
-					if update.affinityIp6Paths[fallbackIp6Path] {
+					if update.affinityIp6Paths.has(fallbackIp6Path) {
 						// already joined and scanned above
 						continue
 					}
@@ -7118,22 +7118,22 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 				switch update.ipPath.Version {
 				case 4:
 					path := update.ipPath.ToIp4Path()
-					for affinityPath := range update.affinityIp4Paths {
+					for _, affinityPath := range update.affinityIp4Paths {
 						if _, found := self.affinityIp4Paths[affinityPath][path]; found {
 							affinityInvalidations += 1
 						}
 						self.leaveAffinityIp4WithLock(affinityPath, path)
-						delete(update.affinityIp4Paths, affinityPath)
 					}
+					update.affinityIp4Paths = nil
 				case 6:
 					path := update.ipPath.ToIp6Path()
-					for affinityPath := range update.affinityIp6Paths {
+					for _, affinityPath := range update.affinityIp6Paths {
 						if _, found := self.affinityIp6Paths[affinityPath][path]; found {
 							affinityInvalidations += 1
 						}
 						self.leaveAffinityIp6WithLock(affinityPath, path)
-						delete(update.affinityIp6Paths, affinityPath)
 					}
+					update.affinityIp6Paths = nil
 				}
 			}
 
@@ -7488,14 +7488,14 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 			continue
 		}
 		var group *rebindGroup
-		for affinityIp4Path, _ := range update.affinityIp4Paths {
+		for _, affinityIp4Path := range update.affinityIp4Paths {
 			if g, ok := groupByIp4[affinityIp4Path]; ok {
 				group = g
 				break
 			}
 		}
 		if group == nil {
-			for affinityIp6Path, _ := range update.affinityIp6Paths {
+			for _, affinityIp6Path := range update.affinityIp6Paths {
 				if g, ok := groupByIp6[affinityIp6Path]; ok {
 					group = g
 					break
@@ -7507,10 +7507,10 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 			groups = append(groups, group)
 		}
 		group.updates = append(group.updates, update)
-		for affinityIp4Path, _ := range update.affinityIp4Paths {
+		for _, affinityIp4Path := range update.affinityIp4Paths {
 			groupByIp4[affinityIp4Path] = group
 		}
-		for affinityIp6Path, _ := range update.affinityIp6Paths {
+		for _, affinityIp6Path := range update.affinityIp6Paths {
 			groupByIp6[affinityIp6Path] = group
 		}
 	}
@@ -12503,6 +12503,25 @@ func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 	return localUserNat.CloseAndWait(ctx)
 }
 
+// The affinity groups a flow generation joined (sendUpdate,
+// joinRenewedAffinityWithLock), each once, in join order. A generation joins
+// one group, or a few when its destination has several server names, so they
+// are a list: a map's first entry allocates a table of eight slots, 576 bytes
+// for Ip4Path keys, and every new flow's generation held one, with an empty
+// map for the other ip version beside it.
+type affinityGroupSet[P comparable] []P
+
+func (self affinityGroupSet[P]) has(group P) bool {
+	return slices.Contains(self, group)
+}
+
+// Adds group, once.
+func (self *affinityGroupSet[P]) add(group P) {
+	if !self.has(group) {
+		*self = append(*self, group)
+	}
+}
+
 type multiClientChannelUpdate struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -12622,13 +12641,16 @@ type multiClientChannelUpdate struct {
 	dialFailedSyn     uint32
 	dialFailedSynEnd  uint32
 	dialFailedSynSeen bool
+	// Whether this attempt claimed its service refresh
+	// (ip_remote_multi_client_service_refresh.go); packed beside the flag
+	// above, which keeps the generation in its 1024-byte allocation class.
+	serviceRefreshRequested bool
 	// Source-observed attempt time/version, independent of collapse replay.
 	discoveryAttemptStarted time.Time
 	discoveryAttemptStamp   atomic.Uint64
 	// The source's latest native SYN, a same-ISN retransmission included, and
 	// never a paid replay. Publication reads its silence. Guarded by stateLock.
-	nativeSynOfferTime      time.Time
-	serviceRefreshRequested bool
+	nativeSynOfferTime time.Time
 	// Exact optional acquisition lineage survives metadata successors and
 	// receive-cache release; a new native attempt invalidates it.
 	serviceRefreshLineage        atomic.Uint64
@@ -12740,9 +12762,10 @@ type multiClientChannelUpdate struct {
 	egressAckSeen      bool   // guarded by stateLock
 	ingressAckSeen     bool   // guarded by stateLock
 
-	// affinityIp{4,6}Paths are guarded by the parent stateLock (creation only).
-	affinityIp4Paths map[Ip4Path]bool
-	affinityIp6Paths map[Ip6Path]bool
+	// The affinity groups the generation joined (affinityGroupSet). Guarded
+	// by the parent stateLock (creation only).
+	affinityIp4Paths affinityGroupSet[Ip4Path]
+	affinityIp6Paths affinityGroupSet[Ip6Path]
 
 	// probe marks this update as a provider-qualification probe rather than an
 	// application flow, and carries the probe's completion state. Non-nil only
@@ -12768,13 +12791,11 @@ func newMultiClientChannelUpdate(ctx context.Context, ipPath *IpPath) *multiClie
 		ipPath = &owned
 	}
 	return &multiClientChannelUpdate{
-		ctx:              cancelCtx,
-		cancel:           cancel,
-		openTime:         createTime,
-		client:           multiClientAffinityBinding{originTime: createTime},
-		ipPath:           ipPath,
-		affinityIp4Paths: map[Ip4Path]bool{},
-		affinityIp6Paths: map[Ip6Path]bool{},
+		ctx:      cancelCtx,
+		cancel:   cancel,
+		openTime: createTime,
+		client:   multiClientAffinityBinding{originTime: createTime},
+		ipPath:   ipPath,
 	}
 }
 

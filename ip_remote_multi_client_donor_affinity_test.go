@@ -52,7 +52,7 @@ func registerDonorFlow(mc *RemoteUserNatMultiClient, ipPath *IpPath, exit *multi
 	mc.ip4PathUpdates[ip4Path] = update
 	for _, affinityIpPath := range mc.affinityIpPathsWithLock(ipPath) {
 		affinityIp4Path := affinityIpPath.ToIp4Path()
-		update.affinityIp4Paths[affinityIp4Path] = true
+		update.affinityIp4Paths.add(affinityIp4Path)
 		paths, ok := mc.affinityIp4Paths[affinityIp4Path]
 		if !ok {
 			paths = map[Ip4Path]time.Time{}
@@ -141,7 +141,7 @@ func TestDonorAffinityDisabledFreshFlowReachesRace(t *testing.T) {
 		t.Fatal("fresh flow lost its bounded affinity-performance key")
 	}
 
-	for key := range update2.affinityIp4Paths {
+	for _, key := range update2.affinityIp4Paths {
 		if _, retained := mc.affinityIp4Paths[key][update2.ipPath.ToIp4Path()]; retained {
 			t.Fatal("disabled affinity retained a reverse donor-index entry")
 		}

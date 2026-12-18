@@ -161,13 +161,13 @@ func (self *RemoteUserNatMultiClient) joinRenewedAffinityWithLock(update *multiC
 		switch update.ipPath.Version {
 		case 4:
 			key := path.ToIp4Path()
-			update.affinityIp4Paths[key] = true
+			update.affinityIp4Paths.add(key)
 			if hardAffinity {
 				self.joinAffinityIp4WithLock(key, update.ipPath.ToIp4Path(), time.Now())
 			}
 		case 6:
 			key := path.ToIp6Path()
-			update.affinityIp6Paths[key] = true
+			update.affinityIp6Paths.add(key)
 			if hardAffinity {
 				self.joinAffinityIp6WithLock(key, update.ipPath.ToIp6Path(), time.Now())
 			}

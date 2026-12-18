@@ -129,12 +129,12 @@ func clientFailsUpdateReputation(client *multiClientChannel, update *multiClient
 		return false
 	}
 	for _, failure := range client.args.ReputationFailures {
-		for path := range update.affinityIp4Paths {
+		for _, path := range update.affinityIp4Paths {
 			if reputationFailureMatchesAffinityName(failure, path.ServerName) {
 				return true
 			}
 		}
-		for path := range update.affinityIp6Paths {
+		for _, path := range update.affinityIp6Paths {
 			if reputationFailureMatchesAffinityName(failure, path.ServerName) {
 				return true
 			}

@@ -37,7 +37,7 @@ func bindH1MediaFlow(
 	update.receivedInbound.Store(true)
 	update.activityTime = now
 	pathKey := path.ToIp4Path()
-	update.affinityIp4Paths[affinityKey] = true
+	update.affinityIp4Paths.add(affinityKey)
 	parent.ip4PathUpdates[pathKey] = update
 	parent.flowUpdates[update] = true
 	paths := parent.affinityIp4Paths[affinityKey]
