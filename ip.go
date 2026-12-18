@@ -3146,7 +3146,6 @@ func newUdpBuffer[BufferId comparable](
 		log:                 loggerOrDefault(udpBufferSettings.Log),
 		receiveCallback:     receiveCallback,
 		udpBufferSettings:   udpBufferSettings,
-		receiveDispatcher:   newUdpReceiveDispatcher(ctx, udpBufferSettings),
 		sharedLifecycleWake: make(chan struct{}, 1),
 		sequences:           map[BufferId]*UdpSequence{},
 		sourceSequences:     map[TransferPath]map[BufferId]*UdpSequence{},
@@ -3184,6 +3183,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 ) (bool, error) {
 	source = source.LocalMask()
 	var createdSequence *UdpSequence
+	var admissionErr error
 	initSequence := func(skip *UdpSequence) *UdpSequence {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
@@ -3198,6 +3198,12 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			} else {
 				self.removeSequenceWithLock(bufferId, sequence)
 			}
+		}
+
+		// A datagram waiting for this lock may have outlived its buffer.
+		if self.ctx.Err() != nil {
+			admissionErr = errors.New("Done.")
+			return nil
 		}
 
 		// a foreign flow goes before a local one when the hook takes shares
@@ -3273,6 +3279,11 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		sequence.receiveTransferPacketsCallback = self.receiveTransferPacketsCallback
 		sequence.prepareReturnReadCallback = self.prepareReturnReadCallback
 		sequence.providerReturnCapacity = self.providerReturnCapacity
+		// The first admitted flow owns setup under the buffer lock. An unused
+		// address family needs no receive queues.
+		if self.receiveDispatcher == nil {
+			self.receiveDispatcher = newUdpReceiveDispatcher(self.ctx, self.udpBufferSettings)
+		}
 		sequence.receiveDispatcher = self.receiveDispatcher
 		sequence.receiveShard = self.receiveDispatcher.assignShard()
 		if self.socketReadPoller == nil {
@@ -3366,7 +3377,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	sendItem.udp.egressPeer = nil
 	sequence := initSequence(nil)
 	if sequence == nil {
-		return false, nil
+		return false, admissionErr
 	}
 	if before := self.udpBufferSettings.beforeSequenceSendForTest; before != nil {
 		before(sequence)
@@ -3386,7 +3397,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		}
 		sequence = initSequence(sequence)
 		if sequence == nil {
-			return false, nil
+			return false, admissionErr
 		}
 		var err error
 		accepted, err = sequence.send(sendItem, timeout)
