@@ -385,8 +385,17 @@ func (self *PlatformAuthPolicy) CheckKeyHistoryAttestation(
 // the check refuses (ExtenderDirectoryRefuseFromRelease); nil in log mode,
 // whatever the outcome.
 func (self *PlatformAuthPolicy) CheckExtenderDirectoryProof(kind uint8, body []byte, encodedProof []byte) error {
+	_, err := self.checkExtenderDirectoryProof(kind, body, encodedProof)
+	return err
+}
+
+// As CheckExtenderDirectoryProof, with the outcome it counted, after its
+// check's prefix (platformSignatureOutcomeSuffixes): "" when it checked
+// nothing. The directory keeps the outcome beside a record it holds once the
+// record's proof is dropped (ExtenderDirectory.checkPostQuantumRecord).
+func (self *PlatformAuthPolicy) checkExtenderDirectoryProof(kind uint8, body []byte, encodedProof []byte) (string, error) {
 	if self == nil || !self.postQuantum.Load() {
-		return nil
+		return "", nil
 	}
 	outcome := func() string {
 		if len(encodedProof) == 0 {
@@ -400,5 +409,5 @@ func (self *PlatformAuthPolicy) CheckExtenderDirectoryProof(kind uint8, body []b
 			return verified.VerifyExtenderDirectoryProof(kind, body, proof)
 		})
 	}()
-	return self.noteSignature(PlatformSignatureCheckExtenderDirectory, outcome)
+	return outcome, self.noteSignature(PlatformSignatureCheckExtenderDirectory, outcome)
 }

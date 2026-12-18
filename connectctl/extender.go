@@ -664,6 +664,11 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	if store := run.directoryStore(); store != nil {
 		directorySettings.Store = store
 	}
+	// the feed server below serves the directory for the life of the
+	// process, with the post-quantum proofs of what it holds to the clients
+	// that ask (G8): so the directory keeps them from its load on, and a
+	// restart serves the proofs it stored
+	directorySettings.KeepPostQuantumProofs = true
 	run.directory = connect.NewExtenderDirectory(ctx, directorySettings)
 	run.closers = append(run.closers, run.directory.Close)
 
