@@ -215,7 +215,7 @@ func (self *dohClient) postQuantumHeld(dohUrl string) bool {
 	if self.testingBuiltInDohUrl != nil {
 		return self.testingBuiltInDohUrl(dohUrl)
 	}
-	return dohEndpointBuiltIn(dohUrl)
+	return self.servers.builtIn(dohUrl)
 }
 
 // The http client a request to dohUrl goes out on now: the post-quantum one

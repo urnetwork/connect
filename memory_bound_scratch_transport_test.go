@@ -317,7 +317,7 @@ func TestMemoryBoundScratchTransportH1FrameAllocation(t *testing.T) {
 // One message each way on a live h3 carrier's reliable stream lane (a
 // message too large for a DATAGRAM). Charged per message: nothing.
 func TestMemoryBoundScratchTransportH3StreamFrameAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 stream message round trip: 5.2-6.0 KiB and 85-93 objects/message (qlog events of the packet stats tracer, timers, packet buffers), charged 0")
+	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 stream message round trip: 5.9-6.1 KiB and 91-93 objects/message (3.2 KiB of qlog events, which the send flight's trace of retained byte accounting keeps quic-go building for its acknowledgements while the packet stats record the handshake only; timers, packet buffers), charged 0")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -327,7 +327,7 @@ func TestMemoryBoundScratchTransportH3StreamFrameAllocation(t *testing.T) {
 // One message each way on a live h3 carrier's DATAGRAM lane. Charged per
 // message: nothing.
 func TestMemoryBoundScratchTransportH3DatagramFrameAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 DATAGRAM message round trip: 3.8-4.2 KiB and 33 objects/message (three payload copies in quic-go, qlog events, timers), charged 0")
+	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 DATAGRAM message round trip: 3.8-4.1 KiB and 33 objects/message (three payload copies in quic-go, qlog events of the send flight's trace of retained byte accounting, timers), charged 0")
 	if allocationsInFreshProcess(t) {
 		return
 	}

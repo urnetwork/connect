@@ -828,6 +828,10 @@ type DohCache struct {
 	// one permitted consumer while it is disabled (see resolve)
 	dohServerNames map[string]bool
 
+	// the server lists of the settings and their urls' parses
+	// (dohServerLists), shared with the cache's clients
+	servers *dohServerLists
+
 	// the pinned DoH server hosts (DnsResolverSettings.DohServerHostAddrs, see
 	// dohPinnedHostAddrs): a lookup of one answers its addresses (see lookup)
 	// and is never resolved, and every DoH client dials them
@@ -1557,16 +1561,19 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	}
 
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
+	// the server lists and their urls' parses, once for the cache's life
+	servers := newDohServerLists(settings)
 
 	return &DohCache{
-		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
-		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
+		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
+		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
 		remoteResolver:        remoteResolver,
 		localResolver:         localResolver,
 		bootstrapLookupIP:     newBootstrapPlainDnsLookup(settings, lifecycle, netDialer),
 		settings:              settings,
 		log:                   loggerOrDefault(settings.Log),
 		dohServerNames:        dohServerNames,
+		servers:               servers,
 		pinnedHostAddrs:       pinnedHostAddrs,
 		queryResultExpiration: map[DohKey]*DohResult{},
 		inflight:              map[DohKey]*dohFlight{},
@@ -1718,10 +1725,10 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 	switch {
 	case rs.EnableRemoteDoh:
 		client = self.remoteClient
-		dohUrls = remoteDohUrls(settings, settings.IpVersion)
+		dohUrls = self.servers.remoteDohUrls(settings)
 	case rs.EnableLocalDoh:
 		client = self.localClient
-		dohUrls = localDohUrls(settings, settings.IpVersion)
+		dohUrls = self.servers.localDohUrls(settings)
 	default:
 		return false
 	}
@@ -1764,7 +1771,7 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 			result, queryErr := client.queryWireDetailed(queryCtx, dohUrl, "A", dohWarmDomain)
 			// a built-in endpoint's filtered answer earns no success credit here
 			// either (see dohBuiltInEndpoints)
-			if dohEndpointGuarded(dohUrl) {
+			if self.servers.guarded(dohUrl) {
 				result = dohGuardedResult(result)
 			}
 			ok := 0 < len(result.AddrTtls) || result.Miss
@@ -1826,7 +1833,7 @@ func (self *DohCache) probe(ctx context.Context, name string) []DnsResolverProbe
 	if rs == nil || !rs.EnableRemoteDoh || settings.RequestTimeout <= 0 {
 		return nil
 	}
-	dohUrls := remoteDohUrls(settings, settings.IpVersion)
+	dohUrls := self.servers.remoteDohUrls(settings)
 	if len(dohUrls) == 0 {
 		return nil
 	}
@@ -2240,7 +2247,7 @@ func (self *DohCache) storeForward(qType dnsmessage.Type, domain string, respons
 	}
 	if !positive {
 		r.Miss = true
-		if dohEndpointGuarded(server) {
+		if self.servers.guarded(server) {
 			// one source alone answered (see DohSettings.LoneMissExpiration)
 			r.MissExpiration = self.settings.LoneMissExpiration
 		}
@@ -2453,7 +2460,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 		if rs.EnableRemoteDoh {
 			remote := self.remoteClient.forwardRaw(
 				forwardCtx,
-				remoteDohUrls(self.settings, self.settings.IpVersion),
+				self.servers.remoteDohUrls(self.settings),
 				qType,
 				self.settings,
 				domain,
@@ -2467,7 +2474,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 		if rs.EnableLocalDoh {
 			local := self.localClient.forwardRaw(
 				forwardCtx,
-				localDohUrls(self.settings, self.settings.IpVersion),
+				self.servers.localDohUrls(self.settings),
 				qType,
 				self.settings,
 				domain,
@@ -2553,7 +2560,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	}
 
 	if !dohServerName && self.settings.DnsResolverSettings.EnableRemoteDoh {
-		queryResult := self.remoteClient.queryResult(resolverCtx, remoteDohUrls(self.settings, self.settings.IpVersion), q.RecordType, self.settings, q.Domain)
+		queryResult := self.remoteClient.queryResult(resolverCtx, self.servers.remoteDohUrls(self.settings), q.RecordType, self.settings, q.Domain)
 
 		for addr, ttlSeconds := range queryResult.AddrTtls {
 			addrExpirations[addr] = now.Add(max(time.Duration(ttlSeconds)*time.Second, minCacheTtl))
@@ -2583,7 +2590,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	}
 
 	if len(addrExpirations) == 0 && !dohServerName && self.settings.DnsResolverSettings.EnableLocalDoh {
-		queryResult := self.localClient.queryResult(resolverCtx, localDohUrls(self.settings, self.settings.IpVersion), q.RecordType, self.settings, q.Domain)
+		queryResult := self.localClient.queryResult(resolverCtx, self.servers.localDohUrls(self.settings), q.RecordType, self.settings, q.Domain)
 
 		for addr, ttlSeconds := range queryResult.AddrTtls {
 			addrExpirations[addr] = now.Add(max(time.Duration(ttlSeconds)*time.Second, minCacheTtl))
@@ -2911,6 +2918,12 @@ func remoteIpv6Unroutable(settings *DohSettings) bool {
 // The remote ipv6 servers are left out while the remote path cannot carry ipv6
 // (DohSettings.RemoteIpv6Unroutable).
 func remoteDohUrls(settings *DohSettings, ipVersion int) []string {
+	return remoteDohUrlsWithIpv6(settings, ipVersion, remoteIpv6Unroutable(settings))
+}
+
+// remoteDohUrls with whether the remote path cannot carry ipv6 given, rather
+// than read from the owner now.
+func remoteDohUrlsWithIpv6(settings *DohSettings, ipVersion int, ipv6Unroutable bool) []string {
 	rs := settings.DnsResolverSettings
 	remoteDohUrlsIpv4 := rs.RemoteDohUrlsIpv4
 	remoteDohUrlsIpv6 := rs.RemoteDohUrlsIpv6
@@ -2924,7 +2937,7 @@ func remoteDohUrls(settings *DohSettings, ipVersion int) []string {
 			remoteDohUrlsIpv6 = controlDohUrlsFirst(regionalDohUrlsIpv6, remoteDohUrlsIpv6)
 		}
 	}
-	if remoteIpv6Unroutable(settings) {
+	if ipv6Unroutable {
 		// a dial of an ipv6 server could only wait out its timeout: no exit
 		// carries ipv6
 		remoteDohUrlsIpv6 = nil
@@ -2935,6 +2948,122 @@ func remoteDohUrls(settings *DohSettings, ipVersion int) []string {
 func localDohUrls(settings *DohSettings, ipVersion int) []string {
 	rs := settings.DnsResolverSettings
 	return dohUrlsFor(rs.LocalDohUrlsIpv4, rs.LocalDohUrlsIpv6, ipVersion)
+}
+
+// The DoH servers of one owner's settings, built with the owner (NewDohCache)
+// and only read after: the lists its lookups, forwards, warm-ups and probes
+// walk, and what each listed url's parse says. The lists change only with the
+// settings, and a settings change builds a new owner, so building them again
+// for every lookup and every forward attempt, with their operator pairs
+// (dualStackList, familySiblings) and a parse of each url (dohUrlFamily,
+// DohUrlForLog, dohEndpointKey), was about 4 KB of garbage a query.
+//
+// One owner's: its remote and local clients share it, and no other owner
+// does (CODESTYLE, the DoH owner boundary). Immutable, so safe for concurrent
+// use; the lists it returns are shared and must not be changed. A nil
+// *dohServerLists, a client's outside a cache (the one-shot lookups), builds
+// each answer when asked, as before.
+type dohServerLists struct {
+	// remoteDohUrls of the owner's ip version while the remote path carries
+	// ipv6, and while it cannot (DohSettings.RemoteIpv6Unroutable)
+	remote               []string
+	remoteIpv6Unroutable []string
+	// localDohUrls of the owner's ip version
+	local []string
+	// the parse of each url the lists hold
+	urls map[string]dohServerUrl
+}
+
+// What one DoH url's parse says.
+type dohServerUrl struct {
+	// dohUrlFamily
+	family int
+	// DohUrlForLog
+	logUrl string
+	// dohEndpointBuiltIn
+	builtIn bool
+}
+
+func newDohServerLists(settings *DohSettings) *dohServerLists {
+	lists := &dohServerLists{
+		urls: map[string]dohServerUrl{},
+	}
+	if settings.DnsResolverSettings == nil {
+		return lists
+	}
+	lists.remote = remoteDohUrlsWithIpv6(settings, settings.IpVersion, false)
+	lists.remoteIpv6Unroutable = remoteDohUrlsWithIpv6(settings, settings.IpVersion, true)
+	lists.local = localDohUrls(settings, settings.IpVersion)
+	for _, dohUrl := range slices.Concat(lists.remote, lists.remoteIpv6Unroutable, lists.local) {
+		if _, ok := lists.urls[dohUrl]; ok {
+			continue
+		}
+		lists.urls[dohUrl] = dohServerUrl{
+			family:  dohUrlFamily(dohUrl),
+			logUrl:  DohUrlForLog(dohUrl),
+			builtIn: dohEndpointBuiltIn(dohUrl),
+		}
+	}
+	return lists
+}
+
+// The remote servers a lookup of the owner asks now: remoteDohUrls of its ip
+// version, with DohSettings.RemoteIpv6Unroutable read at the call.
+func (self *dohServerLists) remoteDohUrls(settings *DohSettings) []string {
+	if self == nil {
+		return remoteDohUrls(settings, settings.IpVersion)
+	}
+	if remoteIpv6Unroutable(settings) {
+		return self.remoteIpv6Unroutable
+	}
+	return self.remote
+}
+
+// The local servers a lookup of the owner asks: localDohUrls of its ip
+// version.
+func (self *dohServerLists) localDohUrls(settings *DohSettings) []string {
+	if self == nil {
+		return localDohUrls(settings, settings.IpVersion)
+	}
+	return self.local
+}
+
+// The parse of a url the lists hold, and whether they hold it.
+func (self *dohServerLists) server(dohUrl string) (dohServerUrl, bool) {
+	if self == nil {
+		return dohServerUrl{}, false
+	}
+	server, ok := self.urls[dohUrl]
+	return server, ok
+}
+
+// dohUrlFamily of the url.
+func (self *dohServerLists) family(dohUrl string) int {
+	if server, ok := self.server(dohUrl); ok {
+		return server.family
+	}
+	return dohUrlFamily(dohUrl)
+}
+
+// DohUrlForLog of the url.
+func (self *dohServerLists) logUrl(dohUrl string) string {
+	if server, ok := self.server(dohUrl); ok {
+		return server.logUrl
+	}
+	return DohUrlForLog(dohUrl)
+}
+
+// dohEndpointBuiltIn of the url.
+func (self *dohServerLists) builtIn(dohUrl string) bool {
+	if server, ok := self.server(dohUrl); ok {
+		return server.builtIn
+	}
+	return dohEndpointBuiltIn(dohUrl)
+}
+
+// dohEndpointGuarded of the url.
+func (self *dohServerLists) guarded(dohUrl string) bool {
+	return self.builtIn(dohUrl)
 }
 
 type dohQueryResult struct {
@@ -3021,6 +3150,9 @@ type dohClient struct {
 	// the lead servers (dohLeadUrls), launched ahead of the others and
 	// exempt from followerSem. nil for none.
 	leadDohUrls map[string]bool
+	// the owner's server lists and their urls' parses (dohServerLists); nil
+	// outside a cache, which parses a url when it asks
+	servers *dohServerLists
 }
 
 // knownDohUrlPairs are the v4/v6 endpoint pairs of well known DoH operators:
@@ -3237,12 +3369,12 @@ func (self *dohClient) fanOutServers(ordered []string, maxServers int) []string 
 	if maxServers < 2 {
 		return selected
 	}
-	family := dohUrlFamily(selected[0])
+	family := self.servers.family(selected[0])
 	if family == 0 || self.leadDohUrls[selected[maxServers-1]] {
 		return selected
 	}
 	for _, dohUrl := range selected[1:] {
-		if dohUrlFamily(dohUrl) != family {
+		if self.servers.family(dohUrl) != family {
 			return selected
 		}
 	}
@@ -3253,7 +3385,7 @@ func (self *dohClient) fanOutServers(ordered []string, maxServers int) []string 
 	now := time.Now()
 	replacement := ""
 	for _, dohUrl := range ordered[maxServers:] {
-		otherFamily := dohUrlFamily(dohUrl)
+		otherFamily := self.servers.family(dohUrl)
 		if otherFamily == 0 || otherFamily == family || self.stats.stalled(dohUrl, now) {
 			continue
 		}
@@ -3689,7 +3821,7 @@ func (self *dohClient) queryResultPass(
 						result.Server = dohUrl
 						// the policy-filter guard covers built-in endpoints only: a server the
 						// user chose answers as it answers (see dohBuiltInEndpoints)
-						if dohEndpointGuarded(dohUrl) {
+						if self.servers.guarded(dohUrl) {
 							result = dohGuardedResult(result)
 						}
 						// a server that returns records or an authoritative no-record answer is healthy;
@@ -3774,7 +3906,7 @@ func (self *dohClient) queryResultPass(
 					mergedResult.Server = result.Server
 				}
 				missSources[missSource(result.Server)] = true
-				if !dohEndpointGuarded(result.Server) {
+				if !self.servers.guarded(result.Server) {
 					builtInMisses = false
 				}
 				if result.Blocked {
@@ -3944,7 +4076,7 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	// errors name the server by scheme and host only: the path can hold a
 	// personal configuration id, and the query encodes the looked up name
 	// (ADBLOCK3RD B7)
-	logUrl := DohUrlForLog(dohUrl)
+	logUrl := self.servers.logUrl(dohUrl)
 
 	// not under the trace of the request whose dial looks the name up
 	request, err := http.NewRequestWithContext(untracedContext(ctx), "GET", requestUrl, nil)
@@ -4141,7 +4273,7 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 					// server is tried (see dohBuiltInEndpoints); a server the user chose is
 					// forwarded as it answers
 					usable := err == nil && dnsResponseUsable(data) &&
-						!(dohEndpointGuarded(dohUrl) && dnsResponseFiltered(data))
+						!(self.servers.guarded(dohUrl) && dnsResponseFiltered(data))
 					self.stats.record(dohUrl, usable)
 					if !usable && queryCtx.Err() == nil && dohRequestTimedOut(err) {
 						// a dial or handshake through a stalled exit (see queryResult)

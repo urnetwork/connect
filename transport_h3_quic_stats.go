@@ -2,10 +2,15 @@ package connect
 
 // This file exposes an opt-in, lock-free measurement boundary between
 // Conn.SendDatagram queue admission and the application's ReceiveDatagram
-// dequeue. Default client settings supply a counter set so PTO and handshake
-// blackholes are observable in production; callers can still set it to nil on
-// a custom settings value to disable tracing. The server's analogous setting
-// remains opt-in.
+// dequeue. Default client settings supply a counter set that records each
+// connection's handshake only (H3QuicPacketStats.HandshakeOnly), so PTO and
+// handshake blackholes are observable in production and the dial's receive
+// clock and the unanswered-path hold hear the handshake, while an established
+// connection builds no qlog events. A diagnostic or benchmark that wants the
+// established connection's packets supplies a collector that records the
+// connection's whole life. Callers can still set it to nil on a custom
+// settings value to disable tracing. The server's analogous setting remains
+// opt-in.
 
 import (
 	"context"
@@ -172,11 +177,33 @@ func (self *H3QuicPacketFingerprintStats) Snapshot() H3QuicPacketFingerprintStat
 
 // H3QuicPacketStats aggregates reconnect generations without retaining qlog
 // events or packet payloads. Supplying it enables quic-go tracing, so callers
-// should use it for diagnostics and benchmarks rather than routine telemetry.
+// should use it for diagnostics and benchmarks rather than routine telemetry,
+// unless it records the handshake only (HandshakeOnly), as the default
+// settings' collector does.
 type H3QuicPacketStats struct {
 	// PacketFingerprints is nil on the normal counter-only path. A caller that
 	// supplies it accepts bounded map/mutex overhead for packet correlation.
 	PacketFingerprints *H3QuicPacketFingerprintStats
+	// HandshakeOnly makes each connection it traces stop recording once its
+	// handshake completes (quic.HandshakeOnlyTrace): the connection drops its
+	// recorders then, so an established connection builds no qlog events.
+	// quic-go builds each event of a traced connection before a recorder sees
+	// it, a few KiB of allocation a message on an established carrier, so a
+	// recorder that ignored them would still cost that. What the client uses
+	// the trace for is the handshake's: the attempt's sent, received and
+	// probe timeout counts (h3QuicHandshakeAttempt, which the unanswered-path
+	// hold reads) and the dial's receive clock (quicDialReceiveClock), which
+	// stop at the handshake's end anyway. The lifetime counters then count
+	// the handshakes alone, and ClosedConnectionCount counts a connection
+	// when its handshake ends. A trace that wraps this one and records the
+	// whole connection keeps it recording, and the counters then count it
+	// all: the send flight of a carrier with retained byte accounting does
+	// (installQuicSendFlightWithLimits), as it releases what it retains by
+	// the connection's acknowledgements, losses and probe timeouts. False,
+	// the zero value, records each connection's whole life, for a diagnostic
+	// or a benchmark that counts the established connection's packets and
+	// frames.
+	HandshakeOnly bool
 
 	connectionCount       atomic.Uint64
 	closedConnectionCount atomic.Uint64
@@ -334,8 +361,17 @@ type h3QuicPacketStatsTrace struct {
 	attempt *h3QuicHandshakeAttempt
 }
 
+var _ quic.HandshakeOnlyTrace = (*h3QuicPacketStatsTrace)(nil)
+
 func (self *h3QuicPacketStatsTrace) AddProducer() qlogwriter.Recorder {
 	return &h3QuicPacketStatsRecorder{stats: self.stats, attempt: self.attempt}
+}
+
+// HandshakeOnly implements quic.HandshakeOnlyTrace: the connection stops
+// recording once its handshake completes when the stats record handshakes
+// only (H3QuicPacketStats.HandshakeOnly).
+func (self *h3QuicPacketStatsTrace) HandshakeOnly() bool {
+	return self.stats.HandshakeOnly
 }
 
 // SupportsSchemas answers for quic-go's transport schema only. The recorder
