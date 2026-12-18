@@ -492,8 +492,8 @@ func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		returnBudget = max(kib(320), transferBudgetShareByteCountForTarget(memoryTargetByteCount))
 	}
 	tcpBufferSettings := &TcpBufferSettings{
-		FlowMemoryByteCount: kib(24),
-		FlowStackByteCount:  kib(48),
+		FlowMemoryByteCount: kib(12),
+		FlowStackByteCount:  kib(42),
 		// ConnectTimeout:     60 * time.Second,
 		ReadTimeout:                  300 * time.Second,
 		ReturnQueueBudget:            NewTransferMemoryBudget(returnBudget),
@@ -4312,23 +4312,29 @@ type TcpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
 	MemoryBudget       *TransferMemoryBudget
-	// With a MemoryBudget, the heap of a flow's own state its claim covers
-	// (natTcpFlowMemoryByteCount), beside its read buffer and the packets
-	// of its working set, which the claim adds: the sequence, its maps,
-	// channels and timers, and the socket. A local route flow established
-	// and idle holds 16 KB of heap, a provider exit flow 18 KB, each with
-	// its 4 KiB read buffer (sdk
-	// TestMemoryBoundScratchProviderLocalRouteTcpFlowsInFlight,
-	// TestMemoryBoundScratchProviderTcpFlowsInFlight). 24 KiB. Non-positive
-	// charges none.
+	// With a MemoryBudget, the heap of a flow's own state its lifetime
+	// claim covers (natTcpFlowMemoryByteCount), apart from its read buffer
+	// and its queues' slots, which the claim adds: the sequence, its maps,
+	// channels and timers, the socket, and its goroutines' descriptors.
+	// Established and idle at the iOS 32/32 profile, a local route flow
+	// holds 15.6 to 16.2 KB of heap and a provider exit flow 16.8 to 17.9 KB
+	// (16 to 48 flows a process, fresh processes), each with its 4 KiB read
+	// buffer and 2 KiB of queue slots: 9.4 to 11.8 KB of state, the
+	// provider's with 0.9 KB of the client's send items for its SYN-ACKs.
+	// Moving data leaves it 0.3 KB larger; the packets it returns are
+	// charged only while it holds them (natTcpReturnPacketChargeByteCount).
+	// 12 KiB. Non-positive charges none.
 	FlowMemoryByteCount ByteCount
-	// With a MemoryBudget, the goroutine stacks a flow's claim covers, held
-	// from its admission to its end: its six goroutines once established
-	// (its run, the socket reader, the upload writer, the return delivery,
-	// the recovery and the ack compressor). 27 to 40 KB measured a local
-	// route flow and 33 to 49 KB a provider exit flow (the sdk tests above),
-	// 5.5 to 8 KiB a goroutine. 48 KiB, 8 KiB a goroutine. Non-positive
-	// charges none.
+	// With a MemoryBudget, the goroutine stacks a flow's lifetime claim
+	// covers, held from its admission to its end: its six goroutines once
+	// established (its run, the socket reader, the upload writer, the return
+	// delivery, the recovery and the ack compressor). Idle at the iOS 32/32
+	// profile, a local route flow's stacks measure 27.3 to 32.8 KB and a
+	// provider exit flow's 32.8 to 38.9 KB, 36.4 KB on average (16 to 48
+	// flows a process, fresh processes; stacks are counted in 32-KiB spans,
+	// 2 KiB a flow at 16 flows); moving data grows them by at most 2.7 KB
+	// until the collector shrinks them. 42 KiB, 7 KiB a goroutine.
+	// Non-positive charges none.
 	FlowStackByteCount ByteCount
 	// Shadow observes the socket default; mirror applies the first SYN's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
@@ -4547,6 +4553,10 @@ type TcpBufferSettings struct {
 	// Tests count the arms of a flow's idle timer once it is established.
 	// Runs on the flow's send loop; nil is a production no-op.
 	afterIdleTimerArmForTest func()
+	// Tests hold a flow whose next packets the ledger cannot fund at once.
+	// Called on the flow's socket reader before it waits for the ledger;
+	// nil is a production no-op.
+	beforeChunkPacketWaitForTest func()
 
 	ConnectSettings
 }
@@ -5612,6 +5622,8 @@ func newTcpSequenceWithTransferKey(
 	tcpBufferSettings *TcpBufferSettings,
 ) *TcpSequence {
 	tcpBufferSettings = boundedNatTcpMemorySettings(tcpBufferSettings, tcpBufferSettings.MemoryBudget)
+	// the flow's lifetime claim; the packets it returns are charged as it
+	// builds them
 	memory, admitted := reserveNatMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings))
 	if !admitted {
 		return nil
@@ -6487,6 +6499,19 @@ func (self *TcpSequence) Run() {
 				stop := false
 				packetCount := 0
 				for i := 0; i < n && !stop; {
+					// The chunk's packets are charged before they are built, as
+					// many as its bytes need up to the cold batch; until the
+					// ledger funds them the bytes wait in the buffer and the
+					// socket backs up.
+					chunkPacketCount := max(1, self.tcpBufferSettings.MemoryColdWriteBatchSize)
+					if payloadByteCount := self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, 1); 0 < payloadByteCount {
+						chunkPacketCount = min(chunkPacketCount, (n-i+payloadByteCount-1)/payloadByteCount)
+					}
+					chunkMemory, charged := readPackets.reserveChunkPackets(chunkPacketCount)
+					if !charged {
+						stop = true
+						break
+					}
 					var chunkPackets [][]byte
 					var chunkPayload []byte
 					var chunkStart uint32
@@ -6508,7 +6533,8 @@ func (self *TcpSequence) Run() {
 								// small replay pools; a large socket read must split to fit.
 								chunkLimit := ByteCount(self.tcpBufferSettings.ReadBufferByteCount)
 								if self.tcpBufferSettings.MemoryBudget != nil {
-									chunkLimit = min(chunkLimit, ByteCount(self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, self.tcpBufferSettings.MemoryColdWriteBatchSize)))
+									// no more packets than were charged
+									chunkLimit = min(chunkLimit, ByteCount(self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, chunkPacketCount)))
 								}
 								if limit := self.tcpBufferSettings.ReturnQueueMaxByteCount; limit > 0 {
 									chunkLimit = min(chunkLimit, max(1, (limit-128)/2))
@@ -6549,14 +6575,18 @@ func (self *TcpSequence) Run() {
 						if stop {
 							MessagePoolReturn(packet)
 						} else {
-							if readPackets.offer(packet) {
+							charge := readPackets.packetCharge(&chunkMemory)
+							if readPackets.offer(packet, charge) {
 								packetCount += 1
 							} else {
 								MessagePoolReturn(packet)
+								charge.release()
 								stop = true
 							}
 						}
 					}
+					// the charges of packets the chunk did not need
+					chunkMemory.release()
 				}
 				if stop {
 					return
@@ -6593,7 +6623,8 @@ func (self *TcpSequence) Run() {
 						return
 					}
 					if finErr == nil {
-						if readPackets.offer(finPacket) {
+						// a prepaid control
+						if readPackets.offer(finPacket, natMemoryReservation{}) {
 							fin = true
 						} else {
 							MessagePoolReturn(finPacket)

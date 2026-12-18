@@ -301,10 +301,11 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 			t.Fatalf("constructor profile differs from sealed arm: mtu=%d queue=%d read=%d maximum_batch=%d want_maximum_batch=%d", settings.Mtu, settings.SequenceBufferSize, settings.ReadBufferByteCount, settings.WriteBatchSize, privateTcpProfilePressureExpectedMaxBatchCount)
 		}
 		packetRoot := ByteCount(2048 + MessagePoolMetaByteCount)
-		// the flow's own state and its six goroutines' stacks
-		// (TcpBufferSettings.FlowMemoryByteCount, FlowStackByteCount), then
-		// its recovery flight, read buffer, packets and queue slots
-		baseClaim := kib(24) + kib(48) + ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + 4096 + 9*packetRoot + 16*128
+		// the flow's lifetime claim: its own state and its six goroutines'
+		// stacks (TcpBufferSettings.FlowMemoryByteCount, FlowStackByteCount),
+		// then its recovery flight, read buffer, three prepaid controls and
+		// queue slots; the packets it returns are charged as it builds them
+		baseClaim := kib(12) + kib(42) + ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + 4096 + 3*packetRoot + 16*128
 		flowClaim := baseClaim + privateTcpProfilePressureExpectedColdWorkspaceBytes + ByteCount(2*(privateTcpProfilePressureExpectedColdBatchCount-2))*packetRoot
 		if natTcpFlowMemoryByteCount(settings) != flowClaim {
 			t.Fatal("actual constructor charge differs from independently pinned queue/held-root/workspace ledger")
