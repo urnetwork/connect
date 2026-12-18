@@ -62,6 +62,22 @@ import (
 // directory holds those bytes once. A store that takes a stream
 // (ExtenderDirectoryStreamStore) is written piece by piece from them, so no
 // save holds a copy of the whole envelope.
+//
+// The operator's post-quantum proof of a record or revocation (G8,
+// PLATFORM-AUTH.md §12, 4,662 bytes) is read once, by the check of a PQ-on
+// client as the message arrives, and by nothing after it. So a directory holds
+// and stores each message without its proof, whatever the check found and
+// whether or not there was one, with the outcome of the check in its place
+// (owner decision 2026-12-17, "drop proofs after check"); a load drops the
+// proofs an earlier build stored, as it decodes them, and its first save
+// writes the envelope without them. The one reader of a held proof is a feed that serves
+// the directory to others (gossip.FeedServer, the extender role), which sends
+// it to the clients that ask: a directory a feed serves keeps the proofs of
+// what it applies while it is served (ServePostQuantumProofs), and one built
+// to be served keeps them from its load on (KeepPostQuantumProofs). What
+// keeps them is the role, never the platform: a process that serves no feed
+// holds none on any platform. The gossip mesh relays the messages it hears as
+// it heard them, from its own cache, and never from the directory.
 
 // Where an address was learned (F2). The source is descriptive: it never
 // changes once an address is known, so an upgrade to verified keeps the origin
@@ -169,6 +185,14 @@ type ExtenderDirectorySettings struct {
 	// after every change. Nil keeps the directory in memory.
 	Store ExtenderDirectoryStore
 
+	// Whether the directory keeps the post-quantum proofs (G8) of the records
+	// and revocations it holds from its construction on: those it loads and
+	// those it applies. Set by a process that serves the directory to others
+	// for its whole life, which is connectctl's extender, so a restart serves
+	// the proofs it stored. Off, a directory keeps them only while a feed
+	// serves it (ServePostQuantumProofs) and never loads them.
+	KeepPostQuantumProofs bool
+
 	// NetworkHosts are the hosts whose records this directory accepts (B2):
 	// the space host and its migration host. A record for any other host is
 	// rejected, which is what separates two network spaces sharing one root
@@ -224,9 +248,10 @@ type ExtenderDirectorySettings struct {
 	// the default, 256, holds every revocation as long as the operator
 	// revokes fewer than that within a record's lifetime; past that, a relayed
 	// copy of a record whose revocation was dropped can come back until it
-	// expires. It bounds the tier at about 2.5 MB, since a revoked identity
-	// holds a record and a revocation of about 5 KB each with their
-	// post-quantum proofs. <= 0 keeps every one.
+	// expires. It bounds the tier at about 2.5 MB in a directory that keeps
+	// post-quantum proofs (KeepPostQuantumProofs), since a revoked identity
+	// holds a record and a revocation of about 5 KB each with them, and at a
+	// tenth of that without. <= 0 keeps every one.
 	MaxRevokedRecordCount int
 	// The active verified identities kept (GEOMAP §2.1, D26): the records of
 	// an active key with an address that is not held for failure, which is
@@ -362,6 +387,14 @@ type extenderDirectoryRecord struct {
 
 	revocation     *protocol.ExtenderRevocation
 	revocationBody *protocol.ExtenderRevocationBody
+
+	// the outcome of the post-quantum check of `record` and of `revocation`
+	// as they arrived (G8): one of platformSignatureOutcomeSuffixes, "" when
+	// nothing checked it -- post quantum off, no policy yet, or a directory
+	// that predates the check. Set with each newer message and stored, since
+	// the message is held and stored without its proof
+	recordPostQuantumOutcome     string
+	revocationPostQuantumOutcome string
 
 	// every address a record of this key has listed, parsed, in the order
 	// first listed; one another key has claimed since, or that the directory
@@ -701,6 +734,9 @@ type ExtenderDirectory struct {
 	// the post-quantum check of what the directory applies (G8,
 	// SetPostQuantumPolicy); nil checks nothing
 	postQuantumPolicy atomic.Pointer[PlatformAuthPolicy]
+	// the feeds that serve the directory with the post-quantum proofs of what
+	// it holds (ServePostQuantumProofs); under the state lock
+	postQuantumProofServeCount int
 
 	stateLock  sync.Mutex
 	rootKeySet *ExtenderRootKeySet
@@ -1057,10 +1093,11 @@ func (self *ExtenderDirectory) ApplyRecord(
 		return false, fmt.Errorf("extender record carries no public key")
 	}
 	self.verified()
-	if err := self.checkPostQuantumRecord(record, body); err != nil {
+	postQuantumOutcome, err := self.checkPostQuantumRecord(record, body)
+	if err != nil {
 		return false, err
 	}
-	return self.applyVerifiedRecord(record, body, keySet, resetVersion, source)
+	return self.applyVerifiedRecord(record, body, keySet, resetVersion, source, postQuantumOutcome)
 }
 
 // Sets the post-quantum check of the records and revocations the directory
@@ -1077,11 +1114,13 @@ func (self *ExtenderDirectory) SetPostQuantumPolicy(policy *PlatformAuthPolicy) 
 // held for its key is the same record again, or an older one, which the apply
 // drops, so it is not checked or counted again. An error only when the policy
 // refuses (PlatformExtenderDirectoryRefuseFromRelease); in log mode a failure
-// is counted and the record applies as before.
-func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderRecord, body *protocol.ExtenderRecordBody) error {
+// is counted and the record applies as before. The outcome is what the record
+// is held with in place of its proof (extenderDirectoryRecord), "" when
+// nothing was checked.
+func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderRecord, body *protocol.ExtenderRecordBody) (string, error) {
 	policy := self.postQuantumPolicy.Load()
 	if policy == nil || !policy.PostQuantum() {
-		return nil
+		return "", nil
 	}
 	held := func() bool {
 		self.stateLock.Lock()
@@ -1090,16 +1129,17 @@ func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderR
 		return keyRecord != nil && keyRecord.recordBody != nil && body.IssueTimeMs <= keyRecord.recordBody.IssueTimeMs
 	}()
 	if held {
-		return nil
+		return "", nil
 	}
-	return policy.CheckExtenderDirectoryProof(protocol.ExtenderDirectoryKindRecord, record.Body, record.PostQuantumProof)
+	outcome, err := policy.checkExtenderDirectoryProof(protocol.ExtenderDirectoryKindRecord, record.Body, record.PostQuantumProof)
+	return extenderDirectoryPostQuantumOutcome(outcome), err
 }
 
 // As checkPostQuantumRecord, for a revocation.
-func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.ExtenderRevocation, body *protocol.ExtenderRevocationBody) error {
+func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.ExtenderRevocation, body *protocol.ExtenderRevocationBody) (string, error) {
 	policy := self.postQuantumPolicy.Load()
 	if policy == nil || !policy.PostQuantum() {
-		return nil
+		return "", nil
 	}
 	held := func() bool {
 		self.stateLock.Lock()
@@ -1108,16 +1148,63 @@ func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.E
 		return keyRecord != nil && keyRecord.revocationBody != nil && body.IssueTimeMs <= keyRecord.revocationBody.IssueTimeMs
 	}()
 	if held {
-		return nil
+		return "", nil
 	}
-	return policy.CheckExtenderDirectoryProof(protocol.ExtenderDirectoryKindRevocation, revocation.Body, revocation.PostQuantumProof)
+	outcome, err := policy.checkExtenderDirectoryProof(protocol.ExtenderDirectoryKindRevocation, revocation.Body, revocation.PostQuantumProof)
+	return extenderDirectoryPostQuantumOutcome(outcome), err
+}
+
+// The outcome of a post-quantum check as the directory holds and stores it:
+// the outcome itself when it is one of platformSignatureOutcomeSuffixes, as
+// every outcome the policy counts is, and "" for anything else -- a stored
+// value this build does not know. Each is the constant, so a held outcome
+// costs no allocation, and each is lower case ascii and underscores, so the
+// envelope writes it with no escaping (extenderDirectoryStoreDocument.emit).
+func extenderDirectoryPostQuantumOutcome(outcome string) string {
+	if i := slices.Index(platformSignatureOutcomeSuffixes, outcome); 0 <= i {
+		return platformSignatureOutcomeSuffixes[i]
+	}
+	return ""
+}
+
+// ServePostQuantumProofs marks the directory as served to others by a feed
+// that sends the operator's post-quantum proofs (G8) to the clients that ask
+// for them (gossip.FeedServer, the extender role), and returns the release,
+// which may be called more than once. While any feed serves it, the directory
+// keeps the proof of each record and revocation it applies, and its saves
+// store them; a message it held before keeps none, and its feed sends it
+// without one until the operator issues a newer one. A released directory
+// keeps the proofs it holds until newer messages replace them or the next
+// start's load drops them.
+func (self *ExtenderDirectory) ServePostQuantumProofs() (release func()) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.postQuantumProofServeCount += 1
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			self.postQuantumProofServeCount -= 1
+		})
+	}
+}
+
+// Whether the directory holds the post-quantum proofs of what it applies
+// (ServePostQuantumProofs, KeepPostQuantumProofs).
+func (self *ExtenderDirectory) keepsPostQuantumProofsWithLock() bool {
+	return self.settings.KeepPostQuantumProofs || 0 < self.postQuantumProofServeCount
 }
 
 // Applies one record whose body has been verified under keySet and whose
 // network host is allowed: what ApplyRecord does once the signature holds.
 // Past MaxActiveRecordCount a record new to the directory evicts one the
 // directory prefers less, which may be this one; the record is published to
-// the subscribers either way, whose own caps judge it.
+// the subscribers either way, whose own caps judge it. The record is held
+// without its post-quantum proof, with the outcome of its check
+// (postQuantumOutcome), unless a feed serves the directory's proofs
+// (keepsPostQuantumProofsWithLock); the subscribers, which are such a feed,
+// are given it as it arrived.
 //
 // The verification runs outside the lock, so SetRootKeys can replace the keys
 // between it and the store, after judging every record it held. A record
@@ -1133,6 +1220,7 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 	keySet *ExtenderRootKeySet,
 	resetVersion uint64,
 	source string,
+	postQuantumOutcome string,
 ) (changed bool, err error) {
 	if source == "" {
 		source = ExtenderSourceFeed
@@ -1174,7 +1262,14 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 		// an older or identical record; the newest one already held wins
 		return false, nil
 	}
-	keyRecord.record = record
+	if self.keepsPostQuantumProofsWithLock() {
+		keyRecord.record = record
+	} else {
+		// a copy that shares the other fields, so the proof is the caller's
+		// alone and goes with the message it arrived in
+		keyRecord.record = ExtenderRecordWithoutPostQuantumProof(record)
+	}
+	keyRecord.recordPostQuantumOutcome = postQuantumOutcome
 	keyRecord.recordBody = body
 	keyRecord.seed = source == ExtenderSourceSeed
 	keyRecord.applySerial = self.nextApplySerial
@@ -1252,23 +1347,26 @@ func (self *ExtenderDirectory) ApplyRevocationSource(
 		return false, fmt.Errorf("extender revocation carries no public key")
 	}
 	self.verified()
-	if err := self.checkPostQuantumRevocation(revocation, body); err != nil {
+	postQuantumOutcome, err := self.checkPostQuantumRevocation(revocation, body)
+	if err != nil {
 		return false, err
 	}
-	return self.applyVerifiedRevocation(revocation, body, keySet, resetVersion, source)
+	return self.applyVerifiedRevocation(revocation, body, keySet, resetVersion, source, postQuantumOutcome)
 }
 
 // Applies one revocation whose body has been verified under keySet and whose
 // network host is allowed: what ApplyRevocationSource does once the signature
 // holds. A revocation verified under keys that SetRootKeys has replaced since
 // is judged again under the lock, and one verified before a reset is dropped,
-// as a record is (applyVerifiedRecord).
+// as a record is (applyVerifiedRecord), and it is held without its
+// post-quantum proof as a record is.
 func (self *ExtenderDirectory) applyVerifiedRevocation(
 	revocation *protocol.ExtenderRevocation,
 	body *protocol.ExtenderRevocationBody,
 	keySet *ExtenderRootKeySet,
 	resetVersion uint64,
 	source string,
+	postQuantumOutcome string,
 ) (changed bool, err error) {
 	keyHex := hex.EncodeToString(body.PublicKey)
 	now := self.settings.Now()
@@ -1295,7 +1393,12 @@ func (self *ExtenderDirectory) applyVerifiedRevocation(
 	} else if keyRecord.revocationBody != nil && body.IssueTimeMs <= keyRecord.revocationBody.IssueTimeMs {
 		return false, nil
 	}
-	keyRecord.revocation = revocation
+	if self.keepsPostQuantumProofsWithLock() {
+		keyRecord.revocation = revocation
+	} else {
+		keyRecord.revocation = ExtenderRevocationWithoutPostQuantumProof(revocation)
+	}
+	keyRecord.revocationPostQuantumOutcome = postQuantumOutcome
 	keyRecord.revocationBody = body
 	self.tierUpdateWithLock(keyHex, now)
 	self.noteEventWithLock(source, now)
@@ -3675,10 +3778,15 @@ func (self *ExtenderDirectory) run(notify chan struct{}) {
 // build before this one did; a save writes it piece by piece
 // (extenderDirectoryStoreDocument.emit) as json.Marshal would, so a field
 // added here, or to a record or an address, is added there too.
-type extenderDirectoryStoreState struct {
-	Version   int                              `json:"version"`
-	Records   []*extenderDirectoryStoreRecord  `json:"records"`
-	Addresses []*extenderDirectoryStoreAddress `json:"addresses"`
+type extenderDirectoryStoreState = extenderDirectoryStoreStateOf[[]byte]
+
+// The envelope, its signed messages read as M: verbatim as []byte, which is
+// what a save writes, or each without its post-quantum proof, as a load that
+// keeps none reads them (extenderDirectoryStoreMessageWithoutProof).
+type extenderDirectoryStoreStateOf[M any] struct {
+	Version   int                                  `json:"version"`
+	Records   []*extenderDirectoryStoreRecordOf[M] `json:"records"`
+	Addresses []*extenderDirectoryStoreAddress     `json:"addresses"`
 	// The operator's last country, absent until the operator has placed this
 	// client. Kept raw and decoded on its own, so a section this build cannot
 	// read is dropped alone (extenderDirectoryStoreCountryHint).
@@ -3710,16 +3818,24 @@ type extenderDirectoryStoreCountryHint struct {
 	TimeMs      int64  `json:"time_ms"`
 }
 
-// A stored identity carries the signed messages verbatim, so a later root key
-// rotation can re-judge exactly what was received.
-type extenderDirectoryStoreRecord struct {
+// A stored identity carries the signed messages as they were received, but for
+// the post-quantum proof a directory that serves no feed drops (G8), so a later
+// root key rotation can re-judge exactly what was received.
+type extenderDirectoryStoreRecord = extenderDirectoryStoreRecordOf[[]byte]
+
+type extenderDirectoryStoreRecordOf[M any] struct {
 	PublicKey  string `json:"public_key"`
-	Record     []byte `json:"record,omitempty"`
-	Revocation []byte `json:"revocation,omitempty"`
+	Record     M      `json:"record,omitempty"`
+	Revocation M      `json:"revocation,omitempty"`
 	// ExtenderSourceSeed when the record was applied from a seed bundle
 	// (extenderDirectoryRecord.seed), empty otherwise. A build that predates
 	// it skips it, as it does any field it does not know.
 	RecordSource string `json:"record_source,omitempty"`
+	// The outcome of the post-quantum check of the record and of the
+	// revocation as they arrived (extenderDirectoryRecord), empty when
+	// nothing checked it. Skipped by a build that predates them.
+	RecordPostQuantum     string `json:"record_post_quantum,omitempty"`
+	RevocationPostQuantum string `json:"revocation_post_quantum,omitempty"`
 }
 
 type extenderDirectoryStoreAddress struct {
@@ -3783,8 +3899,14 @@ func (self *ExtenderDirectory) save() {
 				Record:     recordBytes,
 				Revocation: revocationBytes,
 			}
-			if keyRecord.record != nil && keyRecord.seed {
-				storeRecord.RecordSource = ExtenderSourceSeed
+			if keyRecord.record != nil {
+				if keyRecord.seed {
+					storeRecord.RecordSource = ExtenderSourceSeed
+				}
+				storeRecord.RecordPostQuantum = keyRecord.recordPostQuantumOutcome
+			}
+			if keyRecord.revocation != nil {
+				storeRecord.RevocationPostQuantum = keyRecord.revocationPostQuantumOutcome
 			}
 			document.records = append(document.records, storeRecord)
 		}
@@ -3898,7 +4020,8 @@ type extenderDirectoryStoreDocument struct {
 // and a []byte as base64 in the standard encoding, as json writes one. Nothing
 // here needs json's escaping: a key is lower case hex -- applyVerifiedRecord
 // and applyVerifiedRevocation encode it, and load lowers one that decoded as
-// hex -- a source is a constant, and base64 is plain ascii.
+// hex -- a source and an outcome are constants (extenderDirectoryPostQuantumOutcome),
+// and base64 is plain ascii.
 func (self *extenderDirectoryStoreDocument) emit(sink extenderDirectoryStoreSink) {
 	sink.writeString(`{"version":`)
 	sink.writeString(strconv.Itoa(ExtenderDirectoryStoreVersion))
@@ -3923,6 +4046,16 @@ func (self *extenderDirectoryStoreDocument) emit(sink extenderDirectoryStoreSink
 		if storeRecord.RecordSource != "" {
 			sink.writeString(`,"record_source":"`)
 			sink.writeString(storeRecord.RecordSource)
+			sink.writeString(`"`)
+		}
+		if storeRecord.RecordPostQuantum != "" {
+			sink.writeString(`,"record_post_quantum":"`)
+			sink.writeString(storeRecord.RecordPostQuantum)
+			sink.writeString(`"`)
+		}
+		if storeRecord.RevocationPostQuantum != "" {
+			sink.writeString(`,"revocation_post_quantum":"`)
+			sink.writeString(storeRecord.RevocationPostQuantum)
 			sink.writeString(`"`)
 		}
 		sink.writeString(`}`)
@@ -4045,6 +4178,11 @@ func (self *extenderDirectoryStoreWriteSink) writeBase64(b []byte) {
 // corrupt file must never keep a client from starting. The stored records are
 // decoded without re-verification -- the local store is as trusted as the
 // process -- and re-judged as soon as `SetRootKeys` installs an anchor.
+//
+// A directory that does not keep post-quantum proofs (KeepPostQuantumProofs)
+// drops each stored proof as it decodes its message, so neither the decode
+// nor the directory holds it, and a load that dropped any is a change: its
+// save, SaveTimeout later, writes the envelope without them.
 func (self *ExtenderDirectory) load() {
 	if self.settings.Store == nil {
 		return
@@ -4053,7 +4191,26 @@ func (self *ExtenderDirectory) load() {
 	if err != nil || len(stateBytes) == 0 {
 		return
 	}
-	state := &extenderDirectoryStoreState{}
+	if self.settings.KeepPostQuantumProofs {
+		loadExtenderDirectoryState(self, stateBytes, func(message *[]byte) ([]byte, bool) {
+			return *message, false
+		})
+	} else {
+		loadExtenderDirectoryState(self, stateBytes, func(message *extenderDirectoryStoreMessageWithoutProof) ([]byte, bool) {
+			return message.encoding, message.proofDropped
+		})
+	}
+}
+
+// What `load` does with the envelope, its signed messages decoded as M:
+// `messageBytes` gives the encoding of one, which the directory holds, and
+// whether a post-quantum proof was dropped from it.
+func loadExtenderDirectoryState[M any](
+	self *ExtenderDirectory,
+	stateBytes []byte,
+	messageBytes func(message *M) (encoding []byte, proofDropped bool),
+) {
+	state := &extenderDirectoryStoreStateOf[M]{}
 	if err := json.Unmarshal(stateBytes, state); err != nil {
 		self.log.Infof("[extender]directory load err = %s\n", err)
 		return
@@ -4065,6 +4222,7 @@ func (self *ExtenderDirectory) load() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	proofDropped := false
 	for _, storeRecord := range state.Records {
 		publicKey, err := hex.DecodeString(storeRecord.PublicKey)
 		if err != nil || len(publicKey) == 0 {
@@ -4076,14 +4234,16 @@ func (self *ExtenderDirectory) load() {
 		// the decoded bytes are the store's encoding, which the record and the
 		// revocation alias and the next save writes again as they are
 		// (storeBytesWithLock)
-		if 0 < len(storeRecord.Record) {
-			record := extenderRecordFromStoreBytes(storeRecord.Record)
+		if recordBytes, recordProofDropped := messageBytes(&storeRecord.Record); 0 < len(recordBytes) {
+			record := extenderRecordFromStoreBytes(recordBytes)
 			body := &protocol.ExtenderRecordBody{}
 			if record != nil && proto.Unmarshal(record.Body, body) == nil {
 				keyRecord.record = record
 				keyRecord.recordBody = body
 				keyRecord.storeRecord = record
-				keyRecord.storeRecordBytes = storeRecord.Record
+				keyRecord.storeRecordBytes = recordBytes
+				keyRecord.recordPostQuantumOutcome = extenderDirectoryPostQuantumOutcome(storeRecord.RecordPostQuantum)
+				proofDropped = proofDropped || recordProofDropped
 				keyRecord.seed = storeRecord.RecordSource == ExtenderSourceSeed
 				keyRecord.applySerial = self.nextApplySerial
 				self.nextApplySerial += 1
@@ -4094,14 +4254,16 @@ func (self *ExtenderDirectory) load() {
 				}
 			}
 		}
-		if 0 < len(storeRecord.Revocation) {
-			revocation := extenderRevocationFromStoreBytes(storeRecord.Revocation)
+		if revocationBytes, revocationProofDropped := messageBytes(&storeRecord.Revocation); 0 < len(revocationBytes) {
+			revocation := extenderRevocationFromStoreBytes(revocationBytes)
 			body := &protocol.ExtenderRevocationBody{}
 			if revocation != nil && proto.Unmarshal(revocation.Body, body) == nil {
 				keyRecord.revocation = revocation
 				keyRecord.revocationBody = body
 				keyRecord.storeRevocation = revocation
-				keyRecord.storeRevocationBytes = storeRecord.Revocation
+				keyRecord.storeRevocationBytes = revocationBytes
+				keyRecord.revocationPostQuantumOutcome = extenderDirectoryPostQuantumOutcome(storeRecord.RevocationPostQuantum)
+				proofDropped = proofDropped || revocationProofDropped
 			}
 		}
 		if keyRecord.record == nil && keyRecord.revocation == nil {
@@ -4200,15 +4362,96 @@ func (self *ExtenderDirectory) load() {
 	// save back
 	self.savedVersion = self.version
 	// but a store written under larger caps is brought within these, and
-	// that is saved with the next change or the close
+	// one that held proofs this directory dropped is written without them
 	self.tierRebuildWithLock(now)
 	capped := self.enforceActiveRecordCapWithLock(now)
 	if self.enforceRevokedRecordCapWithLock() {
 		capped = true
 	}
-	if capped {
+	if capped || proofDropped {
 		self.changedWithLock()
 	}
+}
+
+// A stored record or revocation as a load that keeps no post-quantum proof
+// reads it (G8): the encoding without its PostQuantumProof, and whether one was
+// dropped. The envelope's base64 is decoded into a scratch buffer that the
+// loads share, and only the encoding without the proof is allocated, so a
+// load of an envelope an earlier build wrote with proofs (4,662 bytes a
+// message) allocates nothing for them past the store's read of the file. A
+// value the envelope never writes --
+// a string with an escape -- is decoded as encoding/json decodes a []byte,
+// and then its proof is dropped.
+type extenderDirectoryStoreMessageWithoutProof struct {
+	encoding     []byte
+	proofDropped bool
+}
+
+// The decode buffers of extenderDirectoryStoreMessageWithoutProof.
+var extenderDirectoryStoreDecodePool = sync.Pool{
+	New: func() any {
+		return new([]byte)
+	},
+}
+
+func (self *extenderDirectoryStoreMessageWithoutProof) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		// as encoding/json leaves a []byte
+		return nil
+	}
+	if len(data) < 2 || data[0] != '"' || data[len(data)-1] != '"' || slices.Contains(data, '\\') {
+		var encoding []byte
+		if err := json.Unmarshal(data, &encoding); err != nil {
+			return err
+		}
+		self.encoding, self.proofDropped = extenderSignedMessageWithoutProof(encoding)
+		return nil
+	}
+	base64Bytes := data[1 : len(data)-1]
+	scratch := extenderDirectoryStoreDecodePool.Get().(*[]byte)
+	defer extenderDirectoryStoreDecodePool.Put(scratch)
+	if decodedLen := base64.StdEncoding.DecodedLen(len(base64Bytes)); cap(*scratch) < decodedLen {
+		*scratch = make([]byte, decodedLen)
+	}
+	n, err := base64.StdEncoding.Decode((*scratch)[:cap(*scratch)], base64Bytes)
+	if err != nil {
+		return err
+	}
+	self.encoding, self.proofDropped = extenderSignedMessageWithoutProof((*scratch)[:n])
+	return nil
+}
+
+// The protobuf encoding of an ExtenderRecord or an ExtenderRevocation without
+// its PostQuantumProof (field 4 of both, protocol/extender.proto), in a new
+// buffer of its exact size, and whether a proof was dropped from it. Every
+// other field is copied as it is encoded, in its order, a field this build
+// does not know included, so the encoding of a message proto.Marshal wrote
+// is proto.Marshal's of the message without its proof. An encoding that does
+// not parse is copied whole, and the load's decode of it fails as it would.
+func extenderSignedMessageWithoutProof(messageBytes []byte) ([]byte, bool) {
+	keptByteCount := 0
+	for b := messageBytes; 0 < len(b); {
+		number, wireType, n := protowire.ConsumeField(b)
+		if n < 0 {
+			return slices.Clone(messageBytes), false
+		}
+		if number != 4 || wireType != protowire.BytesType {
+			keptByteCount += n
+		}
+		b = b[n:]
+	}
+	if keptByteCount == len(messageBytes) {
+		return slices.Clone(messageBytes), false
+	}
+	encoding := make([]byte, 0, keptByteCount)
+	for b := messageBytes; 0 < len(b); {
+		number, wireType, n := protowire.ConsumeField(b)
+		if number != 4 || wireType != protowire.BytesType {
+			encoding = append(encoding, b[:n]...)
+		}
+		b = b[n:]
+	}
+	return encoding, true
 }
 
 // 4 or 6 for an address, 0 for an invalid one.

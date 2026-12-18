@@ -2090,7 +2090,8 @@ type MultiClientSettings struct {
 
 	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
 	// The bounds of the device's own smtp guard, which checks TCP/465 and 587
-	// egress before any other policy and has no memory budget. Nil is
+	// egress, and their alternate submission ports' (smtpStandardPort), before
+	// any other policy and has no memory budget. Nil is
 	// DefaultSmtpGuardSettings at the guard's first inspection.
 	SmtpGuardSettings *SmtpGuardSettings
 
@@ -7962,7 +7963,8 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 	}
 	// Port 25 is a deliberate local-only route and must be selected before
 	// CFAA inspection (which classifies privileged SMTP as a drop). Ports
-	// 465/587 remain provider-routed only while their SMTP/TLS stream validates.
+	// 465/587 and their alternates (smtpStandardPort) remain provider-routed
+	// only while their SMTP/TLS stream validates.
 	if smtpRoutesLocally(ipPath) {
 		if ipPath.Syn && !ipPath.Ack {
 			self.logSmtpPolicyOutcome(ipPath, "local")

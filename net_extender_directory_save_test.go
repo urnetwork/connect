@@ -89,9 +89,10 @@ func testLeastAllocatedByteCount(count int, f func()) uint64 {
 // A counter change re-encodes the addresses and nothing else: what its save
 // allocates is bounded whatever the size of the records the directory holds,
 // while a record change re-encodes that record alone. The records are sized
-// by their post-quantum proofs, which make a stored record about 5 KB on a
-// phone; here they are far larger, so a save that re-encoded them could not
-// stay under the bound.
+// by their post-quantum proofs, which make a stored record about 5 KB in a
+// directory that keeps them, an extender's (KeepPostQuantumProofs); here
+// they are far larger, so a save that re-encoded them could not stay under the
+// bound.
 func TestExtenderDirectoryCounterSaveAllocatesForTheAddressesAlone(t *testing.T) {
 	const recordCount = 16
 	// what a counter save of 16 addresses may allocate: the address copies and
@@ -103,6 +104,9 @@ func TestExtenderDirectoryCounterSaveAllocatesForTheAddressesAlone(t *testing.T)
 		store := &testExtenderDirectoryStreamStore{}
 		directory, rootPrivateKey := newTestExtenderDirectory(t, clock, func(settings *ExtenderDirectorySettings) {
 			settings.Store = store
+			// an extender's directory, which holds and stores the proofs its
+			// feed serves
+			settings.KeepPostQuantumProofs = true
 		})
 		signRecord := func(publicKey ed25519.PublicKey, ip netip.Addr, issueTime time.Time, fill byte) *protocol.ExtenderRecord {
 			record := signTestRecord(

@@ -664,6 +664,11 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	if store := run.directoryStore(); store != nil {
 		directorySettings.Store = store
 	}
+	// the feed server below serves the directory for the life of the
+	// process, with the post-quantum proofs of what it holds to the clients
+	// that ask (G8): so the directory keeps them from its load on, and a
+	// restart serves the proofs it stored
+	directorySettings.KeepPostQuantumProofs = true
 	run.directory = connect.NewExtenderDirectory(ctx, directorySettings)
 	run.closers = append(run.closers, run.directory.Close)
 
@@ -875,6 +880,23 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	activatorSettings.Carriers = run.server.Carriers
 	activatorSettings.Directory = run.directory
 	activatorSettings.OnActivated = run.activated
+	if keyFile := run.identityKeyFile(); keyFile != "" {
+		// a kept identity keeps its activations beside it, and a restarted
+		// process posts a family the operator still holds at the identity's slot
+		// rather than with the rest of a fleet that restarted together
+		// (net_extender_activate_slot.go)
+		activationsFile := keyFile + ".activations"
+		saved, err := connect.ReadExtenderSavedActivationsFile(activationsFile)
+		if err != nil {
+			Out.Printf("extender: saved activations: %s", err)
+		}
+		activatorSettings.SavedActivations = saved
+		activatorSettings.SaveActivations = func(saved *connect.ExtenderSavedActivations) {
+			if err := connect.WriteExtenderSavedActivationsFile(activationsFile, saved); err != nil {
+				Out.Printf("extender: save activations: %s", err)
+			}
+		}
+	}
 	if options.configureActivator != nil {
 		options.configureActivator(activatorSettings)
 	}

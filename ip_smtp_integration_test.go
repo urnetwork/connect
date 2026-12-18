@@ -1419,3 +1419,151 @@ func TestMultiClientLimitsTheDevicesMailConnectionsPerHour(t *testing.T) {
 		t.Fatalf("TCP/25 egress local=%d remote=%d, want 1/0", stats.LocalEgressPacketCount, stats.RemoteEgressPacketCount)
 	}
 }
+
+// The multi client holds the alternate submission ports to their standard
+// ports' encryption rule before the general policy (owner decision
+// 2026-12-18). Before, its guard inspected only 465 and 587, and a plaintext
+// AUTH to an alternate went on to the general policy. Now each is reset to
+// the app and never reaches the general policy.
+func TestMultiClientRejectsPlaintextOnAlternateSubmissionPortsBeforeCFAA(t *testing.T) {
+	policy := &smtpCountingSecurityPolicy{
+		stats:  DefaultSecurityPolicyStatsCollector(),
+		result: SecurityPolicyResultAllow,
+	}
+	var resetCount atomic.Int64
+	multi := newSmtpIntegrationMulti(t, policy, func(
+		_ TransferPath,
+		_ protocol.ProvideMode,
+		_ *IpPath,
+		_ []byte,
+	) {
+		resetCount.Add(1)
+	})
+	defer multi.Close()
+
+	for index, alternate := range smtpTestAlternateSubmissionPorts {
+		packet := smtpTestTcp4PacketBetweenPorts(
+			36000+index,
+			alternate.port,
+			byte(tcpFlagAck|tcpFlagPsh),
+			12500,
+			34500,
+			[]byte("AUTH PLAIN secret\r\n"),
+		)
+		if multi.SendPacket(SourceId(NewId()), protocol.ProvideMode_Network, packet, 0) {
+			t.Errorf("plaintext TCP/%d AUTH was accepted", alternate.port)
+		}
+		MessagePoolReturn(packet)
+		if calls := policy.egressCalls.Load(); calls != 0 {
+			t.Fatalf("rejected TCP/%d reached CFAA/security inspection (%d calls)", alternate.port, calls)
+		}
+		if got := resetCount.Load(); got != int64(index+1) {
+			t.Fatalf("after plaintext TCP/%d resets = %d, want %d", alternate.port, got, index+1)
+		}
+	}
+}
+
+// The multi client counts the alternate submission ports toward the device's
+// one mail connection limit; before, its guard counted only 465 and 587.
+// After MaxOwnerConnectionCount SYNs to 587, a SYN to each alternate is reset
+// to the app as an smtp block and never reaches the general policy.
+func TestMultiClientCountsAlternateSubmissionPortsTowardTheDevicesMailLimit(t *testing.T) {
+	policy := &smtpCountingSecurityPolicy{
+		stats: DefaultSecurityPolicyStatsCollector(),
+		// the general policy drops every packet the smtp guard passes, so no
+		// provider is needed
+		result: SecurityPolicyResultIncident,
+	}
+	var resetCount atomic.Int64
+	multi := newSmtpIntegrationMulti(t, policy, func(
+		_ TransferPath,
+		_ protocol.ProvideMode,
+		_ *IpPath,
+		packet []byte,
+	) {
+		var ipPath IpPath
+		if _, err := parseIpPathWithPayloadBorrowed(packet, &ipPath); err == nil && ipPath.Rst {
+			resetCount.Add(1)
+		}
+	})
+	defer multi.Close()
+	clock := &smtpTestConnectionClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	setSmtpTestGuardClock(&multi.smtpEgressGuard, clock)
+	limit := DefaultSmtpGuardSettings().MaxOwnerConnectionCount
+	source := SourceId(NewId())
+
+	for index := range limit {
+		syn := smtpTestTcp4PacketBetweenPorts(30000+index, smtpStartTlsPort, byte(tcpFlagSyn), uint32(200000+index), 0, nil)
+		multi.SendPacket(source, protocol.ProvideMode_Network, syn, 0)
+		clock.advance(time.Second)
+	}
+	if calls := policy.egressCalls.Load(); calls != int64(limit) {
+		t.Fatalf("device TCP/587 connections that reached the general policy = %d, want %d", calls, limit)
+	}
+
+	for index, alternate := range smtpTestAlternateSubmissionPorts {
+		syn := smtpTestTcp4PacketBetweenPorts(31000+index, alternate.port, byte(tcpFlagSyn), uint32(210000+index), 0, nil)
+		if multi.SendPacket(source, protocol.ProvideMode_Network, syn, 0) {
+			t.Errorf("the device's TCP/%d connection past the limit was accepted", alternate.port)
+		}
+		if calls := policy.egressCalls.Load(); calls != int64(limit) {
+			t.Fatalf("the device's TCP/%d connection past the limit reached the general policy (%d calls)", alternate.port, calls)
+		}
+		if got := resetCount.Load(); got != int64(index+1) {
+			t.Fatalf("after the device's TCP/%d connection past the limit, resets = %d, want %d", alternate.port, got, index+1)
+		}
+	}
+}
+
+// A provider holds a client's alternate submission ports to their standard
+// ports' encryption rule through its real ingress path, before its reversed
+// general policy; before, its guard inspected only 465 and 587. A plaintext
+// AUTH to an alternate never reaches the provider's nat.
+func TestProviderRefusesPlaintextMailOnAlternateSubmissionPorts(t *testing.T) {
+	provider, _, localUserNat := newProviderTransferKeyTestFixture(t)
+	source := SourceId(NewId())
+	for index, alternate := range smtpTestAlternateSubmissionPorts {
+		insecure := craftSecurityPacket(
+			IpProtocolTcp,
+			net.ParseIP("10.0.0.2"),
+			48100+index,
+			net.ParseIP("203.0.113.10"),
+			alternate.port,
+			false,
+			[]byte("AUTH PLAIN secret\r\n"),
+		)
+		sendSmtpProviderPacket(t, provider, source, insecure)
+		requireNoSmtpProviderNatPacket(t, localUserNat)
+		if blocked := provider.PacketStats().BlockIngressPacketCount; blocked != int64(index+1) {
+			t.Fatalf("provider blocked ingress after plaintext TCP/%d = %d, want %d", alternate.port, blocked, index+1)
+		}
+	}
+}
+
+// A provider counts each client's alternate submission ports toward the
+// client's one mail connection limit; before, its guard counted only 465 and
+// 587. After MaxOwnerConnectionCount SYNs to 587, the client's SYN to each
+// alternate is refused before the provider's nat.
+func TestProviderCountsAlternateSubmissionPortsTowardEachClientsMailLimit(t *testing.T) {
+	provider, _, localUserNat := newProviderTransferKeyTestFixture(t)
+	clock := &smtpTestConnectionClock{now: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)}
+	setSmtpTestGuardClock(&provider.smtpIngressGuard, clock)
+	limit := DefaultSmtpGuardSettings().MaxOwnerConnectionCount
+	source := SourceId(NewId())
+
+	for index := range limit {
+		syn := smtpTestTcp4PacketBetweenPorts(30000+index, smtpStartTlsPort, byte(tcpFlagSyn), uint32(200000+index), 0, nil)
+		sendSmtpProviderPacket(t, provider, source, syn)
+		requireSmtpProviderNatPacket(t, localUserNat, syn)
+		clock.advance(time.Second)
+	}
+	for index, alternate := range smtpTestAlternateSubmissionPorts {
+		syn := smtpTestTcp4PacketBetweenPorts(31000+index, alternate.port, byte(tcpFlagSyn), uint32(210000+index), 0, nil)
+		sendSmtpProviderPacket(t, provider, source, syn)
+		requireNoSmtpProviderNatPacket(t, localUserNat)
+		if blocked := provider.PacketStats().BlockIngressPacketCount; blocked != int64(index+1) {
+			t.Fatalf("provider blocked ingress after the client's TCP/%d SYN past the limit = %d, want %d",
+				alternate.port, blocked, index+1)
+		}
+	}
+}

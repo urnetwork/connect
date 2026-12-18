@@ -88,6 +88,8 @@ func newCfaaDetector(settings *CfaaSecurityPolicySettings) *cfaaDetector {
 //   - https/quic (443), dot (853), http/tcp (80),
 //     email (465, 587/tcp, 993, 995),
 //     and user/ephemeral ports (>=1024)             -> pass (to DPI)
+//     (the SMTP guard runs before this policy and holds 465, 587 and their
+//     alternate submission ports 2465, 2525, 2587 and 3535 to its rules)
 //   - every other privileged port (<1024),
 //     dns/tcp, 587/udp and 80/udp                   -> drop
 func (self *cfaaDetector) inspect(ip net.IP, port int, protocol IpProtocol, version int) cfaaVerdict {
