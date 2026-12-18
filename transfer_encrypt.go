@@ -1235,6 +1235,12 @@ type peerEncryptionSession struct {
 	// on the sealing side. Guarded by stateLock.
 	lastUnknownWrapNackTime        time.Time
 	nextUnknownWrapNackRestartTime time.Time
+	// The nack due to be sent, for Run to send: a later nack replaces one Run
+	// has not taken yet. Guarded by stateLock.
+	pendingUnknownWrapNack *protocol.EncryptedControl
+	// unknownWrapNackReady wakes Run for pendingUnknownWrapNack, a one-item
+	// channel as idleStateChanged is.
+	unknownWrapNackReady chan struct{}
 	// Stable establishment failures log once per streak. Mobile provider
 	// windows can hold dozens of stale candidates; writing the same timeout
 	// for every retry adds disk/logd work without adding evidence.
@@ -1335,6 +1341,8 @@ func newPeerEncryptionSession(
 		tlsConfig:        tlsConfig,
 		lastActivityTime: time.Now(),
 		idleStateChanged: make(chan struct{}, 1),
+
+		unknownWrapNackReady: make(chan struct{}, 1),
 	}
 	// Mint a per-session out-of-band peer key fetcher from the settings
 	// factory. Held for the session's lifetime only — any state the returned
@@ -1380,7 +1388,8 @@ func (self *peerEncryptionSession) startWorker(
 // can swap epochs without restarting Run. When the session ctx is cancelled
 // (refs reach zero, or the manager shuts down), Run tears down the current
 // epoch's transport and returns; the manager then removes the session —
-// mirroring the SendBuffer / SendSequence pattern.
+// mirroring the SendBuffer / SendSequence pattern. Run also sends the
+// session's unknown-wrap nacks (sendUnknownWrapNack), one at a time.
 func (self *peerEncryptionSession) Run() {
 	defer func() {
 		self.cancelCause(tlsSessionRetired)
@@ -1439,12 +1448,21 @@ func (self *peerEncryptionSession) Run() {
 				if idleTimer != nil {
 					idleTimer.Stop()
 				}
+			case <-self.unknownWrapNackReady:
+				self.sendPendingUnknownWrapNack()
 			case <-timerC:
 			}
 		}
 	}
 
-	<-self.ctx.Done()
+	for {
+		select {
+		case <-self.ctx.Done():
+			return
+		case <-self.unknownWrapNackReady:
+			self.sendPendingUnknownWrapNack()
+		}
+	}
 }
 
 func (self *peerEncryptionSession) notifyIdleStateChanged() {
@@ -4828,6 +4846,13 @@ func (self *EncryptionSessionManager) NotifyUndecryptableWrap(
 // session's own EC carrier: if the send fails, the next undecryptable wrap
 // re-nacks after the interval — the signal is a latency optimization, and the
 // sequence-lifecycle recovery remains the backstop.
+//
+// The session's supervisor (Run) sends it, so a nack starts no goroutine: a
+// nack's own worker lived until its carrier took it, and a carrier slow to
+// take one held a worker for every nack the interval let through meanwhile. A
+// nack due while one waits for the carrier is sent after it, and a later one
+// replaces it until then, so the next nack sent names the session's current
+// epoch. The caller, the receive loop, never waits.
 func (self *peerEncryptionSession) sendUnknownWrapNack() {
 	var knownEpochId Id
 	emit := func() bool {
@@ -4863,10 +4888,40 @@ func (self *peerEncryptionSession) sendUnknownWrapNack() {
 	if self.client == nil || self.client.sendBuffer == nil {
 		return
 	}
-	self.startWorker("unknown-wrap nack", func() {
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.pendingUnknownWrapNack = ec
+	}()
+	select {
+	case self.unknownWrapNackReady <- struct{}{}:
+	default:
+	}
+}
+
+// sendPendingUnknownWrapNack makes one attempt to send the pending nack, on
+// Run: it waits until the send path takes the nack or refuses it, as each
+// attempt of the nack's own worker did, and a refused nack is attempted again
+// on Run's next turn, as the worker attempted it again until it was taken or
+// the session ended. Between attempts Run reaps an idle session, as it did
+// while the worker waited. A panic of the send is logged and leaves Run
+// running, as it left the worker's session.
+func (self *peerEncryptionSession) sendPendingUnknownWrapNack() {
+	ec := func() *protocol.EncryptedControl {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		ec := self.pendingUnknownWrapNack
+		self.pendingUnknownWrapNack = nil
+		return ec
+	}()
+	if ec == nil {
+		return
+	}
+	retry := false
+	HandleError(func() {
 		// unlike the epoch-bound handshake carrier, a failed nack send never
-		// closes the session — see the function doc
-		self.client.sendBuffer.SendEncryptedControl(
+		// closes the session — see sendUnknownWrapNack
+		_, retry = self.client.sendBuffer.sendEncryptedControlOnce(
 			self.ctx,
 			self.peerId,
 			self.role,
@@ -4877,6 +4932,23 @@ func (self *peerEncryptionSession) sendUnknownWrapNack() {
 			self.carrierNetworkPeer.Load(),
 		)
 	})
+	if !retry {
+		return
+	}
+	// refused while the session and its carrier live: the next attempt is on
+	// Run's next turn, after its idle check, unless a later nack replaced
+	// this one
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if self.pendingUnknownWrapNack == nil {
+			self.pendingUnknownWrapNack = ec
+		}
+	}()
+	select {
+	case self.unknownWrapNackReady <- struct{}{}:
+	default:
+	}
 }
 
 // handleUnknownWrapNack is the sealing side of the exchange: the peer cannot
