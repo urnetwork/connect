@@ -112,11 +112,11 @@ func TestPlatformH3SendFlightTakesSettingsLimits(t *testing.T) {
 	ApplyMobilePlatformTransportMemoryPolicy(settings, mib(20))
 	config := newPlatformQuicConfig(settings, 1)
 	installQuicSendFlightWithLimits(config, settings.h3SendFlightLimits())
-	trace, ok := config.Tracer(t.Context(), true, quic.ConnectionID{}).(*quicSendFlightTrace)
+	hook, ok := config.SendFlightHook(t.Context(), true, quic.ConnectionID{}).(*quicSendFlightHook)
 	if !ok {
-		t.Fatal("the dial's tracer does not own a send flight")
+		t.Fatal("the dial's send flight hook does not own a send flight")
 	}
-	flight := trace.flight
+	flight := hook.flight
 	if flight.limits.frames != 48 || flight.limits.datagrams != 8 || len(flight.frames) != 48+8 || flight.limits.writeLimit() != 23 {
 		t.Fatalf("flight limits %+v with %d frame slots", flight.limits, len(flight.frames))
 	}

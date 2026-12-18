@@ -82,6 +82,8 @@ type messagePoolShard struct {
 	taken    uint64
 	returned uint64
 	created  uint64
+	// Final returns the free list had no room for: garbage for the collector.
+	dropped uint64
 	// The per-tag split of the three counts, nil unless tag stats are on.
 	tagCounts *messagePoolTagCounts
 	nextId    uint64
@@ -205,6 +207,7 @@ type messagePoolSnapshot struct {
 	taken                      uint64
 	returned                   uint64
 	created                    uint64
+	dropped                    uint64
 }
 
 // snapshot samples one shard at a time. Fields within a shard describe one
@@ -223,6 +226,7 @@ func (self *messagePool) snapshot() messagePoolSnapshot {
 		snapshot.taken += shard.taken
 		snapshot.returned += shard.returned
 		snapshot.created += shard.created
+		snapshot.dropped += shard.dropped
 		shard.stateLock.Unlock()
 	}
 	return snapshot
@@ -258,6 +262,7 @@ func (self *messagePool) resetStats() {
 		shard.taken = 0
 		shard.returned = 0
 		shard.created = 0
+		shard.dropped = 0
 		if shard.tagCounts != nil {
 			*shard.tagCounts = messagePoolTagCounts{}
 		}
@@ -463,6 +468,8 @@ func (self *messagePool) release(poolMessage []byte) bool {
 		// multi-GiB logical limits add no allocation to the steady hot path.
 		shard.pool = append(shard.pool, poolMessage)
 		shard.count += 1
+	} else {
+		shard.dropped += 1
 	}
 	shard.stateLock.Unlock()
 	return true
@@ -689,6 +696,86 @@ func ResizeMessagePools(packetByteCount ByteCount, largeObjectByteCounts ...Byte
 			}
 		}
 	}
+}
+
+// The free lists' share of a process memory budget
+// (ResizeMessagePoolsForMemoryBudget): together they retain at most a
+// sixteenth of it, 2 MiB at the iOS packet tunnel's 32 MiB.
+const messagePoolMemoryBudgetShareDivisor = 16
+
+// Each class's part of the share, in 32nds. The parts follow what the
+// transfer path takes in a tunnel start's burst: the 12-KiB class holds a
+// coalesced 8-frame Pack, its wire and its opened root, 15; the 2-KiB class
+// holds every tun packet the device sends and each single-frame Pack, 12; the
+// 256-byte class the acknowledgements and control frames, 2; the 4- and 8-KiB
+// classes the Packs of 2 to 5 frames, which the measured starts barely used,
+// 1 and 2. At 32 MiB: 80, 384, 512, 16 and 16 buffers.
+const messagePoolMemoryBudgetClassPartCount = 32
+
+func messagePoolMemoryBudgetClassParts(poolSize int) ByteCount {
+	switch poolSize {
+	case smallPacketPoolSize:
+		return 2
+	case packetPoolSize:
+		return 12
+	case 4096:
+		return 1
+	case 8192:
+		return 2
+	case 12288:
+		return 15
+	default:
+		return 0
+	}
+}
+
+// MessagePoolMemoryBudgetShareByteCount is the bytes the free lists may
+// retain at a process memory budget (ResizeMessagePoolsForMemoryBudget): a
+// sixteenth of it. Zero for a nonpositive budget.
+func MessagePoolMemoryBudgetShareByteCount(budgetByteCount ByteCount) ByteCount {
+	return max(0, budgetByteCount) / messagePoolMemoryBudgetShareDivisor
+}
+
+// The free-list capacity of a class at a process memory budget, in buffers:
+// its part of the share, and at least one buffer a shard, so no class drops
+// every buffer returned to it.
+func messagePoolMemoryBudgetCapacity(poolSize int, budgetByteCount ByteCount) int {
+	shareByteCount := MessagePoolMemoryBudgetShareByteCount(budgetByteCount)
+	parts := messagePoolMemoryBudgetClassParts(poolSize)
+	classByteCount := shareByteCount/messagePoolMemoryBudgetClassPartCount*parts +
+		shareByteCount%messagePoolMemoryBudgetClassPartCount*parts/messagePoolMemoryBudgetClassPartCount
+	return max(messagePoolShardCount, int(classByteCount/ByteCount(poolSize)))
+}
+
+// ResizeMessagePoolsForMemoryBudget sizes every class's free list from a
+// process memory budget, the same rule on every platform: the classes
+// together may retain a sixteenth of the budget
+// (MessagePoolMemoryBudgetShareByteCount), split by
+// messagePoolMemoryBudgetClassParts, and each at least one buffer a shard (4
+// buffers, 105 KiB over the five classes, which binds only for the 4- and
+// 8-KiB classes below an 8-MiB budget). Returns the bytes the classes may
+// retain.
+//
+// The share is what lets the steady receive and send working set and a
+// start's burst reuse their roots instead of dropping them for the collector.
+// At the iOS packet tunnel's 32 MiB the earlier mobile caps (256 KiB of
+// packet classes, 512 KiB of large) went to the 4- and 8-KiB floors and left
+// the 12-KiB class none: every coalesced 8-frame Pack the device received
+// allocated and dropped a fresh 12-KiB root, about 9 MB of garbage over a
+// start of 5,000 frames, and a 64-Pack burst dropped 2-KiB roots past the
+// 96 buffers that class kept. What is retained is bounded by the share; what
+// a burst holds past it is still allocated, and dropped when it returns.
+//
+// Like ResizeMessagePools it bounds free retention, never live owners, and is
+// safe to call at runtime.
+func ResizeMessagePoolsForMemoryBudget(budgetByteCount ByteCount) ByteCount {
+	var capacityByteCount ByteCount
+	for _, pool := range orderedMessagePools() {
+		capacity := messagePoolMemoryBudgetCapacity(pool.size, budgetByteCount)
+		pool.Resize(capacity)
+		capacityByteCount += ByteCount(capacity * pool.size)
+	}
+	return capacityByteCount
 }
 
 func messagePoolPacketWarmByteCounts(packetByteCount ByteCount) (
@@ -1122,6 +1209,7 @@ type MessagePoolAggregateStats struct {
 	Taken                               uint64
 	Returned                            uint64
 	Created                             uint64
+	Dropped                             uint64
 	RetainedCount                       int
 	RetainedByteCount                   ByteCount
 	CapacityByteCount                   ByteCount
@@ -1140,6 +1228,7 @@ func GetMessagePoolAggregateStats() MessagePoolAggregateStats {
 		stats.Taken += snapshot.taken
 		stats.Returned += snapshot.returned
 		stats.Created += snapshot.created
+		stats.Dropped += snapshot.dropped
 		retainedByteCount := ByteCount(snapshot.retained * pool.size)
 		stats.RetainedCount += snapshot.retained
 		stats.RetainedByteCount += retainedByteCount
@@ -1160,8 +1249,10 @@ func GetMessagePoolAggregateStats() MessagePoolAggregateStats {
 }
 
 // MessagePoolClassStats combines independently locked shard samples of one size class. Capacity
-// and Retained count free-list buffers; Taken/Returned/Created are cumulative
-// since process start or ResetMessagePoolStats.
+// and Retained count free-list buffers; Taken/Returned/Created/Dropped are
+// cumulative since process start or ResetMessagePoolStats. Dropped counts the
+// final returns the free list had no room for: the buffers the class left to
+// the collector.
 type MessagePoolClassStats struct {
 	Size     int
 	Capacity int
@@ -1169,6 +1260,7 @@ type MessagePoolClassStats struct {
 	Taken    uint64
 	Returned uint64
 	Created  uint64
+	Dropped  uint64
 }
 
 // GetMessagePoolClassStats returns one snapshot per ordered size class.
@@ -1183,6 +1275,7 @@ func GetMessagePoolClassStats() []*MessagePoolClassStats {
 			Taken:    snapshot.taken,
 			Returned: snapshot.returned,
 			Created:  snapshot.created,
+			Dropped:  snapshot.dropped,
 		}
 		stats = append(stats, classStats)
 	}

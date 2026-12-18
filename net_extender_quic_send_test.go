@@ -15,36 +15,42 @@ import (
 
 	quic "github.com/urnetwork/quic-go"
 	"github.com/urnetwork/quic-go/http3"
-	"github.com/urnetwork/quic-go/qlog"
-	"github.com/urnetwork/quic-go/qlogwriter"
 )
 
-func flightSent(flight *quicSendFlight, packet int64, frames ...*qlog.StreamFrame) {
-	event := qlog.PacketSent{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(packet)}}
-	for _, frame := range frames {
-		event.Frames = append(event.Frames, qlog.Frame{Frame: frame})
-	}
-	flight.sent(event)
+// A STREAM frame of a packet the flight hears sent.
+func flightStream(stream quic.StreamID, offset int64, length int64, fin bool) quic.SendFlightFrame {
+	return quic.SendFlightFrame{Type: quic.SendFlightStreamFrame, StreamID: stream, Offset: offset, Length: length, Fin: fin}
+}
+
+// A DATAGRAM frame of a packet the flight hears sent.
+func flightDatagram(length int64) quic.SendFlightFrame {
+	return quic.SendFlightFrame{Type: quic.SendFlightDatagramFrame, Length: length}
+}
+
+// A PING frame of a packet the flight hears sent.
+func flightPing() quic.SendFlightFrame {
+	return quic.SendFlightFrame{Type: quic.SendFlightPingFrame}
+}
+
+func flightSent(flight *quicSendFlight, packet int64, frames ...quic.SendFlightFrame) {
+	flight.sent(&quic.SendFlightPacket{PacketNumber: packet, Frames: frames})
 }
 
 func flightAck(flight *quicSendFlight, first, last int64) {
-	flight.received(qlog.PacketReceived{
-		Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT},
-		Frames: []qlog.Frame{{Frame: &qlog.AckFrame{AckRanges: []qlog.AckRange{{
-			Smallest: qlog.PacketNumber(first), Largest: qlog.PacketNumber(last),
-		}}}}},
+	flight.received(&quic.SendFlightPacket{
+		Frames: []quic.SendFlightFrame{{Type: quic.SendFlightAckFrame, AckRanges: []quic.SendFlightAckRange{{Smallest: first, Largest: last}}}},
 	})
 }
 
 func TestQuicSendFlightOwnsRetransmissionRootsUntilTheirAck(t *testing.T) {
 	flight := newQuicSendFlight()
-	flightSent(flight, 10, &qlog.StreamFrame{StreamID: 0, Offset: 0, Length: 1200})
-	flight.lost(qlog.PacketLost{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: 10}})
+	flightSent(flight, 10, flightStream(0, 0, 1200, false))
+	flight.lost(10)
 	flightAck(flight, 10, 10)
 	if got := flight.snapshot(); got.Frames != 1 || got.Bytes != 1200 {
 		t.Fatalf("late ACK released retransmission owner: %+v", got)
 	}
-	flightSent(flight, 11, &qlog.StreamFrame{StreamID: 0, Offset: 0, Length: 400})
+	flightSent(flight, 11, flightStream(0, 0, 400, false))
 	if got := flight.snapshot(); got.Frames != 2 || got.Bytes != 1200 {
 		t.Fatalf("split must retain two roots without duplicating payload: %+v", got)
 	}
@@ -52,7 +58,7 @@ func TestQuicSendFlightOwnsRetransmissionRootsUntilTheirAck(t *testing.T) {
 	if got := flight.snapshot(); got.Frames != 1 || got.Bytes != 800 {
 		t.Fatalf("prefix ACK released wrong owner: %+v", got)
 	}
-	flightSent(flight, 12, &qlog.StreamFrame{StreamID: 0, Offset: 400, Length: 800})
+	flightSent(flight, 12, flightStream(0, 400, 800, false))
 	flightAck(flight, 10, 11)
 	if got := flight.snapshot(); got.Frames != 1 || got.Bytes != 800 {
 		t.Fatalf("duplicate ACK released retransmission: %+v", got)
@@ -66,18 +72,18 @@ func TestQuicSendFlightOwnsRetransmissionRootsUntilTheirAck(t *testing.T) {
 func TestQuicSendFlightSilentPtoTransferAndLateAck(t *testing.T) {
 	flight := newQuicSendFlight()
 	flightSent(flight, 1,
-		&qlog.StreamFrame{StreamID: 0, Offset: 0, Length: 600},
-		&qlog.StreamFrame{StreamID: 4, Offset: 0, Length: 500},
+		flightStream(0, 0, 600, false),
+		flightStream(4, 0, 500, false),
 	)
 	// QueueProbePacket transfers the whole old packet without PacketLost.
 	// Seeing one retransmitted frame must transfer its sibling as well.
-	flightSent(flight, 2, &qlog.StreamFrame{StreamID: 0, Offset: 0, Length: 600})
+	flightSent(flight, 2, flightStream(0, 0, 600, false))
 	flightAck(flight, 1, 1)
 	if got := flight.snapshot(); got.Frames != 2 || got.Bytes != 1100 {
 		t.Fatalf("PTO late ACK released a sibling still queued for retransmission: %+v", got)
 	}
 	flightAck(flight, 2, 2)
-	flightSent(flight, 3, &qlog.StreamFrame{StreamID: 4, Offset: 0, Length: 500})
+	flightSent(flight, 3, flightStream(4, 0, 500, false))
 	flightAck(flight, 3, 3)
 	if got := flight.snapshot(); got.Frames != 0 || got.Bytes != 0 {
 		t.Fatalf("PTO transfer leaked roots: %+v", got)
@@ -100,14 +106,14 @@ func TestQuicSendFlightSmallFramesHardStopAndDeadline(t *testing.T) {
 	stream := &flightTestStream{ctx: t.Context()}
 	writer := flight.newWriter(stream)
 	for i := range quicSendFlightWriteLimit {
-		flightSent(flight, int64(i), &qlog.StreamFrame{StreamID: 0, Offset: int64(i), Length: 1})
+		flightSent(flight, int64(i), flightStream(0, int64(i), 1, false))
 	}
 	writer.SetWriteDeadline(time.Now().Add(5 * time.Millisecond))
 	if n, err := writer.Write([]byte{1}); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("full flight did not honor deadline: n=%d err=%v", n, err)
 	}
 	for i := quicSendFlightWriteLimit; i < quicSendFlightFrameLimit; i++ {
-		flightSent(flight, int64(i), &qlog.StreamFrame{StreamID: 0, Offset: int64(i), Length: 1})
+		flightSent(flight, int64(i), flightStream(0, int64(i), 1, false))
 	}
 	if got := flight.snapshot(); !got.Failed || got.Frames != quicSendFlightFrameLimit || got.Bytes != quicSendFlightFrameLimit || stream.cancelled.Load() == 0 {
 		t.Fatalf("tiny payloads escaped the root limit: %+v canceled=%d", got, stream.cancelled.Load())
@@ -131,7 +137,7 @@ func TestQuicSendFlightDatagramAdmissionAckLossAndQueueFailure(t *testing.T) {
 		if err := flight.trySendDatagram(func([]byte) error { return nil }, make([]byte, 1000)); err != nil {
 			t.Fatal(err)
 		}
-		flight.sent(qlog.PacketSent{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(i)}, Frames: []qlog.Frame{{Frame: &qlog.DatagramFrame{Length: 1000}}}})
+		flightSent(flight, int64(i), flightDatagram(1000))
 	}
 	called := false
 	if err := flight.trySendDatagram(func([]byte) error { called = true; return nil }, []byte{1}); !errors.Is(err, errQuicDatagramFlightFull) || called {
@@ -139,7 +145,7 @@ func TestQuicSendFlightDatagramAdmissionAckLossAndQueueFailure(t *testing.T) {
 	}
 	flightAck(flight, 0, 15)
 	for i := 16; i < quicSendFlightDatagrams; i++ {
-		flight.lost(qlog.PacketLost{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(i)}})
+		flight.lost(int64(i))
 	}
 	flightAck(flight, 0, 31)
 	if got := flight.snapshot(); got.DatagramFrames != 0 || got.DatagramBytes != 0 || got.Failed {
@@ -149,27 +155,27 @@ func TestQuicSendFlightDatagramAdmissionAckLossAndQueueFailure(t *testing.T) {
 
 func TestQuicSendFlightPtoMetricsMoveMixedPacketOwnership(t *testing.T) {
 	flight := newQuicSendFlight()
-	recorder := &quicSendFlightRecorder{flight: flight}
-	packet := func(pn int, frames ...qlog.Frame) qlog.PacketSent {
-		return qlog.PacketSent{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(pn)}, Frames: frames}
+	hook := &quicSendFlightHook{flight: flight}
+	packet := func(pn int, frames ...quic.SendFlightFrame) *quic.SendFlightPacket {
+		return &quic.SendFlightPacket{PacketNumber: int64(pn), Frames: frames}
 	}
 	// Two DATAGRAM-only packets precede one STREAM+DATAGRAM packet and PING.
 	for pn := range 3 {
 		if err := flight.trySendDatagram(func([]byte) error { return nil }, make([]byte, 500)); err != nil {
 			t.Fatal(err)
 		}
-		frames := []qlog.Frame{{Frame: &qlog.DatagramFrame{Length: 500}}}
+		frames := []quic.SendFlightFrame{flightDatagram(500)}
 		if pn == 2 {
-			frames = append(frames, qlog.Frame{Frame: &qlog.StreamFrame{StreamID: 0, Length: 1000}})
+			frames = append(frames, flightStream(0, 0, 1000, false))
 		}
-		recorder.RecordEvent(packet(pn, frames...))
+		hook.SentPacket(packet(pn, frames...))
 	}
-	recorder.RecordEvent(packet(3, qlog.Frame{Frame: &qlog.PingFrame{}}))
-	// Encryption1RTT is the public qlog alias's value4 in pinned v0.61.
-	recorder.RecordEvent(qlog.LossTimerUpdated{Type: qlog.LossTimerUpdateTypeExpired, TimerType: qlog.TimerTypePTO, EncLevel: 4})
+	hook.SentPacket(packet(3, flightPing()))
+	// the 1-RTT probe timeout
+	hook.LossTimerUpdated(true)
 	// QueueProbePacket silently discarded packets0,1,2 to find the STREAM.
-	recorder.RecordEvent(packet(5, qlog.Frame{Frame: &qlog.StreamFrame{StreamID: 0, Length: 400}}))
-	recorder.RecordEvent(qlog.MetricsUpdated{PacketsInFlight: 2})
+	hook.SentPacket(packet(5, flightStream(0, 0, 400, false)))
+	hook.MetricsUpdated(2)
 	if got := flight.snapshot(); got.DatagramFrames != 0 || got.Failed {
 		t.Fatalf("PTO metrics retained silently discarded datagrams: %+v", got)
 	}
@@ -179,8 +185,8 @@ func TestQuicSendFlightPtoMetricsMoveMixedPacketOwnership(t *testing.T) {
 	}
 	// Probe2 drops the old PING and sends the remaining STREAM root. Count
 	// remains2, so MetricsUpdated omits PacketsInFlight (zero in the event).
-	recorder.RecordEvent(packet(6, qlog.Frame{Frame: &qlog.StreamFrame{StreamID: 0, Offset: 400, Length: 600}}))
-	recorder.RecordEvent(qlog.MetricsUpdated{BytesInFlight: 1000})
+	hook.SentPacket(packet(6, flightStream(0, 400, 600, false)))
+	hook.MetricsUpdated(0)
 	flightAck(flight, 3, 3)
 	if got := flight.snapshot(); got.Frames != 2 || got.Bytes != 1000 || got.Failed {
 		t.Fatalf("second PTO transfer: %+v", got)
@@ -195,34 +201,35 @@ func TestQuicSendFlightPtoUnobservablePacketFailsClosed(t *testing.T) {
 	flight := newQuicSendFlight()
 	stream := &flightTestStream{ctx: t.Context()}
 	flight.newWriter(stream)
-	recorder := &quicSendFlightRecorder{flight: flight}
-	flightSent(flight, 1, &qlog.StreamFrame{StreamID: 0, Length: 20})
-	recorder.RecordEvent(qlog.LossTimerUpdated{Type: qlog.LossTimerUpdateTypeExpired, TimerType: qlog.TimerTypePTO, EncLevel: 4})
-	recorder.RecordEvent(qlog.PacketSent{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: 3}, Frames: []qlog.Frame{{Frame: &qlog.AckFrame{}}}})
+	hook := &quicSendFlightHook{flight: flight}
+	flightSent(flight, 1, flightStream(0, 0, 20, false))
+	hook.LossTimerUpdated(true)
+	hook.SentPacket(&quic.SendFlightPacket{PacketNumber: 3, Frames: []quic.SendFlightFrame{{Type: quic.SendFlightAckFrame}}})
 	if got := flight.snapshot(); !got.Failed || got.Bytes != 20 || stream.cancelled.Load() == 0 {
 		t.Fatalf("ambiguous PTO released credit: %+v", got)
 	}
 }
 
-func TestQuicSendFlightPacketTableIsBoundedAndTracersCompose(t *testing.T) {
-	stats := &H3QuicPacketStats{}
+// The flight is the config's send flight hook, and leaves its tracer, a
+// diagnostic, as it was.
+func TestQuicSendFlightPacketTableIsBoundedAndLeavesTheTracer(t *testing.T) {
+	stats := &H3QuicPacketStats{HandshakeOnly: true}
 	config := &quic.Config{Tracer: stats.Tracer}
 	installQuicSendFlight(config)
-	trace := config.Tracer(t.Context(), true, quic.ConnectionID{})
-	var recorder qlogwriter.Recorder = trace.AddProducer()
-	flight := trace.(*quicSendFlightTrace).flight
+	if trace, ok := config.Tracer(t.Context(), true, quic.ConnectionID{}).(quic.HandshakeOnlyTrace); !ok || !trace.HandshakeOnly() {
+		t.Fatal("installing the flight changed the config's tracer")
+	}
+	hook := config.SendFlightHook(t.Context(), true, quic.ConnectionID{})
+	flight := hook.(*quicSendFlightHook).flight
 	stream := &flightTestStream{ctx: t.Context()}
 	flight.newWriter(stream)
 	for i := range quicSendFlightPackets + 1 {
-		recorder.RecordEvent(qlog.PacketSent{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(i)}, Frames: []qlog.Frame{{Frame: &qlog.PingFrame{}}}})
+		hook.SentPacket(&quic.SendFlightPacket{PacketNumber: int64(i), Frames: []quic.SendFlightFrame{flightPing()}})
 	}
 	if got := flight.snapshot(); !got.Failed || stream.cancelled.Load() == 0 {
 		t.Fatalf("packet table overflow did not stop writer: %+v", got)
 	}
-	if got := stats.Snapshot().SentPacketCount; got != quicSendFlightPackets+1 {
-		t.Fatalf("previous tracer lost packet stats: %d", got)
-	}
-	recorder.RecordEvent(qlog.ConnectionClosed{})
+	hook.Closed()
 	if got := flight.snapshot(); !got.Closed || got.DatagramFrames != 0 || got.Frames != 0 {
 		t.Fatalf("close: %+v", got)
 	}
@@ -524,27 +531,23 @@ func TestQuicSendFlightWarmedDatagramReverseAckBlackhole(t *testing.T) {
 	t.Logf("real DATAGRAM blackhole admitted=%d full=%d received=%d heap-growth=%d", admitted, full, received.Load(), int64(after.HeapAlloc)-int64(before.HeapAlloc))
 }
 
-func TestQuicSendFlightReusesFixedTablesAndSeparatesPacketNumberSpaces(t *testing.T) {
+// The hook hears 1-RTT packets only (quic-go's tests), so no other packet
+// number space's ACK reaches the flight.
+func TestQuicSendFlightReusesFixedTables(t *testing.T) {
 	flight := newQuicSendFlight()
 	for generation := range 1024 {
 		packet := int64(generation * 4)
 		if err := flight.trySendDatagram(func([]byte) error { return nil }, []byte{1, 2, 3}); err != nil {
 			t.Fatal(err)
 		}
-		flight.sent(qlog.PacketSent{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(packet)}, Frames: []qlog.Frame{
-			{Frame: &qlog.StreamFrame{StreamID: 0, Offset: int64(generation * 100), Length: 100}},
-			{Frame: &qlog.DatagramFrame{Length: 3}}, {Frame: &qlog.PingFrame{}},
-		}})
-		for _, space := range []qlog.PacketType{qlog.PacketTypeInitial, qlog.PacketTypeHandshake} {
-			flight.received(qlog.PacketReceived{Header: qlog.PacketHeader{PacketType: space}, Frames: []qlog.Frame{{Frame: &qlog.AckFrame{AckRanges: []qlog.AckRange{{Smallest: 0, Largest: qlog.PacketNumber(packet + 2)}}}}}})
-		}
+		flightSent(flight, packet, flightStream(0, int64(generation*100), 100, false), flightDatagram(3), flightPing())
 		if got := flight.snapshot(); got.Frames != 1 || got.DatagramFrames != 1 {
-			t.Fatalf("another packet-number space released roots: %+v", got)
+			t.Fatalf("roots of the sent packet: %+v", got)
 		}
-		flight.lost(qlog.PacketLost{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(packet)}})
+		flight.lost(int64(packet))
 		flightAck(flight, packet, packet)
-		flightSent(flight, packet+1, &qlog.StreamFrame{StreamID: 0, Offset: int64(generation * 100), Length: 40})
-		flightSent(flight, packet+2, &qlog.StreamFrame{StreamID: 0, Offset: int64(generation*100 + 40), Length: 60})
+		flightSent(flight, packet+1, flightStream(0, int64(generation*100), 40, false))
+		flightSent(flight, packet+2, flightStream(0, int64(generation*100+40), 60, false))
 		flightAck(flight, packet, packet+2)
 		if got := flight.snapshot(); got.Frames != 0 || got.DatagramFrames != 0 || got.Failed {
 			t.Fatalf("generation %d did not release/reuse fixed storage: %+v", generation, got)
