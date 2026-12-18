@@ -436,6 +436,12 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 		if !known {
 			reserveByteCount = firstByteCount
 		}
+		// what the share grants at once of the rest, as a read that holds
+		// no request memory reserves up to the share's total; then the rest
+		// past the overflow turn
+		if part := min(reserveByteCount-reservedByteCount, ledger.budget.Available()); 0 < part && ledger.budget.TryReserve(part) {
+			reservedByteCount += part
+		}
 		if err := reserveCapacity(reserveByteCount); err != nil {
 			return nil, err
 		}
