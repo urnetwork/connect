@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"math"
+	"slices"
 	"testing"
 	"time"
 )
@@ -196,4 +197,67 @@ func TestMemoryTargetTryReserveLeavingKeepsHeadroom(t *testing.T) {
 	if !none.TryReserveLeaving(mib(4), kib(16)) || none.TryReserveLeaving(-1, 0) {
 		t.Fatal("a nil target should admit as TryReserve does")
 	}
+}
+
+// Retained state gives way to work in flight, and only to it: an Acquire or
+// a Charge that lacks room asks the holders for what it lacks, the last added
+// first, before it waits or passes the capacity, while a reservation that
+// leaves headroom (TryReserveLeaving), which retained state itself takes,
+// asks none. A removed holder is asked no more.
+func TestMemoryTargetReclaimersGiveWayToWorkInFlight(t *testing.T) {
+	target := NewMemoryTarget(100)
+	type call struct {
+		holder    string
+		byteCount ByteCount
+	}
+	calls := []call{}
+	// a holder of heldByteCount bytes that releases what it is asked for
+	hold := func(holder string, heldByteCount ByteCount) func() {
+		if !target.TryReserve(heldByteCount) {
+			t.Fatalf("%s: %d bytes did not fit", holder, heldByteCount)
+		}
+		return target.AddReclaimer(func(byteCount ByteCount) {
+			calls = append(calls, call{holder: holder, byteCount: byteCount})
+			releaseByteCount := min(byteCount, heldByteCount)
+			heldByteCount -= releaseByteCount
+			target.Release(releaseByteCount)
+		})
+	}
+	expect := func(label string, used ByteCount, expected ...call) {
+		t.Helper()
+		if !slices.Equal(calls, expected) {
+			t.Fatalf("%s: holders asked %+v, want %+v", label, calls, expected)
+		}
+		if target.Used() != used {
+			t.Fatalf("%s: %d bytes used, want %d", label, target.Used(), used)
+		}
+		calls = []call{}
+	}
+	removeFirst := hold("first", 60)
+	removeSecond := hold("second", 30)
+
+	if target.TryReserveLeaving(20, 0) {
+		t.Fatal("a reservation past the headroom was admitted")
+	}
+	expect("retained reservation", 90)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if !target.Acquire(ctx, 10) {
+		t.Fatal("an acquisition that fits failed")
+	}
+	expect("fitting acquisition", 100)
+	if !target.Acquire(ctx, 20) {
+		t.Fatal("the holders did not give way to an acquisition")
+	}
+	expect("acquisition", 100, call{holder: "second", byteCount: 20})
+	target.Charge(15)
+	expect("charge", 100, call{holder: "second", byteCount: 15}, call{holder: "first", byteCount: 5})
+
+	removeSecond()
+	target.Charge(60)
+	expect("charge past the holders", 105, call{holder: "first", byteCount: 60})
+	removeFirst()
+	target.Charge(1)
+	expect("charge with no holder", 106)
 }
