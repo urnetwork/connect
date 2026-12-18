@@ -7589,14 +7589,47 @@ func (self *SendBuffer) SendEncryptedControl(
 	forceStream bool,
 	networkPeer bool,
 ) bool {
+	sent, _ := self.sendEncryptedControl(ctx, peerId, role, ec, encryptionCompanion, contractCompanion, forceStream, networkPeer, true)
+	return sent
+}
+
+// SendEncryptedControl's one admission attempt, for a caller that retries on
+// a loop of its own (the unknown-wrap nack, on its session's Run). retry is
+// whether the attempt was refused with ctx and the buffer still live, when
+// SendEncryptedControl would try again.
+func (self *SendBuffer) sendEncryptedControlOnce(
+	ctx context.Context,
+	peerId Id,
+	role sequenceTlsRole,
+	ec *protocol.EncryptedControl,
+	encryptionCompanion bool,
+	contractCompanion bool,
+	forceStream bool,
+	networkPeer bool,
+) (sent bool, retry bool) {
+	return self.sendEncryptedControl(ctx, peerId, role, ec, encryptionCompanion, contractCompanion, forceStream, networkPeer, false)
+}
+
+// SendEncryptedControl, with its retries when retrying.
+func (self *SendBuffer) sendEncryptedControl(
+	ctx context.Context,
+	peerId Id,
+	role sequenceTlsRole,
+	ec *protocol.EncryptedControl,
+	encryptionCompanion bool,
+	contractCompanion bool,
+	forceStream bool,
+	networkPeer bool,
+	retrying bool,
+) (sent bool, retry bool) {
 	select {
 	case <-ctx.Done():
-		return false
+		return false, false
 	default:
 	}
 	ecBytes, err := ProtoMarshal(ec)
 	if err != nil {
-		return false
+		return false, false
 	}
 	// Pack transfers ecBytes only when it returns success. Every shutdown,
 	// timeout, and admission rejection leaves ownership here.
@@ -7669,14 +7702,17 @@ func (self *SendBuffer) SendEncryptedControl(
 	for {
 		if success, _ := self.Pack(sendPack, self.client.settings.BufferTimeout); success {
 			ownedEcBytes = false
-			return true
+			return true, false
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return false, false
 		case <-self.ctx.Done():
-			return false
+			return false, false
 		default:
+		}
+		if !retrying {
+			return false, true
 		}
 	}
 }
