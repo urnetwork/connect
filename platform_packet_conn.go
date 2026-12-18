@@ -42,6 +42,13 @@ func (self *cappedUDPConn) SetWriteBuffer(byteCount int) error {
 	return self.UDPConn.SetWriteBuffer(min(byteCount, self.writeBufferByteCount))
 }
 
+// NetUDPConn names the socket to quic-go (quic.NetUDPConner), which then reads
+// and writes it directly, as it does a *net.UDPConn, with no address allocated
+// for each packet: the cap leaves its reads and writes to it.
+func (self *cappedUDPConn) NetUDPConn() *net.UDPConn {
+	return self.UDPConn
+}
+
 func capPlatformPacketConn(
 	packetConn net.PacketConn,
 	readBufferByteCount ByteCount,

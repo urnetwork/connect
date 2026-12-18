@@ -65,7 +65,7 @@ func TestDnsExitHintDoesNotBindWhenAffinityDisabled(t *testing.T) {
 	update := newMultiClientChannelUpdate(context.Background(), path)
 	defer update.Close()
 	parent.stateLock.Lock()
-	bound := parent.inheritDnsExitHintWithLock(update, path, []*IpPath{{ServerName: affinityName}})
+	bound := parent.inheritDnsExitHintWithLock(update, path, []IpPath{{ServerName: affinityName}})
 	parent.stateLock.Unlock()
 	if bound || update.client.Load() != nil {
 		t.Fatal("ordinary fresh TLS flow hard-bound to its resolver exit")
@@ -73,7 +73,7 @@ func TestDnsExitHintDoesNotBindWhenAffinityDisabled(t *testing.T) {
 
 	update.pinned = true
 	parent.stateLock.Lock()
-	bound = parent.inheritDnsExitHintWithLock(update, path, []*IpPath{{ServerName: affinityName}})
+	bound = parent.inheritDnsExitHintWithLock(update, path, []IpPath{{ServerName: affinityName}})
 	parent.stateLock.Unlock()
 	if !bound || update.client.Load() != exit {
 		t.Fatal("explicitly pinned flow did not retain DNS-exit affinity")
@@ -125,7 +125,7 @@ func TestDnsAnswerUsesTheExitThatResolvedItsAddress(t *testing.T) {
 		t.Fatal("second A answer was not joined to its DoH exit")
 	}
 
-	affinityPaths := []*IpPath{{ServerName: affinityNameForServerName(domain)}}
+	affinityPaths := []IpPath{{ServerName: affinityNameForServerName(domain)}}
 	firstMail := destinationServiceTestPath(4, firstAddress.String(), 465)
 	firstMailUpdate := newMultiClientChannelUpdate(context.Background(), firstMail)
 	defer firstMailUpdate.Close()
@@ -186,7 +186,7 @@ func TestDnsExitHintYieldsToDestinationPortFailure(t *testing.T) {
 	bound := parent.inheritDnsExitHintWithLock(
 		update,
 		mail,
-		[]*IpPath{{ServerName: affinityNameForServerName(domain)}},
+		[]IpPath{{ServerName: affinityNameForServerName(domain)}},
 	)
 	parent.stateLock.Unlock()
 	if !bound || update.client.Load() != alternateExit {
@@ -226,7 +226,7 @@ func TestDnsExitHintDoesNotCrossSharedAddressHostnames(t *testing.T) {
 	bound := parent.inheritDnsExitHintWithLock(
 		mailUpdate,
 		mailA,
-		[]*IpPath{{ServerName: affinityNameForServerName("mail.alpha.test")}},
+		[]IpPath{{ServerName: affinityNameForServerName("mail.alpha.test")}},
 	)
 	parent.stateLock.Unlock()
 	if !bound || mailUpdate.client.Load() != exitA {

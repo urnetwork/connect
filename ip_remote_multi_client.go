@@ -4611,7 +4611,7 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 		if createTime.IsZero() {
 			createTime = update.openTime
 		}
-		for affinityPath := range update.affinityIp4Paths {
+		for _, affinityPath := range update.affinityIp4Paths {
 			paths := ip4[affinityPath]
 			if paths == nil {
 				paths = map[Ip4Path]time.Time{}
@@ -4629,7 +4629,7 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 		if createTime.IsZero() {
 			createTime = update.openTime
 		}
-		for affinityPath := range update.affinityIp6Paths {
+		for _, affinityPath := range update.affinityIp6Paths {
 			paths := ip6[affinityPath]
 			if paths == nil {
 				paths = map[Ip6Path]time.Time{}
@@ -4677,7 +4677,7 @@ func (self *RemoteUserNatMultiClient) deleteIp4PathUpdateWithLock(path Ip4Path) 
 
 // called with stateLock
 func (self *RemoteUserNatMultiClient) markStaleAffinityIp4WithLock(path Ip4Path, previous *multiClientChannelUpdate) {
-	for group := range previous.affinityIp4Paths {
+	for _, group := range previous.affinityIp4Paths {
 		if _, ok := self.affinityIp4Paths[group][path]; !ok {
 			continue
 		}
@@ -4775,7 +4775,7 @@ func (self *RemoteUserNatMultiClient) deleteIp6PathUpdateWithLock(path Ip6Path) 
 
 // called with stateLock
 func (self *RemoteUserNatMultiClient) markStaleAffinityIp6WithLock(path Ip6Path, previous *multiClientChannelUpdate) {
-	for group := range previous.affinityIp6Paths {
+	for _, group := range previous.affinityIp6Paths {
 		if _, ok := self.affinityIp6Paths[group][path]; !ok {
 			continue
 		}
@@ -4997,14 +4997,15 @@ func clusterAffinityRepresentative(members []netip.Addr) (netip.Addr, bool) {
 //
 // Shared by the registration path and the late-name bridge so the two can never
 // build the key differently -- if they diverged the bridge would silently stop
-// matching and nothing would fail.
+// matching and nothing would fail. A value, so a new flow's keys are built on
+// its sender's stack.
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) destinationAffinityIpPathWithLock(ipPath *IpPath) *IpPath {
+func (self *RemoteUserNatMultiClient) destinationAffinityIpPathWithLock(ipPath *IpPath) (IpPath, bool) {
 	switch ipPath.DestinationPort {
 	case 80, 53, 443:
 	default:
-		return nil
+		return IpPath{}, false
 	}
 
 	destinationIp := ipPath.DestinationIp
@@ -5021,11 +5022,11 @@ func (self *RemoteUserNatMultiClient) destinationAffinityIpPathWithLock(ipPath *
 		}
 	}
 
-	return &IpPath{
+	return IpPath{
 		Version:         ipPath.Version,
 		DestinationIp:   destinationIp,
 		DestinationPort: ipPath.DestinationPort,
-	}
+	}, true
 }
 
 // affinityFallbackIpPathsWithLock returns the destination-scoped groups a NEW
@@ -5053,40 +5054,59 @@ func (self *RemoteUserNatMultiClient) destinationAffinityIpPathWithLock(ipPath *
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) affinityFallbackIpPathsWithLock(ipPath *IpPath) []*IpPath {
+	return affinityIpPathPointers(self.appendAffinityFallbackIpPathsWithLock(nil, ipPath))
+}
+
+// Appends the groups of affinityFallbackIpPathsWithLock to fallbackPaths, as
+// values, at most two: a new flow's sender passes an array of its stack.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) appendAffinityFallbackIpPathsWithLock(fallbackPaths []IpPath, ipPath *IpPath) []IpPath {
 	if !self.reliabilitySettings().ServerNameAffinityBridge {
-		return nil
+		return fallbackPaths
 	}
 	switch ipPath.DestinationPort {
 	case 80, 53, 443:
 	default:
-		return nil
+		return fallbackPaths
 	}
 	if ipPath.DestinationIp == nil {
-		return nil
+		return fallbackPaths
 	}
 
 	// a window fixed to one client has a single global affinity path already.
 	// nil-tolerant: bare test fixtures assemble the struct without a config
 	if config := self.config.Load(); config != nil {
 		if _, windowSize, ok := config.performanceProfile.FixedWindow(); ok && windowSize.FixedWindowSize == 1 {
-			return nil
+			return fallbackPaths
 		}
 	}
 
-	fallbackPaths := []*IpPath{
-		{
-			Version:         ipPath.Version,
-			DestinationIp:   ipPath.DestinationIp,
-			DestinationPort: ipPath.DestinationPort,
-		},
-	}
+	fallbackPaths = append(fallbackPaths, IpPath{
+		Version:         ipPath.Version,
+		DestinationIp:   ipPath.DestinationIp,
+		DestinationPort: ipPath.DestinationPort,
+	})
 	// the cluster representative is the broader guess, consulted only if the
 	// exact destination group has no usable donor
-	if destinationPath := self.destinationAffinityIpPathWithLock(ipPath); destinationPath != nil &&
+	if destinationPath, ok := self.destinationAffinityIpPathWithLock(ipPath); ok &&
 		!destinationPath.DestinationIp.Equal(ipPath.DestinationIp) {
 		fallbackPaths = append(fallbackPaths, destinationPath)
 	}
 	return fallbackPaths
+}
+
+// Pointers to each of paths, for the callers that take the groups as
+// pointers.
+func affinityIpPathPointers(paths []IpPath) []*IpPath {
+	if len(paths) == 0 {
+		return nil
+	}
+	pointers := make([]*IpPath, len(paths))
+	for i := range paths {
+		pointers[i] = &paths[i]
+	}
+	return pointers
 }
 
 // underFlowCap drops candidates that are already carrying their share of
@@ -6037,7 +6057,16 @@ func affinityNameForServerName(serverName string) string {
 }
 
 // called with stateLock
-func (self *RemoteUserNatMultiClient) affinityIpPathsWithLock(ipPath *IpPath) (affinityPaths []*IpPath) {
+func (self *RemoteUserNatMultiClient) affinityIpPathsWithLock(ipPath *IpPath) []*IpPath {
+	return affinityIpPathPointers(self.appendAffinityIpPathsWithLock(nil, ipPath))
+}
+
+// Appends the groups a new flow of ipPath joins to affinityPaths, as values: a
+// new flow's sender passes an array of its stack, so the keys it builds for
+// every new flow are not garbage.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPaths []IpPath, ipPath *IpPath) []IpPath {
 	config := self.config.Load()
 
 	singleIp := false
@@ -6046,10 +6075,9 @@ func (self *RemoteUserNatMultiClient) affinityIpPathsWithLock(ipPath *IpPath) (a
 	}
 
 	if singleIp {
-		singlePath := &IpPath{
+		affinityPaths = append(affinityPaths, IpPath{
 			Version: ipPath.Version,
-		}
-		affinityPaths = append(affinityPaths, singlePath)
+		})
 	} else {
 		var serverNames []string
 		// resolve the destination IP to the server name(s) observed for it (e.g. by a
@@ -6068,7 +6096,7 @@ func (self *RemoteUserNatMultiClient) affinityIpPathsWithLock(ipPath *IpPath) (a
 					continue
 				}
 				seen[affinityName] = true
-				affinityPaths = append(affinityPaths, &IpPath{
+				affinityPaths = append(affinityPaths, IpPath{
 					ServerName: affinityName,
 				})
 			}
@@ -6076,31 +6104,28 @@ func (self *RemoteUserNatMultiClient) affinityIpPathsWithLock(ipPath *IpPath) (a
 			// cycle per destination ip: pings to one host share a client with
 			// each other, and with the host's other flows when the
 			// destination resolves via the server name branch above
-			destinationPath := &IpPath{
+			affinityPaths = append(affinityPaths, IpPath{
 				Version:       ipPath.Version,
 				DestinationIp: ipPath.DestinationIp,
-			}
-			affinityPaths = append(affinityPaths, destinationPath)
-		} else if destinationPath := self.destinationAffinityIpPathWithLock(ipPath); destinationPath != nil {
+			})
+		} else if destinationPath, ok := self.destinationAffinityIpPathWithLock(ipPath); ok {
 			// for these ports, cycle the path per destination ip/port, regardless of protocol
 			affinityPaths = append(affinityPaths, destinationPath)
 		} else if ipPath.DestinationPort < 1024 {
 			// for these ports, cycle the path per destination port, regardless of protocol or ip
-			destinationPortPath := &IpPath{
+			affinityPaths = append(affinityPaths, IpPath{
 				Version:         ipPath.Version,
 				DestinationPort: ipPath.DestinationPort,
-			}
-			affinityPaths = append(affinityPaths, destinationPortPath)
+			})
 		} else {
 			// for user space ports, use a single path, regardless of protocol, ip, or port
-			singlePath := &IpPath{
+			affinityPaths = append(affinityPaths, IpPath{
 				Version: ipPath.Version,
-			}
-			affinityPaths = append(affinityPaths, singlePath)
+			})
 		}
 	}
 
-	return
+	return affinityPaths
 }
 
 func (self *RemoteUserNatMultiClient) sendClientPath(ipPath *IpPath, pin flowPin, callback func(*multiClientChannelUpdate, *multiClientChannel)) {
@@ -6330,11 +6355,11 @@ func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChan
 			// and they leave with it; the later generation's own entries stay.
 			if current := self.ip4PathUpdates[ip4Path]; current == update {
 				self.deleteIp4PathUpdateWithLock(ip4Path)
-				for affinityIp4Path := range update.affinityIp4Paths {
+				for _, affinityIp4Path := range update.affinityIp4Paths {
 					self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
 				}
 			} else {
-				for affinityIp4Path := range update.affinityIp4Paths {
+				for _, affinityIp4Path := range update.affinityIp4Paths {
 					if self.staleAffinityIp4Paths[affinityIp4Path][ip4Path] {
 						self.leaveAffinityIp4WithLock(affinityIp4Path, ip4Path)
 					}
@@ -6344,11 +6369,11 @@ func (self *RemoteUserNatMultiClient) detachFlowWithLock(update *multiClientChan
 			ip6Path := update.ipPath.ToIp6Path()
 			if current := self.ip6PathUpdates[ip6Path]; current == update {
 				self.deleteIp6PathUpdateWithLock(ip6Path)
-				for affinityIp6Path := range update.affinityIp6Paths {
+				for _, affinityIp6Path := range update.affinityIp6Paths {
 					self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
 				}
 			} else {
-				for affinityIp6Path := range update.affinityIp6Paths {
+				for _, affinityIp6Path := range update.affinityIp6Paths {
 					if self.staleAffinityIp6Paths[affinityIp6Path][ip6Path] {
 						self.leaveAffinityIp6WithLock(affinityIp6Path, ip6Path)
 					}
@@ -6588,9 +6613,12 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			self.addFlowUpdateWithLock(update)
 			self.notifyFlowReaper()
 
-			var affinityIpPaths []*IpPath
+			// the flow's keys are values in arrays of this stack, not garbage
+			// of every new flow
+			var affinityIpPathArray [4]IpPath
+			var affinityIpPaths []IpPath
 			if self.settings.DestinationAffinity {
-				affinityIpPaths = self.affinityIpPathsWithLock(ipPath)
+				affinityIpPaths = self.appendAffinityIpPathsWithLock(affinityIpPathArray[:0], ipPath)
 			}
 			// a destination pinned to one exit joins no group and adopts no
 			// donor: its race field is that exit alone
@@ -6617,7 +6645,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			update.pinAppId = pin.appId
 			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
 			if pin.appId != "" {
-				affinityIpPaths = []*IpPath{{ServerName: appAffinityName(pin.appId)}}
+				affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})
 			}
 			// DNS placement carries the originating connection's age, not the
 			// answer's refresh time. Disabled ordinary affinity skips lookup.
@@ -6628,7 +6656,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			followWinner, sawScatter := false, false
 			for _, affinityIpPath := range affinityIpPaths {
 				affinityIp4Path := affinityIpPath.ToIp4Path()
-				update.affinityIp4Paths[affinityIp4Path] = true
+				update.affinityIp4Paths.add(affinityIp4Path)
 				if !hardAffinity {
 					// Retain only the update-local measurement key. The
 					// reverse donor index would consume map entries and a
@@ -6673,9 +6701,10 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// use. NOT for an app-pinned flow: its placement is the app's,
 			// and a destination bridge would hand it a stranger's exit.
 			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
-				for _, fallbackIpPath := range self.affinityFallbackIpPathsWithLock(ipPath) {
+				var fallbackIpPathArray [2]IpPath
+				for _, fallbackIpPath := range self.appendAffinityFallbackIpPathsWithLock(fallbackIpPathArray[:0], ipPath) {
 					fallbackIp4Path := fallbackIpPath.ToIp4Path()
-					if update.affinityIp4Paths[fallbackIp4Path] {
+					if update.affinityIp4Paths.has(fallbackIp4Path) {
 						// already joined and scanned above
 						continue
 					}
@@ -6729,9 +6758,11 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			self.addFlowUpdateWithLock(update)
 			self.notifyFlowReaper()
 
-			var affinityIpPaths []*IpPath
+			// see the v4 twin for the keys' arrays
+			var affinityIpPathArray [4]IpPath
+			var affinityIpPaths []IpPath
 			if self.settings.DestinationAffinity {
-				affinityIpPaths = self.affinityIpPathsWithLock(ipPath)
+				affinityIpPaths = self.appendAffinityIpPathsWithLock(affinityIpPathArray[:0], ipPath)
 			}
 			// see the v4 twin for the destination exit pin
 			if providerClientId, exitPinned := self.destinationExitPinWithLock(ipPath); exitPinned {
@@ -6745,7 +6776,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			update.pinAppId = pin.appId
 			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
 			if pin.appId != "" {
-				affinityIpPaths = []*IpPath{{ServerName: appAffinityName(pin.appId)}}
+				affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})
 			}
 			// See the v4 twin for age-bounded DNS placement.
 			if pin.appId == "" && hardAffinity {
@@ -6755,7 +6786,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			followWinner, sawScatter := false, false
 			for _, affinityIpPath := range affinityIpPaths {
 				affinityIp6Path := affinityIpPath.ToIp6Path()
-				update.affinityIp6Paths[affinityIp6Path] = true
+				update.affinityIp6Paths.add(affinityIp6Path)
 				if !hardAffinity {
 					continue
 				}
@@ -6788,9 +6819,10 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// joining them, so this flow converges onto the exit already in
 			// use. NOT for an app-pinned flow; see the v4 twin.
 			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
-				for _, fallbackIpPath := range self.affinityFallbackIpPathsWithLock(ipPath) {
+				var fallbackIpPathArray [2]IpPath
+				for _, fallbackIpPath := range self.appendAffinityFallbackIpPathsWithLock(fallbackIpPathArray[:0], ipPath) {
 					fallbackIp6Path := fallbackIpPath.ToIp6Path()
-					if update.affinityIp6Paths[fallbackIp6Path] {
+					if update.affinityIp6Paths.has(fallbackIp6Path) {
 						// already joined and scanned above
 						continue
 					}
@@ -7241,22 +7273,22 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 				switch update.ipPath.Version {
 				case 4:
 					path := update.ipPath.ToIp4Path()
-					for affinityPath := range update.affinityIp4Paths {
+					for _, affinityPath := range update.affinityIp4Paths {
 						if _, found := self.affinityIp4Paths[affinityPath][path]; found {
 							affinityInvalidations += 1
 						}
 						self.leaveAffinityIp4WithLock(affinityPath, path)
-						delete(update.affinityIp4Paths, affinityPath)
 					}
+					update.affinityIp4Paths = nil
 				case 6:
 					path := update.ipPath.ToIp6Path()
-					for affinityPath := range update.affinityIp6Paths {
+					for _, affinityPath := range update.affinityIp6Paths {
 						if _, found := self.affinityIp6Paths[affinityPath][path]; found {
 							affinityInvalidations += 1
 						}
 						self.leaveAffinityIp6WithLock(affinityPath, path)
-						delete(update.affinityIp6Paths, affinityPath)
 					}
+					update.affinityIp6Paths = nil
 				}
 			}
 
@@ -7611,14 +7643,14 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 			continue
 		}
 		var group *rebindGroup
-		for affinityIp4Path, _ := range update.affinityIp4Paths {
+		for _, affinityIp4Path := range update.affinityIp4Paths {
 			if g, ok := groupByIp4[affinityIp4Path]; ok {
 				group = g
 				break
 			}
 		}
 		if group == nil {
-			for affinityIp6Path, _ := range update.affinityIp6Paths {
+			for _, affinityIp6Path := range update.affinityIp6Paths {
 				if g, ok := groupByIp6[affinityIp6Path]; ok {
 					group = g
 					break
@@ -7630,10 +7662,10 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 			groups = append(groups, group)
 		}
 		group.updates = append(group.updates, update)
-		for affinityIp4Path, _ := range update.affinityIp4Paths {
+		for _, affinityIp4Path := range update.affinityIp4Paths {
 			groupByIp4[affinityIp4Path] = group
 		}
-		for affinityIp6Path, _ := range update.affinityIp6Paths {
+		for _, affinityIp6Path := range update.affinityIp6Paths {
 			groupByIp6[affinityIp6Path] = group
 		}
 	}
@@ -9172,7 +9204,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 	defer func() {
 		if !success && nativeReadinessRefused && batchAdmission != nil && batchAdmission.nativeIngress &&
 			!sendPacketGroup.isSynRetry() && !nativeTerminalError && self.ctx.Err() == nil &&
-			sentUpdate != nil && sentUpdate.ctx.Err() == nil {
+			sentUpdate != nil && !sentUpdate.IsDone() {
 			self.nativeAdmissionRefusalCount.Add(uint64(len(sendPacketGroup.packets)))
 		}
 		if !success {
@@ -9775,7 +9807,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				send := func(client *multiClientChannel) {
 					sent := false
 					select {
-					case <-update.ctx.Done():
+					case <-update.context().Done():
 					default:
 						if update.client.Load() == nil {
 							var sendErr error
@@ -10108,7 +10140,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					retryTimeout = min(retryTimeout, formationPoll)
 				}
 				select {
-				case <-update.ctx.Done():
+				case <-update.context().Done():
 					return
 				case <-qualityOfferChanged:
 				case <-speedOfferChanged:
@@ -10128,7 +10160,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 
 			if 0 < retryTimeout {
 				select {
-				case <-update.ctx.Done():
+				case <-update.context().Done():
 					return
 				case <-resetOrCreateTimer(&retryTimer, retryTimeout):
 				}
@@ -12654,8 +12686,37 @@ func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 	return localUserNat.CloseAndWait(ctx)
 }
 
+// The affinity groups a flow generation joined (sendUpdate,
+// joinRenewedAffinityWithLock), each once, in join order. A generation joins
+// one group, or a few when its destination has several server names, so they
+// are a list: a map's first entry allocates a table of eight slots, 576 bytes
+// for Ip4Path keys, and every new flow's generation held one, with an empty
+// map for the other ip version beside it.
+type affinityGroupSet[P comparable] []P
+
+func (self affinityGroupSet[P]) has(group P) bool {
+	return slices.Contains(self, group)
+}
+
+// Adds group, once.
+func (self *affinityGroupSet[P]) add(group P) {
+	if !self.has(group) {
+		*self = append(*self, group)
+	}
+}
+
 type multiClientChannelUpdate struct {
-	ctx    context.Context
+	// The multi client's context, the parent of the generation's own, which
+	// is made at its first use (context): a held flow, one that no race,
+	// discovery or probe has used, has none. A context cost each generation
+	// its own allocations and an entry in its parent's children for as long
+	// as it lived. canceled (below, packed beside the other flags) is set
+	// before the context, if made, is canceled (cancel); a generation is done
+	// once either is (IsDone).
+	parentCtx context.Context
+	ownCtx    atomic.Pointer[multiClientChannelUpdateContext]
+	// cancelContext for a generation newMultiClientChannelUpdate made; nil in
+	// a fixture's zero-value generation.
 	cancel context.CancelFunc
 	// Delivery leases end at the app callback, not queue custody. A negative
 	// value seals an old TCP generation during/after a tuple transition.
@@ -12687,11 +12748,6 @@ type multiClientChannelUpdate struct {
 	// changes with activity, same-tuple SYN reset, setup completion or rebind.
 	client multiClientAffinityBinding
 
-	// pinned marks a flow a pin rule claimed (host pin or app pin): its
-	// affinity inheritance follows a benched donor for a multiple of the
-	// ordinary follow window. Written once at creation under the parent
-	// stateLock, read by the inherit path under the same lock.
-	pinned bool
 	// pinAppId is the pinned app that owns this flow (empty for unpinned
 	// flows and host pins). Carried on the update so EVERY placement path --
 	// including the async race, which commits through bindClientFlow long
@@ -12699,6 +12755,11 @@ type multiClientChannelUpdate struct {
 	// the cross-version convergence work for an app's FIRST flow of each ip
 	// version (review finding, 2026-08-03).
 	pinAppId string
+	// pinned marks a flow a pin rule claimed (host pin or app pin): its
+	// affinity inheritance follows a benched donor for a multiple of the
+	// ordinary follow window. Written once at creation under the parent
+	// stateLock, read by the inherit path under the same lock.
+	pinned bool
 	// exitPinned marks a flow to a destination pinned to one exit
 	// (ip_remote_multi_client_exit_pin.go): it races the exit of the provider
 	// exitPinProviderClientId alone. Written once at creation under the
@@ -12720,7 +12781,9 @@ type multiClientChannelUpdate struct {
 	// An ahead-of-gap first response establishes protocol ownership while its
 	// one health receipt waits for ordered progress. Guarded by stateLock.
 	deferredInboundHealth bool
-	connectSynReturn      tcpConnectSynReturn
+	// Set by cancel (see parentCtx).
+	canceled         atomic.Bool
+	connectSynReturn tcpConnectSynReturn
 	// Set once the flow was torn down by removeClient, a send error or
 	// quarantine, each of which offers its source a reset. The connect
 	// attempt is then dead to the app, so later inbound for it is never
@@ -12773,13 +12836,16 @@ type multiClientChannelUpdate struct {
 	dialFailedSyn     uint32
 	dialFailedSynEnd  uint32
 	dialFailedSynSeen bool
+	// Whether this attempt claimed its service refresh
+	// (ip_remote_multi_client_service_refresh.go); packed beside the flag
+	// above, which keeps the generation in its 1024-byte allocation class.
+	serviceRefreshRequested bool
 	// Source-observed attempt time/version, independent of collapse replay.
 	discoveryAttemptStarted time.Time
 	discoveryAttemptStamp   atomic.Uint64
 	// The source's latest native SYN, a same-ISN retransmission included, and
 	// never a paid replay. Publication reads its silence. Guarded by stateLock.
-	nativeSynOfferTime      time.Time
-	serviceRefreshRequested bool
+	nativeSynOfferTime time.Time
 	// Exact optional acquisition lineage survives metadata successors and
 	// receive-cache release; a new native attempt invalidates it.
 	serviceRefreshLineage        atomic.Uint64
@@ -12891,9 +12957,10 @@ type multiClientChannelUpdate struct {
 	egressAckSeen      bool   // guarded by stateLock
 	ingressAckSeen     bool   // guarded by stateLock
 
-	// affinityIp{4,6}Paths are guarded by the parent stateLock (creation only).
-	affinityIp4Paths map[Ip4Path]bool
-	affinityIp6Paths map[Ip6Path]bool
+	// The affinity groups the generation joined (affinityGroupSet). Guarded
+	// by the parent stateLock (creation only).
+	affinityIp4Paths affinityGroupSet[Ip4Path]
+	affinityIp6Paths affinityGroupSet[Ip6Path]
 
 	// The bytes this generation holds in the flows' ledger, and the ledger
 	// (ip_remote_multi_client_flow_memory.go): set before the generation is
@@ -12916,7 +12983,6 @@ type multiClientChannelUpdate struct {
 
 func newMultiClientChannelUpdate(ctx context.Context, ipPath *IpPath) *multiClientChannelUpdate {
 	createTime := time.Now()
-	cancelCtx, cancel := context.WithCancel(ctx)
 	// own the flow path: a caller's path may borrow (alias) packet storage
 	// (parseIpPathWithPayloadBorrowed), and the update outlives the packet
 	if ipPath != nil {
@@ -12925,14 +12991,52 @@ func newMultiClientChannelUpdate(ctx context.Context, ipPath *IpPath) *multiClie
 		owned.DestinationIp = append(net.IP(nil), ipPath.DestinationIp...)
 		ipPath = &owned
 	}
-	return &multiClientChannelUpdate{
-		ctx:              cancelCtx,
-		cancel:           cancel,
-		openTime:         createTime,
-		client:           multiClientAffinityBinding{originTime: createTime},
-		ipPath:           ipPath,
-		affinityIp4Paths: map[Ip4Path]bool{},
-		affinityIp6Paths: map[Ip6Path]bool{},
+	update := &multiClientChannelUpdate{
+		parentCtx: ctx,
+		openTime:  createTime,
+		client:    multiClientAffinityBinding{originTime: createTime},
+		ipPath:    ipPath,
+	}
+	update.cancel = update.cancelContext
+	return update
+}
+
+// A generation's own context and its cancel (multiClientChannelUpdate.context).
+type multiClientChannelUpdateContext struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// The generation's context: a child of the multi client's, canceled with the
+// generation. Made at the first call; safe for concurrent use.
+func (self *multiClientChannelUpdate) context() context.Context {
+	if own := self.ownCtx.Load(); own != nil {
+		return own.ctx
+	}
+	parentCtx := self.parentCtx
+	if parentCtx == nil {
+		// a fixture's zero-value generation
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	if !self.ownCtx.CompareAndSwap(nil, &multiClientChannelUpdateContext{ctx: ctx, cancel: cancel}) {
+		cancel()
+		return self.ownCtx.Load().ctx
+	}
+	// A cancel that ran before the context was published found none: it
+	// raised canceled first, so the context is canceled here.
+	if self.canceled.Load() {
+		cancel()
+	}
+	return ctx
+}
+
+// Ends the generation: it is done from now on, and its context, if made, is
+// canceled. Safe for concurrent use, and to repeat.
+func (self *multiClientChannelUpdate) cancelContext() {
+	self.canceled.Store(true)
+	if own := self.ownCtx.Load(); own != nil {
+		own.cancel()
 	}
 }
 
@@ -13804,7 +13908,7 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 // must be called with `stateLock`
 func (self *multiClientChannelUpdate) initRaceWithLock() {
 	if self.race == nil {
-		self.race = newMultiClientChannelUpdateRace(self.ctx)
+		self.race = newMultiClientChannelUpdateRace(self.context())
 		self.race.collapseOrder = self.nextCollapseOrderWithLock()
 	}
 }
@@ -13820,17 +13924,16 @@ func (self *multiClientChannelUpdate) clearRaceWithLock() {
 
 func (self *multiClientChannelUpdate) IsDone() bool {
 	// A few routing tests build zero-value updates to exercise bookkeeping in
-	// isolation. Treat an update with no context as live; production updates
-	// always receive their child context from newMultiClientChannelUpdate.
-	if self == nil || self.ctx == nil {
+	// isolation. One with no parent context is live until it is canceled;
+	// production updates always receive the multi client's context from
+	// newMultiClientChannelUpdate.
+	if self == nil {
 		return false
 	}
-	// Err answers as a receive from Done would: non-nil exactly once the
-	// context is canceled, and its done channel is closed when it returns.
-	// The flow reaper asks every live flow on each pass, and Err of a live
-	// cancel context is one atomic load, where Done makes the context's
-	// channel on first use and the receive reads it.
-	return self.ctx.Err() != nil
+	// Done once canceled, or once the multi client is: the flag, then the
+	// parent's Err, an atomic load each. The flow reaper asks every live flow
+	// on each pass, and no generation's context is made to answer.
+	return self.canceled.Load() || self.parentCtx != nil && self.parentCtx.Err() != nil
 }
 
 func (self *multiClientChannelUpdate) Close() {
@@ -15608,7 +15711,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 				refresh := self.serviceRefreshSnapshot()
 				if refresh.hasCurrentLineage() {
 					earlyOwner = refresh.owner
-					earlyPreparation.socket, earlyPreparation.policyVersion = generator.prepareReplacementH1ForMint(refresh.update.ctx)
+					earlyPreparation.socket, earlyPreparation.policyVersion = generator.prepareReplacementH1ForMint(refresh.update.context())
 					if earlyPreparation.socket != nil && !self.trackServiceRefreshH1Preparation(earlyOwner, earlyPreparation.socket) {
 						earlyPreparation.socket.cancel()
 						earlyPreparation.socket = nil
@@ -17143,7 +17246,7 @@ func (self *multiClientWindow) expand(
 	mutex := sync.Mutex{}
 	var serviceSourceDone <-chan struct{}
 	if pass.serviceRefresh != nil {
-		serviceSourceDone = pass.serviceRefresh.update.ctx.Done()
+		serviceSourceDone = pass.serviceRefresh.update.context().Done()
 	}
 	// The pass builds every candidate under this profile generation, and only
 	// while the window holds it: a change the window's clients cannot carry
@@ -22098,7 +22201,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 	defer sendPacketGroup.finishGroupOffer()
 	opts := []any{scheduleIpFlow(sendPacketGroup.ipPath)}
 	if attempt := sendPacketGroup.nativeAckRetry; attempt != nil && attempt.replay {
-		opts = append(opts, Ctx(attempt.update.ctx))
+		opts = append(opts, Ctx(attempt.update.context()))
 	}
 	opts = multiClientProtocolTransferOpts(opts, frames)
 	if sendPacketGroup.admissionObservations != nil && self.client != nil {

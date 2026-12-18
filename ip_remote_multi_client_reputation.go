@@ -107,12 +107,13 @@ func clientFailsServerNameReputation(client *multiClientChannel, serverNames []s
 	return false
 }
 
-func clientFailsAffinityPathReputation(client *multiClientChannel, affinityPaths []*IpPath) bool {
+func clientFailsAffinityPathReputation(client *multiClientChannel, affinityPaths []IpPath) bool {
 	if client == nil || client.args == nil || len(client.args.ReputationFailures) == 0 {
 		return false
 	}
-	for _, path := range affinityPaths {
-		if path == nil || path.ServerName == "" {
+	for i := range affinityPaths {
+		path := &affinityPaths[i]
+		if path.ServerName == "" {
 			continue
 		}
 		for _, failure := range client.args.ReputationFailures {
@@ -129,12 +130,12 @@ func clientFailsUpdateReputation(client *multiClientChannel, update *multiClient
 		return false
 	}
 	for _, failure := range client.args.ReputationFailures {
-		for path := range update.affinityIp4Paths {
+		for _, path := range update.affinityIp4Paths {
 			if reputationFailureMatchesAffinityName(failure, path.ServerName) {
 				return true
 			}
 		}
-		for path := range update.affinityIp6Paths {
+		for _, path := range update.affinityIp6Paths {
 			if reputationFailureMatchesAffinityName(failure, path.ServerName) {
 				return true
 			}

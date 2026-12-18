@@ -33,7 +33,7 @@ func TestQueuedOpeningObservationRequiresLiveBoundFlow(t *testing.T) {
 			providerId, sequenceId, generationId := NewId(), NewId(), NewId()
 			const ordinal = 7
 			sequence := &SendSequence{
-				ctx: fixture.update.ctx, sequenceId: sequenceId, destination: providerId,
+				ctx: fixture.update.context(), sequenceId: sequenceId, destination: providerId,
 				resendQueue: newResendQueue(nil, 0),
 			}
 			channel := &multiClientChannel{

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"runtime"
 	"slices"
@@ -2275,4 +2276,40 @@ func TestP2pSendTransportPreferredOverGateway(t *testing.T) {
 
 	// nothing was routed to the gateway
 	AssertEqual(t, 0, len(gatewayRoute))
+}
+
+// A read from a selector with two active routes, as a destination with an h3
+// carrier's stream and DATAGRAM lanes has, shuffles the routes into the
+// selector's own buffer and allocates nothing: it shuffled them into a new
+// slice for every read (memory_bound_scratch_transport_test.go, the h3
+// message).
+func TestRouteSelectorTwoRouteReadAllocations(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	selector := NewMultiRouteSelector(ctx, "test", nil, DestinationId(NewId()), true)
+	defer selector.Close()
+	routeA := make(chan []byte, 1)
+	routeB := make(chan []byte, 1)
+	selector.updateTransport(NewSendGatewayTransport(), []Route{routeA})
+	selector.updateTransport(NewSendGatewayTransport(), []Route{routeB})
+	frame := make([]byte, 128)
+	i := 0
+	read := func() {
+		if i%2 == 0 {
+			routeA <- frame
+		} else {
+			routeB <- frame
+		}
+		i += 1
+		message, disposition, err := selector.readWithCarrier(ctx, -1)
+		disposition.h1Credit.release()
+		if err != nil || len(message) != len(frame) {
+			panic(fmt.Sprintf("read %d bytes, err=%v", len(message), err))
+		}
+	}
+	read()
+	if allocations := testing.AllocsPerRun(1000, read); allocations != 0 {
+		t.Fatalf("a two-route read allocated %f objects, want 0", allocations)
+	}
 }

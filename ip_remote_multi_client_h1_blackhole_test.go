@@ -37,7 +37,7 @@ func bindH1MediaFlow(
 	update.receivedInbound.Store(true)
 	update.activityTime = now
 	pathKey := path.ToIp4Path()
-	update.affinityIp4Paths[affinityKey] = true
+	update.affinityIp4Paths.add(affinityKey)
 	parent.ip4PathUpdates[pathKey] = update
 	parent.flowUpdates[update] = true
 	paths := parent.affinityIp4Paths[affinityKey]
@@ -160,7 +160,7 @@ func TestH1DashBlackholeQuarantineResetsAndRebinds(t *testing.T) {
 	legacyRetry := newMultiClientChannelUpdate(ctx, retryPath)
 	defer legacyRetry.Close()
 	parent.stateLock.Lock()
-	legacyBound := parent.inheritDnsExitHintWithLock(legacyRetry, retryPath, []*IpPath{{ServerName: affinityName}})
+	legacyBound := parent.inheritDnsExitHintWithLock(legacyRetry, retryPath, []IpPath{{ServerName: affinityName}})
 	parent.stateLock.Unlock()
 	if legacyBound || legacyRetry.client.Load() != nil {
 		t.Fatal("healthy-looking DNS hint without selection provenance bound a new flow")
@@ -183,7 +183,7 @@ func TestH1DashBlackholeQuarantineResetsAndRebinds(t *testing.T) {
 	retry := newMultiClientChannelUpdate(ctx, retryPath)
 	defer retry.Close()
 	parent.stateLock.Lock()
-	bound := parent.inheritDnsExitHintWithLock(retry, retryPath, []*IpPath{{ServerName: affinityName}})
+	bound := parent.inheritDnsExitHintWithLock(retry, retryPath, []IpPath{{ServerName: affinityName}})
 	parent.stateLock.Unlock()
 	if !bound || retry.client.Load() != healthy || retry.client.loadSelection() != selection {
 		t.Fatal("CNN retry did not bind to the healthy resolver exit")

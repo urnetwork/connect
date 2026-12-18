@@ -63,11 +63,9 @@ func affinityPerformanceTestClient(stats DestinationStats) *multiClientChannel {
 
 func affinityPerformanceTestCandidateUpdate(path *IpPath) *multiClientChannelUpdate {
 	update := &multiClientChannelUpdate{
-		ipPath:           path,
-		affinityIp4Paths: map[Ip4Path]bool{},
-		affinityIp6Paths: map[Ip6Path]bool{},
+		ipPath: path,
 	}
-	update.affinityIp4Paths[(&IpPath{ServerName: "bloomberg.com"}).ToIp4Path()] = true
+	update.affinityIp4Paths.add((&IpPath{ServerName: "bloomberg.com"}).ToIp4Path())
 	return update
 }
 
@@ -107,7 +105,7 @@ func recordAffinityPerformanceTestSample(
 	update.openTime = time.Now().Add(-activeDuration)
 	update.activityTime = time.Now()
 	update.receivedInbound.Store(true)
-	update.affinityIp4Paths[(&IpPath{ServerName: "bloomberg.com"}).ToIp4Path()] = true
+	update.affinityIp4Paths.add((&IpPath{ServerName: "bloomberg.com"}).ToIp4Path())
 
 	start := update.openTime
 	update.ackPerformance.observe(start, true, 1_000_000)
@@ -131,7 +129,7 @@ func attachLiveAffinityPerformanceTestSample(
 	update.activityTime = time.Now()
 	update.receivedInbound.Store(true)
 	update.selectAffinityClient(client)
-	update.affinityIp4Paths[(&IpPath{ServerName: "bloomberg.com"}).ToIp4Path()] = true
+	update.affinityIp4Paths.add((&IpPath{ServerName: "bloomberg.com"}).ToIp4Path())
 	update.ackPerformance.observe(update.openTime, true, 1_000_000)
 	if 0 < ackedBytes {
 		update.ackPerformance.observe(update.openTime.Add(time.Millisecond), true, 1_000_000+ackedBytes)
@@ -586,7 +584,7 @@ func TestAffinityPerformanceTableIsBoundedAndExpires(t *testing.T) {
 		update.openTime = time.Now().Add(-time.Second)
 		update.activityTime = time.Now()
 		update.receivedInbound.Store(true)
-		update.affinityIp4Paths[(&IpPath{ServerName: "video" + strconv.Itoa(i) + ".example"}).ToIp4Path()] = true
+		update.affinityIp4Paths.add((&IpPath{ServerName: "video" + strconv.Itoa(i) + ".example"}).ToIp4Path())
 		update.ackPerformance.observe(update.openTime, true, 1000)
 		parent.recordAffinityPerformance(update, client)
 		update.Close()

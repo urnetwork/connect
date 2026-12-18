@@ -37,7 +37,7 @@ package connect
 //   - contract verification: ContractManager.Verify, the provider's check of
 //     each contract it receives (its failure logs "exit contract verification
 //     failed")
-//   - client key signature: ClientKeyManager.Sign and VerifyClientKeySignature
+//   - client key signature: ClientKeyManager.SignTo and VerifyClientKeySignature
 //   - key history verification: VerifyClientKeyHistory (secp256k1 recovery)
 //
 // The last three run on their caller's goroutine and start none, so they have
@@ -491,10 +491,17 @@ func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies(t *testing.T) {
 	}
 }
 
+// Operations run one after the other for the per-operation measure of the
+// three that run on their caller's goroutine, which allocate nothing: enough
+// that the runtime's own rare allocations in the window, a P's timer heap
+// growing as the scavenger sleeps (16-48 B), come to less than a byte an
+// operation.
+const memoryBoundScratchControlCallerRunCount = 1024
+
 // The provider's check of a contract it receives, on the receive sequence's
-// goroutine.
+// goroutine, with the provide mode's keyed MAC: 0 B allocated per op (was
+// 514-688 B, an HMAC keyed for each contract), charged 0 B.
 func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract verification: 514-688 B allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -526,7 +533,7 @@ func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	storedContractHmac := SignStoredContract(settings.ContractManagerSettings, secret, storedContractBytes)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
 		if !manager.Verify(storedContractHmac, storedContractBytes, protocol.ProvideMode_Network) {
 			t.Fatal("the contract did not verify")
 		}
@@ -535,9 +542,10 @@ func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
 }
 
 // A signature by the client's identity key and its check, as each peer
-// session's identity proof makes them.
+// session's identity proof makes them. The signature is the caller's output,
+// so it goes into the caller's array (SignTo): 0 B allocated per op (was
+// 66-241 B, Sign's new 64-B slice), charged 0 B.
 func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "client key signature: 66-241 B allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -552,8 +560,10 @@ func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
 	publicKey := keyManager.PublicKey()
 	data := make([]byte, 64)
 	rand.Read(data)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
-		if !VerifyClientKeySignature(publicKey, data, keyManager.Sign(data)) {
+	var signature [ed25519.SignatureSize]byte
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
+		keyManager.SignTo(&signature, data)
+		if !VerifyClientKeySignature(publicKey, data, signature[:]) {
 			t.Fatal("the signature did not verify")
 		}
 	})
@@ -561,9 +571,10 @@ func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
 }
 
 // The verification of a peer's signed key history, two generations recovered
-// from their secp256k1 signatures.
+// from their secp256k1 signatures, on the stack: 0 B allocated per op (was
+// 46.2-47.0 KB: encoding/json, the predecessor verified and encoded again,
+// math/big), charged 0 B.
 func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "key history verification: 46.2-47.0 KB allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -571,7 +582,7 @@ func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
 	clientId := goldenClientKeyId()
 	history := goldenClientKeyHistory()
 	policy := goldenClientKeyPolicy(t)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
 		if _, _, err := VerifyClientKeyHistory(clientId, history, policy); err != nil {
 			t.Fatal(err)
 		}
@@ -581,9 +592,12 @@ func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
 
 // The report of one contract close, until its ControlSync waits for the
 // platform's acknowledgment. The client has no carrier, so nothing
-// acknowledges it, and the bubble's quiescence is the barrier.
+// acknowledges it, and the bubble's quiescence is the barrier. The client's
+// close report ledger charges each report CloseReportByteCount from its close
+// and CloseReportSyncByteCount while its ControlSync delivers it: 16.6 KiB
+// for the 4.8-5.8 KB a report allocates. Before the ledger nothing was
+// charged for 5.0-5.2 KB.
 func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract close: 5.0-5.2 KB allocated per report, 834-929 KB retained by 1024 unacknowledged (16 goroutines: 8 delivering at once), charged 0 B")
 	if memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{}) == nil {
 		return
 	}
@@ -597,7 +611,11 @@ func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
 		if count < 1 {
 			t.Fatalf("close report bound %d", settings.ContractManagerSettings.CloseReportSyncMaxCount)
 		}
-		measure := measureMemoryBoundScratchControlPerOperation(t, count, func() int64 { return 0 }, func(int) {
+		reserved := func() int64 {
+			reservedByteCount, _ := manager.closeReportLedgerByteCounts()
+			return int64(reservedByteCount)
+		}
+		measure := measureMemoryBoundScratchControlPerOperation(t, count, reserved, func(int) {
 			manager.CloseContract(NewId(), kib(1), 0)
 			synctest.Wait()
 		})
@@ -606,9 +624,14 @@ func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
 }
 
 // The reports of contracts closed while the platform does not answer, as an
-// outage or a network change closes every contract of a client at once.
+// outage or a network change closes every contract of a client at once. The
+// client's close report ledger holds what they retain: 1024 unacknowledged
+// reports, 8 of them delivering, are charged 384 KiB (256 bytes a report and
+// 16 KiB a ControlSync) and retain 220-229 KB of heap and 0-96 KiB of
+// stacks, with 16 goroutines. Before the reports waited as what their frames
+// are built from, 1024 retained 834-929 KB, and before the ledger nothing
+// was charged.
 func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract close: 5.0-5.2 KB allocated per report, 834-929 KB retained by 1024 unacknowledged (16 goroutines: 8 delivering at once), charged 0 B")
 	if memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{}) == nil {
 		return
 	}
@@ -623,7 +646,8 @@ func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
 			}
 			synctest.Wait()
 			during := readMemoryBoundScratchControlSample()
-			inFlight = newMemoryBoundScratchControlInFlight(count, first, before, during, 0)
+			_, charged := manager.closeReportLedgerByteCounts()
+			inFlight = newMemoryBoundScratchControlInFlight(count, first, before, during, int64(charged))
 		})
 		return
 	}

@@ -625,7 +625,7 @@ type memoryBoundIosDnsChurnRound struct {
 // packet it delivers, a cache entry and a lookup record, about 4 KiB; the
 // bound doubles that. The sites past it are named.
 func TestMemoryBoundIosDnsQueryChurnFitsItsReservation(t *testing.T) {
-	t.Skip("UNBOUNDED on main: an answered query allocates 16.7-17.1 KB on the dns path, its transport aside, 2.1 times the 8 KiB it must (21.0-21.4 KB before the cache kept its server lists, dohServerLists)")
+	t.Skip("UNBOUNDED on main: an answered query allocates 10.7-10.9 KB on the dns path, its transport aside, 1.3 times the 8 KiB it must (16.9-17.0 KB before the DoH request build, fan-out, pipeline and answer fixes; 21.0-21.4 KB before the cache kept its server lists, dohServerLists). What remains, a query: its DoH requests 3.4 KB (two, an operator's v4 and v6 racing in one wave; 1.3 KB of each is net/http's own: Client.Do's copy of the request, its header clone and cookie url, and NewRequestWithContext's request and url), lifecycle admissions 0.9 KB (a context and its cancel for each request and resolution), the fan-out's contexts, channels and closures 0.8 KB, the pipeline's 0.7 KB, the flight and its responder 0.4 KB, new goroutines 0.4 KB")
 	const nameCount = 150
 	var round memoryBoundIosDnsChurnRound
 	withMemoryBoundIosProcessMemoryBudget(t, func() {

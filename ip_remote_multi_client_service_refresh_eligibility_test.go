@@ -129,7 +129,7 @@ func testServiceRefreshSourceEligibility(t *testing.T, refused, cancelAtIndex, c
 				indexOnce.Do(func() { close(indexEntered) })
 				select {
 				case <-indexRelease:
-				case <-update.ctx.Done():
+				case <-update.context().Done():
 				}
 			}
 			update.stateLock.Lock()

@@ -196,3 +196,59 @@ func TestStoredContractMacExactCutover(t *testing.T) {
 		}
 	}
 }
+
+// The verifier answers as VerifyStoredContract for every form of tag, before,
+// at and past the cutover and with no settings, whatever it checked before.
+func TestStoredContractVerifierMatchesVerifyStoredContract(t *testing.T) {
+	provideSecretKey := bytes.Repeat([]byte{0x5f}, 32)
+	otherSecretKey := bytes.Repeat([]byte{0x60}, 32)
+	destinationId := NewId()
+	issuedBytes := newTestStoredContractBytes(t, destinationId, 1024)
+	otherBytes := newTestStoredContractBytes(t, destinationId, 1024*1024)
+	cutover := time.Unix(1000, 0)
+	settings := &ContractManagerSettings{NetworkEventTimeChangeHmac: cutover}
+	before := cutover.Add(-time.Nanosecond)
+
+	legacyHmac := signStoredContractAt(settings, provideSecretKey, issuedBytes, before)
+	standardHmac := signStoredContractAt(settings, provideSecretKey, issuedBytes, cutover)
+	tags := [][]byte{
+		nil,
+		{},
+		standardHmac,
+		legacyHmac,
+		forgeLegacyContractHmac(legacyHmac, otherBytes),
+		signStoredContractAt(settings, otherSecretKey, issuedBytes, cutover),
+		signStoredContractAt(settings, otherSecretKey, issuedBytes, before),
+		standardHmac[:sha256.Size-1],
+		append(bytes.Clone(standardHmac), 0),
+		legacyHmac[:len(legacyHmac)-1],
+		append(bytes.Clone(legacyHmac), 0),
+		// the right suffix behind other bytes of the same width
+		append(bytes.Repeat([]byte{0x01}, len(issuedBytes)), legacyHmac[len(issuedBytes):]...),
+		// the right bytes behind another suffix
+		append(bytes.Clone(issuedBytes), standardHmac...),
+		// HMAC(key, "") alone
+		legacyHmac[len(issuedBytes):],
+	}
+	contracts := [][]byte{nil, {}, issuedBytes, otherBytes, issuedBytes[:len(issuedBytes)-1]}
+	verifier := newStoredContractVerifier(provideSecretKey)
+	checks := 0
+	for _, s := range []*ContractManagerSettings{settings, nil} {
+		for _, now := range []time.Time{before, cutover, cutover.Add(time.Nanosecond)} {
+			for _, contract := range contracts {
+				for _, tag := range tags {
+					want := verifyStoredContractAt(s, provideSecretKey, contract, tag, now)
+					if got := verifier.verifyAt(s, contract, tag, now); got != want {
+						t.Fatalf("settings %v at %v, contract %x, tag %x: verifier %t, VerifyStoredContract %t", s != nil, now, contract, tag, got, want)
+					}
+					checks += 1
+				}
+			}
+		}
+	}
+	// the inputs reach both answers in both forms
+	AssertEqual(t, true, verifier.verifyAt(settings, issuedBytes, legacyHmac, before))
+	AssertEqual(t, false, verifier.verifyAt(settings, issuedBytes, legacyHmac, cutover))
+	AssertEqual(t, true, verifier.verifyAt(nil, issuedBytes, standardHmac, cutover))
+	t.Logf("%d checks", checks)
+}

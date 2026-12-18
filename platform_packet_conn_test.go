@@ -4,6 +4,8 @@ import (
 	"net"
 	"syscall"
 	"testing"
+
+	quic "github.com/urnetwork/quic-go"
 )
 
 type packetBufferSpy struct {
@@ -126,6 +128,41 @@ func TestPlatformPacketConnPreservesUDPFastPath(t *testing.T) {
 			WriteMsgUDP([]byte, []byte, *net.UDPAddr) (int, int, error)
 		}); !ok {
 			t.Fatalf("UDP cap wrapper %T lost QUIC OOB/ECN methods", packetConn)
+		}
+	})
+}
+
+// Packets quic-go writes through a capped socket allocate nothing: the cap
+// names its socket to quic-go (quic.NetUDPConner), which writes it directly
+// with no socket address allocated for each packet, where it wrote through the
+// cap's WriteMsgUDP (memory_bound_scratch_transport_test.go, the h3 message).
+func TestPlatformPacketConnLetsQuicWriteWithoutAllocating(t *testing.T) {
+	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
+		udpConn, err := net.ListenUDP(testUdpNetwork(ipVersion), &net.UDPAddr{IP: net.ParseIP(testLoopbackIp(ipVersion))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer udpConn.Close()
+		peer, err := net.ListenUDP(testUdpNetwork(ipVersion), &net.UDPAddr{IP: net.ParseIP(testLoopbackIp(ipVersion))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+
+		transport := &quic.Transport{Conn: capPlatformPacketConn(udpConn, 256*1024, 256*1024)}
+		defer transport.Close()
+		packet := make([]byte, 100)
+		to := peer.LocalAddr()
+		if _, err := transport.WriteTo(packet, to); err != nil {
+			t.Fatal(err)
+		}
+		allocations := testing.AllocsPerRun(100, func() {
+			if _, err := transport.WriteTo(packet, to); err != nil {
+				panic(err)
+			}
+		})
+		if allocations != 0 {
+			t.Fatalf("a packet written allocated %f objects, want 0", allocations)
 		}
 	})
 }
