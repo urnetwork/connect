@@ -2,6 +2,10 @@ package connect
 
 import (
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // A resend budget sized from an owner's share keeps ResendQueueBudgetFraction
@@ -62,4 +66,65 @@ func TestWindowSizingResendBudgetKeepsItsFractionUnderRetainedAccounting(t *test
 	if retained.ResendQueueBudget == nil || retained.ResendQueueBudget.TotalByteCount() != want {
 		t.Fatalf("the retained budget is %v, want %d of the share %d", retained.ResendQueueBudget, want, share)
 	}
+}
+
+// The fraction is the size for Packs charged what they hold once their wire is
+// built (TestRetainedSendPackIsChargedWhatItHolds): a share at the fraction
+// retains as many unacknowledged Packs as it has room for at that charge.
+// With the fraction and each Pack still charged its whole admission, as a
+// merge that lost the charge left them on 2026-12-18, the iOS packet tunnel's
+// resend budget held 41 unacknowledged 1400-B packets where it had held 208,
+// and with 21 more queued a tunnel start's burst of 64 had a send refused
+// (sdk TestMemoryBoundScratchTransferSendPackBurst).
+func TestResendQueueBudgetFractionHoldsPacksAtWhatTheyHold(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		// the iOS device's client resend share before the fraction
+		share := kib(2633)
+		var budget *TransferMemoryBudget
+		pair := newDeadlineTimerTestPair(t, func(a *ClientSettings, b *ClientSettings) {
+			a.SendBufferSettings.WindowSizing = WindowSizingConstant
+			a.SendBufferSettings.ApplyWindowSizing()
+			budget = NewTransferMemoryBudgetWithParent(
+				a.SendBufferSettings.ResendQueueBudgetByteCount(share, true), NewTransferMemoryBudget(mib(64)))
+			a.SendBufferSettings.ResendQueueBudget = budget
+			// the budget counts the queue alone, without sequence envelopes
+			a.SendBufferSettings.SequenceMemoryByteCount = 0
+			a.SendBufferSettings.ResendQueueMaxByteCount = mib(16)
+			a.SendBufferSettings.IdleTimeout = time.Hour
+		})
+		pair.sendAcked(t, 0)
+		synctest.Wait()
+		// every later Pack is lost, so each stays retained for resend
+		drop := func(*protocol.Pack) bool { return true }
+		pair.drop.Store(&drop)
+		for range 512 {
+			frame := retainedHeldTestFrame()
+			if !pair.a.SendWithTimeout(frame, pair.bId, func(error) {}, 0) {
+				MessagePoolReturn(frame.MessageBytes)
+			}
+			synctest.Wait()
+		}
+
+		queue := retainedHeldTestSequence(t, pair).resendQueue
+		queue.stateLock.Lock()
+		retainedCount := ByteCount(len(queue.orderedItems))
+		heldByteCount := ByteCount(0)
+		for _, item := range queue.orderedItems {
+			heldByteCount = max(heldByteCount, retainedHeldTestHeldByteCount(len(item.transferFrameBytes)))
+		}
+		queue.stateLock.Unlock()
+		// the next Pack needs its admission free, and the sequence keeps one
+		// rewrite's scratch and growth, under another
+		admission := (&sendItem{}).retainedMemoryByteCount(
+			addReceiveQueueByteCount(retainedHeldTestPacketByteCount, 512+32), 1, false)
+		want := (budget.TotalByteCount() - 2*admission) / max(1, heldByteCount)
+		t.Logf("a %d-byte budget retains %d Packs of %d bytes, admitted at %d; want at least %d",
+			budget.TotalByteCount(), retainedCount, heldByteCount, admission, want)
+		if want < 64 || retainedCount < want {
+			t.Fatalf("a %d-byte budget retains %d unacknowledged Packs, want at least %d at the %d bytes each holds",
+				budget.TotalByteCount(), retainedCount, want, heldByteCount)
+		}
+	})
 }
