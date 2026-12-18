@@ -316,8 +316,18 @@ func TestMemoryBoundScratchTransportH1FrameAllocation(t *testing.T) {
 
 // One message each way on a live h3 carrier's reliable stream lane (a
 // message too large for a DATAGRAM). Charged per message: nothing.
+//
+// Measured 2026-12-18 (fix/remaining-scratch-1218-h3, 10 runs): 15-23 B and
+// 0.1-0.2 objects a round trip, where it was 2.4-2.6 KiB and 45-49: quic-go's
+// timers, packet buffers, frame slices, window updates and socket addresses
+// and the carrier's limiter, wake channel and route shuffle allocate nothing
+// for a message any more. What remains is the runtime's own: the sudogs a
+// goroutine parked in a select takes (the stream writer's, quic-go's run
+// loop's, a Write's), allocated anew while the per-P caches refill the central
+// one the measure's collection emptied; and single one-time growths (an ACK
+// frame's ranges, a retired connection id's log arguments).
 func TestMemoryBoundScratchTransportH3StreamFrameAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 stream message round trip: 2.4-2.6 KiB and 45-46 objects/message (timers, packet buffers; no qlog events, as the send flight hears quic-go's send flight hook and the packet stats record the handshake only), charged 0")
+	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 stream message round trip: 15-23 B and 0.1-0.2 objects/message (was 2.4-2.6 KiB, 45-49 objects): the runtime's sudogs for goroutines parked in selects (stream writer, quic-go run loop, Write) while its caches refill after the measure's collection, and one-time growths (ACK ranges, a retired connection id's log arguments), charged 0")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -326,8 +336,19 @@ func TestMemoryBoundScratchTransportH3StreamFrameAllocation(t *testing.T) {
 
 // One message each way on a live h3 carrier's DATAGRAM lane. Charged per
 // message: nothing.
+//
+// Measured 2026-12-18 (fix/remaining-scratch-1218-h3, 10 runs): 27-31 B and
+// 0.3 objects a round trip, where it was 2.9-3.2 KiB and 20-21: quic-go's three
+// payload copies, timers, frame slices and socket addresses and the carrier's
+// reassembly allocate nothing for a message any more, and the carrier gives
+// each payload back to quic-go (TestMemoryBoundScratchTransportH3DatagramPayloadsGoBack).
+// What remains: the connection's first 1-RTT key update, which quic-go starts
+// once 100 packets have gone either way and which falls in the measured
+// messages at about four packets a round trip (new AEADs and secrets, about
+// 6.6 KiB once), and the runtime's sudogs for goroutines parked in selects
+// while its caches refill after the measure's collection.
 func TestMemoryBoundScratchTransportH3DatagramFrameAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 DATAGRAM message round trip: 2.9-3.2 KiB and 20 objects/message (three payload copies in quic-go, timers; no qlog events), charged 0")
+	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 DATAGRAM message round trip: 27-31 B and 0.3 objects/message (was 2.9-3.2 KiB, 20 objects): the connection's first 1-RTT key update (quic-go's at 100 packets, about 6.6 KiB once) falls in the measured messages, and the runtime's sudogs for goroutines parked in selects while its caches refill after the measure's collection, charged 0")
 	if allocationsInFreshProcess(t) {
 		return
 	}
@@ -338,6 +359,52 @@ func TestMemoryBoundScratchTransportH3DatagramFrameAllocation(t *testing.T) {
 // carrier of the mode, which must take the lane of the reliability, and
 // judges it against no charge.
 func testMemoryBoundScratchTransportFrameAllocation(t *testing.T, mode TransportMode, payloadByteCount int, reliability CarrierReliability) {
+	runMemoryBoundScratchTransportFrames(t, mode, payloadByteCount, reliability, func(exchange func(), encodedByteCount int) {
+		bytesPerOp, objectsPerOp := memoryBoundScratchTransportAllocationPerOp(t, memoryBoundScratchTransportFrameCount, func(int) {
+			exchange()
+		})
+		t.Logf("%s frame of %d bytes (%v): %.0f B/message round trip, %.1f objects, charged 0",
+			mode, encodedByteCount, reliability, bytesPerOp, objectsPerOp)
+		if 0 < bytesPerOp {
+			t.Errorf("a %s message round trip allocates %.0f bytes, charged none", mode, bytesPerOp)
+		}
+	})
+}
+
+// A received DATAGRAM's buffer goes back to quic-go once the carrier has
+// copied the fragment into its message (quic-go's Conn.ReleaseDatagram), so
+// quic-go receives the carrier's DATAGRAMs into its free buffers and
+// allocates nothing for their payloads; a payload the carrier kept was a new
+// slice for each DATAGRAM (TestMemoryBoundScratchTransportH3DatagramFrameAllocation).
+func TestMemoryBoundScratchTransportH3DatagramPayloadsGoBack(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	memoryBoundScratchTransportSampleEveryAllocation(t)
+	runMemoryBoundScratchTransportFrames(t, TransportModeH3, 500, CarrierReliabilityUnreliable, func(exchange func(), _ int) {
+		byteCount, report := memoryBoundScratchTransportAllocatedUnder(
+			memoryBoundScratchTransportFrameCount,
+			exchange,
+			"quic-go.(*datagramQueue).HandleDatagramFrame",
+		)
+		if byteCount != 0 {
+			t.Fatalf("%d DATAGRAM round trips allocated %d bytes for received payloads:\n%s",
+				memoryBoundScratchTransportFrameCount, byteCount, report)
+		}
+	})
+}
+
+// Runs a carrier of the mode, live, and calls measure with a round trip of a
+// message whose payload has the size, which must take the lane of the
+// reliability, once the first round trips grew the pools and the
+// connection's buffers.
+func runMemoryBoundScratchTransportFrames(
+	t *testing.T,
+	mode TransportMode,
+	payloadByteCount int,
+	reliability CarrierReliability,
+	measure func(exchange func(), encodedByteCount int),
+) {
 	memoryBoundScratchTransportIosProcess(t)
 	peer := startMemoryBoundScratchTransportPeer(t, false)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -382,14 +449,7 @@ func testMemoryBoundScratchTransportFrameAllocation(t *testing.T, mode Transport
 	for range 16 {
 		exchange()
 	}
-	bytesPerOp, objectsPerOp := memoryBoundScratchTransportAllocationPerOp(t, memoryBoundScratchTransportFrameCount, func(int) {
-		exchange()
-	})
-	t.Logf("%s frame of %d bytes (%v): %.0f B/message round trip, %.1f objects, charged 0",
-		mode, len(encoded), reliability, bytesPerOp, objectsPerOp)
-	if 0 < bytesPerOp {
-		t.Errorf("a %s message round trip allocates %.0f bytes, charged none", mode, bytesPerOp)
-	}
+	measure(exchange, len(encoded))
 }
 
 // What a measure held in flight saw at its barrier.

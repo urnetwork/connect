@@ -263,6 +263,7 @@ func (self *quicSendFlight) snapshot() quicSendFlightSnapshot {
 
 func (self *quicSendFlight) newWriter(stream quicSendFlightStream) *quicSendFlightWriter {
 	writer := &quicSendFlightWriter{flight: self, stream: stream, resetPacket: -1}
+	writer.admitFunc = writer.admit
 	self.mutex.Lock()
 	registered := false
 	for i := range self.writers {
@@ -806,6 +807,9 @@ type quicSendFlightWriter struct {
 	reset       bool
 	resetAcked  bool
 	resetPacket int64
+	// admit as a func value, made once with the writer: a method value passed
+	// on for each write is a closure the runtime allocates
+	admitFunc func(int) int
 }
 
 func (self *quicSendFlightWriter) writeDeadline() time.Time {
@@ -838,7 +842,7 @@ func (self *quicSendFlightWriter) Write(b []byte) (int, error) {
 		if stream, ok := self.stream.(interface {
 			WriteWithLimit([]byte, func(int) int) (int, error)
 		}); ok {
-			n, err = stream.WriteWithLimit(chunk, self.admit)
+			n, err = stream.WriteWithLimit(chunk, self.admitFunc)
 		} else {
 			n, err = self.stream.Write(chunk)
 		}

@@ -542,7 +542,7 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 		update := newMultiClientChannelUpdate(self.probeCtx(), ipPath)
 		update.probe = probe
 		if len(dnsNames) != 0 {
-			probe.resolverCtx = update.ctx
+			probe.resolverCtx = update.context()
 		}
 		update.activityTime = time.Now()
 		update.selectAffinityClient(client)

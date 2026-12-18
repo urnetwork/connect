@@ -257,7 +257,7 @@ func TestAffinityGroupScanReadsStaleEntries(t *testing.T) {
 		parent.stateLock.Unlock()
 
 		first, _, _ := parent.sendUpdate(path, flowPin{})
-		if first == nil || !first.affinityIp4Paths[portGroup] {
+		if first == nil || !first.affinityIp4Paths.has(portGroup) {
 			t.Fatal("the first generation did not join the port group")
 		}
 		// the entry ages past the boundary, then the connection ends
@@ -268,7 +268,7 @@ func TestAffinityGroupScanReadsStaleEntries(t *testing.T) {
 		// its group, not the port group, and wins a fresh exit
 		parent.config.Store(&multiClientConfig{serverNameLookup: stubServerNameLookup{names: []string{"shop.affinity.example"}}})
 		second, _, _ := parent.sendUpdate(path, flowPin{})
-		if second == nil || second == first || second.affinityIp4Paths[portGroup] {
+		if second == nil || second == first || second.affinityIp4Paths.has(portGroup) {
 			t.Fatal("the second generation did not replace the first outside the port group")
 		}
 		second.selectAffinityClient(donor)
@@ -299,7 +299,7 @@ func TestAffinityGroupScanReadsStaleEntries(t *testing.T) {
 		// a generation that writes the entry again clears the mark
 		second.cancel()
 		third, _, _ := parent.sendUpdate(path, flowPin{})
-		if third == nil || !third.affinityIp4Paths[portGroup] {
+		if third == nil || !third.affinityIp4Paths.has(portGroup) {
 			t.Fatal("the third generation did not join the port group")
 		}
 		parent.stateLock.Lock()
