@@ -1369,12 +1369,18 @@ func dnsSinkAddrs(addrs []netip.Addr) bool {
 }
 
 func dnsResolverAddrs(settings *DohSettings, remote bool, network string) []string {
+	return dnsResolverAddrsWithIpv6(settings, remote, network, remoteIpv6Unroutable(settings))
+}
+
+// dnsResolverAddrs with whether the remote path cannot carry ipv6 given,
+// rather than read from the owner now.
+func dnsResolverAddrsWithIpv6(settings *DohSettings, remote bool, network string, ipv6Unroutable bool) []string {
 	var ipv4 []string
 	var ipv6 []string
 	if remote {
 		ipv4 = settings.DnsResolverSettings.RemoteDnsIpv4
 		ipv6 = settings.DnsResolverSettings.RemoteDnsIpv6
-		if remoteIpv6Unroutable(settings) {
+		if ipv6Unroutable {
 			// no exit carries ipv6 now: an ipv6 server could only time out
 			ipv6 = nil
 		}
@@ -1447,6 +1453,9 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// a coin flip per attempt
 	var remoteDnsNext atomic.Uint64
 	var localDnsNext atomic.Uint64
+	// the server lists and their urls' parses, once for the cache's life,
+	// the plain dns resolvers' with them
+	servers := newDohServerLists(settings)
 	remoteResolver := &net.Resolver{
 		PreferGo: true,
 		Dial: lifecycle.dialContext(func(ctx context.Context, network string, addr string) (net.Conn, error) {
@@ -1454,7 +1463,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 			if err != nil {
 				return nil, err
 			}
-			localAddrs := dnsResolverAddrs(settings, true, network)
+			localAddrs := servers.dnsResolverAddrs(settings, true, network)
 			if len(localAddrs) == 0 {
 				return nil, fmt.Errorf("no remote DNS resolvers configured")
 			}
@@ -1474,7 +1483,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 			if err != nil {
 				return nil, err
 			}
-			localAddrs := dnsResolverAddrs(settings, false, network)
+			localAddrs := servers.dnsResolverAddrs(settings, false, network)
 			if len(localAddrs) == 0 {
 				return nil, fmt.Errorf("no local DNS resolvers configured")
 			}
@@ -1561,15 +1570,13 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	}
 
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
-	// the server lists and their urls' parses, once for the cache's life
-	servers := newDohServerLists(settings)
 
 	return &DohCache{
 		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
 		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers},
 		remoteResolver:        remoteResolver,
 		localResolver:         localResolver,
-		bootstrapLookupIP:     newBootstrapPlainDnsLookup(settings, lifecycle, netDialer),
+		bootstrapLookupIP:     newBootstrapPlainDnsLookup(settings, servers, lifecycle, netDialer),
 		settings:              settings,
 		log:                   loggerOrDefault(settings.Log),
 		dohServerNames:        dohServerNames,
@@ -2956,7 +2963,10 @@ func localDohUrls(settings *DohSettings, ipVersion int) []string {
 // settings, and a settings change builds a new owner, so building them again
 // for every lookup and every forward attempt, with their operator pairs
 // (dualStackList, familySiblings) and a parse of each url (dohUrlFamily,
-// DohUrlForLog, dohEndpointKey), was about 4 KB of garbage a query.
+// DohUrlForLog, dohEndpointKey), was about 4 KB of garbage a query. So with
+// the plain dns servers each resolver dial walks (dnsResolverAddrs,
+// bootstrapPlainDnsServers): a dial of a network of either family paired them
+// by operator again.
 //
 // One owner's: its remote and local clients share it, and no other owner
 // does (CODESTYLE, the DoH owner boundary). Immutable, so safe for concurrent
@@ -2972,6 +2982,19 @@ type dohServerLists struct {
 	local []string
 	// the parse of each url the lists hold
 	urls map[string]dohServerUrl
+	// the plain dns servers a resolver dial of a network of either family
+	// (no 4 or 6 suffix, as the Go resolver's "udp" and "tcp") walks: remote
+	// while the remote path carries ipv6 and while it cannot, and local
+	// (dnsResolverAddrs); not built (plainDns false) for settings without
+	// resolvers, whose dials build theirs as before
+	plainDns                     bool
+	remoteDnsAddrs               []string
+	remoteDnsAddrsIpv6Unroutable []string
+	localDnsAddrs                []string
+	// bootstrapPlainDnsServers of such a network, while the remote path
+	// carries ipv6 and while it cannot
+	bootstrapDnsAddrs               []string
+	bootstrapDnsAddrsIpv6Unroutable []string
 }
 
 // What one DoH url's parse says.
@@ -2988,9 +3011,16 @@ func newDohServerLists(settings *DohSettings) *dohServerLists {
 	lists := &dohServerLists{
 		urls: map[string]dohServerUrl{},
 	}
+	// the bootstrap's servers fall back to the defaults' without resolvers
+	lists.bootstrapDnsAddrs = bootstrapPlainDnsServersWithIpv6(settings, dnsAnyFamilyNetwork, false)
+	lists.bootstrapDnsAddrsIpv6Unroutable = bootstrapPlainDnsServersWithIpv6(settings, dnsAnyFamilyNetwork, true)
 	if settings.DnsResolverSettings == nil {
 		return lists
 	}
+	lists.plainDns = true
+	lists.remoteDnsAddrs = dnsResolverAddrsWithIpv6(settings, true, dnsAnyFamilyNetwork, false)
+	lists.remoteDnsAddrsIpv6Unroutable = dnsResolverAddrsWithIpv6(settings, true, dnsAnyFamilyNetwork, true)
+	lists.localDnsAddrs = dnsResolverAddrsWithIpv6(settings, false, dnsAnyFamilyNetwork, false)
 	lists.remote = remoteDohUrlsWithIpv6(settings, settings.IpVersion, false)
 	lists.remoteIpv6Unroutable = remoteDohUrlsWithIpv6(settings, settings.IpVersion, true)
 	lists.local = localDohUrls(settings, settings.IpVersion)
@@ -3064,6 +3094,45 @@ func (self *dohServerLists) builtIn(dohUrl string) bool {
 // dohEndpointGuarded of the url.
 func (self *dohServerLists) guarded(dohUrl string) bool {
 	return self.builtIn(dohUrl)
+}
+
+// The network of neither family the plain dns lists are built for: the Go
+// resolver dials its servers on "udp" and "tcp".
+const dnsAnyFamilyNetwork = "udp"
+
+// Whether a resolver dial's network names one family ("udp4", "tcp6"), which
+// dnsResolverAddrs answers with a configured list as it is.
+func dnsFamilyNetwork(network string) bool {
+	return strings.HasSuffix(network, "4") || strings.HasSuffix(network, "6")
+}
+
+// dnsResolverAddrs of the owner: a network of either family takes the built
+// list, with DohSettings.RemoteIpv6Unroutable read at the call; a network of
+// one family, or a nil *dohServerLists, builds the answer as before (it
+// allocates nothing for one family).
+func (self *dohServerLists) dnsResolverAddrs(settings *DohSettings, remote bool, network string) []string {
+	if self == nil || !self.plainDns || dnsFamilyNetwork(network) {
+		return dnsResolverAddrs(settings, remote, network)
+	}
+	switch {
+	case !remote:
+		return self.localDnsAddrs
+	case remoteIpv6Unroutable(settings):
+		return self.remoteDnsAddrsIpv6Unroutable
+	default:
+		return self.remoteDnsAddrs
+	}
+}
+
+// bootstrapPlainDnsServers of the owner, as dnsResolverAddrs above.
+func (self *dohServerLists) bootstrapPlainDnsServers(settings *DohSettings, network string) []string {
+	if self == nil || dnsFamilyNetwork(network) {
+		return bootstrapPlainDnsServers(settings, network)
+	}
+	if remoteIpv6Unroutable(settings) {
+		return self.bootstrapDnsAddrsIpv6Unroutable
+	}
+	return self.bootstrapDnsAddrs
 }
 
 type dohQueryResult struct {
