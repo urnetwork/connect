@@ -188,6 +188,18 @@ func dnsTargetCacheEntries(targetByteCount ByteCount, fallback int) int {
 	return fallback
 }
 
+// The headroom of an owner's dns memory target that the answers its DoH caches
+// keep leave to its requests in flight (DohCache.storeLocked): a quarter of
+// the capacity, no more than the mux leaves beside its caches' parts (the
+// tunnel's half and the fallback's eighth, NewUpgradeMux),
+// and at least one request's reservation (dohQueryReserveByteCount), so the
+// caches can never take the headroom a request waits for. One request's
+// reservation for a target without a capacity, which keeps none
+// (MemoryTarget.TryReserveLeaving).
+func dohCacheTargetRequestByteCount(targetByteCount ByteCount) ByteCount {
+	return max(dohQueryReserveByteCount, targetByteCount/4)
+}
+
 // the resolver tries the following sequence until there is a found record:
 // 1. if enable remote doh, remote doh
 // 2. if enable local doh, local doh (host-dialed, e.g. a sidecar resolver)
@@ -298,7 +310,8 @@ type DohSettings struct {
 	// response's wire, can make one entry many times another, so the entry
 	// count alone bounded nothing in bytes. Past it, the oldest answers go
 	// first, as past CacheMaxEntries. An owner with a dns memory target sizes
-	// it inside that target (NewUpgradeMux). Non-positive: the count alone.
+	// it inside that target (NewUpgradeMux), which the answers are charged to
+	// (MemoryTarget). Non-positive: the count alone.
 	CacheMaxByteCount ByteCount
 	// MaxConcurrentResolutions bounds in-flight resolutions (DohCache.resolveSem) so a burst
 	// or flood of distinct names cannot fan out unbounded. 0 uses a sane default.
@@ -457,8 +470,14 @@ type DohSettings struct {
 	// (`dohQueryReserveByteCount`) from it for the request's lifetime, and
 	// plain-dns lookups reserve a smaller unit — so the owner's in-flight
 	// resolution memory tracks the target, waiting (not failing) when it is
-	// exhausted. The owner shares one target across its caches (e.g. the
-	// mux's tunnel + fallback resolvers). nil disables the byte bound.
+	// exhausted. Each cached answer is charged its estimated bytes
+	// (dohCacheEntryByteCount) while the cache keeps it, without waiting and
+	// never into the headroom kept for the requests
+	// (dohCacheTargetRequestByteCount), so the caches can not starve the
+	// requests: an answer the target has no room for evicts the cache's
+	// oldest answers, or is not kept (storeLocked). The owner shares one
+	// target across its caches (e.g. the mux's tunnel + fallback resolvers),
+	// each sized by CacheMaxByteCount inside it. nil disables the byte bound.
 	MemoryTarget *MemoryTarget
 	// ServerStatsSeed, when set, pre-loads the per-server success stats with the given
 	// scores (url -> score, clamped to dohSeedMaxScore) at construction, so the weighted
@@ -834,8 +853,18 @@ type DohCache struct {
 	// (dohPinnedDialContext). nil pins nothing.
 	pinnedHostAddrs map[string][]netip.Addr
 
-	stateLock             sync.Mutex
+	stateLock sync.Mutex
+	// the cached answers. Each one stored is charged to settings.MemoryTarget
+	// (DohResult.cacheChargeByteCount) until it leaves the map, and every
+	// change goes through storeLocked, removeLocked and clearLocked so the
+	// charges follow the map. guarded by stateLock.
 	queryResultExpiration map[DohKey]*DohResult
+	// the bytes the cached answers are charged to settings.MemoryTarget: the
+	// sum of their DohResult.cacheChargeByteCount. guarded by stateLock.
+	cacheChargeByteCount ByteCount
+	// Close emptied the cache, which keeps no answer after it. guarded by
+	// stateLock.
+	cacheClosed bool
 	// in-flight resolutions keyed by query: concurrent identical queries (retry storms, the
 	// A/AAAA split, multi-client dups) coalesce onto one resolution (single-flight). guarded
 	// by stateLock.
@@ -1674,9 +1703,17 @@ func (self *DohCache) networkChangedWithoutRetry() {
 
 // Close permanently retires the cache. It cancels and joins both HTTP
 // requests and transport dials before closing the idle pools, including dials
-// net/http detached from their initiating request for possible reuse.
+// net/http detached from their initiating request for possible reuse. The
+// cached answers are dropped and their charge given back to the owner's dns
+// memory target (DohSettings.MemoryTarget); nothing is cached after it.
 func (self *DohCache) Close() {
 	self.lifecycle.shutdown()
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.cacheClosed = true
+		self.clearLocked()
+	}()
 	self.CloseIdleConnections()
 }
 
@@ -1914,13 +1951,14 @@ func dnsProbeResult(dohUrl string, response []byte) DnsResolverProbeResult {
 	return result
 }
 
-// ShedMemory drops the query result cache and releases the pooled connections, for the host's
-// memory pressure signal. Subsequent queries re-resolve and re-dial.
+// ShedMemory drops the query result cache, giving its charge back to the owner's dns memory
+// target, and releases the pooled connections, for the host's memory pressure signal.
+// Subsequent queries re-resolve and re-dial.
 func (self *DohCache) ShedMemory() {
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		clear(self.queryResultExpiration)
+		self.clearLocked()
 	}()
 	self.CloseIdleConnections()
 }
@@ -1951,7 +1989,7 @@ func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
 		// memory stays bounded regardless: the CacheMaxEntries and CacheMaxByteCount caps below
 		// evict oldest-first over ALL entries, fresh and stale alike.
 		if !result.Valid(now, self.settings.MissExpiration) && !result.staleUsable(now) {
-			delete(self.queryResultExpiration, key)
+			self.removeLocked(key)
 		} else {
 			byteCount += dohCacheEntryByteCount(key, result)
 		}
@@ -1960,21 +1998,90 @@ func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
 	maxEntries := self.settings.CacheMaxEntries
 	maxByteCount := self.settings.CacheMaxByteCount
 	for maxEntries < len(self.queryResultExpiration)+reserve || 0 < maxByteCount && maxByteCount < byteCount {
-		var oldestKey DohKey
-		var oldestTime time.Time
-		found := false
-		for key, result := range self.queryResultExpiration {
-			if !found || result.Time.Before(oldestTime) {
-				oldestKey = key
-				oldestTime = result.Time
-				found = true
-			}
-		}
-		if !found {
+		oldestKey, ok := self.oldestLocked(nil)
+		if !ok {
 			return
 		}
 		byteCount -= dohCacheEntryByteCount(oldestKey, self.queryResultExpiration[oldestKey])
-		delete(self.queryResultExpiration, oldestKey)
+		self.removeLocked(oldestKey)
+	}
+}
+
+// The key of the oldest cached answer, other than except's when it is not
+// nil. false when there is none.
+func (self *DohCache) oldestLocked(except *DohKey) (DohKey, bool) {
+	var oldestKey DohKey
+	var oldestTime time.Time
+	found := false
+	for key, result := range self.queryResultExpiration {
+		if except != nil && key == *except {
+			continue
+		}
+		if !found || result.Time.Before(oldestTime) {
+			oldestKey = key
+			oldestTime = result.Time
+			found = true
+		}
+	}
+	return oldestKey, found
+}
+
+// Keeps r as the newest answer of q, in place of the one q held, within the
+// cache's caps (pruneCacheLocked) and the owner's dns memory target
+// (DohSettings.MemoryTarget). Its estimated bytes (dohCacheEntryByteCount)
+// are charged without waiting, and only while the target keeps the requests'
+// headroom (dohCacheTargetRequestByteCount) beside them, so however full the
+// owner's caches are, its resolutions can reserve for their requests. While
+// the target lacks the room, the cache's oldest other answers are evicted;
+// with none left the answer is not kept. Caching never blocks or fails a
+// resolution. A closed cache keeps nothing.
+func (self *DohCache) storeLocked(q DohKey, r *DohResult, now time.Time) {
+	if self.cacheClosed {
+		return
+	}
+	self.removeLocked(q)
+	self.queryResultExpiration[q] = r
+	self.pruneCacheLocked(now, 0)
+	if self.queryResultExpiration[q] != r {
+		// larger than the whole byte bound: the caps evicted it
+		return
+	}
+	byteCount := dohCacheEntryByteCount(q, r)
+	keepByteCount := dohCacheTargetRequestByteCount(self.settings.MemoryTarget.Capacity())
+	for !self.settings.MemoryTarget.TryReserveLeaving(byteCount, keepByteCount) {
+		oldestKey, ok := self.oldestLocked(&q)
+		if !ok {
+			delete(self.queryResultExpiration, q)
+			return
+		}
+		self.removeLocked(oldestKey)
+	}
+	r.cacheChargeByteCount = byteCount
+	self.cacheChargeByteCount += byteCount
+}
+
+// Drops the cached answer of q, if any, and gives its charge back to the
+// owner's dns memory target.
+func (self *DohCache) removeLocked(q DohKey) {
+	r, ok := self.queryResultExpiration[q]
+	if !ok {
+		return
+	}
+	delete(self.queryResultExpiration, q)
+	if 0 < r.cacheChargeByteCount {
+		self.settings.MemoryTarget.Release(r.cacheChargeByteCount)
+		self.cacheChargeByteCount -= r.cacheChargeByteCount
+		r.cacheChargeByteCount = 0
+	}
+}
+
+// Drops every cached answer and gives their charge back to the owner's dns
+// memory target.
+func (self *DohCache) clearLocked() {
+	clear(self.queryResultExpiration)
+	if 0 < self.cacheChargeByteCount {
+		self.settings.MemoryTarget.Release(self.cacheChargeByteCount)
+		self.cacheChargeByteCount = 0
 	}
 }
 
@@ -2251,8 +2358,7 @@ func (self *DohCache) storeForward(qType dnsmessage.Type, domain string, respons
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	// the answer is the newest, so the caps evict older ones first
-	self.queryResultExpiration[q] = r
-	self.pruneCacheLocked(now, 0)
+	self.storeLocked(q, r, now)
 }
 
 // A duration as whole seconds for a dns ttl, rounded down; 0 for a negative one.
@@ -2295,7 +2401,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				// need it too) and remember its answer as the fallback for a failed resolve
 				staleAddrs = r.Addrs()
 			} else {
-				delete(self.queryResultExpiration, q)
+				self.removeLocked(q)
 			}
 		}
 		// single-flight: lead a new resolution for this key, or join the one already running
@@ -2714,8 +2820,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			defer self.stateLock.Unlock()
 
 			// the answer is the newest, so the caps evict older ones first
-			self.queryResultExpiration[q] = r
-			self.pruneCacheLocked(now, 0)
+			self.storeLocked(q, r, now)
 		}()
 	}
 
@@ -5036,6 +5141,10 @@ type DohResult struct {
 	// When a raw response with answers stops being fresh: Time plus its
 	// least answer ttl, floored by the cache's MinCacheTtl.
 	Expiration time.Time
+	// The bytes the cache charged to its owner's dns memory target for this
+	// answer while it keeps it (DohCache.storeLocked); 0 for an answer it
+	// keeps uncharged or no longer keeps. Guarded by the cache's stateLock.
+	cacheChargeByteCount ByteCount
 }
 
 func (self *DohResult) Valid(now time.Time, missExpiration time.Duration) bool {
