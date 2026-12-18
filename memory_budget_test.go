@@ -222,6 +222,79 @@ func TestResizeMessagePoolsSplitsBudget(t *testing.T) {
 	}
 }
 
+// A process memory budget sizes every class's free list from a sixteenth of
+// it, the same rule on every platform: at the iOS packet tunnel's 32 MiB, 512
+// small, 384 full-MTU, 16 4-KiB, 16 8-KiB and 80 12-KiB buffers, the 2-MiB
+// share; a larger budget scales each class with it, and every class keeps
+// at least one buffer a shard. A burst past the capacity retains exactly the
+// capacity and drops the rest, counted.
+func TestResizeMessagePoolsForMemoryBudgetSplitsTheShare(t *testing.T) {
+	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	defer ClearMessagePools()
+
+	pools := orderedMessagePools()
+	capacities := func() map[int]int {
+		capacities := map[int]int{}
+		for _, pool := range pools {
+			capacities[pool.size] = pool.capacity()
+		}
+		return capacities
+	}
+
+	budget := mib(32)
+	capacityByteCount := ResizeMessagePoolsForMemoryBudget(budget)
+	AssertEqual(t, MessagePoolMemoryBudgetShareByteCount(budget), mib(2))
+	AssertEqual(t, capacities(), map[int]int{256: 512, 2048: 384, 4096: 16, 8192: 16, 12288: 80})
+	AssertEqual(t, capacityByteCount, mib(2))
+	if MessagePoolMemoryBudgetShareByteCount(budget) < capacityByteCount {
+		t.Fatalf("the classes may retain %d, past the %d share", capacityByteCount, MessagePoolMemoryBudgetShareByteCount(budget))
+	}
+	AssertEqual(t, GetMessagePoolAggregateStats().CapacityByteCount, capacityByteCount)
+
+	for _, scale := range []ByteCount{2, 12} {
+		scaledByteCount := ResizeMessagePoolsForMemoryBudget(scale * budget)
+		if MessagePoolMemoryBudgetShareByteCount(scale*budget) < scaledByteCount {
+			t.Fatalf("at %d the classes may retain %d, past the %d share", scale*budget, scaledByteCount, MessagePoolMemoryBudgetShareByteCount(scale*budget))
+		}
+		for size, capacity := range capacities() {
+			base := map[int]int{256: 512, 2048: 384, 4096: 16, 8192: 16, 12288: 80}[size]
+			if capacity < int(scale)*base || int(scale)*base+int(scale) < capacity {
+				t.Fatalf("at %d the %d-byte class keeps %d, want %d times %d", scale*budget, size, capacity, scale, base)
+			}
+		}
+	}
+
+	// below the share every class keeps one buffer a shard
+	for _, tiny := range []ByteCount{0, -1, mib(1)} {
+		ResizeMessagePoolsForMemoryBudget(tiny)
+		for size, capacity := range capacities() {
+			if capacity < messagePoolShardCount {
+				t.Fatalf("at %d the %d-byte class keeps %d", tiny, size, capacity)
+			}
+		}
+	}
+
+	// a burst of twice the capacity retains the capacity and drops the rest,
+	// in whole rounds over the shards
+	ResizeMessagePoolsForMemoryBudget(budget)
+	ClearMessagePools()
+	for _, pool := range pools {
+		before := pool.snapshot()
+		rounds := 2 * ((pool.capacity() + messagePoolShardCount - 1) / messagePoolShardCount)
+		count := rounds * messagePoolShardCount
+		messages := make([][]byte, count)
+		for i := range messages {
+			messages[i] = pool.take(pool.size, 0)
+		}
+		for _, message := range messages {
+			pool.release(message[:cap(message)])
+		}
+		after := pool.snapshot()
+		AssertEqual(t, after.retained, pool.capacity())
+		AssertEqual(t, after.dropped-before.dropped, uint64(count-pool.capacity()))
+	}
+}
+
 func TestTrimMessagePoolsToWarmPreservesCapacity(t *testing.T) {
 	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
 	defer ClearMessagePools()
