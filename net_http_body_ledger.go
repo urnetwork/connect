@@ -40,6 +40,15 @@ package connect
 // every read of unknown length holds part of it: such a read never runs
 // beside the turn's holder.
 //
+// The read of a request that holds memory in the share
+// (net_http_api_memory.go), which every request of the strategy's own entry
+// points does, takes the first ApiRequestAnswerByteCount of its body from its
+// request's reservation, and never waits in line: its request holds memory
+// while it reads, and a wait in line could wait for its own request's room.
+// It reserves the rest as a growth is reserved, what the share grants at
+// once, and past that after the share's overflow turn, and its buffer grows
+// from the first. What follows is the read of a request that holds none.
+//
 // A read waits in two places, both in arrival order and both ended by the
 // request's context: for its first reservation, before it reads, holding
 // nothing; and for the overflow turn, mid read, holding its reservation. The
@@ -178,8 +187,9 @@ const (
 
 // The most reads of the share that can stop mid body at once, holding their
 // streams unread while they wait (net_http_body_ledger.go): the share over
-// what a read of unknown length reserves, today 512 KiB over 64 KiB, 8. Zero
-// without a share.
+// what a read of unknown length reserves, or over what a request holds when
+// that is less (ApiRequestMemoryByteCount: a request's read waits holding its
+// request's memory), today 1 MiB over 64 KiB, 16. Zero without a share.
 //
 // Reads that share an HTTP/2 or HTTP/3 connection share its receive window,
 // and a stopped read's stream keeps up to its stream window of it unread. So
@@ -196,6 +206,11 @@ func responseBodyWaitingReadCount(settings *ClientStrategySettings, share *respo
 		maxBytes = DefaultClientStrategySettings().MaxHttpResponseBodyBytes
 	}
 	reserveByteCount := min(max(settings.ResponseBodyReserveByteCount, responseBodyFirstBufferByteCount), maxBytes)
+	// a request's read stops holding its request's memory instead
+	// (net_http_api_memory.go)
+	if 0 < settings.ApiRequestMemoryByteCount {
+		reserveByteCount = min(reserveByteCount, max(settings.ApiRequestMemoryByteCount, responseBodyFirstBufferByteCount))
+	}
 	return max(0, share.share.TotalByteCount()) / reserveByteCount
 }
 
@@ -353,16 +368,32 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 		reserveByteCount = response.ContentLength
 	}
 	reserveByteCount = min(reserveByteCount, maxBytes, max(0, ledger.budget.TotalByteCount()))
-	if !reserveTransferMemoryInOrder(ctx, ledger.budget, reserveByteCount) {
+	// The read of a request that holds memory in the share
+	// (net_http_api_memory.go) takes its answer's part of that, and never
+	// waits in line: its request holds memory meanwhile. It reserves the
+	// rest as a growth (reserveCapacity), and its buffer grows from the
+	// first.
+	memory := apiRequestMemoryFrom(ctx)
+	if memory != nil && memory.share.share != ledger.budget {
+		memory = nil
+	}
+	coveredByteCount := memory.takeAnswer()
+	if 0 < coveredByteCount {
+		defer memory.returnAnswer()
+	}
+	if memory == nil && !reserveTransferMemoryInOrder(ctx, ledger.budget, reserveByteCount) {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("http response body could not be reserved")
 	}
-	reservedByteCount := reserveByteCount
+	reservedByteCount := coveredByteCount
+	if memory == nil {
+		reservedByteCount = reserveByteCount
+	}
 	holdsOverflowTurn := false
 	defer func() {
-		ledger.budget.Release(reservedByteCount)
+		ledger.budget.Release(reservedByteCount - coveredByteCount)
 		// after the reservation, so the next holder finds it free
 		if holdsOverflowTurn {
 			<-ledger.overflowTurn
@@ -400,6 +431,14 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 			reservedByteCount += growth
 		}
 		return nil
+	}
+	if memory != nil {
+		if !known {
+			reserveByteCount = firstByteCount
+		}
+		if err := reserveCapacity(reserveByteCount); err != nil {
+			return nil, err
+		}
 	}
 	var body []byte
 	if known {

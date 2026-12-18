@@ -608,6 +608,15 @@ func (self *ClientKeyManager) postQuantumKeys() (*protocol.ClientPostQuantumKey,
 	if len(privateKey) != ed25519.PrivateKeySize || self.client == nil {
 		return nil, nil, errors.New("no client key")
 	}
+	// the derivation's memory in the API share of the client's api control,
+	// as part of the registration it is made for (net_http_api_memory.go)
+	if control, ok := self.client.ClientOob().(*ApiOutOfBandControl); ok {
+		release, err := control.reserveApiMemory(self.ctx, self.client.settings.PostQuantumKeyMemoryByteCount)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer release()
+	}
 	kind := protocol.ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87
 	postQuantumKey, err := protocol.NewClientPostQuantumKey(kind, [16]byte(self.client.ClientId()), privateKey)
 	if err != nil {

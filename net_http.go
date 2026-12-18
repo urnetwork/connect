@@ -76,6 +76,11 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		// reserved only from an owner's body ledger (see the fields)
 		ResponseBodyReserveByteCount: 64 * 1024,
 		ResponseBodyLedgerFraction:   0.5,
+		// measured on the iOS settings (see the fields)
+		ApiRequestMemoryByteCount:      64 * 1024,
+		ApiRequestCopyMemoryByteCount:  16 * 1024,
+		ApiRequestAnswerByteCount:      4 * 1024,
+		ApiTlsHandshakeMemoryByteCount: 176 * 1024,
 
 		GetRetryCount:               1,
 		GetRetryStatusCodes:         []int{http.StatusBadGateway, http.StatusServiceUnavailable},
@@ -353,16 +358,61 @@ type ClientStrategySettings struct {
 	// Non-positive reserves only the read's first buffer, 512 bytes.
 	ResponseBodyReserveByteCount ByteCount
 	// The share of the owner's body ledger (SetResponseBodyBudget) that the
-	// response bodies being read hold together, and so each one at most: the
-	// rest stays for the ledger's other holders, such as the owner's carrier
-	// dials, which always keep room. A Content-Length past the share reserves
-	// the share, and the rest is counted; a body of unknown length grows
-	// within it, and past it only while it holds the share's overflow turn,
-	// one read at a time, so the reads hold at most the share and one body
-	// (MaxHttpResponseBodyBytes) past it. Half: on iOS 512 KiB of the
-	// device's 1-MiB connect ledger, with two h1 dials' worth left beside it.
-	// Non-positive uses the default; 1 or more, the whole ledger.
+	// strategy's API work holds together, the API share: its requests, the
+	// operations that make them (net_http_api_memory.go) and the response
+	// bodies being read, and so each one at most. The rest stays for the
+	// ledger's other holders, such as the owner's carrier dials, which always
+	// keep room. A Content-Length past the share reserves the share, and the
+	// rest is counted; a body of unknown length grows within it, and past it
+	// only while it holds the share's overflow turn, one read at a time, so
+	// the reads hold at most the share and one body
+	// (MaxHttpResponseBodyBytes) past it. Half: on iOS 1 MiB of the device's
+	// 2-MiB connect ledger, the target over 16, with the other MiB for its
+	// carrier dials. Non-positive uses the default; 1 or more, the whole
+	// ledger.
 	ResponseBodyLedgerFraction float64
+	// What one API request holds in the API share of its owner's ledger
+	// (ResponseBodyLedgerFraction, net_http_api_memory.go), reserved before
+	// it starts and held until its answer is decoded: the request and its
+	// encodings, its first attempt's HTTP/2 stream and TLS records, its
+	// goroutines' stacks, the decoded answer, and the answer's body up to
+	// ApiRequestAnswerByteCount. 64 KiB: on the iOS settings 32 requests
+	// held at the platform retained 31-47 KB each with their goroutines'
+	// stacks (a peer key lookup 31, a mint 42, a discovery 42, a contract
+	// request 47), and a request allocated 11-59 KB with its copies and
+	// hellos (a peer key lookup on one route 11, racing every route 35-37, a
+	// client key registration 42-52, a mint 51-56, a contract request
+	// 56-59; memory_bound_scratch_control_test.go, 2026-12-17). Non-positive
+	// charges no request.
+	ApiRequestMemoryByteCount ByteCount
+	// What each further attempt of an API request holds while it runs beside
+	// the attempt that holds the request's own (net_http_api_memory.go): a
+	// copy on another route or a hello, with its cloned request, HTTP/2
+	// stream and goroutine. 16 KiB: on the iOS settings a peer key lookup
+	// allocated 11 KB on one route and 35-37 KB racing every route, 2.8
+	// copies on average, about 9 KB a copy, beside its goroutine's 8 KiB
+	// stack. Non-positive charges no copy.
+	ApiRequestCopyMemoryByteCount ByteCount
+	// The part of an API answer's body that its request's reservation
+	// covers (ApiRequestMemoryByteCount); the read reserves the rest
+	// (net_http_body_ledger.go). 4 KiB: a mint's, a contract's or a key's
+	// answer, under 1 KB on the same measure, needs no reservation of its
+	// own, and a page of providers needs a few KB more. Non-positive covers
+	// none of it.
+	ApiRequestAnswerByteCount ByteCount
+	// What a new connection of the strategy's API clients holds in the API
+	// share while it dials (net_http_api_memory.go): its TLS 1.3 handshake
+	// with the hybrid key share and its HTTP/2 setup. 176 KiB: on the iOS
+	// settings a lookup that dialed its connection allocated 117 KB more
+	// than one on a warm connection (186 KB against 69, its handshake 76
+	// KB), and the one connection a run of 32 discoveries over every route
+	// dialed put 174 KB in its handshake (5.4 KB a discovery;
+	// memory_bound_scratch_control_test.go, 2026-12-17). Non-positive
+	// charges no dial.
+	ApiTlsHandshakeMemoryByteCount ByteCount
+	// Nil outside package tests. Called each time an API request, operation
+	// or copy waits for the API share, right before it waits.
+	apiMemoryWaitForTest func()
 
 	// Embedded low-memory transports set explicit connection-resident buffer
 	// and HTTP/2 dynamic-table/receive-window bounds. Zero preserves the
@@ -3296,6 +3346,13 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 	}
 
 	eval := func(handleCtx context.Context, dialer *clientDialer) *evalResult {
+		// the attempt's memory: the request's own, or a copy's while
+		// another attempt holds that (net_http_api_memory.go)
+		releaseMemory, ok := apiRequestMemoryFrom(handleCtx).acquireAttempt(handleCtx)
+		if !ok {
+			return causes.track(&evalResult{err: context.Cause(handleCtx)})
+		}
+		defer releaseMemory()
 		info := self.dialerInfo(dialer)
 		attemptRequest, err := cloneHttpRequestForAttempt(handleCtx, request)
 		if err != nil {
@@ -3487,6 +3544,16 @@ func (self *ClientStrategy) httpSerial(
 		operation = nil
 	}
 	evaluate := func(handleCtx context.Context, dialer *clientDialer, verifiedPool *clientHttpPool) *evalResult {
+		// the attempt's memory: the request's own, or a copy's while
+		// another attempt holds that (net_http_api_memory.go)
+		releaseMemory, ok := apiRequestMemoryFrom(handleCtx).acquireAttempt(handleCtx)
+		if !ok {
+			if verifiedPool != nil {
+				verifiedPool.release()
+			}
+			return causes.track(&evalResult{err: context.Cause(handleCtx)})
+		}
+		defer releaseMemory()
 		handleCtx, authProgress := traceAuthPostAttempt(handleCtx)
 		info := self.dialerInfo(dialer)
 		attemptRequest, err := cloneHttpRequestForAttempt(handleCtx, request)
@@ -3548,6 +3615,12 @@ func (self *ClientStrategy) httpSerial(
 		return evaluate(handleCtx, dialer, nil)
 	}
 	helloEval := func(handleCtx context.Context, dialer *clientDialer) *evalResult {
+		// a hello is an attempt of its request (net_http_api_memory.go)
+		releaseMemory, ok := apiRequestMemoryFrom(handleCtx).acquireAttempt(handleCtx)
+		if !ok {
+			return causes.track(&evalResult{err: context.Cause(handleCtx)})
+		}
+		defer releaseMemory()
 		info := self.dialerInfo(dialer)
 		attemptRequest, err := cloneHttpRequestForAttempt(handleCtx, helloRequest)
 		if err != nil {
@@ -4383,6 +4456,10 @@ type clientDialer struct {
 	// Retired dialers can still be held by an evaluation snapshot. They may
 	// finish an acquired request, but must never construct another HTTP pool.
 	retired bool
+	// the handshake turn of the route's API connections: holds one token
+	// while one dials past what the strategy's API share grants
+	// (net_http_api_memory.go); made with the first client
+	apiHandshakeTurn chan struct{}
 
 	settings *ClientStrategySettings
 }
@@ -4527,7 +4604,9 @@ func (self *clientDialer) newHttpClientWithLock(
 	dialTlsContext = redialAbortedControlDial("api", &self.settings.ConnectSettings,
 		wrapControlDial("api", self.settings.ConnectSettings.Log, true, dialTlsContext))
 	transport := &http.Transport{
-		DialTLSContext:        httpPool.dialContext(dialTlsContext, true),
+		// a new connection holds its handshake in the strategy's API share
+		// while it dials (net_http_api_memory.go)
+		DialTLSContext:        httpPool.dialContext(self.apiTlsHandshakeDialWithLock(dialTlsContext), true),
 		IdleConnTimeout:       self.settings.ConnectSettings.IdleConnTimeout,
 		TLSHandshakeTimeout:   self.settings.ConnectSettings.TlsTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
@@ -5016,6 +5095,16 @@ func httpPostWithStrategyRaw(
 		return nil, err
 	}
 
+	// the request's memory in its owner's ledger, held from here until it
+	// returns, or until its call decodes the answer (net_http_api_memory.go)
+	memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer endMemory()
+	request = request.WithContext(memoryCtx)
+	helloRequest = helloRequest.WithContext(memoryCtx)
+
 	r, err := clientStrategy.httpSerial(request, helloRequest, requestTimeout)
 	if err != nil {
 		return nil, err
@@ -5091,6 +5180,9 @@ func HttpPostWithStrategy[R any](
 	)
 }
 
+// The request a strategy's raw function makes holds its memory in its
+// owner's ledger until the answer is decoded, and gives it back before
+// callback runs (apiRequestScope, net_http_api_memory.go).
 func HttpPostWithRawFunction[R any](
 	ctx context.Context,
 	httpPostRaw HttpPostRawFunction,
@@ -5100,27 +5192,26 @@ func HttpPostWithRawFunction[R any](
 	result R,
 	callback ApiCallback[R],
 ) (R, error) {
-	var requestBodyBytes []byte
-	if args == nil {
-		requestBodyBytes = make([]byte, 0)
-	} else {
-		var err error
-		requestBodyBytes, err = json.Marshal(args)
-		if err != nil {
-			var empty R
-			callback.Result(empty, err)
-			return empty, err
+	err := func() error {
+		var requestBodyBytes []byte
+		if args == nil {
+			requestBodyBytes = make([]byte, 0)
+		} else {
+			var err error
+			requestBodyBytes, err = json.Marshal(args)
+			if err != nil {
+				return err
+			}
 		}
-	}
 
-	bodyBytes, err := httpPostRaw(ctx, requestUrl, requestBodyBytes, byJwt)
-	if err != nil {
-		var empty R
-		callback.Result(empty, err)
-		return empty, err
-	}
-
-	err = json.Unmarshal(bodyBytes, &result)
+		scopeCtx, scope := withApiRequestScope(ctx)
+		defer scope.end()
+		bodyBytes, err := httpPostRaw(scopeCtx, requestUrl, requestBodyBytes, byJwt)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(bodyBytes, &result)
+	}()
 	if err != nil {
 		var empty R
 		callback.Result(empty, err)
@@ -5206,7 +5297,17 @@ func HttpGetWithStrategyRaw(
 			return nil, err
 		}
 
-		r, err := clientStrategy.HttpParallel(request)
+		// the request's memory in its owner's ledger, held while it runs and
+		// given back before the pause of a retry, or held by its call until
+		// the answer is decoded (net_http_api_memory.go)
+		r, err := func() (*httpResult, error) {
+			memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer endMemory()
+			return clientStrategy.HttpParallel(request.WithContext(memoryCtx))
+		}()
 		if err != nil {
 			return nil, err
 		}
@@ -5258,6 +5359,8 @@ func HttpGetWithStrategy[R any](
 	)
 }
 
+// As HttpPostWithRawFunction, the request holds its memory until the answer
+// is decoded.
 func HttpGetWithRawFunction[R any](
 	ctx context.Context,
 	httpGetRaw HttpGetRawFunction,
@@ -5266,14 +5369,15 @@ func HttpGetWithRawFunction[R any](
 	result R,
 	callback ApiCallback[R],
 ) (R, error) {
-	bodyBytes, err := httpGetRaw(ctx, requestUrl, byJwt)
-	if err != nil {
-		var empty R
-		callback.Result(empty, err)
-		return empty, err
-	}
-
-	err = json.Unmarshal(bodyBytes, &result)
+	err := func() error {
+		scopeCtx, scope := withApiRequestScope(ctx)
+		defer scope.end()
+		bodyBytes, err := httpGetRaw(scopeCtx, requestUrl, byJwt)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(bodyBytes, &result)
+	}()
 	if err != nil {
 		var empty R
 		callback.Result(empty, err)

@@ -701,6 +701,9 @@ func DefaultClientSettingsWithBufferSizeAndMemoryTarget(bufferSize int, memoryTa
 
 		// four of the platform's largest messages (1024 ids each)
 		CloseSequencesMaxPendingCount: 4 * 1024,
+
+		// measured on the iOS settings (see the field)
+		PostQuantumKeyMemoryByteCount: 256 * 1024,
 	}
 	// A per-peer session is ref-held by both a send and a receive sequence, so
 	// it must outlive the longer of the two — otherwise the next burst (after a
@@ -1879,6 +1882,18 @@ type ClientSettings struct {
 	// whose encryption sessions are off never publishes the key. The zero value
 	// publishes.
 	SkipPostQuantumKeyPublication bool
+	// What the derivation of the post-quantum identity key for a registration
+	// holds in the API share of its api control's ledger while it runs
+	// (ClientKeyManager.postQuantumKeys, net_http_api_memory.go): the
+	// ML-DSA-87 key expanded from the seed and its binding signed, on the
+	// publication's goroutine before its request, and the larger encodings
+	// of the registration that carries the 10-KB key and binding, beside the
+	// request's own charge. 256 KiB: on the iOS settings a post-quantum
+	// registration allocated 307-342 KB against an Ed25519 one's 44-53 KB,
+	// 209 KB of it the derivation (memory_bound_scratch_control_test.go,
+	// 2026-12-17). A control that is no api control charges nothing.
+	// Non-positive charges nothing.
+	PostQuantumKeyMemoryByteCount ByteCount
 
 	// Keep the platform's ObservedAddresses out of the process's provider-local
 	// guard (transfer_observed_addresses.go): the address the platform sees
