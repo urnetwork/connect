@@ -23,6 +23,27 @@ class SpecTest(unittest.TestCase):
     def setUpClass(cls):
         cls.spec = load_spec()
 
+    def test_team_launch_notice_is_a_single_account_choice(self):
+        route = self.spec["paths"]["/team-launch/notice"]["post"]
+        self.assertEqual("teamLaunchNotice", route["operationId"])
+        self.assertEqual([{"NetworkJwtAuth": []}], route["security"])
+        self.assertTrue(route["requestBody"]["required"])
+        content = route["requestBody"]["content"]["application/json"]
+        self.assertEqual("#/components/schemas/TeamLaunchNoticeArgs", content["schema"]["$ref"])
+        schemas = self.spec["components"]["schemas"]
+        choice = schemas["TeamLaunchNoticeArgs"]
+        self.assertEqual(["notify"], choice["required"])
+        self.assertEqual({"notify": {"type": "boolean"}}, choice["properties"])
+        self.assertFalse(choice["additionalProperties"])
+        response = route["responses"]["200"]["content"]["application/json"]
+        self.assertEqual("#/components/schemas/TeamLaunchNoticeResult", response["schema"]["$ref"])
+        saved, refused = schemas["TeamLaunchNoticeResult"]["oneOf"]
+        self.assertEqual(["notify"], saved["required"])
+        self.assertEqual(choice["properties"], saved["properties"])
+        error = refused["properties"]["error"]
+        self.assertEqual(["code", "message"], error["required"])
+        self.assertEqual(["guest", "limit", "off", "unauthorized"], error["properties"]["code"]["enum"])
+
     def test_sn_top_replica_score_distinguishes_unavailable_evidence(self):
         fleet = self.spec["components"]["schemas"]["SnTopFleet"]
         self.assertIn("replica_score", fleet["required"])
