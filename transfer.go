@@ -10868,23 +10868,27 @@ func (self *SendSequence) noAckPackHeldAtContract(sendPack *SendPack, now time.T
 // armed; its fire costs the loop one recompute pass, so no deadline is ever
 // late.
 //
-// A time.AfterFunc feeds a one-slot wake channel, so a loop's per-Pack select
-// holds no timer channel: blocking on a channel timer costs a heap insert or a
-// zombie mark on every block and unblock, the work this replaces, while the
-// func timer stays in the heap until it fires. A fire that races a Reset can
-// leave a stale wake, which is only another early fire, and no wake is lost:
-// the slot keeps it until the loop takes it. One loop goroutine owns it.
+// A channel timer whose channel the loop's blocking select waits on: the
+// runtime's fire sends on that channel and wakes the loop directly. A
+// time.AfterFunc instead starts a goroutine for every fire (time.goFunc), on
+// every send, receive and forward sequence of every client, a provider's
+// included, which is scratch no budget counts. The channel's cost is the
+// runtime's block and unblock accounting while the loop waits, a heap insert
+// or a zombie mark each, paid only by the blocking select: each loop takes
+// what is ready without blocking first. Since Go 1.23 a Stop or Reset leaves
+// no stale value on the channel, so a wake taken is always the armed
+// deadline's or a passed one's, and the channel keeps a fire until the loop
+// takes it. One loop goroutine owns it.
 type sequenceDeadlineTimer struct {
 	timer *time.Timer
-	wake  chan struct{}
+	// the armed timer's channel; nil, which never wakes, until the first arm
+	wake <-chan time.Time
 	// the deadline armed and not yet taken as a wake; zero when none is
 	armedDeadline time.Time
 }
 
 func newSequenceDeadlineTimer() *sequenceDeadlineTimer {
-	return &sequenceDeadlineTimer{
-		wake: make(chan struct{}, 1),
-	}
+	return &sequenceDeadlineTimer{}
 }
 
 // Makes the next wake come no later than deadline. Reports whether it moved
@@ -10897,8 +10901,11 @@ func newSequenceDeadlineTimer() *sequenceDeadlineTimer {
 // on most bursts, so in a server holding a million timers those walks were
 // 8-12% of its CPU (server LBALTOPT2 §3.4). A stopped timer only marks itself
 // deleted, and the runtime removes deleted timers in batches, so an earlier
-// deadline stops the pending timer and arms a new one. A timer that already
-// fired is in no heap, so Reset only adds it.
+// deadline stops the pending timer and arms a new one. A pending channel timer
+// stays in the heap of the P its loop last blocked on, as a zombie, after the
+// loop wakes, so pending is the test, not blocked. A timer whose fire the loop
+// took is in no heap, so Reset only sets it, and the loop's next block adds
+// it.
 func (self *sequenceDeadlineTimer) armBy(deadline time.Time) bool {
 	if !self.armedDeadline.IsZero() && !deadline.Before(self.armedDeadline) {
 		return false
@@ -10914,18 +10921,13 @@ func (self *sequenceDeadlineTimer) armBy(deadline time.Time) bool {
 		// that fired, in no heap, an insert it does not count
 		censusTimerStop(TimerCensusSiteSequenceDeadlineTimer)
 	}
-	wake := self.wake
-	self.timer = time.AfterFunc(time.Until(deadline), func() {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
-	})
+	self.timer = time.NewTimer(time.Until(deadline))
+	self.wake = self.timer.C
 	return true
 }
 
-// Records that the loop took a wake. The armed deadline has passed, or the
-// wake was stale; either way the next armBy moves the timer.
+// Records that the loop took a wake: the armed deadline has passed, so the
+// next armBy moves the timer.
 func (self *sequenceDeadlineTimer) woke() {
 	self.armedDeadline = time.Time{}
 }
