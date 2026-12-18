@@ -32,9 +32,11 @@ import (
 //
 // Nothing else waits for the slot. A first activation, a family that was not
 // activated or whose record expired, a host that was down long enough for the
-// operator's uptime probes to drop it (SavedActivationsMaxAge), a role the
-// user turned on (the host passes no saved state then), a network change, a
-// revocation, a moved address and every Reactivate still post at once.
+// operator's uptime probes to drop it (SavedActivationsMaxAge), a process
+// after one that ran less than an hour (SavedActivationsMinRunTime), so a
+// restart loop still shows every run to the operator, a role the user turned
+// on (the host passes no saved state then), a network change, a revocation, a
+// moved address and every Reactivate still post at once.
 
 // The extender activation a process saves for the next process of the same
 // identity (ExtenderActivatorSettings.SaveActivations): each family the
@@ -44,9 +46,11 @@ type ExtenderSavedActivations struct {
 	// the hex extender public key the records are for; a process of another
 	// identity ignores them
 	PublicKeyHex string `json:"public_key_hex"`
-	// when the process that saved this was last running
-	SaveTime time.Time                  `json:"save_time"`
-	Families []*ExtenderSavedActivation `json:"families,omitempty"`
+	// when the process that saved this was last running, and when it started
+	// (ExtenderRun.StartTime)
+	SaveTime     time.Time                  `json:"save_time"`
+	RunStartTime time.Time                  `json:"run_start_time"`
+	Families     []*ExtenderSavedActivation `json:"families,omitempty"`
 }
 
 // One family the operator held a record for.
@@ -132,8 +136,9 @@ func (self *ExtenderActivator) savedPostTime(now time.Time, expireTime time.Time
 // the status, as the operator publishes it, and is posted at the identity's
 // slot (savedPostTime). Anything else is due at once, as at every start: state
 // of another identity, a save older than SavedActivationsMaxAge or from the
-// future, a family with no record, and the fallback mode, whose one post a
-// cycle names its family only in the answer.
+// future, one of a process that ran less than SavedActivationsMinRunTime, a
+// family with no record, and the fallback mode, whose one post a cycle names
+// its family only in the answer.
 func (self *ExtenderActivator) continueFromSaved(saved *ExtenderSavedActivations) {
 	if self.fallback || len(self.settings.PublicKey) == 0 ||
 		saved.PublicKeyHex != hex.EncodeToString(self.settings.PublicKey) {
@@ -142,6 +147,11 @@ func (self *ExtenderActivator) continueFromSaved(saved *ExtenderSavedActivations
 	now := self.settings.Now()
 	age := now.Sub(saved.SaveTime)
 	if age < 0 || self.settings.SavedActivationsMaxAge < age {
+		return
+	}
+	if saved.RunStartTime.IsZero() || saved.SaveTime.Sub(saved.RunStartTime) < self.settings.SavedActivationsMinRunTime {
+		// a host in a restart loop posts every run at once, as before, so the
+		// operator sees each run (EXTENDER-ACTIVATION.md §7)
 		return
 	}
 	restored := false
@@ -187,6 +197,7 @@ func (self *ExtenderActivator) savedActivations(now time.Time) *ExtenderSavedAct
 	saved := &ExtenderSavedActivations{
 		PublicKeyHex: hex.EncodeToString(self.settings.PublicKey),
 		SaveTime:     now.UTC(),
+		RunStartTime: self.settings.Run.StartTime.UTC(),
 	}
 	for _, ipVersion := range []int{4, 6} {
 		family, ok := self.families[ipVersion]

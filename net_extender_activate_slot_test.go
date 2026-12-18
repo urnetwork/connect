@@ -76,6 +76,7 @@ func testExtenderSavedYesterday(publicKey []byte, restart time.Time) *ExtenderSa
 	return &ExtenderSavedActivations{
 		PublicKeyHex: hex.EncodeToString(publicKey),
 		SaveTime:     restart.Add(-1 * time.Second),
+		RunStartTime: restart.Add(-24 * time.Hour),
 		Families: []*ExtenderSavedActivation{
 			{
 				IpVersion:    4,
@@ -206,8 +207,8 @@ func TestExtenderActivatorSpreadsTheTickOfAFleetActivatedTogether(t *testing.T) 
 }
 
 // Only a family the operator still holds a record for, saved by a recent process of
-// the same identity, waits for the slot. A first activation, and every other start,
-// posts at once.
+// the same identity that ran at least an hour, waits for the slot. A first
+// activation, and every other start, posts at once.
 func TestExtenderActivatorPostsAFirstActivationAtOnce(t *testing.T) {
 	restart := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 	publicKey := testExtenderFleetPublicKeys(t, 1)[0]
@@ -239,6 +240,12 @@ func TestExtenderActivatorPostsAFirstActivationAtOnce(t *testing.T) {
 		})},
 		{name: "saved in the future", saved: savedWith(func(saved *ExtenderSavedActivations) {
 			saved.SaveTime = restart.Add(1 * time.Minute)
+		})},
+		{name: "a restart loop: the process before ran three minutes", saved: savedWith(func(saved *ExtenderSavedActivations) {
+			saved.RunStartTime = saved.SaveTime.Add(-3 * time.Minute)
+		})},
+		{name: "the process before named no run", saved: savedWith(func(saved *ExtenderSavedActivations) {
+			saved.RunStartTime = time.Time{}
 		})},
 		{name: "slot off", saved: testExtenderSavedYesterday(publicKey, restart), configure: func(settings *ExtenderActivatorSettings) {
 			settings.ReactivateSpread = -1
@@ -280,6 +287,7 @@ func newTestActivatorFixtureContinuingFromSaved(t *testing.T) *testActivatorFixt
 		settings.SavedActivations = &ExtenderSavedActivations{
 			PublicKeyHex: hex.EncodeToString(settings.PublicKey),
 			SaveTime:     now.Add(-1 * time.Minute),
+			RunStartTime: now.Add(-12 * time.Hour),
 			Families: []*ExtenderSavedActivation{
 				{IpVersion: 4, Ip: testActivateIpv4, ActivateTime: now.Add(-12 * time.Hour), ExpireTime: now.Add(12 * time.Hour)},
 				{IpVersion: 6, Ip: testActivateIpv6, ActivateTime: now.Add(-12 * time.Hour), ExpireTime: now.Add(12 * time.Hour)},
@@ -367,7 +375,7 @@ func TestExtenderActivatorSavesWhatTheNextProcessContinuesFrom(t *testing.T) {
 	if err != nil || saved == nil {
 		t.Fatalf("read = %v, %v", saved, err)
 	}
-	if saved.PublicKeyHex != hex.EncodeToString(fixture.publicKey) || len(saved.Families) != 2 {
+	if saved.PublicKeyHex != hex.EncodeToString(fixture.publicKey) || len(saved.Families) != 2 || saved.RunStartTime.IsZero() {
 		t.Fatalf("saved = %+v, expected both families of this identity", saved)
 	}
 	for _, family := range saved.Families {

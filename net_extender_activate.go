@@ -535,6 +535,13 @@ type ExtenderActivatorSettings struct {
 	// serving a host that went away; a host down longer posts at once.
 	// Non-positive takes the default.
 	SavedActivationsMaxAge time.Duration
+	// The least a process must have run, by its last save, for the next process
+	// to continue from what it saved. A host whose runs are shorter -- a restart
+	// loop -- posts every run at once, as before, so each run reaches the
+	// operator's activation rows, which its restart counts and lag.dev's
+	// exclusion of restarting extenders read. An hour is the spread: a process
+	// that ran it has posted at its slot. Non-positive takes the default.
+	SavedActivationsMinRunTime time.Duration
 	// The caller address check period (G3).
 	AddressCheckTimeout time.Duration
 	// The spread of the post a returned carrier owes a family (TcpCarrierReturned,
@@ -618,24 +625,25 @@ type ExtenderActivatorSettings struct {
 
 func DefaultExtenderActivatorSettings() *ExtenderActivatorSettings {
 	return &ExtenderActivatorSettings{
-		TcpPort:                 ExtenderTcpPort,
-		UdpPort:                 ExtenderQuicPort,
-		DnsPort:                 ExtenderDnsPort,
-		DnsTld:                  DefaultDnsTld, // advertised; also decodes the legacy tld (ExtenderDnsTlds)
-		ActivateTimeout:         24 * time.Hour,
-		ReactivateSpread:        1 * time.Hour,
-		SaveActivationsInterval: 5 * time.Minute,
-		SavedActivationsMaxAge:  10 * time.Minute,
-		AddressCheckTimeout:     1 * time.Hour,
-		MinBackoff:              10 * time.Minute,
-		MaxBackoff:              6 * time.Hour,
-		MinRetryAfter:           1 * time.Minute,
-		CarrierReturnJitter:     5 * time.Minute,
-		ReplacedPostJitter:      1 * time.Hour,
-		RequestTimeout:          60 * time.Second,
-		ResumeCheckTimeout:      defaultResumeCheckTimeout,
-		ResumeMinSleep:          defaultResumeMinSleep,
-		Now:                     time.Now,
+		TcpPort:                    ExtenderTcpPort,
+		UdpPort:                    ExtenderQuicPort,
+		DnsPort:                    ExtenderDnsPort,
+		DnsTld:                     DefaultDnsTld, // advertised; also decodes the legacy tld (ExtenderDnsTlds)
+		ActivateTimeout:            24 * time.Hour,
+		ReactivateSpread:           1 * time.Hour,
+		SaveActivationsInterval:    5 * time.Minute,
+		SavedActivationsMaxAge:     10 * time.Minute,
+		SavedActivationsMinRunTime: 1 * time.Hour,
+		AddressCheckTimeout:        1 * time.Hour,
+		MinBackoff:                 10 * time.Minute,
+		MaxBackoff:                 6 * time.Hour,
+		MinRetryAfter:              1 * time.Minute,
+		CarrierReturnJitter:        5 * time.Minute,
+		ReplacedPostJitter:         1 * time.Hour,
+		RequestTimeout:             60 * time.Second,
+		ResumeCheckTimeout:         defaultResumeCheckTimeout,
+		ResumeMinSleep:             defaultResumeMinSleep,
+		Now:                        time.Now,
 	}
 }
 
@@ -1002,6 +1010,9 @@ func newExtenderActivator(
 	}
 	if copied.SavedActivationsMaxAge <= 0 {
 		copied.SavedActivationsMaxAge = DefaultExtenderActivatorSettings().SavedActivationsMaxAge
+	}
+	if copied.SavedActivationsMinRunTime <= 0 {
+		copied.SavedActivationsMinRunTime = DefaultExtenderActivatorSettings().SavedActivationsMinRunTime
 	}
 	if copied.RequestTimeout <= 0 {
 		copied.RequestTimeout = DefaultExtenderActivatorSettings().RequestTimeout

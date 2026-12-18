@@ -1564,8 +1564,9 @@ identity has a re-activation slot, an offset within the hour drawn from a
 sha-256 of its public key (2026-12-18, net_extender_activate_slot.go): the
 tick is the last slot at or before 24 hours from the success, and a process
 posts a family at the first slot from its start when the process before it,
-of the same identity, saved it as activated at most 10 minutes ago and the
-operator's record has not expired. So a fleet that restarts or activates
+of the same identity, ran at least an hour, saved it as activated at most 10
+minutes ago, and the operator's record has not expired; a restart loop still
+posts every run at once. So a fleet that restarts or activates
 together posts across the hour, at the same time each day, and a first
 activation, a host that was down, a role turned on by the user and every
 trigger still post at once. The triggers: the own
