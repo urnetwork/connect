@@ -167,7 +167,7 @@ A connected VPN that quietly sends traffic in the clear breaks the one promise t
 - **Restarts the app starts on its own keep traffic held.** Any teardown, restart or recovery the app or service begins by itself while the user is connected keeps capture in place and the user's traffic blocked until it reconnects, kill switch on or off. That covers a watchdog verdict, an SDK that stops answering, a storm guard, an egress or DNS repair escalation, a lost link between the GUI and its service, a settings or key change, and a version mismatch. Only the user's Disconnect, quitting the app, or a crash of the whole service follows the kill switch.
 - **The kill switch governs only the times the tunnel is not running:** the service or tunnel process has died, a start has failed, the app was killed, or the user is disconnected. Then, off means traffic uses the ordinary route and on means it is blocked. It never changes what happens while connected.
 - Every platform does this: android, apple, windows, linux and the browser extension. The extension keeps its proxy set and holds browser traffic while connected; it does not fail over to direct when the proxy stops answering. The extension has no kill switch: Disconnect simply removes the proxy, and the browser goes back to its own settings.
-- This rule doesn't change the separate exemptions: the app's own calls to operator services (see "Operator services are excluded from the tunnel"), the user's local network, and the per-rule exceptions in the safety policy, such as SMTP on port 25.
+- This rule doesn't change the separate exemptions: the app's own calls to operator services (see "Operator services are excluded from the tunnel"), the user's local network, and the per-rule exceptions in the safety policy, such as SMTP on port 25 once connected (while a connect is set up, port 25 is held with everything else).
 - **Providing is not the user's traffic.** While the kill switch blocks a disconnected device, the app's own provider traffic (with Provide on) still flows. The block covers the user's own traffic only.
 - **A hold no app comes back for follows the kill switch.** If the service restarted itself and no app reconnects the held session within 2 minutes, the service treats it as the app having quit: off lifts the block, on keeps it.
 - A change that adds a tunnel state, a watchdog, a failover or a new platform keeps connected traffic held, and a test shows that a connected session with no provider sends nothing on the local route.
@@ -205,7 +205,7 @@ Every app handles each situation below the same way. "Held" means the user's tra
 - The app's own calls to operator services and the DNS lookups that resolve them (see "Operator services are excluded from the tunnel").
 - The user's local network.
 - Provider traffic, while the device shares its connection (Provide on). A block covers the user's own traffic, never the provider's.
-- The safety policy's own rules: SMTP on port 25 always uses the ordinary route, and with the kill switch off, a flow the safety rules drop (BitTorrent, for example) may retry on the ordinary route. Changing these is a separate decision.
+- The safety policy's own rules: once connected, SMTP on port 25 uses the ordinary route. While a connect is set up (from the press, through the start gate's balance read, until the tunnel has its destination) port 25 is held with the rest, kill switch on or off (owner decision 2026-12-18). With the kill switch off, a flow the safety rules drop (BitTorrent, for example) may retry on the ordinary route. Changing these is a separate decision.
 
 **Ways out of a block.** A user must never be stuck offline. Every one of these lifts a kill-switch block, and each has a test:
 - turning the kill switch off;
@@ -222,10 +222,12 @@ Every app handles each situation below the same way. "Held" means the user's tra
   - When the OS reports no network at all, the tunnel steps aside even with the kill switch on. If the app is killed, the OS removes the VPN unless the user has set Always-on VPN with Block connections without VPN.
   - With the kill switch off, traffic uses the ordinary route from the tap until the system's VPN interface is established (estimated a fraction of a second; the start gate's read no longer counts). Always-on VPN with Block connections without VPN closes it.
 - **Windows and Linux:**
-  - Reconnecting from a block, and on Linux any connect including the start gate's balance read, briefly lets the system's own name lookups out, up to a minute on Windows, so the service can find the platform again. Everything else stays blocked.
+  - Any connect, and reconnecting from a block, briefly lets the system's own name lookups out, up to a minute on Windows, so the service can find the platform again; on Linux this includes the start gate's balance read. Everything else stays blocked.
   - On Linux, lookups made through the system resolver by other libraries inside the GUI (the embedded web view, for example) fail while traffic is held.
   - On Linux kernels without nftables' socket cgroup match, a connect from a machine with no floor in place is not floored, because the service could not exempt its own traffic. Traffic uses the ordinary route until the tunnel's routes apply.
-- **Browser extension:** while the proxy is not set (the user disconnected, the extension is disabled, or another extension or policy controls the browser's proxy), the browser uses its own settings. No extension can block a browser it isn't proxying.
+- **Browser extension:**
+  - While the proxy is not set (the user disconnected, the extension is disabled, or another extension or policy controls the browser's proxy), the browser uses its own settings. No extension can block a browser it isn't proxying.
+  - A connect that must create a new client on the server keeps the saved client's proxy set until the new client's proxy replaces it; requests through a saved client that is gone simply fail. The first connect after install has no saved proxy, so the browser uses its own settings until the first client's proxy comes back (one API call, or up to three at the plan's client limit) (owner decision 2026-12-18).
 
 A change to any tunnel state, watchdog, restart path, failover, kill-switch behaviour or platform adds its case to this table in the same change, and a test pins it.
 
