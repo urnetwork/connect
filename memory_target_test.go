@@ -143,3 +143,57 @@ func TestMemoryTargetUnlimitedAccountingCannotOverflow(t *testing.T) {
 	target.Release(ByteCount(math.MaxInt64))
 	AssertEqual(t, target.Used(), ByteCount(0))
 }
+
+// Retained state takes only what leaves the waiting acquirers their headroom:
+// a reservation that would leave less than keepByteCount unacquired is
+// refused, with no singleton overdraft from empty and none past a capacity
+// shrink, while an acquirer's reservation still fits beside it. A nil or
+// unlimited target admits as TryReserve does.
+func TestMemoryTargetTryReserveLeavingKeepsHeadroom(t *testing.T) {
+	target := NewMemoryTarget(kib(64))
+	if !target.TryReserveLeaving(kib(40), kib(16)) {
+		t.Fatal("a reservation that leaves the headroom should fit")
+	}
+	if target.TryReserveLeaving(kib(9), kib(16)) {
+		t.Fatal("a reservation that takes the kept headroom should be refused")
+	}
+	if !target.TryReserveLeaving(kib(8), kib(16)) {
+		t.Fatal("a reservation up to the kept headroom should fit")
+	}
+	AssertEqual(t, target.Used(), kib(48))
+	if !target.TryReserve(kib(16)) {
+		t.Fatal("the kept headroom should admit an acquirer's reservation")
+	}
+	target.Release(kib(16))
+
+	// shrunk below what is used: nothing more is retained
+	target.SetCapacity(kib(32))
+	if target.TryReserveLeaving(1, 0) {
+		t.Fatal("a target used past its capacity should refuse")
+	}
+	target.Release(kib(48))
+	AssertEqual(t, target.Used(), ByteCount(0))
+
+	// no singleton overdraft from empty, unlike TryReserve
+	if target.TryReserveLeaving(kib(32), 1) || target.TryReserveLeaving(kib(33), 0) {
+		t.Fatal("an empty target should refuse retained state past its kept headroom")
+	}
+	AssertEqual(t, target.Used(), ByteCount(0))
+	if target.TryReserveLeaving(-1, 0) {
+		t.Fatal("a negative reservation should fail")
+	}
+	if !target.TryReserveLeaving(kib(32), -1) {
+		t.Fatal("a negative headroom should keep none")
+	}
+	target.Release(kib(32))
+
+	unlimited := NewMemoryTarget(0)
+	if !unlimited.TryReserveLeaving(mib(4), kib(16)) {
+		t.Fatal("an unlimited target should admit")
+	}
+	unlimited.Release(mib(4))
+	var none *MemoryTarget
+	if !none.TryReserveLeaving(mib(4), kib(16)) || none.TryReserveLeaving(-1, 0) {
+		t.Fatal("a nil target should admit as TryReserve does")
+	}
+}

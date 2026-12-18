@@ -162,7 +162,7 @@ func TestExtenderDialConfigsCarryTheCamouflageKeyOnTcpOnly(t *testing.T) {
 		}
 	}
 
-	extenderConfigs := extenderConfigsForCandidate(candidate, "", []string{"spoof.example"}, "ir")
+	extenderConfigs := extenderConfigsForCandidate(candidate, "", newSpoofDomainList([]string{"spoof.example"}), "ir")
 	sawTcp := false
 	for _, extenderConfig := range extenderConfigs {
 		sawTcp = sawTcp || extenderConfig.Profile.ConnectMode == ExtenderConnectModeTcpTls
@@ -172,7 +172,7 @@ func TestExtenderDialConfigsCarryTheCamouflageKeyOnTcpOnly(t *testing.T) {
 		t.Fatal("the strategy drew no tcp config")
 	}
 	for _, connectMode := range []ExtenderConnectMode{ExtenderConnectModeTcpTls, ExtenderConnectModeQuic, ExtenderConnectModeDns} {
-		extenderConfig := extenderFeedConfig(candidate, connectMode, []string{"spoof.example"}, "ir")
+		extenderConfig := extenderFeedConfig(candidate, connectMode, newSpoofDomainList([]string{"spoof.example"}), "ir")
 		if extenderConfig == nil {
 			t.Fatalf("no feed config for %s", connectMode)
 		}

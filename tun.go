@@ -1075,6 +1075,13 @@ func (self *Tun) DohCache() *DohCache {
 // buildDohCache constructs a DohCache resolving through this tun (remote paths dial via
 // the tun; local paths use the host), with the given resolver settings (nil = default).
 func (self *Tun) buildDohCache(dnsResolverSettings *DnsResolverSettings, requestTimeout time.Duration) *DohCache {
+	return NewDohCache(self.dohCacheSettings(dnsResolverSettings, requestTimeout))
+}
+
+// The settings of a DohCache resolving through this tun (buildDohCache): an
+// owned copy of the tun's DoH settings, which a caller may change further
+// before it builds the cache.
+func (self *Tun) dohCacheSettings(dnsResolverSettings *DnsResolverSettings, requestTimeout time.Duration) *DohSettings {
 	var dohSettings *DohSettings
 	if self.settings.DohSettings != nil {
 		// copy so the overlays below don't mutate the caller's base
@@ -1112,7 +1119,7 @@ func (self *Tun) buildDohCache(dnsResolverSettings *DnsResolverSettings, request
 		}
 		dohSettings.DnsResolverSettings = &resolverSettings
 	}
-	return NewDohCache(dohSettings)
+	return dohSettings
 }
 
 // SetDnsResolverSettings rebuilds the tun's DohCache with new resolver settings and DoH request

@@ -22,7 +22,10 @@ import (
 // Each area chooses the admission semantic that degrades best when the
 // target is exhausted:
 //   - dns: in-flight queries wait for headroom (Acquire), bounding parallel
-//     resolution without failing queries (see DohSettings.MemoryTarget)
+//     resolution without failing queries, and cached answers take what
+//     headroom the queries' share leaves without waiting
+//     (TryReserveLeaving), evicting or skipping an answer instead (see
+//     DohSettings.MemoryTarget)
 //   - client p2p: new webrtc peer connections decline creation and traffic
 //     stays on the platform transport (see WebRtcSettings.MemoryBudget)
 //   - provider: flow tables size their caps from the target and evict lru
@@ -118,6 +121,38 @@ func (self *MemoryTarget) TryReserve(byteCount ByteCount) bool {
 	defer self.stateLock.Unlock()
 
 	if !self.admitWithLock(byteCount) {
+		return false
+	}
+	self.used += byteCount
+	return true
+}
+
+// Takes `byteCount` without waiting, only if at least `keepByteCount` of the
+// capacity stays unacquired after it: for retained state, such as cached
+// answers, that must never take the headroom an acquirer waits on (Acquire).
+// Unlike TryReserve, an empty target does not admit an oversized
+// reservation. A nil or unlimited target admits as TryReserve does.
+func (self *MemoryTarget) TryReserveLeaving(byteCount ByteCount, keepByteCount ByteCount) bool {
+	if byteCount < 0 {
+		return false
+	}
+	if self == nil {
+		return true
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+
+	if self.capacity <= 0 {
+		if !self.admitWithLock(byteCount) {
+			return false
+		}
+		self.used += byteCount
+		return true
+	}
+	// the headroom is negative after a capacity shrink below used
+	headroomByteCount := self.capacity - self.used
+	keepByteCount = max(0, keepByteCount)
+	if headroomByteCount < keepByteCount || headroomByteCount-keepByteCount < byteCount {
 		return false
 	}
 	self.used += byteCount
