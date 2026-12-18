@@ -78,7 +78,9 @@ func TestDohDialChargeOutlivesItsCanceledRequest(t *testing.T) {
 
 // A request that dials holds its own charge once its dial has ended; a request
 // that rides the pooled connection has given the dial's charge back by the
-// time the server has it.
+// time the server has it. An answered request leaves only the charge of the
+// answers the cache keeps (DohCache.storeLocked), and nothing once the cache
+// drops them.
 func TestDohRequestGivesBackItsDialChargeWithAPooledConnection(t *testing.T) {
 	arrived := make(chan struct{})
 	release := make(chan struct{})
@@ -136,7 +138,7 @@ func TestDohRequestGivesBackItsDialChargeWithAPooledConnection(t *testing.T) {
 	cache := NewDohCache(settings)
 	defer cache.Close()
 
-	for _, name := range []string{"dialed.example", "pooled.example"} {
+	for index, name := range []string{"dialed.example", "pooled.example"} {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -147,14 +149,20 @@ func TestDohRequestGivesBackItsDialChargeWithAPooledConnection(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("%s: the server never had the request", name)
 		}
-		if used := target.Used(); used != settings.RequestMemoryByteCount {
-			t.Errorf("%s: the request holds %d bytes at the server, expected its own %d", name, used, settings.RequestMemoryByteCount)
+		_, cachedByteCount := dohCacheTargetTestCached(cache)
+		if used, expected := target.Used(), settings.RequestMemoryByteCount+cachedByteCount; used != expected {
+			t.Errorf("%s: %d bytes are used with the request at the server, expected its own %d beside the cached answers' %d", name, used, settings.RequestMemoryByteCount, cachedByteCount)
 		}
 		release <- struct{}{}
 		<-done
-		if used := target.Used(); used != 0 {
-			t.Errorf("%s: the answered request left %d bytes reserved", name, used)
+		cachedCount, cachedByteCount := dohCacheTargetTestCached(cache)
+		if used := target.Used(); cachedCount != index+1 || used != cachedByteCount {
+			t.Errorf("%s: the answered request left %d bytes reserved, expected the charge of %d cached answers, %d (%d answers)", name, used, index+1, cachedByteCount, cachedCount)
 		}
+	}
+	cache.ShedMemory()
+	if used := target.Used(); used != 0 {
+		t.Errorf("%d bytes stayed reserved once the cache dropped its answers", used)
 	}
 	if count := dialCount.Load(); count != 1 {
 		t.Errorf("%d dials for two requests, expected the second to ride the pooled connection", count)

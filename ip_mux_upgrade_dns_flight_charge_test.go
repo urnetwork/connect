@@ -43,7 +43,9 @@ func dnsFlightChargeResponder(name string, qType dnsmessage.Type, id uint16) dns
 // An address question's flight is charged its heap and its two goroutines, a
 // forwarded type's its heap and its four, from creation to retirement, beside
 // the requests under them; an answer, a failed resolution and the mux's close
-// each give every byte back.
+// each give every byte back. The answers the cache keeps are charged to the
+// same target while it keeps them (DohCache.storeLocked), so what is left is
+// exactly theirs, and nothing once the cache drops them.
 func TestDnsFlightChargeIsHeldUntilTheFlightRetires(t *testing.T) {
 	dnsFailoverSynctest(t, func(t *testing.T) {
 		servers := newDnsFailoverServers(t)
@@ -85,19 +87,21 @@ func TestDnsFlightChargeIsHeldUntilTheFlightRetires(t *testing.T) {
 			if flightCharges[false] != addressCharge || flightCharges[true] != forwardCharge {
 				t.Fatalf("%s: flights charged %d (address) and %d (forwarded), expected %d and %d", label, flightCharges[false], flightCharges[true], addressCharge, forwardCharge)
 			}
-			if used, expected := target.Used(), addressCharge+forwardCharge+2*requestCharge; used != expected {
-				t.Fatalf("%s: %d bytes of the dns target used, expected the flights' %d and %d and two requests' %d", label, used, addressCharge, forwardCharge, requestCharge)
+			_, cachedByteCount := dohCacheTargetTestCached(harness.cache)
+			if used, expected := target.Used(), addressCharge+forwardCharge+2*requestCharge+cachedByteCount; used != expected {
+				t.Fatalf("%s: %d bytes of the dns target used, expected the flights' %d and %d, two requests' %d and the cached answers' %d", label, used, addressCharge, forwardCharge, requestCharge, cachedByteCount)
 			}
 		}
-		drained := func(label string) {
+		drained := func(label string, expectedCachedCount int) {
 			t.Helper()
 			flightCount := func() int {
 				mux.inflightLock.Lock()
 				defer mux.inflightLock.Unlock()
 				return len(mux.inflight)
 			}()
-			if used := target.Used(); flightCount != 0 || used != 0 {
-				t.Fatalf("%s: %d flights and %d bytes of the dns target left", label, flightCount, used)
+			cachedCount, cachedByteCount := dohCacheTargetTestCached(harness.cache)
+			if used := target.Used(); flightCount != 0 || cachedCount != expectedCachedCount || used != cachedByteCount {
+				t.Fatalf("%s: %d flights and %d bytes of the dns target left, expected none beside the %d cached answers' %d (%d answers)", label, flightCount, used, expectedCachedCount, cachedByteCount, cachedCount)
 			}
 		}
 
@@ -107,19 +111,23 @@ func TestDnsFlightChargeIsHeldUntilTheFlightRetires(t *testing.T) {
 		if _, ok := harness.reply(id); !ok {
 			t.Fatal("the held questions were not answered when the exit was restored")
 		}
-		drained("answered")
+		// the address answer and the forwarded one
+		drained("answered", 2)
 
 		servers.stall(dnsFailoverStalledExit)
 		hold("failed")
 		// past the resolve budget, which ends every attempt and retry
 		time.Sleep(resolveTimeout + time.Second)
 		synctest.Wait()
-		drained("failed")
+		drained("failed", 2)
 
 		hold("closed")
 		mux.cancel()
 		synctest.Wait()
-		drained("closed")
+		drained("closed", 2)
+
+		harness.cache.ShedMemory()
+		drained("shed", 0)
 	})
 }
 
