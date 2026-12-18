@@ -46,6 +46,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 )
 
 // The public half of the production signing key: the 32 byte Ed25519 public
@@ -143,11 +144,17 @@ func SignBlockerUpdate(payload []byte, privateKey ed25519.PrivateKey) ([]byte, e
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, errors.New("blocker update signing key is not an Ed25519 private key")
 	}
-	if _, err := decodeBlockerUpdatePayload(payload); err != nil {
+	// decoded in place: the tables are dropped before this returns, so the
+	// caller's slice is only read
+	if _, err := decodeBlockerUpdatePayload(payload, true); err != nil {
 		return nil, err
 	}
 	signature := ed25519.Sign(privateKey, payload)
-	return append(slices.Clip(payload), signature...), nil
+	// one buffer of exactly the file, with no spare capacity for an owner to
+	// keep alive
+	signed := make([]byte, 0, len(payload)+len(signature))
+	signed = append(signed, payload...)
+	return append(signed, signature...), nil
 }
 
 // The data set of one verified update file.
@@ -164,8 +171,24 @@ func (self *BlockerUpdate) Version() int64 {
 // over maxBytes before reading it, a signature that verifies under none of the
 // keys, and any structural fault: the counts must account for every byte, the
 // bucket index must be valid, and records must be in the order the lookups
-// search them.
+// search them. The data set is a copy, so the caller keeps data and may change
+// it afterwards.
 func ParseBlockerUpdate(data []byte, publicKeys []ed25519.PublicKey, maxBytes int) (*BlockerUpdate, error) {
+	return parseBlockerUpdate(data, publicKeys, maxBytes, false, 0)
+}
+
+// ParseBlockerUpdate that takes data when takeData is set: the data set then
+// slices data in place, without a copy, and nothing may write data again. A
+// verified data with more than maxSpareByteCount bytes of capacity past its
+// length is copied once to its length first, so the data set does not keep
+// that capacity alive.
+func parseBlockerUpdate(
+	data []byte,
+	publicKeys []ed25519.PublicKey,
+	maxBytes int,
+	takeData bool,
+	maxSpareByteCount int,
+) (*BlockerUpdate, error) {
 	if maxBytes < len(data) {
 		return nil, errBlockerUpdateTooLarge
 	}
@@ -187,16 +210,28 @@ func ParseBlockerUpdate(data []byte, publicKeys []ed25519.PublicKey, maxBytes in
 	if !verified {
 		return nil, errBlockerUpdateSignature
 	}
-	tables, err := decodeBlockerUpdatePayload(payload)
+	if takeData && max(0, maxSpareByteCount) < cap(data)-len(data) {
+		data = slices.Clone(data)
+		payload = data[:len(payload)]
+	}
+	tables, err := decodeBlockerUpdatePayload(payload, takeData)
 	if err != nil {
 		return nil, err
+	}
+	if takeData {
+		// the strings keep the whole backing array alive, the signature and
+		// any spare capacity included
+		tables.heldByteCount = int64(cap(data))
+	} else {
+		tables.heldByteCount = int64(len(payload))
 	}
 	return &BlockerUpdate{tables: tables}, nil
 }
 
-// Decodes the data set of an unsigned payload into one string copy that the
-// tables slice.
-func decodeBlockerUpdatePayload(payload []byte) (*blockerTables, error) {
+// Decodes the data set of an unsigned payload. Without inPlace the tables
+// slice one string copy of payload. With inPlace they slice payload itself,
+// and nothing may write payload while the tables are in use.
+func decodeBlockerUpdatePayload(payload []byte, inPlace bool) (*blockerTables, error) {
 	if len(payload) < blockerUpdateHeaderLen+blockerHostBucketBytes {
 		return nil, fmt.Errorf("%w: %d bytes is too short", errBlockerUpdateMalformed, len(payload))
 	}
@@ -221,7 +256,12 @@ func decodeBlockerUpdatePayload(payload []byte) (*blockerTables, error) {
 		return nil, fmt.Errorf("%w: the counts need %d bytes, the payload has %d", errBlockerUpdateMalformed, wantLen, len(payload))
 	}
 
-	s := string(payload)
+	var s string
+	if inPlace {
+		s = unsafe.String(unsafe.SliceData(payload), len(payload))
+	} else {
+		s = string(payload)
+	}
 	bucketsOffset := o
 	hostOffset := bucketsOffset + blockerHostBucketBytes
 	prefixOffset := hostOffset + int(hostCount)*blockerHostTailLen
@@ -247,6 +287,11 @@ func decodeBlockerUpdatePayload(payload []byte) (*blockerTables, error) {
 // holds, so the server can answer 304 when it has nothing newer. An
 // `HttpStatusError` of 404 (nothing published) or 304 is a completed check,
 // not a failure.
+//
+// The returned bytes become the updater's: an applied data set slices them in
+// place for as long as the blocker holds it, so the function must return a
+// slice that nothing writes afterwards, such as a fresh response body (the
+// sdk's api transport reads each body into a new slice).
 type BlockerUpdateFetchFunction func(ctx context.Context, currentVersion int64) ([]byte, error)
 
 type BlockerUpdateSettings struct {
@@ -271,8 +316,18 @@ type BlockerUpdateSettings struct {
 	// The bound of one fetch.
 	FetchTimeout time.Duration
 	// The largest file accepted, downloaded or cached: about twice the 1 MiB
-	// budget of the embedded tables (blocker/main.go -max-bytes).
+	// budget of the embedded tables (blocker/main.go -max-bytes). It is the
+	// same on every platform and not scaled by the memory budget: a phone
+	// must accept every file the release can publish, and the applied file
+	// is counted (BlockerUpdater.HeldByteCount).
 	MaxFileBytes int
+	// A fetched or read file whose buffer has more than this many bytes of
+	// capacity past its length is copied once to its length before the data
+	// set slices it, so an applied update does not keep the spare capacity
+	// alive while the blocker holds it. A body read to a Content-Length, or a
+	// cache read sized from the file, has none. Non-positive copies any file
+	// with spare capacity.
+	MaxSpareByteCount int
 	// A file whose version is further than this past the device's clock is
 	// refused, so one stamped by a wrong clock cannot become a floor that
 	// refuses every later update.
@@ -290,7 +345,10 @@ func DefaultBlockerUpdateSettings() *BlockerUpdateSettings {
 		RetryTimeout:  1 * time.Hour,
 		FetchTimeout:  2 * time.Minute,
 		MaxFileBytes:  2 * 1024 * 1024,
-		MaxFutureSkew: 48 * time.Hour,
+		// a few pages: past the rounding of one large allocation, and small
+		// beside a file of the embedded data set's 0.9 MB
+		MaxSpareByteCount: 64 * 1024,
+		MaxFutureSkew:     48 * time.Hour,
 	}
 }
 
@@ -306,7 +364,14 @@ func DefaultBlockerUpdateSettings() *BlockerUpdateSettings {
 // rollback), writes the cache, and only then swaps the data set in. On any
 // error the blocker keeps its current data set; a 404 is quiet.
 //
-// One updater per blocker. Its state is owned by its run goroutine.
+// Memory: the cache is read into one buffer sized from the file, and the
+// fetched body is the updater's (BlockerUpdateFetchFunction). An applied data
+// set slices that one buffer in place, which the cache write reads as it is,
+// so an update holds one copy of its file. HeldByteCount reports it for the
+// owner's memory accounting.
+//
+// One updater per blocker. Its state is owned by its run goroutine;
+// HeldByteCount is safe for concurrent use.
 type BlockerUpdater struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -405,6 +470,16 @@ func (self *BlockerUpdater) Done() <-chan struct{} {
 	return self.done
 }
 
+// The heap bytes of the data set the blocker holds: an applied update's file,
+// or 0 while the blocker holds its embedded data set, which is read-only data
+// of the binary. It is 0 again once a disable releases the update.
+func (self *BlockerUpdater) HeldByteCount() ByteCount {
+	if self == nil {
+		return 0
+	}
+	return ByteCount(self.blocker.tables.Load().heldByteCount)
+}
+
 func (self *BlockerUpdater) run() {
 	defer close(self.done)
 	for {
@@ -469,6 +544,12 @@ func (self *BlockerUpdater) floorVersion() int64 {
 	return max(self.baseTables.version, self.blocker.version())
 }
 
+// Verifies and decodes a file the updater owns, a cache read or a fetched
+// body, which the data set then slices in place.
+func (self *BlockerUpdater) parse(data []byte) (*BlockerUpdate, error) {
+	return parseBlockerUpdate(data, self.settings.PublicKeys, self.settings.MaxFileBytes, true, self.settings.MaxSpareByteCount)
+}
+
 // Refuses an update that is not newer than the floor (rollback) or that is
 // stamped too far past this device's clock.
 func (self *BlockerUpdater) acceptable(update *BlockerUpdate, floor int64) error {
@@ -498,7 +579,7 @@ func (self *BlockerUpdater) loadCache() {
 		return
 	}
 	if err == nil {
-		update, err = ParseBlockerUpdate(data, self.settings.PublicKeys, self.settings.MaxFileBytes)
+		update, err = self.parse(data)
 	}
 	if err != nil {
 		self.log.Infof("[blocker]cached update dropped = %s\n", err)
@@ -545,7 +626,7 @@ func (self *BlockerUpdater) check() error {
 		}
 		return fmt.Errorf("blocker update fetch: %w", err)
 	}
-	update, err := ParseBlockerUpdate(data, self.settings.PublicKeys, self.settings.MaxFileBytes)
+	update, err := self.parse(data)
 	if err != nil {
 		return err
 	}
@@ -623,17 +704,48 @@ func (self *BlockerUpdater) scheduleNextCheck(err error) {
 	}
 }
 
-// Reads at most limit bytes, failing for a larger file without reading past
-// the limit.
+// Reads a file of at most limit bytes into one buffer sized from the file. A
+// file over the limit fails before it is read; one that grows past the limit
+// between the size and the read fails without reading past limit+1 bytes.
 func readFileWithLimit(path string, limit int) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
+	}
+	if int64(limit) < info.Size() {
+		return nil, errBlockerUpdateTooLarge
+	}
+	return readWithLimit(file, int(info.Size()), limit)
+}
+
+// Reads r to its end, at most limit bytes, into a buffer of size+1 bytes: the
+// byte past the size sees the end without growing the buffer. A reader longer
+// than size (a file that grew since its size was read) grows the buffer as
+// append does, never reading past limit+1 bytes; a shorter one leaves spare
+// capacity.
+func readWithLimit(r io.Reader, size int, limit int) ([]byte, error) {
+	data := make([]byte, 0, max(0, min(size, limit))+1)
+	for {
+		if limit < len(data) {
+			return nil, errBlockerUpdateTooLarge
+		}
+		if len(data) == cap(data) {
+			data = append(data, 0)[:len(data)]
+		}
+		// up to the buffer's end or one byte past the limit, whichever is first
+		n, err := r.Read(data[len(data) : len(data)+min(cap(data)-len(data)-1, limit-len(data))+1])
+		data = data[:len(data)+n]
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if limit < len(data) {
 		return nil, errBlockerUpdateTooLarge

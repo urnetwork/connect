@@ -222,6 +222,14 @@ type ExtenderDirectorySettings struct {
 	// oldest expiry first, then never succeeded oldest first, then oldest last
 	// success. Manual addresses and the addresses of the retained expired
 	// identities are never evicted. <= 0 keeps every address.
+	//
+	// It is also what bounds the records held for failure, which the active
+	// cap does not count: each keeps its record as an active one does. So the
+	// default is a low-tier count (MemoryLowTierCount) four times
+	// MaxActiveRecordCount's, 2048 unscaled and 256 at the low-memory tier,
+	// where 2048 records held for failure would keep about 3.5 MiB that no
+	// ledger charges and 256 keep about 0.43 MiB
+	// (TestExtenderDirectoryLowTierBoundsTheHeldRecords).
 	MaxAddressCount int
 	// The expired verified identities kept past their expiry, newest expiry
 	// first, with their addresses and local evidence. A record lives a day,
@@ -230,7 +238,10 @@ type ExtenderDirectorySettings struct {
 	// the candidate order and nothing more: never sampled into a feed or
 	// gossip, never counted as active or usable, dialed only after every
 	// current address. Beyond this many, `Expire` evicts the oldest expiry
-	// first. <= 0 keeps none.
+	// first. <= 0 keeps none. The default, 64 on every platform, is the
+	// low-memory tier's MaxActiveRecordCount, so a phone cut off for a day
+	// keeps every record its active tier held; it keeps about 0.11 MiB, 0.15
+	// with two addresses a record.
 	MaxExpiredRecordCount int
 	// The revoked identities kept, the newest revocation by issue time first,
 	// each with its record and its addresses. A revocation is kept so that a
@@ -252,6 +263,17 @@ type ExtenderDirectorySettings struct {
 	// post-quantum proofs (KeepPostQuantumProofs), since a revoked identity
 	// holds a record and a revocation of about 5 KB each with them, and at a
 	// tenth of that without. <= 0 keeps every one.
+	//
+	// The default is a low-tier count (MemoryLowTierCount): 256 unscaled and
+	// 64 at the low-memory tier, where a revocation alone keeps about 0.8 KiB
+	// and one with its record and address 2.2 KiB, so 256 kept 0.2 to 0.55
+	// MiB that no ledger charges and 64 keep 0.05 to 0.14. 64 holds two seed
+	// bundles' revocations (ExtenderSeedMaxRevocationCount, 32) and a
+	// revocation for every record the low tier's active cap holds, and every
+	// revocation while the operator revokes fewer than 64 within a record's
+	// lifetime. What a phone loses past that is little: a feed streams no
+	// record its server's directory holds revoked (OpenPartitionContains),
+	// and a feed that would replay one could as well withhold the revocation.
 	MaxRevokedRecordCount int
 	// The active verified identities kept (GEOMAP §2.1, D26): the records of
 	// an active key with an address that is not held for failure, which is
@@ -267,6 +289,24 @@ type ExtenderDirectorySettings struct {
 	// own record (KeepPublicKey) and a record with a manual address.
 	// SetMaxActiveRecordCount replaces it at run time. <= 0 keeps every
 	// record.
+	//
+	// No ledger charges what a record keeps, about 1.8 KiB with its address,
+	// so the default is a low-tier count (MemoryLowTierCount): 512 unscaled,
+	// and 64 at or below the low-memory tier, the iOS packet tunnel's 32 MiB,
+	// where 512 kept 0.86 MiB of its runtime reserve and 64 keep 0.12 MiB
+	// (TestExtenderDirectoryLowTierKeepsItsShareOfTxtRecords). 64 is the
+	// smallest power of two a phone's directory works from: a probe pass of
+	// each family measured (ProbeMaxCandidateCount, 16 a family) with as many
+	// again unmeasured for new records to replace before the cap evicts a
+	// measured one; eight of the connection path's draws
+	// (ExpandExtenderProfileCount, 8) before a directory whose every record
+	// fails runs out of fresh ones (a failed record is held, and leaves the
+	// tier to a new one); a feed sample (8), a seed bundle
+	// (ExtenderSeedMaxRecordCount, 8) and a release (8) at once; and a feed
+	// partition, at most the square root of the fleet
+	// (ExtenderPartitionCount), whole up to a fleet of 4096. The retained
+	// expired identities, the last resort, are outside it
+	// (MaxExpiredRecordCount).
 	MaxActiveRecordCount int
 	// A change is saved this long after it lands, so a burst costs one write.
 	SaveTimeout time.Duration
@@ -352,6 +392,10 @@ type ExtenderDirectorySettings struct {
 	Random func() float64
 }
 
+// The caps that bound what the directory keeps follow the process memory
+// budget (MemoryLowTierCount), read here, so a host sets the budget before it
+// builds its directory (SetMemoryBudget, which the sdk's SetMemoryLimit
+// calls); the same rule holds on every platform.
 func DefaultExtenderDirectorySettings() *ExtenderDirectorySettings {
 	return &ExtenderDirectorySettings{
 		HoldTimeout:                    10 * time.Minute,
@@ -361,10 +405,10 @@ func DefaultExtenderDirectorySettings() *ExtenderDirectorySettings {
 		StaleSuccessRemoveTimeout:      7 * 24 * time.Hour,
 		RemoveConsecutiveFailureCount:  3,
 		RecordExpireSkew:               5 * time.Minute,
-		MaxAddressCount:                2048,
+		MaxAddressCount:                MemoryLowTierCount(2048, 256),
 		MaxExpiredRecordCount:          64,
-		MaxRevokedRecordCount:          256,
-		MaxActiveRecordCount:           512,
+		MaxRevokedRecordCount:          MemoryLowTierCount(256, 64),
+		MaxActiveRecordCount:           MemoryLowTierCount(512, 64),
 		SaveTimeout:                    1 * time.Second,
 		CounterSaveTimeout:             30 * time.Second,
 		EventWindowTimeout:             60 * time.Second,
@@ -2086,10 +2130,11 @@ func (self *ExtenderDirectory) countryHintWithinMaxAge(countryHintTime time.Time
 	return 0 <= age && age < self.settings.CountryHintMaxAge
 }
 
-// The spoof list the dials through one directory draw from, and the country
-// whose list it is (spoofDomainsForCountry). A nil directory places nothing
-// and draws from the global list.
-func directorySpoofDomains(directory *ExtenderDirectory) ([]string, string) {
+// The spoof list the dials through one directory draw from, shared rather
+// than copied, so a dial draws its name with spoofDomainList.random, and the
+// country whose list it is (spoofDomainsForCountry). A nil directory places
+// nothing and draws from the global list.
+func directorySpoofDomains(directory *ExtenderDirectory) (*spoofDomainList, string) {
 	countryCode := ""
 	if directory != nil {
 		countryCode = directory.SpoofCountryCode()
@@ -3249,6 +3294,54 @@ func (self *ExtenderDirectory) pruneKeyRecordsWithLock() (changed bool) {
 		changed = true
 	}
 	return changed
+}
+
+// What one entry of the directory keeps, as HeldByteCountEstimate counts it:
+// measured with messages decoded from the wire whose records list three
+// carriers an address, and rounded up to within a quarter over
+// (TestExtenderDirectoryHeldByteCountEstimateCoversWhatItKeeps). Sizes of this
+// build's structures, not tunables.
+const (
+	// a verified identity's entry, its key and its key's hex (about 410
+	// measured)
+	extenderDirectoryIdentityByteCountEstimate ByteCount = 448
+	// a record held without its post-quantum proof, decoded, before the
+	// addresses it lists (about 730)
+	extenderDirectoryRecordByteCountEstimate ByteCount = 832
+	// each address a record lists, in its decoded body (about 330)
+	extenderDirectoryRecordAddressByteCountEstimate ByteCount = 384
+	// a revocation held without its post-quantum proof, decoded (about 420)
+	extenderDirectoryRevocationByteCountEstimate ByteCount = 512
+	// a known address and its local evidence (about 290)
+	extenderDirectoryAddressByteCountEstimate ByteCount = 320
+)
+
+// An estimate of what the directory keeps of its identities, records,
+// revocations and addresses, for a host's memory report: no ledger charges
+// them, and the caps bound them (MaxActiveRecordCount, MaxAddressCount,
+// MaxExpiredRecordCount, MaxRevokedRecordCount). Each entry counts at its
+// measured size, a record by the addresses it lists, and a post-quantum proof
+// the directory keeps (ServePostQuantumProofs, KeepPostQuantumProofs) by its
+// length. It reads every entry under the state lock, so it is for a report,
+// not a packet path.
+func (self *ExtenderDirectory) HeldByteCountEstimate() ByteCount {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+
+	byteCount := ByteCount(len(self.ipAddresses)) * extenderDirectoryAddressByteCountEstimate
+	for _, keyRecord := range self.keyHexRecords {
+		byteCount += extenderDirectoryIdentityByteCountEstimate
+		if keyRecord.record != nil {
+			byteCount += extenderDirectoryRecordByteCountEstimate + ByteCount(len(keyRecord.record.PostQuantumProof))
+			if keyRecord.recordBody != nil {
+				byteCount += ByteCount(len(keyRecord.recordBody.Addresses)) * extenderDirectoryRecordAddressByteCountEstimate
+			}
+		}
+		if keyRecord.revocation != nil {
+			byteCount += extenderDirectoryRevocationByteCountEstimate + ByteCount(len(keyRecord.revocation.PostQuantumProof))
+		}
+	}
+	return byteCount
 }
 
 // The status view (F2).
