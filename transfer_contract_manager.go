@@ -1,8 +1,10 @@
 package connect
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"hash"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"fmt"
 
 	// "slices"
@@ -344,6 +347,61 @@ func verifyStoredContractAt(settings *ContractManagerSettings, provideSecretKey,
 		storedContractHmac,
 		legacyMac.Sum(storedContractBytes[:len(storedContractBytes):len(storedContractBytes)]),
 	)
+}
+
+// Checks stored-contract tags under one provide secret with one keyed MAC,
+// reused by every check: VerifyStoredContract's checks, without a MAC keyed, a
+// digest or a tag built for each contract. Its owner keeps one per provide
+// secret and uses it under its lock; not safe for concurrent use.
+type storedContractVerifier struct {
+	// a copy, so a key changed in place still names another verifier
+	provideSecretKey []byte
+	mac              hash.Hash
+	// HMAC(key, ""): the legacy tag's only key-dependent part, which follows
+	// the contract bytes
+	legacyTagSuffix [sha256.Size]byte
+	// the standard tag of the contract being checked
+	tag [sha256.Size]byte
+}
+
+func newStoredContractVerifier(provideSecretKey []byte) *storedContractVerifier {
+	verifier := &storedContractVerifier{
+		provideSecretKey: bytes.Clone(provideSecretKey),
+		mac:              hmac.New(sha256.New, provideSecretKey),
+	}
+	verifier.mac.Sum(verifier.legacyTagSuffix[:0])
+	return verifier
+}
+
+// Whether the verifier was keyed with provideSecretKey.
+func (self *storedContractVerifier) keyedWith(provideSecretKey []byte) bool {
+	return bytes.Equal(self.provideSecretKey, provideSecretKey)
+}
+
+// verifyStoredContractAt with the verifier's key: the same answer for every
+// input.
+func (self *storedContractVerifier) verifyAt(settings *ContractManagerSettings, storedContractBytes, storedContractHmac []byte, now time.Time) bool {
+	if len(storedContractBytes) == 0 {
+		return false
+	}
+	self.mac.Reset()
+	self.mac.Write(storedContractBytes)
+	if hmac.Equal(storedContractHmac, self.mac.Sum(self.tag[:0])) {
+		return true
+	}
+	if settings == nil || !now.Before(settings.NetworkEventTimeChangeHmac) {
+		return false
+	}
+	// the legacy tag is the contract bytes and then HMAC(key, ""). Both
+	// halves are compared in constant time and neither short-circuits the
+	// other, as hmac.Equal compares the whole.
+	n := len(storedContractBytes)
+	if len(storedContractHmac) != n+sha256.Size {
+		return false
+	}
+	contractEqual := subtle.ConstantTimeCompare(storedContractHmac[:n], storedContractBytes)
+	suffixEqual := subtle.ConstantTimeCompare(storedContractHmac[n:], self.legacyTagSuffix[:])
+	return contractEqual&suffixEqual == 1
 }
 
 func DefaultContractManagerSettings() *ContractManagerSettings {
@@ -916,7 +974,11 @@ type ContractManager struct {
 	// this makes it faster for clients to reconnect with existing contracts
 	// otherwise the client will have to time out the send sequence and flush its pending contracts
 	provideSecretKeys map[protocol.ProvideMode][]byte
-	provideModes      map[protocol.ProvideMode]bool
+	// Protected by mutex. The verifier of each provide mode's secret, keyed on
+	// the mode's first contract and again after its key changes; at most one
+	// per provide mode.
+	provideVerifiers map[protocol.ProvideMode]*storedContractVerifier
+	provideModes     map[protocol.ProvideMode]bool
 	// provide paused overrides the set provide modes
 	providePaused  bool
 	provideMonitor *Monitor
@@ -1019,6 +1081,7 @@ func NewContractManager(
 		closeReportDomainHash:           settings.CloseReportDomainHash,
 		wholeWorkInventory:              originalWorkInventoryOwner{generation: NewId()},
 		provideSecretKeys:               map[protocol.ProvideMode][]byte{},
+		provideVerifiers:                map[protocol.ProvideMode]*storedContractVerifier{},
 		provideModes:                    map[protocol.ProvideMode]bool{},
 		providePaused:                   false,
 		provideMonitor:                  NewMonitor(),
@@ -1916,6 +1979,9 @@ func (self *ContractManager) GetProvideModes() map[protocol.ProvideMode]bool {
 	return maps.Clone(self.provideModes)
 }
 
+// The provider's check of a contract it receives, on the receive sequence's
+// goroutine: the tag under the provide mode's secret (VerifyStoredContract),
+// checked with the mode's keyed MAC, so a check allocates nothing.
 func (self *ContractManager) Verify(storedContractHmac []byte, storedContractBytes []byte, provideMode protocol.ProvideMode) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
@@ -1936,7 +2002,13 @@ func (self *ContractManager) Verify(storedContractHmac []byte, storedContractByt
 		return false
 	}
 
-	verified := VerifyStoredContract(self.settings, provideSecretKey, storedContractBytes, storedContractHmac)
+	// VerifyStoredContract, with the provide mode's keyed MAC
+	verifier := self.provideVerifiers[provideMode]
+	if verifier == nil || !verifier.keyedWith(provideSecretKey) {
+		verifier = newStoredContractVerifier(provideSecretKey)
+		self.provideVerifiers[provideMode] = verifier
+	}
+	verified := verifier.verifyAt(self.settings, storedContractBytes, storedContractHmac, time.Now())
 	if verified {
 		self.admitOriginalWork(storedContractBytes)
 	}

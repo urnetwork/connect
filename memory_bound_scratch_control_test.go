@@ -395,10 +395,17 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 	)
 }
 
+// Operations run one after the other for the per-operation measure of the
+// three that run on their caller's goroutine, which allocate nothing: enough
+// that the runtime's own rare allocations in the window, a P's timer heap
+// growing as the scavenger sleeps (16-48 B), come to less than a byte an
+// operation.
+const memoryBoundScratchControlCallerRunCount = 1024
+
 // The provider's check of a contract it receives, on the receive sequence's
-// goroutine.
+// goroutine, with the provide mode's keyed MAC: 0 B allocated per op (was
+// 514-688 B, an HMAC keyed for each contract), charged 0 B.
 func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract verification: 514-688 B allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -430,7 +437,7 @@ func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	storedContractHmac := SignStoredContract(settings.ContractManagerSettings, secret, storedContractBytes)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
 		if !manager.Verify(storedContractHmac, storedContractBytes, protocol.ProvideMode_Network) {
 			t.Fatal("the contract did not verify")
 		}
