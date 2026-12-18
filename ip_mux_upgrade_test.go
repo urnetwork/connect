@@ -976,7 +976,7 @@ func TestReverseEviction(t *testing.T) {
 }
 
 func testReverseEviction(t *testing.T, ipVersion int) {
-	ri := newReverseIndex(func() int { return defaultReverseMaxEntries })
+	ri := newReverseIndex(func() int { return defaultReverseMaxEntries }, nil)
 	now := time.Now().UnixNano()
 	ttl := time.Minute
 	stale := testDocAddr(ipVersion, 34)
@@ -1006,7 +1006,7 @@ func TestReverseTouchKeepsActive(t *testing.T) {
 }
 
 func testReverseTouchKeepsActive(t *testing.T, ipVersion int) {
-	ri := newReverseIndex(func() int { return defaultReverseMaxEntries })
+	ri := newReverseIndex(func() int { return defaultReverseMaxEntries }, nil)
 	ip := testDocAddr(ipVersion, 34)
 	// an entry old enough to be evicted
 	ri.entries[ip] = reverseEntry{serverNames: []string{"x.example"}, lastActivityNanos: time.Now().UnixNano() - int64(2*time.Minute)}
@@ -1027,7 +1027,7 @@ func TestReverseIndexShed(t *testing.T) {
 }
 
 func testReverseIndexShed(t *testing.T, ipVersion int) {
-	ri := newReverseIndex(func() int { return defaultReverseMaxEntries })
+	ri := newReverseIndex(func() int { return defaultReverseMaxEntries }, nil)
 	now := time.Now().UnixNano()
 	// 10 records with increasing activity; the newest 5 must survive a shed
 	for i := range 10 {
@@ -1057,13 +1057,13 @@ func TestReverseIndexAdoptFrom(t *testing.T) {
 
 func testReverseIndexAdoptFrom(t *testing.T, ipVersion int) {
 	now := time.Now().UnixNano()
-	prior := newReverseIndex(func() int { return defaultReverseMaxEntries })
+	prior := newReverseIndex(func() int { return defaultReverseMaxEntries }, nil)
 	a := testDocAddr(ipVersion, 1)
 	b := testDocAddr(ipVersion, 2)
 	prior.entries[a] = reverseEntry{serverNames: []string{"a.example"}, lastActivityNanos: now}
 	prior.entries[b] = reverseEntry{serverNames: []string{"b.example"}, lastActivityNanos: now}
 
-	next := newReverseIndex(func() int { return defaultReverseMaxEntries })
+	next := newReverseIndex(func() int { return defaultReverseMaxEntries }, nil)
 	// next already has a NEWER record for b: it must win over the adopted one
 	next.entries[b] = reverseEntry{serverNames: []string{"b2.example"}, lastActivityNanos: now + 100}
 	// a learned callback on next must NOT be triggered by adopt (no re-notification)
@@ -1095,7 +1095,7 @@ func TestReverseIndexLearnedCallbacks(t *testing.T) {
 }
 
 func testReverseIndexLearnedCallbacks(t *testing.T, ipVersion int) {
-	ri := newReverseIndex(func() int { return defaultReverseMaxEntries })
+	ri := newReverseIndex(func() int { return defaultReverseMaxEntries }, nil)
 
 	var learned [][]netip.Addr
 	unsub := ri.addLearnedCallback(func(addrs []netip.Addr) {
@@ -1425,7 +1425,7 @@ func TestReverseBounds(t *testing.T) {
 }
 
 func testReverseBounds(t *testing.T, ipVersion int) {
-	ri := newReverseIndex(func() int { return 8 })
+	ri := newReverseIndex(func() int { return 8 }, nil)
 
 	for i := range 20 {
 		addr := testDocAddr(ipVersion, i+1)

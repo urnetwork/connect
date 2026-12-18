@@ -354,6 +354,9 @@ func TestMemoryBoundIosDmcaClientFlowsFitTheUnledgeredAllowance(t *testing.T) {
 // ReverseMaxEntries), and their records (the address, the entry, the name
 // slots and each name's bytes once) must fit memoryBoundIosUnledgeredByteCount,
 // as must the cap times one address's.
+// This mux has no memory target, so the count alone bounds it; the device's dns
+// target also charges each record
+// (TestMemoryBoundIosDnsReverseIndexFitsTheDnsLedger).
 func TestMemoryBoundIosDnsReverseIndexFitsTheUnledgeredAllowance(t *testing.T) {
 	rounds := []memoryBoundIosSecurityDnsRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
