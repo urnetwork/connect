@@ -33,7 +33,7 @@ package connect
 //   - contract verification: ContractManager.Verify, the provider's check of
 //     each contract it receives (its failure logs "exit contract verification
 //     failed")
-//   - client key signature: ClientKeyManager.Sign and VerifyClientKeySignature
+//   - client key signature: ClientKeyManager.SignTo and VerifyClientKeySignature
 //   - key history verification: VerifyClientKeyHistory (secp256k1 recovery)
 //
 // The last three run on their caller's goroutine and start none, so they have
@@ -446,9 +446,10 @@ func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
 }
 
 // A signature by the client's identity key and its check, as each peer
-// session's identity proof makes them.
+// session's identity proof makes them. The signature is the caller's output,
+// so it goes into the caller's array (SignTo): 0 B allocated per op (was
+// 66-241 B, Sign's new 64-B slice), charged 0 B.
 func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "client key signature: 66-241 B allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -463,8 +464,10 @@ func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
 	publicKey := keyManager.PublicKey()
 	data := make([]byte, 64)
 	rand.Read(data)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
-		if !VerifyClientKeySignature(publicKey, data, keyManager.Sign(data)) {
+	var signature [ed25519.SignatureSize]byte
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
+		keyManager.SignTo(&signature, data)
+		if !VerifyClientKeySignature(publicKey, data, signature[:]) {
 			t.Fatal("the signature did not verify")
 		}
 	})

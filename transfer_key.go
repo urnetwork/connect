@@ -280,12 +280,24 @@ func (self *ClientKeyManager) PublicKey() ed25519.PublicKey {
 // Sign produces an Ed25519 signature of `data` under the local client
 // key. Used for cert-chain binding and post-handshake identity
 // proofs; both verifications go through `VerifyClientKeySignature`
-// (or `VerifyCertChainSignature` for the cert-chain shape).
+// (or `VerifyCertChainSignature` for the cert-chain shape). The signature is
+// a new slice, the caller's output: each caller hands it on in what it sends
+// or publishes. SignTo signs into an array the caller owns.
 func (self *ClientKeyManager) Sign(data []byte) []byte {
+	signature := make([]byte, ed25519.SignatureSize)
+	self.SignTo((*[ed25519.SignatureSize]byte)(signature), data)
+	return signature
+}
+
+// Writes the Ed25519 signature of `data` under the local client key into
+// signature, the same signature Sign returns. It allocates nothing:
+// crypto/ed25519 keeps the expanded key of the manager's private key, and its
+// signature is built on this stack and copied out.
+func (self *ClientKeyManager) SignTo(signature *[ed25519.SignatureSize]byte, data []byte) {
 	self.stateLock.RLock()
 	defer self.stateLock.RUnlock()
 
-	return ed25519.Sign(self.privateKey, data)
+	copy(signature[:], ed25519.Sign(self.privateKey, data))
 }
 
 // SetSeed replaces the local client's long-lived Ed25519 identity keypair
