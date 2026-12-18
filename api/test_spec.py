@@ -368,6 +368,13 @@ class SpecTest(unittest.TestCase):
         account = paths["/auth/network-delete"]["post"]
         self.assertNotIn("requestBody", account)
         self.assertIn("last_team_owner", account["description"])
+        self.assertIn("deleted_network_id", account["description"])
+        result_schema = schemas["NetworkDeleteResult"]
+        self.assertNotIn("deleted_network_id", result_schema["required"])
+        self.assertEqual("uuid", result_schema["properties"]["deleted_network_id"]["format"])
+        examples = account["responses"]["200"]["content"]["application/json"]["examples"]
+        self.assertEqual({}, examples["deleted"]["value"])
+        self.assertEqual({"deleted_network_id"}, set(examples["personalNetworkDeleted"]["value"]))
         team = paths["/network/team-delete"]["post"]
         self.assertTrue(team["requestBody"]["required"])
         self.assertEqual(

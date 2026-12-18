@@ -1377,6 +1377,11 @@ paths:
         `team_network_id` and `team_network_name`. The check runs before
         store actions and again when the account is removed.
 
+        On committed personal network deletion, `deleted_network_id` names
+        that personal network, even if the person signed in to a Team.
+        An empty success object remains valid. Only the exact network named
+        by a success for the same sign-in can identify a local key to remove.
+
         A deletion that cannot go ahead yet answers 200 with `error.message`
         and removes nothing; retry once its cause is gone. The causes: an App
         Store subscription that may still renew (only its owner can cancel it,
@@ -1410,8 +1415,12 @@ paths:
                 $ref: "#/components/schemas/NetworkDeleteResult"
               examples:
                 deleted:
-                  summary: Deleted
+                  summary: Deleted without personal network identification
                   value: {}
+                personalNetworkDeleted:
+                  summary: Account and personal network deleted
+                  value:
+                    deleted_network_id: "00000000-0000-0000-0000-00000000a002"
                 gammaChargeInFlight:
                   summary: Refused while a Gamma charge is in flight
                   value:
@@ -29415,6 +29424,13 @@ components:
       type: object
       required: []
       properties:
+        deleted_network_id:
+          type: string
+          format: uuid
+          description: |
+            The personal network removed by a committed self-account deletion.
+            Absent for a refusal, an explicit Team deletion or an account
+            without a personal network. Earlier successes may omit this field.
         error:
           type: object
           required:
