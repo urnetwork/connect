@@ -190,8 +190,8 @@ func dnsTargetCacheEntries(targetByteCount ByteCount, fallback int) int {
 
 // The headroom of an owner's dns memory target that the answers its DoH caches
 // keep leave to its requests in flight (DohCache.storeLocked): a quarter of
-// the capacity, no more than the mux leaves beside its caches' parts (the
-// tunnel's half and the fallback's eighth, NewUpgradeMux),
+// the capacity, which is what the mux leaves beside its caches' parts (the
+// tunnel's half, the fallback's and the failover's eighths, NewUpgradeMux),
 // and at least one request's reservation (dohQueryReserveByteCount), so the
 // caches can never take the headroom a request waits for. One request's
 // reservation for a target without a capacity, which keeps none
