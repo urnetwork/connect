@@ -55,6 +55,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -280,6 +281,22 @@ type networkStrategyScores struct {
 	// per-country/asn prior is a later phase that supplies this; nothing here
 	// opens a server channel.
 	prior func(networkId string, dialerKey string) (float32, bool)
+
+	// When each dialer last read a complete api answer on each network
+	// (recordAnswerForConfig). An answer is too short to prove a path
+	// delivers, so it credits no score and the ranking never reads it; it
+	// makes the dialer warm for a GET's race (ClientStrategy.dialerWarm), so
+	// that a network stops racing every route for every GET once its first
+	// answers came back (net_http_api_race.go). A POST still proves its route
+	// with a hello of its own. A stalled or failed
+	// verdict of the dialer on the network ends it. Kept, bounded and dropped
+	// as the scores are: the ttl, MaxRecordCount, a configuration change and
+	// the end of a private generation.
+	answerTimes map[networkScoreKey]time.Time
+	// Moves on each new answer mark and each delivered verdict, the evidence
+	// that makes a dialer warm, so that a race reads its routes' evidence
+	// again only when it changed (evidenceGenerationValue).
+	evidenceGeneration atomic.Uint64
 }
 
 // newNetworkStrategyScores builds an empty store with the default settings.
@@ -295,9 +312,10 @@ func newNetworkStrategyScoresWithSettings(settings *StrategyScoreSettings) *netw
 	// shared by every retain draw, so guarded by stateLock
 	rng := NewSecureRand()
 	scores := &networkStrategyScores{
-		scores:   map[networkScoreKey]*decayedScore{},
-		settings: *settings,
-		now:      time.Now,
+		scores:      map[networkScoreKey]*decayedScore{},
+		answerTimes: map[networkScoreKey]time.Time{},
+		settings:    *settings,
+		now:         time.Now,
 	}
 	scores.retainFailedWinner = func() bool {
 		scores.stateLock.Lock()
@@ -318,6 +336,7 @@ func (self *networkStrategyScores) setConfigHash(configHash string) {
 	}
 	if self.configHash != "" {
 		self.scores = map[networkScoreKey]*decayedScore{}
+		self.answerTimes = map[networkScoreKey]time.Time{}
 	}
 	self.configHash = configHash
 	self.configGeneration++
@@ -345,6 +364,11 @@ func (self *networkStrategyScores) setCurrentNetwork(networkId string, private b
 		for key := range self.scores {
 			if key.networkId == self.currentNetworkId {
 				delete(self.scores, key)
+			}
+		}
+		for key := range self.answerTimes {
+			if key.networkId == self.currentNetworkId {
+				delete(self.answerTimes, key)
 			}
 		}
 	}
@@ -395,6 +419,14 @@ func (self *networkStrategyScores) recordVerdictForConfig(config *strategyScoreC
 
 	now := self.now()
 	key := networkScoreKey{networkId: networkId, dialerKey: dialerKey}
+	switch verdict {
+	case verdictDelivered:
+		self.evidenceGeneration.Add(1)
+	case verdictStalled, verdictFailed:
+		// the route failed on the network since it answered: the api's races
+		// race it again (answerTimes), whatever the retain coin keeps
+		delete(self.answerTimes, key)
+	}
 	score := self.scores[key]
 	if score == nil {
 		// Bound the store before it grows. Weight drops only the expired record
@@ -440,6 +472,79 @@ func (self *networkStrategyScores) recordVerdictForConfig(config *strategyScoreC
 		}
 		score.totalWeight += 1
 	}
+}
+
+// Records that the dialer read a complete api answer on the network
+// (answerTimes), under a verdict's fences: an attempt of a configuration or a
+// private generation that has ended records nothing. A new mark first bounds
+// the marks as a new record bounds the scores.
+func (self *networkStrategyScores) recordAnswerForConfig(config *strategyScoreConfig, privateNetwork bool, networkId string, dialerKey string) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if config != nil && (config.hash != self.configHash || config.generation != self.configGeneration) {
+		return
+	}
+	if privateNetwork && networkId != self.currentNetworkId {
+		return
+	}
+	now := self.now()
+	key := networkScoreKey{networkId: networkId, dialerKey: dialerKey}
+	if _, ok := self.answerTimes[key]; !ok {
+		if ttl := self.settings.Ttl; 0 < ttl {
+			for answerKey, answerTime := range self.answerTimes {
+				if ttl <= now.Sub(answerTime) {
+					delete(self.answerTimes, answerKey)
+				}
+			}
+		}
+		if maxRecordCount := self.settings.MaxRecordCount; 0 < maxRecordCount {
+			for maxRecordCount <= len(self.answerTimes) {
+				// drop the least recently answered
+				var oldestKey networkScoreKey
+				var oldestTime time.Time
+				first := true
+				for answerKey, answerTime := range self.answerTimes {
+					if first || answerTime.Before(oldestTime) {
+						oldestKey, oldestTime, first = answerKey, answerTime, false
+					}
+				}
+				delete(self.answerTimes, oldestKey)
+			}
+		}
+		self.evidenceGeneration.Add(1)
+	}
+	self.answerTimes[key] = now
+}
+
+// Whether the dialer read a complete api answer on the network within the ttl
+// and has not failed there since (answerTimes). A read never adds a mark.
+func (self *networkStrategyScores) answered(networkId string, dialerKey string) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	key := networkScoreKey{networkId: networkId, dialerKey: dialerKey}
+	answerTime, ok := self.answerTimes[key]
+	if !ok {
+		return false
+	}
+	if ttl := self.settings.Ttl; 0 < ttl && ttl <= self.now().Sub(answerTime) {
+		delete(self.answerTimes, key)
+		return false
+	}
+	return true
+}
+
+// Ends the dialer's answer mark on the network: an api race found it unable
+// to write a request within its head start while another route answered.
+func (self *networkStrategyScores) forgetAnswer(networkId string, dialerKey string) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	delete(self.answerTimes, networkScoreKey{networkId: networkId, dialerKey: dialerKey})
+}
+
+// The count of the changes of the evidence that makes a dialer warm
+// (evidenceGeneration). Safe without the lock.
+func (self *networkStrategyScores) evidenceGenerationValue() uint64 {
+	return self.evidenceGeneration.Load()
 }
 
 // weight is the shuffle-weight multiplier for a dialer on a network: the
@@ -657,24 +762,76 @@ func (self *ClientStrategy) dialerDelivered(dialer *clientDialer) bool {
 	return 1 < self.scores.weight(info.delivery.networkId, info.delivery.dialerKey)
 }
 
+// Whether a race sends to the dialer first instead of racing it: it delivered
+// on the current network (dialerDelivered), or, for a GET's race (`answers`),
+// read a complete api answer there that no failure followed (answerTimes).
+// Every other race needs the delivery: a POST proves its route with a hello
+// of its own, and a carrier needs a route that delivers.
+func (self *ClientStrategy) dialerWarm(dialer *clientDialer, answers bool) bool {
+	if self.scores == nil {
+		return dialer.IsLastSuccess()
+	}
+	info := self.dialerInfo(dialer)
+	if info == nil || info.delivery == nil {
+		return false
+	}
+	if 1 < self.scores.weight(info.delivery.networkId, info.delivery.dialerKey) {
+		return true
+	}
+	return answers && self.scores.answered(info.delivery.networkId, info.delivery.dialerKey)
+}
+
+// Ends the dialer's answer mark on the current network (forgetAnswer).
+func (self *ClientStrategy) forgetDialerAnswer(dialer *clientDialer) {
+	if self.scores == nil {
+		return
+	}
+	info := self.dialerInfo(dialer)
+	if info == nil || info.delivery == nil {
+		return
+	}
+	self.scores.forgetAnswer(info.delivery.networkId, info.delivery.dialerKey)
+}
+
+// The count of the changes of the strategy's warm evidence
+// (evidenceGenerationValue), zero for a bare strategy.
+func (self *ClientStrategy) evidenceGeneration() uint64 {
+	if self.scores == nil {
+		return 0
+	}
+	return self.scores.evidenceGenerationValue()
+}
+
 // Finalizes at most once, with the score store called outside the attempt lock.
 func (self *strategyDeliveryAttempt) finish(verdict strategyVerdict) {
-	finished := func() bool {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		if self.finished {
-			return false
-		}
-		self.finished = true
-		return true
-	}()
-	if finished {
+	if self.markFinished() {
 		self.scores.recordVerdictForConfig(&self.config, self.privateNetwork, self.networkId, self.dialerKey, verdict)
 	}
 }
 
-// Only received payload credits delivery. Clean short responses are neutral;
-// canceled race losers are neutral; read failures and deadlines are stalls.
+// Finalizes a complete api answer short of a delivery: neutral for the score,
+// and the dialer's answer mark on its network (recordAnswerForConfig).
+func (self *strategyDeliveryAttempt) finishAnswered() {
+	if self.markFinished() {
+		self.scores.recordAnswerForConfig(&self.config, self.privateNetwork, self.networkId, self.dialerKey)
+	}
+}
+
+// Whether this call finalized the attempt, which no other call did before.
+func (self *strategyDeliveryAttempt) markFinished() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.finished {
+		return false
+	}
+	self.finished = true
+	return true
+}
+
+// Only received payload credits delivery. Clean short responses are neutral
+// for the score, and a complete HTTP answer marks the dialer answered for a
+// GET's race (finishAnswered); canceled race losers are neutral; read
+// failures and deadlines are stalls.
 func (self *DialerInfo) observeRead(ctx context.Context, count int, err error, finalEof bool) {
 	if self == nil || self.delivery == nil {
 		return
@@ -702,7 +859,7 @@ func (self *DialerInfo) observeRead(ctx context.Context, count int, err error, f
 		attempt.finish(verdictDelivered)
 	case cleanEnd:
 		if finalEof {
-			attempt.finish(verdictHandshake)
+			attempt.finishAnswered()
 		}
 	}
 }
