@@ -1362,12 +1362,20 @@ paths:
   /auth/network-delete:
     post:
       tags: [Authentication]
-      summary: Auth Network Delete
+      summary: Delete my account
       description: |
-        Delete network
+        Removes the signed-in person's account, their sign-in methods and
+        memberships and their personal network if they have one. Every Team
+        survives. On a personal network only its own admin may act. A live
+        Team member may act in any role. Only a network sign-in is accepted.
+        A client token, API key or delegated credential is refused with 403.
 
-        A caller that is not the network's admin is also refused with a 403,
-        with the plain text body `Could not remove network`.
+        Send no target. A Team deletion has its own confirmation and separate
+        `POST /network/team-delete` action. A last Owner must first make
+        another member Owner or explicitly delete the Team. This refusal
+        returns `error.code` equal to `last_team_owner` with the affected
+        `team_network_id` and `team_network_name`. The check runs before
+        store actions and again when the account is removed.
 
         A deletion that cannot go ahead yet answers 200 with `error.message`
         and removes nothing; retry once its cause is gone. The causes: an App
@@ -1381,12 +1389,21 @@ paths:
         network, turns its automatic gamma renewal, top-up and seat upgrade
         off, and voids its open gamma purchases; the deposit is on chain and
         keeps its gamma.
+        A retry with the same idempotency key returns the recorded answer
+        while that sign-in remains valid. A completed deletion retires the
+        sign-in. A fresh request checks current authority and store state.
       operationId: authNetworkDelete
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -1400,10 +1417,41 @@ paths:
                   value:
                     error:
                       message: A Gamma payment for your account is still being processed, so your account was not deleted. Please try again in a few minutes.
+        "400":
+          description: Invalid request body or a malformed key with code idempotency_key_invalid.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
         "409":
-          description: A Stripe renewal was still active when the network was to be removed; retry. Plain text body.
+          description: |
+            A Stripe renewal remains active, or the idempotency record
+            reports idempotency_in_progress or idempotency_outcome_unknown.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          description: |
+            The idempotency store could not confirm the operation
+            (idempotency_unavailable) or the Team feature is unavailable.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
 
   /auth/code-create:
     post:
@@ -7405,6 +7453,12 @@ paths:
         The result is cached per network for 60 seconds; cancel and resume
         invalidate it.
       operationId: subscriptionDetails
+      parameters:
+        - in: query
+          name: account_deletion
+          description: The personal account deletion warning sends true. Team credentials are then refused with 403.
+          schema:
+            type: boolean
       security:
         - BearerAuth: []
       responses:
@@ -10932,6 +10986,12 @@ paths:
         (SubscriptionError: `no_customer`, `store_unavailable`) beside its
         `error.message`.
       operationId: stripeCustomerPortal
+      parameters:
+        - in: query
+          name: account_deletion
+          description: The personal account deletion warning sends true. Team credentials are then refused with 403.
+          schema:
+            type: boolean
       security:
         - BearerAuth: []
       requestBody:
@@ -21162,6 +21222,82 @@ paths:
         "503":
           description: Teams are not available, or the revocation records cannot be reached.
 
+  /network/team-delete:
+    post:
+      tags: [Network]
+      summary: Delete the confirmed Team
+      description: |
+        A signed-in live Owner confirms the active Team's id, exact current
+        name and their member id. A stale confirmation, personal network,
+        client token, API key or delegated credential is refused. Authority
+        is checked before any store step and again at removal. The Team's
+        subscriptions, store and compute safeguards apply as for account
+        deletion. A 200 with `error` leaves the Team in place.
+
+        Members keep their own accounts. A member left without a network of
+        their own receives a new personal network. An account deletion
+        refusal must never trigger this separate action automatically.
+        A retry with the same idempotency key returns the recorded answer
+        while that sign-in remains valid. A completed deletion retires the
+        sign-in. A fresh request checks current authority and store state.
+      operationId: networkTeamDelete
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamDeleteArgs"
+      responses:
+        "200":
+          description: Empty on success, or a refusal in error.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkDeleteResult"
+        "400":
+          description: Invalid request body or a malformed key with code idempotency_key_invalid.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: |
+            A Stripe renewal remains active, or the idempotency record
+            reports idempotency_in_progress or idempotency_outcome_unknown.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          description: |
+            The idempotency store could not confirm the operation
+            (idempotency_unavailable) or the Team feature is unavailable.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+
   /network/team-checkout:
     post:
       x-internal: true
@@ -29284,6 +29420,15 @@ components:
           required:
             - message
           properties:
+            code:
+              type: string
+              description: A last Owner refusal carries last_team_owner.
+            team_network_id:
+              type: string
+              description: udid. The Team that needs another Owner.
+            team_network_name:
+              type: string
+              description: The name of that Team.
             message:
               type: string
 
@@ -48153,6 +48298,20 @@ components:
       properties:
         network_name:
           description: Not read. The converted network keeps its name.
+          type: string
+
+    NetworkTeamDeleteArgs:
+      type: object
+      required: [network_id, network_name, member_id]
+      properties:
+        network_id:
+          description: udid. The active Team.
+          type: string
+        network_name:
+          description: The exact Team name the Owner confirmed.
+          type: string
+        member_id:
+          description: udid. The confirming Owner's current membership.
           type: string
 
     NetworkTeamCreateResult:
