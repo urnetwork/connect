@@ -21,6 +21,8 @@ import (
 	"maps"
 
 	"google.golang.org/protobuf/proto"
+
+	quic "github.com/urnetwork/quic-go"
 )
 
 // new byte allocations in the connect package use pooled message buffers,
@@ -1131,10 +1133,18 @@ type MessagePoolAggregateStats struct {
 	LargeObjectRetainedByteCount        ByteCount
 	DeviceTunEgressOutstandingCount     uint64
 	DeviceTunEgressOutstandingByteCount ByteCount
+	// what quic-go's process-wide free lists hold (quic.FreeListHeld), apart
+	// from the message pools' retained counts: their counts are sized from the
+	// memory target (SetMemoryBudget)
+	QuicFreeListRetainedCount     int
+	QuicFreeListRetainedByteCount ByteCount
 }
 
 func GetMessagePoolAggregateStats() MessagePoolAggregateStats {
 	var stats MessagePoolAggregateStats
+	quicCount, quicByteCount := quic.FreeListHeld()
+	stats.QuicFreeListRetainedCount = quicCount
+	stats.QuicFreeListRetainedByteCount = ByteCount(quicByteCount)
 	for _, pool := range orderedMessagePools() {
 		snapshot := pool.snapshot()
 		stats.Taken += snapshot.taken
