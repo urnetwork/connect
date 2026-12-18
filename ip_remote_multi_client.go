@@ -296,6 +296,15 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		MaxFlowCount: 16 * 1024,
 		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
 		MaxFlowCountTcpLiveTimeout: 300 * time.Second,
+		// measured (see the fields); used only with a FlowMemoryBudget
+		FlowGenerationByteCount:            3584,
+		FlowRaceLedgerFraction:             0.25,
+		FlowRaceByteCount:                  1536,
+		FlowRaceExitByteCount:              768,
+		FlowProbeByteCount:                 1856,
+		FlowProbeQuestionByteCount:         352,
+		FlowWindowPathByteCount:            288,
+		FlowReceiveAckDestinationByteCount: 256,
 
 		// a window's ipv6 minimum from dualstack providers, dualproto
 		// providers before tcp ones, and the limited window for the tcp
@@ -821,12 +830,14 @@ type MultiClientSettings struct {
 	// retires one held generation, the cheapest to lose as the tunnel nat ranks
 	// its flows, least recently active first, so the table follows this count
 	// and not the rate of new flows times the idle timeouts above. With a
-	// TunnelNat the cap is the lower of this and the nat's MaxFlowCount (4,096
-	// on the iOS extension): every flow crosses the nat, so a generation past
-	// its cap is one the nat has dropped. 16,384, the tunnel nat's own default
-	// cap, bounds a client without one at about 100 MB, at about 6 KB a
-	// generation with its indexes. Non-positive sets no cap of its own: the
-	// tunnel nat's holds when one is set, and none otherwise.
+	// FlowMemoryBudget the cap is the lower of this and the generations the
+	// ledger funds (ip_remote_multi_client_flow_memory.go). With a TunnelNat
+	// the cap is lowered to the nat's MaxFlowCount: every flow crosses the
+	// nat, so a generation past its cap is one the nat has dropped. 16,384,
+	// the tunnel nat's own default cap, bounds a client without one at about
+	// 100 MB, at about 6 KB a generation with its indexes. Non-positive sets no
+	// cap of its own: the ledger's and the tunnel nat's hold when set, and
+	// none otherwise.
 	MaxFlowCount int
 	// At the cap, a TCP connection answered by its last packet and active within
 	// this is live, retired only when every generation held is one (see
@@ -835,7 +846,85 @@ type MultiClientSettings struct {
 	// idle past it is gone at its provider. Non-positive keeps every answered
 	// connection live until its idle timeout.
 	MaxFlowCountTcpLiveTimeout time.Duration
-	WindowSizes                map[WindowType]WindowSizeSettings
+	// The ledger the remote route's flow state is charged to
+	// (ip_remote_multi_client_flow_memory.go): on a device, its flows share, a
+	// ceiling over its client transfer child (sdk
+	// deviceLocalTransferMemory.flowBudget). Each flow generation is charged
+	// FlowGenerationByteCount while the flow table holds it; each race of a
+	// flow across the window's exits FlowRaceByteCount and FlowRaceExitByteCount
+	// an exit while it runs; a flow's SYN retry and its readiness, the pure
+	// TCP control state its source's queue does not charge, their
+	// backing-class size while the flow keeps them; each provider probe
+	// FlowProbeByteCount and FlowProbeQuestionByteCount a question while it
+	// runs; and each window channel's stats window FlowWindowPathByteCount a
+	// path and FlowReceiveAckDestinationByteCount a receive-ack destination
+	// while it holds them. A new flow the ledger cannot fund, once the flow
+	// table has retired what it can, is refused: its packet drops for its
+	// sender to retry. A race races the exits the ledger funds, best first,
+	// and is refused the same way when it funds none. A SYN retry or a probe
+	// the ledger refuses is not kept or asked, and a stats path or
+	// destination is counted and not keyed, as one past
+	// StatsWindowMaxPathCount is. Nil charges nothing.
+	FlowMemoryBudget *TransferMemoryBudget
+	// What one flow generation retains while the flow table holds it, in
+	// bytes: its update with its context, maps and owned path, its entries in
+	// the path index, the flow table and its activity order, and its affinity
+	// group and join log entries (sendUpdate). Measured 3.1-3.6 KB a
+	// generation (sdk TestMemoryBoundIosNewFlowsBeforeTheWindowConnectsStayInTheLedgers,
+	// heap profile of sendUpdate over rounds of 100 and 136 new flows; the
+	// upper end is a round that grew the path index's map); 3.5 KiB. With a
+	// FlowMemoryBudget it also sets the flow table's cap. Non-positive charges
+	// nothing.
+	FlowGenerationByteCount ByteCount
+	// The fraction of FlowMemoryBudget the flow table leaves to races: the
+	// table's cap is the generations the rest funds, so a table at its cap
+	// still leaves the races of its new flows room. A quarter: 384 KiB of the
+	// iOS extension's 1.5 MiB, room beside a full table for about 33 new TCP
+	// flows racing six exits at once with their stats paths and SYN retries
+	// (11.8 KB each), and a cap of 329 generations. Outside [0, 1) leaves
+	// none.
+	FlowRaceLedgerFraction float64
+	// What one race of a flow retains beside its exits while it runs, in
+	// bytes: the race with its context, map and response timer, its packet
+	// group, owned path and transport attribution, and its collapse enrolment
+	// and SYN retry preparation. Measured 1,357-1,414 B a race (sdk
+	// TestMemoryBoundIosHeldFlowsReleasedWhenTheWindowConnectsStayInTheLedgers,
+	// heap profiles of 97 and 300 released flows racing five or six exits);
+	// 1.5 KiB. Non-positive charges nothing.
+	FlowRaceByteCount ByteCount
+	// What one exit of a race retains while the race runs, in bytes: its
+	// candidate state and map slot, the shared copy of the flow's packet group
+	// the exit was offered, and that offer's connect SYN offer, completion,
+	// connected race opening and retained group memory. A race holds one for
+	// each candidate state it holds at once, reused when a candidate leaves.
+	// Measured 724-757 B an exit (the same profiles, 582 and 1,800 exits);
+	// 768 B. Non-positive charges nothing.
+	FlowRaceExitByteCount ByteCount
+	// What one provider probe retains while it runs, in bytes: its update,
+	// flow and path (registerProbeFlow). Measured 1.8 KB a probe (sdk
+	// TestMemoryBoundIosHeldFlowsReleasedWhenTheWindowConnectsStayInTheLedgers,
+	// heap profile of the resolver probes a window's fill starts); 1,856 B.
+	// Non-positive charges nothing.
+	FlowProbeByteCount ByteCount
+	// What one DNS question of a resolver probe retains while the probe runs,
+	// in bytes: its flow, done channel and map slot, and its resolution.
+	// Measured 328-352 B a question (the same profile, 496 questions of 4
+	// probes); 352 B. Non-positive charges nothing.
+	FlowProbeQuestionByteCount ByteCount
+	// What one path a window channel's stats window holds retains, in bytes:
+	// its entry, its map slot and its share of its destination's source count
+	// (multiClientChannel.addSourceToEventBucketWithLock), from the path's
+	// first send until the bucket it was last sent in leaves the window.
+	// Measured 266-283 B a path (the same profiles, 505 and 1,499 paths);
+	// 288 B. Non-positive charges nothing.
+	FlowWindowPathByteCount ByteCount
+	// What one destination's receive-ack use in a stats bucket retains, in
+	// bytes: the use, its map slot and the channel's count of the buckets the
+	// destination is in (multiClientEventBucket.prepareReceiveAckOfferWithLock),
+	// until its bucket leaves the window. Measured 218-244 B a use (the same
+	// profiles, 505 and 1,539 uses); 256 B. Non-positive charges nothing.
+	FlowReceiveAckDestinationByteCount ByteCount
+	WindowSizes                        map[WindowType]WindowSizeSettings
 	// Positive limits cap only default windows; explicit profiles and fixed
 	// destinations keep their caller-selected topology. Zero is unchanged.
 	WindowSizeLimit int
@@ -2378,6 +2467,9 @@ type RemoteUserNatMultiClient struct {
 	// the generations the flow table's cap retired
 	// (ip_remote_multi_client_flow_table_cap.go)
 	flowTableCapRetiredCount atomic.Uint64
+	// the new flows, renewals, races and race exits the flows' ledger refused
+	// (ip_remote_multi_client_flow_memory.go)
+	flowMemoryRefusedCount atomic.Uint64
 	// Best-effort removal-generated packets are delivered by one isolated
 	// worker. A permanently blocked downstream therefore cannot wedge the
 	// maintenance paths; the fixed queue and the teardown backlog below cap
@@ -6005,7 +6097,8 @@ func (self *RemoteUserNatMultiClient) sendClientPath(ipPath *IpPath, pin flowPin
 	}
 	update, previousClient, currentClient := self.sendUpdate(ipPath, pin)
 	if update == nil {
-		// closed multi-client (see sendUpdate); the packet is dropped
+		// closed multi-client, or a new flow the flows' ledger refused (see
+		// sendUpdate); the packet is dropped
 		return
 	}
 	callback(update, currentClient)
@@ -6466,8 +6559,17 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.affinityDeliveryActiveWithLock(ipPath) {
 				return nil, nil, nil
 			}
-			retired = self.makeFlowRoomWithLock(time.Now())
+			// the flow table's cap and the flows' ledger admit the
+			// generation, or it is refused and its packet drops for its
+			// sender to retry (ip_remote_multi_client_flow_memory.go)
+			var flowMemoryByteCount ByteCount
+			var admitted bool
+			retired, flowMemoryByteCount, admitted = self.admitFlowGenerationWithLock(time.Now())
+			if !admitted {
+				return nil, nil, nil
+			}
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
+			update.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 			self.reliabilityMetrics.flowOpened()
 			self.setIp4PathUpdateWithLock(ip4Path, update)
 			self.addFlowUpdateWithLock(update)
@@ -6598,8 +6700,17 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.affinityDeliveryActiveWithLock(ipPath) {
 				return nil, nil, nil
 			}
-			retired = self.makeFlowRoomWithLock(time.Now())
+			// the flow table's cap and the flows' ledger admit the
+			// generation, or it is refused and its packet drops for its
+			// sender to retry (ip_remote_multi_client_flow_memory.go)
+			var flowMemoryByteCount ByteCount
+			var admitted bool
+			retired, flowMemoryByteCount, admitted = self.admitFlowGenerationWithLock(time.Now())
+			if !admitted {
+				return nil, nil, nil
+			}
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
+			update.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 			self.reliabilityMetrics.flowOpened()
 			self.setIp6PathUpdateWithLock(ip6Path, update)
 			self.addFlowUpdateWithLock(update)
@@ -9387,7 +9498,13 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						}
 					}
 					if update.race == nil {
-						update.initRaceWithLock()
+						// the race and its exit are charged to the flows'
+						// ledger; one it cannot fund is refused, and the
+						// packet drops for its sender to retry
+						// (ip_remote_multi_client_flow_memory.go)
+						if !self.startRaceWithLock(update) {
+							return
+						}
 						update.race.clientLimit = 1
 						// the race commits on the send: a signal that beats
 						// the commit undoes it (withdrawRaceCandidateWithLock)
@@ -9396,7 +9513,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					race = update.race
 					state := race.clientStates[client]
 					if state == nil {
-						if !client.tryServiceRefreshRaceReference() {
+						if !self.fundRaceExitWithLock(race) || !client.tryServiceRefreshRaceReference() {
 							race = nil
 							if len(update.race.clientStates) == 0 {
 								update.clearRaceWithLock()
@@ -9573,7 +9690,14 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						}
 					}
 					if update.race == nil {
-						update.initRaceWithLock()
+						// the race and each of its exits are charged to the
+						// flows' ledger: it races the exits the ledger funds,
+						// best first, and one it cannot fund is refused, its
+						// packet dropped for its sender to retry
+						// (ip_remote_multi_client_flow_memory.go)
+						if !self.startRaceWithLock(update) {
+							return
+						}
 						update.race.clientLimit = len(raceOrderedClients)
 						initRace = update.race
 					}
@@ -9583,6 +9707,14 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					for _, client := range raceOrderedClients {
 						state := race.clientStates[client]
 						if state == nil {
+							if !self.fundRaceExitWithLock(race) {
+								// the ledger funds no more exits: a new race
+								// keeps to the ones it funded
+								if initRace != nil {
+									race.clientLimit = max(1, race.exitSlotCount)
+								}
+								break
+							}
 							if !client.tryServiceRefreshRaceReference() {
 								continue
 							}
@@ -12742,6 +12874,13 @@ type multiClientChannelUpdate struct {
 	affinityIp4Paths map[Ip4Path]bool
 	affinityIp6Paths map[Ip6Path]bool
 
+	// The bytes this generation holds in the flows' ledger, and the ledger
+	// (ip_remote_multi_client_flow_memory.go): set before the generation is
+	// published, and released once, when it leaves the flow table or closes,
+	// whichever is first. Zero for none.
+	flowMemoryBudget    *TransferMemoryBudget
+	flowMemoryByteCount atomic.Int64
+
 	// probe marks this update as a provider-qualification probe rather than an
 	// application flow, and carries the probe's completion state. Non-nil only
 	// for updates built by registerProbeFlow; written once at construction,
@@ -13675,6 +13814,7 @@ func (self *multiClientChannelUpdate) IsDone() bool {
 
 func (self *multiClientChannelUpdate) Close() {
 	self.cancel()
+	defer self.releaseFlowMemory()
 	defer self.releaseCollapseClaims()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -13707,6 +13847,13 @@ type multiClientChannelUpdateRace struct {
 	completeTimer atomic.Pointer[time.Timer]
 	// an early completion asked before completeTimer existed
 	completeRequested atomic.Bool
+	// What the race holds in the flows' ledger, its own charge and one an
+	// exit slot, the candidate states it can hold at once; released when it
+	// closes (ip_remote_multi_client_flow_memory.go). Guarded by the update's
+	// stateLock.
+	memoryBudget    *TransferMemoryBudget
+	memoryByteCount ByteCount
+	exitSlotCount   int
 }
 
 func newMultiClientChannelUpdateRace(ctx context.Context) *multiClientChannelUpdateRace {
@@ -13757,6 +13904,7 @@ func (self *multiClientChannelUpdateRace) Close() {
 		state.collapseControl = tcpCandidateControlState{}
 	}
 	clear(self.clientStates)
+	self.releaseMemory()
 }
 
 type multiClientChannelRaceClientState struct {
@@ -19181,6 +19329,9 @@ type multiClientEventBucket struct {
 
 	receiveAckDestinationUses map[receiveAckDestination]*receiveAckDestinationUse
 	terminalResetOffered      bool
+	// what this bucket's receive-ack destination uses hold in the flows'
+	// ledger, released with the bucket (ip_remote_multi_client_flow_memory.go)
+	receiveAckMemoryByteCount ByteCount
 }
 
 func newMultiClientEventBucket() *multiClientEventBucket {
@@ -19488,8 +19639,14 @@ type multiClientChannel struct {
 	ip4WindowPaths multiClientWindowPaths[Ip4Path]
 	ip6WindowPaths multiClientWindowPaths[Ip6Path]
 	// destination -> the sources with a window path to it
-	ip4DestinationSourceCount          map[Ip4Path]int
-	ip6DestinationSourceCount          map[Ip6Path]int
+	ip4DestinationSourceCount map[Ip4Path]int
+	ip6DestinationSourceCount map[Ip6Path]int
+	// What the stats window holds in the flows' ledger, its paths and its
+	// buckets' receive-ack destination uses, released as they leave the window
+	// and the rest when the channel ends, after which nothing new is held
+	// (ip_remote_multi_client_flow_memory.go).
+	windowStatsMemoryByteCount         ByteCount
+	windowStatsMemoryEnded             bool
 	windowStatsSourceCounts            []int // reused by each window stats read
 	packetStats                        *clientWindowStats
 	endErr                             error
@@ -22965,6 +23122,8 @@ func (self *multiClientChannel) detectBlackhole() {
 	// within a timeout window, if there are sent data but none received,
 	// error out. This is similar to an ack timeout.
 	defer self.cancel()
+	// the stats window's charges end with the channel, however it ends
+	defer self.endWindowStatsMemory()
 
 	// the transport-liveness epoch for this channel. detectBlackhole is the
 	// only goroutine that reads the transport for verdicts, so the epoch
@@ -23611,7 +23770,7 @@ func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPat
 	if len(receiveOffers) != 0 {
 		receiveOffer = receiveOffers[0]
 	}
-	eventBucket.prepareReceiveAckOfferWithLock(ipPath, receiveOffer, terminalReceiveAckReset(ipPath))
+	eventBucket.prepareReceiveAckOfferWithLock(self, ipPath, receiveOffer, terminalReceiveAckReset(ipPath))
 	return synOffer, self.eventBucketSerial
 }
 
@@ -23673,7 +23832,7 @@ func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup)
 	// Only the caller owns a descriptor reused after a public refusal.
 	sendPacketGroup.receiveAckOffer = receiveAckOffer{}
 	if packetCount != 0 {
-		eventBucket.prepareReceiveAckOfferWithLock(sendPacketGroup.ipPath, &sendPacketGroup.receiveAckOffer, resetOnly)
+		eventBucket.prepareReceiveAckOfferWithLock(self, sendPacketGroup.ipPath, &sendPacketGroup.receiveAckOffer, resetOnly)
 	}
 	return synOffer
 }
@@ -23943,8 +24102,9 @@ func (self *multiClientChannel) addSource(ipPath *IpPath) {
 // Notes the send's path in the stats window: the window holds each source and
 // destination once, until the bucket a send between them was last in leaves
 // (multiClientWindowPaths), and a path new to the window adds one source to
-// its destination's count. Past StatsWindowMaxPathCount a new path is not held
-// and its send is counted in eventBucket. A held path's later sends are a map
+// its destination's count. Past StatsWindowMaxPathCount, or when the flows'
+// ledger cannot fund it (MultiClientSettings.FlowWindowPathByteCount), a new
+// path is not held and its send is counted in eventBucket. A held path's later sends are a map
 // read, and once a bucket a move to the back of the expiry order; nothing here
 // scans the paths or the buckets.
 // must be called with `stateLock`
@@ -23959,6 +24119,10 @@ func (self *multiClientChannel) addSourceToEventBucketWithLock(eventBucket *mult
 		// split one flow into two paths
 		ip4Path.ServerName = ""
 		added, held = self.ip4WindowPaths.add(ip4Path, self.eventBucketSerial, admit)
+		if added && !self.fundWindowPathWithLock() {
+			self.ip4WindowPaths.removeNewest()
+			added, held = false, false
+		}
 		if added {
 			self.ip4DestinationSourceCount[ip4Path.Destination()] += 1
 		}
@@ -23966,6 +24130,10 @@ func (self *multiClientChannel) addSourceToEventBucketWithLock(eventBucket *mult
 		ip6Path := ipPath.ToIp6Path()
 		ip6Path.ServerName = ""
 		added, held = self.ip6WindowPaths.add(ip6Path, self.eventBucketSerial, admit)
+		if added && !self.fundWindowPathWithLock() {
+			self.ip6WindowPaths.removeNewest()
+			added, held = false, false
+		}
 		if added {
 			self.ip6DestinationSourceCount[ip6Path.Destination()] += 1
 		}
@@ -23992,6 +24160,7 @@ func (self *multiClientChannel) expireWindowPathsWithLock() {
 		if !ok {
 			break
 		}
+		self.releaseWindowStatsMemoryWithLock(self.settings.FlowWindowPathByteCount)
 		destination := ip4Path.Destination()
 		if count := self.ip4DestinationSourceCount[destination]; count <= 1 {
 			delete(self.ip4DestinationSourceCount, destination)
@@ -24004,6 +24173,7 @@ func (self *multiClientChannel) expireWindowPathsWithLock() {
 		if !ok {
 			break
 		}
+		self.releaseWindowStatsMemoryWithLock(self.settings.FlowWindowPathByteCount)
 		destination := ip6Path.Destination()
 		if count := self.ip6DestinationSourceCount[destination]; count <= 1 {
 			delete(self.ip6DestinationSourceCount, destination)
@@ -24128,6 +24298,8 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 				self.removeReceiveAckDestinationBucketWithLock(use)
 			}
 		}
+		self.releaseWindowStatsMemoryWithLock(eventBucket.receiveAckMemoryByteCount)
+		eventBucket.receiveAckMemoryByteCount = 0
 	}
 
 	// remove all events before the window start
@@ -24658,6 +24830,7 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 
 func (self *multiClientChannel) Cancel() {
 	self.addError(errors.New("Done."))
+	self.endWindowStatsMemory()
 	self.clearBusyProbe()
 	self.ingressIpv4Fragments.close()
 	// nil-guard each teardown hook: bare fixture channels (built literally by
@@ -24681,6 +24854,7 @@ func (self *multiClientChannel) Cancel() {
 
 func (self *multiClientChannel) Close() {
 	self.addError(errors.New("Done."))
+	self.endWindowStatsMemory()
 	self.clearBusyProbe()
 	self.ingressIpv4Fragments.close()
 	self.cancel()

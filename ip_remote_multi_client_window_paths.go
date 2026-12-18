@@ -58,6 +58,20 @@ func (self *multiClientWindowPaths[P]) add(path P, bucketSerial uint64, admit bo
 	return true, true
 }
 
+// Removes the newest path, one add just added: an add the caller could not
+// fund.
+func (self *multiClientWindowPaths[P]) removeNewest() {
+	entry := self.newest
+	if entry == nil {
+		return
+	}
+	self.unlink(entry)
+	delete(self.paths, entry.path)
+	if len(self.paths) == 0 {
+		self.paths = nil
+	}
+}
+
 // Removes and returns the oldest path when the bucket it was last sent in is
 // older than oldestBucketSerial, the oldest bucket the window still holds.
 func (self *multiClientWindowPaths[P]) expireOldest(oldestBucketSerial uint64) (P, bool) {

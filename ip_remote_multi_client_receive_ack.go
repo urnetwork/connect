@@ -125,7 +125,12 @@ func (self *multiClientEventBucket) receiveAckOfferSinceWithLock() time.Time {
 
 // Called alongside offered-path accounting. A destination with irreversible
 // evidence in this bucket needs no offer or additional admission lock.
-func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(path *IpPath, offer *receiveAckOffer, resetOnly bool) {
+//
+// A destination new to the bucket is charged to the flows' ledger
+// (MultiClientSettings.FlowReceiveAckDestinationByteCount) until the bucket
+// leaves the window; one the ledger refuses takes no offer, as one counted
+// past the stats window's cap takes no path.
+func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(channel *multiClientChannel, path *IpPath, offer *receiveAckOffer, resetOnly bool) {
 	if resetOnly {
 		self.terminalResetOffered = true
 		return
@@ -139,6 +144,11 @@ func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(path *IpPath,
 		return
 	}
 	if use == nil {
+		byteCount, funded := channel.reserveWindowStatsMemoryWithLock(channel.settings.FlowReceiveAckDestinationByteCount)
+		if !funded {
+			return
+		}
+		self.receiveAckMemoryByteCount += byteCount
 		use = &receiveAckDestinationUse{destination: destination, firstOfferTime: self.eventTime}
 		if self.receiveAckDestinationUses == nil {
 			self.receiveAckDestinationUses = map[receiveAckDestination]*receiveAckDestinationUse{}
