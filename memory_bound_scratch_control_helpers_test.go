@@ -716,7 +716,12 @@ func measureMemoryBoundScratchControlPerOperation(
 	for i := range count {
 		op(i)
 	}
-	after := readMemoryBoundScratchControlSample()
+	// the counters as the runs end. A sample's collections and metrics read
+	// allocate for themselves (metrics.Read 80 B each call, a collection's
+	// mark worker a sudog, a thread it wakes an M), so the before sample reads
+	// them after its own, and they are read here before any.
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
 	reservedAfter := reserved()
 	profileAfter := readMemoryBoundScratchControlProfile(t)
 	connectSites, leafSites, profiledByteCount := memoryBoundScratchControlSites(profileBefore, profileAfter)
@@ -728,8 +733,8 @@ func measureMemoryBoundScratchControlPerOperation(
 	}
 	return memoryBoundScratchControlPerOperation{
 		count:             count,
-		byteCount:         int64(after.allocatedByteCount-before.allocatedByteCount) / int64(count),
-		allocationCount:   int64(after.allocatedCount-before.allocatedCount) / int64(count),
+		byteCount:         int64(after.TotalAlloc-before.allocatedByteCount) / int64(count),
+		allocationCount:   int64(after.Mallocs-before.allocatedCount) / int64(count),
 		chargedByteCount:  (reservedAfter - reservedBefore) / int64(count),
 		profiledByteCount: profiledByteCount / int64(count),
 		connectSites:      divide(connectSites),
