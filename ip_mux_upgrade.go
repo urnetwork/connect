@@ -2599,10 +2599,25 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	} else {
 		queryCtx, queryCancel = context.WithCancel(self.ctx)
 	}
+	fallbackWorker := fallback != nil && 0 < localFallbackTimeout
+	// a stale answer can only come from an entry already stale-usable now: an
+	// entry fresh now was answered from the cache (answerFromCache)
+	tunnelCache, tunnelCachePrimary := self.activeTunnelDohCache()
+	staleWorker := false
+	if 0 < staleAnswerTimeout {
+		_, staleWorker = tunnelCache.staleLookup(recordType, domain, time.Now())
+	}
 	// the fallback and stale workers end at any answer, a stale one included;
 	// the tunnel worker ends only at a fresh answer, so it refreshes the cache
-	// behind a stale one
-	answeredCtx, answeredCancel := context.WithCancel(queryCtx)
+	// behind a stale one. The tunnel worker tells them it answered fresh
+	// (tunnelOk). Built for those workers only.
+	var answeredCtx context.Context
+	var answeredCancel context.CancelFunc
+	var tunnelOk chan struct{}
+	if fallbackWorker || staleWorker {
+		answeredCtx, answeredCancel = context.WithCancel(queryCtx)
+		tunnelOk = make(chan struct{})
+	}
 
 	// reply delivers the first successful resolution to every attached responder, exactly
 	// once, at its TTL (answerTtl). A failure — no records and no authoritative no-record
@@ -2695,14 +2710,6 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		}
 	}
 
-	fallbackWorker := fallback != nil && 0 < localFallbackTimeout
-	// a stale answer can only come from an entry already stale-usable now: an
-	// entry fresh now was answered from the cache (answerFromCache)
-	tunnelCache, tunnelCachePrimary := self.activeTunnelDohCache()
-	staleWorker := false
-	if 0 < staleAnswerTimeout {
-		_, staleWorker = tunnelCache.staleLookup(recordType, domain, time.Now())
-	}
 	workers := 1
 	if fallbackWorker {
 		workers += 1
@@ -2714,6 +2721,10 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		self.inflightLock.Lock()
 		defer self.inflightLock.Unlock()
 		fl.workers = workers
+		if answeredCancel == nil {
+			fl.cancel = queryCancel
+			return
+		}
 		fl.cancel = func() {
 			answeredCancel()
 			queryCancel()
@@ -2726,7 +2737,6 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	// ResolveTimeout, so a slow attempt waits for the tunnel rather than failing fast; while
 	// it is warm an attempt ends at WarmAttemptTimeout and the flight retries at once
 	// through other servers and connections.
-	tunnelOk := make(chan struct{})
 	go HandleError(func() {
 		defer workerDone()
 		tunnelDohGeneration := self.tunnelDohGeneration.Load()
@@ -2736,7 +2746,9 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		if (0 < len(result.addrs) || result.authoritative) && !result.stale {
 			// the tunnel path works: restore the full fallback handicap (see tunnelDohCold)
 			self.markTunnelDohProvenForGeneration(tunnelDohGeneration)
-			close(tunnelOk) // the tunnel won — signal the fallback to skip its local query (no leak)
+			if tunnelOk != nil {
+				close(tunnelOk) // the tunnel won — signal the fallback to skip its local query (no leak)
+			}
 		} else {
 			// a failure here includes losing the fallback race (reply cancels the shared
 			// ctx) and an answer only stale: one loss can be a hiccup, a run of losses means
@@ -2855,11 +2867,19 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			queryCtx, queryCancel = context.WithCancel(self.ctx)
 		}
 		defer queryCancel()
+		fallbackWorker := fallback != nil && 0 < localFallbackTimeout
 		// the fallback and stale workers end at any answer, a stale one
 		// included; the tunnel worker ends only at a fresh answer, so it
-		// refreshes the cache behind a stale one
-		answeredCtx, answeredCancel := context.WithCancel(queryCtx)
-		defer answeredCancel()
+		// refreshes the cache behind a stale one. The tunnel worker tells
+		// them it answered fresh (tunnelOk). Built for those workers only.
+		var answeredCtx context.Context
+		var answeredCancel context.CancelFunc
+		var tunnelOk chan struct{}
+		if fallbackWorker || staleWorker {
+			answeredCtx, answeredCancel = context.WithCancel(queryCtx)
+			defer answeredCancel()
+			tunnelOk = make(chan struct{})
+		}
 
 		type rawForwardResult struct {
 			response []byte
@@ -2869,7 +2889,6 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			origin dnsAnswerOrigin
 		}
 		results := make(chan rawForwardResult, 3)
-		tunnelOk := make(chan struct{})
 		var workers sync.WaitGroup
 
 		workers.Add(1)
@@ -2880,7 +2899,9 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			result, primary := self.forwardTunnelDoh(queryCtx, qType, domain)
 			if result.usable && !result.stale {
 				self.markTunnelDohProvenForGeneration(tunnelDohGeneration)
-				close(tunnelOk)
+				if tunnelOk != nil {
+					close(tunnelOk)
+				}
 			} else {
 				self.recordTunnelDohFailure(tunnelDohGeneration)
 			}
@@ -2892,7 +2913,7 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			}
 		})
 
-		if fallback != nil && 0 < localFallbackTimeout {
+		if fallbackWorker {
 			workers.Add(1)
 			go HandleError(func() {
 				defer workers.Done()
@@ -2955,7 +2976,9 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			succeeded = true
 			if result.stale {
 				// the tunnel worker goes on to refresh the cache
-				answeredCancel()
+				if answeredCancel != nil {
+					answeredCancel()
+				}
 			} else {
 				queryCancel()
 			}
