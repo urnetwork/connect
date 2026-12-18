@@ -2890,12 +2890,30 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			// who answered, for the lookups the delivery records
 			origin dnsAnswerOrigin
 		}
-		results := make(chan rawForwardResult, 3)
-		var workers sync.WaitGroup
+		// Every worker sends exactly one result, an empty one when it ends
+		// without an answer (a panic included), so the loop below reads one
+		// for each and needs no goroutine to close the channel. The tunnel
+		// worker alone, as with no fallback and no stale answer, runs on this
+		// goroutine: a held flight then keeps one goroutine, not three.
+		workerCount := 1
+		if fallbackWorker {
+			workerCount += 1
+		}
+		if staleWorker {
+			workerCount += 1
+		}
+		results := make(chan rawForwardResult, workerCount)
+		worker := func(work func() rawForwardResult) func() {
+			return func() {
+				var result rawForwardResult
+				defer func() {
+					results <- result
+				}()
+				result = work()
+			}
+		}
 
-		workers.Add(1)
-		go HandleError(func() {
-			defer workers.Done()
+		tunnelWorker := worker(func() rawForwardResult {
 			tunnelDohGeneration := self.tunnelDohGeneration.Load()
 			// the resolver or, while failed over, the failover: never both
 			result, primary := self.forwardTunnelDoh(queryCtx, qType, domain)
@@ -2907,71 +2925,69 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			} else {
 				self.recordTunnelDohFailure(tunnelDohGeneration)
 			}
-			results <- rawForwardResult{
+			return rawForwardResult{
 				response: result.response,
 				ok:       result.usable,
 				stale:    result.stale,
 				origin:   dnsForwardOrigin(dnsTunnelLookupSource(primary), result),
 			}
 		})
+		if workerCount == 1 {
+			HandleError(tunnelWorker)
+		} else {
+			go HandleError(tunnelWorker)
+		}
 
 		if fallbackWorker {
-			workers.Add(1)
-			go HandleError(func() {
-				defer workers.Done()
+			go HandleError(worker(func() rawForwardResult {
 				timer := time.NewTimer(localFallbackTimeout)
 				defer timer.Stop()
 				select {
 				case <-timer.C:
 				case <-tunnelOk:
-					return
+					return rawForwardResult{}
 				case <-answeredCtx.Done():
-					return
+					return rawForwardResult{}
 				}
 				if !self.fallbackWindowOpen(fallbackUntilTunnelReady) {
 					// the connect window closed while this query waited its handicap
-					return
+					return rawForwardResult{}
 				}
 				result := fallback.forward(answeredCtx, qType, domain)
-				results <- rawForwardResult{
+				return rawForwardResult{
 					response: result.response,
 					ok:       result.usable,
 					stale:    result.stale,
 					origin:   dnsForwardOrigin(DnsLookupSourceFallback, result),
 				}
-			})
+			}))
 		}
 
 		// the RFC 8767 client response timer (see startDnsPipeline)
 		if staleWorker {
-			workers.Add(1)
-			go HandleError(func() {
-				defer workers.Done()
+			go HandleError(worker(func() rawForwardResult {
 				select {
 				case <-time.After(staleAnswerTimeout):
 				case <-tunnelOk:
-					return
+					return rawForwardResult{}
 				case <-answeredCtx.Done():
-					return
+					return rawForwardResult{}
 				}
 				// read again: a refresh that landed meanwhile answers fresh
 				if response, ok := tunnelCache.staleForward(qType, domain, time.Now()); ok {
-					results <- rawForwardResult{
+					return rawForwardResult{
 						response: response,
 						ok:       true,
 						stale:    true,
 						origin:   dnsAnswerOrigin{source: dnsTunnelLookupSource(tunnelCachePrimary), stale: true},
 					}
 				}
-			})
+				return rawForwardResult{}
+			}))
 		}
 
-		go func() {
-			workers.Wait()
-			close(results)
-		}()
-
-		for result := range results {
+		for range workerCount {
+			result := <-results
 			if succeeded || !result.ok {
 				continue
 			}

@@ -10,6 +10,7 @@ package connect
 // counted).
 
 import (
+	"fmt"
 	"net/http"
 	"runtime"
 	"strings"
@@ -125,4 +126,35 @@ func TestDnsPipelinesBuildNoStateForAbsentWorkers(t *testing.T) {
 		t.Errorf("%d questions allocated %d bytes of state for workers they did not have, %d a question, want none",
 			questionCount, scratchByteCount, scratchByteCount/int64(questionCount))
 	}
+}
+
+// A forwarded question with the tunnel worker alone holds one goroutine of
+// its pipeline's while it waits, not three. Root cause: every raw forward
+// started a goroutine for its tunnel worker and another that only closed the
+// results channel after it, so at the iOS packet tunnel's start a held HTTPS
+// question kept two goroutines' stacks for nothing. Held at a stalled exit in
+// a synctest bubble, the pipeline's goroutines are counted by the function
+// that created them.
+func TestDnsRawForwardWithTheTunnelWorkerAloneHoldsOneGoroutine(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		servers := newDnsFailoverServers(t)
+		servers.ride(dnsFailoverServerA, dnsFailoverStalledExit)
+		servers.stall(dnsFailoverStalledExit)
+		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA}, nil, nil)
+		defer harness.close()
+		const questionCount = 4
+		for index := range questionCount {
+			harness.send(fmt.Sprintf("held-%d.example", index), dnsTypeHttps, uint16(0x0801+index))
+		}
+		synctest.Wait()
+		pipelineGoroutineCount := 0
+		for creator, n := range memoryBoundIosDnsPathBubbleGoroutines(t) {
+			if strings.Contains(creator, "startRawForwardPipeline") {
+				pipelineGoroutineCount += n
+			}
+		}
+		if pipelineGoroutineCount != questionCount {
+			t.Fatalf("DNS_RAW_FORWARD_EXTRA_GOROUTINES: %d held questions keep %d pipeline goroutines, want one each", questionCount, pipelineGoroutineCount)
+		}
+	})
 }
