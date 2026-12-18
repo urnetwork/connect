@@ -443,14 +443,19 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 // one of the strategy's ApiRaceCopyMaxCount copy slots
 // (net_http_api_race.go): 32 lookups are 40 attempts at the platform at the
 // iOS 32 MiB. Before the bounds they were three or four attempts each as
-// their dials went, up to 128. The attempts' memory is still charged to no
-// ledger; this measures what they retain and checks their count.
+// their dials went, up to 128. The attempts' memory past each request's own
+// is charged to no ledger; this measures what they retain and checks their
+// count, with the device's strategy on no connect ledger, so every lookup
+// races at once: with the ledger its API share admits 8 lookups at a time and
+// the rest wait their turn there, which
+// TestMemoryBoundScratchControlPeerKeyLookupInFlight measures.
 func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies(t *testing.T) {
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
 	}
 	device := newMemoryBoundScratchControlDevice(t, remote)
+	device.strategy.SetResponseBodyBudget(nil)
 	if routes := device.routeDescriptions(); len(routes) != 5 {
 		t.Fatalf("routes %v, want the normal and the four resilient", routes)
 	}
