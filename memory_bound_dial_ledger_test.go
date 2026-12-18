@@ -4,7 +4,7 @@ package connect
 // (transport_dial_memory.go, net_http_dial_attempt_memory.go). After a Wi-Fi
 // or cellular switch every carrier of a device re-dials at once, and the
 // phone's peak profile held 0.3-0.6 MiB of TLS, ML-KEM and HPKE handshake
-// heap under the iOS dial ledger (then 1 MiB, now 2 MiB of 400-KiB dials).
+// heap under the iOS dial ledger (1 MiB, two 400-KiB dials).
 // One burst is covered by
 // TestDialMemoryLedgerHoldsDialsPastItsTotalInOrder,
 // TestDialMemoryLedgerWaitWithdrawsAndBoundsTheLargeDial,
@@ -45,12 +45,12 @@ type memoryBoundDialLedgerPeak struct {
 }
 
 // Twelve carriers, as many as KickReconnectLimit lets re-dial after a kick,
-// share the iOS dial ledger of five h1 dials (2 MiB), and the strategy races
+// share the iOS dial ledger of two h1 dials (1 MiB), and the strategy races
 // each dial over a parallel block of two dialers. Every dial is blackholed: it
 // dials until the next kick cancels it, as a network change cancels the dials
 // made on the path that changed, and its carrier re-dials at once on the new
 // path. Over 4 kicks and over 64:
-//   - the attempts dialing at once never pass the ledger's five, and fill it;
+//   - the attempts dialing at once never pass the ledger's two, and fill it;
 //   - the ledger never holds more than its total, nor more than the attempts
 //     dialing: a waiting dial or attempt holds nothing;
 //   - the ledger's line holds at most one waiter per carrier and per waiting
@@ -61,7 +61,7 @@ type memoryBoundDialLedgerPeak struct {
 // ledger's reservations balance its releases.
 func TestMemoryBoundDialLedgerAcrossRepeatedKicks(t *testing.T) {
 	const transportCount = 12
-	const ledgerDialCount = 5
+	const ledgerDialCount = 2
 	const blockSize = 2
 	settings := DefaultPlatformTransportSettings()
 	dialByteCount := settings.H1DialMemoryByteCount

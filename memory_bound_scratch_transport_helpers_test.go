@@ -74,9 +74,9 @@ const memoryBoundScratchTransportAlpn = "scratch-transport"
 // iosPacketTunnelMemoryTargetByteCount, applyIosDeviceLocalSettings).
 const memoryBoundScratchTransportIosTargetByteCount = 32 * 1024 * 1024
 
-// The iOS dial ledger, the connect ledger of the device's split: a sixteenth
-// of the 32-MiB target (sdk deviceLocalTransferMemory.dialBudget).
-const memoryBoundScratchTransportIosDialLedgerByteCount = 2 * 1024 * 1024
+// The iOS dial ledger, the connect ledger of the device's split: a
+// thirty-second of the 32-MiB target (sdk deviceLocalTransferMemory.dialBudget).
+const memoryBoundScratchTransportIosDialLedgerByteCount = 1024 * 1024
 
 // The h1 ack lane of an iOS window carrier (sdk mobileH1AckPriorityBufferSize
 // scaled to the 32-MiB target, mobileTargetScaledCount).
@@ -111,7 +111,7 @@ func memoryBoundScratchTransportIosProcess(t *testing.T) {
 // (newDeviceLocalPlatformTransportSettingsForProfile at the 32-MiB target with
 // the low-memory profile, then windowPlatformTransportSettings): the mobile
 // carrier policy, the h1 ack lane, the device's carrier budget (8 MiB) and
-// its dial ledger (2 MiB). Every carrier a test builds from one call shares
+// its dial ledger (1 MiB). Every carrier a test builds from one call shares
 // that budget and ledger, as a device's carriers do. The re-dial spread is
 // off, as in the other transport tests (testingDefaultPlatformTransportSettings),
 // so a dropped connection re-dials when the test expects it.
@@ -130,7 +130,7 @@ func memoryBoundScratchTransportIosSettings(t *testing.T) *PlatformTransportSett
 		settings.H1MemoryReservationByteCount() != ByteCount(697592) ||
 		settings.H3BudgetByteCount != ByteCount(923532) || settings.H1DialMemoryByteCount != kib(400) ||
 		settings.H1DialRetryMemoryByteCount != kib(224) || settings.H3DialMemoryByteCount != kib(448) ||
-		settings.DialMemoryBudget.TotalByteCount() != mib(2) ||
+		settings.DialMemoryBudget.TotalByteCount() != mib(1) ||
 		!settings.h1RetainedByteAccounting || !settings.h3RetainedByteAccounting {
 		t.Fatalf("the iOS carrier profile drifted: budget=%+v h1=%d h3=%d h1 dial=%d h1 retry=%d h3 dial=%d dial ledger=%d",
 			stats, settings.H1BudgetByteCount, settings.H3BudgetByteCount, settings.H1DialMemoryByteCount,

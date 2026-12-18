@@ -655,9 +655,10 @@ type PlatformTransportSettings struct {
 	// 332-374 KiB, the worst; a reconnect resumed on a ticket 231-234 KiB and
 	// 0-40 KiB, 233-299 KiB. 400 KiB: the worst case and 26 KiB, a 7% margin
 	// for the stacks, which the runtime counts by the 32-KiB span, so one more
-	// span over the dials in flight moves the measure by 6-8 KiB a dial. A
-	// second handshake reserves H1DialRetryMemoryByteCount more. Non-positive
-	// reserves nothing.
+	// span over the two dials the iOS ledger (1 MiB) holds moves the measure
+	// by 16 KiB a dial (2026-12-18, two dials held: 307-339 KiB, with ECH
+	// 333-372). A second handshake reserves H1DialRetryMemoryByteCount more.
+	// Non-positive reserves nothing.
 	H1DialMemoryByteCount ByteCount
 	// What an attempt of an h1 dial reserves beyond H1DialMemoryByteCount
 	// before a second TLS handshake (net_ech.go dialTls): the edge rejected

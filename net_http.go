@@ -366,10 +366,11 @@ type ClientStrategySettings struct {
 	// rest is counted; a body of unknown length grows within it, and past it
 	// only while it holds the share's overflow turn, one read at a time, so
 	// the reads hold at most the share and one body
-	// (MaxHttpResponseBodyBytes) past it. Half: on iOS 1 MiB of the device's
-	// 2-MiB connect ledger, the target over 16, with the other MiB for its
-	// carrier dials. Non-positive uses the default; 1 or more, the whole
-	// ledger.
+	// (MaxHttpResponseBodyBytes) past it. Half: on iOS 512 KiB of the
+	// device's 1-MiB connect ledger, the target over 32, so 8 requests
+	// (ApiRequestMemoryByteCount) or one exit's setup at once, with the other
+	// 512 KiB for its carrier dials, one h1 or h3 dial. Non-positive uses the
+	// default; 1 or more, the whole ledger.
 	ResponseBodyLedgerFraction float64
 	// What one API request holds in the API share of its owner's ledger
 	// (ResponseBodyLedgerFraction, net_http_api_memory.go), reserved before

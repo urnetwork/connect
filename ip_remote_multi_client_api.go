@@ -248,9 +248,10 @@ type ApiMultiClientGeneratorSettings struct {
 	// settings an exit's setup and mint allocated 285-316 KB, the mint 50-55
 	// KB of it, and a setup held at its registrations retained 194-309 KB
 	// with its 9-11 goroutines' stacks, one alone, and 241-255 KB each, 16
-	// at once (memory_bound_scratch_control_test.go, 2026-12-17). So three
-	// set up at once in the iOS share. Non-positive charges no setup: its
-	// requests are charged as any request.
+	// at once (memory_bound_scratch_control_test.go, 2026-12-17). So one sets
+	// up at a time in the iOS share, 512 KiB, with room for three requests
+	// beside it. Non-positive charges no setup: its requests are charged as
+	// any request.
 	ExitSetupMemoryByteCount ByteCount
 }
 
