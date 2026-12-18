@@ -26807,7 +26807,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/MailDnsChange"
         "403":
-          description: The caller lacks permission.
+          $ref: "#/components/responses/ClientJwtRefused"
         "503":
           description: Mail records are unavailable.
 
@@ -26833,7 +26833,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/MailDnsChange"
         "403":
-          description: The caller lacks permission.
+          $ref: "#/components/responses/ClientJwtRefused"
         "503":
           description: Mail records are unavailable.
 
