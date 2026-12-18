@@ -913,10 +913,13 @@ type H3DatagramReassembler struct {
 	stateLock                sync.Mutex
 	pendingMessageIdMessages map[uint64]*h3DatagramPendingMessage
 	reassemblyByteCount      int
-	retiredMessageIds        map[uint64]bool
+	retiredMessageIds        h3DatagramIdSet
 	retiredMessageIdOrder    []uint64
 	retiredMessageIdOffset   int
 	closed                   bool
+	// pending messages done with, kept for the next ones with their fragment
+	// slots, up to MaxReassemblyMessageCount (takeFreePending, releasePending)
+	freePendingMessages []*h3DatagramPendingMessage
 }
 
 // Creates a connection-generation receiver after validating both local and
@@ -940,8 +943,9 @@ func NewH3DatagramReassembler(
 		globalBudget:             globalBudget,
 		stats:                    stats,
 		pendingMessageIdMessages: map[uint64]*h3DatagramPendingMessage{},
-		retiredMessageIds:        map[uint64]bool{},
+		retiredMessageIds:        newH3DatagramIdSet(defaultH3DatagramReplayIds),
 		retiredMessageIdOrder:    make([]uint64, defaultH3DatagramReplayIds),
+		freePendingMessages:      make([]*h3DatagramPendingMessage, 0, settings.MaxReassemblyMessageCount),
 	}, nil
 }
 
@@ -957,7 +961,8 @@ func (self *H3DatagramReassembler) removePendingWithLock(messageId uint64) *h3Da
 	return pending
 }
 
-// Releases storage only after the caller has dropped stateLock.
+// Releases storage only after the caller has dropped stateLock, then keeps
+// the pending message for a later one, emptied, when there is room.
 func (self *H3DatagramReassembler) releasePending(pending *h3DatagramPendingMessage) {
 	if pending == nil {
 		return
@@ -966,6 +971,40 @@ func (self *H3DatagramReassembler) releasePending(pending *h3DatagramPendingMess
 	if pending.message != nil {
 		MessagePoolReturn(pending.message)
 	}
+	fragments := pending.fragments[:0]
+	*pending = h3DatagramPendingMessage{fragments: fragments}
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if len(self.freePendingMessages) < cap(self.freePendingMessages) {
+			self.freePendingMessages = append(self.freePendingMessages, pending)
+		}
+	}()
+}
+
+// A pending message for a new message, one kept free or a new one, with
+// fragmentCount empty fragment slots.
+func (self *H3DatagramReassembler) takeFreePending(fragmentCount int) *h3DatagramPendingMessage {
+	var pending *h3DatagramPendingMessage
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if n := len(self.freePendingMessages); 0 < n {
+			pending = self.freePendingMessages[n-1]
+			self.freePendingMessages[n-1] = nil
+			self.freePendingMessages = self.freePendingMessages[:n-1]
+		}
+	}()
+	if pending == nil {
+		pending = &h3DatagramPendingMessage{}
+	}
+	if cap(pending.fragments) < fragmentCount {
+		pending.fragments = make([]h3DatagramFragmentSlot, fragmentCount)
+	} else {
+		pending.fragments = pending.fragments[:fragmentCount]
+		clear(pending.fragments)
+	}
+	return pending
 }
 
 // Collects expired local owners without calling the pool or shared budget. The
@@ -989,16 +1028,96 @@ func (self *H3DatagramReassembler) expireWithLock(now time.Time) []*h3DatagramPe
 // the final duplicate authority after an id ages out of this small window. The
 // caller holds stateLock.
 func (self *H3DatagramReassembler) rememberRetiredWithLock(messageId uint64) {
-	if self.retiredMessageIds[messageId] {
+	if self.retiredMessageIds.contains(messageId) {
 		return
 	}
 	oldMessageId := self.retiredMessageIdOrder[self.retiredMessageIdOffset]
 	if oldMessageId != 0 {
-		delete(self.retiredMessageIds, oldMessageId)
+		self.retiredMessageIds.remove(oldMessageId)
 	}
 	self.retiredMessageIdOrder[self.retiredMessageIdOffset] = messageId
 	self.retiredMessageIdOffset = (self.retiredMessageIdOffset + 1) % len(self.retiredMessageIdOrder)
-	self.retiredMessageIds[messageId] = true
+	self.retiredMessageIds.add(messageId)
+}
+
+// A set of nonzero message ids, at most half its slots, in one table made
+// with it, open-addressed with linear probing. A map of retired ids, one
+// deleted for each added, piles up deleted entries and grows and rehashes its
+// tables for them; this table never grows. Not safe for concurrent use.
+type h3DatagramIdSet struct {
+	// 0 is an empty slot
+	slots []uint64
+	shift uint
+}
+
+// A set of up to count ids.
+func newH3DatagramIdSet(count int) h3DatagramIdSet {
+	slotCount := 2
+	shift := uint(63)
+	for slotCount < 2*count {
+		slotCount *= 2
+		shift -= 1
+	}
+	return h3DatagramIdSet{slots: make([]uint64, slotCount), shift: shift}
+}
+
+// The id's home slot: the top bits of a Fibonacci hash, as ids may share
+// their low bits.
+func (self *h3DatagramIdSet) home(id uint64) int {
+	return int((id * 0x9e3779b97f4a7c15) >> self.shift)
+}
+
+func (self *h3DatagramIdSet) next(i int) int {
+	return (i + 1) & (len(self.slots) - 1)
+}
+
+func (self *h3DatagramIdSet) contains(id uint64) bool {
+	for i := self.home(id); self.slots[i] != 0; i = self.next(i) {
+		if self.slots[i] == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Adds a nonzero id, which the caller keeps the set from holding more than
+// half its slots of.
+func (self *h3DatagramIdSet) add(id uint64) {
+	i := self.home(id)
+	for ; self.slots[i] != 0; i = self.next(i) {
+		if self.slots[i] == id {
+			return
+		}
+	}
+	self.slots[i] = id
+}
+
+// Removes an id, moving back the ids after it in its run that would no longer
+// be reached from their home slots.
+func (self *h3DatagramIdSet) remove(id uint64) {
+	i := self.home(id)
+	for ; self.slots[i] != id; i = self.next(i) {
+		if self.slots[i] == 0 {
+			return
+		}
+	}
+	self.slots[i] = 0
+	for j := self.next(i); self.slots[j] != 0; j = self.next(j) {
+		home := self.home(self.slots[j])
+		// the id at j stays where a probe from its home reaches it without
+		// crossing the emptied slot i
+		var stays bool
+		if i < j {
+			stays = i < home && home <= j
+		} else {
+			stays = i < home || home <= j
+		}
+		if !stays {
+			self.slots[i] = self.slots[j]
+			self.slots[j] = 0
+			i = j
+		}
+	}
 }
 
 // Expire releases messages at their original deadline. Duplicate fragments do
@@ -1100,7 +1219,7 @@ func (self *H3DatagramReassembler) accept(datagram []byte, now time.Time, header
 				closed = true
 				return
 			}
-			if self.retiredMessageIds[messageId] {
+			if self.retiredMessageIds.contains(messageId) {
 				duplicate = true
 				return
 			}
@@ -1215,17 +1334,15 @@ func (self *H3DatagramReassembler) accept(datagram []byte, now time.Time, header
 			self.stats.reassemblyLimitCount.Add(1)
 			return nil
 		}
-		candidate := &h3DatagramPendingMessage{
-			messageId:        messageId,
-			totalByteCount:   totalByteCount,
-			messageByteCount: messageByteCount,
-			checksum:         checksum,
-			fragmentCount:    fragmentCount,
-			expiresAt:        now.Add(self.settings.ReassemblyTimeout),
-			headerByteCount:  headerByteCount,
-			message:          MessagePoolGet(messageByteCount),
-			fragments:        make([]h3DatagramFragmentSlot, fragmentCount),
-		}
+		candidate := self.takeFreePending(fragmentCount)
+		candidate.messageId = messageId
+		candidate.totalByteCount = totalByteCount
+		candidate.messageByteCount = messageByteCount
+		candidate.checksum = checksum
+		candidate.fragmentCount = fragmentCount
+		candidate.expiresAt = now.Add(self.settings.ReassemblyTimeout)
+		candidate.headerByteCount = headerByteCount
+		candidate.message = MessagePoolGet(messageByteCount)
 		installed := false
 		candidateClosed := false
 		candidateDuplicate := false
@@ -1237,7 +1354,7 @@ func (self *H3DatagramReassembler) accept(datagram []byte, now time.Time, header
 				candidateClosed = true
 				return
 			}
-			if self.retiredMessageIds[messageId] {
+			if self.retiredMessageIds.contains(messageId) {
 				candidateDuplicate = true
 				return
 			}
