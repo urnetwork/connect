@@ -96,9 +96,14 @@ func memoryBoundIosDnsPathTunSiteOf(frames []runtime.Frame) string {
 
 // One round's measures.
 type memoryBoundIosDnsTunRound struct {
-	questionCount      int
-	flightCount        int
-	maxFlightCount     int
+	questionCount int
+	flightCount   int
+	// the flights once the questions under the cap are sent: fewer than
+	// those questions when the dns ledger refused some
+	admittedFlightCount int
+	maxFlightCount      int
+	// the request slots held, and their cap
+	httpCount          int
 	maxHttpCount       int
 	dialCount          int
 	connectingCount    uint64
@@ -120,7 +125,9 @@ type memoryBoundIosDnsTunRound struct {
 // nothing yet. Rounds of no question (the control), 2 and 300 (A and HTTPS
 // for 1 and 150 names), each on a mux of its own after one warm-up round that
 // builds the process's lazy state: the flights are min(questions,
-// MaxInflightQueries), and what the round retains past its quiet start, heap
+// MaxInflightQueries, what the dns ledger funds), the ledger's refusals seen
+// as fewer flights than the questions under the cap once those are sent and
+// the process is quiet, and what the round retains past its quiet start, heap
 // and goroutine stacks, must fit what the dns ledger charges and
 // memoryBoundIosDnsPathAllowanceByteCount. What the gVisor stack holds is
 // named apart: the in-use bytes allocated under a gVisor frame, its
@@ -128,7 +135,6 @@ type memoryBoundIosDnsTunRound struct {
 // settings give it, which no ledger charges and which do not scale with the
 // memory budget (upgradeMuxTunSettings).
 func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testing.T) {
-	t.Skip("UNBOUNDED on main: 300 held queries through the mux's gVisor stack (32 flights, 12 dials waiting on their SYNs) retain 1.16-1.21 MB (heap 0.34-0.36 MB, 52 KB of it gVisor's; 138 goroutines' stacks 0.82-0.85 MB) where the dns ledger charges 192 KiB")
 	rounds := []memoryBoundIosDnsTunRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
@@ -189,12 +195,25 @@ func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testin
 				}
 				profileBefore := readMemoryBoundIosDnsPathProfile(memoryBoundIosDnsPathTunSiteOf)
 				before := readMemoryBoundIosDnsPathSample()
-				for _, packet := range packets {
-					if !mux.SendPacket(TransferPath{}, protocol.ProvideMode_Network, packet, 0) {
-						t.Fatalf("a query was not claimed")
+				send := func(packets [][]byte) {
+					for _, packet := range packets {
+						if !mux.SendPacket(TransferPath{}, protocol.ProvideMode_Network, packet, 0) {
+							t.Fatalf("a query was not claimed")
+						}
 					}
+					waitMemoryBoundIosDnsPathQuiescent(t)
 				}
-				waitMemoryBoundIosDnsPathQuiescent(t)
+				// the questions the flights admit, then those past the cap
+				admittedCount := min(len(packets), mux.settings.Load().Dns.MaxInflightQueries)
+				send(packets[:admittedCount])
+				round.admittedFlightCount = func() int {
+					mux.inflightLock.Lock()
+					defer mux.inflightLock.Unlock()
+					return len(mux.inflight)
+				}()
+				if admittedCount < len(packets) {
+					send(packets[admittedCount:])
+				}
 				round.retained = readMemoryBoundIosDnsPathSample().since(before)
 				round.sites = memoryBoundIosDnsPathSitesSince(readMemoryBoundIosDnsPathProfile(memoryBoundIosDnsPathTunSiteOf), profileBefore, true)
 				creatorsAfter := memoryBoundIosDnsPathGoroutines()
@@ -218,6 +237,7 @@ func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testin
 				round.maxFlightCount = mux.settings.Load().Dns.MaxInflightQueries
 				cache, _ := mux.activeTunnelDohCache()
 				round.maxHttpCount = cap(cache.remoteClient.httpSem)
+				round.httpCount = len(cache.remoteClient.httpSem)
 				round.flightCount = func() int {
 					mux.inflightLock.Lock()
 					defer mux.inflightLock.Unlock()
@@ -244,8 +264,8 @@ func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testin
 		})
 	})
 	for _, round := range rounds {
-		t.Logf("[memory-bound-ios] tun dns questions=%d flights=%d/%d requests_reserved=%d/%d syns=%d tcp_openings=%d ledger=%d heap=%d stacks=%d retained=%d gvisor_heap=%d goroutines=%d gvisor_goroutines=%d (idle stack %d) tcp_rcv=%+v tcp_snd=%+v",
-			round.questionCount, round.flightCount, round.maxFlightCount, round.ledgerByteCount/int64(dohQueryReserveByteCount), round.maxHttpCount,
+		t.Logf("[memory-bound-ios] tun dns questions=%d flights=%d/%d (%d of the first %d) requests=%d/%d syns=%d tcp_openings=%d ledger=%d heap=%d stacks=%d retained=%d gvisor_heap=%d goroutines=%d gvisor_goroutines=%d (idle stack %d) tcp_rcv=%+v tcp_snd=%+v",
+			round.questionCount, round.flightCount, round.maxFlightCount, round.admittedFlightCount, min(round.questionCount, round.maxFlightCount), round.httpCount, round.maxHttpCount,
 			round.dialCount, round.connectingCount, round.ledgerByteCount, round.retained.heapLiveByteCount, round.retained.stackByteCount,
 			round.retained.retainedByteCount(), round.gvisorByteCount, round.goroutineCount, round.gvisorGoroutines, round.idleGvisorRoutines,
 			round.tcpReceiveBuffer, round.tcpSendBuffer)
@@ -267,8 +287,13 @@ func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testin
 		}
 	}
 	for _, round := range rounds {
-		if round.flightCount != min(round.questionCount, round.maxFlightCount) {
-			t.Errorf("%d flights for %d questions under a cap of %d", round.flightCount, round.questionCount, round.maxFlightCount)
+		// min(questions, cap, what the ledger funds): with no refusal by the
+		// ledger, every question under the cap has its flight
+		uncapped := min(round.questionCount, round.maxFlightCount)
+		ledgerRefused := round.admittedFlightCount < uncapped
+		if uncapped < round.flightCount || (!ledgerRefused && round.flightCount != uncapped) || (0 < uncapped && round.flightCount == 0) {
+			t.Errorf("%d flights for %d questions under a cap of %d (%d of the first %d funded by the dns ledger)",
+				round.flightCount, round.questionCount, round.maxFlightCount, round.admittedFlightCount, uncapped)
 		}
 		if round.questionCount == 0 {
 			continue

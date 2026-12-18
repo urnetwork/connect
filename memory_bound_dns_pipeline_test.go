@@ -307,7 +307,12 @@ func TestMemoryBoundDnsAnsweredFloodRetainsBoundedState(t *testing.T) {
 		servers := newDnsFailoverServers(t)
 		servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
 		servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
-		dnsTarget := NewMemoryTarget(128 * 1024)
+		// room for one name's two flights, the address flight's raced
+		// requests and the room each flight leaves for requests, at their
+		// charges (DnsUpgradeSettings.FlightMemoryByteCount,
+		// FlightRequestHeadroomCount, DohSettings.RequestMemoryByteCount,
+		// DialMemoryByteCount), so every query is answered
+		dnsTarget := NewMemoryTarget(384 * 1024)
 		const reverseMaxEntries = 64
 		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, func(settings *UpgradeMuxSettings) {
 			settings.Dns.MemoryTarget = dnsTarget

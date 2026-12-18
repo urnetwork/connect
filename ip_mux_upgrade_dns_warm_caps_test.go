@@ -233,9 +233,10 @@ func TestDnsUpgradeSettingsSizeTheMuxDohCaches(t *testing.T) {
 				dns.FallbackDohHttpConcurrencyFloor = 0
 				dns.FallbackDohMaxServersPerQuery = 0
 			},
-			// the target's 1 MiB over a request's 16 KiB reservation
-			tunnel:   dohCaps{slotCount: 64, warmStagger: defaults.DohServerWarmStagger, raceMaxInFlight: defaults.DohServerRaceMaxInFlight, hedgeReserve: defaults.DohServerHedgeReserve, maxServersPerQuery: defaults.MaxServersPerQuery},
-			fallback: dohCaps{slotCount: 64, maxServersPerQuery: defaults.MaxServersPerQuery},
+			// the target's 1 MiB over a request's reservation, its own
+			// charge and its dial's (dohRequestReserveByteCount): 18
+			tunnel:   dohCaps{slotCount: int(ByteCount(1024*1024) / dohRequestReserveByteCount(defaults)), warmStagger: defaults.DohServerWarmStagger, raceMaxInFlight: defaults.DohServerRaceMaxInFlight, hedgeReserve: defaults.DohServerHedgeReserve, maxServersPerQuery: defaults.MaxServersPerQuery},
+			fallback: dohCaps{slotCount: int(ByteCount(1024*1024) / dohRequestReserveByteCount(defaults)), maxServersPerQuery: defaults.MaxServersPerQuery},
 		},
 		{
 			label: "non-positive without a memory target",
