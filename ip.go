@@ -435,8 +435,10 @@ func defaultUdpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		globalLimit = memoryTargetScaledCount(memoryTargetByteCount, 2048, 256)
 	}
 	return &UdpBufferSettings{
-		ReadTimeout:  300 * time.Second,
-		WriteTimeout: 15 * time.Second,
+		FlowMemoryByteCount: kib(4),
+		FlowStackByteCount:  kib(16),
+		ReadTimeout:         300 * time.Second,
+		WriteTimeout:        15 * time.Second,
 		// short idle reap, standard for udp nats: single round trip flows
 		// (dns, quic probes) dominate udp flow counts, and each idle flow
 		// pins its channels, read buffer, and goroutines until reaped
@@ -490,6 +492,8 @@ func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		returnBudget = max(kib(320), transferBudgetShareByteCountForTarget(memoryTargetByteCount))
 	}
 	tcpBufferSettings := &TcpBufferSettings{
+		FlowMemoryByteCount: kib(24),
+		FlowStackByteCount:  kib(48),
 		// ConnectTimeout:     60 * time.Second,
 		ReadTimeout:                  300 * time.Second,
 		ReturnQueueBudget:            NewTransferMemoryBudget(returnBudget),
@@ -2274,6 +2278,28 @@ type UdpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
 	MemoryBudget       *TransferMemoryBudget
+	// With a MemoryBudget, the heap of a flow's own state its claim covers
+	// (natUdpFlowMemoryByteCount): the sequence, its socket and its
+	// registration with the shared readers. A flow on the shared readers
+	// (SocketReadShardCount, SharedSocketLifecycle) holds 3.1 to 3.4 KB, and
+	// its open allocates 5.4 KB with its datagram and the echo's return,
+	// whose packets are charged on their own (sdk
+	// TestMemoryBoundScratchProviderLocalRouteUdpFlowsInFlight,
+	// TestMemoryBoundScratchProviderLocalRouteUdpFlowOpenAllocation). The
+	// shared readers' workers, buffers and tables are the nat's, in its fixed
+	// claim: 25 to 30 KB of heap and 96 KiB of stacks measured, which with the
+	// nat's own 31 to 37 KB and 32 to 64 KiB is within it. 4 KiB. A flow on
+	// the portable reader and send loop adds its read buffer, one datagram's
+	// packetization and its send queue to this, and FlowStackByteCount.
+	// Non-positive charges none.
+	FlowMemoryByteCount ByteCount
+	// With a MemoryBudget, the goroutine stacks of a flow on the portable
+	// per-flow reader and send loop, which its claim adds when the flow runs
+	// them: 11.2 to 12.2 KB measured for its two goroutines, beside 7.5 to
+	// 7.8 KB of heap with its read buffer and send queue (the sdk tests above
+	// with no readiness shards). 16 KiB, 8 KiB a goroutine. A flow on the
+	// shared readers has no goroutine of its own. Non-positive charges none.
+	FlowStackByteCount ByteCount
 	// Shadow observes the socket default; mirror applies the first datagram's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
@@ -3193,6 +3219,25 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			self.socketReadPoller != nil && self.udpBufferSettings.SharedSocketLifecycle
 		sequence.sharedLifecycleWake = self.sharedLifecycleWake
 		sequence.memoryIndexed.Store(true)
+		if sequence.sharedSocketLifecycle {
+			sequence.sharedSocketLifecycle = sequence.startSharedSocket()
+		}
+		if !sequence.sharedSocketLifecycle {
+			// the portable reader and send loop cost more than the shared
+			// readers the claim may have covered
+			fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
+			if !sequence.memory.grow(fallbackBytes - sequence.memory.bytes) {
+				self.flowCounters.flowLedgerRefused(self.udpBufferSettings.MemoryBudget, fallbackBytes)
+				// never indexed and no worker started: it ends here, as a
+				// flow whose socket did not open, giving back its claim,
+				// and its datagram is refused
+				sequence.sharedSocketErr = ErrNatMemoryBudget
+				sequence.sharedSocketLifecycle = true
+				sequence.detachMemoryIndex()
+				sequence.Close()
+				return nil
+			}
+		}
 		self.sequences[bufferId] = sequence
 		self.flowCounters.indexed()
 		sourceSequences := self.sourceSequences[source]
@@ -3201,9 +3246,6 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			self.sourceSequences[source] = sourceSequences
 		}
 		sourceSequences[bufferId] = sequence
-		if sequence.sharedSocketLifecycle {
-			sequence.sharedSocketLifecycle = sequence.startSharedSocket()
-		}
 		if sequence.sharedSocketLifecycle {
 			self.sharedLifecycleOnce.Do(func() {
 				self.sharedLifecycleWaitGroup.Add(1)
@@ -4270,6 +4312,24 @@ type TcpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
 	MemoryBudget       *TransferMemoryBudget
+	// With a MemoryBudget, the heap of a flow's own state its claim covers
+	// (natTcpFlowMemoryByteCount), beside its read buffer and the packets
+	// of its working set, which the claim adds: the sequence, its maps,
+	// channels and timers, and the socket. A local route flow established
+	// and idle holds 16 KB of heap, a provider exit flow 18 KB, each with
+	// its 4 KiB read buffer (sdk
+	// TestMemoryBoundScratchProviderLocalRouteTcpFlowsInFlight,
+	// TestMemoryBoundScratchProviderTcpFlowsInFlight). 24 KiB. Non-positive
+	// charges none.
+	FlowMemoryByteCount ByteCount
+	// With a MemoryBudget, the goroutine stacks a flow's claim covers, held
+	// from its admission to its end: its six goroutines once established
+	// (its run, the socket reader, the upload writer, the return delivery,
+	// the recovery and the ack compressor). 27 to 40 KB measured a local
+	// route flow and 33 to 49 KB a provider exit flow (the sdk tests above),
+	// 5.5 to 8 KiB a goroutine. 48 KiB, 8 KiB a goroutine. Non-positive
+	// charges none.
+	FlowStackByteCount ByteCount
 	// Shadow observes the socket default; mirror applies the first SYN's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode

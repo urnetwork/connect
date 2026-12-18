@@ -29,9 +29,11 @@ type udpReturnReadPause struct {
 func (*udpReturnReadPause) Error() string { return errUdpReturnReadPaused.Error() }
 func (*udpReturnReadPause) Unwrap() error { return errUdpReturnReadPaused }
 
-// A flow's existing fixed envelope pays one datagram + packetization scratch.
-// This lease prevents another read from overwriting that owner while a shared
-// provider worker retains it. It adds neither a packet queue nor a goroutine.
+// The provider's read credit pays one datagram's packets (providerUdpReadCredit),
+// and a flow on its own reader pays its packetization in its claim
+// (natUdpFallbackFlowMemoryByteCount). This lease prevents another read from
+// overwriting that owner while a shared provider worker retains it. It adds
+// neither a packet queue nor a goroutine.
 type udpReturnReadLease struct {
 	sequence     *UdpSequence
 	consumer     udpReturnReadConsumer
