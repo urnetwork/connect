@@ -13,10 +13,14 @@ package connect
 //
 // So an owner can give its transports one ledger of dials in flight
 // (PlatformTransportSettings.DialMemoryBudget). Each dial reserves its
-// measured worst case (H1DialMemoryByteCount, H3DialMemoryByteCount) before it
-// starts and gives it back when the dial ends, connected or not. Each further
-// attempt the strategy makes of an h1 dial, beside the first, reserves the
-// same while it dials (net_http_dial_attempt_memory.go). While the
+// measured worst case (H1DialMemoryByteCount, H3DialMemoryByteCount: what one
+// handshake attempt allocates and the stacks of its goroutines, measured by
+// memory_bound_scratch_transport_test.go) before it starts and gives it back
+// when the dial ends, connected or not. Each further attempt the strategy
+// makes of an h1 dial, beside the first, reserves the same while it dials,
+// and an attempt's second tls handshake (a rejected ECH config) reserves
+// H1DialRetryMemoryByteCount more before it starts
+// (net_http_dial_attempt_memory.go). While the
 // ledger is full a dial waits in order behind the ones before it: it is never
 // refused or dropped, and its wait is outside its dial timeouts, so a wait is
 // not a failure and starts no backoff. The ledger never holds more than its
@@ -50,6 +54,18 @@ func (self *PlatformTransportSettings) dialMemoryByteCount(mode TransportMode) B
 	}
 }
 
+// The bytes an attempt of a dial of the mode reserves beyond its own before a
+// second handshake. Only an h1 dial makes one: a QUIC dial whose ECH config
+// is rejected fails, and the next dial offers the retry configs.
+func (self *PlatformTransportSettings) dialRetryMemoryByteCount(mode TransportMode) ByteCount {
+	switch mode {
+	case TransportModeH1:
+		return self.H1DialRetryMemoryByteCount
+	default:
+		return 0
+	}
+}
+
 // Reserves the memory of one dial of the mode from the owner's dial ledger,
 // waiting in order while it is full. ctx bounds the wait: the runner's
 // context, or for the h3 family its gate lease's. Returns the release, which
@@ -76,6 +92,7 @@ func (self *PlatformTransport) waitDialAttemptMemory(ctx context.Context, mode T
 	if byteCount <= 0 {
 		return nil, dialWaitElapsed
 	}
+	retryByteCount := self.settings.dialRetryMemoryByteCount(mode)
 	// over the backstop's line the device's dials go one at a time
 	// (memory_backstop.go)
 	for backstop := self.settings.MemoryBackstop; backstop != nil; {
@@ -89,7 +106,7 @@ func (self *PlatformTransport) waitDialAttemptMemory(ctx context.Context, mode T
 		}
 		reserved, ok, woken := backstop.waitTurn(ctx, budget, byteCount, heldChanged)
 		if reserved {
-			return newDialAttemptMemory(budget, byteCount), dialWaitElapsed
+			return newDialAttemptMemory(budget, byteCount, retryByteCount), dialWaitElapsed
 		}
 		if woken {
 			// the hold changed: look at it again
@@ -128,5 +145,5 @@ func (self *PlatformTransport) waitDialAttemptMemory(ctx context.Context, mode T
 			}
 		}
 	}
-	return newDialAttemptMemory(budget, byteCount), dialWaitElapsed
+	return newDialAttemptMemory(budget, byteCount, retryByteCount), dialWaitElapsed
 }

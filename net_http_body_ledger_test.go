@@ -441,8 +441,9 @@ func TestResponseBodyReadIntoALedgerKeepsTheBodyLimits(t *testing.T) {
 // An answer whose Content-Length is the whole 1-MiB connect ledger reserves
 // only the strategy's share of it, half (ResponseBodyLedgerFraction, the iOS
 // default), and the rest of its body is counted. While it is read the owner's
-// carrier dials still reserve from the same ledger, two h1 dials of 256 KiB,
-// and a second answer waits for the share instead of taking the dials' half.
+// carrier dials still reserve from the same ledger, as many h1 dials as the
+// other half holds (one of 400 KiB), and a second answer waits for the share
+// instead of taking the dials' half.
 // Before the share the answer took the whole ledger, and every dial waited
 // for the read.
 func TestResponseBodyLargerThanTheBodyShareLeavesTheDialsRoom(t *testing.T) {
@@ -500,10 +501,14 @@ func TestResponseBodyLargerThanTheBodyShareLeavesTheDialsRoom(t *testing.T) {
 		if got := reading.Load(); got != 1 {
 			t.Fatalf("%d answers are being read, want the first alone while the second waits for the share", got)
 		}
-		if !ledger.TryReserve(dialByteCount) {
-			t.Fatalf("a second dial could not reserve its %d beside the answer and the waiting one", dialByteCount)
+		// the dials the other half holds, beside the answer and the waiting one
+		dialCount := (ledger.TotalByteCount() - 512*kib) / dialByteCount
+		for i := ByteCount(1); i < dialCount; i++ {
+			if !ledger.TryReserve(dialByteCount) {
+				t.Fatalf("dial %d could not reserve its %d beside the answer and the waiting one", i+1, dialByteCount)
+			}
 		}
-		ledger.Release(2 * dialByteCount)
+		ledger.Release(max(1, dialCount) * dialByteCount)
 
 		openGate.Do(func() { close(gate) })
 		wait.Wait()

@@ -101,6 +101,13 @@ type PlatformTransportBudget struct {
 	handoffAcquisitionCount uint64
 	reservations            map[*platformTransportBudgetReservation]bool
 	nextSequence            uint64
+	// the claims waiting to be admitted with no goroutine of their own
+	// (whenAdmitted), each given one pass at admission on every change. Kept
+	// on the root, guarded by its mutex.
+	admissionWaits map[*platformTransportBudgetAdmissionWait]bool
+	// the waits are being passed, and a pass changed the claims
+	admissionWaitsPassing bool
+	admissionWaitsChanged bool
 
 	// the capacity its owner withholds from admission (SetWithheld): claims
 	// the owner has decided not to spend, such as a provider's family
@@ -245,6 +252,7 @@ func newPlatformTransportBudget(
 		budget.root = parent.root
 	} else {
 		budget.notify = make(chan struct{})
+		budget.admissionWaits = map[*platformTransportBudgetAdmissionWait]bool{}
 	}
 	return budget
 }
@@ -425,6 +433,30 @@ func (self *PlatformTransportBudget) admissionTransportCountLocked() (int, bool)
 func (self *PlatformTransportBudget) notifyChangedLocked() {
 	close(self.root.notify)
 	self.root.notify = make(chan struct{})
+	self.root.passAdmissionWaitsLocked()
+}
+
+// Gives each claim waiting with no goroutine (whenAdmitted) one pass at
+// admission after a change, as an Acquire the change wakes makes, and again
+// while a pass admits a claim. Called on the root with its mutex held. A pass
+// that admits a claim notifies the change, which the passing loop takes up
+// rather than a nested one.
+func (self *PlatformTransportBudget) passAdmissionWaitsLocked() {
+	if self.admissionWaitsPassing {
+		self.admissionWaitsChanged = true
+		return
+	}
+	self.admissionWaitsPassing = true
+	defer func() {
+		self.admissionWaitsPassing = false
+	}()
+	for changed := 0 < len(self.admissionWaits); changed; {
+		self.admissionWaitsChanged = false
+		for wait := range self.admissionWaits {
+			wait.passLocked()
+		}
+		changed = self.admissionWaitsChanged
+	}
 }
 
 // CapacityNotify closes after any claim changes within this hierarchy. Read
@@ -947,6 +979,82 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 			return false
 		case <-notify:
 		}
+	}
+}
+
+// One claim's wait to be admitted (whenAdmitted). Guarded by the root's
+// mutex.
+type platformTransportBudgetAdmissionWait struct {
+	reservation *platformTransportBudgetReservation
+	ctx         context.Context
+	then        func()
+	finished    bool
+	stopCtx     func() bool
+}
+
+// Calls then once the claim is admitted, or once it is closed or ctx has ended
+// first; at once when that is already so. Meanwhile the claim waits with no
+// goroutine: each change of the budget gives it one pass at admission, with
+// the preemption requests a pass of Acquire makes, on the goroutine that
+// changed the budget, and the end of ctx gives it one on a goroutine that
+// ends with the pass. A carrier past the budget's claims starts its
+// goroutines from then (NewPlatformTransportWithTargetMode), so it holds
+// none while it waits.
+//
+// then runs once, with the budget's mutex held: it must not block or call
+// the budget, as starting a goroutine does not. It does not release a claim
+// whose ctx ended: its owner's Acquire, which returns at once after then,
+// does, as it would have had it waited there.
+func (self *platformTransportBudgetReservation) whenAdmitted(ctx context.Context, then func()) {
+	if self == nil {
+		then()
+		return
+	}
+	wait := &platformTransportBudgetAdmissionWait{
+		reservation: self,
+		ctx:         ctx,
+		then:        then,
+	}
+	root := self.budget.root
+	root.mutex.Lock()
+	defer root.mutex.Unlock()
+	wait.stopCtx = context.AfterFunc(ctx, func() {
+		root.mutex.Lock()
+		defer root.mutex.Unlock()
+		wait.passLocked()
+	})
+	wait.passLocked()
+}
+
+// One pass at admission, as one turn of Acquire's loop. A pass that finds the
+// claim admitted, closed or ctx ended, or admits it, finishes the wait and
+// calls then; otherwise the wait stays for the next change.
+func (self *platformTransportBudgetAdmissionWait) passLocked() {
+	if self.finished {
+		return
+	}
+	reservation := self.reservation
+	budget := reservation.budget
+	root := budget.root
+	admitted := false
+	if self.ctx.Err() == nil && !reservation.closed && !reservation.acquired {
+		if !reservation.canAcquireHierarchyLocked() {
+			reservation.requestPreemptionLocked(false)
+			root.admissionWaits[self] = true
+			return
+		}
+		for claim := reservation; claim != nil; claim = claim.parent {
+			_, usesHandoff := claim.admissionLocked()
+			claim.acquireLocked(usesHandoff)
+		}
+		admitted = true
+	}
+	self.finished = true
+	delete(root.admissionWaits, self)
+	self.stopCtx()
+	self.then()
+	if admitted {
+		budget.notifyChangedLocked()
 	}
 }
 
