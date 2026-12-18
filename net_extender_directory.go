@@ -264,16 +264,14 @@ type ExtenderDirectorySettings struct {
 	// holds a record and a revocation of about 5 KB each with them, and at a
 	// tenth of that without. <= 0 keeps every one.
 	//
-	// The default is a low-tier count (MemoryLowTierCount): 256 unscaled and
-	// 64 at the low-memory tier, where a revocation alone keeps about 0.8 KiB
-	// and one with its record and address 2.2 KiB, so 256 kept 0.2 to 0.55
-	// MiB that no ledger charges and 64 keep 0.05 to 0.14. 64 holds two seed
-	// bundles' revocations (ExtenderSeedMaxRevocationCount, 32) and a
-	// revocation for every record the low tier's active cap holds, and every
-	// revocation while the operator revokes fewer than 64 within a record's
-	// lifetime. What a phone loses past that is little: a feed streams no
-	// record its server's directory holds revoked (OpenPartitionContains),
-	// and a feed that would replay one could as well withhold the revocation.
+	// The default is the same at every memory budget (owner 2026-12-18). Past
+	// the cap the oldest revocation is forgotten, and a directory holds that
+	// many only when the operator has revoked that many, which is when a
+	// replayed record matters most. At the low-memory tier, where a
+	// revocation alone keeps about 0.8 KiB and one with its record and address
+	// 2.2 KiB, 256 keep 0.2 to 0.55 MiB that no ledger charges. They take no
+	// room from the dialable addresses: the address cap evicts the revoked
+	// addresses first, and a revocation outlives its address.
 	MaxRevokedRecordCount int
 	// The active verified identities kept (GEOMAP §2.1, D26): the records of
 	// an active key with an address that is not held for failure, which is
@@ -407,7 +405,7 @@ func DefaultExtenderDirectorySettings() *ExtenderDirectorySettings {
 		RecordExpireSkew:               5 * time.Minute,
 		MaxAddressCount:                MemoryLowTierCount(2048, 256),
 		MaxExpiredRecordCount:          64,
-		MaxRevokedRecordCount:          MemoryLowTierCount(256, 64),
+		MaxRevokedRecordCount:          256,
 		MaxActiveRecordCount:           MemoryLowTierCount(512, 64),
 		SaveTimeout:                    1 * time.Second,
 		CounterSaveTimeout:             30 * time.Second,
