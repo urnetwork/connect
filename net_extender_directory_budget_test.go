@@ -21,7 +21,7 @@ const testExtenderDirectoryLowTierBudgetByteCount = 32 * 1024 * 1024
 
 // The caps a directory built at each budget takes: the unscaled ones with no
 // budget and at or above the reference, the low tier's at and below 32 MiB,
-// and linear between.
+// and linear between. The revoked identities' cap is the same at every budget.
 func TestExtenderDirectoryCapsFollowTheMemoryBudget(t *testing.T) {
 	restore := MemoryBudget()
 	t.Cleanup(func() { SetMemoryBudget(restore) })
@@ -36,9 +36,9 @@ func TestExtenderDirectoryCapsFollowTheMemoryBudget(t *testing.T) {
 		{budgetByteCount: 0, maxActiveRecordCount: 512, maxAddressCount: 2048, maxRevokedRecordCount: 256, maxExpiredRecordCount: 64},
 		{budgetByteCount: mib(128), maxActiveRecordCount: 512, maxAddressCount: 2048, maxRevokedRecordCount: 256, maxExpiredRecordCount: 64},
 		{budgetByteCount: mib(64), maxActiveRecordCount: 512, maxAddressCount: 2048, maxRevokedRecordCount: 256, maxExpiredRecordCount: 64},
-		{budgetByteCount: mib(48), maxActiveRecordCount: 288, maxAddressCount: 1152, maxRevokedRecordCount: 160, maxExpiredRecordCount: 64},
-		{budgetByteCount: mib(32), maxActiveRecordCount: 64, maxAddressCount: 256, maxRevokedRecordCount: 64, maxExpiredRecordCount: 64},
-		{budgetByteCount: mib(16), maxActiveRecordCount: 64, maxAddressCount: 256, maxRevokedRecordCount: 64, maxExpiredRecordCount: 64},
+		{budgetByteCount: mib(48), maxActiveRecordCount: 288, maxAddressCount: 1152, maxRevokedRecordCount: 256, maxExpiredRecordCount: 64},
+		{budgetByteCount: mib(32), maxActiveRecordCount: 64, maxAddressCount: 256, maxRevokedRecordCount: 256, maxExpiredRecordCount: 64},
+		{budgetByteCount: mib(16), maxActiveRecordCount: 64, maxAddressCount: 256, maxRevokedRecordCount: 256, maxExpiredRecordCount: 64},
 	}
 	for _, c := range cases {
 		SetMemoryBudget(c.budgetByteCount)
@@ -142,9 +142,12 @@ func TestExtenderDirectoryLowTierBoundsTheHeldRecords(t *testing.T) {
 	}
 }
 
-// At the 32-MiB budget, 96 revoked identities leave the newest 64 revocations,
-// and each of those still keeps a replayed copy of the record it revoked from
-// bringing its key back (B5).
+// At the 32-MiB budget, 288 revoked identities leave the newest 256
+// revocations, as at every budget, and each of those still keeps a replayed
+// copy of the record it revoked from bringing its key back (B5). They take no
+// room from the records the directory dials: with the address cap (256) full
+// of revoked addresses, a whole active tier (64) applied after them is known
+// and active.
 func TestExtenderDirectoryLowTierKeepsTheNewestRevocations(t *testing.T) {
 	restore := MemoryBudget()
 	t.Cleanup(func() { SetMemoryBudget(restore) })
@@ -152,40 +155,55 @@ func TestExtenderDirectoryLowTierKeepsTheNewestRevocations(t *testing.T) {
 
 	clock := newTestClock()
 	directory, rootPrivateKey := newTestExtenderDirectory(t, clock, nil)
-	type revokedIdentity struct {
+	type testIdentity struct {
 		publicKey []byte
 		record    *protocol.ExtenderRecord
 	}
-	identities := []revokedIdentity{}
-	for i := range 96 {
+	addressIndex := 0
+	applyRecord := func() testIdentity {
+		addressIndex += 1
 		publicKey := newTestExtenderKey(t)
 		record := signTestRecord(t, rootPrivateKey, publicKey, clock.Now(), clock.Now().Add(24*time.Hour),
-			testExtenderAddress(fmt.Sprintf("2001:db8::%x", i+1)))
+			testExtenderAddress(fmt.Sprintf("2001:db8::%x", addressIndex)))
 		if _, err := directory.ApplyRecord(record, ExtenderSourceFeed); err != nil {
 			t.Fatal(err)
 		}
+		return testIdentity{publicKey: publicKey, record: record}
+	}
+	revokedIdentities := []testIdentity{}
+	for i := range 288 {
+		identity := applyRecord()
 		// each revocation newer than the one before
-		revocation := signTestRevocation(t, rootPrivateKey, publicKey, clock.Now().Add(time.Duration(i+1)*time.Second))
+		revocation := signTestRevocation(t, rootPrivateKey, identity.publicKey, clock.Now().Add(time.Duration(i+1)*time.Second))
 		if _, err := directory.ApplyRevocation(revocation); err != nil {
 			t.Fatal(err)
 		}
-		identities = append(identities, revokedIdentity{publicKey: publicKey, record: record})
+		revokedIdentities = append(revokedIdentities, identity)
 	}
-	revokedCount := 0
-	for _, entry := range directory.Snapshot().Entries {
-		if entry.State == ExtenderStateRevoked {
-			revokedCount += 1
+	activeIdentities := []testIdentity{}
+	for range 64 {
+		activeIdentities = append(activeIdentities, applyRecord())
+	}
+	for i, identity := range activeIdentities {
+		if !directory.IsActiveKey(identity.publicKey) {
+			t.Errorf("active record %d of 64 is not active beside 256 revocations", i+1)
 		}
 	}
-	if revokedCount != 64 {
-		t.Fatalf("%d revoked identities kept, want the newest 64", revokedCount)
+	knownActiveCount := 0
+	for _, entry := range directory.Snapshot().Entries {
+		if entry.State != ExtenderStateRevoked {
+			knownActiveCount += 1
+		}
 	}
-	for _, identity := range identities[len(identities)-64:] {
+	if knownActiveCount != len(activeIdentities) {
+		t.Errorf("%d active addresses known beside 256 revocations, want %d", knownActiveCount, len(activeIdentities))
+	}
+	for i, identity := range revokedIdentities[len(revokedIdentities)-256:] {
 		if _, err := directory.ApplyRecord(identity.record, ExtenderSourceGossip); err != nil {
 			t.Fatal(err)
 		}
 		if directory.IsActiveKey(identity.publicKey) {
-			t.Fatal("a replayed record brought back a key whose revocation the cap kept")
+			t.Fatalf("a replayed record brought back a key whose revocation the cap kept (%d of the newest 256)", i+1)
 		}
 	}
 }
