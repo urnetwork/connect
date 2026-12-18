@@ -148,6 +148,9 @@ type messagePool struct {
 	adminLock sync.Mutex
 	shards    [messagePoolShardCount]messagePoolShard
 	nextShard atomic.Uint64
+	// The stats schedule whose passes this pool's operations run, set before
+	// the pool is shared. Nil runs none.
+	stats *poolStatsSchedule
 }
 
 func newMessagePool(size int, maxCount int) *messagePool {
@@ -389,7 +392,11 @@ func (self *messagePool) take(n int, tag uint8) []byte {
 		poolMessage[self.size+8] = tag
 		poolMessage[self.size+9] = 0
 		binary.BigEndian.PutUint16(poolMessage[self.size+10:], 1)
+		checkStats := shard.taken&poolStatsCheckMask == 0
 		shard.stateLock.Unlock()
+		if checkStats && self.stats != nil {
+			self.stats.check()
+		}
 		return poolMessage[:n]
 	}
 
@@ -407,12 +414,16 @@ func (self *messagePool) take(n int, tag uint8) []byte {
 	if messagePoolTrackPacketOutstanding && isPacketPoolSize(self.size) {
 		shard.outstanding += 1
 	}
+	checkStats := shard.taken&poolStatsCheckMask == 0
 	shard.stateLock.Unlock()
 
 	poolMessage := make([]byte, self.size+MessagePoolMetaByteCount)
 	binary.BigEndian.PutUint64(poolMessage[self.size:], id)
 	poolMessage[self.size+8] = tag
 	binary.BigEndian.PutUint16(poolMessage[self.size+10:], 1)
+	if checkStats && self.stats != nil {
+		self.stats.check()
+	}
 	return poolMessage[:n]
 }
 
@@ -471,7 +482,11 @@ func (self *messagePool) release(poolMessage []byte) bool {
 	} else {
 		shard.dropped += 1
 	}
+	checkStats := shard.returned&poolStatsCheckMask == 0
 	shard.stateLock.Unlock()
+	if checkStats && self.stats != nil {
+		self.stats.check()
+	}
 	return true
 }
 
@@ -569,7 +584,7 @@ var orderedMessagePools = sync.OnceValue(func() []*messagePool {
 		}()
 	}
 
-	startPoolStats(pools, poolStatsInterval, poolStats)
+	startPoolStats(pools, poolStatsInterval, poolStatsEnabled, poolStats)
 
 	return pools
 })
@@ -577,27 +592,92 @@ var orderedMessagePools = sync.OnceValue(func() []*messagePool {
 // The pause between two pool stats passes.
 const poolStatsInterval = 60 * time.Second
 
-// startPoolStats runs pass over the pools now, then again interval after each
-// pass ends, for the life of the process. Each pass runs on a timer callback,
-// so no goroutine waits between passes: a parked loop held about 16 KiB of
-// stack for a log that is off unless the operator raises the level. The level
-// is read by each pass, as the loop read it, so a level raised at runtime
-// (sdk SetLogVerbosity) starts the lines with the next pass. A pass that
-// panics ends the passes, as it ended the loop.
+// Every this many takes, and final returns, of a pool shard, the operation
+// checks whether a pool stats pass is due. A power of two less one, so a
+// check is a mask of the shard's count, which the operation updates anyway
+// under its lock.
+const poolStatsCheckMask = 15
+
+// A pool stats schedule: a pass over the pools at their first use, then again
+// once interval has passed since the last pass ended, run by the pool
+// operation that finds it due. No goroutine runs it or waits for it: a loop
+// parked between passes held about 16 KiB of stack, and a timer callback
+// (time.AfterFunc) started a goroutine for every pass, for a log that is off
+// unless the operator raises the level.
 //
-// Inside a synctest bubble (a test whose first pool use is in one), the timer
-// belongs to the bubble, and time stops once the bubble's main goroutine
-// exits, so the passes end with the bubble instead of leaving a goroutine in
-// it.
-func startPoolStats(pools []*messagePool, interval time.Duration, pass func(pools []*messagePool)) {
-	var schedule func()
-	schedule = func() {
-		HandleError(func() {
-			pass(pools)
-			time.AfterFunc(interval, schedule)
-		})
+// A pass is due only while enabled reads true; poolStats logs nothing
+// otherwise, so a schedule that is not enabled skips the pass and its clock
+// read, and its operations pay one level read per check. Each check reads the
+// level, as each pass did, so a level raised at runtime (sdk SetLogVerbosity)
+// starts the lines with the next check. Counts change only through operations,
+// and every one in poolStatsCheckMask+1 of a shard checks, so a pass reports
+// the counts as they are within that many operations of each shard; while the
+// pools are idle there is no new count to report, and the pass that would
+// repeat the last one runs with the next operation instead. A pass that panics
+// ends the passes. Safe for concurrent use: one pass runs at a time, and a
+// check that finds one running skips.
+type poolStatsSchedule struct {
+	pools    []*messagePool
+	interval time.Duration
+	enabled  func() bool
+	pass     func(pools []*messagePool)
+
+	// The schedule's clock origin. The next pass is due at this plus
+	// nextPassOffset, in its monotonic reading.
+	startTime      time.Time
+	nextPassOffset atomic.Int64
+	passing        atomic.Bool
+	ended          atomic.Bool
+}
+
+// Runs pass over the pools now, when enabled reads true, and attaches the
+// schedule to the pools, whose operations run the next passes. Called before
+// the pools are shared.
+func startPoolStats(
+	pools []*messagePool,
+	interval time.Duration,
+	enabled func() bool,
+	pass func(pools []*messagePool),
+) {
+	schedule := &poolStatsSchedule{
+		pools:     pools,
+		interval:  interval,
+		enabled:   enabled,
+		pass:      pass,
+		startTime: time.Now(),
 	}
-	time.AfterFunc(0, schedule)
+	for _, pool := range pools {
+		pool.stats = schedule
+	}
+	schedule.check()
+}
+
+// Runs a pass when one is due. Called with no pool lock held.
+func (self *poolStatsSchedule) check() {
+	if self.ended.Load() || !self.enabled() {
+		return
+	}
+	if time.Since(self.startTime) < time.Duration(self.nextPassOffset.Load()) {
+		return
+	}
+	if !self.passing.CompareAndSwap(false, true) {
+		return
+	}
+	defer self.passing.Store(false)
+	// a pass that ended since the read above moved the next one
+	if self.ended.Load() || time.Since(self.startTime) < time.Duration(self.nextPassOffset.Load()) {
+		return
+	}
+	if r := HandleError(func() { self.pass(self.pools) }); r != nil {
+		self.ended.Store(true)
+		return
+	}
+	self.nextPassOffset.Store(int64(time.Since(self.startTime) + self.interval))
+}
+
+// Whether poolStats logs: the default logger's V(1).
+func poolStatsEnabled() bool {
+	return DefaultLogger().V(1).Enabled()
 }
 
 // poolStats is one pass: the per-tag pool lines, when the default logger's
