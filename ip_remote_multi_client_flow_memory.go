@@ -37,9 +37,9 @@ import (
 //   - A new flow: at the flow table's cap, which the ledger sets, the table
 //     first retires the cheapest generation (ip_remote_multi_client_flow_table_cap.go),
 //     whose charge funds the new one. Below the cap, when the ledger cannot
-//     fund the new generation and one race exit beside it, the table retires
-//     a generation that is cheap to lose, at most FlowLedgerRetireMaxCount
-//     of them: one already done, one not TCP, a TCP connection not answered
+//     fund the new generation, the table retires a generation that is cheap
+//     to lose, with its race, at most FlowLedgerRetireMaxCount of them: one
+//     already done, one not TCP, a TCP connection not answered
 //     or idle past MaxFlowCountTcpLiveTimeout, the least recently active
 //     first, never a live TCP connection. A startup's dead flows (a QUIC
 //     Initial no exit answers, a SYN to a closed server) would otherwise hold
@@ -108,10 +108,8 @@ func (self *RemoteUserNatMultiClient) admitFlowGenerationWithLock(now time.Time)
 	if budget == nil || byteCount <= 0 {
 		return retired, 0, true
 	}
-	// the generation and the first exit of its race
-	needByteCount := byteCount + max(0, self.settings.FlowRaceByteCount) + max(0, self.settings.FlowRaceExitByteCount)
 	for range max(0, self.settings.FlowLedgerRetireMaxCount) {
-		if needByteCount <= budget.Available() {
+		if byteCount <= budget.Available() {
 			break
 		}
 		victim := self.flowLedgerVictimWithLock(now)

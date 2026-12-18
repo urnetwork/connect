@@ -887,14 +887,14 @@ type MultiClientSettings struct {
 	// Outside [0, 1) leaves none.
 	FlowRaceLedgerFraction float64
 	// The most generations a new flow retires when FlowMemoryBudget cannot
-	// fund it and its race's first exit below the cap, each one cheap to lose
-	// (done, not TCP, or a TCP connection unanswered or idle past
-	// MaxFlowCountTcpLiveTimeout; never a live one), the least recently
-	// active first (ip_remote_multi_client_flow_memory.go). 4: a retired
-	// generation gives back its 3.5 KiB, and its race when it has one, so
-	// one to four fund a new generation and the first exit of its race
-	// (6.8 KiB) whatever the retired ones held. Non-positive retires none:
-	// the new flow is refused.
+	// fund it below the cap, each one cheap to lose (done, not TCP, or a TCP
+	// connection unanswered or idle past MaxFlowCountTcpLiveTimeout; never a
+	// live one), the least recently active first
+	// (ip_remote_multi_client_flow_memory.go). 4: a retired generation gives
+	// back its 3.5 KiB at once, and its race as it closes, so one funds a new
+	// generation unless what the ledger lacks is held elsewhere; past four the
+	// shortfall is races' and stats', which end on their own. Non-positive
+	// retires none: the new flow is refused.
 	FlowLedgerRetireMaxCount int
 	// What one race of a flow retains beside its exits while it runs, in
 	// bytes: the race with its context, map and response timer, its packet
