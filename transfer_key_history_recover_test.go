@@ -204,7 +204,7 @@ func TestClientKeyCompactRecoveryMatchesDecred(t *testing.T) {
 			continue
 		}
 		outcomes[vector.category].accepted++
-		if !want.IsEqual(got) || string(want.SerializeUncompressed()) != string(got.SerializeUncompressed()) {
+		if !want.IsEqual(&got) || string(want.SerializeUncompressed()) != string(got.SerializeUncompressed()) {
 			t.Fatalf("vector %d (%s) %x/%x: decred=%x, table-free=%x", i, vector.category, vector.signature, vector.hash, want.SerializeUncompressed(), got.SerializeUncompressed())
 		}
 	}
@@ -232,6 +232,48 @@ func TestClientKeyCompactRecoveryMatchesDecred(t *testing.T) {
 			t.Errorf("category %s: outcomes %+v, want accepted=%t rejected=%t", category, got, expected.accepted, expected.rejected)
 		}
 	}
+}
+
+// The recovery's scalar inverse is decred's InverseValNonConst for every
+// nonzero scalar: the bounds of [1, n-1], powers of two, the half order and
+// random values.
+func TestClientKeyScalarInverseMatchesDecred(t *testing.T) {
+	// a fixed seed, so a failure names its input
+	generator := rand.New(rand.NewPCG(0x1ce, 0x5ca1a7))
+	n := secp256k1.Params().N
+	values := []*big.Int{
+		big.NewInt(1),
+		big.NewInt(2),
+		big.NewInt(3),
+		new(big.Int).Sub(n, big.NewInt(1)),
+		new(big.Int).Sub(n, big.NewInt(2)),
+		new(big.Int).Rsh(n, 1),
+		new(big.Int).Add(new(big.Int).Rsh(n, 1), big.NewInt(1)),
+	}
+	for shift := range 256 {
+		if value := new(big.Int).Lsh(big.NewInt(1), uint(shift)); value.Cmp(n) < 0 {
+			values = append(values, value)
+		}
+	}
+	for range 1024 {
+		value := new(big.Int).SetBytes(testClientKeyRecoveryBytes(generator, 32))
+		if value.Sign() != 0 && value.Cmp(n) < 0 {
+			values = append(values, value)
+		}
+	}
+	for _, value := range values {
+		var scalar secp256k1.ModNScalar
+		if overflow := scalar.SetByteSlice(testClientKeyRecoveryScalarBytes(value)); overflow || scalar.IsZero() {
+			t.Fatalf("%x is not a nonzero scalar", value)
+		}
+		var want, got, product secp256k1.ModNScalar
+		want.InverseValNonConst(&scalar)
+		invertClientKeyScalar(&got, &scalar)
+		if !got.Equals(&want) || !product.Mul2(&got, &scalar).Equals(new(secp256k1.ModNScalar).SetInt(1)) {
+			t.Fatalf("1/%x: %x, decred %x", value, got.Bytes(), want.Bytes())
+		}
+	}
+	t.Logf("%d scalars", len(values))
 }
 
 // The registration-level check is unchanged: the signer recovered from every

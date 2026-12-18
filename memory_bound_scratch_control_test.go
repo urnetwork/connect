@@ -475,9 +475,10 @@ func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
 }
 
 // The verification of a peer's signed key history, two generations recovered
-// from their secp256k1 signatures.
+// from their secp256k1 signatures, on the stack: 0 B allocated per op (was
+// 46.2-47.0 KB: encoding/json, the predecessor verified and encoded again,
+// math/big), charged 0 B.
 func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "key history verification: 46.2-47.0 KB allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -485,7 +486,7 @@ func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
 	clientId := goldenClientKeyId()
 	history := goldenClientKeyHistory()
 	policy := goldenClientKeyPolicy(t)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
 		if _, _, err := VerifyClientKeyHistory(clientId, history, policy); err != nil {
 			t.Fatal(err)
 		}
