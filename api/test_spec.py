@@ -362,6 +362,32 @@ class SpecTest(unittest.TestCase):
             page["content"]["application/x-protobuf"]["schema"]["$ref"],
         )
 
+    def test_team_launch_answer_contract(self):
+        schemas = self.spec["components"]["schemas"]
+        for method, path in (
+            ("get", "/onboarding/feedback/{token}"),
+            ("post", "/onboarding/answer"),
+            ("post", "/onboarding/answer/call"),
+        ):
+            self.assertEqual([], self.spec["paths"][path][method]["security"])
+        self.assertCountEqual(
+            ["machines", "domain", "agents", "files", "security", "other", "bill", "labs"],
+            schemas["OnboardingAnswer"]["enum"],
+        )
+        self.assertCountEqual(
+            ["ops", "dev", "product", "general", "security", "labs"],
+            schemas["OnboardingFollowUp"]["enum"],
+        )
+        read = schemas["OnboardingFeedbackTokenResult"]["properties"]
+        self.assertEqual(["team-2"], read["answer_version"]["enum"])
+        self.assertEqual("string", read["locale"]["type"])
+        saved = schemas["OnboardingAnswerResult"]["properties"]
+        self.assertEqual("boolean", saved["call_available"]["type"])
+        call = schemas["OnboardingAnswerCallArgs"]
+        self.assertEqual(["token"], call["required"])
+        self.assertEqual(saved["answer"]["$ref"], call["properties"]["answer"]["$ref"])
+        self.assertIn("team-2", call["properties"]["answer"]["description"])
+
     def test_team_routes_are_served(self):
         # TEAM-M6-01 serves §7.5's team-create and member list: out of the
         # planned list, the network credential's (403 for a client token), the

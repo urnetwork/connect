@@ -16265,7 +16265,7 @@ paths:
         `/feedback/send-feedback` and reports `feedback.submitted` through
         `/client/events`.
 
-        The Team launch email's six answers are links too,
+        The Team launch email's answers are links too,
         `https://ur.io/f/<token>?job=<answer>`, and they are the exception:
         mail scanners follow every link in a message, so opening one saves
         nothing, however often. The answer carries the link's `answer`, the
@@ -16273,7 +16273,7 @@ paths:
         (`answer_saved`), and nothing else about the network. The page saves
         the answer with `POST /onboarding/answer` only when the reader
         presses its button. A launch link without `job` still answers `ok`;
-        a `job` that is none of the six, or that comes with another email's
+        a `job` outside its signed answer version, or on another outbound email's
         token, is `invalid`.
 
         No authentication: the signed token is the credential. Budgeted per
@@ -16381,7 +16381,7 @@ paths:
         No authentication: the launch email's signed token is the
         credential, and no other email's token is taken. The response says
         nothing about the network but what the link stands for. An answer
-        outside the six, or a token that is not the launch email's, is
+        outside the signed choices, or another email's token, is
         `invalid`; a launch link past its life is `expired`. Budgeted per
         caller address with `POST /onboarding/click` (60 per 10 minutes
         together) -> 429 with Retry-After.
@@ -16437,10 +16437,12 @@ paths:
       summary: Ask for a call about Team
       description: |
         Take a reader's yes to the call invite on the Team launch email's
-        answer page, when they press its second button. It needs no saved
-        answer. The yes is used only to arrange the call: support gets one
-        email that says a reader asked for a call about Team and which
-        answer they saved, and a reply to it goes to the reader.
+        answer page, when they press its separate second button. On team-2
+        links include the displayed saved answer. Under lock the campaign
+        and saved choice must match. Earlier links accept a token alone.
+        The designated inbox receives one request to arrange the call and
+        the saved answer. A reply goes to the reader. For `labs` only a
+        verified human-only mailbox may receive the request.
 
         Once a campaign: a second press answers `ok` and sends nothing more.
         With `ok` false nothing was recorded: `ended` once the campaign has
@@ -16466,7 +16468,7 @@ paths:
                   token: eyJzIjoiZmVlZGJhY2siLCJuIjouLi59.sig
       responses:
         "200":
-          description: Whether support has the reader's yes.
+          description: Whether the designated inbox has a confirmed request.
           content:
             application/json:
               schema:
@@ -34898,6 +34900,13 @@ components:
             For a Team launch link with an answer, the follow-up the answer
             picks.
           $ref: "#/components/schemas/OnboardingFollowUp"
+        answer_version:
+          type: string
+          enum: [team-2]
+          description: The signed set of choices. Absent on earlier links.
+        locale:
+          type: string
+          description: The signed email locale on a team-2 launch link.
         answer_saved:
           type: boolean
           description: |
@@ -34913,10 +34922,10 @@ components:
     OnboardingAnswer:
       type: string
       description: |
-        An answer of the Team launch email's "What would you put on it
-        first?": `machines` (My machines), `domain` (A service on my own
-        domain), `agents` (My AI agents), `files` (Files we share),
-        `security` (Checking it for security) or `other` (Something else).
+        The team-2 launch offers `bill`, `agents`, `domain`, `machines`,
+        `security`, `labs` and `other`. Unversioned links offer `machines`,
+        `domain`, `agents`, `files`, `security` and `other`. The signed
+        version determines which values the server accepts.
       enum:
         - machines
         - domain
@@ -34924,19 +34933,22 @@ components:
         - files
         - security
         - other
+        - bill
+        - labs
 
     OnboardingFollowUp:
       type: string
       description: |
         The follow-up email an answer picks: `ops` for `machines`, `dev` for
         `domain`, `product` for `agents`, `security` for `security`, and
-        `general` for `files` and `other`.
+        `general` for `bill`, `files` and `other`. Only `labs` selects `labs`.
       enum:
         - ops
         - dev
         - product
         - general
         - security
+        - labs
 
     OnboardingAnswerArgs:
       type: object
@@ -34965,6 +34977,9 @@ components:
         follow_up:
           description: The follow-up the answer picks, when `ok`.
           $ref: "#/components/schemas/OnboardingFollowUp"
+        call_available:
+          type: boolean
+          description: Offer a separate call invitation only when true.
         error:
           type: string
           enum:
@@ -34980,6 +34995,9 @@ components:
         token:
           type: string
           description: The token in the answer link's path.
+        answer:
+          description: Required on team-2 links. Must match the displayed saved choice.
+          $ref: "#/components/schemas/OnboardingAnswer"
 
     OnboardingAnswerCallResult:
       type: object
@@ -34989,7 +35007,7 @@ components:
         ok:
           type: boolean
           description: |
-            Whether support has the reader's yes, from this press or an
+            Whether the reader's request was recorded by this press or an
             earlier one.
         error:
           type: string
