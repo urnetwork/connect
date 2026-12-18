@@ -8646,6 +8646,107 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /account/api-key/revoke:
+    post:
+      tags: [Account]
+      summary: Account Revoke API Key
+      description: |
+        One-switch revoke of an agent key (sidecar DESIGN-MCP.md §51.5): the
+        key signs in nowhere from now on, its OAuth tokens end at the hosted
+        MCP within a minute, and every client and proxy it opened is removed
+        now. The key's row stays, revoked, so its usage keeps its name. A key
+        may revoke itself and no other.
+      operationId: accountRevokeApiKey
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeApiKeyArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeApiKeyResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /account/api-key/policy:
+    post:
+      tags: [Account]
+      summary: Account Set Agent Key Policy
+      description: |
+        An agent key's caps, set by the network signed in (never by a key):
+        spend caps in dollars and transfer caps in GiB, a day and a month,
+        allowed locations (two-letter country codes or location ids), an
+        expiry, and its x402 payment cap, at most $100 a payment (sidecar
+        DESIGN-MCP.md §51.5). A revoke already set stays set.
+      operationId: accountSetApiKeyPolicy
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetApiKeyPolicyArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetApiKeyPolicyResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /account/usage:
+    get:
+      tags: [Account]
+      summary: Account Agent Key Usage
+      description: |
+        Usage per agent key per UTC day, counts only (sidecar DESIGN-MCP.md
+        §51.12): bytes, enclave hours, model calls, compute charges, searches
+        and x402 purchases with their settlement ids. Never a site, a
+        destination, content, a DNS query or an address. A caller signed in
+        with a key, or a token minted for one, sees that key's alone; the
+        network signed in sees every key's. Rows are kept 400 days.
+      operationId: accountGetUsage
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: key
+          in: query
+          required: false
+          description: a key id; absent is every key the caller may see
+          schema:
+            type: string
+        - name: from
+          in: query
+          required: false
+          description: the first UTC day, YYYY-MM-DD; 30 days before to by default
+          schema:
+            type: string
+        - name: to
+          in: query
+          required: false
+          description: the last UTC day, YYYY-MM-DD; today by default
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetApiKeyUsageResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
   /account/payout-wallet:
     post:
       tags: [Account]
@@ -17374,6 +17475,39 @@ components:
             type: string
         acquisition:
           $ref: "#/components/schemas/NetworkAcquisition"
+        agent:
+          description: |
+            An agent's own sign-up, with no person (sidecar DESIGN-MCP.md
+            §51.5): by `wallet_auth` or a seedphrase only. The network is
+            agent_only until a person attaches. Free sign-ups are under the
+            per-source limit, unchanged.
+          type: boolean
+        agent_payment:
+          $ref: "#/components/schemas/NetworkCreateAgentPayment"
+
+    NetworkCreateAgentPayment:
+      description: |
+        A paid agent sign-up (Q-AG-3: "free under the limit, paid skips it"):
+        an x402 payment for `sku_id`, a Team month, a data pack or compute
+        credit (never the Pro month). Without `payment` the sign-up is
+        answered 402 with the sku's terms in its body (`x402`, the v1 terms;
+        `payment_required`, the v2 terms). With it, once the sign-up's
+        credentials are proven, the payment settles in place of the
+        per-source limit, under the paid sign-ups' own daily budget (429 when
+        it is reached, before anything is charged), and the sku is granted to
+        the new network (`agent_purchase` in the result).
+      type: object
+      required:
+        - sku_id
+      properties:
+        sku_id:
+          type: string
+        payment:
+          description: base64 of the x402 PaymentPayload, as a PAYMENT-SIGNATURE or X-PAYMENT header carries it
+          type: string
+        network:
+          description: the x402 v1 name of the network paid on, when the payment does not name one
+          type: string
 
     NetworkAcquisition:
       description: |
@@ -17454,6 +17588,22 @@ components:
           type: string
         is_pro:
           type: boolean
+        agent_purchase:
+          description: a paid agent sign-up's purchase by its settle transaction; granted is false when the grant failed after the payment settled, and the reconciler grants it
+          type: object
+          required:
+            - sku_id
+            - transaction
+            - granted
+          properties:
+            sku_id:
+              type: string
+            transaction:
+              type: string
+            network:
+              type: string
+            granted:
+              type: boolean
         verification_required:
           type: object
           required:
@@ -26177,6 +26327,183 @@ components:
       properties:
         name:
           type: string
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicyArgs"
+
+    AgentKeyPolicyArgs:
+      type: object
+      description: |
+        An agent key's policy (sidecar DESIGN-MCP.md §51.5). Every field is
+        optional; an absent cap is no cap.
+      properties:
+        spend_cap_day_usd:
+          type: number
+        spend_cap_month_usd:
+          type: number
+        byte_cap_day_gib:
+          type: number
+        byte_cap_month_gib:
+          type: number
+        locations:
+          description: two-letter country codes or location ids the key's proxies may use
+          type: array
+          items:
+            type: string
+        expire_time:
+          type: string
+          format: date-time
+        payment_cap_usd:
+          description: the most one x402 payment made with the key may be, more than $0 and at most $100
+          type: number
+
+    AgentKeyPolicy:
+      type: object
+      required:
+        - api_key_id
+        - update_time
+      properties:
+        api_key_id:
+          type: string
+        spend_cap_day_nano_usd:
+          type: integer
+          format: int64
+        spend_cap_month_nano_usd:
+          type: integer
+          format: int64
+        byte_cap_day:
+          type: integer
+          format: int64
+        byte_cap_month:
+          type: integer
+          format: int64
+        locations:
+          type: array
+          items:
+            type: string
+        expire_time:
+          type: string
+          format: date-time
+        revoke_time:
+          type: string
+          format: date-time
+        payment_cap_nano_usd:
+          type: integer
+          format: int64
+        update_time:
+          type: string
+          format: date-time
+
+    RevokeApiKeyArgs:
+      type: object
+      required:
+        - id
+      properties:
+        id:
+          type: string
+
+    RevokeApiKeyResult:
+      type: object
+      required:
+        - removed_client_count
+      properties:
+        revoke_time:
+          type: string
+          format: date-time
+        removed_client_count:
+          type: integer
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+
+    SetApiKeyPolicyArgs:
+      type: object
+      required:
+        - id
+        - policy
+      properties:
+        id:
+          type: string
+        policy:
+          $ref: "#/components/schemas/AgentKeyPolicyArgs"
+
+    SetApiKeyPolicyResult:
+      type: object
+      properties:
+        policy:
+          $ref: "#/components/schemas/AgentKeyPolicy"
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+
+    GetApiKeyUsageResult:
+      type: object
+      required:
+        - days
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        days:
+          type: array
+          items:
+            type: object
+            required:
+              - key
+              - day
+            properties:
+              key:
+                type: string
+              day:
+                type: string
+              byte_count:
+                type: integer
+                format: int64
+              enclave_hours:
+                type: number
+              model_calls:
+                type: integer
+                format: int64
+              charge_usd:
+                type: number
+              searches:
+                type: integer
+                format: int64
+              purchase_count:
+                type: integer
+                format: int64
+              purchase_usd:
+                type: number
+              purchases:
+                type: array
+                items:
+                  type: object
+                  required:
+                    - transaction_id
+                    - sku_id
+                    - amount_usd
+                  properties:
+                    transaction_id:
+                      type: string
+                    sku_id:
+                      type: string
+                    amount_usd:
+                      type: number
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
 
     CreateApiKeyResult:
       type: object
@@ -26190,6 +26517,8 @@ components:
           type: string
         name:
           type: string
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicy"
         error:
           type: object
           required:
@@ -26213,6 +26542,8 @@ components:
         create_time:
           description: datetime
           type: string
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicy"
 
     GetApiKeysResult:
       type: object
