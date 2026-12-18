@@ -21,6 +21,7 @@ package connect
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"runtime"
 	"strings"
@@ -176,6 +177,58 @@ func TestMemoryBoundMultiClientFirstOfferGenerationListsItsGroups(t *testing.T) 
 		if keyByteCount*flowCount < groupListByteCount {
 			t.Errorf("v%d: the generations of %d new flows listed their groups in %d bytes (%d a flow), past one %d-byte key a flow",
 				version, flowCount, groupListByteCount, groupListByteCount/flowCount, keyByteCount)
+		}
+	}
+}
+
+// The affinity groups a new flow joins and the destination groups it may
+// adopt an exit from (affinityIpPathsWithLock, affinityFallbackIpPathsWithLock,
+// destinationAffinityIpPathWithLock) were built as IpPath pointers and slices
+// of them for every new flow, 160 bytes a path, and dropped once the flow's
+// keys were made of them. Their builders must allocate nothing on a first
+// offer: the paths are values in arrays of the sender's stack.
+func TestMemoryBoundMultiClientFirstOfferBuildsItsAffinityKeysOnTheStack(t *testing.T) {
+	builders := []string{
+		"(*RemoteUserNatMultiClient).affinityIpPathsWithLock",
+		"(*RemoteUserNatMultiClient).appendAffinityIpPathsWithLock",
+		"(*RemoteUserNatMultiClient).affinityFallbackIpPathsWithLock",
+		"(*RemoteUserNatMultiClient).appendAffinityFallbackIpPathsWithLock",
+		"(*RemoteUserNatMultiClient).destinationAffinityIpPathWithLock",
+		"affinityIpPathPointers",
+	}
+	classify := func(frames []runtime.Frame) string {
+		for _, frame := range frames {
+			for _, builder := range builders {
+				if strings.HasSuffix(frame.Function, "connect."+builder) {
+					return builder
+				}
+			}
+		}
+		return "other"
+	}
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		if accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network,
+			memoryBoundMultiClientFirstOfferSyns(version, 8, 60000, 600), 0); accepted != 0 {
+			t.Fatalf("v%d: the multi client took %d warm-up SYNs with no exit on offer", version, accepted)
+		}
+		packets := memoryBoundMultiClientFirstOfferSyns(version, memoryBoundMultiClientFirstOfferFlowCount, 20000, 0)
+		sites := memoryBoundMultiClientFirstOfferProfile(t, multiClient, packets, classify)
+
+		flowCount := int64(memoryBoundMultiClientFirstOfferFlowCount)
+		byteCount := int64(0)
+		perBuilder := []string{}
+		for _, builder := range builders {
+			if site, ok := sites[builder]; ok && site.allocByteCount != 0 {
+				byteCount += site.allocByteCount
+				perBuilder = append(perBuilder, fmt.Sprintf("%s %d", builder, site.allocByteCount/flowCount))
+			}
+		}
+		t.Logf("[memory-bound-multi-client] v%d first offer of %d new flows: the affinity key builders allocated %d bytes (%d a flow) %v",
+			version, flowCount, byteCount, byteCount/flowCount, perBuilder)
+		if byteCount != 0 {
+			t.Errorf("v%d: the first offers of %d new flows allocated %d bytes building their affinity keys (%d a flow: %s)",
+				version, flowCount, byteCount, byteCount/flowCount, strings.Join(perBuilder, ", "))
 		}
 	}
 }

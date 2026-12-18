@@ -141,7 +141,7 @@ func TestBloombergDnsHintSkipsExternallyRejectedDonor(t *testing.T) {
 	affinityName := affinityNameForServerName("www.bloomberg.com")
 	address := netip.MustParseAddr("198.51.100.41")
 	path := destinationServiceTestPath(4, address.String(), 443)
-	affinityPaths := []*IpPath{{ServerName: affinityName}}
+	affinityPaths := []IpPath{{ServerName: affinityName}}
 	badResolver := destinationServiceTestPath(4, "192.0.2.53", 443)
 	badResolver.SourcePort = 53041
 	badResolution := bindDnsAffinityTestFlow(parent, bad, badResolver)

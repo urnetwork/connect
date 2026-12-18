@@ -149,12 +149,14 @@ func (self *multiClientAffinityTransition) admit() {
 // A new generation joins measurement/donor indexes only after real admission.
 // It deliberately performs no inheritance: its fresh race creates its origin.
 func (self *RemoteUserNatMultiClient) joinRenewedAffinityWithLock(update *multiClientChannelUpdate) {
-	var paths []*IpPath
+	// the keys are values in an array of this stack (see sendUpdate)
+	var pathArray [4]IpPath
+	var paths []IpPath
 	if self.settings.DestinationAffinity {
-		paths = self.affinityIpPathsWithLock(update.ipPath)
+		paths = self.appendAffinityIpPathsWithLock(pathArray[:0], update.ipPath)
 	}
 	if update.pinAppId != "" {
-		paths = []*IpPath{{ServerName: appAffinityName(update.pinAppId)}}
+		paths = append(pathArray[:0], IpPath{ServerName: appAffinityName(update.pinAppId)})
 	}
 	hardAffinity := update.pinned || self.reliabilitySettings().AffinityMaxTime > 0
 	for _, path := range paths {
