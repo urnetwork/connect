@@ -485,9 +485,12 @@ func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
 
 // The report of one contract close, until its ControlSync waits for the
 // platform's acknowledgment. The client has no carrier, so nothing
-// acknowledges it, and the bubble's quiescence is the barrier.
+// acknowledges it, and the bubble's quiescence is the barrier. The client's
+// close report ledger charges each report CloseReportByteCount from its close
+// and CloseReportSyncByteCount while its ControlSync delivers it: 16.6 KiB
+// for the 4.8-5.8 KB a report allocates. Before the ledger nothing was
+// charged for 5.0-5.2 KB.
 func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract close: 5.0-5.2 KB allocated per report, 834-929 KB retained by 1024 unacknowledged (16 goroutines: 8 delivering at once), charged 0 B")
 	if memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{}) == nil {
 		return
 	}
@@ -501,7 +504,11 @@ func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
 		if count < 1 {
 			t.Fatalf("close report bound %d", settings.ContractManagerSettings.CloseReportSyncMaxCount)
 		}
-		measure := measureMemoryBoundScratchControlPerOperation(t, count, func() int64 { return 0 }, func(int) {
+		reserved := func() int64 {
+			reservedByteCount, _ := manager.closeReportLedgerByteCounts()
+			return int64(reservedByteCount)
+		}
+		measure := measureMemoryBoundScratchControlPerOperation(t, count, reserved, func(int) {
 			manager.CloseContract(NewId(), kib(1), 0)
 			synctest.Wait()
 		})
@@ -510,9 +517,14 @@ func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
 }
 
 // The reports of contracts closed while the platform does not answer, as an
-// outage or a network change closes every contract of a client at once.
+// outage or a network change closes every contract of a client at once. The
+// client's close report ledger holds what they retain: 1024 unacknowledged
+// reports, 8 of them delivering, are charged 384 KiB (256 bytes a report and
+// 16 KiB a ControlSync) and retain 220-229 KB of heap and 0-96 KiB of
+// stacks, with 16 goroutines. Before the reports waited as what their frames
+// are built from, 1024 retained 834-929 KB, and before the ledger nothing
+// was charged.
 func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract close: 5.0-5.2 KB allocated per report, 834-929 KB retained by 1024 unacknowledged (16 goroutines: 8 delivering at once), charged 0 B")
 	if memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{}) == nil {
 		return
 	}
@@ -527,7 +539,8 @@ func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
 			}
 			synctest.Wait()
 			during := readMemoryBoundScratchControlSample()
-			inFlight = newMemoryBoundScratchControlInFlight(count, first, before, during, 0)
+			_, charged := manager.closeReportLedgerByteCounts()
+			inFlight = newMemoryBoundScratchControlInFlight(count, first, before, during, int64(charged))
 		})
 		return
 	}

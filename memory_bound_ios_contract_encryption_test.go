@@ -225,13 +225,16 @@ func (self memoryBoundIosPendingCloseRound) perReportByteCount() int64 {
 // retry worker that resends the report until the platform acknowledges it, a
 // worker of the manager that waits for it, and the report's frame. The sends
 // are NoBudget, so while the platform does not answer (a network change, an
-// outage) every contract that closes adds a report, and nothing charges them
-// to a ledger. Rounds of 64, 512 and 2048 closes on a client with the iOS
-// device's settings and no transport keep every report pending (none may be
-// dropped: reports settle escrow), deliver at most
-// ContractManagerSettings.CloseReportSyncMaxCount through ControlSyncs at
-// once, and what they retain must fit memoryBoundIosUnledgeredByteCount.
-// Before the bound, every report had its ControlSync: 2048 retained 34-36 MB.
+// outage) every contract that closes adds a report. Rounds of 64, 512 and
+// 2048 closes on a client with the iOS device's settings and no transport
+// keep every report pending (none may be dropped: reports settle escrow),
+// deliver at most ContractManagerSettings.CloseReportSyncMaxCount through
+// ControlSyncs at once, and what they retain must fit
+// memoryBoundIosUnledgeredByteCount. Each report is charged to the client's
+// close report ledger, whose share for reports at this target (896 KiB)
+// holds every round without a wait. Before the bound, every report had its
+// ControlSync: 2048 retained 34-36 MB; before the reports waited as what
+// their frames are built from, 1.40-1.49 MB.
 func TestMemoryBoundIosPendingCloseReportsFitTheUnledgeredAllowance(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	rounds := []memoryBoundIosPendingCloseRound{}
