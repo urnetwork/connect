@@ -258,3 +258,76 @@ func TestDohCacheFullDnsTargetLeavesRoomForRequests(t *testing.T) {
 		}
 	})
 }
+
+// An idle cache drops its answers once they are past their validity and the
+// serve-stale bound (dohStaleServeBound), and gives their charge back to the
+// owner's dns memory target, with no later store to prune them. Only a store
+// pruned the cache, so an idle device, or the mux's fallback and failover
+// caches after their window, kept every dead answer and its charge until the
+// cache stored again, which it might never do. Answers of each shape are kept
+// here: addresses, a raw HTTPS response and a miss. The miss goes once its
+// miss expiration passes; the others stay, to be served stale, until the
+// bound past their ttl, and go then. Nothing is stored after the first answers.
+func TestDohCacheIdleDropsExpiredAnswersAndTheirCharge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target := NewMemoryTarget(memoryBoundIosDnsPathShareByteCount)
+		addressCount := &atomic.Int32{}
+		cache := newDohCacheTargetTestCache(t, target, addressCount, func(settings *DohSettings) {})
+		defer cache.Close()
+		check := func(label string, wantEntryCount int) {
+			t.Helper()
+			synctest.Wait()
+			entryCount, byteCount := dohCacheTargetTestCached(cache)
+			if entryCount != wantEntryCount {
+				t.Fatalf("%s: the cache keeps %d answers of %d bytes, want %d", label, entryCount, byteCount, wantEntryCount)
+			}
+			if used := target.Used(); used != byteCount {
+				t.Fatalf("%s: the dns target has %d bytes used while the cache keeps %d answers of %d bytes", label, used, entryCount, byteCount)
+			}
+		}
+
+		// no address: an authoritative miss (NODATA), kept for MissExpiration
+		const missName = "idle-miss.example"
+		if addrs, authoritative := cache.QueryResult(context.Background(), "A", missName); len(addrs) != 0 || !authoritative {
+			t.Fatalf("%s: %d addresses, authoritative %t, want an authoritative miss", missName, len(addrs), authoritative)
+		}
+		if result := testingDohCacheEntry(cache, "A", missName); result == nil || !result.Miss {
+			t.Fatalf("%s: the miss was not kept", missName)
+		}
+		addressCount.Store(2)
+		const nameCount = 4
+		for index := range nameCount {
+			name := fmt.Sprintf("idle-%d.example", index)
+			dohCacheTargetTestResolve(t, cache, name)
+			if _, usable := cache.Forward(context.Background(), dnsTypeHttps, name); !usable {
+				t.Fatalf("%s: the raw answer was not usable", name)
+			}
+		}
+		check("stored", 1+2*nameCount)
+		if target.Used() == 0 {
+			t.Fatal("stored: the answers were not charged to the dns target")
+		}
+
+		// past the answers' 300-second ttl and the miss's expiration, inside
+		// the serve-stale bound: the miss is gone, the rest stay stale-usable
+		time.Sleep(cache.settings.MissExpiration + time.Second)
+		check("expired", 2*nameCount)
+		for index := range nameCount {
+			name := fmt.Sprintf("idle-%d.example", index)
+			if _, ok := cache.staleLookup("A", name, time.Now()); !ok {
+				t.Fatalf("expired: %s is not served stale", name)
+			}
+			if _, ok := cache.staleForward(dnsTypeHttps, name, time.Now()); !ok {
+				t.Fatalf("expired: the raw answer of %s is not served stale", name)
+			}
+		}
+
+		// past the bound, with nothing stored since: every answer is gone, and
+		// so is its charge
+		time.Sleep(dohStaleServeBound)
+		check("idle", 0)
+		if used := target.Used(); used != 0 {
+			t.Fatalf("idle: the dns target has %d bytes used", used)
+		}
+	})
+}

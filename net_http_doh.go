@@ -868,6 +868,12 @@ type DohCache struct {
 	// Close emptied the cache, which keeps no answer after it. guarded by
 	// stateLock.
 	cacheClosed bool
+	// drops the answers that are due while no store prunes them
+	// (net_http_doh_cache_prune.go), nil until the first answer is kept, and
+	// the moment it is armed for, zero while it is stopped. guarded by
+	// stateLock.
+	pruneTimer     *time.Timer
+	pruneTimerTime time.Time
 	// in-flight resolutions keyed by query: concurrent identical queries (retry storms, the
 	// A/AAAA split, multi-client dups) coalesce onto one resolution (single-flight). guarded
 	// by stateLock.
@@ -2001,7 +2007,7 @@ func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
 		// dohStaleServeBound) so a resolution failure during that window can fall back to it.
 		// memory stays bounded regardless: the CacheMaxEntries and CacheMaxByteCount caps below
 		// evict oldest-first over ALL entries, fresh and stale alike.
-		if !result.Valid(now, self.settings.MissExpiration) && !result.staleUsable(now) {
+		if !now.Before(result.pruneTime(self.settings.MissExpiration)) {
 			self.removeLocked(key)
 		} else {
 			byteCount += dohCacheEntryByteCount(key, result)
@@ -2071,6 +2077,7 @@ func (self *DohCache) storeLocked(q DohKey, r *DohResult, now time.Time) {
 	}
 	r.cacheChargeByteCount = byteCount
 	self.cacheChargeByteCount += byteCount
+	self.armPruneLocked(r.pruneTime(self.settings.MissExpiration))
 }
 
 // Drops the cached answer of q, if any, and gives its charge back to the
@@ -2096,6 +2103,7 @@ func (self *DohCache) clearLocked() {
 		self.settings.MemoryTarget.Release(self.cacheChargeByteCount)
 		self.cacheChargeByteCount = 0
 	}
+	self.stopPruneLocked()
 }
 
 // Query resolves a record to addresses, returning an empty slice both on an authoritative
