@@ -449,7 +449,7 @@ func (self *altFragmentedRequestStream) Write(b []byte) (int, error) {
 		root := make([]byte, 1452)
 		root[0] = b[i]
 		self.roots = append(self.roots, root)
-		flightSent(self.flight, int64(len(self.roots)), &qlog.StreamFrame{StreamID: 0, Offset: int64(len(self.roots) - 1), Length: 1})
+		flightSent(self.flight, int64(len(self.roots)), flightStream(0, int64(len(self.roots)-1), 1, false))
 	}
 	return len(b), nil
 }

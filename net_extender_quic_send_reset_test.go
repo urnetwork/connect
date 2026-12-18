@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	quic "github.com/urnetwork/quic-go"
-	"github.com/urnetwork/quic-go/qlog"
 )
 
 type flightResetTestStream struct {
@@ -17,16 +16,15 @@ type flightResetTestStream struct {
 func (s *flightResetTestStream) StreamID() quic.StreamID { return s.id }
 
 func flightStop(flight *quicSendFlight, stream quic.StreamID) {
-	flight.received(qlog.PacketReceived{
-		Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT},
-		Frames: []qlog.Frame{{Frame: &qlog.StopSendingFrame{StreamID: stream, ErrorCode: 0x100}}},
+	flight.received(&quic.SendFlightPacket{
+		Frames: []quic.SendFlightFrame{{Type: quic.SendFlightStopSendingFrame, StreamID: stream}},
 	})
 }
 
-func flightReset(flight *quicSendFlight, packet int64, stream quic.StreamID, extra ...qlog.Frame) {
-	flight.sent(qlog.PacketSent{
-		Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(packet)},
-		Frames: append([]qlog.Frame{{Frame: &qlog.ResetStreamFrame{StreamID: stream, ErrorCode: 0x100}}}, extra...),
+func flightReset(flight *quicSendFlight, packet int64, stream quic.StreamID, extra ...quic.SendFlightFrame) {
+	flight.sent(&quic.SendFlightPacket{
+		PacketNumber: packet,
+		Frames:       append([]quic.SendFlightFrame{{Type: quic.SendFlightResetStreamFrame, StreamID: stream}}, extra...),
 	})
 }
 
@@ -46,10 +44,10 @@ func TestQuicSendFlightResetRetainsPacketRootsUntilAckOrLoss(t *testing.T) {
 			flight := newQuicSendFlight()
 			flight.newWriter(&flightResetTestStream{flightTestStream: flightTestStream{ctx: t.Context()}, id: 0})
 			flight.newWriter(&flightResetTestStream{flightTestStream: flightTestStream{ctx: t.Context()}, id: 4})
-			flightSent(flight, 10, &qlog.StreamFrame{StreamID: 0, Length: 10})
-			flightSent(flight, 11, &qlog.StreamFrame{StreamID: 0, Offset: 10, Length: 20})
-			flightSent(flight, 12, &qlog.StreamFrame{StreamID: 4, Length: 30, Fin: true})
-			flight.lost(qlog.PacketLost{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: 11}})
+			flightSent(flight, 10, flightStream(0, 0, 10, false))
+			flightSent(flight, 11, flightStream(0, 10, 20, false))
+			flightSent(flight, 12, flightStream(4, 0, 30, true))
+			flight.lost(11)
 			flightStop(flight, 0)
 			if got := flight.snapshot(); got.Frames != 2 || got.Bytes != 40 || got.Failed {
 				t.Fatalf("STOP must release only the queued, abandoned root: %+v", got)
@@ -63,7 +61,7 @@ func TestQuicSendFlightResetRetainsPacketRootsUntilAckOrLoss(t *testing.T) {
 			if release == "ack" {
 				flightAck(flight, 10, 10)
 			} else {
-				flight.lost(qlog.PacketLost{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: 10}})
+				flight.lost(10)
 			}
 			flightAck(flight, 11, 11) // a stale ACK owns no queued or sibling root
 			if got := flight.snapshot(); got.Frames != 1 || got.Bytes != 30 {
@@ -82,9 +80,9 @@ func TestQuicSendFlightResetLossRetransmissionAndLateAck(t *testing.T) {
 			flight.newWriter(&flightResetTestStream{flightTestStream: flightTestStream{ctx: t.Context()}, id: 0})
 			flight.newWriter(&flightResetTestStream{flightTestStream: flightTestStream{ctx: t.Context()}, id: 4})
 			flightStop(flight, 0)
-			flightReset(flight, 20, 0, qlog.Frame{Frame: &qlog.StreamFrame{StreamID: 4, Length: 30, Fin: true}})
+			flightReset(flight, 20, 0, flightStream(4, 0, 30, true))
 			if loss == "explicit" {
-				flight.lost(qlog.PacketLost{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: 20}})
+				flight.lost(20)
 			}
 			flightReset(flight, 21, 0)
 			flightAck(flight, 20, 20)
@@ -92,7 +90,7 @@ func TestQuicSendFlightResetLossRetransmissionAndLateAck(t *testing.T) {
 			if got := flight.snapshot(); got.Frames != 1 || got.Bytes != 30 {
 				t.Fatalf("late RESET packet ACK released its retransmission sibling: %+v", got)
 			}
-			flightSent(flight, 22, &qlog.StreamFrame{StreamID: 4, Length: 30, Fin: true})
+			flightSent(flight, 22, flightStream(4, 0, 30, true))
 			flightAck(flight, 22, 22)
 			assertFlightFinished(t, flight, 0, false) // the current reset is still unacknowledged
 			flightAck(flight, 21, 21)
@@ -107,7 +105,7 @@ func TestQuicSendFlightResetReusesWriterSlots(t *testing.T) {
 		stream := quic.StreamID(generation * 4)
 		packet := int64(generation * 2)
 		writer := flight.newWriter(&flightResetTestStream{flightTestStream: flightTestStream{ctx: t.Context()}, id: stream})
-		flightSent(flight, packet, &qlog.StreamFrame{StreamID: stream, Length: 1})
+		flightSent(flight, packet, flightStream(stream, 0, 1, false))
 		flightStop(flight, stream)
 		flightReset(flight, packet+1, stream)
 		if packet > 0 {
@@ -133,7 +131,7 @@ func TestQuicSendFlightResetKeepsPendingReservationsStreamLocal(t *testing.T) {
 	if first.pending != 0 || second.pending != 1 || flight.pending != 1 {
 		t.Fatal("STOP refunded another stream's pending reservation")
 	}
-	flightSent(flight, 1, &qlog.StreamFrame{StreamID: 4, Length: 1, Fin: true})
+	flightSent(flight, 1, flightStream(4, 0, 1, true))
 	flightAck(flight, 1, 1)
 	assertFlightFinished(t, flight, 0, false) // another stream's FIN is not ours
 	flightReset(flight, 2, 0)
@@ -144,7 +142,7 @@ func TestQuicSendFlightResetKeepsPendingReservationsStreamLocal(t *testing.T) {
 func TestQuicSendFlightLateStopAfterFinAckNeedsNoReset(t *testing.T) {
 	flight := newQuicSendFlight()
 	flight.newWriter(&flightResetTestStream{flightTestStream: flightTestStream{ctx: t.Context()}, id: 0})
-	flightSent(flight, 1, &qlog.StreamFrame{StreamID: 0, Length: 1, Fin: true})
+	flightSent(flight, 1, flightStream(0, 0, 1, true))
 	flightAck(flight, 1, 1)
 	assertFlightFinished(t, flight, 0, true)
 	flightStop(flight, 0) // quic-go already deleted the completed send stream

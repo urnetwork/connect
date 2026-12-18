@@ -2,8 +2,6 @@ package connect
 
 import (
 	"testing"
-
-	"github.com/urnetwork/quic-go/qlog"
 )
 
 // Retransmission adds roots the writer never admitted. quic-go requeues a lost
@@ -21,19 +19,19 @@ func TestQuicSendFlightLostWindowSplitOnceStaysOpen(t *testing.T) {
 	const length = 1200
 	window := quicSendFlightWriteLimit
 	for i := range window {
-		flightSent(flight, int64(i), &qlog.StreamFrame{StreamID: 0, Offset: int64(i * length), Length: length})
+		flightSent(flight, int64(i), flightStream(0, int64(i*length), length, false))
 	}
 	if got := flight.snapshot(); got.Frames+got.PendingFrames < quicSendFlightWriteLimit {
 		t.Fatalf("the writer was not at its admission limit: %+v", got)
 	}
 	for i := range window {
-		flight.lost(qlog.PacketLost{Header: qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: qlog.PacketNumber(i)}})
+		flight.lost(int64(i))
 	}
 	// Every retransmission packet now carries an ACK frame its original did
 	// not, so only a prefix of each lost root fits: one more root apiece.
 	const prefix = length - 40
 	for i := range window {
-		flightSent(flight, int64(window+i), &qlog.StreamFrame{StreamID: 0, Offset: int64(i * length), Length: prefix})
+		flightSent(flight, int64(window+i), flightStream(0, int64(i*length), prefix, false))
 	}
 	if got := flight.snapshot(); got.Failed || got.Frames != 2*window || stream.cancelled.Load() != 0 {
 		t.Fatalf("a lost window retransmitted as splits failed the connection closed: %+v canceled=%d", got, stream.cancelled.Load())
@@ -43,7 +41,7 @@ func TestQuicSendFlightLostWindowSplitOnceStaysOpen(t *testing.T) {
 	}
 	// The suffixes follow in later packets, and the ACKs release every root.
 	for i := range window {
-		flightSent(flight, int64(2*window+i), &qlog.StreamFrame{StreamID: 0, Offset: int64(i*length + prefix), Length: length - prefix})
+		flightSent(flight, int64(2*window+i), flightStream(0, int64(i*length+prefix), length-prefix, false))
 	}
 	flightAck(flight, int64(window), int64(3*window-1))
 	if got := flight.snapshot(); got.Frames != 0 || got.Bytes != 0 || got.Failed {

@@ -10,12 +10,12 @@ package connect
 // recorded as before.
 //
 // A carrier with retained byte accounting (targets through 32 MiB, the
-// phones') traces its connection for its send flight too
+// phones') runs a send flight for its connection's whole life
 // (installQuicSendFlightWithLimits), which releases the STREAM and DATAGRAM
 // roots it retains by the acknowledgements, losses and probe timeouts it
-// reads from the connection's events for the connection's whole life. That
-// trace keeps the connection recording, so its events are built as before:
-// the tests here measure the carriers without it, the defaults'.
+// hears from quic-go's send flight hook, which builds no event; the tests
+// here measure the defaults' carriers, without it, and
+// transport_h3_send_flight_hook_test.go the iOS carrier, with it.
 
 import (
 	"bufio"
@@ -146,6 +146,13 @@ func h3QlogDefaultSettings(t *testing.T) *PlatformTransportSettings {
 // fresh process.
 func measureH3QlogMessageAllocation(t *testing.T, settings *PlatformTransportSettings, payloadByteCount int, reliability CarrierReliability) h3QlogMessageAllocation {
 	t.Helper()
+	return measureH3QlogMessageAllocationWithWindow(t, settings, payloadByteCount, reliability, nil, nil)
+}
+
+// measureH3QlogMessageAllocation, calling beforeWindow and afterWindow, when
+// set, at the measured round trips' start and end, for a measure of its own.
+func measureH3QlogMessageAllocationWithWindow(t *testing.T, settings *PlatformTransportSettings, payloadByteCount int, reliability CarrierReliability, beforeWindow func(), afterWindow func()) h3QlogMessageAllocation {
+	t.Helper()
 	// every allocation profiled from here; the sampling interval drawn at the
 	// previous rate is spent by the dial and the warm-up long before the
 	// measured round trips
@@ -218,6 +225,9 @@ func measureH3QlogMessageAllocation(t *testing.T, settings *PlatformTransportSet
 	sources.allocated(t)
 	before := collector.Snapshot()
 	qlogBeforeBytes, qlogBeforeObjects := sources.allocated(t)
+	if beforeWindow != nil {
+		beforeWindow()
+	}
 	runtime.GC()
 	beforeBytes, beforeObjects := memoryBoundScratchTransportAllocated()
 	for range h3QlogMessageCount {
@@ -225,6 +235,9 @@ func measureH3QlogMessageAllocation(t *testing.T, settings *PlatformTransportSet
 	}
 	afterBytes, afterObjects := memoryBoundScratchTransportAllocated()
 	qlogAfterBytes, qlogAfterObjects := sources.allocated(t)
+	if afterWindow != nil {
+		afterWindow()
+	}
 	after := collector.Snapshot()
 	return h3QlogMessageAllocation{
 		byteCount:           float64(afterBytes-beforeBytes) / h3QlogMessageCount,
