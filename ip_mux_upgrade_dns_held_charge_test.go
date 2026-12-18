@@ -74,8 +74,10 @@ func TestDnsFlightTakesItsChargeFromTheDnsTargetBeforeItStarts(t *testing.T) {
 			t.Fatal("the dropped question was answered")
 		}
 		_, cacheByteCount := dohCacheTargetTestCached(harness.cache)
-		if n, used := inflightCount(), target.Used(); n != 0 || used != cacheByteCount {
-			t.Fatalf("after the answer %d flights and %d bytes of the target remain, want none and the cached answer's %d", n, used, cacheByteCount)
+		// the flight's charge is at least 4 KiB, the least its two goroutines'
+		// stacks take, and the answer's cache entry and name are far less
+		if n, used := inflightCount(), target.Used(); n != 0 || used < cacheByteCount || kib(4) <= used {
+			t.Fatalf("after the answer %d flights and %d bytes of the target remain, want none and only the cached answer's %d and its name's", n, used, cacheByteCount)
 		}
 	})
 }

@@ -301,7 +301,8 @@ func TestMemoryBoundDnsPipelineFloodAcrossUnderlayChanges(t *testing.T) {
 // distinct documentation addresses), and after each change the tunnel cache
 // holds at most its CacheMaxByteCount (half the owner's dns memory target)
 // and CacheMaxEntries, the reverse index at most ReverseMaxEntries, the dns
-// memory target only the cached answers' charge, no request's reservation,
+// memory target only the cached answers' and the index's charges, no flight's,
+// request's or connection's,
 // and the pipeline no question or goroutine.
 func TestMemoryBoundDnsAnsweredFloodRetainsBoundedState(t *testing.T) {
 	dnsFailoverSynctest(t, func(t *testing.T) {
@@ -363,8 +364,13 @@ func TestMemoryBoundDnsAnsweredFloodRetainsBoundedState(t *testing.T) {
 			if reverseCount := mux.reverse.count(); reverseMaxEntries < reverseCount {
 				t.Errorf("%s: the reverse index holds %d addresses, past %d", label, reverseCount, reverseMaxEntries)
 			}
-			if used := dnsTarget.Used(); used != byteCount {
-				t.Errorf("%s: %d bytes of the dns target are used, want the tunnel cache's %d", label, used, byteCount)
+			reverseByteCount := func() ByteCount {
+				mux.reverse.lock.Lock()
+				defer mux.reverse.lock.Unlock()
+				return mux.reverse.chargeByteCount
+			}()
+			if used := dnsTarget.Used(); used != byteCount+reverseByteCount {
+				t.Errorf("%s: %d bytes of the dns target are used, want the tunnel cache's %d and the reverse index's %d", label, used, byteCount, reverseByteCount)
 			}
 			if state := memoryBoundDnsMeasurePipeline(mux, 0); state != (memoryBoundDnsPipelineState{}) {
 				t.Errorf("%s: the answered flood left %+v", label, state)

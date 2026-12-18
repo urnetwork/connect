@@ -445,6 +445,17 @@ func (self *sniSniffer) shed() {
 	self.clearLocked()
 }
 
+// reclaim lets the partials and QUIC flows that have waited longest go until they give at
+// least byteCount back to the memory target, or none are left: in-flight dns work that
+// lacks the room goes before them (MemoryTarget.AddReclaimer).
+func (self *sniSniffer) reclaim(byteCount ByteCount) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	keepByteCount := max(0, self.chargeByteCount-byteCount)
+	for keepByteCount < self.chargeByteCount && self.evictLongestHeldLocked(nil, nil) {
+	}
+}
+
 // close ends the capture with its owner: every partial and QUIC flow goes, with its
 // charge, and none is held after it. A ClientHello that arrives whole is still read.
 func (self *sniSniffer) close() {

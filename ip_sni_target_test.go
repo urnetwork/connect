@@ -177,6 +177,31 @@ func TestSniSnifferLongestWaitingGoWhenTheTargetLacksTheRoom(t *testing.T) {
 	})
 }
 
+// In-flight work that lacks the room takes it from the partials and QUIC flows
+// that have waited longest, as many as it lacks and no more.
+func TestSniSnifferReclaimLetsTheLongestWaitingGo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newSniTargetTest(t, DefaultSniSettings(), NewMemoryTarget(mib(1)))
+		hello := sniTargetTestHello("kept.example")
+		test.tcp(40000, hello[:1000])
+		time.Sleep(time.Millisecond)
+		test.quic(50000, 0, 0, quicTestLargeClientHello("quic.example")[:1000])
+		time.Sleep(time.Millisecond)
+		test.tcp(40001, hello[:1000])
+		test.assertCharge("held", 2, 1, 0)
+
+		test.sniffer.reclaim(1)
+		test.assertCharge("a byte", 1, 1, 0)
+		test.sniffer.reclaim(1)
+		test.assertCharge("another byte", 1, 0, 0)
+		test.tcp(40001, hello[1000:])
+		AssertEqual(t, []string{"kept.example"}, test.names)
+		test.tcp(40002, hello[:1000])
+		test.sniffer.reclaim(mib(1))
+		test.assertCharge("all", 0, 0, 0)
+	})
+}
+
 // Requests in flight may take the headroom the capture leaves and more. No
 // partial finds room then, even with every other gone, so the ones held stay;
 // a ClientHello that its last segment completes needs none.

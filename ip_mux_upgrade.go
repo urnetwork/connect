@@ -709,6 +709,9 @@ type UpgradeMux struct {
 
 	// unregisterShed removes this mux from the memory-shedder registry on Close.
 	unregisterShed func()
+	// end the reverse index's and the sni capture's giving way to the dns
+	// memory target's work in flight (closeRetained)
+	removeReclaimers []func()
 
 	// inflight coalesces claimed DNS queries by question: one resolution pipeline per
 	// distinct in-flight question, fanning the answer out to the attached responders. Burst
@@ -863,6 +866,7 @@ func NewUpgradeMux(
 	tun, err := CreateTunWithResolver(cancelCtx, tunSettings, dnsResolverSettings(settings))
 	if err != nil {
 		cancel()
+		self.closeRetained()
 		return nil, err
 	}
 	self.fallbackDohCache.Store(buildFallbackDohCache(dnsUpgradeSettings(settings), self.postQuantumRequired))
@@ -883,8 +887,12 @@ func NewUpgradeMux(
 		if failover := self.failoverDohCache.Load(); failover != nil {
 			failover.Close()
 		}
+		if fallback := self.fallbackDohCache.Load(); fallback != nil {
+			fallback.Close()
+		}
 		self.mux.Close()
 		cancel()
+		self.closeRetained()
 		return nil, err
 	}
 	// drop recoverable caches when the host signals memory pressure
@@ -973,6 +981,13 @@ func newUpgradeMuxState(
 	self.sni = newSniSniffer(self.sniSettings, dnsMemoryTarget, func(dstAddr netip.Addr, serverName string) {
 		self.reverse.record([]netip.Addr{dstAddr}, serverName)
 	})
+	// both give way to work in flight that lacks room, after the caches, which
+	// are added later (MemoryTarget.AddReclaimer): an answer can be asked for
+	// again, and a name may not be
+	self.removeReclaimers = []func(){
+		dnsMemoryTarget.AddReclaimer(self.reverse.reclaim),
+		dnsMemoryTarget.AddReclaimer(self.sni.reclaim),
+	}
 	// the lookup log reads its epoch and cap from the live settings
 	// (dnsLookupLimits), so a SetSettings change applies at the next lookup
 	self.dnsLookups = newDnsLookupLog(cancelCtx, self.dnsLookupLimits, log)
@@ -2326,29 +2341,33 @@ func (self *UpgradeMux) reserveDnsFlightWorker(fl *dnsFlight) bool {
 	return true
 }
 
-// The room a flight's charges leave free in a dns memory target: one DoH
-// request and the connection it dials. A flight's requests wait for their
-// reservations (dohClient.admitRequest), so flights that took the last of the
-// room would hold each other until their ResolveTimeout.
-const dnsFlightKeepByteCount = dohQueryReserveByteCount + dohConnReserveByteCount
+// The room a flight's charges leave free in a dns memory target of capacity:
+// one DoH request and the connection it dials, and no more than its caches
+// leave the requests (dohCacheTargetRequestByteCount). A flight's requests
+// wait for their reservations (dohClient.admitRequest), so flights that took
+// the last of the room would hold each other until their ResolveTimeout.
+func dnsFlightKeepByteCount(capacity ByteCount) ByteCount {
+	return min(dohQueryReserveByteCount+dohConnReserveByteCount, dohCacheTargetRequestByteCount(capacity))
+}
 
 // Takes byteCount of a flight's state from the dns memory target without
 // waiting, leaving dnsFlightKeepByteCount free, and reports whether it did. A
 // target too small for both keeps nothing back and admits as TryReserve does.
 func dnsFlightTryReserve(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
-	if capacity := memoryTarget.Capacity(); 0 < capacity && byteCount+dnsFlightKeepByteCount <= capacity {
-		return memoryTarget.TryReserveLeaving(byteCount, dnsFlightKeepByteCount)
+	capacity := memoryTarget.Capacity()
+	if keepByteCount := dnsFlightKeepByteCount(capacity); 0 < capacity && byteCount+keepByteCount <= capacity {
+		return memoryTarget.TryReserveLeaving(byteCount, keepByteCount)
 	}
 	return memoryTarget.TryReserve(byteCount)
 }
 
-// Has the target's cached answers give way to byteCount of a flight's state
+// Has the target's retained state give way to byteCount of a flight's state
 // that found no room (dnsFlightTryReserve). Called with no lock held.
 func dnsFlightReclaim(memoryTarget *MemoryTarget, byteCount ByteCount) {
-	memoryTarget.Reclaim(byteCount, dnsFlightKeepByteCount)
+	memoryTarget.Reclaim(byteCount, dnsFlightKeepByteCount(memoryTarget.Capacity()))
 }
 
-// dnsFlightTryReserve, with the target's cached answers giving way to a
+// dnsFlightTryReserve, with the target's retained state giving way to a
 // charge that finds no room (dnsFlightReclaim). Called with no lock held.
 func dnsFlightReserve(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
 	if dnsFlightTryReserve(memoryTarget, byteCount) {
@@ -2628,8 +2647,8 @@ func isResolverArpaDomain(domain string) bool {
 // stale and goes on refreshing, so the caller answers the query stale at once. The
 // caller checks the cache first (answerFromCache): the caps bound resolution, and
 // an answer the cache holds needs none. A new flight, and a responder that joins one,
-// takes its charge from the dns memory target first, for which the target's cached
-// answers give way; with no room even then the query is dropped as at the caps.
+// takes its charge from the dns memory target first, for which the target's retained
+// state gives way; with no room even then the query is dropped as at the caps.
 func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (newFlight *dnsFlight, answerStale bool) {
 	newFlight, answerStale, refusedTarget, refusedByteCount := self.tryAttachDnsResponder(key, responder)
 	if 0 < refusedByteCount {
@@ -4378,11 +4397,20 @@ func (self *UpgradeMux) AdoptServerNames(prior *UpgradeMux) {
 	self.reverse.adoptFrom(prior.reverse)
 }
 
-func (self *UpgradeMux) Close() {
-	self.cancel()
-	// the names stay readable for a rebuilt mux's AdoptServerNames
+// Gives the charges of the reverse index and the sni capture back to the dns
+// memory target and ends both with the mux. The names stay readable for a
+// rebuilt mux's AdoptServerNames.
+func (self *UpgradeMux) closeRetained() {
+	for _, removeReclaimer := range self.removeReclaimers {
+		removeReclaimer()
+	}
 	self.reverse.close()
 	self.sni.close()
+}
+
+func (self *UpgradeMux) Close() {
+	self.cancel()
+	self.closeRetained()
 	if self.firstLoad != nil {
 		self.firstLoad.Close()
 	}
