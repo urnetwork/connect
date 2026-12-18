@@ -9871,7 +9871,11 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				// if 0 < timeout {
 				var wg sync.WaitGroup
 
-				for _, client := range raceOrderedClients {
+				// Every racer is sent at once, and this goroutine waits for
+				// them all, so it sends to the last racer itself: a raced
+				// group starts one goroutine fewer than it has racers.
+				lastClient := raceOrderedClients[len(raceOrderedClients)-1]
+				for _, client := range raceOrderedClients[:len(raceOrderedClients)-1] {
 					wg.Add(1)
 					go HandleError(func() {
 						defer wg.Done()
@@ -9879,6 +9883,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						send(client)
 					})
 				}
+				HandleError(func() {
+					send(lastClient)
+				})
 
 				wg.Wait()
 				nativeTerminalError = nativeTerminalError || raceTerminalError.Load()
