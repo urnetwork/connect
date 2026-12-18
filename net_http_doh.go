@@ -5409,13 +5409,17 @@ func (self *DohResult) remainingTtl(now time.Time) uint32 {
 
 func Punycode(domain string) (string, error) {
 	name := strings.TrimSpace(domain)
-
-	return idna.New(
-		idna.MapForLookup(),
-		idna.Transitional(true),
-		idna.StrictDomainName(false),
-	).ToASCII(name)
+	return punycodeProfile.ToASCII(name)
 }
+
+// The profile Punycode maps with, built once: a profile holds its options
+// alone and is safe for concurrent use, and building one for each name was
+// five allocations of each lookup and forward.
+var punycodeProfile = idna.New(
+	idna.MapForLookup(),
+	idna.Transitional(true),
+	idna.StrictDomainName(false),
+)
 
 // Logs a stale serve. The domain is a site the person looked up, so it is named
 // only at V(1): a device's log at the default level names no looked-up domain

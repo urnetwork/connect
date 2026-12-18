@@ -3247,6 +3247,12 @@ func DnsQueryHasOpt(p *dnsmessage.Parser) bool {
 // response carries one. A response with no OPT record, or one that does not
 // parse or repack, is returned as it is.
 func DnsResponseWithoutOpt(response []byte) []byte {
+	// a response that walks to its additional records with no OPT record
+	// among them is returned as the unpack would return it, without unpacking
+	// it: a response that has one, or that does not walk, is unpacked
+	if found, ok := dnsResponseHasOpt(response); ok && !found {
+		return response
+	}
 	var message dnsmessage.Message
 	if err := message.Unpack(response); err != nil {
 		return response
@@ -3261,11 +3267,46 @@ func DnsResponseWithoutOpt(response []byte) []byte {
 		return response
 	}
 	message.Additionals = additionals
-	packed, err := message.Pack()
+	// Pack's bytes, into a buffer of the response's size, which a response
+	// less its OPT record fits as a rule, not Pack's 512 bytes
+	packed, err := message.AppendPack(make([]byte, 0, len(response)))
 	if err != nil {
 		return response
 	}
 	return packed
+}
+
+// Whether a DNS response has an OPT record in its additional section, read in
+// place: ok is false for a response that does not walk to the section's end.
+func dnsResponseHasOpt(response []byte) (found bool, ok bool) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(response); err != nil {
+		return false, false
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return false, false
+	}
+	if err := p.SkipAllAnswers(); err != nil {
+		return false, false
+	}
+	if err := p.SkipAllAuthorities(); err != nil {
+		return false, false
+	}
+	for {
+		header, err := p.AdditionalHeader()
+		if err == dnsmessage.ErrSectionDone {
+			return found, true
+		}
+		if err != nil {
+			return false, false
+		}
+		if header.Type == dnsmessage.TypeOPT {
+			found = true
+		}
+		if err := p.SkipAdditional(); err != nil {
+			return false, false
+		}
+	}
 }
 
 // parseHttpsHints extracts the ipv4hint (SvcParamKey 4) and ipv6hint (key 6) addresses from the
@@ -3449,15 +3490,19 @@ func (self *UpgradeMux) forwardTunnelDoh(ctx context.Context, qType dnsmessage.T
 // buildDnsStatusResponse builds a header+question-only response: `rcode` (SERVFAIL for a
 // forward that can never answer) and/or the TC bit (an answer that exceeds UDP/53). Used by
 // the SVCB/HTTPS forward path to fail fast — the claimed type must never be a black hole.
+//
+// Built in a buffer of its size (the header, 12 bytes, and the question: its name's labels and
+// the root, its type and class), not NewBuilder's 512 bytes, and without a compression map: the
+// question's name is the response's one name, which compression leaves as it is.
 func buildDnsStatusResponse(id uint16, question dnsmessage.Question, rcode dnsmessage.RCode, truncated bool) ([]byte, error) {
-	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+	size := 12 + int(question.Name.Length) + 1 + 4
+	builder := dnsmessage.NewBuilder(make([]byte, 0, size), dnsmessage.Header{
 		ID:                 id,
 		Response:           true,
 		RecursionAvailable: true,
 		Truncated:          truncated,
 		RCode:              rcode,
 	})
-	builder.EnableCompression()
 	if err := builder.StartQuestions(); err != nil {
 		return nil, err
 	}
@@ -3468,7 +3513,23 @@ func buildDnsStatusResponse(id uint16, question dnsmessage.Question, rcode dnsme
 }
 
 func buildDnsResponse(id uint16, question dnsmessage.Question, addrs []netip.Addr, ttl uint32) ([]byte, error) {
-	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+	// the response's size, not NewBuilder's 512 bytes: the header (12), the
+	// question's name (its labels and the root), type and class (4), and an
+	// answer an address of the question's family, its name compressed to
+	// the question's (2), its type, class, ttl and data length (10) and the
+	// address
+	addressLength := 0
+	switch question.Type {
+	case dnsmessage.TypeA:
+		addressLength = 4
+	case dnsmessage.TypeAAAA:
+		addressLength = 16
+	}
+	size := 12 + int(question.Name.Length) + 1 + 4
+	if 0 < addressLength {
+		size += len(addrs) * (2 + 10 + addressLength)
+	}
+	builder := dnsmessage.NewBuilder(make([]byte, 0, size), dnsmessage.Header{
 		ID:                 id,
 		Response:           true,
 		RecursionAvailable: true,
