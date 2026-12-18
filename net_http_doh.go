@@ -41,8 +41,8 @@ const (
 	dohServerWeightFloor = 0.05
 	// maxDohResponseBytes caps a DoH response body read (a memory guard); a real DNS answer is tiny
 	// (typically <1 KiB, a few KiB for dnssec-heavy or ech/https records), so this only bounds a
-	// hostile or broken server. It doubles as the per-request reservation unit against the dns
-	// memory target, so the target divided by this is the guaranteed-parallelism floor.
+	// hostile or broken server. A request's charge against the dns memory target holds room for
+	// an answer of the dns flag day size, not for this bound (DohSettings.RequestMemoryByteCount).
 	maxDohResponseBytes = 16 * 1024
 	// dohStaleServeBound is how long past its expiration a resolved answer may still be served
 	// when a FRESH resolution fails (RFC 8767 serve-stale). The failure this exists for is exit
@@ -57,10 +57,6 @@ const (
 	// authoritative answer (records or NXDOMAIN/NODATA), and retained entries stay subject to
 	// the CacheMaxEntries cap in pruneCacheLocked, so the bound adds no unmetered memory.
 	dohStaleServeBound = 5 * time.Minute
-	// dohQueryReserveByteCount is the dns memory target reservation held for the lifetime of one
-	// in-flight DoH HTTP request (the response read cap; the request wire and goroutine are noise
-	// next to it)
-	dohQueryReserveByteCount = maxDohResponseBytes
 	// dnsLookupReserveByteCount is the dns memory target reservation for one plain-dns LookupIP
 	// (small udp/tcp exchanges via net.Resolver, no doh response body)
 	dnsLookupReserveByteCount = 4 * 1024
@@ -153,20 +149,35 @@ func DefaultDohSettings() *DohSettings {
 		// the dns flag day size: a response that fits one UDP/53 answer
 		// (maxForwardedDnsResponse), about three address entries in memory
 		CacheMaxResponseBytes: 1232,
-		DnsResolverSettings:   DefaultDnsResolverSettings(),
+		// a held request measured 3.5 KB of heap and one goroutine at the
+		// runtime's 8 KiB starting stack, and its stream and the read of an
+		// answer of the dns flag day size take 4 KiB more
+		RequestMemoryByteCount: kib(4) + kib(8) + kib(4),
+		// a handshake in progress measured 18-22 KB of tls state and its
+		// goroutine, and a tunnel dial waiting on its SYN three goroutines and
+		// 10-13 KB of endpoint and race state
+		DialMemoryByteCount: kib(40),
+		DnsResolverSettings: DefaultDnsResolverSettings(),
 	}
 }
 
 // dnsTargetHttpConcurrency returns the in-flight http request cap implied by
-// a dns memory target's byte capacity (the capacity divided by the
-// per-request reservation), or `fallback` when there is no target. With a
-// target, the count cap is a generous upper bound and the owner's byte
-// target is the real limiter (see DohSettings.MemoryTarget).
-func dnsTargetHttpConcurrency(targetByteCount ByteCount, fallback int) int {
-	if 0 < targetByteCount {
-		return max(fallback, int(targetByteCount/dohQueryReserveByteCount))
+// a dns memory target's byte capacity (the capacity divided by what one
+// request reserves, dohRequestReserveByteCount), or `fallback` when there is
+// no target. With a target, the count cap is a generous upper bound and the
+// owner's byte target is the real limiter (see DohSettings.MemoryTarget).
+func dnsTargetHttpConcurrency(targetByteCount ByteCount, requestReserveByteCount ByteCount, fallback int) int {
+	if 0 < targetByteCount && 0 < requestReserveByteCount {
+		return max(fallback, int(targetByteCount/requestReserveByteCount))
 	}
 	return fallback
+}
+
+// What one DoH request reserves from the dns memory target when it is
+// admitted (dohClient.admitRequest): its own charge, and the charge of the
+// dial it may start (DohSettings.RequestMemoryByteCount, DialMemoryByteCount).
+func dohRequestReserveByteCount(settings *DohSettings) ByteCount {
+	return max(0, settings.RequestMemoryByteCount) + max(0, settings.DialMemoryByteCount)
 }
 
 // dnsTargetCacheEntries derives a resolver cache entry cap from a dns memory
@@ -453,13 +464,42 @@ type DohSettings struct {
 	CacheMaxResponseBytes int
 	DnsResolverSettings   *DnsResolverSettings
 	// MemoryTarget, when set, is the owner's live dns byte budget: every
-	// in-flight DoH request reserves the response read ceiling
-	// (`dohQueryReserveByteCount`) from it for the request's lifetime, and
-	// plain-dns lookups reserve a smaller unit — so the owner's in-flight
-	// resolution memory tracks the target, waiting (not failing) when it is
-	// exhausted. The owner shares one target across its caches (e.g. the
-	// mux's tunnel + fallback resolvers). nil disables the byte bound.
+	// DoH request reserves its measured cost from it when it is admitted,
+	// with the cost of the dial it may start (RequestMemoryByteCount,
+	// DialMemoryByteCount), waiting in its launcher (not failing) while the
+	// target is exhausted, and plain-dns lookups reserve a smaller unit, so
+	// the owner's in-flight resolution memory tracks the target. The owner
+	// shares one target across its caches (e.g. the mux's tunnel + fallback
+	// resolvers), and the mux charges its flights to it too
+	// (DnsUpgradeSettings.FlightMemoryByteCount). nil disables the byte bound.
 	MemoryTarget *MemoryTarget
+	// What one DoH request is charged against MemoryTarget, in bytes, from
+	// its admission (dohClient.admitRequest) until it ends: its goroutine,
+	// the request it builds, its http/2 stream and its response read. 16 KiB:
+	// 64 requests held on a stalled server measured 2.7-3.5 KB of heap each
+	// (memory_bound_ios_dns_path_test.go), their goroutines the runtime's
+	// starting stack, 8 KiB in those runs, and a stream reading an answer of
+	// the dns flag day size (1232 bytes, the most the cache and a client's
+	// UDP/53 take) holds a 2 KiB stream buffer and a 2 KiB read. A larger
+	// answer, read up to maxDohResponseBytes, goes past the charge: an error
+	// of the estimate, which the measured backstop bounds
+	// (memory_backstop.go). Non-positive charges nothing.
+	RequestMemoryByteCount ByteCount
+	// What one connection dial of the DoH http clients is charged against
+	// MemoryTarget, in bytes, from its tcp dial through its tls handshake: an
+	// admitted request reserves it beside its own charge, since it may dial,
+	// and the dial it starts takes the charge over (dohRequestDialCharge)
+	// and gives it back when the dial ends, which can be after the request
+	// ends; a request that rides a pooled connection gives it back when it
+	// has its connection. A dial with no such charge to take (a second dial
+	// of one request) waits for its own within its context. 40 KiB: 64
+	// handshakes held in progress measured 18-22 KB of tls state each and
+	// their goroutines the 8 KiB starting stack, and a tunnel dial held on
+	// its SYN three goroutines (the dial and the tun's two race workers,
+	// 24 KiB) and 10-13 KB of gVisor endpoint and race state
+	// (memory_bound_ios_dns_path_tun_test.go). The connection a dial leaves
+	// pooled is not charged. Non-positive charges nothing.
+	DialMemoryByteCount ByteCount
 	// ServerStatsSeed, when set, pre-loads the per-server success stats with the given
 	// scores (url -> score, clamped to dohSeedMaxScore) at construction, so the weighted
 	// fan-out order starts from the last session's experience — the first queries go to the
@@ -640,9 +680,22 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 // after its handshake, before a request goes out on it
 // (net_http_doh_key_exchange.go); nil holds none.
 func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, tlsNameCounts *dohTlsNameCounts, keyExchangeHold *dohKeyExchangeHold) *http.Client {
+	// plain http urls only: every https dial is DialTLSContext's, below.
+	// Charged against the dns memory target as an https dial is
+	// (dohChargeDial).
+	var plainDialContext DialContextFunction
+	if dialContext != nil {
+		plainDialContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+			releaseDial, err := dohChargeDial(ctx, settings)
+			if err != nil {
+				return nil, err
+			}
+			defer releaseDial()
+			return dialContext(ctx, network, address)
+		}
+	}
 	tr := &http.Transport{
-		// plain http urls only: every https dial is DialTLSContext's, below
-		DialContext: dialContext,
+		DialContext: plainDialContext,
 		// Request cancellation releases httpSem, but net/http may keep its
 		// reusable dial alive. Bound dialing, handshaking and pooled sockets
 		// per resolver origin in this transport, including those detached dials.
@@ -706,8 +759,16 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// handshakes, named or not, verifies the server's chain through the cache
 	// for the server name that handshake carries, as Go's tls would verify it
 	// (net_http_doh_tls.go).
+	//
+	// The dial, from its tcp dial through its handshake, its nameless retry
+	// included, is charged against the dns memory target (dohChargeDial).
 	log := loggerOrDefault(settings.Log)
 	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+		releaseDial, err := dohChargeDial(ctx, settings)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseDial()
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			host = address
@@ -1484,7 +1545,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 
 	maxResolutions := settings.MaxConcurrentResolutions
 	if maxResolutions <= 0 {
-		maxResolutions = 4 * dnsTargetHttpConcurrency(settings.MemoryTarget.Capacity(), 16)
+		maxResolutions = 4 * dnsTargetHttpConcurrency(settings.MemoryTarget.Capacity(), dohRequestReserveByteCount(settings), 16)
 	}
 
 	// a pinned DoH server host is dialed at its addresses on both paths and never
@@ -1559,8 +1620,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
 
 	return &DohCache{
-		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
-		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
+		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, requestMemoryByteCount: settings.RequestMemoryByteCount, dialMemoryByteCount: settings.DialMemoryByteCount, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls},
+		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, requestMemoryByteCount: settings.RequestMemoryByteCount, dialMemoryByteCount: settings.DialMemoryByteCount, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls},
 		remoteResolver:        remoteResolver,
 		localResolver:         localResolver,
 		bootstrapLookupIP:     newBootstrapPlainDnsLookup(settings, lifecycle, netDialer),
@@ -1596,7 +1657,7 @@ func maxConcurrentHttpRequests(settings *DohSettings) int {
 	if 0 < settings.MaxConcurrentHttpRequests {
 		return settings.MaxConcurrentHttpRequests
 	}
-	return dnsTargetHttpConcurrency(settings.MemoryTarget.Capacity(), 16)
+	return dnsTargetHttpConcurrency(settings.MemoryTarget.Capacity(), dohRequestReserveByteCount(settings), 16)
 }
 
 func newDohPrimarySem(httpConcurrency int, hedgeReserve int) chan struct{} {
@@ -1761,7 +1822,7 @@ func (self *DohCache) Warm(ctx context.Context, serverCount int) bool {
 		go HandleError(func() {
 			defer warmWg.Done()
 			defer client.releaseRequest(admission)
-			result, queryErr := client.queryWireDetailed(queryCtx, dohUrl, "A", dohWarmDomain)
+			result, queryErr := client.queryWireDetailed(admission.context(queryCtx), dohUrl, "A", dohWarmDomain)
 			// a built-in endpoint's filtered answer earns no success credit here
 			// either (see dohBuiltInEndpoints)
 			if dohEndpointGuarded(dohUrl) {
@@ -1861,7 +1922,7 @@ func (self *DohCache) probe(ctx context.Context, name string) []DnsResolverProbe
 		go HandleError(func() {
 			defer probeWg.Done()
 			defer client.releaseRequest(admission)
-			data, err := client.queryWireRawDetailed(queryCtx, dohUrl, dnsmessage.TypeA, asciiName)
+			data, err := client.queryWireRawDetailed(admission.context(queryCtx), dohUrl, dnsmessage.TypeA, asciiName)
 			if err != nil {
 				results[i].Err = err
 				return
@@ -2150,6 +2211,19 @@ func (self *DohCache) staleLookup(recordType string, domain string, now time.Tim
 		return nil, false
 	}
 	return r.Addrs(), true
+}
+
+// Whether the cache keeps an expired answer of q that is still stale-usable,
+// a raw response (staleForward) when raw, else addresses (staleLookup), without
+// copying it. False for a nil cache.
+func (self *DohCache) staleUsable(q DohKey, raw bool, now time.Time) bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	r := self.queryResultExpiration[q]
+	return r != nil && (r.Response != nil) == raw && !r.Valid(now, self.settings.MissExpiration) && r.staleUsable(now)
 }
 
 // Whether the cache keeps the raw responses (Forward) of a record type: HTTPS
@@ -2762,21 +2836,23 @@ func DohQueryTxt(ctx context.Context, settings *DohSettings, name string) []stri
 	)
 	leadDohUrls := dohLeadUrls(settings)
 	c := &dohClient{
-		httpClient:            httpClient,
-		postQuantumHttpClient: postQuantumHttpClient,
-		postQuantumRequired:   settings.PostQuantumRequired,
-		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
-		path:                  dohRemoteDialPath(settings),
-		log:                   loggerOrDefault(settings.Log),
-		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
-		primarySem:            newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
-		followerSem:           newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
-		activeQueries:         &atomic.Int64{},
-		stats:                 nil,
-		memoryTarget:          settings.MemoryTarget,
-		lifecycle:             lifecycle,
-		siblings:              dohServerSiblings(settings.DnsResolverSettings),
-		leadDohUrls:           leadDohUrls,
+		httpClient:             httpClient,
+		postQuantumHttpClient:  postQuantumHttpClient,
+		postQuantumRequired:    settings.PostQuantumRequired,
+		testingBuiltInDohUrl:   settings.testingBuiltInDohUrl,
+		path:                   dohRemoteDialPath(settings),
+		log:                    loggerOrDefault(settings.Log),
+		httpSem:                make(chan struct{}, maxConcurrentHttpRequests(settings)),
+		primarySem:             newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
+		followerSem:            newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
+		activeQueries:          &atomic.Int64{},
+		stats:                  nil,
+		memoryTarget:           settings.MemoryTarget,
+		requestMemoryByteCount: settings.RequestMemoryByteCount,
+		dialMemoryByteCount:    settings.DialMemoryByteCount,
+		lifecycle:              lifecycle,
+		siblings:               dohServerSiblings(settings.DnsResolverSettings),
+		leadDohUrls:            leadDohUrls,
 	}
 	// both families' servers: a txt answer has no family of its own
 	result := c.queryResult(ctx, remoteDohUrls(settings, 0), "TXT", settings, name)
@@ -2869,21 +2945,23 @@ func dohQueryWithClient(
 	// (nil stats -> uniform-random fan-out order within the lead and the other servers)
 	leadDohUrls := dohLeadUrls(settings)
 	c := &dohClient{
-		httpClient:            httpClient,
-		postQuantumHttpClient: postQuantumHttpClient,
-		postQuantumRequired:   settings.PostQuantumRequired,
-		testingBuiltInDohUrl:  settings.testingBuiltInDohUrl,
-		path:                  path,
-		log:                   loggerOrDefault(settings.Log),
-		httpSem:               make(chan struct{}, maxConcurrentHttpRequests(settings)),
-		primarySem:            newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
-		followerSem:           newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
-		activeQueries:         &atomic.Int64{},
-		stats:                 nil,
-		memoryTarget:          settings.MemoryTarget,
-		lifecycle:             lifecycle,
-		siblings:              dohServerSiblings(settings.DnsResolverSettings),
-		leadDohUrls:           leadDohUrls,
+		httpClient:             httpClient,
+		postQuantumHttpClient:  postQuantumHttpClient,
+		postQuantumRequired:    settings.PostQuantumRequired,
+		testingBuiltInDohUrl:   settings.testingBuiltInDohUrl,
+		path:                   path,
+		log:                    loggerOrDefault(settings.Log),
+		httpSem:                make(chan struct{}, maxConcurrentHttpRequests(settings)),
+		primarySem:             newDohPrimarySem(maxConcurrentHttpRequests(settings), settings.DohServerHedgeReserve),
+		followerSem:            newDohFollowerSem(maxConcurrentHttpRequests(settings), settings.DohServerLeadReserve, leadDohUrls),
+		activeQueries:          &atomic.Int64{},
+		stats:                  nil,
+		memoryTarget:           settings.MemoryTarget,
+		requestMemoryByteCount: settings.RequestMemoryByteCount,
+		dialMemoryByteCount:    settings.DialMemoryByteCount,
+		lifecycle:              lifecycle,
+		siblings:               dohServerSiblings(settings.DnsResolverSettings),
+		leadDohUrls:            leadDohUrls,
 	}
 	result := c.queryResult(ctx, remoteDohUrls(settings, ipVersion), recordType, settings, domains...)
 	observation.finish(settings.Log, dohFinalResolverOutcome(callerCtx, 0 < len(result.AddrTtls), result.Miss, false))
@@ -3009,6 +3087,10 @@ type dohClient struct {
 	// the owner's live dns byte budget (see DohSettings.MemoryTarget).
 	// nil disables the byte bound.
 	memoryTarget *MemoryTarget
+	// what a request and the dial it may start are charged against
+	// memoryTarget (DohSettings.RequestMemoryByteCount, DialMemoryByteCount)
+	requestMemoryByteCount ByteCount
+	dialMemoryByteCount    ByteCount
 	// nil only for caller-owned HTTP clients supplied to DohQueryWithClient.
 	lifecycle *dohCacheLifecycle
 	// captureRoute is true only when the remote DoH client dials through an
@@ -3435,16 +3517,95 @@ type dohRequestAdmission struct {
 	// the network path generation an ordinary slot counts under
 	// (dohCacheLifecycle.slotAdmitted)
 	generation uint64
+	// the dial part of the reservation, which the request carries in its
+	// context (context) for the dial it may start
+	dialCharge *dohRequestDialCharge
+}
+
+// The request's context: ctx, carrying the dial part of its reservation to
+// the dial it may start (dohChargeDial).
+func (self dohRequestAdmission) context(ctx context.Context) context.Context {
+	if self.dialCharge == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, dohRequestDialChargeKey{}, self.dialCharge)
+}
+
+// The context value that carries an admitted request's dohRequestDialCharge.
+type dohRequestDialChargeKey struct{}
+
+// The dial part of one admitted request's reservation against the dns memory
+// target (DohSettings.DialMemoryByteCount). The first connection dial started
+// for the request takes it over (dohChargeDial) and gives it back when the
+// dial ends, which can be after the request ends: net/http finishes a dial
+// whose request gave up, for the next request. A request that dials nothing
+// gives it back once it has its connection, or when it ends. Exactly one of
+// them releases it. Safe for concurrent use.
+type dohRequestDialCharge struct {
+	memoryTarget *MemoryTarget
+	// zero for a request admitted past the target (a recovery slot without
+	// headroom): its dial goes past the target too
+	byteCount ByteCount
+	taken     atomic.Bool
+}
+
+// Takes the charge over, and reports whether this caller holds it now: only
+// the first caller does.
+func (self *dohRequestDialCharge) take() bool {
+	return self.taken.CompareAndSwap(false, true)
+}
+
+// Releases the charge held after take.
+func (self *dohRequestDialCharge) release() {
+	if 0 < self.byteCount {
+		self.memoryTarget.Release(self.byteCount)
+	}
+}
+
+// Releases the charge unless a dial took it. Nil gives back nothing.
+func (self *dohRequestDialCharge) giveBack() {
+	if self != nil && self.take() {
+		self.release()
+	}
+}
+
+// The dial charge an admitted request's context carries, nil for none.
+func dohRequestDialChargeOf(ctx context.Context) *dohRequestDialCharge {
+	charge, _ := ctx.Value(dohRequestDialChargeKey{}).(*dohRequestDialCharge)
+	return charge
+}
+
+// Charges one connection dial of a DoH http client against the dns memory
+// target until it ends (DohSettings.DialMemoryByteCount): the dial part of the
+// reservation of the request that started it, which ctx carries (net/http
+// keeps the request's context values for its dials), or else, for a dial with
+// none to take (a second dial of one request), its own, waited for within ctx.
+// The returned release gives it back, once the dial has its connection or
+// failed.
+func dohChargeDial(ctx context.Context, settings *DohSettings) (release func(), err error) {
+	if charge := dohRequestDialChargeOf(ctx); charge != nil && charge.take() {
+		return charge.release, nil
+	}
+	byteCount := max(0, settings.DialMemoryByteCount)
+	if !settings.MemoryTarget.Acquire(ctx, byteCount) {
+		return nil, context.Cause(ctx)
+	}
+	return func() {
+		settings.MemoryTarget.Release(byteCount)
+	}, nil
 }
 
 // Admits one request of a launcher, in lock order: the first-wave share of a
 // warm path when primary (primarySem), the share of the servers outside the
 // lead tier when follower (followerSem), the in-flight slot (httpSem), then
-// the byte reservation against the owner's dns memory target, which a request
-// holds for up to a full response read. Waiting work parks in the launcher
-// rather than in one goroutine per request. It takes nothing and returns
-// false when ctx ends first. A true return hands the admission to the
-// request, which gives it back with releaseRequest.
+// the byte reservation against the owner's dns memory target: the request's
+// own charge and that of the dial it may start (DohSettings.
+// RequestMemoryByteCount, DialMemoryByteCount), so that a dial never waits
+// for memory while its request holds some, and a waiting request holds no
+// goroutine of its own. Waiting work parks in the launcher rather than in one
+// goroutine per request. It takes nothing and returns false when ctx ends
+// first. A true return hands the admission to the request, which gives it
+// back with releaseRequest.
 //
 // While requests admitted before a network change still hold slots, a wait
 // for any of the ordinary shares also ends at a free recovery slot
@@ -3459,6 +3620,8 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 	if ctx.Err() != nil {
 		return dohRequestAdmission{}, false
 	}
+	requestByteCount := max(0, self.requestMemoryByteCount)
+	dialByteCount := max(0, self.dialMemoryByteCount)
 	// whether sem was taken, or else a recovery slot
 	acquire := func(sem chan struct{}) (acquired bool, recovery bool) {
 		if sem == nil {
@@ -3490,10 +3653,16 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 			<-self.lifecycle.recoverySem
 			return dohRequestAdmission{}, false
 		}
-		return dohRequestAdmission{
+		admission := dohRequestAdmission{
 			recovery: true,
-			reserved: self.memoryTarget.TryReserve(dohQueryReserveByteCount),
-		}, true
+			reserved: self.memoryTarget.TryReserve(requestByteCount + dialByteCount),
+		}
+		// past the target, the request's dial goes past it too
+		admission.dialCharge = &dohRequestDialCharge{memoryTarget: self.memoryTarget}
+		if admission.reserved {
+			admission.dialCharge.byteCount = dialByteCount
+		}
+		return admission, true
 	}
 	var primarySem chan struct{}
 	if primary {
@@ -3527,14 +3696,14 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 		}
 		return dohRequestAdmission{}, false
 	}
-	if !self.memoryTarget.Acquire(ctx, dohQueryReserveByteCount) {
+	if !self.memoryTarget.Acquire(ctx, requestByteCount+dialByteCount) {
 		release(self.httpSem)
 		release(followerSem)
 		release(primarySem)
 		return dohRequestAdmission{}, false
 	}
 	if ctx.Err() != nil {
-		self.memoryTarget.Release(dohQueryReserveByteCount)
+		self.memoryTarget.Release(requestByteCount + dialByteCount)
 		release(self.httpSem)
 		release(followerSem)
 		release(primarySem)
@@ -3544,6 +3713,10 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 		primary:  primary,
 		follower: follower,
 		reserved: true,
+		dialCharge: &dohRequestDialCharge{
+			memoryTarget: self.memoryTarget,
+			byteCount:    dialByteCount,
+		},
 	}
 	if self.lifecycle != nil {
 		admission.generation = self.lifecycle.slotAdmitted(ctx)
@@ -3551,11 +3724,15 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 	return admission, true
 }
 
-// Gives back an admission of admitRequest.
+// Gives back an admission of admitRequest: the request's charge, and the
+// dial part unless a dial took it.
 func (self *dohClient) releaseRequest(admission dohRequestAdmission) {
 	if admission.reserved {
-		self.memoryTarget.Release(dohQueryReserveByteCount)
+		if requestByteCount := max(0, self.requestMemoryByteCount); 0 < requestByteCount {
+			self.memoryTarget.Release(requestByteCount)
+		}
 	}
+	admission.dialCharge.giveBack()
 	if admission.recovery {
 		<-self.lifecycle.recoverySem
 		return
@@ -3685,7 +3862,7 @@ func (self *dohClient) queryResultPass(
 					stalls.launched(dohUrl)
 					go HandleError(func() {
 						defer self.releaseRequest(admission)
-						result, err := self.queryWireDetailed(queryCtx, dohUrl, recordType, name)
+						result, err := self.queryWireDetailed(admission.context(queryCtx), dohUrl, recordType, name)
 						result.Server = dohUrl
 						// the policy-filter guard covers built-in endpoints only: a server the
 						// user chose answers as it answers (see dohBuiltInEndpoints)
@@ -3958,8 +4135,14 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	var route atomic.Pointer[DohRoute]
 	// the cache's connection the request rode (dohPathConnOf), nil for none
 	var usedConn atomic.Pointer[dohPathConn]
+	// the dial part of the request's reservation, nil for none
+	dialCharge := dohRequestDialChargeOf(ctx)
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
+			// with its connection the request starts no dial: a dial it
+			// started holds the charge until it ends, and otherwise it is
+			// given back now
+			dialCharge.giveBack()
 			usedConn.Store(dohPathConnOf(info.Conn))
 			if !self.captureRoute {
 				return
@@ -4136,7 +4319,7 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 
 				go HandleError(func() {
 					defer self.releaseRequest(admission)
-					data, err := self.queryWireRawDetailed(queryCtx, dohUrl, qType, name)
+					data, err := self.queryWireRawDetailed(admission.context(queryCtx), dohUrl, qType, name)
 					// a built-in endpoint's policy-filtered response is no answer: the next
 					// server is tried (see dohBuiltInEndpoints); a server the user chose is
 					// forwarded as it answers

@@ -204,7 +204,8 @@ func testDohSwitchReceive[T any](t *testing.T, c chan T, count int, timeout time
 // A mux with the synthetic resolver behind its tunnel DoH, no host fallback,
 // a question deadline no test reaches, and a dns memory target as a device
 // sets one, which opens the tunnel DoH's full wave of request slots
-// (DnsUpgradeSettings.DohHttpWaveSize). It is mid-session: its tunnel DoH has
+// (DnsUpgradeSettings.DohHttpWaveSize) and funds a test's every question's
+// flight beside the wave's requests (DnsUpgradeSettings.FlightMemoryByteCount). It is mid-session: its tunnel DoH has
 // answered once, and the warm lease of that answer has passed, as on a phone
 // left idle, so the tunnel DoH is cold without a cap before the change, as
 // the field logs show it.
@@ -212,7 +213,7 @@ func newTestDohSwitchMux(t *testing.T, honorsCancel bool) (*UpgradeMux, *ipMuxRe
 	t.Helper()
 	mux, rec := newTestPresetMux(t, func(settings *UpgradeMuxSettings) {
 		settings.Dns.ResolveTimeout = time.Hour
-		settings.Dns.MemoryTarget = NewMemoryTarget(1024 * 1024)
+		settings.Dns.MemoryTarget = NewMemoryTarget(2 * 1024 * 1024)
 	})
 	resolver := newTestDohSwitchResolver(t, mux, honorsCancel)
 	// runs before the mux closes, so a request that waits past its cancel

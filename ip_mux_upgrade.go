@@ -192,14 +192,37 @@ type DnsUpgradeSettings struct {
 	ReverseMaxEntries int
 	// MaxInflightQueries caps the distinct DNS questions the mux resolves concurrently.
 	// Identical concurrent queries (client retransmits, duplicate lookups) coalesce onto one
-	// resolution pipeline, so this bounds the pipelines — and with them the mux's burst
-	// memory — regardless of client behavior. A claimed query beyond the cap is dropped
-	// unanswered; the client retries and lands in a freed slot. A flight stalled on its
-	// ResolveTimeout keeps its responders and pipeline goroutines, and no ledger charges
-	// them; only its DoH requests reserve from MemoryTarget. A low-tier count
-	// (MemoryLowTierCount): 96, 32 in the iOS packet tunnel. Non-positive uses
-	// defaultMaxInflightDnsQueries.
+	// resolution pipeline, so this bounds the pipelines regardless of client behavior. A
+	// claimed query beyond the cap is dropped unanswered; the client retries and lands in a
+	// freed slot. The count is a cap beside MemoryTarget, which bounds the flights' memory
+	// (FlightMemoryByteCount). A low-tier count (MemoryLowTierCount): 96, 32 in the iOS
+	// packet tunnel. Non-positive uses defaultMaxInflightDnsQueries.
 	MaxInflightQueries int
+	// What a new flight (dnsFlight, the pipeline of one in-flight question) is charged
+	// against MemoryTarget, in bytes: FlightMemoryByteCount for its heap, and
+	// FlightGoroutineMemoryByteCount for each goroutine its pipeline runs (an address
+	// question's tunnel worker and its fan-out's launcher; a forwarded type's outer worker,
+	// tunnel worker, results waiter and launcher; and a fallback and a stale worker when
+	// they will run, dnsFlightPlan). The charge is reserved when the flight is created
+	// (attachDnsResponder) and released once, when it retires, on every path; a question
+	// whose flight the target cannot fund, with room left for FlightRequestHeadroomCount
+	// requests, is dropped unanswered as at MaxInflightQueries, and the client retries.
+	// FlightMemoryByteCount, 8 KiB: 32 flights held on a stalled tunnel measured 4.2-6.6 KB
+	// of heap each, the flight, its responders, contexts and timers, and its resolution's
+	// state in the DoH cache (memory_bound_ios_dns_path_test.go). Non-positive charges no
+	// heap.
+	FlightMemoryByteCount ByteCount
+	// FlightGoroutineMemoryByteCount, 8 KiB: the runtime's starting stack in those runs
+	// (/gc/stack/starting-size, 4 or 8 KiB), and 64 to 224 held goroutines of flights,
+	// requests and dials measured 4.1-8 KB of stack each. Non-positive charges no stacks.
+	FlightGoroutineMemoryByteCount ByteCount
+	// How many DoH requests, each with the dial it may start (DohSettings.
+	// RequestMemoryByteCount, DialMemoryByteCount), a new flight must leave MemoryTarget
+	// room for: the flights reserve first, from the packet path, and their requests wait for
+	// what is left, so without the room the flights could hold the whole target and their
+	// requests wait out ResolveTimeout. 2: one flight's servers (DohMaxServersPerQuery).
+	// Less than one leaves room for one.
+	FlightRequestHeadroomCount int
 	// MaxRespondersPerQuestion caps the client queries attached to one in-flight question
 	// (distinct transaction ids or ports; a retransmit of an attached query attaches
 	// nothing), so a flood of one question stays bounded. A query past the cap is dropped
@@ -291,12 +314,12 @@ type DnsUpgradeSettings struct {
 	// no lookups.
 	LookupEpochMaxCount int
 	// MemoryTarget, when set, is the owner's live dns byte budget, shared by
-	// the mux's tunnel and fallback resolver caches: every in-flight DoH
-	// request reserves the response read ceiling from it, so the owner's
-	// total in-flight resolution memory tracks the target (see
-	// DohSettings.MemoryTarget). The concurrency caps also derive from its
-	// capacity. The device stamps its per-instance target here. nil keeps
-	// the conservative fixed caps.
+	// the mux's flights (FlightMemoryByteCount) and its tunnel and fallback
+	// resolver caches, whose every DoH request reserves its cost and that of
+	// the dial it may start (see DohSettings.MemoryTarget), so the owner's
+	// total in-flight resolution memory tracks the target. The concurrency
+	// caps also derive from its capacity. The device stamps its per-instance
+	// target here. nil keeps the conservative fixed caps.
 	MemoryTarget *MemoryTarget
 	// PostQuantumRequired, when set, reports the owner's post quantum
 	// setting. While it reports true, every DoH resolver of the mux, the
@@ -454,6 +477,12 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			// goroutines, where 96 of 32 held 3.5 MB
 			MaxInflightQueries:       MemoryLowTierCount(defaultMaxInflightDnsQueries, 32),
 			MaxRespondersPerQuestion: MemoryLowTierCount(defaultMaxDnsRespondersPerQuestion, 8),
+			// the measured heap of a held flight, 4.2-6.6 KB, and the
+			// runtime's starting stack for each of its goroutines
+			FlightMemoryByteCount:          kib(8),
+			FlightGoroutineMemoryByteCount: kib(8),
+			// one flight's servers (DohMaxServersPerQuery)
+			FlightRequestHeadroomCount: 2,
 			// handicapped local fallback, when the owner enables it: if the tunnel-DoH hasn't
 			// answered within 1s, also resolve over the local host egress. A real multi-origin Android page exposed the
 			// former 5s value directly as a 5.29s DNS tail when a stale first-choice DoH server
@@ -748,12 +777,13 @@ func dohRequestTimeout(settings *UpgradeMuxSettings) time.Duration {
 }
 
 // The request slots of one of the mux's DoH caches: what the memory target's
-// capacity allows over a request's reservation, at least floor, capped at
-// waveSize (DnsUpgradeSettings.DohHttpWaveSize, DohHttpConcurrencyFloor). A
+// capacity allows over a request's reservation (dohRequestReserveByteCount of
+// the cache's settings), at least floor, capped at waveSize
+// (DnsUpgradeSettings.DohHttpWaveSize, DohHttpConcurrencyFloor). A
 // non-positive waveSize caps nothing; zero, with a non-positive floor, no
 // target and no wave, leaves the DoH cache its default.
-func muxDohHttpConcurrency(capacity ByteCount, floor int, waveSize int) int {
-	concurrency := dnsTargetHttpConcurrency(capacity, floor)
+func muxDohHttpConcurrency(capacity ByteCount, requestReserveByteCount ByteCount, floor int, waveSize int) int {
+	concurrency := dnsTargetHttpConcurrency(capacity, requestReserveByteCount, floor)
 	if 0 < waveSize && (concurrency <= 0 || waveSize < concurrency) {
 		concurrency = waveSize
 	}
@@ -787,7 +817,7 @@ func buildFallbackDohCache(dns *DnsUpgradeSettings, postQuantumRequired func() b
 	// then draws from the same owner byte target as the primary (see DohSettings.MemoryTarget)
 	// — but stay wave-capped like the primary (the shared-pipe bound; see NewUpgradeMux).
 	dohSettings.MemoryTarget = memoryTarget
-	fallbackHttpConcurrency := muxDohHttpConcurrency(memoryTarget.Capacity(), dns.FallbackDohHttpConcurrencyFloor, dns.FallbackDohHttpWaveSize)
+	fallbackHttpConcurrency := muxDohHttpConcurrency(memoryTarget.Capacity(), dohRequestReserveByteCount(dohSettings), dns.FallbackDohHttpConcurrencyFloor, dns.FallbackDohHttpWaveSize)
 	dohSettings.MaxConcurrentHttpRequests = fallbackHttpConcurrency
 	dohSettings.MaxConcurrentResolutions = 2 * fallbackHttpConcurrency
 	if 0 < dns.FallbackDohMaxServersPerQuery {
@@ -1029,7 +1059,7 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// in-flight requests' reservations stay inside the target together
 	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(dnsMemoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 2)
 	// the wave caps what the byte target allows (DnsUpgradeSettings.DohHttpWaveSize)
-	muxHttpConcurrency := muxDohHttpConcurrency(dnsMemoryTarget.Capacity(), concurrencyFloor, waveSize)
+	muxHttpConcurrency := muxDohHttpConcurrency(dnsMemoryTarget.Capacity(), dohRequestReserveByteCount(dohSettings), concurrencyFloor, waveSize)
 	dohSettings.MaxConcurrentResolutions = 2 * muxHttpConcurrency
 	dohSettings.MaxConcurrentHttpRequests = muxHttpConcurrency
 	// record doh server name resolutions into the ip→hostname reverse index,
@@ -2164,9 +2194,15 @@ type dnsResponder struct {
 }
 
 // dnsFlight is the shared resolution pipeline for one in-flight question (see
-// UpgradeMux.inflight). All fields are guarded by inflightLock.
+// UpgradeMux.inflight). All fields are guarded by inflightLock, but plan, which
+// is set when the flight is created and only read after.
 type dnsFlight struct {
-	responders []dnsResponder
+	// the goroutines the pipeline runs, and the flight's charge
+	plan dnsFlightPlan
+	// the part of the charge not yet released: plan.byteCount until the
+	// flight retires (retireDnsFlight), then zero
+	reservedByteCount ByteCount
+	responders        []dnsResponder
 	// replied is set when responders have been snapshotted; the generation
 	// remains installed until its workers/accounting finish, so late arrivals
 	// cannot join a snapshot that was already delivered.
@@ -2185,6 +2221,82 @@ type dnsFlight struct {
 	// authoritative answer cancels its losing sibling, and the flight remains
 	// in inflight until all workers have observed cancellation and exited.
 	cancel context.CancelFunc
+}
+
+// What a new flight's pipeline runs (startDnsPipeline, startRawForwardPipeline),
+// decided before the flight is created, so that the flight is charged for each
+// of its goroutines against the dns MemoryTarget
+// (DnsUpgradeSettings.FlightMemoryByteCount) and the pipeline runs no more.
+type dnsFlightPlan struct {
+	// a forwarded type (startRawForwardPipeline), else an address question
+	forward bool
+	// the host fallback the flight races after its handicap, nil for none
+	fallback *DohCache
+	// the RFC 8767 client response timer runs: the tunnel cache keeps an
+	// expired answer still stale-usable
+	stale bool
+	// the target the flight is charged against, nil for none
+	memoryTarget *MemoryTarget
+	// the flight's charge
+	byteCount ByteCount
+	// the room the charge must leave in memoryTarget for the requests
+	// (DnsUpgradeSettings.FlightRequestHeadroomCount)
+	headroomByteCount ByteCount
+}
+
+// The plan of a new flight for key, a question of qType, under the live
+// settings: its fallback worker when a fallback is configured with a handicap
+// and its window is open (DnsUpgradeSettings.FallbackUntilTunnelReady), its
+// stale worker when StaleAnswerTimeout is set and the tunnel cache in use keeps
+// a stale-usable answer, and its charge.
+func (self *UpgradeMux) newDnsFlightPlan(key DohKey, qType dnsmessage.Type) dnsFlightPlan {
+	plan := dnsFlightPlan{
+		forward: key.RecordType != "A" && key.RecordType != "AAAA",
+	}
+	dns := self.settings.Load().Dns
+	if dns == nil {
+		return plan
+	}
+	if fallback := self.fallbackDohCache.Load(); fallback != nil && 0 < dns.LocalFallbackTimeout && self.fallbackWindowOpen(dns.FallbackUntilTunnelReady) {
+		plan.fallback = fallback
+	}
+	tunnelCache, _ := self.activeTunnelDohCache()
+	if 0 < dns.StaleAnswerTimeout {
+		// an answer fresh now is answered from the cache (answerFromCache)
+		plan.stale = tunnelCache.staleUsable(key, plan.forward, time.Now())
+	}
+	// an address question's tunnel worker and its fan-out's launcher; a
+	// forwarded type's outer worker, tunnel worker, results waiter and
+	// launcher
+	goroutineCount := 2
+	if plan.forward {
+		goroutineCount = 4
+	}
+	if plan.fallback != nil {
+		goroutineCount += 1
+	}
+	if plan.stale {
+		goroutineCount += 1
+	}
+	plan.memoryTarget = dns.MemoryTarget
+	plan.byteCount = max(0, dns.FlightMemoryByteCount) + ByteCount(goroutineCount)*max(0, dns.FlightGoroutineMemoryByteCount)
+	if tunnelCache != nil {
+		plan.headroomByteCount = ByteCount(max(1, dns.FlightRequestHeadroomCount)) * dohRequestReserveByteCount(tunnelCache.settings)
+	}
+	return plan
+}
+
+// Reserves the flight's charge from its target, only while the target keeps
+// headroomByteCount free beside it, and reports whether it did.
+func (self dnsFlightPlan) reserve() bool {
+	if !self.memoryTarget.TryReserve(self.byteCount + self.headroomByteCount) {
+		return false
+	}
+	// the headroom was only a test of the room left
+	if 0 < self.headroomByteCount {
+		self.memoryTarget.Release(self.headroomByteCount)
+	}
+	return true
 }
 
 // handleDns claims a single DNS query and answers it from the resolver cache when
@@ -2450,14 +2562,18 @@ func isResolverArpaDomain(domain string) bool {
 // attachDnsResponder attaches a claimed query to the resolution pipeline for its
 // question: it joins the in-flight pipeline when one exists (client retransmits and
 // a burst's duplicate lookups attach as responders, ~100 bytes, instead of spawning
-// their own pipelines), starts a new flight otherwise, or drops the query at the
-// caps — the client retries into a freed slot, which bounds burst memory regardless
-// of client behavior. It returns the new flight when the caller must start the
-// pipeline, else nil, and answerStale when the question's flight already answered
-// stale and goes on refreshing, so the caller answers the query stale at once. The
-// caller checks the cache first (answerFromCache): the caps bound resolution, and
-// an answer the cache holds needs none.
+// their own pipelines), starts a new flight otherwise, charged its plan's cost
+// against the dns memory target (DnsUpgradeSettings.FlightMemoryByteCount), or drops
+// the query at the caps or when the target cannot fund the flight — the client
+// retries into a freed slot, which bounds burst memory regardless of client
+// behavior. It returns the new flight when the caller must start the pipeline, else
+// nil, and answerStale when the question's flight already answered stale and goes
+// on refreshing, so the caller answers the query stale at once. The caller checks
+// the cache first (answerFromCache): the caps bound resolution, and an answer the
+// cache holds needs none.
 func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (newFlight *dnsFlight, answerStale bool) {
+	// planned outside the lock: it reads the caches and the owner's predicates
+	plan := self.newDnsFlightPlan(key, responder.question.Type)
 	self.inflightLock.Lock()
 	defer self.inflightLock.Unlock()
 	if fl, ok := self.inflight[key]; ok {
@@ -2491,8 +2607,14 @@ func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (
 		// at the question cap: drop (the client retries; slots free as pipelines finish)
 		return nil, false
 	}
+	if !plan.reserve() {
+		// the dns ledger cannot fund the flight beside its requests: drop as at the cap
+		return nil, false
+	}
 	fl := &dnsFlight{
-		responders: []dnsResponder{responder},
+		plan:              plan,
+		reservedByteCount: plan.byteCount,
+		responders:        []dnsResponder{responder},
 	}
 	self.inflight[key] = fl
 	return fl, false
@@ -2517,12 +2639,10 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		fallbackUntilTunnelReady = dns.FallbackUntilTunnelReady
 		staleAnswerTimeout = dns.StaleAnswerTimeout
 	}
-	fallback := self.fallbackDohCache.Load()
-	if fallback != nil && !self.fallbackWindowOpen(fallbackUntilTunnelReady) {
-		// the connect window has closed, or cannot be seen open: only the
-		// tunnel resolvers answer (DnsUpgradeSettings.FallbackUntilTunnelReady)
-		fallback = nil
-	}
+	// the plan's: none while the connect window is closed, or cannot be seen
+	// open, so only the tunnel resolvers answer
+	// (DnsUpgradeSettings.FallbackUntilTunnelReady)
+	fallback := fl.plan.fallback
 	// while the tunnel-DoH is cold (unproven, or stalled after consecutive failures),
 	// shorten the fallback handicap so lookups stay responsive through connect — the
 	// accepted startup-leak window. The unraced warm probe is what re-proves the tunnel
@@ -2641,13 +2761,11 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	}
 
 	fallbackWorker := fallback != nil && 0 < localFallbackTimeout
-	// a stale answer can only come from an entry already stale-usable now: an
-	// entry fresh now was answered from the cache (answerFromCache)
+	// a stale answer can only come from an entry already stale-usable when the
+	// flight was planned: an entry fresh then was answered from the cache
+	// (answerFromCache)
 	tunnelCache, tunnelCachePrimary := self.activeTunnelDohCache()
-	staleWorker := false
-	if 0 < staleAnswerTimeout {
-		_, staleWorker = tunnelCache.staleLookup(recordType, domain, time.Now())
-	}
+	staleWorker := fl.plan.stale
 	workers := 1
 	if fallbackWorker {
 		workers += 1
@@ -2766,23 +2884,18 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 		fallbackUntilTunnelReady = dns.FallbackUntilTunnelReady
 		staleAnswerTimeout = dns.StaleAnswerTimeout
 	}
-	fallback := self.fallbackDohCache.Load()
-	if fallback != nil && !self.fallbackWindowOpen(fallbackUntilTunnelReady) {
-		// the connect window has closed, or cannot be seen open
-		// (DnsUpgradeSettings.FallbackUntilTunnelReady)
-		fallback = nil
-	}
+	// the plan's: none while the connect window is closed, or cannot be seen
+	// open (DnsUpgradeSettings.FallbackUntilTunnelReady)
+	fallback := fl.plan.fallback
 	if fallback != nil && 0 < localFallbackTimeout && 0 < coldLocalFallbackTimeout && self.tunnelDohCold() {
 		localFallbackTimeout = min(localFallbackTimeout, coldLocalFallbackTimeout)
 		self.ensureColdProber()
 	}
-	// a stale response can only come from an entry already stale-usable now:
-	// an entry fresh now was answered from the cache (answerFromCache)
+	// a stale response can only come from an entry already stale-usable when
+	// the flight was planned: an entry fresh then was answered from the cache
+	// (answerFromCache)
 	tunnelCache, tunnelCachePrimary := self.activeTunnelDohCache()
-	staleWorker := false
-	if 0 < staleAnswerTimeout {
-		_, staleWorker = tunnelCache.staleForward(qType, domain, time.Now())
-	}
+	staleWorker := fl.plan.stale
 	self.firstLoad.dnsStart(key)
 	go HandleError(func() {
 		succeeded := false
@@ -2950,11 +3063,22 @@ func (self *UpgradeMux) takeRawForwardResponders(_ DohKey, fl *dnsFlight, stale 
 	return responders
 }
 
+// Removes the flight from inflight, if it is still the question's, and
+// releases its charge against the dns memory target, once whichever path
+// retires it.
 func (self *UpgradeMux) retireDnsFlight(key DohKey, fl *dnsFlight) {
-	self.inflightLock.Lock()
-	defer self.inflightLock.Unlock()
-	if self.inflight[key] == fl {
-		delete(self.inflight, key)
+	var reservedByteCount ByteCount
+	func() {
+		self.inflightLock.Lock()
+		defer self.inflightLock.Unlock()
+		if self.inflight[key] == fl {
+			delete(self.inflight, key)
+		}
+		reservedByteCount = fl.reservedByteCount
+		fl.reservedByteCount = 0
+	}()
+	if 0 < reservedByteCount {
+		fl.plan.memoryTarget.Release(reservedByteCount)
 	}
 }
 
