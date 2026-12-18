@@ -130,7 +130,7 @@ func TestMemoryBoundScratchControlDiscoveryInFlight(t *testing.T) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				<-ready
+				memoryBoundScratchControlParkCaller(ready)
 				discover()
 			}()
 		},
@@ -181,7 +181,7 @@ func TestMemoryBoundScratchControlMintInFlight(t *testing.T) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				<-ready
+				memoryBoundScratchControlParkCaller(ready)
 				mint()
 			}()
 		},
@@ -234,7 +234,7 @@ func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				<-ready
+				memoryBoundScratchControlParkCaller(ready)
 				if args != nil {
 					exits.setupMinted(args)
 				}
@@ -299,7 +299,7 @@ func TestMemoryBoundScratchControlContractCreateInFlight(t *testing.T) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				<-ready
+				memoryBoundScratchControlParkCaller(ready)
 				manager.CreateContract(contractKey, 0, 0)
 			}()
 		},
@@ -427,7 +427,7 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				<-ready
+				memoryBoundScratchControlParkCaller(ready)
 				lookup()
 			}()
 		},

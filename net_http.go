@@ -5060,8 +5060,30 @@ func httpPostWithStrategyRaw(
 	probeControl bool,
 	requestTimeout time.Duration,
 ) ([]byte, error) {
+	parsedUrl, err := url.Parse(requestUrl)
+	if err != nil {
+		return nil, err
+	}
+
+	// after a refusal of the credential on this route, wait for its turn
+	rateLimitSettings := clientStrategy.settings.HttpRateLimitSettings
+	rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, "POST", parsedUrl)
+	if err != nil {
+		return nil, err
+	}
+
+	// the request's memory in its owner's ledger, held from here until it
+	// returns, or until its call decodes the answer (net_http_api_memory.go).
+	// Reserved before the request is built, so a request waiting for the
+	// share holds nothing of its own
+	memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer endMemory()
+
 	request, err := http.NewRequestWithContext(
-		ctx,
+		memoryCtx,
 		"POST",
 		requestUrl,
 		bytes.NewReader(requestBodyBytes),
@@ -5084,27 +5106,10 @@ func httpPostWithStrategyRaw(
 		request.Header.Add("Authorization", auth)
 	}
 
-	helloRequest, err := HelloRequestFromUrl(ctx, requestUrl, byJwt)
+	helloRequest, err := HelloRequestFromUrl(memoryCtx, requestUrl, byJwt)
 	if err != nil {
 		return nil, err
 	}
-
-	// after a refusal of the credential on this route, wait for its turn
-	rateLimitSettings := clientStrategy.settings.HttpRateLimitSettings
-	rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, request.Method, request.URL)
-	if err != nil {
-		return nil, err
-	}
-
-	// the request's memory in its owner's ledger, held from here until it
-	// returns, or until its call decodes the answer (net_http_api_memory.go)
-	memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer endMemory()
-	request = request.WithContext(memoryCtx)
-	helloRequest = helloRequest.WithContext(memoryCtx)
 
 	r, err := clientStrategy.httpSerial(request, helloRequest, requestTimeout)
 	if err != nil {
@@ -5269,6 +5274,10 @@ func HttpGetWithStrategyRaw(
 		return request, nil
 	}
 
+	parsedUrl, err := url.Parse(requestUrl)
+	if err != nil {
+		return nil, err
+	}
 	rateLimitSettings := settings.HttpRateLimitSettings
 	var statusError *HttpStatusError
 	for attempt := 0; attempt <= max(0, settings.GetRetryCount); attempt += 1 {
@@ -5287,26 +5296,27 @@ func HttpGetWithStrategyRaw(
 			}
 		}
 
-		request, err := newRequest()
-		if err != nil {
-			return nil, err
-		}
-
 		// after a refusal of the credential on this route, wait for its turn
-		rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, request.Method, request.URL)
+		rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, "GET", parsedUrl)
 		if err != nil {
 			return nil, err
 		}
 
 		// the request's memory in its owner's ledger, held while it runs and
 		// given back before the pause of a retry, or held by its call until
-		// the answer is decoded (net_http_api_memory.go)
+		// the answer is decoded (net_http_api_memory.go). Reserved before the
+		// request is built, so a request waiting for the share holds nothing
+		// of its own
 		r, err := func() (*httpResult, error) {
 			memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
 			if err != nil {
 				return nil, err
 			}
 			defer endMemory()
+			request, err := newRequest()
+			if err != nil {
+				return nil, err
+			}
 			return clientStrategy.HttpParallel(request.WithContext(memoryCtx))
 		}()
 		if err != nil {

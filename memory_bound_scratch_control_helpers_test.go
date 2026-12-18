@@ -818,6 +818,37 @@ type memoryBoundScratchControlInFlightOperations struct {
 	join func()
 }
 
+// The stack a caller of an in-flight operation reaches before it parks, in
+// frames of 1 KiB: 24, so its goroutine's stack has grown to the 32-KiB span
+// an operation's caller descends to (its arguments' JSON, the strategy's
+// rate limit and admission) before the baseline, and the measure is the
+// operations' own. Production's callers (a window's expansion, an exit's
+// setup) are the owner's goroutines, whose stacks are theirs; a fresh caller
+// parked shallow grew its stack inside the measure, up to 16 KiB more a
+// waiting caller (MintInFlight failed 16 of 30 runs on it at the 1-MiB
+// connect ledger, 24 waiting).
+const memoryBoundScratchControlCallerStackFrameCount = 24
+
+// Parks a caller until ready closes, inside frames that hold
+// memoryBoundScratchControlCallerStackFrameCount KiB of its stack, so its
+// stack has grown to its working size before the baseline and the
+// collections of the measure leave it there (a goroutine using a quarter of
+// its stack or more is not shrunk).
+func memoryBoundScratchControlParkCaller(ready <-chan struct{}) {
+	memoryBoundScratchControlParkCallerFrame(ready, memoryBoundScratchControlCallerStackFrameCount)
+}
+
+//go:noinline
+func memoryBoundScratchControlParkCallerFrame(ready <-chan struct{}, depth int) byte {
+	var frame [1024]byte
+	frame[depth%len(frame)] = byte(depth)
+	if 0 < depth {
+		return frame[0] + memoryBoundScratchControlParkCallerFrame(ready, depth-1)
+	}
+	<-ready
+	return frame[0]
+}
+
 // Holds at the platform every request to the operations' path, starts count
 // of them, waits until the ledger has admitted what it funds, each with its
 // requests held, and the rest wait in admission, measures, releases them and
