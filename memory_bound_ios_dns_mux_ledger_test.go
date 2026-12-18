@@ -3,11 +3,12 @@ package connect
 // What the upgrade mux holds for the names it learns, measured against the
 // device's dns ledger at the iOS packet tunnel's 32/32 settings (owner: "the
 // budget can't work if it doesn't count the real memory usage"): its reverse
-// index (UpgradeMux.reverse). The device stamps its dns share on the mux (sdk
-// DeviceLocal, DnsUpgradeSettings.MemoryTarget); what the mux holds must be
-// charged to it while it is held, never into the quarter the target keeps for
-// the requests in flight (dohCacheTargetRequestByteCount), and the charge must
-// come back when it is let go and when the mux closes.
+// index (UpgradeMux.reverse), and the partial ClientHellos and QUIC flows its
+// sni capture reassembles (UpgradeMux.sni). The device stamps its dns share on
+// the mux (sdk DeviceLocal, DnsUpgradeSettings.MemoryTarget); what the mux
+// holds must be charged to it while it is held, never into the quarter the
+// target keeps for the requests in flight (dohCacheTargetRequestByteCount), and
+// the charge must come back when it is let go and when the mux closes.
 //
 // The rounds build the mux as NewUpgradeMux builds its state (dnsFailoverMux,
 // without the network stack) in a synctest bubble, with connect's defaults
@@ -253,5 +254,184 @@ func TestMemoryBoundIosDnsReverseIndexFitsTheDnsLedger(t *testing.T) {
 	}
 	if nextClosedChargeByteCount != 0 {
 		t.Errorf("the dns ledger still charges %d after the rebuilt mux closed", nextClosedChargeByteCount)
+	}
+}
+
+// The sni capture reassembles each TCP/443 ClientHello split across segments,
+// up to sniMaxClientHelloBytes a flow, and each QUIC flow's ClientHello from
+// its first Initials, at most SniSettings.MaxFlows of each, what they hold
+// bounded by MaxBufferedByteCount, a fixed default. Local apps choose how much
+// of a hello they send and whether they finish it. Rounds through the mux's
+// send path (UpgradeMux.SendPacket, the packets observed and passed through):
+//   - tcp: MaxFlows+32 flows, each a ClientHello record that declares 65535
+//     bytes, sent in 1448-byte segments to one byte short of the cap.
+//   - quic: MaxFlows+32 flows, each QuicMaxPackets-1 Initials of a hello that
+//     declares the most a flow reads and never completes.
+//
+// After each, one new flow past FlowTimeout sweeps the abandoned ones, and a
+// memory shed (UpgradeMux.ShedMemory) lets the rest go. Then through
+// NewUpgradeMux: a split hello is charged while the mux runs, Close gives the
+// charge back, and a closed mux holds no partial.
+func TestMemoryBoundIosSniPartialsFitTheDnsLedger(t *testing.T) {
+	const segmentByteCount = 1448
+	first := make([]byte, segmentByteCount)
+	first[0] = tlsRecordTypeHandshake
+	first[1] = tlsVersionMajor
+	first[2] = 0x01
+	first[3] = 0xff
+	first[4] = 0xff
+	first[5] = tlsHandshakeClientHello
+	continuation := make([]byte, segmentByteCount)
+	destination := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.43"), 443)
+	sniSettings := DefaultUpgradeMuxSettings().Sni
+	quicHello := make([]byte, sniSettings.QuicMaxClientHelloByteCount)
+	quicHelloBodyLength := len(quicHello) - 4
+	quicHello[0] = tlsHandshakeClientHello
+	quicHello[1] = byte(quicHelloBodyLength >> 16)
+	quicHello[2] = byte(quicHelloBodyLength >> 8)
+	quicHello[3] = byte(quicHelloBodyLength)
+	const quicChunkByteCount = 1100
+
+	sendTcp := func(mux *UpgradeMux, port uint16, sequenceNumber uint32, payload []byte) {
+		app := netip.AddrPortFrom(netip.MustParseAddr(dnsFailoverClientIp), port)
+		// tls is observed and passed through, never claimed: the caller keeps
+		// the packet
+		mux.SendPacket(TransferPath{}, protocol.ProvideMode_Public, memoryBoundIosSecurityDnsTcpPacket(app, destination, tcpFlagAck|tcpFlagPsh, sequenceNumber, payload), 0)
+	}
+	sendTcpHello := func(mux *UpgradeMux, port uint16) {
+		sent := 0
+		sendTcp(mux, port, uint32(sent), first)
+		sent += len(first)
+		for sent < sniMaxClientHelloBytes-1 {
+			payload := continuation[:min(segmentByteCount, sniMaxClientHelloBytes-1-sent)]
+			sendTcp(mux, port, uint32(sent), payload)
+			sent += len(payload)
+		}
+	}
+	sendQuic := func(t *testing.T, mux *UpgradeMux, port int, packetNumber int) {
+		offset := packetNumber * quicChunkByteCount
+		frames := quicTestCryptoFrame(offset, quicHello[offset:offset+quicChunkByteCount])
+		datagram := quicTestInitial(t, quicVersion1, quicTestDcid, uint32(packetNumber), frames)
+		mux.SendPacket(TransferPath{}, protocol.ProvideMode_Public, quicTestUdpPacket(t, dnsFailoverClientIp, destination.Addr().String(), port, datagram), 0)
+	}
+
+	rounds := []memoryBoundIosDnsMuxLedgerRound{}
+	sweptHeldCounts := []int{}
+	for _, protocolName := range []string{"tcp", "quic"} {
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			target := NewMemoryTarget(memoryBoundIosDnsPathShareByteCount)
+			servers := newDnsFailoverServers(t)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA}, nil, func(settings *UpgradeMuxSettings) {
+				settings.Dns.MemoryTarget = target
+			})
+			defer harness.close()
+			mux := harness.mux
+			AssertEqual(t, ByteCount(0), target.Used())
+
+			flowCount := sniSettings.MaxFlows + 32
+			round := memoryBoundIosDnsMuxLedgerRound{
+				name:       protocolName,
+				inputCount: flowCount,
+			}
+			before := readMemoryBoundIosDnsPathSample()
+			for flowIndex := range flowCount {
+				switch protocolName {
+				case "tcp":
+					sendTcpHello(mux, uint16(40000+flowIndex))
+				case "quic":
+					for packetNumber := range sniSettings.QuicMaxPackets - 1 {
+						sendQuic(t, mux, 40000+flowIndex, packetNumber)
+					}
+				}
+			}
+			round.heapByteCount = readMemoryBoundIosDnsPathSample().since(before).heapLiveByteCount
+			round.chargeByteCount = int64(target.Used())
+			func() {
+				mux.sni.lock.Lock()
+				defer mux.sni.lock.Unlock()
+				switch protocolName {
+				case "tcp":
+					round.keptCount = len(mux.sni.partials)
+					for _, partial := range mux.sni.partials {
+						round.structureByteCount += int64(cap(partial.buf)) +
+							int64(unsafe.Sizeof(sniPartial{})+unsafe.Sizeof(sniFlowKey{})+unsafe.Sizeof(uintptr(0)))
+					}
+				case "quic":
+					round.keptCount = len(mux.sni.quicFlows)
+					for _, flow := range mux.sni.quicFlows {
+						round.structureByteCount += int64(cap(flow.buf)) +
+							int64(unsafe.Sizeof(quicSniFlow{})+unsafe.Sizeof(sniFlowKey{})+unsafe.Sizeof(uintptr(0)))
+					}
+				}
+			}()
+
+			// past the flow timeout, one new flow's first segment
+			time.Sleep(sniSettings.FlowTimeout + time.Second)
+			newPort := 40000 + flowCount
+			switch protocolName {
+			case "tcp":
+				sendTcp(mux, uint16(newPort), 0, first)
+			case "quic":
+				sendQuic(t, mux, newPort, 0)
+			}
+			sweptHeldCount := func() int {
+				mux.sni.lock.Lock()
+				defer mux.sni.lock.Unlock()
+				count := 0
+				for key := range mux.sni.partials {
+					if int(key.srcPort) != newPort {
+						count += 1
+					}
+				}
+				for key := range mux.sni.quicFlows {
+					if int(key.srcPort) != newPort {
+						count += 1
+					}
+				}
+				return count
+			}()
+			sweptHeldCounts = append(sweptHeldCounts, sweptHeldCount)
+			mux.ShedMemory()
+			round.releasedChargeByteCount = int64(target.Used())
+			round.releasedHeapByteCount = readMemoryBoundIosDnsPathSample().since(before).heapLiveByteCount
+			rounds = append(rounds, round)
+		})
+	}
+	judgeMemoryBoundIosDnsMuxLedgerRounds(t, "sni partials", rounds)
+	for roundIndex, sweptHeldCount := range sweptHeldCounts {
+		if sweptHeldCount != 0 {
+			t.Errorf("sni partials %s: %d of %d flows are still held past SniSettings.FlowTimeout",
+				rounds[roundIndex].name, sweptHeldCount, rounds[roundIndex].inputCount)
+		}
+	}
+
+	// through NewUpgradeMux: close
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target := NewMemoryTarget(memoryBoundIosDnsPathShareByteCount)
+	mux := newMemoryBoundIosDnsMuxLedgerMux(t, ctx, target)
+	AssertEqual(t, ByteCount(0), target.Used())
+	sendTcp(mux, 41000, 0, first)
+	chargeByteCount := target.Used()
+	mux.Close()
+	closedChargeByteCount := target.Used()
+	// a segment that reaches the mux after Close: the closed mux holds nothing
+	sendTcp(mux, 41001, 0, first)
+	lateChargeByteCount := target.Used()
+	latePartialCount := func() int {
+		mux.sni.lock.Lock()
+		defer mux.sni.lock.Unlock()
+		return len(mux.sni.partials)
+	}()
+	t.Logf("[memory-bound-ios] sni partials through the mux: charged=%d after_close=%d after_late_segment=%d late_partials=%d",
+		chargeByteCount, closedChargeByteCount, lateChargeByteCount, latePartialCount)
+	if chargeByteCount < ByteCount(segmentByteCount) {
+		t.Errorf("a partial of %d bytes through the mux charges %d to the dns ledger", segmentByteCount, chargeByteCount)
+	}
+	if closedChargeByteCount != 0 {
+		t.Errorf("the dns ledger still charges %d after the mux closed", closedChargeByteCount)
+	}
+	if lateChargeByteCount != 0 || latePartialCount != 0 {
+		t.Errorf("a closed mux holds %d partials, the dns ledger charges %d", latePartialCount, lateChargeByteCount)
 	}
 }

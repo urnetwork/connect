@@ -303,12 +303,14 @@ type DnsUpgradeSettings struct {
 	// waiting, and never into the headroom kept for the requests
 	// (dohCacheTargetRequestByteCount). When it lacks the room for a name,
 	// the map's least-recently-active records go, and with no room even then
-	// the name is not kept. The map's charges, like the tunnel resolver's,
-	// stay with the target the mux was built with: a settings swap that
-	// carries another target moves neither, so what is taken from a target
-	// returns to it, and only the fallback built from the swap draws on the
-	// new one. The device stamps its per-instance target here, the same one
-	// for its life. nil keeps the conservative fixed caps.
+	// the name is not kept. The ClientHellos the sni capture reassembles
+	// (SniSettings) are charged the same way, the longest waiting going
+	// first. The charges of both, like the tunnel resolver's, stay with the
+	// target the mux was built with: a settings swap that carries another
+	// target moves none of them, so what is taken from a target returns to
+	// it, and only the fallback built from the swap draws on the new one. The
+	// device stamps its per-instance target here, the same one for its life.
+	// nil keeps the conservative fixed caps.
 	MemoryTarget *MemoryTarget
 	// PostQuantumRequired, when set, reports the owner's post quantum
 	// setting. While it reports true, every DoH resolver of the mux, the
@@ -329,7 +331,8 @@ type UpgradeMuxSettings struct {
 	Dns  *DnsUpgradeSettings
 	Http *HttpUpgradeSettings
 	// Sni bounds the capture of TLS server names from ClientHellos split
-	// across segments (ip_sni.go). nil uses DefaultSniSettings.
+	// across segments (ip_sni.go), which is also charged to
+	// DnsUpgradeSettings.MemoryTarget. nil uses DefaultSniSettings.
 	Sni *SniSettings
 }
 
@@ -941,7 +944,7 @@ func newUpgradeMuxState(
 	// learned callbacks that invalidate stale block-action decisions); its bounds
 	// are read from the live settings, so a SetSettings change applies at the next
 	// segment
-	self.sni = newSniSniffer(self.sniSettings, func(dstAddr netip.Addr, serverName string) {
+	self.sni = newSniSniffer(self.sniSettings, dnsMemoryTarget, func(dstAddr netip.Addr, serverName string) {
 		self.reverse.record([]netip.Addr{dstAddr}, serverName)
 	})
 	// the lookup log reads its epoch and cap from the live settings
@@ -3588,9 +3591,10 @@ func buildDnsResponse(id uint16, question dnsmessage.Question, addrs []netip.Add
 }
 
 // Takes byteCount from an owner's dns memory target for state the mux retains
-// (the reverse index's records), without waiting, and only while the target
-// keeps its requests' headroom beside it (dohCacheTargetRequestByteCount, as
-// for the cached answers). While the target lacks the room, evict lets
+// (the reverse index's records, what the sni capture reassembles), without
+// waiting, and only while the target keeps its requests' headroom beside it
+// (dohCacheTargetRequestByteCount, as for the cached answers). While the target
+// lacks the room, evict lets
 // go of the retainer's next entry, which gives its charge back, and returns
 // false when there is none. evictableByteCount is what those entries are
 // charged: when all of it would not make the room, as when requests in flight
@@ -4222,6 +4226,7 @@ func (self *UpgradeMux) Close() {
 	self.cancel()
 	// the names stay readable for a rebuilt mux's AdoptServerNames
 	self.reverse.close()
+	self.sni.close()
 	if self.firstLoad != nil {
 		self.firstLoad.Close()
 	}

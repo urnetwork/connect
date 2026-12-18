@@ -668,6 +668,9 @@ func TestMemoryBoundIosDnsFlightsAnswerEveryQuestionOnRetry(t *testing.T) {
 // their buffers (cap of each, with its state and map slot) must fit
 // memoryBoundIosUnledgeredByteCount, as must that count times one partial's.
 // Past FlowTimeout, a new flow's first segment must leave none of them held.
+// This mux has no memory target, so its settings alone bound the partials; the
+// device's dns target also charges each
+// (TestMemoryBoundIosSniPartialsFitTheDnsLedger).
 func TestMemoryBoundIosSniPartialsFitTheUnledgeredAllowance(t *testing.T) {
 	const segmentByteCount = 1448
 	first := make([]byte, segmentByteCount)

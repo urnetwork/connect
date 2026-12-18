@@ -25,7 +25,8 @@ package connect
 //   - the ClientHello is reassembled from CRYPTO frames in any order, within
 //     and across packets, into a buffer of at most
 //     QuicMaxClientHelloByteCount. The flows are bounded by MaxFlows,
-//     MaxBufferedByteCount and FlowTimeout, in their own table.
+//     MaxBufferedByteCount and FlowTimeout, in their own table, and charged to
+//     the owner's dns memory target with the TCP partials (sniSniffer).
 //
 // ECH: a hello with the encrypted_client_hello extension names only its outer
 // (client-facing) server, and as for TCP only that name's registrable domain is
@@ -41,6 +42,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -438,6 +440,15 @@ type quicSniFlow struct {
 	buf              []byte
 	cryptoRanges     [quicSniMaxCryptoRanges]quicCryptoRange
 	cryptoRangeCount int
+	// what the flow is charged to the sniffer's memory target
+	// (quicSniFlowByteCount)
+	chargeByteCount ByteCount
+}
+
+// The bytes a flow holds: its buffer's whole allocation, which addCrypto makes
+// the capacity say, and the flow itself, a done one's place included.
+func quicSniFlowByteCount(flow *quicSniFlow) ByteCount {
+	return quicSniFlowBaseByteCount + ByteCount(cap(flow.buf))
 }
 
 // Copies one CRYPTO frame's data into the stream, clipped to maxByteCount, and
@@ -451,7 +462,9 @@ func (self *quicSniFlow) addCrypto(offset uint64, data []byte, maxByteCount int)
 	end := start + min(len(data), maxByteCount-start)
 	if len(self.buf) < end {
 		if cap(self.buf) < end {
-			buf := make([]byte, end, min(maxByteCount, max(end, 2*cap(self.buf))))
+			// grown as append grows, so the capacity counted is the whole
+			// allocation
+			buf := slices.Grow([]byte(nil), min(maxByteCount, max(end, 2*cap(self.buf))))[:end]
 			copy(buf, self.buf)
 			self.buf = buf
 		} else {
@@ -545,7 +558,7 @@ func (self *sniSniffer) observeQuic(seg tlsSegment) {
 				firstNanos: nowNanos,
 			}
 			// with no flows held, a flow is read for this datagram alone
-			if 0 < settings.MaxFlows {
+			if 0 < settings.MaxFlows && !self.closed {
 				if settings.MaxFlows <= len(self.quicFlows) {
 					self.evictOldestQuicLocked()
 				}
@@ -594,6 +607,14 @@ func (self *sniSniffer) observeQuic(seg tlsSegment) {
 		if held {
 			self.quicBufferedByteCount += cap(flow.buf) - previousCap
 			self.fitQuicLocked(settings, seg.flow)
+			if !self.chargeLocked(&flow.chargeByteCount, quicSniFlowByteCount(flow), nil, flow) {
+				// no room for its buffer: the flow is given up, and dropped if
+				// there is no room for its place either
+				self.giveUpQuicLocked(flow)
+				if !self.chargeLocked(&flow.chargeByteCount, quicSniFlowByteCount(flow), nil, flow) {
+					self.deleteQuicLocked(seg.flow, flow)
+				}
+			}
 		}
 	}()
 
@@ -653,6 +674,18 @@ func (self *sniSniffer) sweepExpiredQuicLocked(settings *SniSettings, nowNanos i
 func (self *sniSniffer) deleteQuicLocked(key sniFlowKey, flow *quicSniFlow) {
 	delete(self.quicFlows, key)
 	self.quicBufferedByteCount -= cap(flow.buf)
+	self.chargeLocked(&flow.chargeByteCount, 0, nil, flow)
+}
+
+// Gives a QUIC flow up: it is done and holds nothing but its place, which is
+// all it stays charged for.
+func (self *sniSniffer) giveUpQuicLocked(flow *quicSniFlow) {
+	self.quicBufferedByteCount -= cap(flow.buf)
+	flow.buf = nil
+	flow.cryptoRangeCount = 0
+	flow.done = true
+	// a flow not charged yet is charged by observeQuic
+	self.chargeLocked(&flow.chargeByteCount, min(flow.chargeByteCount, quicSniFlowByteCount(flow)), nil, flow)
 }
 
 // Drops the least-recently-started QUIC flow.
@@ -671,15 +704,8 @@ func (self *sniSniffer) evictOldestQuicLocked() {
 }
 
 // Gives up the oldest QUIC flows that hold a buffer, other than keep, until what
-// they hold fits MaxBufferedByteCount, then keep itself. A flow given up is done
-// and holds nothing.
+// they hold fits MaxBufferedByteCount, then keep itself (giveUpQuicLocked).
 func (self *sniSniffer) fitQuicLocked(settings *SniSettings, keep sniFlowKey) {
-	giveUp := func(flow *quicSniFlow) {
-		self.quicBufferedByteCount -= cap(flow.buf)
-		flow.buf = nil
-		flow.cryptoRangeCount = 0
-		flow.done = true
-	}
 	for 0 < settings.MaxBufferedByteCount && int(settings.MaxBufferedByteCount) < self.quicBufferedByteCount {
 		var oldest *quicSniFlow
 		for key, flow := range self.quicFlows {
@@ -689,10 +715,10 @@ func (self *sniSniffer) fitQuicLocked(settings *SniSettings, keep sniFlowKey) {
 		}
 		if oldest == nil {
 			if flow := self.quicFlows[keep]; flow != nil {
-				giveUp(flow)
+				self.giveUpQuicLocked(flow)
 			}
 			return
 		}
-		giveUp(oldest)
+		self.giveUpQuicLocked(oldest)
 	}
 }
