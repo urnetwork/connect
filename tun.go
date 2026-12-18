@@ -491,6 +491,20 @@ func ReturnLocalIpv4Address(addr netip.Addr) {
 // later, and a tunnel address chosen without the table lands on a home lan's
 // /24. When the table cannot be read it returns nil, and the caller falls back
 // to an unchecked address.
+//
+// It leaves out this product's own tunnel address: an address on a tunnel
+// interface (isControlFamilyTunnelInterface) that has the shape TunnelLocalIpv4
+// gives every tunnel (isTunnelLocalIpv4Shape). An app's tun can hold it when
+// a device is built: apple captures before its device exists, on the last
+// start's address, and builds a new device under settings it has applied
+// already (an in-place restart); the windows adapter is made before its
+// device; an android device built while the last one's tun is up. Counted,
+// that /24 pushed the new device onto the next one, so on apple the address
+// alternated between two subnets on every connect, and each switch was a
+// settings apply that could reset the connections made while the start
+// captured (owner 2026-12-18). Every other address on a tunnel interface still
+// counts: another vpn's subnet (utunN on darwin, tunN on android, ipsec, wg)
+// must be avoided like a lan.
 func LocalIpv4Networks() []netip.Prefix {
 	interfaces, err := controlFamilyInterfacesNow()
 	if err != nil {
@@ -498,6 +512,7 @@ func LocalIpv4Networks() []netip.Prefix {
 	}
 	var networks []netip.Prefix
 	for _, iface := range interfaces {
+		tunnel := isControlFamilyTunnelInterface(iface.name)
 		for _, addr := range iface.addrs {
 			ipNet, ok := addr.(*net.IPNet)
 			if !ok {
@@ -512,10 +527,36 @@ func LocalIpv4Networks() []netip.Prefix {
 				continue
 			}
 			prefix := netip.PrefixFrom(netip.AddrFrom4([4]byte{ip4[0], ip4[1], ip4[2], ip4[3]}), ones)
+			if tunnel && isTunnelLocalIpv4Shape(prefix) {
+				continue
+			}
 			networks = append(networks, prefix.Masked())
 		}
 	}
 	return networks
+}
+
+// Whether an interface address (an address with its prefix length, not
+// masked) has the shape of a tunnel address TunnelLocalIpv4 hands out: host
+// tunnelLocalIpv4Host of a 10.a.b.0/24, on that /24 or a narrower prefix. The
+// apps assign it on its /24 (apple, linux urnet0, the windows adapter) or
+// alone, /32 (android, whose escape-mode tun carries it without the IPv6
+// address, so the IPv6 address cannot tell the tun apart). An address with a
+// wider prefix claims more than a tunnel's /24 and is another network's.
+//
+// By shape rather than by the address a device last chose: the address must
+// stay a function of the device's other networks only (the same networks give
+// every device the same address, TunnelLocalIpv4), and the app that applied
+// it may be another process or an earlier start than the device that reads
+// the table. Another vpn that holds exactly host 150 of the first free /24 on
+// a tunnel interface would share the tunnel's /24; its addresses on any other
+// host, and every lan, still move the tunnel.
+func isTunnelLocalIpv4Shape(prefix netip.Prefix) bool {
+	if !prefix.Addr().Is4() {
+		return false
+	}
+	ip4 := prefix.Addr().As4()
+	return ip4[0] == 10 && ip4[3] == tunnelLocalIpv4Host && 24 <= prefix.Bits()
 }
 
 // The host octet of every tunnel address. It is the same on every device.
