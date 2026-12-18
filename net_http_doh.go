@@ -19,7 +19,6 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3434,31 +3433,49 @@ func dohRequestTimedOut(err error) bool {
 // The servers one fan-out launched and those whose results reached its
 // collector, so that at the fan-out's own deadline the collector demotes every
 // server it was still waiting on (serverStats.recordStall) before it returns,
-// and so before its caller retries. Safe for concurrent use by the launcher
-// and the collector.
+// and so before its caller retries. A list of the fan-out's few servers, each
+// once, in launch order, not two sets: a set of strings was two maps, about
+// 0.5 KB of each fan-out. Safe for concurrent use by the launcher and the
+// collector.
 type dohFanOutStalls struct {
-	stateLock     sync.Mutex
-	launchedUrls  map[string]bool
-	completedUrls map[string]bool
+	stateLock sync.Mutex
+	servers   []dohFanOutStall
 }
 
-func newDohFanOutStalls() *dohFanOutStalls {
+// One launched server of a fan-out (dohFanOutStalls).
+type dohFanOutStall struct {
+	dohUrl    string
+	completed bool
+}
+
+// For a fan-out of serverCount servers, the most it launches.
+func newDohFanOutStalls(serverCount int) *dohFanOutStalls {
 	return &dohFanOutStalls{
-		launchedUrls:  map[string]bool{},
-		completedUrls: map[string]bool{},
+		servers: make([]dohFanOutStall, 0, serverCount),
 	}
 }
 
 func (self *dohFanOutStalls) launched(dohUrl string) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.launchedUrls[dohUrl] = true
+	for i := range self.servers {
+		if self.servers[i].dohUrl == dohUrl {
+			return
+		}
+	}
+	self.servers = append(self.servers, dohFanOutStall{dohUrl: dohUrl})
 }
 
+// A server that was not launched has nothing to demote.
 func (self *dohFanOutStalls) completed(dohUrl string) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.completedUrls[dohUrl] = true
+	for i := range self.servers {
+		if self.servers[i].dohUrl == dohUrl {
+			self.servers[i].completed = true
+			return
+		}
+	}
 }
 
 // Demotes every launched server that has no completed request.
@@ -3467,9 +3484,9 @@ func (self *dohFanOutStalls) record(stats *serverStats) {
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		for dohUrl := range self.launchedUrls {
-			if !self.completedUrls[dohUrl] {
-				stalledUrls = append(stalledUrls, dohUrl)
+		for _, server := range self.servers {
+			if !server.completed {
+				stalledUrls = append(stalledUrls, server.dohUrl)
 			}
 		}
 	}()
@@ -3798,7 +3815,7 @@ func (self *dohClient) queryResultPass(
 	// could nondeterministically admit many more hedges than intended.
 
 	// the servers a deadline finds unanswered are stalled (see DohServerStallDemotion)
-	stalls := newDohFanOutStalls()
+	stalls := newDohFanOutStalls(len(ordered))
 
 	// launcher: start one server-wave per stagger interval (in launch order) until an early
 	// server wins (stop), the deadline passes, or every server has been launched.
@@ -3893,7 +3910,13 @@ func (self *dohClient) queryResultPass(
 			}
 		case result := <-receiveResults:
 			stalls.completed(result.Server)
-			maps.Copy(mergedResult.AddrTtls, result.AddrTtls)
+			if len(mergedResult.AddrTtls) == 0 {
+				// the first records are the result's own map, which its
+				// request no longer touches, not a copy of it
+				mergedResult.AddrTtls = result.AddrTtls
+			} else {
+				maps.Copy(mergedResult.AddrTtls, result.AddrTtls)
+			}
 			for _, txt := range result.Txts {
 				if !slices.Contains(mergedResult.Txts, txt) {
 					mergedResult.Txts = append(mergedResult.Txts, txt)
@@ -3955,7 +3978,7 @@ func (self *dohClient) queryWire(ctx context.Context, dohUrl string, recordType 
 // probes. Ordinary user queries intentionally use the quiet wrapper above;
 // one failed provider in a successful hedge is expected and must not log.
 func (self *dohClient) queryWireDetailed(ctx context.Context, dohUrl string, recordType string, name string) (*dohQueryResult, error) {
-	result := newDohQueryResult()
+	// an empty result is built for a failure only: an answer is parseDohWire's
 	var qType dnsmessage.Type
 	switch recordType {
 	case "A":
@@ -3965,13 +3988,13 @@ func (self *dohClient) queryWireDetailed(ctx context.Context, dohUrl string, rec
 	case "TXT":
 		qType = dnsmessage.TypeTXT
 	default:
-		return result, fmt.Errorf("unsupported record type %q", recordType)
+		return newDohQueryResult(), fmt.Errorf("unsupported record type %q", recordType)
 	}
 	data, route, err := self.queryWireRawDetailedWithRoute(ctx, dohUrl, qType, name)
 	if err != nil {
-		return result, err
+		return newDohQueryResult(), err
 	}
-	result = parseDohWire(data, qType)
+	result := parseDohWire(data, qType)
 	result.Route = route
 	return result, nil
 }
@@ -4379,7 +4402,7 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	stagger := dohServerStagger(settings, pathWarm, activeQueryCount)
 
 	// the servers a deadline finds unanswered are stalled (see queryResult)
-	stalls := newDohFanOutStalls()
+	stalls := newDohFanOutStalls(len(ordered))
 
 	go HandleError(func() {
 		for waveIndex, wave := range waves {
@@ -5238,7 +5261,14 @@ func (self *serverStats) orderAt(urls []string, now time.Time) []string {
 		key     float64
 		stalled bool
 	}
-	ws := make([]weighted, len(ordered))
+	// a fan-out's few servers sort on the stack
+	var weightedBuffer [16]weighted
+	var ws []weighted
+	if len(ordered) <= len(weightedBuffer) {
+		ws = weightedBuffer[:len(ordered)]
+	} else {
+		ws = make([]weighted, len(ordered))
+	}
 	self.lock.Lock()
 	for i, url := range ordered {
 		weight := dohServerWeightFloor + self.scoreLocked(url, now)
@@ -5255,11 +5285,21 @@ func (self *serverStats) orderAt(urls []string, now time.Time) []string {
 	}
 	self.lock.Unlock()
 
-	sort.Slice(ws, func(i, j int) bool {
-		if ws[i].stalled != ws[j].stalled {
-			return !ws[i].stalled
+	// sort.Slice's order (the same pattern-defeating quicksort, compared the
+	// same way), without its reflection swapper
+	slices.SortFunc(ws, func(a weighted, b weighted) int {
+		switch {
+		case a.stalled != b.stalled:
+			if !a.stalled {
+				return -1
+			}
+			return 1
+		case a.key > b.key:
+			return -1
+		case b.key > a.key:
+			return 1
 		}
-		return ws[i].key > ws[j].key
+		return 0
 	})
 	for i := range ws {
 		ordered[i] = ws[i].url
