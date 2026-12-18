@@ -2223,12 +2223,12 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		// a platform transport's dial: the attempt holds its memory in the
 		// dial's ledger while it dials, waiting its turn while the ledger is
 		// full (net_http_dial_attempt_memory.go)
-		releaseMemory, ok := dialAttemptMemoryFrom(evalCtx).acquire(evalCtx)
+		attemptCtx, releaseMemory, ok := dialAttemptMemoryFrom(evalCtx).acquire(evalCtx)
 		if !ok {
 			return nil
 		}
 		defer releaseMemory()
-		return eval(evalCtx, dialer)
+		return eval(attemptCtx, dialer)
 	}
 
 	// The last resort's attempts. Each is this goroutine's once its result
@@ -2305,12 +2305,12 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 				// as every attempt, it holds its memory in a platform
 				// transport dial's ledger (net_http_dial_attempt_memory.go)
 				result := func() *evalResult {
-					releaseMemory, ok := dialAttemptMemoryFrom(attempt.ctx).acquire(attempt.ctx)
+					attemptCtx, releaseMemory, ok := dialAttemptMemoryFrom(attempt.ctx).acquire(attempt.ctx)
 					if !ok {
 						return nil
 					}
 					defer releaseMemory()
-					return eval(attempt.ctx, dialer)
+					return eval(attemptCtx, dialer)
 				}()
 				if result == nil {
 					result = &evalResult{err: errLastResortNoResult}
