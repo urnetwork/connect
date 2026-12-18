@@ -22,9 +22,10 @@ var errSmtpConnectionLimit = errors.New("SMTP connection limit")
 // Mail services also offer submission on alternate ports, for networks that
 // block 465 and 587. Each alternate takes the rules of the standard port it
 // stands in for (smtpStandardPort) and counts toward the same mail connection
-// limit (owner decision, 2026-12-18): 2525, which most mail services offer,
-// and 2587 negotiate STARTTLS as 587 does; 2465 opens with TLS as 465 does.
-// Amazon SES documents 2587 and 2465.
+// limit (owner decisions, 2026-12-18): 2525, which most mail services offer,
+// 2587, and 3535, which some hosting mail relays offer, negotiate STARTTLS as
+// 587 does; 2465 opens with TLS as 465 does. Amazon SES documents 2587 and
+// 2465.
 const (
 	smtpLocalPort                   = 25
 	smtpImplicitTlsPort             = 465
@@ -32,6 +33,7 @@ const (
 	smtpAlternateImplicitTlsPort    = 2465
 	smtpAlternateStartTlsPort       = 2525
 	smtpSecondAlternateStartTlsPort = 2587
+	smtpRelayAlternateStartTlsPort  = 3535
 	smtpTlsRecordHeaderBytes        = 5
 	smtpTlsHandshakeHeaderBytes     = 4
 	smtpMaxTlsRecordBytes           = 16 * 1024
@@ -147,7 +149,10 @@ func smtpStandardPort(port int) int {
 	switch port {
 	case smtpImplicitTlsPort, smtpAlternateImplicitTlsPort:
 		return smtpImplicitTlsPort
-	case smtpStartTlsPort, smtpAlternateStartTlsPort, smtpSecondAlternateStartTlsPort:
+	case smtpStartTlsPort,
+		smtpAlternateStartTlsPort,
+		smtpSecondAlternateStartTlsPort,
+		smtpRelayAlternateStartTlsPort:
 		return smtpStartTlsPort
 	default:
 		return 0
