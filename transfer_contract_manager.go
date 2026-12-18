@@ -373,9 +373,10 @@ func newStoredContractVerifier(provideSecretKey []byte) *storedContractVerifier 
 	return verifier
 }
 
-// Whether the verifier was keyed with provideSecretKey.
+// Whether the verifier was keyed with provideSecretKey, compared in constant
+// time: both are secrets.
 func (self *storedContractVerifier) keyedWith(provideSecretKey []byte) bool {
-	return bytes.Equal(self.provideSecretKey, provideSecretKey)
+	return subtle.ConstantTimeCompare(self.provideSecretKey, provideSecretKey) == 1
 }
 
 // verifyStoredContractAt with the verifier's key: the same answer for every

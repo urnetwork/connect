@@ -815,8 +815,8 @@ func (self ClientKeyHistoryPolicy) authorizeSigner(domainDigest [32]byte, signer
 // state rather than a fork or a rewind: the same domain, a head at or past
 // the pinned generation, and the pinned generation still naming the pinned
 // key. Generations run contiguously from the chain's first (see follows), so
-// the pinned one is at index Generation-first. A chain that rewrites the
-// pinned generation is a fork even when it also adds generations past it:
+// a chain holds the pinned one unless it starts past it. A chain that rewrites
+// the pinned generation is a fork even when it also adds generations past it:
 // that is two signed histories for one generation, not a rotation. A rotation
 // keeps the pinned generation and appends.
 //
