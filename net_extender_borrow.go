@@ -42,13 +42,12 @@ import (
 // the deliberate degrade-to-legacy fallback, not a defect.
 
 // The borrow resource shares the spoof resource's mask size and codec
-// (EncodeSpoofDomainsResource / DecodeSpoofDomainsResource).
+// (EncodeSpoofDomainsResource / decodeSpoofDomainListFile), and is decoded
+// the same way: on first use, in place from the embedded set, so no process
+// holds the resource from init.
 //
 //go:embed res/extender_borrow*.bin
 var extenderBorrowResources embed.FS
-
-// The bundled global borrow list in its resource form.
-var extenderBorrowResource, _ = extenderBorrowResources.ReadFile(BorrowResourcePath(""))
 
 var (
 	borrowDomainsOnce      sync.Once
@@ -66,9 +65,9 @@ var (
 // an empty list, which degrades the splice to the legacy terminate path (P5).
 func BorrowDomains() []string {
 	borrowDomainsOnce.Do(func() {
-		borrowDomains, err := DecodeSpoofDomainsResource(extenderBorrowResource)
-		if err != nil {
-			borrowDomains = []string{}
+		borrowDomains := []string{}
+		if borrowDomainList, err := decodeSpoofDomainListFile(extenderBorrowResources, BorrowResourcePath("")); err == nil {
+			borrowDomains = borrowDomainList.domains()
 		}
 		borrowDomainsStateLock.Lock()
 		defer borrowDomainsStateLock.Unlock()
@@ -136,10 +135,8 @@ func countryBorrowDomains(countryCode string) []string {
 	borrowDomains, ok := borrowCountryDomainsValues[countryCode]
 	if !ok {
 		borrowDomains = []string{}
-		if resource, err := fs.ReadFile(borrowCountryResources, BorrowResourcePath(countryCode)); err == nil {
-			if decodedBorrowDomains, err := DecodeSpoofDomainsResource(resource); err == nil {
-				borrowDomains = decodedBorrowDomains
-			}
+		if borrowDomainList, err := decodeSpoofDomainListFile(borrowCountryResources, BorrowResourcePath(countryCode)); err == nil {
+			borrowDomains = borrowDomainList.domains()
 		}
 		borrowCountryDomainsValues[countryCode] = borrowDomains
 	}

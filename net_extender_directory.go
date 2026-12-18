@@ -2130,10 +2130,11 @@ func (self *ExtenderDirectory) countryHintWithinMaxAge(countryHintTime time.Time
 	return 0 <= age && age < self.settings.CountryHintMaxAge
 }
 
-// The spoof list the dials through one directory draw from, and the country
-// whose list it is (spoofDomainsForCountry). A nil directory places nothing
-// and draws from the global list.
-func directorySpoofDomains(directory *ExtenderDirectory) ([]string, string) {
+// The spoof list the dials through one directory draw from, shared rather
+// than copied, so a dial draws its name with spoofDomainList.random, and the
+// country whose list it is (spoofDomainsForCountry). A nil directory places
+// nothing and draws from the global list.
+func directorySpoofDomains(directory *ExtenderDirectory) (*spoofDomainList, string) {
 	countryCode := ""
 	if directory != nil {
 		countryCode = directory.SpoofCountryCode()
