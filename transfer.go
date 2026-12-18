@@ -876,7 +876,7 @@ func (self *SendBufferSettings) applyWindowSizingForMemoryTarget(memoryTargetByt
 		// moment the rule is turned on.
 		if self.ResendQueueBudget == nil {
 			if share := transferBudgetShareByteCountForTarget(memoryTargetByteCount); 0 < share {
-				self.ResendQueueBudget = NewTransferMemoryBudget(share)
+				self.ResendQueueBudget = NewTransferMemoryBudget(self.ResendQueueBudgetByteCount(share, false))
 			}
 		}
 		// The ceiling is deliberately left unset. It is the share, read from
@@ -893,6 +893,21 @@ func (self *SendBufferSettings) applyWindowSizingForMemoryTarget(memoryTargetByt
 		self.TargetGoodputByteRate = 0
 		self.ResendQueueBudget = nil
 	}
+}
+
+// The part of byteCount, a resend budget's size derived from an owner's
+// memory share, the budget takes: ResendQueueBudgetFraction of it when its
+// sequences charge it what each retained Pack holds, which they do for a
+// budget with a parent (parented) or under ResendQueueRetainedByteAccounting,
+// and all of it when they charge it the bytes their queues hold.
+func (self *SendBufferSettings) ResendQueueBudgetByteCount(byteCount ByteCount, parented bool) ByteCount {
+	if !parented && !self.ResendQueueRetainedByteAccounting {
+		return byteCount
+	}
+	if fraction := self.ResendQueueBudgetFraction; 0 < fraction && fraction < 1 {
+		return ByteCount(float64(byteCount) * fraction)
+	}
+	return byteCount
 }
 
 // WindowSizingActive reports whether the rule can actually act, which is not
@@ -1059,6 +1074,8 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// borrow cap and the min as the guaranteed floor.
 		ResendQueueMaxByteCount: MemoryTargetScaledByteCount(memoryTargetByteCount, mib(2), kib(256)),
 		ResendQueueMinByteCount: kib(256),
+		// a retained Pack is charged what it holds, 0.22 of its admission
+		ResendQueueBudgetFraction: 0.22,
 		// THROUGHPUTFIX §37.17 guard two. On by default: a selective
 		// acknowledgement earned by a route that has since died is not proof
 		// the receiver still holds the item, and the sender's mark otherwise
@@ -6349,6 +6366,24 @@ type SendBufferSettings struct {
 	// floor reserve from it, and admission pauses above the floor while it
 	// is empty. nil keeps independent per-sequence caps.
 	ResendQueueBudget *TransferMemoryBudget
+	// What a resend budget sized from an owner's memory share keeps of that
+	// size when its sequences charge it what each retained Pack holds
+	// (ResendQueueBudgetByteCount): a budget with a parent, as the sdk
+	// device's clients and provider attach, or one under
+	// ResendQueueRetainedByteAccounting. A budget charged the bytes its
+	// queues hold keeps its whole size. 0.22: an unacknowledged Pack is
+	// charged what it holds once its wire is built (heldMemoryByteCount),
+	// 2.84 KB a 1400-B ip packet with its share of its sequence's rewrite
+	// reserve, where it was charged its whole admission, 12.9 KB, on the iOS
+	// settings, so a budget of one total holds 4.5 times the Packs it did.
+	// This fraction of the total keeps what a full budget retains as it was
+	// (owner 2026-12-18): the iOS device's 2.57-MiB resend budget held 208
+	// unacknowledged Packs, retaining 0.44-0.59 MB (means 0.57 and 0.47 MB at
+	// 256 and 1024 sends), and its 0.57-MiB part holds 207, retaining
+	// 0.43-0.61 MB (means 0.58 and 0.45 MB; sdk
+	// TestMemoryBoundScratchTransferSendInFlightUnacked, 6 and 10 runs).
+	// Non-positive, or one and above, keeps the whole size.
+	ResendQueueBudgetFraction float64
 
 	// NoAckSendObserver is a nil-by-default integration seam. It receives one
 	// started event before a non-loopback NoAck SendPack attempts SendBuffer
