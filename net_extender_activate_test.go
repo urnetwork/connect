@@ -576,6 +576,10 @@ func newTestActivatorFixtureWithPrepare(
 	settings.AddressCheckTimeout = 1 * time.Minute
 	settings.RequestTimeout = 20 * time.Second
 	settings.Now = clock.Now
+	// the tick at exactly ActivateTimeout and every family due at start, which is
+	// what these tests step through; net_extender_activate_slot_test.go turns the
+	// identity's slot on
+	settings.ReactivateSpread = -1
 	settings.IpVersionSupported = fixture.ipVersionSupported
 	settings.AddNetworkChangeListener = func(listener func()) func() {
 		fixture.networkChanged = listener

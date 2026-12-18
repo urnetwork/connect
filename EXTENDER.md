@@ -1559,7 +1559,16 @@ the gossip and feed services, log neither a connection's address nor the text of
 socket's error.
 
 G3. Activation loop. Each family keeps its own schedule. A family is posted
-at start, on its own 24 hour tick, and when a trigger makes it due: the own
+at start, on its own daily tick, and when a trigger makes it due. Each
+identity has a re-activation slot, an offset within the hour drawn from a
+sha-256 of its public key (2026-12-18, net_extender_activate_slot.go): the
+tick is the last slot at or before 24 hours from the success, and a process
+posts a family at the first slot from its start when the process before it,
+of the same identity, saved it as activated at most 10 minutes ago and the
+operator's record has not expired. So a fleet that restarts or activates
+together posts across the hour, at the same time each day, and a first
+activation, a host that was down, a role turned on by the user and every
+trigger still post at once. The triggers: the own
 key observed revoked in the directory and a network change make every family
 due, and the hourly caller address check makes due the family whose address
 moved. A pass posts the families that are due, in ip version order, each to
