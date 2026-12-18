@@ -180,6 +180,7 @@ Every app handles each situation below the same way. "Held" means the user's tra
 
 | Situation | What happens |
 |---|---|
+| Connect pressed, the start gate still reading a stale balance | Held from the press. Admitted: the connect goes on inside the same capture. Refused for balance: the device returns to exactly its state before the press (this is not the user's Disconnect, so no new block), and the upgrade prompt shows. A read that fails or times out admits. |
 | Connect pressed, no provider proven yet | Held. Capture and the destination are in place before the first packet; nothing waits for a proven exit. |
 | Every provider lost, or none available | Held. The app reconnects in place and shows that it is waiting for a provider. |
 | The tunnel carries nothing (no inbound, no exit) | Held. A watchdog may reconnect in place, with backoff. It never ends the session to the ordinary route. |
@@ -216,11 +217,14 @@ Every app handles each situation below the same way. "Held" means the user's tra
 **Known platform limits** (each written in the platform's report and its docs, never hidden):
 - **Apple:**
   - If the packet-tunnel process itself dies, traffic uses the ordinary route until Connect On Demand restarts it, kill switch on or off. Only `includeAllNetworks` would close that, and it would also push the app's own operator calls and App Store purchases into the tunnel.
-  - A fresh Connect captures early from the tunnel addresses saved by the last start. The first connect after install, a local network that has moved onto that subnet, and a start for the kill switch alone still have a gap of a second or two until routes apply.
-- **Android:** when the OS reports no network at all, the tunnel steps aside even with the kill switch on. If the app is killed, the OS removes the VPN unless the user has set Always-on VPN with Block connections without VPN.
+  - With the kill switch off, a Connect from a device with no tunnel up still sends traffic on the ordinary route until the packet tunnel's first settings apply: the app saves and loads the VPN profile and the system launches the extension (estimated well under two seconds; on iOS with Provide on, one message and one settings apply). The extension captures first, before the macOS lease wait, from the last start's saved addresses or connect's defaults. Only `includeAllNetworks` would close the rest. Before the VPN profile exists (the first connect after install) there is no hold during the start gate's balance read, so a refused connect never raises the VPN permission prompt.
+- **Android:**
+  - When the OS reports no network at all, the tunnel steps aside even with the kill switch on. If the app is killed, the OS removes the VPN unless the user has set Always-on VPN with Block connections without VPN.
+  - With the kill switch off, traffic uses the ordinary route from the tap until the system's VPN interface is established (estimated a fraction of a second; the start gate's read no longer counts). Always-on VPN with Block connections without VPN closes it.
 - **Windows and Linux:**
-  - Reconnecting from a block briefly lets the system's own name lookups out, up to a minute on Windows, so the service can find the platform again. Everything else stays blocked.
+  - Reconnecting from a block, and on Linux any connect including the start gate's balance read, briefly lets the system's own name lookups out, up to a minute on Windows, so the service can find the platform again. Everything else stays blocked.
   - On Linux, lookups made through the system resolver by other libraries inside the GUI (the embedded web view, for example) fail while traffic is held.
+  - On Linux kernels without nftables' socket cgroup match, a connect from a machine with no floor in place is not floored, because the service could not exempt its own traffic. Traffic uses the ordinary route until the tunnel's routes apply.
 - **Browser extension:** while the proxy is not set (the user disconnected, the extension is disabled, or another extension or policy controls the browser's proxy), the browser uses its own settings. No extension can block a browser it isn't proxying.
 
 A change to any tunnel state, watchdog, restart path, failover, kill-switch behaviour or platform adds its case to this table in the same change, and a test pins it.
