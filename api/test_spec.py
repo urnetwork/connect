@@ -23,6 +23,17 @@ class SpecTest(unittest.TestCase):
     def setUpClass(cls):
         cls.spec = load_spec()
 
+    def test_mail_domain_changes_refuse_a_client_token(self):
+        for path in ("/network/dns/connect", "/network/dns/dmarc-manage"):
+            with self.subTest(path=path):
+                change = self.spec["paths"][path]["post"]
+                self.assertEqual([{"BearerAuth": []}], change["security"])
+                self.assertEqual(
+                    "#/components/responses/ClientJwtRefused",
+                    change["responses"]["403"]["$ref"],
+                )
+                self.assertIn("503", change["responses"])
+
     def test_sn_top_replica_score_distinguishes_unavailable_evidence(self):
         fleet = self.spec["components"]["schemas"]["SnTopFleet"]
         self.assertIn("replica_score", fleet["required"])
