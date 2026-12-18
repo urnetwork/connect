@@ -21,11 +21,13 @@ import (
 )
 
 // A fixture multi client whose flows' ledger funds generationCount
-// generations and leaves no room to races, so the flow table's cap is
-// generationCount.
+// generations and the race and first exit of one new flow, less than a
+// generation, and leaves no fraction to races, so the flow table's cap is
+// generationCount and a new flow below it finds its race's room.
 func flowMemoryTestParent(ctx context.Context, generationCount int) (*RemoteUserNatMultiClient, *TransferMemoryBudget) {
 	parent := flowTableCapTestParent(ctx, 0)
-	budget := NewTransferMemoryBudget(ByteCount(generationCount) * parent.settings.FlowGenerationByteCount)
+	budget := NewTransferMemoryBudget(ByteCount(generationCount)*parent.settings.FlowGenerationByteCount +
+		parent.settings.FlowRaceByteCount + parent.settings.FlowRaceExitByteCount)
 	parent.settings.FlowMemoryBudget = budget
 	parent.settings.FlowRaceLedgerFraction = 0
 	return parent, budget
@@ -93,34 +95,76 @@ func TestMultiClientFlowMemoryChargesEachGenerationWhileTheTableHoldsIt(t *testi
 	})
 }
 
-// Below the cap a new flow the ledger cannot fund is refused, its packet
-// dropped for its sender to retry, and no held flow is retired for it: what
-// holds the ledger (here a race's bytes) ends on its own.
-func TestMultiClientFlowMemoryRefusesANewFlowBelowTheCapWithoutRetiringOne(t *testing.T) {
+// Below the cap, when the ledger cannot fund a new flow and the first exit of
+// its race, the table retires a generation cheap to lose for it, the least
+// recently active first: here a held UDP flow no exit answered, as a
+// startup's dead QUIC Initials hold the share. The retired flow's charge
+// funds the new one.
+func TestMultiClientFlowMemoryRetiresACheapFlowWhenTheLedgerIsShort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		parent, budget := flowMemoryTestParent(t.Context(), 4)
+		parent, budget := flowMemoryTestParent(t.Context(), 8)
 		charge := parent.settings.FlowGenerationByteCount
 		held, _, _ := parent.sendUpdate(flowReaperTestPath(4, IpProtocolUdp, 44000), flowPin{})
 		if held == nil {
 			t.Fatal("the first flow was refused")
 		}
-		// the rest of the ledger is a race's
-		if !budget.TryReserve(3 * charge) {
-			t.Fatal("reserve the race's bytes")
+		// the rest of the ledger is races'
+		raced := budget.TotalByteCount() - charge
+		if !budget.TryReserve(raced) {
+			t.Fatal("reserve the races' bytes")
+		}
+		time.Sleep(time.Second)
+		update, _, _ := parent.sendUpdate(flowReaperTestPath(4, IpProtocolUdp, 44001), flowPin{})
+		if update == nil {
+			t.Fatal("a new flow was refused while a flow cheap to lose held the ledger")
+		}
+		if heldNow, count := flowTableCapTestHeld(parent, held); heldNow || !held.IsDone() || count != 1 {
+			t.Fatalf("the held flow cheap to lose was not retired (held %t, %d generations)", heldNow, count)
+		}
+		if used := budget.UsedByteCount(); used != raced+charge {
+			t.Fatalf("the ledger holds %d, want the races' %d and the new generation's %d", used, raced, charge)
+		}
+		if refused := parent.FlowMemoryRefusedCount(); refused != 0 {
+			t.Fatalf("%d refusals counted, want none", refused)
+		}
+		budget.Release(raced)
+	})
+}
+
+// Below the cap a new flow the ledger cannot fund is refused, its packet
+// dropped for its sender to retry, rather than end a live TCP connection
+// (answered, active within MaxFlowCountTcpLiveTimeout): the shortfall is
+// races' and the like, which end on their own.
+func TestMultiClientFlowMemoryRefusesANewFlowRatherThanEndALiveConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, budget := flowMemoryTestParent(t.Context(), 8)
+		charge := parent.settings.FlowGenerationByteCount
+		livePath := flowReaperTestPath(4, IpProtocolTcp, 44000)
+		live, _, _ := parent.sendUpdate(livePath, flowPin{})
+		if live == nil {
+			t.Fatal("the first flow was refused")
+		}
+		// the connection's answer, then the device's acknowledgement
+		live.receivedInbound.Store(true)
+		time.Sleep(time.Second)
+		parent.sendUpdate(livePath, flowPin{})
+		raced := budget.TotalByteCount() - charge
+		if !budget.TryReserve(raced) {
+			t.Fatal("reserve the races' bytes")
 		}
 		time.Sleep(time.Second)
 		if update, _, _ := parent.sendUpdate(flowReaperTestPath(4, IpProtocolUdp, 44001), flowPin{}); update != nil {
-			t.Fatal("a flow the ledger cannot fund was opened")
+			t.Fatal("a flow the ledger cannot fund was opened over a live connection")
 		}
-		if heldNow, count := flowTableCapTestHeld(parent, held); !heldNow || held.IsDone() || count != 1 {
-			t.Fatalf("a held flow was retired for a refused one (held %t, %d generations)", heldNow, count)
+		if heldNow, count := flowTableCapTestHeld(parent, live); !heldNow || live.IsDone() || count != 1 {
+			t.Fatalf("a live connection was retired for a new flow (held %t, %d generations)", heldNow, count)
 		}
 		if refused := parent.FlowMemoryRefusedCount(); refused != 1 {
 			t.Fatalf("%d refusals counted, want 1", refused)
 		}
-		budget.Release(3 * charge)
+		budget.Release(raced)
 		if update, _, _ := parent.sendUpdate(flowReaperTestPath(4, IpProtocolUdp, 44001), flowPin{}); update == nil {
-			t.Fatal("the sender's retry was refused after the race's bytes were released")
+			t.Fatal("the sender's retry was refused after the races' bytes were released")
 		}
 	})
 }

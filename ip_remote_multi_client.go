@@ -298,7 +298,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		MaxFlowCountTcpLiveTimeout: 300 * time.Second,
 		// measured (see the fields); used only with a FlowMemoryBudget
 		FlowGenerationByteCount:            3584,
-		FlowRaceLedgerFraction:             0.25,
+		FlowRaceLedgerFraction:             0.125,
+		FlowLedgerRetireMaxCount:           4,
 		FlowRaceByteCount:                  1536,
 		FlowRaceExitByteCount:              768,
 		FlowProbeByteCount:                 1856,
@@ -878,12 +879,23 @@ type MultiClientSettings struct {
 	FlowGenerationByteCount ByteCount
 	// The fraction of FlowMemoryBudget the flow table leaves to races: the
 	// table's cap is the generations the rest funds, so a table at its cap
-	// still leaves the races of its new flows room. A quarter: 384 KiB of the
-	// iOS extension's 1.5 MiB, room beside a full table for about 33 new TCP
+	// still leaves the races of its new flows room. An eighth: 64 KiB of the
+	// iOS extension's 512 KiB, room beside a full table for about 5 new TCP
 	// flows racing six exits at once with their stats paths and SYN retries
-	// (11.8 KB each), and a cap of 329 generations. Outside [0, 1) leaves
-	// none.
+	// (11.8 KB each), and a cap of 128 generations; a new flow short of race
+	// room retires cheap generations for it (FlowLedgerRetireMaxCount).
+	// Outside [0, 1) leaves none.
 	FlowRaceLedgerFraction float64
+	// The most generations a new flow retires when FlowMemoryBudget cannot
+	// fund it and its race's first exit below the cap, each one cheap to lose
+	// (done, not TCP, or a TCP connection unanswered or idle past
+	// MaxFlowCountTcpLiveTimeout; never a live one), the least recently
+	// active first (ip_remote_multi_client_flow_memory.go). 4: a retired
+	// generation gives back its 3.5 KiB, and its race when it has one, so
+	// one to four fund a new generation and the first exit of its race
+	// (6.8 KiB) whatever the retired ones held. Non-positive retires none:
+	// the new flow is refused.
+	FlowLedgerRetireMaxCount int
 	// What one race of a flow retains beside its exits while it runs, in
 	// bytes: the race with its context, map and response timer, its packet
 	// group, owned path and transport attribution, and its collapse enrolment

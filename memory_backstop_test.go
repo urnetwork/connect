@@ -346,7 +346,9 @@ func TestMemoryBackstopReadingIsTheHeapObjectsAndStacks(t *testing.T) {
 	held := make([]byte, 8*1024*1024)
 	after := ReadProcessHeapAndStackByteCount()
 	runtime.KeepAlive(held)
-	if after < before+ByteCount(len(held)) {
+	// a collection between the readings may free the garbage that was before
+	// it, a few hundred KiB at most here
+	if after < before+ByteCount(len(held))*7/8 {
 		t.Fatalf("an 8-MiB allocation moved the reading from %d to %d", before, after)
 	}
 }

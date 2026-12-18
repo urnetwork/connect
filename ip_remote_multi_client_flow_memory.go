@@ -36,12 +36,22 @@ import (
 // it for its sender to retry (CODESTYLE "Packet flow and durable state").
 //   - A new flow: at the flow table's cap, which the ledger sets, the table
 //     first retires the cheapest generation (ip_remote_multi_client_flow_table_cap.go),
-//     whose charge funds the new one. Below the cap the shortfall is not the
-//     table's but that of races, SYN retries, probes and stats paths, which
-//     end within seconds, or of the ledger's ancestors: the flow is refused,
-//     its packet dropped, and its sender's retransmission opens it later,
-//     with no held flow ended for it. A renewal is refused the same way, and
-//     its incumbent stays.
+//     whose charge funds the new one. Below the cap, when the ledger cannot
+//     fund the new generation and one race exit beside it, the table retires
+//     a generation that is cheap to lose, at most FlowLedgerRetireMaxCount
+//     of them: one already done, one not TCP, a TCP connection not answered
+//     or idle past MaxFlowCountTcpLiveTimeout, the least recently active
+//     first, never a live TCP connection. A startup's dead flows (a QUIC
+//     Initial no exit answers, a SYN to a closed server) would otherwise hold
+//     the share until they idle out while every new flow is refused. With
+//     none cheap to lose the flow is refused, its packet dropped, and its
+//     sender's retransmission opens it later. A renewal is refused the same
+//     way, and its incumbent stays.
+//
+// On a device the flows' ledger is a slice of its own, taken out of the
+// transfer root (sdk flowMemoryTargetFraction), so a root full of a
+// download's held data never refuses a new flow, and the flows never take the
+// transfer data's room.
 //   - A race: it races the exits the ledger funds, best first, at least one,
 //     the narrower field a slow first answer costs; one it cannot fund even
 //     one exit of is refused, its packet dropped, and the flow's generation
@@ -98,11 +108,50 @@ func (self *RemoteUserNatMultiClient) admitFlowGenerationWithLock(now time.Time)
 	if budget == nil || byteCount <= 0 {
 		return retired, 0, true
 	}
+	// the generation and the first exit of its race
+	needByteCount := byteCount + max(0, self.settings.FlowRaceByteCount) + max(0, self.settings.FlowRaceExitByteCount)
+	for range max(0, self.settings.FlowLedgerRetireMaxCount) {
+		if needByteCount <= budget.Available() {
+			break
+		}
+		victim := self.flowLedgerVictimWithLock(now)
+		if victim == nil {
+			break
+		}
+		flow := self.detachFlowWithLock(victim)
+		flow.flowTableCap = true
+		retired = append(retired, flow)
+	}
 	if !budget.TryReserve(byteCount) {
 		self.flowMemoryRefusedCount.Add(1)
 		return retired, 0, false
 	}
 	return retired, byteCount, true
+}
+
+// The generation to retire when the flows' ledger is short below the cap: the
+// flow table cap's victim (flowTableCapVictimWithLock) when it is cheap to
+// lose, ranked below a live TCP connection; nil otherwise.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) flowLedgerVictimWithLock(now time.Time) *multiClientChannelUpdate {
+	victim := self.flowTableCapVictimWithLock(now)
+	if victim == nil || victim.flowOrder == nil {
+		return nil
+	}
+	var tcpLiveTimeout time.Duration
+	if self.settings != nil {
+		tcpLiveTimeout = self.settings.MaxFlowCountTcpLiveTimeout
+	}
+	for class := range self.flowOrders {
+		if &self.flowOrders[class] == victim.flowOrder {
+			if flowTableCapRank(victim, class, now, tcpLiveTimeout) < 2 {
+				return victim
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 // Reserves a renewal's charge (an affinity transition's next generation),
