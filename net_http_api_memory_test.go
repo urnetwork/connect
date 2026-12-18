@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// A strategy with one answering route, given a 2-MiB connect ledger, the iOS
+// A strategy with one answering route, given a 1-MiB connect ledger, the iOS
 // device's at its 32-MiB target, whose API share is half. answer runs for each
 // request that reaches the route; it may block.
 func newApiMemoryTestStrategy(t *testing.T, answer func(request *http.Request)) (*ClientStrategy, *TransferMemoryBudget) {
@@ -28,7 +28,7 @@ func newApiMemoryTestStrategy(t *testing.T, answer func(request *http.Request)) 
 			Body:          io.NopCloser(bytes.NewBufferString("{}")),
 		}
 	})
-	ledger := NewTransferMemoryBudget(2 * 1024 * 1024)
+	ledger := NewTransferMemoryBudget(1024 * 1024)
 	strategy.SetResponseBodyBudget(ledger)
 	return strategy, ledger
 }
@@ -87,8 +87,8 @@ func TestApiRequestHoldsItsMemoryAndWaitsInOrderForTheShare(t *testing.T) {
 		byteCount := strategy.settings.ApiRequestMemoryByteCount
 		shareByteCount := ledger.TotalByteCount() / 2
 		admittedCount := int(shareByteCount / byteCount)
-		if admittedCount != 16 {
-			t.Fatalf("the 1-MiB share admits %d requests of %d at once, want 16", admittedCount, byteCount)
+		if admittedCount != 8 {
+			t.Fatalf("the 512-KiB share admits %d requests of %d at once, want 8", admittedCount, byteCount)
 		}
 
 		requestCount := admittedCount + 2
@@ -305,7 +305,7 @@ func TestApiOperationCoversItsRequests(t *testing.T) {
 func TestApiRequestAnswerTakesItsPartOfTheRequestAndNeverWaitsInLine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const kib = 1024
-		ledger := NewTransferMemoryBudget(2 * 1024 * kib)
+		ledger := NewTransferMemoryBudget(1024 * kib)
 		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
 		strategy.SetResponseBodyBudget(ledger)
 		settings := strategy.settings
@@ -397,7 +397,7 @@ func TestApiConnectionHoldsItsHandshakeWhileItDials(t *testing.T) {
 		server := newMemoryBoundHttp2Server(t, serverName)
 		strategy, dialer := newRetirementTestStrategy(t)
 		dialer.httpDialTlsContext = server.dialTlsContext
-		ledger := NewTransferMemoryBudget(2 * 1024 * 1024)
+		ledger := NewTransferMemoryBudget(1024 * 1024)
 		strategy.SetResponseBodyBudget(ledger)
 		settings := strategy.settings
 		share := strategy.responseBodyBudget.Load()
@@ -470,7 +470,7 @@ func TestApiConnectionHoldsItsHandshakeWhileItDials(t *testing.T) {
 // instead once the attempt holding it ends, giving up its place in line.
 func TestApiRequestCopyHoldsItsOwnMemoryOrTakesTheRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ledger := NewTransferMemoryBudget(2 * 1024 * 1024)
+		ledger := NewTransferMemoryBudget(1024 * 1024)
 		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
 		strategy.SetResponseBodyBudget(ledger)
 		byteCount := strategy.settings.ApiRequestMemoryByteCount

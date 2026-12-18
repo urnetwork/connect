@@ -62,11 +62,11 @@ import (
 const memoryBoundScratchControlIosTargetByteCount ByteCount = 32 * 1024 * 1024
 
 // The iOS device's connect ledger (sdk deviceLocalTransferMemory.dialBudget,
-// the target over 16, 2 MiB at 32 MiB): its carrier dials and the API work of
+// the target over 32, 1 MiB at 32 MiB): its carrier dials and the API work of
 // its strategy (ClientStrategy.SetResponseBodyBudget), the requests, the
 // operations and the answers they read together at most half of it
 // (net_http_api_memory.go).
-const memoryBoundScratchControlIosConnectLedgerByteCount ByteCount = 2 * 1024 * 1024
+const memoryBoundScratchControlIosConnectLedgerByteCount ByteCount = 1024 * 1024
 
 // What a measure may move with nothing of the operations in it. Two
 // baselines taken one after the other, each after two collections, differed
@@ -111,7 +111,7 @@ func memoryBoundScratchControlUnbounded(t *testing.T, message string) {
 }
 
 // The API share of the iOS device's connect ledger
-// (ResponseBodyLedgerFraction, half): 1 MiB.
+// (ResponseBodyLedgerFraction, half): 512 KiB.
 func memoryBoundScratchControlShareByteCount() ByteCount {
 	settings := DefaultClientStrategySettings()
 	return ByteCount(float64(memoryBoundScratchControlIosConnectLedgerByteCount) * settings.ResponseBodyLedgerFraction)
@@ -120,7 +120,7 @@ func memoryBoundScratchControlShareByteCount() ByteCount {
 // How many operations of one kind the iOS device's connect ledger admits at
 // once when each is charged as an API request is
 // (ClientStrategySettings.ApiRequestMemoryByteCount, 64 KiB) out of the API
-// share of the ledger: 16. A control operation charged at least as much holds
+// share of the ledger: 8. A control operation charged at least as much holds
 // no more goroutines than this many operations hold, whatever the demand.
 func memoryBoundScratchControlInFlightBound() int {
 	return memoryBoundScratchControlAdmittedCount(DefaultClientStrategySettings().ApiRequestMemoryByteCount)
@@ -1182,11 +1182,25 @@ func newMemoryBoundScratchControlExits(t *testing.T, ctx context.Context, genera
 // Mints a network client and sets up its window client, as the window's
 // expansion does for each exit.
 func (self *memoryBoundScratchControlExits) setup() {
+	if args := self.mint(); args != nil {
+		self.setupMinted(args)
+	}
+}
+
+// Mints a network client for an exit, as the window mints ahead and pools the
+// args as candidates; nil when the mint failed.
+func (self *memoryBoundScratchControlExits) mint() *MultiClientGeneratorClientArgs {
 	args, err := self.generator.NewClientArgsContext(self.ctx)
 	if err != nil {
 		self.t.Errorf("mint: %v", err)
-		return
+		return nil
 	}
+	return args
+}
+
+// Sets up the window client of an exit from its minted args, as the window's
+// expansion does with a candidate.
+func (self *memoryBoundScratchControlExits) setupMinted(args *MultiClientGeneratorClientArgs) {
 	client, err := self.generator.NewClientContext(self.ctx, self.ctx, args, self.generator.NewClientSettings())
 	if err != nil {
 		self.t.Errorf("exit setup: %v", err)

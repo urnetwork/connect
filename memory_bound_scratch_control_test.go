@@ -208,6 +208,10 @@ func TestMemoryBoundScratchControlExitSetupPerOperation(t *testing.T) {
 
 // The tunnel start's burst: the windows' exits set up at once, each held at
 // its key and provide registrations (two connect/control requests an exit).
+// The window mints ahead and pools the args as candidates, and the mint is a
+// request of its own (the mint tests), so each exit's caller mints before the
+// baseline and the measure is the setups' (NewClientContext,
+// ExitSetupMemoryByteCount).
 func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
@@ -226,11 +230,14 @@ func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
 		start: func(i int, ready <-chan struct{}) {
+			args := exits.mint()
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
 				<-ready
-				exits.setup()
+				if args != nil {
+					exits.setupMinted(args)
+				}
 			}()
 		},
 		join: waitGroup.Wait,

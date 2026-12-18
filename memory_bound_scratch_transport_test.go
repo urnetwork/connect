@@ -648,7 +648,7 @@ func judgeMemoryBoundScratchTransportConnected(t *testing.T, operation string, i
 
 // The h1 dials of a tunnel start: window carriers built at once on the
 // device's strategy, the iOS dial ledger and carrier budget, the platform
-// holding their upgrades: as many as the ledger's dials (five), as many as
+// holding their upgrades: as many as the ledger's dials (two), as many as
 // the budget's claims (twelve) and twice that. The ledger's dials reach the
 // platform, the others wait for the ledger, or past the budget for a claim,
 // with no goroutine (whenAdmitted). Charged: the dial ledger's reservations
@@ -670,12 +670,11 @@ func TestMemoryBoundScratchTransportH1DialsHeldInFlight(t *testing.T) {
 }
 
 // The h3 dials of a tunnel start: carriers built at once, as many as the iOS
-// dial ledger's h3 dials (four), halfway from there to the budget's h3 claims
-// (six), and as many as the claims (nine), the platform holding their auth
-// answers. Every count stays within the claims: twice the 2-MiB ledger's four
-// dials would pass them, and carriers waiting for a claim are the h1 test's
-// measure. The h1 fallback of a carrier whose claim waits is off, so every
-// carrier stays on h3 at the barrier.
+// dial ledger's h3 dials (two), halfway from there to the budget's h3 claims
+// (five), and as many as the claims (nine), the platform holding their auth
+// answers. Every count stays within the claims, as carriers waiting for a
+// claim are the h1 test's measure. The h1 fallback of a carrier whose claim
+// waits is off, so every carrier stays on h3 at the barrier.
 func TestMemoryBoundScratchTransportH3DialsHeldInFlight(t *testing.T) {
 	if allocationsInFreshProcess(t) {
 		return
@@ -692,7 +691,7 @@ func TestMemoryBoundScratchTransportH3DialsHeldInFlight(t *testing.T) {
 	judgeMemoryBoundScratchTransportHeld(t, "h3 dials held", inFlights)
 }
 
-// The re-dials of a network change: 5 and 12 connected h1 carriers (the
+// The re-dials of a network change: 2 and 12 connected h1 carriers (the
 // ledger's dials, and the KickReconnectLimit) kicked at once, the platform
 // holding their upgrades. They resume on the strategy's tickets. Measured
 // beyond the connected carriers they replace, whose claims they keep.
