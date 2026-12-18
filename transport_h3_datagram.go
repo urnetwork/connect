@@ -529,7 +529,10 @@ type H3HybridStreamSendBudget struct {
 	messageCount    int
 	byteCount       int
 	notify          chan struct{}
-	stats           *H3DatagramStats
+	// an Acquire waits on notify, so the next Release closes and replaces it;
+	// with none waiting a Release leaves it, and allocates no channel
+	notifyWaited bool
+	stats        *H3DatagramStats
 }
 
 func NewH3HybridStreamSendBudget(
@@ -582,6 +585,7 @@ func (self *H3HybridStreamSendBudget) Acquire(
 			return true
 		}
 		notify := self.notify
+		self.notifyWaited = true
 		self.stateLock.Unlock()
 		if waitStart.IsZero() {
 			waitStart = time.Now()
@@ -610,8 +614,11 @@ func (self *H3HybridStreamSendBudget) Release(retainedByteCount int) {
 	}
 	self.messageCount -= 1
 	self.byteCount -= retainedByteCount
-	close(self.notify)
-	self.notify = make(chan struct{})
+	if self.notifyWaited {
+		close(self.notify)
+		self.notify = make(chan struct{})
+		self.notifyWaited = false
+	}
 	self.stateLock.Unlock()
 	self.stats.recordHybridStreamQueueRelease(retainedByteCount)
 }

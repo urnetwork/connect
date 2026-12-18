@@ -957,3 +957,20 @@ func TestH3Hybrid1280CompleteEncryptedTransferUsesLivePathLimit(t *testing.T) {
 		t.Fatal("inner MTU changed QUIC startup geometry")
 	}
 }
+
+// A release with no Acquire waiting allocates nothing: it replaced the wake
+// channel on every release (memory_bound_scratch_transport_test.go, the h3
+// stream message). TestH3HybridStreamSendBudgetBoundsRetainedBytesAndWakes
+// shows a waiting Acquire still wakes on a release.
+func TestH3HybridStreamSendBudgetReleaseWithNoWaiterAllocatesNothing(t *testing.T) {
+	budget := NewH3HybridStreamSendBudget(2, 64, &H3DatagramStats{})
+	allocations := testing.AllocsPerRun(1000, func() {
+		if !budget.Acquire(context.Background(), 32) {
+			panic("acquire failed")
+		}
+		budget.Release(32)
+	})
+	if allocations != 0 {
+		t.Fatalf("an acquire and release allocated %f objects, want 0", allocations)
+	}
+}
