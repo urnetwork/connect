@@ -292,7 +292,9 @@ func (self *ClientKeyManager) Sign(data []byte) []byte {
 // Writes the Ed25519 signature of `data` under the local client key into
 // signature, the same signature Sign returns. It allocates nothing:
 // crypto/ed25519 keeps the expanded key of the manager's private key, and its
-// signature is built on this stack and copied out.
+// signature is built on this stack and copied out. Safe for concurrent use,
+// each signer with an array of its own: two goroutines must not sign into the
+// same array.
 func (self *ClientKeyManager) SignTo(signature *[ed25519.SignatureSize]byte, data []byte) {
 	self.stateLock.RLock()
 	defer self.stateLock.RUnlock()
