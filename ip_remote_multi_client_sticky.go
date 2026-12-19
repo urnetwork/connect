@@ -21,10 +21,25 @@ package connect
 // send-stall conviction, a blackhole verdict, or transport loss. Rotation in
 // auto mode and in fixed profiles of any other size is unchanged.
 //
+// The exit that follows a lost fixed exit is the one the user named: the same
+// provider again, or Fixed IP's backup
+// (ip_remote_multi_client_sticky_backup.go). The enumerator may hold a
+// discovery candidate it minted ahead, for up to WindowExpandArgsTimeout, and a
+// pass takes what is held first, so such a candidate took the named exit's
+// place: the user's egress ip changed, or the backup was never used. The window
+// counts each exit the user named as it becomes due (rememberStickyNamed), a
+// round takes one with the count it is due under (takeStickyNamed), every
+// candidate carries the count it was listed or taken under, and a pass returns
+// one listed before the newest unbuilt, as it returns one listed under a
+// retired profile (stickyNamedRefuses). A window that is not sticky never
+// counts, so a candidate held for it fills its next hole as before.
+//
 // Threading: the predicate reads the window profile under the window
 // stateLock. The pending re-dial has its own small lock and never takes the
 // window lock, so it may be used from the resize pass, the enumerator and
-// SetPerformanceProfile alike.
+// SetPerformanceProfile alike. The count and the three slots of exits due
+// are remembered and taken under the window's stickyNamedLock, which orders
+// after the window stateLock and before the slots' own locks.
 
 import (
 	"sync"
@@ -75,13 +90,34 @@ type stickyRedial struct {
 }
 
 // Holds a lost exit for the next discovery round, replacing any exit already
-// held.
+// held. The window remembers through rememberStickyNamed, which counts it.
 func (self *stickyRedial) Remember(destination MultiHopId, stats DestinationStats) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.destination = destination
 	self.stats = stats
 	self.pending = true
+}
+
+// Holds an exit a round took but could not ask for, for the enumerator's
+// retry. It was due already, so it counts nothing, and an exit remembered
+// since the round took it stays.
+func (self *stickyRedial) Restore(destination MultiHopId, stats DestinationStats) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.pending {
+		return
+	}
+	self.destination = destination
+	self.stats = stats
+	self.pending = true
+}
+
+// Whether an exit is held.
+func (self *stickyRedial) Pending() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.pending
 }
 
 // Hands the held exit to one discovery round and clears it, so an exit that
@@ -137,7 +173,7 @@ func (self *multiClientWindow) rememberStickyRedial(client *multiClientChannel, 
 	if !stickyExit || !lostToOurOutage(client, err) || client.args == nil {
 		return false
 	}
-	self.stickyRedial.Remember(client.args.Destination, client.args.DestinationStats)
+	self.rememberStickyNamed(&self.stickyRedial, client.args.Destination, client.args.DestinationStats)
 	loggerOrDefault(self.log).Infof("%s\n", relEvent(
 		"sticky_redial",
 		"exit", client.ClientId(),
@@ -158,22 +194,27 @@ func (self *multiClientWindow) rememberStickyRedial(client *multiClientChannel, 
 // either way. With no lost exit held, an exit lost to a verdict is replaced
 // by Fixed IP's backup (enumerateStickyBackupLoss), so is a backup a new one
 // retired (enumerateStickyBackupSwitch), and a backup place whose last try
-// failed tries its next provider (enumerateStickyPlaceTries).
+// failed tries its next provider (enumerateStickyPlaceTries). generation is the
+// count of named exits due that the round lists under, read as the exit is
+// taken (takeStickyNamed), in every outcome.
 func (self *multiClientWindow) enumerateStickyRedial(
 	excludeDestinations []MultiHopId,
 	rankMode string,
-) (redial enumeratedDestination, ok bool, err error) {
-	destination, stats, pending := self.stickyRedial.Take()
-	if !pending {
-		if redial, ok, err = self.enumerateStickyBackupLoss(excludeDestinations, rankMode); ok || err != nil {
-			return
-		}
-		if redial, ok, err = self.enumerateStickyBackupSwitch(excludeDestinations, rankMode); ok || err != nil {
-			return
-		}
+) (redial enumeratedDestination, ok bool, generation uint64, err error) {
+	taken := self.takeStickyNamed()
+	generation = taken.generation
+	switch taken.slot {
+	case nil:
 		redial, ok = self.enumerateStickyPlaceTries(excludeDestinations, rankMode)
-		return redial, ok, nil
+		return
+	case &self.stickyBackupLoss:
+		redial, ok, err = self.enumerateStickyBackupLoss(taken.destination, taken.stats, excludeDestinations, rankMode)
+		return
+	case &self.stickyBackupSwitch:
+		redial, ok, err = self.enumerateStickyBackupSwitch(taken.destination, taken.stats, excludeDestinations, rankMode)
+		return
 	}
+	destination, stats := taken.destination, taken.stats
 	if !self.stickyExit() {
 		return
 	}
@@ -185,11 +226,11 @@ func (self *multiClientWindow) enumerateStickyRedial(
 	// lost since (ip_remote_multi_client_sticky_backup.go)
 	primary, primaryOk, err := self.enumerateStickyPrimary(destination, excludeDestinations, rankMode)
 	if err != nil {
-		self.stickyRedial.Remember(destination, stats)
-		return enumeratedDestination{}, false, err
+		self.stickyRedial.Restore(destination, stats)
+		return enumeratedDestination{}, false, generation, err
 	}
 	if primaryOk {
-		return primary, true, nil
+		return primary, true, generation, nil
 	}
 	clientIdGenerator, capable := self.generator.(MultiClientGeneratorWithClientId)
 	if !capable {
@@ -211,8 +252,8 @@ func (self *multiClientWindow) enumerateStickyRedial(
 		nil,
 	)
 	if err != nil {
-		self.stickyRedial.Remember(destination, stats)
-		return enumeratedDestination{}, false, err
+		self.stickyRedial.Restore(destination, stats)
+		return enumeratedDestination{}, false, generation, err
 	}
 	for candidate, candidateStats := range answer.destinations {
 		if candidate.Tail() == destination.Tail() {
@@ -227,7 +268,7 @@ func (self *multiClientWindow) enumerateStickyRedial(
 				destination:  destination,
 				stats:        relabelledStats(stats, candidateStats, answer.selectorMode),
 				stickyRedial: true,
-			}, true, nil
+			}, true, generation, nil
 		}
 	}
 	loggerOrDefault(self.log).Infof("%s\n", relEvent(
@@ -238,7 +279,75 @@ func (self *multiClientWindow) enumerateStickyRedial(
 	// the fixed exit is offline: Fixed IP's backup, before discovery
 	// (ip_remote_multi_client_sticky_backup.go)
 	if backup, ok := self.enumerateStickyBackup(destination, stats, excludeDestinations, rankMode); ok {
-		return backup, true, nil
+		return backup, true, generation, nil
 	}
-	return enumeratedDestination{}, false, nil
+	return enumeratedDestination{}, false, generation, nil
+}
+
+// An exit the user named, taken for a round with the count it is due under.
+// slot is nil with none due; generation is then the count a round lists
+// under.
+type stickyNamedTake struct {
+	slot        *stickyRedial
+	destination MultiHopId
+	stats       DestinationStats
+	generation  uint64
+}
+
+// Holds an exit the user named for the next round in slot, one of the
+// window's stickyRedial, stickyBackupLoss or stickyBackupSwitch, and counts it:
+// a candidate listed before is of no use (stickyNamedRefuses). Takes
+// stickyNamedLock, then the slot's, so it may be called under the window
+// stateLock, as checkStickyPrimary does to remember with what it reads.
+func (self *multiClientWindow) rememberStickyNamed(slot *stickyRedial, destination MultiHopId, stats DestinationStats) {
+	self.stickyNamedLock.Lock()
+	defer self.stickyNamedLock.Unlock()
+	slot.Remember(destination, stats)
+	self.stickyNamedCount += 1
+}
+
+// Takes the first exit the user named that is due, in the order a round asks
+// for them: the fixed exit lost or back (stickyRedial), then the fixed exit
+// lost to a verdict (stickyBackupLoss), then the backup a new one retired
+// (stickyBackupSwitch), with the count, as one step. A round reads its count
+// here, so an exit remembered while it lists is either the one it takes or
+// newer than its count.
+func (self *multiClientWindow) takeStickyNamed() stickyNamedTake {
+	self.stickyNamedLock.Lock()
+	defer self.stickyNamedLock.Unlock()
+	for _, slot := range []*stickyRedial{&self.stickyRedial, &self.stickyBackupLoss, &self.stickyBackupSwitch} {
+		if destination, stats, ok := slot.Take(); ok {
+			return stickyNamedTake{
+				slot:        slot,
+				destination: destination,
+				stats:       stats,
+				generation:  self.stickyNamedCount,
+			}
+		}
+	}
+	return stickyNamedTake{generation: self.stickyNamedCount}
+}
+
+// How many exits the user named became due in this window
+// (rememberStickyNamed), and whether one is still to be asked for by name. A
+// window that is not sticky stays at zero.
+func (self *multiClientWindow) stickyNamedGeneration() (generation uint64, pending bool) {
+	self.stickyNamedLock.Lock()
+	defer self.stickyNamedLock.Unlock()
+	pending = self.stickyRedial.Pending() || self.stickyBackupLoss.Pending() || self.stickyBackupSwitch.Pending()
+	return self.stickyNamedCount, pending
+}
+
+// Whether a candidate would take the place of an exit the user named: it was
+// listed or taken before that exit became due, or listed by plain discovery
+// while the exit is still to be asked for. A round that asks for the exit and
+// gets no answer lists the candidates that may take its place, under the count
+// it took the exit with. A fixed generator's destinations are the user's own
+// choice.
+func (self *multiClientWindow) stickyNamedRefuses(args *multiClientChannelArgs) bool {
+	if args.deferredClientArgs || args.FixedDestination {
+		return false
+	}
+	generation, pending := self.stickyNamedGeneration()
+	return args.stickyNamedGeneration != generation || pending && !args.stickyRedial
 }
