@@ -135,6 +135,7 @@ func (self *egressFlowState) recheck(
 		// a decision older than the generation it answers is the hook's error,
 		// and would ask again forever
 		if !ok || decision.Verdict != registration.decision.Verdict || dial != registration.dial ||
+			decision.LocalTcp != registration.decision.LocalTcp ||
 			decision.PolicyGeneration < published {
 			return false
 		}
