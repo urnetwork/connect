@@ -457,8 +457,12 @@ func TestQuicSendFlightHookReleasesWhatTheQlogPathReleases(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// registered on both flights as one step: a packet sent between the
+			// two would compare a flight that has the writer with one that has not
+			equivalence.stateLock.Lock()
 			hookWriter := equivalence.hookFlight.newWriter(stream)
 			qlogWriter := equivalence.qlogFlight.newWriter(stream)
+			equivalence.stateLock.Unlock()
 			limit := func(maxBytes int) int {
 				equivalence.stateLock.Lock()
 				defer equivalence.stateLock.Unlock()

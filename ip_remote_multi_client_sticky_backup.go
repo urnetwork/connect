@@ -272,7 +272,7 @@ func (self *multiClientWindow) switchStickyBackup() {
 		return
 	}
 	self.stickyBackupHeld.Forget()
-	self.stickyBackupSwitch.Remember(held, heldStats)
+	self.rememberStickyNamed(&self.stickyBackupSwitch, held, heldStats)
 	loggerOrDefault(self.log).Infof("%s\n", relEvent(
 		"sticky_backup",
 		"held", held.Tail(),
@@ -287,16 +287,17 @@ func (self *multiClientWindow) switchStickyBackup() {
 }
 
 // The round after a new backup retired the backup the window held
-// (switchStickyBackup): a fixed exit still waited for goes first, as for any
-// loss of a window on its backup, then the new backup, which may even be the
-// provider the window left (a place that holds it). ok reports a round of
-// that one destination.
+// (switchStickyBackup), which the round took (takeStickyNamed): a fixed exit
+// still waited for goes first, as for any loss of a window on its backup, then
+// the new backup, which may even be the provider the window left (a place that
+// holds it). ok reports a round of that one destination.
 func (self *multiClientWindow) enumerateStickyBackupSwitch(
+	switched MultiHopId,
+	switchedStats DestinationStats,
 	excludeDestinations []MultiHopId,
 	rankMode string,
 ) (backup enumeratedDestination, ok bool, err error) {
-	switched, switchedStats, pending := self.stickyBackupSwitch.Take()
-	if !pending || !self.stickyExit() {
+	if !self.stickyExit() {
 		return
 	}
 	if _, fixed := self.generator.FixedDestinationSize(); fixed {
@@ -305,7 +306,7 @@ func (self *multiClientWindow) enumerateStickyBackupSwitch(
 	}
 	primary, primaryOk, err := self.enumerateStickyPrimary(switched, excludeDestinations, rankMode)
 	if err != nil {
-		self.stickyBackupSwitch.Remember(switched, switchedStats)
+		self.stickyBackupSwitch.Restore(switched, switchedStats)
 		return enumeratedDestination{}, false, err
 	}
 	if primaryOk {
@@ -424,7 +425,7 @@ func (self *multiClientWindow) rememberStickyBackupLoss(client *multiClientChann
 		self.stickyBackup() == nil {
 		return false
 	}
-	self.stickyBackupLoss.Remember(client.args.Destination, client.args.DestinationStats)
+	self.rememberStickyNamed(&self.stickyBackupLoss, client.args.Destination, client.args.DestinationStats)
 	loggerOrDefault(self.log).Infof("%s\n", relEvent(
 		"sticky_backup",
 		"exit", client.ClientId(),
@@ -435,19 +436,20 @@ func (self *multiClientWindow) rememberStickyBackupLoss(client *multiClientChann
 }
 
 // Runs ahead of a discovery round with no lost exit to re-dial: when the
-// window holds an exit lost to a verdict (stickyBackupLoss), the round asks for
-// a fixed exit the window moved off first, as a re-dial does, then for the
-// profile's backup, never for the lost exit, and the window does not wait for
-// the lost exit to return. ok reports a round of that one destination. A
-// platform that cannot be reached for the moved-off exit keeps the loss for
-// the enumerator's retry; a backup the platform does not answer falls back to
-// discovery in the same round.
+// window holds an exit lost to a verdict (stickyBackupLoss), which the round
+// took (takeStickyNamed), the round asks for a fixed exit the window moved off
+// first, as a re-dial does, then for the profile's backup, never for the lost
+// exit, and the window does not wait for the lost exit to return. ok reports a
+// round of that one destination. A platform that cannot be reached for the
+// moved-off exit keeps the loss for the enumerator's retry; a backup the
+// platform does not answer falls back to discovery in the same round.
 func (self *multiClientWindow) enumerateStickyBackupLoss(
+	lost MultiHopId,
+	lostStats DestinationStats,
 	excludeDestinations []MultiHopId,
 	rankMode string,
 ) (backup enumeratedDestination, ok bool, err error) {
-	lost, lostStats, pending := self.stickyBackupLoss.Take()
-	if !pending || !self.stickyExit() {
+	if !self.stickyExit() {
 		return
 	}
 	if _, fixed := self.generator.FixedDestinationSize(); fixed {
@@ -456,7 +458,7 @@ func (self *multiClientWindow) enumerateStickyBackupLoss(
 	}
 	primary, primaryOk, err := self.enumerateStickyPrimary(lost, excludeDestinations, rankMode)
 	if err != nil {
-		self.stickyBackupLoss.Remember(lost, lostStats)
+		self.stickyBackupLoss.Restore(lost, lostStats)
 		return enumeratedDestination{}, false, err
 	}
 	if primaryOk {
@@ -639,15 +641,24 @@ func (self *multiClientWindow) watchStickyPrimary() {
 // Once the platform answers the primary, the window's other exits are retired
 // and the primary is left as the lost exit for the next round, which dials it
 // by name.
+//
+// The lookup is a platform round trip, and the window moves on while it is
+// out: a shuffle, a new profile or a round that found the primary forgets it,
+// and the window may admit an exit. So after the lookup the primary is read
+// again, and the window's exits are read with the primary remembered for the
+// next round (rememberStickyNamed), all under the window stateLock, which a
+// new profile forgets the primary under and an admission reads the count and
+// installs under: an exit admitted before is among those retired, and one
+// after is refused (stickyNamedRefuses).
 func (self *multiClientWindow) checkStickyPrimary(generation uint64) bool {
 	destination, stats, currentGeneration, remembered := self.stickyPrimary.Get()
 	if !remembered || currentGeneration != generation || !self.stickyExit() {
 		return false
 	}
-	clients := self.unorderedClients()
-	if slices.ContainsFunc(clients, func(client *multiClientChannel) bool {
+	primaryInWindow := func(client *multiClientChannel) bool {
 		return !client.IsDone() && client.Destination() == destination
-	}) {
+	}
+	if slices.ContainsFunc(self.unorderedClients(), primaryInWindow) {
 		// the primary is back in the window
 		self.stickyPrimary.ForgetDestination(destination)
 		return false
@@ -656,13 +667,46 @@ func (self *multiClientWindow) checkStickyPrimary(generation uint64) bool {
 	if err != nil || !back {
 		return true
 	}
+	if _, _, currentGeneration, remembered = self.stickyPrimary.Get(); !remembered || currentGeneration != generation {
+		return false
+	}
+	// no backup is held, tried or switched to once the primary is back
+	self.forgetStickyBackupHeld()
+	var clients []*multiClientChannel
+	waited := false
+	primaryBack := false
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		_, _, currentGeneration, remembered = self.stickyPrimary.Get()
+		waited = remembered && currentGeneration == generation && stickyExitProfile(self.performanceProfile)
+		if !waited {
+			return
+		}
+		for _, client := range self.clients {
+			if primaryInWindow(client) {
+				primaryBack = true
+				return
+			}
+		}
+		self.rememberStickyNamed(&self.stickyRedial, destination, stats)
+		clients = make([]*multiClientChannel, 0, len(self.clients))
+		for _, client := range self.clients {
+			clients = append(clients, client)
+		}
+	}()
+	if !waited {
+		return false
+	}
+	if primaryBack {
+		self.stickyPrimary.ForgetDestination(destination)
+		return false
+	}
 	loggerOrDefault(self.log).Infof("%s\n", relEvent(
 		"sticky_backup",
 		"primary", destination.Tail(),
 		"action", "return",
 	))
-	self.forgetStickyBackupHeld()
-	self.stickyRedial.Remember(destination, stats)
 	for _, client := range clients {
 		if client.Destination() != destination {
 			client.Cancel()
