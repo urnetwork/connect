@@ -308,7 +308,10 @@ func TestMemoryBoundDnsAnsweredFloodRetainsBoundedState(t *testing.T) {
 		servers := newDnsFailoverServers(t)
 		servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
 		servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
-		dnsTarget := NewMemoryTarget(128 * 1024)
+		// holds the cache's full half beside the index, the quarter the caches
+		// leave and what each name's two questions hold in flight (about 100
+		// KiB), which cached answers give way to
+		dnsTarget := NewMemoryTarget(512 * 1024)
 		const reverseMaxEntries = 64
 		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, func(settings *UpgradeMuxSettings) {
 			settings.Dns.MemoryTarget = dnsTarget

@@ -2134,20 +2134,21 @@ func (self *DohCache) removeLocked(q DohKey) {
 }
 
 // Evicts the cache's oldest answers until they gave back at least byteCount
-// of their charge to the owner's dns memory target, or none is left: the
-// target's work in flight comes before answers that can be asked for again
-// (MemoryTarget.AddReclaimer).
-func (self *DohCache) reclaim(byteCount ByteCount) {
+// of their charge to the owner's dns memory target, or none is left, and
+// returns what they gave back: the target's work in flight comes before
+// answers that can be asked for again (MemoryTarget.AddReclaimer).
+func (self *DohCache) reclaim(byteCount ByteCount) ByteCount {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	remainingByteCount := max(0, self.cacheChargeByteCount-byteCount)
-	for remainingByteCount < self.cacheChargeByteCount {
+	heldByteCount := self.cacheChargeByteCount
+	for heldByteCount-self.cacheChargeByteCount < byteCount {
 		oldestKey, ok := self.oldestLocked(nil)
 		if !ok {
-			return
+			break
 		}
 		self.removeLocked(oldestKey)
 	}
+	return heldByteCount - self.cacheChargeByteCount
 }
 
 // Drops every cached answer and gives their charge back to the owner's dns

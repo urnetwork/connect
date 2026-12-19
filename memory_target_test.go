@@ -216,11 +216,12 @@ func TestMemoryTargetReclaimersGiveWayToWorkInFlight(t *testing.T) {
 		if !target.TryReserve(heldByteCount) {
 			t.Fatalf("%s: %d bytes did not fit", holder, heldByteCount)
 		}
-		return target.AddReclaimer(func(byteCount ByteCount) {
+		return target.AddReclaimer(func(byteCount ByteCount) ByteCount {
 			calls = append(calls, call{holder: holder, byteCount: byteCount})
 			releaseByteCount := min(byteCount, heldByteCount)
 			heldByteCount -= releaseByteCount
 			target.Release(releaseByteCount)
+			return releaseByteCount
 		})
 	}
 	expect := func(label string, used ByteCount, expected ...call) {
@@ -260,4 +261,42 @@ func TestMemoryTargetReclaimersGiveWayToWorkInFlight(t *testing.T) {
 	removeFirst()
 	target.Charge(1)
 	expect("charge with no holder", 106)
+}
+
+// The room a holder gives up can go to another admission before the caller
+// that asked for it tries again: the caller then asks again, for as long as
+// the holders have room to give, rather than wait or fail beside retained
+// state that could still give way. Forced by a holder whose first release is
+// taken at once by a third party.
+func TestMemoryTargetReclaimRepeatsWhenItsRoomIsTaken(t *testing.T) {
+	newStolenTarget := func() *MemoryTarget {
+		target := NewMemoryTarget(4 * mib(1))
+		heldByteCount := target.Capacity()
+		if !target.TryReserve(heldByteCount) {
+			t.Fatal("the holder's state did not fit")
+		}
+		stolen := false
+		target.AddReclaimer(func(byteCount ByteCount) ByteCount {
+			releaseByteCount := min(byteCount, heldByteCount)
+			heldByteCount -= releaseByteCount
+			target.Release(releaseByteCount)
+			if !stolen {
+				stolen = true
+				if !target.TryReserve(releaseByteCount) {
+					t.Error("the third party did not get the room")
+				}
+			}
+			return releaseByteCount
+		})
+		return target
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !newStolenTarget().Acquire(ctx, kib(16)) {
+		t.Error("an acquisition waited beside retained state that could give way")
+	}
+	if !dnsFlightReserve(newStolenTarget(), dnsFlightReserveByteCount) {
+		t.Error("a flight's charge was refused beside retained state that could give way")
+	}
 }

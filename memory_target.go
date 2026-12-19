@@ -61,7 +61,7 @@ type MemoryTarget struct {
 // One holder of retained state (MemoryTarget.AddReclaimer), a pointer so it
 // can be told from another with the same function.
 type memoryTargetReclaimer struct {
-	reclaim func(byteCount ByteCount)
+	reclaim func(byteCount ByteCount) ByteCount
 }
 
 func NewMemoryTarget(capacity ByteCount) *MemoryTarget {
@@ -94,13 +94,13 @@ func (self *MemoryTarget) admitWithLock(byteCount ByteCount) bool {
 
 // Adds a holder of retained state, such as cached answers, that gives way to
 // work in flight: reclaim is called when that work lacks room (Reclaim), with
-// the bytes it lacks, and releases at least that many of the bytes it holds,
-// or all of them. It is called with no lock of the target held, from any
+// the bytes it lacks, releases at least that many of the bytes it holds, or
+// all of them, and returns how many it released. It is called with no lock of the target held, from any
 // goroutine, until the returned function removes it; a call already under way
 // may still run after that. It must not reserve from the target, and whoever
 // calls Acquire, Charge or Reclaim must hold no lock reclaim takes. The last
 // holder added gives way first.
-func (self *MemoryTarget) AddReclaimer(reclaim func(byteCount ByteCount)) func() {
+func (self *MemoryTarget) AddReclaimer(reclaim func(byteCount ByteCount) ByteCount) func() {
 	if self == nil {
 		return func() {}
 	}
@@ -119,9 +119,11 @@ func (self *MemoryTarget) AddReclaimer(reclaim func(byteCount ByteCount)) func()
 
 // Asks the holders of retained state (AddReclaimer) for the room byteCount
 // lacks beside keepByteCount left free, one holder at a time until it is
-// there, and reports whether it is. It takes nothing: another admission may
-// take the room first, so a caller tries again for as long as it is told the
-// room was made. An unlimited target has nothing to make.
+// there, and reports whether it is or any holder gave way. It takes nothing,
+// and another admission may take the room first, so a caller tries again
+// until this returns false: the holders then have nothing left to give, and
+// what they hold is finite, so the tries are too. An unlimited target has
+// nothing to make.
 func (self *MemoryTarget) Reclaim(byteCount ByteCount, keepByteCount ByteCount) bool {
 	if self == nil {
 		return false
@@ -139,14 +141,17 @@ func (self *MemoryTarget) Reclaim(byteCount ByteCount, keepByteCount ByteCount) 
 		// the headroom is negative when used passed the capacity
 		return byteCount + keepByteCount - (self.capacity - self.used)
 	}
+	gaveWay := false
 	for _, reclaimer := range slices.Backward(reclaimers) {
 		n := lackedByteCount()
 		if n <= 0 {
 			return true
 		}
-		reclaimer.reclaim(n)
+		if 0 < reclaimer.reclaim(n) {
+			gaveWay = true
+		}
 	}
-	return lackedByteCount() <= 0
+	return gaveWay || lackedByteCount() <= 0
 }
 
 // Acquire takes `byteCount` from the target, waiting for headroom once the

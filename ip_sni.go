@@ -446,14 +446,16 @@ func (self *sniSniffer) shed() {
 }
 
 // reclaim lets the partials and QUIC flows that have waited longest go until they give at
-// least byteCount back to the memory target, or none are left: in-flight dns work that
-// lacks the room goes before them (MemoryTarget.AddReclaimer).
-func (self *sniSniffer) reclaim(byteCount ByteCount) {
+// least byteCount back to the memory target, or none are left, and returns what they gave
+// back: in-flight dns work that lacks the room goes before them
+// (MemoryTarget.AddReclaimer).
+func (self *sniSniffer) reclaim(byteCount ByteCount) ByteCount {
 	self.lock.Lock()
 	defer self.lock.Unlock()
-	keepByteCount := max(0, self.chargeByteCount-byteCount)
-	for keepByteCount < self.chargeByteCount && self.evictLongestHeldLocked(nil, nil) {
+	heldByteCount := self.chargeByteCount
+	for heldByteCount-self.chargeByteCount < byteCount && self.evictLongestHeldLocked(nil, nil) {
 	}
+	return heldByteCount - self.chargeByteCount
 }
 
 // close ends the capture with its owner: every partial and QUIC flow goes, with its

@@ -2417,8 +2417,8 @@ func dnsFlightTryReserve(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
 }
 
 // Has the target's retained state give way to byteCount of a flight's state
-// that found no room (dnsFlightTryReserve), and reports whether it made the
-// room, for the caller to try again. Called with no lock held.
+// that found no room (dnsFlightTryReserve), and reports whether the caller
+// should try again (MemoryTarget.Reclaim). Called with no lock held.
 func dnsFlightReclaim(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
 	return memoryTarget.Reclaim(byteCount, dnsFlightKeepByteCount(memoryTarget.Capacity()))
 }
@@ -2709,8 +2709,8 @@ func isResolverArpaDomain(domain string) bool {
 func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (newFlight *dnsFlight, answerStale bool) {
 	for {
 		newFlight, answerStale, refusedTarget, refusedByteCount := self.tryAttachDnsResponder(key, responder)
-		// every further round follows another admission that took the room the
-		// last one made, which only finitely much retained state can make
+		// every further round follows retained state that gave way and another
+		// admission that took its room (MemoryTarget.Reclaim)
 		if refusedByteCount == 0 || !dnsFlightReclaim(refusedTarget, refusedByteCount) {
 			return newFlight, answerStale
 		}
@@ -4041,17 +4041,18 @@ func (self *reverseIndex) compactLocked() {
 }
 
 // reclaim lets the least-recently-active records go (evictOldestSampleLocked) until
-// they give at least byteCount back to the memory target, or none are left: names are
-// retained state, and in-flight dns work that lacks the room goes before them. Called
-// with no lock of the target held. A closed index holds no charge, and keeps its
-// records for the adopt.
-func (self *reverseIndex) reclaim(byteCount ByteCount) {
+// they give at least byteCount back to the memory target, or none are left, and returns
+// what they gave back: names are retained state, and in-flight dns work that lacks the
+// room goes before them (MemoryTarget.AddReclaimer). Called with no lock of the target
+// held. A closed index holds no charge, and keeps its records for the adopt.
+func (self *reverseIndex) reclaim(byteCount ByteCount) ByteCount {
 	self.lock.Lock()
 	defer self.lock.Unlock()
-	keepByteCount := max(0, self.chargeByteCount-byteCount)
-	for keepByteCount < self.chargeByteCount && self.evictOldestSampleLocked(netip.Addr{}) {
+	heldByteCount := self.chargeByteCount
+	for 0 < self.chargeByteCount && heldByteCount-self.chargeByteCount < byteCount && self.evictOldestSampleLocked(netip.Addr{}) {
 	}
 	self.compactLocked()
+	return heldByteCount - self.chargeByteCount
 }
 
 // close ends the index with its owner: every charge goes back to the memory target,
