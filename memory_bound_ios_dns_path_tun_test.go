@@ -124,11 +124,11 @@ type memoryBoundIosDnsTunRound struct {
 // and goroutine stacks, must fit what the dns ledger charges and
 // memoryBoundIosDnsPathAllowanceByteCount. What the gVisor stack holds is
 // named apart: the in-use bytes allocated under a gVisor frame, its
-// goroutines, its connecting endpoints, and the tcp buffer ranges the mux's
-// settings give it, which no ledger charges and which do not scale with the
-// memory budget (upgradeMuxTunSettings).
+// goroutines, its connecting endpoints, which the connections' charges cover
+// (dohConnReserveByteCount), and the tcp buffer ranges the mux's settings give
+// it: what an open connection buffers in them no ledger charges, and they do
+// not scale with the memory budget (upgradeMuxTunSettings).
 func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testing.T) {
-	t.Skip("UNBOUNDED on main: 300 held queries through the mux's gVisor stack (32 flights, 12 dials waiting on their SYNs) retain 1.16-1.21 MB (heap 0.34-0.36 MB, 52 KB of it gVisor's; 138 goroutines' stacks 0.82-0.85 MB) where the dns ledger charges 192 KiB")
 	rounds := []memoryBoundIosDnsTunRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {

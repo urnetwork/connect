@@ -7,13 +7,15 @@ package connect
 // it doesn't count the real memory usage).
 //
 // The device stamps its dns share on the mux (sdk DeviceLocal,
-// DnsUpgradeSettings.MemoryTarget). The only charge the path makes against
-// it is dohQueryReserveByteCount, 16 KiB, for each DoH request between its
-// admission and its release (dohClient.admitRequest), at most
-// MaxConcurrentHttpRequests (12) at a time, and 4 KiB for a plain dns lookup.
-// A query's flight, its pipeline goroutines, the resolution and fan-out
-// goroutines under it, the http client's dial, the tls handshake and every
-// per-query scratch allocation are charged nowhere.
+// DnsUpgradeSettings.MemoryTarget). The path charges it for what a query
+// holds while it waits: its flight, with the pipeline and fan-out goroutines
+// and the state under it (dnsFlightReserveByteCount), from before the flight
+// starts; each DoH request between its admission and its release
+// (dohQueryReserveByteCount, dohClient.admitRequest), at most
+// MaxConcurrentHttpRequests (12) at a time; and each connection the http
+// client dials, from before the dial until it closes
+// (dohConnReserveByteCount). A plain dns lookup is charged 4 KiB. What a
+// query allocates and drops on its way is charged nowhere.
 //
 // Each test builds the mux as NewUpgradeMux wires it (dnsFailoverMux, the
 // network stack aside: memory_bound_ios_dns_path_tun_test.go measures the
@@ -366,7 +368,6 @@ type memoryBoundIosDnsHeldRound struct {
 // The control round measures the reading's noise. Per-site retention, from
 // the memory profile, names what holds the bytes.
 func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
-	t.Skip("UNBOUNDED on main: 300 held queries (32 flights, 12 DoH requests in their tls handshakes) retain 1.28-1.39 MB (heap 0.49-0.50 MB, 114 goroutines' stacks 0.79-0.88 MB) where the dns ledger charges 192 KiB: 41-43 KB a flight against 6 KiB")
 	rounds := []memoryBoundIosDnsHeldRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
