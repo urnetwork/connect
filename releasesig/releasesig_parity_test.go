@@ -10,20 +10,21 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/mldsa"
-	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
 
-// Replays the inputs of a run from the seed it logged.
-const vettedParitySeedEnv = "URNETWORK_PARITY_SEED"
+// Replays the inputs of a run from the seed it logged, a decimal number.
+const vettedParitySeedEnv = "CONNECT_PARITY_SEED"
 
 // The random inputs of one parity test, as connect's vetted_parity_test.go.
 type vettedParityRand struct {
@@ -33,18 +34,18 @@ type vettedParityRand struct {
 
 func newVettedParityRand(t testing.TB) *vettedParityRand {
 	t.Helper()
-	var seed [32]byte
-	if seedHex := os.Getenv(vettedParitySeedEnv); seedHex != "" {
-		seedBytes, err := hex.DecodeString(seedHex)
-		if err != nil || len(seedBytes) != len(seed) {
-			t.Fatalf("%s must be %d bytes of hex", vettedParitySeedEnv, len(seed))
+	seed := rand.Uint64()
+	if value := os.Getenv(vettedParitySeedEnv); value != "" {
+		replayedSeed, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			t.Fatalf("%s=%q: %v", vettedParitySeedEnv, value, err)
 		}
-		copy(seed[:], seedBytes)
-	} else if _, err := cryptorand.Read(seed[:]); err != nil {
-		t.Fatal(err)
+		seed = replayedSeed
 	}
-	t.Logf("%s=%x", vettedParitySeedEnv, seed)
-	source := rand.NewChaCha8(seed)
+	t.Logf("random inputs from %s=%d", vettedParitySeedEnv, seed)
+	var sourceSeed [32]byte
+	binary.BigEndian.PutUint64(sourceSeed[:], seed)
+	source := rand.NewChaCha8(sourceSeed)
 	return &vettedParityRand{
 		Rand:   rand.New(source),
 		source: source,
