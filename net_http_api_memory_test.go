@@ -551,13 +551,14 @@ func TestApiRequestCopyCountsItsOwnMemoryAndStartsAtOnce(t *testing.T) {
 	})
 }
 
-// A copy of a request that found the backstop over its line looks again at
-// each of the backstop's readings, and starts as soon as one is under the
-// line, while the request's first attempt still holds the request's own
-// memory: the copy of a request whose route went dark is what answers it.
-// Before the fix the copy waited for the first attempt to end alone, and an
-// attempt on a dark route ends at the request's timeout, so a request that
-// started its copy during one reading over the line failed at its timeout.
+// A copy of a request that found the backstop over its line, with another
+// request in flight, looks again at each of the backstop's readings, and
+// starts as soon as one is under the line, while the request's first attempt
+// still holds the request's own memory: the copy of a request whose route
+// went dark is what answers it. Before the fix the copy waited for the first
+// attempt to end alone, and an attempt on a dark route ends at the request's
+// timeout, so a request that started its copy during one reading over the
+// line failed at its timeout.
 func TestApiRequestCopyStartsOnceTheBackstopReadsUnderItsLine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ledger := NewTransferMemoryBudget(1024 * 1024)
@@ -572,6 +573,12 @@ func TestApiRequestCopyStartsOnceTheBackstopReadsUnderItsLine(t *testing.T) {
 		backstop := NewMemoryBackstop(backstopSettings)
 		strategy.SetMemoryBackstop(backstop)
 
+		// another request in flight
+		_, endOther, err := strategy.beginApiRequest(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer endOther()
 		// the request's timeout
 		timeout := 15 * time.Second
 		ctx, cancel := context.WithTimeout(t.Context(), timeout)
@@ -738,6 +745,56 @@ func TestApiDiscoveryTakesASlotOfTheRequestsLimit(t *testing.T) {
 		}
 		if got := ledger.HeldByteCount(); got != 0 {
 			t.Fatalf("after the requests and the discovery the ledger holds %d", got)
+		}
+	})
+}
+
+// Over the backstop's line the requests go one at a time, and the one in
+// flight races its copies as it does under the line: a request whose first
+// attempt went to the preferred route, which went dark, is answered by its
+// copy on the other route as without a ledger, while the backstop reads over
+// its line throughout. Before the fix its copy waited for the dark attempt to
+// end, which it did at the request's timeout, so the request failed, and
+// every request behind it waited for its slot (the charging review's race
+// test with the backstop over its line).
+func TestApiRequestAloneOverTheLineRacesItsCopies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		strategy := newGetHedgeTestStrategy(ctx, DefaultClientStrategySettings())
+		// before the routes: setting the ledger drops the dialers' clients
+		strategy.SetResponseBodyBudget(NewTransferMemoryBudget(1024 * 1024))
+		backstopSettings := DefaultMemoryBackstopSettings()
+		backstopSettings.LineByteCount = 1000
+		backstopSettings.Measure = func() ByteCount {
+			return 2000
+		}
+		backstop := NewMemoryBackstop(backstopSettings)
+		strategy.SetMemoryBackstop(backstop)
+		addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
+			<-request.Context().Done()
+			return nil, request.Context().Err()
+		})
+		addGetHedgeTestRoute(strategy, false, 1, func(request *http.Request) (*http.Response, error) {
+			getHedgeTestWritten(request)
+			time.Sleep(100 * time.Millisecond)
+			response := getHedgeTestResponse(request)
+			response.ContentLength = 7
+			return response, nil
+		})
+		start := time.Now()
+		_, err := HttpGetWithStrategyRaw(ctx, strategy, "https://api.example/key/0", "")
+		elapsed := time.Since(start)
+		if !backstop.Over() {
+			t.Fatal("the backstop does not read over its line")
+		}
+		if err != nil {
+			t.Fatalf("API_REQUEST_OVER_THE_LINE_WAITS_ON_ITS_DARK_ATTEMPT: the request failed after %s: %v", elapsed, err)
+		}
+		// without a ledger it is answered at 1.1 s: the GET head start, then
+		// the copy's answer
+		if limit := 2 * time.Second; limit < elapsed {
+			t.Fatalf("API_REQUEST_OVER_THE_LINE_WAITS_ON_ITS_DARK_ATTEMPT: the request was answered after %s, past %s", elapsed, limit)
 		}
 	})
 }

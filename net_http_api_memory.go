@@ -363,7 +363,12 @@ func (self *apiRequestMemory) release() {
 // soon as the attempt holding it ends. Over the backstop's line a copy waits
 // for the own count, looking again at the backstop at every
 // MemoryBackstopSettings.WaitInterval, and goes on as soon as a reading is
-// under the line. An operation's attempts, and a nil memory's, are covered.
+// under the line or its request is the only one in flight (alone): over the
+// line the requests go one at a time (reserveApiRoom), and the one that goes
+// races its copies as it would under the line, so a request whose attempt
+// went to a dark route is answered by its copy, not failed at its timeout
+// with every other request waiting for its slot. An operation's attempts,
+// and a nil memory's, are covered.
 // Returns the release, which the attempt calls when it returns and which may
 // be called more than once; false when ctx ended first, with nothing taken.
 func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(), ok bool) {
@@ -390,7 +395,7 @@ func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(
 				releaseOnce.Do(self.releaseOwn)
 			}, true
 		}
-		if self.backstop.Over() {
+		if self.backstop.Over() && !self.alone() {
 			if ended {
 				// the own count is the last attempt's now
 				return func() {}, true
@@ -419,6 +424,12 @@ func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(
 			})
 		}, true
 	}
+}
+
+// The request holds the only slot taken in its share's concurrency limit:
+// no other request is in flight. False for a request without a slot.
+func (self *apiRequestMemory) alone() bool {
+	return self.slot && self.share.requestSlots.UsedByteCount() <= 1
 }
 
 // Gives the own count back to the request's next attempt, or to the share
