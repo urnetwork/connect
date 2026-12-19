@@ -1381,6 +1381,26 @@ class SpecTest(unittest.TestCase):
             ["welcome", "trial", "data"], schemas["UpsellOutOfDataOffer"]["enum"]
         )
 
+    def test_admin_reengagement_results_include_nullable_team_answer_counts(self):
+        operation = self.spec["paths"]["/admin/reengagement/results"]["get"]
+        self.assertTrue(operation["x-internal"])
+        self.assertEqual([{"AdminBearerAuth": []}], operation["security"])
+        content = operation["responses"]["200"]["content"]["application/json"]
+        schemas = self.spec["components"]["schemas"]
+        self.assertEqual("#/components/schemas/ReengagementResultsPage", content["schema"]["$ref"])
+        page = schemas["ReengagementResultsPage"]
+        self.assertIn("min_exposures", page["required"])
+        self.assertEqual("#/components/schemas/ReengagementResultsRow", page["properties"]["rows"]["items"]["$ref"])
+        row = schemas["ReengagementResultsRow"]
+        example = content["examples"]["page"]["value"]["rows"][0]
+        for key in ("answers_bill", "answers_labs"):
+            with self.subTest(key=key):
+                self.assertIn(key, row["required"])
+                count = row["properties"][key]
+                self.assertEqual(["integer", "null"], count["type"])
+                self.assertEqual(0, count["minimum"])
+                self.assertIsNone(example[key])
+
     def test_client_events_take_the_in_app_reengagement_events(self):
         # server model/onboarding_event_schema.go (since 2026-11-30); the
         # sdk's reengage_in_app.go sends them

@@ -17504,6 +17504,11 @@ paths:
         fall anywhere in the day, a window of W days has closed for every
         episode of the day once `matured_days` is more than W.
 
+        For the seven-choice Team launch, `answers_bill` and `answers_labs`
+        count episodes by the last saved answer. Zero means the answer was
+        measured and no episode chose it. Both counts are null when the
+        measure is unavailable, including earlier six-choice rows.
+
         Volume floor: an experiment's variant whose rows total fewer than
         `onboarding.results.min_exposures` exposures (default 10) over the
         requested days and filters is suppressed whole, as in
@@ -17587,6 +17592,8 @@ paths:
                         delivered: 0
                         landing_clicked: 0
                         reason_answers: 0
+                        answers_bill: null
+                        answers_labs: null
                         keeps: 0
                         reactivation_7d: 9
                         reactivation_30d: 21
@@ -35941,6 +35948,8 @@ components:
         - delivered
         - landing_clicked
         - reason_answers
+        - answers_bill
+        - answers_labs
         - keeps
         - reactivation_7d
         - reactivation_30d
@@ -35984,6 +35993,14 @@ components:
           type: integer
         reason_answers:
           type: integer
+        answers_bill:
+          type: [integer, "null"]
+          minimum: 0
+          description: Episodes whose last saved Team answer was “My AI bill”, or null when unmeasured.
+        answers_labs:
+          type: [integer, "null"]
+          minimum: 0
+          description: Episodes whose last saved Team answer was “Frontier labs taking our IP”, or null when unmeasured.
         keeps:
           type: integer
         reactivation_7d:
