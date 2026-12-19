@@ -296,7 +296,4 @@ func TestMemoryTargetReclaimRepeatsWhenItsRoomIsTaken(t *testing.T) {
 	if !newStolenTarget().Acquire(ctx, kib(16)) {
 		t.Error("an acquisition waited beside retained state that could give way")
 	}
-	if !dnsFlightReserve(newStolenTarget(), dnsFlightReserveByteCount) {
-		t.Error("a flight's charge was refused beside retained state that could give way")
-	}
 }

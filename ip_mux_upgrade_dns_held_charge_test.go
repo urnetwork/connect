@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -24,14 +23,16 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// A question that finds no room in the dns target for its flight's charge
-// starts no flight: it is dropped, as at MaxInflightQueries, and its client's
-// retry once the room is back starts one and is answered. The flight's charge
-// comes back when it retires, so the target holds only the cached answer's.
-func TestDnsFlightTakesItsChargeFromTheDnsTargetBeforeItStarts(t *testing.T) {
+// A question counts its flight's charge in the dns target before the flight
+// starts, past the target's capacity too: a question is small work, never
+// dropped for the target (owner 2026-12-19: count all, limit the big), and is
+// answered. The flight's count comes back when it retires, so the target
+// holds only the cached answer's.
+func TestDnsFlightCountsItsChargeInTheDnsTargetBeforeItStarts(t *testing.T) {
 	dnsFailoverSynctest(t, func(t *testing.T) {
 		servers := newDnsFailoverServers(t)
-		servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+		servers.ride(dnsFailoverServerA, dnsFailoverStalledExit)
+		servers.stall(dnsFailoverStalledExit)
 		target := NewMemoryTarget(mib(1))
 		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA}, nil, func(settings *UpgradeMuxSettings) {
 			settings.Dns.MemoryTarget = target
@@ -52,27 +53,26 @@ func TestDnsFlightTakesItsChargeFromTheDnsTargetBeforeItStarts(t *testing.T) {
 		}
 		harness.send("charged.example", dnsmessage.TypeA, 0x0601)
 		synctest.Wait()
-		if n := inflightCount(); n != 0 {
-			t.Fatalf("DNS_FLIGHT_STARTED_WITHOUT_ITS_CHARGE: %d flights started with a byte of the dns target free", n)
+		if n := inflightCount(); n != 1 {
+			t.Fatalf("%d flights started with a byte of the dns target free, want the question's", n)
 		}
-		if used := target.Used(); used != filledByteCount {
-			t.Fatalf("with the question dropped %d bytes of the target are used, want the fill's %d", used, filledByteCount)
+		if used := target.Used(); used < filledByteCount+dnsFlightReserveByteCount {
+			t.Fatalf("DNS_FLIGHT_STARTED_WITHOUT_ITS_CHARGE: with the question's flight running %d bytes of the target are used, want the fill's %d and the flight's %d at least",
+				used, filledByteCount, dnsFlightReserveByteCount)
 		}
 
-		// the room comes back: the client's retry is answered
-		target.Release(filledByteCount)
-		harness.send("charged.example", dnsmessage.TypeA, 0x0602)
+		// the stalled exit answers
+		servers.restore(dnsFailoverStalledExit)
+		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
-		reply, ok := harness.reply(0x0602)
+		reply, ok := harness.reply(0x0601)
 		if !ok {
-			t.Fatal("the retry was not answered once the dns target had room")
+			t.Fatal("the question was not answered")
 		}
 		if parsed := dnsFailoverParse(t, reply.payload); len(parsed.addrs) != 1 || parsed.addrs[0] != answer {
-			t.Fatalf("the retry was answered %v, want %s", parsed.addrs, answer)
+			t.Fatalf("the question was answered %v, want %s", parsed.addrs, answer)
 		}
-		if _, ok := harness.reply(0x0601); ok {
-			t.Fatal("the dropped question was answered")
-		}
+		target.Release(filledByteCount)
 		_, cacheByteCount := dohCacheTargetTestCached(harness.cache)
 		// the flight's charge is at least 4 KiB, the least its two goroutines'
 		// stacks take, and the answer's cache entry and name are far less
@@ -243,11 +243,13 @@ func TestDnsBurstOnFullCachesKeepsItsConcurrency(t *testing.T) {
 	})
 }
 
-// Questions stalled on their requests leave the requests their quarter of the
-// dns target, however many are asked: on a 1-MiB target whose question cap
-// alone would let them hold 1.5 MiB, every request slot still reaches a
-// server. Without that the questions, which are charged first, would hold
-// the room their own requests wait for until their ResolveTimeout.
+// Questions stalled on their requests never keep the requests from their
+// servers, however many are asked: on a 1-MiB target whose question cap lets
+// them count 1.5 MiB, every request slot still reaches a server. The
+// questions and their requests are counted, past the target's capacity, and
+// none waits for it, so the questions, which are counted first, never hold
+// the room their own requests would wait for until their ResolveTimeout. The
+// question cap (MaxInflightQueries) is what bounds them.
 func TestDnsStalledQuestionsLeaveTheirRequestsRoom(t *testing.T) {
 	dnsFailoverSynctest(t, func(t *testing.T) {
 		servers := newDnsFailoverServers(t)
@@ -268,8 +270,8 @@ func TestDnsStalledQuestionsLeaveTheirRequestsRoom(t *testing.T) {
 		if requestCount := len(servers.recorded()); requestCount != slotCount {
 			t.Errorf("DNS_QUESTIONS_STARVE_THEIR_REQUESTS: %d requests reached the servers beside the stalled questions, want the %d slots taken", requestCount, slotCount)
 		}
-		if used := target.Used(); target.Capacity() < used {
-			t.Errorf("%d bytes of the target are used, past its %d", used, target.Capacity())
+		if used := target.Used(); used < 96*dnsFlightReserveByteCount {
+			t.Errorf("%d bytes of the target are used, want the 96 questions' flights' %d at least", used, 96*dnsFlightReserveByteCount)
 		}
 	})
 }
@@ -295,10 +297,11 @@ func (self *dnsHeldChargeListener) Addr() net.Addr {
 	return &net.TCPAddr{IP: net.ParseIP(dnsFailoverStandInIp), Port: 53}
 }
 
-// A TCP/53 connection the mux terminates holds a charge of the dns target
-// while it is open, and one that finds no room is refused. Root cause: its
-// goroutine and the question it resolves were charged nowhere, as a UDP
-// question's flight was not.
+// A TCP/53 connection the mux terminates counts a charge in the dns target
+// while it is open, also with no room left: it is small work, never refused
+// for the target (owner 2026-12-19: count all, limit the big); the TCP/53
+// connection cap bounds them. Root cause: its goroutine and the question it
+// resolves were charged nowhere, as a UDP question's flight was not.
 func TestDnsTcpConnectionHoldsItsChargeWhileOpen(t *testing.T) {
 	dnsFailoverSynctest(t, func(t *testing.T) {
 		target := NewMemoryTarget(mib(1))
@@ -328,13 +331,15 @@ func TestDnsTcpConnectionHoldsItsChargeWhileOpen(t *testing.T) {
 		if !target.TryReserve(filledByteCount) {
 			t.Fatal("the target did not take the fill")
 		}
-		refused := connect()
-		defer refused.Close()
-		if _, err := refused.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-			t.Fatalf("a TCP/53 connection with no room in the dns target was not refused: %v", err)
+		full := connect()
+		if used := target.Used(); used != filledByteCount+dnsFlightReserveByteCount {
+			t.Fatalf("a TCP/53 connection opened with a byte of the target free: %d bytes of it are used, want the fill's %d and the connection's %d",
+				used, filledByteCount, dnsFlightReserveByteCount)
 		}
+		full.Close()
+		synctest.Wait()
 		if used := target.Used(); used != filledByteCount {
-			t.Fatalf("with the connection refused %d bytes of the target are used, want the fill's %d", used, filledByteCount)
+			t.Fatalf("with the connection closed %d bytes of the target are used, want the fill's %d", used, filledByteCount)
 		}
 		target.Release(filledByteCount)
 	})

@@ -22,16 +22,17 @@ import (
 //
 // Each area chooses the admission semantic that degrades best when the
 // target is exhausted:
-//   - dns: a question's flight takes its charge before it starts without
-//     waiting, and a question with no room is dropped as at the flight cap,
-//     for its client to retry (see DnsUpgradeSettings.MaxInflightQueries);
-//     its DoH requests wait for headroom (Acquire), bounding parallel
-//     resolution without failing queries; the connections those requests dial
-//     are charged without waiting (Charge); and cached answers take what
-//     headroom the queries' share leaves without waiting
-//     (TryReserveLeaving), evicting or skipping an answer instead, and are
-//     evicted for a flight, a request or a connection that lacks room
-//     (AddReclaimer; see DohSettings.MemoryTarget)
+//   - dns: questions and their work are small work, counted and never refused
+//     or waited for (owner 2026-12-19: count all, limit the big): a
+//     question's flight, its further responders and workers, a TCP/53
+//     connection, a DoH request, the connection it dials and a plain lookup
+//     each count their charge at once (Count, Charge), and their own count
+//     caps bound them (see DnsUpgradeSettings.MaxInflightQueries, the DoH
+//     http concurrency); cached answers, split ClientHellos and the reverse
+//     index's names are retained state, which takes what headroom the
+//     questions' share leaves without waiting (TryReserveLeaving), evicting
+//     or skipping instead, and gives way once the counted work holds more than
+//     the target (AddReclaimer; see DohSettings.MemoryTarget)
 //   - client p2p: new webrtc peer connections decline creation and traffic
 //     stays on the platform transport (see WebRtcSettings.MemoryBudget)
 //   - provider: flow tables size their caps from the target and evict lru
@@ -213,21 +214,37 @@ func (self *MemoryTarget) TryReserve(byteCount ByteCount) bool {
 }
 
 // Takes `byteCount` at once, whatever the headroom, and has the retained
-// state give way to it (Reclaim): for memory that work the target already
-// admitted needs in order to finish, which waiting would starve (the
-// connection an admitted DoH request dials,
-// dohCacheLifecycle.connDialContext), and whose own count bounds it. Used
-// passes Capacity when too little gives way, and every admission after it
-// sees the headroom it leaves. The caller must Release exactly these bytes.
+// state give way to it (GiveWay): for small work, counted and never refused
+// or waited for (owner 2026-12-19: count all, limit the big), whose own count
+// cap bounds it: a DNS question, a DoH request and the connection it dials, a
+// lookup. Used passes Capacity when too little gives way, and every
+// admission after it sees the headroom it leaves. The caller must hold no
+// lock a reclaimer takes, and must Release exactly these bytes.
 func (self *MemoryTarget) Charge(byteCount ByteCount) {
 	if self == nil || byteCount <= 0 {
 		return
 	}
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		self.used += byteCount
-	}()
+	self.Count(byteCount)
+	self.GiveWay()
+}
+
+// As Charge, but with no retained state giving way: for a caller that holds a
+// lock a reclaimer may take, which has the state give way once it has let go
+// of it (GiveWay). The caller must Release exactly these bytes.
+func (self *MemoryTarget) Count(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.used += byteCount
+}
+
+// Has the retained state give back what the target holds past its capacity,
+// or all it holds when that is less (Reclaim). No admission can take the room
+// a holder gives back while the target is past its capacity, so one pass is
+// enough. The caller must hold no lock a reclaimer takes.
+func (self *MemoryTarget) GiveWay() {
 	self.Reclaim(0, 0)
 }
 

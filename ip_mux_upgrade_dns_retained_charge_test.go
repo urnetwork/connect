@@ -12,10 +12,10 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// All the mux's retained state gives way to a question that lacks room, not
-// the cached answers alone: names and unfinished ClientHellos that fill what
-// the target leaves them go as needed, the names last, and the question is
-// answered.
+// All the mux's retained state gives way to a question whose count passes the
+// target, not the cached answers alone: names and unfinished ClientHellos that
+// fill what the target leaves them go as needed, the names last, and the
+// question is answered.
 func TestDnsFlightTakesTheRoomOfTheMuxsRetainedState(t *testing.T) {
 	dnsFailoverSynctest(t, func(t *testing.T) {
 		servers := newDnsFailoverServers(t)
@@ -47,15 +47,17 @@ func TestDnsFlightTakesTheRoomOfTheMuxsRetainedState(t *testing.T) {
 		if !target.TryReserve(filledByteCount) {
 			t.Fatal("the target did not take the fill")
 		}
-		// what the names give back is less than a request's connection and the
-		// flight together, so the fill gives some of it
-		target.Release(dnsFlightKeepByteCount(target.Capacity()))
-		filledByteCount -= dnsFlightKeepByteCount(target.Capacity())
+		// room for the question's DoH request (the synthetic servers dial no
+		// connection), so that the question passes the target by a byte less
+		// than its flight's count, less than the names hold
+		requestByteCount := ByteCount(dohQueryReserveByteCount)
+		target.Release(requestByteCount)
+		filledByteCount -= requestByteCount
 
 		harness.send("needed.example", dnsmessage.TypeA, 0x0611)
 		synctest.Wait()
 		if _, ok := harness.reply(0x0611); !ok {
-			t.Fatal("DNS_FLIGHT_STARVED_BY_RETAINED_STATE: a question was dropped with names and split ClientHellos holding the room it lacked")
+			t.Fatal("a question was not answered with names and split ClientHellos holding the room its count took")
 		}
 		if partialCount() != 0 {
 			t.Error("a split ClientHello outlasted names that gave way")

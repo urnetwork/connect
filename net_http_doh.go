@@ -2785,7 +2785,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	lookupNetwork, lookupFamilyEnabled := dnsLookupNetwork(q.RecordType, self.settings.IpVersion)
 
 	if len(addrExpirations) == 0 && lookupFamilyEnabled && (dohServerName || self.settings.DnsResolverSettings.EnableRemoteDns) &&
-		self.settings.MemoryTarget.Acquire(resolverCtx, dnsLookupReserveByteCount) {
+		chargeDnsLookup(resolverCtx, self.settings.MemoryTarget) {
 		// try the remote resolver
 		resolvedIps, err := self.remoteResolver.LookupIP(resolverCtx, lookupNetwork, q.Domain)
 		self.settings.MemoryTarget.Release(dnsLookupReserveByteCount)
@@ -2813,7 +2813,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	}
 
 	if len(addrExpirations) == 0 && lookupFamilyEnabled && self.settings.DnsResolverSettings.EnableLocalDns &&
-		self.settings.MemoryTarget.Acquire(resolverCtx, dnsLookupReserveByteCount) {
+		chargeDnsLookup(resolverCtx, self.settings.MemoryTarget) {
 		// try the local resolver
 		resolvedIps, err := self.localResolver.LookupIP(resolverCtx, lookupNetwork, q.Domain)
 		self.settings.MemoryTarget.Release(dnsLookupReserveByteCount)
@@ -2842,7 +2842,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 	if len(addrExpirations) == 0 && !cacheMiss && lookupFamilyEnabled && ctx.Err() == nil &&
 		bootstrapPlainDnsName(self.settings, q.Domain) &&
-		self.settings.MemoryTarget.Acquire(ctx, dnsLookupReserveByteCount) {
+		chargeDnsLookup(ctx, self.settings.MemoryTarget) {
 		// every encrypted resolver failed: the bootstrap plain dns fallback.
 		// Its answer is used but a miss is not taken as authoritative, so the
 		// next lookup asks DoH again.
@@ -3881,9 +3881,12 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 			<-self.lifecycle.recoverySem
 			return dohRequestAdmission{}, false
 		}
+		// a request is small work, counted and never refused for the
+		// target (owner 2026-12-19: count all, limit the big)
+		self.memoryTarget.Charge(dohQueryReserveByteCount)
 		return dohRequestAdmission{
 			recovery: true,
-			reserved: self.memoryTarget.TryReserve(dohQueryReserveByteCount),
+			reserved: true,
 		}, true
 	}
 	var primarySem chan struct{}
@@ -3918,12 +3921,10 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 		}
 		return dohRequestAdmission{}, false
 	}
-	if !self.memoryTarget.Acquire(ctx, dohQueryReserveByteCount) {
-		release(self.httpSem)
-		release(followerSem)
-		release(primarySem)
-		return dohRequestAdmission{}, false
-	}
+	// a request is small work, counted and never refused or waited for
+	// (owner 2026-12-19: count all, limit the big): the http concurrency
+	// above bounds the requests
+	self.memoryTarget.Charge(dohQueryReserveByteCount)
 	if ctx.Err() != nil {
 		self.memoryTarget.Release(dohQueryReserveByteCount)
 		release(self.httpSem)
@@ -5675,4 +5676,16 @@ func logStaleServe(log Logger, recordType string, domain string, detail string) 
 	} else {
 		log.Infof("[doh]serve stale %s (%s)\n", recordType, detail)
 	}
+}
+
+// Counts a plain DNS lookup's charge (dnsLookupReserveByteCount) in the dns
+// memory target, unless ctx has ended: small work, never refused or waited
+// for (owner 2026-12-19: count all, limit the big). True when it counted;
+// the caller gives it back when the lookup returns.
+func chargeDnsLookup(ctx context.Context, memoryTarget *MemoryTarget) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	memoryTarget.Charge(dnsLookupReserveByteCount)
+	return true
 }

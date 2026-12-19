@@ -197,15 +197,14 @@ type DnsUpgradeSettings struct {
 	// Identical concurrent queries (client retransmits, duplicate lookups) coalesce onto one
 	// resolution pipeline, so this bounds the pipelines — and with them the mux's burst
 	// memory — regardless of client behavior. A claimed query beyond the cap is dropped
-	// unanswered; the client retries and lands in a freed slot. Each flight also takes its
-	// charge from MemoryTarget before it starts, without waiting (dnsFlightReserveByteCount,
-	// and a responder past the first and a fallback or stale worker theirs), at most three
-	// quarters of it together, and a query whose flight finds no room there is dropped as at
-	// the cap: MaxInflightQueries binds first on a target of 22 KiB a question. Its DoH
-	// requests and their
-	// connections reserve their own (dohQueryReserveByteCount, dohConnReserveByteCount). A
-	// low-tier count (MemoryLowTierCount): 96, 32 in the iOS packet tunnel. Non-positive
-	// uses defaultMaxInflightDnsQueries.
+	// unanswered; the client retries and lands in a freed slot. Each flight also counts its
+	// charge in MemoryTarget before it starts (dnsFlightReserveByteCount, and a responder
+	// past the first and a fallback or stale worker theirs), as do its DoH requests and
+	// their connections (dohQueryReserveByteCount, dohConnReserveByteCount): small work,
+	// never refused or waited for (owner 2026-12-19: count all, limit the big), so this
+	// cap is what bounds the questions, and the target's retained state gives way to
+	// them. A low-tier count (MemoryLowTierCount): 96, 32 in the iOS packet tunnel.
+	// Non-positive uses defaultMaxInflightDnsQueries.
 	MaxInflightQueries int
 	// MaxRespondersPerQuestion caps the client queries attached to one in-flight question
 	// (distinct transaction ids or ports; a retransmit of an attached query attaches
@@ -723,9 +722,9 @@ type UpgradeMux struct {
 	// claimed packets (client stub resolvers retransmit unanswered queries every ~1s).
 	inflightLock sync.Mutex
 	inflight     map[DohKey]*dnsFlight
-	// what the questions in flight hold of their dns memory targets: the
+	// what the questions in flight count in their dns memory targets: the
 	// flights' charges (dnsFlight.reservedByteCount) and the TCP/53
-	// connections' (dnsFlightsMayHoldLocked). Guarded by inflightLock.
+	// connections'. Guarded by inflightLock.
 	inflightChargeByteCount ByteCount
 
 	// dnsTcp locally terminates client TCP/53 after DNAT to the internal Tun.
@@ -1159,9 +1158,9 @@ func (self *UpgradeMux) startDnsTcpServer(tun *Tun) error {
 
 // Serves the connections listener accepts, at most maxDnsTcpConnections at
 // once. A connection asks one question at a time, on its own goroutine, so it
-// holds a flight's charge to the dns memory target while it is open
-// (dnsFlightReserveByteCount), and one the target has no room for is refused
-// as past the cap.
+// counts a flight's charge in the dns memory target while it is open
+// (dnsFlightReserveByteCount), never refused for it: the cap bounds the
+// connections.
 func (self *UpgradeMux) serveDnsTcp(listener net.Listener) {
 	for {
 		conn, err := listener.Accept()
@@ -1174,11 +1173,7 @@ func (self *UpgradeMux) serveDnsTcp(listener net.Listener) {
 			if dns := self.settings.Load().Dns; dns != nil {
 				memoryTarget = dns.MemoryTarget
 			}
-			if !self.reserveDnsFlightState(memoryTarget, dnsFlightReserveByteCount) {
-				<-self.dnsTcpSem
-				conn.Close()
-				continue
-			}
+			self.countDnsFlightState(memoryTarget, dnsFlightReserveByteCount)
 			go HandleError(func() {
 				defer func() { <-self.dnsTcpSem }()
 				defer self.releaseDnsFlightState(memoryTarget, dnsFlightReserveByteCount)
@@ -2336,55 +2331,27 @@ type dnsFlight struct {
 	reservedByteCount ByteCount
 }
 
-// Takes the charge of one more worker of fl (dnsFlightWorkerReserveByteCount)
-// from its dns memory target (reserveDnsFlightState) and reports whether it
-// did: a fallback or stale worker starts only with its charge taken.
-func (self *UpgradeMux) reserveDnsFlightWorker(fl *dnsFlight) bool {
-	if !self.reserveDnsFlightState(fl.memoryTarget, dnsFlightWorkerReserveByteCount) {
-		return false
-	}
+// Counts the charge of one more worker of fl (dnsFlightWorkerReserveByteCount)
+// in its dns memory target (countDnsFlightState): a fallback or stale worker
+// starts with its charge counted, never skipped for it.
+func (self *UpgradeMux) countDnsFlightWorker(fl *dnsFlight) {
+	self.countDnsFlightState(fl.memoryTarget, dnsFlightWorkerReserveByteCount)
 	self.inflightLock.Lock()
 	defer self.inflightLock.Unlock()
 	fl.reservedByteCount += dnsFlightWorkerReserveByteCount
-	return true
 }
 
-// Whether the mux's questions in flight may hold byteCount more of a dns
-// memory target: at most what is left of it beside the requests' quarter
-// (dohCacheTargetRequestByteCount), which the caches leave too. A question
-// stalled on its requests holds its charge until its ResolveTimeout, so
-// without this enough stalled questions would hold the room their own
-// requests wait for. One charge is always allowed.
-func (self *UpgradeMux) dnsFlightsMayHoldLocked(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
-	capacity := memoryTarget.Capacity()
-	return capacity <= 0 || self.inflightChargeByteCount == 0 ||
-		self.inflightChargeByteCount+byteCount <= capacity-dohCacheTargetRequestByteCount(capacity)
-}
-
-// Takes byteCount of the state of questions in flight from the dns memory
-// target (dnsFlightReserve), within what they may hold of it
-// (dnsFlightsMayHoldLocked), and reports whether it did. Given back with
-// releaseDnsFlightState. Called with no lock held.
-func (self *UpgradeMux) reserveDnsFlightState(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
-	allowed := func() bool {
+// Counts byteCount of the state of questions in flight in the dns memory
+// target, and has its retained state give way to it (MemoryTarget.Charge):
+// small work, never refused (owner 2026-12-19: count all, limit the big).
+// Given back with releaseDnsFlightState. Called with no lock held.
+func (self *UpgradeMux) countDnsFlightState(memoryTarget *MemoryTarget, byteCount ByteCount) {
+	func() {
 		self.inflightLock.Lock()
 		defer self.inflightLock.Unlock()
-		if !self.dnsFlightsMayHoldLocked(memoryTarget, byteCount) {
-			return false
-		}
 		self.inflightChargeByteCount += byteCount
-		return true
 	}()
-	if !allowed {
-		return false
-	}
-	if !dnsFlightReserve(memoryTarget, byteCount) {
-		self.inflightLock.Lock()
-		defer self.inflightLock.Unlock()
-		self.inflightChargeByteCount -= byteCount
-		return false
-	}
-	return true
+	memoryTarget.Charge(byteCount)
 }
 
 func (self *UpgradeMux) releaseDnsFlightState(memoryTarget *MemoryTarget, byteCount ByteCount) {
@@ -2394,44 +2361,6 @@ func (self *UpgradeMux) releaseDnsFlightState(memoryTarget *MemoryTarget, byteCo
 		self.inflightChargeByteCount -= byteCount
 	}()
 	memoryTarget.Release(byteCount)
-}
-
-// The room a flight's charges leave free in a dns memory target of capacity:
-// one DoH request and the connection it dials, and no more than its caches
-// leave the requests (dohCacheTargetRequestByteCount). A flight's requests
-// wait for their reservations (dohClient.admitRequest), so flights that took
-// the last of the room would hold each other until their ResolveTimeout.
-func dnsFlightKeepByteCount(capacity ByteCount) ByteCount {
-	return min(dohQueryReserveByteCount+dohConnReserveByteCount, dohCacheTargetRequestByteCount(capacity))
-}
-
-// Takes byteCount of a flight's state from the dns memory target without
-// waiting, leaving dnsFlightKeepByteCount free, and reports whether it did. A
-// target too small for both keeps nothing back and admits as TryReserve does.
-func dnsFlightTryReserve(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
-	capacity := memoryTarget.Capacity()
-	if keepByteCount := dnsFlightKeepByteCount(capacity); 0 < capacity && byteCount+keepByteCount <= capacity {
-		return memoryTarget.TryReserveLeaving(byteCount, keepByteCount)
-	}
-	return memoryTarget.TryReserve(byteCount)
-}
-
-// Has the target's retained state give way to byteCount of a flight's state
-// that found no room (dnsFlightTryReserve), and reports whether the caller
-// should try again (MemoryTarget.Reclaim). Called with no lock held.
-func dnsFlightReclaim(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
-	return memoryTarget.Reclaim(byteCount, dnsFlightKeepByteCount(memoryTarget.Capacity()))
-}
-
-// dnsFlightTryReserve, with the target's retained state giving way to a
-// charge that finds no room (dnsFlightReclaim). Called with no lock held.
-func dnsFlightReserve(memoryTarget *MemoryTarget, byteCount ByteCount) bool {
-	for !dnsFlightTryReserve(memoryTarget, byteCount) {
-		if !dnsFlightReclaim(memoryTarget, byteCount) {
-			return false
-		}
-	}
-	return true
 }
 
 // handleDns claims a single DNS query and answers it from the resolver cache when
@@ -2704,22 +2633,20 @@ func isResolverArpaDomain(domain string) bool {
 // stale and goes on refreshing, so the caller answers the query stale at once. The
 // caller checks the cache first (answerFromCache): the caps bound resolution, and
 // an answer the cache holds needs none. A new flight, and a responder that joins one,
-// takes its charge from the dns memory target first, for which the target's retained
-// state gives way; with no room even then the query is dropped as at the caps.
+// counts its charge in the dns memory target, never refused for it (owner
+// 2026-12-19: count all, limit the big), and the target's retained state gives way
+// to it.
 func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (newFlight *dnsFlight, answerStale bool) {
-	for {
-		newFlight, answerStale, refusedTarget, refusedByteCount := self.tryAttachDnsResponder(key, responder)
-		// every further round follows retained state that gave way and another
-		// admission that took its room (MemoryTarget.Reclaim)
-		if refusedByteCount == 0 || !dnsFlightReclaim(refusedTarget, refusedByteCount) {
-			return newFlight, answerStale
-		}
-	}
+	newFlight, answerStale, countedTarget := self.tryAttachDnsResponder(key, responder)
+	// with the flights' lock let go, the retained state gives way to what the
+	// query counted (MemoryTarget.GiveWay)
+	countedTarget.GiveWay()
+	return newFlight, answerStale
 }
 
-// One attempt of attachDnsResponder: a query whose charge finds no room attaches
-// nothing, and its target and charge are returned.
-func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder) (newFlight *dnsFlight, answerStale bool, refusedTarget *MemoryTarget, refusedByteCount ByteCount) {
+// attachDnsResponder under the flights' lock: returns the target the query
+// counted its charge in, nil when it counted none.
+func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder) (newFlight *dnsFlight, answerStale bool, countedTarget *MemoryTarget) {
 	self.inflightLock.Lock()
 	defer self.inflightLock.Unlock()
 	if fl, ok := self.inflight[key]; ok {
@@ -2727,12 +2654,12 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 		// flight counted until its losing workers exit, but do not attach a
 		// responder that could no longer receive that answer.
 		if fl.replied {
-			return nil, fl.staleReplied, nil, 0
+			return nil, fl.staleReplied, nil
 		}
 		for _, r := range fl.responders {
 			if r.id == responder.id && r.reverse.DestinationPort == responder.reverse.DestinationPort && r.reverse.DestinationIp.Equal(responder.reverse.DestinationIp) {
 				// a retransmit of an attached query; it is answered when the pipeline replies
-				return nil, false, nil, 0
+				return nil, false, nil
 			}
 		}
 		maxResponders := defaultMaxDnsRespondersPerQuestion
@@ -2741,19 +2668,13 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 		}
 		if maxResponders <= len(fl.responders) {
 			// over the responder cap: drop (the client retries into the answer cache)
-			return nil, false, nil, 0
+			return nil, false, nil
 		}
-		if !self.dnsFlightsMayHoldLocked(fl.memoryTarget, dnsResponderReserveByteCount) {
-			// past what questions may hold of the dns memory target: drop
-			return nil, false, nil, 0
-		}
-		if !dnsFlightTryReserve(fl.memoryTarget, dnsResponderReserveByteCount) {
-			return nil, false, fl.memoryTarget, dnsResponderReserveByteCount
-		}
+		fl.memoryTarget.Count(dnsResponderReserveByteCount)
 		self.inflightChargeByteCount += dnsResponderReserveByteCount
 		fl.responders = append(fl.responders, responder)
 		fl.reservedByteCount += dnsResponderReserveByteCount
-		return nil, false, nil, 0
+		return nil, false, fl.memoryTarget
 	}
 	maxInflight := defaultMaxInflightDnsQueries
 	var memoryTarget *MemoryTarget
@@ -2765,15 +2686,9 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 	}
 	if maxInflight <= len(self.inflight) {
 		// at the question cap: drop (the client retries; slots free as pipelines finish)
-		return nil, false, nil, 0
+		return nil, false, nil
 	}
-	if !self.dnsFlightsMayHoldLocked(memoryTarget, dnsFlightReserveByteCount) {
-		// past what questions may hold of the dns memory target: drop, as at the cap
-		return nil, false, nil, 0
-	}
-	if !dnsFlightTryReserve(memoryTarget, dnsFlightReserveByteCount) {
-		return nil, false, memoryTarget, dnsFlightReserveByteCount
-	}
+	memoryTarget.Count(dnsFlightReserveByteCount)
 	self.inflightChargeByteCount += dnsFlightReserveByteCount
 	fl := &dnsFlight{
 		responders:        []dnsResponder{responder},
@@ -2781,7 +2696,7 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 		reservedByteCount: dnsFlightReserveByteCount,
 	}
 	self.inflight[key] = fl
-	return fl, false, nil, 0
+	return fl, false, memoryTarget
 }
 
 // startDnsPipeline resolves one question and fans the first successful answer out to
@@ -2838,10 +2753,14 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	if 0 < staleAnswerTimeout {
 		_, staleWorker = tunnelCache.staleLookup(recordType, domain, time.Now())
 	}
-	// each worker past the tunnel's starts only with its charge taken
-	// (reserveDnsFlightWorker): the tunnel worker resolves without it
-	fallbackWorker = fallbackWorker && self.reserveDnsFlightWorker(fl)
-	staleWorker = staleWorker && self.reserveDnsFlightWorker(fl)
+	// each worker past the tunnel's counts its charge (countDnsFlightWorker):
+	// the tunnel worker resolves with the flight's own
+	if fallbackWorker {
+		self.countDnsFlightWorker(fl)
+	}
+	if staleWorker {
+		self.countDnsFlightWorker(fl)
+	}
 	// the fallback and stale workers end at any answer, a stale one included;
 	// the tunnel worker ends only at a fresh answer, so it refreshes the cache
 	// behind a stale one. The tunnel worker tells them it answered fresh
@@ -3102,10 +3021,16 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			queryCtx, queryCancel = context.WithCancel(self.ctx)
 		}
 		defer queryCancel()
-		// each worker past the tunnel's starts only with its charge taken
-		// (reserveDnsFlightWorker): the tunnel worker forwards without it
-		fallbackWorker := fallback != nil && 0 < localFallbackTimeout && self.reserveDnsFlightWorker(fl)
-		staleWorker := staleWorker && self.reserveDnsFlightWorker(fl)
+		// each worker past the tunnel's counts its charge
+		// (countDnsFlightWorker): the tunnel worker forwards with the
+		// flight's own
+		fallbackWorker := fallback != nil && 0 < localFallbackTimeout
+		if fallbackWorker {
+			self.countDnsFlightWorker(fl)
+		}
+		if staleWorker {
+			self.countDnsFlightWorker(fl)
+		}
 		// the fallback and stale workers end at any answer, a stale one
 		// included; the tunnel worker ends only at a fresh answer, so it
 		// refreshes the cache behind a stale one. The tunnel worker tells
