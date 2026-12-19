@@ -407,6 +407,53 @@ class SpecTest(unittest.TestCase):
             self.assertNotIn("bundle", schemas[name]["properties"])
         self.assertLessEqual({"scopes", "duration_seconds"}, set(schemas["CreateApiKeyArgs"]["properties"]))
 
+    def test_compute_reserve_reads_and_explicit_choices(self):
+        path = self.spec["paths"]["/compute/reserve"]
+        self.assertEqual({"get", "post"}, set(path))
+        read, change = path["get"], path["post"]
+        for operation, name, answer in ((read, "computeReserve", "ComputeReserveListAnswer"),
+                                        (change, "computeSetReserve", "ComputeReserveChangeAnswer")):
+            self.assertEqual(name, operation["operationId"])
+            self.assertNotIn("x-internal", operation)
+            self.assertNotIn("x-status", operation)
+            self.assertEqual([{"BearerAuth": []}], operation["security"])
+            replies = operation["responses"]
+            self.assertEqual("#/components/schemas/" + answer,
+                             replies["200"]["content"]["application/json"]["schema"]["$ref"])
+            self.assertIn("credential_refused", replies["403"]["description"])
+            self.assertLessEqual({"400", "401", "403", "500", "503"}, set(replies))
+        self.assertNotIn("requestBody", read)
+        filter_by, = read["parameters"]
+        self.assertEqual(("query", "enclave_id", False, "uuid"),
+                         (filter_by["in"], filter_by["name"], filter_by["required"], filter_by["schema"]["format"]))
+        self.assertIn("network's credential", read["description"])
+        self.assertNotIn("parameters", change)
+        body = change["requestBody"]
+        self.assertTrue(body["required"])
+        self.assertEqual("#/components/schemas/ComputeReserveChange",
+                         body["content"]["application/json"]["schema"]["$ref"])
+        for term in ("untagged member device", "exact sponsor device", "indexer enclave", "Owner or Admin",
+                     "Delegation", "kind 19", "unfunded"):
+            self.assertIn(term, change["description"])
+        for status, code in (("403", "role_required"), ("404", "enclave_unknown"), ("409", "enclave_stopped")):
+            self.assertIn(code, change["responses"][status]["description"])
+        schemas = self.spec["components"]["schemas"]
+        args = schemas["ComputeReserveChange"]
+        self.assertFalse(args["additionalProperties"])
+        self.assertEqual(["enclave_id", "on"], args["required"])
+        self.assertEqual({"enclave_id", "on"}, set(args["properties"]))
+        self.assertEqual("boolean", args["properties"]["on"]["type"])
+        self.assertEqual("00000000-0000-0000-0000-000000000000", args["properties"]["enclave_id"]["not"]["const"])
+        reserve = {"$ref": "#/components/schemas/ComputeReserveBody"}
+        self.assertEqual(reserve, schemas["ComputeReserveListAnswer"]["properties"]["reserves"]["items"])
+        row = schemas["ComputeReserveBody"]
+        self.assertEqual({"end_time_ms"}, set(row["properties"]) - set(row["required"]))
+        self.assertEqual(["person", "tier_renewal", "balance_renewal"], row["properties"]["source"]["enum"])
+        answer = schemas["ComputeReserveChangeAnswer"]
+        self.assertEqual({"reserve", "returned_nano_usd", "unfunded", "need_nano_usd", "available_nano_usd"},
+                         set(answer["required"]))
+        self.assertEqual([reserve, {"type": "null"}], answer["properties"]["reserve"]["oneOf"])
+
     def test_compute_broker_counts_a_topup_without_the_payment(self):
         path = self.spec["paths"]["/v1/budget/topup"]
         self.assertEqual([{"url": "https://compute.bringyour.com"}], path["servers"])
