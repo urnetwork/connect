@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -196,4 +197,83 @@ func TestMemoryTargetTryReserveLeavingKeepsHeadroom(t *testing.T) {
 	if !none.TryReserveLeaving(mib(4), kib(16)) || none.TryReserveLeaving(-1, 0) {
 		t.Fatal("a nil target should admit as TryReserve does")
 	}
+}
+
+// Retained state of byteCount bytes, given back in whole units.
+type testMemoryTargetRetainer struct {
+	target        *MemoryTarget
+	byteCount     ByteCount
+	unitByteCount ByteCount
+}
+
+func (self *testMemoryTargetRetainer) retainedByteCount() ByteCount { return self.byteCount }
+
+func (self *testMemoryTargetRetainer) releaseRetained(byteCount ByteCount) {
+	for 0 < byteCount && 0 < self.byteCount {
+		released := min(self.unitByteCount, self.byteCount)
+		self.byteCount -= released
+		byteCount -= released
+		self.target.Release(released)
+	}
+}
+
+// An acquisition with no headroom takes it from the retained state, each
+// retainer giving its share of what is missing, and does not wait. When the
+// retained state cannot make the room, it keeps all it has and the acquirer
+// waits for the work in progress. Reservations that name no work in progress
+// (TryReserve, TryReserveLeaving) ask for none, and a removed retainer gives
+// none.
+func TestMemoryTargetReclaimsRetainedStateForWorkInProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target := NewMemoryTarget(kib(100))
+		retain := func(byteCount ByteCount) *testMemoryTargetRetainer {
+			if !target.TryReserveLeaving(byteCount, kib(10)) {
+				t.Fatalf("%d bytes were not retained", byteCount)
+			}
+			retainer := &testMemoryTargetRetainer{target: target, byteCount: byteCount, unitByteCount: 100}
+			target.addRetainer(retainer)
+			return retainer
+		}
+		large, small := retain(kib(60)), retain(kib(30))
+		if target.TryReserve(kib(20)) || target.TryReserveLeaving(kib(1), kib(10)) || large.byteCount != kib(60) || small.byteCount != kib(30) {
+			t.Fatal("a reservation for no work in progress took the retained state's room")
+		}
+
+		// 30 of the 40 are missing: 20 from the large one, 10 from the small
+		if !target.Acquire(t.Context(), kib(40)) {
+			t.Fatal("the acquisition failed")
+		}
+		if used := target.Used(); used != kib(40)+large.byteCount+small.byteCount || kib(100) < used {
+			t.Fatalf("%d bytes used beside %d and %d retained", used, large.byteCount, small.byteCount)
+		}
+		for _, share := range []struct{ kept, want ByteCount }{{kept: large.byteCount, want: kib(40)}, {kept: small.byteCount, want: kib(20)}} {
+			if share.want < share.kept || share.kept <= share.want-100 {
+				t.Errorf("a retainer kept %d bytes, want its share less at most a unit, %d", share.kept, share.want)
+			}
+		}
+
+		// more than the retained state and the headroom hold: it waits for the
+		// work in progress, and the retained state keeps what it has
+		keptByteCount := large.byteCount + small.byteCount
+		acquired := false
+		go func() {
+			acquired = target.Acquire(t.Context(), kib(70))
+		}()
+		synctest.Wait()
+		if acquired || large.byteCount+small.byteCount != keptByteCount || target.reclaim(kib(70)) {
+			t.Fatal("the retained state was given back for an acquisition it cannot fund")
+		}
+		target.Release(kib(40))
+		synctest.Wait()
+		if !acquired || kib(100) < target.Used() || target.Used() != kib(70)+large.byteCount+small.byteCount {
+			t.Fatalf("acquired %t with %d bytes used once the work in progress ended", acquired, target.Used())
+		}
+		target.Release(kib(70))
+
+		target.removeRetainer(large)
+		target.removeRetainer(small)
+		if target.reclaim(kib(100)) {
+			t.Fatal("a removed retainer gave its room")
+		}
+	})
 }

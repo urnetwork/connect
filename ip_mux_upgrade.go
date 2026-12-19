@@ -206,7 +206,8 @@ type DnsUpgradeSettings struct {
 	// they will run, dnsFlightPlan). The charge is reserved when the flight is created
 	// (attachDnsResponder) and released once, when it retires, on every path; a question
 	// whose flight the target cannot fund, with room left for FlightRequestHeadroomCount
-	// requests, is dropped unanswered as at MaxInflightQueries, and the client retries.
+	// requests, once the answers cached against it have given their room, is dropped
+	// unanswered as at MaxInflightQueries, and the client retries.
 	// FlightMemoryByteCount, 8 KiB: 32 flights held on a stalled tunnel measured 4.2-6.6 KB
 	// of heap each, the flight, its responders, contexts and timers, and its resolution's
 	// state in the DoH cache (memory_bound_ios_dns_path_test.go). Non-positive charges no
@@ -2343,6 +2344,13 @@ func (self *UpgradeMux) newDnsFlightPlan(key DohKey, qType dnsmessage.Type) dnsF
 	return plan
 }
 
+// Makes room for the flight's charge and headroomByteCount beside it from the
+// answers cached against its target, and reports whether the target has it
+// (MemoryTarget.reclaim). Called with no lock held.
+func (self dnsFlightPlan) reclaim() bool {
+	return self.memoryTarget.reclaim(self.byteCount + self.headroomByteCount)
+}
+
 // Reserves the flight's charge from its target, only while the target keeps
 // headroomByteCount free beside it, and reports whether it did.
 func (self dnsFlightPlan) reserve() bool {
@@ -2621,16 +2629,31 @@ func isResolverArpaDomain(domain string) bool {
 // a burst's duplicate lookups attach as responders, ~100 bytes, instead of spawning
 // their own pipelines), starts a new flight otherwise, charged its plan's cost
 // against the dns memory target (DnsUpgradeSettings.FlightMemoryByteCount), or drops
-// the query at the caps or when the target cannot fund the flight — the client
-// retries into a freed slot, which bounds burst memory regardless of client
-// behavior. It returns the new flight when the caller must start the pipeline, else
-// nil, and answerStale when the question's flight already answered stale and goes
-// on refreshing, so the caller answers the query stale at once. The caller checks
-// the cache first (answerFromCache): the caps bound resolution, and an answer the
-// cache holds needs none.
+// the query at the caps or when the other lookups in progress leave the target no
+// room for the flight — the client retries into a freed slot, which bounds burst
+// memory regardless of client behavior. Cached answers never drop a query: they give
+// the flight their room, the oldest first (dnsFlightPlan.reclaim). It returns the new
+// flight when the caller must start the pipeline, else nil, and answerStale when the
+// question's flight already answered stale and goes on refreshing, so the caller
+// answers the query stale at once. The caller checks the cache first
+// (answerFromCache): the caps bound resolution, and an answer the cache holds needs
+// none.
 func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (newFlight *dnsFlight, answerStale bool) {
-	// planned outside the lock: it reads the caches and the owner's predicates
-	plan := self.newDnsFlightPlan(key, responder.question.Type)
+	for {
+		// planned, and room made, outside the lock: both read the caches
+		plan := self.newDnsFlightPlan(key, responder.question.Type)
+		var unfunded bool
+		newFlight, answerStale, unfunded = self.attachPlannedDnsResponder(key, responder, plan)
+		if !unfunded || !plan.reclaim() {
+			return newFlight, answerStale
+		}
+	}
+}
+
+// attachDnsResponder with the plan of the flight it would start. unfunded is
+// whether the query was dropped because the dns target has no room for the
+// flight.
+func (self *UpgradeMux) attachPlannedDnsResponder(key DohKey, responder dnsResponder, plan dnsFlightPlan) (newFlight *dnsFlight, answerStale bool, unfunded bool) {
 	self.inflightLock.Lock()
 	defer self.inflightLock.Unlock()
 	if fl, ok := self.inflight[key]; ok {
@@ -2638,12 +2661,12 @@ func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (
 		// flight counted until its losing workers exit, but do not attach a
 		// responder that could no longer receive that answer.
 		if fl.replied {
-			return nil, fl.staleReplied
+			return nil, fl.staleReplied, false
 		}
 		for _, r := range fl.responders {
 			if r.id == responder.id && r.reverse.DestinationPort == responder.reverse.DestinationPort && r.reverse.DestinationIp.Equal(responder.reverse.DestinationIp) {
 				// a retransmit of an attached query; it is answered when the pipeline replies
-				return nil, false
+				return nil, false, false
 			}
 		}
 		maxResponders := defaultMaxDnsRespondersPerQuestion
@@ -2654,7 +2677,7 @@ func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (
 			fl.responders = append(fl.responders, responder)
 		}
 		// else over the responder cap: drop (the client retries into the answer cache)
-		return nil, false
+		return nil, false, false
 	}
 	maxInflight := defaultMaxInflightDnsQueries
 	if dns := self.settings.Load().Dns; dns != nil && 0 < dns.MaxInflightQueries {
@@ -2662,11 +2685,11 @@ func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (
 	}
 	if maxInflight <= len(self.inflight) {
 		// at the question cap: drop (the client retries; slots free as pipelines finish)
-		return nil, false
+		return nil, false, false
 	}
 	if !plan.reserve() {
-		// the dns ledger cannot fund the flight beside its requests: drop as at the cap
-		return nil, false
+		// no room in the dns target for the flight beside its requests
+		return nil, false, true
 	}
 	fl := &dnsFlight{
 		plan:              plan,
@@ -2674,7 +2697,7 @@ func (self *UpgradeMux) attachDnsResponder(key DohKey, responder dnsResponder) (
 		responders:        []dnsResponder{responder},
 	}
 	self.inflight[key] = fl
-	return fl, false
+	return fl, false, false
 }
 
 // startDnsPipeline resolves one question and fans the first successful answer out to

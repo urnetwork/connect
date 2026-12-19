@@ -10,8 +10,11 @@ package connect
 // synctest bubble, so every reading is taken with every worker parked.
 
 import (
+	"fmt"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -129,6 +132,116 @@ func TestDnsFlightChargeIsHeldUntilTheFlightRetires(t *testing.T) {
 		harness.cache.ShedMemory()
 		drained("shed", 0)
 	})
+}
+
+// Cached answers never cost a lookup its room. At the iOS packet tunnel's dns
+// share, 32 names asked at once for A and HTTPS on a stalled exit hold as many
+// flights and requests with the cache full as with it empty: the oldest
+// answers give way, no more of them than the lookups need, and the target is
+// never exceeded. Once the exit answers, every held question is answered. The
+// answers were charged to the target and kept their room, so with 1,024 of
+// them the target held 10 such questions where it held 18, and 6 with the
+// cache at its byte bound, and the rest were dropped for their clients to
+// retry.
+func TestDnsLookupsTakeTheirRoomFromTheCachedAnswers(t *testing.T) {
+	const nameCount = 32
+	type heldLookups struct {
+		flightCount  int
+		requestCount int
+	}
+	// the lookups held once cachedCount answers of responseByteCount bytes are
+	// offered to the cache
+	hold := func(t *testing.T, cachedCount int, responseByteCount int) heldLookups {
+		var held heldLookups
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			servers := newDnsFailoverServers(t)
+			servers.ride(dnsFailoverServerA, dnsFailoverStalledExit)
+			servers.ride(dnsFailoverServerB, dnsFailoverStalledExit)
+			servers.stall(dnsFailoverStalledExit)
+			target := NewMemoryTarget(memoryBoundIosDnsPathShareByteCount)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, memoryBoundIosDnsPathConfigure(target))
+			defer harness.close()
+			mux, cache := harness.mux, harness.cache
+			cachedName := func(index int) string {
+				return fmt.Sprintf("cached-%04d.example", index)
+			}
+			for index := range cachedCount {
+				// a millisecond apart: time stands still in the bubble, and the
+				// oldest answer goes first
+				time.Sleep(time.Millisecond)
+				func() {
+					cache.stateLock.Lock()
+					defer cache.stateLock.Unlock()
+					now := time.Now()
+					cache.storeLocked(NewDohKey("HTTPS", cachedName(index)), &DohResult{
+						Time:       now,
+						Expiration: now.Add(time.Hour),
+						Response:   make([]byte, responseByteCount),
+					}, now)
+				}()
+			}
+			storedCount, storedByteCount := dohCacheTargetTestCached(cache)
+			if storedCount < min(cachedCount, 900) || target.Used() != storedByteCount {
+				t.Fatalf("%d of %d answers cached in %d bytes, %d used", storedCount, cachedCount, storedByteCount, target.Used())
+			}
+
+			id := uint16(0)
+			for index := range nameCount {
+				name := fmt.Sprintf("asked-%02d.example", index)
+				addr := memoryBoundDnsDocumentationAddr(index)
+				servers.answer(name, dnsFailoverAnswer{addrs: []netip.Addr{addr}, httpsHint: addr, ttl: 300})
+				for _, qType := range []dnsmessage.Type{dnsmessage.TypeA, dnsTypeHttps} {
+					id += 1
+					harness.send(name, qType, id)
+				}
+				synctest.Wait()
+			}
+			heldKeys := func() []DohKey {
+				mux.inflightLock.Lock()
+				defer mux.inflightLock.Unlock()
+				return slices.Collect(maps.Keys(mux.inflight))
+			}()
+			held = heldLookups{flightCount: len(heldKeys), requestCount: len(cache.remoteClient.httpSem)}
+			keptCount, keptByteCount := dohCacheTargetTestCached(cache)
+			used := target.Used()
+			t.Logf("%d answers of %d bytes cached: %d questions and %d requests held, %d answers of %d bytes kept, %d of %d bytes used",
+				storedCount, storedByteCount, held.flightCount, held.requestCount, keptCount, keptByteCount, used, target.Capacity())
+			if target.Capacity() < used {
+				t.Errorf("%d bytes of the %d-byte target are used", used, target.Capacity())
+			}
+			// the answers kept are the newest
+			for index := cachedCount - keptCount; index < cachedCount; index += 1 {
+				if testingDohCacheEntry(cache, "HTTPS", cachedName(index)) == nil {
+					t.Errorf("answer %d of %d gave way before an older one", index, cachedCount)
+					break
+				}
+			}
+
+			servers.restore(dnsFailoverStalledExit)
+			synctest.Wait()
+			answeredCount := 0
+			for queryId := uint16(1); queryId <= id; queryId += 1 {
+				if _, ok := harness.reply(queryId); ok {
+					answeredCount += 1
+				}
+			}
+			if answeredCount < held.flightCount {
+				t.Errorf("%d of the %d held questions were answered once the exit was", answeredCount, held.flightCount)
+			}
+		})
+		return held
+	}
+	empty := hold(t, 0, 0)
+	if empty.flightCount == 0 || empty.requestCount == 0 {
+		t.Fatalf("%+v held with nothing cached", empty)
+	}
+	// as many ordinary answers as the cache keeps, and larger ones up to its
+	// byte bound
+	for _, responseByteCount := range []int{128, 400} {
+		if full := hold(t, 2048, responseByteCount); full != empty {
+			t.Errorf("with answers of %d bytes offered to the cache %+v were held, with none %+v: cached answers kept a lookup's room", responseByteCount, full, empty)
+		}
+	}
 }
 
 // A question whose flight the dns target cannot fund, with the room a flight

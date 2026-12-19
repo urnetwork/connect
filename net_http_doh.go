@@ -485,7 +485,10 @@ type DohSettings struct {
 	// cache keeps it, without waiting and never into the headroom kept for the
 	// requests (dohCacheTargetRequestByteCount), so the caches can not starve
 	// the requests: an answer the target has no room for evicts the cache's
-	// oldest answers, or is not kept (storeLocked). The owner shares one
+	// oldest answers, or is not kept (storeLocked). And the answers give way: a
+	// lookup with no room beside them takes theirs, the oldest first
+	// (MemoryTarget.reclaim), and waits or is dropped only for what other
+	// lookups in progress hold. The owner shares one
 	// target across its caches (e.g. the mux's tunnel + fallback resolvers),
 	// each sized by CacheMaxByteCount inside it, and the mux charges its
 	// flights to it too (DnsUpgradeSettings.FlightMemoryByteCount). nil
@@ -1660,7 +1663,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
 
-	return &DohCache{
+	cache := &DohCache{
 		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, requestMemoryByteCount: settings.RequestMemoryByteCount, dialMemoryByteCount: settings.DialMemoryByteCount, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers, header: newDohRequestHeader()},
 		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, requestMemoryByteCount: settings.RequestMemoryByteCount, dialMemoryByteCount: settings.DialMemoryByteCount, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers, header: newDohRequestHeader()},
 		remoteResolver:        remoteResolver,
@@ -1677,6 +1680,9 @@ func NewDohCache(settings *DohSettings) *DohCache {
 		lifecycle:             lifecycle,
 		tlsNameCounts:         tlsNameCounts,
 	}
+	// its answers give way to the lookups that share the target
+	settings.MemoryTarget.addRetainer(cache)
+	return cache
 }
 
 // A dial bounded by the cap dialCap reports at its start (DohSettings.DohDialCap);
@@ -1788,6 +1794,7 @@ func (self *DohCache) Close() {
 		self.cacheClosed = true
 		self.clearLocked()
 	}()
+	self.settings.MemoryTarget.removeRetainer(self)
 	self.CloseIdleConnections()
 }
 
@@ -2156,6 +2163,30 @@ func (self *DohCache) clearLocked() {
 	if 0 < self.cacheChargeByteCount {
 		self.settings.MemoryTarget.Release(self.cacheChargeByteCount)
 		self.cacheChargeByteCount = 0
+	}
+}
+
+// What the cached answers hold of the owner's dns memory target, which a
+// lookup that does not fit beside them may take (memoryTargetRetainer).
+func (self *DohCache) retainedByteCount() ByteCount {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.cacheChargeByteCount
+}
+
+// Drops the oldest answers until byteCount of their charge is given back, or
+// none is left: a lookup in progress needs their room more
+// (memoryTargetRetainer).
+func (self *DohCache) releaseRetained(byteCount ByteCount) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	keptByteCount := self.cacheChargeByteCount - byteCount
+	for max(0, keptByteCount) < self.cacheChargeByteCount {
+		oldestKey, ok := self.oldestLocked(nil)
+		if !ok {
+			return
+		}
+		self.removeLocked(oldestKey)
 	}
 }
 
@@ -3980,6 +4011,9 @@ func (self *dohClient) admitRequest(ctx context.Context, primary bool, follower 
 			<-self.lifecycle.recoverySem
 			return dohRequestAdmission{}, false
 		}
+		// the cached answers give their room before the request goes past the
+		// target
+		self.memoryTarget.reclaim(requestByteCount + dialByteCount)
 		admission := dohRequestAdmission{
 			recovery: true,
 			reserved: self.memoryTarget.TryReserve(requestByteCount + dialByteCount),
