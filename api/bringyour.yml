@@ -6349,6 +6349,45 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkPeersResult"
 
+  /team-launch/notice:
+    post:
+      tags: [Preferences]
+      summary: Request or withdraw one Team launch notice
+      description: |
+        Only the signed-in account administrator can change this choice.
+        An explicit true requests one notice while enrollment is open.
+        Repeating it preserves the first request time. False clears the
+        request even while enrollment is closed or its budget is spent.
+        Neither choice changes product updates or sends an invitation.
+        The account preference clears on withdrawal, account deletion,
+        launch or cancellation. The network action budget expires separately.
+      operationId: teamLaunchNotice
+      security:
+        - NetworkJwtAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TeamLaunchNoticeArgs"
+      responses:
+        "200":
+          description: The saved choice or an account, availability or rate refusal.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamLaunchNoticeResult"
+        "400":
+          description: A single boolean notify field is required.
+        "401":
+          description: The network JWT is missing, invalid or revoked.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "412":
+          description: The intended network does not match the bearer credential.
+        "503":
+          description: Authentication or storage is unavailable.
+
   /preferences/set-preferences:
     post:
       tags: [Preferences]
@@ -32660,6 +32699,34 @@ components:
           properties:
             message:
               type: string
+
+    TeamLaunchNoticeArgs:
+      type: object
+      additionalProperties: false
+      required: [notify]
+      properties:
+        notify:
+          type: boolean
+
+    TeamLaunchNoticeResult:
+      oneOf:
+        - type: object
+          required: [notify]
+          properties:
+            notify:
+              type: boolean
+        - type: object
+          required: [error]
+          properties:
+            error:
+              type: object
+              required: [code, message]
+              properties:
+                code:
+                  type: string
+                  enum: [guest, limit, "off", unauthorized]
+                message:
+                  type: string
 
     PreferencesSetArgs:
       type: object
