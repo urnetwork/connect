@@ -3981,23 +3981,25 @@ func (self *RemoteUserNatMultiClient) AddPeerIdentityChangeCallback(callback fun
 }
 
 // PeerIdentities returns the peers with an established, identity-verified
-// e2e session across all window clients, deduplicated by peer id.
+// e2e session across all window clients, deduplicated by peer id, in peer id
+// order. Two window clients can hold sessions with one provider, since a
+// window leaves out only its own destinations, and the sessions can differ:
+// each client reads the provider's key listing on its own, so one that sealed
+// before the provider listed a post-quantum key is classical beside a hybrid
+// one. Which one speaks for the provider is PeerIdentity.speaksOver, never the
+// map's order.
 func (self *RemoteUserNatMultiClient) PeerIdentities() []*PeerIdentity {
 	byPeer := map[Id]*PeerIdentity{}
 	for _, window := range self.windows {
 		for _, clientChannel := range window.unorderedClients() {
 			for _, peerIdentity := range clientChannel.client.EncryptionSessionManager().PeerIdentities() {
-				if _, ok := byPeer[peerIdentity.PeerId]; !ok {
+				if prior, ok := byPeer[peerIdentity.PeerId]; !ok || peerIdentity.speaksOver(prior) {
 					byPeer[peerIdentity.PeerId] = peerIdentity
 				}
 			}
 		}
 	}
-	out := make([]*PeerIdentity, 0, len(byPeer))
-	for _, peerIdentity := range byPeer {
-		out = append(out, peerIdentity)
-	}
-	return out
+	return peerIdentitiesByPeerId(byPeer)
 }
 
 // overrideAllowDirect applies the allow-direct override chain to the
