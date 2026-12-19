@@ -45,7 +45,23 @@ const (
 	WindowStallProvidersUnresponsive = "providers-unresponsive"
 	WindowStallRateLimited           = "rate-limited"
 	WindowStallAuthFailing           = "auth-failing"
+	// platform-unreachable while the device's clock is measured wrong
+	// (MultiClientSettings.PlatformClock, PlatformClockSkew.Wrong): the app
+	// asks the user to set the clock right, not to pick a connection region.
+	// A clock wrong by more than PlatformClockSettings.MaxOffset leaves every
+	// contract judged on it; a clock wrong by less still fails the checks that
+	// stay on the device clock (the extender records, the platform's
+	// post-quantum certificates, other apps' TLS), and is the first thing to
+	// fix whatever else is wrong.
+	WindowStallDeviceClockWrong = "device-clock-wrong"
 )
+
+// Whether a stall reason says the platform cannot be reached: by the network,
+// or for the device's clock. Both turn only after
+// MultiClientSettings.WindowPlatformUnreachableHold.
+func windowStallUnreachable(reason string) bool {
+	return reason == WindowStallPlatformUnreachable || reason == WindowStallDeviceClockWrong
+}
 
 // windowFailureClass buckets one evaluation failure for the dominance count.
 type windowFailureClass int
@@ -84,6 +100,8 @@ func (self windowFailureClass) reason() string {
 // (MergedMultiClientMonitor.WindowExpandEvent), never by rank.
 func stallReasonRank(reason string) int {
 	switch reason {
+	case WindowStallDeviceClockWrong:
+		return 5
 	case WindowStallPlatformUnreachable:
 		return 4
 	case WindowStallAuthFailing:
@@ -500,10 +518,19 @@ func (self *multiClientWindow) stallReason() string {
 			}
 		}
 		if !anyTransport {
-			return WindowStallPlatformUnreachable
+			return self.clockStallReason(WindowStallPlatformUnreachable)
 		}
 	}
-	return deriveStallReason(self.failures.counts(time.Now()))
+	return self.clockStallReason(deriveStallReason(self.failures.counts(time.Now())))
+}
+
+// A platform-unreachable diagnosis on a device whose clock is measured wrong
+// names the clock (WindowStallDeviceClockWrong).
+func (self *multiClientWindow) clockStallReason(reason string) string {
+	if reason == WindowStallPlatformUnreachable && self.settings != nil && self.settings.PlatformClock.Skew().Wrong {
+		return WindowStallDeviceClockWrong
+	}
+	return reason
 }
 
 // publishStallStatus pushes the current reason (and the failed latch) to the
@@ -536,7 +563,7 @@ func (self *multiClientWindow) publishStallStatus() {
 		self.outcomeLock.Lock()
 		defer self.outcomeLock.Unlock()
 		failed = self.outcomeFailed
-		if reason != WindowStallPlatformUnreachable || hold <= 0 {
+		if !windowStallUnreachable(reason) || hold <= 0 {
 			self.platformUnreachableSince = time.Time{}
 			return
 		}

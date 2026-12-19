@@ -386,7 +386,9 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	}
 	var expires time.Time
 	if contract != nil && contract.expirationTimeUnixMilli != nil {
-		expires = time.UnixMilli(*contract.expirationTimeUnixMilli)
+		// the history compares it with time.Now: the signed deadline, a
+		// platform time, on the device clock
+		expires = contract.platformClock.DeviceTime(time.UnixMilli(*contract.expirationTimeUnixMilli))
 	}
 	span, token := history.reserve(item.sequenceNumber, contractId, expires, item.receiveTime, item.unwrapped)
 	if span == nil {

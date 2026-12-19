@@ -1506,6 +1506,12 @@ type MultiClientSettings struct {
 	// WindowOutcomeDeadline. Non-positive publishes the diagnosis as soon as
 	// it turns.
 	WindowPlatformUnreachableHold time.Duration
+	// The device's measure of the platform's clock (platform_clock.go). While
+	// it says the device clock is wrong, a window's platform-unreachable
+	// diagnosis is published as device-clock-wrong
+	// (WindowStallDeviceClockWrong): the clock is what the user must fix, and
+	// no connection region would help. Nil names no clock in a diagnosis.
+	PlatformClock *PlatformClock
 	// How often a window re-reads a platform-unreachable diagnosis, held or
 	// published, so a transport that came back ends the episode within it
 	// and a held turn lands when the hold ends. Non-positive turns the
@@ -24932,13 +24938,13 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 				mover.MoveClientTransport(
 					self.client,
 					&self.args.MultiClientGeneratorClientArgs,
-					NewResidentMove(residentMigrate),
+					NewResidentMove(residentMigrate).OnDeviceClock(self.client.PlatformClock()),
 				)
 			} else {
 				self.transportMigrator.MigrateClientTransport(
 					self.client,
 					&self.args.MultiClientGeneratorClientArgs,
-					time.UnixMilli(int64(residentMigrate.MigrateTime)),
+					self.client.PlatformClock().DeviceTime(time.UnixMilli(int64(residentMigrate.MigrateTime))),
 				)
 			}
 		case protocol.MessageType_IpIpPacketFromProvider:
