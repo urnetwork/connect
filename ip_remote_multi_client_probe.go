@@ -521,13 +521,9 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 			return nil, false
 		}
 
-		// a probe and its questions are charged to the flows' ledger until
-		// it closes; one the ledger refuses is not asked, as one with no
-		// free port is not (ip_remote_multi_client_flow_memory.go)
-		flowMemoryByteCount, funded := self.reserveFlowProbeWithLock(len(dnsNames))
-		if !funded {
-			return nil, false
-		}
+		// a probe and its questions are counted in the flows' ledger until
+		// it closes (ip_remote_multi_client_flow_memory.go)
+		flowMemoryByteCount := self.countFlowProbeWithLock(len(dnsNames))
 
 		probe := &probeFlow{
 			target:      target,

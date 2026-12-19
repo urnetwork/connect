@@ -7,10 +7,10 @@ import (
 
 // The multi client's flow table cap. flowUpdates holds every ordinary flow
 // generation until it is retired, and MultiClientSettings.MaxFlowCount, lowered
-// to the generations the owner's flows ledger funds and to the device's tunnel
-// nat's cap when they are set, bounds how many
-// (ip_remote_multi_client_flow_memory.go charges each generation its measured
-// state, 3.5 KiB, so the iOS extension's 1.5 MiB share holds 329). Before,
+// to the device's tunnel nat's cap when one is set, a plain count, bounds how
+// many (ip_remote_multi_client_flow_memory.go counts each generation's
+// measured state, 3.5 KiB, in the owner's flows ledger, and never refuses
+// one: owner 2026-12-19, count all, limit the big). Before,
 // only the shared reaper's idle timeouts (five minutes for UDP, ten for TCP)
 // bounded the table, so it followed the rate of new flows: every flow the
 // tunnel nat evicted or ended kept its generation, about 6 KB with its indexes,
@@ -123,23 +123,17 @@ func (self *multiClientChannelUpdate) flowOrderClass() int {
 	return multiClientFlowOrderTcpOpening
 }
 
-// The most generations flowUpdates holds: MaxFlowCount, lowered to the
-// generations the flows' ledger funds when one is set
-// (ip_remote_multi_client_flow_memory.go) and to the tunnel nat's cap when one
-// is set, or 0 for no cap (see MultiClientSettings). All are fixed at
-// construction.
+// The most generations flowUpdates holds: MaxFlowCount, lowered to the tunnel
+// nat's cap when one is set, or 0 for no cap (see MultiClientSettings). Both
+// are fixed at construction.
 func (self *RemoteUserNatMultiClient) maxFlowCount() int {
 	if self.settings == nil {
 		return 0
 	}
 	maxFlowCount := max(0, self.settings.MaxFlowCount)
-	lower := func(count int) {
-		if 0 < count && (maxFlowCount == 0 || count < maxFlowCount) {
-			maxFlowCount = count
-		}
+	if natMaxFlowCount := self.settings.TunnelNat.MaxFlowCount(); 0 < natMaxFlowCount && (maxFlowCount == 0 || natMaxFlowCount < maxFlowCount) {
+		maxFlowCount = natMaxFlowCount
 	}
-	lower(self.flowMemoryMaxGenerationCount())
-	lower(self.settings.TunnelNat.MaxFlowCount())
 	return maxFlowCount
 }
 
@@ -156,9 +150,8 @@ func (self *RemoteUserNatMultiClient) addFlowUpdateWithLock(update *multiClientC
 	}
 }
 
-// Removes a generation from flowUpdates and its activity order, and releases
-// its charge to the flows' ledger, so the room is the next generation's at
-// once (ip_remote_multi_client_flow_memory.go).
+// Removes a generation from flowUpdates and its activity order, and gives back
+// its count in the flows' ledger (ip_remote_multi_client_flow_memory.go).
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) removeFlowUpdateWithLock(update *multiClientChannelUpdate) {

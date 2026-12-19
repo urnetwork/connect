@@ -1,6 +1,6 @@
 package connect
 
-// A window channel's stats window in the flows' ledger: one record a
+// A window channel's stats window counted in the flows' ledger: one record a
 // destination whatever number of buckets it sends in, the same evidence as a
 // record a bucket gave, and room given back to a connection that needs it.
 
@@ -37,7 +37,7 @@ func statsWindowTestOpen(parent *RemoteUserNatMultiClient, path *IpPath) (*multi
 
 // 70 connections, each to its own destination and each sending once a second
 // for a minute, and one new connection a second: none is refused, and the
-// ledger stays inside its total. The stats window holds one path and one
+// ledger counts one path and one destination for each busy destination. The stats window holds one path and one
 // receive-ack destination for each busy destination from the first second to
 // the last. It held a destination use in each of its 31 one-second buckets,
 // 256 bytes of the ledger each, so the ledger was full in 18 seconds with 60
@@ -61,7 +61,7 @@ func TestMultiClientBusyDestinationsNeverRefuseAConnection(t *testing.T) {
 			updates = append(updates, update)
 			paths = append(paths, path)
 		}
-		generationByteCount := budget.UsedByteCount()
+		generationByteCount := budget.CountedByteCount()
 		perDestinationByteCount := channel.settings.FlowWindowPathByteCount + channel.settings.FlowReceiveAckDestinationByteCount
 		refusedCount := 0
 		for second := range 60 {
@@ -83,14 +83,14 @@ func TestMultiClientBusyDestinationsNeverRefuseAConnection(t *testing.T) {
 			} else {
 				refusedCount += 1
 			}
-			if want := generationByteCount + busyCount*perDestinationByteCount; budget.UsedByteCount() != want {
-				t.Fatalf("second %d: %d bytes of the ledger are used, want the %d connections' %d and one path and destination each, %d",
-					second, budget.UsedByteCount(), busyCount, generationByteCount, want)
+			if want := generationByteCount + busyCount*perDestinationByteCount; budget.CountedByteCount() != want {
+				t.Fatalf("second %d: the ledger counts %d bytes, want the %d connections' %d and one path and destination each, %d",
+					second, budget.CountedByteCount(), busyCount, generationByteCount, want)
 			}
 			time.Sleep(time.Second + time.Millisecond)
 		}
-		if refusedCount != 0 || parent.FlowMemoryRefusedCount() != 0 {
-			t.Errorf("%d of 60 new connections were refused beside %d busy destinations (%d refusals)", refusedCount, busyCount, parent.FlowMemoryRefusedCount())
+		if refusedCount != 0 {
+			t.Errorf("%d of 60 new connections were refused beside %d busy destinations", refusedCount, busyCount)
 		}
 		for index, update := range updates {
 			if update.IsDone() {
@@ -105,18 +105,18 @@ func TestMultiClientBusyDestinationsNeverRefuseAConnection(t *testing.T) {
 			t.Errorf("the window counts %d receive-ack destinations and %d paths, want %d", stats.receiveAckDestinationCount, stats.netSourceCount, busyCount)
 		}
 		channel.endWindowStatsMemory()
-		if used := budget.UsedByteCount(); used != generationByteCount {
-			t.Errorf("the channel's end left %d bytes held beside the connections' %d", used-generationByteCount, generationByteCount)
+		if counted := budget.CountedByteCount(); counted != generationByteCount {
+			t.Errorf("the channel's end left %d bytes counted beside the connections' %d", counted-generationByteCount, generationByteCount)
 		}
 	})
 }
 
 // What the stats window holds gives way to a connection. Six exits' windows,
-// each with the paths of many connections that raced there and ended, fill the
-// ledger; new live connections up to the flow table's cap are then admitted,
-// each with a race of one exit, and none is refused and no live one ended. The
-// windows forget their least recent paths and destinations, and each keeps its
-// newest FlowWindowStatsKeepCount.
+// each with the paths of many connections that raced there and ended, count
+// past the ledger's total; a hundred new live connections are then opened,
+// each with a race of one exit, and the ledger holds no more than its total
+// after each: the windows forget their least recent paths and destinations,
+// and each keeps its newest FlowWindowStatsKeepCount.
 func TestMultiClientStatsWindowGivesWayToAConnection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		parent := flowTableCapTestParent(t.Context(), 4096)
@@ -141,26 +141,25 @@ func TestMultiClientStatsWindowGivesWayToAConnection(t *testing.T) {
 			}
 		}
 		perDestinationByteCount := parent.settings.FlowWindowPathByteCount + parent.settings.FlowReceiveAckDestinationByteCount
-		if perDestinationByteCount <= budget.Available() {
-			t.Fatalf("the stats left %d bytes of the ledger free, want them to fill it", budget.Available())
+		if budget.CountedByteCount() < budget.TotalByteCount()+perDestinationByteCount {
+			t.Fatalf("the stats count %d bytes of a %d-byte ledger, want them past it", budget.CountedByteCount(), budget.TotalByteCount())
 		}
 
 		updates := []*multiClientChannelUpdate{}
-		cap := parent.FlowTableCap()
-		for index := range cap {
+		const connectionCount = 100
+		for index := range connectionCount {
 			update, ok := statsWindowTestOpen(parent, statsWindowTestPath(pathCount+index))
 			if !ok {
-				t.Fatalf("connection %d of %d was refused with stats in the ledger: %d of %d bytes used", index, cap, budget.UsedByteCount(), budget.TotalByteCount())
+				t.Fatalf("connection %d of %d was refused with stats in the ledger", index, connectionCount)
 			}
 			update.stateLock.Lock()
-			if !parent.startRaceWithLock(update) || !parent.fundRaceExitWithLock(update.race) {
-				t.Fatalf("the race of connection %d of %d was refused with stats in the ledger", index, cap)
-			}
+			parent.startRaceWithLock(update)
+			parent.fundRaceExitWithLock(update.race)
 			update.clearRaceWithLock()
 			update.stateLock.Unlock()
 			updates = append(updates, update)
-			if budget.TotalByteCount() < budget.UsedByteCount() {
-				t.Fatalf("%d of %d bytes used", budget.UsedByteCount(), budget.TotalByteCount())
+			if budget.TotalByteCount() < budget.HeldByteCount() {
+				t.Fatalf("connection %d: the ledger holds %d of %d bytes", index, budget.HeldByteCount(), budget.TotalByteCount())
 			}
 		}
 		for index, update := range updates {
@@ -192,8 +191,8 @@ func TestMultiClientStatsWindowGivesWayToAConnection(t *testing.T) {
 			}
 			channel.endWindowStatsMemory()
 		}
-		if used, want := budget.UsedByteCount(), ByteCount(len(updates))*parent.settings.FlowGenerationByteCount; used != want {
-			t.Errorf("%d bytes held once the windows ended, want the connections' %d", used, want)
+		if counted, want := budget.CountedByteCount(), ByteCount(len(updates))*parent.settings.FlowGenerationByteCount; counted != want {
+			t.Errorf("%d bytes counted once the windows ended, want the connections' %d", counted, want)
 		}
 	})
 }
@@ -428,12 +427,12 @@ func TestMemoryBoundStatsWindowOfBusyDestinationsFitsItsCharge(t *testing.T) {
 			}
 			synctest.Wait()
 			retained = readMemoryBoundIosRetained().since(before).heapByteCount
-			charged = int64(budget.UsedByteCount())
+			charged = int64(budget.CountedByteCount())
 			runtime.KeepAlive(paths)
 			runtime.KeepAlive(channel)
 			channel.endWindowStatsMemory()
-			if used := budget.UsedByteCount(); used != 0 {
-				t.Errorf("the channel's end left %d bytes charged", used)
+			if counted := budget.CountedByteCount(); counted != 0 {
+				t.Errorf("the channel's end left %d bytes counted", counted)
 			}
 		})
 		return

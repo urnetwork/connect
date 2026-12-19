@@ -296,10 +296,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		MaxFlowCount: 16 * 1024,
 		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
 		MaxFlowCountTcpLiveTimeout: 300 * time.Second,
-		// measured (see the fields); used only with a FlowMemoryBudget
+		// measured (see the fields); counted only with a FlowMemoryBudget
 		FlowGenerationByteCount:            3584,
-		FlowRaceLedgerFraction:             0.125,
-		FlowLedgerRetireMaxCount:           4,
 		FlowRaceByteCount:                  1536,
 		FlowRaceExitByteCount:              768,
 		FlowProbeByteCount:                 1856,
@@ -828,18 +826,16 @@ type MultiClientSettings struct {
 	// behavior. See `sequenceIdleTimeout`.
 	TcpSequenceIdleTimeout time.Duration
 	// The most flow generations the multi client holds
-	// (ip_remote_multi_client_flow_table_cap.go). A new flow at the cap first
-	// retires one held generation, the cheapest to lose as the tunnel nat ranks
-	// its flows, least recently active first, so the table follows this count
-	// and not the rate of new flows times the idle timeouts above. With a
-	// FlowMemoryBudget the cap is the lower of this and the generations the
-	// ledger funds (ip_remote_multi_client_flow_memory.go). With a TunnelNat
-	// the cap is lowered to the nat's MaxFlowCount: every flow crosses the
-	// nat, so a generation past its cap is one the nat has dropped. 16,384,
-	// the tunnel nat's own default cap, bounds a client without one at about
-	// 100 MB, at about 6 KB a generation with its indexes. Non-positive sets no
-	// cap of its own: the ledger's and the tunnel nat's hold when set, and
-	// none otherwise.
+	// (ip_remote_multi_client_flow_table_cap.go), a plain count. A new flow at
+	// the cap first retires one held generation, the cheapest to lose as the
+	// tunnel nat ranks its flows, least recently active first, so the table
+	// follows this count and not the rate of new flows times the idle timeouts
+	// above. With a TunnelNat the cap is lowered to the nat's MaxFlowCount:
+	// every flow crosses the nat, so a generation past its cap is one the nat
+	// has dropped. 16,384, the tunnel nat's own default cap, bounds a client
+	// without one at about 100 MB, at about 6 KB a generation with its
+	// indexes. Non-positive sets no cap of its own: the tunnel nat's holds
+	// when one is set, and none otherwise.
 	MaxFlowCount int
 	// At the cap, a TCP connection answered by its last packet and active within
 	// this is live, retired only when every generation held is one (see
@@ -848,10 +844,9 @@ type MultiClientSettings struct {
 	// idle past it is gone at its provider. Non-positive keeps every answered
 	// connection live until its idle timeout.
 	MaxFlowCountTcpLiveTimeout time.Duration
-	// The ledger the remote route's flow state is charged to
-	// (ip_remote_multi_client_flow_memory.go): on a device, its flows share, a
-	// ceiling over its client transfer child (sdk
-	// deviceLocalTransferMemory.flowBudget). Each flow generation is charged
+	// The ledger the remote route's flow state is counted in
+	// (ip_remote_multi_client_flow_memory.go): on a device, its flows' ledger
+	// (sdk deviceLocalTransferMemory.flowBudget). Each flow generation counts
 	// FlowGenerationByteCount while the flow table holds it; each race of a
 	// flow across the window's exits FlowRaceByteCount and FlowRaceExitByteCount
 	// an exit while it runs; a flow's SYN retry and its readiness, the pure
@@ -860,13 +855,12 @@ type MultiClientSettings struct {
 	// FlowProbeByteCount and FlowProbeQuestionByteCount a question while it
 	// runs; and each window channel's stats window FlowWindowPathByteCount a
 	// path and FlowReceiveAckDestinationByteCount a receive-ack destination
-	// while it holds them. A new flow the ledger cannot fund, once the flow
-	// table has retired what it can, is refused: its packet drops for its
-	// sender to retry. A race races the exits the ledger funds, best first,
-	// and is refused the same way when it funds none. A SYN retry or a probe
-	// the ledger refuses is not kept or asked, and a stats path or
-	// destination is counted and not keyed, as one past
-	// StatsWindowMaxPathCount is. Nil charges nothing.
+	// while it holds them. All of it is counted, and none of it refused or
+	// waited for (TransferMemoryBudget.Count; owner 2026-12-19, count all,
+	// limit the big): the flow table's count cap bounds the flows, and the
+	// device's measured memory backstop stops new ones when the process's real
+	// memory nears its line. Once the ledger holds more than its total, the
+	// stats windows give way to the flows' work. Nil counts nothing.
 	FlowMemoryBudget *TransferMemoryBudget
 	// What one flow generation retains while the flow table holds it, in
 	// bytes: its update with its context, maps and owned path, its entries in
@@ -874,29 +868,9 @@ type MultiClientSettings struct {
 	// group and join log entries (sendUpdate). Measured 3.1-3.6 KB a
 	// generation (sdk TestMemoryBoundIosNewFlowsBeforeTheWindowConnectsStayInTheLedgers,
 	// heap profile of sendUpdate over rounds of 100 and 136 new flows; the
-	// upper end is a round that grew the path index's map); 3.5 KiB. With a
-	// FlowMemoryBudget it also sets the flow table's cap. Non-positive charges
-	// nothing.
+	// upper end is a round that grew the path index's map); 3.5 KiB.
+	// Non-positive counts nothing.
 	FlowGenerationByteCount ByteCount
-	// The fraction of FlowMemoryBudget the flow table leaves to races: the
-	// table's cap is the generations the rest funds, so a table at its cap
-	// still leaves the races of its new flows room. An eighth: 64 KiB of the
-	// iOS extension's 512 KiB, room beside a full table for about 5 new TCP
-	// flows racing six exits at once with their stats paths and SYN retries
-	// (12.4 KB each), and a cap of 128 generations; a new flow short of race
-	// room retires cheap generations for it (FlowLedgerRetireMaxCount).
-	// Outside [0, 1) leaves none.
-	FlowRaceLedgerFraction float64
-	// The most generations a new flow retires when FlowMemoryBudget cannot
-	// fund it below the cap, each one cheap to lose (done, not TCP, or a TCP
-	// connection unanswered or idle past MaxFlowCountTcpLiveTimeout; never a
-	// live one), the least recently active first
-	// (ip_remote_multi_client_flow_memory.go). 4: a retired generation gives
-	// back its 3.5 KiB at once, and its race as it closes, so one funds a new
-	// generation unless what the ledger lacks is held elsewhere; past four the
-	// shortfall is races' and stats', which end on their own. Non-positive
-	// retires none: the new flow is refused.
-	FlowLedgerRetireMaxCount int
 	// What one race of a flow retains beside its exits while it runs, in
 	// bytes: the race with its context, map and response timer, its packet
 	// group, owned path and transport attribution, and its collapse enrolment
@@ -946,8 +920,8 @@ type MultiClientSettings struct {
 	// charges nothing.
 	FlowReceiveAckDestinationByteCount ByteCount
 	// The newest paths and the newest receive-ack destinations each channel's
-	// stats window keeps when a connection needs their room in
-	// FlowMemoryBudget; the older ones give way
+	// stats window keeps when FlowMemoryBudget holds more than its total; the
+	// older ones give way to the flows' work
 	// (ip_remote_multi_client_flow_memory.go). 8 holds 5.1 KiB a channel, so
 	// eight channels keep 41 KiB of the iOS extension's 512; an exit's
 	// no-receive-ack verdict needs MinBlackholeDestinations corroborating
@@ -2498,9 +2472,6 @@ type RemoteUserNatMultiClient struct {
 	// the generations the flow table's cap retired
 	// (ip_remote_multi_client_flow_table_cap.go)
 	flowTableCapRetiredCount atomic.Uint64
-	// the new flows, renewals, races and race exits the flows' ledger refused
-	// (ip_remote_multi_client_flow_memory.go)
-	flowMemoryRefusedCount atomic.Uint64
 	// Best-effort removal-generated packets are delivered by one isolated
 	// worker. A permanently blocked downstream therefore cannot wedge the
 	// maintenance paths; the fixed queue and the teardown backlog below cap
@@ -6617,15 +6588,10 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.affinityDeliveryActiveWithLock(ipPath) {
 				return nil, nil, nil
 			}
-			// the flow table's cap and the flows' ledger admit the
-			// generation, or it is refused and its packet drops for its
-			// sender to retry (ip_remote_multi_client_flow_memory.go)
+			// the flow table's cap makes room for the generation, which the
+			// flows' ledger counts (ip_remote_multi_client_flow_memory.go)
 			var flowMemoryByteCount ByteCount
-			var admitted bool
-			retired, flowMemoryByteCount, admitted = self.admitFlowGenerationWithLock(time.Now())
-			if !admitted {
-				return nil, nil, nil
-			}
+			retired, flowMemoryByteCount = self.admitFlowGenerationWithLock(time.Now())
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			update.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 			self.reliabilityMetrics.flowOpened()
@@ -6762,15 +6728,10 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			if self.affinityDeliveryActiveWithLock(ipPath) {
 				return nil, nil, nil
 			}
-			// the flow table's cap and the flows' ledger admit the
-			// generation, or it is refused and its packet drops for its
-			// sender to retry (ip_remote_multi_client_flow_memory.go)
+			// the flow table's cap makes room for the generation, which the
+			// flows' ledger counts (ip_remote_multi_client_flow_memory.go)
 			var flowMemoryByteCount ByteCount
-			var admitted bool
-			retired, flowMemoryByteCount, admitted = self.admitFlowGenerationWithLock(time.Now())
-			if !admitted {
-				return nil, nil, nil
-			}
+			retired, flowMemoryByteCount = self.admitFlowGenerationWithLock(time.Now())
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			update.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 			self.reliabilityMetrics.flowOpened()
@@ -9564,13 +9525,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						}
 					}
 					if update.race == nil {
-						// the race and its exit are charged to the flows'
-						// ledger; one it cannot fund is refused, and the
-						// packet drops for its sender to retry
-						// (ip_remote_multi_client_flow_memory.go)
-						if !self.startRaceWithLock(update) {
-							return
-						}
+						// the race and its exit are counted in the flows'
+						// ledger (ip_remote_multi_client_flow_memory.go)
+						self.startRaceWithLock(update)
 						update.race.clientLimit = 1
 						// the race commits on the send: a signal that beats
 						// the commit undoes it (withdrawRaceCandidateWithLock)
@@ -9579,7 +9536,8 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					race = update.race
 					state := race.clientStates[client]
 					if state == nil {
-						if !self.fundRaceExitWithLock(race) || !client.tryServiceRefreshRaceReference() {
+						self.fundRaceExitWithLock(race)
+						if !client.tryServiceRefreshRaceReference() {
 							race = nil
 							if len(update.race.clientStates) == 0 {
 								update.clearRaceWithLock()
@@ -9756,14 +9714,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						}
 					}
 					if update.race == nil {
-						// the race and each of its exits are charged to the
-						// flows' ledger: it races the exits the ledger funds,
-						// best first, and one it cannot fund is refused, its
-						// packet dropped for its sender to retry
-						// (ip_remote_multi_client_flow_memory.go)
-						if !self.startRaceWithLock(update) {
-							return
-						}
+						// the race and each of its exits are counted in the
+						// flows' ledger (ip_remote_multi_client_flow_memory.go)
+						self.startRaceWithLock(update)
 						update.race.clientLimit = len(raceOrderedClients)
 						initRace = update.race
 					}
@@ -9773,14 +9726,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					for _, client := range raceOrderedClients {
 						state := race.clientStates[client]
 						if state == nil {
-							if !self.fundRaceExitWithLock(race) {
-								// the ledger funds no more exits: a new race
-								// keeps to the ones it funded
-								if initRace != nil {
-									race.clientLimit = max(1, race.exitSlotCount)
-								}
-								break
-							}
+							self.fundRaceExitWithLock(race)
 							if !client.tryServiceRefreshRaceReference() {
 								continue
 							}

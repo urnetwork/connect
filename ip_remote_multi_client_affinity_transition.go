@@ -81,16 +81,12 @@ func (self *RemoteUserNatMultiClient) reserveAffinityTransition(
 		!time.Now().Before(deadline) {
 		return nil
 	}
-	// the renewal's generation is charged to the flows' ledger before it is
-	// built; one the ledger refuses leaves the incumbent as it was, and the
-	// packet drops for its sender to retry (ip_remote_multi_client_flow_memory.go)
-	flowMemoryByteCount, funded := self.reserveFlowRenewal()
-	if !funded {
-		return nil
-	}
+	// the renewal's generation is counted in the flows' ledger before it is
+	// built (ip_remote_multi_client_flow_memory.go)
+	flowMemoryByteCount := self.countFlowRenewal()
 	if !previous.closeAffinityDelivery() {
 		if 0 < flowMemoryByteCount {
-			self.settings.FlowMemoryBudget.Release(flowMemoryByteCount)
+			self.settings.FlowMemoryBudget.Uncount(flowMemoryByteCount)
 		}
 		return nil
 	}
