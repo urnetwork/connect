@@ -31,7 +31,7 @@ func TestNatMemoryRefusesConstructionBeforeAllocating(t *testing.T) {
 	}
 }
 
-// A NAT's TCP flows' lifetime claims leave its ledger room for one flow to
+// A NAT's TCP flows' lifetime claims leave its ledger room for flows to
 // move data (natFlowProgressByteCount): at the iOS 32/32 device's nat ledger,
 // connections opened until one is refused each echo a 4,000-byte exchange,
 // one after another. Before the fix the claims took the ledger to 2,393 bytes

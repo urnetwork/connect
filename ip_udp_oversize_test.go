@@ -198,7 +198,7 @@ func TestUdpOversizeScratchAdmission(t *testing.T) {
 	settings := DefaultUdpBufferSettingsWithBufferSize(1)
 	settings.Log = NewNoopLogger()
 	claim := natUdpFlowMemoryByteCount(settings)
-	// the claim and the room it leaves for one flow's working set
+	// the claim and the room it leaves for flows' working sets
 	// (reserveNatFlowMemory)
 	exact := claim + natFlowProgressByteCount(settings.Mtu)
 	settings.MemoryBudget = NewTransferMemoryBudget(exact - 1)

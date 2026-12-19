@@ -466,7 +466,7 @@ func TestTcpReturnFlightMetadataUsesFlowRootClaim(t *testing.T) {
 	settings.MemoryBudget = NewTransferMemoryBudget(mib(2))
 	settings = boundedNatTcpMemorySettings(settings, settings.MemoryBudget)
 	claim := natTcpFlowMemoryByteCount(settings)
-	// the claim and the room it leaves for one flow's working set
+	// the claim and the room it leaves for flows' working sets
 	// (reserveNatFlowMemory)
 	settings.MemoryBudget = NewTransferMemoryBudget(claim + natFlowProgressByteCount(settings.Mtu))
 	ctx, cancel := context.WithCancel(t.Context())

@@ -3593,7 +3593,7 @@ func newUdpSequenceWithTransferKey(
 	destinationPort uint16,
 	udpBufferSettings *UdpBufferSettings,
 ) *UdpSequence {
-	// the flow's lifetime claim, leaving one flow's working set free
+	// the flow's lifetime claim, leaving the flows' progress room free
 	// (reserveNatFlowMemory)
 	memory, admitted := reserveNatFlowMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings), natFlowProgressByteCount(udpBufferSettings.Mtu))
 	if !admitted {
@@ -5664,7 +5664,7 @@ func newTcpSequenceWithTransferKey(
 	tcpBufferSettings *TcpBufferSettings,
 ) *TcpSequence {
 	tcpBufferSettings = boundedNatTcpMemorySettings(tcpBufferSettings, tcpBufferSettings.MemoryBudget)
-	// the flow's lifetime claim, leaving one flow's working set free
+	// the flow's lifetime claim, leaving the flows' progress room free
 	// (reserveNatFlowMemory); the packets it returns are charged as it
 	// builds them
 	memory, admitted := reserveNatFlowMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings), natFlowProgressByteCount(tcpBufferSettings.Mtu))
