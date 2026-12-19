@@ -17,9 +17,14 @@ func DefaultStreamManagerSettings() *StreamManagerSettings {
 }
 
 // The defaults for an owner's memory target (defaultStreamBufferSettingsWithMemoryTarget).
+// The authorization caps scale with the target below 64 MiB (memoryTargetScaledCount):
+// 4096 records and 128 pending grants at and above it and with no target, 2048
+// and 64 at 32 MiB.
 func defaultStreamManagerSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *StreamManagerSettings {
 	return &StreamManagerSettings{
-		StreamBufferSettings: defaultStreamBufferSettingsWithMemoryTarget(memoryTargetByteCount),
+		StreamBufferSettings:               defaultStreamBufferSettingsWithMemoryTarget(memoryTargetByteCount),
+		MaxStreamAuthorizationRecordCount:  memoryTargetScaledCount(memoryTargetByteCount, 4096, 512),
+		MaxPendingStreamAuthorizationCount: memoryTargetScaledCount(memoryTargetByteCount, 128, 16),
 		// WebRtcSettings:       DefaultWebRtcSettings(),
 	}
 }
@@ -72,6 +77,16 @@ func defaultStreamBufferSettingsWithMemoryTarget(memoryTargetByteCount ByteCount
 
 type StreamManagerSettings struct {
 	StreamBufferSettings *StreamBufferSettings
+	// The stream authorization records the manager keeps, live leases and the
+	// retirement fences that outlive them for the retention (about 8 h), so
+	// a delayed grant cannot revive a retired generation. A full table refuses
+	// new grants and keeps every record. Each record costs about 150 bytes.
+	// Nonpositive takes the unscaled default.
+	MaxStreamAuthorizationRecordCount int
+	// The grants held while the platform clock is unknown, each a copy of its
+	// StreamOpen; they count toward MaxStreamAuthorizationRecordCount too.
+	// Nonpositive takes the unscaled default.
+	MaxPendingStreamAuthorizationCount int
 }
 
 type StreamManager struct {
@@ -148,7 +163,7 @@ func (self *StreamManager) closeAndWait(ctx context.Context) error {
 
 func NewStreamManager(ctx context.Context, client *Client, webRtcManager *WebRtcManager, streamManagerSettings *StreamManagerSettings) *StreamManager {
 	streamManager := &StreamManager{
-		authorization:         newStreamAuthorizationState(),
+		authorization:         newStreamAuthorizationState(streamManagerSettings),
 		ctx:                   ctx,
 		client:                client,
 		streamManagerSettings: streamManagerSettings,

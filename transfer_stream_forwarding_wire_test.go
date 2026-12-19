@@ -18,7 +18,7 @@ import (
 // starting unrelated workers or opening network connections.
 func testStreamForwardingWireClient(ctx context.Context, clientId Id) *Client {
 	client := &Client{clientId: clientId}
-	manager := &StreamManager{ctx: ctx, client: client, authorization: newStreamAuthorizationState()}
+	manager := &StreamManager{ctx: ctx, client: client, authorization: newStreamAuthorizationState(DefaultStreamManagerSettings())}
 	manager.streamBuffer = &StreamBuffer{ctx: ctx, streamManager: manager}
 	client.streamManager = manager
 	return client

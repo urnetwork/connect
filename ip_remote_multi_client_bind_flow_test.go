@@ -142,7 +142,7 @@ func TestRaceAssignmentSitesBindTheFlow(t *testing.T) {
 
 	for _, site := range []struct{ fn, desc string }{
 		{"func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(", "receive-path race lock-in"},
-		{"func (self *RemoteUserNatMultiClient) scheduleCompleteRace(", "race completion"},
+		{"func (self *RemoteUserNatMultiClient) completeRace(", "race completion"},
 	} {
 		body, ok := functionBody(source, site.fn)
 		if !ok {

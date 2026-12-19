@@ -33,7 +33,7 @@ func TestStreamAuthorizationBootstrapRequestBudget(t *testing.T) {
 		manager := &StreamManager{
 			ctx:           context.Background(),
 			client:        &Client{clientOob: oob},
-			authorization: newStreamAuthorizationState(),
+			authorization: newStreamAuthorizationState(DefaultStreamManagerSettings()),
 		}
 		manager.requestAuthorizationClock()
 		state := manager.authorization
@@ -80,7 +80,7 @@ func checkBootstrapClockCanceledAfterResult(t *testing.T, deadline bool) {
 		manager := &StreamManager{
 			ctx:           ctx,
 			client:        &Client{clientOob: oob},
-			authorization: newStreamAuthorizationState(),
+			authorization: newStreamAuthorizationState(DefaultStreamManagerSettings()),
 		}
 		manager.authorization.beforeClockPublishForTest = func() {
 			if ctx.Err() != nil {
@@ -341,7 +341,7 @@ func TestStreamAuthorizationBootstrapPendingRecordReservation(t *testing.T) {
 		callback(nil, errors.New("unexpected automatic clock"))
 	}})
 	manager := client.streamManager
-	for i := 0; i < maxStreamAuthorizationRecords-1; i++ {
+	for i := 0; i < manager.authorization.recordLimit-1; i++ {
 		manager.retireStreamAuthorization(NewId(), NewId().Bytes())
 	}
 	serverMillis := time.Now().UnixMilli()
@@ -350,7 +350,7 @@ func TestStreamAuthorizationBootstrapPendingRecordReservation(t *testing.T) {
 	queueBootstrapClockOpen(t, manager, newBootstrapClockOpen(serverMillis))
 	state := manager.authorization
 	state.Lock()
-	reserved := len(state.records) == maxStreamAuthorizationRecords-1 && len(state.pending) == 1
+	reserved := len(state.records) == manager.authorization.recordLimit-1 && len(state.pending) == 1
 	// This is the real state between clock commit and selected replay.
 	state.clockLocal = time.Now()
 	state.clockServer = serverMillis
@@ -368,7 +368,7 @@ func TestStreamAuthorizationBootstrapPendingRecordReservation(t *testing.T) {
 	manager.retireAbsentAuthorizations(map[Id]bool{})
 	state.Lock()
 	record := state.records[RequireIdFromBytes(first.StreamId)]
-	bounded := len(state.records) == maxStreamAuthorizationRecords && len(state.pending) == 0 &&
+	bounded := len(state.records) == manager.authorization.recordLimit && len(state.pending) == 0 &&
 		record != nil && record.retired
 	state.Unlock()
 	if !bounded {
