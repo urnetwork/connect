@@ -43,25 +43,28 @@ const contractSealServiceSubprotocolId = SubprotocolId(4402)
 
 // One contract's seals.
 type contractSeals struct {
-	sourceSubject    Id
-	sourceNetwork    Id
-	contractClass    protocol.ContractClass
-	windowDelegation []byte
+	sourceSubject            Id
+	sourceSubjectSidecarHeld bool
+	sourceNetwork            Id
+	contractClass            protocol.ContractClass
+	windowDelegation         []byte
 }
 
 // Seals with every field set, and ids of their own.
 func newContractSeals() contractSeals {
 	return contractSeals{
-		sourceSubject:    NewId(),
-		sourceNetwork:    NewId(),
-		contractClass:    ContractClassData,
-		windowDelegation: []byte("synthetic signed window delegation"),
+		sourceSubject:            NewId(),
+		sourceSubjectSidecarHeld: true,
+		sourceNetwork:            NewId(),
+		contractClass:            ContractClassData,
+		windowDelegation:         []byte("synthetic signed window delegation"),
 	}
 }
 
 // Writes these seals into a contract, as the signer does.
 func (self contractSeals) fill(stored *protocol.StoredContract) {
 	stored.SourceSubjectClientId = self.sourceSubject.Bytes()
+	stored.SourceSubjectSidecarHeld = self.sourceSubjectSidecarHeld
 	stored.SourceNetworkId = self.sourceNetwork.Bytes()
 	stored.ContractClass = self.contractClass
 	stored.WindowDelegation = self.windowDelegation
@@ -70,16 +73,18 @@ func (self contractSeals) fill(stored *protocol.StoredContract) {
 // The seals as `Peer` reports them.
 func peerContractSeals(peer Peer) contractSeals {
 	return contractSeals{
-		sourceSubject:    peer.SourceSubject,
-		sourceNetwork:    peer.SourceNetwork,
-		contractClass:    peer.ContractClass,
-		windowDelegation: peer.WindowDelegation,
+		sourceSubject:            peer.SourceSubject,
+		sourceSubjectSidecarHeld: peer.SourceSubjectSidecarHeld,
+		sourceNetwork:            peer.SourceNetwork,
+		contractClass:            peer.ContractClass,
+		windowDelegation:         peer.WindowDelegation,
 	}
 }
 
 // Whether two sets of seals say the same thing.
 func (self contractSeals) equal(other contractSeals) bool {
 	return self.sourceSubject == other.sourceSubject &&
+		self.sourceSubjectSidecarHeld == other.sourceSubjectSidecarHeld &&
 		self.sourceNetwork == other.sourceNetwork &&
 		self.contractClass == other.contractClass &&
 		bytes.Equal(self.windowDelegation, other.windowDelegation)
@@ -372,6 +377,7 @@ func TestContractSealsBoundDrainedDeliveryBatches(t *testing.T) {
 	first := newContractSeals()
 	first.contractClass = ContractClassControl
 	changes := map[string]func(*contractSeals){
+		"sidecar":    func(seals *contractSeals) { seals.sourceSubjectSidecarHeld = false },
 		"subject":    func(seals *contractSeals) { seals.sourceSubject = NewId() },
 		"network":    func(seals *contractSeals) { seals.sourceNetwork = NewId() },
 		"class":      func(seals *contractSeals) { seals.contractClass = ContractClassData },
@@ -629,12 +635,14 @@ func TestContractSealTamperingIsRefused(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	changes := map[string]func(*protocol.StoredContract){
 		"subject":    func(stored *protocol.StoredContract) { stored.SourceSubjectClientId = NewId().Bytes() },
+		"sidecar":    func(stored *protocol.StoredContract) { stored.SourceSubjectSidecarHeld = false },
 		"network":    func(stored *protocol.StoredContract) { stored.SourceNetworkId = NewId().Bytes() },
 		"class":      func(stored *protocol.StoredContract) { stored.ContractClass = ContractClassData },
 		"delegation": func(stored *protocol.StoredContract) { stored.WindowDelegation = []byte("a forged delegation") },
 		"stripped": func(stored *protocol.StoredContract) {
 			stored.SourceSubjectClientId, stored.SourceNetworkId, stored.WindowDelegation = nil, nil, nil
 			stored.ContractClass = ContractClassUnset
+			stored.SourceSubjectSidecarHeld = false
 		},
 	}
 	for name, change := range changes {
@@ -765,23 +773,24 @@ func TestContractsWithoutSealsReadEmpty(t *testing.T) {
 	})
 }
 
-// Continues `StoredContract`'s numbers after 12 and `CreateContract`'s after 9.
+// Continues `StoredContract`'s numbers after 12 and `CreateContract`'s after request_id.
 // A field number here is the wire format, and it never moves.
 func TestContractSealFieldNumbers(t *testing.T) {
 	stored := (&protocol.StoredContract{}).ProtoReflect().Descriptor().Fields()
 	for name, number := range map[protoreflect.Name]protoreflect.FieldNumber{
-		"source_subject_client_id": 13,
-		"source_network_id":        14,
-		"contract_class":           15,
-		"window_delegation":        16,
+		"source_subject_client_id":    13,
+		"source_network_id":           14,
+		"contract_class":              15,
+		"window_delegation":           16,
+		"source_subject_sidecar_held": 17,
 	} {
 		if field := stored.ByName(name); field == nil || field.Number() != number {
 			t.Errorf("StoredContract.%s is not field %d: %v", name, number, field)
 		}
 	}
 	create := (&protocol.CreateContract{}).ProtoReflect().Descriptor().Fields()
-	if field := create.ByName("window_delegation"); field == nil || field.Number() != 10 {
-		t.Errorf("CreateContract.window_delegation is not field 10: %v", field)
+	if field := create.ByName("window_delegation"); field == nil || field.Number() != 11 {
+		t.Errorf("CreateContract.window_delegation is not field 11: %v", field)
 	}
 	for number, name := range map[protoreflect.EnumNumber]string{
 		0: "ContractClassUnset",
@@ -821,6 +830,37 @@ func olderContractMessage(t *testing.T, message protoreflect.Name, lastFieldNumb
 		t.Fatal(err)
 	}
 	return file.Messages().ByName(message)
+}
+
+// A reader with only the original seals can still read the subject and
+// forward the signed bytes. An old sender gives the new reader a false mark.
+func TestContractSidecarSealCompatibility(t *testing.T) {
+	seals := newContractSeals()
+	stored := &protocol.StoredContract{}
+	seals.fill(stored)
+	encoded, err := proto.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := dynamicpb.NewMessage(olderContractMessage(t, "StoredContract", 16))
+	if err := proto.Unmarshal(encoded, older); err != nil {
+		t.Fatal(err)
+	}
+	field := older.Descriptor().Fields().ByName("source_subject_client_id")
+	if !bytes.Equal(older.Get(field).Bytes(), seals.sourceSubject.Bytes()) || len(older.GetUnknown()) == 0 {
+		t.Fatal("older reader lost the subject or the new seal")
+	}
+	older.SetUnknown(nil)
+	legacy, err := proto.Marshal(older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.Unmarshal(legacy, stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.GetSourceSubjectSidecarHeld() || !bytes.Equal(stored.GetSourceSubjectClientId(), seals.sourceSubject.Bytes()) {
+		t.Fatal("legacy subject gained the sidecar mark or changed")
+	}
 }
 
 // An older peer has no seal fields. It reads everything else as before, keeps the

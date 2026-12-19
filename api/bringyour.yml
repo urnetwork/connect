@@ -1362,12 +1362,25 @@ paths:
   /auth/network-delete:
     post:
       tags: [Authentication]
-      summary: Auth Network Delete
+      summary: Delete my account
       description: |
-        Delete network
+        Removes the signed-in person's account, their sign-in methods and
+        memberships and their personal network if they have one. Every Team
+        survives. On a personal network only its own admin may act. A live
+        Team member may act in any role. Only a network sign-in is accepted.
+        A client token, API key or delegated credential is refused with 403.
 
-        A caller that is not the network's admin is also refused with a 403,
-        with the plain text body `Could not remove network`.
+        Send no target. A Team deletion has its own confirmation and separate
+        `POST /network/team-delete` action. A last Owner must first make
+        another member Owner or explicitly delete the Team. This refusal
+        returns `error.code` equal to `last_team_owner` with the affected
+        `team_network_id` and `team_network_name`. The check runs before
+        store actions and again when the account is removed.
+
+        On committed personal network deletion, `deleted_network_id` names
+        that personal network, even if the person signed in to a Team.
+        An empty success object remains valid. Only the exact network named
+        by a success for the same sign-in can identify a local key to remove.
 
         A deletion that cannot go ahead yet answers 200 with `error.message`
         and removes nothing; retry once its cause is gone. The causes: an App
@@ -1381,29 +1394,73 @@ paths:
         network, turns its automatic gamma renewal, top-up and seat upgrade
         off, and voids its open gamma purchases; the deposit is on chain and
         keeps its gamma.
+        A retry with the same idempotency key returns the recorded answer
+        while that sign-in remains valid. A completed deletion retires the
+        sign-in. A fresh request checks current authority and store state.
       operationId: authNetworkDelete
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkDeleteResult"
               examples:
                 deleted:
-                  summary: Deleted
+                  summary: Deleted without personal network identification
                   value: {}
+                personalNetworkDeleted:
+                  summary: Account and personal network deleted
+                  value:
+                    deleted_network_id: "00000000-0000-0000-0000-00000000a002"
                 gammaChargeInFlight:
                   summary: Refused while a Gamma charge is in flight
                   value:
                     error:
                       message: A Gamma payment for your account is still being processed, so your account was not deleted. Please try again in a few minutes.
+        "400":
+          description: Invalid request body or a malformed key with code idempotency_key_invalid.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
         "409":
-          description: A Stripe renewal was still active when the network was to be removed; retry. Plain text body.
+          description: |
+            A Stripe renewal remains active, or the idempotency record
+            reports idempotency_in_progress or idempotency_outcome_unknown.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          description: |
+            The idempotency store could not confirm the operation
+            (idempotency_unavailable) or the Team feature is unavailable.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
 
   /auth/code-create:
     post:
@@ -4045,7 +4102,7 @@ paths:
             type: string
       responses:
         "200":
-          description: A page of charges (`ComputeCharges`, sidecar/compute_client_api.go).
+          description: A page of charges (`ComputeCharges`, sidecar/compute_client_api.go), with catalog_id for the served model and declared_id when different.
           content:
             application/json:
               schema:
@@ -4062,6 +4119,157 @@ paths:
                 $ref: "#/components/schemas/ComputeApiRefusal"
         "501":
           $ref: "#/components/responses/ComputeApiNotBuilt"
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+
+  /compute/overruns:
+    get:
+      x-status: planned
+      tags: [Other]
+      summary: Direct provider questions and calls charged past a reservation
+      description: |
+        A member sees their own charges and the shared provider states. Network
+        readers see the network's charges. Community shows the device's calls.
+        Only an eligible untagged human device can receive or answer a question.
+      operationId: computeOverruns
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: cursor
+          in: query
+          description: The cursor returned with the preceding page.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Providers with open questions first and a page of visible overruns.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [can_answer, providers, overruns]
+                properties:
+                  can_answer:
+                    type: boolean
+                  providers:
+                    type: array
+                    items:
+                      type: object
+                      required: [provider, state, open, revision, count, overrun_nano_usd]
+                      properties:
+                        provider:
+                          type: string
+                        state:
+                          type: string
+                          enum: [in_use, kept, paused, stopped]
+                        open:
+                          type: boolean
+                        revision:
+                          type: integer
+                          format: int64
+                        count:
+                          type: integer
+                          format: int64
+                        overrun_nano_usd:
+                          type: integer
+                          format: int64
+                        since_answer:
+                          type: integer
+                          format: int64
+                        answer_time_ms:
+                          type: integer
+                          format: int64
+                        answered_by:
+                          type: string
+                  overruns:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        charge_id:
+                          type: string
+                        agent_id:
+                          type: string
+                        provider:
+                          type: integer
+                        catalog_id:
+                          type: string
+                        declared_id:
+                          type: string
+                          description: The declared model when the served id differs.
+                        binding_budget:
+                          type: string
+                          description: The category and period that limited a direct call's reservation, if known for an overrun.
+                          enum: [agent_day, agent_month, device_day, device_month, tagged_day, tagged_month, ceiling_day, ceiling_month, policy_day, policy_month]
+                        amount_nano_usd:
+                          type: integer
+                          format: int64
+                        overrun_nano_usd:
+                          type: integer
+                          format: int64
+                        settle_time_ms:
+                          type: integer
+                          format: int64
+                  next_cursor:
+                    type: string
+        "400":
+          $ref: "#/components/responses/ComputeApiBadRequest"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: The caller cannot see provider questions.
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+    post:
+      x-status: planned
+      tags: [Other]
+      summary: Keep, stop or resume a direct provider
+      description: |
+        Submit the provider revision displayed to the person choosing. The
+        same answer from the same device can be retried. Stop and resume
+        also change the signed compute policy on the answering device.
+      operationId: computeAnswerOverrun
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider, answer, revision]
+              properties:
+                provider:
+                  type: string
+                  enum: [engy, saygm]
+                answer:
+                  type: string
+                  enum: [keep, stop, resume]
+                revision:
+                  type: integer
+                  format: int64
+                  minimum: 0
+      responses:
+        "200":
+          description: The applied decision revision.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision]
+                properties:
+                  revision:
+                    type: integer
+                    format: int64
+        "400":
+          $ref: "#/components/responses/ComputeApiBadRequest"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: The caller cannot answer provider questions.
+        "409":
+          description: Refresh the provider revision and confirm a new decision.
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
 
@@ -4622,8 +4830,13 @@ paths:
         of the header's exact selection once (`503` `capacity`).
 
         The answer is server-sent events, with a comment every 15 s under the
-        load balancer's stall timeouts (§14.2): the provider's frames byte for
-        byte, then one `ur_usage` event, whose data is unpadded base64url of
+        load balancer's stall timeouts (§14.2): for a streamed call (the
+        header's `stream` true) the provider's frames byte for byte; for a
+        buffered call (`stream` false, QD-1832) the provider's answer read
+        whole within the broker's answer bound and sent as one `e2e_buffered`
+        event, whose data is that answer's unpadded base64url, which the
+        device decodes before its envelope opens it; then one `ur_usage`
+        event, whose data is unpadded base64url of
         deterministic `InferInvokeUsage`, the charge booked from the
         provider's authenticated usage once the ledgers confirmed it, which
         the device compares with the usage sealed in the answer (§6.7). The
@@ -4646,8 +4859,9 @@ paths:
           description: |
             The call's `ComputeInferHeader`: unpadded base64url of its
             deterministic protobuf encoding, sent once, at most the broker's
-            header bound (4 KiB of text by default), asking for a stream with
-            the nonce, instance and request id a prepare granted. A missing,
+            header bound (4 KiB of text by default), asking for a streamed or
+            a buffered answer with the nonce, instance and request id a
+            prepare granted. A missing,
             repeated, padded, non-canonical or oversized value is refused
             before it is decoded.
           schema:
@@ -4663,7 +4877,7 @@ paths:
               format: binary
       responses:
         "200":
-          description: The provider's frames byte for byte, then one `ur_usage` event, as server-sent events.
+          description: The provider's frames byte for byte, or a buffered call's one `e2e_buffered` event, then one `ur_usage` event, as server-sent events.
           content:
             text/event-stream:
               schema:
@@ -7830,6 +8044,12 @@ paths:
         The result is cached per network for 60 seconds; cancel and resume
         invalidate it.
       operationId: subscriptionDetails
+      parameters:
+        - in: query
+          name: account_deletion
+          description: The personal account deletion warning sends true. Team credentials are then refused with 403.
+          schema:
+            type: boolean
       security:
         - BearerAuth: []
       responses:
@@ -11373,6 +11593,12 @@ paths:
         (SubscriptionError: `no_customer`, `store_unavailable`) beside its
         `error.message`.
       operationId: stripeCustomerPortal
+      parameters:
+        - in: query
+          name: account_deletion
+          description: The personal account deletion warning sends true. Team credentials are then refused with 403.
+          schema:
+            type: boolean
       security:
         - BearerAuth: []
       requestBody:
@@ -21639,6 +21865,82 @@ paths:
         "503":
           description: Teams are not available, or the revocation records cannot be reached.
 
+  /network/team-delete:
+    post:
+      tags: [Network]
+      summary: Delete the confirmed Team
+      description: |
+        A signed-in live Owner confirms the active Team's id, exact current
+        name and their member id. A stale confirmation, personal network,
+        client token, API key or delegated credential is refused. Authority
+        is checked before any store step and again at removal. The Team's
+        subscriptions, store and compute safeguards apply as for account
+        deletion. A 200 with `error` leaves the Team in place.
+
+        Members keep their own accounts. A member left without a network of
+        their own receives a new personal network. An account deletion
+        refusal must never trigger this separate action automatically.
+        A retry with the same idempotency key returns the recorded answer
+        while that sign-in remains valid. A completed deletion retires the
+        sign-in. A fresh request checks current authority and store state.
+      operationId: networkTeamDelete
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamDeleteArgs"
+      responses:
+        "200":
+          description: Empty on success, or a refusal in error.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkDeleteResult"
+        "400":
+          description: Invalid request body or a malformed key with code idempotency_key_invalid.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: |
+            A Stripe renewal remains active, or the idempotency record
+            reports idempotency_in_progress or idempotency_outcome_unknown.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          description: |
+            The idempotency store could not confirm the operation
+            (idempotency_unavailable) or the Team feature is unavailable.
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyRefusal"
+
   /network/team-checkout:
     post:
       x-internal: true
@@ -29873,11 +30175,27 @@ components:
       type: object
       required: []
       properties:
+        deleted_network_id:
+          type: string
+          format: uuid
+          description: |
+            The personal network removed by a committed self-account deletion.
+            Absent for a refusal, an explicit Team deletion or an account
+            without a personal network. Earlier successes may omit this field.
         error:
           type: object
           required:
             - message
           properties:
+            code:
+              type: string
+              description: A last Owner refusal carries last_team_owner.
+            team_network_id:
+              type: string
+              description: udid. The Team that needs another Owner.
+            team_network_name:
+              type: string
+              description: The name of that Team.
             message:
               type: string
 
@@ -49134,6 +49452,20 @@ components:
       properties:
         network_name:
           description: Not read. The converted network keeps its name.
+          type: string
+
+    NetworkTeamDeleteArgs:
+      type: object
+      required: [network_id, network_name, member_id]
+      properties:
+        network_id:
+          description: udid. The active Team.
+          type: string
+        network_name:
+          description: The exact Team name the Owner confirmed.
+          type: string
+        member_id:
+          description: udid. The confirming Owner's current membership.
           type: string
 
     NetworkTeamCreateResult:
