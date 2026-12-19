@@ -8167,16 +8167,19 @@ paths:
       summary: What an agent can buy
       description: |
         The catalog an agent can buy from, so a skill can discover it without
-        triggering a `402`. Prices come from the Pro price list, never from
-        the x402 configuration, so an agent is quoted the same number a human
-        pays on any other rail; a sku with no price is not offered at all. It
+        triggering a `402`. Pro and data prices come from the Pro price
+        list. Compute credits use the ledger's $5 step. The catalog
+        omits any SKU without a price. It
         names the x402 protocol versions spoken (v2 and v1), each network's
         x402 v2 (CAIP-2) id, and each sku's exact `amount` in atomic units of
         the asset, from which an agent sets its client's per-payment cap:
         x402 clients refuse a payment over $1 by default.
 
-        The skus are `pro_1month`, `data_1tib`, `data_10tib` and
-        `data_256gib`. `data_256gib` is 256 GiB of data for $0.75 (`amount`
+        When listed and supported by the ledger, `compute_credits`
+        quotes one $5 step. `quantity` is the quoted step count and
+        `quantity_max` is the most a payment can buy. The other SKUs
+        are `pro_1month`, `data_1tib`, `data_10tib` and `data_256gib`.
+        `data_256gib` is 256 GiB of data for $0.75 (`amount`
         "750000"): the pack for clients with a $1 per-payment cap, such as
         Cloudflare Agents' `withX402Client`, which cannot raise it. It is
         sold only over x402 and with Gamma, and it adds data only: it does
@@ -8206,6 +8209,13 @@ paths:
         `X-PAYMENT` (v1), which is settled and granted. The receipt is the
         body and, in the payment's version, the `PAYMENT-RESPONSE` (v2) or
         `X-PAYMENT-RESPONSE` (v1) header. Requires a network session.
+
+        For `compute_credits`, `quantity` counts $5 steps from 1 to 20.
+        Zero or omission buys one step. For other SKUs omit `quantity`,
+        or send zero or one. An invalid quantity returns 400. Closed
+        sales, the network's daily limit or its balance cap can prevent
+        a quote and return 403. An unavailable compute ledger returns
+        503. Keep the quantity unchanged on the signed retry.
 
         The terms' `error` states the price. The x402 SDK clients refuse any
         payment over $1 unless their per-payment cap is raised
@@ -8291,7 +8301,7 @@ paths:
                 $ref: "#/components/schemas/X402PurchaseResult"
         "400":
           description: |
-            No `sku_id` or an unknown one, the body could not be parsed, or
+            Missing or unknown `sku_id`, invalid quantity, unreadable body, or
             the payment is malformed or sent in both payment headers, with a
             plain text body; or the idempotency key is malformed, with a JSON
             body whose `code` is `idempotency_key_invalid`.
@@ -8325,6 +8335,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/X402PaymentRequired"
+        "403":
+          description: The purchase is forbidden, including when compute sales are closed or the purchase exceeds a limit.
+          content:
+            text/plain:
+              schema:
+                type: string
         "404":
           description: x402 is not configured or not enabled on this deployment.
         "409":
@@ -8333,7 +8349,7 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyReused"
         "502":
           description: |
-            The facilitator could not be asked or answered with an error, or
+            The purchase checks or facilitator failed, or
             the grant failed after the payment settled (it is then retried
             from the settle transaction).
         "503":
@@ -11737,13 +11753,19 @@ paths:
       tags: [Other]
       summary: Crypto Payment Intent
       description: |
-        Start an invoice for Pro or a data pack, paid in an enabled asset
+        Start an invoice for Pro, a data pack or compute credits in an enabled asset
         (`usdc_solana`, `zec`, `xmr`, `tao`, `btc`, `eth` or `sol`), for the
         signed-in network (delivery `account`). Give exactly one of `plan` and
-        `item_id`. The price is the card price at the caller's regional tier,
-        from `storefront_country` when the app knows it; it is quoted by the
-        server and never taken from the client. The bearer token is the API's
-        normal one: an app's client token, or an agent's or a script's.
+        `item_id`. The server quotes the price. For Pro the regional tier
+        uses `storefront_country` when the app knows it. Use the API's
+        normal bearer token.
+
+        To buy compute credits, set `item_id` to `compute_credits` and
+        `quantity` to an integer from 1 to 20. Each step buys $5 of credits,
+        for $5 to $100 per invoice in any enabled asset. The credits go to
+        the signed-in network. Crypto invoices cannot buy a recurring
+        compute tier. For other items and plans omit `quantity` or send
+        zero. A compute credit invoice requires a positive quantity.
 
         Each invoice has its own receive address (`address`), except USDC,
         which pays the one merchant address with a unique amount and a
@@ -11783,21 +11805,31 @@ paths:
         `shows_refund_code` the payment stays linked to its account, as before
         refund codes. Keep the code as `status_token` is kept,
         and never email it: an email would link it to the account again.
+        Only the creator's original `status_token` can recover a refund
+        code while the invoice is open. Reuse keeps the original choice
+        and never returns the code, even with `shows_refund_code` set.
 
-        An open invoice of this network for the same asset and item (unpaid,
-        unexpired, nothing in review) is returned again instead of a new one:
-        the same address and the same quote, with a new `status_token` (every
-        token handed out stays valid).
+        An eligible open invoice for the same network, asset and item
+        can be reused while unpaid, unexpired and outside review. Compute
+        credits must also have the same quantity. A reused invoice keeps
+        its address and quote and gets a new `status_token`. Earlier
+        tokens stay valid.
 
         A refusal returns `error` with a 200 and a stable `error.code`
-        (PurchaseError): `invalid_request` (an unknown asset, or not exactly
-        one of `plan` and `item_id`), `asset_unavailable` (the asset is off or
-        not configured, or cannot be quoted right now), `plan_unavailable` (a
-        plan the asset does not sell, `monthly` included), `item_unavailable`,
-        `guest_sign_in_required` (plans only), `offer_unavailable`
-        (`yearly_onboarding` without a redeemable welcome offer),
-        `rate_limited` (too many invoices from this network this minute) or
-        `start_failed`.
+        (PurchaseError). `invalid_request` covers unknown assets, a missing
+        or conflicting plan or item, a missing or invalid credit quantity
+        and a nonzero quantity on another purchase. `asset_unavailable`
+        means the asset is off, unconfigured or cannot be quoted now.
+        `plan_unavailable` includes monthly Pro and all compute tiers.
+        `item_unavailable` includes an unavailable compute ledger.
+        `guest_sign_in_required` applies to plans and compute credits.
+        `offer_unavailable` covers an unavailable welcome offer.
+        `rate_limited` applies to too many invoices in a minute.
+
+        For compute credits, `sales_closed` means sales are closed to this
+        network. `daily_limit` and `balance_cap` mean this purchase would
+        exceed the network's daily load or balance cap. `start_failed`
+        includes a failure to read the ledger limits.
       operationId: cryptoPaymentIntent
       security:
         - BearerAuth: []
@@ -11842,6 +11874,12 @@ paths:
                 value:
                   asset: eth
                   plan: yearly
+              computeCredits:
+                summary: Two steps of compute credits for the signed-in network
+                value:
+                  asset: btc
+                  item_id: compute_credits
+                  quantity: 2
               solData:
                 summary: A 1 TiB data pack for this network, in SOL
                 value:
@@ -12175,7 +12213,12 @@ paths:
         /pay/data/crypto-intent, read with its `status_token`, for a client,
         an agent or a script to poll until it is `paid` (every 5 to 10
         seconds while it waits; past 60 a minute from one address the answer
-        is a 429, and the last state stands). `status`, first match wins:
+        is a 429, and the last state stands). For compute credits,
+        `quantity` is the number of $5 steps. Other invoices omit it.
+        Only the creator's token can recover an issued `refund_code`
+        while the invoice is open.
+
+        `status`, first match wins:
 
         - `unknown`: no such invoice, or the token does not match. Nothing
           else is filled in.
@@ -33887,15 +33930,18 @@ components:
             A stable code for the refusal, so a client can pick a localized
             message or flow. One of:
             `guest_sign_in_required`: the network is a legacy guest network
-            with no sign-in method, so nothing could sign back in to a plan
-            bought on it. Add a sign-in method (POST /auth/add-auth) first;
-            the apps open their add-sign-in sheet. Store-verified purchases
+            with no sign-in method. Plans and compute credit invoices
+            require one. Add a sign-in method (POST /auth/add-auth) first.
+            The apps open their add-sign-in sheet. Store-verified purchases
             and webhooks are never refused this way.
             `already_subscribed`: the network already has an active Pro
             subscription; nothing was charged.
             `plan_unavailable`: the plan cannot be sold now (no price or
             product is configured for it).
-            `item_unavailable`: the data pack cannot be sold now.
+            `item_unavailable`: the item cannot be sold now.
+            `sales_closed`: compute credit sales are closed to this network.
+            `daily_limit`: the invoice would exceed the network's daily compute purchases.
+            `balance_cap`: the invoice would exceed the network's compute balance cap.
             `offer_unavailable`: the welcome offer is not, or no longer,
             redeemable by this network.
             `checkout_unavailable`: this deployment has no checkout configured.
@@ -42877,6 +42923,20 @@ components:
       type: object
       required:
         - asset
+      if:
+        required: [item_id]
+        properties:
+          item_id:
+            const: compute_credits
+      then:
+        required: [quantity]
+        properties:
+          quantity:
+            minimum: 1
+      else:
+        properties:
+          quantity:
+            const: 0
       properties:
         asset:
           $ref: "#/components/schemas/CryptoAsset"
@@ -42891,10 +42951,17 @@ components:
             - yearly_onboarding
         item_id:
           type: string
-          description: The data pack, when buying data.
+          description: The data pack or compute credits to buy for the signed-in network.
           enum:
             - data_1tib
             - data_10tib
+            - compute_credits
+        quantity:
+          description: Required for `compute_credits` in $5 steps from 1 to 20. Omit or send zero for every other purchase.
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 20
         storefront_country:
           type: string
           description: ISO 3166-1 storefront country, when the app knows it; the server resolves the regional tier otherwise
@@ -42968,10 +43035,16 @@ components:
           description: the coin (CryptoAsset)
         plan:
           type: string
-          description: the plan the invoice buys; empty for a data pack
+          description: The plan the invoice buys. Empty for an item.
         item_id:
           type: string
-          description: the data pack the invoice buys, or `gift_pro_year` for a gift order's codes (/pay/gift/crypto-intent); empty for a plan
+          description: A data pack, `compute_credits` or `gift_pro_year` for gift codes. Empty for a plan.
+        quantity:
+          description: Number of $5 steps on a `compute_credits` invoice. Omitted on all other invoices.
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 20
         delivery:
           type: string
           description: |
@@ -43050,7 +43123,10 @@ components:
           description: the balance code a paid invoice bought, for delivery `code`; empty for a gift order, whose codes are on its cards
         refund_code:
           type: string
-          description: the invoice's `refund_code`, as /pay/crypto/intent returns it, while the invoice is open; left out once it is credited
+          description: |
+            Only the creator's original status token can retrieve a code
+            for an open invoice created with `shows_refund_code`. Omitted
+            on other tokens and after credit or void.
         error:
           description: |
             `quote_expired` while `expired`, and `underpaid` while in `review`
@@ -43084,16 +43160,23 @@ components:
             and keep it with the receipt; never email it. A payment made with
             `shows_refund_code` is unlinked from its account once it is
             credited and final on its chain, and from then on its refund code
-            is the only way to a refund.
+            is the only way to a refund. A reused invoice keeps the
+            original choice and returns no refund code.
         asset:
           type: string
           description: the coin (CryptoAsset)
         plan:
           type: string
-          description: the plan the invoice buys; empty for a data pack
+          description: The plan the invoice buys. Empty for an item.
         item_id:
           type: string
-          description: the data pack the invoice buys, or `gift_pro_year` for a gift order's codes (/pay/gift/crypto-intent); empty for a plan
+          description: A data pack, `compute_credits` or `gift_pro_year` for gift codes. Empty for a plan.
+        quantity:
+          description: Number of $5 steps on a `compute_credits` invoice. Omitted on all other invoices.
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 20
         delivery:
           type: string
           description: |
@@ -44597,7 +44680,7 @@ components:
           description: |
             `pro_1month`, `data_1tib`, `data_10tib` or `data_256gib` (256 GiB
             for $0.75, the pack for clients with a $1 per-payment cap, sold
-            only over x402 and with Gamma).
+            only over x402 and with Gamma), or `compute_credits` when available.
           type: string
         description:
           type: string
@@ -44613,6 +44696,18 @@ components:
           type: boolean
         byte_count:
           type: integer
+        quantity:
+          description: Quoted $5 step count for `compute_credits`. Omitted for other SKUs.
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 20
+        quantity_max:
+          description: Maximum steps per payment for `compute_credits`. Omitted for other SKUs.
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 20
 
     X402SkusResult:
       type: object
@@ -44787,10 +44882,24 @@ components:
     X402PurchaseArgs:
       type: object
       required: [sku_id]
+      if:
+        properties:
+          sku_id:
+            const: compute_credits
+      else:
+        properties:
+          quantity:
+            maximum: 1
       properties:
         sku_id:
           description: A sku of `GET /x402/skus`.
           type: string
+        quantity:
+          description: For `compute_credits`, 1 to 20 steps of $5. Zero or omission means one. Other SKUs take zero or one.
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 20
         network:
           description: |
             The network the agent intends to pay on, by name. Must be one that

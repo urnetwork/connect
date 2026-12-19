@@ -512,6 +512,59 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(["PAYMENT-SIGNATURE", "X-PAYMENT"],
                          [param["name"] for param in general["parameters"] if param.get("in") == "header"])
 
+    def test_crypto_credit_invoice_requires_steps_and_preserves_the_refund_choice(self):
+        schemas = self.spec["components"]["schemas"]
+        args = schemas["CreateCryptoPaymentIntentArgs"]
+        props = args["properties"]
+        self.assertEqual(["data_1tib", "data_10tib", "compute_credits"], props["item_id"]["enum"])
+        self.assertNotIn("quantity", args["required"])
+        count = {"type": "integer", "format": "int64", "minimum": 0, "maximum": 20}
+        self.assertEqual(count, {k: props["quantity"][k] for k in count})
+        self.assertEqual({"required": ["item_id"], "properties": {"item_id": {"const": "compute_credits"}}}, args["if"])
+        self.assertEqual({"required": ["quantity"], "properties": {"quantity": {"minimum": 1}}}, args["then"])
+        self.assertEqual({"properties": {"quantity": {"const": 0}}}, args["else"])
+        for name in ("CryptoPaymentQuoteArgs", "CreateDataCryptoPaymentIntentArgs"):
+            self.assertNotIn("quantity", schemas[name]["properties"])
+            self.assertNotIn("compute_credits", schemas[name]["properties"]["item_id"]["enum"])
+        for name in ("CryptoPaymentIntentResult", "CryptoPaymentStatusResult"):
+            result = schemas[name]
+            self.assertNotIn("quantity", result["required"])
+            quantity = result["properties"]["quantity"]
+            self.assertEqual(dict(count, minimum=1), {k: quantity[k] for k in count})
+            self.assertIn("Omitted on all other invoices", quantity["description"])
+        path = self.spec["paths"]["/pay/crypto/intent"]["post"]
+        media = path["requestBody"]["content"]["application/json"]
+        self.assertEqual({"asset": "btc", "item_id": "compute_credits", "quantity": 2},
+                         media["examples"]["computeCredits"]["value"])
+        for code in ("invalid_request", "guest_sign_in_required", "plan_unavailable", "item_unavailable",
+                     "sales_closed", "daily_limit", "balance_cap", "rate_limited", "start_failed"):
+            self.assertIn(code, path["description"])
+            self.assertIn(code, schemas["PurchaseError"]["properties"]["code"]["description"])
+        self.assertIn("keeps the original choice", path["description"])
+        self.assertIn("creator", schemas["CryptoPaymentStatusResult"]["properties"]["refund_code"]["description"])
+
+    def test_public_x402_step_count_is_optional_only_on_the_ordinary_purchase(self):
+        schemas = self.spec["components"]["schemas"]
+        sku = schemas["X402Sku"]
+        for name in ("quantity", "quantity_max"):
+            self.assertNotIn(name, sku["required"])
+            value = sku["properties"][name]
+            self.assertEqual(("integer", 1, 20), (value["type"], value["minimum"], value["maximum"]))
+        purchase = schemas["X402PurchaseArgs"]
+        self.assertEqual(["sku_id"], purchase["required"])
+        self.assertEqual({"properties": {"sku_id": {"const": "compute_credits"}}}, purchase["if"])
+        self.assertEqual({"properties": {"quantity": {"maximum": 1}}}, purchase["else"])
+        quantity = purchase["properties"]["quantity"]
+        self.assertEqual(("integer", 0, 20), (quantity["type"], quantity["minimum"], quantity["maximum"]))
+        self.assertIn("Zero or omission means one", quantity["description"])
+        general = self.spec["paths"]["/x402/purchase"]["post"]
+        self.assertIn("text/plain", general["responses"]["403"]["content"])
+        self.assertEqual(["PAYMENT-SIGNATURE", "X-PAYMENT"],
+                         [param["name"] for param in general["parameters"] if param.get("in") == "header"])
+        device = schemas["ComputeDeviceCreditsArgs"]
+        self.assertIn("quantity", device["required"])
+        self.assertEqual(1, device["properties"]["quantity"]["minimum"])
+
     def test_256gib_pack_is_sold_over_x402_and_gamma_only(self):
         # config/all/pro.yml: data_256gib, 256 GiB for $0.75, the pack for
         # clients with a $1 per-payment cap, rails [x402, gamma] (the owner,
@@ -558,7 +611,11 @@ class SpecTest(unittest.TestCase):
         ):
             with self.subTest(schema=name):
                 enum = schemas[name]["properties"]["item_id"]["enum"]
-                self.assertEqual(["data_1tib", "data_10tib"], enum)
+                allowed = ["data_1tib", "data_10tib"]
+                if name == "CreateCryptoPaymentIntentArgs":
+                    allowed.append("compute_credits")
+                self.assertEqual(allowed, enum)
+                self.assertNotIn(pack, enum)
         card = schemas["StripeCreateCheckoutSessionArgs"]["properties"]["item_id"]
         self.assertIn(pack, card["description"])
         self.assertIn("item_unavailable", card["description"])
