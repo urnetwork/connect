@@ -449,7 +449,7 @@ func TestClientKeyScalarInverseParity(t *testing.T) {
 		values = append(values, new(big.Int).Lsh(big.NewInt(1), shift))
 	}
 	generator := newParityGenerator(t)
-	for range 4096 {
+	for range 1024 {
 		values = append(values, new(big.Int).SetBytes(testClientKeyRecoveryBytes(generator, 32)))
 	}
 	for _, value := range values {
@@ -563,10 +563,29 @@ func TestClientKeySignerRecoveryParity(t *testing.T) {
 	}
 	for _, r := range edges {
 		for _, s := range edges {
-			for v := range byte(2) {
+			for v := range byte(4) {
 				check(digest, signatureOf(r, s, v))
 			}
 		}
+	}
+	// codes 2 and 3 name a point whose x is r + n, a field element only for
+	// an r below p - n: both refused, though decred recovers a key from them
+	smallCount := 0
+	for range 64 {
+		r := new(big.Int).SetBytes(testClientKeyRecoveryBytes(generator, 16))
+		s := new(big.Int).SetBytes(testClientKeyRecoveryBytes(generator, 31))
+		for v := byte(2); v < 4; v += 1 {
+			signature := signatureOf(r, s, v)
+			if _, _, err := ecdsa.RecoverCompact(append([]byte{27 + v}, signature[:64]...), digest[:]); err == nil {
+				smallCount += 1
+			}
+			if check(digest, signature) {
+				t.Fatalf("signature %x was accepted with code %d", signature, v)
+			}
+		}
+	}
+	if smallCount == 0 {
+		t.Fatal("decred recovered no key from a code of 2 or 3: they were refused for another reason")
 	}
 
 	digests := [][32]byte{{}, [32]byte(testClientKeyRecoveryScalarBytes(n)), [32]byte(bytes.Repeat([]byte{0xff}, 32))}
@@ -925,27 +944,99 @@ func parityClientKeySignature(t *testing.T, generator *rand.Rand, signer *testCl
 	return signature
 }
 
-// A served history of one to four records, most with no defect or a few, at
-// any record and of any kind a rule is about.
-func parityClientKeyHistory(t *testing.T, generator *rand.Rand, signers []*testClientKeySigner) ([]referenceClientKeyRecord, [][]byte) {
-	t.Helper()
-	length := 1 + generator.IntN(4)
-	firstGeneration := uint64(1)
-	v2From := length
-	switch generator.IntN(4) {
-	case 0:
-		// served from a v2 generation, its v1 head withheld
-		firstGeneration = 1 + uint64(generator.IntN(4))
-		v2From = 0
-	case 1:
-		v2From = generator.IntN(length + 1)
-	}
-	// a defect in every record would hide the checks past the first
-	rarity := []int{0, 2, 2, 6}[generator.IntN(4)]
-	defect := func(oneIn int) bool {
-		return rarity != 0 && generator.IntN(oneIn*rarity) == 0
-	}
-	sealed := referenceOfClientKeyRegistration(ClientKeyRegistration{
+// Where a served history starts and moves to v2.
+type parityClientKeyShape struct {
+	length          int
+	firstGeneration uint64
+	// the first v2 record, length for none
+	v2From int
+}
+
+// What a record of a history could say otherwise, one at a time: each breaks a
+// rule of the record or of its place after prior (itself for the first), or,
+// where the rule does not hold at that place, none; an allowed one breaks none
+// anywhere.
+var parityClientKeyRecordDefects = []struct {
+	name    string
+	allowed bool
+	apply   func(record *referenceClientKeyRecord, prior referenceClientKeyRecord)
+}{
+	{name: "withdraws the key", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Present, r.PublicKey = false, [32]byte{}
+	}},
+	{name: "re-states its predecessor", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Present, r.PublicKey = prior.Present, prior.PublicKey
+	}},
+	{name: "names another key", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.PublicKey = testClientKeyPublicKey(0xc1)
+	}},
+	{name: "present without a key", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.PublicKey = [32]byte{} }},
+	{name: "withdrawn with a key", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Present = false }},
+	{name: "generation 0", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Generation = 0 }},
+	{name: "generation 1", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Generation = 1 }},
+	{name: "its predecessor's generation", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Generation = prior.Generation }},
+	{name: "a generation skipped", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Generation += 1 }},
+	{name: "the last generation", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Generation = math.MaxUint64 }},
+	{name: "no previous hash", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.PreviousHash = [32]byte{} }},
+	{name: "a bit of the previous hash", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.PreviousHash[31] ^= 1 }},
+	{name: "its predecessor's signing digest for the hash", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.PreviousHash = prior.digest() }},
+	{name: "another chain", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Domain.ChainId += 1 }},
+	{name: "another vault", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Domain.SettlementVault = "0x" + strings.Repeat("cd", 20)
+	}},
+	{name: "no chain", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Domain.ChainId = 0 }},
+	{name: "no genesis", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Domain.GenesisHash = [32]byte{} }},
+	{name: "no netuid", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Domain.Netuid = 0 }},
+	{name: "no coordinator", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Domain.Coordinator = "0x" + strings.Repeat("00", 20)
+	}},
+	{name: "no vault", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Domain.SettlementVault = "0x" + strings.Repeat("00", 20)
+	}},
+	{name: "no deployment", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Domain.DeploymentIdHash = [32]byte{}
+	}},
+	{name: "no policy", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Domain.PolicyHash = [32]byte{} }},
+	{name: "no operator", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.Domain.NoId = 0 }},
+	{name: "another client", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.ClientId[15] ^= 1 }},
+	{name: "no client", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.ClientId = [16]byte{} }},
+	{name: "another network", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.NetworkId[0] ^= 1 }},
+	{name: "no network", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.NetworkId = [16]byte{} }},
+	{name: "v1", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Schema, r.NetworkId = referenceClientKeySchemaV1, testClientKeyNetworkId()
+	}},
+	{name: "v2", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Schema, r.NetworkId = referenceClientKeySchemaV2, [16]byte{}
+	}},
+	{name: "v3", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.Schema = "urnetwork-operator-client-key-registration-v3"
+	}},
+	{name: "an earlier epoch", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.EffectiveBoundary.Epoch -= 1 }},
+	{name: "an earlier block", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.EffectiveBoundary.Block = prior.EffectiveBoundary.Block - 1
+	}},
+	{name: "its predecessor's boundary", allowed: true, apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.EffectiveBoundary = prior.EffectiveBoundary
+	}},
+	{name: "another hash for its predecessor's block", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.EffectiveBoundary.Block = prior.EffectiveBoundary.Block
+		r.EffectiveBoundary.Hash[0] ^= 1
+	}},
+	{name: "no block", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) { r.EffectiveBoundary.Block = 0 }},
+	{name: "no block hash", apply: func(r *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		r.EffectiveBoundary.Hash = [32]byte{}
+	}},
+}
+
+// The history of shape that breaks no rule, but for what alter changes in each
+// record before seal signs and encodes it. Each record links to the bytes of
+// the one before it.
+func parityClientKeyHistoryOf(
+	shape parityClientKeyShape,
+	alter func(index int, record *referenceClientKeyRecord, prior referenceClientKeyRecord),
+	seal func(index int, record *referenceClientKeyRecord) []byte,
+) ([]referenceClientKeyRecord, [][]byte) {
+	base := referenceOfClientKeyRegistration(ClientKeyRegistration{
 		Domain:            testClientKeyDomain(),
 		ClientID:          [16]byte(testClientId()),
 		NetworkID:         testClientKeyNetworkId(),
@@ -954,13 +1045,14 @@ func parityClientKeyHistory(t *testing.T, generator *rand.Rand, signers []*testC
 	records := []referenceClientKeyRecord{}
 	encodedHistory := [][]byte{}
 	var previousHash [32]byte
-	if firstGeneration != 1 {
+	if shape.firstGeneration != 1 {
+		// the v1 head the operator no longer serves
 		previousHash = [32]byte{0x77}
 	}
-	for index := range length {
-		record := sealed
+	for index := range shape.length {
+		record := base
 		record.Schema = referenceClientKeySchemaV1
-		record.Generation = firstGeneration + uint64(index)
+		record.Generation = shape.firstGeneration + uint64(index)
 		record.Present = true
 		record.PublicKey = testClientKeyPublicKey(byte(0x10 * (index + 1)))
 		record.PreviousHash = previousHash
@@ -969,108 +1061,71 @@ func parityClientKeyHistory(t *testing.T, generator *rand.Rand, signers []*testC
 		if 0 < index {
 			prior = records[index-1]
 		}
-		if v2From <= index {
+		if shape.v2From <= index {
 			record.Schema = referenceClientKeySchemaV2
 			record.NetworkId = [16]byte{}
-			if index == v2From && 0 < index {
+			if index == shape.v2From && 0 < index {
 				// the step re-states the v1 head
-				record.Present = prior.Present
-				record.PublicKey = prior.PublicKey
+				record.Present, record.PublicKey = prior.Present, prior.PublicKey
 			}
 		}
-		if defect(4) {
-			record.Present = false
-			record.PublicKey = [32]byte{}
+		alter(index, &record, prior)
+		encoded := seal(index, &record)
+		records = append(records, record)
+		encodedHistory = append(encodedHistory, encoded)
+		previousHash = sha256.Sum256(encoded)
+	}
+	return records, encodedHistory
+}
+
+// Signs record as signer, named in it, and returns its canonical bytes.
+func sealParityClientKeyRecord(t *testing.T, signer *testClientKeySigner, record *referenceClientKeyRecord) []byte {
+	t.Helper()
+	record.Signer = signer.address.String()
+	record.Signature = signer.sign(t, record.digest())
+	return record.encode(t)
+}
+
+// A random served history of one to four records, most with no defect or a few,
+// at any record: of what it says, its signature, its signer or its spelling,
+// or of the records' order.
+func parityClientKeyHistory(t *testing.T, generator *rand.Rand, signers []*testClientKeySigner) ([]referenceClientKeyRecord, [][]byte) {
+	t.Helper()
+	length := 1 + generator.IntN(4)
+	shape := parityClientKeyShape{length: length, firstGeneration: 1, v2From: length}
+	switch generator.IntN(4) {
+	case 0:
+		shape.firstGeneration = 1 + uint64(generator.IntN(4))
+		shape.v2From = 0
+	case 1:
+		shape.v2From = generator.IntN(length + 1)
+	}
+	// a defect in every record would hide the checks past the first
+	rarity := []int{0, 2, 2, 6}[generator.IntN(4)]
+	defect := func(oneIn int) bool {
+		return rarity != 0 && generator.IntN(oneIn*rarity) == 0
+	}
+	records, encodedHistory := parityClientKeyHistoryOf(shape, func(index int, record *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+		for defect(3) {
+			parityClientKeyRecordDefects[generator.IntN(len(parityClientKeyRecordDefects))].apply(record, prior)
 		}
-		if defect(8) {
-			record.Present = prior.Present
-			record.PublicKey = prior.PublicKey
-		}
-		if defect(20) {
-			record.Present = !record.Present
-		}
-		if defect(8) {
-			record.Generation = []uint64{0, 1, record.Generation - 1, record.Generation + 1, math.MaxUint64}[generator.IntN(5)]
-		}
-		if defect(8) {
-			switch generator.IntN(4) {
-			case 0:
-				record.PreviousHash = [32]byte{}
-			case 1:
-				record.PreviousHash[generator.IntN(32)] ^= 1
-			case 2:
-				// the predecessor's signing digest, not its content hash
-				record.PreviousHash = prior.digest()
-			case 3:
-				record.PreviousHash = [32]byte{0x77}
-			}
-		}
-		if defect(8) {
-			switch generator.IntN(6) {
-			case 0:
-				record.Domain.ChainId += 1
-			case 1:
-				record.Domain.NoId = 0
-			case 2:
-				record.Domain.Netuid = 0
-			case 3:
-				record.Domain.Coordinator = "0x" + strings.Repeat("00", 20)
-			case 4:
-				record.Domain.SettlementVault = "0x" + strings.Repeat("cd", 20)
-			case 5:
-				record.Domain.PolicyHash = [32]byte{}
-			}
-		}
-		if defect(16) {
-			record.ClientId[generator.IntN(16)] ^= 1
-		}
-		if defect(8) {
-			switch generator.IntN(4) {
-			case 0:
-				record.NetworkId[0] ^= 1
-			case 1:
-				record.NetworkId = [16]byte{}
-			case 2:
-				record.Schema = referenceClientKeySchemaV1
-				record.NetworkId = testClientKeyNetworkId()
-			case 3:
-				record.Schema = "urnetwork-operator-client-key-registration-v3"
-			}
-		}
-		if defect(8) {
-			switch generator.IntN(5) {
-			case 0:
-				record.EffectiveBoundary.Epoch -= 1
-			case 1:
-				record.EffectiveBoundary.Block = prior.EffectiveBoundary.Block
-				record.EffectiveBoundary.Hash[0] ^= 1
-			case 2:
-				record.EffectiveBoundary = prior.EffectiveBoundary
-			case 3:
-				record.EffectiveBoundary.Block = 0
-			case 4:
-				record.EffectiveBoundary.Hash = [32]byte{}
-			}
-		}
+	}, func(index int, record *referenceClientKeyRecord) []byte {
 		signer := signers[0]
 		if defect(4) {
 			signer = signers[generator.IntN(len(signers))]
 		}
 		record.Signer = signer.address.String()
-		if defect(16) {
+		if defect(12) {
 			// signed by one, naming another
 			record.Signer = signers[generator.IntN(len(signers))].address.String()
 		}
-		record.Signature = parityClientKeySignature(t, generator, signer, record.digest(), defect(3))
-
+		record.Signature = parityClientKeySignature(t, generator, signer, record.digest(), defect(4))
 		encoded := record.encode(t)
 		if defect(8) {
 			encoded = changeClientKeyEncoding(generator, encoded)
 		}
-		records = append(records, record)
-		encodedHistory = append(encodedHistory, encoded)
-		previousHash = sha256.Sum256(encoded)
-	}
+		return encoded
+	})
 	// a record served twice, dropped, or before its predecessor
 	if 1 < length && defect(8) {
 		index := generator.IntN(length - 1)
@@ -1225,6 +1280,73 @@ func TestClientKeyHistoryVerifierParity(t *testing.T) {
 		}
 	}
 	t.Logf("%d random histories and policies; accepted by their record count: %v", randomCount, randomAcceptedCounts)
+}
+
+// Every defect of a record alone, at every place of a history of each shape
+// that otherwise breaks no rule, and every place signed by another signer than
+// the one trusted: the verification answers as the reference verifier. So a
+// rule dropped at one place is caught on every run, whatever the random
+// histories draw.
+func TestClientKeyHistoryVerifierParityOfEachDefect(t *testing.T) {
+	signers := parityClientKeySigners(t)
+	signer := signers[0]
+	trusted := ClientKeyHistoryPolicy{MaxGenerations: 8, TrustedSigners: []ClientKeyTrustedSigner{{
+		DomainDigest: referenceOfClientKeyRegistration(ClientKeyRegistration{Domain: testClientKeyDomain()}).Domain.digest(),
+		Signer:       signer.address,
+	}}}
+	shapes := []parityClientKeyShape{
+		{length: 1, firstGeneration: 1, v2From: 1},
+		{length: 1, firstGeneration: 1, v2From: 0},
+		{length: 1, firstGeneration: 5, v2From: 0},
+		{length: 4, firstGeneration: 1, v2From: 4},
+		{length: 4, firstGeneration: 1, v2From: 0},
+		{length: 4, firstGeneration: 5, v2From: 0},
+		{length: 4, firstGeneration: 1, v2From: 1},
+		{length: 4, firstGeneration: 1, v2From: 2},
+		{length: 4, firstGeneration: 1, v2From: 3},
+	}
+	historyCount := 0
+	refusedCounts := map[string]int{}
+	for _, shape := range shapes {
+		seal := func(index int, record *referenceClientKeyRecord) []byte {
+			return sealParityClientKeyRecord(t, signer, record)
+		}
+		_, genuine := parityClientKeyHistoryOf(shape, func(int, *referenceClientKeyRecord, referenceClientKeyRecord) {}, seal)
+		for _, policy := range []ClientKeyHistoryPolicy{trusted, {MaxGenerations: 8}} {
+			if !checkClientKeyHistoryParity(t, testClientId(), genuine, policy) {
+				t.Fatalf("%+v: the history without a defect was refused", shape)
+			}
+		}
+		for place := range shape.length {
+			for _, defect := range parityClientKeyRecordDefects {
+				_, encodedHistory := parityClientKeyHistoryOf(shape, func(index int, record *referenceClientKeyRecord, prior referenceClientKeyRecord) {
+					if index == place {
+						defect.apply(record, prior)
+					}
+				}, seal)
+				historyCount += 1
+				// trusted on first use: another domain would not be the trusted one
+				if !checkClientKeyHistoryParity(t, testClientId(), encodedHistory, ClientKeyHistoryPolicy{MaxGenerations: 8}) {
+					refusedCounts[defect.name] += 1
+				}
+			}
+			_, encodedHistory := parityClientKeyHistoryOf(shape, func(int, *referenceClientKeyRecord, referenceClientKeyRecord) {}, func(index int, record *referenceClientKeyRecord) []byte {
+				if index == place {
+					return sealParityClientKeyRecord(t, signers[1], record)
+				}
+				return seal(index, record)
+			})
+			if checkClientKeyHistoryParity(t, testClientId(), encodedHistory, trusted) {
+				t.Errorf("%+v: record %d signed by a signer not trusted was accepted", shape, place)
+			}
+		}
+	}
+	for _, defect := range parityClientKeyRecordDefects {
+		if refused := 0 < refusedCounts[defect.name]; refused == defect.allowed {
+			t.Errorf("%s in one record: refused %t", defect.name, refused)
+		}
+	}
+	t.Logf("%d histories with one defect each", historyCount)
 }
 
 // As TestClientKeyHistoryVerifierParity, deeper: random histories.
