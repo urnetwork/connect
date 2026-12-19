@@ -4199,6 +4199,119 @@ paths:
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
 
+  /compute/reserve:
+    get:
+      tags: [Other]
+      summary: List the network's monthly enclave reserves
+      description: |
+        An untagged member device or the network's credential can read
+        reserves for its own network. Omit `enclave_id` for all enclaves.
+        Send no body, other query keys or repeated parameters. Open months
+        come first, then the newest within each group. The default limit
+        is 100 months. Times are Unix milliseconds. Amounts are nano-USD.
+      operationId: computeReserve
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: enclave_id
+          in: query
+          required: false
+          description: Limit the list to this enclave.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The matching months, or an empty list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeReserveListAnswer"
+        "400":
+          $ref: "#/components/responses/ComputeApiBadRequest"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: "`credential_refused` for a credential that cannot read reserves."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "500":
+          description: "`internal` when the server cannot read reserves."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+    post:
+      tags: [Other]
+      summary: Turn an enclave's monthly reserve on or off
+      description: |
+        Only an untagged member device can change a reserve. It must be
+        the exact sponsor device or, for the network's indexer enclave,
+        belong to an Owner or Admin. The network's credential, agents,
+        enclaves and devices admitted by Delegation cannot make this
+        change. An agent needs its separate start approval (kind 19).
+
+        Send both fields and no query. Setting `on` to true reserves
+        30 days at the pinned price and renews at the end of the period.
+        An open month is reused. Insufficient available balance leaves
+        the account unchanged and returns 200 with `unfunded` true.
+        Setting `on` to false ends the open month and returns its unused
+        balance once. The setting is idempotent per enclave.
+      operationId: computeSetReserve
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ComputeReserveChange"
+      responses:
+        "200":
+          description: The resulting open month and any balance returned or funding shortfall.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeReserveChangeAnswer"
+        "400":
+          description: "`bad_request` for a query, invalid body, extra field, missing choice or invalid or zero enclave ID."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: "`credential_refused` for an ineligible credential or `role_required` without authority over this enclave."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "404":
+          description: "`enclave_unknown` when the network has no such enclave."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "409":
+          description: "`enclave_stopped` when turning on a reserve for a stopped or removed enclave."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "500":
+          description: "`internal` when the server cannot process the change."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+
   /compute/terms:
     get:
       x-status: planned
@@ -40664,6 +40777,96 @@ components:
         version:
           description: The format's version, 1.
           type: integer
+
+    ComputeReserveBody:
+      description: A reserve for one enclave. Times are Unix milliseconds and amounts are nano-USD.
+      type: object
+      required: [reserve_id, enclave_id, period_start_ms, period_end_ms, amount_nano_usd, drawn_nano_usd, returned_nano_usd, left_nano_usd, source, renew, open]
+      properties:
+        reserve_id:
+          type: string
+          format: uuid
+        enclave_id:
+          type: string
+          format: uuid
+        period_start_ms:
+          type: integer
+          format: int64
+        period_end_ms:
+          type: integer
+          format: int64
+        amount_nano_usd:
+          type: integer
+          format: int64
+        drawn_nano_usd:
+          type: integer
+          format: int64
+        returned_nano_usd:
+          type: integer
+          format: int64
+        left_nano_usd:
+          type: integer
+          format: int64
+        end_time_ms:
+          description: When the month closed. Omitted while open.
+          type: integer
+          format: int64
+        source:
+          type: string
+          enum: [person, tier_renewal, balance_renewal]
+        renew:
+          type: boolean
+        open:
+          type: boolean
+
+    ComputeReserveListAnswer:
+      type: object
+      required: [reserves]
+      properties:
+        reserves:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputeReserveBody"
+
+    ComputeReserveChange:
+      type: object
+      additionalProperties: false
+      required: [enclave_id, "on"]
+      properties:
+        enclave_id:
+          description: The enclave's nonzero ID.
+          type: string
+          format: uuid
+          not:
+            const: "00000000-0000-0000-0000-000000000000"
+        "on":
+          description: True to reserve and renew, false to end the open month.
+          type: boolean
+
+    ComputeReserveChangeAnswer:
+      type: object
+      required: [reserve, returned_nano_usd, unfunded, need_nano_usd, available_nano_usd]
+      properties:
+        reserve:
+          description: The resulting open month, or null if none is open.
+          oneOf:
+            - $ref: "#/components/schemas/ComputeReserveBody"
+            - type: "null"
+        returned_nano_usd:
+          description: The amount returned by this change.
+          type: integer
+          format: int64
+        unfunded:
+          description: True if the balance could not cover the month and nothing moved.
+          type: boolean
+        need_nano_usd:
+          description: Amount needed for the unfunded month.
+          type: integer
+          format: int64
+        available_nano_usd:
+          description: Balance available when the month could not be funded.
+          type: integer
+          format: int64
 
     ComputeApiRefusal:
       description: |
