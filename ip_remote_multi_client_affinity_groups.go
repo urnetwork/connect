@@ -3,9 +3,18 @@
 // identity. Each resulting group keeps the existing all-or-none send contract.
 package connect
 
+import (
+	"net"
+)
+
 // Borrows the grouped packet owners and returns only replacement descriptors.
 // Index slices remain exact partitions of the caller's original positions.
 // Ordinary groups return unchanged without allocating another descriptor.
+// Each segment owns its canonical addresses, as every group does: the tunnel
+// nat rewrites a group's canonical path in place as the group leaves
+// (tunnelNatEgressGroup), and a segment that shared its addresses with an
+// earlier one would leave keyed by the earlier generation's address with its
+// own device port, a flow no answer names.
 func splitAffinitySynGroups(groups []*ipPacketGroup, packetIndexes map[*ipPacketGroup][]int) []*ipPacketGroup {
 	var split []*ipPacketGroup
 	for groupIndex, group := range groups {
@@ -21,7 +30,11 @@ func splitAffinitySynGroups(groups []*ipPacketGroup, packetIndexes map[*ipPacket
 				split = append(make([]*ipPacketGroup, 0, len(groups)+1), groups[:groupIndex]...)
 			}
 			path := group.ipPaths[start]
-			path.SourceIp, path.DestinationIp = group.ipPath.SourceIp, group.ipPath.DestinationIp
+			addresses := make(net.IP, len(group.ipPath.SourceIp)+len(group.ipPath.DestinationIp))
+			sourceByteCount := copy(addresses, group.ipPath.SourceIp)
+			copy(addresses[sourceByteCount:], group.ipPath.DestinationIp)
+			path.SourceIp = addresses[:sourceByteCount:sourceByteCount]
+			path.DestinationIp = addresses[sourceByteCount:]
 			segment := &ipPacketGroup{
 				ipPath: &path, packets: group.packets[start:end:end],
 				ipPaths: group.ipPaths[start:end:end], payloads: group.payloads[start:end:end],
