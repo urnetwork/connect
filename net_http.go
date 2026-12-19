@@ -463,13 +463,14 @@ type ClientStrategySettings struct {
 	// ledger (SetResponseBodyBudget) over ApiRequestMemoryByteCount: the
 	// requests' counted memory is at most this many ledgers. A request waits
 	// for its slot in arrival order within its context, holding nothing,
-	// before it builds anything; its copies are outside the limit
-	// (net_http_api_memory.go). 2: 32 requests at the iOS 1-MiB connect
-	// ledger (32/32), 64 at Android's 2 MiB, so the bursts of a start, up to
-	// 32 requests at once, run as they do without a ledger, and the limit
-	// bounds a storm past them at about 2 MiB of requests. The limit follows
-	// the memory budget, the same rule on every platform; a strategy without
-	// a ledger, a desktop's, has none. Non-positive sets no limit.
+	// before it builds anything; a window's discovery takes one too, and a
+	// request's copies are outside the limit (net_http_api_memory.go). 2: 32
+	// requests at the iOS 1-MiB connect ledger (32/32), 64 at Android's 2 MiB,
+	// so the bursts of a start, up to 32 requests at once, run as they do
+	// without a ledger, and the limit bounds a storm past them at about 2 MiB
+	// of requests. The limit follows the memory budget, the same rule on every
+	// platform; a strategy without a ledger, a desktop's, has none.
+	// Non-positive sets no limit.
 	ApiRequestConcurrencyLedgerMultiple float64
 	// What a new connection of the strategy's API clients holds in the API
 	// share while it dials (net_http_api_memory.go): its TLS 1.3 handshake

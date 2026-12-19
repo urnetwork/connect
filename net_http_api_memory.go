@@ -40,7 +40,9 @@ package connect
 //     every request made with it, in its context or through its client's api
 //     (BringYourApi.coverRequests): such a request and its copies count
 //     nothing more and take no slot. A window's discovery counts its measured
-//     cost; an exit's setup is large work, admitted against its own room, the
+//     cost and takes a slot of the requests' limit, as the request it is
+//     does, so the limit bounds the discoveries in flight with the requests;
+//     an exit's setup is large work, admitted against its own room, the
 //     share's size, at ExitSetupMemoryByteCount each, waiting in arrival
 //     order within its context (one setup at a time at the iOS 512-KiB
 //     share), and counts the same in the share. The operation's count, and a
@@ -83,6 +85,22 @@ import (
 type apiRequestMemoryKey struct{}
 
 type apiRequestScopeKey struct{}
+
+// What an API operation holds beside its count in the API share
+// (beginApiOperation).
+type apiOperationHold int
+
+const (
+	// its count alone: work on the way to a request that makes none while it
+	// holds it (a post-quantum key's derivation)
+	apiOperationCounted apiOperationHold = iota
+	// a slot of the requests' concurrency limit, as a request takes one: an
+	// operation that is a request and the work on its answer (a window's
+	// discovery), which the limit bounds as it bounds the requests
+	apiOperationRequest
+	// its room, admitted: large work (an exit's setup)
+	apiOperationAdmitted
+)
 
 // One API request's or operation's memory in the strategy's API share (see
 // the file header): its own count, or an exit setup's room, and its request's
@@ -253,21 +271,22 @@ func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Contex
 
 // Begins one API operation that makes requests and works on their answers (a
 // window's discovery, an exit's setup): byteCount counted in the API share,
-// and with admit, as an exit's setup, its room reserved within ctx
-// (reserveApiRoom) before. Returns ctx with the operation's memory, which
-// covers every request made in it, the memory itself, nil without a share or
-// for a non-positive byteCount, when the operation's requests are counted as
-// any request, and the end, which the caller calls once the operation ends,
-// on every path. An error, with nothing held, when ctx ended first.
-func (self *ClientStrategy) beginApiOperation(ctx context.Context, byteCount ByteCount, admit bool) (context.Context, *apiRequestMemory, func(), error) {
+// and before it, within ctx (reserveApiRoom), what hold says: a slot of the
+// requests' concurrency limit for a discovery, or for an exit's setup its
+// room. Returns ctx with the operation's memory, which covers every request
+// made in it, the memory itself, nil without a share or for a non-positive
+// byteCount, when the operation's requests are counted as any request, and
+// the end, which the caller calls once the operation ends, on every path. An
+// error, with nothing held, when ctx ended first.
+func (self *ClientStrategy) beginApiOperation(ctx context.Context, byteCount ByteCount, hold apiOperationHold) (context.Context, *apiRequestMemory, func(), error) {
 	if byteCount <= 0 {
 		return ctx, nil, func() {}, nil
 	}
 	roomByteCount := ByteCount(0)
-	if admit {
+	if hold == apiOperationAdmitted {
 		roomByteCount = byteCount
 	}
-	memory, err := self.newApiRequestMemory(ctx, self.apiMemoryShare(), byteCount, true, false, roomByteCount)
+	memory, err := self.newApiRequestMemory(ctx, self.apiMemoryShare(), byteCount, true, hold == apiOperationRequest, roomByteCount)
 	if err != nil {
 		return ctx, nil, nil, err
 	}

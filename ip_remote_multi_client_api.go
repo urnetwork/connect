@@ -229,7 +229,9 @@ type ApiMultiClientGeneratorSettings struct {
 	// 2026-12-17): see DiscoveryDestinationMemoryByteCount. Non-positive
 	// with it counts no discovery: its requests are counted as any request.
 	// A discovery is small work, counted and never refused or held for the
-	// share (owner 2026-12-19: count all, limit the big).
+	// share (owner 2026-12-19: count all, limit the big); it takes a slot of
+	// the requests' concurrency limit, as the request it is does
+	// (ClientStrategySettings.ApiRequestConcurrencyLedgerMultiple).
 	DiscoveryMemoryByteCount ByteCount
 	// What a discovery holds beside DiscoveryMemoryByteCount for each
 	// destination it asks for: a provider of the answer decoded, and its
@@ -1028,11 +1030,12 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 	if self.destinationHold.Load() {
 		return map[MultiHopId]DestinationStats{}, false, nil
 	}
-	// the discovery's memory, counted in the device's connect ledger, which
-	// covers its requests (net_http_api_memory.go)
+	// the discovery's memory, counted in the device's connect ledger, and a
+	// slot of the requests' concurrency limit; it covers its requests
+	// (net_http_api_memory.go)
 	var endMemory func()
 	var err error
-	ctx, _, endMemory, err = self.clientStrategy.beginApiOperation(ctx, self.settings.discoveryMemoryByteCount(count), false)
+	ctx, _, endMemory, err = self.clientStrategy.beginApiOperation(ctx, self.settings.discoveryMemoryByteCount(count), apiOperationRequest)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2010,7 +2013,7 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	// The setup's memory in the device's connect ledger: admitted, its room
 	// waited for within its deadline, and held until it ends. It covers the
 	// window client's registrations below (net_http_api_memory.go).
-	_, setupMemory, endSetupMemory, err := self.clientStrategy.beginApiOperation(callCtx, self.settings.ExitSetupMemoryByteCount, true)
+	_, setupMemory, endSetupMemory, err := self.clientStrategy.beginApiOperation(callCtx, self.settings.ExitSetupMemoryByteCount, apiOperationAdmitted)
 	if err != nil {
 		return nil, err
 	}

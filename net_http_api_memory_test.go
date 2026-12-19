@@ -233,7 +233,7 @@ func TestApiOperationCoversItsRequests(t *testing.T) {
 		}
 		operations := []*operation{}
 		for range operationCount {
-			ctx, memory, end, err := strategy.beginApiOperation(t.Context(), operationByteCount, false)
+			ctx, memory, end, err := strategy.beginApiOperation(t.Context(), operationByteCount, apiOperationCounted)
 			if err != nil || memory == nil {
 				t.Fatalf("the operation did not begin: %v", err)
 			}
@@ -312,7 +312,7 @@ func TestApiExitSetupsWaitForTheirRoomInOrder(t *testing.T) {
 
 		ends := make(chan func(), 3)
 		begin := func() {
-			_, _, end, err := strategy.beginApiOperation(t.Context(), setupByteCount, true)
+			_, _, end, err := strategy.beginApiOperation(t.Context(), setupByteCount, apiOperationAdmitted)
 			if err != nil {
 				t.Error(err)
 				return
@@ -338,7 +338,7 @@ func TestApiExitSetupsWaitForTheirRoomInOrder(t *testing.T) {
 		(<-ends)()
 
 		// the setup's request reads its answer past a full share
-		ctx, _, end, err := strategy.beginApiOperation(t.Context(), setupByteCount, true)
+		ctx, _, end, err := strategy.beginApiOperation(t.Context(), setupByteCount, apiOperationAdmitted)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -687,6 +687,57 @@ func TestApiRequestsOnADarkRouteStartTheirCopiesWithTheShareFull(t *testing.T) {
 		if started != requestCount || failedCount.Load() != 0 {
 			t.Fatalf("API_COPIES_STARVE_ON_A_FULL_SHARE: %d of %d requests on a dark route started their copy at once, and %d failed at their %s timeout",
 				started, requestCount, failedCount.Load(), timeout)
+		}
+	})
+}
+
+// A window's discovery takes a slot of the requests' concurrency limit, as the
+// request it is takes one: with every slot held by requests, a discovery
+// waits for one holding nothing, and begins once a request gives its slot
+// back. Root cause: a discovery was counted alone, outside the limit, so
+// nothing bounded the discoveries in flight
+// (TestMemoryBoundScratchControlDiscoveryInFlight).
+func TestApiDiscoveryTakesASlotOfTheRequestsLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ledger := NewTransferMemoryBudget(1024 * 1024)
+		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
+		strategy.SetResponseBodyBudget(ledger)
+		slotCount := strategy.settings.apiRequestMaxCount(ledger.TotalByteCount())
+		ends := []func(){}
+		for range slotCount {
+			_, end, err := strategy.beginApiRequest(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ends = append(ends, end)
+		}
+		discoveryByteCount := DefaultApiMultiClientGeneratorSettings().discoveryMemoryByteCount(16)
+		begun := make(chan func(), 1)
+		go func() {
+			_, _, end, err := strategy.beginApiOperation(t.Context(), discoveryByteCount, apiOperationRequest)
+			if err != nil {
+				begun <- nil
+				return
+			}
+			begun <- end
+		}()
+		synctest.Wait()
+		select {
+		case <-begun:
+			t.Fatalf("API_DISCOVERY_OUTSIDE_THE_LIMIT: a discovery began with all %d slots of the requests' limit held", slotCount)
+		default:
+		}
+		ends[0]()
+		end := <-begun
+		if end == nil {
+			t.Fatal("the discovery did not begin once a slot was free")
+		}
+		end()
+		for _, end := range ends[1:] {
+			end()
+		}
+		if got := ledger.HeldByteCount(); got != 0 {
+			t.Fatalf("after the requests and the discovery the ledger holds %d", got)
 		}
 	})
 }

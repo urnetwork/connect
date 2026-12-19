@@ -257,7 +257,7 @@ func (self *ApiOutOfBandControl) reserveApiMemory(ctx context.Context, byteCount
 	if memory := self.api.requestOperation.Load(); memory != nil && memory.lease() {
 		return memory.endLease, nil
 	}
-	_, _, end, err := self.api.clientStrategy.beginApiOperation(ctx, byteCount, false)
+	_, _, end, err := self.api.clientStrategy.beginApiOperation(ctx, byteCount, apiOperationCounted)
 	if err != nil {
 		return nil, err
 	}
