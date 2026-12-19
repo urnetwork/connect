@@ -795,7 +795,8 @@ func buildFallbackDohCache(dns *DnsUpgradeSettings, postQuantumRequired func() b
 		dohSettings.MaxServersPerQuery = dns.FallbackDohMaxServersPerQuery
 	}
 	dohSettings.CacheMaxEntries = dnsTargetCacheEntries(memoryTarget.Capacity(), 1024) / 4
-	// an eighth of the dns target, beside the primary's half
+	// an eighth of the dns target, beside the primary's half and the
+	// failover's eighth
 	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(memoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 8)
 	dohSettings.PostQuantumRequired = postQuantumRequired
 	return NewDohCache(dohSettings)
@@ -1026,8 +1027,9 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// carry the last session's per-server ordering into the first fan-outs
 	dohSettings.ServerStatsSeed = serverStatsSeed
 	dohSettings.CacheMaxEntries = dnsTargetCacheEntries(dnsMemoryTarget.Capacity(), 1024)
-	// half the dns target: the cached answers, the fallback's eighth and the
-	// in-flight requests' reservations stay inside the target together
+	// half the dns target: the cached answers, the fallback's and the
+	// failover's eighths and the in-flight requests' quarter
+	// (dohCacheTargetRequestByteCount) stay inside the target together
 	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(dnsMemoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 2)
 	// the wave caps what the byte target allows (DnsUpgradeSettings.DohHttpWaveSize)
 	muxHttpConcurrency := muxDohHttpConcurrency(dnsMemoryTarget.Capacity(), concurrencyFloor, waveSize)

@@ -132,7 +132,9 @@ type testProofDropRound struct {
 }
 
 // A directory over `store` that saves only when the test asks, with the root
-// keys of `rootPrivateKey` and, when set, the post-quantum policy.
+// keys of `rootPrivateKey` and, when set, the post-quantum policy. It has no
+// record or address cap, so a round holds each of its records whatever the
+// process memory budget sets the caps to.
 func newTestProofDropDirectory(
 	ctx context.Context,
 	clock *testClock,
@@ -146,6 +148,8 @@ func newTestProofDropDirectory(
 	settings.Store = store
 	settings.SaveTimeout = time.Hour
 	settings.CounterSaveTimeout = time.Hour
+	settings.MaxActiveRecordCount = 0
+	settings.MaxAddressCount = 0
 	directory := NewExtenderDirectory(ctx, settings)
 	directory.SetRootKeys(NewExtenderRootKeySet(rootPrivateKey.Public().(ed25519.PublicKey)))
 	if policy != nil {
@@ -293,11 +297,12 @@ func testProofDropMeasure(t *testing.T, recordCount int, signer *platformSignatu
 // A client's directory checks each record's post-quantum proof once, as the
 // record arrives (G8), and nothing reads the proof after: so once checked, a
 // record is held, stored and read back without it. The iOS client is a feed
-// client with its stream held open, and its directory keeps up to
-// MaxActiveRecordCount (512) records, each 4,662 bytes larger with its proof;
-// its packet tunnel reads them back at every start whatever the post quantum
-// setting, and on main before the fix that held 2.5 MB more and a start
-// allocated 5.7 MB more at 512 records. At 64, 256 and 512 records:
+// client with its stream held open, and its directory kept up to
+// MaxActiveRecordCount (512, 64 now at its budget) records, each 4,662 bytes
+// larger with its proof; its packet tunnel reads them back at every start
+// whatever the post quantum setting, and on main before the fix that held 2.5
+// MB more and a start allocated 5.7 MB more at 512 records. At 64, 256 and 512
+// records, the cap at or above the reference budget:
 //   - the records a PQ-on directory applied hold no proof bytes, and retain
 //     what the same records without proofs retain;
 //   - it stores what the records without proofs store;
@@ -317,7 +322,7 @@ func TestMemoryBoundExtenderDirectoryHoldsNoPostQuantumProofAfterItsCheck(t *tes
 		// about 64 KB -- so the rounds below measure the directories alone
 		testProofDropMeasure(t, 8, signer)
 		failures := []error{}
-		for _, recordCount := range []int{64, 256, DefaultExtenderDirectorySettings().MaxActiveRecordCount} {
+		for _, recordCount := range []int{64, 256, 512} {
 			r := testProofDropMeasure(t, recordCount, signer)
 			t.Logf("[proof-drop] records=%d applied_with=%d applied_without=%d applied_held_proof=%d stored_with=%d stored_without=%d old_with=%d old_without=%d load_allocated_with=%d load_allocated_without=%d load_retained_with=%d load_retained_without=%d load_held_proof=%d saved_after_load=%d",
 				r.recordCount, r.appliedWith, r.appliedWithout, r.appliedHeldProof,
