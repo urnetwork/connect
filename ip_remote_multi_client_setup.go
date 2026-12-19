@@ -15,6 +15,16 @@ type multiClientGeneratorSetup interface {
 	NewClientContext(context.Context, context.Context, *MultiClientGeneratorClientArgs, *ClientSettings) (*Client, error)
 }
 
+// A generator whose setups wait their turn for memory before they begin (the
+// API generator's exit setups, ExitSetupMemoryByteCount): the caller admits
+// the setup first, waiting within the client's context, and starts the setup
+// deadline once it is admitted, so a setup that waited its turn still has its
+// whole allowance (owner 2026-12-19: one at a time, fair deadline). The setup
+// context carries the admission to the generator (clientSetupAdmissionFrom).
+type multiClientGeneratorSetupAdmission interface {
+	admitClientSetup(ctx context.Context) (*clientSetupAdmission, error)
+}
+
 // Owned setup deadlines and API registration failures carry this type.
 // argsOwned prevents a constructed client from also taking unused-args cleanup.
 type multiClientSetupError struct {
@@ -62,7 +72,10 @@ func (self *MultiClientSettings) clientSetupTimeout() time.Duration {
 
 // Calls setup synchronously, never abandoning an unjoined constructor. Legacy
 // generators must honor their client context; context-aware generators receive
-// a separate setup context so a successful client outlives this deadline.
+// a separate setup context so a successful client outlives this deadline. A
+// context-aware generator that admits its setups
+// (multiClientGeneratorSetupAdmission) admits this one first, within ctx, and
+// the deadline starts once it is admitted; the admission ends with the setup.
 func newMultiClientChannelClient(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -71,12 +84,21 @@ func newMultiClientChannelClient(
 	settings *ClientSettings,
 	timeout time.Duration,
 ) (*Client, error) {
+	setupGenerator, contextAware := generator.(multiClientGeneratorSetup)
+	var admission *clientSetupAdmission
+	if admitter, ok := generator.(multiClientGeneratorSetupAdmission); ok && contextAware {
+		var err error
+		if admission, err = admitter.admitClientSetup(ctx); err != nil {
+			return nil, err
+		}
+		defer admission.end()
+	}
 	setupCtx, stopSetup := context.WithTimeoutCause(ctx, timeout, &multiClientSetupError{err: context.DeadlineExceeded})
 	defer stopSetup()
 	var client *Client
 	var err error
-	if setupGenerator, ok := generator.(multiClientGeneratorSetup); ok {
-		client, err = setupGenerator.NewClientContext(ctx, setupCtx, args, settings)
+	if contextAware {
+		client, err = setupGenerator.NewClientContext(ctx, withClientSetupAdmission(setupCtx, admission), args, settings)
 	} else {
 		// The legacy signature has one context. Cancel it only if setup fails
 		// to finish in time; stop the bridge before handing the client onward.

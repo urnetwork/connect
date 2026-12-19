@@ -1985,6 +1985,61 @@ func (self *ApiMultiClientGenerator) ClientMayHaveConnected(client *Client) bool
 	return state.replacedMayHaveConnected || windowTransportMayHaveConnected(state.current)
 }
 
+// An exit setup admitted against the API share's setup room before it began
+// (ApiMultiClientGenerator.admitClientSetup): its memory, which covers the
+// setup's requests, and its end, which gives the room back once the setup has
+// ended.
+type clientSetupAdmission struct {
+	memory *apiRequestMemory
+	end    func()
+}
+
+type clientSetupAdmissionKey struct{}
+
+// ctx with an admitted setup, which the setup's generator takes in place of
+// admitting it again (beginClientSetup). Nil leaves ctx as it is.
+func withClientSetupAdmission(ctx context.Context, admission *clientSetupAdmission) context.Context {
+	if admission == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, clientSetupAdmissionKey{}, admission)
+}
+
+func clientSetupAdmissionFrom(ctx context.Context) *clientSetupAdmission {
+	admission, _ := ctx.Value(clientSetupAdmissionKey{}).(*clientSetupAdmission)
+	return admission
+}
+
+// Admits one exit setup against the API share's setup room, at
+// ExitSetupMemoryByteCount, waiting its turn within ctx and holding nothing
+// while it waits (net_http_api_memory.go). The window admits a setup this way
+// before its setup deadline starts (newMultiClientChannelClient), so a setup
+// that waited its turn has its whole deadline: at the iOS 512-KiB share one
+// setup runs at a time, and the sixth of six used to wait past its deadline
+// in line (owner 2026-12-19: one at a time, fair deadline). An error, with
+// nothing held, when ctx ended first.
+func (self *ApiMultiClientGenerator) admitClientSetup(ctx context.Context) (*clientSetupAdmission, error) {
+	_, memory, end, err := self.clientStrategy.beginApiOperation(ctx, self.settings.ExitSetupMemoryByteCount, apiOperationAdmitted)
+	if err != nil {
+		return nil, err
+	}
+	return &clientSetupAdmission{memory: memory, end: end}, nil
+}
+
+// The memory of a setup made within callCtx: the admission its caller made
+// when callCtx carries one, which the caller ends, or else one admitted now
+// within callCtx, which the returned end ends.
+func (self *ApiMultiClientGenerator) beginClientSetup(callCtx context.Context) (*apiRequestMemory, func(), error) {
+	if admission := clientSetupAdmissionFrom(callCtx); admission != nil {
+		return admission.memory, func() {}, nil
+	}
+	_, memory, end, err := self.clientStrategy.beginApiOperation(callCtx, self.settings.ExitSetupMemoryByteCount, apiOperationAdmitted)
+	if err != nil {
+		return nil, nil, err
+	}
+	return memory, end, nil
+}
+
 func (self *ApiMultiClientGenerator) NewClient(
 	ctx context.Context,
 	args *MultiClientGeneratorClientArgs,
@@ -2011,9 +2066,10 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	}
 	defer self.transportCreation.end()
 	// The setup's memory in the device's connect ledger: admitted, its room
-	// waited for within its deadline, and held until it ends. It covers the
+	// waited for before the setup's deadline began when its caller admitted it
+	// (newMultiClientChannelClient), and held until it ends. It covers the
 	// window client's registrations below (net_http_api_memory.go).
-	_, setupMemory, endSetupMemory, err := self.clientStrategy.beginApiOperation(callCtx, self.settings.ExitSetupMemoryByteCount, apiOperationAdmitted)
+	setupMemory, endSetupMemory, err := self.beginClientSetup(callCtx)
 	if err != nil {
 		return nil, err
 	}

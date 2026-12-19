@@ -45,7 +45,9 @@ package connect
 //     an exit's setup is large work, admitted against its own room, the
 //     share's size, at ExitSetupMemoryByteCount each, waiting in arrival
 //     order within its context (one setup at a time at the iOS 512-KiB
-//     share), and counts the same in the share. The operation's count, and a
+//     share), and counts the same in the share. The window admits a setup
+//     before its setup deadline starts (ApiMultiClientGenerator
+//     .admitClientSetup), so its turn in line never spends its deadline. The operation's count, and a
 //     setup's room, go back once it has ended and the last request it covers
 //     has ended.
 //   - The answer's body is large work, admitted against the share as it is
