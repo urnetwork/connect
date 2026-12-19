@@ -117,3 +117,171 @@ func TestLocalIpv4NetworksTakesNoSharedReadAcrossBubbles(t *testing.T) {
 		}
 	})
 }
+
+// The interface table of a device whose own tunnel is up on `tun`, holding
+// `tunnel` (an address with its prefix length), beside `others`.
+func tunnelLocalAddressTestTable(tun string, tunnel string, others ...controlFamilyInterface) func() ([]controlFamilyInterface, error) {
+	return func() ([]controlFamilyInterface, error) {
+		interfaces := []controlFamilyInterface{
+			{
+				name:  "lo0",
+				flags: net.FlagUp | net.FlagLoopback,
+				addrs: []net.Addr{ipNet("127.0.0.1/8"), ipNet("::1/128")},
+			},
+			{
+				name:  tun,
+				flags: net.FlagUp | net.FlagPointToPoint,
+				addrs: []net.Addr{ipNet(tunnel), ipNet("fd00:7572:6e65::2/64")},
+			},
+		}
+		return append(interfaces, others...), nil
+	}
+}
+
+// A device is built while the app's own tunnel holds the address the last
+// device chose: apple captures before its device exists, with the last
+// start's address, on its utun; android's tun0 and the windows adapter can be
+// up when a device is built. The tunnel's own address is not a local network,
+// so it does not move the new device's address, on any app's tun and at any of
+// their prefix lengths. Before, its /24 counted, and each start moved the
+// address to the other of two subnets (owner 2026-12-18).
+func TestLocalIpv4NetworksLeavesOutTheTunnelsOwnAddress(t *testing.T) {
+	wifi := controlFamilyInterface{
+		name:  "en0",
+		flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast,
+		addrs: []net.Addr{ipNet("192.168.1.20/24")},
+	}
+	for _, c := range []struct {
+		tun    string
+		tunnel string
+	}{
+		// apple, at the settings builder's /24
+		{tun: "utun4", tunnel: "10.0.0.150/24"},
+		// android, alone
+		{tun: "tun0", tunnel: "10.0.0.150/32"},
+		// linux
+		{tun: "urnet0", tunnel: "10.0.0.150/24"},
+		// windows, by the adapter's friendly name
+		{tun: "URnetwork", tunnel: "10.0.0.150/24"},
+	} {
+		func() {
+			defer swapControlFamilyInterfaces(tunnelLocalAddressTestTable(c.tun, c.tunnel, wifi))()
+			networks := LocalIpv4Networks()
+			for _, network := range networks {
+				if network.Contains(netip.MustParseAddr("10.0.0.150")) {
+					t.Errorf("%s holding %s: local networks %v hold the tunnel's own address", c.tun, c.tunnel, networks)
+				}
+			}
+			if !slices.Contains(networks, netip.MustParsePrefix("192.168.1.0/24")) {
+				t.Errorf("%s holding %s: local networks %v leave out the lan", c.tun, c.tunnel, networks)
+			}
+			if got, want := TunnelLocalIpv4(networks), netip.MustParseAddr("10.0.0.150"); got != want {
+				t.Errorf("%s holding %s: tunnel address = %s, want %s", c.tun, c.tunnel, got, want)
+			}
+		}()
+	}
+}
+
+// Connect after connect, each device built while the tunnel holds the
+// address the one before chose (apple's early capture with the saved
+// address), the address stays where the device's other networks put it: on
+// 10.0.0.0/24 with only a 192.168 lan, on 10.0.1.0/24 beside a 10.0.0.0/24
+// lan. Before, it alternated, and each switch was a settings apply that could
+// reset the connections made while the start captured.
+func TestTunnelLocalIpv4StaysPutAcrossConnects(t *testing.T) {
+	for _, c := range []struct {
+		lan  string
+		want netip.Addr
+	}{
+		{lan: "192.168.1.20/24", want: netip.MustParseAddr("10.0.0.150")},
+		{lan: "10.0.0.37/24", want: netip.MustParseAddr("10.0.1.150")},
+	} {
+		lan := controlFamilyInterface{
+			name:  "en0",
+			flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast,
+			addrs: []net.Addr{ipNet(c.lan)},
+		}
+		// the first start captures on connect's default, as apple's does
+		// with no saved address
+		address := TunnelLocalIpv4(nil)
+		var addresses []netip.Addr
+		for range 4 {
+			func() {
+				defer swapControlFamilyInterfaces(tunnelLocalAddressTestTable("utun4", netip.PrefixFrom(address, 24).String(), lan))()
+				address = TunnelLocalIpv4(LocalIpv4Networks())
+			}()
+			addresses = append(addresses, address)
+		}
+		for _, address := range addresses {
+			if address != c.want {
+				t.Errorf("lan %s: tunnel addresses of four connects = %v, want %s each time", c.lan, addresses, c.want)
+				break
+			}
+		}
+	}
+}
+
+// Only the tunnel's own shape on a tunnel interface is left out. Another
+// vpn's subnet on a tunnel interface (a WireGuard or corporate tunnel on
+// darwin's utunN, ipsec, wg) still moves the tunnel, as does one at host 150
+// on a wider prefix than the tunnel's /24, and a lan that leased the device
+// host 150 itself.
+func TestLocalIpv4NetworksStillAvoidOtherTunnelsAndLans(t *testing.T) {
+	ownTunnel := "10.0.1.150/24"
+	for _, c := range []struct {
+		name  string
+		other controlFamilyInterface
+		want  netip.Addr
+	}{
+		{
+			name:  "another vpn on utun",
+			other: controlFamilyInterface{name: "utun5", flags: net.FlagUp | net.FlagPointToPoint, addrs: []net.Addr{ipNet("10.0.0.2/24")}},
+			want:  netip.MustParseAddr("10.0.1.150"),
+		},
+		{
+			name:  "a WireGuard tunnel",
+			other: controlFamilyInterface{name: "wg0", flags: net.FlagUp | net.FlagPointToPoint, addrs: []net.Addr{ipNet("10.0.0.7/32")}},
+			want:  netip.MustParseAddr("10.0.1.150"),
+		},
+		{
+			name:  "a corporate tunnel at host 150 of a /16",
+			other: controlFamilyInterface{name: "ipsec0", flags: net.FlagUp | net.FlagPointToPoint, addrs: []net.Addr{ipNet("10.0.0.150/16")}},
+			want:  netip.MustParseAddr("10.1.0.150"),
+		},
+		{
+			name:  "a lan that leased the device host 150",
+			other: controlFamilyInterface{name: "en0", flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast, addrs: []net.Addr{ipNet("10.0.0.150/24")}},
+			want:  netip.MustParseAddr("10.0.1.150"),
+		},
+	} {
+		func() {
+			defer swapControlFamilyInterfaces(tunnelLocalAddressTestTable("utun4", ownTunnel, c.other))()
+			networks := LocalIpv4Networks()
+			if got := TunnelLocalIpv4(networks); got != c.want {
+				t.Errorf("%s: tunnel address = %s with local networks %v, want %s", c.name, got, networks, c.want)
+			}
+		}()
+	}
+}
+
+// The shape the apps' tunnels hold, and nothing else.
+func TestTunnelLocalIpv4Shape(t *testing.T) {
+	for _, c := range []struct {
+		prefix string
+		want   bool
+	}{
+		{prefix: "10.0.0.150/24", want: true},
+		{prefix: "10.0.0.150/32", want: true},
+		{prefix: "10.37.201.150/24", want: true},
+		{prefix: "10.0.0.150/16", want: false},
+		{prefix: "10.0.0.2/24", want: false},
+		{prefix: "192.168.1.150/24", want: false},
+		{prefix: "169.254.2.1/24", want: false},
+		{prefix: "192.0.2.1/32", want: false},
+		{prefix: "fd00:7572:6e65::2/64", want: false},
+	} {
+		if got := isTunnelLocalIpv4Shape(netip.MustParsePrefix(c.prefix)); got != c.want {
+			t.Errorf("isTunnelLocalIpv4Shape(%s) = %t, want %t", c.prefix, got, c.want)
+		}
+	}
+}
