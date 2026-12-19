@@ -74,6 +74,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type apiRequestMemoryKey struct{}
@@ -305,7 +306,11 @@ func (self *apiRequestMemory) releasableWithLock() bool {
 // other attempt holds it; otherwise a copy's, reserved in order from the share
 // holding nothing, or the own reservation as soon as the attempt holding it
 // ends, whichever comes first. Over the backstop's line a copy waits for the
-// own reservation. An operation's attempts, and a nil memory's, are covered.
+// own reservation, looking again at the backstop at every
+// MemoryBackstopSettings.WaitInterval, and goes on as soon as a reading is
+// under the line: the attempt holding the own reservation may be on a route
+// gone dark, which ends only at the request's timeout. An operation's
+// attempts, and a nil memory's, are covered.
 // Returns the release, which the attempt calls when it returns and which may
 // be called more than once; false when ctx ended first, with nothing taken.
 func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(), ok bool) {
@@ -337,8 +342,15 @@ func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(
 				// the own reservation is the last attempt's now
 				return func() {}, true
 			}
+			// over the line, the next reading under it lets the copy go
+			var lookAgain <-chan time.Time
+			if 0 < self.copyByteCount {
+				lookAgain = time.After(self.backstop.waitInterval())
+			}
 			select {
 			case <-ownFree:
+				continue
+			case <-lookAgain:
 				continue
 			case <-ctx.Done():
 				return nil, false

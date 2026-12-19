@@ -527,3 +527,80 @@ func TestApiRequestCopyHoldsItsOwnMemoryOrTakesTheRequests(t *testing.T) {
 		}
 	})
 }
+
+// A copy of a request that found the backstop over its line looks again at
+// each of the backstop's readings, and starts as soon as one is under the
+// line, while the request's first attempt still holds the request's own
+// memory: the copy of a request whose route went dark is what answers it.
+// Before the fix the copy waited for the first attempt to end alone, and an
+// attempt on a dark route ends at the request's timeout, so a request that
+// started its copy during one reading over the line failed at its timeout.
+func TestApiRequestCopyStartsOnceTheBackstopReadsUnderItsLine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ledger := NewTransferMemoryBudget(1024 * 1024)
+		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
+		strategy.SetResponseBodyBudget(ledger)
+		var reading atomic.Int64
+		backstopSettings := DefaultMemoryBackstopSettings()
+		backstopSettings.LineByteCount = 25 * 1024 * 1024
+		backstopSettings.Measure = func() ByteCount {
+			return ByteCount(reading.Load())
+		}
+		backstop := NewMemoryBackstop(backstopSettings)
+		strategy.SetMemoryBackstop(backstop)
+
+		// the request's timeout
+		timeout := 15 * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		ctx, end, err := strategy.beginApiRequest(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer end()
+		memory := apiRequestMemoryFrom(ctx)
+		// the first attempt, on the route that went dark, holds the request's
+		// own memory until the timeout
+		releaseFirst, ok := memory.acquireAttempt(ctx)
+		if !ok {
+			t.Fatal("the first attempt took no memory")
+		}
+		defer releaseFirst()
+
+		// one reading over the line as the copy starts, then the process is
+		// under it
+		reading.Store(int64(backstopSettings.LineByteCount + 1))
+		time.Sleep(backstopSettings.MeasureInterval)
+		if !backstop.Over() {
+			t.Fatal("the backstop does not read over its line")
+		}
+		started := make(chan time.Duration, 1)
+		go func() {
+			release, ok := memory.acquireAttempt(ctx)
+			if !ok {
+				started <- -1
+				return
+			}
+			started <- 0
+			release()
+		}()
+		synctest.Wait()
+		select {
+		case <-started:
+			t.Fatal("the copy started with the backstop over its line")
+		default:
+		}
+		reading.Store(int64(backstopSettings.LineByteCount / 2))
+		start := time.Now()
+		elapsed := <-started
+		if 0 <= elapsed {
+			elapsed = time.Since(start)
+		}
+		if elapsed < 0 {
+			t.Fatalf("API_COPY_WAITS_OUT_ITS_REQUEST: the copy never looked at the backstop again and failed at the request's %s timeout", timeout)
+		}
+		if limit := backstopSettings.WaitInterval + backstopSettings.MeasureInterval; limit < elapsed {
+			t.Fatalf("the copy started %s after the reading fell under the line, want within one wait and one reading, %s", elapsed, limit)
+		}
+	})
+}
