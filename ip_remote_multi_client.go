@@ -304,7 +304,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		FlowRaceExitByteCount:              768,
 		FlowProbeByteCount:                 1856,
 		FlowProbeQuestionByteCount:         352,
-		FlowWindowPathByteCount:            288,
+		FlowWindowPathByteCount:            384,
 		FlowReceiveAckDestinationByteCount: 272,
 		FlowWindowStatsKeepCount:           8,
 
@@ -883,7 +883,7 @@ type MultiClientSettings struct {
 	// still leaves the races of its new flows room. An eighth: 64 KiB of the
 	// iOS extension's 512 KiB, room beside a full table for about 5 new TCP
 	// flows racing six exits at once with their stats paths and SYN retries
-	// (11.8 KB each), and a cap of 128 generations; a new flow short of race
+	// (12.4 KB each), and a cap of 128 generations; a new flow short of race
 	// room retires cheap generations for it (FlowLedgerRetireMaxCount).
 	// Outside [0, 1) leaves none.
 	FlowRaceLedgerFraction float64
@@ -928,8 +928,11 @@ type MultiClientSettings struct {
 	// its entry, its map slot and its share of its destination's source count
 	// (multiClientChannel.addSourceToEventBucketWithLock), from the path's
 	// first send until the bucket it was last sent in leaves the window.
-	// Measured 266-283 B a path (the same profiles, 505 and 1,499 paths);
-	// 288 B. Non-positive charges nothing.
+	// Measured 244-262 B a path with a destination of its own, and 368 B in a
+	// window of 512, whose maps have just doubled
+	// (TestMemoryBoundStatsWindowOfBusyDestinationsFitsItsCharge); 384 B, so
+	// the ledger covers the window at its worst (owner: the budget counts the
+	// real memory). Non-positive charges nothing.
 	FlowWindowPathByteCount ByteCount
 	// What one destination's receive-ack record in a channel's stats window
 	// retains, in bytes: its entry, its map slot and its first unresolved
@@ -945,8 +948,8 @@ type MultiClientSettings struct {
 	// The newest paths and the newest receive-ack destinations each channel's
 	// stats window keeps when a connection needs their room in
 	// FlowMemoryBudget; the older ones give way
-	// (ip_remote_multi_client_flow_memory.go). 8 holds 4.4 KB a channel, so
-	// eight channels keep 35 KB of the iOS extension's 512 KiB; an exit's
+	// (ip_remote_multi_client_flow_memory.go). 8 holds 5.1 KiB a channel, so
+	// eight channels keep 41 KiB of the iOS extension's 512; an exit's
 	// no-receive-ack verdict needs MinBlackholeDestinations corroborating
 	// destinations, one a BlackholeLoadCorroboration flows. Non-positive keeps
 	// none.

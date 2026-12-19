@@ -379,12 +379,13 @@ func TestReceiveAckEvidenceMatchesOneRecordABucket(t *testing.T) {
 	}
 }
 
-// What a busy destination's receive-ack record really retains fits its charge:
-// destinations that send in every bucket of the window, their offers resolved,
-// and those of a silent exit, whose offers never are and whose records count
-// every bucket. Measured as the live heap of a window with offers beside one
-// of the same sends without, at counts that just fill the record map's tables
-// and at one that has just doubled them. The paths beside them are logged.
+// What a busy destination's path and its receive-ack record really retain fit
+// their charges: destinations that send in every bucket of the window, their
+// offers resolved, and those of a silent exit, whose offers never are and
+// whose records count every bucket. Measured as the live heap of a window with
+// offers beside one of the same sends without, and of that one beside an empty
+// window of as many buckets, at counts that just fill the windows' maps and at
+// one that has just doubled them, when an entry costs the most.
 func TestMemoryBoundStatsWindowOfBusyDestinationsFitsItsCharge(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	type offers int
@@ -449,6 +450,9 @@ func TestMemoryBoundStatsWindowOfBusyDestinationsFitsItsCharge(t *testing.T) {
 				t.Errorf("%d destinations, silent %t: their receive-ack records retain %d bytes, past the %d they are charged",
 					destinationCount, offered == offersSilent, retained-pathRetained, charged-pathCharged)
 			}
+		}
+		if pathCharged < pathRetained-emptyRetained {
+			t.Errorf("%d paths retain %d bytes, past the %d they are charged", destinationCount, pathRetained-emptyRetained, pathCharged)
 		}
 	}
 }
