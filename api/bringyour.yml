@@ -47998,6 +47998,10 @@ components:
           type: string
         apply_url:
           type: string
+        provider:
+          description: Approved DNS host display name. Nameserver evidence alone cannot select a consent URL.
+          type: string
+          maxLength: 80
         records:
           type: array
           items:
