@@ -39,6 +39,97 @@ func TestTransferMemoryBudgetAccounting(t *testing.T) {
 	AssertEqual(t, released, kib(80))
 }
 
+// Small work's count (Count) is held in the budget and each ancestor beside
+// what they admit, never refused and never read by an admission: a count past
+// a child's total leaves its own and its root's reservations and queued
+// waiters as they were, the memory it reports (HeldByteCount) shows both, and
+// Uncount gives it back.
+func TestTransferMemoryBudgetCountsSmallWorkBesideWhatItAdmits(t *testing.T) {
+	root := NewTransferMemoryBudget(kib(64))
+	child := NewTransferMemoryBudgetWithParent(kib(32), root)
+	child.Count(kib(48))
+	AssertEqual(t, child.CountedByteCount(), kib(48))
+	AssertEqual(t, root.CountedByteCount(), kib(48))
+	AssertEqual(t, child.UsedByteCount(), ByteCount(0))
+	if !child.TryReserve(kib(32)) {
+		t.Fatal("a count kept the child from admitting its total")
+	}
+	AssertEqual(t, child.HeldByteCount(), kib(80))
+	AssertEqual(t, root.HeldByteCount(), kib(80))
+	AssertEqual(t, root.Stats().CountedByteCount, kib(48))
+	// a waiter is let through by a release alone, whatever is counted
+	reserved, waiter := root.tryReserveOrQueue(kib(48))
+	if reserved || waiter == nil {
+		t.Fatalf("the root admitted %t past its total", reserved)
+	}
+	child.Count(kib(16))
+	child.Release(kib(16))
+	select {
+	case <-waiter.ready:
+	default:
+		t.Fatal("the waiter was not admitted once the room was released")
+	}
+	root.Release(kib(48))
+	child.Release(kib(16))
+	child.Uncount(kib(64))
+	AssertEqual(t, root.CountedByteCount(), ByteCount(0))
+	AssertEqual(t, root.HeldByteCount(), ByteCount(0))
+	var none *TransferMemoryBudget
+	none.Count(kib(1))
+	none.Uncount(kib(1))
+	AssertEqual(t, none.HeldByteCount(), ByteCount(0))
+}
+
+// A count that passes the budget's total has its retainers give back what it
+// holds past the total, each its share by what it holds, or all they can
+// spare when that is less (countGivingWay); a count within the total takes
+// nothing.
+func TestTransferMemoryBudgetCountedWorkTakesTheRoomOfRetainedState(t *testing.T) {
+	budget := NewTransferMemoryBudget(kib(64))
+	first := &transferMemoryBudgetTestRetainer{budget: budget}
+	second := &transferMemoryBudgetTestRetainer{budget: budget}
+	first.retain(kib(24))
+	second.retain(kib(8))
+	budget.retainers.add(first)
+	budget.retainers.add(second)
+
+	budget.countGivingWay(kib(32))
+	AssertEqual(t, first.held, kib(24))
+	AssertEqual(t, second.held, kib(8))
+	budget.countGivingWay(kib(16))
+	AssertEqual(t, budget.HeldByteCount(), kib(64))
+	AssertEqual(t, first.held, kib(12))
+	AssertEqual(t, second.held, kib(4))
+	// more than they hold: all of it
+	budget.countGivingWay(kib(64))
+	AssertEqual(t, first.held, ByteCount(0))
+	AssertEqual(t, second.held, ByteCount(0))
+	AssertEqual(t, budget.HeldByteCount(), kib(112))
+	budget.Uncount(kib(112))
+}
+
+// State a test holds of a budget, counted, all of which it gives back on
+// request.
+type transferMemoryBudgetTestRetainer struct {
+	budget *TransferMemoryBudget
+	held   ByteCount
+}
+
+func (self *transferMemoryBudgetTestRetainer) retain(byteCount ByteCount) {
+	self.budget.Count(byteCount)
+	self.held += byteCount
+}
+
+func (self *transferMemoryBudgetTestRetainer) retainedByteCount() ByteCount {
+	return self.held
+}
+
+func (self *transferMemoryBudgetTestRetainer) releaseRetained(byteCount ByteCount) {
+	byteCount = min(byteCount, self.held)
+	self.held -= byteCount
+	self.budget.Uncount(byteCount)
+}
+
 // essential test 1a: concurrent reserve/release keeps exact balance (run
 // under -race in the suite)
 func TestTransferMemoryBudgetConcurrent(t *testing.T) {

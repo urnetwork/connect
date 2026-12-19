@@ -75,3 +75,37 @@ func (self *memoryRetainers) reclaim(missing func() ByteCount) bool {
 	}
 	return missing() <= 0
 }
+
+// Gives back what excess reports (the bytes the budget holds past its total;
+// not positive when it holds no more), or all the retainers can spare when
+// that is less: counted small work never waits or is refused, so the retained
+// state gives way as far as it can (TransferMemoryBudget.countGivingWay). Each
+// retainer gives its share by what it holds. The caller must hold no lock a
+// retainer takes.
+func (self *memoryRetainers) giveWay(excess func() ByteCount) {
+	excessByteCount := excess()
+	if excessByteCount <= 0 {
+		return
+	}
+	retainers := func() []memoryRetainer {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		return slices.Clone(self.retainers)
+	}()
+	retainedByteCounts := make([]ByteCount, len(retainers))
+	totalByteCount := ByteCount(0)
+	for i, retainer := range retainers {
+		retainedByteCounts[i] = retainer.retainedByteCount()
+		totalByteCount += retainedByteCounts[i]
+	}
+	if totalByteCount <= 0 {
+		return
+	}
+	excessByteCount = min(excessByteCount, totalByteCount)
+	for i, retainer := range retainers {
+		// rounded up, so that the shares make at least what is asked
+		if share := (excessByteCount*retainedByteCounts[i] + totalByteCount - 1) / totalByteCount; 0 < share {
+			retainer.releaseRetained(share)
+		}
+	}
+}

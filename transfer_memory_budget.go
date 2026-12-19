@@ -70,6 +70,10 @@ type TransferMemoryBudget struct {
 	// a build/load/teardown cycle (the message pool counts pattern)
 	reservedByteCount atomic.Int64
 	releasedByteCount atomic.Int64
+	// The memory of small work this budget and its descendants count beside
+	// what they admit (Count): never refused, never waited for, and never
+	// read by an admission.
+	countedByteCount atomic.Int64
 
 	// State retained against this budget that gives way to its owner's work in
 	// progress (tryReserveReclaiming).
@@ -451,6 +455,70 @@ func (self *TransferMemoryBudget) tryReserveAlone(byteCount ByteCount) bool {
 	return self.tryReserveWithLock(byteCount)
 }
 
+// Counts byteCount of memory held by small work, in this budget and each of
+// its ancestors, beside what they admit (owner 2026-12-19: count all, limit
+// the big). Only large work is admitted against a budget and may wait for it
+// (TryReserve, tryReserveOrQueue); small work (a flow's state, a race, a stats
+// path, a probe, a request's encodings and stacks) is counted, never refused
+// and never waited for, and no admission reads the count: a large operation
+// never waits on room small work holds, so nothing needed to free a share
+// waits on that share, and the small work's own count caps bound it. The
+// owner's memory report shows the count with what is admitted
+// (HeldByteCount), and the measured memory backstop (memory_backstop.go)
+// stops new work when the real memory nears its line. The caller gives back
+// exactly what it counted with Uncount. Never blocks; takes no lock.
+func (self *TransferMemoryBudget) Count(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	for budget := self; budget != nil; budget = budget.parent {
+		budget.countedByteCount.Add(int64(byteCount))
+	}
+}
+
+// Gives back byteCount that Count counted.
+func (self *TransferMemoryBudget) Uncount(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	for budget := self; budget != nil; budget = budget.parent {
+		if counted := budget.countedByteCount.Add(-int64(byteCount)); counted < 0 {
+			DefaultLogger().Errorf("[tmb]uncount below zero (%d)", counted)
+		}
+	}
+}
+
+// As Count, for small work that retained state gives way to: once the budget
+// holds more than its total, counted with admitted, its retainers give back
+// what it holds past its total, or all they can spare (memoryRetainers.giveWay).
+// The caller must hold no lock a retainer takes.
+func (self *TransferMemoryBudget) countGivingWay(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	self.Count(byteCount)
+	self.retainers.giveWay(func() ByteCount {
+		return self.HeldByteCount() + ByteCount(self.quotaByteCount.Load()) - self.totalByteCount.Load()
+	})
+}
+
+// The memory small work counts in the budget and its descendants (Count).
+func (self *TransferMemoryBudget) CountedByteCount() ByteCount {
+	if self == nil {
+		return 0
+	}
+	return ByteCount(self.countedByteCount.Load())
+}
+
+// What the budget holds in all: what it admits (UsedByteCount) and what small
+// work counts in it (CountedByteCount).
+func (self *TransferMemoryBudget) HeldByteCount() ByteCount {
+	if self == nil {
+		return 0
+	}
+	return ByteCount(self.usedByteCount.Load() + self.countedByteCount.Load())
+}
+
 // Release returns bytes to the budget
 func (self *TransferMemoryBudget) Release(byteCount ByteCount) {
 	root := self.admissionRoot()
@@ -736,6 +804,8 @@ type TransferMemoryBudgetStats struct {
 	UsedByteCount     ByteCount
 	ReservedByteCount ByteCount
 	ReleasedByteCount ByteCount
+	// What small work counts beside UsedByteCount (Count)
+	CountedByteCount ByteCount
 }
 
 func (self *TransferMemoryBudget) Stats() TransferMemoryBudgetStats {
@@ -773,6 +843,7 @@ func (self *TransferMemoryBudget) statsWithLock() TransferMemoryBudgetStats {
 		QuotaByteCount:    self.quotaByteCount.Load(),
 		ReservedByteCount: self.reservedByteCount.Load(),
 		ReleasedByteCount: self.releasedByteCount.Load(),
+		CountedByteCount:  ByteCount(self.countedByteCount.Load()),
 	}
 }
 
