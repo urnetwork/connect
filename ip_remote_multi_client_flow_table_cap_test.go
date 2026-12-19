@@ -377,7 +377,7 @@ func TestMultiClientFlowTableCapRetirementLeavesNoIndexEntry(t *testing.T) {
 			for group, paths := range multiClient.affinityIp4Paths {
 				for path := range paths {
 					affinityEntryCount += 1
-					if update := multiClient.ip4PathUpdates[path]; update == nil || !multiClient.flowUpdates[update] || !update.affinityIp4Paths[group] {
+					if update := multiClient.ip4PathUpdates[path]; update == nil || !multiClient.flowUpdates[update] || !update.affinityIp4Paths.has(group) {
 						t.Errorf("an affinity entry of %v names a tuple with no held generation in its group", path)
 					}
 				}

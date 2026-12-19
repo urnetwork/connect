@@ -124,7 +124,7 @@ func TestMemoryBoundMultiClientAffinityEntriesFollowTheirGenerations(t *testing.
 						for group, paths := range multiClient.affinityIp4Paths {
 							for path := range paths {
 								c.entries += 1
-								if update := multiClient.ip4PathUpdates[path]; !live(update) || !update.affinityIp4Paths[group] {
+								if update := multiClient.ip4PathUpdates[path]; !live(update) || !update.affinityIp4Paths.has(group) {
 									c.orphans += 1
 								}
 							}
@@ -137,7 +137,7 @@ func TestMemoryBoundMultiClientAffinityEntriesFollowTheirGenerations(t *testing.
 						for group, paths := range multiClient.affinityIp6Paths {
 							for path := range paths {
 								c.entries += 1
-								if update := multiClient.ip6PathUpdates[path]; !live(update) || !update.affinityIp6Paths[group] {
+								if update := multiClient.ip6PathUpdates[path]; !live(update) || !update.affinityIp6Paths.has(group) {
 									c.orphans += 1
 								}
 							}

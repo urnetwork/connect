@@ -535,6 +535,23 @@ func (weightedGlobalRandomSource) Shuffle(n int, swap func(i int, j int)) {
 	mathrand.Shuffle(n, swap)
 }
 
+// Shuffles values with random: the global source through math/rand/v2's
+// Shuffle directly, the call the source makes, where the swap closure stays on
+// the stack, and any other source through its own Shuffle. A closure passed
+// through a type parameter's method escapes, so a weighted shuffle allocated
+// one each call.
+func weightedRandomShuffle[T any, R weightedRandomSource](values []T, random R) {
+	if _, ok := any(random).(weightedGlobalRandomSource); ok {
+		mathrand.Shuffle(len(values), func(i int, j int) {
+			values[i], values[j] = values[j], values[i]
+		})
+		return
+	}
+	random.Shuffle(len(values), func(i int, j int) {
+		values[i], values[j] = values[j], values[i]
+	})
+}
+
 func WeightedShuffle[T comparable](values []T, weights map[T]float32) {
 	WeightedShuffleWithEntropy[T](values, weights, float32(0))
 }
@@ -548,9 +565,7 @@ func WeightedShuffleWithEntropy[T comparable](values []T, weights map[T]float32,
 func weightedShuffleWithEntropy[T comparable, R weightedRandomSource](values []T, weights map[T]float32, entropy float32, random R) {
 	n := len(values)
 
-	random.Shuffle(n, func(i int, j int) {
-		values[i], values[j] = values[j], values[i]
-	})
+	weightedRandomShuffle(values, random)
 
 	netRemaining := float32(0)
 	for j := 0; j < n; j += 1 {
@@ -590,9 +605,7 @@ func WeightedShuffleFuncWithEntropy[T any](values []T, weight func(T) float32, e
 func weightedShuffleFuncWithEntropy[T any, R weightedRandomSource](values []T, weight func(T) float32, entropy float32, random R) {
 	n := len(values)
 
-	random.Shuffle(n, func(i int, j int) {
-		values[i], values[j] = values[j], values[i]
-	})
+	weightedRandomShuffle(values, random)
 
 	netRemaining := float32(0)
 	for j := 0; j < n; j += 1 {

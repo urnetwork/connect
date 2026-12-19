@@ -54,7 +54,7 @@ func TestOrderedConnectEvidenceKeepsOverflowClockConservative(t *testing.T) {
 func TestOrderedConnectReturnCannotSpendForeignOrReplacedSelection(t *testing.T) {
 	channel := newConnectAdmissionTestChannel(t)
 	update := &multiClientChannelUpdate{
-		ctx: t.Context(), synGenerationNumber: 10, synGenerationSeen: true, sequenceAdmissionEpoch: 3,
+		parentCtx: t.Context(), synGenerationNumber: 10, synGenerationSeen: true, sequenceAdmissionEpoch: 3,
 		sequenceSourceId: NewId(),
 	}
 	update.selectAffinityClient(channel)

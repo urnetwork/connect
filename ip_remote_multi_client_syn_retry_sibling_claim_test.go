@@ -199,7 +199,7 @@ func TestNativeSynRetryQueuedSiblingKeepsControlFences(t *testing.T) {
 		ctx := context.Background()
 		client := &multiClientChannel{ctx: ctx}
 		update := &multiClientChannelUpdate{
-			ctx: ctx, sequenceAdmissionEpoch: 7, synGenerationSeen: true, synGenerationNumber: 1321,
+			parentCtx: ctx, sequenceAdmissionEpoch: 7, synGenerationSeen: true, synGenerationNumber: 1321,
 			race: &multiClientChannelUpdateRace{
 				collapseOrder: order,
 				clientStates:  map[*multiClientChannel]*multiClientChannelRaceClientState{client: {}},

@@ -5523,6 +5523,10 @@ func (self *PlatformTransport) runH3(
 						} else {
 							message = datagramReassembler.Accept(datagram, time.Now())
 						}
+						// the fragment is copied into the message: its buffer
+						// goes back to the connection (quic-go's
+						// Conn.ReleaseDatagram)
+						conn.ReleaseDatagram(datagram)
 						if message == nil {
 							continue
 						}

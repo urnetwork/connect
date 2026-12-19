@@ -2601,10 +2601,25 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	} else {
 		queryCtx, queryCancel = context.WithCancel(self.ctx)
 	}
+	fallbackWorker := fallback != nil && 0 < localFallbackTimeout
+	// a stale answer can only come from an entry already stale-usable now: an
+	// entry fresh now was answered from the cache (answerFromCache)
+	tunnelCache, tunnelCachePrimary := self.activeTunnelDohCache()
+	staleWorker := false
+	if 0 < staleAnswerTimeout {
+		_, staleWorker = tunnelCache.staleLookup(recordType, domain, time.Now())
+	}
 	// the fallback and stale workers end at any answer, a stale one included;
 	// the tunnel worker ends only at a fresh answer, so it refreshes the cache
-	// behind a stale one
-	answeredCtx, answeredCancel := context.WithCancel(queryCtx)
+	// behind a stale one. The tunnel worker tells them it answered fresh
+	// (tunnelOk). Built for those workers only.
+	var answeredCtx context.Context
+	var answeredCancel context.CancelFunc
+	var tunnelOk chan struct{}
+	if fallbackWorker || staleWorker {
+		answeredCtx, answeredCancel = context.WithCancel(queryCtx)
+		tunnelOk = make(chan struct{})
+	}
 
 	// reply delivers the first successful resolution to every attached responder, exactly
 	// once, at its TTL (answerTtl). A failure — no records and no authoritative no-record
@@ -2697,14 +2712,6 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		}
 	}
 
-	fallbackWorker := fallback != nil && 0 < localFallbackTimeout
-	// a stale answer can only come from an entry already stale-usable now: an
-	// entry fresh now was answered from the cache (answerFromCache)
-	tunnelCache, tunnelCachePrimary := self.activeTunnelDohCache()
-	staleWorker := false
-	if 0 < staleAnswerTimeout {
-		_, staleWorker = tunnelCache.staleLookup(recordType, domain, time.Now())
-	}
 	workers := 1
 	if fallbackWorker {
 		workers += 1
@@ -2716,6 +2723,10 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		self.inflightLock.Lock()
 		defer self.inflightLock.Unlock()
 		fl.workers = workers
+		if answeredCancel == nil {
+			fl.cancel = queryCancel
+			return
+		}
 		fl.cancel = func() {
 			answeredCancel()
 			queryCancel()
@@ -2728,7 +2739,6 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	// ResolveTimeout, so a slow attempt waits for the tunnel rather than failing fast; while
 	// it is warm an attempt ends at WarmAttemptTimeout and the flight retries at once
 	// through other servers and connections.
-	tunnelOk := make(chan struct{})
 	go HandleError(func() {
 		defer workerDone()
 		tunnelDohGeneration := self.tunnelDohGeneration.Load()
@@ -2738,7 +2748,9 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 		if (0 < len(result.addrs) || result.authoritative) && !result.stale {
 			// the tunnel path works: restore the full fallback handicap (see tunnelDohCold)
 			self.markTunnelDohProvenForGeneration(tunnelDohGeneration)
-			close(tunnelOk) // the tunnel won — signal the fallback to skip its local query (no leak)
+			if tunnelOk != nil {
+				close(tunnelOk) // the tunnel won — signal the fallback to skip its local query (no leak)
+			}
 		} else {
 			// a failure here includes losing the fallback race (reply cancels the shared
 			// ctx) and an answer only stale: one loss can be a hiccup, a run of losses means
@@ -2857,11 +2869,19 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			queryCtx, queryCancel = context.WithCancel(self.ctx)
 		}
 		defer queryCancel()
+		fallbackWorker := fallback != nil && 0 < localFallbackTimeout
 		// the fallback and stale workers end at any answer, a stale one
 		// included; the tunnel worker ends only at a fresh answer, so it
-		// refreshes the cache behind a stale one
-		answeredCtx, answeredCancel := context.WithCancel(queryCtx)
-		defer answeredCancel()
+		// refreshes the cache behind a stale one. The tunnel worker tells
+		// them it answered fresh (tunnelOk). Built for those workers only.
+		var answeredCtx context.Context
+		var answeredCancel context.CancelFunc
+		var tunnelOk chan struct{}
+		if fallbackWorker || staleWorker {
+			answeredCtx, answeredCancel = context.WithCancel(queryCtx)
+			defer answeredCancel()
+			tunnelOk = make(chan struct{})
+		}
 
 		type rawForwardResult struct {
 			response []byte
@@ -2871,7 +2891,6 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			origin dnsAnswerOrigin
 		}
 		results := make(chan rawForwardResult, 3)
-		tunnelOk := make(chan struct{})
 		var workers sync.WaitGroup
 
 		workers.Add(1)
@@ -2882,7 +2901,9 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			result, primary := self.forwardTunnelDoh(queryCtx, qType, domain)
 			if result.usable && !result.stale {
 				self.markTunnelDohProvenForGeneration(tunnelDohGeneration)
-				close(tunnelOk)
+				if tunnelOk != nil {
+					close(tunnelOk)
+				}
 			} else {
 				self.recordTunnelDohFailure(tunnelDohGeneration)
 			}
@@ -2894,7 +2915,7 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			}
 		})
 
-		if fallback != nil && 0 < localFallbackTimeout {
+		if fallbackWorker {
 			workers.Add(1)
 			go HandleError(func() {
 				defer workers.Done()
@@ -2957,7 +2978,9 @@ func (self *UpgradeMux) startRawForwardPipeline(key DohKey, fl *dnsFlight, qType
 			succeeded = true
 			if result.stale {
 				// the tunnel worker goes on to refresh the cache
-				answeredCancel()
+				if answeredCancel != nil {
+					answeredCancel()
+				}
 			} else {
 				queryCancel()
 			}
@@ -3226,6 +3249,12 @@ func DnsQueryHasOpt(p *dnsmessage.Parser) bool {
 // response carries one. A response with no OPT record, or one that does not
 // parse or repack, is returned as it is.
 func DnsResponseWithoutOpt(response []byte) []byte {
+	// a response that walks to its additional records with no OPT record
+	// among them is returned as the unpack would return it, without unpacking
+	// it: a response that has one, or that does not walk, is unpacked
+	if found, ok := dnsResponseHasOpt(response); ok && !found {
+		return response
+	}
 	var message dnsmessage.Message
 	if err := message.Unpack(response); err != nil {
 		return response
@@ -3240,11 +3269,46 @@ func DnsResponseWithoutOpt(response []byte) []byte {
 		return response
 	}
 	message.Additionals = additionals
-	packed, err := message.Pack()
+	// Pack's bytes, into a buffer of the response's size, which a response
+	// less its OPT record fits as a rule, not Pack's 512 bytes
+	packed, err := message.AppendPack(make([]byte, 0, len(response)))
 	if err != nil {
 		return response
 	}
 	return packed
+}
+
+// Whether a DNS response has an OPT record in its additional section, read in
+// place: ok is false for a response that does not walk to the section's end.
+func dnsResponseHasOpt(response []byte) (found bool, ok bool) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(response); err != nil {
+		return false, false
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return false, false
+	}
+	if err := p.SkipAllAnswers(); err != nil {
+		return false, false
+	}
+	if err := p.SkipAllAuthorities(); err != nil {
+		return false, false
+	}
+	for {
+		header, err := p.AdditionalHeader()
+		if err == dnsmessage.ErrSectionDone {
+			return found, true
+		}
+		if err != nil {
+			return false, false
+		}
+		if header.Type == dnsmessage.TypeOPT {
+			found = true
+		}
+		if err := p.SkipAdditional(); err != nil {
+			return false, false
+		}
+	}
 }
 
 // parseHttpsHints extracts the ipv4hint (SvcParamKey 4) and ipv6hint (key 6) addresses from the
@@ -3428,15 +3492,19 @@ func (self *UpgradeMux) forwardTunnelDoh(ctx context.Context, qType dnsmessage.T
 // buildDnsStatusResponse builds a header+question-only response: `rcode` (SERVFAIL for a
 // forward that can never answer) and/or the TC bit (an answer that exceeds UDP/53). Used by
 // the SVCB/HTTPS forward path to fail fast — the claimed type must never be a black hole.
+//
+// Built in a buffer of its size (the header, 12 bytes, and the question: its name's labels and
+// the root, its type and class), not NewBuilder's 512 bytes, and without a compression map: the
+// question's name is the response's one name, which compression leaves as it is.
 func buildDnsStatusResponse(id uint16, question dnsmessage.Question, rcode dnsmessage.RCode, truncated bool) ([]byte, error) {
-	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+	size := 12 + int(question.Name.Length) + 1 + 4
+	builder := dnsmessage.NewBuilder(make([]byte, 0, size), dnsmessage.Header{
 		ID:                 id,
 		Response:           true,
 		RecursionAvailable: true,
 		Truncated:          truncated,
 		RCode:              rcode,
 	})
-	builder.EnableCompression()
 	if err := builder.StartQuestions(); err != nil {
 		return nil, err
 	}
@@ -3447,7 +3515,23 @@ func buildDnsStatusResponse(id uint16, question dnsmessage.Question, rcode dnsme
 }
 
 func buildDnsResponse(id uint16, question dnsmessage.Question, addrs []netip.Addr, ttl uint32) ([]byte, error) {
-	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+	// the response's size, not NewBuilder's 512 bytes: the header (12), the
+	// question's name (its labels and the root), type and class (4), and an
+	// answer an address of the question's family, its name compressed to
+	// the question's (2), its type, class, ttl and data length (10) and the
+	// address
+	addressLength := 0
+	switch question.Type {
+	case dnsmessage.TypeA:
+		addressLength = 4
+	case dnsmessage.TypeAAAA:
+		addressLength = 16
+	}
+	size := 12 + int(question.Name.Length) + 1 + 4
+	if 0 < addressLength {
+		size += len(addrs) * (2 + 10 + addressLength)
+	}
+	builder := dnsmessage.NewBuilder(make([]byte, 0, size), dnsmessage.Header{
 		ID:                 id,
 		Response:           true,
 		RecursionAvailable: true,

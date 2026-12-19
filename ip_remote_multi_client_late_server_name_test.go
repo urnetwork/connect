@@ -76,7 +76,7 @@ func TestLateServerNameEstablishedFlowKeepsItsExit(t *testing.T) {
 	// specifically, flow 1 was never added to the server-name group. this is
 	// what fails if anyone reimplements this by backfilling in
 	// invalidateServerNames
-	AssertEqual(t, update1.affinityIp4Paths[(&IpPath{ServerName: "foo.com"}).ToIp4Path()], false)
+	AssertEqual(t, update1.affinityIp4Paths.has((&IpPath{ServerName: "foo.com"}).ToIp4Path()), false)
 }
 
 // the destination groups are read as donors, never joined

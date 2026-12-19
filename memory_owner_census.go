@@ -249,7 +249,7 @@ func (self *RemoteUserNatMultiClient) MemoryOwnerCensus() MultiClientOwnerCensus
 	self.stateLock.Lock()
 	out.Flows = int64(len(self.flowUpdates))
 	for flow := range self.flowUpdates {
-		if flow.ctx != nil && flow.ctx.Err() != nil {
+		if flow.parentCtx != nil && flow.IsDone() {
 			out.CanceledFlows++
 		}
 		if !flow.receivedInbound.Load() {
