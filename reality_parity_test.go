@@ -27,6 +27,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"slices"
@@ -510,7 +511,8 @@ func TestExtenderRealityOpenMatchesVettedServer(t *testing.T) {
 	}
 }
 
-// The server's checks of an opened plaintext, against the fields read here.
+// The server's checks of an opened plaintext, against the fields read here, at
+// every skew of the clock, 292 years and more either way included.
 func TestExtenderRealitySessionIdChecksMatchTheFields(t *testing.T) {
 	parityRand := newVettedParityRand(t)
 	const window = 2 * time.Minute
@@ -538,6 +540,14 @@ func TestExtenderRealitySessionIdChecksMatchTheFields(t *testing.T) {
 				if inWindow := ExtenderRealitySessionIdInWindow(plaintext, now, window); inWindow != (skewNanos <= int64(window)) {
 					t.Fatalf("a skew of %s: in window %t", time.Duration(sign*skewNanos), inWindow)
 				}
+			}
+		}
+		// where a difference of times saturates at the least or the greatest
+		// duration, and past it
+		sealedTime := time.Unix(0, sealedNanos)
+		for _, now := range []time.Time{{}, sealedTime.Add(math.MinInt64), sealedTime.Add(math.MinInt64).Add(-1), sealedTime.Add(math.MaxInt64), sealedTime.Add(math.MaxInt64).Add(1)} {
+			if ExtenderRealitySessionIdInWindow(plaintext, now, window) {
+				t.Fatalf("a clock at %s is in the window of %s", now, sealedTime)
 			}
 		}
 	}
