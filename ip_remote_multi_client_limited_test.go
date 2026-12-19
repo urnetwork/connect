@@ -756,7 +756,7 @@ func TestNamedLookupsTakeTheFreshLabels(t *testing.T) {
 	}
 	sticky.setRequestSizing(1, 1)
 	sticky.stickyRedial.Remember(destination, remembered)
-	redial, ok, err := sticky.enumerateStickyRedial(nil, "quality")
+	redial, ok, _, err := sticky.enumerateStickyRedial(nil, "quality")
 	if err != nil || !ok {
 		t.Fatalf("redial %v %v", ok, err)
 	}

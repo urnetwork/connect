@@ -14435,6 +14435,13 @@ type multiClientWindow struct {
 	stickyBackupHeld   stickyBackupHeld
 	stickyBackupSwitch stickyRedial
 	stickyPlaceTries   stickyPlaceTries
+	// How many exits the user named became due in stickyRedial,
+	// stickyBackupLoss and stickyBackupSwitch, and the lock an exit is
+	// remembered in or taken from them under, so a round reads the count with
+	// the exit it takes (rememberStickyNamed, takeStickyNamed). Orders after
+	// stateLock and before the slots' own locks.
+	stickyNamedLock  sync.Mutex
+	stickyNamedCount uint64
 
 	// --- recent exits (see ip_remote_multi_client_recent_exits.go) ---
 
@@ -15410,6 +15417,16 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		listingRetired := func() bool {
 			return self.currentProfileGeneration() != listingGeneration
 		}
+		// Each destination carries the count of the exits the user named that
+		// it was listed under, read before its request, or as the round took
+		// the named exit it is (enumeratedDestination.stickyNamedGeneration).
+		// A listing out while a sticky window loses its fixed exit is of no
+		// use (stickyNamedRefuses), so the round drops the rest of it and the
+		// next round asks for the named exit.
+		namedRetired := func(enumerated enumeratedDestination) bool {
+			namedGeneration, _ := self.stickyNamedGeneration()
+			return namedGeneration != enumerated.stickyNamedGeneration
+		}
 
 		// deadline-wrapped: a hung platform API surfaces here as an error on
 		// the ordinary retry cadence instead of wedging this goroutine (and
@@ -15583,6 +15600,10 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					continue
 				}
 
+				if namedRetired(enumerated) {
+					// listed before an exit the user named became due
+					return
+				}
 				if demandRead == nil && !probeOnly && (!self.strictDiscoveryAdmissible() || self.balanceListingHeld() || self.idleRefillListingHeld() || self.coldHoldListingHeld() || self.limitedListingHeld()) {
 					return
 				}
@@ -15592,8 +15613,9 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					if serviceOwner != nil && !self.serviceRefreshLive(serviceOwner) {
 						return
 					}
-					// a mint retry can outlast a profile change
-					if listingRetired() {
+					// a mint retry can outlast a profile change, or an exit
+					// the user named becoming due
+					if listingRetired() || namedRetired(enumerated) {
 						return
 					}
 					timeout := expirationTime.Sub(time.Now())
@@ -15712,6 +15734,16 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 						recentExit:                     enumerated.recentExit,
 						cooloffListing:                 cooloffListing,
 						profileGeneration:              listingGeneration,
+						stickyNamedGeneration:          enumerated.stickyNamedGeneration,
+					}
+					if enumerated.stickyRedial {
+						// The pass that takes a named exit evaluates it alone
+						// and asks for nothing more (expand), so what asked for
+						// this round, the refusal of a candidate listed before
+						// the exit became due included, asks for no other: a
+						// round now would count a try of a backup place still
+						// in evaluation as failed. The next pass asks again.
+						generatorNotify = self.generatorMonitor.NotifyChannel()
 					}
 					offered := self.offerPassCandidate(demandRead, args, time.Now().Add(timeout), serviceOwner)
 					if !offered {
@@ -16755,6 +16787,7 @@ func (self *multiClientWindow) resize() {
 				self.stateLock.Unlock()
 			}
 			passProfileGeneration := self.currentProfileGeneration()
+			passNamedGeneration, _ := self.stickyNamedGeneration()
 			passCandidateCount := self.expandCandidateCount.Load()
 			passCarrierRefusedCount := self.expandCarrierRefusedCount.Load()
 			addedCount = self.expand(
@@ -16778,10 +16811,12 @@ func (self *multiClientWindow) resize() {
 			// neither starts the expansion backoff nor clears it, and neither
 			// does a pass whose mints were all refused, nor one that built no
 			// candidate because no carrier was free for it
-			// (ip_remote_multi_client_carrier.go)
+			// (ip_remote_multi_client_carrier.go), nor one during which an exit
+			// the user named became due (stickyNamedGeneration)
 			carrierStarved := self.expandCandidateCount.Load() == passCandidateCount &&
 				self.expandCarrierRefusedCount.Load() != passCarrierRefusedCount
-			if !fixedDestination && self.currentProfileGeneration() == passProfileGeneration {
+			namedGeneration, _ := self.stickyNamedGeneration()
+			if !fixedDestination && self.currentProfileGeneration() == passProfileGeneration && namedGeneration == passNamedGeneration {
 				if 0 < addedCount && (refresh.owner == nil || refresh.update.receivedInbound.Load()) {
 					self.noteDiscoveryExpandAdmitted()
 				} else if !carrierStarved && !self.expandPassOnlyRefusedMints(passCandidateCount) {
@@ -17157,6 +17192,7 @@ func (self *multiClientWindow) expand(
 		installed := false
 		excluded := false
 		profileRetired := false
+		namedRetired := false
 		exclusions, exclusionsOk := self.generator.(multiClientGeneratorExclusions)
 		if admissible || strictHandover != nil {
 			func() {
@@ -17179,6 +17215,13 @@ func (self *multiClientWindow) expand(
 				// finds the new generation
 				if args.profileGeneration != self.profileGeneration {
 					profileRetired = true
+					return
+				}
+				// an exit the user named became due while the candidate was
+				// being evaluated, as when the fixed exit a window waits for is
+				// back
+				if self.stickyNamedRefuses(args) {
+					namedRetired = true
 					return
 				}
 				if strictHandover != nil {
@@ -17207,10 +17250,12 @@ func (self *multiClientWindow) expand(
 				installed = true
 			}()
 		}
-		if excluded || profileRetired {
+		if excluded || profileRetired || namedRetired {
 			reason := "excluded"
 			if profileRetired {
 				reason = "profile_changed"
+			} else if namedRetired {
+				reason = "sticky_named"
 			}
 			self.log.Infof("%s\n", relEvent(
 				"expand_decline",
@@ -19131,6 +19176,13 @@ type multiClientChannelArgs struct {
 	// admits it only while it still holds it
 	// (multiClientWindow.SetPerformanceProfile).
 	profileGeneration uint64
+
+	// How many exits the user named had become due in the window when the
+	// destination was listed, read before the round's discovery request, or
+	// when the round took the named exit it is (takeStickyNamed). A sticky
+	// window neither builds nor admits a candidate listed before the newest
+	// (stickyNamedRefuses). Zero in every other window.
+	stickyNamedGeneration uint64
 
 	// contractStatus preserves the identity of the channel whose contract
 	// manager emitted a result. The public constructor callback does not carry
