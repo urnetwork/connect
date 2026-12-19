@@ -61,12 +61,12 @@ const (
 	// next to it)
 	dohQueryReserveByteCount = maxDohResponseBytes
 	// dohConnReserveByteCount is the dns memory target charge of one connection a DoH cache's
-	// http clients dial, from before its dial until it closes (dohCacheLifecycle.connDialContext):
-	// the most one was measured to retain while its dial or tls handshake waits on a tunnel that
-	// carries nothing yet (TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger,
-	// TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger): its goroutines'
-	// stacks, its tls client state and, through the tun, its race workers and gVisor endpoint.
-	// The pooled connection it becomes holds the same charge while it stays open.
+	// http clients dial, from before its dial until it closes (dohCacheLifecycle.connDialContext).
+	// A dial whose tcp or tls handshake waits on a tunnel that carries nothing yet retains 38-45
+	// KB with the request that waits for it (128 at once): its goroutines' stacks, its tls client
+	// state and, through the tun, its race workers and gVisor endpoint. The pooled connection it
+	// becomes holds the same charge while it stays open, for its HTTP/2, tls and net/http state,
+	// about 32 KB, and its read loop (TestMemoryBoundIosDnsPooledConnectionsFitTheDnsLedger).
 	dohConnReserveByteCount = 48 * 1024
 	// dnsLookupReserveByteCount is the dns memory target reservation for one plain-dns LookupIP
 	// (small udp/tcp exchanges via net.Resolver, no doh response body)

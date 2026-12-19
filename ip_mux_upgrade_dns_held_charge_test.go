@@ -243,6 +243,37 @@ func TestDnsBurstOnFullCachesKeepsItsConcurrency(t *testing.T) {
 	})
 }
 
+// Questions stalled on their requests leave the requests their quarter of the
+// dns target, however many are asked: on a 1-MiB target whose question cap
+// alone would let them hold 1.5 MiB, every request slot still reaches a
+// server. Without that the questions, which are charged first, would hold
+// the room their own requests wait for until their ResolveTimeout.
+func TestDnsStalledQuestionsLeaveTheirRequestsRoom(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		servers := newDnsFailoverServers(t)
+		servers.ride(dnsFailoverServerA, dnsFailoverStalledExit)
+		servers.ride(dnsFailoverServerB, dnsFailoverStalledExit)
+		servers.stall(dnsFailoverStalledExit)
+		target := NewMemoryTarget(mib(1))
+		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, func(settings *UpgradeMuxSettings) {
+			settings.Dns.MemoryTarget = target
+			settings.Dns.MaxInflightQueries = 96
+		})
+		defer harness.close()
+		for index := range 96 {
+			harness.send(fmt.Sprintf("stalled-%02d.example", index), dnsmessage.TypeA, uint16(0x0901+index))
+		}
+		synctest.Wait()
+		slotCount := cap(harness.cache.remoteClient.httpSem)
+		if requestCount := len(servers.recorded()); requestCount != slotCount {
+			t.Errorf("DNS_QUESTIONS_STARVE_THEIR_REQUESTS: %d requests reached the servers beside the stalled questions, want the %d slots taken", requestCount, slotCount)
+		}
+		if used := target.Used(); target.Capacity() < used {
+			t.Errorf("%d bytes of the target are used, past its %d", used, target.Capacity())
+		}
+	})
+}
+
 // A listener of in-memory connections.
 type dnsHeldChargeListener struct {
 	conns chan net.Conn

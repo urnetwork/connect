@@ -119,29 +119,34 @@ func (self *MemoryTarget) AddReclaimer(reclaim func(byteCount ByteCount)) func()
 
 // Asks the holders of retained state (AddReclaimer) for the room byteCount
 // lacks beside keepByteCount left free, one holder at a time until it is
-// there. It takes nothing: another admission may take the room first.
-func (self *MemoryTarget) Reclaim(byteCount ByteCount, keepByteCount ByteCount) {
+// there, and reports whether it is. It takes nothing: another admission may
+// take the room first, so a caller tries again for as long as it is told the
+// room was made. An unlimited target has nothing to make.
+func (self *MemoryTarget) Reclaim(byteCount ByteCount, keepByteCount ByteCount) bool {
 	if self == nil {
-		return
+		return false
 	}
 	self.stateLock.Lock()
 	reclaimers := self.reclaimers
+	capacity := self.capacity
 	self.stateLock.Unlock()
-	for _, reclaimer := range slices.Backward(reclaimers) {
-		lackedByteCount := func() ByteCount {
-			self.stateLock.Lock()
-			defer self.stateLock.Unlock()
-			if self.capacity <= 0 {
-				return 0
-			}
-			// negative when used passed the capacity
-			return byteCount + keepByteCount - (self.capacity - self.used)
-		}()
-		if lackedByteCount <= 0 {
-			return
-		}
-		reclaimer.reclaim(lackedByteCount)
+	if capacity <= 0 {
+		return false
 	}
+	lackedByteCount := func() ByteCount {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		// the headroom is negative when used passed the capacity
+		return byteCount + keepByteCount - (self.capacity - self.used)
+	}
+	for _, reclaimer := range slices.Backward(reclaimers) {
+		n := lackedByteCount()
+		if n <= 0 {
+			return true
+		}
+		reclaimer.reclaim(n)
+	}
+	return lackedByteCount() <= 0
 }
 
 // Acquire takes `byteCount` from the target, waiting for headroom once the
@@ -155,7 +160,6 @@ func (self *MemoryTarget) Acquire(ctx context.Context, byteCount ByteCount) bool
 	if self == nil {
 		return true
 	}
-	reclaimed := false
 	for {
 		var notify chan struct{}
 		self.stateLock.Lock()
@@ -164,18 +168,17 @@ func (self *MemoryTarget) Acquire(ctx context.Context, byteCount ByteCount) bool
 			self.stateLock.Unlock()
 			return true
 		}
-		if !reclaimed && 0 < len(self.reclaimers) {
-			self.stateLock.Unlock()
-			self.Reclaim(byteCount, 0)
-			reclaimed = true
-			continue
-		}
-		reclaimed = false
 		if self.notify == nil {
 			self.notify = make(chan struct{})
 		}
 		notify = self.notify
 		self.stateLock.Unlock()
+
+		// the wait was armed first, so no release after the check is missed;
+		// one of the reclaim's own that was not enough only ends it early
+		if self.Reclaim(byteCount, 0) {
+			continue
+		}
 
 		select {
 		case <-ctx.Done():
