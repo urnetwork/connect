@@ -1515,6 +1515,13 @@ type PlatformTransport struct {
 	// NextConnectTime staircase, since a network change is a legitimate
 	// fresh start.
 	kickMonitor *Monitor
+	// The dials in flight that the next notify of kickMonitor cancels
+	// (cancelOnKick), newest first. kickWatchLock is a leaf lock that guards
+	// only this list; notifyKick takes the whole list and cancels it after
+	// releasing the lock. A runner has at most one watch at a time, so the
+	// list holds at most one watch per mode runner of this transport.
+	kickWatchLock sync.Mutex
+	kickWatchHead *kickWatch
 	// kickGeneration counts kicks. A runner records it when an iteration
 	// starts and compares it at every decision point, so a kick that lands
 	// while the runner is not parked on the monitor (mid-dial, or while the
@@ -1681,7 +1688,7 @@ func (self *PlatformTransport) Kick() {
 	// first sees it close, and one that fetches it later sees the generation
 	self.lastKickNanos.Store(time.Now().UnixNano())
 	self.kickGeneration.Add(1)
-	self.kickMonitor.NotifyAll()
+	self.notifyKick()
 	// h1 has not failed on the new path
 	self.setH1DialFailed(false)
 }
@@ -1711,30 +1718,87 @@ func (self *PlatformTransport) kicked(generation uint64) bool {
 	return self.kickGeneration.Load() != generation
 }
 
+// notifyKick wakes the kick monitor's waiters, then cancels every dial in
+// flight that a watch registered before this notify (cancelOnKick). A kick
+// and a closing hold (updateHold) notify through here. The cancels run on
+// the notifying goroutine, after the watch lock is released.
+func (self *PlatformTransport) notifyKick() {
+	self.kickMonitor.NotifyAll()
+	var head *kickWatch
+	func() {
+		self.kickWatchLock.Lock()
+		defer self.kickWatchLock.Unlock()
+		head = self.kickWatchHead
+		self.kickWatchHead = nil
+		// unlinked watches are this notify's alone: a later stop leaves them
+		// be, so their links can be read below without the lock
+		for watch := head; watch != nil; watch = watch.next {
+			watch.linked = false
+		}
+	}()
+	for watch := head; watch != nil; watch = watch.next {
+		watch.cancel()
+	}
+}
+
+// A dial's registration with its transport's kick notify (cancelOnKick).
+// Linked into PlatformTransport.kickWatchHead while linked is true. The
+// transport's kickWatchLock guards the links while the watch is linked; once a
+// notify unlinks it, its next is that notify's to read.
+type kickWatch struct {
+	transport  *PlatformTransport
+	cancel     context.CancelFunc
+	prev, next *kickWatch
+	linked     bool
+}
+
+// stop ends the watch without canceling. Safe to call more than once.
+func (self *kickWatch) stop() {
+	transport := self.transport
+	transport.kickWatchLock.Lock()
+	defer transport.kickWatchLock.Unlock()
+	if !self.linked {
+		return
+	}
+	self.linked = false
+	if self.prev == nil {
+		transport.kickWatchHead = self.next
+	} else {
+		self.prev.next = self.next
+	}
+	if self.next != nil {
+		self.next.prev = self.prev
+	}
+	self.prev, self.next = nil, nil
+}
+
 // cancelOnKick cancels a dial when the transport is kicked after
-// `generation`. The returned stop ends the watch without canceling; call it
-// once the dial returns.
+// `generation`, or when the next kick or closing hold notifies the kick
+// monitor (notifyKick). The returned stop ends the watch without canceling;
+// call it once the dial returns. The watch is a registration the notify
+// cancels, not a goroutine of its own: a dial attempt starts none.
 func (self *PlatformTransport) cancelOnKick(
-	ctx context.Context,
 	generation uint64,
 	cancel context.CancelFunc,
 ) (stop func()) {
-	kick := self.kickedSince(generation)
-	stopped := make(chan struct{})
-	go HandleError(func() {
-		select {
-		case <-kick:
-			cancel()
-		case <-ctx.Done():
-		case <-stopped:
+	watch := &kickWatch{transport: self, cancel: cancel}
+	func() {
+		self.kickWatchLock.Lock()
+		defer self.kickWatchLock.Unlock()
+		watch.next = self.kickWatchHead
+		if watch.next != nil {
+			watch.next.prev = watch
 		}
-	})
-	var stopOnce sync.Once
-	return func() {
-		stopOnce.Do(func() {
-			close(stopped)
-		})
+		self.kickWatchHead = watch
+		watch.linked = true
+	}()
+	// Kick counts its generation before it notifies, so a kick whose notify
+	// took the list before this watch was linked is seen here
+	if self.kicked(generation) {
+		watch.stop()
+		cancel()
 	}
+	return watch.stop
 }
 
 // holdAfterKick parks a lower-preference Auto mode for its ModeInitialDelay
@@ -3333,7 +3397,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if !parked && !afterKick && !hadConnection && kickGeneration == 0 &&
 				!self.preparedH1Invalidated.Load() && preparation.current() {
 				preparationCtx, cancelPreparation := context.WithCancel(ctx)
-				stopPreparation := self.cancelOnKick(preparationCtx, kickGeneration, cancelPreparation)
+				stopPreparation := self.cancelOnKick(kickGeneration, cancelPreparation)
 				conn, _ := preparation.take(preparationCtx, preparation.dialer, preparation.address)
 				stopPreparation()
 				cancelPreparation()
@@ -3384,7 +3448,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// (the strategy observes delivery through it), so it ends with this
 		// iteration.
 		dialCtx, cancelDial := context.WithCancel(ctx)
-		stopDialKickWatch := self.cancelOnKick(dialCtx, kickGeneration, cancelDial)
+		stopDialKickWatch := self.cancelOnKick(kickGeneration, cancelDial)
 		moveAttempt = self.moveDialAttempt(moveTargetAttempted)
 		if prepared != nil {
 			dialCtx = context.WithValue(dialCtx, replacementH1SocketKey{}, prepared)
@@ -4704,7 +4768,7 @@ func (self *PlatformTransport) runH3(
 		// wait after a dial it refused entirely reads
 		quicRefusals := &quicDialRefusals{}
 		dialCtx = context.WithValue(dialCtx, quicDialRefusalsContextKey{}, quicRefusals)
-		stopDialKickWatch := self.cancelOnKick(dialCtx, kickGeneration, cancelDial)
+		stopDialKickWatch := self.cancelOnKick(kickGeneration, cancelDial)
 		moveAttempt = nil
 		if ptMode == TransportModeH3 {
 			moveAttempt = self.moveDialAttempt(moveTargetAttempted)

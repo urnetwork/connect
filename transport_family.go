@@ -645,7 +645,7 @@ func (self *PlatformTransport) State() PlatformTransportState {
 func (self *PlatformTransport) updateHold() {
 	held := !self.enabled.Load() || self.familyHold.Load() != int32(PlatformTransportStateConnecting)
 	if self.held.Set(held) && held {
-		self.kickMonitor.NotifyAll()
+		self.notifyKick()
 	}
 }
 
