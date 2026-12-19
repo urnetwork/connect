@@ -1154,7 +1154,11 @@ func (self *LocalUserNat) SendPacketsWithTimeout(source TransferPath, provideMod
 // SendPacketBatch consumes every input packet and borrows the outer slice.
 // A protocol-only burst uses bounded local owners and returns the accepted
 // prefix count; a refused chunk and its unoffered suffix are returned here.
-// DATA and mixed batches retain their single all-or-nothing admission.
+// A DATA or mixed batch is admitted in one reservation: whole, or, when the
+// ledger has no room for all of it, its longest prefix the ledger has room
+// for (natSendPacketBatchAdmittableCount), the suffix returned here for its
+// senders to resend. So a batch of many flows' packets never shuts out the
+// packets the ledger's progress room is kept for (natFlowProgressByteCount).
 func (self *LocalUserNat) SendPacketBatch(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
@@ -1202,6 +1206,18 @@ func (self *LocalUserNat) SendPacketBatch(
 	if protocolOnly {
 		budget = nil
 	}
+	if count := natSendPacketBatchAdmittableCount(budget, packets); count < len(packets) {
+		refusedByteCount := ByteCount(0)
+		for _, packet := range packets[count:] {
+			refusedByteCount = addReceiveQueueByteCount(refusedByteCount, 24+64+natPacketMemoryByteCount(packet))
+			MessagePoolReturn(packet)
+		}
+		self.flowCounters.packetsLedgerRefused(budget, refusedByteCount, len(packets)-count)
+		if count == 0 {
+			return 0
+		}
+		packets = packets[:count]
+	}
 	metadata, admitted := reserveNatMemory(budget, ByteCount(128+24*len(packets)))
 	if !admitted {
 		self.flowCounters.packetsLedgerRefused(budget, ByteCount(128+24*len(packets)), len(packets))
@@ -1241,6 +1257,26 @@ func (self *LocalUserNat) sendTransferPacketsWithTimeout(
 	}
 	return self.sendAdmittedTransferPacketsWithTimeout(source, transferKey, provideMode,
 		packets, timeout, memory, completed...)
+}
+
+// How many of a DATA or mixed batch's packets, from its start, the ledger
+// has room for now: SendPacketBatch's list (128 bytes and 24 a packet) and
+// the batch's queue (256 bytes and 64 a packet, and each packet,
+// reserveSendPacketsMemory). All of them without a ledger. A lost race for the
+// room after this read leaves the batch's admission to refuse it, as before.
+func natSendPacketBatchAdmittableCount(budget *TransferMemoryBudget, packets [][]byte) int {
+	if budget == nil {
+		return len(packets)
+	}
+	available := budget.Available()
+	byteCount := ByteCount(128 + 256)
+	for i, packet := range packets {
+		byteCount = addReceiveQueueByteCount(byteCount, 24+64+natPacketMemoryByteCount(packet))
+		if available < byteCount {
+			return i
+		}
+	}
+	return len(packets)
 }
 
 func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryReservation, bool) {

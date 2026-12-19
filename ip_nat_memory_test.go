@@ -124,6 +124,44 @@ func TestNatMemoryTcpFlowClaimsLeaveRoomForOneFlowToMoveData(t *testing.T) {
 	t.Logf("%d connections, %d bytes of the ledger free beside their claims, each echoed its exchange", len(conns), freeByteCount)
 }
 
+// An upload batch of many flows' data packets that the ledger has no room for
+// whole takes the packets, from its start, that it has room for, and drops
+// the rest for their senders to resend: with the ledger at the progress room
+// its flows' claims leave (natFlowProgressByteCount), a batch of one packet
+// from each of 8 flows. Before the fix the batch was admitted whole or not at
+// all, so when connections sent at once, as the charging review's 17 do with
+// 12,393 bytes of the ledger free, every batch and every retransmission
+// batch was refused and no connection got a byte back.
+func TestNatMemoryUploadBatchTakesThePacketsItHasRoomFor(t *testing.T) {
+	settings := DefaultLocalUserNatSettings()
+	progressByteCount := natFlowProgressByteCount(settings.TcpBufferSettings.Mtu)
+	budget := NewTransferMemoryBudget(natMemoryFixedBytes + progressByteCount)
+	settings.MemoryBudget = budget
+	settings.TcpBufferSettings.Log = NewNoopLogger()
+	nat, err := TryNewLocalUserNat(t.Context(), "batch", settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nat.CloseAndWait(context.Background())
+	if available := budget.Available(); available != progressByteCount {
+		t.Fatalf("the ledger has %d free, want the progress room %d", available, progressByteCount)
+	}
+	const flowCount = 8
+	packets := [][]byte{}
+	for i := range flowCount {
+		path := &IpPath{Version: 4, Protocol: IpProtocolTcp, SourceIp: net.IPv4(10, 0, 0, 1), SourcePort: 40000 + i,
+			DestinationIp: net.IPv4(203, 0, 113, 1), DestinationPort: 443}
+		packets = append(packets, MessagePoolCopy(ipOosTcpPacket(path, tcpFlagAck|tcpFlagPsh, bytes.Repeat([]byte{0x5a}, 1200))))
+	}
+	want := natSendPacketBatchAdmittableCount(budget, packets)
+	if want < 1 || flowCount <= want {
+		t.Fatalf("the progress room fits %d of the batch's %d packets, want some and not all", want, flowCount)
+	}
+	if accepted := nat.SendPacketBatch(SourceId(NewId()), protocol.ProvideMode_Network, packets, 0); accepted != want {
+		t.Fatalf("NAT_UPLOAD_BATCH_SHUTS_OUT_THE_PROGRESS_ROOM: the nat took %d of the batch's %d packets with room for %d", accepted, flowCount, want)
+	}
+}
+
 func TestNatMemoryRefusesPacketBeforeAllocating(t *testing.T) {
 	settings := DefaultLocalUserNatSettings()
 	settings.MemoryBudget = NewTransferMemoryBudget(natMemoryFixedBytes)

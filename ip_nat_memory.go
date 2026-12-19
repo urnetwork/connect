@@ -38,9 +38,10 @@ func reserveNatMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryR
 // and none of them got any data back (owner 2026-12-19: count all, limit the
 // big, received data and local nat TCP flows each always leaving room for
 // one flow to make progress). The room is shared and no claim takes it: the
-// packets a flow returns wait for it in the ledger's order, an upload that
-// finds it taken is dropped for its sender to resend, and both give it back
-// as their callbacks return, so some flow always moves.
+// packets a flow returns wait for it in the ledger's order, an upload batch
+// takes as many of its packets as it has room for and drops the rest for
+// their senders to resend (natSendPacketBatchAdmittableCount), and both give
+// it back as their callbacks return, so some flow always moves.
 func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, progressBytes ByteCount) (natMemoryReservation, bool) {
 	if budget == nil {
 		return natMemoryReservation{}, true
