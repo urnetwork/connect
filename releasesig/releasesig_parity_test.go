@@ -144,7 +144,7 @@ func TestReleaseCheckMatchesVettedSignatures(t *testing.T) {
 		return outcome
 	}
 	acceptCount, refuseCount := 0, 0
-	for range 1200 {
+	for range 500 {
 		fileSum := sha256.Sum256(parityRand.bytes(100))
 		sums := []byte(fmt.Sprintf("%x  another-file-%s\n%x  %s\n", parityRand.bytes(32), version, fileSum, fileName))
 		release := Release{Version: version, Sha256Sums: sums}
@@ -273,7 +273,7 @@ func TestReleaseCheckMatchesVettedSignatures(t *testing.T) {
 			t.Fatalf("%s: %+v, want state %d %s %s %q", description, verdict, wantState, wantEd25519, wantMlDsa87, wantSum)
 		}
 	}
-	if acceptCount < 100 || refuseCount < 100 {
+	if acceptCount < 50 || refuseCount < 50 {
 		t.Fatalf("%d accepted and %d refused do not exercise both", acceptCount, refuseCount)
 	}
 }

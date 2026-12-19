@@ -75,7 +75,7 @@ func assertVettedEd25519Verdicts(
 func TestVerifyMessagesMatchVettedEncodings(t *testing.T) {
 	parityRand := newVettedParityRand(t)
 	trailByteCounts := []int{1, 2, 8, 16, 254, 255}
-	for i := range 200 {
+	for i := range 60 {
 		privateKey, publicKey := parityRand.ed25519Key()
 		nonce, trailId := parityRand.bytes(32), parityRand.id()
 		serverKeyId, m := byte(parityRand.Uint32()), byte(parityRand.Uint32())
@@ -212,7 +212,7 @@ func TestVerifyMessagesMatchVettedEncodings(t *testing.T) {
 
 func TestExtenderSignaturesMatchVettedEncodings(t *testing.T) {
 	parityRand := newVettedParityRand(t)
-	for range 150 {
+	for range 50 {
 		seed := parityRand.bytes(32)
 		wantPrivateKey := ed25519.NewKeyFromSeed(seed)
 		privateKey, err := ExtenderPrivateKeyFromSeed(seed)

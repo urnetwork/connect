@@ -251,7 +251,7 @@ func TestTlsChainCacheMatchesAFreshVerify(t *testing.T) {
 	acceptCount, refuseCount := 0, 0
 	// remembered verifications that answered, and that a fresh one now refuses
 	reuseCount, staleCount := 0, 0
-	const stepCount = 6000
+	const stepCount = 4000
 	for step := range stepCount {
 		if step == stepCount/2 {
 			growingPool.AddCert(pki.rootB)

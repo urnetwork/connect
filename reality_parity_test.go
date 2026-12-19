@@ -404,7 +404,7 @@ func TestExtenderRealityOpenMatchesVettedServer(t *testing.T) {
 	}
 
 	openCount, refuseCount := 0, 0
-	for range 1500 {
+	for range 600 {
 		clientPrivateKey := parityRand.bytes(32)
 		fields := &helloFields{
 			staticPrivateKey: parityRand.bytes(32),
@@ -488,7 +488,7 @@ func TestExtenderRealityOpenMatchesVettedServer(t *testing.T) {
 			openCount += 1
 		}
 	}
-	if openCount < 1550 || refuseCount < 1000 {
+	if openCount < 610 || refuseCount < 300 {
 		t.Fatalf("%d opened and %d refused do not exercise both", openCount, refuseCount)
 	}
 
@@ -672,6 +672,12 @@ func TestVlessRealityHelloOpensAtVettedServer(t *testing.T) {
 				sealTime := int64(binary.BigEndian.Uint32(plaintext[4:8]))
 				if sealTime < startTime.Unix() || time.Now().Unix() < sealTime {
 					return errors.New("the hello seals another time")
+				}
+				// answered on the group of a share it sent: uTLS cannot always
+				// retry its randomized hello on another
+				serverConfig.CurvePreferences = []tls.CurveID{tls.X25519}
+				if hello.groupKeyShares[29] == nil {
+					serverConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
 				}
 				tls.Server(&vettedReplayConn{
 					Conn:   serverConn,

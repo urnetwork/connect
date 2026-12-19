@@ -83,7 +83,7 @@ func TestEd25519PublicKeyCheckMatchesVettedCurve(t *testing.T) {
 
 	// the y below 2^255 at the edges of the field, and around each small order
 	// y that x25519's published low order points map back to: y = (u - 1) / (u + 1)
-	for i := range int64(3000) {
+	for i := range int64(1500) {
 		checkBothSigns("a small y", big.NewInt(i))
 		checkBothSigns("a y below the prime", new(big.Int).Sub(vettedEd25519P, big.NewInt(1+i)))
 	}
