@@ -1900,7 +1900,7 @@ type ClientSettings struct {
 	// publishes.
 	SkipPostQuantumKeyPublication bool
 	// What the derivation of the post-quantum identity key for a registration
-	// holds in the API share of its api control's ledger while it runs
+	// counts in the API share of its api control's ledger while it runs
 	// (ClientKeyManager.postQuantumKeys, net_http_api_memory.go): the
 	// ML-DSA-87 key expanded from the seed and its binding signed, on the
 	// publication's goroutine before its request, and the larger encodings
@@ -1908,8 +1908,10 @@ type ClientSettings struct {
 	// request's own charge. 256 KiB: on the iOS settings a post-quantum
 	// registration allocated 307-342 KB against an Ed25519 one's 44-53 KB,
 	// 209 KB of it the derivation (memory_bound_scratch_control_test.go,
-	// 2026-12-17). A control that is no api control charges nothing.
-	// Non-positive charges nothing.
+	// 2026-12-17). Small work: counted, never refused or held for the share
+	// (owner 2026-12-19: count all, limit the big); an exit's setup covers
+	// its own. A control that is no api control counts nothing. Non-positive
+	// counts nothing.
 	PostQuantumKeyMemoryByteCount ByteCount
 
 	// Keep the platform's ObservedAddresses out of the process's provider-local

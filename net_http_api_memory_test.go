@@ -1,4 +1,5 @@
-// The memory of API requests (net_http_api_memory.go; owner 2026-12-17).
+// The memory of API requests (net_http_api_memory.go; owner 2026-12-17,
+// 2026-12-19).
 package connect
 
 import (
@@ -75,23 +76,25 @@ func (self *apiMemoryTestRoute) answerWaiting() {
 	self.release = make(chan struct{})
 }
 
-// A request holds its measured cost (ApiRequestMemoryByteCount) in the API
-// share from before it starts until its answer is decoded, and a request the
-// share cannot fund waits for it in order holding nothing, then goes on as an
-// earlier one ends. Before the charge a request held nothing but its answer's
-// body while it was read, and every request went to the platform at once.
-func TestApiRequestHoldsItsMemoryAndWaitsInOrderForTheShare(t *testing.T) {
+// A request counts its measured cost (ApiRequestMemoryByteCount) in the API
+// share from before it starts until its answer is decoded, admitting nothing,
+// and the requests in flight are bounded by their concurrency limit, 32 at
+// the iOS 1-MiB connect ledger: a request past it waits for a slot in order
+// holding nothing, then goes on as an earlier one ends. The strict charging
+// admitted each request's 64 KiB against the 512-KiB share, 8 at once. Before
+// the charge a request held nothing but its answer's body while it was read,
+// and every request went to the platform at once.
+func TestApiRequestCountsItsMemoryAndWaitsForASlot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		route := newApiMemoryTestRoute()
 		strategy, ledger := newApiMemoryTestStrategy(t, route.answer)
 		byteCount := strategy.settings.ApiRequestMemoryByteCount
-		shareByteCount := ledger.TotalByteCount() / 2
-		admittedCount := int(shareByteCount / byteCount)
-		if admittedCount != 8 {
-			t.Fatalf("the 512-KiB share admits %d requests of %d at once, want 8", admittedCount, byteCount)
+		slotCount := strategy.settings.apiRequestMaxCount(ledger.TotalByteCount())
+		if slotCount != 32 {
+			t.Fatalf("the 1-MiB ledger lets %d requests run at once, want 32", slotCount)
 		}
 
-		requestCount := admittedCount + 2
+		requestCount := slotCount + 2
 		var wait sync.WaitGroup
 		var failed atomic.Int64
 		for range requestCount {
@@ -105,11 +108,11 @@ func TestApiRequestHoldsItsMemoryAndWaitsInOrderForTheShare(t *testing.T) {
 			}()
 		}
 		synctest.Wait()
-		if got := route.reachedCount(); got != admittedCount {
-			t.Fatalf("%d requests reached the platform at once, want the %d the share funds", got, admittedCount)
+		if got := route.reachedCount(); got != slotCount {
+			t.Fatalf("%d requests reached the platform at once, want the %d the limit lets run", got, slotCount)
 		}
-		if got := ledger.UsedByteCount(); got != ByteCount(admittedCount)*byteCount {
-			t.Fatalf("the ledger holds %d for %d requests in flight, want %d each", got, admittedCount, byteCount)
+		if counted, used := ledger.CountedByteCount(), ledger.UsedByteCount(); counted != ByteCount(slotCount)*byteCount || used != 0 {
+			t.Fatalf("the ledger counts %d and admits %d for %d requests in flight, want %d each counted", counted, used, slotCount, byteCount)
 		}
 
 		route.answerWaiting()
@@ -117,15 +120,15 @@ func TestApiRequestHoldsItsMemoryAndWaitsInOrderForTheShare(t *testing.T) {
 		if got := route.reachedCount(); got != requestCount {
 			t.Fatalf("%d requests reached the platform once the first were answered, want all %d", got, requestCount)
 		}
-		if got := ledger.UsedByteCount(); got != 2*byteCount {
-			t.Fatalf("the ledger holds %d for the 2 requests in flight, want %d", got, 2*byteCount)
+		if got := ledger.CountedByteCount(); got != 2*byteCount {
+			t.Fatalf("the ledger counts %d for the 2 requests in flight, want %d", got, 2*byteCount)
 		}
 		route.open()
 		wait.Wait()
 		if 0 < failed.Load() {
 			t.Fatalf("%d requests failed", failed.Load())
 		}
-		if got := ledger.UsedByteCount(); got != 0 {
+		if got := ledger.HeldByteCount(); got != 0 {
 			t.Fatalf("after the requests the ledger holds %d", got)
 		}
 	})
@@ -165,7 +168,7 @@ func TestApiRequestsGoOneAtATimeOverTheMemoryBackstopLine(t *testing.T) {
 		if got := route.reachedCount(); got != 1 {
 			t.Fatalf("over the line %d requests reached the platform, want the first alone", got)
 		}
-		if got := ledger.UsedByteCount(); got != byteCount {
+		if got := ledger.HeldByteCount(); got != byteCount {
 			t.Fatalf("over the line the ledger holds %d, want the first request's %d and nothing of the waiting one", got, byteCount)
 		}
 		route.answerWaiting()
@@ -193,7 +196,7 @@ func TestApiRequestsGoOneAtATimeOverTheMemoryBackstopLine(t *testing.T) {
 		if got := route.reachedCount(); got != 4 {
 			t.Fatalf("under the line %d requests reached the platform, want both at once", got-2)
 		}
-		if got := ledger.UsedByteCount(); got != 2*byteCount {
+		if got := ledger.HeldByteCount(); got != 2*byteCount {
 			t.Fatalf("under the line the ledger holds %d, want both requests' %d", got, 2*byteCount)
 		}
 		route.open()
@@ -202,24 +205,26 @@ func TestApiRequestsGoOneAtATimeOverTheMemoryBackstopLine(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if got := ledger.UsedByteCount(); got != 0 {
+		if got := ledger.HeldByteCount(); got != 0 {
 			t.Fatalf("after the requests the ledger holds %d", got)
 		}
 	})
 }
 
-// An operation covers the requests made with it: they reserve nothing more,
-// so operations that fill the share all reach the platform and end, where
-// requests that each waited for room the operations hold would wait for
-// themselves. Its reservation goes back once it has ended and the last
-// request it covers has ended. A request made after it ended reserves its
-// own.
+// An operation covers the requests made with it: they count nothing more and
+// take no slot, so operations whose requests pass the limit all reach the
+// platform and end. Its count goes back once it has ended and the last
+// request it covers has ended. A request made after it ended counts its own
+// and takes a slot.
 func TestApiOperationCoversItsRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		route := newApiMemoryTestRoute()
 		strategy, ledger := newApiMemoryTestStrategy(t, route.answer)
-		shareByteCount := ledger.TotalByteCount() / 2
-		operationByteCount := shareByteCount / 4
+		share := strategy.responseBodyBudget.Load()
+		slotCount := strategy.settings.apiRequestMaxCount(ledger.TotalByteCount())
+		operationByteCount := ledger.TotalByteCount() / 8
+		const operationCount = 4
+		requestCount := slotCount/operationCount + 1
 
 		type operation struct {
 			memory *apiRequestMemory
@@ -227,14 +232,14 @@ func TestApiOperationCoversItsRequests(t *testing.T) {
 			done   chan error
 		}
 		operations := []*operation{}
-		for range 4 {
-			ctx, memory, end, err := strategy.beginApiOperation(t.Context(), operationByteCount)
+		for range operationCount {
+			ctx, memory, end, err := strategy.beginApiOperation(t.Context(), operationByteCount, false)
 			if err != nil || memory == nil {
 				t.Fatalf("the operation did not begin: %v", err)
 			}
-			op := &operation{memory: memory, end: end, done: make(chan error, 2)}
+			op := &operation{memory: memory, end: end, done: make(chan error, requestCount)}
 			operations = append(operations, op)
-			for range 2 {
+			for range requestCount {
 				go func() {
 					_, err := HttpPostWithStrategyRaw(ctx, strategy, "https://api.example/synthetic", []byte("{}"), "")
 					op.done <- err
@@ -242,103 +247,139 @@ func TestApiOperationCoversItsRequests(t *testing.T) {
 			}
 		}
 		synctest.Wait()
-		if got := route.reachedCount(); got != 8 {
-			t.Fatalf("%d of the operations' 8 requests reached the platform, want all", got)
+		if got := route.reachedCount(); got != operationCount*requestCount {
+			t.Fatalf("%d of the operations' %d requests reached the platform, want all", got, operationCount*requestCount)
 		}
-		if got := ledger.UsedByteCount(); got != shareByteCount {
-			t.Fatalf("the ledger holds %d, want the operations' %d and nothing for their requests", got, shareByteCount)
+		if got := ledger.CountedByteCount(); got != operationCount*operationByteCount {
+			t.Fatalf("the ledger counts %d, want the operations' %d and nothing for their requests", got, operationCount*operationByteCount)
+		}
+		if got := share.requestSlots.UsedByteCount(); got != 0 {
+			t.Fatalf("the operations' requests took %d slots", got)
 		}
 
-		// the owner ends first; the reservation stays for the requests
+		// the owner ends first; the count stays for the requests
 		operations[0].end()
-		if got := ledger.UsedByteCount(); got != shareByteCount {
-			t.Fatalf("an ended operation with requests in flight gave back %d", shareByteCount-got)
+		if got := ledger.CountedByteCount(); got != operationCount*operationByteCount {
+			t.Fatalf("an ended operation with requests in flight gave back %d", operationCount*operationByteCount-got)
 		}
-		// a request made with it once it ended reserves its own, and waits
-		// for the full share
+		// a request made with it once it ended counts its own
 		lateDone := make(chan error, 1)
 		go func() {
 			_, err := HttpPostWithStrategyRaw(withApiRequestMemory(t.Context(), operations[0].memory), strategy, "https://api.example/synthetic", []byte("{}"), "")
 			lateDone <- err
 		}()
 		synctest.Wait()
-		if got := route.reachedCount(); got != 8 {
-			t.Fatalf("a request after its operation ended reached the platform without room in the share")
+		if got := share.requestSlots.UsedByteCount(); got != 1 {
+			t.Fatalf("a request after its operation ended holds %d slots, want its own", got)
+		}
+		if got := ledger.CountedByteCount(); got != operationCount*operationByteCount+strategy.settings.ApiRequestMemoryByteCount {
+			t.Fatalf("the ledger counts %d, want the operations' and the late request's", got)
 		}
 
-		route.answerWaiting()
+		route.open()
 		for _, op := range operations {
-			for range 2 {
+			for range requestCount {
 				if err := <-op.done; err != nil {
 					t.Fatal(err)
 				}
 			}
 		}
-		synctest.Wait()
-		// the first operation's reservation went back with its last request,
-		// and the late request took room of its own
-		if got := route.reachedCount(); got != 9 {
-			t.Fatalf("the late request did not reach the platform once the ended operation gave its room back")
-		}
-		if got := ledger.UsedByteCount(); got != 3*operationByteCount+strategy.settings.ApiRequestMemoryByteCount {
-			t.Fatalf("the ledger holds %d, want the 3 running operations' and the late request's", got)
-		}
-		route.open()
 		if err := <-lateDone; err != nil {
 			t.Fatal(err)
+		}
+		// the first operation's count went back with its last request
+		if got := ledger.CountedByteCount(); got != (operationCount-1)*operationByteCount {
+			t.Fatalf("the ledger counts %d, want the %d running operations'", got, operationCount-1)
 		}
 		for _, op := range operations[1:] {
 			op.end()
 		}
-		if got := ledger.UsedByteCount(); got != 0 {
-			t.Fatalf("after the operations the ledger holds %d", got)
+		if got := ledger.HeldByteCount(); got != 0 || share.requestSlots.UsedByteCount() != 0 {
+			t.Fatalf("after the operations the ledger holds %d and %d slots are taken", got, share.requestSlots.UsedByteCount())
 		}
 	})
 }
 
-// The answer of a request that holds memory takes its first
-// ApiRequestAnswerByteCount from the request's reservation and reserves only
-// the rest, and its read never waits in line: with the share full of
-// requests whose answers are read at once, every read goes on, past the share
-// one at a time. Before the charge a read waited in line for its whole body,
-// which a full share of requests waiting on their reads would never give.
-func TestApiRequestAnswerTakesItsPartOfTheRequestAndNeverWaitsInLine(t *testing.T) {
+// An exit's setup is large work, admitted against its room, the share's size,
+// and waits for it in arrival order within its context holding nothing; it
+// counts the same in the share. The answers of the requests it covers never
+// wait in line for the share, also with the share full: they read past it.
+func TestApiExitSetupsWaitForTheirRoomInOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		strategy, ledger := newApiMemoryTestStrategy(t, func(request *http.Request) {})
+		share := strategy.responseBodyBudget.Load()
+		setupByteCount := share.share.TotalByteCount() / 2
+
+		ends := make(chan func(), 3)
+		begin := func() {
+			_, _, end, err := strategy.beginApiOperation(t.Context(), setupByteCount, true)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ends <- end
+		}
+		go begin()
+		go begin()
+		synctest.Wait()
+		go begin()
+		synctest.Wait()
+		if len(ends) != 2 {
+			t.Fatalf("%d setups began, want the 2 their room holds", len(ends))
+		}
+		if got := ledger.CountedByteCount(); got != 2*setupByteCount || ledger.UsedByteCount() != 0 {
+			t.Fatalf("the ledger counts %d and admits %d, want the 2 setups' %d counted and nothing waiting", got, ledger.UsedByteCount(), 2*setupByteCount)
+		}
+		(<-ends)()
+		synctest.Wait()
+		if len(ends) != 2 {
+			t.Fatal("the waiting setup did not begin once a setup ended")
+		}
+		(<-ends)()
+
+		// the setup's request reads its answer past a full share
+		ctx, _, end, err := strategy.beginApiOperation(t.Context(), setupByteCount, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fill := share.share.TotalByteCount()
+		if !share.share.TryReserve(fill) {
+			t.Fatal("the share did not take the fill")
+		}
+		payload := bytes.Repeat([]byte{0x33}, 16*1024)
+		body := &bodyLedgerTestBody{data: bytes.NewReader(payload), budget: ledger}
+		request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example/synthetic", nil)
+		response := bodyLedgerTestResponse(body, int64(len(payload)))
+		response.Request = request
+		read, err := readHttpResponseBodyReserved(response, strategy.settings.MaxHttpResponseBodyBytes, strategy.responseBodyLedger())
+		if err != nil || !bytes.Equal(read, payload) {
+			t.Fatalf("the setup's answer read %d bytes, %v", len(read), err)
+		}
+		share.share.Release(fill)
+		end()
+		(<-ends)()
+		if got := ledger.HeldByteCount(); got != 0 || share.setupRoom.UsedByteCount() != 0 {
+			t.Fatalf("after the setups the ledger holds %d and their room %d", got, share.setupRoom.UsedByteCount())
+		}
+	})
+}
+
+// No request's count makes an answer's read wait: with every slot taken by
+// requests that count four times the share, their answers are admitted
+// against the share as they are read, in order, and all are read.
+func TestApiRequestCountsNeverHoldBackTheirAnswers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const kib = 1024
 		ledger := NewTransferMemoryBudget(1024 * kib)
 		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
 		strategy.SetResponseBodyBudget(ledger)
 		settings := strategy.settings
-		answerByteCount := settings.ApiRequestAnswerByteCount
 		share := strategy.responseBodyBudget.Load()
-
-		// a small answer: nothing past the request's own
-		ctx, end, err := strategy.beginApiRequest(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		small := bytes.Repeat([]byte{0x31}, int(answerByteCount))
-		body := &bodyLedgerTestBody{data: bytes.NewReader(small), budget: ledger}
-		request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example/synthetic", nil)
-		response := bodyLedgerTestResponse(body, int64(len(small)))
-		response.Request = request
-		read, err := readHttpResponseBodyReserved(response, settings.MaxHttpResponseBodyBytes, strategy.responseBodyLedger())
-		if err != nil || !bytes.Equal(read, small) {
-			t.Fatalf("the answer read %d bytes, %v", len(read), err)
-		}
-		if body.maxUsed != settings.ApiRequestMemoryByteCount {
-			t.Fatalf("an answer of %d held %d in the ledger with its request, want the request's %d alone", len(small), body.maxUsed, settings.ApiRequestMemoryByteCount)
-		}
-		end()
-
-		// the share full of requests, each reading a larger answer at once
-		requestCount := int(share.share.TotalByteCount() / settings.ApiRequestMemoryByteCount)
+		requestCount := settings.apiRequestMaxCount(ledger.TotalByteCount())
 		payload := bytes.Repeat([]byte{0x32}, 32*kib)
 		gate := make(chan struct{})
 		var wait sync.WaitGroup
 		errs := make([]error, requestCount)
-		// every request holds its memory before any answer is read, and the
-		// requests end once every read returned, so the share stays full
 		ctxs := make([]context.Context, requestCount)
 		ends := make([]func(), requestCount)
 		for i := range requestCount {
@@ -347,6 +388,9 @@ func TestApiRequestAnswerTakesItsPartOfTheRequestAndNeverWaitsInLine(t *testing.
 				t.Fatal(err)
 			}
 			ctxs[i], ends[i] = ctx, end
+		}
+		if counted := share.share.CountedByteCount(); counted < 4*share.share.TotalByteCount() {
+			t.Fatalf("the requests count %d of a %d-byte share, want 4 times it", counted, share.share.TotalByteCount())
 		}
 		for i, ctx := range ctxs {
 			wait.Add(1)
@@ -360,11 +404,8 @@ func TestApiRequestAnswerTakesItsPartOfTheRequestAndNeverWaitsInLine(t *testing.
 			}()
 		}
 		synctest.Wait()
-		if got := ledger.UsedByteCount(); got != share.share.TotalByteCount() {
-			t.Fatalf("the ledger holds %d, want the full share %d", got, share.share.TotalByteCount())
-		}
-		if len(share.share.admissionRoot().reserveWaiters) != 0 {
-			t.Fatal("a read of a request that holds memory waits in line")
+		if got, want := ledger.UsedByteCount(), share.share.TotalByteCount(); got != want {
+			t.Fatalf("the ledger admits %d for the reads, want the full share %d", got, want)
 		}
 		close(gate)
 		wait.Wait()
@@ -376,10 +417,7 @@ func TestApiRequestAnswerTakesItsPartOfTheRequestAndNeverWaitsInLine(t *testing.
 		for _, end := range ends {
 			end()
 		}
-		if got := strategy.ResponseBodyOverflowByteCount(); got != ByteCount(requestCount)*(ByteCount(len(payload))-answerByteCount) {
-			t.Fatalf("the reads counted %d past the share, want each answer past its request's part, %d", got, ByteCount(requestCount)*(ByteCount(len(payload))-answerByteCount))
-		}
-		if got := ledger.UsedByteCount(); got != 0 {
+		if got := ledger.HeldByteCount(); got != 0 {
 			t.Fatalf("after the reads the ledger holds %d", got)
 		}
 	})
@@ -416,22 +454,22 @@ func TestApiConnectionHoldsItsHandshakeWhileItDials(t *testing.T) {
 			done <- get()
 		}()
 		synctest.Wait()
-		if got := ledger.UsedByteCount(); got != settings.ApiRequestMemoryByteCount+settings.ApiTlsHandshakeMemoryByteCount {
-			t.Fatalf("while its connection dials the ledger holds %d, want the request's %d and the handshake's %d", got, settings.ApiRequestMemoryByteCount, settings.ApiTlsHandshakeMemoryByteCount)
+		if used, counted := ledger.UsedByteCount(), ledger.CountedByteCount(); used != settings.ApiTlsHandshakeMemoryByteCount || counted != settings.ApiRequestMemoryByteCount {
+			t.Fatalf("while its connection dials the ledger admits %d and counts %d, want the handshake's %d and the request's %d", used, counted, settings.ApiTlsHandshakeMemoryByteCount, settings.ApiRequestMemoryByteCount)
 		}
 		close(gate)
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if got := ledger.UsedByteCount(); got != 0 {
+		if got := ledger.HeldByteCount(); got != 0 {
 			t.Fatalf("after the request the ledger holds %d", got)
 		}
 
 		// the share too full for the handshake
 		strategy.networkChanged()
 		synctest.Wait()
-		fill := share.share.TotalByteCount() - settings.ApiRequestMemoryByteCount - settings.ApiTlsHandshakeMemoryByteCount/2
+		fill := share.share.TotalByteCount() - settings.ApiTlsHandshakeMemoryByteCount/2
 		if !share.share.TryReserve(fill) {
 			t.Fatal("the share did not take the fill")
 		}
@@ -447,8 +485,8 @@ func TestApiConnectionHoldsItsHandshakeWhileItDials(t *testing.T) {
 		if len(dialer.apiHandshakeTurn) != 1 {
 			t.Fatal("the dial past the share does not hold its route's handshake turn")
 		}
-		if got := ledger.UsedByteCount(); got != fill+settings.ApiRequestMemoryByteCount {
-			t.Fatalf("the ledger holds %d, want the fill and the request, the handshake past it", got)
+		if got := ledger.UsedByteCount(); got != fill {
+			t.Fatalf("the ledger admits %d, want the fill, the handshake past it", got)
 		}
 		close(gate)
 		if err := <-done; err != nil {
@@ -459,16 +497,19 @@ func TestApiConnectionHoldsItsHandshakeWhileItDials(t *testing.T) {
 			t.Fatal("the handshake turn stayed held after its dial")
 		}
 		share.share.Release(fill)
-		if got := ledger.UsedByteCount(); got != 0 {
+		if got := ledger.HeldByteCount(); got != 0 {
 			t.Fatalf("after the request the ledger holds %d", got)
 		}
 	})
 }
 
-// A copy of a request that runs beside its first attempt holds a copy's
-// memory of its own (ApiRequestCopyMemoryByteCount) while it runs, and takes the request's own reservation
-// instead once the attempt holding it ends, giving up its place in line.
-func TestApiRequestCopyHoldsItsOwnMemoryOrTakesTheRequests(t *testing.T) {
+// A copy of a request that runs beside its first attempt counts a copy's
+// memory of its own (ApiRequestCopyMemoryByteCount) while it runs and starts
+// at once, also with the share full: it is outside the request's slot and
+// admits nothing. Once the attempt holding the request's own count ends, the
+// next attempt takes it. The strict charging made a copy reserve from the
+// share, and a full share kept it from starting.
+func TestApiRequestCopyCountsItsOwnMemoryAndStartsAtOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ledger := NewTransferMemoryBudget(1024 * 1024)
 		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
@@ -483,46 +524,28 @@ func TestApiRequestCopyHoldsItsOwnMemoryOrTakesTheRequests(t *testing.T) {
 		}
 		memory := apiRequestMemoryFrom(ctx)
 		releaseFirst, ok := memory.acquireAttempt(ctx)
-		if !ok || ledger.UsedByteCount() != byteCount {
-			t.Fatalf("the first attempt took more than the request's own: the ledger holds %d", ledger.UsedByteCount())
+		if !ok || ledger.CountedByteCount() != byteCount {
+			t.Fatalf("the first attempt took more than the request's own: the ledger counts %d", ledger.CountedByteCount())
 		}
-		releaseCopy, ok := memory.acquireAttempt(ctx)
-		if !ok || ledger.UsedByteCount() != byteCount+copyByteCount {
-			t.Fatalf("a copy beside the first attempt holds %d, want a copy's %d of its own", ledger.UsedByteCount()-byteCount, copyByteCount)
-		}
-		releaseCopy()
-
-		// the share full: a copy waits in line, then takes the own
-		// reservation when the first attempt ends
-		fill := share.share.TotalByteCount() - byteCount
+		fill := share.share.TotalByteCount()
 		if !share.share.TryReserve(fill) {
 			t.Fatal("the share did not take the fill")
 		}
-		copyTaken := make(chan func(), 1)
-		go func() {
-			release, ok := memory.acquireAttempt(ctx)
-			if !ok {
-				t.Error("the copy did not take memory")
-			}
-			copyTaken <- release
-		}()
-		synctest.Wait()
-		if len(share.share.admissionRoot().reserveWaiters) != 1 {
-			t.Fatal("the copy does not wait in line")
+		releaseCopy, ok := memory.acquireAttempt(ctx)
+		if !ok || ledger.CountedByteCount() != byteCount+copyByteCount {
+			t.Fatalf("a copy beside the first attempt counts %d, want a copy's %d of its own", ledger.CountedByteCount()-byteCount, copyByteCount)
 		}
-		releaseFirst()
-		releaseCopy = <-copyTaken
-		synctest.Wait()
-		if len(share.share.admissionRoot().reserveWaiters) != 0 {
-			t.Fatal("the copy kept its place in line after it took the own reservation")
-		}
-		if got := ledger.UsedByteCount(); got != fill+byteCount {
-			t.Fatalf("the ledger holds %d, want the fill and the request's own", got)
-		}
-		share.share.Release(fill)
 		releaseCopy()
+		releaseCopy()
+		releaseFirst()
+		releaseNext, ok := memory.acquireAttempt(ctx)
+		if !ok || ledger.CountedByteCount() != byteCount {
+			t.Fatalf("the attempt after the first counts %d, want the request's own alone", ledger.CountedByteCount()-byteCount)
+		}
+		releaseNext()
+		share.share.Release(fill)
 		end()
-		if got := ledger.UsedByteCount(); got != 0 {
+		if got := ledger.HeldByteCount(); got != 0 {
 			t.Fatalf("after the request the ledger holds %d", got)
 		}
 	})
@@ -601,6 +624,69 @@ func TestApiRequestCopyStartsOnceTheBackstopReadsUnderItsLine(t *testing.T) {
 		}
 		if limit := backstopSettings.WaitInterval + backstopSettings.MeasureInterval; limit < elapsed {
 			t.Fatalf("the copy started %s after the reading fell under the line, want within one wait and one reading, %s", elapsed, limit)
+		}
+	})
+}
+
+// Requests whose first attempts hold a route that went dark each start a copy
+// on another route at once, also when their own memory fills the API share,
+// and the copies answer them. Root cause: the strict charging reserved each
+// request's 64 KiB from the API share before it started and each copy's 16
+// KiB from the share beside it, so 8 requests filled the iOS share of 512
+// KiB, no copy could start, and all 8 failed at their 15-s timeout, where
+// main answers them on the other route (the charging review's dark-route
+// scenario).
+func TestApiRequestsOnADarkRouteStartTheirCopiesWithTheShareFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ledger := NewTransferMemoryBudget(1024 * 1024)
+		strategy := &ClientStrategy{settings: DefaultClientStrategySettings()}
+		strategy.SetResponseBodyBudget(ledger)
+		share := strategy.responseBodyBudget.Load()
+		requestCount := int(share.share.TotalByteCount() / strategy.settings.ApiRequestMemoryByteCount)
+		timeout := 15 * time.Second
+
+		var startedCount atomic.Int32
+		var failedCount atomic.Int32
+		dark := make(chan struct{})
+		var requests sync.WaitGroup
+		for range requestCount {
+			requests.Go(func() {
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				ctx, end, err := strategy.beginApiRequest(ctx)
+				if err != nil {
+					failedCount.Add(1)
+					return
+				}
+				defer end()
+				memory := apiRequestMemoryFrom(ctx)
+				// the first attempt, on the dark route, holds the request's
+				// own memory until the timeout
+				releaseFirst, ok := memory.acquireAttempt(ctx)
+				if !ok {
+					failedCount.Add(1)
+					return
+				}
+				defer releaseFirst()
+				// the route goes dark once every request is on it
+				<-dark
+				releaseCopy, ok := memory.acquireAttempt(ctx)
+				if !ok {
+					failedCount.Add(1)
+					return
+				}
+				startedCount.Add(1)
+				releaseCopy()
+			})
+		}
+		synctest.Wait()
+		close(dark)
+		synctest.Wait()
+		started := int(startedCount.Load())
+		requests.Wait()
+		if started != requestCount || failedCount.Load() != 0 {
+			t.Fatalf("API_COPIES_STARVE_ON_A_FULL_SHARE: %d of %d requests on a dark route started their copy at once, and %d failed at their %s timeout",
+				started, requestCount, failedCount.Load(), timeout)
 		}
 	})
 }

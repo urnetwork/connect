@@ -219,7 +219,7 @@ type ApiMultiClientGeneratorSettings struct {
 	// client's platform transport and P2P streams (DELAY.md, D3). Nil offers
 	// nothing.
 	TransportDelay *TransportDelaySettings
-	// What a discovery (NextDestinations and its variants) holds in the API
+	// What a discovery (NextDestinations and its variants) counts in the API
 	// share of the device's connect ledger while it runs, beside
 	// DiscoveryDestinationMemoryByteCount for each destination it asks for
 	// (net_http_api_memory.go): its find-providers2 requests with their
@@ -227,7 +227,9 @@ type ApiMultiClientGeneratorSettings struct {
 	// built from them; the answers' bodies are reserved as they are read.
 	// Measured on the iOS settings (memory_bound_scratch_control_test.go,
 	// 2026-12-17): see DiscoveryDestinationMemoryByteCount. Non-positive
-	// with it charges no discovery: its requests are charged as any request.
+	// with it counts no discovery: its requests are counted as any request.
+	// A discovery is small work, counted and never refused or held for the
+	// share (owner 2026-12-19: count all, limit the big).
 	DiscoveryMemoryByteCount ByteCount
 	// What a discovery holds beside DiscoveryMemoryByteCount for each
 	// destination it asks for: a provider of the answer decoded, and its
@@ -238,20 +240,22 @@ type ApiMultiClientGeneratorSettings struct {
 	// 68 KiB for one, 128 KiB for 16; and 32 held at the platform retained
 	// 35-44 KB each. Non-positive charges no destination.
 	DiscoveryDestinationMemoryByteCount ByteCount
-	// What an exit's setup (NewClientContext) holds in the API share of the
-	// device's connect ledger until it ends: the window client with its
-	// encryption manager, certificate and goroutines, and its key and provide
-	// secret registrations, which it covers (net_http_api_memory.go). So at
-	// most the share over this many exits set up at once, and the rest wait
-	// their turn within their setup deadline. The exit's mint before it is a
-	// request of its own (ApiRequestMemoryByteCount). 320 KiB: on the iOS
+	// What an exit's setup (NewClientContext) holds until it ends: the window
+	// client with its encryption manager, certificate and goroutines, and its
+	// key and provide secret registrations, which it covers
+	// (net_http_api_memory.go). A setup is large work: admitted against a
+	// room of the API share's size, so at most the share over this many exits
+	// set up at once, and the rest wait their turn in arrival order within
+	// their setup deadline, holding nothing; it counts the same in the share.
+	// The exit's mint before it is a request of its own
+	// (ApiRequestMemoryByteCount). 320 KiB: on the iOS
 	// settings an exit's setup and mint allocated 285-316 KB, the mint 50-55
 	// KB of it, and a setup held at its registrations retained 194-309 KB
 	// with its 9-11 goroutines' stacks, one alone, and 241-255 KB each, 16
 	// at once (memory_bound_scratch_control_test.go, 2026-12-17). So one sets
 	// up at a time in the iOS share, 512 KiB, with room for three requests
-	// beside it. Non-positive charges no setup: its requests are charged as
-	// any request.
+	// beside it. Non-positive admits every setup at once: its requests are
+	// counted as any request.
 	ExitSetupMemoryByteCount ByteCount
 }
 
@@ -1024,11 +1028,11 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 	if self.destinationHold.Load() {
 		return map[MultiHopId]DestinationStats{}, false, nil
 	}
-	// the discovery's memory in the device's connect ledger, which covers its
-	// requests (net_http_api_memory.go)
+	// the discovery's memory, counted in the device's connect ledger, which
+	// covers its requests (net_http_api_memory.go)
 	var endMemory func()
 	var err error
-	ctx, _, endMemory, err = self.clientStrategy.beginApiOperation(ctx, self.settings.discoveryMemoryByteCount(count))
+	ctx, _, endMemory, err = self.clientStrategy.beginApiOperation(ctx, self.settings.discoveryMemoryByteCount(count), false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2003,10 +2007,10 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 		return nil, errors.New("platform transport creation is closed")
 	}
 	defer self.transportCreation.end()
-	// The setup's memory in the device's connect ledger, reserved within its
-	// deadline and held until it ends. It covers the window client's
-	// registrations below (net_http_api_memory.go).
-	_, setupMemory, endSetupMemory, err := self.clientStrategy.beginApiOperation(callCtx, self.settings.ExitSetupMemoryByteCount)
+	// The setup's memory in the device's connect ledger: admitted, its room
+	// waited for within its deadline, and held until it ends. It covers the
+	// window client's registrations below (net_http_api_memory.go).
+	_, setupMemory, endSetupMemory, err := self.clientStrategy.beginApiOperation(callCtx, self.settings.ExitSetupMemoryByteCount, true)
 	if err != nil {
 		return nil, err
 	}

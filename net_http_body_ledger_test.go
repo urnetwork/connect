@@ -37,6 +37,7 @@ type bodyLedgerTestBody struct {
 	reading    *atomic.Int64
 	maxReading *atomic.Int64
 	maxUsed    ByteCount
+	maxCounted ByteCount
 	started    bool
 	// the read reached the body's end
 	ended bool
@@ -44,6 +45,7 @@ type bodyLedgerTestBody struct {
 
 func (self *bodyLedgerTestBody) Read(p []byte) (int, error) {
 	self.maxUsed = max(self.maxUsed, self.budget.UsedByteCount())
+	self.maxCounted = max(self.maxCounted, self.budget.CountedByteCount())
 	if !self.started {
 		self.started = true
 		if self.gate != nil {
@@ -318,12 +320,11 @@ func newBodyLedgerTestStrategy(ctx context.Context, answer func(request *http.Re
 
 // The strategy's own requests, a GET (HttpParallel) and a POST
 // (httpSerial, after its hello), read their answers into the owner's ledger:
-// while it is read each holds its request's memory (ApiRequestMemoryByteCount,
-// net_http_api_memory.go) and its Content-Length past the part of it the
-// request covers (ApiRequestAnswerByteCount), and gives them back. Without the
-// owner's ledger the strategy reads as before, holding nothing. Before the
-// ledger the strategy's reads held nothing; before the requests' charge each
-// read held exactly its Content-Length.
+// each holds exactly its Content-Length while it is read and gives it back,
+// beside its request's memory, which the ledger counts
+// (ApiRequestMemoryByteCount, net_http_api_memory.go). Without the owner's
+// ledger the strategy reads as before, holding nothing. Before the ledger the
+// strategy's reads held nothing.
 func TestClientStrategyReadsItsAnswersIntoItsOwnersLedger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const kib = 1024
@@ -374,13 +375,13 @@ func TestClientStrategyReadsItsAnswersIntoItsOwnersLedger(t *testing.T) {
 			t.Fatalf("the far side answered %d requests, want the GET and the POST", len(answered()))
 		}
 		settings := strategy.settings
-		heldByteCount := settings.ApiRequestMemoryByteCount + ByteCount(len(payload)) - settings.ApiRequestAnswerByteCount
 		for i, body := range answered() {
-			if body.maxUsed != heldByteCount {
-				t.Fatalf("answer %d held %d in the owner's ledger while it was read, want its request's %d and its Content-Length past the request's part, %d", i, body.maxUsed, settings.ApiRequestMemoryByteCount, heldByteCount)
+			if body.maxUsed != ByteCount(len(payload)) || body.maxCounted != settings.ApiRequestMemoryByteCount {
+				t.Fatalf("answer %d held %d in the owner's ledger while it was read, with %d counted, want its Content-Length %d and its request's %d",
+					i, body.maxUsed, body.maxCounted, len(payload), settings.ApiRequestMemoryByteCount)
 			}
 		}
-		if got := budget.UsedByteCount(); got != 0 {
+		if got := budget.HeldByteCount(); got != 0 {
 			t.Fatalf("after the reads the ledger holds %d", got)
 		}
 

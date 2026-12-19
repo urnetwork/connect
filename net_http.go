@@ -84,8 +84,9 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		// measured on the iOS settings (see the fields)
 		ApiRequestMemoryByteCount:      64 * 1024,
 		ApiRequestCopyMemoryByteCount:  16 * 1024,
-		ApiRequestAnswerByteCount:      4 * 1024,
 		ApiTlsHandshakeMemoryByteCount: 176 * 1024,
+		// 32 requests at the iOS 1-MiB connect ledger (see the field)
+		ApiRequestConcurrencyLedgerMultiple: 2,
 
 		GetRetryCount:               1,
 		GetRetryStatusCodes:         []int{http.StatusBadGateway, http.StatusServiceUnavailable},
@@ -417,49 +418,59 @@ type ClientStrategySettings struct {
 	// Non-positive reserves only the read's first buffer, 512 bytes.
 	ResponseBodyReserveByteCount ByteCount
 	// The share of the owner's body ledger (SetResponseBodyBudget) that the
-	// strategy's API work holds together, the API share: its requests, the
-	// operations that make them (net_http_api_memory.go) and the response
-	// bodies being read, and so each one at most. The rest stays for the
-	// ledger's other holders, such as the owner's carrier dials, which always
-	// keep room. A Content-Length past the share reserves the share, and the
-	// rest is counted; a body of unknown length grows within it, and past it
-	// only while it holds the share's overflow turn, one read at a time, so
-	// the reads hold at most the share and one body
-	// (MaxHttpResponseBodyBytes) past it. Half: on iOS 512 KiB of the
-	// device's 1-MiB connect ledger, the target over 32, so 8 requests
-	// (ApiRequestMemoryByteCount) or one exit's setup at once, with the other
-	// 512 KiB for its carrier dials, one h1 or h3 dial. Non-positive uses the
-	// default; 1 or more, the whole ledger.
+	// strategy's API work is held in, the API share: the response bodies
+	// being read are admitted against it, and its requests, the operations
+	// that make them and their copies are counted in it
+	// (net_http_api_memory.go). The rest stays for the ledger's other
+	// holders, such as the owner's carrier dials, which always keep room. A
+	// Content-Length past the share reserves the share, and the rest is
+	// counted; a body of unknown length grows within it, and past it only
+	// while it holds the share's overflow turn, one read at a time, so the
+	// reads hold at most the share and one body (MaxHttpResponseBodyBytes)
+	// past it. Its size is also the room of the exits' setups
+	// (ApiMultiClientGeneratorSettings.ExitSetupMemoryByteCount), one at a
+	// time at the iOS 512 KiB. Half: on iOS 512 KiB of the device's 1-MiB
+	// connect ledger, the target over 32, with the other 512 KiB for its
+	// carrier dials, one h1 or h3 dial. Non-positive uses the default; 1 or
+	// more, the whole ledger.
 	ResponseBodyLedgerFraction float64
-	// What one API request holds in the API share of its owner's ledger
-	// (ResponseBodyLedgerFraction, net_http_api_memory.go), reserved before
-	// it starts and held until its answer is decoded: the request and its
-	// encodings, its first attempt's HTTP/2 stream and TLS records, its
-	// goroutines' stacks, the decoded answer, and the answer's body up to
-	// ApiRequestAnswerByteCount. 64 KiB: on the iOS settings 32 requests
-	// held at the platform retained 31-47 KB each with their goroutines'
-	// stacks (a peer key lookup 31, a mint 42, a discovery 42, a contract
-	// request 47), and a request allocated 11-59 KB with its copies and
-	// hellos (a peer key lookup on one route 11, racing every route 35-37, a
-	// client key registration 42-52, a mint 51-56, a contract request
-	// 56-59; memory_bound_scratch_control_test.go, 2026-12-17). Non-positive
-	// charges no request.
+	// What one API request counts in the API share of its owner's ledger
+	// (ResponseBodyLedgerFraction, net_http_api_memory.go), from before it
+	// starts until its answer is decoded: the request and its encodings, its
+	// first attempt's HTTP/2 stream and TLS records, its goroutines' stacks
+	// and the decoded answer. 64 KiB: on the iOS settings 32 requests held
+	// at the platform retained 31-47 KB each with their goroutines' stacks (a
+	// peer key lookup 31, a mint 42, a discovery 42, a contract request 47),
+	// and a request allocated 11-59 KB with its copies and hellos (a peer key
+	// lookup on one route 11, racing every route 35-37, a client key
+	// registration 42-52, a mint 51-56, a contract request 56-59;
+	// memory_bound_scratch_control_test.go, 2026-12-17). A request is small
+	// work: counted, never refused or held for the share (owner 2026-12-19:
+	// count all, limit the big); its concurrency limit bounds the requests
+	// (ApiRequestConcurrencyLedgerMultiple). Non-positive counts no request,
+	// and sets no limit.
 	ApiRequestMemoryByteCount ByteCount
-	// What each further attempt of an API request holds while it runs beside
-	// the attempt that holds the request's own (net_http_api_memory.go): a
-	// copy on another route or a hello, with its cloned request, HTTP/2
-	// stream and goroutine. 16 KiB: on the iOS settings a peer key lookup
+	// What each further attempt of an API request counts while it runs beside
+	// the attempt that holds the request's own count (net_http_api_memory.go):
+	// a copy on another route or a hello, with its cloned request, HTTP/2
+	// stream and goroutine. A copy is outside the requests' concurrency limit
+	// and starts at once. 16 KiB: on the iOS settings a peer key lookup
 	// allocated 11 KB on one route and 35-37 KB racing every route, 2.8
 	// copies on average, about 9 KB a copy, beside its goroutine's 8 KiB
-	// stack. Non-positive charges no copy.
+	// stack. Non-positive counts no copy.
 	ApiRequestCopyMemoryByteCount ByteCount
-	// The part of an API answer's body that its request's reservation
-	// covers (ApiRequestMemoryByteCount); the read reserves the rest
-	// (net_http_body_ledger.go). 4 KiB: a mint's, a contract's or a key's
-	// answer, under 1 KB on the same measure, needs no reservation of its
-	// own, and a page of providers needs a few KB more. Non-positive covers
-	// none of it.
-	ApiRequestAnswerByteCount ByteCount
+	// The most API requests in flight at once, as a multiple of the owner's
+	// ledger (SetResponseBodyBudget) over ApiRequestMemoryByteCount: the
+	// requests' counted memory is at most this many ledgers. A request waits
+	// for its slot in arrival order within its context, holding nothing,
+	// before it builds anything; its copies are outside the limit
+	// (net_http_api_memory.go). 2: 32 requests at the iOS 1-MiB connect
+	// ledger (32/32), 64 at Android's 2 MiB, so the bursts of a start, up to
+	// 32 requests at once, run as they do without a ledger, and the limit
+	// bounds a storm past them at about 2 MiB of requests. The limit follows
+	// the memory budget, the same rule on every platform; a strategy without
+	// a ledger, a desktop's, has none. Non-positive sets no limit.
+	ApiRequestConcurrencyLedgerMultiple float64
 	// What a new connection of the strategy's API clients holds in the API
 	// share while it dials (net_http_api_memory.go): its TLS 1.3 handshake
 	// with the hybrid key share and its HTTP/2 setup. 176 KiB: on the iOS
@@ -470,8 +481,9 @@ type ClientStrategySettings struct {
 	// memory_bound_scratch_control_test.go, 2026-12-17). Non-positive
 	// charges no dial.
 	ApiTlsHandshakeMemoryByteCount ByteCount
-	// Nil outside package tests. Called each time an API request, operation
-	// or copy waits for the API share, right before it waits.
+	// Nil outside package tests. Called each time an API request or an
+	// exit's setup waits for its room, or a copy waits over the memory
+	// backstop's line, right before it waits.
 	apiMemoryWaitForTest func()
 
 	// Embedded low-memory transports set explicit connection-resident buffer
@@ -5408,10 +5420,10 @@ func httpPostWithStrategyRaw(
 		return nil, err
 	}
 
-	// the request's memory in its owner's ledger, held from here until it
-	// returns, or until its call decodes the answer (net_http_api_memory.go).
-	// Reserved before the request is built, so a request waiting for the
-	// share holds nothing of its own
+	// the request's slot and its memory counted in its owner's ledger, held
+	// from here until it returns, or until its call decodes the answer
+	// (net_http_api_memory.go). Taken before the request is built, so a
+	// request waiting for its slot holds nothing of its own
 	memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
 	if err != nil {
 		return nil, err
@@ -5522,9 +5534,9 @@ func HttpPostWithStrategy[R any](
 	)
 }
 
-// The request a strategy's raw function makes holds its memory in its
-// owner's ledger until the answer is decoded, and gives it back before
-// callback runs (apiRequestScope, net_http_api_memory.go).
+// The request a strategy's raw function makes holds its slot and its counted
+// memory in its owner's ledger until the answer is decoded, and gives them
+// back before callback runs (apiRequestScope, net_http_api_memory.go).
 func HttpPostWithRawFunction[R any](
 	ctx context.Context,
 	httpPostRaw HttpPostRawFunction,
@@ -5641,11 +5653,11 @@ func HttpGetWithStrategyRaw(
 			return nil, err
 		}
 
-		// the request's memory in its owner's ledger, held while it runs and
-		// given back before the pause of a retry, or held by its call until
-		// the answer is decoded (net_http_api_memory.go). Reserved before the
-		// request is built, so a request waiting for the share holds nothing
-		// of its own
+		// the request's slot and its memory counted in its owner's ledger,
+		// held while it runs and given back before the pause of a retry, or
+		// held by its call until the answer is decoded
+		// (net_http_api_memory.go). Taken before the request is built, so a
+		// request waiting for its slot holds nothing of its own
 		r, err := func() (*httpResult, error) {
 			memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
 			if err != nil {
@@ -5855,4 +5867,14 @@ func HttpPostWithStreamFunction[R any](
 	}
 	callback.Result(result, nil)
 	return result, nil
+}
+
+// The most API requests in flight at once with an owner's ledger of
+// ledgerByteCount (ApiRequestConcurrencyLedgerMultiple), at least one; 0 for
+// no limit.
+func (self *ClientStrategySettings) apiRequestMaxCount(ledgerByteCount ByteCount) int {
+	if self.ApiRequestMemoryByteCount <= 0 || self.ApiRequestConcurrencyLedgerMultiple <= 0 || ledgerByteCount <= 0 {
+		return 0
+	}
+	return max(1, int(float64(ledgerByteCount)*self.ApiRequestConcurrencyLedgerMultiple/float64(self.ApiRequestMemoryByteCount)))
 }

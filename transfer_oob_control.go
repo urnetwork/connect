@@ -242,12 +242,13 @@ func NewApiOutOfBandControlWithApi(api *BringYourApi) *ApiOutOfBandControl {
 	}
 }
 
-// Reserves byteCount of the API share of the control's strategy for work its
+// Counts byteCount in the API share of the control's strategy for work its
 // client does on the way to a request of the control, a post-quantum key's
-// derivation for its registration (ClientSettings.PostQuantumKeyMemoryByteCount),
-// waiting within ctx as a request waits (net_http_api_memory.go). The work
-// makes no request while it holds it. Returns the release; nothing is held
-// without a share. An error, with nothing reserved, when ctx ended first.
+// derivation for its registration (ClientSettings.PostQuantumKeyMemoryByteCount;
+// net_http_api_memory.go): small work, never refused or held for the share.
+// The work makes no request while it holds it. Returns the release; nothing
+// is counted without a share. An error, with nothing counted, when ctx ended
+// first.
 func (self *ApiOutOfBandControl) reserveApiMemory(ctx context.Context, byteCount ByteCount) (func(), error) {
 	if byteCount <= 0 {
 		return func() {}, nil
@@ -256,7 +257,7 @@ func (self *ApiOutOfBandControl) reserveApiMemory(ctx context.Context, byteCount
 	if memory := self.api.requestOperation.Load(); memory != nil && memory.lease() {
 		return memory.endLease, nil
 	}
-	_, _, end, err := self.api.clientStrategy.beginApiOperation(ctx, byteCount)
+	_, _, end, err := self.api.clientStrategy.beginApiOperation(ctx, byteCount, false)
 	if err != nil {
 		return nil, err
 	}

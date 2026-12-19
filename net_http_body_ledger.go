@@ -40,14 +40,13 @@ package connect
 // every read of unknown length holds part of it: such a read never runs
 // beside the turn's holder.
 //
-// The read of a request that holds memory in the share
-// (net_http_api_memory.go), which every request of the strategy's own entry
-// points does, takes the first ApiRequestAnswerByteCount of its body from its
-// request's reservation, and never waits in line: its request holds memory
-// while it reads, and a wait in line could wait for its own request's room.
-// It reserves the rest as a growth is reserved, what the share grants at
-// once, and past that after the share's overflow turn, and its buffer grows
-// from the first. What follows is the read of a request that holds none.
+// The read of a request an exit's setup covers (net_http_api_memory.go), an
+// operation that holds admitted room for its life, never waits in line: a
+// wait in line could wait for room its own setup holds. It reserves as a
+// growth is reserved, what the share grants at once, and past that after the
+// share's overflow turn, and its buffer grows from the first. Every other
+// request holds no admitted room (its own memory is counted, not reserved),
+// and its read is what follows.
 //
 // A read waits in two places, both in arrival order and both ended by the
 // request's context: for its first reservation, before it reads, holding
@@ -129,6 +128,10 @@ func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) 
 		owner:        budget,
 		share:        share,
 		overflowTurn: make(chan struct{}, 1),
+		setupRoom:    NewTransferMemoryBudget(share.TotalByteCount()),
+	}
+	if requestMaxCount := self.settings.apiRequestMaxCount(budget.TotalByteCount()); 0 < requestMaxCount {
+		next.requestSlots = NewTransferMemoryBudget(ByteCount(requestMaxCount))
 	}
 	self.resetHttpClientsForResponseBodyShare(self.responseBodyBudget.Swap(next), next)
 }
@@ -187,9 +190,8 @@ const (
 
 // The most reads of the share that can stop mid body at once, holding their
 // streams unread while they wait (net_http_body_ledger.go): the share over
-// what a read of unknown length reserves, or over what a request holds when
-// that is less (ApiRequestMemoryByteCount: a request's read waits holding its
-// request's memory), today 1 MiB over 64 KiB, 16. Zero without a share.
+// what a read of unknown length reserves, today 512 KiB over 64 KiB, 8. Zero
+// without a share.
 //
 // Reads that share an HTTP/2 or HTTP/3 connection share its receive window,
 // and a stopped read's stream keeps up to its stream window of it unread. So
@@ -206,11 +208,6 @@ func responseBodyWaitingReadCount(settings *ClientStrategySettings, share *respo
 		maxBytes = DefaultClientStrategySettings().MaxHttpResponseBodyBytes
 	}
 	reserveByteCount := min(max(settings.ResponseBodyReserveByteCount, responseBodyFirstBufferByteCount), maxBytes)
-	// a request's read stops holding its request's memory instead
-	// (net_http_api_memory.go)
-	if 0 < settings.ApiRequestMemoryByteCount {
-		reserveByteCount = min(reserveByteCount, max(settings.ApiRequestMemoryByteCount, responseBodyFirstBufferByteCount))
-	}
 	return max(0, share.share.TotalByteCount()) / reserveByteCount
 }
 
@@ -278,6 +275,12 @@ type responseBodyLedgerShare struct {
 	// the share's overflow turn: holds one token while a read of unknown
 	// length holds capacity past what the share grants
 	overflowTurn chan struct{}
+	// The API requests' concurrency slots, one a request
+	// (net_http_api_memory.go), and the room of the exits' setups, the
+	// share's size: admission alone, apart from the ledger, whose share
+	// counts their memory. Nil slots set no limit.
+	requestSlots *TransferMemoryBudget
+	setupRoom    *TransferMemoryBudget
 }
 
 // ResponseBodyOverflowByteCount is the body capacity the strategy's reads have
@@ -368,18 +371,13 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 		reserveByteCount = response.ContentLength
 	}
 	reserveByteCount = min(reserveByteCount, maxBytes, max(0, ledger.budget.TotalByteCount()))
-	// The read of a request that holds memory in the share
-	// (net_http_api_memory.go) takes its answer's part of that, and never
-	// waits in line: its request holds memory meanwhile. It reserves the
-	// rest as a growth (reserveCapacity), and its buffer grows from the
+	// The read of a request an exit's setup covers (net_http_api_memory.go)
+	// never waits in line: its setup holds admitted room meanwhile. It
+	// reserves as a growth (reserveCapacity), and its buffer grows from the
 	// first.
 	memory := apiRequestMemoryFrom(ctx)
-	if memory != nil && memory.share.share != ledger.budget {
+	if memory != nil && (memory.share.share != ledger.budget || !memory.admitted()) {
 		memory = nil
-	}
-	coveredByteCount := memory.takeAnswer()
-	if 0 < coveredByteCount {
-		defer memory.returnAnswer()
 	}
 	if memory == nil && !reserveTransferMemoryInOrder(ctx, ledger.budget, reserveByteCount) {
 		if err := context.Cause(ctx); err != nil {
@@ -387,13 +385,13 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 		}
 		return nil, fmt.Errorf("http response body could not be reserved")
 	}
-	reservedByteCount := coveredByteCount
+	reservedByteCount := ByteCount(0)
 	if memory == nil {
 		reservedByteCount = reserveByteCount
 	}
 	holdsOverflowTurn := false
 	defer func() {
-		ledger.budget.Release(reservedByteCount - coveredByteCount)
+		ledger.budget.Release(reservedByteCount)
 		// after the reservation, so the next holder finds it free
 		if holdsOverflowTurn {
 			<-ledger.overflowTurn
@@ -436,8 +434,8 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 		if !known {
 			reserveByteCount = firstByteCount
 		}
-		// what the share grants at once of the rest, as a read that holds
-		// no request memory reserves up to the share's total; then the rest
+		// what the share grants at once, as a read of a request that holds
+		// no admitted room reserves up to the share's total; then the rest
 		// past the overflow turn
 		if part := min(reserveByteCount-reservedByteCount, ledger.budget.Available()); 0 < part && ledger.budget.TryReserve(part) {
 			reservedByteCount += part
@@ -534,9 +532,9 @@ func newEvalResultFromHttpResponseWithLedger(response *http.Response, err error,
 }
 
 // SetMemoryBackstop gives the strategy its owner's measured memory backstop
-// (memory_backstop.go): while the process is over its line, the API requests
-// the strategy admits into its owner's ledger go one at a time. Nil removes
-// it.
+// (memory_backstop.go): while the process is over its line, the API requests,
+// the exits' setups and the copies of a request go one at a time
+// (net_http_api_memory.go). Nil removes it.
 func (self *ClientStrategy) SetMemoryBackstop(backstop *MemoryBackstop) {
 	self.memoryBackstop.Store(backstop)
 }

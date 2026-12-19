@@ -1,79 +1,82 @@
 package connect
 
 // The memory of API requests (owner 2026-12-17: "the budget can't work if it
-// doesn't count the real memory usage"; direction "both": every operation
-// charged its measured cost inside the device's ledgers, and a measured
-// backstop behind the charges).
+// doesn't count the real memory usage"; owner 2026-12-19: count all, limit
+// the big).
 //
-// Of the control plane, the owner's ledger charged only the API answers'
-// bodies while they were read (net_http_body_ledger.go). Everything else a
-// request allocates, and keeps while it waits on the platform, was charged
-// nothing: the request and its JSON and protobuf encodings, the HTTP/2
-// stream and the TLS records around it, the decoded answer, its goroutines
-// and their stacks, and a new connection's TLS handshake. On the iOS
-// settings a request allocates 35 to 60 KB, and 32 held at the platform
-// retain 1.0 to 1.5 MB (memory_bound_scratch_control_test.go); a tunnel
-// start sends dozens at once.
+// Of the control plane, the owner's ledger held only the API answers' bodies
+// while they were read (net_http_body_ledger.go). Everything else a request
+// allocates, and keeps while it waits on the platform, was held nowhere: the
+// request and its JSON and protobuf encodings, the HTTP/2 stream and the TLS
+// records around it, the decoded answer, its goroutines and their stacks, and
+// a new connection's TLS handshake. On the iOS settings a request allocates
+// 35 to 60 KB, and 32 held at the platform retain 1.0 to 1.5 MB
+// (memory_bound_scratch_control_test.go); a tunnel start sends dozens at once.
 //
-// So while the strategy has its owner's ledger (SetResponseBodyBudget), every
-// request holds its measured cost in the ledger's API share, the share its
-// answer's body is read into:
-//   - A request (httpPostWithStrategyRaw, HttpGetWithStrategyRaw) reserves
-//     ApiRequestMemoryByteCount before it builds anything, after its rate
-//     limit's turn, waiting in arrival order within its context while the
-//     share is full, holding nothing. It holds the reservation until its
+// So while the strategy has its owner's ledger (SetResponseBodyBudget), its
+// API work is counted in the ledger's API share, the share its answers' bodies
+// are read into, and only its large work is admitted against it:
+//   - A request (httpPostWithStrategyRaw, HttpGetWithStrategyRaw) is small
+//     work: it counts ApiRequestMemoryByteCount in the share
+//     (TransferMemoryBudget.Count) from before it builds anything until its
 //     answer is decoded (HttpPostWithRawFunction, HttpGetWithRawFunction, an
 //     apiRequestScope), or until the raw call returns for a caller that
-//     decodes the bytes itself, and gives it back on every path, before the
-//     caller's callback runs. The retries of one call are one request.
-//   - The reservation is the request's first attempt's. A copy that runs at
-//     once on another route (a race on a network where no route delivered
-//     yet, a silent route's copy, a last resort, a round of hellos) reserves
-//     ApiRequestCopyMemoryByteCount while it runs, waiting in order while the
-//     share is full and holding nothing, and takes the request's own
-//     reservation instead as soon as the attempt holding it ends
-//     (apiRequestMemory.acquireAttempt).
-//   - The answer's read takes the first ApiRequestAnswerByteCount of its body
-//     from the request's reservation. Past it, it reserves what the share
-//     grants at once and otherwise waits for the share's overflow turn, one
-//     read at a time past the share, as a read past its estimate always has
-//     (net_http_body_ledger.go). It never waits in line while its request
-//     holds memory.
+//     decodes the bytes itself, and is never refused or held for the share.
+//     What bounds the requests is a concurrency limit, a slot each request
+//     takes after its rate limit's turn and before it builds anything,
+//     waiting in arrival order within its context, holding nothing: the
+//     owner's ledger times ApiRequestConcurrencyLedgerMultiple over
+//     ApiRequestMemoryByteCount, 32 requests at the iOS 1-MiB connect ledger.
+//     The retries of one call are one request.
+//   - A copy of a request that runs at once on another route (a race on a
+//     network where no route delivered yet, a silent route's copy, a last
+//     resort, a round of hellos) is outside the limit: it counts
+//     ApiRequestCopyMemoryByteCount while it runs and starts at once. The
+//     strict charging made each copy reserve from the share beside its
+//     request's 64 KiB, so 8 requests filled the iOS 512-KiB share, no copy
+//     could start, and every request failed at its 15-s timeout when the
+//     route it remembered went dark.
+//   - An operation that makes requests and works on their answers covers
+//     every request made with it, in its context or through its client's api
+//     (BringYourApi.coverRequests): such a request and its copies count
+//     nothing more and take no slot. A window's discovery counts its measured
+//     cost; an exit's setup is large work, admitted against its own room, the
+//     share's size, at ExitSetupMemoryByteCount each, waiting in arrival
+//     order within its context (one setup at a time at the iOS 512-KiB
+//     share), and counts the same in the share. The operation's count, and a
+//     setup's room, go back once it has ended and the last request it covers
+//     has ended.
+//   - The answer's body is large work, admitted against the share as it is
+//     read (net_http_body_ledger.go): a request that holds no admitted room
+//     waits in line for its first reservation holding nothing of the share;
+//     the request of an exit's setup, which holds its room, never waits in
+//     line, so a setup never waits for room it holds.
 //   - A new connection of the strategy's API clients holds
 //     ApiTlsHandshakeMemoryByteCount while it dials: what the share grants at
 //     once, or else it waits for its route's handshake turn and dials past
 //     the share, one dial a route at a time, so a dead route's dial never
 //     holds back another route's. The requests waiting for the connection
-//     hold their reservations, so the dial never waits in line.
-//   - An operation that makes requests and works on their answers (a
-//     window's discovery and an exit's setup in the multi-client generator)
-//     reserves its own measured cost the same way, and covers every request
-//     made with it, in its context or through its client's api
-//     (BringYourApi.coverRequests): such a request and its copies reserve
-//     nothing more. The operation's reservation goes back once it has ended
-//     and the last request it covers has ended.
+//     hold nothing of the share, so the dial never waits in line.
 //
 // While the strategy's memory backstop is over its line (SetMemoryBackstop,
-// memory_backstop.go) the requests and operations go one at a time: each
-// reserves only while the owner's ledger holds nothing (waitTurn), or once a
-// reading is under the line. A copy over the line waits for its request's own
-// reservation.
+// memory_backstop.go) the requests, the setups and the copies of a request go
+// one at a time: a request takes its slot only while no other request holds
+// one, a setup its room only while no other holds any, and a copy waits for
+// its request's attempt in flight to end; each looks again at every reading
+// of the backstop (MemoryBackstopSettings.WaitInterval), so work that waited
+// out a moment over the line goes on as soon as a reading is under it.
 //
-// No wait holds memory that another wait needs: a request or an operation
-// waits for its reservation holding nothing; a copy waits holding nothing,
-// while the attempt holding its request's own reservation runs on its own; a
+// No wait holds what another wait needs, and nothing needed to free a share
+// waits on that share: a request waits for its slot holding nothing; a copy
+// never waits under the line; a setup waits for its room holding nothing,
+// and its requests take no slot and never wait in line for their answers; a
 // read or a dial past the share waits only for a turn whose holder waits on
-// nothing in the ledger. Requests an operation covers reserve nothing, so an
-// operation never waits for room it holds. So the ledger cannot deadlock.
-// The share bounds the requests, copies and operations together, and at most
-// one answer, and one handshake a route, past it are read and dialed at a
-// time.
+// nothing in the ledger. So the ledger cannot deadlock.
 
 import (
 	"context"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -82,36 +85,36 @@ type apiRequestMemoryKey struct{}
 type apiRequestScopeKey struct{}
 
 // One API request's or operation's memory in the strategy's API share (see
-// the file header): its own reservation, which a request's attempts take in
-// turn, and the share its copies reserve beyond it from. Safe for concurrent
-// use.
+// the file header): its own count, or an exit setup's room, and its request's
+// concurrency slot, which its attempts hold in turn; its copies count beyond
+// it. Safe for concurrent use.
 type apiRequestMemory struct {
 	share *responseBodyLedgerShare
-	// the own reservation
+	// the own count in the share
 	byteCount ByteCount
-	// what each copy of a request reserves
+	// an exit setup's room, reserved in share.setupRoom (0 for none)
+	roomByteCount ByteCount
+	// the request's concurrency slot in share.requestSlots, held until the
+	// own count goes back
+	slot bool
+	// what each copy of a request counts
 	copyByteCount ByteCount
-	// an operation covers the requests made with it and their copies; a
-	// request covers its first attempt and its answer's first
-	// answerByteCount
-	operation       bool
-	answerByteCount ByteCount
-	// a read holds the answer's part of the own reservation
-	answerHeld atomic.Bool
-	backstop   *MemoryBackstop
-	// Nil outside package tests. Called each time a copy waits for the
-	// share, right before it waits.
+	// an operation covers the requests made with it and their copies
+	operation bool
+	backstop  *MemoryBackstop
+	// Nil outside package tests. Called each time a copy waits over the
+	// backstop's line, right before it waits.
 	copyWaitForTest func()
 
 	stateLock sync.Mutex
-	// an attempt of the request holds the own reservation
+	// an attempt of the request holds the own count
 	ownHeld bool
-	// closed and replaced when the own reservation becomes free
+	// closed and replaced when the own count becomes free
 	ownFree chan struct{}
 	// requests in flight with it in their context beside its owner's
 	leaseCount int
-	// the owner ended: once no attempt holds the own reservation and no
-	// covered request is in flight, it goes back to the share
+	// the owner ended: once no attempt holds the own count and no covered
+	// request is in flight, it goes back to the share
 	ended    bool
 	released bool
 }
@@ -140,13 +143,13 @@ func (self *ClientStrategy) apiMemoryShare() *responseBodyLedgerShare {
 	return self.responseBodyBudget.Load()
 }
 
-// Reserves byteCount in the share, at most the whole share: over the
-// backstop's line once the owner's ledger holds nothing (waitTurn), and
+// Reserves byteCount of room, a request's slot or a setup's room: over the
+// backstop's line only while room holds nothing else (waitTurn), and
 // otherwise in arrival order, holding nothing while it waits. False when ctx
 // ended first, with nothing reserved.
-func (self *ClientStrategy) reserveApiMemory(ctx context.Context, share *responseBodyLedgerShare, byteCount ByteCount) bool {
+func (self *ClientStrategy) reserveApiRoom(ctx context.Context, room *TransferMemoryBudget, byteCount ByteCount) bool {
 	if backstop := self.MemoryBackstop(); backstop != nil {
-		reserved, ok, _ := backstop.waitTurn(ctx, share.share, byteCount, nil)
+		reserved, ok, _ := backstop.waitTurn(ctx, room, byteCount, nil)
 		if reserved {
 			return true
 		}
@@ -154,7 +157,7 @@ func (self *ClientStrategy) reserveApiMemory(ctx context.Context, share *respons
 			return false
 		}
 	}
-	reserved, waiter := share.share.tryReserveOrQueue(byteCount)
+	reserved, waiter := room.tryReserveOrQueue(byteCount)
 	if reserved {
 		return true
 	}
@@ -173,44 +176,56 @@ func (self *ClientStrategy) reserveApiMemory(ctx context.Context, share *respons
 	}
 }
 
-// Reserves byteCount of the share for one request or operation, waiting
-// within ctx (reserveApiMemory). Nil, with nothing reserved, without a share;
+// One request's or operation's memory in the share: byteCount counted, after
+// the request's slot (slot) or the setup's room (roomByteCount), each waited
+// for within ctx (reserveApiRoom). Nil, with nothing held, without a share;
 // the error is ctx's when it ended first.
 func (self *ClientStrategy) newApiRequestMemory(
 	ctx context.Context,
 	share *responseBodyLedgerShare,
 	byteCount ByteCount,
 	operation bool,
+	slot bool,
+	roomByteCount ByteCount,
 ) (*apiRequestMemory, error) {
 	if share == nil {
 		return nil, nil
 	}
-	byteCount = min(max(0, byteCount), max(0, share.share.TotalByteCount()))
-	if !self.reserveApiMemory(ctx, share, byteCount) {
+	if share.requestSlots == nil {
+		slot = false
+	}
+	if slot && !self.reserveApiRoom(ctx, share.requestSlots, 1) {
 		return nil, context.Cause(ctx)
 	}
-	memory := &apiRequestMemory{
+	roomByteCount = min(max(0, roomByteCount), max(0, share.setupRoom.TotalByteCount()))
+	if 0 < roomByteCount && !self.reserveApiRoom(ctx, share.setupRoom, roomByteCount) {
+		if slot {
+			share.requestSlots.Release(1)
+		}
+		return nil, context.Cause(ctx)
+	}
+	byteCount = max(0, byteCount)
+	share.share.Count(byteCount)
+	return &apiRequestMemory{
 		share:           share,
 		byteCount:       byteCount,
-		copyByteCount:   min(max(0, self.settings.ApiRequestCopyMemoryByteCount), max(0, share.share.TotalByteCount())),
+		roomByteCount:   roomByteCount,
+		slot:            slot,
+		copyByteCount:   max(0, self.settings.ApiRequestCopyMemoryByteCount),
 		operation:       operation,
 		backstop:        self.MemoryBackstop(),
 		copyWaitForTest: self.settings.apiMemoryWaitForTest,
 		ownFree:         make(chan struct{}),
-	}
-	if !operation {
-		memory.answerByteCount = min(max(0, self.settings.ApiRequestAnswerByteCount), byteCount)
-	}
-	return memory, nil
+	}, nil
 }
 
 // Begins one API request of the strategy (httpPostWithStrategyRaw,
 // HttpGetWithStrategyRaw): its memory in the API share, the operation's that
 // covers it, the memory its call already holds (apiRequestScope), or a new
-// reservation of ApiRequestMemoryByteCount. Returns ctx with the memory,
+// slot and count of ApiRequestMemoryByteCount. Returns ctx with the memory,
 // where the request's attempts and its answer's read find it, and the end,
 // which the caller calls once the request returns, on every path. An error,
-// with nothing reserved, when ctx ended first.
+// with nothing held, when ctx ended first.
 func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Context, func(), error) {
 	share := self.apiMemoryShare()
 	if share == nil {
@@ -225,7 +240,7 @@ func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Contex
 	if memory := scope.held(share); memory != nil && memory.lease() {
 		return withApiRequestMemory(ctx, memory), memory.endLease, nil
 	}
-	memory, err := self.newApiRequestMemory(ctx, share, self.settings.ApiRequestMemoryByteCount, false)
+	memory, err := self.newApiRequestMemory(ctx, share, self.settings.ApiRequestMemoryByteCount, false, true, 0)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -237,18 +252,22 @@ func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Contex
 }
 
 // Begins one API operation that makes requests and works on their answers (a
-// window's discovery, an exit's setup): byteCount of the API share reserved
-// within ctx (reserveApiMemory). Returns ctx with the operation's memory,
-// which covers every request made in it, the memory itself, nil without a
-// share or for a non-positive byteCount, when the operation's requests are
-// charged as any request, and the end, which the caller calls once the
-// operation ends, on every path. An error, with nothing reserved, when ctx
-// ended first.
-func (self *ClientStrategy) beginApiOperation(ctx context.Context, byteCount ByteCount) (context.Context, *apiRequestMemory, func(), error) {
+// window's discovery, an exit's setup): byteCount counted in the API share,
+// and with admit, as an exit's setup, its room reserved within ctx
+// (reserveApiRoom) before. Returns ctx with the operation's memory, which
+// covers every request made in it, the memory itself, nil without a share or
+// for a non-positive byteCount, when the operation's requests are counted as
+// any request, and the end, which the caller calls once the operation ends,
+// on every path. An error, with nothing held, when ctx ended first.
+func (self *ClientStrategy) beginApiOperation(ctx context.Context, byteCount ByteCount, admit bool) (context.Context, *apiRequestMemory, func(), error) {
 	if byteCount <= 0 {
 		return ctx, nil, func() {}, nil
 	}
-	memory, err := self.newApiRequestMemory(ctx, self.apiMemoryShare(), byteCount, true)
+	roomByteCount := ByteCount(0)
+	if admit {
+		roomByteCount = byteCount
+	}
+	memory, err := self.newApiRequestMemory(ctx, self.apiMemoryShare(), byteCount, true, false, roomByteCount)
 	if err != nil {
 		return ctx, nil, nil, err
 	}
@@ -258,8 +277,15 @@ func (self *ClientStrategy) beginApiOperation(ctx context.Context, byteCount Byt
 	return withApiRequestMemory(ctx, memory), memory, memory.end, nil
 }
 
-// One more request in flight with the memory, which keeps its reservation
-// until endLease. False once its owner ended: the request reserves its own.
+// Whether the memory holds admitted room in the share (an exit's setup): the
+// answers of the requests it covers never wait in line for the share
+// (net_http_body_ledger.go), since they may wait for its own room.
+func (self *apiRequestMemory) admitted() bool {
+	return self != nil && 0 < self.roomByteCount
+}
+
+// One more request in flight with the memory, which keeps its count until
+// endLease. False once its owner ended: the request takes its own.
 func (self *apiRequestMemory) lease() bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -276,24 +302,24 @@ func (self *apiRequestMemory) endLease() {
 	release := self.releasableWithLock()
 	self.stateLock.Unlock()
 	if release {
-		self.share.share.Release(self.byteCount)
+		self.release()
 	}
 }
 
-// The owner ended. The own reservation goes back once no attempt holds it
-// and no covered request is in flight. May be called more than once.
+// The owner ended. The own count goes back once no attempt holds it and no
+// covered request is in flight. May be called more than once.
 func (self *apiRequestMemory) end() {
 	self.stateLock.Lock()
 	self.ended = true
 	release := self.releasableWithLock()
 	self.stateLock.Unlock()
 	if release {
-		self.share.share.Release(self.byteCount)
+		self.release()
 	}
 }
 
-// Marks the own reservation released when nothing holds it any more, and
-// reports whether the caller releases it now.
+// Marks the own count given back when nothing holds it any more, and reports
+// whether the caller gives it back now.
 func (self *apiRequestMemory) releasableWithLock() bool {
 	if self.released || !self.ended || self.ownHeld || 0 < self.leaseCount {
 		return false
@@ -302,15 +328,23 @@ func (self *apiRequestMemory) releasableWithLock() bool {
 	return true
 }
 
-// Takes one attempt's memory of the request: its own reservation when no
-// other attempt holds it; otherwise a copy's, reserved in order from the share
-// holding nothing, or the own reservation as soon as the attempt holding it
-// ends, whichever comes first. Over the backstop's line a copy waits for the
-// own reservation, looking again at the backstop at every
+// Gives back the own count, the setup's room and the request's slot, once.
+func (self *apiRequestMemory) release() {
+	self.share.share.Uncount(self.byteCount)
+	if 0 < self.roomByteCount {
+		self.share.setupRoom.Release(self.roomByteCount)
+	}
+	if self.slot {
+		self.share.requestSlots.Release(1)
+	}
+}
+
+// Takes one attempt's memory of the request: its own count when no other
+// attempt holds it; otherwise a copy's count, at once, or the own count as
+// soon as the attempt holding it ends. Over the backstop's line a copy waits
+// for the own count, looking again at the backstop at every
 // MemoryBackstopSettings.WaitInterval, and goes on as soon as a reading is
-// under the line: the attempt holding the own reservation may be on a route
-// gone dark, which ends only at the request's timeout. An operation's
-// attempts, and a nil memory's, are covered.
+// under the line. An operation's attempts, and a nil memory's, are covered.
 // Returns the release, which the attempt calls when it returns and which may
 // be called more than once; false when ctx ended first, with nothing taken.
 func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(), ok bool) {
@@ -337,56 +371,39 @@ func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(
 				releaseOnce.Do(self.releaseOwn)
 			}, true
 		}
-		if self.copyByteCount <= 0 || self.backstop.Over() {
+		if self.backstop.Over() {
 			if ended {
-				// the own reservation is the last attempt's now
+				// the own count is the last attempt's now
 				return func() {}, true
 			}
-			// over the line, the next reading under it lets the copy go
-			var lookAgain <-chan time.Time
-			if 0 < self.copyByteCount {
-				lookAgain = time.After(self.backstop.waitInterval())
-			}
-			select {
-			case <-ownFree:
-				continue
-			case <-lookAgain:
-				continue
-			case <-ctx.Done():
-				return nil, false
-			}
-		}
-		reserved, waiter := self.share.share.tryReserveOrQueue(self.copyByteCount)
-		if !reserved && waiter != nil {
 			if self.copyWaitForTest != nil {
 				self.copyWaitForTest()
 			}
+			// a reading under the line lets the copy go: the backstop is
+			// read again at each interval, not only when the own count frees
 			select {
-			case <-waiter.ready:
-				reserved = true
 			case <-ownFree:
-				waiter.abandon()
-				continue
+			case <-time.After(self.backstop.waitInterval()):
 			case <-ctx.Done():
-				waiter.abandon()
 				return nil, false
 			}
+			continue
 		}
-		if !reserved {
-			// a share that admits no reservation covers the copy
+		if self.copyByteCount <= 0 {
 			return func() {}, true
 		}
+		self.share.share.Count(self.copyByteCount)
 		var releaseOnce sync.Once
 		return func() {
 			releaseOnce.Do(func() {
-				self.share.share.Release(self.copyByteCount)
+				self.share.share.Uncount(self.copyByteCount)
 			})
 		}, true
 	}
 }
 
-// Gives the own reservation back to the request's next attempt, or to the
-// share once the request ended.
+// Gives the own count back to the request's next attempt, or to the share
+// once the request ended.
 func (self *apiRequestMemory) releaseOwn() {
 	self.stateLock.Lock()
 	self.ownHeld = false
@@ -395,23 +412,8 @@ func (self *apiRequestMemory) releaseOwn() {
 	self.ownFree = make(chan struct{})
 	self.stateLock.Unlock()
 	if release {
-		self.share.share.Release(self.byteCount)
+		self.release()
 	}
-}
-
-// The part of the answer the own reservation covers, which one read at a time
-// takes (readHttpResponseBodyReserved); 0 for an operation's, a nil memory's,
-// or while another read holds it. A read gives a non-zero part back with
-// returnAnswer.
-func (self *apiRequestMemory) takeAnswer() ByteCount {
-	if self == nil || self.answerByteCount <= 0 || !self.answerHeld.CompareAndSwap(false, true) {
-		return 0
-	}
-	return self.answerByteCount
-}
-
-func (self *apiRequestMemory) returnAnswer() {
-	self.answerHeld.Store(false)
 }
 
 // One API call through its decode (HttpPostWithRawFunction,
