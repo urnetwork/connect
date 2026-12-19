@@ -82,7 +82,8 @@ func TestEd25519PublicKeyCheckMatchesVettedCurve(t *testing.T) {
 	}
 
 	// the y below 2^255 at the edges of the field, and around each small order
-	// y that x25519's published low order points map back to: y = (u - 1) / (u + 1)
+	// y that x25519's low order points map back to, y = (u - 1) / (u + 1); the
+	// points are as remembered, checked against crypto/ecdh, which refuses each
 	for i := range int64(1500) {
 		checkBothSigns("a small y", big.NewInt(i))
 		checkBothSigns("a y below the prime", new(big.Int).Sub(vettedEd25519P, big.NewInt(1+i)))
@@ -102,7 +103,7 @@ func TestEd25519PublicKeyCheckMatchesVettedCurve(t *testing.T) {
 		y := new(big.Int).Mul(new(big.Int).Sub(u, big.NewInt(1)), inverse)
 		y.Mod(y, vettedEd25519P)
 		if !vettedEd25519SmallOrder(t, privateKey, y) {
-			t.Fatalf("crypto/ecdh takes the published low order point %s", uHex)
+			t.Fatalf("crypto/ecdh takes the low order point %s", uHex)
 		}
 		smallOrderYCount += 1
 		checkBothSigns("a small order y", y)
@@ -140,6 +141,19 @@ func TestVerifyEd25519MatchesVettedVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// with no private key: R is the base point and S is 1, which crypto/ed25519
+	// takes under the identity over any message
+	base := append([]byte{0x58}, bytes.Repeat([]byte{0x66}, 31)...)
+	one := append([]byte{1}, make([]byte, 31)...)
+	// the group order, as remembered, checked against crypto/ed25519: one less
+	// is the scalar of the negated base point
+	groupOrder := new(big.Int).SetBytes(vettedReversed(vettedHex(t, "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")))
+	negatedBase := slices.Clone(base)
+	negatedBase[31] |= 0x80
+	greatestScalar := vettedReversed(new(big.Int).Sub(groupOrder, big.NewInt(1)).FillBytes(make([]byte, 32)))
+	if !ed25519.Verify(one, nil, slices.Concat(negatedBase, greatestScalar)) {
+		t.Fatal("crypto/ed25519 has another group order")
+	}
 	verifiedCount, weakCount := 0, 0
 	check := func(publicKey []byte, message []byte, signature []byte) bool {
 		t.Helper()
@@ -172,9 +186,8 @@ func TestVerifyEd25519MatchesVettedVerify(t *testing.T) {
 		check(publicKey, message, parityRand.flipBit(signature))
 		check(publicKey, message, parityRand.bytes(64))
 		// S plus the group order, which names the same scalar
-		groupOrder := vettedHex(t, "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
 		s := new(big.Int).SetBytes(vettedReversed(signature[32:]))
-		s.Add(s, new(big.Int).SetBytes(vettedReversed(groupOrder)))
+		s.Add(s, groupOrder)
 		if check(publicKey, message, slices.Concat(signature[:32], vettedReversed(s.FillBytes(make([]byte, 32))))) {
 			t.Fatal("a signature verifies with S plus the group order")
 		}
@@ -189,10 +202,7 @@ func TestVerifyEd25519MatchesVettedVerify(t *testing.T) {
 			}
 		}
 
-		// with no private key: R is the base point and S is 1, which
-		// crypto/ed25519 takes under the identity over any message
-		base := append([]byte{0x58}, bytes.Repeat([]byte{0x66}, 31)...)
-		one := append([]byte{1}, make([]byte, 31)...)
+		// the identity, and its other encodings
 		for _, identity := range [][]byte{
 			one,
 			append(slices.Clone(one[:31]), 0x80),
@@ -206,7 +216,8 @@ func TestVerifyEd25519MatchesVettedVerify(t *testing.T) {
 		t.Fatalf("%d forgeries and %d signatures do not exercise the check", weakCount, verifiedCount)
 	}
 
-	// RFC 8032 7.1, test 2
+	// the second test of RFC 8032 7.1, values as remembered, checked against
+	// crypto/ed25519
 	publicKey := vettedHex(t, "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
 	signature := vettedHex(t, "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
 	if !check(publicKey, []byte{0x72}, signature) {

@@ -3,7 +3,7 @@ package connect
 // The encodings this package signs, hashes or authenticates (verify_wire.go,
 // extender_record.go, net_extender_seed.go, lag_ticket.go, ip_blocker_update.go,
 // log_id_scrub.go, net_extender.go, net_extender_directory_partition.go) against the same bytes built here from
-// their published layouts and signed or hashed with crypto/ed25519,
+// their documented layouts and signed or hashed with crypto/ed25519,
 // crypto/sha256 and crypto/hmac. Ed25519 signatures are deterministic, so each
 // must be equal, and a signature made here must verify there.
 
@@ -98,7 +98,7 @@ func TestVerifyMessagesMatchVettedEncodings(t *testing.T) {
 			hops = append(hops, hop)
 			hopBytes = slices.Concat(hopBytes, hop.ClientId[:], binary.BigEndian.AppendUint64(nil, hop.TimeMs), hop.EgressIpHash[:])
 		}
-		// VALIDATOR.md appendix A
+		// the layouts of verify_wire.go's comments
 		context := []byte("urnetwork/verify/v1")
 		for _, c := range []struct {
 			name  string
@@ -177,7 +177,8 @@ func TestVerifyMessagesMatchVettedEncodings(t *testing.T) {
 		}
 	}
 
-	// RFC 8032 7.1, tests 1 to 3
+	// the first three tests of RFC 8032 7.1, values as remembered, checked
+	// against crypto/ed25519
 	for _, vector := range []struct {
 		seed      string
 		publicKey string
@@ -203,6 +204,9 @@ func TestVerifyMessagesMatchVettedEncodings(t *testing.T) {
 		},
 	} {
 		publicKey, message, want := vettedHex(t, vector.publicKey), vettedHex(t, vector.message), vettedHex(t, vector.signature)
+		if !bytes.Equal(ed25519.Sign(ed25519.NewKeyFromSeed(vettedHex(t, vector.seed)), message), want) || !ed25519.Verify(publicKey, message, want) {
+			t.Fatalf("crypto/ed25519 does not make the signature over %q", vector.message)
+		}
 		signature := SignVerifyMessage(ed25519.NewKeyFromSeed(vettedHex(t, vector.seed)), message)
 		if !bytes.Equal(signature, want) || !VerifyVerifyMessageSignature(publicKey, message, want) {
 			t.Fatalf("the signature of RFC 8032 over %q is %x, want %x", vector.message, signature, want)

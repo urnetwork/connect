@@ -4,7 +4,7 @@ package connect
 // (ip_security_appstandard_ethereum.go) against decred's
 // secp256k1.ParsePubKey and the curve equation in math/big, a fresh
 // golang.org/x/crypto/sha3 Keccak per hash, and an rlp list header read here
-// from the Yellow Paper's definition, with the packets EIP-8 publishes.
+// from its definition, with a packet and a key of EIP-8.
 
 import (
 	"bytes"
@@ -19,7 +19,8 @@ import (
 	"golang.org/x/crypto/sha3"
 )
 
-// SEC 2 2.4.1: the field prime and the group order, then the base point.
+// The field prime and the group order, then the base point, values as
+// remembered, checked against decred's secp256k1.S256.
 var (
 	vettedSecp256k1P, _ = new(big.Int).SetString("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f", 16)
 	vettedSecp256k1N, _ = new(big.Int).SetString("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141", 16)
@@ -72,6 +73,10 @@ func TestSecp256k1PointCheckMatchesDecred(t *testing.T) {
 		return b
 	}
 
+	curve := secp256k1.S256()
+	if curve.P.Cmp(vettedSecp256k1P) != 0 || curve.N.Cmp(vettedSecp256k1N) != 0 || !bytes.Equal(encode(curve.Gx, curve.Gy), vettedHex(t, vettedSecp256k1BasePoint)) {
+		t.Fatal("decred's curve has other parameters")
+	}
 	if !check("the base point", vettedHex(t, vettedSecp256k1BasePoint)) {
 		t.Fatal("the base point is refused")
 	}
@@ -156,6 +161,7 @@ func TestSecp256k1PointCheckMatchesDecred(t *testing.T) {
 // 136-byte block, whatever it hashed before and from many goroutines at once.
 func TestPooledKeccakMatchesVettedKeccak(t *testing.T) {
 	parityRand := newVettedParityRand(t)
+	// values as remembered, checked against x/crypto/sha3
 	for _, vector := range []struct {
 		data string
 		sum  string
@@ -163,8 +169,13 @@ func TestPooledKeccakMatchesVettedKeccak(t *testing.T) {
 		{data: "", sum: "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"},
 		{data: "abc", sum: "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"},
 	} {
+		hash := sha3.NewLegacyKeccak256()
+		hash.Write([]byte(vector.data))
+		if !bytes.Equal(hash.Sum(nil), vettedHex(t, vector.sum)) {
+			t.Fatalf("x/crypto/sha3 hashes %q to another sum", vector.data)
+		}
 		if !legacyKeccak256Equals([]byte(vector.data), vettedHex(t, vector.sum)) {
-			t.Fatalf("the published hash of %q differs", vector.data)
+			t.Fatalf("the hash of %q differs", vector.data)
 		}
 	}
 	type keccakCase struct {
@@ -206,7 +217,7 @@ func TestPooledKeccakMatchesVettedKeccak(t *testing.T) {
 	workers.Wait()
 }
 
-// The encoded length of the rlp list b starts with (Yellow Paper, appendix B):
+// The encoded length of the rlp list b starts with, its definition as remembered:
 // 0xc0 + n for a payload of n <= 55 bytes, else 0xf7 + k and the payload length
 // in k big-endian bytes, the fewest that hold it. Only a canonical header of a
 // list b holds whole, with a payload under 64 KiB, is read.
@@ -231,7 +242,7 @@ func vettedRlpListLength(b []byte) (int, bool) {
 	return byteCount, byteCount <= len(b)
 }
 
-func TestRlpListLengthMatchesTheYellowPaper(t *testing.T) {
+func TestRlpListLengthMatchesTheRlpDefinition(t *testing.T) {
 	parityRand := newVettedParityRand(t)
 	listCount := 0
 	check := func(b []byte) {
@@ -286,25 +297,34 @@ func TestRlpListLengthMatchesTheYellowPaper(t *testing.T) {
 	}
 }
 
-// EIP-8's test vectors (https://eips.ethereum.org/EIPS/eip-8): a discovery v4
-// packet, and the ephemeral key its first RLPx auth starts with. Each matches,
-// and with any bit changed does not.
+// A discovery v4 packet and the ephemeral key of an RLPx auth, EIP-8's test
+// vectors as remembered, the packet checked against x/crypto/sha3 by its own
+// hash and the key against decred. Each matches, and with any bit changed does
+// not.
 func TestEthereumDetectorsMatchEip8Vectors(t *testing.T) {
 	// its ping with version 4 and additional list elements
 	packet := vettedHex(t, "e9614ccfd9fc3e74360018522d30e1419a143407ffcce748de3e22116b7e8dc9"+
 		"2ff74788c0b6663aaa3d67d641936511c8f8d6ad8698b820a7cf9e1be7155e9a241f556658c55428ec0563514365799a4be2be5a685a80971ddcfa80cb422cdd01"+
 		"01ec04cb847f000001820cfa8215a8d790000000000000000000000000000000018208ae820d058443b9a3550102")
+	hash := sha3.NewLegacyKeccak256()
+	hash.Write(packet[32:])
+	if !bytes.Equal(hash.Sum(nil), packet[:32]) {
+		t.Fatal("the packet does not start with its hash")
+	}
 	if end, ok := ethereumDiscv4Packet(packet); !ok || end != len(packet) {
-		t.Fatalf("the published packet ends at %d (%t), want %d", end, ok, len(packet))
+		t.Fatalf("the packet ends at %d (%t), want %d", end, ok, len(packet))
 	}
 	for bitIndex := range 8 * len(packet) {
 		if _, ok := ethereumDiscv4Packet(vettedFlipBit(packet, bitIndex)); ok {
-			t.Fatalf("the published packet matches with bit %d changed", bitIndex)
+			t.Fatalf("the packet matches with bit %d changed", bitIndex)
 		}
 	}
 
 	ephemeralKey := vettedHex(t, "048ca79ad18e4b0659fab4853fe5bc58eb83992980f4c9cc147d2aa31532efd29a"+
 		"3d3dc6a3d89eaf913150cfc777ce0ce4af2758bf4810235f6e6ceccfee1acc6b")
+	if _, err := secp256k1.ParsePubKey(ephemeralKey); err != nil {
+		t.Fatalf("decred refuses the ephemeral key: %v", err)
+	}
 	auth := append(slices.Clone(ephemeralKey), make([]byte, 307-65)...)
 	if end, ok := ethereumRlpxAuth(auth); !ok || end != 65 {
 		t.Fatalf("a pre-EIP-8 auth with ephemeral key %s ends at %d (%t)", hex.EncodeToString(ephemeralKey), end, ok)

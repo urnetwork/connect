@@ -132,7 +132,7 @@ func TestStreamForwardingKeysMatchVettedX25519AndHkdf(t *testing.T) {
 		}
 	}
 
-	// RFC 7748 6.1: the two keys and their shared secret
+	// the key exchange of RFC 7748 6.1, from Go's crypto/ecdh test
 	grant := newVettedForwardingGrant(parityRand)
 	alicePublicKey := vettedHex(t, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
 	bobPublicKey := vettedHex(t, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")

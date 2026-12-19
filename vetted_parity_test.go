@@ -3,10 +3,15 @@ package connect
 // Shared by the parity tests (*_parity_test.go). Each compares crypto code of
 // this package with a vetted implementation (Go's crypto packages,
 // golang.org/x/crypto, quic-go, pion, decred), composed in the test from the
-// published construction and none of this package's helpers: what one accepts
-// and returns the other must too (owner, 2026-12-18: "for any crypto
-// implementation, a full parity test with a vetted implementation like go must
-// be included in the unit tests").
+// construction and none of this package's helpers: what one accepts and returns
+// the other must too (owner, 2026-12-18: "for any crypto implementation, a full
+// parity test with a vetted implementation like go must be included in the unit
+// tests").
+//
+// No outside document was opened for these tests. Where one names an rfc or
+// another standard, its layout is as remembered, and the vetted library named
+// beside it is what checks it. A published value says where it came from and
+// what it was checked against.
 
 import (
 	"encoding/binary"

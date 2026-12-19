@@ -46,9 +46,9 @@ const (
 	vettedExtenderRealityStaticInfo = "ur-extender-reality-x25519-v1"
 )
 
-// The encodings of every x25519 public key whose shared secret is zero under
-// any private key (https://cr.yp.to/ecdh.html), then the same with the top bit
-// set, which x25519 ignores.
+// The encodings of x25519 public keys whose shared secret is zero under any
+// private key, values as remembered, checked against crypto/ecdh, which refuses
+// each; then the same with the top bit set, which x25519 ignores.
 func vettedX25519LowOrderKeys(t testing.TB) [][]byte {
 	t.Helper()
 	publicKeys := [][]byte{}
@@ -492,7 +492,9 @@ func TestExtenderRealityOpenMatchesVettedServer(t *testing.T) {
 		t.Fatalf("%d opened and %d refused do not exercise both", openCount, refuseCount)
 	}
 
-	// RFC 7748 6.1: Bob's static key, Alice's ephemeral, their shared secret
+	// the key exchange of RFC 7748 6.1: Alice's public key and the shared secret
+	// from Go's crypto/ecdh test, Bob's private key as remembered, checked
+	// against crypto/ecdh, under which they agree
 	helloRaw, helloRandom, plaintext := parityRand.bytes(600), parityRand.bytes(32), parityRand.bytes(16)
 	rfcPlaintext := assertParity("the key exchange of RFC 7748 6.1", &helloFields{
 		staticPrivateKey: vettedHex(t, "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"),

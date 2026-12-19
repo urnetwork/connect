@@ -41,8 +41,8 @@ func vettedAes256Gcm(t testing.TB, key []byte) cipher.AEAD {
 	return aead
 }
 
-// The AES-256-GCM cases 13 to 16 of McGrew and Viega's "The Galois/Counter Mode
-// of Operation", 96-bit nonces.
+// The AES-256-GCM test cases 13 to 16 of the GCM specification, values as
+// remembered, checked against crypto/cipher.
 var vettedAes256GcmVectors = []struct {
 	key            string
 	nonce          string

@@ -170,6 +170,9 @@ func TestStreamFastPathKeyMatchesVettedHkdf(t *testing.T) {
 
 func TestStreamFastPathAeadMatchesPublishedVectors(t *testing.T) {
 	for _, vector := range vettedAes256GcmVectors {
+		if sealed := vettedAes256Gcm(t, vettedHex(t, vector.key)).Seal(nil, vettedHex(t, vector.nonce), vettedHex(t, vector.plaintext), vettedHex(t, vector.additionalData)); !bytes.Equal(sealed, vettedHex(t, vector.sealed)) {
+			t.Fatalf("crypto/cipher seals the vector to %x, want %s", sealed, vector.sealed)
+		}
 		aead, err := newStreamFastPathAead(vettedHex(t, vector.key))
 		if err != nil {
 			t.Fatal(err)

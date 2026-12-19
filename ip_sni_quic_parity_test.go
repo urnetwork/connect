@@ -32,7 +32,8 @@ import (
 	"github.com/urnetwork/quic-go/quicvarint"
 )
 
-// One QUIC version's Initial constants, from its RFC.
+// One QUIC version's Initial constants, as remembered, checked against quic-go:
+// its client's Initials open with them.
 type vettedQuicVersion struct {
 	version  uint32
 	typeBits byte
@@ -40,8 +41,8 @@ type vettedQuicVersion struct {
 	keyLabel string
 	ivLabel  string
 	hpLabel  string
-	// the client_initial_secret of the RFC's connection id 8394c8f03e515708
-	// (RFC 9001 A.1, RFC 9369 A.1)
+	// the client_initial_secret of connection id 8394c8f03e515708, from
+	// quic-go's initial_aead_test.go
 	rfcClientSecretHex string
 }
 

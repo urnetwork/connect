@@ -2,7 +2,9 @@ package protocol
 
 // Shared by the parity tests of this package (*_parity_test.go), which compare
 // its checks and signed encodings with Go's crypto packages over bytes composed
-// in the test (connect's vetted_parity_test.go).
+// in the test (connect's vetted_parity_test.go). As there, no outside document
+// was opened: an rfc named here is as remembered, and the vetted library beside
+// it is what checks it.
 
 import (
 	"encoding/binary"
