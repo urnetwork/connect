@@ -64,12 +64,15 @@ func TestTcpAdaptiveColdConstructorKeepsCap2Claim(t *testing.T) {
 	if natTcpFlowMemoryByteCount(bounded)+natTcpReturnPacketsByteCount(&cold) != natTcpFundedFlowMemoryByteCount(&cold) || bounded.WriteBatchSize != 8 {
 		t.Fatal("cold constructor prepays optional cap8 owners")
 	}
-	budget := NewTransferMemoryBudget(natTcpFlowMemoryByteCount(bounded))
+	// the claim and the room it leaves for one flow's working set
+	// (reserveNatFlowMemory)
+	claim := natTcpFlowMemoryByteCount(bounded)
+	budget := NewTransferMemoryBudget(claim + natFlowProgressByteCount(bounded.Mtu))
 	copySettings := *bounded
 	copySettings.MemoryBudget, copySettings.ReturnQueueBudget = budget, budget
 	sequence := newTcpSequenceWithTransferKey(context.Background(), nil, TransferPath{}, TransferKey{}, protocol.ProvideMode_Public,
 		4, net.ParseIP("192.0.2.1"), 10001, net.ParseIP("198.51.100.1"), 443, 100, &copySettings)
-	if sequence == nil || budget.UsedByteCount() != budget.TotalByteCount() || sequence.ipPath.tcpReturnBatchWorkspace.funded.Load() || sequence.ipPath.tcpReturnBatchWorkspace.acquire() {
+	if sequence == nil || budget.UsedByteCount() != claim || sequence.ipPath.tcpReturnBatchWorkspace.funded.Load() || sequence.ipPath.tcpReturnBatchWorkspace.acquire() {
 		t.Fatal("cold constructor lacks identity or acquired unfunded scratch")
 	}
 	sequence.Close()

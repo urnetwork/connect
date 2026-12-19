@@ -198,7 +198,10 @@ func TestUdpOversizeScratchAdmission(t *testing.T) {
 	settings := DefaultUdpBufferSettingsWithBufferSize(1)
 	settings.Log = NewNoopLogger()
 	claim := natUdpFlowMemoryByteCount(settings)
-	settings.MemoryBudget = NewTransferMemoryBudget(claim - 1)
+	// the claim and the room it leaves for one flow's working set
+	// (reserveNatFlowMemory)
+	exact := claim + natFlowProgressByteCount(settings.Mtu)
+	settings.MemoryBudget = NewTransferMemoryBudget(exact - 1)
 	newSequence := func() *UdpSequence {
 		return NewUdpSequence(t.Context(), nil, SourceId(NewId()), protocol.ProvideMode_Network, 4,
 			net.IPv4(192, 0, 2, 1).To4(), 42000, net.IPv4(192, 0, 2, 2).To4(), 443, settings)
@@ -211,7 +214,7 @@ func TestUdpOversizeScratchAdmission(t *testing.T) {
 	if settings.MemoryBudget.UsedByteCount() != 0 {
 		t.Fatal("refused flow retained budget")
 	}
-	settings.MemoryBudget.SetTotalByteCount(claim)
+	settings.MemoryBudget.SetTotalByteCount(exact)
 	sequence := newSequence()
 	if sequence == nil {
 		t.Fatal("exact prepaid flow claim was refused")
@@ -233,7 +236,7 @@ func TestUdpOversizeScratchAdmission(t *testing.T) {
 	if got := natUdpFlowMemoryByteCount(settings); got != maximumClaim || got < 65528+16*1024 {
 		t.Fatalf("extreme read claim=%d want bounded=%d", got, maximumClaim)
 	}
-	settings.MemoryBudget = NewTransferMemoryBudget(maximumClaim)
+	settings.MemoryBudget = NewTransferMemoryBudget(maximumClaim + natFlowProgressByteCount(settings.Mtu))
 	extreme := newSequence()
 	if extreme == nil {
 		t.Fatal("bounded extreme-setting constructor was refused")
