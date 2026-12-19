@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -38,12 +39,17 @@ var apiRaceTestAnswer = []byte(`{"public_key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYG
 // The fake platform of an api race test, in the test's bubble. Every route of
 // the strategy reaches it through its own round tripper. A route it black-
 // holes never writes a request and never answers; any other route writes the
-// request at once, and the platform answers it after answerDelay, or, while it
-// holds, once released. It counts the attempts it holds, in all and by url.
+// request after the route's handshake, at once by default, and the platform
+// answers it after answerDelay, or, while it holds, once released. A canceled
+// dial returns after cancelDelay. It counts the attempts it holds, in all and
+// by url, and the dials canceled.
 type apiRaceTestPlatform struct {
 	answerDelay time.Duration
+	handshake   time.Duration
+	cancelDelay time.Duration
 
 	stateLock        sync.Mutex
+	canceledCount    int
 	blackHoledRoutes map[string]bool
 	holding          bool
 	release          chan struct{}
@@ -99,6 +105,13 @@ func (self *apiRaceTestPlatform) attempts() int {
 	return self.attemptCount
 }
 
+// The dials canceled before their request was written.
+func (self *apiRaceTestPlatform) canceled() int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.canceledCount
+}
+
 func (self *apiRaceTestPlatform) roundTripper(route string) http.RoundTripper {
 	return serialTestRoundTripper(func(request *http.Request) (*http.Response, error) {
 		ctx := request.Context()
@@ -108,9 +121,21 @@ func (self *apiRaceTestPlatform) roundTripper(route string) http.RoundTripper {
 			self.attemptCount += 1
 			return self.blackHoledRoutes[route], self.holding, self.release, self.statusCode
 		}()
-		if blackHoled {
-			// the route drops the dial: nothing is written, nothing answers
-			<-ctx.Done()
+		var connected <-chan time.Time
+		if !blackHoled {
+			connected = time.After(self.handshake)
+		}
+		select {
+		case <-connected:
+		case <-ctx.Done():
+			// a black-holed route drops the dial: nothing is written, nothing
+			// answers
+			func() {
+				self.stateLock.Lock()
+				defer self.stateLock.Unlock()
+				self.canceledCount += 1
+			}()
+			time.Sleep(self.cancelDelay)
 			return nil, ctx.Err()
 		}
 		if trace := httptrace.ContextClientTrace(ctx); trace != nil {
@@ -168,13 +193,29 @@ func (self *apiRaceTestPlatform) roundTripper(route string) http.RoundTripper {
 // resilient ones) reach the platform. Its settings are as built.
 func newApiRaceTestStrategy(t *testing.T, ctx context.Context, platform *apiRaceTestPlatform) *ClientStrategy {
 	t.Helper()
+	return newApiRaceTestStrategyWithBudget(t, ctx, platform, apiRaceTestMemoryTargetByteCount, nil)
+}
+
+// newApiRaceTestStrategy at the memory budget, zero for none, its settings as
+// built there but for what `configure` changes.
+func newApiRaceTestStrategyWithBudget(
+	t *testing.T,
+	ctx context.Context,
+	platform *apiRaceTestPlatform,
+	memoryBudgetByteCount ByteCount,
+	configure func(*ClientStrategySettings),
+) *ClientStrategy {
+	t.Helper()
 	previousBudget := MemoryBudget()
-	SetMemoryBudget(apiRaceTestMemoryTargetByteCount)
+	SetMemoryBudget(memoryBudgetByteCount)
 	t.Cleanup(func() {
 		SetMemoryBudget(previousBudget)
 	})
 	settings := DefaultClientStrategySettings()
 	settings.Log = NewNoopLogger()
+	if configure != nil {
+		configure(settings)
+	}
 	strategy := NewClientStrategy(ctx, settings)
 	t.Cleanup(strategy.Close)
 	routes := []string{}
@@ -198,6 +239,36 @@ func newApiRaceTestStrategy(t *testing.T, ctx context.Context, platform *apiRace
 		t.Fatalf("routes %v, want %v", routes, want)
 	}
 	return strategy
+}
+
+// Draws the routes of every race in the order of their keys, so that a test
+// can place the routes that work at each position of the order in turn, in
+// place of a random order many times over.
+type apiRaceTestOrder struct{}
+
+func (self apiRaceTestOrder) Float32() float32 {
+	return 0
+}
+
+func (self apiRaceTestOrder) IntN(n int) int {
+	return 0
+}
+
+func (self apiRaceTestOrder) Shuffle(n int, swap func(i int, j int)) {
+}
+
+// Sets apiRaceTestOrder on the strategy and black-holes every route but those
+// at `workingPositions` of the order.
+func (self *apiRaceTestPlatform) blackHoleAllBut(strategy *ClientStrategy, workingPositions []int) {
+	strategy.dialerShuffleRandom = apiRaceTestOrder{}
+	weights := strategy.dialerWeights(false)
+	dialers := slices.Collect(maps.Keys(weights))
+	strategy.shuffleDialers(dialers, weights)
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for i, dialer := range dialers {
+		self.blackHoledRoutes[dialer.description] = !slices.Contains(workingPositions, i)
+	}
 }
 
 // The lookups of a burst: data GETs of the urls (HttpGetWithStrategy, as the
@@ -254,7 +325,7 @@ func apiRaceTestUrls(first int, count int) []string {
 // once, and a short answer never warmed the network, so 32 lookups held 128
 // attempts at the platform, each with its goroutine, before any answered, and
 // as many again after. With the bounds, at the iOS 32-MiB target, each lookup
-// is out on at most ApiRaceRouteMaxCount (2) routes, the lookups together on
+// is out on at most ApiRaceRouteMaxCount (4) routes, the lookups together on
 // at most one each and ApiRaceCopyMaxCount (8) copies, and once the first
 // answers are back every lookup is one attempt on a route that answered.
 func TestMemoryBoundApiRaceColdNetworkLookupsHoldTheBudgetCopies(t *testing.T) {
@@ -267,8 +338,8 @@ func TestMemoryBoundApiRaceColdNetworkLookupsHoldTheBudgetCopies(t *testing.T) {
 		lookupCount := apiRaceTestLookupCount
 		copyBound := lookupCount + settings.ApiRaceCopyMaxCount
 		routeBound := settings.ApiRaceRouteMaxCount
-		if routeBound != 2 || settings.ApiRaceCopyMaxCount != 8 {
-			t.Fatalf("at the 32-MiB target: %d routes a request and %d copies, want 2 and 8", routeBound, settings.ApiRaceCopyMaxCount)
+		if routeBound != 4 || settings.ApiRaceCopyMaxCount != 8 {
+			t.Fatalf("at the 32-MiB target: %d routes a request and %d copies, want 4 and 8", routeBound, settings.ApiRaceCopyMaxCount)
 		}
 
 		measure := func(name string, urls []string, wantHeld int) {
@@ -306,9 +377,8 @@ func TestMemoryBoundApiRaceColdNetworkLookupsHoldTheBudgetCopies(t *testing.T) {
 // A route that drops its dials is escaped within the GET head start
 // (GetPreferredRouteHedgeDelay, the bound a GET on a remembered route has for
 // a route gone dark), whatever order a lookup draws its routes in. Two of the
-// five routes are black-holed. A lookup alone on a cold network whose two
-// places hold both of them gives the newer one's place to the next route at
-// the stall (ApiRaceStallTimeout, 1 s); a burst of lookups on a cold network
+// five routes are black-holed. A lookup alone on a cold network is out on a
+// route that works from the start; a burst of lookups on a cold network
 // takes every copy slot, and a lookup whose oldest attempt is black-holed
 // reaches a route that answered when a slot frees, or moves its attempt there
 // at the stall. Every lookup has its answer within the stall and an answer's
@@ -337,6 +407,290 @@ func TestApiRaceEscapesBlackHoledRoutesWithinTheHeadStart(t *testing.T) {
 				t.Errorf("%d lookups: one took %s to escape the black-holed routes, past %s", lookupCount, slowest, bound)
 			}
 		})
+	}
+}
+
+// One route left untried costs a race one attempt. At the stall four routes
+// are out and have all stalled, and the fifth waits: one of the four gives its
+// place to it, and the others keep theirs while the canceled dial has yet to
+// return, which takes time here, and after. The stall once canceled three of
+// them for the one route, the one that worked among them, since an attempt it
+// had canceled no longer counted against the routes left while the next stall
+// was due already.
+func TestApiRaceStallCancelsOneAttemptForOneRouteLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		platform := newApiRaceTestPlatform(100 * time.Millisecond)
+		platform.cancelDelay = 100 * time.Millisecond
+		strategy := newApiRaceTestStrategyWithBudget(t, ctx, platform, 64*1024*1024, nil)
+		platform.blackHoleAllBut(strategy, []int{})
+		settings := strategy.settings
+		if settings.ApiRaceRouteMaxCount != 4 {
+			t.Fatalf("a race of %d routes at 64 MiB, want 4 of the 5", settings.ApiRaceRouteMaxCount)
+		}
+		burst := startApiRaceTestBurst(ctx, strategy, apiRaceTestUrls(0, 1))
+		defer func() {
+			cancel()
+			burst.waitGroup.Wait()
+		}()
+		check := func(name string, elapsed time.Duration, wantCanceledCount int, wantAttemptCount int) {
+			time.Sleep(elapsed)
+			synctest.Wait()
+			if canceledCount, attemptCount := platform.canceled(), platform.attempts(); canceledCount != wantCanceledCount || attemptCount != wantAttemptCount {
+				t.Errorf("%s: %d attempts canceled of %d, want %d of %d", name, canceledCount, attemptCount, wantCanceledCount, wantAttemptCount)
+			}
+		}
+		check("before the stall", settings.ApiRaceStallTimeout/2, 0, 4)
+		// the canceled dial has not returned
+		check("at the stall", settings.ApiRaceStallTimeout/2+platform.cancelDelay/2, 1, 4)
+		check("once the place moved", platform.cancelDelay, 1, 5)
+		// every route has been tried: the one that gave its place waits for a
+		// full turn of another
+		check("before a full turn", settings.ApiRaceTurnTimeout-settings.ApiRaceStallTimeout-2*platform.cancelDelay, 1, 5)
+		check("after a full turn", 2*platform.cancelDelay, 2, 6)
+	})
+}
+
+// The same, where the canceled attempt ended but its outcome has not reached
+// the call: it is out of the attempts by then, and still the one that gave
+// its place.
+func TestApiRaceReplacementLastsUntilItsOutcomeIsReceived(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bounds := &apiRaceBounds{
+			routeMaxCount: 2,
+			copySlots:     newApiRaceCopySlots(1),
+			stallTimeout:  time.Second,
+			turnTimeout:   6 * time.Second,
+		}
+		notWarm := func(*clientDialer) bool {
+			return false
+		}
+		next := &apiRaceRoute{}
+		attempts := []*apiRaceAttempt{}
+		for i := range 3 {
+			// the last holds the copy slot
+			withCopy := i == 2 && bounds.tryCopySlot()
+			_, attempt := bounds.newAttempt(t.Context(), &apiRaceRoute{}, withCopy)
+			attempts = append(attempts, attempt)
+		}
+		time.Sleep(bounds.stallTimeout)
+		attempt, _ := bounds.stalledAttempt(next, false, notWarm)
+		if attempt != attempts[2] || !bounds.replace(attempt) {
+			t.Fatal("the newest attempt did not give its place at the stall")
+		}
+		bounds.endAttempt(attempt)
+		if attempt, _ := bounds.stalledAttempt(next, false, notWarm); attempt != nil {
+			t.Error("a second attempt gave its place to the one route waiting")
+		}
+		if bounds.tryCopySlot() {
+			t.Error("the copy slot of the place went back, not to the route that takes the place")
+		}
+		if !bounds.received(attempt) {
+			t.Error("the attempt's place was not the call's once its outcome came")
+		}
+		if attempt, _ := bounds.stalledAttempt(next, false, notWarm); attempt != attempts[1] {
+			t.Error("the next attempt did not give its place to a route still waiting")
+		}
+	})
+}
+
+// A route that gave its place gets another turn, long enough for a handshake
+// slower than the stall. One of the five routes works, at each position of
+// the race's order in turn, its handshake takes longer than the stall, and
+// the others drop their dials. The route that works is canceled at the stall
+// at some of the positions, and was once dropped there for the rest of the
+// round: its GET failed at the request's timeout. So for a race of four
+// places, and for one of two, as a burst that took the copy slots leaves it.
+func TestApiRaceGivesACanceledRouteAnotherTurn(t *testing.T) {
+	for _, routeMaxCount := range []int{2, 4} {
+		for position := range 5 {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				platform := newApiRaceTestPlatform(0)
+				strategy := newApiRaceTestStrategy(t, ctx, platform)
+				strategy.settings.ApiRaceRouteMaxCount = routeMaxCount
+				platform.handshake = 3 * strategy.settings.ApiRaceStallTimeout / 2
+				platform.blackHoleAllBut(strategy, []int{position})
+				burst := startApiRaceTestBurst(ctx, strategy, apiRaceTestUrls(0, 1))
+				burst.waitGroup.Wait()
+				if err := burst.errs[0]; err != nil {
+					t.Errorf("a race of %d routes, of which route %d works, its handshake %s: no answer in %s: %v", routeMaxCount, position, platform.handshake, burst.elapseds[0], err)
+				}
+			})
+		}
+	}
+}
+
+// What one cold GET does on a network where some of its five routes work after
+// a handshake and the others drop their dials, over every place the routes
+// that work can take in the race's order: how many fail, and the median time,
+// a failure counted at the request's timeout.
+type apiRaceTestOutcome struct {
+	runCount     int
+	failureCount int
+	median       time.Duration
+}
+
+func measureApiRaceHandshake(
+	t *testing.T,
+	memoryBudgetByteCount ByteCount,
+	configure func(*ClientStrategySettings),
+	handshake time.Duration,
+	workingCount int,
+) apiRaceTestOutcome {
+	t.Helper()
+	const routeCount = 5
+	outcome := apiRaceTestOutcome{}
+	elapseds := []time.Duration{}
+	for workingSet := range 1 << routeCount {
+		workingPositions := []int{}
+		for position := range routeCount {
+			if workingSet&(1<<position) != 0 {
+				workingPositions = append(workingPositions, position)
+			}
+		}
+		if len(workingPositions) != workingCount {
+			continue
+		}
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			platform := newApiRaceTestPlatform(0)
+			platform.handshake = handshake
+			strategy := newApiRaceTestStrategyWithBudget(t, ctx, platform, memoryBudgetByteCount, configure)
+			platform.blackHoleAllBut(strategy, workingPositions)
+			burst := startApiRaceTestBurst(ctx, strategy, apiRaceTestUrls(0, 1))
+			burst.waitGroup.Wait()
+			elapsed := burst.elapseds[0]
+			if burst.errs[0] != nil {
+				outcome.failureCount += 1
+				elapsed = strategy.settings.RequestTimeout
+			}
+			elapseds = append(elapseds, elapsed)
+		})
+	}
+	slices.Sort(elapseds)
+	outcome.runCount = len(elapseds)
+	outcome.median = elapseds[len(elapseds)/2]
+	return outcome
+}
+
+// The bounds cost a GET nothing on a slow or censored network: at every
+// handshake time from 0.2 to 5 s, with one or two of the five routes working,
+// a cold GET fails no more often and takes no longer at the median than in
+// the race without the bounds, which is out on ParallelBlockSize (4) routes
+// until they end. Each memory budget is held to it.
+func TestApiRaceHandshakeSweep(t *testing.T) {
+	unbounded := func(settings *ClientStrategySettings) {
+		settings.ApiRaceRouteMaxCount = 0
+		settings.ApiRaceCopyMaxCount = 0
+	}
+	for _, workingCount := range []int{1, 2} {
+		for _, handshakeMillis := range []int{200, 500, 800, 1200, 1500, 2000, 3000, 4000, 5000} {
+			handshake := time.Duration(handshakeMillis) * time.Millisecond
+			want := measureApiRaceHandshake(t, 0, unbounded, handshake, workingCount)
+			for _, memoryBudgetByteCount := range []ByteCount{32 * 1024 * 1024, 64 * 1024 * 1024, 0} {
+				got := measureApiRaceHandshake(t, memoryBudgetByteCount, nil, handshake, workingCount)
+				t.Logf(
+					"[api-race] %d of 5 routes work, handshake %s, %d MiB: %d of %d fail, median %s; unbounded %d of %d, median %s",
+					workingCount, handshake, memoryBudgetByteCount/(1024*1024), got.failureCount, got.runCount, got.median, want.failureCount, want.runCount, want.median,
+				)
+				if want.failureCount < got.failureCount || want.median < got.median {
+					t.Errorf(
+						"%d of 5 routes work, handshake %s, %d MiB: %d of %d fail, median %s, worse than the unbounded race's %d and %s",
+						workingCount, handshake, memoryBudgetByteCount/(1024*1024), got.failureCount, got.runCount, got.median, want.failureCount, want.median,
+					)
+				}
+			}
+		}
+	}
+}
+
+// On a network that drops every default route, the extenders a round draws
+// once it has tried those are what answers, so the routes that gave their
+// places wait behind them. All five default routes drop their dials, and one
+// of the extenders drawn works, each in the order the race reaches them in
+// turn. The first answer comes no later than in the race without the bounds,
+// which never reaches an extender while its block holds routes that drop
+// their dials; and where the handshake is shorter than the stall, every
+// extender is reached one stall after the route before it.
+func TestApiRaceHandshakeSweepReachesAnExpandedExtender(t *testing.T) {
+	unbounded := func(settings *ClientStrategySettings) {
+		settings.ApiRaceRouteMaxCount = 0
+		settings.ApiRaceCopyMaxCount = 0
+	}
+	// the time of the GET's answer, the request's timeout for none
+	measure := func(memoryBudgetByteCount ByteCount, configure func(*ClientStrategySettings), handshake time.Duration, workingIndex int) (elapsed time.Duration) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			directory, rootPrivateKey := newTestExtenderDirectory(t, newTestClock(), func(settings *ExtenderDirectorySettings) {
+				settings.Now = time.Now
+			})
+			for _, ip := range []string{"192.0.2.9", "192.0.2.10", "192.0.2.11"} {
+				record := signTestRecord(t, rootPrivateKey, newTestExtenderKey(t), time.Now(), time.Now().Add(24*time.Hour), testExtenderAddress(ip))
+				if _, err := directory.ApplyRecord(record, ExtenderSourceFeed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			strategy := newApiRaceTestStrategyWithBudget(t, ctx, newApiRaceTestPlatform(0), memoryBudgetByteCount, func(settings *ClientStrategySettings) {
+				settings.ExtenderDirectory = directory
+				if configure != nil {
+					configure(settings)
+				}
+			})
+			var stateLock sync.Mutex
+			extenderIndexes := map[*clientDialer]int{}
+			startTime := time.Now()
+			result := strategy.parallelEvalWithRouteHedge(ctx, false, func(ctx context.Context, dialer *clientDialer) *evalResult {
+				works := dialer.IsExtender() && func() bool {
+					stateLock.Lock()
+					defer stateLock.Unlock()
+					index, ok := extenderIndexes[dialer]
+					if !ok {
+						index = len(extenderIndexes)
+						extenderIndexes[dialer] = index
+					}
+					return index == workingIndex
+				}()
+				var connected <-chan time.Time
+				if works {
+					connected = time.After(handshake)
+				}
+				select {
+				case <-ctx.Done():
+					return &evalResult{err: ctx.Err()}
+				case <-connected:
+					return &evalResult{}
+				}
+			}, preferredHttpAttemptContext, strategy.settings.GetPreferredRouteHedgeDelay, true)
+			elapsed = time.Since(startTime)
+			if result == nil && elapsed != strategy.settings.RequestTimeout {
+				t.Errorf("no answer, and the GET ended at %s", elapsed)
+			}
+		})
+		return elapsed
+	}
+	settings := DefaultClientStrategySettings()
+	for _, memoryBudgetByteCount := range []ByteCount{32 * 1024 * 1024, 64 * 1024 * 1024, 0} {
+		for _, handshakeMillis := range []int{200, 500, 800, 1500, 2000, 3000, 5000} {
+			handshake := time.Duration(handshakeMillis) * time.Millisecond
+			elapseds := []time.Duration{}
+			for workingIndex := range settings.ExpandExtenderProfileCount {
+				elapsed := measure(memoryBudgetByteCount, nil, handshake, workingIndex)
+				elapseds = append(elapseds, elapsed)
+				if want := measure(memoryBudgetByteCount, unbounded, handshake, workingIndex); want < elapsed {
+					t.Errorf("%d MiB, handshake %s: extender %d answered at %s, after the %s of the unbounded race", memoryBudgetByteCount/(1024*1024), handshake, workingIndex, elapsed, want)
+				}
+				// the fifth default route is tried at the first stall
+				if want := time.Duration(workingIndex+2)*settings.ApiRaceStallTimeout + handshake; handshake < settings.ApiRaceStallTimeout && want < elapsed {
+					t.Errorf("%d MiB, handshake %s: extender %d answered at %s, want by %s", memoryBudgetByteCount/(1024*1024), handshake, workingIndex, elapsed, want)
+				}
+			}
+			t.Logf("[api-race] no default route works, %d MiB, handshake %s: the extenders answer at %v", memoryBudgetByteCount/(1024*1024), handshake, elapseds)
+		}
 	}
 }
 

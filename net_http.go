@@ -48,9 +48,10 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 
 		ParallelBlockSize: 4,
 
-		ApiRaceRouteMaxCount: MemoryScaledCount(4, 2),
+		ApiRaceRouteMaxCount: 4,
 		ApiRaceCopyMaxCount:  MemoryScaledCount(16, 4),
 		ApiRaceStallTimeout:  time.Second,
+		ApiRaceTurnTimeout:   6 * time.Second,
 
 		ExpandExtenderProfileCount:   8,
 		ReconnectTimeout:             15 * time.Second,
@@ -166,12 +167,16 @@ type ClientStrategySettings struct {
 	// ledger charges its attempts.
 	//
 	// The most routes one api request is out on at once, its first attempt
-	// and its copies, within ParallelBlockSize. Four, the block, at a 64-MiB
-	// memory target and above, and two at the iOS packet tunnel's 32 MiB,
-	// scaled from the target (MemoryScaledCount): each attempt held at the
-	// platform keeps about 25 KB of request, stream and goroutine stacks
-	// that no ledger charges (memory_bound_scratch_control_test.go).
-	// Non-positive leaves ParallelBlockSize the bound.
+	// and its copies, within ParallelBlockSize. Four, the block, at every
+	// memory budget: what a burst holds is bounded by the copies
+	// (ApiRaceCopyMaxCount), which the budget scales, so a narrower race
+	// would save only what a few requests at once hold, at most five attempts
+	// of about 40 KB, the connection included, at 32 MiB. And two, which 32
+	// MiB once had, is too few: where one of five routes works, two routes at
+	// once can have tried no more than two of them before two handshakes have
+	// passed, so the median request took two handshakes at best, where four
+	// at once take one (TestApiRaceHandshakeSweep). Non-positive leaves
+	// ParallelBlockSize the bound.
 	ApiRaceRouteMaxCount int
 	// The most copies the strategy's api requests are out on together: every
 	// attempt of a request beyond its first holds one of these slots while it
@@ -185,19 +190,31 @@ type ClientStrategySettings struct {
 	// leaves the copies unbounded and turns the stall replacement
 	// (ApiRaceStallTimeout) off, as before the bound.
 	ApiRaceCopyMaxCount int
-	// How long an attempt of an api race may go without writing its request
-	// before its place goes to the next route: an attempt that is not the
-	// request's oldest is canceled for it, and in a GET's race the oldest is
-	// moved to a route that has answered on the network meanwhile. So a
-	// narrow race (ApiRaceRouteMaxCount) still reaches past routes that drop
-	// its dials, one route a stall, and a burst of GETs that waits for copies
-	// moves to the route that answered, while a slow link keeps its oldest
-	// attempt to its end.
+	// How long the newest attempt of an api race may go without writing its
+	// request before its place goes to the next untried route, where it waits
+	// behind the untried ones for another turn (ApiRaceTurnTimeout). The
+	// request's other attempts keep their places, its oldest always: in a
+	// GET's race that one is moved only to a route that has answered on the
+	// network meanwhile. So a race whose places (ApiRaceRouteMaxCount) all
+	// hold routes that drop its dials still reaches past them, one route a
+	// stall, and a burst of GETs that waits for copies moves to the route that
+	// answered, while a slow link keeps the attempts that will connect.
 	// One second, the GET hedge's head start (GetPreferredRouteHedgeDelay),
 	// the bound a request on a remembered route already has for a route that
 	// went dark. Applies with the copy bound (ApiRaceCopyMaxCount) only.
 	// Non-positive turns the replacement off.
 	ApiRaceStallTimeout time.Duration
+	// How long an attempt of an api race may go without writing its request
+	// while a route that gave its place at the stall waits for another turn:
+	// then the longest out gives its place to it. Six seconds, longer than
+	// the handshakes of a slow or censored link (to 5 s), so that no attempt
+	// ends before one, and short enough for another turn within
+	// RequestTimeout (15 s): a race of four places gives its fifth route the
+	// nine seconds left, and one that a burst leaves two places still gives
+	// four of five routes a full turn. A route that had a full turn gets another
+	// only in a free place. Applies with ApiRaceStallTimeout only.
+	// Non-positive gives a route that waits again only a free place.
+	ApiRaceTurnTimeout time.Duration
 
 	// the number of new extender candidates to draw per expand
 	ExpandExtenderProfileCount int
@@ -2228,7 +2245,8 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 	// at most ApiRaceRouteMaxCount routes at once, every attempt beyond the
 	// request's first, a last resort's included, holding one of the
 	// strategy's copy slots, and an attempt that has not written its request
-	// after ApiRaceStallTimeout giving its place to the next route. For a
+	// giving its place to a route that waits, after ApiRaceStallTimeout to an
+	// untried one and after ApiRaceTurnTimeout to one that gave its own. For a
 	// GET's race (`getRace`) a route that answered on the network is warm
 	// (dialerWarm), and one that answered since the round began launches
 	// first. Every other race, a POST's hello race included, reads delivery
@@ -2262,7 +2280,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		}
 		handleCancel()
 		workerWaitGroup.Wait()
-		bounds.cancelAll()
+		bounds.close()
 	}()
 
 	// E4: a cold start gives the network client a bounded moment to land its
@@ -2270,7 +2288,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 	// to learn instead of racing them
 	self.waitForExtenderInitialSample(handleCtx)
 
-	out := make(chan *evalResult)
+	out := make(chan apiRaceOutcome)
 
 	// Whether a dialer other than the last resort has connected in this
 	// round: written its request, which takes a connection on every carrier.
@@ -2329,10 +2347,12 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 	var headStartMissedDialer *clientDialer
 	// the regular attempts out, which a result received takes back
 	var p int
-	// the round launched every regular attempt it has (its drain)
+	// the regular attempts the round launched, which no result takes back
+	var launchedCount int
+	// the round has tried every route it has (its drain)
 	regularDone := false
-	// the routes the round has left to launch (launchAll)
-	var launchPending []*clientDialer
+	// the routes that wait for a place (launchWaiting)
+	var waitingRoutes []*apiRaceRoute
 	defer func() {
 		close(callDone)
 		// an attempt still dialing that has heard nothing from alt for the
@@ -2473,48 +2493,57 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			startRoundLate()
 		}
 	}
-	// the evidence a GET's race read its routes left by (warmPendingFirst),
-	// and how many at the front of launchPending answered on the network
+	// whether a route answered or delivered on the network, for a GET's race
+	routeWarm := func(dialer *clientDialer) bool {
+		return getRace && bounds.active() && self.dialerWarm(dialer, getRace)
+	}
+	// the evidence a GET's race read the waiting routes by
 	var evidenceSeen uint64
-	warmPendingCount := 0
-	// Moves the routes left that answered on the network since the race last
-	// looked ahead of the others, and reports whether the next route left is
-	// one: a GET's race only. Reads the routes only when the strategy's
-	// evidence changed.
-	warmPendingFirst := func() bool {
-		if !getRace || !bounds.active() || len(launchPending) == 0 {
-			return false
+	// The next of the waiting routes, nil for none: one that answered on the
+	// network, then one untried, then by the turn each has had, each in the
+	// order it came. Reads the routes only when the strategy's evidence
+	// changed.
+	nextRoute := func() *apiRaceRoute {
+		if len(waitingRoutes) == 0 {
+			return nil
 		}
-		if generation := self.evidenceGeneration(); generation != evidenceSeen {
-			evidenceSeen = generation
-			warmDialers := []*clientDialer{}
-			coldDialers := []*clientDialer{}
-			for _, dialer := range launchPending {
-				if self.dialerWarm(dialer, getRace) {
-					warmDialers = append(warmDialers, dialer)
-				} else {
-					coldDialers = append(coldDialers, dialer)
+		if getRace && bounds.active() {
+			if generation := self.evidenceGeneration(); generation != evidenceSeen {
+				evidenceSeen = generation
+				for _, route := range waitingRoutes {
+					route.warm = routeWarm(route.dialer)
 				}
 			}
-			launchPending = append(warmDialers, coldDialers...)
-			warmPendingCount = len(warmDialers)
 		}
-		return 0 < warmPendingCount
+		slices.SortStableFunc(waitingRoutes, func(a *apiRaceRoute, b *apiRaceRoute) int {
+			if a.warm != b.warm {
+				if a.warm {
+					return -1
+				}
+				return 1
+			}
+			return int(a.turn) - int(b.turn)
+		})
+		return waitingRoutes[0]
 	}
 	// Waits for the next result of a dialer other than the last resort,
 	// starting the last resort when due and receiving its results meanwhile,
-	// starting the queued last resorts as copy slots free, and giving the
-	// places of stalled attempts to the routes left (launchPending). While
-	// `copyWanted`, a copy slot taken for the next launch ends the wait
+	// starting the queued last resorts as copy slots free, and canceling the
+	// attempt whose place goes to the next route that waits (stalledAttempt).
+	// While `copyWanted`, a copy slot taken for the next launch ends the wait
 	// (copied). ended is set when the request ends, or the last resort won
 	// (won).
-	receive := func(copyWanted bool) (result *evalResult, won *evalResult, ended bool, copied bool) {
+	receive := func(copyWanted bool) (outcome apiRaceOutcome, won *evalResult, ended bool, copied bool) {
 		for {
 			startQueuedLate()
 			var stallDue <-chan time.Time
 			var stallTimer *time.Timer
-			if stallTime := bounds.nextStallTime(len(launchPending)); !stallTime.IsZero() {
-				stallTimer = time.NewTimer(max(0, time.Until(stallTime)))
+			stalledAttempt, lookTime := bounds.stalledAttempt(nextRoute(), getRace, routeWarm)
+			if stalledAttempt != nil {
+				// false when it ended first: its outcome is on its way
+				bounds.replace(stalledAttempt)
+			} else if !lookTime.IsZero() {
+				stallTimer = time.NewTimer(max(0, time.Until(lookTime)))
 				stallDue = stallTimer.C
 			}
 			lateWanted := 0 < len(lateQueue)
@@ -2528,7 +2557,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 				if won = handleLate(late); won != nil {
 					ended, done = true, true
 				}
-			case result = <-out:
+			case outcome = <-out:
 				done = true
 			case bounds.copySlotChannel(copyWanted || lateWanted) <- struct{}{}:
 				if lateWanted {
@@ -2539,7 +2568,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					copied, done = true, true
 				}
 			case <-stallDue:
-				bounds.replaceStalled(len(launchPending), warmPendingFirst)
+				// looks again
 			}
 			if stallTimer != nil {
 				stallTimer.Stop()
@@ -2570,21 +2599,22 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 	// a platform transport's h1 dial paces its attempts: one, and a spare
 	// beside it once it stalls, in place of the block (net_http_dial_spare.go)
 	spare := newH1DialSpare(h1DialTimingFromContext(ctx))
-	// `end` is called once the attempt is done, before the race hears of it
-	runWithContext := func(evalCtx context.Context, dialer *clientDialer, ticket uint64, end func()) {
+	// the attempt ends (endAttempt) once it is done, before the race hears of it
+	runWithContext := func(evalCtx context.Context, ticket uint64, attempt *apiRaceAttempt) {
+		dialer := attempt.route.dialer
 		success := false
 		ended := false
 		endOnce := func() {
 			if !ended {
 				ended = true
-				end()
+				bounds.endAttempt(attempt)
 			}
 		}
 		defer func() {
 			endOnce()
 			if !success {
 				select {
-				case out <- nil:
+				case out <- apiRaceOutcome{attempt: attempt}:
 				case <-handleCtx.Done():
 				}
 			}
@@ -2610,24 +2640,25 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		result.dialer = dialer
 		endOnce()
 		select {
-		case out <- result:
+		case out <- apiRaceOutcome{attempt: attempt, result: result}:
 			success = true
 		case <-handleCtx.Done():
 			result.discardAfterContextCancellation()
 		}
 	}
-	// Launches the dialer's attempt in baseCtx, holding a copy slot already
+	// Launches the route's attempt in baseCtx, holding a copy slot already
 	// taken when withCopy, its place in the pacing taken now.
-	launchWithContext := func(baseCtx context.Context, dialer *clientDialer, withCopy bool) {
+	launchWithContext := func(baseCtx context.Context, route *apiRaceRoute, withCopy bool) {
 		ticket := spare.ticket()
-		attemptCtx, attempt := bounds.newAttempt(baseCtx, withCopy)
+		attemptCtx, attempt := bounds.newAttempt(baseCtx, route, withCopy)
 		p += 1
+		launchedCount += 1
 		startWorker(func() {
-			runWithContext(attemptCtx, dialer, ticket, func() { bounds.endAttempt(attempt) })
+			runWithContext(attemptCtx, ticket, attempt)
 		})
 	}
-	launch := func(dialer *clientDialer, withCopy bool) {
-		launchWithContext(handleCtx, dialer, withCopy)
+	launch := func(route *apiRaceRoute, withCopy bool) {
+		launchWithContext(handleCtx, route, withCopy)
 	}
 	retirementRefreshed := false
 
@@ -2649,60 +2680,58 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		self.collapseExtenderDialers()
 
 		p = 0
+		launchedCount = 0
 		regularDone = false
 		lateQueue = nil
 		headStartMissedDialer = nil
+		waitingRoutes = nil
 		evidenceSeen = self.evidenceGeneration()
-		// Launches the dialers in their order, each once the request has a
-		// free place (routeMaxCount) and, past its first attempt, a copy
-		// slot, receiving the round's results meanwhile. A route left that
-		// answered on the network since the round began launches first.
-		// Returns the call's result and true when the call ends: a win, the
-		// request's end, or the last resort's win.
-		launchAll := func(dialers []*clientDialer) (*evalResult, bool) {
-			launchPending = dialers
-			warmPendingCount = 0
-			defer func() {
-				launchPending = nil
-				warmPendingCount = 0
-			}()
-			launchNext := func(withCopy bool) {
-				dialer := launchPending[0]
-				launchPending = launchPending[1:]
-				if 0 < warmPendingCount {
-					warmPendingCount -= 1
-				}
-				launch(dialer, withCopy)
-			}
-			for 0 < len(launchPending) {
-				warmPendingFirst()
-				if p < bounds.routeMaxCount {
+		// Launches the next of the waiting routes, which the caller knows there
+		// is.
+		launchNext := func(withCopy bool) {
+			route := nextRoute()
+			waitingRoutes = waitingRoutes[1:]
+			launch(route, withCopy)
+		}
+		// Launches the waiting routes in their order (nextRoute), each once the
+		// request has a free place (routeMaxCount) and, past its first attempt,
+		// a copy slot, or in the place of an attempt that gave way to it, and
+		// receives the round's results meanwhile, while `more`. The route of an
+		// attempt that gave its place waits again. Returns the call's result
+		// and true when the call ends: a win, the request's end, or the last
+		// resort's win.
+		launchWaiting := func(more func() bool) (*evalResult, bool) {
+			for more() {
+				free := 0 < len(waitingRoutes) && p < bounds.routeMaxCount
+				if free {
 					withCopy := bounds.needsCopy(p)
 					if !withCopy || bounds.tryCopySlot() {
 						launchNext(withCopy)
 						continue
 					}
 				}
-				result, won, ended, copied := receive(p < bounds.routeMaxCount)
+				outcome, won, ended, copied := receive(free)
 				if ended {
 					return won, true
 				}
 				if copied {
-					if 0 < len(launchPending) {
-						// a route that answered while the request waited goes first
-						warmPendingFirst()
-						launchNext(true)
-					} else {
-						bounds.releaseCopySlot()
-					}
+					// free, so a route waits
+					launchNext(true)
 					continue
 				}
 				p -= 1
+				result := outcome.result
+				gavePlace := bounds.received(outcome.attempt)
+				retired := result != nil && result.err == errClientDialerRetired
+				retiredSnapshot = retiredSnapshot || retired
 				if result != nil {
-					retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
 					if result.Selected().err == nil || result.terminal {
 						if self.log.V(2).Enabled() {
 							self.log.Infof("[net][p]select: %s\n", result.dialer.String())
+						}
+						if gavePlace && outcome.attempt.copy {
+							// it won as it was canceled: no route takes its place
+							bounds.releaseCopySlot()
 						}
 						return result, true
 					}
@@ -2711,8 +2740,36 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					}
 					result.releaseAfterUse(handleCtx)
 				}
+				if gavePlace {
+					if !retired {
+						// it may have answered another request while it was out
+						route := outcome.attempt.route
+						route.warm = routeWarm(route.dialer)
+						waitingRoutes = append(waitingRoutes, route)
+					}
+					if 0 < len(waitingRoutes) {
+						launchNext(outcome.attempt.copy)
+					} else if outcome.attempt.copy {
+						bounds.releaseCopySlot()
+					}
+				}
 			}
 			return nil, false
+		}
+		// Launches the dialers, after those that answered on the network and
+		// before the routes tried already, until none is left untried.
+		launchAll := func(dialers []*clientDialer) (*evalResult, bool) {
+			for _, dialer := range dialers {
+				waitingRoutes = append(waitingRoutes, &apiRaceRoute{
+					dialer: dialer,
+					warm:   routeWarm(dialer),
+				})
+			}
+			return launchWaiting(func() bool {
+				return slices.ContainsFunc(waitingRoutes, func(route *apiRaceRoute) bool {
+					return route.turn == apiRaceTurnNone
+				})
+			})
 		}
 
 		networkId = self.networkIdSnapshot()
@@ -2804,7 +2861,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					silentDue = time.After(silentHedgeDelay)
 				}
 				// the request's own place: the round has nothing else out
-				launchWithContext(preferredCtx, preferred, false)
+				launchWithContext(preferredCtx, &apiRaceRoute{dialer: preferred}, false)
 				timer := time.NewTimer(headStartDelay)
 				headStart := timer.C
 				// whether the preferred attempt is still out, and the copy
@@ -2836,7 +2893,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					parallelDialers = parallelDialers[1:]
 					copyDialer = dialer
 					silentCopyDialer = preferred
-					launch(dialer, withCopy)
+					launch(&apiRaceRoute{dialer: dialer}, withCopy)
 					if self.log.V(2).Enabled() {
 						self.log.Infof("[net][p]silent route copy: %s\n", dialer.String())
 					}
@@ -2897,8 +2954,9 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 						if silentWatch.silent() {
 							startCopy()
 						}
-					case result := <-out:
+					case outcome := <-out:
 						p--
+						result := outcome.result
 						if result != nil {
 							retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
 							if result.Selected().err == nil || result.terminal {
@@ -2976,20 +3034,12 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			}
 		}
 
+		// every route was tried: those that gave their place get another turn
 		regularDone = true
-		for 0 < p {
-			result, won, ended, _ := receive(false)
-			if ended {
-				return won
-			}
-			p -= 1
-			if result != nil {
-				retiredSnapshot = retiredSnapshot || result.err == errClientDialerRetired
-				if result.Selected().err == nil || result.terminal {
-					return result
-				}
-				result.releaseAfterUse(handleCtx)
-			}
+		if won, done := launchWaiting(func() bool {
+			return 0 < p || 0 < len(waitingRoutes)
+		}); done {
+			return won
 		}
 
 		// every other dialer of the round is done without a winner: the last
@@ -3029,9 +3079,10 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			return nil
 		case <-reconnect.After():
 		}
-		if dialerCount == 0 && p == 0 && !limitedUntil.IsZero() {
-			// every dialer there was is a limited extender: nothing is dialed
-			// again before the first backoff passes (A12)
+		if dialerCount == 0 && launchedCount == 0 && !limitedUntil.IsZero() {
+			// every dialer there was is a limited extender, and the round drew
+			// no other to launch: nothing is dialed again before the first
+			// backoff passes (A12)
 			select {
 			case <-handleCtx.Done():
 				return nil
