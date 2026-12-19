@@ -256,7 +256,7 @@ func TestParallelEvalNeverDialsTheLastResortWhereTheOthersConnect(t *testing.T) 
 			if scenario.hedge {
 				dialers["a"].Update(context.Background(), nil)
 				result = strategy.parallelEvalWithRouteHedge(
-					context.Background(), false, testEval.eval, preferredHttpAttemptContext, time.Second)
+					context.Background(), false, testEval.eval, preferredHttpAttemptContext, time.Second, true)
 			} else {
 				result = strategy.parallelEval(context.Background(), false, testEval.eval)
 			}
