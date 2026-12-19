@@ -25,6 +25,15 @@ type p2pStreamReadinessKeys struct {
 	receiveKey               [sha256.Size]byte
 	expirationTimeUnixMillis int64
 	destination              bool
+	// the clock the deadline, a platform time, is judged on
+	// (platform_clock.go). Nil is the device clock.
+	platformClock *PlatformClock
+}
+
+// Whether the keys' signed deadline has passed at device time `now`, judged on
+// platform time.
+func (self *p2pStreamReadinessKeys) expiredAt(now time.Time) bool {
+	return self.expirationTimeUnixMillis <= self.platformClock.At(now).UnixMilli()
 }
 
 // One logical stream incarnation selects authenticated readiness before it can
@@ -45,7 +54,7 @@ func newP2pStreamReadiness(ctx context.Context) *p2pStreamReadiness {
 // available. Repeat delivery of the same acceptance is idempotent.
 func (self *p2pStreamReadiness) install(keys p2pStreamReadinessKeys) bool {
 	var zero [sha256.Size]byte
-	if self.ctx.Err() != nil || keys.expirationTimeUnixMillis <= time.Now().UnixMilli() ||
+	if self.ctx.Err() != nil || keys.expiredAt(time.Now()) ||
 		keys.transcript == zero || keys.sendKey == zero ||
 		keys.receiveKey == zero || keys.sendKey == keys.receiveKey {
 		return false
@@ -62,7 +71,7 @@ func (self *p2pStreamReadiness) activeKeys() *p2pStreamReadinessKeys {
 	if self.ctx.Err() == nil {
 		select {
 		case <-self.installed:
-			if self.keys.expirationTimeUnixMillis > time.Now().UnixMilli() {
+			if !self.keys.expiredAt(time.Now()) {
 				return &self.keys
 			}
 		default:

@@ -5013,9 +5013,14 @@ func httpPostWithStrategyRaw(
 		return nil, err
 	}
 
+	sendTime := time.Now()
 	r, err := clientStrategy.httpSerial(request, helloRequest, requestTimeout)
 	if err != nil {
 		return nil, err
+	}
+	if clock := platformClockFromContext(ctx); clock != nil && r.response != nil {
+		// any answer, an error status too, is the platform's
+		clock.observeHttpDate(r.response.Header, sendTime, time.Now())
 	}
 
 	if http.StatusOK != r.response.StatusCode {

@@ -878,6 +878,9 @@ func (self *MergedMultiClientMonitor) WindowExpandEvent() *WindowExpandEvent {
 	failed := 0
 	unreachable := 0
 	anyUnreachable := false
+	// a window that names the device's clock is an unreachable one; the
+	// merged reason names the clock when any does
+	anyClockWrong := false
 	for _, monitor := range self.availabilityMonitors {
 		windowExpandEvent := monitor.WindowExpandEvent()
 		netWindowExpandEvent.Ipv6Available = netWindowExpandEvent.Ipv6Available || windowExpandEvent.Ipv6Available
@@ -890,8 +893,11 @@ func (self *MergedMultiClientMonitor) WindowExpandEvent() *WindowExpandEvent {
 		netWindowExpandEvent.Ipv6Available = netWindowExpandEvent.Ipv6Available || windowExpandEvent.Ipv6Available
 		netWindowExpandEvent.UdpAvailable = netWindowExpandEvent.UdpAvailable || windowExpandEvent.UdpAvailable
 		windowTrying := windowExpandEvent.Failed || 0 < windowExpandEvent.TargetSize
-		if windowExpandEvent.Reason == WindowStallPlatformUnreachable {
+		if windowStallUnreachable(windowExpandEvent.Reason) {
 			anyUnreachable = true
+			if windowExpandEvent.Reason == WindowStallDeviceClockWrong {
+				anyClockWrong = true
+			}
 			if windowTrying {
 				unreachable += 1
 			}
@@ -907,6 +913,9 @@ func (self *MergedMultiClientMonitor) WindowExpandEvent() *WindowExpandEvent {
 	}
 	if (0 < trying && unreachable == trying) || (trying == 0 && anyUnreachable) {
 		netWindowExpandEvent.Reason = WindowStallPlatformUnreachable
+		if anyClockWrong {
+			netWindowExpandEvent.Reason = WindowStallDeviceClockWrong
+		}
 	}
 	if netWindowExpandEvent.Reason == "" {
 		netWindowExpandEvent.Reason = WindowStallEvaluating
