@@ -43,7 +43,8 @@ info:
     A sidecar's client JWT (one minted with `strict_exp`, see
     `POST /network/auth-client`) lives 7 days, administers nothing, and
     reaches only the routes the server classifies for sidecars: renewal
-    (`GET /auth/refresh`) and minting (`POST /network/auth-client`), each with
+    (`GET /auth/refresh`), client minting (`POST /network/auth-client`) and
+    the member's own VM invite (`POST /sidecar/cloud-invite`), each with
     a `DPoP` proof of the client's key, removing its own client, key lookup,
     `POST /connect/control` and the sidecar routes. Every other route answers
     it 403 with the plain text "A sidecar token cannot call this route." (see
@@ -20616,6 +20617,56 @@ paths:
           description: The intended network does not match the bearer credential.
         "503":
           description: Authentication is unavailable, or the API is held for a restore.
+
+  /sidecar/cloud-invite:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Invite one ordinary VM to the current member's network
+      description: |
+        The enrolled sidecar presents its strict_exp client bearer and a fresh
+        DPoP proof of its newest bound ClientKey. Its device must be active,
+        top-level, untagged and persistent. The current member must still be
+        allowed to enroll their own devices. Guest and forwarding-only tokens
+        are refused. The server returns 403 if a device or role is ineligible
+        or the proof is invalid or reused. The caller cannot administer keys.
+
+        The caller chooses only the lifetime. The API derives the owner and
+        network from the device's membership. The returned key enrolls once,
+        without tags or preapproval. It grants no admission. Keep this bearer
+        in memory until it is passed to the VM. A network indexer enclave
+        needs its separate administrator-authorized tagged key.
+      operationId: sidecarCloudInvite
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: DPoP
+          in: header
+          required: true
+          description: Fresh proof binding the bearer and request to this device's current ClientKey.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SidecarCloudInviteArgs"
+      responses:
+        "200":
+          description: Single-use enrollment bearer. The response cannot be cached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SidecarCloudInviteResult"
+        "400":
+          description: Invalid lifetime or an unexpected field.
+        "401":
+          description: Missing, expired or invalid credential.
+        "403":
+          $ref: "#/components/responses/SidecarProofRefused"
+        "503":
+          description: Auth keys or authentication unavailable.
 
   /sidecar/bind:
     post:
@@ -48443,6 +48494,29 @@ components:
             An ephemeral key's close capability, 128 random bits as 22
             characters of base64url without padding, returned only here, which
             `POST /sidecar/close` takes. The server keeps its SHA-256.
+          type: string
+
+    SidecarCloudInviteArgs:
+      type: object
+      additionalProperties: false
+      required:
+        - duration_seconds
+      properties:
+        duration_seconds:
+          description: Invite lifetime in whole seconds.
+          type: integer
+          format: int64
+          minimum: 300
+          maximum: 900
+
+    SidecarCloudInviteResult:
+      type: object
+      additionalProperties: false
+      required:
+        - auth_key
+      properties:
+        auth_key:
+          description: Single-use enrollment secret without a bundle or preapproval.
           type: string
 
     SidecarBindArgs:
