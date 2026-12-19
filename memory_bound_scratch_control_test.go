@@ -337,7 +337,7 @@ func TestMemoryBoundScratchControlPostQuantumKeyRegistrationPerOperation(t *test
 // The lookup of a peer's identity key, as a required window client's
 // encryption prefilter makes for each candidate.
 func TestMemoryBoundScratchControlPeerKeyLookupPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "peer key lookup: 34-37 KB allocated per op (three or four racing copies), 0.93-1.03 MB retained by 32 in flight on one route (29-32 KB each) with 96 goroutines, charged 61 B per op and 0 B in flight")
+	memoryBoundScratchControlUnbounded(t, "peer key lookup: 12.5 KB allocated per op (one attempt once a route answered; 34-37 KB with the three or four racing copies before the api race bounds), 0.94-0.98 MB retained by 32 in flight on one route (29-31 KB each) with 64 goroutines, charged 61 B per op and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -356,26 +356,27 @@ func TestMemoryBoundScratchControlPeerKeyLookupPerOperation(t *testing.T) {
 // Peer key lookups held at the platform, one for each candidate the windows
 // evaluate at once.
 func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "peer key lookup: 34-37 KB allocated per op (three or four racing copies), 0.93-1.03 MB retained by 32 in flight on one route (29-32 KB each) with 96 goroutines, charged 61 B per op and 0 B in flight")
+	memoryBoundScratchControlUnbounded(t, "peer key lookup: 12.5 KB allocated per op (one attempt once a route answered; 34-37 KB with the three or four racing copies before the api race bounds), 0.94-0.98 MB retained by 32 in flight on one route (29-31 KB each) with 64 goroutines, charged 61 B per op and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
 	}
-	// One route. A GET on a network where no route has delivered yet, as at a
-	// tunnel start or after a network change, races every route at once
-	// (parallelEvalWithRouteHedge): here the normal and resilient routes put
-	// three or four copies of each lookup at the platform as their dials go,
-	// so the copies held are no fixed count. On one route a lookup is one
-	// request; the per-operation measure keeps every route.
+	// One route, on which a lookup is one request. With every route, a
+	// lookup on a network where no route has answered yet, as at a tunnel
+	// start or after a network change, races up to ApiRaceRouteMaxCount of
+	// them within the strategy's copy slots (net_http_api_race.go), which
+	// TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies measures;
+	// the per-operation measure keeps every route.
 	device := newMemoryBoundScratchControlDeviceWithSettings(t, remote, func(settings *ClientStrategySettings) {
 		settings.EnableResilient = false
 	})
 	if routes := device.routeDescriptions(); len(routes) != 1 {
 		t.Fatalf("routes %v, want one", routes)
 	}
-	peerId := NewId()
+	// a peer each: identical lookups in flight share one request
+	// (net_http_get_coalesce.go)
 	lookup := func() {
-		result, err := device.api.GetClientKeySync(&GetClientKeyArgs{ClientId: peerId})
+		result, err := device.api.GetClientKeySync(&GetClientKeyArgs{ClientId: NewId()})
 		if err != nil || len(result.PublicKey) != ed25519.PublicKeySize {
 			t.Errorf("peer key lookup: %v", err)
 		}
@@ -383,7 +384,7 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 	lookup()
 	var waitGroup sync.WaitGroup
 	remote.checkInFlight(
-		"peer key lookup", "/key/"+peerId.String(), memoryBoundScratchControlInFlightCount, 1, device.usedByteCount,
+		"peer key lookup", "/key/", memoryBoundScratchControlInFlightCount, 1, device.usedByteCount,
 		func(int) {
 			waitGroup.Add(1)
 			go func() {
@@ -393,6 +394,74 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 		},
 		waitGroup.Wait,
 	)
+}
+
+// Peer key lookups of distinct peers on a network no route has answered on,
+// held at the platform with every route of the device's strategy, as a
+// tunnel start makes them. Each lookup races its routes, at most
+// ApiRaceRouteMaxCount of them, and every attempt past a lookup's first holds
+// one of the strategy's ApiRaceCopyMaxCount copy slots
+// (net_http_api_race.go): 32 lookups are 40 attempts at the platform at the
+// iOS 32 MiB. Before the bounds they were three or four attempts each as
+// their dials went, up to 128. The attempts' memory is still charged to no
+// ledger; this measures what they retain and checks their count.
+func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies(t *testing.T) {
+	checkMemoryBoundScratchControlColdLookups(t, memoryBoundScratchControlInFlightCount, 40)
+}
+
+// One lookup alone is out on every place of its race.
+func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopiesOfOne(t *testing.T) {
+	checkMemoryBoundScratchControlColdLookups(t, 1, 4)
+}
+
+// Three lookups are the most a width of four holds over one of two: the
+// copies bound them from the third on.
+func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopiesOfThree(t *testing.T) {
+	checkMemoryBoundScratchControlColdLookups(t, 3, 11)
+}
+
+// Holds lookupCount cold lookups at the platform and checks that they are
+// wantHeldCount attempts. A test of its own for each count, in a process of
+// its own: a request an earlier round launched as it was released would count
+// in the next.
+func checkMemoryBoundScratchControlColdLookups(t *testing.T, lookupCount int, wantHeldCount int) {
+	t.Helper()
+	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
+	if remote == nil {
+		return
+	}
+	device := newMemoryBoundScratchControlDevice(t, remote)
+	if routes := device.routeDescriptions(); len(routes) != 5 {
+		t.Fatalf("routes %v, want the normal and the four resilient", routes)
+	}
+	settings := device.strategy.settings
+	var waitGroup sync.WaitGroup
+	remote.hold("/key/")
+	first := readMemoryBoundScratchControlSample()
+	before := readMemoryBoundScratchControlSample()
+	for range lookupCount {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			result, err := device.api.GetClientKeySync(&GetClientKeyArgs{ClientId: NewId()})
+			if err != nil || len(result.PublicKey) != ed25519.PublicKeySize {
+				t.Errorf("peer key lookup: %v", err)
+			}
+		}()
+	}
+	remote.waitHeld(wantHeldCount)
+	during := readMemoryBoundScratchControlSample()
+	released := remote.release()
+	waitGroup.Wait()
+	inFlight := newMemoryBoundScratchControlInFlight(lookupCount, first, before, during, device.usedByteCount())
+	t.Logf(
+		"memory bound scratch control cold peer key lookups: %d lookups, %d attempts held, heap %d B stack %d B (%d B per lookup) goroutines %d; noise %d B; bound %d attempts, %d routes a lookup, %d copies",
+		lookupCount, released, inFlight.heapByteCount, inFlight.stackByteCount, inFlight.byteCount()/int64(lookupCount),
+		inFlight.goroutineCount, inFlight.noiseByteCount, wantHeldCount, settings.ApiRaceRouteMaxCount, settings.ApiRaceCopyMaxCount,
+	)
+	if released != wantHeldCount {
+		t.Errorf("%d lookups held %d attempts at the platform, want the %d of the bound", lookupCount, released, wantHeldCount)
+	}
 }
 
 // The provider's check of a contract it receives, on the receive sequence's

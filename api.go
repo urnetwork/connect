@@ -13,6 +13,7 @@ import (
 	// "strings"
 	// "github.com/urnetwork/glog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +33,9 @@ type BringYourApi struct {
 
 	mutex sync.Mutex
 	byJwt string
+
+	// the clock each control answer's Date is a sample of (SetPlatformClock)
+	platformClock atomic.Pointer[PlatformClock]
 }
 
 // func NewBringYourApi(clientStrategy *ClientStrategy, apiUrl string) *BringYourApi {
@@ -61,6 +65,14 @@ func (self *BringYourApi) idempotentHttpPostRaw() HttpPostRawFunction {
 	return NewIdempotentOperation(self.idempotentOperationSettings).HttpPostRaw(func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
 		return HttpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, requestBodyBytes, byJwt)
 	})
+}
+
+// Measures the platform's clock into `clock` from the Date of each answer to
+// this api's control calls (/connect/control), which every provider makes as
+// it registers and as it closes contracts, before it makes any contract of its
+// own (platform_clock.go). Nil measures nothing, the default.
+func (self *BringYourApi) SetPlatformClock(clock *PlatformClock) {
+	self.platformClock.Store(clock)
 }
 
 // this gets attached to api calls that need it
@@ -949,6 +961,7 @@ func (self *BringYourApi) ConnectControlWithCtx(ctx context.Context, connectCont
 // This private upgrade is used only by explicitly marked probe OOB owners.
 // Generic API calls cannot inherit it from a shared strategy or context.
 func (self *BringYourApi) connectControlWithCtx(ctx context.Context, connectControl *ConnectControlArgs, callback ConnectControlCallback, probeClaimed bool) {
+	ctx = withPlatformClock(ctx, self.platformClock.Load())
 	go HandleError(func() {
 		HttpPostWithRawFunction(
 			ctx,

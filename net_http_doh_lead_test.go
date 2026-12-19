@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -310,6 +311,76 @@ func TestInternalDohNamedServerKeepsASlotWhileDefaultsHoldTheRest(t *testing.T) 
 		}
 		if blackholedCount == 0 {
 			t.Fatal("the collecting lookup dialed no default, so nothing held a slot")
+		}
+	})
+}
+
+// A dial's lookup asks A and AAAA at once (resolveDohDialAddrs), each question
+// with a request of its own to the named server, on a network that black-holes
+// the defaults, and the named server answers each request a second after it
+// came. Both questions are answered a second into the lookup. With one slot
+// left to the lead servers, the first question's request to the named server
+// took it and its defaults took the rest, so the second question's request
+// waited for the first one's to end and was answered a second later. On the
+// cellular suite's very poor link, where the first request was lost, the second
+// waited for its deadline, 3 s of the dial's 5, and a cold connect there took
+// more than 20 s on one seed in about one run of five
+// (TestCellularColdLookupH1ConnectsWithinBudgetWithPostQuantumOn). Which
+// question's launcher runs first is the scheduler's choice; here the first one
+// launches all it can before the second is asked.
+func TestInternalDohNamedServerTakesBothQuestionsOfALookupTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		namedDohUrl := "https://192.0.2.53/dns-query"
+		answerIpv4 := netip.MustParseAddr("192.0.2.57")
+		answerIpv6 := netip.MustParseAddr("2001:db8::57")
+		answerTime := time.Second
+		network := newDohLeadTestNetwork(t, []string{namedDohUrl}, func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(answerTime)
+			writeDohWire(w, r, []netip.Addr{answerIpv4, answerIpv6}, 60, false)
+		})
+		strategy := newDohLeadTestStrategy(t, network, ControlDohSettings([]string{namedDohUrl}, nil))
+		defer strategy.Close()
+		cache := strategy.internalDohResolver.getCache()
+		slotCount := cap(cache.remoteClient.httpSem)
+		// the bootstrap fallback's plain dns would leave the bubble
+		cache.bootstrapLookupIP = func(ctx context.Context, network string, host string) ([]net.IP, error) {
+			return nil, errors.New("no plain dns in the test")
+		}
+		// a dial's 5 s, whose DoH share (BootstrapPlainDnsReserve) outlasts a
+		// second question that waits for the first one's answer
+		lookupBudget := 5 * time.Second
+		if cache.settings.RequestTimeout <= lookupBudget {
+			t.Fatalf("the DoH request timeout %s is within the lookup budget %s", cache.settings.RequestTimeout, lookupBudget)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), lookupBudget)
+		defer cancel()
+		started := time.Now()
+
+		type answer struct {
+			addrs   []netip.Addr
+			elapsed time.Duration
+		}
+		firstAnswers := make(chan answer, 1)
+		go func() {
+			addrs, _ := cache.QueryResult(ctx, "A", "connect.space.example")
+			firstAnswers <- answer{addrs: addrs, elapsed: time.Since(started)}
+		}()
+		// the first question has launched everything it can
+		synctest.Wait()
+		heldCount := len(cache.remoteClient.httpSem)
+		blackholedCount := network.blackholedCount.Load()
+
+		secondAddrs, _ := cache.QueryResult(ctx, "AAAA", "connect.space.example")
+		secondElapsed := time.Since(started)
+		first := <-firstAnswers
+		if !slices.Equal(first.addrs, []netip.Addr{answerIpv4}) || first.elapsed != answerTime {
+			t.Errorf("A = %v after %s, expected %s after %s", first.addrs, first.elapsed, answerIpv4, answerTime)
+		}
+		if !slices.Equal(secondAddrs, []netip.Addr{answerIpv6}) || secondElapsed != answerTime {
+			t.Errorf("AAAA = %v after %s, expected %s after %s: the A question held %d of the %d request slots with %d black-holed defaults", secondAddrs, secondElapsed, answerIpv6, answerTime, heldCount, slotCount, blackholedCount)
+		}
+		if blackholedCount == 0 {
+			t.Error("the A question dialed no default, so nothing held a slot")
 		}
 	})
 }

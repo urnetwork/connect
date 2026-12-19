@@ -33,6 +33,10 @@ type enumeratedDestination struct {
 	// Marks an exit the window lost to an outage of ours, asked for by name
 	// alongside discovery (see enumerateRecentExits)
 	recentExit bool
+	// The count of the exits the user named that the destination was listed
+	// under (multiClientWindow.stickyNamedGeneration), carried to its
+	// candidate (multiClientChannelArgs.stickyNamedGeneration)
+	stickyNamedGeneration uint64
 }
 
 // --- exit category ---
@@ -414,24 +418,37 @@ func (self *multiClientWindow) selectFamilySwapVictim(
 // other window's recently lost exits are asked for by name alongside
 // discovery and lead the push order, discovery filling the rest (see
 // enumerateRecentExits). probeOnly is the resize pass's probe
-// (requestIpv6Probe): discovery's v6-capable request alone, with neither.
+// (requestIpv6Probe): discovery's v6-capable request alone, with neither. Every
+// destination carries the count of the exits the user named that the round
+// lists under: read before a probe's request, and as the sticky step takes
+// an exit otherwise, so discovery that follows a named exit the platform did
+// not answer lists under that exit's count.
 func (self *multiClientWindow) enumerateDestinations(excludeDestinations []MultiHopId, probeOnly bool) ([]enumeratedDestination, error) {
 	rankMode := self.requestRankMode()
 	discover := func(excludeDestinations []MultiHopId, askedDestinations []MultiHopId) ([]enumeratedDestination, error) {
 		return self.discoverDestinations(excludeDestinations, askedDestinations, probeOnly, rankMode)
 	}
+	stamp := func(destinations []enumeratedDestination, generation uint64) []enumeratedDestination {
+		for i := range destinations {
+			destinations[i].stickyNamedGeneration = generation
+		}
+		return destinations
+	}
 	if probeOnly {
-		return discover(excludeDestinations, nil)
+		generation, _ := self.stickyNamedGeneration()
+		destinations, err := discover(excludeDestinations, nil)
+		return stamp(destinations, generation), err
 	}
 
-	redial, ok, err := self.enumerateStickyRedial(excludeDestinations, rankMode)
+	redial, ok, generation, err := self.enumerateStickyRedial(excludeDestinations, rankMode)
 	if err != nil {
 		return nil, err
 	}
 	if ok {
-		return []enumeratedDestination{redial}, nil
+		return stamp([]enumeratedDestination{redial}, generation), nil
 	}
-	return self.enumerateRecentExits(excludeDestinations, rankMode, discover)
+	destinations, err := self.enumerateRecentExits(excludeDestinations, rankMode, discover)
+	return stamp(destinations, generation), err
 }
 
 // One discovery request set in push order. A capability-aware generator asks in selector mode (see

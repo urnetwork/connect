@@ -136,14 +136,14 @@ func ParseControlDohUrl(dohUrl string) (string, netip.Addr, error) {
 // network that black-holes the defaults a request to one holds its slot until
 // the query deadline. So the named servers are the lead servers of every
 // query (`DohSettings.NamedRemoteDohUrls`): they launch ahead of the defaults
-// whatever the draw, and the defaults leave them a slot
-// (`DohSettings.DohServerLeadReserve`). Before that, a lookup that drew two
-// default pairs ahead of a named server, or that came while another lookup's
-// defaults held every slot, failed at its deadline (DNS defaults v3 follow-up,
-// 2026-11-09). The named servers are also seeded as the best recent performers
-// (`ServerStatsSeed`), which orders them ahead of the regional presets below
-// among the lead servers. The seed decays like any score, so after the first
-// minutes the servers that actually answer lead.
+// whatever the draw, and the defaults leave them two slots, one for each
+// question of a lookup (`DohSettings.DohServerLeadReserve`). Before that, a
+// lookup that drew two default pairs ahead of a named server, or that came
+// while another lookup's defaults held every slot, failed at its deadline (DNS
+// defaults v3 follow-up, 2026-11-09). The named servers are also seeded as the
+// best recent performers (`ServerStatsSeed`), which orders them ahead of the
+// regional presets below among the lead servers. The seed decays like any
+// score, so after the first minutes the servers that actually answer lead.
 //
 // In an ingress country with regional presets (cn, ru) those are queried as well, ahead of
 // the lists and as lead servers (`DohSettings.RegionalRemoteDoh`), whether or not any

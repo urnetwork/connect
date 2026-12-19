@@ -2,6 +2,7 @@ package connect
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"runtime/debug"
@@ -814,6 +816,14 @@ type EncryptionSettings struct {
 	// receive-sequence idle), since the session is ref-held by both a send and
 	// a receive sequence and must outlive the longer of the two.
 	IdleTimeout time.Duration
+
+	// PeerCertificateBlockLogThreshold is the V(2) diagnostic bound on reading
+	// a handshake's peer certificates: tls.Conn.ConnectionState waits for a
+	// handshake in progress, and a read that waited at least this long is
+	// logged with its caller's stack once it returns. The read is timed on the
+	// caller, so the diagnostic starts nothing. Zero or negative disables it.
+	PeerCertificateBlockLogThreshold time.Duration
+
 	// Nil test barrier pauses the actual certificate publisher after readiness.
 	beforeEncryptedKeyPublishForTest func()
 }
@@ -881,6 +891,9 @@ func defaultEncryptionSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) 
 		// overrides this with max(send-sequence idle, receive-sequence idle) so
 		// the session outlives the sequences that ref-hold it.
 		IdleTimeout: 0,
+		// a completed handshake's certificates read at once; a read that
+		// waits seconds is parked behind a handshake still in flight
+		PeerCertificateBlockLogThreshold: 2 * time.Second,
 	}
 	// A phone provider serves at most 16 sources at its nat, each with
 	// a regular and a companion session, and a window client holds two
@@ -1259,6 +1272,9 @@ type peerEncryptionSession struct {
 	// matched but before that match is recorded.
 	afterSealingEpochForTest      func()
 	beforeCertVerifiedMarkForTest func()
+	// Nil test barrier inside a V(2) timed peer certificate read, after its
+	// start time is taken and before the connection state is read.
+	beforePeerCertificateStateForTest func()
 	// peerClientPublicKey is the peer's long-lived Ed25519 public identity key,
 	// set via `SetPeerClientPublicKey` (from the SendSequence after a contract
 	// for the peer arrives). nil until a contract has been seen; until then any
@@ -1883,21 +1899,28 @@ func (self *peerEncryptionSession) peerCertificatesOfEpoch(e *tlsHandshakeEpoch)
 		return nil
 	}
 	// V(2) diagnostic: tls.Conn.ConnectionState() acquires the handshake mutex
-	// and blocks until any in-progress handshake completes. The watchdog (armed
-	// only under V(2), so it costs nothing otherwise) flags whether this call is
-	// parking a caller (e.g. a SendSequence Run loop).
-	if self.client.log.V(2).Enabled() {
-		pcDone := make(chan struct{})
-		defer close(pcDone)
-		self.startWorker("peer certificate watchdog", func() {
-			select {
-			case <-pcDone:
-			case <-time.After(2 * time.Second):
-				self.client.log.Infof("[tls][peercert-block]ConnectionState() blocked >2s (handshake in progress)\n%s", debug.Stack())
-			}
-		})
+	// and blocks until any in-progress handshake completes. The read is timed
+	// here, on the caller, and one that waited past the threshold is logged
+	// with the stack it parked (e.g. a SendSequence Run loop) once it returns.
+	// It starts no worker: a send sequence reads the certificates on every
+	// sealed write until they are verified.
+	threshold := time.Duration(0)
+	if self.settings != nil {
+		threshold = self.settings.PeerCertificateBlockLogThreshold
 	}
-	state := e.tlsConn.ConnectionState()
+	var state tls.ConnectionState
+	if 0 < threshold && self.client.log.V(2).Enabled() {
+		startTime := time.Now()
+		if self.beforePeerCertificateStateForTest != nil {
+			self.beforePeerCertificateStateForTest()
+		}
+		state = e.tlsConn.ConnectionState()
+		if blocked := time.Since(startTime); threshold <= blocked {
+			self.client.log.Infof("[tls][peercert-block]ConnectionState() blocked %s (handshake in progress)\n%s", blocked, debug.Stack())
+		}
+	} else {
+		state = e.tlsConn.ConnectionState()
+	}
 	if !state.HandshakeComplete {
 		return nil
 	}
@@ -4387,6 +4410,30 @@ type PeerIdentity struct {
 	PostQuantumKeyHash []byte
 }
 
+// Whether this identity speaks for its peer over prior, what another verified
+// session with the same peer proved. The weaker mode does, as in
+// PeerEncryptionStates: a peer never reads as post-quantum verified while a
+// session with it checked Ed25519 alone. Between equal modes the lower key
+// does, then the lower key hash, so the same sessions always give the same
+// identity, in whatever order a map yields them.
+func (self *PeerIdentity) speaksOver(prior *PeerIdentity) bool {
+	return cmp.Or(
+		cmp.Compare(self.IdentityMode, prior.IdentityMode),
+		bytes.Compare(self.PublicKey, prior.PublicKey),
+		bytes.Compare(self.PostQuantumKeyHash, prior.PostQuantumKeyHash),
+	) < 0
+}
+
+// The identities in peer id order, the same for the same peers at every read:
+// the apps list them as they read them.
+func peerIdentitiesByPeerId(byPeer map[Id]*PeerIdentity) []*PeerIdentity {
+	peerIdentities := slices.Collect(maps.Values(byPeer))
+	slices.SortFunc(peerIdentities, func(a *PeerIdentity, b *PeerIdentity) int {
+		return a.PeerId.Cmp(b.PeerId)
+	})
+	return peerIdentities
+}
+
 // verifiedPeerIdentity returns the peer identity key when this session has an
 // established cipher whose epoch completed the peer identity proof.
 func (self *peerEncryptionSession) verifiedPeerIdentity() (ed25519.PublicKey, bool) {
@@ -4423,7 +4470,8 @@ func (self *peerEncryptionSession) verifiedPeerIdentityDetail() (*PeerIdentity, 
 }
 
 // PeerIdentities returns the peers with an established, identity-verified
-// session, deduplicated by peer id across roles and companion modes.
+// session, deduplicated by peer id across roles and companion modes
+// (PeerIdentity.speaksOver), in peer id order.
 func (self *EncryptionSessionManager) PeerIdentities() []*PeerIdentity {
 	if self.settings.Mode == EncryptionModeOff {
 		return nil
@@ -4443,17 +4491,11 @@ func (self *EncryptionSessionManager) PeerIdentities() []*PeerIdentity {
 		if !ok {
 			continue
 		}
-		// the weakest verified session speaks for the peer, as in
-		// PeerEncryptionStates
-		if prior, ok := byPeer[session.peerId]; !ok || identity.IdentityMode < prior.IdentityMode {
+		if prior, ok := byPeer[session.peerId]; !ok || identity.speaksOver(prior) {
 			byPeer[session.peerId] = identity
 		}
 	}
-	out := make([]*PeerIdentity, 0, len(byPeer))
-	for _, peerIdentity := range byPeer {
-		out = append(out, peerIdentity)
-	}
-	return out
+	return peerIdentitiesByPeerId(byPeer)
 }
 
 // AddPeerIdentityChangeCallback registers a callback fired whenever the

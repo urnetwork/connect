@@ -110,6 +110,19 @@ func NewDrainResidentMove(migrateTime time.Time) *ResidentMove {
 	}
 }
 
+// The move with its times, which the platform sets on its own clock, moved
+// onto the device clock that waits for them (platform_clock.go). A nil clock
+// leaves them.
+func (self *ResidentMove) OnDeviceClock(clock *PlatformClock) *ResidentMove {
+	if self == nil || clock == nil {
+		return self
+	}
+	move := *self
+	move.MigrateTime = clock.DeviceTime(self.MigrateTime)
+	move.CloseTime = clock.DeviceTime(self.CloseTime)
+	return &move
+}
+
 // Reads a `ResidentMigrate` frame. Fields a drain does not carry decode to
 // their zero values, which is the drain behavior. Targets that are not a 4 or
 // 16 byte global unicast address are dropped, as are repeats of a family, so

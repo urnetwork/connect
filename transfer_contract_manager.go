@@ -2202,6 +2202,11 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		contractQueue.finishCreate(request)
 		self.closeContractQueue(contractKey, contractQueue)
 	}
+	// The earliest send whose answer this request can get: a request that
+	// repeats an id is answered with what the id's first copy created, so its
+	// contracts were made after that first send. Bounds the platform clock
+	// samples of the answer (platform_clock.go).
+	var requestIdFirstSendTime time.Time
 	// The request id for this request (see CreateContractRequestIdTimeout): the
 	// id of the need's last request when that one got no answer, within the
 	// timeout of the id's first send, and no request with it is in flight;
@@ -2218,6 +2223,7 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		defer self.mutex.Unlock()
 		if entry, ok := self.createContractRequestIds[request]; ok && !entry.inFlight && now.Sub(entry.createTime) < timeout {
 			entry.inFlight = true
+			requestIdFirstSendTime = entry.createTime
 			return entry.requestId, true
 		}
 		requestId := NewId()
@@ -2286,6 +2292,10 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 
 	self.beginOriginalWorkCreate()
 	originalRequest := self.captureOriginalContractRequest(frame)
+	sendTime := time.Now()
+	if !requestIdFirstSendTime.IsZero() && requestIdFirstSendTime.Before(sendTime) {
+		sendTime = requestIdFirstSendTime
+	}
 	self.client.ClientOob().SendControl(
 		[]*protocol.Frame{frame},
 		func(resultFrames []*protocol.Frame, err error) {
@@ -2309,6 +2319,9 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 			defer self.finishOriginalWorkCreate(resultFrames, err)
 			self.captureOriginalContractAdmission(originalRequest, resultFrames, err)
 			if err == nil {
+				// measured before the contracts are queued, so the first
+				// contract a skewed device takes is judged on platform time
+				self.client.PlatformClock().observeContractIds(createContractResultContractIds(resultFrames), sendTime, time.Now())
 				// the OOB round-trip completed: the backend is reachable
 				noteBackendSuccess()
 				self.noteCreateContractCompleted()
@@ -3091,6 +3104,7 @@ func (self *ContractManager) openContractQueue(contractKey ContractKey) *contrac
 	contractQueue, ok := self.destinationContracts[contractKey]
 	if !ok {
 		contractQueue = newContractQueue(self.client.log, self.settings.TrackUsedContracts)
+		contractQueue.platformClock = self.client.PlatformClock()
 		self.destinationContracts[contractKey] = contractQueue
 	}
 	contractQueue.Open()
@@ -3203,6 +3217,30 @@ func (self *ContractManager) endCreateContractNeed(contractKey ContractKey, cont
 	}
 }
 
+// The ids of the contracts in create-contract result frames: the platform's
+// times of their creation (platform_clock.go). A contract whose stored bytes
+// do not decode has none.
+func createContractResultContractIds(resultFrames []*protocol.Frame) []Id {
+	var contractIds []Id
+	for _, frame := range resultFrames {
+		if frame.GetMessageType() != protocol.MessageType_TransferCreateContractResult {
+			continue
+		}
+		result := &protocol.CreateContractResult{}
+		if ProtoUnmarshal(frame.MessageBytes, result) != nil || result.Contract == nil {
+			continue
+		}
+		storedContract := &protocol.StoredContract{}
+		if ProtoUnmarshal(result.Contract.StoredContractBytes, storedContract) != nil {
+			continue
+		}
+		if contractId, err := IdFromBytes(storedContract.ContractId); err == nil {
+			contractIds = append(contractIds, contractId)
+		}
+	}
+	return contractIds
+}
+
 // Whether result frames answer a contract request: a result that carries a
 // contract or an error. A result with neither answers a request whose id an
 // earlier copy is still creating, which is no answer yet.
@@ -3222,6 +3260,9 @@ func createContractResultAnswered(resultFrames []*protocol.Frame) bool {
 type contractQueue struct {
 	updateMonitor *Monitor
 	log           Logger
+	// the clock the queued contracts' signed deadlines are judged on: the
+	// client's (platform_clock.go). Nil is the device clock.
+	platformClock *PlatformClock
 
 	mutex     sync.Mutex
 	openCount int
@@ -3319,7 +3360,7 @@ func (self *contractQueue) hasContract(minEnqueueTime time.Time) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 
-	currentTimeUnixMilli := time.Now().UnixMilli()
+	currentTimeUnixMilli := self.platformClock.Now().UnixMilli()
 	for _, queuedContract := range self.contracts {
 		if queuedContract.enqueueTime.Before(minEnqueueTime) ||
 			(queuedContract.expirationTimeUnixMilli != nil && *queuedContract.expirationTimeUnixMilli <= currentTimeUnixMilli) {
@@ -3351,7 +3392,7 @@ func (self *contractQueue) ExpireBeforeKeepingNewest(
 	if len(self.contracts) == 0 {
 		return nil
 	}
-	currentTimeUnixMilli := time.Now().UnixMilli()
+	currentTimeUnixMilli := self.platformClock.Now().UnixMilli()
 	expired := []*protocol.Contract{}
 	var newestId Id
 	var newestTime time.Time
@@ -3377,9 +3418,11 @@ func (self *contractQueue) ExpireBeforeKeepingNewest(
 	return expired
 }
 
+// The enqueue age is the device's monotonic time; the signed deadline is the
+// platform's, judged on its clock (platform_clock.go).
 func (self *contractQueue) expireWithLock(minEnqueueTime time.Time) []*protocol.Contract {
 	var expired []*protocol.Contract
-	currentTimeUnixMilli := time.Now().UnixMilli()
+	currentTimeUnixMilli := self.platformClock.Now().UnixMilli()
 	for contractId, queuedContract := range self.contracts {
 		if queuedContract.enqueueTime.Before(minEnqueueTime) ||
 			(queuedContract.expirationTimeUnixMilli != nil && *queuedContract.expirationTimeUnixMilli <= currentTimeUnixMilli) {

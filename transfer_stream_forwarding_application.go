@@ -63,7 +63,7 @@ type streamForwardingReciprocal struct {
 }
 
 func (self *streamForwardingReciprocal) live() bool {
-	if self == nil || self.grant.expirationTimeUnixMillis <= time.Now().UnixMilli() {
+	if self == nil || self.grant.expiredAt(time.Now()) {
 		return false
 	}
 	select {
@@ -106,7 +106,7 @@ func (self *streamForwardingAssociation) bindReciprocal(enrollment streamForward
 // receipt handling. The caller then publishes the matching readiness keys.
 func newStreamForwardingAssociation(ctx context.Context, grant streamForwardingGrant, keys streamForwardingKeys, destination bool, readiness *p2pStreamReadiness) (*streamForwardingAssociation, bool) {
 	var zero [sha256.Size]byte
-	if readiness == nil || ctx.Err() != nil || grant.expirationTimeUnixMillis <= time.Now().UnixMilli() ||
+	if readiness == nil || ctx.Err() != nil || grant.expiredAt(time.Now()) ||
 		grant.path.StreamId == (Id{}) || grant.path.SourceId == ControlId || grant.path.DestinationId == ControlId ||
 		grant.path.SourceId == grant.path.DestinationId || grant.sequenceId == (Id{}) || grant.contractId == (Id{}) ||
 		keys.transcript == zero || keys.forwardApplication == zero || keys.reverseApplication == zero ||
@@ -120,6 +120,7 @@ func newStreamForwardingAssociation(ctx context.Context, grant streamForwardingG
 		transcript: keys.transcript, sendKey: keys.forwardReadiness,
 		receiveKey: keys.reverseReadiness, destination: destination,
 		expirationTimeUnixMillis: grant.expirationTimeUnixMillis,
+		platformClock:            grant.platformClock,
 	}
 	if destination {
 		localId, remoteId = remoteId, localId
@@ -153,7 +154,7 @@ func (self *streamForwardingAssociation) installReadiness() bool {
 // Physical reconnects retain this deadline. Platform disconnect alone does
 // not revoke an enrollment committed before the disconnect.
 func (self *streamForwardingAssociation) live() bool {
-	return self != nil && self.ctx.Err() == nil && self.grant.expirationTimeUnixMillis > time.Now().UnixMilli()
+	return self != nil && self.ctx.Err() == nil && !self.grant.expiredAt(time.Now())
 }
 
 // Identifies the fixed trailer without interpreting application-controlled

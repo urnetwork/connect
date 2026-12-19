@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -326,6 +327,70 @@ func TestClientStrategyWaitsOutALimitedExtender(t *testing.T) {
 	if evalTimes[0].Before(limitedUntil) {
 		t.Fatalf("a limited dialer was dialed %s before its backoff passed", limitedUntil.Sub(evalTimes[0]))
 	}
+}
+
+// The wait for a limited extender's backoff is for a round that launched
+// nothing. With every known extender limited, a round draws fresh ones, and
+// when their dials fail it dials them again at its own pace: it does not
+// sleep until the first backoff ends. The count of the attempts out is zero
+// after every round, so it cannot tell the two apart; the round counts what
+// it launched (launchedCount).
+func TestClientStrategyRetriesAFreshExtenderBesideALimitedOne(t *testing.T) {
+	checkClientStrategyRetriesAFreshExtender(t, false)
+}
+
+// The same on a carrier dial, whose race shares the wait.
+func TestClientStrategyCarrierRetriesAFreshExtenderBesideALimitedOne(t *testing.T) {
+	checkClientStrategyRetriesAFreshExtender(t, true)
+}
+
+func checkClientStrategyRetriesAFreshExtender(t *testing.T, webSocketOnly bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		limitedIp := netip.MustParseAddr("192.0.2.9")
+		freshIp := netip.MustParseAddr("192.0.2.10")
+		settings := DefaultClientStrategySettings()
+		settings.Log = NewNoopLogger()
+		settings.EnableNormal, settings.EnableResilient = false, false
+		settings.ReconnectTimeout = 10 * time.Millisecond
+		settings.ExtenderConfigs = []*ExtenderConfig{
+			{Profile: ExtenderProfile{ConnectMode: ExtenderConnectModeTcpTls, Port: 443}, Ip: limitedIp},
+		}
+		strategy := NewClientStrategy(ctx, settings)
+		defer strategy.Close()
+		strategy.reconnectFactory = NewPacedReconnect
+		for dialer := range strategy.dialerWeights(false) {
+			dialer.Update(ctx, &ExtenderLimitedError{RetryAfter: time.Minute})
+		}
+		weights, limitedUntil := strategy.dialerWeightsUnlimited(false)
+		if 0 < len(weights) || limitedUntil.IsZero() {
+			t.Fatalf("%d extenders are not limited, the first until %s", len(weights), limitedUntil)
+		}
+		// the extenders a round can draw beside the limited one
+		strategy.SetCustomExtenders(map[netip.Addr]string{freshIp: "synthetic-secret"})
+
+		startTime := time.Now()
+		roundDelays := []time.Duration{}
+		var evalLock sync.Mutex
+		evalCtx, evalCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer evalCancel()
+		strategy.parallelEval(evalCtx, webSocketOnly, func(ctx context.Context, dialer *clientDialer) *evalResult {
+			evalLock.Lock()
+			defer evalLock.Unlock()
+			if dialer.extenderConfig.Ip != freshIp {
+				t.Errorf("the limited extender was dialed %s before its backoff passed", time.Until(limitedUntil))
+			}
+			if delay := time.Since(startTime); !slices.Contains(roundDelays, delay) {
+				roundDelays = append(roundDelays, delay)
+			}
+			return &evalResult{err: errors.New("no destination in this test")}
+		})
+		if want := []time.Duration{0, settings.ReconnectTimeout}; len(roundDelays) < 2 || !slices.Equal(roundDelays[:2], want) {
+			t.Errorf("the fresh extender was dialed at %v, want its first rounds at %v", roundDelays, want)
+		}
+	})
 }
 
 // A manual extender, which the directory does not know, keeps its backoff on

@@ -129,6 +129,24 @@ func (self *multiClientWindow) beginDiscoveryDemandSlot(owner *multiClientEvalua
 // The normal receiver owns the handoff. A demand result for an older request
 // is retired before evaluation and does not consume a new acquisition slot.
 func (self *multiClientWindow) acceptDiscoveryDemandArgs(owner *multiClientEvaluationOwner, args *multiClientChannelArgs) bool {
+	// Listed before an exit the user named became due, as a candidate the
+	// enumerator minted ahead and held while the sticky window lost its fixed
+	// exit: the window's next exit is the named one
+	// (ip_remote_multi_client_sticky.go). Refused here, before the demand slot
+	// is taken, as a candidate listed under a retired profile is returned
+	// unbuilt. The offer it used is the pass's again, and the enumerator lists
+	// now, so the same pass asks for the named exit.
+	if self.stickyNamedRefuses(args) {
+		loggerOrDefault(self.log).Infof("%s\n", relEvent(
+			"sticky_named",
+			"window", self.windowName(),
+			"provider", args.Destination.Tail(),
+			"action", "refuse",
+		))
+		self.returnStrictPassCandidate(owner)
+		self.generatorMonitor.NotifyAll()
+		return false
+	}
 	// Listed before its provider failed in this window: the cool-off
 	// (ip_remote_multi_client_cooloff.go) refuses it here, before the demand
 	// slot is taken, so the expansion retires its args and waits for the
@@ -369,6 +387,9 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 	// the request names the window list
 	// (ip_remote_multi_client_window_destinations.go)
 	windowDestinations := self.windowListDestinations()
+	// the count of the exits the user named the answer is listed under, read
+	// before the request (stickyNamedRefuses)
+	namedGeneration, _ := self.stickyNamedGeneration()
 	destinations, err := callDiscoveryDemand(self, read, timeout, func(ctx context.Context) (map[MultiHopId]DestinationStats, error) {
 		if err := read.ctx.Err(); err != nil {
 			return nil, &discoveryDemandLocalCancel{cause: err}
@@ -419,7 +440,7 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 			continue
 		}
 		keepPreparation = true
-		return []enumeratedDestination{{destination: destination, stats: stats}}, false, nil
+		return []enumeratedDestination{{destination: destination, stats: stats, stickyNamedGeneration: namedGeneration}}, false, nil
 	}
 	return nil, allRefused, nil
 }
