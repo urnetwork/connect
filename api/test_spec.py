@@ -407,6 +407,39 @@ class SpecTest(unittest.TestCase):
             self.assertNotIn("bundle", schemas[name]["properties"])
         self.assertLessEqual({"scopes", "duration_seconds"}, set(schemas["CreateApiKeyArgs"]["properties"]))
 
+    def test_compute_device_payment_uses_only_the_broker_entry(self):
+        operation = self.spec["paths"]["/compute/credits/x402"]["post"]
+        self.assertTrue(operation["x-internal"])
+        self.assertNotIn("x-status", operation)
+        self.assertEqual([{"BearerAuth": []}], operation["security"])
+        self.assertEqual("computeCreditsX402", operation["operationId"])
+        payment, = operation["parameters"]
+        self.assertEqual(("header", "PAYMENT-SIGNATURE", False),
+                         (payment["in"], payment["name"], payment["required"]))
+        body = operation["requestBody"]
+        self.assertTrue(body["required"])
+        self.assertEqual({"$ref": "#/components/schemas/ComputeDeviceCreditsArgs"},
+                         body["content"]["application/json"]["schema"])
+        args = self.spec["components"]["schemas"]["ComputeDeviceCreditsArgs"]
+        self.assertFalse(args["additionalProperties"])
+        self.assertEqual(["sku_id", "quantity"], args["required"])
+        self.assertEqual({"sku_id", "quantity"}, set(args["properties"]))
+        self.assertEqual(["compute_credits"], args["properties"]["sku_id"]["enum"])
+        quantity = args["properties"]["quantity"]
+        self.assertEqual(("integer", 1, 20), (quantity["type"], quantity["minimum"], quantity["maximum"]))
+        for term in ("strict_exp", "/x402/purchase", "one-use broker approval", "before settlement"):
+            self.assertIn(term, operation["description"])
+        replies = operation["responses"]
+        self.assertIn("PAYMENT-REQUIRED", replies["402"]["headers"])
+        self.assertIn("PAYMENT-RESPONSE", replies["200"]["headers"])
+        self.assertIn("text/plain", replies["403"]["content"])
+        self.assertEqual({"application/json", "text/plain"}, set(replies["503"]["content"]))
+        self.assertEqual({"200", "400", "401", "402", "403", "404", "409", "500", "502", "503"}, set(replies))
+        general = self.spec["paths"]["/x402/purchase"]["post"]
+        self.assertNotIn("x-internal", general)
+        self.assertEqual(["PAYMENT-SIGNATURE", "X-PAYMENT"],
+                         [param["name"] for param in general["parameters"] if param.get("in") == "header"])
+
     def test_256gib_pack_is_sold_over_x402_and_gamma_only(self):
         # config/all/pro.yml: data_256gib, 256 GiB for $0.75, the pack for
         # clients with a $1 per-payment cap, rails [x402, gamma] (the owner,
