@@ -24,20 +24,23 @@ import (
 // send on it, since its next packet leaves from a new port, a new generation.
 //
 // A new generation at the cap first retires one held generation, the cheapest
-// to lose, ranked as the tunnel nat ranks its flows
-// (tunnelNatPortFlow.evictionRank):
+// to lose, ranked by its recent activity, whatever its protocol:
 //  0. one already done: a completed or replaced generation the reaper has not
 //     taken yet;
-//  1. a flow of any protocol but TCP, a TCP connection not answered by its
-//     last packet, or one idle past MaxFlowCountTcpLiveTimeout (300 s, the
+//  1. a flow not answered by its last packet (an unanswered SYN, a datagram
+//     with no reply), or one idle past MaxFlowCountLiveTimeout (300 s, the
 //     provider's TCP reaper);
-//  2. a live TCP connection: answered, and active within that timeout.
+//  2. a live flow: answered, and active within that timeout.
 //
-// Within a rank the least recently active goes first. A live connection goes
-// only when every generation held is one; behind a tunnel nat at the same cap
-// that does not happen while the nat keeps a sixteenth of its table for flows
-// that are not TCP. A generation an affinity transition reserves stays, as the
-// reaper keeps it (detachIdleFlows).
+// Within a rank the least recently active goes first. So a live flow goes
+// only when every generation held is one, and then the one idle longest: an
+// active video call's UDP flows, a packet every few milliseconds, outlast
+// every connection that has sat idle since its page loaded. Before, every
+// flow but TCP ranked with the unanswered ones, so a new connection at the
+// cap retired an active call's flow ahead of any idle connection, and the
+// call reset (owner 2026-12-19: rank by recent activity, not protocol). A
+// generation an affinity transition reserves stays, as the reaper keeps it
+// (detachIdleFlows).
 //
 // The retirement is the reaper's own: under the parent lock the generation
 // leaves flowUpdates, its tuple's route and affinity entries when the tuple is
@@ -49,29 +52,27 @@ import (
 // affinity transition's admission adds its renewal without a retirement, since
 // it cancels the generation it replaces; the next new flow takes the excess.
 //
-// Cost: no scan. Each generation is linked in one of three activity orders, by
-// its class at its last packet: not TCP, TCP not yet answered, TCP answered.
-// Every packet that stamps activityTime (sendUpdate, receiveUpdate) moves its
-// generation to the back of its order, in O(1) under the parent lock it
-// already holds, so each order runs least recently active first and the
-// cheapest generation is at the front of one of the three: a retirement reads
-// three fronts. Ranks need no order of their own. A generation done since its
-// last packet waits for the reaper, which its cancel woke: it ranks first at a
-// front, and by its class behind one. A TCP connection idle past the timeout
-// is at the front of the answered order if any is. A connection is
-// answered between two of its packets (the answer's own, then the device's
-// acknowledgement), so one filed unanswered and answered since has had no
-// packet after its answer, no live connection, and ranks as unanswered. One
-// filed answered whose generation a new SYN restarted since ranks as
-// unanswered at the front, and as live behind it until its next packet. Memory:
-// three pointers a generation.
+// Cost: no scan. Each generation is linked in one of two activity orders, by
+// its class at its last packet: not answered, answered. Every packet that
+// stamps activityTime (sendUpdate, receiveUpdate) moves its generation to the
+// back of its order, in O(1) under the parent lock it already holds, so each
+// order runs least recently active first and the cheapest generation is at
+// the front of one of the two: a retirement reads two fronts. Ranks need no
+// order of their own. A generation done since its last packet waits for the
+// reaper, which its cancel woke: it ranks first at a front, and by its class
+// behind one. A flow idle past the timeout is at the front of the answered
+// order if any is. A flow is answered between two of its packets (the
+// answer's own, then the device's next), so one filed unanswered and answered
+// since has had no packet after its answer, no live flow, and ranks as
+// unanswered. One filed answered whose generation a new SYN restarted since
+// ranks as unanswered at the front, and as live behind it until its next
+// packet. Memory: three pointers a generation.
 
 // The classes of the activity orders, by a generation's class at its last
 // packet.
 const (
-	multiClientFlowOrderOther = iota
-	multiClientFlowOrderTcpOpening
-	multiClientFlowOrderTcpAnswered
+	multiClientFlowOrderUnanswered = iota
+	multiClientFlowOrderAnswered
 	multiClientFlowOrderCount
 )
 
@@ -112,15 +113,13 @@ func (self *multiClientFlowOrder) remove(update *multiClientChannelUpdate) {
 	update.flowOrderNext = nil
 }
 
-// The class of the activity order the update belongs in now.
+// The class of the activity order the update belongs in now, whatever its
+// protocol.
 func (self *multiClientChannelUpdate) flowOrderClass() int {
-	if self.ipPath == nil || self.ipPath.Protocol != IpProtocolTcp {
-		return multiClientFlowOrderOther
-	}
 	if self.receivedInbound.Load() {
-		return multiClientFlowOrderTcpAnswered
+		return multiClientFlowOrderAnswered
 	}
-	return multiClientFlowOrderTcpOpening
+	return multiClientFlowOrderUnanswered
 }
 
 // The most generations flowUpdates holds: MaxFlowCount, lowered to the tunnel
@@ -195,31 +194,31 @@ func (self *RemoteUserNatMultiClient) clearFlowOrdersWithLock() {
 
 // Where a generation at the front of the order of class stands at the cap, 0
 // first (see the file comment).
-func flowTableCapRank(update *multiClientChannelUpdate, class int, now time.Time, tcpLiveTimeout time.Duration) int {
+func flowTableCapRank(update *multiClientChannelUpdate, class int, now time.Time, liveTimeout time.Duration) int {
 	switch {
 	case update.IsDone():
 		return 0
-	case class != multiClientFlowOrderTcpAnswered:
+	case class != multiClientFlowOrderAnswered:
 		return 1
 	case !update.receivedInbound.Load():
 		return 1
-	case 0 < tcpLiveTimeout && tcpLiveTimeout <= now.Sub(update.activityTime):
+	case 0 < liveTimeout && liveTimeout <= now.Sub(update.activityTime):
 		return 1
 	default:
 		return 2
 	}
 }
 
-// The generation to retire for a new one at the cap: of the three fronts, the
+// The generation to retire for a new one at the cap: of the two fronts, the
 // lowest rank, then the least recently active. Nil when every generation
 // linked is reserved by an affinity transition. The reserved ones it passes
 // are bounded by the live transitions, each joined by its sender.
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) flowTableCapVictimWithLock(now time.Time) *multiClientChannelUpdate {
-	var tcpLiveTimeout time.Duration
+	var liveTimeout time.Duration
 	if self.settings != nil {
-		tcpLiveTimeout = self.settings.MaxFlowCountTcpLiveTimeout
+		liveTimeout = self.settings.MaxFlowCountLiveTimeout
 	}
 	var victim *multiClientChannelUpdate
 	victimRank := 0
@@ -231,7 +230,7 @@ func (self *RemoteUserNatMultiClient) flowTableCapVictimWithLock(now time.Time) 
 		if update == nil {
 			continue
 		}
-		rank := flowTableCapRank(update, class, now, tcpLiveTimeout)
+		rank := flowTableCapRank(update, class, now, liveTimeout)
 		if victim == nil || rank < victimRank || rank == victimRank && update.activityTime.Before(victim.activityTime) {
 			victim, victimRank = update, rank
 		}

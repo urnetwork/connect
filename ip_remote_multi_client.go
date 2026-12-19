@@ -295,7 +295,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// own cap lowers it
 		MaxFlowCount: 16 * 1024,
 		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
-		MaxFlowCountTcpLiveTimeout: 300 * time.Second,
+		MaxFlowCountLiveTimeout: 300 * time.Second,
 		// measured (see the fields); counted only with a FlowMemoryBudget
 		FlowGenerationByteCount:            3584,
 		FlowRaceByteCount:                  1536,
@@ -827,23 +827,23 @@ type MultiClientSettings struct {
 	TcpSequenceIdleTimeout time.Duration
 	// The most flow generations the multi client holds
 	// (ip_remote_multi_client_flow_table_cap.go), a plain count. A new flow at
-	// the cap first retires one held generation, the cheapest to lose as the
-	// tunnel nat ranks its flows, least recently active first, so the table
-	// follows this count and not the rate of new flows times the idle timeouts
-	// above. With a TunnelNat the cap is lowered to the nat's MaxFlowCount:
-	// every flow crosses the nat, so a generation past its cap is one the nat
-	// has dropped. 16,384, the tunnel nat's own default cap, bounds a client
-	// without one at about 100 MB, at about 6 KB a generation with its
-	// indexes. Non-positive sets no cap of its own: the tunnel nat's holds
-	// when one is set, and none otherwise.
+	// the cap first retires one held generation, the cheapest to lose by its
+	// recent activity, least recently active first, so the table follows this
+	// count and not the rate of new flows times the idle timeouts above. With
+	// a TunnelNat the cap is lowered to the nat's MaxFlowCount (1,169 on the
+	// iOS extension at 32 MiB): every flow crosses the nat, so a generation
+	// past its cap is one the nat has dropped. 16,384, the tunnel nat's own
+	// default cap, bounds a client without one at about 100 MB, at about 6 KB
+	// a generation with its indexes. Non-positive sets no cap of its own: the
+	// tunnel nat's holds when one is set, and none otherwise.
 	MaxFlowCount int
-	// At the cap, a TCP connection answered by its last packet and active within
-	// this is live, retired only when every generation held is one (see
-	// MaxFlowCount). 300 s, the provider's TCP idle reaper
-	// (DefaultTcpBufferSettings), as the tunnel nat ranks its connections: one
-	// idle past it is gone at its provider. Non-positive keeps every answered
-	// connection live until its idle timeout.
-	MaxFlowCountTcpLiveTimeout time.Duration
+	// At the cap, a flow of any protocol answered by its last packet and active
+	// within this is live, retired only when every generation held is one, the
+	// least recently active first (see MaxFlowCount). 300 s, the provider's TCP
+	// idle reaper (DefaultTcpBufferSettings), as the tunnel nat ranks its
+	// connections: one idle past it is gone at its provider. Non-positive keeps
+	// every answered flow live until its idle timeout.
+	MaxFlowCountLiveTimeout time.Duration
 	// The ledger the remote route's flow state is counted in
 	// (ip_remote_multi_client_flow_memory.go): on a device, its flows' ledger
 	// (sdk deviceLocalTransferMemory.flowBudget). Each flow generation counts
