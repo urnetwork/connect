@@ -58,6 +58,9 @@ type TransferMemoryBudget struct {
 	// The total at construction, immutable. A root's live total below it is
 	// a limit its children's promises follow.
 	nominalByteCount ByteCount
+	// Whether the budget's total follows its admission root's live limit
+	// (NewTransferMemoryBudgetFollowingRootWithParent), immutable.
+	followsRootLimit bool
 	usedByteCount    atomic.Int64
 	// Encoded quota already backed by a physical owner on another branch.
 	// It limits this branch without charging its shared ancestors again.
@@ -200,6 +203,34 @@ func NewTransferMemoryBudgetWithParent(totalByteCount ByteCount, parent *Transfe
 	return budget
 }
 
+// NewTransferMemoryBudgetFollowingRootWithParent creates an exact-admission
+// child, as NewTransferMemoryBudgetWithParent does, whose total follows its
+// admission root's live limit: totalByteCount while the root is at or above
+// its nominal total, and totalByteCount scaled by the root's live share of its
+// nominal total while an owner that bounds the root's memory (the sdk's memory
+// brake, its measured headroom cap) has lowered it (rootShareByteCount). So the
+// budget's room shrinks in proportion as the root is cut and returns as the
+// cut lifts; the root's change wakes its waiters (SetTotalByteCount). A lower
+// total admits nothing new above it and evicts nothing: what the budget holds
+// stays held and drains as its owners release it. TotalByteCount, Available
+// and every admission read the followed total; SetTotalByteCount sets the
+// total it follows from. Without a parent it is a plain budget.
+func NewTransferMemoryBudgetFollowingRootWithParent(totalByteCount ByteCount, parent *TransferMemoryBudget) *TransferMemoryBudget {
+	budget := NewTransferMemoryBudgetWithParent(totalByteCount, parent)
+	budget.followsRootLimit = parent != nil
+	return budget
+}
+
+// The budget's total as its admissions read it: its own total, scaled by its
+// admission root's live share when it follows the root's limit.
+func (self *TransferMemoryBudget) liveTotalByteCount() ByteCount {
+	total := self.totalByteCount.Load()
+	if self.followsRootLimit {
+		return self.rootShareByteCount(total)
+	}
+	return total
+}
+
 // Parent returns the immutable admission parent, or nil for a root/legacy pool.
 func (self *TransferMemoryBudget) Parent() *TransferMemoryBudget {
 	return self.parent
@@ -212,8 +243,10 @@ func (self *TransferMemoryBudget) admissionRoot() *TransferMemoryBudget {
 	return self
 }
 
+// The budget's total: for a budget that follows its root's limit, the total
+// it follows from scaled by the root's live share (liveTotalByteCount).
 func (self *TransferMemoryBudget) TotalByteCount() ByteCount {
-	return self.totalByteCount.Load()
+	return self.liveTotalByteCount()
 }
 
 // SetTotalByteCount retunes the budget capacity live (e.g. reallocating the
@@ -311,14 +344,14 @@ func (self *TransferMemoryBudget) removeFloor(byteCount ByteCount) {
 // the path. Admission still consults Available; the ceiling does not.
 func (self *TransferMemoryBudget) LendableByteCount(ownFloorByteCount ByteCount) ByteCount {
 	otherFloors := max(0, ByteCount(self.floorByteCount.Load())-max(0, ownFloorByteCount))
-	return max(0, self.totalByteCount.Load()-otherFloors)
+	return max(0, self.liveTotalByteCount()-otherFloors)
 }
 
 // Available is the unreserved remainder of the budget
 func (self *TransferMemoryBudget) Available() ByteCount {
-	available := max(0, self.totalByteCount.Load()-self.usedByteCount.Load()-self.quotaByteCount.Load())
+	available := max(0, self.liveTotalByteCount()-self.usedByteCount.Load()-self.quotaByteCount.Load())
 	for parent := self.parent; parent != nil; parent = parent.parent {
-		available = min(available, max(0, parent.totalByteCount.Load()-parent.usedByteCount.Load()-parent.quotaByteCount.Load()))
+		available = min(available, max(0, parent.liveTotalByteCount()-parent.usedByteCount.Load()-parent.quotaByteCount.Load()))
 	}
 	return available
 }
@@ -371,7 +404,7 @@ func (self *TransferMemoryBudget) tryReserveReclaiming(byteCount ByteCount) bool
 // Makes room for byteCount of work in progress from the retained state
 // (memoryRetainers.reclaim), and reports whether the budget has it.
 func (self *TransferMemoryBudget) reclaim(byteCount ByteCount) bool {
-	if byteCount < 0 || self.totalByteCount.Load() < byteCount {
+	if byteCount < 0 || self.liveTotalByteCount() < byteCount {
 		return false
 	}
 	return self.retainers.reclaim(func() ByteCount {
@@ -415,7 +448,8 @@ func (self *TransferMemoryBudget) tryReserveHeadRecoveryWithLock(byteCount ByteC
 }
 
 // The total a head recovery reservation may fill: for the admission root, the
-// larger of its live limit and its nominal total; for any other budget, its total.
+// larger of its live limit and its nominal total; for any other budget, its
+// total, unscaled by the root's limit.
 func (self *TransferMemoryBudget) headRecoveryTotalByteCount() ByteCount {
 	total := self.totalByteCount.Load()
 	if self.parent == nil {
@@ -429,7 +463,7 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 		return false
 	}
 	for budget := self; budget != nil; budget = budget.parent {
-		total := budget.totalByteCount.Load()
+		total := budget.liveTotalByteCount()
 		if headRecovery {
 			total = budget.headRecoveryTotalByteCount()
 		}
@@ -504,7 +538,7 @@ func (self *TransferMemoryBudget) countGivingWay(byteCount ByteCount) {
 	}
 	self.Count(byteCount)
 	self.retainers.giveWay(func() ByteCount {
-		return self.HeldByteCount() + ByteCount(self.quotaByteCount.Load()) - self.totalByteCount.Load()
+		return self.HeldByteCount() + ByteCount(self.quotaByteCount.Load()) - self.liveTotalByteCount()
 	})
 }
 
@@ -633,7 +667,7 @@ func (self *TransferMemoryBudget) tryMoveReservation(target *TransferMemoryBudge
 		}
 	}
 	for budget := target; budget != nil; budget = budget.parent {
-		if !contains(self, budget) && budget.totalByteCount.Load()-budget.usedByteCount.Load()-budget.quotaByteCount.Load() < byteCount {
+		if !contains(self, budget) && budget.liveTotalByteCount()-budget.usedByteCount.Load()-budget.quotaByteCount.Load() < byteCount {
 			root.admissionLock.Unlock()
 			return false
 		}
@@ -774,7 +808,7 @@ func (self *TransferMemoryBudget) notifyEligibleCapacityWaiters() {
 		nextWaiter := waiter.nextCapacityWaiter
 		eligible := waiter.requiredByteCount <= availableByteCount
 		for budget := waiter.budget; eligible && budget != nil; budget = budget.parent {
-			eligible = waiter.requiredByteCount <= max(0, budget.totalByteCount.Load()-budget.usedByteCount.Load()-budget.quotaByteCount.Load()-granted[budget])
+			eligible = waiter.requiredByteCount <= max(0, budget.liveTotalByteCount()-budget.usedByteCount.Load()-budget.quotaByteCount.Load()-granted[budget])
 		}
 		if eligible {
 			self.removeCapacityWaiterWithLock(waiter)
@@ -851,7 +885,7 @@ func (self *TransferMemoryBudget) StatsWithDescendants(descendants ...*TransferM
 
 func (self *TransferMemoryBudget) statsWithLock() TransferMemoryBudgetStats {
 	return TransferMemoryBudgetStats{
-		TotalByteCount:    self.totalByteCount.Load(),
+		TotalByteCount:    self.liveTotalByteCount(),
 		UsedByteCount:     self.usedByteCount.Load(),
 		QuotaByteCount:    self.quotaByteCount.Load(),
 		ReservedByteCount: self.reservedByteCount.Load(),
