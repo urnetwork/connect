@@ -547,6 +547,31 @@ class SpecTest(unittest.TestCase):
                          set(answer["required"]))
         self.assertEqual([reserve, {"type": "null"}], answer["properties"]["reserve"]["oneOf"])
 
+    def test_compute_broker_counts_a_topup_without_the_payment(self):
+        path = self.spec["paths"]["/v1/budget/topup"]
+        self.assertEqual([{"url": "https://compute.bringyour.com"}], path["servers"])
+        operation = path["post"]
+        self.assertTrue(operation["x-internal"])
+        self.assertNotIn("x-status", operation)
+        self.assertEqual("computeBudgetTopup", operation["operationId"])
+        self.assertEqual([{"ServiceTokenAuth": []}], operation["security"])
+        key, = operation["parameters"]
+        self.assertEqual(("header", "Idempotency-Key", True, "uuid"),
+                         (key["in"], key["name"], key["required"], key["schema"]["format"]))
+        for term in ("google.protobuf.Struct", "agent_id", "quantity", "payment-derived ID only",
+                     "without counting twice", "voided entry", "/compute/credits/x402"):
+            self.assertIn(term, operation["description"])
+        self.assertTrue(operation["requestBody"]["required"])
+        replies = operation["responses"]
+        self.assertIn("google.protobuf.StringValue", replies["200"]["description"])
+        for message in (operation["requestBody"], replies["200"]):
+            self.assertEqual({"application/x-protobuf": {"schema": {"type": "string", "format": "binary"}}},
+                             message["content"])
+        for status, refusal in (("400", "ComputeInvalid"), ("401", "ComputeUnauthenticated"),
+                                ("402", "ComputeInsufficientQuota"), ("403", "ComputeScope"),
+                                ("429", "ComputeHeld"), ("503", "ComputeUnavailable")):
+            self.assertEqual("#/components/responses/" + refusal, replies[status]["$ref"])
+
     def test_compute_device_payment_uses_only_the_broker_entry(self):
         operation = self.spec["paths"]["/compute/credits/x402"]["post"]
         self.assertTrue(operation["x-internal"])

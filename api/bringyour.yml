@@ -4933,6 +4933,68 @@ paths:
         "503":
           $ref: "#/components/responses/ComputeUnavailable"
 
+  /v1/budget/topup:
+    servers:
+      - url: https://compute.bringyour.com
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Count a signed top-up against the agent's compute budget
+      description: |
+        Before presenting an agent's signed payment to `/compute/credits/x402`,
+        a device asks the broker to count the amount against the agent's
+        budget lines. This step neither settles the payment nor credits
+        the balance. A quote needs no budget entry.
+
+        Send a binary `google.protobuf.Struct` with exactly `agent_id`
+        (the agent's nonzero ID as a string) and `quantity` (an integer
+        from 1 to 20 in five-dollar steps). The service token identifies
+        the network, client and device. Read-only callers cannot spend.
+        The broker receives the payment-derived ID only. Never send the
+        payment, signature or wallet to the broker.
+
+        An identical retry returns the same ID without counting twice.
+        A mismatched or voided entry is refused. The device must check
+        that the reply matches its key before presenting the payment.
+      operationId: computeBudgetTopup
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: The canonical nonzero top-up ID derived from the network and signed payment.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: The matching top-up ID as a binary `google.protobuf.StringValue`.
+          content:
+            application/x-protobuf:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/ComputeInvalid"
+        "401":
+          $ref: "#/components/responses/ComputeUnauthenticated"
+        "402":
+          $ref: "#/components/responses/ComputeInsufficientQuota"
+        "403":
+          $ref: "#/components/responses/ComputeScope"
+        "429":
+          $ref: "#/components/responses/ComputeHeld"
+        "503":
+          $ref: "#/components/responses/ComputeUnavailable"
+
   /v1/collateral/{vendor}/{item}:
     servers:
       - url: https://compute.bringyour.com
