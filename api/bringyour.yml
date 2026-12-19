@@ -4045,7 +4045,7 @@ paths:
             type: string
       responses:
         "200":
-          description: A page of charges (`ComputeCharges`, sidecar/compute_client_api.go).
+          description: A page of charges (`ComputeCharges`, sidecar/compute_client_api.go), with catalog_id for the served model and declared_id when different.
           content:
             application/json:
               schema:
@@ -4062,6 +4062,157 @@ paths:
                 $ref: "#/components/schemas/ComputeApiRefusal"
         "501":
           $ref: "#/components/responses/ComputeApiNotBuilt"
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+
+  /compute/overruns:
+    get:
+      x-status: planned
+      tags: [Other]
+      summary: Direct provider questions and calls charged past a reservation
+      description: |
+        A member sees their own charges and the shared provider states. Network
+        readers see the network's charges. Community shows the device's calls.
+        Only an eligible untagged human device can receive or answer a question.
+      operationId: computeOverruns
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: cursor
+          in: query
+          description: The cursor returned with the preceding page.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Providers with open questions first and a page of visible overruns.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [can_answer, providers, overruns]
+                properties:
+                  can_answer:
+                    type: boolean
+                  providers:
+                    type: array
+                    items:
+                      type: object
+                      required: [provider, state, open, revision, count, overrun_nano_usd]
+                      properties:
+                        provider:
+                          type: string
+                        state:
+                          type: string
+                          enum: [in_use, kept, paused, stopped]
+                        open:
+                          type: boolean
+                        revision:
+                          type: integer
+                          format: int64
+                        count:
+                          type: integer
+                          format: int64
+                        overrun_nano_usd:
+                          type: integer
+                          format: int64
+                        since_answer:
+                          type: integer
+                          format: int64
+                        answer_time_ms:
+                          type: integer
+                          format: int64
+                        answered_by:
+                          type: string
+                  overruns:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        charge_id:
+                          type: string
+                        agent_id:
+                          type: string
+                        provider:
+                          type: integer
+                        catalog_id:
+                          type: string
+                        declared_id:
+                          type: string
+                          description: The declared model when the served id differs.
+                        binding_budget:
+                          type: string
+                          description: The category and period that limited a direct call's reservation, if known for an overrun.
+                          enum: [agent_day, agent_month, device_day, device_month, tagged_day, tagged_month, ceiling_day, ceiling_month, policy_day, policy_month]
+                        amount_nano_usd:
+                          type: integer
+                          format: int64
+                        overrun_nano_usd:
+                          type: integer
+                          format: int64
+                        settle_time_ms:
+                          type: integer
+                          format: int64
+                  next_cursor:
+                    type: string
+        "400":
+          $ref: "#/components/responses/ComputeApiBadRequest"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: The caller cannot see provider questions.
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+    post:
+      x-status: planned
+      tags: [Other]
+      summary: Keep, stop or resume a direct provider
+      description: |
+        Submit the provider revision displayed to the person choosing. The
+        same answer from the same device can be retried. Stop and resume
+        also change the signed compute policy on the answering device.
+      operationId: computeAnswerOverrun
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider, answer, revision]
+              properties:
+                provider:
+                  type: string
+                  enum: [engy, saygm]
+                answer:
+                  type: string
+                  enum: [keep, stop, resume]
+                revision:
+                  type: integer
+                  format: int64
+                  minimum: 0
+      responses:
+        "200":
+          description: The applied decision revision.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision]
+                properties:
+                  revision:
+                    type: integer
+                    format: int64
+        "400":
+          $ref: "#/components/responses/ComputeApiBadRequest"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: The caller cannot answer provider questions.
+        "409":
+          description: Refresh the provider revision and confirm a new decision.
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
 
