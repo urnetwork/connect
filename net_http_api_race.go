@@ -20,9 +20,10 @@ package connect
 // An api race (a GET's, or a POST's hello race) now has three bounds, which
 // hold the same lookups to 40 attempts, 1.5 to 1.8 MB and 117 goroutines,
 // and one attempt a lookup once routes answered:
-//   - places: a request is out on at most ApiRaceRouteMaxCount routes at
-//     once, within ParallelBlockSize (two at the iOS 32 MiB, four at 64 MiB
-//     and above);
+//   - places: a request is out on at most ApiRaceRouteMaxCount (4) routes at
+//     once, within ParallelBlockSize, whatever the memory budget: fewer make
+//     a request on a censored network slower than the race without bounds
+//     (see the setting);
 //   - copies: every attempt of a request beyond its first holds one of the
 //     strategy's copy slots (ApiRaceCopyMaxCount: eight at 32 MiB, sixteen at
 //     64 MiB and above) while it runs, a silent-route copy and a last resort
@@ -30,11 +31,24 @@ package connect
 //     started, and its request waits on its own attempt and for a slot, so N
 //     api requests are out on at most N + ApiRaceCopyMaxCount routes and run
 //     no goroutine for an attempt they have not started;
-//   - stall replacement: an attempt that has not written its request after
-//     ApiRaceStallTimeout gives its place to the next route. One that is not
-//     its request's oldest is canceled for it; the oldest is kept, so a slow
-//     link keeps one attempt to its end, but in a GET's race it is canceled
-//     to move to a route that has answered on the network meanwhile.
+//   - stall replacement: an attempt that has not written its request gives
+//     its place to a route that waits for one, so a race whose places all
+//     hold routes that drop its dials still reaches past them
+//     (stalledAttempt). Only the
+//     request's newest attempt gives its place after ApiRaceStallTimeout, for
+//     an untried route; the others keep theirs, so a link whose handshakes
+//     take longer than that keeps as many attempts to their end as places but
+//     one. A route whose attempt gave its place waits again, behind the
+//     untried ones, and no attempt gives way to it before a full turn
+//     (ApiRaceTurnTimeout), so each route gets a whole slow handshake within
+//     the request's time. A request's only attempt gives its place after the
+//     stall in a GET's race alone, to a route that has answered on the
+//     network meanwhile.
+//
+// One attempt gives way at a time, and the route it gives way to takes over
+// its place and its copy slot: the next one is looked for once the canceled
+// attempt's outcome has reached the call. So one route waiting costs one
+// attempt, never every attempt that has stalled.
 //
 // And for a GET a route that answered becomes the route its race tries
 // first: a complete api answer marks its route answered on the network
@@ -56,9 +70,13 @@ package connect
 // slot frees, as the requests that hold them get their answers, and a GET at
 // the latest ApiRaceStallTimeout (1 s) after its attempt began, when it moves
 // to a route that answered. That is the bound a GET on a remembered route already
-// has for a route that went dark (GetPreferredRouteHedgeDelay). A race of two
-// places whose routes both drop their dials reaches a third after the stall
-// timeout, where a block of four raced it at once.
+// has for a route that went dark (GetPreferredRouteHedgeDelay). A race
+// whose places all hold routes that drop their dials reaches the next route
+// after the stall timeout, where the block waited for one of them to end. On a
+// slow link, whose handshakes take longer than the stall, the route whose
+// attempt gave way has another turn after the first full one
+// (TestApiRaceHandshakeSweep holds the failures and the median time of a cold
+// GET against the race without bounds).
 //
 // A carrier dial (webSocketOnly) keeps the plain block: the dial ledger
 // charges its attempts (net_http_dial_attempt_memory.go), and the h1 spare
@@ -69,6 +87,7 @@ package connect
 import (
 	"context"
 	"net/http/httptrace"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -83,6 +102,27 @@ func newApiRaceCopySlots(count int) chan struct{} {
 	return make(chan struct{}, count)
 }
 
+// What a route has had of its round: the turn its last attempt got.
+type apiRaceTurn int
+
+const (
+	// no attempt yet
+	apiRaceTurnNone apiRaceTurn = iota
+	// an attempt that gave its place before a full turn
+	apiRaceTurnShort
+	// an attempt that gave its place after a full turn (ApiRaceTurnTimeout)
+	apiRaceTurnFull
+)
+
+// One route of a round, waiting for a place or out on one. Owned by the
+// call's goroutine.
+type apiRaceRoute struct {
+	dialer *clientDialer
+	turn   apiRaceTurn
+	// it answered or delivered on the network, as last read for a GET's race
+	warm bool
+}
+
 // One call's race bounds. The call's goroutine owns every field but
 // heldCopyCount and its attempts' atomics, which the attempts' goroutines
 // write as they end.
@@ -93,6 +133,8 @@ type apiRaceBounds struct {
 	copySlots chan struct{}
 	// zero for no stall replacement
 	stallTimeout time.Duration
+	// zero for no full turn
+	turnTimeout time.Duration
 	// the copy slots the call's regular attempts hold. An attempt gives its
 	// slot back as it ends, before its result reaches the call, so a launch
 	// decided on that result counts it gone.
@@ -100,23 +142,38 @@ type apiRaceBounds struct {
 	// the call's regular attempts, in launch order, while stall replacement
 	// tracks them
 	attempts []*apiRaceAttempt
+	// the attempt canceled for its place whose outcome has not reached the
+	// call, nil for none. Its place and its copy slot are the call's to give
+	// to the next route, and no other attempt gives way before that.
+	replacing *apiRaceAttempt
 }
+
+// What an attempt is, which decides whose its copy slot is when it ends: the
+// attempt's goroutine moves it from out to ended, or the call to replaced,
+// whichever comes first.
+const (
+	apiRaceAttemptOut int32 = iota
+	apiRaceAttemptEnded
+	apiRaceAttemptReplaced
+)
 
 // One regular attempt of a race.
 type apiRaceAttempt struct {
+	route     *apiRaceRoute
 	startTime time.Time
 	cancel    context.CancelFunc
 	// it holds a copy slot
 	copy bool
-	// written: the attempt wrote its request, so its route connected. ended:
-	// its goroutine is done with it.
+	// the attempt wrote its request, so its route connected
 	written atomic.Bool
-	ended   atomic.Bool
-	// canceled for its place (call goroutine only)
-	replaced bool
-	// when the attempt, its request's oldest, is looked at again for a move
-	// to a route that answered (call goroutine only)
-	checkTime time.Time
+	// apiRaceAttemptOut, apiRaceAttemptEnded or apiRaceAttemptReplaced
+	state atomic.Int32
+}
+
+// What an attempt sent the call: its result, nil for none.
+type apiRaceOutcome struct {
+	attempt *apiRaceAttempt
+	result  *evalResult
 }
 
 // The bounds of a race on the strategy: an api race's, or a carrier dial's
@@ -134,6 +191,7 @@ func newApiRaceBounds(strategy *ClientStrategy, webSocketOnly bool) *apiRaceBoun
 	bounds.copySlots = strategy.apiRaceCopySlots
 	if bounds.copySlots != nil {
 		bounds.stallTimeout = max(0, strategy.settings.ApiRaceStallTimeout)
+		bounds.turnTimeout = max(0, strategy.settings.ApiRaceTurnTimeout)
 	}
 	return bounds
 }
@@ -180,12 +238,13 @@ func (self *apiRaceBounds) copySlotChannel(wanted bool) chan struct{} {
 	return self.copySlots
 }
 
-// A regular attempt starting now in ctx, holding a copy slot already taken
-// when withCopy, and the context it runs in: one it can be canceled in for
-// its place, which learns when its request is written, while stall
-// replacement applies.
-func (self *apiRaceBounds) newAttempt(ctx context.Context, withCopy bool) (context.Context, *apiRaceAttempt) {
+// A regular attempt on the route starting now in ctx, holding a copy slot
+// already taken when withCopy, and the context it runs in: one it can be
+// canceled in for its place, which learns when its request is written, while
+// stall replacement applies.
+func (self *apiRaceBounds) newAttempt(ctx context.Context, route *apiRaceRoute, withCopy bool) (context.Context, *apiRaceAttempt) {
 	attempt := &apiRaceAttempt{
+		route:     route,
 		startTime: time.Now(),
 		copy:      withCopy,
 		cancel:    func() {},
@@ -205,12 +264,14 @@ func (self *apiRaceBounds) newAttempt(ctx context.Context, withCopy bool) (conte
 	return attemptCtx, attempt
 }
 
-// The attempt's goroutine is done with it: its copy slot goes back. Called
-// once, before its result reaches the call.
+// The attempt's goroutine is done with it: its copy slot goes back, unless
+// the call took the attempt's place for another route, which takes the slot
+// over. Called once, before its result reaches the call.
 func (self *apiRaceBounds) endAttempt(attempt *apiRaceAttempt) {
-	attempt.ended.Store(true)
 	if attempt.copy {
 		self.heldCopyCount.Add(-1)
+	}
+	if attempt.state.CompareAndSwap(apiRaceAttemptOut, apiRaceAttemptEnded) && attempt.copy {
 		self.releaseCopySlot()
 	}
 }
@@ -219,7 +280,7 @@ func (self *apiRaceBounds) endAttempt(attempt *apiRaceAttempt) {
 func (self *apiRaceBounds) pruneAttempts() {
 	live := self.attempts[:0]
 	for _, attempt := range self.attempts {
-		if !attempt.ended.Load() {
+		if attempt.state.Load() == apiRaceAttemptOut {
 			live = append(live, attempt)
 		}
 	}
@@ -227,76 +288,101 @@ func (self *apiRaceBounds) pruneAttempts() {
 	self.attempts = live
 }
 
-// When an attempt's stall next comes due, zero for none: an attempt that has
-// not written its request, at its start and the stall timeout, or for the
-// request's oldest at its next look.
-func (self *apiRaceBounds) attemptStallTime(attempt *apiRaceAttempt) time.Time {
-	stallTime := attempt.startTime.Add(self.stallTimeout)
-	if stallTime.Before(attempt.checkTime) {
-		return attempt.checkTime
-	}
-	return stallTime
-}
-
-// The next time a stall comes due while `pendingCount` routes are left to
-// launch, zero for none.
-func (self *apiRaceBounds) nextStallTime(pendingCount int) time.Time {
-	if self.stallTimeout <= 0 || pendingCount == 0 {
-		return time.Time{}
-	}
-	self.pruneAttempts()
-	var next time.Time
-	for _, attempt := range self.attempts {
-		if attempt.replaced || attempt.written.Load() {
-			continue
-		}
-		next = earliestTime(next, self.attemptStallTime(attempt))
-	}
-	return next
-}
-
-// Cancels the attempts whose stall came due, for the next routes of the
-// `pendingCount` left to take their places: every one that is not the
-// request's oldest, and the oldest when the next route left answered on the
-// network (`warmLeft`). An oldest attempt left alone is looked at again a
-// stall timeout later. Returns how many it canceled.
-func (self *apiRaceBounds) replaceStalled(pendingCount int, warmLeft func() bool) int {
-	if self.stallTimeout <= 0 {
-		return 0
+// The attempt that gives its place to `next`, the first route waiting (nil
+// for none), now, or nil and when to look again, zero for no need. Only an
+// attempt that has not written its request gives way:
+//   - the one longest out, once it has had a full turn, unless next has had
+//     one as well;
+//   - the newest, once it stalled, for an untried route or one that answered
+//     on the network. The request's oldest attempt keeps its place from an
+//     untried route that has not answered, and an attempt whose own route
+//     answered (`warm`) from one that has been tried, so that two routes
+//     that answered do not take turns.
+func (self *apiRaceBounds) stalledAttempt(next *apiRaceRoute, getRace bool, warm func(*clientDialer) bool) (*apiRaceAttempt, time.Time) {
+	if self.stallTimeout <= 0 || next == nil || self.replacing != nil {
+		return nil, time.Time{}
 	}
 	self.pruneAttempts()
 	now := time.Now()
-	replacedCount := 0
-	oldest := true
-	for _, attempt := range self.attempts {
-		if pendingCount <= replacedCount {
-			break
-		}
-		if attempt.replaced {
-			continue
-		}
-		wasOldest := oldest
-		oldest = false
-		if attempt.written.Load() || now.Before(self.attemptStallTime(attempt)) {
-			continue
-		}
-		if wasOldest && !warmLeft() {
-			// a slow link keeps its oldest attempt to its end
-			attempt.checkTime = now.Add(self.stallTimeout)
-			continue
-		}
-		attempt.replaced = true
-		attempt.cancel()
-		replacedCount += 1
+	var lookTime time.Time
+	oldestIndex := slices.IndexFunc(self.attempts, func(attempt *apiRaceAttempt) bool {
+		return !attempt.written.Load()
+	})
+	if oldestIndex < 0 {
+		return nil, time.Time{}
 	}
-	return replacedCount
+	if 0 < self.turnTimeout && next.turn < apiRaceTurnFull {
+		attempt := self.attempts[oldestIndex]
+		turnTime := attempt.startTime.Add(self.turnTimeout)
+		if !now.Before(turnTime) {
+			return attempt, time.Time{}
+		}
+		lookTime = turnTime
+	}
+	for i := len(self.attempts) - 1; oldestIndex <= i; i -= 1 {
+		attempt := self.attempts[i]
+		if attempt.written.Load() {
+			continue
+		}
+		if stallTime := attempt.startTime.Add(self.stallTimeout); now.Before(stallTime) {
+			return nil, earliestTime(lookTime, stallTime)
+		}
+		gives := false
+		switch next.turn {
+		case apiRaceTurnNone:
+			gives = 0 < i || next.warm
+		case apiRaceTurnShort:
+			gives = next.warm && !warm(attempt.route.dialer)
+		}
+		if gives {
+			return attempt, time.Time{}
+		}
+		break
+	}
+	if getRace {
+		// a route that waits may answer another request meanwhile
+		lookTime = earliestTime(lookTime, now.Add(self.stallTimeout))
+	}
+	return nil, lookTime
 }
 
-// Ends every attempt's context, once the call has its result and has joined
-// them.
-func (self *apiRaceBounds) cancelAll() {
+// Cancels the attempt for its place. False when it ended first, and its
+// outcome is on its way.
+func (self *apiRaceBounds) replace(attempt *apiRaceAttempt) bool {
+	if !attempt.state.CompareAndSwap(apiRaceAttemptOut, apiRaceAttemptReplaced) {
+		return false
+	}
+	if 0 < self.turnTimeout && self.turnTimeout <= time.Since(attempt.startTime) {
+		attempt.route.turn = apiRaceTurnFull
+	} else {
+		attempt.route.turn = apiRaceTurnShort
+	}
+	self.replacing = attempt
+	attempt.cancel()
+	return true
+}
+
+// The attempt's outcome reached the call. True when the attempt gave its
+// place, which the next launch takes over with its copy slot.
+func (self *apiRaceBounds) received(attempt *apiRaceAttempt) bool {
+	if self.replacing != attempt {
+		return false
+	}
+	self.replacing = nil
+	return true
+}
+
+// Ends every attempt's context and gives back the copy slot of a place no
+// route took over, once the call has its result and has joined its attempts.
+func (self *apiRaceBounds) close() {
 	for _, attempt := range self.attempts {
 		attempt.cancel()
 	}
 	self.attempts = nil
+	if self.replacing != nil {
+		if self.replacing.copy {
+			self.releaseCopySlot()
+		}
+		self.replacing = nil
+	}
 }

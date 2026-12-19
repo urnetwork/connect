@@ -450,6 +450,26 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 // the rest wait their turn there, which
 // TestMemoryBoundScratchControlPeerKeyLookupInFlight measures.
 func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies(t *testing.T) {
+	checkMemoryBoundScratchControlColdLookups(t, memoryBoundScratchControlInFlightCount, 40)
+}
+
+// One lookup alone is out on every place of its race.
+func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopiesOfOne(t *testing.T) {
+	checkMemoryBoundScratchControlColdLookups(t, 1, 4)
+}
+
+// Three lookups are the most a width of four holds over one of two: the
+// copies bound them from the third on.
+func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopiesOfThree(t *testing.T) {
+	checkMemoryBoundScratchControlColdLookups(t, 3, 11)
+}
+
+// Holds lookupCount cold lookups at the platform and checks that they are
+// wantHeldCount attempts. A test of its own for each count, in a process of
+// its own: a request an earlier round launched as it was released would count
+// in the next.
+func checkMemoryBoundScratchControlColdLookups(t *testing.T, lookupCount int, wantHeldCount int) {
+	t.Helper()
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -460,8 +480,6 @@ func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies(t *testing.T) {
 		t.Fatalf("routes %v, want the normal and the four resilient", routes)
 	}
 	settings := device.strategy.settings
-	lookupCount := memoryBoundScratchControlInFlightCount
-	heldCount := lookupCount + settings.ApiRaceCopyMaxCount
 	var waitGroup sync.WaitGroup
 	remote.hold("/key/")
 	first := readMemoryBoundScratchControlSample()
@@ -476,18 +494,18 @@ func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies(t *testing.T) {
 			}
 		}()
 	}
-	remote.waitHeld(heldCount)
+	remote.waitHeld(wantHeldCount)
 	during := readMemoryBoundScratchControlSample()
 	released := remote.release()
 	waitGroup.Wait()
 	inFlight := newMemoryBoundScratchControlInFlight(lookupCount, first, before, during, device.usedByteCount())
 	t.Logf(
-		"memory bound scratch control cold peer key lookups: %d lookups, %d attempts held, heap %d B stack %d B (%d B per lookup) goroutines %d; noise %d B; bound %d attempts, %d routes a lookup",
+		"memory bound scratch control cold peer key lookups: %d lookups, %d attempts held, heap %d B stack %d B (%d B per lookup) goroutines %d; noise %d B; bound %d attempts, %d routes a lookup, %d copies",
 		lookupCount, released, inFlight.heapByteCount, inFlight.stackByteCount, inFlight.byteCount()/int64(lookupCount),
-		inFlight.goroutineCount, inFlight.noiseByteCount, heldCount, settings.ApiRaceRouteMaxCount,
+		inFlight.goroutineCount, inFlight.noiseByteCount, wantHeldCount, settings.ApiRaceRouteMaxCount, settings.ApiRaceCopyMaxCount,
 	)
-	if released != heldCount {
-		t.Errorf("%d lookups held %d attempts at the platform, want the %d of the bound", lookupCount, released, heldCount)
+	if released != wantHeldCount {
+		t.Errorf("%d lookups held %d attempts at the platform, want the %d of the bound", lookupCount, released, wantHeldCount)
 	}
 }
 
