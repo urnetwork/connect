@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"math"
 	"time"
 )
 
@@ -28,12 +29,18 @@ import (
 //     DNS question it asks), reserved when the probe registers and released
 //     when its update closes;
 //   - a window channel's stats path (FlowWindowPathByteCount) and receive-ack
-//     destination use (FlowReceiveAckDestinationByteCount), reserved when the
-//     stats window first holds it and released when it leaves the window or
-//     the channel ends.
+//     destination (FlowReceiveAckDestinationByteCount, whatever number of
+//     buckets it sends in), reserved when the stats window first holds it and
+//     released when it leaves the window or the channel ends.
 //
-// What the ledger cannot fund is refused, never queued: the packet path drops
-// it for its sender to retry (CODESTYLE "Packet flow and durable state").
+// The stats never cost a connection its room. A generation, its renewal, its
+// race, an exit of it and its SYN retry take what the ledger lacks from the
+// stats windows first (tryReserveReclaiming), each channel forgetting its
+// least recently sent paths and destinations down to the newest
+// FlowWindowStatsKeepCount of each, which its exit's verdicts read.
+//
+// What the ledger then cannot fund is refused, never queued: the packet path
+// drops it for its sender to retry (CODESTYLE "Packet flow and durable state").
 //   - A new flow: at the flow table's cap, which the ledger sets, the table
 //     first retires the cheapest generation (ip_remote_multi_client_flow_table_cap.go),
 //     whose charge funds the new one. Below the cap, when the ledger cannot
@@ -109,7 +116,8 @@ func (self *RemoteUserNatMultiClient) admitFlowGenerationWithLock(now time.Time)
 		return retired, 0, true
 	}
 	for range max(0, self.settings.FlowLedgerRetireMaxCount) {
-		if byteCount <= budget.Available() {
+		// the stats' room before another connection's
+		if budget.reclaim(byteCount) {
 			break
 		}
 		victim := self.flowLedgerVictimWithLock(now)
@@ -120,7 +128,7 @@ func (self *RemoteUserNatMultiClient) admitFlowGenerationWithLock(now time.Time)
 		flow.flowTableCap = true
 		retired = append(retired, flow)
 	}
-	if !budget.TryReserve(byteCount) {
+	if !budget.tryReserveReclaiming(byteCount) {
 		self.flowMemoryRefusedCount.Add(1)
 		return retired, 0, false
 	}
@@ -160,7 +168,7 @@ func (self *RemoteUserNatMultiClient) reserveFlowRenewal() (ByteCount, bool) {
 	if budget == nil || self.settings.FlowGenerationByteCount <= 0 {
 		return 0, true
 	}
-	if !budget.TryReserve(self.settings.FlowGenerationByteCount) {
+	if !budget.tryReserveReclaiming(self.settings.FlowGenerationByteCount) {
 		self.flowMemoryRefusedCount.Add(1)
 		return 0, false
 	}
@@ -204,7 +212,7 @@ func (self *RemoteUserNatMultiClient) reserveFlowControlMemory(source *SendSeque
 	if budget == nil || requiredBytes <= 0 {
 		return credit, true
 	}
-	if !budget.TryReserve(requiredBytes) {
+	if !budget.tryReserveReclaiming(requiredBytes) {
 		self.flowMemoryRefusedCount.Add(1)
 		credit.Release()
 		return nil, false
@@ -242,7 +250,7 @@ func (self *RemoteUserNatMultiClient) startRaceWithLock(update *multiClientChann
 	var byteCount ByteCount
 	if budget != nil {
 		byteCount = max(0, self.settings.FlowRaceByteCount)
-		if 0 < byteCount && !budget.TryReserve(byteCount) {
+		if 0 < byteCount && !budget.tryReserveReclaiming(byteCount) {
 			self.flowMemoryRefusedCount.Add(1)
 			return false
 		}
@@ -270,7 +278,7 @@ func (self *RemoteUserNatMultiClient) fundRaceExitWithLock(race *multiClientChan
 		byteCount = max(0, self.settings.FlowRaceExitByteCount)
 	}
 	if 0 < byteCount {
-		if !budget.TryReserve(byteCount) {
+		if !budget.tryReserveReclaiming(byteCount) {
 			self.flowMemoryRefusedCount.Add(1)
 			return false
 		}
@@ -303,32 +311,94 @@ func (self *RemoteUserNatMultiClient) FlowTableCap() int {
 	return self.maxFlowCount()
 }
 
-// Reserves byteCount of the flows' ledger for the stats window: the bytes
-// reserved, 0 when nothing is charged, and false when the ledger refuses or
-// the channel's charges have ended.
+// Reserves byteCount of the flows' ledger for the stats window: true when the
+// ledger has it or nothing is charged, false when the ledger refuses or the
+// channel's charges have ended. What the window holds gives way to a
+// connection that needs the room (releaseRetained), so the channel's first
+// charge registers it with the ledger.
 //
 // called with stateLock
-func (self *multiClientChannel) reserveWindowStatsMemoryWithLock(byteCount ByteCount) (ByteCount, bool) {
+func (self *multiClientChannel) reserveWindowStatsMemoryWithLock(byteCount ByteCount) bool {
 	if self.settings == nil || self.settings.FlowMemoryBudget == nil || byteCount <= 0 {
-		return 0, true
+		return true
 	}
 	if self.windowStatsMemoryEnded || !self.settings.FlowMemoryBudget.TryReserve(byteCount) {
-		return 0, false
+		return false
 	}
 	self.windowStatsMemoryByteCount += byteCount
-	return byteCount, true
+	if !self.windowStatsMemoryRetained {
+		self.windowStatsMemoryRetained = true
+		self.settings.FlowMemoryBudget.retainers.add(self)
+	}
+	return true
+}
+
+// The paths and receive-ack destinations the window would give back for a
+// connection: all but the newest FlowWindowStatsKeepCount of each, the
+// evidence its exit's verdicts read (blackholeReasonFromStats).
+//
+// called with stateLock
+func (self *multiClientChannel) spareWindowStatsWithLock() (pathCount int, destinationCount int) {
+	keepCount := max(0, self.settings.FlowWindowStatsKeepCount)
+	return max(0, self.ip4WindowPaths.len()+self.ip6WindowPaths.len()-keepCount),
+		max(0, self.receiveAckDestinations.len()-keepCount)
+}
+
+// What the stats window could give back to a connection (memoryRetainer).
+func (self *multiClientChannel) retainedByteCount() ByteCount {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	pathCount, destinationCount := self.spareWindowStatsWithLock()
+	return min(self.windowStatsMemoryByteCount,
+		ByteCount(pathCount)*self.settings.FlowWindowPathByteCount+
+			ByteCount(destinationCount)*self.settings.FlowReceiveAckDestinationByteCount)
+}
+
+// Forgets the least recently sent paths and destinations, until byteCount of
+// the flows' ledger is given back or the newest alone are left: a connection
+// needs their room more (memoryRetainer). A forgotten path that sends again is
+// counted anew.
+func (self *multiClientChannel) releaseRetained(byteCount ByteCount) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	keptByteCount := self.windowStatsMemoryByteCount - byteCount
+	for max(0, keptByteCount) < self.windowStatsMemoryByteCount {
+		pathCount, destinationCount := self.spareWindowStatsWithLock()
+		ip4Path, ip6Path, destination := self.ip4WindowPaths.oldest, self.ip6WindowPaths.oldest, self.receiveAckDestinations.oldest
+		// the oldest of the three, a path before a destination of its bucket
+		const none = math.MaxUint64
+		ip4Serial, ip6Serial, destinationSerial := uint64(none), uint64(none), uint64(none)
+		if 0 < pathCount && ip4Path != nil {
+			ip4Serial = ip4Path.lastBucketSerial
+		}
+		if 0 < pathCount && ip6Path != nil {
+			ip6Serial = ip6Path.lastBucketSerial
+		}
+		if 0 < destinationCount && destination != nil {
+			destinationSerial = destination.lastBucketSerial
+		}
+		switch oldestSerial := min(ip4Serial, ip6Serial, destinationSerial); oldestSerial {
+		case none:
+			return
+		case ip4Serial:
+			self.expireWindowIp4PathWithLock(oldestSerial + 1)
+		case ip6Serial:
+			self.expireWindowIp6PathWithLock(oldestSerial + 1)
+		default:
+			self.expireReceiveAckDestinationWithLock(oldestSerial + 1)
+		}
+	}
 }
 
 // Funds a path the stats window just added; false when the ledger refuses.
 //
 // called with stateLock
 func (self *multiClientChannel) fundWindowPathWithLock() bool {
-	_, funded := self.reserveWindowStatsMemoryWithLock(self.settings.FlowWindowPathByteCount)
-	return funded
+	return self.reserveWindowStatsMemoryWithLock(self.settings.FlowWindowPathByteCount)
 }
 
 // Releases byteCount of what the stats window holds in the flows' ledger: a
-// path or a bucket leaving the window.
+// path or a destination leaving the window.
 //
 // called with stateLock
 func (self *multiClientChannel) releaseWindowStatsMemoryWithLock(byteCount ByteCount) {
@@ -351,4 +421,8 @@ func (self *multiClientChannel) endWindowStatsMemory() {
 	defer self.stateLock.Unlock()
 	self.windowStatsMemoryEnded = true
 	self.releaseWindowStatsMemoryWithLock(self.windowStatsMemoryByteCount)
+	if self.windowStatsMemoryRetained {
+		self.windowStatsMemoryRetained = false
+		self.settings.FlowMemoryBudget.retainers.remove(self)
+	}
 }

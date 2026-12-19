@@ -71,6 +71,10 @@ type TransferMemoryBudget struct {
 	reservedByteCount atomic.Int64
 	releasedByteCount atomic.Int64
 
+	// State retained against this budget that gives way to its owner's work in
+	// progress (tryReserveReclaiming).
+	retainers memoryRetainers
+
 	notify atomic.Pointer[transferMemoryBudgetNotify]
 	// Closed by a change of any total in the tree, and only by that. Only the
 	// admission root keeps it. Releases never close it, so an owner that
@@ -342,6 +346,29 @@ func (self *TransferMemoryBudget) TryReserve(byteCount ByteCount) bool {
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
 	return self.tryReserveWithLock(byteCount)
+}
+
+// As TryReserve, for work in progress that retained state gives way to: what
+// the budget lacks is taken from its retainers first. The caller must hold no
+// lock a retainer takes.
+func (self *TransferMemoryBudget) tryReserveReclaiming(byteCount ByteCount) bool {
+	for !self.TryReserve(byteCount) {
+		if !self.reclaim(byteCount) {
+			return false
+		}
+	}
+	return true
+}
+
+// Makes room for byteCount of work in progress from the retained state
+// (memoryRetainers.reclaim), and reports whether the budget has it.
+func (self *TransferMemoryBudget) reclaim(byteCount ByteCount) bool {
+	if byteCount < 0 || self.totalByteCount.Load() < byteCount {
+		return false
+	}
+	return self.retainers.reclaim(func() ByteCount {
+		return byteCount - self.Available()
+	})
 }
 
 func (self *TransferMemoryBudget) tryReserveWithLock(byteCount ByteCount) bool {

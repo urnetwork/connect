@@ -3,7 +3,6 @@ package connect
 import (
 	"context"
 	"math"
-	"slices"
 	"sync"
 )
 
@@ -28,7 +27,7 @@ import (
 //     (TryReserveLeaving), evicting or skipping an answer instead (see
 //     DohSettings.MemoryTarget). The answers are retained state, which gives
 //     way: a query that does not fit beside them takes their room
-//     (memoryTargetRetainer) before it waits or is dropped
+//     (memoryRetainer) before it waits or is dropped
 //   - client p2p: new webrtc peer connections decline creation and traffic
 //     stays on the platform transport (see WebRtcSettings.MemoryBudget)
 //   - provider: flow tables size their caps from the target and evict lru
@@ -49,21 +48,8 @@ type MemoryTarget struct {
 	// allocated only while an acquirer is waiting; closed and cleared whenever
 	// headroom may have grown
 	notify chan struct{}
-	// the retained state that gives way to work in progress (addRetainer)
-	retainers []memoryTargetRetainer
-}
-
-// State kept against a target only because it may be useful again, such as a
-// DohCache's answers. It gives way to work in progress: an acquisition the
-// target has no headroom for takes its room from the retainers (reclaim)
-// before it waits or is refused. Both methods are called with no lock of the
-// target held.
-type memoryTargetRetainer interface {
-	// the bytes it holds of the target and could give back now
-	retainedByteCount() ByteCount
-	// gives back at least byteCount of them, its least useful state first, or
-	// all it has
-	releaseRetained(byteCount ByteCount)
+	// the retained state that gives way to work in progress (reclaim)
+	retainers memoryRetainers
 }
 
 func NewMemoryTarget(capacity ByteCount) *MemoryTarget {
@@ -185,11 +171,8 @@ func (self *MemoryTarget) TryReserveLeaving(byteCount ByteCount, keepByteCount B
 	return true
 }
 
-// Makes headroom for `byteCount` of work in progress from the retained state,
-// and reports whether the target has it: the caller then reserves again, and
-// asks again if another took the room first. Each retainer gives its share of
-// what is missing, by what it holds. Nothing is given back when all of it
-// would not be enough. The caller must hold no lock a retainer takes.
+// Makes headroom for `byteCount` of work in progress from the retained state
+// (memoryRetainers.reclaim), and reports whether the target has it.
 func (self *MemoryTarget) reclaim(byteCount ByteCount) bool {
 	if byteCount < 0 {
 		return false
@@ -197,61 +180,30 @@ func (self *MemoryTarget) reclaim(byteCount ByteCount) bool {
 	if self == nil {
 		return true
 	}
-	missing := func() (ByteCount, []memoryTargetRetainer) {
+	return self.retainers.reclaim(func() ByteCount {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		if self.admitWithLock(byteCount) {
-			return 0, nil
+			return 0
 		}
 		// an acquisition past the capacity is admitted by an empty target
-		return min(self.used, byteCount-(self.capacity-self.used)), slices.Clone(self.retainers)
-	}
-	missingByteCount, retainers := missing()
-	if missingByteCount <= 0 {
-		return true
-	}
-	retainedByteCounts := make([]ByteCount, len(retainers))
-	totalByteCount := ByteCount(0)
-	for i, retainer := range retainers {
-		retainedByteCounts[i] = retainer.retainedByteCount()
-		totalByteCount += retainedByteCounts[i]
-	}
-	if totalByteCount < missingByteCount {
-		return false
-	}
-	for i, retainer := range retainers {
-		// rounded up, so that the shares make at least what is missing
-		if share := (missingByteCount*retainedByteCounts[i] + totalByteCount - 1) / totalByteCount; 0 < share {
-			retainer.releaseRetained(share)
-		}
-	}
-	missingByteCount, _ = missing()
-	return missingByteCount <= 0
+		return min(self.used, byteCount-(self.capacity-self.used))
+	})
 }
 
 // Registers state retained against the target, which gives way to work in
-// progress (reclaim) until removeRetainer.
-func (self *MemoryTarget) addRetainer(retainer memoryTargetRetainer) {
-	if self == nil {
-		return
+// progress until removeRetainer. No-op for a nil target.
+func (self *MemoryTarget) addRetainer(retainer memoryRetainer) {
+	if self != nil {
+		self.retainers.add(retainer)
 	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-
-	self.retainers = append(self.retainers, retainer)
 }
 
 // Unregisters retainer. No-op when it is not registered.
-func (self *MemoryTarget) removeRetainer(retainer memoryTargetRetainer) {
-	if self == nil {
-		return
+func (self *MemoryTarget) removeRetainer(retainer memoryRetainer) {
+	if self != nil {
+		self.retainers.remove(retainer)
 	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-
-	self.retainers = slices.DeleteFunc(self.retainers, func(r memoryTargetRetainer) bool {
-		return r == retainer
-	})
 }
 
 // Release returns bytes to the target

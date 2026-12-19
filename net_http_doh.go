@@ -2167,7 +2167,7 @@ func (self *DohCache) clearLocked() {
 }
 
 // What the cached answers hold of the owner's dns memory target, which a
-// lookup that does not fit beside them may take (memoryTargetRetainer).
+// lookup that does not fit beside them may take (memoryRetainer).
 func (self *DohCache) retainedByteCount() ByteCount {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -2176,7 +2176,7 @@ func (self *DohCache) retainedByteCount() ByteCount {
 
 // Drops the oldest answers until byteCount of their charge is given back, or
 // none is left: a lookup in progress needs their room more
-// (memoryTargetRetainer).
+// (memoryRetainer).
 func (self *DohCache) releaseRetained(byteCount ByteCount) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()

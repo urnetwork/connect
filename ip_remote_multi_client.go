@@ -305,7 +305,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		FlowProbeByteCount:                 1856,
 		FlowProbeQuestionByteCount:         352,
 		FlowWindowPathByteCount:            288,
-		FlowReceiveAckDestinationByteCount: 256,
+		FlowReceiveAckDestinationByteCount: 272,
+		FlowWindowStatsKeepCount:           8,
 
 		// a window's ipv6 minimum from dualstack providers, dualproto
 		// providers before tcp ones, and the limited window for the tcp
@@ -930,13 +931,27 @@ type MultiClientSettings struct {
 	// Measured 266-283 B a path (the same profiles, 505 and 1,499 paths);
 	// 288 B. Non-positive charges nothing.
 	FlowWindowPathByteCount ByteCount
-	// What one destination's receive-ack use in a stats bucket retains, in
-	// bytes: the use, its map slot and the channel's count of the buckets the
-	// destination is in (multiClientEventBucket.prepareReceiveAckOfferWithLock),
-	// until its bucket leaves the window. Measured 218-244 B a use (the same
-	// profiles, 505 and 1,539 uses); 256 B. Non-positive charges nothing.
+	// What one destination's receive-ack record in a channel's stats window
+	// retains, in bytes: its entry, its map slot and its first unresolved
+	// buckets (receiveAckDestinationUse), one record whatever number of buckets
+	// it sends in, until the last of them leaves the window. A record with
+	// unresolved offers in more buckets is charged its longer slice beside it,
+	// 16 B a bucket. Measured 207-213 B a record, and 257 B in a window of 512,
+	// whose map has just doubled
+	// (TestMemoryBoundStatsWindowOfBusyDestinationsFitsItsCharge, live heap of
+	// 112 to 512 destinations sending in all 31 buckets); 272 B. Non-positive
+	// charges nothing.
 	FlowReceiveAckDestinationByteCount ByteCount
-	WindowSizes                        map[WindowType]WindowSizeSettings
+	// The newest paths and the newest receive-ack destinations each channel's
+	// stats window keeps when a connection needs their room in
+	// FlowMemoryBudget; the older ones give way
+	// (ip_remote_multi_client_flow_memory.go). 8 holds 4.4 KB a channel, so
+	// eight channels keep 35 KB of the iOS extension's 512 KiB; an exit's
+	// no-receive-ack verdict needs MinBlackholeDestinations corroborating
+	// destinations, one a BlackholeLoadCorroboration flows. Non-positive keeps
+	// none.
+	FlowWindowStatsKeepCount int
+	WindowSizes              map[WindowType]WindowSizeSettings
 	// Positive limits cap only default windows; explicit profiles and fixed
 	// destinations keep their caller-selected topology. Zero is unchanged.
 	WindowSizeLimit int
@@ -19451,11 +19466,9 @@ type multiClientEventBucket struct {
 	// sends on paths the window did not hold (StatsWindowMaxPathCount)
 	untrackedPathSendCount int
 
-	receiveAckDestinationUses map[receiveAckDestination]*receiveAckDestinationUse
-	terminalResetOffered      bool
-	// what this bucket's receive-ack destination uses hold in the flows'
-	// ledger, released with the bucket (ip_remote_multi_client_flow_memory.go)
-	receiveAckMemoryByteCount ByteCount
+	// made with the bucket's first receive-ack offer, nil until then
+	receiveAckClock      *receiveAckClock
+	terminalResetOffered bool
 }
 
 func newMultiClientEventBucket() *multiClientEventBucket {
@@ -19762,15 +19775,20 @@ type multiClientChannel struct {
 	// families, each until the bucket it was last sent in leaves
 	ip4WindowPaths multiClientWindowPaths[Ip4Path]
 	ip6WindowPaths multiClientWindowPaths[Ip6Path]
+	// the receive-ack evidence of the destinations sent to in the window, one
+	// record each, until the bucket it was last sent in leaves
+	receiveAckDestinations multiClientWindowEntries[receiveAckDestination, receiveAckDestinationUse]
 	// destination -> the sources with a window path to it
 	ip4DestinationSourceCount map[Ip4Path]int
 	ip6DestinationSourceCount map[Ip6Path]int
 	// What the stats window holds in the flows' ledger, its paths and its
-	// buckets' receive-ack destination uses, released as they leave the window
-	// and the rest when the channel ends, after which nothing new is held
-	// (ip_remote_multi_client_flow_memory.go).
-	windowStatsMemoryByteCount         ByteCount
-	windowStatsMemoryEnded             bool
+	// receive-ack destinations, released as they leave the window, or give way
+	// to a connection, and the rest when the channel ends, after which nothing
+	// new is held (ip_remote_multi_client_flow_memory.go).
+	windowStatsMemoryByteCount ByteCount
+	windowStatsMemoryEnded     bool
+	// the channel is among the ledger's retainers
+	windowStatsMemoryRetained          bool
 	windowStatsSourceCounts            []int // reused by each window stats read
 	packetStats                        *clientWindowStats
 	endErr                             error
@@ -19911,9 +19929,6 @@ type multiClientChannel struct {
 	// nanos), for the removal counters' signaled or silent.
 	dialFailureSignalTime atomic.Int64
 
-	// The same destination can be eligible in several retained event buckets.
-	// Entries exist only while at least one such bucket supplies evidence.
-	receiveAckDestinationBucketCounts map[receiveAckDestination]int
 	// The health loop's wake while it is parked on an idle channel
 	// (parkIdleBlackhole), nil otherwise. The first send of a run and the
 	// channel's first error signal it and clear it, so the loop judges the
@@ -24270,41 +24285,74 @@ func (self *multiClientChannel) addSourceToEventBucketWithLock(eventBucket *mult
 	}
 }
 
-// Releases the window paths last sent in a bucket older than the oldest the
-// window holds, from the front of their expiry order, and their sources.
+// The serial of the oldest bucket the window holds; past the newest when the
+// window is empty.
+// must be called with `stateLock`
+func (self *multiClientChannel) oldestEventBucketSerialWithLock() uint64 {
+	if bucketCount := uint64(len(self.eventBuckets)); bucketCount <= self.eventBucketSerial+1 {
+		return self.eventBucketSerial + 1 - bucketCount
+	}
+	return 0
+}
+
+// Releases the window paths and receive-ack destinations last sent in a bucket
+// older than the oldest the window holds, from the front of their expiry
+// order, and the paths' sources.
 // must be called with `stateLock`
 func (self *multiClientChannel) expireWindowPathsWithLock() {
-	// the oldest bucket's serial; past the newest when the window is empty
-	oldestBucketSerial := uint64(0)
-	if bucketCount := uint64(len(self.eventBuckets)); bucketCount <= self.eventBucketSerial+1 {
-		oldestBucketSerial = self.eventBucketSerial + 1 - bucketCount
+	oldestBucketSerial := self.oldestEventBucketSerialWithLock()
+	for self.expireWindowIp4PathWithLock(oldestBucketSerial) {
 	}
-	for {
-		ip4Path, ok := self.ip4WindowPaths.expireOldest(oldestBucketSerial)
-		if !ok {
-			break
-		}
-		self.releaseWindowStatsMemoryWithLock(self.settings.FlowWindowPathByteCount)
-		destination := ip4Path.Destination()
-		if count := self.ip4DestinationSourceCount[destination]; count <= 1 {
-			delete(self.ip4DestinationSourceCount, destination)
-		} else {
-			self.ip4DestinationSourceCount[destination] = count - 1
-		}
+	for self.expireWindowIp6PathWithLock(oldestBucketSerial) {
 	}
-	for {
-		ip6Path, ok := self.ip6WindowPaths.expireOldest(oldestBucketSerial)
-		if !ok {
-			break
-		}
-		self.releaseWindowStatsMemoryWithLock(self.settings.FlowWindowPathByteCount)
-		destination := ip6Path.Destination()
-		if count := self.ip6DestinationSourceCount[destination]; count <= 1 {
-			delete(self.ip6DestinationSourceCount, destination)
-		} else {
-			self.ip6DestinationSourceCount[destination] = count - 1
-		}
+	for self.expireReceiveAckDestinationWithLock(oldestBucketSerial) {
 	}
+}
+
+// Releases the oldest ipv4 path when it was last sent in a bucket older than
+// oldestBucketSerial, and reports whether it did.
+// must be called with `stateLock`
+func (self *multiClientChannel) expireWindowIp4PathWithLock(oldestBucketSerial uint64) bool {
+	entry, ok := self.ip4WindowPaths.expireOldest(oldestBucketSerial)
+	if !ok {
+		return false
+	}
+	self.releaseWindowStatsMemoryWithLock(self.settings.FlowWindowPathByteCount)
+	destination := entry.path.Destination()
+	if count := self.ip4DestinationSourceCount[destination]; count <= 1 {
+		delete(self.ip4DestinationSourceCount, destination)
+	} else {
+		self.ip4DestinationSourceCount[destination] = count - 1
+	}
+	return true
+}
+
+// As expireWindowIp4PathWithLock, for ipv6.
+// must be called with `stateLock`
+func (self *multiClientChannel) expireWindowIp6PathWithLock(oldestBucketSerial uint64) bool {
+	entry, ok := self.ip6WindowPaths.expireOldest(oldestBucketSerial)
+	if !ok {
+		return false
+	}
+	self.releaseWindowStatsMemoryWithLock(self.settings.FlowWindowPathByteCount)
+	destination := entry.path.Destination()
+	if count := self.ip6DestinationSourceCount[destination]; count <= 1 {
+		delete(self.ip6DestinationSourceCount, destination)
+	} else {
+		self.ip6DestinationSourceCount[destination] = count - 1
+	}
+	return true
+}
+
+// As expireWindowIp4PathWithLock, for the receive-ack destinations.
+// must be called with `stateLock`
+func (self *multiClientChannel) expireReceiveAckDestinationWithLock(oldestBucketSerial uint64) bool {
+	entry, ok := self.receiveAckDestinations.expireOldest(oldestBucketSerial)
+	if !ok {
+		return false
+	}
+	self.retireReceiveAckDestinationWithLock(&entry.value)
+	return true
 }
 
 // Also notes whether the channel's route set was empty when the error that
@@ -24415,15 +24463,6 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 		self.packetStats.probeReceiveAckByteCount -= eventBucket.probeReceiveAckByteCount
 		self.packetStats.receiveSynCount -= eventBucket.receiveSynCount
 		self.packetStats.untrackedPathSendCount -= eventBucket.untrackedPathSendCount
-
-		for _, use := range eventBucket.receiveAckDestinationUses {
-			use.retired = true
-			if use.pending != 0 || use.retained {
-				self.removeReceiveAckDestinationBucketWithLock(use)
-			}
-		}
-		self.releaseWindowStatsMemoryWithLock(eventBucket.receiveAckMemoryByteCount)
-		eventBucket.receiveAckMemoryByteCount = 0
 	}
 
 	// remove all events before the window start
@@ -24593,7 +24632,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		// so the key count is exactly the window's distinct-destination set
 		sendDestinationCount:       len(self.ip4DestinationSourceCount) + len(self.ip6DestinationSourceCount),
 		untrackedPathSendCount:     self.packetStats.untrackedPathSendCount,
-		receiveAckDestinationCount: len(self.receiveAckDestinationBucketCounts),
+		receiveAckDestinationCount: self.receiveAckDestinationCountWithLock(),
 		sendAckCount:               self.packetStats.sendAckCount,
 		sendNackCount:              self.packetStats.sendNackCount,
 		sendAckByteCount:           self.packetStats.sendAckByteCount,

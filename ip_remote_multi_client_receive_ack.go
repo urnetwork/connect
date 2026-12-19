@@ -3,8 +3,10 @@
 package connect
 
 import (
+	"slices"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // Matches the destination projection of the raw IPv4 and IPv6 path maps.
@@ -26,30 +28,101 @@ func receiveAckDestinationOf(path *IpPath) receiveAckDestination {
 	return destination
 }
 
-// One distinct destination in one raw event bucket. An offer may keep this
-// scalar entry alive after expiry, but it does not keep the bucket maps alive.
-// The first offer time is an immutable origin. The source and admission
-// publish qualified offsets atomically. Channel stateLock guards the counts.
+// The receive-ACK evidence of one distinct destination of the stats window: one
+// record whatever number of buckets its offers were made in, so a destination
+// that sends in every bucket of the window keeps one, not one a bucket. Its
+// evidence is that of its buckets: an offer made in a bucket is evidence, from
+// its admission and unless it retracts, until that bucket leaves the window.
+// A bucket with an offer that kept its evidence outlasts every older one, so
+// the newest such bucket stands for them all; only newer buckets' unresolved
+// offers are counted apart. An offer may keep the record alive after it left
+// the window, but no map and no other record. Channel stateLock guards all
+// but securedBucketSerial, which the sources publish.
 type receiveAckDestinationUse struct {
-	destination        receiveAckDestination
-	firstOfferTime     time.Time
+	// the newest bucket in which one of its offers started the receive clock
+	securedBucketSerial atomic.Uint64
+	// the newest bucket with an offer whose evidence stays, 0 for none
+	retainedBucketSerial uint64
+	// the newer buckets with admitted offers still unresolved, oldest first
+	pendingBuckets []receiveAckPendingBucket
+	// the record left the window: its offers are evidence no more
+	retired bool
+}
+
+// The admitted, unresolved offers of one destination in one bucket.
+type receiveAckPendingBucket struct {
+	bucketSerial uint64
+	offerCount   int
+}
+
+// Bytes of a receiveAckPendingBucket, and the buckets a record's first slice
+// holds, which its charge counts
+// (MultiClientSettings.FlowReceiveAckDestinationByteCount).
+const (
+	receiveAckPendingBucketByteCount = ByteCount(unsafe.Sizeof(receiveAckPendingBucket{}))
+	receiveAckPendingBucketMinCount  = 2
+)
+
+// Whether the destination has evidence in a bucket the window still holds.
+func (self *receiveAckDestinationUse) evident(oldestBucketSerial uint64) bool {
+	if oldestBucketSerial <= self.retainedBucketSerial {
+		return true
+	}
+	n := len(self.pendingBuckets)
+	return 0 < n && oldestBucketSerial <= self.pendingBuckets[n-1].bucketSerial
+}
+
+// An offer made in the bucket keeps its evidence for as long as the bucket is
+// in the window, which settles every older bucket's offers.
+func (self *receiveAckDestinationUse) retain(bucketSerial uint64) {
+	self.retainedBucketSerial = max(self.retainedBucketSerial, bucketSerial)
+	self.dropPendingThrough(self.retainedBucketSerial)
+}
+
+// Forgets the unresolved offers of the bucket and of every older one.
+func (self *receiveAckDestinationUse) dropPendingThrough(bucketSerial uint64) {
+	i := 0
+	for i < len(self.pendingBuckets) && self.pendingBuckets[i].bucketSerial <= bucketSerial {
+		i += 1
+	}
+	self.pendingBuckets = slices.Delete(self.pendingBuckets, 0, i)
+}
+
+// Resolves one of the bucket's offers as never written.
+func (self *receiveAckDestinationUse) retract(bucketSerial uint64) {
+	for i := range self.pendingBuckets {
+		if pending := &self.pendingBuckets[i]; pending.bucketSerial == bucketSerial {
+			if pending.offerCount -= 1; pending.offerCount <= 0 {
+				self.pendingBuckets = slices.Delete(self.pendingBuckets, i, i+1)
+			}
+			return
+		}
+	}
+}
+
+// The receive clock of one raw event bucket: when the first of its offers that
+// was admitted with irreversible source evidence was made. The origin is
+// immutable, and the sources and admissions publish the least offset
+// atomically. An offer keeps it alive after expiry, but not the bucket.
+type receiveAckClock struct {
+	startTime          time.Time
 	firstSecuredOffset atomic.Uint64
-	pending            int
-	retained           bool
-	retired            bool
 }
 
 // One original offer can complete before its admission call returns. The
-// immutable destination entry is set before handoff, and stateLock orders the
-// public return and completion. An offset starts at one so zero needs no
-// observation. Disposition bits join source events with the public return.
+// immutable destination record, bucket and clock are set before handoff, and
+// stateLock orders the public return and completion. An offset starts at one
+// so zero needs no observation. Disposition bits join source events with the
+// public return.
 type receiveAckOffer struct {
-	use         *receiveAckDestinationUse
-	clockOffset uint64
-	disposition atomic.Uint32
-	admitted    bool
-	finished    bool
-	unwritten   bool
+	use          *receiveAckDestinationUse
+	clock        *receiveAckClock
+	bucketSerial uint64
+	clockOffset  uint64
+	disposition  atomic.Uint32
+	admitted     bool
+	finished     bool
+	unwritten    bool
 }
 
 const (
@@ -60,7 +133,7 @@ const (
 
 // Only an admitted original with irreversible source evidence can start a
 // mixed bucket's receive clock. Source callbacks may precede public return.
-// The atomic minimum retains one offset per tuple and no packet or bucket.
+// The atomic minimum retains one offset per bucket and no packet or bucket.
 func (self *receiveAckOffer) observeDisposition(flags uint32) {
 	if self.clockOffset == 0 {
 		if flags&receiveAckSourceDispatched != 0 {
@@ -76,10 +149,18 @@ func (self *receiveAckOffer) observeDisposition(flags uint32) {
 	if previous&ready == ready || (previous|flags)&ready != ready {
 		return
 	}
-	earliest := &self.use.firstSecuredOffset
+	earliest := &self.clock.firstSecuredOffset
 	for current := earliest.Load(); current == 0 || self.clockOffset < current; current = earliest.Load() {
 		if earliest.CompareAndSwap(current, self.clockOffset) {
-			return
+			break
+		}
+	}
+	// after the clock: a later offer that sees its destination secured in the
+	// bucket needs no clock of its own
+	newest := &self.use.securedBucketSerial
+	for current := newest.Load(); current < self.bucketSerial; current = newest.Load() {
+		if newest.CompareAndSwap(current, self.bucketSerial) {
+			break
 		}
 	}
 }
@@ -107,29 +188,27 @@ func receiveAckOfferSince(stats *clientWindowStats) time.Time {
 
 // Ordinary buckets keep the historical send clock. A bucket containing a
 // terminal reset can start receive silence only with another eligible offer.
+// An offer that started the clock was dispatched, so its evidence stays.
 func (self *multiClientEventBucket) receiveAckOfferSinceWithLock() time.Time {
 	if !self.terminalResetOffered {
 		return self.sendNackTime
 	}
-	var first time.Time
-	for _, use := range self.receiveAckDestinationUses {
-		if offset := use.firstSecuredOffset.Load(); offset != 0 && (use.pending != 0 || use.retained) {
-			offered := use.firstOfferTime.Add(time.Duration(offset - 1))
-			if first.IsZero() || offered.Before(first) {
-				first = offered
-			}
+	if clock := self.receiveAckClock; clock != nil {
+		if offset := clock.firstSecuredOffset.Load(); offset != 0 {
+			return clock.startTime.Add(time.Duration(offset - 1))
 		}
 	}
-	return first
+	return time.Time{}
 }
 
 // Called alongside offered-path accounting. A destination with irreversible
 // evidence in this bucket needs no offer or additional admission lock.
 //
-// A destination new to the bucket is charged to the flows' ledger
-// (MultiClientSettings.FlowReceiveAckDestinationByteCount) until the bucket
-// leaves the window; one the ledger refuses takes no offer, as one counted
-// past the stats window's cap takes no path.
+// A destination new to the window is charged to the flows' ledger
+// (MultiClientSettings.FlowReceiveAckDestinationByteCount) until the last
+// bucket it sent in leaves; one the ledger refuses takes no offer, as one
+// counted past the stats window's cap takes no path. The bucket is the
+// channel's newest.
 func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(channel *multiClientChannel, path *IpPath, offer *receiveAckOffer, resetOnly bool) {
 	if resetOnly {
 		self.terminalResetOffered = true
@@ -138,26 +217,25 @@ func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(channel *mult
 	if offer == nil {
 		return
 	}
-	destination := receiveAckDestinationOf(path)
-	use := self.receiveAckDestinationUses[destination]
-	if use != nil && use.retained && use.firstSecuredOffset.Load() != 0 {
+	bucketSerial := channel.eventBucketSerial
+	entry, added := channel.receiveAckDestinations.addEntry(receiveAckDestinationOf(path), bucketSerial, true)
+	if added && !channel.reserveWindowStatsMemoryWithLock(channel.settings.FlowReceiveAckDestinationByteCount) {
+		channel.receiveAckDestinations.removeNewest()
 		return
 	}
-	if use == nil {
-		byteCount, funded := channel.reserveWindowStatsMemoryWithLock(channel.settings.FlowReceiveAckDestinationByteCount)
-		if !funded {
-			return
-		}
-		self.receiveAckMemoryByteCount += byteCount
-		use = &receiveAckDestinationUse{destination: destination, firstOfferTime: self.eventTime}
-		if self.receiveAckDestinationUses == nil {
-			self.receiveAckDestinationUses = map[receiveAckDestination]*receiveAckDestinationUse{}
-		}
-		self.receiveAckDestinationUses[destination] = use
+	use := &entry.value
+	secured := bucketSerial <= use.securedBucketSerial.Load()
+	if secured && bucketSerial <= use.retainedBucketSerial {
+		return
+	}
+	if self.receiveAckClock == nil {
+		self.receiveAckClock = &receiveAckClock{startTime: self.eventTime}
 	}
 	offer.use = use
-	if use.firstSecuredOffset.Load() == 0 {
-		offer.clockOffset = uint64(self.eventTime.Sub(use.firstOfferTime)) + 1
+	offer.clock = self.receiveAckClock
+	offer.bucketSerial = bucketSerial
+	if !secured {
+		offer.clockOffset = uint64(self.eventTime.Sub(self.receiveAckClock.startTime)) + 1
 	}
 }
 
@@ -171,25 +249,18 @@ func (self *multiClientChannel) admitReceiveAckOffer(offer *receiveAckOffer) {
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if use.retired || offer.unwritten {
+	if offer.unwritten || !self.receiveAckOfferInWindowWithLock(offer) {
 		return
 	}
 	offer.observeDisposition(receiveAckClockAdmitted)
-	if use.retained {
+	if offer.bucketSerial <= use.retainedBucketSerial {
 		return
 	}
-	if use.pending == 0 {
-		if self.receiveAckDestinationBucketCounts == nil {
-			self.receiveAckDestinationBucketCounts = map[receiveAckDestination]int{}
-		}
-		self.receiveAckDestinationBucketCounts[use.destination]++
-	}
 	if offer.finished {
-		use.pending = 0
-		use.retained = true
+		use.retain(offer.bucketSerial)
 	} else {
 		offer.admitted = true
-		use.pending++
+		self.addReceiveAckPendingWithLock(use, offer.bucketSerial)
 	}
 }
 
@@ -207,20 +278,87 @@ func (self *multiClientChannel) finishReceiveAckOffer(offer *receiveAckOffer, no
 	unwritten := offer.disposition.Load()&receiveAckSourceDispatched == 0 && receiveAckTransferUnwritten(err, noAck)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if use.retired || use.retained {
+	if !self.receiveAckOfferInWindowWithLock(offer) || offer.bucketSerial <= use.retainedBucketSerial {
 		return
 	}
 	if !offer.admitted {
 		offer.finished, offer.unwritten = true, unwritten
 		return
 	}
-	use.pending--
-	if !unwritten {
-		use.pending = 0
-		use.retained = true
-	} else if use.pending == 0 {
-		self.removeReceiveAckDestinationBucketWithLock(use)
+	if unwritten {
+		use.retract(offer.bucketSerial)
+	} else {
+		use.retain(offer.bucketSerial)
 	}
+}
+
+// Whether the offer can still be evidence: the window holds its bucket and its
+// destination's record.
+func (self *multiClientChannel) receiveAckOfferInWindowWithLock(offer *receiveAckOffer) bool {
+	return !offer.use.retired && self.oldestEventBucketSerialWithLock() <= offer.bucketSerial
+}
+
+// Counts one more unresolved offer of the destination in the bucket. Buckets
+// that left the window go first. A record with unresolved offers in many
+// buckets, as every destination of a silent exit has, holds a longer slice,
+// charged as it grows; when the ledger cannot fund it, the oldest bucket,
+// whose evidence leaves the window first, makes the room.
+func (self *multiClientChannel) addReceiveAckPendingWithLock(use *receiveAckDestinationUse, bucketSerial uint64) {
+	if oldestBucketSerial := self.oldestEventBucketSerialWithLock(); 0 < oldestBucketSerial {
+		use.dropPendingThrough(oldestBucketSerial - 1)
+	}
+	// an offer may be admitted after a newer bucket's
+	i := len(use.pendingBuckets)
+	for 0 < i && bucketSerial < use.pendingBuckets[i-1].bucketSerial {
+		i -= 1
+	}
+	if 0 < i && use.pendingBuckets[i-1].bucketSerial == bucketSerial {
+		use.pendingBuckets[i-1].offerCount += 1
+		return
+	}
+	if n := cap(use.pendingBuckets); len(use.pendingBuckets) == n {
+		grownCount := max(receiveAckPendingBucketMinCount, 2*n)
+		if n == 0 || self.reserveWindowStatsMemoryWithLock(ByteCount(grownCount-n)*receiveAckPendingBucketByteCount) {
+			grown := make([]receiveAckPendingBucket, n, grownCount)
+			copy(grown, use.pendingBuckets)
+			use.pendingBuckets = grown
+		} else if i == 0 {
+			// older than every bucket it would displace
+			return
+		} else {
+			use.pendingBuckets = slices.Delete(use.pendingBuckets, 0, 1)
+			i -= 1
+		}
+	}
+	use.pendingBuckets = slices.Insert(use.pendingBuckets, i, receiveAckPendingBucket{
+		bucketSerial: bucketSerial,
+		offerCount:   1,
+	})
+}
+
+// What a destination's record holds in the flows' ledger.
+func (self *multiClientChannel) receiveAckDestinationByteCount(use *receiveAckDestinationUse) ByteCount {
+	return self.settings.FlowReceiveAckDestinationByteCount +
+		ByteCount(max(0, cap(use.pendingBuckets)-receiveAckPendingBucketMinCount))*receiveAckPendingBucketByteCount
+}
+
+// Ends the evidence of a record that left the window, and its charge.
+func (self *multiClientChannel) retireReceiveAckDestinationWithLock(use *receiveAckDestinationUse) {
+	use.retired = true
+	self.releaseWindowStatsMemoryWithLock(self.receiveAckDestinationByteCount(use))
+	use.pendingBuckets = nil
+}
+
+// The distinct destinations with evidence in the window.
+func (self *multiClientChannel) receiveAckDestinationCountWithLock() int {
+	oldestBucketSerial := self.oldestEventBucketSerialWithLock()
+	count := 0
+	for entry := self.receiveAckDestinations.newest; entry != nil; entry = entry.older {
+		if entry.value.evident(oldestBucketSerial) {
+			count += 1
+		}
+	}
+	return count
 }
 
 // Physical carrier acceptance precedes completion, including per-chunk
@@ -257,14 +395,5 @@ func receiveAckTransferUnwritten(err error, noAck bool) bool {
 		return receiveAckTransferUnwritten(err.Unwrap(), noAck)
 	default:
 		return false
-	}
-}
-
-// Release one counted bucket reference without affecting another bucket.
-func (self *multiClientChannel) removeReceiveAckDestinationBucketWithLock(use *receiveAckDestinationUse) {
-	if count := self.receiveAckDestinationBucketCounts[use.destination]; count == 1 {
-		delete(self.receiveAckDestinationBucketCounts, use.destination)
-	} else {
-		self.receiveAckDestinationBucketCounts[use.destination] = count - 1
 	}
 }
