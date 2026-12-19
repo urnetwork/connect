@@ -92,7 +92,7 @@ func TestProviderReturnContendedReleaseNeedsALiveContender(t *testing.T) {
 		})
 		var clockOffset atomic.Int64
 		provider.returnSendNowForTest = func() time.Time {
-			return time.Now().Add(time.Duration(clockOffset.Load()))
+			return silentSourceEvidenceNow().Add(time.Duration(clockOffset.Load()))
 		}
 		provider.backendDegradedForTest = func() bool { return false }
 		provider.hasActiveTransportForTest = func() bool { return true }
