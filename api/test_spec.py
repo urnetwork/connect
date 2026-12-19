@@ -23,6 +23,68 @@ class SpecTest(unittest.TestCase):
     def setUpClass(cls):
         cls.spec = load_spec()
 
+    def test_compute_listing_distinguishes_public_prices_from_authenticated_choices(self):
+        read = self.spec["paths"]["/compute/tiers"]["get"]
+        self.assertEqual("computeTiers", read["operationId"])
+        self.assertNotIn("x-internal", read)
+        self.assertEqual([{}, {"BearerAuth": []}], read["security"])
+        self.assertNotIn("requestBody", read)
+        response = read["responses"]["200"]
+        self.assertEqual({"Cache-Control", "Vary"}, set(response["headers"]))
+        listing = response["content"]["application/json"]["schema"]["$ref"]
+        self.assertEqual("#/components/schemas/ComputeTierListing", listing)
+        schemas = self.spec["components"]["schemas"]
+        tiers = schemas["ComputeTierListing"]
+        self.assertEqual({"plans", "price_list"}, set(tiers["required"]))
+        fields = tiers["properties"]
+        self.assertEqual(
+            {"plans", "price_list", "network_plan", "sales_open", "may_buy", "period", "paygo", "requests"},
+            set(fields),
+        )
+        self.assertEqual("#/components/schemas/ComputePaygoStatus", fields["paygo"]["$ref"])
+        self.assertEqual((6, 6), (fields["plans"]["minItems"], fields["plans"]["maxItems"]))
+        self.assertEqual(
+            ["community", "network_pro", "mini", "pro", "ultra", "team"],
+            schemas["ComputePlan"]["properties"]["plan"]["enum"],
+        )
+        prices = schemas["ComputePlanPrices"]
+        self.assertNotIn("enclave_offers", prices["required"])
+        self.assertIn("month_nano_usd", schemas["ComputePriceListEnclave"]["properties"])
+        self.assertIn("reserve_nano_usd", schemas["ComputeVerifiedEnclaveOffer"]["required"])
+        self.assertNotIn("reserve_nano_usd", schemas["ComputePriceListEnclave"]["properties"])
+
+    def test_compute_plan_request_and_device_invoice_never_take_an_identity_or_payment(self):
+        paths = self.spec["paths"]
+        schemas = self.spec["components"]["schemas"]
+        request = paths["/compute/request"]["post"]
+        invoice = paths["/compute/credits/crypto"]["post"]
+        self.assertEqual("computeRequest", request["operationId"])
+        self.assertNotIn("x-internal", request)
+        self.assertEqual("computeCreditsCrypto", invoice["operationId"])
+        self.assertTrue(invoice["x-internal"])
+        for operation, fields in [(request, {"action"}), (invoice, {"asset", "quantity"})]:
+            self.assertEqual([{"BearerAuth": []}], operation["security"])
+            self.assertTrue(operation["requestBody"]["required"])
+            body = operation["requestBody"]["content"]["application/json"]["schema"]
+            self.assertFalse(body["additionalProperties"])
+            self.assertEqual(fields, set(body["required"]))
+            self.assertEqual(fields, set(body["properties"]))
+            self.assertNotIn("parameters", operation)
+        self.assertEqual(["model", "enclave", "search", "storage"], schemas["ComputeRequestAction"]["enum"])
+        self.assertEqual(["usdc_solana", "zec", "xmr", "tao", "btc", "eth", "sol"], schemas["ComputeInvoiceAsset"]["enum"])
+        count = schemas["ComputeInvoiceStepCount"]
+        self.assertEqual((1, 20), (count["minimum"], count["maximum"]))
+        result = invoice["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+        self.assertEqual("#/components/schemas/ComputeDeviceInvoice", result)
+        display = schemas["ComputeDeviceInvoice"]
+        self.assertFalse(display["additionalProperties"])
+        self.assertEqual(
+            {"intent_id", "asset", "quantity", "network", "network_warning", "amount",
+             "address", "memo", "uri", "expires_at"},
+            set(display["properties"]),
+        )
+        self.assertEqual({"memo", "uri"}, set(display["properties"]) - set(display["required"]))
+
     def test_paygo_reads_usage_and_limits_setup_to_the_signed_in_web_page(self):
         paths = self.spec["paths"]
         self.assertNotIn("/compute/auto-renew", paths)
@@ -89,6 +151,27 @@ class SpecTest(unittest.TestCase):
                     change["responses"]["403"]["$ref"],
                 )
                 self.assertIn("503", change["responses"])
+
+    def test_team_launch_notice_is_a_single_account_choice(self):
+        route = self.spec["paths"]["/team-launch/notice"]["post"]
+        self.assertEqual("teamLaunchNotice", route["operationId"])
+        self.assertEqual([{"NetworkJwtAuth": []}], route["security"])
+        self.assertTrue(route["requestBody"]["required"])
+        content = route["requestBody"]["content"]["application/json"]
+        self.assertEqual("#/components/schemas/TeamLaunchNoticeArgs", content["schema"]["$ref"])
+        schemas = self.spec["components"]["schemas"]
+        choice = schemas["TeamLaunchNoticeArgs"]
+        self.assertEqual(["notify"], choice["required"])
+        self.assertEqual({"notify": {"type": "boolean"}}, choice["properties"])
+        self.assertFalse(choice["additionalProperties"])
+        response = route["responses"]["200"]["content"]["application/json"]
+        self.assertEqual("#/components/schemas/TeamLaunchNoticeResult", response["schema"]["$ref"])
+        saved, refused = schemas["TeamLaunchNoticeResult"]["oneOf"]
+        self.assertEqual(["notify"], saved["required"])
+        self.assertEqual(choice["properties"], saved["properties"])
+        error = refused["properties"]["error"]
+        self.assertEqual(["code", "message"], error["required"])
+        self.assertEqual(["guest", "limit", "off", "unauthorized"], error["properties"]["code"]["enum"])
 
     def test_sn_top_replica_score_distinguishes_unavailable_evidence(self):
         fleet = self.spec["components"]["schemas"]["SnTopFleet"]

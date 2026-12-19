@@ -6174,8 +6174,19 @@ func (self *TcpSequence) Run() {
 	}
 	// the address the flow dials, after its hook's map, decides: a
 	// benchmarking address is served or refused, never dialed
-	synthetic := isSyntheticSpeedIp(dialIp)
-	if synthetic {
+	registration := self.egressFlow.registration.Load()
+	localTcp := registration != nil && registration.decision.Verdict == EgressVerdictLocalTcp
+	synthetic := !localTcp && isSyntheticSpeedIp(dialIp)
+	if localTcp {
+		// A bound endpoint or refusal. Never use the operating system
+		// dialer for a connection addressed to an in-process service.
+		if !self.egressFlow.recheck(self.ctx, self.source, transferKey, self.provideMode, self.IpPath()) {
+			MessagePoolReturn(packet)
+			self.denyEgress()
+			return
+		}
+		socket, err = self.egressFlow.openLocalTcp(self.ctx, self.egressFlow.registration.Load())
+	} else if synthetic {
 		// benchmark-range destination: terminate at the in-memory synthetic
 		// speed server (see ip_synthetic_speed.go), or refuse it. It is never
 		// dialed: the security policy admits tcp to this range only because
