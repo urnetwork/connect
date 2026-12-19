@@ -4,6 +4,7 @@ package connect
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"github.com/urnetwork/connect/protocol"
 	"google.golang.org/protobuf/proto"
@@ -20,23 +21,71 @@ const StreamAuthorizationClockMargin = 30 * time.Second
 
 // Retain the generation through the platform binding and its final in-flight grant.
 const streamAuthorizationRetention = 8*time.Hour + MaxStreamAuthorizationLease + StreamAuthorizationClockMargin
-const maxStreamAuthorizationRecords = 4096
-const maxPendingStreamAuthorizations = 128
 
 // Match the ordinary API request budget, including an unproven route's hello.
 // Acquisition does not extend the grant's absolute deadline or start retries.
 const streamAuthorizationClockTimeout = 15 * time.Second
 
 type streamAuthorizationRecord struct {
+	id          Id
 	generation  Id
 	deadline    time.Time
 	retainUntil time.Time
 	retired     bool
-	timer       *time.Timer
+	// one past the record's index in its state's expiries; zero while the
+	// record is in none, as a retired record always is
+	expiryIndex int
 }
+
+// The live records by deadline, earliest first (container/heap). Each record
+// keeps its index current.
+type streamAuthorizationExpiries []*streamAuthorizationRecord
+
+func (self streamAuthorizationExpiries) Len() int {
+	return len(self)
+}
+
+func (self streamAuthorizationExpiries) Less(i int, j int) bool {
+	return self[i].deadline.Before(self[j].deadline)
+}
+
+func (self streamAuthorizationExpiries) Swap(i int, j int) {
+	self[i], self[j] = self[j], self[i]
+	self[i].expiryIndex = i + 1
+	self[j].expiryIndex = j + 1
+}
+
+func (self *streamAuthorizationExpiries) Push(x any) {
+	record := x.(*streamAuthorizationRecord)
+	record.expiryIndex = len(*self) + 1
+	*self = append(*self, record)
+}
+
+func (self *streamAuthorizationExpiries) Pop() any {
+	old := *self
+	n := len(old)
+	record := old[n-1]
+	old[n-1] = nil
+	*self = old[:n-1]
+	record.expiryIndex = 0
+	return record
+}
+
+// Every live record's lease ends on one timer per manager, armed for the
+// earliest deadline (expiries). Its fire retires every record due by then and
+// re-arms for the next, so records whose leases end together retire on one
+// fire, and the timer is moved only when the earliest deadline changes.
 type streamAuthorizationState struct {
 	sync.Mutex
-	records      map[Id]*streamAuthorizationRecord
+	records map[Id]*streamAuthorizationRecord
+	// the live records' deadlines, and the one timer armed for the earliest
+	expiries    streamAuthorizationExpiries
+	expiryTimer *time.Timer
+	// the deadline expiryTimer is armed for; zero while it is not armed
+	expiryArmedDeadline time.Time
+	// the record and pending caps (StreamManagerSettings)
+	recordLimit  int
+	pendingLimit int
 	clockServer  int64
 	clockLocal   time.Time
 	clockPending bool
@@ -51,9 +100,19 @@ type streamAuthorizationState struct {
 	now                       func() time.Time
 }
 
-func newStreamAuthorizationState() *streamAuthorizationState {
+// A nonpositive cap in settings takes the unscaled default.
+func newStreamAuthorizationState(settings *StreamManagerSettings) *streamAuthorizationState {
+	defaults := DefaultStreamManagerSettings()
+	limit := func(count int, defaultCount int) int {
+		if count <= 0 {
+			return defaultCount
+		}
+		return count
+	}
 	return &streamAuthorizationState{
 		records:      map[Id]*streamAuthorizationRecord{},
+		recordLimit:  limit(settings.MaxStreamAuthorizationRecordCount, defaults.MaxStreamAuthorizationRecordCount),
+		pendingLimit: limit(settings.MaxPendingStreamAuthorizationCount, defaults.MaxPendingStreamAuthorizationCount),
 		pending:      map[Id]*protocol.StreamOpen{},
 		clockWorkers: newLifecycleAdmission(),
 		now:          time.Now,
@@ -70,10 +129,14 @@ func (self *StreamManager) closeAuthorizations() {
 	state.clockWorkers.close()
 	for _, record := range state.records {
 		record.retired = true
-		if record.timer != nil {
-			record.timer.Stop()
-		}
+		record.expiryIndex = 0
 	}
+	clear(state.expiries)
+	state.expiries = nil
+	if state.expiryTimer != nil {
+		state.expiryTimer.Stop()
+	}
+	state.expiryArmedDeadline = time.Time{}
 	state.pending = map[Id]*protocol.StreamOpen{}
 }
 
@@ -130,7 +193,7 @@ func (self *StreamManager) authorizeStreamOpen(open *protocol.StreamOpen, run fu
 	if state.clockLocal.IsZero() {
 		// Same-generation refresh remains admissible at capacity; a delayed
 		// older grant must not replace a later absolute authorization deadline.
-		canRetain := pending != nil || (len(state.pending) < maxPendingStreamAuthorizations && len(state.records)+len(state.pending) < maxStreamAuthorizationRecords)
+		canRetain := pending != nil || (len(state.pending) < state.pendingLimit && len(state.records)+len(state.pending) < state.recordLimit)
 		if canRetain && (pending == nil || pending.AuthorizationDeadlineUnixMillis <= open.AuthorizationDeadlineUnixMillis) {
 			state.pending[id] = proto.Clone(open).(*protocol.StreamOpen)
 		}
@@ -163,15 +226,15 @@ func (self *StreamManager) authorizeStreamOpen(open *protocol.StreamOpen, run fu
 		// Expiry consumes the reserved slot as retirement, not free capacity.
 		// A later close must not lose this known binding when the table fills.
 		if pending != nil && previous == nil {
-			state.records[id] = &streamAuthorizationRecord{generation: generation, retired: true, retainUntil: now.Add(streamAuthorizationRetention)}
+			state.records[id] = &streamAuthorizationRecord{id: id, generation: generation, retired: true, retainUntil: now.Add(streamAuthorizationRetention)}
 		}
 		return nil
 	}
 	if previous == nil {
-		if len(state.records)+len(state.pending) >= maxStreamAuthorizationRecords {
+		if len(state.records)+len(state.pending) >= state.recordLimit {
 			return nil
 		}
-		previous = &streamAuthorizationRecord{generation: generation, retainUntil: now.Add(streamAuthorizationRetention)}
+		previous = &streamAuthorizationRecord{id: id, generation: generation, retainUntil: now.Add(streamAuthorizationRetention)}
 		state.records[id] = previous
 	} else if !now.Before(previous.deadline) {
 		self.retireKnownStreamWithLock(id, previous)
@@ -181,34 +244,81 @@ func (self *StreamManager) authorizeStreamOpen(open *protocol.StreamOpen, run fu
 		previous.deadline = deadline
 		previous.retainUntil = now.Add(streamAuthorizationRetention)
 	}
-	record := previous
-	if record.timer == nil {
-		record.timer = time.AfterFunc(record.deadline.Sub(now), func() { self.expireStreamAuthorization(id, record) })
-	} else {
-		record.timer.Reset(record.deadline.Sub(now))
-	}
+	self.scheduleStreamAuthorizationExpiryWithLock(previous, now)
 	return run()
 }
-func (self *StreamManager) expireStreamAuthorization(id Id, record *streamAuthorizationRecord) {
+
+// Places a live record's deadline among the expiries and arms the timer for
+// the earliest. A record already queued moves to its new place.
+func (self *StreamManager) scheduleStreamAuthorizationExpiryWithLock(record *streamAuthorizationRecord, now time.Time) {
+	state := self.authorization
+	if record.expiryIndex == 0 {
+		heap.Push(&state.expiries, record)
+	} else {
+		heap.Fix(&state.expiries, record.expiryIndex-1)
+	}
+	self.armStreamAuthorizationExpiryWithLock(now)
+}
+
+// Arms the one timer for the earliest live deadline, or stops it when no
+// record is live. The timer moves only when that deadline changed.
+func (self *StreamManager) armStreamAuthorizationExpiryWithLock(now time.Time) {
+	state := self.authorization
+	if len(state.expiries) == 0 {
+		// unconditionally: a fire clears the armed deadline, and the timer can
+		// have been re-armed while that fire waited for the lock
+		if state.expiryTimer != nil {
+			state.expiryTimer.Stop()
+		}
+		state.expiryArmedDeadline = time.Time{}
+		return
+	}
+	deadline := state.expiries[0].deadline
+	if deadline.Equal(state.expiryArmedDeadline) {
+		return
+	}
+	state.expiryArmedDeadline = deadline
+	if state.expiryTimer == nil {
+		state.expiryTimer = time.AfterFunc(deadline.Sub(now), self.expireDueStreamAuthorizations)
+	} else {
+		state.expiryTimer.Reset(deadline.Sub(now))
+	}
+}
+
+// The expiry timer's fire: retires every live record whose deadline has
+// passed, earliest first, then re-arms for the next.
+func (self *StreamManager) expireDueStreamAuthorizations() {
 	state := self.authorization
 	state.Lock()
 	defer state.Unlock()
-	if state.closed || state.records[id] != record || record.retired {
+	// this fire took the armed deadline, whatever re-armed it meanwhile
+	state.expiryArmedDeadline = time.Time{}
+	if state.closed {
 		return
 	}
-	if remaining := record.deadline.Sub(state.now()); remaining > 0 {
-		record.timer.Reset(remaining)
+	now := state.now()
+	for 0 < len(state.expiries) && !now.Before(state.expiries[0].deadline) {
+		record := heap.Pop(&state.expiries).(*streamAuthorizationRecord)
+		self.retireKnownStreamWithLock(record.id, record)
+	}
+	self.armStreamAuthorizationExpiryWithLock(now)
+}
+
+// Takes a retired record's deadline out of the expiries, re-arming the timer
+// when it was the earliest.
+func (self *StreamManager) unscheduleStreamAuthorizationExpiryWithLock(record *streamAuthorizationRecord) {
+	state := self.authorization
+	if record.expiryIndex == 0 {
 		return
 	}
-	self.retireKnownStreamWithLock(id, record)
+	heap.Remove(&state.expiries, record.expiryIndex-1)
+	self.armStreamAuthorizationExpiryWithLock(state.now())
 }
 
 // End the exact live owner before its retention index can be collected.
 func (self *StreamManager) retireKnownStreamWithLock(id Id, record *streamAuthorizationRecord) {
 	record.retired = true
-	if record.timer != nil {
-		record.timer.Stop()
-	}
+	self.unscheduleStreamAuthorizationExpiryWithLock(record)
 	delete(self.authorization.pending, id)
 	self.forgetRejectedStreamOpen(id)
 	self.streamBuffer.CloseStream(id)
@@ -231,8 +341,8 @@ func (self *StreamManager) retireStreamAuthorization(id Id, generation []byte) {
 		}
 		self.retireKnownStreamWithLock(id, record)
 		return
-	} else if gen, err := IdFromBytes(generation); err == nil && (pending != nil || len(state.records)+len(state.pending) < maxStreamAuthorizationRecords) {
-		state.records[id] = &streamAuthorizationRecord{generation: gen, retired: true, retainUntil: state.now().Add(streamAuthorizationRetention)}
+	} else if gen, err := IdFromBytes(generation); err == nil && (pending != nil || len(state.records)+len(state.pending) < state.recordLimit) {
+		state.records[id] = &streamAuthorizationRecord{id: id, generation: gen, retired: true, retainUntil: state.now().Add(streamAuthorizationRetention)}
 	}
 	delete(state.pending, id)
 	self.forgetRejectedStreamOpen(id)
@@ -381,7 +491,7 @@ func (self *StreamManager) retireAbsentAuthorizations(keep map[Id]bool) {
 			if state.records[id] == nil {
 				generation, err := IdFromBytes(open.AuthorizationGeneration)
 				if err == nil {
-					state.records[id] = &streamAuthorizationRecord{generation: generation, retired: true, retainUntil: state.now().Add(streamAuthorizationRetention)}
+					state.records[id] = &streamAuthorizationRecord{id: id, generation: generation, retired: true, retainUntil: state.now().Add(streamAuthorizationRetention)}
 				}
 			}
 			delete(state.pending, id)
@@ -390,28 +500,20 @@ func (self *StreamManager) retireAbsentAuthorizations(keep map[Id]bool) {
 	for id, record := range state.records {
 		if !keep[id] {
 			record.retired = true
-			if record.timer != nil {
-				record.timer.Stop()
-			}
+			self.unscheduleStreamAuthorizationExpiryWithLock(record)
 			delete(state.pending, id)
 		}
 	}
 }
 
-// Testing_AdvanceStreamAuthorizationClock delivers due production timer
-// callbacks on an explicit monotonic clock. It never grants authority.
+// Testing_AdvanceStreamAuthorizationClock delivers the production expiry
+// timer's fire on an explicit monotonic clock. It never grants authority.
 func (self *Client) Testing_AdvanceStreamAuthorizationClock(elapsed time.Duration) {
 	manager := self.streamManager
 	state := manager.authorization
 	state.Lock()
 	now := state.now().Add(elapsed)
 	state.now = func() time.Time { return now }
-	records := map[Id]*streamAuthorizationRecord{}
-	for id, record := range state.records {
-		records[id] = record
-	}
 	state.Unlock()
-	for id, record := range records {
-		manager.expireStreamAuthorization(id, record)
-	}
+	manager.expireDueStreamAuthorizations()
 }

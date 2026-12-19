@@ -40,20 +40,20 @@ func TestRenewedStreamKeepsAuthorizationOwner(t *testing.T) {
 		record := state.records[id]
 		if elapsed == 0 {
 			first = record
-			firstTimer = record.timer
+			firstTimer = state.expiryTimer
 		}
 		if record == nil || record != first || record.retired || !record.deadline.After(now) {
 			t.Fatalf("renewal at %s lost its live authorization owner", elapsed)
 		}
 	}
-	if firstTimer == nil || first.timer != firstTimer {
-		t.Fatal("renewals replaced the original timer")
+	if firstTimer == nil || state.expiryTimer != firstTimer || !state.expiryArmedDeadline.Equal(first.deadline) {
+		t.Fatal("renewals replaced the expiry timer or left it armed short of the final lease")
 	}
 	// Expiry is delivered on the injected clock, without waiting for a timer.
 	state.Lock()
 	now = first.deadline
 	state.Unlock()
-	manager.expireStreamAuthorization(id, first)
+	manager.expireDueStreamAuthorizations()
 	if !first.retired || manager.streamAuthorizationActive(id) || !first.retainUntil.After(now.Add(8*time.Hour-time.Second)) {
 		t.Fatal("retirement did not protect the final lease generation")
 	}
@@ -211,7 +211,7 @@ func TestLongRenewalRetiresOnlyItsPublishedStream(t *testing.T) {
 	now = owner.deadline
 	state.Unlock()
 	removed := tracker.expectRemoval(id)
-	m.expireStreamAuthorization(id, owner)
+	m.expireDueStreamAuthorizations()
 	first.resume()
 	waitForStreamLifecycleSignal(t, removed, "exact lease retirement")
 	if m.IsStreamOpen(id) || m.streamAuthorizationActive(id) || !m.IsStreamOpen(sibling) {
