@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"net/netip"
 	"runtime"
 	"slices"
 	"strconv"
@@ -690,6 +691,93 @@ func TestApiRaceHandshakeSweepReachesAnExpandedExtender(t *testing.T) {
 				}
 			}
 			t.Logf("[api-race] no default route works, %d MiB, handshake %s: the extenders answer at %v", memoryBudgetByteCount/(1024*1024), handshake, elapseds)
+		}
+	}
+}
+
+// Where the default routes are refused at once, the race without the bounds
+// reaches extenders as well: four at once, and no other while those hold
+// their places. The strategy's custom extenders are its only routes here, in
+// the order it draws them, and one of the eight works, each in turn. With the
+// bounds the race reaches each of them no later, it fails for no more of
+// them, and its median time is no longer: the newest of the first four gives
+// its place to the others.
+func TestApiRaceHandshakeSweepOverExtendersAlone(t *testing.T) {
+	ips := []netip.Addr{netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("192.0.2.12"), netip.MustParseAddr("192.0.2.13")}
+	connectModes := []ExtenderConnectMode{ExtenderConnectModeTcpTls, ExtenderConnectModeQuic, ExtenderConnectModeDns}
+	// When each extender is first dialed while it is the one that works and
+	// when it answers, each the request's timeout for never, and how many
+	// requests fail.
+	measure := func(memoryBudgetByteCount ByteCount, configure func(*ClientStrategySettings), handshake time.Duration) (reachTimes []time.Duration, elapseds []time.Duration, failureCount int) {
+		for workingIndex := range DefaultClientStrategySettings().ExpandExtenderProfileCount {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				strategy := newApiRaceTestStrategyWithBudget(t, ctx, newApiRaceTestPlatform(0), memoryBudgetByteCount, configure)
+				extenderIpSecrets := map[netip.Addr]string{}
+				for _, ip := range ips {
+					extenderIpSecrets[ip] = "synthetic-secret"
+				}
+				strategy.SetCustomExtenders(extenderIpSecrets)
+				startTime := time.Now()
+				var stateLock sync.Mutex
+				reachTime := strategy.settings.RequestTimeout
+				result := strategy.parallelEvalWithRouteHedge(ctx, false, func(ctx context.Context, dialer *clientDialer) *evalResult {
+					index := len(connectModes)*slices.Index(ips, dialer.extenderConfig.Ip) + slices.Index(connectModes, dialer.extenderConfig.Profile.ConnectMode)
+					var connected <-chan time.Time
+					if index == workingIndex {
+						func() {
+							stateLock.Lock()
+							defer stateLock.Unlock()
+							reachTime = min(reachTime, time.Since(startTime))
+						}()
+						connected = time.After(handshake)
+					}
+					select {
+					case <-ctx.Done():
+						return &evalResult{err: ctx.Err()}
+					case <-connected:
+						return &evalResult{}
+					}
+				}, preferredHttpAttemptContext, strategy.settings.GetPreferredRouteHedgeDelay, true)
+				if result == nil {
+					failureCount += 1
+				}
+				reachTimes = append(reachTimes, reachTime)
+				elapseds = append(elapseds, time.Since(startTime))
+			})
+		}
+		return
+	}
+	median := func(elapseds []time.Duration) time.Duration {
+		sortedElapseds := slices.Sorted(slices.Values(elapseds))
+		n := len(sortedElapseds)
+		return (sortedElapseds[(n-1)/2] + sortedElapseds[n/2]) / 2
+	}
+	for _, handshakeMillis := range []int{200, 500, 800, 1500, 2000, 3000, 5000} {
+		handshake := time.Duration(handshakeMillis) * time.Millisecond
+		wantReachTimes, wantElapseds, wantFailureCount := measure(0, func(settings *ClientStrategySettings) {
+			settings.ApiRaceRouteMaxCount = 0
+			settings.ApiRaceCopyMaxCount = 0
+		}, handshake)
+		for _, memoryBudgetByteCount := range []ByteCount{32 * 1024 * 1024, 64 * 1024 * 1024, 0} {
+			name := fmt.Sprintf("extenders alone, %d MiB, handshake %s", memoryBudgetByteCount/(1024*1024), handshake)
+			reachTimes, elapseds, failureCount := measure(memoryBudgetByteCount, nil, handshake)
+			t.Logf(
+				"[api-race] %s: reached at %v, answer at %v, %d fail; unbounded reached at %v, answer at %v, %d fail",
+				name, reachTimes, elapseds, failureCount, wantReachTimes, wantElapseds, wantFailureCount,
+			)
+			for i, reachTime := range reachTimes {
+				if wantReachTimes[i] < reachTime {
+					t.Errorf("%s: extender %d reached at %s, after the %s of the unbounded race", name, i, reachTime, wantReachTimes[i])
+				}
+			}
+			if wantFailureCount < failureCount || median(wantElapseds) < median(elapseds) {
+				t.Errorf(
+					"%s: %d of %d fail, median %s, worse than the unbounded race's %d and %s",
+					name, failureCount, len(elapseds), median(elapseds), wantFailureCount, median(wantElapseds),
+				)
+			}
 		}
 	}
 }
