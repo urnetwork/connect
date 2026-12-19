@@ -212,9 +212,10 @@ func TestSequenceOuterFrameMatchesVettedGcm(t *testing.T) {
 	}
 }
 
-// The record key and identity proof are the exporters crypto/tls gives the
-// other end under the two labels of the wire protocol.
-func TestSequenceSecretsMatchThePeersExporters(t *testing.T) {
+// The states of both ends of one completed crypto/tls handshake, at most of
+// version.
+func vettedTlsStates(t testing.TB, version uint16) (clientState tls.ConnectionState, serverState tls.ConnectionState) {
+	t.Helper()
 	certificatePublicKey, certificateKey, err := ed25519.GenerateKey(cryptorand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -229,40 +230,48 @@ func TestSequenceSecretsMatchThePeersExporters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	client := tls.Client(clientConn, &tls.Config{
+		MaxVersion:         version,
+		InsecureSkipVerify: true,
+	})
+	server := tls.Server(serverConn, &tls.Config{
+		Certificates:           []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: certificateKey}},
+		SessionTicketsDisabled: true,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	serverDone := make(chan error, 1)
+	go func() {
+		serverDone <- server.HandshakeContext(ctx)
+	}()
+	clientErr := client.HandshakeContext(ctx)
+	serverErr := <-serverDone
+	if clientErr != nil || serverErr != nil {
+		t.Fatal(clientErr, serverErr)
+	}
+	return client.ConnectionState(), server.ConnectionState()
+}
+
+// The record key and identity proof are the exporters crypto/tls gives the
+// other end under the two labels of the wire protocol.
+func TestSequenceSecretsMatchThePeersExporters(t *testing.T) {
 	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
-		clientConn, serverConn := net.Pipe()
-		client := tls.Client(clientConn, &tls.Config{
-			MaxVersion:         version,
-			InsecureSkipVerify: true,
-		})
-		server := tls.Server(serverConn, &tls.Config{
-			Certificates:           []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: certificateKey}},
-			SessionTicketsDisabled: true,
-		})
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		serverDone := make(chan error, 1)
-		go func() {
-			serverDone <- server.HandshakeContext(ctx)
-		}()
-		clientErr := client.HandshakeContext(ctx)
-		serverErr := <-serverDone
-		cancel()
-		if clientErr != nil || serverErr != nil {
-			t.Fatal(clientErr, serverErr)
-		}
-		record, proof, err := deriveSequenceSecrets(client.ConnectionState())
-		if err != nil {
-			t.Fatal(err)
-		}
-		serverState := server.ConnectionState()
+		clientState, serverState := vettedTlsStates(t, version)
 		if serverState.Version != version {
 			t.Fatalf("version %x, want %x", serverState.Version, version)
 		}
-		wantKey, err := serverState.ExportKeyingMaterial("urnetwork-connect-aead", nil, 32)
+		record, proof, err := deriveSequenceSecrets(clientState)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantProof, err := serverState.ExportKeyingMaterial("urnetwork-connect-identity-proof", nil, 32)
+		wantKey, err := serverState.ExportKeyingMaterial(vettedSequenceKeyLabel, nil, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantProof, err := serverState.ExportKeyingMaterial(vettedSequenceProofLabel, nil, 32)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +285,5 @@ func TestSequenceSecretsMatchThePeersExporters(t *testing.T) {
 		if opened, err := vettedAes256Gcm(t, wantKey).Open(nil, wire[:12], wire[12:], nil); err != nil || string(opened) != "exported" {
 			t.Fatalf("version %x: the peer's exported key does not open the record: %v", version, err)
 		}
-		clientConn.Close()
-		serverConn.Close()
 	}
 }
