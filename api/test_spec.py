@@ -388,6 +388,31 @@ class SpecTest(unittest.TestCase):
         )
         self.assertEqual({"network_name"}, set(schemas["NetworkTeamCreateArgs"]["properties"]))
 
+    def test_cloud_invite_only_takes_lifetime(self):
+        invite = self.spec["paths"]["/sidecar/cloud-invite"]["post"]
+        self.assertTrue(invite["x-internal"])
+        self.assertEqual([{"BearerAuth": []}], invite["security"])
+        proof, = invite["parameters"]
+        self.assertEqual(("DPoP", "header", True), (
+            proof["name"], proof["in"], proof["required"],
+        ))
+        self.assertNotIn("x-request-option", proof)
+        self.assertEqual(
+            "#/components/responses/SidecarProofRefused",
+            invite["responses"]["403"]["$ref"],
+        )
+        schemas = self.spec["components"]["schemas"]
+        args = schemas["SidecarCloudInviteArgs"]
+        self.assertFalse(args["additionalProperties"])
+        self.assertEqual(["duration_seconds"], args["required"])
+        self.assertEqual({"duration_seconds"}, set(args["properties"]))
+        seconds = args["properties"]["duration_seconds"]
+        self.assertEqual((300, 900), (seconds["minimum"], seconds["maximum"]))
+        result = schemas["SidecarCloudInviteResult"]
+        self.assertFalse(result["additionalProperties"])
+        self.assertEqual(["auth_key"], result["required"])
+        self.assertEqual({"auth_key"}, set(result["properties"]))
+
     def test_auth_key_routes_are_served(self):
         # TEAM-M1-03 serves §7.8's auth key routes: out of the planned list,
         # the network credential's (403 for a client token), and the bundle never
