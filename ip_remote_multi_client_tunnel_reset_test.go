@@ -126,7 +126,8 @@ func testTunnelNatResetsAnExpiredIdleConnection(t *testing.T, version int, batch
 
 // Which dropped segments are owed a reset: one of a connection the nat does
 // not hold is; a reset never is, nor a segment from a source the nat does not
-// hold, nor a SYN refused because live connections fill the table's share.
+// hold. A SYN past a share that live connections fill is not dropped: it
+// takes the place of the least recently active connection.
 func TestTunnelNatOwesAResetOnlyForASegmentOfNoConnection(t *testing.T) {
 	local, remote, _ := tunnelNatPortsTestAddrs(false)
 	tunnelNat := NewTunnelNatWithMaxFlowCount(16)
@@ -160,7 +161,7 @@ func TestTunnelNatOwesAResetOnlyForASegmentOfNoConnection(t *testing.T) {
 			t.Fatalf("connection %d's SYN-ACK was refused", i)
 		}
 	}
-	if got := tunnelNat.egress(tunnelNatPortsTestSegment(t, local, 42000, remote, 443, tcpFlagSyn, 1)); got != tunnelNatEgressDropped {
-		t.Errorf("a SYN refused for room: egress %d, want %d", got, tunnelNatEgressDropped)
+	if got := tunnelNat.egress(tunnelNatPortsTestSegment(t, local, 42000, remote, 443, tcpFlagSyn, 1)); got != tunnelNatEgressLeft {
+		t.Errorf("a SYN past a share of live connections: egress %d, want %d", got, tunnelNatEgressLeft)
 	}
 }

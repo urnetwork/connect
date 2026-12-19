@@ -465,11 +465,12 @@ func TestTunnelNatPortsEndAnsweredDnsQueries(t *testing.T) {
 	})
 }
 
-// A full table evicts a sixteenth of its cap by count, the cheapest to lose
-// first: closed connections, then the least recently active of the UDP flows,
-// pings, unanswered SYNs and connections idle past the provider's reaper. A
-// live connection is never evicted, and a TCP share full of them refuses a
-// new connection.
+// A full table evicts the cheapest flows to lose by their recent activity: a
+// sixteenth of its cap by count of the closed connections first, then of the
+// flows with no reply and those idle past the provider's reaper, the least
+// recently active first; a live flow only when it holds none of those, one at
+// a time, so a TCP share full of live connections takes a new connection in
+// place of its least recently active one.
 func TestTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T) {
 	testTunnelNatPortsEvictTheCheapestFlowsFirst(t, DefaultTunnelNatSettings, TunnelNatMaxFlowCount)
 }
@@ -600,8 +601,8 @@ func testTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T, newSettings func
 			t.Fatalf("after evicting udp flows: %d of the oldest and %d later ones left, want 1 and %d", oldest, later, sixteenth-1)
 		}
 
-		// only live connections in the tcp share: the new connection is
-		// refused, and none is evicted
+		// only live connections in the tcp share: the new connection takes
+		// the place of the least recently active, one opened at the start
 		for i := range sixteenth - 1 {
 			openLive(liveCount + sixteenth + i)
 		}
@@ -619,16 +620,37 @@ func testTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T, newSettings func
 		for i := range share - count() {
 			openLive(liveCount + 2*sixteenth - 1 + i)
 		}
-		if tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 65000, remoteOf(7), 443, tcpFlagSyn, 1)) {
-			t.Fatal("a new connection evicted a live one")
+		firstCount := func() int {
+			tunnelNat.ports.stateLock.Lock()
+			defer tunnelNat.ports.stateLock.Unlock()
+			n := 0
+			for _, flow := range tunnelNat.ports.flows {
+				if port := int(flow.key.local.port); flow.key.protocol == ipProtocolNumberTcp && 1024 <= port && port < 1024+liveCount {
+					n += 1
+				}
+			}
+			return n
+		}
+		if n := firstCount(); n != liveCount {
+			t.Fatalf("%d of the connections opened at the start are held, want all %d", n, liveCount)
+		}
+		if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 65000, remoteOf(7), 443, tcpFlagSyn, 1)) {
+			t.Fatal("a new connection was refused with live connections to evict")
 		}
 		if n := count(); n != share {
-			t.Fatalf("%d flows after a refused connection, want the tcp share of %d", n, share)
+			t.Fatalf("%d flows after a new connection, want the tcp share of %d", n, share)
 		}
-		// past the provider's reaper an idle connection may go
+		if n := firstCount(); n != liveCount-1 {
+			t.Fatalf("%d of the connections opened at the start are held, want all but the one evicted, %d", n, liveCount-1)
+		}
+		// past the provider's reaper the idle connections go a sixteenth at
+		// a time
 		time.Sleep(tunnelNatPortTcpReapTimeout)
-		if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 65000, remoteOf(7), 443, tcpFlagSyn, 1)) {
+		if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 65001, remoteOf(8), 443, tcpFlagSyn, 1)) {
 			t.Fatal("a new connection was refused with connections idle past the reaper")
+		}
+		if n := count(); n != share-sixteenth+1 {
+			t.Fatalf("%d flows after a new connection with every one idle past the reaper, want %d", n, share-sixteenth+1)
 		}
 	})
 }
