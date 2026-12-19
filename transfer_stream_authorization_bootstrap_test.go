@@ -304,7 +304,7 @@ func checkBootstrapClockHttpBudget(t *testing.T, roundTrip time.Duration, proven
 		manager := &StreamManager{
 			ctx:           ctx,
 			client:        &Client{clientOob: oob},
-			authorization: newStreamAuthorizationState(),
+			authorization: newStreamAuthorizationState(DefaultStreamManagerSettings()),
 		}
 		start = time.Now()
 		manager.requestAuthorizationClock()

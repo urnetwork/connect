@@ -2399,9 +2399,27 @@ type RemoteUserNatMultiClient struct {
 	removalTeardownLock    sync.Mutex
 	removalTeardownBacklog []receivePacket
 	removalTeardownWake    chan struct{}
-	// Executing timer callbacks can own race replies after the flow ledger
-	// has surrendered them. Pending timers own no detached packets.
+	// Executing race completions can own race replies after the flow ledger
+	// has surrendered them. Pending completions own no detached packets.
 	raceCompletions *lifecycleAdmission
+	// The races waiting out their response windows, earliest deadline first,
+	// which one loop completes on one timer (runRaceCompletions), so a race
+	// whose window ends starts no goroutine. The loop only decides a race: the
+	// replies it releases wait, in completion order, for the removal receive
+	// worker. So neither a blocked application nor a flow reaper held in a
+	// retry's dispatch delays a decision. raceCompletionLock is a leaf lock: a
+	// flow's race takes it under the flow's stateLock to complete early or
+	// withdraw. It also guards arming raceCompletionTimer, which is armed for
+	// the earliest deadline and stopped while no race is pending; nil (bare
+	// fixtures, which run neither goroutine) completes each race on a timer of
+	// its own. raceDeliveryWake holds one edge for the worker.
+	raceCompletionLock                     sync.Mutex
+	raceCompletionHead, raceCompletionTail *multiClientChannelUpdateRace
+	raceCompletionTimer                    *time.Timer
+	raceCompletionDone                     chan struct{}
+	raceDeliveryHead, raceDeliveryTail     *multiClientRaceDelivery
+	raceDeliveryClosed                     bool
+	raceDeliveryWake                       chan struct{}
 	// The parent lock tracks flows claimed by Close until their pooled replies
 	// are returned. A pending affinity reservation can still name these flows.
 	closingFlowUpdates  map[*multiClientChannelUpdate]bool
@@ -3560,6 +3578,9 @@ func NewRemoteUserNatMultiClient(
 		flowReaperWake:               make(chan struct{}, 1),
 		flowReaperDone:               make(chan struct{}),
 		raceCompletions:              newLifecycleAdmission(),
+		raceCompletionTimer:          time.NewTimer(settings.MultiRaceSetOnResponseTimeout),
+		raceCompletionDone:           make(chan struct{}),
+		raceDeliveryWake:             make(chan struct{}, 1),
 		removalReceiveDone:           make(chan struct{}),
 		removalTeardownWake:          make(chan struct{}, 1),
 	}
@@ -3790,6 +3811,8 @@ func NewRemoteUserNatMultiClient(
 	}
 	multiClient.removalReceiveQueue = make(chan receivePacket, removalReceiveQueueSize)
 	go HandleError(multiClient.runRemovalReceive)
+	multiClient.raceCompletionTimer.Stop()
+	go HandleError(multiClient.runRaceCompletions)
 	go HandleError(multiClient.runFlowReaper)
 	go HandleError(multiClient.runEventEpoch, cancel)
 
@@ -10793,6 +10816,7 @@ func (self *RemoteUserNatMultiClient) runRemovalReceive() {
 	if self.removalReceiveDone != nil {
 		defer close(self.removalReceiveDone)
 	}
+	defer self.closeRaceDeliveries()
 	defer func() {
 		// nothing owned by this worker may outlive it: mark the queue closed
 		// to owned enqueues and return every pooled buffer still queued or
@@ -10857,7 +10881,14 @@ func (self *RemoteUserNatMultiClient) runRemovalReceive() {
 		return packet, true
 	}
 	for {
-		// the queue first, then the backlog, which only holds newer packets
+		// the replies of completed races first, then the queue, then the
+		// backlog, which only holds newer packets than the queue
+		if delivery := self.takeRaceDelivery(); delivery != nil {
+			HandleError(func() {
+				self.deliverRaceReplies(delivery)
+			})
+			continue
+		}
 		select {
 		case packet := <-self.removalReceiveQueue:
 			if !deliver(packet) {
@@ -10880,6 +10911,7 @@ func (self *RemoteUserNatMultiClient) runRemovalReceive() {
 				return
 			}
 		case <-self.removalTeardownWake:
+		case <-self.raceDeliveryWake:
 		}
 	}
 }
@@ -11837,12 +11869,11 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 }
 
 // completes the race when its response window ends, or at once when enough
-// candidates answered first (completeEarly). The completion runs on the
-// window's timer, so a race waiting out its window holds a timer, not a parked
-// goroutine; the once keeps a timer an early completion re-armed from
-// completing the race twice. A race closed first is never completed. It
-// acquires the per-flow stateLock (not the parent lock) when it evaluates the
-// race.
+// candidates answered first (completeEarly). One loop completes every race on
+// one timer (runRaceCompletions), so a race waiting out its window holds
+// neither a goroutine nor a timer of its own, and its completion starts none.
+// A race closed first is never completed, and a race is completed at most
+// once.
 func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 	ipPath *IpPath,
 	race *multiClientChannelUpdateRace,
@@ -11850,130 +11881,408 @@ func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 	if race.ctx.Err() != nil {
 		return
 	}
-	complete := func() {
-		// the window ended or enough candidates answered: choose
-		select {
-		case <-race.ctx.Done():
+	if self.raceCompletionTimer == nil {
+		// bare fixtures do not run the loop: the race completes on a timer of
+		// its own; the once keeps a timer an early completion re-armed from
+		// completing the race twice
+		var completeOnce sync.Once
+		completeTimer := time.AfterFunc(self.settings.MultiRaceSetOnResponseTimeout, func() {
+			completeOnce.Do(func() {
+				HandleError(func() {
+					self.completeRace(ipPath, race)
+				})
+			})
+		})
+		race.completeTimer.Store(completeTimer)
+		if race.ctx.Err() != nil {
+			// Close may have seen no timer while the first send was returning.
+			completeTimer.Stop()
+		} else if race.completeRequested.Load() {
+			// An early completion asked before the timer existed.
+			completeTimer.Reset(0)
+		}
+		return
+	}
+	deadline := time.Now().Add(self.settings.MultiRaceSetOnResponseTimeout)
+	race.completionParent.Store(self)
+	func() {
+		self.raceCompletionLock.Lock()
+		defer self.raceCompletionLock.Unlock()
+		if race.completionLinked || race.completionEnded {
 			return
+		}
+		race.completionIpPath = ipPath
+		race.completionDeadline = deadline
+		self.linkRaceCompletionWithLock(race)
+		if self.raceCompletionHead == race {
+			self.armRaceCompletionWithLock()
+		}
+	}()
+	if race.ctx.Err() != nil {
+		// Close may have seen no parent while the first send was returning.
+		self.withdrawRaceCompletion(race)
+	} else if race.completeRequested.Load() {
+		// An early completion asked before the race was linked.
+		self.completeRaceNow(race)
+	}
+}
+
+// Links a race among the pending completions in deadline order, after any
+// with the same deadline. Every race's window is the same length, so a new
+// race goes last, found from the tail, and an early completion (a zero
+// deadline) goes after the other early ones, found from the head.
+func (self *RemoteUserNatMultiClient) linkRaceCompletionWithLock(race *multiClientChannelUpdateRace) {
+	var previous *multiClientChannelUpdateRace
+	if race.completionDeadline.IsZero() {
+		for next := self.raceCompletionHead; next != nil && next.completionDeadline.IsZero(); next = next.completionNext {
+			previous = next
+		}
+	} else {
+		previous = self.raceCompletionTail
+		for previous != nil && race.completionDeadline.Before(previous.completionDeadline) {
+			previous = previous.completionPrev
+		}
+	}
+	race.completionPrev = previous
+	if previous == nil {
+		race.completionNext = self.raceCompletionHead
+		self.raceCompletionHead = race
+	} else {
+		race.completionNext = previous.completionNext
+		previous.completionNext = race
+	}
+	if race.completionNext == nil {
+		self.raceCompletionTail = race
+	} else {
+		race.completionNext.completionPrev = race
+	}
+	race.completionLinked = true
+}
+
+// Arms the one timer for the first pending deadline, or stops it when no race
+// is pending. Called when the first deadline changed. An early completion is a
+// zero-delay fire, as it was on a timer of the race's own.
+func (self *RemoteUserNatMultiClient) armRaceCompletionWithLock() {
+	if race := self.raceCompletionHead; race == nil {
+		self.raceCompletionTimer.Stop()
+	} else {
+		self.raceCompletionTimer.Reset(max(0, time.Until(race.completionDeadline)))
+	}
+}
+
+func (self *RemoteUserNatMultiClient) unlinkRaceCompletionWithLock(race *multiClientChannelUpdateRace) {
+	if race.completionPrev == nil {
+		self.raceCompletionHead = race.completionNext
+	} else {
+		race.completionPrev.completionNext = race.completionNext
+	}
+	if race.completionNext == nil {
+		self.raceCompletionTail = race.completionPrev
+	} else {
+		race.completionNext.completionPrev = race.completionPrev
+	}
+	race.completionPrev, race.completionNext = nil, nil
+	race.completionLinked = false
+}
+
+// Moves a pending race to the front, to complete at once (completeEarly). A
+// race not yet linked takes the request when it is; one already taken or
+// withdrawn is left alone.
+func (self *RemoteUserNatMultiClient) completeRaceNow(race *multiClientChannelUpdateRace) {
+	self.raceCompletionLock.Lock()
+	defer self.raceCompletionLock.Unlock()
+	if !race.completionLinked {
+		return
+	}
+	self.unlinkRaceCompletionWithLock(race)
+	race.completionDeadline = time.Time{}
+	self.linkRaceCompletionWithLock(race)
+	if self.raceCompletionHead == race {
+		self.armRaceCompletionWithLock()
+	}
+}
+
+// Withdraws a closed race from the pending completions for good.
+func (self *RemoteUserNatMultiClient) withdrawRaceCompletion(race *multiClientChannelUpdateRace) {
+	self.raceCompletionLock.Lock()
+	defer self.raceCompletionLock.Unlock()
+	if race.completionLinked {
+		first := self.raceCompletionHead == race
+		self.unlinkRaceCompletionWithLock(race)
+		if first {
+			self.armRaceCompletionWithLock()
+		}
+	}
+	race.completionEnded = true
+}
+
+// Takes every pending race whose deadline has come, for one fire of the timer,
+// and leaves the timer armed for the next. The taken races are chained by
+// completionNext, which only the loop reads once they are unlinked.
+func (self *RemoteUserNatMultiClient) takeDueRaceCompletions(now time.Time) *multiClientChannelUpdateRace {
+	self.raceCompletionLock.Lock()
+	defer self.raceCompletionLock.Unlock()
+	var first, last *multiClientChannelUpdateRace
+	for race := self.raceCompletionHead; race != nil && !now.Before(race.completionDeadline); race = self.raceCompletionHead {
+		self.unlinkRaceCompletionWithLock(race)
+		race.completionEnded = true
+		if last == nil {
+			first = race
+		} else {
+			last.completionNext = race
+		}
+		last = race
+	}
+	self.armRaceCompletionWithLock()
+	return first
+}
+
+// Completes every race when its deadline comes, one after another, on one
+// timer, until the client is canceled. It is a loop of its own because nothing
+// else may delay a decision: the flow reaper waits for the retries it
+// dispatches, and the removal receive worker for the application.
+func (self *RemoteUserNatMultiClient) runRaceCompletions() {
+	if self.raceCompletionDone != nil {
+		defer close(self.raceCompletionDone)
+	}
+	defer self.discardRaceCompletions()
+	for {
+		select {
+		case <-self.ctx.Done():
+			return
+		case <-self.raceCompletionTimer.C:
+		}
+		for race := self.takeDueRaceCompletions(time.Now()); race != nil; {
+			next := race.completionNext
+			race.completionNext = nil
+			HandleError(func() {
+				self.completeRace(race.completionIpPath, race)
+			})
+			race = next
+		}
+	}
+}
+
+// Withdraws every pending race completion when the loop ends. Pending races
+// own no detached packets; their flows return what they hold.
+func (self *RemoteUserNatMultiClient) discardRaceCompletions() {
+	self.raceCompletionLock.Lock()
+	defer self.raceCompletionLock.Unlock()
+	for race := self.raceCompletionHead; race != nil; race = self.raceCompletionHead {
+		self.unlinkRaceCompletionWithLock(race)
+		race.completionEnded = true
+	}
+	self.raceCompletionTimer.Stop()
+}
+
+// The replies a completed race released, waiting for the removal receive
+// worker. It holds the race's completion admission, so a close that waits also
+// waits for its pooled packets. The packets are the ones the race buffered, so
+// the race's own limits bound them.
+type multiClientRaceDelivery struct {
+	update         *multiClientChannelUpdate
+	receivePackets []*receivePacket
+	returnPackets  []*receivePacket
+	next           *multiClientRaceDelivery
+}
+
+// Queues a completed race's replies for the removal receive worker. False once
+// the worker has ended, which is after the client was canceled.
+func (self *RemoteUserNatMultiClient) enqueueRaceDelivery(delivery *multiClientRaceDelivery) bool {
+	queued := func() bool {
+		self.raceCompletionLock.Lock()
+		defer self.raceCompletionLock.Unlock()
+		if self.raceDeliveryClosed {
+			return false
+		}
+		if self.raceDeliveryTail == nil {
+			self.raceDeliveryHead = delivery
+		} else {
+			self.raceDeliveryTail.next = delivery
+		}
+		self.raceDeliveryTail = delivery
+		return true
+	}()
+	if queued {
+		select {
+		case self.raceDeliveryWake <- struct{}{}:
 		default:
 		}
-		if self.raceCompletions != nil {
-			if !self.raceCompletions.start() {
-				return
-			}
-			defer self.raceCompletions.finish()
-		}
+	}
+	return queued
+}
 
-		var abandonedClients []nativeAbandonedCandidate
-		var receivePackets []*receivePacket
-		var returnPackets []*receivePacket
-		// Return detached replies before leaving the lifecycle, even if the
-		// downstream callback panics.
-		defer func() {
-			for _, packet := range returnPackets {
-				MessagePoolReturn(packet.Packet)
-			}
-		}()
-		// the race winner, recorded for the clientUpdates bookkeeping once the
-		// per-flow leaf lock below is released -- bindClientFlow takes the
-		// parent lock and must never nest under it
-		var boundUpdate *multiClientChannelUpdate
-		var boundClient *multiClientChannel
-		connectSucceeded := false
-		var connectClient *multiClientChannel
-		var connectPath *IpPath
-		self.receiveClientPath(ipPath, func(update *multiClientChannelUpdate) {
-			defer update.releaseCollapseClaims()
-			// race state is guarded by the per-flow stateLock (a leaf); client
-			// is atomic
-			update.stateLock.Lock()
-			defer update.stateLock.Unlock()
-
-			if update.race != race {
-				return
-			}
-
-			winner := update.client.Load()
-			if winner == nil {
-				// weighted shuffle clients by rtt
-				orderedClients := []*multiClientChannel{}
-				weights := map[*multiClientChannel]float32{}
-				for client, state := range race.clientStates {
-					if 0 < len(state.packets) {
-						orderedClients = append(orderedClients, client)
-						rtt := state.receiveTime.Sub(state.sendTime)
-						weights[client] = float32(rtt / time.Millisecond)
-					}
-				}
-				WeightedShuffleWithEntropy(orderedClients, weights, self.settings.StatsWindowEntropy)
-				if 0 < len(orderedClients) {
-					// the last is the lowest rtt
-					winner = orderedClients[len(orderedClients)-1]
-				}
-			}
-			if winner == nil {
-				// Retain only candidate identity until a response or flow cleanup.
-				// Clearing it here discarded a valid late DNS answer while its
-				// socket was still waiting. No worker or packet owner is retained.
-				race.responseWindowElapsed = true
-				return
-			}
-			if winner != nil {
-				receivePackets, abandonedClients, returnPackets, connectSucceeded =
-					update.commitRaceClientWithLock(winner)
-				if connectSucceeded {
-					connectClient = winner
-					connectPath = update.ipPath
-				}
-				if update.client.Load() == winner {
-					boundUpdate, boundClient = update, winner
-				}
-			}
-			// A committed client outside this stale race keeps its binding.
-			if update.race == race {
-				update.clearRaceWithLock()
-			}
-		})
-		if connectSucceeded {
-			connectClient.addConnectSuccess(connectPath.Version)
-			self.clearDestinationServiceFailure(connectClient, connectPath)
-			self.logSmtpProviderOutcome(connectPath, connectClient, "connected")
-		}
-		// the race completion commits the flow with no send-path transition to
-		// notice it, so this is the only place its bookkeeping can be recorded
-		self.bindClientFlow(boundUpdate, boundClient)
-		if 0 < len(abandonedClients) {
-			if rstPacket, ok := ipOosRst(ipPath); ok {
-				for _, abandonedClient := range abandonedClients {
-					boundUpdate.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
-				}
-			}
-		}
-		completed := false
-		for _, p := range receivePackets {
-			if self.deliverAffinityReceivePacket(p) && boundUpdate != nil &&
-				boundUpdate.observeTcpControl(p.tcpControl, true) {
-				completed = true
-			}
-		}
-		if completed {
-			self.retireCompletedTcpFlow(boundUpdate)
+func (self *RemoteUserNatMultiClient) takeRaceDelivery() *multiClientRaceDelivery {
+	self.raceCompletionLock.Lock()
+	defer self.raceCompletionLock.Unlock()
+	delivery := self.raceDeliveryHead
+	if delivery != nil {
+		self.raceDeliveryHead, delivery.next = delivery.next, nil
+		if self.raceDeliveryHead == nil {
+			self.raceDeliveryTail = nil
 		}
 	}
-	var completeOnce sync.Once
-	completeTimer := time.AfterFunc(self.settings.MultiRaceSetOnResponseTimeout, func() {
-		completeOnce.Do(func() {
-			HandleError(complete)
-		})
+	return delivery
+}
+
+// Delivers a completed race's replies to the application, in order, and
+// releases them, even if the application's callback panics. May wait on the
+// application. A canceled client's replies are released undelivered.
+func (self *RemoteUserNatMultiClient) deliverRaceReplies(delivery *multiClientRaceDelivery) {
+	defer self.releaseRaceDelivery(delivery)
+	if self.ctx.Err() != nil {
+		return
+	}
+	completed := false
+	for _, p := range delivery.receivePackets {
+		if self.deliverAffinityReceivePacket(p) && delivery.update != nil &&
+			delivery.update.observeTcpControl(p.tcpControl, true) {
+			completed = true
+		}
+	}
+	if completed {
+		self.retireCompletedTcpFlow(delivery.update)
+	}
+}
+
+// Returns a delivery's pooled packets and ends the race's admission.
+func (self *RemoteUserNatMultiClient) releaseRaceDelivery(delivery *multiClientRaceDelivery) {
+	for _, packet := range delivery.returnPackets {
+		MessagePoolReturn(packet.Packet)
+	}
+	if self.raceCompletions != nil {
+		self.raceCompletions.finish()
+	}
+}
+
+// Refuses later deliveries and releases the queued ones when the worker ends.
+func (self *RemoteUserNatMultiClient) closeRaceDeliveries() {
+	func() {
+		self.raceCompletionLock.Lock()
+		defer self.raceCompletionLock.Unlock()
+		self.raceDeliveryClosed = true
+	}()
+	for delivery := self.takeRaceDelivery(); delivery != nil; delivery = self.takeRaceDelivery() {
+		self.releaseRaceDelivery(delivery)
+	}
+}
+
+// Completes a race: its window ended or enough candidates answered, so it
+// chooses. It acquires the per-flow stateLock (not the parent lock) when it
+// evaluates the race. It never waits on the application: the replies it
+// releases go to the removal receive worker.
+func (self *RemoteUserNatMultiClient) completeRace(
+	ipPath *IpPath,
+	race *multiClientChannelUpdateRace,
+) {
+	// the window ended or enough candidates answered: choose
+	select {
+	case <-race.ctx.Done():
+		return
+	default:
+	}
+	if self.raceCompletions != nil {
+		if !self.raceCompletions.start() {
+			return
+		}
+	}
+
+	var abandonedClients []nativeAbandonedCandidate
+	delivery := &multiClientRaceDelivery{}
+	handedOff := false
+	// Return detached replies before leaving the lifecycle, unless another
+	// owner took them.
+	defer func() {
+		if !handedOff {
+			self.releaseRaceDelivery(delivery)
+		}
+	}()
+	// the race winner, recorded for the clientUpdates bookkeeping once the
+	// per-flow leaf lock below is released -- bindClientFlow takes the
+	// parent lock and must never nest under it
+	var boundUpdate *multiClientChannelUpdate
+	var boundClient *multiClientChannel
+	connectSucceeded := false
+	var connectClient *multiClientChannel
+	var connectPath *IpPath
+	self.receiveClientPath(ipPath, func(update *multiClientChannelUpdate) {
+		defer update.releaseCollapseClaims()
+		// race state is guarded by the per-flow stateLock (a leaf); client
+		// is atomic
+		update.stateLock.Lock()
+		defer update.stateLock.Unlock()
+
+		if update.race != race {
+			return
+		}
+
+		winner := update.client.Load()
+		if winner == nil {
+			// weighted shuffle clients by rtt
+			orderedClients := []*multiClientChannel{}
+			weights := map[*multiClientChannel]float32{}
+			for client, state := range race.clientStates {
+				if 0 < len(state.packets) {
+					orderedClients = append(orderedClients, client)
+					rtt := state.receiveTime.Sub(state.sendTime)
+					weights[client] = float32(rtt / time.Millisecond)
+				}
+			}
+			WeightedShuffleWithEntropy(orderedClients, weights, self.settings.StatsWindowEntropy)
+			if 0 < len(orderedClients) {
+				// the last is the lowest rtt
+				winner = orderedClients[len(orderedClients)-1]
+			}
+		}
+		if winner == nil {
+			// Retain only candidate identity until a response or flow cleanup.
+			// Clearing it here discarded a valid late DNS answer while its
+			// socket was still waiting. No worker or packet owner is retained.
+			race.responseWindowElapsed = true
+			return
+		}
+		if winner != nil {
+			delivery.receivePackets, abandonedClients, delivery.returnPackets, connectSucceeded =
+				update.commitRaceClientWithLock(winner)
+			if connectSucceeded {
+				connectClient = winner
+				connectPath = update.ipPath
+			}
+			if update.client.Load() == winner {
+				boundUpdate, boundClient = update, winner
+			}
+		}
+		// A committed client outside this stale race keeps its binding.
+		if update.race == race {
+			update.clearRaceWithLock()
+		}
 	})
-	race.completeTimer.Store(completeTimer)
-	if race.ctx.Err() != nil {
-		// Close may have seen no timer while the first send was returning.
-		completeTimer.Stop()
-	} else if race.completeRequested.Load() {
-		// An early completion asked before the timer existed.
-		completeTimer.Reset(0)
+	if connectSucceeded {
+		connectClient.addConnectSuccess(connectPath.Version)
+		self.clearDestinationServiceFailure(connectClient, connectPath)
+		self.logSmtpProviderOutcome(connectPath, connectClient, "connected")
 	}
+	// the race completion commits the flow with no send-path transition to
+	// notice it, so this is the only place its bookkeeping can be recorded
+	self.bindClientFlow(boundUpdate, boundClient)
+	if 0 < len(abandonedClients) {
+		if rstPacket, ok := ipOosRst(ipPath); ok {
+			for _, abandonedClient := range abandonedClients {
+				boundUpdate.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
+			}
+		}
+	}
+	if len(delivery.receivePackets) == 0 {
+		return
+	}
+	delivery.update = boundUpdate
+	if self.raceCompletionTimer == nil {
+		// bare fixtures run no removal receive worker
+		handedOff = true
+		self.deliverRaceReplies(delivery)
+		return
+	}
+	handedOff = self.enqueueRaceDelivery(delivery)
 }
 
 // ExitInfo is one provider channel in the window, as reported to a developer
@@ -12493,6 +12802,11 @@ func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 	}
 	if self.raceCompletions != nil {
 		if err := waitForLifecycleDone(ctx, self.raceCompletions.Done(), "multi-client race completions"); err != nil {
+			return err
+		}
+	}
+	if self.raceCompletionDone != nil {
+		if err := waitForLifecycleDone(ctx, self.raceCompletionDone, "multi-client race completion loop"); err != nil {
 			return err
 		}
 	}
@@ -13713,11 +14027,23 @@ type multiClientChannelUpdateRace struct {
 	clientsWithPacketCount int
 	responseWindowElapsed  bool
 	collapseOrder          uint64
-	// completes the race when its response window ends; nil until the race's
-	// first send returns (scheduleCompleteRace)
-	completeTimer atomic.Pointer[time.Timer]
-	// an early completion asked before completeTimer existed
+	// the parent that completes the race when its response window ends; nil
+	// until the race's first send returns (scheduleCompleteRace)
+	completionParent atomic.Pointer[RemoteUserNatMultiClient]
+	// an early completion asked before completionParent was set
 	completeRequested atomic.Bool
+	// The race's place among its parent's pending completions, guarded by the
+	// parent's raceCompletionLock: the flow it completes, when (zero for at
+	// once), its neighbours, whether it is linked, and whether it was taken to
+	// complete or withdrawn, after which it is never linked again.
+	completionIpPath               *IpPath
+	completionDeadline             time.Time
+	completionPrev, completionNext *multiClientChannelUpdateRace
+	completionLinked               bool
+	completionEnded                bool
+	// completes the race when its response window ends, for a parent that does
+	// not run the completion loop (bare fixtures)
+	completeTimer atomic.Pointer[time.Timer]
 }
 
 func newMultiClientChannelUpdateRace(ctx context.Context) *multiClientChannelUpdateRace {
@@ -13734,10 +14060,14 @@ func newMultiClientChannelUpdateRace(ctx context.Context) *multiClientChannelUpd
 
 // completeEarly completes the race now instead of at the end of its response
 // window: enough candidates answered. Safe under the flow lock, since it only
-// re-arms the completion timer; the request is kept for a timer not yet
+// moves the race to the front of its parent's pending completions (a leaf
+// lock) or re-arms its timer; the request is kept for a race not yet
 // scheduled.
 func (self *multiClientChannelUpdateRace) completeEarly() {
 	self.completeRequested.Store(true)
+	if parent := self.completionParent.Load(); parent != nil {
+		parent.completeRaceNow(self)
+	}
 	if completeTimer := self.completeTimer.Load(); completeTimer != nil {
 		completeTimer.Reset(0)
 	}
@@ -13745,7 +14075,11 @@ func (self *multiClientChannelUpdateRace) completeEarly() {
 
 func (self *multiClientChannelUpdateRace) Close() {
 	self.cancel()
-	// a closed race is never completed: release its window's timer now
+	// a closed race is never completed: withdraw it from its parent's pending
+	// completions, or release its window's timer, now
+	if parent := self.completionParent.Load(); parent != nil {
+		parent.withdrawRaceCompletion(self)
+	}
 	if completeTimer := self.completeTimer.Load(); completeTimer != nil {
 		completeTimer.Stop()
 	}
