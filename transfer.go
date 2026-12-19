@@ -1074,8 +1074,6 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// borrow cap and the min as the guaranteed floor.
 		ResendQueueMaxByteCount: MemoryTargetScaledByteCount(memoryTargetByteCount, mib(2), kib(256)),
 		ResendQueueMinByteCount: kib(256),
-		// a retained Pack is charged what it holds, 0.22 of its admission
-		ResendQueueBudgetFraction: 0.22,
 		// THROUGHPUTFIX §37.17 guard two. On by default: a selective
 		// acknowledgement earned by a route that has since died is not proof
 		// the receiver still holds the item, and the sender's mark otherwise
@@ -6402,13 +6400,17 @@ type SendBufferSettings struct {
 	// 2.84 KB a 1400-B ip packet with its share of its sequence's rewrite
 	// reserve, where it was charged its whole admission, 12.9 KB, on the iOS
 	// settings, so a budget of one total holds 4.5 times the Packs it did.
-	// This fraction of the total keeps what a full budget retains as it was
-	// (owner 2026-12-18): the iOS device's 2.57-MiB resend budget held 208
-	// unacknowledged Packs, retaining 0.44-0.59 MB (means 0.57 and 0.47 MB at
-	// 256 and 1024 sends), and its 0.57-MiB part holds 207, retaining
-	// 0.43-0.61 MB (means 0.58 and 0.45 MB; sdk
-	// TestMemoryBoundScratchTransferSendInFlightUnacked, 6 and 10 runs).
-	// Non-positive, or one and above, keeps the whole size.
+	// A fraction of 0.22 keeps what a full budget retained when each Pack was
+	// charged its admission: the iOS device's 2.57-MiB resend budget held 208
+	// unacknowledged Packs, retaining 0.44-0.59 MB, and its 0.57-MiB part holds
+	// 207, retaining 0.43-0.61 MB (sdk
+	// TestMemoryBoundScratchTransferSendInFlightUnacked). Non-positive, the
+	// default, or one and above, keeps the whole size: the sdk device's resend
+	// budgets keep their whole size while memory is free and follow their
+	// transfer root's live limit under pressure
+	// (NewTransferMemoryBudgetFollowingRootWithParent), not a fixed cut, which
+	// held an h1 upload over 200 ms at 58-63% of the rate the whole size
+	// carried (owner 2026-12-19: follow the measured cap).
 	ResendQueueBudgetFraction float64
 
 	// NoAckSendObserver is a nil-by-default integration seam. It receives one

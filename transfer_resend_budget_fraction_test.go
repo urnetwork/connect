@@ -8,17 +8,25 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-// A resend budget sized from an owner's share keeps ResendQueueBudgetFraction
-// of the size when its sequences charge it what each retained Pack holds (a
-// parented budget, or ResendQueueRetainedByteAccounting), and the whole size
-// when they charge it the bytes their queues hold.
+// A resend budget sized from an owner's share keeps its whole size by default,
+// under any charge (owner 2026-12-19: follow the measured cap, not a fixed
+// cut). With a ResendQueueBudgetFraction set it keeps that fraction of the
+// size when its sequences charge it what each retained Pack holds (a parented
+// budget, or ResendQueueRetainedByteAccounting), and the whole size when they
+// charge it the bytes their queues hold.
 func TestResendQueueBudgetFractionAppliesWhereRetainedPacksAreCharged(t *testing.T) {
 	settings := DefaultSendBufferSettings()
-	fraction := settings.ResendQueueBudgetFraction
-	if fraction <= 0 || 1 <= fraction {
-		t.Fatalf("the default fraction is %v, want one in (0, 1)", fraction)
-	}
 	size := mib(6)
+	for _, parented := range []bool{false, true} {
+		for _, retained := range []bool{false, true} {
+			settings.ResendQueueRetainedByteAccounting = retained
+			if got := settings.ResendQueueBudgetByteCount(size, parented); got != size {
+				t.Errorf("by default, parented %t, retained accounting %t: %d, want the whole %d", parented, retained, got, size)
+			}
+		}
+	}
+	const fraction = 0.22
+	settings.ResendQueueBudgetFraction = fraction
 	part := ByteCount(float64(size) * fraction)
 
 	settings.ResendQueueRetainedByteAccounting = false
@@ -42,8 +50,8 @@ func TestResendQueueBudgetFractionAppliesWhereRetainedPacksAreCharged(t *testing
 }
 
 // The budget the delivery-sized window rule draws on the process budget when
-// none is attached: the share whole under the bytes its queues hold, and
-// ResendQueueBudgetFraction of it under retained byte accounting.
+// none is attached: the share whole under the bytes its queues hold, and a
+// ResendQueueBudgetFraction set of it under retained byte accounting.
 func TestWindowSizingResendBudgetKeepsItsFractionUnderRetainedAccounting(t *testing.T) {
 	target := mib(64)
 	share := transferBudgetShareByteCountForTarget(target)
@@ -61,6 +69,7 @@ func TestWindowSizingResendBudgetKeepsItsFractionUnderRetainedAccounting(t *test
 	retained.WindowSizing = WindowSizingFromDelivery
 	retained.ResendQueueBudget = nil
 	retained.ResendQueueRetainedByteAccounting = true
+	retained.ResendQueueBudgetFraction = 0.22
 	retained.applyWindowSizingForMemoryTarget(target)
 	want := ByteCount(float64(share) * retained.ResendQueueBudgetFraction)
 	if retained.ResendQueueBudget == nil || retained.ResendQueueBudget.TotalByteCount() != want {
@@ -86,6 +95,7 @@ func TestResendQueueBudgetFractionHoldsPacksAtWhatTheyHold(t *testing.T) {
 		pair := newDeadlineTimerTestPair(t, func(a *ClientSettings, b *ClientSettings) {
 			a.SendBufferSettings.WindowSizing = WindowSizingConstant
 			a.SendBufferSettings.ApplyWindowSizing()
+			a.SendBufferSettings.ResendQueueBudgetFraction = 0.22
 			budget = NewTransferMemoryBudgetWithParent(
 				a.SendBufferSettings.ResendQueueBudgetByteCount(share, true), NewTransferMemoryBudget(mib(64)))
 			a.SendBufferSettings.ResendQueueBudget = budget
