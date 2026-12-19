@@ -3002,8 +3002,11 @@ type StoredContract struct {
 	// The source window client's `CreateContract.window_delegation`, unchanged.
 	// Empty for any other client.
 	WindowDelegation []byte `protobuf:"bytes,16,opt,name=window_delegation,json=windowDelegation,proto3" json:"window_delegation,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The platform identifies the source subject as a sidecar client.
+	// False for older contracts. A true mark can only narrow access.
+	SourceSubjectSidecarHeld bool `protobuf:"varint,17,opt,name=source_subject_sidecar_held,json=sourceSubjectSidecarHeld,proto3" json:"source_subject_sidecar_held,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *StoredContract) Reset() {
@@ -3139,6 +3142,13 @@ func (x *StoredContract) GetWindowDelegation() []byte {
 		return x.WindowDelegation
 	}
 	return nil
+}
+
+func (x *StoredContract) GetSourceSubjectSidecarHeld() bool {
+	if x != nil {
+		return x.SourceSubjectSidecarHeld
+	}
+	return false
 }
 
 // control message
@@ -4482,7 +4492,7 @@ const file_transfer_proto_rawDesc = "" +
 	"\x1ddestination_client_public_key\x18\x05 \x01(\fR\x1adestinationClientPublicKey\x12_\n" +
 	"-destination_client_key_signed_tls_certificate\x18\x06 \x01(\fR(destinationClientKeySignedTlsCertificate\x12;\n" +
 	"\x17stream_forwarding_offer\x18\x0f \x01(\fH\x00R\x15streamForwardingOffer\x88\x01\x01B\x1a\n" +
-	"\x18_stream_forwarding_offer\"\x91\a\n" +
+	"\x18_stream_forwarding_offer\"\xd0\a\n" +
 	"\x0eStoredContract\x12\x1f\n" +
 	"\vcontract_id\x18\x01 \x01(\fR\n" +
 	"contractId\x12.\n" +
@@ -4500,7 +4510,8 @@ const file_transfer_proto_rawDesc = "" +
 	"\x18source_subject_client_id\x18\r \x01(\fH\x04R\x15sourceSubjectClientId\x88\x01\x01\x12/\n" +
 	"\x11source_network_id\x18\x0e \x01(\fH\x05R\x0fsourceNetworkId\x88\x01\x01\x12?\n" +
 	"\x0econtract_class\x18\x0f \x01(\x0e2\x18.bringyour.ContractClassR\rcontractClass\x12+\n" +
-	"\x11window_delegation\x18\x10 \x01(\fR\x10windowDelegationB\f\n" +
+	"\x11window_delegation\x18\x10 \x01(\fR\x10windowDelegation\x12=\n" +
+	"\x1bsource_subject_sidecar_held\x18\x11 \x01(\bR\x18sourceSubjectSidecarHeldB\f\n" +
 	"\n" +
 	"_source_idB\x11\n" +
 	"\x0f_destination_idB\f\n" +

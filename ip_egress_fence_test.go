@@ -328,11 +328,16 @@ func TestEgressFenceRecheckKeepsOnlyTheSameDecision(t *testing.T) {
 	} {
 		hook := newEgressTestHook()
 		hook.generation.Store(2)
-		hook.setResolver(func(*EgressFlow) EgressDecision { return c.again })
+		hook.setResolver(func(flow *EgressFlow) EgressDecision {
+			if !flow.SourceSubjectSidecarHeld {
+				t.Fatal("the recheck dropped the sidecar mark")
+			}
+			return c.again
+		})
 		egress := newLocalUserNatEgress(DefaultLocalUserNatSettings())
 		box := &egressHookBox{hook: hook}
 		egress.hook.Store(box)
-		state := &egressFlowState{nat: egress}
+		state := &egressFlowState{nat: egress, source: egressSource{sourceSubjectSidecarHeld: true}}
 		state.registration.Store(&egressRegistration{
 			box:      box,
 			decision: EgressDecision{Verdict: EgressVerdictMap, Target: first, RuleTag: 5, PolicyGeneration: 1},

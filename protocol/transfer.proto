@@ -811,7 +811,7 @@ message StoredContract {
     // this Unix millisecond timestamp no new transfer bytes may be debited.
     optional int64 expiration_time_unix_milli = 12;
 
-    // The four fields below are the seals. The platform sets them in every
+    // The fields below are the seals. The platform sets them in every
     // provide mode, from its own records and never from a request value,
     // except `window_delegation`, which it copies. A companion contract
     // carries its forward contract's seals, so on a companion contract they
@@ -832,6 +832,9 @@ message StoredContract {
     // The source window client's `CreateContract.window_delegation`, unchanged.
     // Empty for any other client.
     bytes window_delegation = 16;
+    // The platform identifies the source subject as a sidecar client.
+    // False for older contracts. A true mark can only narrow access.
+    bool source_subject_sidecar_held = 17;
 
     // FIXME companion contract id
 }

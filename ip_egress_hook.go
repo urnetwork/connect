@@ -87,6 +87,8 @@ type EgressFlow struct {
 	ContractClass protocol.ContractClass
 	// C13's sealed source subject; zero when unsealed.
 	SourceSubject Id
+	// The signed subject is a sidecar client even when local rules omit it.
+	SourceSubjectSidecarHeld bool
 	// C13's sealed source network, in every mode; zero when unsealed.
 	SourceNetwork Id
 	// The hook's own answer for this flow's contract, from its
@@ -269,12 +271,13 @@ func administrativeRejectHosts(sourceIp net.IP, destinationIp net.IP) bool {
 // opened with no peer, or one a NAT without a hook opened: no seals, no
 // contract and no session key.
 type egressSource struct {
-	contractClass     protocol.ContractClass
-	sourceSubject     Id
-	sourceNetwork     Id
-	contractId        Id
-	windowDelegation  []byte
-	verifiedClientKey *[ed25519.PublicKeySize]byte
+	contractClass            protocol.ContractClass
+	sourceSubject            Id
+	sourceSubjectSidecarHeld bool
+	sourceNetwork            Id
+	contractId               Id
+	windowDelegation         []byte
+	verifiedClientKey        *[ed25519.PublicKeySize]byte
 }
 
 // The seals of the peer a packet came from; the zero source for none.
@@ -283,12 +286,13 @@ func newEgressSource(peer *Peer) egressSource {
 		return egressSource{}
 	}
 	return egressSource{
-		contractClass:     peer.ContractClass,
-		sourceSubject:     peer.SourceSubject,
-		sourceNetwork:     peer.SourceNetwork,
-		contractId:        peer.contractId,
-		windowDelegation:  peer.WindowDelegation,
-		verifiedClientKey: peer.verifiedClientKey,
+		contractClass:            peer.ContractClass,
+		sourceSubject:            peer.SourceSubject,
+		sourceSubjectSidecarHeld: peer.SourceSubjectSidecarHeld,
+		sourceNetwork:            peer.SourceNetwork,
+		contractId:               peer.contractId,
+		windowDelegation:         peer.WindowDelegation,
+		verifiedClientKey:        peer.verifiedClientKey,
 	}
 }
 
@@ -296,14 +300,15 @@ func newEgressSource(peer *Peer) egressSource {
 // session key, without roles, principal or delivery.
 func (self *egressSource) peer(provideMode protocol.ProvideMode, transferKey TransferKey) Peer {
 	return Peer{
-		ProvideMode:       provideMode,
-		ContractClass:     self.contractClass,
-		SourceSubject:     self.sourceSubject,
-		SourceNetwork:     self.sourceNetwork,
-		WindowDelegation:  self.windowDelegation,
-		TransferKey:       transferKey,
-		verifiedClientKey: self.verifiedClientKey,
-		contractId:        self.contractId,
+		ProvideMode:              provideMode,
+		ContractClass:            self.contractClass,
+		SourceSubject:            self.sourceSubject,
+		SourceSubjectSidecarHeld: self.sourceSubjectSidecarHeld,
+		SourceNetwork:            self.sourceNetwork,
+		WindowDelegation:         self.windowDelegation,
+		TransferKey:              transferKey,
+		verifiedClientKey:        self.verifiedClientKey,
+		contractId:               self.contractId,
 	}
 }
 
@@ -716,15 +721,16 @@ func (self *egressFlowState) resolve(
 	friendsAndFamilyEgress := box.hook.FriendsAndFamilyEgress()
 	self.nat.foreignFirst.Store(friendsAndFamilyEgress)
 	flow := EgressFlow{
-		Source:        source,
-		ProvideMode:   provideMode,
-		ContractClass: self.source.contractClass,
-		SourceSubject: self.source.sourceSubject,
-		SourceNetwork: self.source.sourceNetwork,
-		Sealed:        self.source.verifiedClientKey != nil,
-		Protocol:      ipPath.Protocol,
-		From:          egressAddrPort(ipPath.SourceIp, ipPath.SourcePort, ipPath.Protocol),
-		To:            egressAddrPort(ipPath.DestinationIp, ipPath.DestinationPort, ipPath.Protocol),
+		Source:                   source,
+		ProvideMode:              provideMode,
+		ContractClass:            self.source.contractClass,
+		SourceSubject:            self.source.sourceSubject,
+		SourceSubjectSidecarHeld: self.source.sourceSubjectSidecarHeld,
+		SourceNetwork:            self.source.sourceNetwork,
+		Sealed:                   self.source.verifiedClientKey != nil,
+		Protocol:                 ipPath.Protocol,
+		From:                     egressAddrPort(ipPath.SourceIp, ipPath.SourcePort, ipPath.Protocol),
+		To:                       egressAddrPort(ipPath.DestinationIp, ipPath.DestinationPort, ipPath.Protocol),
 	}
 	flow.Principal = self.nat.verifyPrincipal(ctx, box, source, transferKey, provideMode, &self.source)
 	decision := box.hook.ResolveEgress(&flow)
