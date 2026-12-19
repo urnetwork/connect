@@ -641,15 +641,24 @@ func (self *multiClientWindow) watchStickyPrimary() {
 // Once the platform answers the primary, the window's other exits are retired
 // and the primary is left as the lost exit for the next round, which dials it
 // by name.
+//
+// The lookup is a platform round trip, and the window moves on while it is
+// out: a shuffle, a new profile or a round that found the primary forgets it,
+// and the window may admit an exit. So after the lookup the primary is read
+// again, and the window's exits are read with the primary remembered for the
+// next round (rememberStickyNamed), all under the window stateLock, which a
+// new profile forgets the primary under and an admission reads the count and
+// installs under: an exit admitted before is among those retired, and one
+// after is refused (stickyNamedRefuses).
 func (self *multiClientWindow) checkStickyPrimary(generation uint64) bool {
 	destination, stats, currentGeneration, remembered := self.stickyPrimary.Get()
 	if !remembered || currentGeneration != generation || !self.stickyExit() {
 		return false
 	}
-	clients := self.unorderedClients()
-	if slices.ContainsFunc(clients, func(client *multiClientChannel) bool {
+	primaryInWindow := func(client *multiClientChannel) bool {
 		return !client.IsDone() && client.Destination() == destination
-	}) {
+	}
+	if slices.ContainsFunc(self.unorderedClients(), primaryInWindow) {
 		// the primary is back in the window
 		self.stickyPrimary.ForgetDestination(destination)
 		return false
@@ -658,13 +667,46 @@ func (self *multiClientWindow) checkStickyPrimary(generation uint64) bool {
 	if err != nil || !back {
 		return true
 	}
+	if _, _, currentGeneration, remembered = self.stickyPrimary.Get(); !remembered || currentGeneration != generation {
+		return false
+	}
+	// no backup is held, tried or switched to once the primary is back
+	self.forgetStickyBackupHeld()
+	var clients []*multiClientChannel
+	waited := false
+	primaryBack := false
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		_, _, currentGeneration, remembered = self.stickyPrimary.Get()
+		waited = remembered && currentGeneration == generation && stickyExitProfile(self.performanceProfile)
+		if !waited {
+			return
+		}
+		for _, client := range self.clients {
+			if primaryInWindow(client) {
+				primaryBack = true
+				return
+			}
+		}
+		self.rememberStickyNamed(&self.stickyRedial, destination, stats)
+		clients = make([]*multiClientChannel, 0, len(self.clients))
+		for _, client := range self.clients {
+			clients = append(clients, client)
+		}
+	}()
+	if !waited {
+		return false
+	}
+	if primaryBack {
+		self.stickyPrimary.ForgetDestination(destination)
+		return false
+	}
 	loggerOrDefault(self.log).Infof("%s\n", relEvent(
 		"sticky_backup",
 		"primary", destination.Tail(),
 		"action", "return",
 	))
-	self.forgetStickyBackupHeld()
-	self.rememberStickyNamed(&self.stickyRedial, destination, stats)
 	for _, client := range clients {
 		if client.Destination() != destination {
 			client.Cancel()

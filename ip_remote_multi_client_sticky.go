@@ -296,8 +296,9 @@ type stickyNamedTake struct {
 
 // Holds an exit the user named for the next round in slot, one of the
 // window's stickyRedial, stickyBackupLoss or stickyBackupSwitch, and counts it:
-// a candidate listed before is of no use (stickyNamedRefuses). Called with no
-// window lock held.
+// a candidate listed before is of no use (stickyNamedRefuses). Takes
+// stickyNamedLock, then the slot's, so it may be called under the window
+// stateLock, as checkStickyPrimary does to remember with what it reads.
 func (self *multiClientWindow) rememberStickyNamed(slot *stickyRedial, destination MultiHopId, stats DestinationStats) {
 	self.stickyNamedLock.Lock()
 	defer self.stickyNamedLock.Unlock()
