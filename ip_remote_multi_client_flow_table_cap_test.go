@@ -2,9 +2,9 @@ package connect
 
 // The multi client's flow table cap (ip_remote_multi_client_flow_table_cap.go):
 // a new flow at MultiClientSettings.MaxFlowCount retires the cheapest held
-// generation through the reaper's own release, ranked as the tunnel nat ranks
-// its flows, and a live TCP connection keeps delivering through a burst of new
-// flows. The root cause, the table following the new flow rate behind the
+// generation through the reaper's own release, ranked by its recent activity
+// whatever its protocol, and a live TCP connection keeps delivering through a
+// burst of new flows. The root cause, the table following the new flow rate behind the
 // tunnel nat, is TestMemoryBoundMultiClientFlowTableFollowsTheTunnelNat.
 
 import (
@@ -48,19 +48,18 @@ func flowTableCapTestHeld(parent *RemoteUserNatMultiClient, update *multiClientC
 	return parent.flowUpdates[update], len(parent.flowUpdates)
 }
 
-// At the cap a new flow retires the cheapest held generation, as the tunnel
-// nat ranks its flows: a done one first, then the least recently active of
-// the flows that are not TCP, the unanswered connections and the connections
-// idle past MaxFlowCountTcpLiveTimeout, and a live connection only when every
+// At the cap a new flow retires the cheapest held generation: a done one
+// first, then the least recently active of the unanswered flows and the flows
+// idle past MaxFlowCountLiveTimeout, and a live connection only when every
 // generation held is one. Each live generation retired sends its source the
 // teardown an idle one gets; a done one sends none.
 func TestMultiClientFlowTableCapRetiresTheCheapestFlowFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const maxFlowCount = 4
 		parent := flowTableCapTestParent(t.Context(), maxFlowCount)
-		tcpLiveTimeout := parent.settings.MaxFlowCountTcpLiveTimeout
-		if tcpLiveTimeout != 300*time.Second {
-			t.Fatalf("the live timeout is %s, want the provider's TCP reaper of 300 s", tcpLiveTimeout)
+		liveTimeout := parent.settings.MaxFlowCountLiveTimeout
+		if liveTimeout != 300*time.Second {
+			t.Fatalf("the live timeout is %s, want the provider's TCP reaper of 300 s", liveTimeout)
 		}
 		port := 41000
 		// a second after the last packet, a new flow of protocol
@@ -105,14 +104,14 @@ func TestMultiClientFlowTableCapRetiresTheCheapestFlowFirst(t *testing.T) {
 		_, u2 := open(IpProtocolUdp)
 		_, syn := open(IpProtocolTcp)
 		_, u3 := openRetiring(IpProtocolUdp, u1, "a live connection stays though it is the least recently active")
-		_, u4 := openRetiring(IpProtocolUdp, u2, "the least recently active flow that is not TCP")
-		_, u5 := openRetiring(IpProtocolUdp, syn, "an unanswered connection goes by age with the flows that are not TCP")
+		_, u4 := openRetiring(IpProtocolUdp, u2, "the least recently active unanswered flow")
+		_, u5 := openRetiring(IpProtocolUdp, syn, "an unanswered connection goes by age with the unanswered datagrams")
 
-		time.Sleep(time.Until(liveTime.Add(tcpLiveTimeout - 2*time.Second)))
+		time.Sleep(time.Until(liveTime.Add(liveTimeout - 2*time.Second)))
 		_, u6 := openRetiring(IpProtocolUdp, u3, "a connection idle a second short of the live timeout stays live")
 		_, u7 := openRetiring(IpProtocolUdp, live, "a connection idle past the live timeout goes by age")
 
-		closedPath, closed := openRetiring(IpProtocolTcp, u4, "the least recently active flow that is not TCP")
+		closedPath, closed := openRetiring(IpProtocolTcp, u4, "the least recently active unanswered flow")
 		answer(closedPath, closed)
 		// both FINs acknowledged: the reaper's to take
 		parent.retireCompletedTcpFlow(closed)
@@ -120,7 +119,7 @@ func TestMultiClientFlowTableCapRetiresTheCheapestFlowFirst(t *testing.T) {
 
 		lives := []*multiClientChannelUpdate{}
 		for i, want := range []*multiClientChannelUpdate{u5, u6, u7, u8} {
-			path, update := openRetiring(IpProtocolTcp, want, fmt.Sprintf("live connection %d retires the least recently active flow that is not TCP", i))
+			path, update := openRetiring(IpProtocolTcp, want, fmt.Sprintf("live connection %d retires the least recently active unanswered flow", i))
 			answer(path, update)
 			lives = append(lives, update)
 		}
@@ -132,6 +131,81 @@ func TestMultiClientFlowTableCapRetiresTheCheapestFlowFirst(t *testing.T) {
 		}
 		if count := parent.flowTableCapRetiredCount.Load(); count != 12 {
 			t.Fatalf("the cap retired %d generations, want 12", count)
+		}
+	})
+}
+
+// A video call, three UDP flows answered and active every 100 ms, beside
+// answered TCP connections that sit idle once their page loaded: at the cap a
+// new connection retires the idle connection longest idle, and never a flow of
+// the call while an idle connection is held. Before, every flow but TCP ranked
+// with the unanswered ones, so the first new connection at the cap retired a
+// flow of the call (owner 2026-12-19: rank by recent activity, not protocol).
+func TestMultiClientFlowTableCapKeepsAnActiveCallOverIdleConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const maxFlowCount = 32
+		parent := flowTableCapTestParent(t.Context(), maxFlowCount)
+		port := 43000
+		// a flow answered at its first packet, as a page's connection or a
+		// call's media flow is
+		open := func(protocol IpProtocol) *multiClientChannelUpdate {
+			path := flowReaperTestPath(4, protocol, port)
+			port += 1
+			update, _, _ := parent.sendUpdate(path, flowPin{})
+			if update == nil {
+				t.Fatalf("flow %d was not opened", path.SourcePort)
+			}
+			update.receivedInbound.Store(true)
+			parent.stateLock.Lock()
+			parent.touchFlowUpdateWithLock(update, time.Now())
+			parent.stateLock.Unlock()
+			return update
+		}
+		call := []*multiClientChannelUpdate{}
+		for range 3 {
+			call = append(call, open(IpProtocolUdp))
+		}
+		// the call's packets, every 100 ms
+		talk := func(d time.Duration) {
+			for range d / (100 * time.Millisecond) {
+				time.Sleep(100 * time.Millisecond)
+				parent.stateLock.Lock()
+				for _, update := range call {
+					if update.IsDone() {
+						parent.stateLock.Unlock()
+						t.Fatalf("a flow of the call was retired")
+					}
+					parent.touchFlowUpdateWithLock(update, time.Now())
+				}
+				parent.stateLock.Unlock()
+			}
+		}
+		// pages load and their connections sit idle; the table fills, and
+		// each new connection then retires the one idle longest
+		idles := []*multiClientChannelUpdate{}
+		for range 4 * maxFlowCount {
+			talk(time.Second)
+			idles = append(idles, open(IpProtocolTcp))
+			flowTableCapTestTeardownCount(parent)
+		}
+		// the oldest went first: every one retired is older than every one held
+		held := 0
+		for i, update := range idles {
+			if update.IsDone() {
+				if 0 < held {
+					t.Fatalf("connection %d was retired while an older idle one is held", i)
+				}
+				continue
+			}
+			held += 1
+		}
+		if want := maxFlowCount - len(call); held != want {
+			t.Fatalf("the table holds %d of the idle connections, want %d beside the call", held, want)
+		}
+		for _, update := range call {
+			if update.IsDone() {
+				t.Fatalf("a flow of the call was retired")
+			}
 		}
 	})
 }
@@ -213,10 +287,12 @@ func TestMultiClientMaxFlowCountIsTheLowerOfItsOwnAndTheTunnelNats(t *testing.T)
 	}
 }
 
-// A live TCP connection, the least recently active flow of all, keeps its
-// generation and keeps delivering while a real multi client takes four times
-// its cap of new UDP flows, and its app gets no reset.
-func TestMultiClientFlowTableCapKeepsALiveTcpConnectionDelivering(t *testing.T) {
+// An active TCP connection keeps its generation and keeps delivering while a
+// real multi client takes four times its cap of new UDP flows, each answered,
+// and its app gets no reset: the cap retires the least recently active flow,
+// and the connection's exchanges between the new flows keep it more recently
+// active than most of them, whatever its protocol.
+func TestMultiClientFlowTableCapKeepsAnActiveTcpConnectionDelivering(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -246,11 +322,15 @@ func TestMultiClientFlowTableCapKeepsALiveTcpConnectionDelivering(t *testing.T) 
 		if connection == nil || !connection.receivedInbound.Load() {
 			t.Fatalf("the connection has no answered generation")
 		}
-		// every new flow is more recently active than the connection
+		// the first new flows are more recently active than the connection,
+		// until its next exchange
 		harness.sleep(time.Second)
 
 		port := 40000
-		for range 4 * maxFlowCount {
+		for i := range 4 * maxFlowCount {
+			if 0 < i && i%(maxFlowCount/2) == 0 {
+				exchange(fmt.Sprintf("after %d new flows", i))
+			}
 			udp := reraceUdpFlow(4, 1, port)
 			port += 1
 			if !harness.send(ipOosUdpPacket(udp, []byte("ping"))) {
@@ -264,12 +344,12 @@ func TestMultiClientFlowTableCapKeepsALiveTcpConnectionDelivering(t *testing.T) 
 			t.Fatalf("the cap retired %d generations, want at least %d", count, 3*maxFlowCount)
 		}
 		if update := harness.update(path); update != connection || connection.IsDone() {
-			t.Fatalf("the live connection was retired")
+			t.Fatalf("the active connection was retired")
 		}
 		exchange("after the burst")
 		for _, packet := range harness.delivered(path) {
 			if parsed, err := ParseIpPath(packet.packet); err == nil && parsed.Protocol == IpProtocolTcp && parsed.Rst {
-				t.Fatalf("the app got a reset for its live connection at +%s", packet.at.Sub(harness.start))
+				t.Fatalf("the app got a reset for its active connection at +%s", packet.at.Sub(harness.start))
 			}
 		}
 	})

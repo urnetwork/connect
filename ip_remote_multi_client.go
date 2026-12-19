@@ -295,7 +295,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// own cap lowers it
 		MaxFlowCount: 16 * 1024,
 		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
-		MaxFlowCountTcpLiveTimeout: 300 * time.Second,
+		MaxFlowCountLiveTimeout: 300 * time.Second,
 
 		// a window's ipv6 minimum from dualstack providers, dualproto
 		// providers before tcp ones, and the limited window for the tcp
@@ -818,8 +818,8 @@ type MultiClientSettings struct {
 	TcpSequenceIdleTimeout time.Duration
 	// The most flow generations the multi client holds
 	// (ip_remote_multi_client_flow_table_cap.go). A new flow at the cap first
-	// retires one held generation, the cheapest to lose as the tunnel nat ranks
-	// its flows, least recently active first, so the table follows this count
+	// retires one held generation, the cheapest to lose by its recent activity,
+	// least recently active first, so the table follows this count
 	// and not the rate of new flows times the idle timeouts above. With a
 	// TunnelNat the cap is the lower of this and the nat's MaxFlowCount (4,096
 	// on the iOS extension): every flow crosses the nat, so a generation past
@@ -828,14 +828,14 @@ type MultiClientSettings struct {
 	// generation with its indexes. Non-positive sets no cap of its own: the
 	// tunnel nat's holds when one is set, and none otherwise.
 	MaxFlowCount int
-	// At the cap, a TCP connection answered by its last packet and active within
-	// this is live, retired only when every generation held is one (see
-	// MaxFlowCount). 300 s, the provider's TCP idle reaper
-	// (DefaultTcpBufferSettings), as the tunnel nat ranks its connections: one
-	// idle past it is gone at its provider. Non-positive keeps every answered
-	// connection live until its idle timeout.
-	MaxFlowCountTcpLiveTimeout time.Duration
-	WindowSizes                map[WindowType]WindowSizeSettings
+	// At the cap, a flow of any protocol answered by its last packet and active
+	// within this is live, retired only when every generation held is one, the
+	// least recently active first (see MaxFlowCount). 300 s, the provider's TCP
+	// idle reaper (DefaultTcpBufferSettings), as the tunnel nat ranks its
+	// connections: one idle past it is gone at its provider. Non-positive keeps
+	// every answered flow live until its idle timeout.
+	MaxFlowCountLiveTimeout time.Duration
+	WindowSizes             map[WindowType]WindowSizeSettings
 	// Positive limits cap only default windows; explicit profiles and fixed
 	// destinations keep their caller-selected topology. Zero is unchanged.
 	WindowSizeLimit int
