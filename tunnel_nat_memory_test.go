@@ -1,10 +1,10 @@
 package connect
 
 // The tunnel nat's ledger (tunnel_nat_ports.go, "Memory"): each flow is
-// charged its own state for its life and the tables their entries at the most
+// counted its own state for its life and the tables their entries at the most
 // flows they have held, the cap is what the ledger holds, a full table evicts
-// within it, a new flow the ledger refuses is dropped while live flows pass,
-// and what a table really holds is within its charge.
+// within it, a full ledger never refuses a new flow, and what a table really
+// holds is within its count.
 
 import (
 	"encoding/binary"
@@ -43,12 +43,12 @@ func tunnelNatMemoryTestCounts(tunnelNat *TunnelNat) (flowCount int, tableCharge
 }
 
 // A ledger of 64 KiB holds (64 KiB - 576) / (96 + 352) = 145 flows. Each new
-// flow reserves the open's 576 bytes and keeps 448 while the tables grow, 96
+// flow counts the open's 576 bytes and keeps 448 while the tables grow, 96
 // once they have held as many; a flow that ends gives back its 96, by
 // expiry, by a new connection on its tuple, or with its tun's mapping, and the
 // tables keep theirs, as Go's maps keep their size. A packet of a live flow
-// reserves nothing.
-func TestTunnelNatChargesEachFlowItsMeasuredCost(t *testing.T) {
+// counts nothing, and the ledger admits nothing for the flows.
+func TestTunnelNatCountsEachFlowItsMeasuredCost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		defaults := DefaultTunnelNatSettings()
 		flowBytes, tableBytes, openBytes := defaults.FlowMemoryByteCount, defaults.FlowTableMemoryByteCount, defaults.FlowOpenMemoryByteCount
@@ -58,16 +58,15 @@ func TestTunnelNatChargesEachFlowItsMeasuredCost(t *testing.T) {
 		if want := int((64*1024 - openBytes) / (flowBytes + tableBytes)); tunnelNat.MaxFlowCount() != want {
 			t.Fatalf("the nat holds up to %d flows, want %d", tunnelNat.MaxFlowCount(), want)
 		}
-		opens := 0
 		check := func(what string) {
 			t.Helper()
 			flowCount, tableChargedFlowCount := tunnelNatMemoryTestCounts(tunnelNat)
 			want := ByteCount(flowCount)*flowBytes + ByteCount(tableChargedFlowCount)*tableBytes
-			if used := budget.UsedByteCount(); used != want {
-				t.Fatalf("%s: the ledger holds %d, want %d for %d flows and tables that have held %d", what, used, want, flowCount, tableChargedFlowCount)
+			if counted := budget.CountedByteCount(); counted != want {
+				t.Fatalf("%s: the ledger counts %d, want %d for %d flows and tables that have held %d", what, counted, want, flowCount, tableChargedFlowCount)
 			}
-			if reserved, _ := budget.Counts(); reserved != ByteCount(opens)*openBytes {
-				t.Fatalf("%s: %d reserved in all, want an open's %d for each of %d opens", what, reserved, openBytes, opens)
+			if reserved, _ := budget.Counts(); reserved != 0 || budget.UsedByteCount() != 0 {
+				t.Fatalf("%s: %d admitted in all, %d held, want none", what, reserved, budget.UsedByteCount())
 			}
 		}
 		datagram := func(port uint16) bool {
@@ -79,7 +78,6 @@ func TestTunnelNatChargesEachFlowItsMeasuredCost(t *testing.T) {
 			if !datagram(uint16(40000 + i)) {
 				t.Fatalf("flow %d was refused", i)
 			}
-			opens += 1
 		}
 		check("10 flows")
 		if !datagram(40000) {
@@ -95,7 +93,6 @@ func TestTunnelNatChargesEachFlowItsMeasuredCost(t *testing.T) {
 			if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 1024, remote, 443, tcpFlagSyn, seq)) {
 				t.Fatal("a SYN was refused")
 			}
-			opens += 1
 		}
 		syn(1)
 		check("a connection")
@@ -110,7 +107,6 @@ func TestTunnelNatChargesEachFlowItsMeasuredCost(t *testing.T) {
 		if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 1025, remote, 443, tcpFlagSyn, 1)) {
 			t.Fatal("a SYN was refused")
 		}
-		opens += 1
 		check("the idle flows expired")
 		if flowCount, tableChargedFlowCount := tunnelNatMemoryTestCounts(tunnelNat); flowCount != 2 || tableChargedFlowCount != 11 {
 			t.Fatalf("%d flows in tables that have held %d, want 2 in tables that have held 11", flowCount, tableChargedFlowCount)
@@ -119,8 +115,8 @@ func TestTunnelNatChargesEachFlowItsMeasuredCost(t *testing.T) {
 		// the tun's mapping ends with its flows
 		unmap()
 		check("the mapping ended")
-		if used := budget.UsedByteCount(); used != 11*tableBytes {
-			t.Fatalf("the ledger holds %d after the mapping ended, want the tables' %d", used, 11*tableBytes)
+		if counted := budget.CountedByteCount(); counted != 11*tableBytes {
+			t.Fatalf("the ledger counts %d after the mapping ended, want the tables' %d", counted, 11*tableBytes)
 		}
 	})
 }
@@ -171,8 +167,8 @@ func TestTunnelNatRemakesItsTablesOnceACapOfFlowsHasEnded(t *testing.T) {
 		if flowCount != 2 || tableChargedFlowCount != 2 {
 			t.Fatalf("%d flows in tables that have held %d, want 2 in remade tables that have held 2", flowCount, tableChargedFlowCount)
 		}
-		if used, want := budget.UsedByteCount(), 2*(defaults.FlowMemoryByteCount+defaults.FlowTableMemoryByteCount); used != want {
-			t.Fatalf("the ledger holds %d after the remake, want %d", used, want)
+		if counted, want := budget.CountedByteCount(), 2*(defaults.FlowMemoryByteCount+defaults.FlowTableMemoryByteCount); counted != want {
+			t.Fatalf("the ledger counts %d after the remake, want %d", counted, want)
 		}
 		segment := tunnelNatPortsTestSegment(t, local, 1024, remote, 443, tcpFlagAck, 3)
 		if !tunnelNat.Egress(segment) || tunnelNatTestSourcePort(t, segment) != connectionPort {
@@ -185,9 +181,9 @@ func TestTunnelNatRemakesItsTablesOnceACapOfFlowsHasEnded(t *testing.T) {
 }
 
 // A full table evicts a sixteenth of its cap as one without a ledger does,
-// and the ledger, which holds the cap less an open, never refuses the next
-// flow: offered four times its cap, the nat drops nothing and holds at most
-// its cap. With no ledger the count cap stands and nothing is charged, and a
+// and its count stays within the ledger, which holds the cap less an open:
+// offered four times its cap, the nat drops nothing and holds at most its
+// cap. With no ledger the count cap stands and nothing is counted, and a
 // ledger caps the table at most at the count cap.
 func TestTunnelNatFullTableEvictsWithinItsLedger(t *testing.T) {
 	budget := NewTransferMemoryBudget(64 * 1024)
@@ -207,11 +203,11 @@ func TestTunnelNatFullTableEvictsWithinItsLedger(t *testing.T) {
 	if maxFlowCount < flowCount || maxFlowCount < tableChargedFlowCount {
 		t.Fatalf("%d flows in tables that have held %d, past the cap of %d", flowCount, tableChargedFlowCount, maxFlowCount)
 	}
-	if used, want := budget.UsedByteCount(), ByteCount(flowCount)*defaults.FlowMemoryByteCount+ByteCount(tableChargedFlowCount)*defaults.FlowTableMemoryByteCount; used != want {
-		t.Fatalf("the ledger holds %d, want %d for %d flows in tables that have held %d", used, want, flowCount, tableChargedFlowCount)
+	if counted, want := budget.CountedByteCount(), ByteCount(flowCount)*defaults.FlowMemoryByteCount+ByteCount(tableChargedFlowCount)*defaults.FlowTableMemoryByteCount; counted != want {
+		t.Fatalf("the ledger counts %d, want %d for %d flows in tables that have held %d", counted, want, flowCount, tableChargedFlowCount)
 	}
-	if budget.TotalByteCount() < budget.UsedByteCount()+defaults.FlowOpenMemoryByteCount {
-		t.Fatalf("the ledger holds %d of %d, leaving no room for an open", budget.UsedByteCount(), budget.TotalByteCount())
+	if budget.TotalByteCount() < budget.CountedByteCount()+defaults.FlowOpenMemoryByteCount {
+		t.Fatalf("the ledger counts %d of %d, leaving no room for an open", budget.CountedByteCount(), budget.TotalByteCount())
 	}
 
 	unbudgeted := NewTunnelNatWithSettings(DefaultTunnelNatSettings())
@@ -234,16 +230,17 @@ func TestTunnelNatFullTableEvictsWithinItsLedger(t *testing.T) {
 }
 
 // A device's tunnel nat share is a child of its transfer root, which other
-// owners fill. A new flow the full root refuses is dropped and counted; the
-// packets of live flows, both ways, take nothing from the ledger and pass;
-// once the root has room the new flow opens.
-func TestTunnelNatLedgerRefusalDropsOnlyNewFlows(t *testing.T) {
+// owners fill. A flow is small work, counted and never refused: a new flow in
+// a full root opens and drops nothing, and the packets of live flows, both
+// ways, count nothing more. The strict charging dropped the new flow.
+func TestTunnelNatFullRootNeverRefusesANewFlow(t *testing.T) {
 	root := NewTransferMemoryBudget(64 * 1024)
 	ledger := NewTransferMemoryBudgetWithParent(16*1024, root)
 	other := NewTransferMemoryBudgetWithParent(64*1024, root)
 	local, remote, _ := tunnelNatPortsTestAddrs(false)
 	tunnelNat, _ := tunnelNatMemoryTestNat(t, ledger, local)
 	entry := tunnelNatTestEntries(false)[0]
+	defaults := DefaultTunnelNatSettings()
 
 	datagram := tunnelNatTestPacketWithPorts(t, "udp", local, 40000, remote, 443, nil)
 	if !tunnelNat.Egress(datagram) {
@@ -263,13 +260,17 @@ func TestTunnelNatLedgerRefusalDropsOnlyNewFlows(t *testing.T) {
 	if !other.TryReserve(fill) {
 		t.Fatal("the other owner could not fill the root")
 	}
-	used := ledger.UsedByteCount()
-	if tunnelNat.Egress(tunnelNatTestPacketWithPorts(t, "udp", local, 40001, remote, 443, nil)) {
-		t.Fatal("a new flow opened in a full root")
+	counted := ledger.CountedByteCount()
+	if !tunnelNat.Egress(tunnelNatTestPacketWithPorts(t, "udp", local, 40001, remote, 443, nil)) {
+		t.Fatal("a new flow was refused in a full root")
 	}
-	if drops := tunnelNat.MappedSourceDropCount(); drops != 1 {
-		t.Fatalf("%d packets counted dropped, want the new flow's 1", drops)
+	if drops := tunnelNat.MappedSourceDropCount(); drops != 0 {
+		t.Fatalf("%d packets counted dropped, want none", drops)
 	}
+	if want := counted + defaults.FlowMemoryByteCount + defaults.FlowTableMemoryByteCount; ledger.CountedByteCount() != want || root.CountedByteCount() != want {
+		t.Fatalf("the ledger counts %d and the root %d after the new flow, want %d", ledger.CountedByteCount(), root.CountedByteCount(), want)
+	}
+	counted = ledger.CountedByteCount()
 	if !tunnelNat.Egress(tunnelNatTestPacketWithPorts(t, "udp", local, 40000, remote, 443, nil)) {
 		t.Fatal("a live flow's datagram was dropped in a full root")
 	}
@@ -279,14 +280,10 @@ func TestTunnelNatLedgerRefusalDropsOnlyNewFlows(t *testing.T) {
 	if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 1024, remote, 443, tcpFlagAck, 2)) {
 		t.Fatal("a live connection's segment was dropped in a full root")
 	}
-	if ledger.UsedByteCount() != used {
-		t.Fatalf("the ledger holds %d after live flows' packets, want %d", ledger.UsedByteCount(), used)
+	if ledger.CountedByteCount() != counted || ledger.UsedByteCount() != 0 {
+		t.Fatalf("the ledger counts %d and admits %d after live flows' packets, want %d and none", ledger.CountedByteCount(), ledger.UsedByteCount(), counted)
 	}
-
 	other.Release(fill)
-	if !tunnelNat.Egress(tunnelNatTestPacketWithPorts(t, "udp", local, 40001, remote, 443, nil)) {
-		t.Fatal("a new flow was refused once the root had room")
-	}
 }
 
 // What a tunnel nat really holds is within its charge, measured at the caps of
@@ -353,20 +350,19 @@ func TestTunnelNatFlowMemory(t *testing.T) {
 		for _, packet := range packets[:warmCount] {
 			egress(packet)
 		}
-		reservedBefore, _ := budget.Counts()
 		allocatedBefore := allocated()
 		for _, packet := range packets[warmCount:maxFlowCount] {
 			egress(packet)
 		}
 		openCount := int64(maxFlowCount - warmCount)
 		allocatedPerOpen := (allocated() - allocatedBefore) / openCount
-		reservedAfter, _ := budget.Counts()
-		reservedPerOpen := int64(reservedAfter-reservedBefore) / openCount
+		// each open counts its charge before it opens
+		reservedPerOpen := int64(DefaultTunnelNatSettings().FlowOpenMemoryByteCount)
 		for _, packet := range packets[maxFlowCount:] {
 			egress(packet)
 		}
 		held := heap() - heapBefore
-		charged := int64(budget.UsedByteCount())
+		charged := int64(budget.CountedByteCount())
 		flowCount, _ := tunnelNatMemoryTestCounts(tunnelNat)
 		t.Logf("share=%d cap=%d open: allocated/op=%d reserved/op=%d; full with %d offered: flows=%d heap=%d (%.0f a flow) charged=%d",
 			share, maxFlowCount, allocatedPerOpen, reservedPerOpen, len(packets), flowCount, held, float64(held)/float64(flowCount), charged)

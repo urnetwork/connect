@@ -87,19 +87,19 @@ package connect
 // default cap of 16,384 flows.
 //
 // Memory: with a ledger (TunnelNatSettings.MemoryBudget, the sdk's tunnel nat
-// share of its device's memory) each flow is charged its real cost, under the
-// table's lock. A new flow reserves what its open allocates
-// (FlowOpenMemoryByteCount) before it opens, and once it has opened keeps
-// its own state (FlowMemoryByteCount) for its life and gives back the rest.
-// The tables are charged for the most flows they have held at once since
-// they were made (FlowTableMemoryByteCount each), from the open that first
-// held that many: Go's maps keep their size once grown, so that charge is
-// held until the tables are remade, a cap's worth of ended flows later. The
-// cap is the ledger's total, less one open, over a flow's own and table
-// charges, so a full table that evicts always finds room in the ledger for
-// its next flow; a new flow the ledger refuses, its root full of other
-// owners, is dropped as one with no room is. A live flow's packets take
-// nothing from the ledger.
+// share of its device's memory) each flow is counted at its real cost, under
+// the table's lock (TransferMemoryBudget.Count). A new flow counts what its
+// open allocates (FlowOpenMemoryByteCount) before it opens, and once it has
+// opened keeps its own state (FlowMemoryByteCount) for its life and gives
+// back the rest. The tables are counted for the most flows they have held at
+// once since they were made (FlowTableMemoryByteCount each), from the open
+// that first held that many: Go's maps keep their size once grown, so that
+// count is held until the tables are remade, a cap's worth of ended flows
+// later. A flow is small work: the ledger never refuses one (owner
+// 2026-12-19: count all, limit the big). The cap, a plain count, is the
+// ledger's total, less one open, over a flow's own and table counts, so a
+// full table's flows count what the share was sized for. A live flow's
+// packets count nothing.
 
 import (
 	cryptorand "crypto/rand"
@@ -545,7 +545,7 @@ func (self *tunnelNatPorts) removeWithLock(flow *tunnelNatPortFlow) {
 	}
 	self.removedFlowCount += 1
 	if self.memory.budget != nil && 0 < self.memory.flowByteCount {
-		self.memory.budget.Release(self.memory.flowByteCount)
+		self.memory.budget.Uncount(self.memory.flowByteCount)
 	}
 }
 
@@ -576,24 +576,24 @@ func (self *tunnelNatPorts) remakeTablesWithLock() {
 	// the next eviction makes candidates for the flows the table holds then
 	self.evictionCandidates = nil
 	if self.memory.budget != nil && len(self.flows) < self.tableChargedFlowCount {
-		self.memory.budget.Release(ByteCount(self.tableChargedFlowCount-len(self.flows)) * self.memory.tableByteCount)
+		self.memory.budget.Uncount(ByteCount(self.tableChargedFlowCount-len(self.flows)) * self.memory.tableByteCount)
 	}
 	self.tableChargedFlowCount = len(self.flows)
 }
 
-// Reserves what a new flow's open allocates, before it opens; false when the
-// ledger refuses it. True without a ledger.
-func (self *tunnelNatPorts) reserveOpenWithLock() bool {
-	if self.memory.budget == nil || self.memory.openByteCount <= 0 {
-		return true
+// Counts what a new flow's open allocates, before it opens. The ledger never
+// refuses it: a tunnel nat flow is small work, counted only, and the table's
+// count cap bounds the flows (see the file comment).
+func (self *tunnelNatPorts) countOpenWithLock() {
+	if self.memory.budget != nil && 0 < self.memory.openByteCount {
+		self.memory.budget.Count(self.memory.openByteCount)
 	}
-	return self.memory.budget.TryReserve(self.memory.openByteCount)
 }
 
-// Gives back an open's reservation when no flow opened.
-func (self *tunnelNatPorts) releaseOpenWithLock() {
+// Gives back an open's count when no flow opened.
+func (self *tunnelNatPorts) uncountOpenWithLock() {
 	if self.memory.budget != nil && 0 < self.memory.openByteCount {
-		self.memory.budget.Release(self.memory.openByteCount)
+		self.memory.budget.Uncount(self.memory.openByteCount)
 	}
 }
 
@@ -617,7 +617,7 @@ func (self *tunnelNatPorts) addWithLock(flow *tunnelNatPortFlow) {
 		kept += self.memory.tableByteCount
 	}
 	if given := self.memory.openByteCount - kept; 0 < given {
-		self.memory.budget.Release(given)
+		self.memory.budget.Uncount(given)
 	}
 }
 
@@ -723,8 +723,8 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time, tcp bool) bool {
 // flags and seq are a TCP segment's, and needIpv4Id says the packet is an
 // IPv4 datagram without DF. Returns what the packet takes from the flow. False
 // drops the packet: a TCP segment other than an opening SYN with no flow,
-// which reports noConnection unless it is a reset, or a new flow with no room,
-// no room in the ledger, or no pair free.
+// which reports noConnection unless it is a reset, or a new flow with no room
+// or no pair free.
 func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags byte, seq uint32, needIpv4Id bool, now time.Time) (leave tunnelNatPortLeave, ok bool, noConnection bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -740,17 +740,15 @@ func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags by
 		if tcp && !opening {
 			return tunnelNatPortLeave{}, false, flags&tcpFlagRst == 0
 		}
-		// the open's charge, before anything is evicted for it
-		if !self.reserveOpenWithLock() {
-			return tunnelNatPortLeave{}, false, false
-		}
+		// the open's count, before anything is evicted for it
+		self.countOpenWithLock()
 		if !self.makeRoomWithLock(now, tcp) {
-			self.releaseOpenWithLock()
+			self.uncountOpenWithLock()
 			return tunnelNatPortLeave{}, false, false
 		}
 		entryIndex, port, ok := self.allocateWithLock(key.protocol, key.remote.addr)
 		if !ok {
-			self.releaseOpenWithLock()
+			self.uncountOpenWithLock()
 			return tunnelNatPortLeave{}, false, false
 		}
 		flow = &tunnelNatPortFlow{
