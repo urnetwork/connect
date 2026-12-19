@@ -98,6 +98,10 @@ type streamAuthorizationState struct {
 	pending                   map[Id]*protocol.StreamOpen
 	closed                    bool
 	now                       func() time.Time
+	// the ledger the records and the pending grants are counted in
+	// (StreamManagerSettings.MemoryBudget), and what they count there now
+	memoryBudget     *TransferMemoryBudget
+	countedByteCount ByteCount
 }
 
 // A nonpositive cap in settings takes the unscaled default.
@@ -116,12 +120,47 @@ func newStreamAuthorizationState(settings *StreamManagerSettings) *streamAuthori
 		pending:      map[Id]*protocol.StreamOpen{},
 		clockWorkers: newLifecycleAdmission(),
 		now:          time.Now,
+		memoryBudget: settings.MemoryBudget,
 	}
 }
+
+// What a record holds while the manager keeps it, measured
+// (TestStreamAuthorizationLedgerCountsWhatTheRecordsHold): the record, its
+// entry in the records map and its place in the expiries, 163 bytes a record
+// of 2,048 live leases, and a margin.
+const streamAuthorizationRecordMemoryByteCount = ByteCount(176)
+
+// What a pending grant holds, measured as a record is: its copy of the
+// StreamOpen and its entry in the pending map, 281 bytes a grant of 2,048,
+// and a margin.
+const streamAuthorizationPendingMemoryByteCount = ByteCount(304)
+
+// Counts what the records and the pending grants hold in the manager's ledger
+// (StreamManagerSettings.MemoryBudget), never refused; nothing once the
+// manager has closed, when they go with its client. Each change to the
+// records or the pending grants recounts before it gives up the state's lock.
+func (self *streamAuthorizationState) recountWithLock() {
+	if self.memoryBudget == nil {
+		return
+	}
+	byteCount := ByteCount(0)
+	if !self.closed {
+		byteCount = ByteCount(len(self.records))*streamAuthorizationRecordMemoryByteCount +
+			ByteCount(len(self.pending))*streamAuthorizationPendingMemoryByteCount
+	}
+	if self.countedByteCount < byteCount {
+		self.memoryBudget.Count(byteCount - self.countedByteCount)
+	} else if byteCount < self.countedByteCount {
+		self.memoryBudget.Uncount(self.countedByteCount - byteCount)
+	}
+	self.countedByteCount = byteCount
+}
+
 func (self *StreamManager) closeAuthorizations() {
 	state := self.authorization
 	state.Lock()
 	defer state.Unlock()
+	defer state.recountWithLock()
 	state.closed = true
 	if state.clockCancel != nil {
 		state.clockCancel()
@@ -146,6 +185,7 @@ func (self *StreamManager) authorizeStreamOpen(open *protocol.StreamOpen, run fu
 	state := self.authorization
 	state.Lock()
 	defer state.Unlock()
+	defer state.recountWithLock()
 	if state.closed || self.ctx.Err() != nil {
 		return nil
 	}
@@ -291,6 +331,7 @@ func (self *StreamManager) expireDueStreamAuthorizations() {
 	state := self.authorization
 	state.Lock()
 	defer state.Unlock()
+	defer state.recountWithLock()
 	// this fire took the armed deadline, whatever re-armed it meanwhile
 	state.expiryArmedDeadline = time.Time{}
 	if state.closed {
@@ -327,6 +368,7 @@ func (self *StreamManager) retireStreamAuthorization(id Id, generation []byte) {
 	state := self.authorization
 	state.Lock()
 	defer state.Unlock()
+	defer state.recountWithLock()
 	record := state.records[id]
 	pending := state.pending[id]
 	if record == nil && pending != nil {
@@ -484,6 +526,7 @@ func (self *StreamManager) retireAbsentAuthorizations(keep map[Id]bool) {
 	state := self.authorization
 	state.Lock()
 	defer state.Unlock()
+	defer state.recountWithLock()
 	// Pending slots reserve record capacity, so omission can create a durable
 	// retirement fence before a selected clock replay reaches admission.
 	for id, open := range state.pending {

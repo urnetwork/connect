@@ -87,6 +87,14 @@ type StreamManagerSettings struct {
 	// StreamOpen; they count toward MaxStreamAuthorizationRecordCount too.
 	// Nonpositive takes the unscaled default.
 	MaxPendingStreamAuthorizationCount int
+	// The ledger the stream authorization records and the pending grants are
+	// counted in at their measured cost while the manager holds them
+	// (streamAuthorizationRecordMemoryByteCount,
+	// streamAuthorizationPendingMemoryByteCount): small work, counted and
+	// never refused, the caps above bounding it (owner 2026-12-19: count all,
+	// limit the big). The sdk's device counts them in its connect ledger. nil
+	// counts nothing.
+	MemoryBudget *TransferMemoryBudget
 }
 
 type StreamManager struct {
