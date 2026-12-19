@@ -6138,6 +6138,79 @@ paths:
         "404":
           description: x402 is not configured or not enabled on this deployment.
 
+  /x402/agent/{sku_id}:
+    post:
+      tags: [Other]
+      summary: Quote or buy one agent sku, with or without an account
+      description: |
+        One agent sku's route (`team_1month`, a data pack, `compute_credit_<N>`
+        in $5 steps to $100), so each is a resource of its own for x402
+        discovery. Without a network session it is `POST /x402/purchase`'s
+        402 before sign-in: quoted 402 with the Bazaar's discovery extension,
+        and paid, an agent-only network made once per settle transaction with
+        its `api_key` and `seedphrase` answered once. Signed in, it buys for
+        that network, within the agent key's caps. The body may be empty, or
+        name `network`; `sku_id`, when given, must match the path.
+      operationId: x402AgentPurchase
+      parameters:
+        - name: sku_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: network
+          in: query
+          required: false
+          description: the x402 v1 name of the network paid on, when the payment does not name one
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Paid. With no account, the network made and its credentials, shown once.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: An unknown sku, or one an agent without an account may not buy.
+        "402":
+          description: The sku's x402 terms (v2 in the PAYMENT-REQUIRED header, v1 in the body).
+        "409":
+          description: The payment was used already; nothing was made.
+        "429":
+          description: The paid agent sign-ups are at today's budget; nothing was charged.
+
+  /.well-known/x402:
+    get:
+      tags: [Other]
+      summary: x402 discovery of the agents' sku routes
+      description: |
+        With no sign-in: `version` 1, `resources` (the `POST /x402/agent/{sku_id}`
+        urls, the Team month first, never the Pro month) and `instructions`,
+        as x402scan reads them.
+      operationId: x402WellKnown
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - resources
+                properties:
+                  version:
+                    type: integer
+                  resources:
+                    type: array
+                    items:
+                      type: string
+                  instructions:
+                    type: string
+        "404":
+          description: x402 is off.
+
   /x402/purchase:
     post:
       tags: [Other]
@@ -6150,7 +6223,20 @@ paths:
         SAME request with the signed payment in `PAYMENT-SIGNATURE` (v2) or
         `X-PAYMENT` (v1), which is settled and granted. The receipt is the
         body and, in the payment's version, the `PAYMENT-RESPONSE` (v2) or
-        `X-PAYMENT-RESPONSE` (v1) header. Requires a network session.
+        `X-PAYMENT-RESPONSE` (v1) header.
+
+        Without a network session (owner 2026-12-18, "Yes, 402 before
+        sign-in"), the agents' skus are quoted and sold: a Team month, data
+        packs and compute credit, never `pro_1month` and no seat. With no
+        body the Team month is quoted. The v2 terms declare the Bazaar's
+        discovery extension (`extensions.bazaar`) and the service's metadata
+        with a PNG icon. A payment, within the paid agent sign-ups' daily
+        budget (429 before anything moves when it is reached), makes an
+        agent-only network bound to the paying wallet, once per settle
+        transaction, grants the sku to it, and answers its `api_key` and
+        `seedphrase` once (`created_network`); the same payment again is
+        refused 409 and makes nothing. `POST /x402/agent/{sku_id}` is the
+        same for one sku, and `GET /.well-known/x402` lists those routes.
 
         The terms' `error` states the price. The x402 SDK clients refuse any
         payment over $1 unless their per-payment cap is raised
