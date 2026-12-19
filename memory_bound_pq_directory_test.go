@@ -144,6 +144,10 @@ func memoryBoundPqDirectoryMeasure(t *testing.T, recordCount int, signer *platfo
 		settings.Now = clock.Now
 		settings.NetworkHosts = []string{testExtenderNetworkHost}
 		settings.Store = store
+		// no cap, so the round holds its records whatever the budget sets
+		// the caps to
+		settings.MaxActiveRecordCount = 0
+		settings.MaxAddressCount = 0
 		// no save until the round's own
 		settings.SaveTimeout = time.Hour
 		policy := newPlatformAuthTestPolicy(t, platformAuthTestKey(t, 0x01), nil)
@@ -218,7 +222,8 @@ func memoryBoundPqDirectoryMeasure(t *testing.T, recordCount int, signer *platfo
 // proof included (4,662 bytes a record, G8), persists it and reads it back at
 // every start. A PQ-on client's feed brings a proof with every record; the
 // iOS client is a feed client with its stream held open (the sdk's feed
-// role), and its directory keeps up to MaxActiveRecordCount (512) records. In
+// role), and its directory kept up to MaxActiveRecordCount (512, 64 now at
+// its budget) records. In
 // log mode the proof is checked once, when the record applies, and never read
 // again. So the proofs are a count no ledger charges, and what they add to
 // the records the directory retains, and to what a start's load of the stored
@@ -237,7 +242,8 @@ func TestMemoryBoundPqExtenderDirectoryProofsFitTheUnledgeredAllowance(t *testin
 	}
 	withMemoryBoundPqIos(t, func() {
 		signer := newPlatformSignatureTestSigner(t, platformAuthTestKey(t, 0x01), 0x61, protocol.PlatformKeyPurposeExtenderDirectory)
-		maxActiveRecordCount := DefaultExtenderDirectorySettings().MaxActiveRecordCount
+		// the cap at or above the reference budget; 64 at this one
+		const maxActiveRecordCount = 512
 		rounds := []memoryBoundPqDirectoryRound{}
 		for _, recordCount := range []int{64, 256, maxActiveRecordCount} {
 			rounds = append(rounds, memoryBoundPqDirectoryMeasure(t, recordCount, signer))

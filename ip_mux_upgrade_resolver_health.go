@@ -343,7 +343,11 @@ func (self *UpgradeMux) activeTunnelDohCache() (*DohCache, bool) {
 // The failover resolver's tunnel DoH cache for the settings, or nil without a
 // Failover: built on the tun like the resolver's, so it egresses at the exit,
 // shares the owner's memory target and wave caps, and binds its answers to
-// the exit that carried them. It is tunnel DoH only whatever it is given
+// the exit that carried them. Its answers take an eighth of the memory
+// target, as the fallback's do, not the resolver's half: the resolver's cache
+// keeps its answers while the mux is failed over, and the three caches stay
+// inside the target beside the requests' quarter
+// (dohCacheTargetRequestByteCount). It is tunnel DoH only whatever it is given
 // (DnsUpgradeSettings.Failover): a copy with local DoH, local plain dns and
 // remote plain dns turned off and their servers dropped, so it never answers
 // over the host network or in plaintext.
@@ -362,7 +366,10 @@ func buildFailoverDohCache(tun *Tun, settings *UpgradeMuxSettings) *DohCache {
 	failover.RemoteDnsIpv4 = nil
 	failover.RemoteDnsIpv6 = nil
 	failover.DohServerHostAddrs = cloneDohServerHostAddrs(failover.DohServerHostAddrs)
-	return tun.buildDohCache(&failover, dohRequestTimeout(settings))
+	dohSettings := tun.dohCacheSettings(&failover, dohRequestTimeout(settings))
+	// without a target the resolver's bounds apply
+	dohSettings.CacheMaxByteCount = dnsTargetCacheByteCount(dohSettings.MemoryTarget.Capacity(), dohSettings.CacheMaxByteCount, 8)
+	return NewDohCache(dohSettings)
 }
 
 // Whether the failover prober has work it can do: a failing resolver with a

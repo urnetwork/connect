@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"regexp"
@@ -1423,15 +1422,15 @@ func orderedExtenderCarriers(carriers []string) []string {
 func extenderFeedConfig(
 	candidate *ExtenderCandidate,
 	connectMode ExtenderConnectMode,
-	spoofDomains []string,
+	spoofDomains *spoofDomainList,
 	borrowCountryCode string,
 ) *ExtenderConfig {
 	profile := ExtenderProfile{
 		ConnectMode: connectMode,
 		ServerName:  candidate.Ip.String(),
 	}
-	if 0 < len(spoofDomains) {
-		profile.ServerName = spoofDomains[mathrand.IntN(len(spoofDomains))]
+	if spoofDomain := spoofDomains.random(); spoofDomain != "" {
+		profile.ServerName = spoofDomain
 	}
 	var dnsPorts []int
 	switch connectMode {

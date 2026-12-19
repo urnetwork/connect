@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"os"
@@ -16,7 +17,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
+	"unsafe"
 )
 
 // Network updates of the blocker data set (ip_blocker_update.go): the signed
@@ -334,6 +337,170 @@ func TestBlockerUpdateSizeCap(t *testing.T) {
 func blockerUpdateTestServeAndCheck(updater *BlockerUpdater, file []byte) error {
 	updater.fetch = blockerUpdateTestServe(&file)
 	return updater.check()
+}
+
+// counts the bytes a read returns
+type blockerUpdateTestCountingReader struct {
+	reader    io.Reader
+	readCount int
+}
+
+func (self *blockerUpdateTestCountingReader) Read(p []byte) (int, error) {
+	n, err := self.reader.Read(p)
+	self.readCount += n
+	return n, err
+}
+
+// A read sized from the file takes one buffer of the size and a byte, and
+// stays right when the file grows or shrinks between its size and its read:
+// all of it is read, and a file grown past the limit fails without a read
+// past limit+1 bytes.
+func TestBlockerUpdateReadWithLimit(t *testing.T) {
+	content := bytes.Repeat([]byte("0123456789abcdef"), 64)
+	limit := 2 * len(content)
+	for _, size := range []int{len(content), 0, len(content) / 3, len(content) - 1, len(content) + 1, 4 * len(content)} {
+		data, err := readWithLimit(iotest.HalfReader(bytes.NewReader(content)), size, limit)
+		if err != nil {
+			t.Fatalf("size %d: %v", size, err)
+		}
+		if !bytes.Equal(content, data) {
+			t.Fatalf("size %d: read %d bytes, want the %d of the reader", size, len(data), len(content))
+		}
+		if size == len(content) {
+			// the byte past the size saw the end
+			AssertEqual(t, len(content)+1, cap(data))
+		}
+	}
+
+	// grown past the limit: refused, reading at most limit+1 bytes
+	grown := bytes.Repeat(content, 8)
+	for _, size := range []int{len(content), limit, 0} {
+		reader := &blockerUpdateTestCountingReader{reader: iotest.HalfReader(bytes.NewReader(grown))}
+		if _, err := readWithLimit(reader, size, limit); !errors.Is(err, errBlockerUpdateTooLarge) {
+			t.Fatalf("size %d, grown past the limit: %v, want too large", size, err)
+		}
+		if limit+1 < reader.readCount {
+			t.Fatalf("size %d, grown past the limit: read %d bytes, want at most %d", size, reader.readCount, limit+1)
+		}
+	}
+	// exactly at the limit
+	data, err := readWithLimit(bytes.NewReader(grown[:limit]), len(content), limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	AssertEqual(t, limit, len(data))
+
+	// a file over the limit fails on its size, and one at the limit reads
+	// whole
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readFileWithLimit(path, len(content)-1); !errors.Is(err, errBlockerUpdateTooLarge) {
+		t.Fatalf("a file over the limit: %v, want too large", err)
+	}
+	data, err = readFileWithLimit(path, len(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	AssertEqual(t, true, bytes.Equal(content, data))
+	AssertEqual(t, len(content)+1, cap(data))
+}
+
+// The applied update's file is counted: 0 for the embedded data set, the
+// fetched body or the cache read the data set slices once applied, and 0
+// again when a disable releases it.
+func TestBlockerUpdateHeldByteCount(t *testing.T) {
+	publicKey, privateKey := blockerUpdateTestKey(1)
+	blocker := blockerUpdateTestBlocker(t, 100, []string{"embedded.example"}, nil)
+	file := blockerUpdateTestFile(t, privateKey, 200, []string{"network.example"}, nil)
+	updater, _ := blockerUpdateTestUpdater(t, blocker, publicKey, blockerUpdateTestServe(&file))
+	AssertEqual(t, ByteCount(0), updater.HeldByteCount())
+
+	if err := updater.check(); err != nil {
+		t.Fatal(err)
+	}
+	AssertEqual(t, int64(200), blocker.version())
+	AssertEqual(t, ByteCount(cap(file)), updater.HeldByteCount())
+
+	updater.release()
+	AssertEqual(t, true, blocker.tables.Load() == updater.baseTables)
+	AssertEqual(t, ByteCount(0), updater.HeldByteCount())
+
+	// the cache read: the file and the byte that saw its end
+	updater.loadCache()
+	AssertEqual(t, int64(200), blocker.version())
+	AssertEqual(t, ByteCount(len(file)+1), updater.HeldByteCount())
+
+	// a check that keeps the data set adds nothing
+	if err := updater.check(); err != nil {
+		t.Fatal(err)
+	}
+	AssertEqual(t, ByteCount(len(file)+1), updater.HeldByteCount())
+
+	var noUpdater *BlockerUpdater
+	AssertEqual(t, ByteCount(0), noUpdater.HeldByteCount())
+}
+
+// The data set slices the fetched body in place, unless the body's spare
+// capacity is over MaxSpareByteCount: then it slices one copy of the body's
+// length, and the body's capacity is not kept.
+func TestBlockerUpdateSpareCapacity(t *testing.T) {
+	publicKey, privateKey := blockerUpdateTestKey(1)
+	file := blockerUpdateTestFile(t, privateKey, 200, []string{"network.example"}, nil)
+	maxSpareByteCount := DefaultBlockerUpdateSettings().MaxSpareByteCount
+	for _, spare := range []int{0, 1024, maxSpareByteCount, maxSpareByteCount + 1, 4 * maxSpareByteCount} {
+		blocker := blockerUpdateTestBlocker(t, 100, []string{"embedded.example"}, nil)
+		body := make([]byte, len(file), len(file)+spare)
+		copy(body, file)
+		updater, _ := blockerUpdateTestUpdater(t, blocker, publicKey, blockerUpdateTestServe(&body))
+		if err := updater.check(); err != nil {
+			t.Fatalf("spare %d: %v", spare, err)
+		}
+		inPlace := unsafe.StringData(blocker.tables.Load().pepper) == &body[len(blockerUpdateMagic)+8]
+		if spare <= updater.settings.MaxSpareByteCount {
+			if !inPlace {
+				t.Errorf("spare %d: the data set copied the body", spare)
+			}
+			AssertEqual(t, ByteCount(cap(body)), updater.HeldByteCount())
+		} else {
+			if inPlace {
+				t.Errorf("spare %d: the data set keeps the body's spare capacity", spare)
+			}
+			if held := updater.HeldByteCount(); held < ByteCount(len(body)) || ByteCount(len(body)+updater.settings.MaxSpareByteCount) < held {
+				t.Errorf("spare %d: holds %d bytes for a %d-byte body", spare, held, len(body))
+			}
+			// the copy is the data set's own
+			clear(body)
+		}
+		AssertEqual(t, true, blocker.BlockHost("network.example"))
+		AssertEqual(t, false, blocker.BlockHost("embedded.example"))
+	}
+}
+
+// The exported parse and sign leave the caller's slice the caller's: a parsed
+// data set is a copy that outlives a change to the file, and signing only
+// reads the payload.
+func TestBlockerUpdateParseAndSignLeaveTheCallerSlice(t *testing.T) {
+	publicKey, privateKey := blockerUpdateTestKey(1)
+	payload := blockerUpdateTestPayload(t, 200, blockerUpdateTestPepper, []string{"network.example"}, nil)
+	original := slices.Clone(payload)
+	file, err := SignBlockerUpdate(payload, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	AssertEqual(t, true, bytes.Equal(original, payload))
+
+	update, err := ParseBlockerUpdate(file, []ed25519.PublicKey{publicKey}, DefaultBlockerUpdateSettings().MaxFileBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(file)
+	blocker := newBlockerWithTables(update.tables)
+	blocker.SetEnabled(true)
+	AssertEqual(t, int64(200), update.Version())
+	AssertEqual(t, true, blocker.BlockHost("network.example"))
+	AssertEqual(t, blockerUpdateTestPepper, update.tables.pepper)
 }
 
 // After a swap, a host or address only in the new list is blocked and one
