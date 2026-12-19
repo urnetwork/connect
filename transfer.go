@@ -701,6 +701,9 @@ func DefaultClientSettingsWithBufferSizeAndMemoryTarget(bufferSize int, memoryTa
 
 		// four of the platform's largest messages (1024 ids each)
 		CloseSequencesMaxPendingCount: 4 * 1024,
+
+		// measured on the iOS settings (see the field)
+		PostQuantumKeyMemoryByteCount: 256 * 1024,
 	}
 	// A per-peer session is ref-held by both a send and a receive sequence, so
 	// it must outlive the longer of the two — otherwise the next burst (after a
@@ -873,7 +876,7 @@ func (self *SendBufferSettings) applyWindowSizingForMemoryTarget(memoryTargetByt
 		// moment the rule is turned on.
 		if self.ResendQueueBudget == nil {
 			if share := transferBudgetShareByteCountForTarget(memoryTargetByteCount); 0 < share {
-				self.ResendQueueBudget = NewTransferMemoryBudget(share)
+				self.ResendQueueBudget = NewTransferMemoryBudget(self.ResendQueueBudgetByteCount(share, false))
 			}
 		}
 		// The ceiling is deliberately left unset. It is the share, read from
@@ -890,6 +893,21 @@ func (self *SendBufferSettings) applyWindowSizingForMemoryTarget(memoryTargetByt
 		self.TargetGoodputByteRate = 0
 		self.ResendQueueBudget = nil
 	}
+}
+
+// The part of byteCount, a resend budget's size derived from an owner's
+// memory share, the budget takes: ResendQueueBudgetFraction of it when its
+// sequences charge it what each retained Pack holds, which they do for a
+// budget with a parent (parented) or under ResendQueueRetainedByteAccounting,
+// and all of it when they charge it the bytes their queues hold.
+func (self *SendBufferSettings) ResendQueueBudgetByteCount(byteCount ByteCount, parented bool) ByteCount {
+	if !parented && !self.ResendQueueRetainedByteAccounting {
+		return byteCount
+	}
+	if fraction := self.ResendQueueBudgetFraction; 0 < fraction && fraction < 1 {
+		return ByteCount(float64(byteCount) * fraction)
+	}
+	return byteCount
 }
 
 // WindowSizingActive reports whether the rule can actually act, which is not
@@ -1056,6 +1074,8 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// borrow cap and the min as the guaranteed floor.
 		ResendQueueMaxByteCount: MemoryTargetScaledByteCount(memoryTargetByteCount, mib(2), kib(256)),
 		ResendQueueMinByteCount: kib(256),
+		// a retained Pack is charged what it holds, 0.22 of its admission
+		ResendQueueBudgetFraction: 0.22,
 		// THROUGHPUTFIX §37.17 guard two. On by default: a selective
 		// acknowledgement earned by a route that has since died is not proof
 		// the receiver still holds the item, and the sender's mark otherwise
@@ -1879,6 +1899,18 @@ type ClientSettings struct {
 	// whose encryption sessions are off never publishes the key. The zero value
 	// publishes.
 	SkipPostQuantumKeyPublication bool
+	// What the derivation of the post-quantum identity key for a registration
+	// holds in the API share of its api control's ledger while it runs
+	// (ClientKeyManager.postQuantumKeys, net_http_api_memory.go): the
+	// ML-DSA-87 key expanded from the seed and its binding signed, on the
+	// publication's goroutine before its request, and the larger encodings
+	// of the registration that carries the 10-KB key and binding, beside the
+	// request's own charge. 256 KiB: on the iOS settings a post-quantum
+	// registration allocated 307-342 KB against an Ed25519 one's 44-53 KB,
+	// 209 KB of it the derivation (memory_bound_scratch_control_test.go,
+	// 2026-12-17). A control that is no api control charges nothing.
+	// Non-positive charges nothing.
+	PostQuantumKeyMemoryByteCount ByteCount
 
 	// Keep the platform's ObservedAddresses out of the process's provider-local
 	// guard (transfer_observed_addresses.go): the address the platform sees
@@ -6334,6 +6366,24 @@ type SendBufferSettings struct {
 	// floor reserve from it, and admission pauses above the floor while it
 	// is empty. nil keeps independent per-sequence caps.
 	ResendQueueBudget *TransferMemoryBudget
+	// What a resend budget sized from an owner's memory share keeps of that
+	// size when its sequences charge it what each retained Pack holds
+	// (ResendQueueBudgetByteCount): a budget with a parent, as the sdk
+	// device's clients and provider attach, or one under
+	// ResendQueueRetainedByteAccounting. A budget charged the bytes its
+	// queues hold keeps its whole size. 0.22: an unacknowledged Pack is
+	// charged what it holds once its wire is built (heldMemoryByteCount),
+	// 2.84 KB a 1400-B ip packet with its share of its sequence's rewrite
+	// reserve, where it was charged its whole admission, 12.9 KB, on the iOS
+	// settings, so a budget of one total holds 4.5 times the Packs it did.
+	// This fraction of the total keeps what a full budget retains as it was
+	// (owner 2026-12-18): the iOS device's 2.57-MiB resend budget held 208
+	// unacknowledged Packs, retaining 0.44-0.59 MB (means 0.57 and 0.47 MB at
+	// 256 and 1024 sends), and its 0.57-MiB part holds 207, retaining
+	// 0.43-0.61 MB (means 0.58 and 0.45 MB; sdk
+	// TestMemoryBoundScratchTransferSendInFlightUnacked, 6 and 10 runs).
+	// Non-positive, or one and above, keeps the whole size.
+	ResendQueueBudgetFraction float64
 
 	// NoAckSendObserver is a nil-by-default integration seam. It receives one
 	// started event before a non-loopback NoAck SendPack attempts SendBuffer
@@ -8244,6 +8294,10 @@ type SendSequence struct {
 	// budget's line came, until its next item reservation takes them. Owned by
 	// Run (see its retained-memory wait).
 	resendMemoryGrant ByteCount
+	// The scratch and growth of a rewrite of one retained Pack, which each
+	// Pack's admission pays and moves here once its wire is built
+	// (sendRewriteReserve); made with the first, nil until then.
+	rewriteReserve atomic.Pointer[sendRewriteReserve]
 	// Only the sequence worker reads the mutable contract. Caller-side
 	// prepared admission uses its atomically published serialized size.
 	preparedContractByteCount atomic.Int64
@@ -11147,6 +11201,9 @@ func (self *SendSequence) Run() {
 			self.resendQueue.budget.Release(self.resendMemoryGrant)
 			self.resendMemoryGrant = 0
 		}
+		if reserve := self.rewriteReserve.Load(); reserve != nil {
+			reserve.drain()
+		}
 	}()
 	disposeScheduledPack := func(sendPack *SendPack) {
 		err := errors.New("Send sequence closed.")
@@ -14023,6 +14080,8 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 	self.client.initialSendFrameCount.Add(uint64(len(sendFrames)))
 	self.client.initialSendMessageByteCount.Add(uint64(messageByteCount))
 	if ack {
+		// the wire is built: the item keeps what it holds
+		self.settleRetainedSendItem(item, len(sendFrames))
 		if ledger := self.client.payloadOwnerLedger; ledger != nil {
 			ledger.update(transferPayloadOwnerSendAck, self.sequenceId[15], 1, int64(cap(item.transferFrameBytes)))
 		}
@@ -14199,7 +14258,7 @@ func (self *SendSequence) setHead(
 		transferFrame.Frame.MessageBytes = packBytes
 	}
 
-	if !item.reserveFrameRewrite(ByteCount(proto.Size(&transferFrame)), len(pack.Frames), self.sendBufferSettings.ProtocolVersion < 2) {
+	if !item.reserveFrameRewrite(self.rewriteReserve.Load(), ByteCount(proto.Size(&transferFrame))) {
 		return nil, false, ErrSendPackNotAdmitted
 	}
 	transferFrameBytesWithHead, err := ProtoMarshal(&transferFrame)
@@ -15844,6 +15903,9 @@ func (self *SendSequence) releaseRetainedSendItems(err error) {
 		item.acks.invoke(err)
 		self.returnSendItem(item)
 	}
+	if reserve := self.rewriteReserve.Load(); reserve != nil {
+		reserve.drain()
+	}
 	self.publishSendLiveSnapshot("closed", time.Now(), true)
 }
 
@@ -16732,6 +16794,10 @@ type sendItem struct {
 	// below it dropped. Such an item is excluded from lane attribution and
 	// keeps merged's timer (FLIGHTGATEFIX §32.6).
 	carrierChanged bool
+	// The item's admission was settled to what it holds and its sequence's
+	// rewrite reserve counts it (settleRetainedSendItem); in spare flag
+	// padding, so the item gains no bytes.
+	rewriteSettled bool
 	// Two captured/current receiver-withdrawal bits, under queue.stateLock.
 	pendingEvictionPhases uint8
 	schedulingKey         sendSchedulingKey

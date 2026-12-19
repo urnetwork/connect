@@ -34,10 +34,15 @@ func TestReliableGroupCanceledAdmissionContextKeepsDeferredCustody(t *testing.T)
 		reliableCustodyWarm(t, target)
 		reliableCustodyWarm(t, sibling)
 		var held []*windowRoundFrame
+		// the first hold also fills its sequence's rewrite reserve; each
+		// later identical hold costs what its Pack holds
+		wire, _ := reliableCustodyHold(t, sibling, root, DefaultMtu)
+		held = append(held, wire)
 		wire, cost := reliableCustodyHold(t, sibling, root, DefaultMtu)
 		held = append(held, wire)
-		for n := 0; root.Available() >= cost; n++ {
-			if n == 512 {
+		// a sibling is admitted while its admission is free
+		for n := 0; root.Available() >= reliableCustodyAdmission(DefaultMtu); n++ {
+			if n == int(root.TotalByteCount()/cost) {
 				t.Fatal("bounded genuine sibling census did not close target headroom")
 			}
 			wire, nextCost := reliableCustodyHold(t, sibling, root, DefaultMtu)

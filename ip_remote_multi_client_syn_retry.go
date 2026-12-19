@@ -290,7 +290,17 @@ func (self sendGroupDisposition) retainSynRetry(source *SendSequence, frames []*
 		metadata = (metadata + 63) / 64 * 64
 		metadata = addReceiveQueueByteCount(metadata, retainedMessageCapacity(ByteCount(remoteCapacity)*ByteCount(unsafe.Sizeof(Id{}))))
 		noBudget := protocolClassPureTcpControl(packet)
-		credit, reserved := source.reserveRetainedControlMemory(addReceiveQueueByteCount(retainedMessageCapacity(ByteCount(len(packet))), metadata), noBudget)
+		requiredBytes := addReceiveQueueByteCount(retainedMessageCapacity(ByteCount(len(packet))), metadata)
+		var credit *transferRetainedControlCredit
+		reserved := false
+		if noBudget {
+			// the source's queue charges a pure control nothing; the flow
+			// keeps it, so the flows' ledger does
+			// (ip_remote_multi_client_flow_memory.go)
+			credit, reserved = update.sequenceParent.reserveFlowControlMemory(source, requiredBytes)
+		} else {
+			credit, reserved = source.reserveRetainedControlMemory(requiredBytes, false)
+		}
 		if !reserved {
 			continue
 		}

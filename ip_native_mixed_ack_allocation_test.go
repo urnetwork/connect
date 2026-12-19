@@ -211,6 +211,49 @@ type nativeMixedAckFlightCost struct {
 	owners       int
 	dataOwners   int
 	dataMetadata ByteCount
+	// Per chunk: the owner metadata its admission also pays (its owner's
+	// first chunk), whether it is charged at all (DATA), what it holds once
+	// its wire is built, and the rewrite reserve's need it settles.
+	chunkMetadata []ByteCount
+	charged       []bool
+	held          []ByteCount
+	rewrite       []ByteCount
+}
+
+// The chunks admitted in order under limit, each while its admission is free,
+// each then keeping what it holds and growing the sequence's rewrite reserve
+// to its need (settleRetainedSendItem); and the bytes held after them.
+func (self nativeMixedAckFlightCost) settledAdmission(limit ByteCount) (chunks int, used ByteCount) {
+	reserve := ByteCount(0)
+	for index, admission := range self.chunks {
+		if !self.charged[index] {
+			chunks = index + 1
+			continue
+		}
+		if limit < used+self.chunkMetadata[index]+admission {
+			return chunks, used
+		}
+		growth := max(0, self.rewrite[index]-reserve)
+		reserve += growth
+		used += self.chunkMetadata[index] + self.held[index] + growth
+		chunks = index + 1
+	}
+	return chunks, used
+}
+
+// The least limit under which every chunk is admitted.
+func (self nativeMixedAckFlightCost) settledTotal() ByteCount {
+	total, used, reserve := ByteCount(0), ByteCount(0), ByteCount(0)
+	for index, admission := range self.chunks {
+		if !self.charged[index] {
+			continue
+		}
+		total = max(total, used+self.chunkMetadata[index]+admission)
+		growth := max(0, self.rewrite[index]-reserve)
+		reserve += growth
+		used += self.chunkMetadata[index] + self.held[index] + growth
+	}
+	return total
 }
 
 // Borrows established TCP templates. Contiguous protocol/DATA runs are
@@ -234,6 +277,12 @@ func nativeMixedAckPartitionRetainedCost(t *testing.T, source *SendSequence, tem
 			cost.total += run.total
 		}
 		cost.chunks = append(cost.chunks, run.chunks...)
+		cost.chunkMetadata = append(cost.chunkMetadata, run.chunkMetadata...)
+		cost.held = append(cost.held, run.held...)
+		cost.rewrite = append(cost.rewrite, run.rewrite...)
+		for range run.chunks {
+			cost.charged = append(cost.charged, !control)
+		}
 		for _, runEnd := range run.ends {
 			cost.ends = append(cost.ends, start+runEnd)
 		}
@@ -287,7 +336,33 @@ func nativeMixedAckFlightRetainedCost(t *testing.T, source *SendSequence, templa
 		bytes := (&sendItem{}).retainedMemoryByteCount(
 			source.retainedSendFrameByteCount(MessageByteCount(pack.Frames[start:end]), end-start),
 			end-start, settings.ProtocolVersion < 2)
+		// the chunk's wire as the serializer builds it: what it holds once
+		// built is its root's class, so the build need only land in it
+		wire := marshalSendPackTransferFrame(&sendPackFrame{
+			path:           sendTransferPath(source.client.ClientId(), DestinationId(source.destination)),
+			messageId:      NewId(),
+			sequenceId:     source.sequenceId,
+			sequenceNumber: uint64(len(cost.chunks) + 1),
+			head:           len(cost.chunks) == 0,
+			frames:         pack.Frames[start:end],
+			tagSendTime:    uint64(time.Now().UnixMilli()),
+		})
+		probe := &sendItem{transferFrameBytes: wire}
+		held := probe.heldMemoryByteCount()
+		if class := retainedMessageCapacity(ByteCount(len(wire))); retainedMessageCapacity(ByteCount(len(wire))+32) != class {
+			MessagePoolReturn(wire)
+			t.Fatalf("allocation flight calibration's %d-B wire is too near its root class boundary", len(wire))
+		}
+		MessagePoolReturn(wire)
+		metadata := ByteCount(0)
+		if len(cost.chunks) == 0 {
+			metadata = cost.metadata
+		}
 		cost.chunks = append(cost.chunks, bytes)
+		cost.chunkMetadata = append(cost.chunkMetadata, metadata)
+		cost.charged = append(cost.charged, true)
+		cost.held = append(cost.held, held)
+		cost.rewrite = append(cost.rewrite, bytes-held-(probe.admissionOwnerByteCount(end-start)-probe.heldOwnerByteCount()))
 		cost.ends = append(cost.ends, end)
 		cost.total += bytes
 		start = end

@@ -471,21 +471,26 @@ func TestTunnelNatPortsEndAnsweredDnsQueries(t *testing.T) {
 // live connection is never evicted, and a TCP share full of them refuses a
 // new connection.
 func TestTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T) {
-	testTunnelNatPortsEvictTheCheapestFlowsFirst(t, TunnelNatMaxFlowCount)
+	testTunnelNatPortsEvictTheCheapestFlowsFirst(t, DefaultTunnelNatSettings, TunnelNatMaxFlowCount)
 }
 
-// At the low-memory cap the sdk sets for the iOS extension and the hosted
-// devices (sdk lowMemoryTunnelNatMaxFlowCount), the table stops at 4,096
-// flows and evicts in the same order as at the default cap, a sixteenth of its
-// own cap at a time.
-func TestTunnelNatLowMemoryTableStopsAt4096(t *testing.T) {
-	testTunnelNatPortsEvictTheCheapestFlowsFirst(t, 4*1024)
+// At the cap the iOS extension's and the hosted devices' tunnel nat share
+// holds (sdk deviceTunnelNatSettings, 512 KiB at 32 MiB), the table stops at
+// 1,169 flows, the share less an open over a flow's 448 bytes, and evicts in
+// the same order as at the default cap, a sixteenth of its own cap at a time,
+// with every new flow admitted by its ledger.
+func TestTunnelNatLedgerCappedTableEvictsTheCheapestFlowsFirst(t *testing.T) {
+	testTunnelNatPortsEvictTheCheapestFlowsFirst(t, func() *TunnelNatSettings {
+		settings := DefaultTunnelNatSettings()
+		settings.MemoryBudget = NewTransferMemoryBudget(512 * 1024)
+		return settings
+	}, 1169)
 }
 
-func testTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T, maxFlowCount int) {
+func testTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T, newSettings func() *TunnelNatSettings, maxFlowCount int) {
 	synctest.Test(t, func(t *testing.T) {
 		local, _, _ := tunnelNatPortsTestAddrs(false)
-		tunnelNat := NewTunnelNatWithMaxFlowCount(maxFlowCount)
+		tunnelNat := NewTunnelNatWithSettings(newSettings())
 		if _, err := tunnelNat.Map([]netip.Addr{local}); err != nil {
 			t.Fatal(err)
 		}

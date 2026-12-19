@@ -78,12 +78,26 @@ func (self *RemoteUserNatMultiClient) reserveAffinityTransition(
 	if self.ctx.Err() != nil || previous == nil || previous.isProbe() ||
 		self.affinityUpdateWithLock(path) != previous || self.affinityTransitions[previous] != nil ||
 		self.affinityDeliveryActiveWithLock(path) ||
-		!time.Now().Before(deadline) || !previous.closeAffinityDelivery() {
+		!time.Now().Before(deadline) {
+		return nil
+	}
+	// the renewal's generation is charged to the flows' ledger before it is
+	// built; one the ledger refuses leaves the incumbent as it was, and the
+	// packet drops for its sender to retry (ip_remote_multi_client_flow_memory.go)
+	flowMemoryByteCount, funded := self.reserveFlowRenewal()
+	if !funded {
+		return nil
+	}
+	if !previous.closeAffinityDelivery() {
+		if 0 < flowMemoryByteCount {
+			self.settings.FlowMemoryBudget.Release(flowMemoryByteCount)
+		}
 		return nil
 	}
 	previous.stateLock.Lock()
 	previous.affinitySources.closed = true
 	next := newMultiClientChannelUpdate(self.ctx, path)
+	next.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 	// Renewal starts an ordinary race, including previous healthy candidates.
 	// Keep first-answer SYN authority without inheriting historical source bans.
 	next.affinitySources.renewal = true

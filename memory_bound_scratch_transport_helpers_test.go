@@ -74,7 +74,8 @@ const memoryBoundScratchTransportAlpn = "scratch-transport"
 // iosPacketTunnelMemoryTargetByteCount, applyIosDeviceLocalSettings).
 const memoryBoundScratchTransportIosTargetByteCount = 32 * 1024 * 1024
 
-// The iOS dial ledger (sdk applyIosDeviceLocalSettings DialMemoryByteCount).
+// The iOS dial ledger, the connect ledger of the device's split: a
+// thirty-second of the 32-MiB target (sdk deviceLocalTransferMemory.dialBudget).
 const memoryBoundScratchTransportIosDialLedgerByteCount = 1024 * 1024
 
 // The h1 ack lane of an iOS window carrier (sdk mobileH1AckPriorityBufferSize
@@ -127,10 +128,13 @@ func memoryBoundScratchTransportIosSettings(t *testing.T) *PlatformTransportSett
 	stats := settings.PlatformTransportBudget.Stats()
 	if stats.TotalByteCount != mib(8) || settings.H1BudgetByteCount != kib(256) ||
 		settings.H1MemoryReservationByteCount() != ByteCount(697592) ||
-		settings.H3BudgetByteCount != ByteCount(923532) || settings.H1DialMemoryByteCount != kib(256) ||
-		settings.H3DialMemoryByteCount != kib(320) || !settings.h1RetainedByteAccounting || !settings.h3RetainedByteAccounting {
-		t.Fatalf("the iOS carrier profile drifted: budget=%+v h1=%d h3=%d h1 dial=%d h3 dial=%d",
-			stats, settings.H1BudgetByteCount, settings.H3BudgetByteCount, settings.H1DialMemoryByteCount, settings.H3DialMemoryByteCount)
+		settings.H3BudgetByteCount != ByteCount(923532) || settings.H1DialMemoryByteCount != kib(400) ||
+		settings.H1DialRetryMemoryByteCount != kib(224) || settings.H3DialMemoryByteCount != kib(448) ||
+		settings.DialMemoryBudget.TotalByteCount() != mib(1) ||
+		!settings.h1RetainedByteAccounting || !settings.h3RetainedByteAccounting {
+		t.Fatalf("the iOS carrier profile drifted: budget=%+v h1=%d h3=%d h1 dial=%d h1 retry=%d h3 dial=%d dial ledger=%d",
+			stats, settings.H1BudgetByteCount, settings.H3BudgetByteCount, settings.H1DialMemoryByteCount,
+			settings.H1DialRetryMemoryByteCount, settings.H3DialMemoryByteCount, settings.DialMemoryBudget.TotalByteCount())
 	}
 	return settings
 }

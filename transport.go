@@ -638,17 +638,51 @@ type PlatformTransportSettings struct {
 	// is full the dial waits its turn. Nil: dials reserve nothing, as before.
 	// Default nil.
 	DialMemoryBudget *TransferMemoryBudget
-	// What one h1 dial reserves from DialMemoryBudget: the client memory of one
-	// attempt in the worst case, measured (storm_memory_experiment_test.go):
-	// a TLS 1.3 handshake with the X25519MLKEM768 key share whose ECH config is
-	// rejected and retried (184 KiB), the websocket upgrade over it (19 KiB)
-	// and an ML-DSA-87 platform certificate and proof check (54 KiB). 256 KiB.
+	// The owner's measured memory backstop (memory_backstop.go), shared by
+	// every transport the owner builds: while the process is over its line,
+	// a dial waits its turn in DialMemoryBudget one at a time, going on at
+	// once when the ledger holds no other dial. Nil: no backstop. Default nil.
+	MemoryBackstop *MemoryBackstop
+	// What one attempt of an h1 dial reserves from DialMemoryBudget: what one
+	// handshake attempt allocates (garbage counts until the collector runs)
+	// and the stacks of its goroutines, in the worst case measured
+	// (memory_bound_scratch_transport_test.go, the iOS 32/32 profile): tcp,
+	// TLS 1.3 with the X25519MLKEM768 key share and a chain of two
+	// certificates, the h1+ upgrade and the ML-DSA-87 platform proof. At a
+	// tunnel start 267-272 KiB allocated and 32-56 KiB of stacks (8
+	// goroutines), 299-364 KiB; with ECH accepted (Go's hello, its inner
+	// hello sealed to the edge's hybrid key) 303-308 KiB and 32-72 KiB,
+	// 332-374 KiB, the worst; a reconnect resumed on a ticket 231-234 KiB and
+	// 0-40 KiB, 233-299 KiB. 400 KiB: the worst case and 26 KiB, a 7% margin
+	// for the stacks, which the runtime counts by the 32-KiB span, so one more
+	// span over the two dials the iOS ledger (1 MiB) holds moves the measure
+	// by 16 KiB a dial (2026-12-18, two dials held: 307-339 KiB, with ECH
+	// 333-372). A second handshake reserves H1DialRetryMemoryByteCount more.
 	// Non-positive reserves nothing.
 	H1DialMemoryByteCount ByteCount
+	// What an attempt of an h1 dial reserves beyond H1DialMemoryByteCount
+	// before a second TLS handshake (net_ech.go dialTls): the edge rejected
+	// the ECH config and the attempt dials again with the retry configs, or
+	// without ECH when the edge sent none. What the rejected handshake
+	// allocated stays garbage until the collector runs. Measured as an ECH
+	// dial rejected and retried less one accepted: 458-509 KiB against
+	// 303-308 KiB allocated, 150-206 KiB more. 224 KiB: the worst case and
+	// 18 KiB, so the h1 charge and this cover the worst retried dial measured
+	// (541 KiB) by 83 KiB. Held until the attempt ends. Non-positive reserves
+	// nothing.
+	H1DialRetryMemoryByteCount ByteCount
 	// What one h3 dial reserves from DialMemoryBudget: a QUIC handshake with
-	// the hybrid key share (129 KiB), the second handshake of a rejected ECH
-	// config (124 KiB more) and the platform certificate and proof check
-	// (54 KiB). 320 KiB. Non-positive reserves nothing.
+	// the hybrid key share and the same chain, the platform proof on its own
+	// stream and the auth stream, measured as H1DialMemoryByteCount: at a
+	// tunnel start 287-292 KiB allocated and 11-64 KiB of stacks (9
+	// goroutines), 301-355 KiB; a reconnect 258-264 KiB and 0-32 KiB. A QUIC
+	// handshake that offers ECH, its inner hello sealed to the edge's hybrid
+	// key, allocates 64-65 KiB more than one that does not (211 KiB against
+	// 146-147 KiB, the same handshake to the same peer), so 365-421 KiB with
+	// ECH accepted, the worst. 448 KiB: the worst case and 27 KiB, a 6% margin
+	// for the stacks' 32-KiB spans. A QUIC dial makes one handshake: a
+	// rejected ECH config fails it, and the next dial, which reserves its
+	// own, offers the retry configs. Non-positive reserves nothing.
 	H3DialMemoryByteCount ByteCount
 	// Non-positive carrier/socket values resolve to the memory-scaled defaults.
 	// H3BudgetByteCount covers the inner carrier; admission also reserves any
@@ -1158,10 +1192,11 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		H3DnsRaceStallTimeout:      2 * time.Second,
 		H3BudgetFallbackTimeout:    2 * time.Second,
 		// reserved only from an owner's DialMemoryBudget (see the fields)
-		H1DialMemoryByteCount:     256 * 1024,
-		H3DialMemoryByteCount:     320 * 1024,
-		ModePreferences:           DefaultTransportModePreferences(),
-		PinnedReconnectMaxTimeout: 5 * time.Minute,
+		H1DialMemoryByteCount:      400 * 1024,
+		H1DialRetryMemoryByteCount: 224 * 1024,
+		H3DialMemoryByteCount:      448 * 1024,
+		ModePreferences:            DefaultTransportModePreferences(),
+		PinnedReconnectMaxTimeout:  5 * time.Minute,
 		// a family with no route sleeps 5, 10, 20, 40 minutes, then hourly,
 		// instead of a dial of every mode every few minutes
 		PinnedNoRouteHoldTimeout:    5 * time.Minute,
@@ -2358,12 +2393,24 @@ func NewPlatformTransportWithTargetMode(
 		transport.refreshFamilyHold()
 		go HandleError(transport.runFamilyHoldWatcher, cancel)
 	}
-	go HandleError(func() {
-		defer close(transport.done)
-		defer transport.unsubNetworkChange()
-		defer transport.unsubAlwaysUseExtenders()
-		transport.run()
-	}, cancel)
+	start := func() {
+		go HandleError(func() {
+			defer close(transport.done)
+			defer transport.unsubNetworkChange()
+			defer transport.unsubAlwaysUseExtenders()
+			transport.run()
+		}, cancel)
+	}
+	if transport.h1ClaimDeferred.Load() {
+		// the claim waits for the transport's first release, in run
+		start()
+	} else {
+		// a carrier past the budget's claims waits for its h1 claim with no
+		// goroutine: its goroutines start once the claim is admitted, or once
+		// the transport closes first (whenAdmitted), and run's Acquire
+		// returns at once
+		transport.h1BudgetReservation.whenAdmitted(cancelCtx, start)
+	}
 	return transport
 }
 
