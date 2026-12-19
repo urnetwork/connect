@@ -105,8 +105,9 @@ func TestDohFollowerSemLeavesTheLeadReserve(t *testing.T) {
 }
 
 // The control names' cache keeps its four request slots and leaves the named
-// server one of them, its remote and local clients sharing the share as they
-// share the slots; the tunnel's cache has no lead server and no share.
+// server two of them, one for each question of a lookup, its remote and local
+// clients sharing the share as they share the slots; the tunnel's cache has no
+// lead server and no share.
 func TestDohCacheLeadReserveIsTheControlNamesOnly(t *testing.T) {
 	namedDohUrl := "https://192.0.2.53/dns-query"
 	control := NewDohCache(internalDohSettings(ControlDohSettings([]string{namedDohUrl}, nil), []string{"space.example"}))
@@ -115,8 +116,8 @@ func TestDohCacheLeadReserveIsTheControlNamesOnly(t *testing.T) {
 		t.Fatalf("the control names' cache has %d request slots, expected 4", cap(control.remoteClient.httpSem))
 	}
 	followerSem := control.remoteClient.followerSem
-	if followerSem == nil || cap(followerSem) != 4-DefaultDohSettings().DohServerLeadReserve {
-		t.Fatalf("the control names' cache leaves the lead servers %d of its 4 slots, expected %d", 4-cap(followerSem), DefaultDohSettings().DohServerLeadReserve)
+	if followerSem == nil || cap(followerSem) != 2 {
+		t.Fatalf("the control names' cache leaves the lead servers %d of its 4 slots, expected 2", 4-cap(followerSem))
 	}
 	if control.localClient.followerSem != followerSem || !control.remoteClient.leadDohUrls[namedDohUrl] {
 		t.Fatal("the remote and local clients do not share the lead servers' reserve")
