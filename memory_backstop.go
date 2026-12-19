@@ -84,10 +84,15 @@ type MemoryBackstop struct {
 	// the reading (MemoryBackstopSettings.Measure)
 	measure func() ByteCount
 	now     func() time.Time
+	// The backstop's own epoch: a reading's time is its offset from it, on
+	// the monotonic clock time.Now carries, so a step of the wall clock (a
+	// network time sync) moves no reading's age.
+	base time.Time
 
 	// one goroutine reads at a time; the others take the standing reading
 	measureLock sync.Mutex
-	// the last reading, and when it was read (UnixNano, 0 for never)
+	// the last reading, and when it was read (its offset from base in
+	// nanoseconds plus one, 0 for never)
 	measuredByteCount atomic.Int64
 	measureTime       atomic.Int64
 
@@ -112,6 +117,7 @@ func NewMemoryBackstop(settings *MemoryBackstopSettings) *MemoryBackstop {
 		settings: *settings,
 		measure:  measure,
 		now:      time.Now,
+		base:     time.Now(),
 	}
 }
 
@@ -142,11 +148,19 @@ func (self *MemoryBackstop) Refuse() bool {
 	return true
 }
 
-// The standing reading, read again when it is older than MeasureInterval.
+// The standing reading, read again when it is older than MeasureInterval. Its
+// age is read on the monotonic clock (base), and a reading that seems to come
+// from the future, which only a clock that stepped back could make, is read
+// again: the wall clock's UnixNano left a reading over the line standing for
+// as long as a network time sync stepped the clock back, refusing new work
+// for minutes with the process under the line.
 func (self *MemoryBackstop) reading() ByteCount {
-	now := self.now().UnixNano()
+	now := int64(self.now().Sub(self.base)) + 1
+	fresh := func(measureTime int64) bool {
+		return measureTime != 0 && measureTime <= now && now-measureTime < int64(self.settings.MeasureInterval)
+	}
 	measureTime := self.measureTime.Load()
-	if measureTime != 0 && now-measureTime < int64(self.settings.MeasureInterval) {
+	if fresh(measureTime) {
 		return ByteCount(self.measuredByteCount.Load())
 	}
 	if !self.measureLock.TryLock() {
@@ -158,12 +172,12 @@ func (self *MemoryBackstop) reading() ByteCount {
 		self.measureLock.Lock()
 	}
 	defer self.measureLock.Unlock()
-	if measureTime := self.measureTime.Load(); measureTime != 0 && now-measureTime < int64(self.settings.MeasureInterval) {
+	if fresh(self.measureTime.Load()) {
 		return ByteCount(self.measuredByteCount.Load())
 	}
 	byteCount := self.measure()
 	self.measuredByteCount.Store(int64(byteCount))
-	self.measureTime.Store(max(1, now))
+	self.measureTime.Store(now)
 	self.readCount.Add(1)
 	if self.settings.LineByteCount < byteCount {
 		self.overReadCount.Add(1)

@@ -125,6 +125,49 @@ func TestMemoryBackstopReadsTheRuntimeOnceAnInterval(t *testing.T) {
 	})
 }
 
+// A reading's age is read on the monotonic clock: a step of the wall clock
+// back (a network time sync) leaves a reading over the line standing no
+// longer than MeasureInterval, and the first look after it reads again and
+// sees the process under the line. The clock here is the wall clock alone,
+// stepped back five minutes once the over reading is taken. Before the fix
+// the reading's age was its UnixNano difference, negative for the five
+// minutes, so the over reading stood and new work was refused all that time
+// with the process under the line.
+func TestMemoryBackstopReadingOutlivesNoStepOfTheClockBack(t *testing.T) {
+	line := ByteCount(1024)
+	measureInterval := 10 * time.Millisecond
+	backstop, reading := newMemoryBackstopTest(line, measureInterval)
+	// the wall clock alone, with no monotonic reading
+	start := time.Now().Round(0)
+	var offset atomic.Int64
+	backstop.now = func() time.Time {
+		return start.Add(time.Duration(offset.Load()))
+	}
+	reading.byteCount.Store(int64(2 * line))
+	if !backstop.Over() {
+		t.Fatal("a reading over the line was not over")
+	}
+	reading.byteCount.Store(int64(line / 2))
+	// the clock steps back, and time goes on past the interval
+	offset.Store(int64(-5*time.Minute + 2*measureInterval))
+	if backstop.Over() {
+		t.Fatal("BACKSTOP_READING_STANDS_ACROSS_A_CLOCK_STEP: a step of the clock back kept a reading over the line standing past its interval")
+	}
+	if n := reading.readCount.Load(); n != 2 {
+		t.Fatalf("%d readings, want the second after the step", n)
+	}
+	// readings go on an interval apart after the step
+	reading.byteCount.Store(int64(2 * line))
+	offset.Add(int64(measureInterval / 2))
+	if backstop.Over() {
+		t.Fatal("a reading inside the interval after the step was read again")
+	}
+	offset.Add(int64(measureInterval))
+	if !backstop.Over() {
+		t.Fatal("the first look an interval after the step did not read again")
+	}
+}
+
 // Over the line, the work a ledger admits goes one at a time: the first unit
 // reserves while the ledger holds nothing, and the next waits until the first
 // gives its reservation back, holding nothing while it waits. Under the line
