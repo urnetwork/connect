@@ -3895,6 +3895,152 @@ paths:
               schema:
                 type: string
 
+  /compute/tiers:
+    get:
+      tags: [Other]
+      summary: Compare plans and read the current compute catalog
+      description: |
+        Without Authorization, this returns just the six plans and the
+        public price list. Send no query or body. An empty, duplicated,
+        malformed or inadmissible credential never falls back to the
+        anonymous response.
+
+        An eligible member device or signed-in member also receives
+        network state, purchase eligibility, the paid period if present,
+        metered usage and verified enclave offers. Only the current
+        Owner and Billing admins see outstanding plan requests. A tagged
+        or delegated device, enclave or agent cannot use this read.
+        Private responses must never be cached.
+      operationId: computeTiers
+      security:
+        - {}
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Public catalog, with the member fields only on an authorized read.
+          headers:
+            Vary:
+              description: Varies on Authorization.
+              schema:
+                type: string
+            Cache-Control:
+              description: Only the anonymous listing may carry a public cache lifetime.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeTierListing"
+        "400":
+          $ref: "#/components/responses/ComputeApiBadRequest"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: This credential cannot read the network's plans.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+
+  /compute/request:
+    post:
+      tags: [Other]
+      summary: Ask the network's billing administrators for a compute plan
+      description: |
+        Only an untagged member device can request a plan. Send the
+        action kind once. Do not include the work, an identity, a
+        recipient or a plan. The server chooses a suggestion for the
+        current network. Requests expire after seven days and are
+        cleared when covered. Sending a request cannot authorize a charge.
+      operationId: computeRequest
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action:
+                  $ref: "#/components/schemas/ComputeRequestAction"
+      responses:
+        "200":
+          description: The request was handled.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+        "400":
+          $ref: "#/components/responses/ComputeApiBadRequest"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: Only an untagged member device may request a plan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+
+  /compute/credits/crypto:
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Show the device an invoice for compute credits
+      description: |
+        An untagged member device with current purchase permission may
+        ask for a quote for its own network. The usual guest, sales,
+        account and rate checks apply. Send only the asset and number
+        of five-dollar steps, once each. The server fixes the item and
+        destination. This call does not send a payment or grant credits.
+
+        Display the chain warning and the exact amount. Check the asset
+        and step count against the reviewed purchase. The only response
+        fields are the display values below. No status token, payment
+        status or refund code is sent to the device.
+      operationId: computeCreditsCrypto
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [asset, quantity]
+              properties:
+                asset:
+                  $ref: "#/components/schemas/ComputeInvoiceAsset"
+                quantity:
+                  $ref: "#/components/schemas/ComputeInvoiceStepCount"
+      responses:
+        "200":
+          description: Display instructions only, without any general payment credential.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeDeviceInvoice"
+        "400":
+          $ref: "#/components/responses/ComputeApiBadRequest"
+        "401":
+          $ref: "#/components/responses/ComputeApiUnauthenticated"
+        "403":
+          description: This device or member cannot request a compute invoice.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+        "503":
+          $ref: "#/components/responses/ComputeApiUnavailable"
+
   /compute/paygo:
     get:
       tags: [Other]
@@ -41189,6 +41335,591 @@ components:
           format: int64
         available_nano_usd:
           description: Balance available when the month could not be funded.
+          type: integer
+          format: int64
+
+    ComputeRequestAction:
+      type: string
+      enum: [model, enclave, search, storage]
+
+    ComputeInvoiceAsset:
+      type: string
+      enum: [usdc_solana, zec, xmr, tao, btc, eth, sol]
+
+    ComputeInvoiceStepCount:
+      description: Number of five-dollar steps, from 5 to 100 USD per invoice.
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 20
+
+    ComputeDeviceInvoice:
+      type: object
+      additionalProperties: false
+      required: [intent_id, asset, quantity, network, network_warning, amount, address, expires_at]
+      properties:
+        intent_id:
+          type: string
+        asset:
+          $ref: "#/components/schemas/ComputeInvoiceAsset"
+        quantity:
+          $ref: "#/components/schemas/ComputeInvoiceStepCount"
+        network:
+          type: string
+          description: Chain on which to send the payment.
+        network_warning:
+          type: string
+        amount:
+          type: string
+          description: Exact decimal amount in coin units.
+        address:
+          type: string
+        memo:
+          type: string
+        uri:
+          type: string
+          description: Issuer-supplied payment URI when the asset supports it.
+        expires_at:
+          type: string
+          format: date-time
+
+    ComputeTierListing:
+      description: Only plans and price_list are present on a public read.
+      type: object
+      required: [plans, price_list]
+      properties:
+        plans:
+          type: array
+          minItems: 6
+          maxItems: 6
+          items:
+            $ref: "#/components/schemas/ComputePlan"
+        price_list:
+          $ref: "#/components/schemas/ComputePlanPrices"
+        network_plan:
+          type: string
+          enum: [community, network_pro, team]
+        sales_open:
+          type: boolean
+        may_buy:
+          type: boolean
+        paygo:
+          $ref: "#/components/schemas/ComputePaygoStatus"
+        period:
+          type: object
+          required: [tier, state, market, start_ms, end_ms]
+          properties:
+            tier:
+              type: string
+            state:
+              type: string
+            market:
+              type: string
+            start_ms:
+              type: integer
+              format: int64
+            end_ms:
+              type: integer
+              format: int64
+        requests:
+          type: array
+          description: Outstanding requests visible only to an Owner or Billing admin.
+          items:
+            type: object
+            required: [member_id, action, plan, requested_ms]
+            properties:
+              member_id:
+                type: string
+              action:
+                $ref: "#/components/schemas/ComputeRequestAction"
+              plan:
+                type: string
+              requested_ms:
+                type: integer
+                format: int64
+
+    ComputePlan:
+      type: object
+      required: [plan, name, month_nano_usd]
+      properties:
+        plan:
+          type: string
+          enum: [community, network_pro, mini, pro, ultra, team]
+        name:
+          type: string
+        month_nano_usd:
+          type: integer
+          format: int64
+        year_nano_usd:
+          type: integer
+          format: int64
+        tier:
+          type: string
+        compute_credits:
+          type: integer
+          format: int64
+        grant_nano_usd:
+          type: integer
+          format: int64
+        app_store_product_id:
+          type: string
+        play_product_id:
+          type: string
+
+    ComputePlanPrices:
+      description: |
+        Public catalog for this version, priced in nano-USD. The public
+        enclave comparison uses the cheapest verified offer and a 730-hour
+        average month. Only eligible member reads include enclave_offers,
+        each with a reserve for exactly thirty days at the offered rate.
+      type: object
+      required:
+        - local_model
+        - catalog_version
+        - published_time_ms
+        - markup_numerator
+        - markup_denominator
+        - token_count
+        - enclaves
+        - models
+        - search_nano_usd
+        - plans
+        - credits
+        - paygo
+        - storage_gb_month_nano_usd
+        - frontier_comparison
+      properties:
+        local_model:
+          $ref: "#/components/schemas/ComputeLocalModel"
+        catalog_version:
+          type: integer
+          format: int64
+          minimum: 0
+        published_time_ms:
+          type: integer
+          format: int64
+        markup_numerator:
+          type: integer
+          format: int64
+        markup_denominator:
+          type: integer
+          format: int64
+        token_count:
+          type: integer
+          format: int64
+        enclaves:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputePriceListEnclave"
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputePriceListModel"
+        search_nano_usd:
+          type: integer
+          format: int64
+        plans:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputePriceListPlan"
+        credits:
+          $ref: "#/components/schemas/ComputePriceListCredits"
+        paygo:
+          $ref: "#/components/schemas/ComputePriceListPaygo"
+        storage_gb_month_nano_usd:
+          type: integer
+          format: int64
+        frontier_comparison:
+          oneOf:
+            - $ref: "#/components/schemas/ComputeFrontierComparison"
+            - type: "null"
+        enclave_offers:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputeVerifiedEnclaveOffer"
+
+    ComputeLocalModel:
+      type: object
+      required:
+        - label
+        - devices
+        - remote_use
+      properties:
+        label:
+          type: string
+        devices:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputeLocalDevice"
+        remote_use:
+          type: boolean
+
+    ComputePriceListEnclave:
+      type: object
+      required:
+        - shape_id
+        - provider
+        - hour_nano_usd
+        - day_nano_usd
+        - month_nano_usd
+      properties:
+        shape_id:
+          type: string
+        provider:
+          type: string
+        hour_nano_usd:
+          type: integer
+          format: int64
+        day_nano_usd:
+          type: integer
+          format: int64
+        month_nano_usd:
+          type: integer
+          format: int64
+
+    ComputePriceListModel:
+      description: |
+        Prices apply to token_count tokens. A zero cache use value without
+        cache_use_measured carries no observation.
+      type: object
+      required:
+        - provider
+        - model
+        - provider_model_id
+        - community_build
+        - input_nano_usd
+        - cached_nano_usd
+        - blended_input_nano_usd
+        - output_nano_usd
+        - cache_use_basis_points
+        - cache_use_measured
+        - price_varies
+        - cached_billed
+        - cached_billed_month_ms
+      properties:
+        context_window:
+          type: integer
+          format: int64
+        max_output:
+          type: integer
+          format: int64
+        provider:
+          type: string
+        model:
+          type: string
+        provider_model_id:
+          type: string
+        community_build:
+          type: boolean
+        input_nano_usd:
+          type: integer
+          format: int64
+        cached_nano_usd:
+          type: integer
+          format: int64
+        blended_input_nano_usd:
+          type: integer
+          format: int64
+        output_nano_usd:
+          type: integer
+          format: int64
+        cache_use_basis_points:
+          type: integer
+          format: int64
+        cache_use_measured:
+          type: boolean
+        price_varies:
+          type: boolean
+        cached_billed:
+          type: boolean
+        cached_billed_month_ms:
+          type: integer
+          format: int64
+
+    ComputePriceListPlan:
+      type: object
+      required:
+        - tier
+        - month_nano_usd
+        - compute_credits
+      properties:
+        tier:
+          type: string
+        month_nano_usd:
+          type: integer
+          format: int64
+        compute_credits:
+          type: integer
+          format: int64
+
+    ComputePriceListCredits:
+      type: object
+      required:
+        - step_nano_usd
+        - card_min_nano_usd
+        - card_max_nano_usd
+        - crypto_min_nano_usd
+        - crypto_max_nano_usd
+      properties:
+        step_nano_usd:
+          type: integer
+          format: int64
+        card_min_nano_usd:
+          type: integer
+          format: int64
+        card_max_nano_usd:
+          type: integer
+          format: int64
+        crypto_min_nano_usd:
+          type: integer
+          format: int64
+        crypto_max_nano_usd:
+          type: integer
+          format: int64
+
+    ComputePriceListPaygo:
+      type: object
+      required:
+        - threshold_nano_usd
+        - block_nano_usd
+        - bill_at_nano_usd
+        - first_bill_at_max_nano_usd
+        - cap_nano_usd
+      properties:
+        threshold_nano_usd:
+          type: integer
+          format: int64
+        block_nano_usd:
+          type: integer
+          format: int64
+        bill_at_nano_usd:
+          type: integer
+          format: int64
+        first_bill_at_max_nano_usd:
+          type: integer
+          format: int64
+        cap_nano_usd:
+          type: integer
+          format: int64
+
+    ComputeFrontierComparison:
+      type: object
+      required:
+        - prices_read_date
+        - scores_read_dates
+        - catalog_read_date
+        - token_count
+        - input_tokens_per_output_token
+        - cached_input_basis_points
+        - labs
+        - local
+        - rows
+        - caveats
+      properties:
+        prices_read_date:
+          type: string
+        scores_read_dates:
+          type: array
+          items:
+            type: string
+        catalog_read_date:
+          type: string
+        token_count:
+          type: integer
+          format: int64
+        input_tokens_per_output_token:
+          type: integer
+          format: int64
+        cached_input_basis_points:
+          type: integer
+          format: int64
+        labs:
+          type: array
+          items:
+            type: string
+        local:
+          $ref: "#/components/schemas/ComputeFrontierLocalRow"
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputeFrontierRow"
+        caveats:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputeFrontierCaveat"
+
+    ComputeVerifiedEnclaveOffer:
+      type: object
+      required:
+        - shape_id
+        - provider
+        - hour_nano_usd
+        - reserve_nano_usd
+      properties:
+        shape_id:
+          type: string
+        provider:
+          type: string
+        hour_nano_usd:
+          type: integer
+          format: int64
+        reserve_nano_usd:
+          type: integer
+          format: int64
+
+    ComputeLocalDevice:
+      type: object
+      required:
+        - device_class
+        - variants
+        - context_window
+      properties:
+        device_class:
+          type: string
+        variants:
+          type: array
+          items:
+            type: string
+        context_window:
+          type: integer
+          format: int64
+        memory_gib:
+          type: integer
+          format: int64
+
+    ComputeFrontierLocalRow:
+      type: object
+      required:
+        - name
+        - good_for
+        - cells
+      properties:
+        name:
+          type: string
+        good_for:
+          type: array
+          items:
+            type: string
+        cells:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputeFrontierSmallestCell"
+
+    ComputeFrontierRow:
+      type: object
+      required:
+        - provider
+        - model
+        - name
+        - score_basis_points
+        - input_nano_usd
+        - output_nano_usd
+        - good_for
+        - cells
+      properties:
+        provider:
+          type: string
+        model:
+          type: string
+        name:
+          type: string
+        score_basis_points:
+          type: integer
+          format: int64
+        input_nano_usd:
+          type: integer
+          format: int64
+        output_nano_usd:
+          type: integer
+          format: int64
+        good_for:
+          type: array
+          items:
+            type: string
+        cells:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputeFrontierCell"
+
+    ComputeFrontierCaveat:
+      type: object
+      required:
+        - provider
+        - model
+        - name
+        - lab
+        - kind
+        - paired_model
+        - index_score
+        - paired_index_score
+      properties:
+        provider:
+          type: string
+        model:
+          type: string
+        name:
+          type: string
+        lab:
+          type: string
+        kind:
+          type: string
+        paired_model:
+          type: string
+        index_nearer_model:
+          type: string
+        index_score:
+          type: integer
+          format: int64
+        paired_index_score:
+          type: integer
+          format: int64
+
+    ComputeFrontierSmallestCell:
+      type: object
+      required:
+        - lab
+        - model
+        - input_nano_usd
+        - output_nano_usd
+      properties:
+        lab:
+          type: string
+        model:
+          type: string
+        input_nano_usd:
+          type: integer
+          format: int64
+        output_nano_usd:
+          type: integer
+          format: int64
+
+    ComputeFrontierCell:
+      type: object
+      required:
+        - lab
+        - model
+        - score_basis_points
+        - input_nano_usd
+        - output_nano_usd
+        - direction
+        - multiple_tenths
+      properties:
+        lab:
+          type: string
+        model:
+          type: string
+        score_basis_points:
+          type: integer
+          format: int64
+        input_nano_usd:
+          type: integer
+          format: int64
+        output_nano_usd:
+          type: integer
+          format: int64
+        direction:
+          type: string
+        multiple_tenths:
           type: integer
           format: int64
 
