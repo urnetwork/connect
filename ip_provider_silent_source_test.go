@@ -82,18 +82,32 @@ func swapProviderReturnPack(t *testing.T, sequence *SendSequence) *SendPack {
 	}
 }
 
-// runs a row in a synctest bubble whose clock reads an hour after the process
-// started. The evidence clock counts from the process start and reads zero as
-// unset, and a bubble's clock starts in 2000, before the process did; an hour
-// in, the evidence reads as on a provider that has been up an hour
+// runs a row in a synctest bubble. The row's provider reads its evidence
+// clock from silentSourceEvidenceNow (returnSendNowForTest).
+//
+// The bubble's own clock stays where synctest starts it, in 2000, behind every
+// id the process has minted. Moved to an hour after the process start, it ran
+// ahead of the wall clock, and each NewId in the bubble raised the process's
+// id generator, which never goes back (id.go), to that hour: every id minted
+// after the row, in any test, carried a time up to an hour ahead of the clock
+// (TestIdTime).
 func runInSilentSourceBubble(t *testing.T, row func(t *testing.T)) {
 	t.Helper()
 	// the shared pools start their workers outside the bubble
 	MessagePoolReturn(MessagePoolGet(1))
-	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(monotonicEpoch.Add(time.Hour)))
-		row(t)
-	})
+	synctest.Test(t, row)
+}
+
+// The start of every synctest bubble's clock.
+var silentSourceBubbleStart = time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+// The evidence clock of a row in runInSilentSourceBubble: an hour after the
+// process started, and on by the time the bubble has run. The evidence clock
+// counts from the process start and reads zero as unset, and the bubble's
+// clock reads 2000, before the process started; an hour in, the evidence reads
+// as on a provider that has been up an hour.
+func silentSourceEvidenceNow() time.Time {
+	return monotonicEpoch.Add(time.Hour + time.Since(silentSourceBubbleStart))
 }
 
 // A1. A client that acknowledges what the provider does deliver is alive,
@@ -165,6 +179,7 @@ func TestSlowLiveClientWithManyFlowsIsNotRetired(t *testing.T) {
 	runInSilentSourceBubble(t, func(t *testing.T) {
 		abandonTimeout := 400 * time.Millisecond
 		provider, localUserNat, client := newUnreachableSourceTestProvider(t, abandonTimeout)
+		provider.returnSendNowForTest = silentSourceEvidenceNow
 		peerId := NewId()
 		sequence := installAdmittingProviderReturnSequence(t, provider, client, peerId)
 		nat := observeUnreachableSourceNat(t, localUserNat, peerId)
@@ -240,6 +255,7 @@ func TestCheckBetweenAdmissionCountAndStampIsNotSilence(t *testing.T) {
 	runInSilentSourceBubble(t, func(t *testing.T) {
 		abandonTimeout := 400 * time.Millisecond
 		provider, localUserNat, client := newUnreachableSourceTestProvider(t, abandonTimeout)
+		provider.returnSendNowForTest = silentSourceEvidenceNow
 		peerId := NewId()
 		sequence := installAdmittingProviderReturnSequence(t, provider, client, peerId)
 		nat := observeUnreachableSourceNat(t, localUserNat, peerId)

@@ -178,6 +178,9 @@ func TestOperatorClientSettingsCopiesExactlyTheNestedSettingsItOwns(t *testing.T
 		"TransportDelay": true,
 		// read-only: each out-of-band control sync copies it at construction
 		"ControlSyncOobSettings": true,
+		// one measure of the platform's clock for every client of a device:
+		// what the window clients measure, the provider judges on
+		"PlatformClock": true,
 	}
 	isReference := func(kind reflect.Kind) bool {
 		switch kind {
