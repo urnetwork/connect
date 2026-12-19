@@ -3777,6 +3777,110 @@ paths:
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
 
+  /compute/credits/x402:
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Quote or settle compute credits through a device's broker
+      description: |
+        A device's `strict_exp` client bearer buys `compute_credits` only
+        for its own network. Send exactly `sku_id` and `quantity`, once
+        each. Do not send an email, a network selector or `X-PAYMENT`.
+
+        Omit `PAYMENT-SIGNATURE` for a quote. The terms remain bound to
+        `/x402/purchase`. A device submits a signed payment here, never
+        through the general purchase route. Before asking the facilitator,
+        the server claims a matching one-use broker approval for the device,
+        network, amount and payment-derived ID. A missing, mismatched or
+        already used approval cannot authorize a transfer. Only a confirmed
+        refusal before settlement voids the claim. A 402 can mean that
+        settlement is still pending. Do not assume that a retry is safe.
+      operationId: computeCreditsX402
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: header
+          name: PAYMENT-SIGNATURE
+          required: false
+          description: One signed x402 v2 payment, as base64 JSON.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ComputeDeviceCreditsArgs"
+      responses:
+        "200":
+          description: The payment settled and the network received its credits.
+          headers:
+            PAYMENT-RESPONSE:
+              description: The x402 v2 settlement receipt, as base64 JSON.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/X402PurchaseResult"
+        "400":
+          description: Invalid body, quantity or payment, unknown sku, repeated payment header or a v1 payment header.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          description: The bearer is absent or invalid.
+        "402":
+          description: The quote or a payment refusal, including a pending settlement.
+          headers:
+            PAYMENT-REQUIRED:
+              description: The x402 v2 terms, as base64 JSON.
+              schema:
+                type: string
+                contentEncoding: base64
+                contentMediaType: application/json
+                contentSchema:
+                  $ref: "#/components/schemas/X402PaymentRequiredV2"
+            PAYMENT-RESPONSE:
+              description: The settlement refusal when available, as base64 JSON.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/X402PaymentRequired"
+                  - $ref: "#/components/schemas/X402PaymentRequiredV2"
+        "403":
+          description: |
+            A non-device credential, guest payment, missing or spent approval,
+            closed sales, daily purchase limit or balance cap refused the purchase.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "404":
+          description: x402 is disabled or unconfigured.
+        "409":
+          description: The settlement transaction belongs to a different network.
+        "500":
+          description: The service could not create a session or encode the quote.
+        "502":
+          description: The purchase check, facilitator or credit grant failed. A payment may already have settled.
+        "503":
+          description: The compute ledger or broker budget is unavailable.
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/ComputeRetryAfter"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+            text/plain:
+              schema:
+                type: string
+
   /compute/auto-renew:
     get:
       x-status: planned
@@ -44400,6 +44504,20 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/X402AcceptV2"
+
+    ComputeDeviceCreditsArgs:
+      type: object
+      additionalProperties: false
+      required: [sku_id, quantity]
+      properties:
+        sku_id:
+          type: string
+          enum: [compute_credits]
+        quantity:
+          description: Number of five-dollar steps.
+          type: integer
+          minimum: 1
+          maximum: 20
 
     X402PurchaseArgs:
       type: object
