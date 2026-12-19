@@ -161,8 +161,9 @@ func newContendedProviderFixture(
 	}
 	self.provider = NewRemoteUserNatProvider(self.client, self.nat, providerSettings)
 	// the bubble's clock stands still; only the provider's evidence clock moves
+	// (runInSilentSourceBubble)
 	self.provider.returnSendNowForTest = func() time.Time {
-		return time.Now().Add(time.Duration(self.clockOffset.Load()))
+		return silentSourceEvidenceNow().Add(time.Duration(self.clockOffset.Load()))
 	}
 	// the backend state is process-wide, and the fixture's routes are not a
 	// platform transport; both are decided here
