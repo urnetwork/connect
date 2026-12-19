@@ -77,6 +77,10 @@ type blockerTables struct {
 
 	prefix6Data  string
 	prefix6Count int
+
+	// the heap bytes the strings keep alive: a network update's file, or 0
+	// for the embedded tables, which are read-only data of the binary
+	heldByteCount int64
 }
 
 // dataBlocker is the default `Blocker` over packed, read-only data tables

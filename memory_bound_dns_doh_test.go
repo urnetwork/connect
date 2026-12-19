@@ -220,10 +220,12 @@ func TestMemoryBoundDohInFlightRequestsPerOwner(t *testing.T) {
 			if len(addrs) == 0 || !authoritative {
 				t.Errorf("%s: the healthy owner did not answer beside the flooded one", label)
 			}
-			// the losing server's request ends beside the answer
+			// the losing server's request ends beside the answer, and the
+			// owner's target holds only its cached answers' charge
 			synctest.Wait()
-			if healthyServers.inFlight() != 0 || healthyTarget.Used() != 0 {
-				t.Errorf("%s: the healthy owner kept %d requests and %d bytes after its answer", label, healthyServers.inFlight(), healthyTarget.Used())
+			_, healthyCacheByteCount := dohCacheTargetTestCached(healthy)
+			if healthyServers.inFlight() != 0 || healthyTarget.Used() != healthyCacheByteCount {
+				t.Errorf("%s: the healthy owner kept %d requests and %d bytes after its answer, beside its cache's %d", label, healthyServers.inFlight(), healthyTarget.Used(), healthyCacheByteCount)
 			}
 
 			// the callers' deadlines end every request and resolution
