@@ -2,6 +2,7 @@ package connect
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"runtime/debug"
@@ -4387,6 +4389,30 @@ type PeerIdentity struct {
 	PostQuantumKeyHash []byte
 }
 
+// Whether this identity speaks for its peer over prior, what another verified
+// session with the same peer proved. The weaker mode does, as in
+// PeerEncryptionStates: a peer never reads as post-quantum verified while a
+// session with it checked Ed25519 alone. Between equal modes the lower key
+// does, then the lower key hash, so the same sessions always give the same
+// identity, in whatever order a map yields them.
+func (self *PeerIdentity) speaksOver(prior *PeerIdentity) bool {
+	return cmp.Or(
+		cmp.Compare(self.IdentityMode, prior.IdentityMode),
+		bytes.Compare(self.PublicKey, prior.PublicKey),
+		bytes.Compare(self.PostQuantumKeyHash, prior.PostQuantumKeyHash),
+	) < 0
+}
+
+// The identities in peer id order, the same for the same peers at every read:
+// the apps list them as they read them.
+func peerIdentitiesByPeerId(byPeer map[Id]*PeerIdentity) []*PeerIdentity {
+	peerIdentities := slices.Collect(maps.Values(byPeer))
+	slices.SortFunc(peerIdentities, func(a *PeerIdentity, b *PeerIdentity) int {
+		return a.PeerId.Cmp(b.PeerId)
+	})
+	return peerIdentities
+}
+
 // verifiedPeerIdentity returns the peer identity key when this session has an
 // established cipher whose epoch completed the peer identity proof.
 func (self *peerEncryptionSession) verifiedPeerIdentity() (ed25519.PublicKey, bool) {
@@ -4423,7 +4449,8 @@ func (self *peerEncryptionSession) verifiedPeerIdentityDetail() (*PeerIdentity, 
 }
 
 // PeerIdentities returns the peers with an established, identity-verified
-// session, deduplicated by peer id across roles and companion modes.
+// session, deduplicated by peer id across roles and companion modes
+// (PeerIdentity.speaksOver), in peer id order.
 func (self *EncryptionSessionManager) PeerIdentities() []*PeerIdentity {
 	if self.settings.Mode == EncryptionModeOff {
 		return nil
@@ -4443,17 +4470,11 @@ func (self *EncryptionSessionManager) PeerIdentities() []*PeerIdentity {
 		if !ok {
 			continue
 		}
-		// the weakest verified session speaks for the peer, as in
-		// PeerEncryptionStates
-		if prior, ok := byPeer[session.peerId]; !ok || identity.IdentityMode < prior.IdentityMode {
+		if prior, ok := byPeer[session.peerId]; !ok || identity.speaksOver(prior) {
 			byPeer[session.peerId] = identity
 		}
 	}
-	out := make([]*PeerIdentity, 0, len(byPeer))
-	for _, peerIdentity := range byPeer {
-		out = append(out, peerIdentity)
-	}
-	return out
+	return peerIdentitiesByPeerId(byPeer)
 }
 
 // AddPeerIdentityChangeCallback registers a callback fired whenever the
