@@ -188,6 +188,7 @@ func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testin
 					}
 				}
 				profileBefore := readMemoryBoundIosDnsPathProfile(memoryBoundIosDnsPathTunSiteOf)
+				settleMemoryBoundIosDnsPathStacks()
 				before := readMemoryBoundIosDnsPathSample()
 				for _, packet := range packets {
 					if !mux.SendPacket(TransferPath{}, protocol.ProvideMode_Network, packet, 0) {

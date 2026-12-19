@@ -89,6 +89,32 @@ func readMemoryBoundIosDnsPathSample() memoryBoundIosDnsPathSample {
 	}
 }
 
+// Collects until the process's stack spans stop changing, for a reading that
+// a round starts from. Each collection shrinks an idle goroutine's stack by
+// half at most, into a span that may have to be added, so the stacks that the
+// round's own setup and profile readings grew (the test's above all) would
+// otherwise still move between two readings with nothing between them, by a
+// 32-KiB span in about one run in twenty. The reading that ends a round is
+// not settled: what the round holds is measured after two collections.
+func settleMemoryBoundIosDnsPathStacks() {
+	const settledReadingCount = 4
+	const maxReadingCount = 32
+	stackByteCount := int64(-1)
+	equalReadingCount := 0
+	for range maxReadingCount {
+		n := readMemoryBoundIosDnsPathSample().stackByteCount
+		if n == stackByteCount {
+			equalReadingCount += 1
+		} else {
+			stackByteCount = n
+			equalReadingCount = 0
+		}
+		if settledReadingCount <= equalReadingCount {
+			return
+		}
+	}
+}
+
 func (self memoryBoundIosDnsPathSample) since(before memoryBoundIosDnsPathSample) memoryBoundIosDnsPathSample {
 	return memoryBoundIosDnsPathSample{
 		heapLiveByteCount: self.heapLiveByteCount - before.heapLiveByteCount,
@@ -411,6 +437,7 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 					synctest.Wait()
 					creatorsBefore := memoryBoundIosDnsPathBubbleGoroutines(t)
 					profileBefore := readMemoryBoundIosDnsPathProfile(memoryBoundIosDnsPathSiteOf)
+					settleMemoryBoundIosDnsPathStacks()
 					before := readMemoryBoundIosDnsPathSample()
 					send := func(packets [][]byte) {
 						for _, packet := range packets {
