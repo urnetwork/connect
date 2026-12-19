@@ -658,7 +658,9 @@ func newIcmpSequenceWithTransferKey(
 	destinationIp net.IP,
 	icmpBufferSettings *IcmpBufferSettings,
 ) *IcmpSequence {
-	memory, admitted := reserveNatMemory(icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(icmpBufferSettings))
+	// the flow's lifetime claim, leaving one flow's working set free
+	// (reserveNatFlowMemory)
+	memory, admitted := reserveNatFlowMemory(icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(icmpBufferSettings), natFlowProgressByteCount(icmpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}

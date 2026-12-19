@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,99 @@ func TestNatMemoryRefusesConstructionBeforeAllocating(t *testing.T) {
 	if settings.MemoryBudget.UsedByteCount() != 0 {
 		t.Fatal("refusal retained a claim")
 	}
+}
+
+// A NAT's TCP flows' lifetime claims leave its ledger room for one flow to
+// move data (natFlowProgressByteCount): at the iOS 32/32 device's nat ledger,
+// connections opened until one is refused each echo a 4,000-byte exchange,
+// one after another. Before the fix the claims took the ledger to 2,393 bytes
+// free, short of one upload packet, so the admitted connections' data was
+// refused and no connection got a byte back (the charging review's
+// TestZzNatLedgerFullOfIdleFlows: 17 admitted, none answered).
+func TestNatMemoryTcpFlowClaimsLeaveRoomForOneFlowToMoveData(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	// the nat ledger of the iOS packet tunnel at its 32-MiB target
+	budget := NewTransferMemoryBudget(1398101)
+	settings := DefaultLocalUserNatSettings()
+	settings.MemoryBudget = budget
+	settings.TcpBufferSettings.Log = NewNoopLogger()
+	nat, err := TryNewLocalUserNat(ctx, "progress", settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nat.Close()
+	tun, err := CreateTunWithDefaults(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Close()
+	source := SourceId(NewId())
+	go func() {
+		packets := make([][]byte, 64)
+		for {
+			n, err := tun.ReadBatch(packets)
+			if err != nil {
+				return
+			}
+			nat.SendPacketBatch(source, protocol.ProvideMode_Network, packets[:n], -1)
+			clear(packets[:n])
+		}
+	}()
+	remove := nat.AddReceivePacketCallback(func(source TransferPath, provideMode protocol.ProvideMode, ipPath *IpPath, packet []byte) {
+		tun.Write(packet)
+	})
+	defer remove()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				io.Copy(conn, conn)
+			}()
+		}
+	}()
+
+	conns := []net.Conn{}
+	defer func() {
+		for _, conn := range conns {
+			conn.Close()
+		}
+	}()
+	for len(conns) < 64 {
+		dialCtx, dialCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		conn, err := tun.DialContext(dialCtx, "tcp", listener.Addr().String())
+		dialCancel()
+		if err != nil {
+			break
+		}
+		conns = append(conns, conn)
+	}
+	if len(conns) == 0 || len(conns) == 64 {
+		t.Fatalf("%d connections opened, want the ledger to refuse one", len(conns))
+	}
+	freeByteCount := budget.TotalByteCount() - budget.UsedByteCount()
+	payload := bytes.Repeat([]byte{0x5a}, 4000)
+	for i, conn := range conns {
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := conn.Write(payload); err != nil {
+			t.Fatalf("connection %d of %d: %v", i, len(conns), err)
+		}
+		echo := make([]byte, len(payload))
+		if n, err := io.ReadFull(conn, echo); err != nil {
+			t.Fatalf("NAT_FLOW_CLAIMS_WEDGE_THE_LEDGER: connection %d of %d got %d of %d bytes back with %d bytes of the ledger free: %v",
+				i, len(conns), n, len(payload), freeByteCount, err)
+		}
+	}
+	t.Logf("%d connections, %d bytes of the ledger free beside their claims, each echoed its exchange", len(conns), freeByteCount)
 }
 
 func TestNatMemoryRefusesPacketBeforeAllocating(t *testing.T) {

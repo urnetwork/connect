@@ -3226,7 +3226,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// the portable reader and send loop cost more than the shared
 			// readers the claim may have covered
 			fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
-			if !sequence.memory.grow(fallbackBytes - sequence.memory.bytes) {
+			if !sequence.memory.growLeaving(fallbackBytes-sequence.memory.bytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
 				self.flowCounters.flowLedgerRefused(self.udpBufferSettings.MemoryBudget, fallbackBytes)
 				// never indexed and no worker started: it ends here, as a
 				// flow whose socket did not open, giving back its claim,
@@ -3554,7 +3554,9 @@ func newUdpSequenceWithTransferKey(
 	destinationPort uint16,
 	udpBufferSettings *UdpBufferSettings,
 ) *UdpSequence {
-	memory, admitted := reserveNatMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings))
+	// the flow's lifetime claim, leaving one flow's working set free
+	// (reserveNatFlowMemory)
+	memory, admitted := reserveNatFlowMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings), natFlowProgressByteCount(udpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}
@@ -5622,9 +5624,10 @@ func newTcpSequenceWithTransferKey(
 	tcpBufferSettings *TcpBufferSettings,
 ) *TcpSequence {
 	tcpBufferSettings = boundedNatTcpMemorySettings(tcpBufferSettings, tcpBufferSettings.MemoryBudget)
-	// the flow's lifetime claim; the packets it returns are charged as it
+	// the flow's lifetime claim, leaving one flow's working set free
+	// (reserveNatFlowMemory); the packets it returns are charged as it
 	// builds them
-	memory, admitted := reserveNatMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings))
+	memory, admitted := reserveNatFlowMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings), natFlowProgressByteCount(tcpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}

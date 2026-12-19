@@ -28,6 +28,43 @@ func reserveNatMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryR
 	return natMemoryReservation{budget: budget, bytes: bytes}, true
 }
 
+// A flow's lifetime claim: as reserveNatMemory, but only when the ledger
+// keeps natFlowProgressByteCount free after it, room for one flow's working
+// set. A flow's claim is held for its life, idle or not, and the packets an
+// established flow moves are charged only while it holds them (a chunk the
+// socket reader builds, an upload until it is written), so claims that took
+// the ledger's last room left every admitted flow unable to move a byte: at
+// the iOS 32/32 nat ledger 17 TCP flows were admitted with 2,393 bytes free
+// and none of them got any data back (owner 2026-12-19: count all, limit the
+// big, received data and local nat TCP flows each always leaving room for
+// one flow to make progress). The room is shared and no claim takes it: the
+// packets a flow returns wait for it in the ledger's order, an upload that
+// finds it taken is dropped for its sender to resend, and both give it back
+// as their callbacks return, so some flow always moves.
+func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, progressBytes ByteCount) (natMemoryReservation, bool) {
+	if budget == nil {
+		return natMemoryReservation{}, true
+	}
+	if !budget.tryReserveLeaving(bytes, progressBytes) {
+		return natMemoryReservation{}, false
+	}
+	return natMemoryReservation{budget: budget, bytes: bytes}, true
+}
+
+// The room a nat ledger keeps free beside its flows' lifetime claims, so one
+// flow can always move data (reserveNatFlowMemory): a chunk of returned
+// packets at the cold batch (natMemoryBatchCount, a TCP flow's
+// MemoryColdWriteBatchSize by default), each a packet root of the flow's mtu
+// (natTcpReturnPacketChargeByteCount), and one upload packet of the mtu as
+// the nat admits a batch of one: SendPacketBatch's list (128 bytes and 24 a
+// packet), the batch's queue (256 bytes and 64 a packet,
+// reserveSendPacketsMemory) and the packet (natPacketMemoryByteCount).
+func natFlowProgressByteCount(mtu int) ByteCount {
+	packetByteCount := retainedMessageCapacity(ByteCount(max(1, mtu)))
+	uploadByteCount := 128 + 24 + 256 + 64 + packetByteCount + natPacketMemoryByteCount(nil)
+	return ByteCount(natMemoryBatchCount)*packetByteCount + uploadByteCount
+}
+
 // grow adds bytes to an owner's claim on the same ledger; false, changing
 // nothing, when the ledger refuses them. True without a ledger, or for no
 // bytes.
@@ -36,6 +73,19 @@ func (r *natMemoryReservation) grow(bytes ByteCount) bool {
 		return true
 	}
 	if !r.budget.TryReserve(bytes) {
+		return false
+	}
+	r.bytes += bytes
+	return true
+}
+
+// As grow, for a flow's lifetime claim: only when the ledger keeps
+// progressBytes free after it (reserveNatFlowMemory).
+func (r *natMemoryReservation) growLeaving(bytes ByteCount, progressBytes ByteCount) bool {
+	if r.budget == nil || bytes <= 0 {
+		return true
+	}
+	if !r.budget.tryReserveLeaving(bytes, progressBytes) {
 		return false
 	}
 	r.bytes += bytes
