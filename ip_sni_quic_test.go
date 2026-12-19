@@ -301,7 +301,7 @@ func newQuicTestSniffer(settings *SniSettings) (*sniSniffer, *quicTestCapture) {
 	capture := &quicTestCapture{}
 	sniffer := newSniSniffer(func() *SniSettings {
 		return settings
-	}, func(dstAddr netip.Addr, serverName string) {
+	}, nil, func(dstAddr netip.Addr, serverName string) {
 		capture.addrs = append(capture.addrs, dstAddr)
 		capture.names = append(capture.names, serverName)
 	})
@@ -795,7 +795,7 @@ func quicTestCheckSniffer(t *testing.T, sniffer *sniSniffer, settings *SniSettin
 // packet decrypted and its ClientHello read (RFC 9001's client Initial), with
 // the flow table full, as on a busy device.
 func BenchmarkSniSnifferQuicNewFlow(b *testing.B) {
-	sniffer := newSniSniffer(DefaultSniSettings, func(netip.Addr, string) {})
+	sniffer := newSniSniffer(DefaultSniSettings, nil, func(netip.Addr, string) {})
 	datagram := quicTestHex(b, quicTestRfc9001ClientInitialHex)
 	b.ReportAllocs()
 	flowIndex := 0
@@ -807,7 +807,7 @@ func BenchmarkSniSnifferQuicNewFlow(b *testing.B) {
 
 // What a named flow's later Initial (an ack) costs: one lookup under the lock.
 func BenchmarkSniSnifferQuicDoneFlowInitial(b *testing.B) {
-	sniffer := newSniSniffer(DefaultSniSettings, func(netip.Addr, string) {})
+	sniffer := newSniSniffer(DefaultSniSettings, nil, func(netip.Addr, string) {})
 	datagram := quicTestHex(b, quicTestRfc9001ClientInitialHex)
 	sniffer.observeQuic(quicTestSegment(40000, datagram))
 	b.ReportAllocs()

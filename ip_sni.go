@@ -46,8 +46,10 @@ const (
 // SniSettings bounds the reassembly of ClientHellos split across segments,
 // which the upgrade mux's sni capture does to read their server names
 // (UpgradeMuxSettings.Sni), and of the ClientHellos QUIC Initials carry
-// (ip_sni_quic.go). Nothing else bounds what the partials hold: a local app
-// chooses how much of a ClientHello it sends, and whether it ever finishes.
+// (ip_sni_quic.go). A local app chooses how much of a ClientHello it sends,
+// and whether it ever finishes. The mux also charges what the capture holds to
+// its dns memory target (DnsUpgradeSettings.MemoryTarget), which follows the
+// owner's memory budget and can allow less than these.
 type SniSettings struct {
 	// MaxFlows caps the flows whose split ClientHello is reassembled at once;
 	// a new partial past it drops the oldest. 128: a ClientHello completes
@@ -62,7 +64,7 @@ type SniSettings struct {
 	// honest partial is one or two segments (a post-quantum ClientHello spans
 	// two that arrive together), so MaxFlows of them fit in about 384 KiB,
 	// while partials stalled at the full record fit about 24, not 128 (2.7
-	// MiB). Non-positive is no byte bound.
+	// MiB). Non-positive is no byte bound of its own.
 	MaxBufferedByteCount ByteCount
 	// FlowTimeout is how long a partial waits for the rest of its ClientHello.
 	// Every segment the sniffer takes its lock for drops the partials past it,
@@ -116,17 +118,45 @@ type sniPartial struct {
 	buf        []byte
 	total      int // the full TLS record length (5 + record body), the reassembly target
 	firstNanos int64
+	// what the partial is charged to the sniffer's memory target
+	// (sniPartialByteCount)
+	chargeByteCount ByteCount
+}
+
+// Estimates of Go object sizes, what a partial and a QUIC flow hold beside
+// their buffer: the object, and its slot in its table with the table at its
+// emptiest, just after it doubled. Measured as the live heap of fresh
+// processes holding 20 to 128 of them: about 220 and 560 bytes each, less the
+// reading's own noise of about 5 KiB.
+const (
+	sniPartialBaseByteCount  ByteCount = 256
+	quicSniFlowBaseByteCount ByteCount = 576
+)
+
+// The bytes a partial holds: its buffer's whole allocation, which append makes
+// the capacity say, and the partial itself.
+func sniPartialByteCount(partial *sniPartial) ByteCount {
+	return sniPartialBaseByteCount + ByteCount(cap(partial.buf))
 }
 
 // sniSniffer extracts the TLS SNI from the ClientHello of egress TCP/443 flows and
 // records dst_ip -> server_name via record. Self-contained + independently testable: it
 // holds no tun/mux, reassembles split ClientHellos in a buffer bounded by its settings,
 // and never retains a reference to a packet buffer.
+//
+// Each partial and QUIC flow is charged to the owner's dns memory target while the
+// sniffer holds it (chargeLocked), as retained state: without waiting, and never into the
+// headroom kept for the dns requests. When the target lacks the room, the ones that have
+// waited longest go, then the one that asked, and its flow goes unnamed; a ClientHello
+// that is whole once its segment arrives holds nothing and is always read. The target's
+// lock is taken under the sniffer's, never the reverse.
 type sniSniffer struct {
 	// settings returns the live settings, read at each locked segment; a nil
 	// result uses defaultSettings (DefaultSniSettings).
 	settings        func() *SniSettings
 	defaultSettings *SniSettings
+	// the target the partials and QUIC flows are charged to; nil bounds nothing
+	memoryTarget *MemoryTarget
 	// record is called with a captured (dstAddr, serverName), outside the sniffer lock.
 	record func(dstAddr netip.Addr, serverName string)
 
@@ -134,6 +164,11 @@ type sniSniffer struct {
 	partials map[sniFlowKey]*sniPartial
 	// what the partials hold, the capacity of each buffer
 	bufferedByteCount int
+	// the bytes the partials and the QUIC flows are charged to memoryTarget:
+	// the sum of their chargeByteCount
+	chargeByteCount ByteCount
+	// the owner closed: nothing is held any more
+	closed bool
 	// the earliest time (unix nanos) a partial passes FlowTimeout, or earlier:
 	// a locked segment past it drops every expired partial. Zero when none can
 	// expire.
@@ -153,10 +188,11 @@ type sniSniffer struct {
 	quicScratch []byte
 }
 
-func newSniSniffer(settings func() *SniSettings, record func(dstAddr netip.Addr, serverName string)) *sniSniffer {
+func newSniSniffer(settings func() *SniSettings, memoryTarget *MemoryTarget, record func(dstAddr netip.Addr, serverName string)) *sniSniffer {
 	return &sniSniffer{
 		settings:        settings,
 		defaultSettings: DefaultSniSettings(),
+		memoryTarget:    memoryTarget,
 		record:          record,
 		partials:        map[sniFlowKey]*sniPartial{},
 		quicFlows:       map[sniFlowKey]*quicSniFlow{},
@@ -233,12 +269,12 @@ func (self *sniSniffer) observeSegment(seg tlsSegment) {
 
 		if len(record) < recordTotal && len(record) < sniMaxClientHelloBytes {
 			// the record isn't complete yet — buffer this flow for the continuation
-			if partial == nil && 0 < settings.MaxFlows {
+			if partial == nil && 0 < settings.MaxFlows && !self.closed {
 				if settings.MaxFlows <= len(self.partials) {
 					self.evictOldestLocked()
 				}
-				buf := make([]byte, len(seg.payload))
-				copy(buf, seg.payload)
+				// append, so the capacity counted is the whole allocation
+				buf := append([]byte(nil), seg.payload...)
 				self.partials[seg.flow] = &sniPartial{
 					buf:        buf,
 					total:      total,
@@ -252,6 +288,11 @@ func (self *sniSniffer) observeSegment(seg tlsSegment) {
 					}
 				}
 				self.fitLocked(settings, seg.flow)
+			}
+			if partial := self.partials[seg.flow]; partial != nil {
+				if !self.chargeLocked(&partial.chargeByteCount, sniPartialByteCount(partial), partial, nil) {
+					self.deleteLocked(seg.flow, partial)
+				}
 			}
 			return
 		}
@@ -280,6 +321,59 @@ func (self *sniSniffer) deleteLocked(key sniFlowKey, partial *sniPartial) {
 	delete(self.partials, key)
 	self.bufferedByteCount -= cap(partial.buf)
 	self.partialCount.Store(int64(len(self.partials)))
+	self.chargeLocked(&partial.chargeByteCount, 0, partial, nil)
+}
+
+// chargeLocked moves what keepPartial or keepFlow is charged, heldChargeByteCount, to
+// byteCount. A shrink always succeeds. What it gains is taken from the memory target
+// (reserveDnsTargetRetained), the partials and QUIC flows that have waited longest, other
+// than keepPartial and keepFlow, going while the target lacks the room. False, with the
+// charge as it was, when letting all of them go would not make it.
+func (self *sniSniffer) chargeLocked(heldChargeByteCount *ByteCount, byteCount ByteCount, keepPartial *sniPartial, keepFlow *quicSniFlow) bool {
+	if byteCount < *heldChargeByteCount {
+		self.memoryTarget.Release(*heldChargeByteCount - byteCount)
+	} else if gainByteCount := byteCount - *heldChargeByteCount; 0 < gainByteCount {
+		evict := func() bool {
+			return self.evictLongestHeldLocked(keepPartial, keepFlow)
+		}
+		if !reserveDnsTargetRetained(self.memoryTarget, gainByteCount, self.chargeByteCount-*heldChargeByteCount, evict) {
+			return false
+		}
+	}
+	self.chargeByteCount += byteCount - *heldChargeByteCount
+	*heldChargeByteCount = byteCount
+	return true
+}
+
+// evictLongestHeldLocked drops the partial or QUIC flow that has waited longest, other
+// than keepPartial and keepFlow. False when there is none.
+func (self *sniSniffer) evictLongestHeldLocked(keepPartial *sniPartial, keepFlow *quicSniFlow) bool {
+	var partialKey sniFlowKey
+	var longestPartial *sniPartial
+	for key, partial := range self.partials {
+		if partial != keepPartial && (longestPartial == nil || partial.firstNanos < longestPartial.firstNanos) {
+			partialKey = key
+			longestPartial = partial
+		}
+	}
+	var flowKey sniFlowKey
+	var longestFlow *quicSniFlow
+	for key, flow := range self.quicFlows {
+		if flow != keepFlow && (longestFlow == nil || flow.firstNanos < longestFlow.firstNanos) {
+			flowKey = key
+			longestFlow = flow
+		}
+	}
+	switch {
+	case longestPartial != nil && (longestFlow == nil || longestPartial.firstNanos <= longestFlow.firstNanos):
+		self.deleteLocked(partialKey, longestPartial)
+		return true
+	case longestFlow != nil:
+		self.deleteQuicLocked(flowKey, longestFlow)
+		return true
+	default:
+		return false
+	}
 }
 
 // sweepExpiredLocked drops every partial past FlowTimeout, once nowNanos is past
@@ -348,14 +442,46 @@ func (self *sniSniffer) evictOldestLocked() {
 func (self *sniSniffer) shed() {
 	self.lock.Lock()
 	defer self.lock.Unlock()
-	clear(self.partials)
+	self.clearLocked()
+}
+
+// reclaim lets the partials and QUIC flows that have waited longest go until they give at
+// least byteCount back to the memory target, or none are left, and returns what they gave
+// back: in-flight dns work that lacks the room goes before them
+// (MemoryTarget.AddReclaimer).
+func (self *sniSniffer) reclaim(byteCount ByteCount) ByteCount {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	heldByteCount := self.chargeByteCount
+	for heldByteCount-self.chargeByteCount < byteCount && self.evictLongestHeldLocked(nil, nil) {
+	}
+	return heldByteCount - self.chargeByteCount
+}
+
+// close ends the capture with its owner: every partial and QUIC flow goes, with its
+// charge, and none is held after it. A ClientHello that arrives whole is still read.
+func (self *sniSniffer) close() {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	self.closed = true
+	self.clearLocked()
+}
+
+// clearLocked drops every partial and QUIC flow, their tables and the scratch buffer,
+// and gives the charges back.
+func (self *sniSniffer) clearLocked() {
+	self.partials = map[sniFlowKey]*sniPartial{}
 	self.bufferedByteCount = 0
 	self.nextSweepNanos = 0
 	self.partialCount.Store(0)
-	clear(self.quicFlows)
+	self.quicFlows = map[sniFlowKey]*quicSniFlow{}
 	self.quicBufferedByteCount = 0
 	self.quicNextSweepNanos = 0
 	self.quicScratch = nil
+	if 0 < self.chargeByteCount {
+		self.memoryTarget.Release(self.chargeByteCount)
+		self.chargeByteCount = 0
+	}
 }
 
 // peekTlsSegment extracts the flow 4-tuple and TCP payload of an egress TCP/443 packet

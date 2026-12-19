@@ -60,6 +60,14 @@ const (
 	// in-flight DoH HTTP request (the response read cap; the request wire and goroutine are noise
 	// next to it)
 	dohQueryReserveByteCount = maxDohResponseBytes
+	// dohConnReserveByteCount is the dns memory target charge of one connection a DoH cache's
+	// http clients dial, from before its dial until it closes (dohCacheLifecycle.connDialContext).
+	// A dial whose tcp or tls handshake waits on a tunnel that carries nothing yet retains 38-45
+	// KB with the request that waits for it (128 at once): its goroutines' stacks, its tls client
+	// state and, through the tun, its race workers and gVisor endpoint. The pooled connection it
+	// becomes holds the same charge while it stays open, for its HTTP/2, tls and net/http state,
+	// about 32 KB, and its read loop (TestMemoryBoundIosDnsPooledConnectionsFitTheDnsLedger).
+	dohConnReserveByteCount = 48 * 1024
 	// dnsLookupReserveByteCount is the dns memory target reservation for one plain-dns LookupIP
 	// (small udp/tcp exchanges via net.Resolver, no doh response body)
 	dnsLookupReserveByteCount = 4 * 1024
@@ -466,11 +474,14 @@ type DohSettings struct {
 	DnsResolverSettings   *DnsResolverSettings
 	// MemoryTarget, when set, is the owner's live dns byte budget: every
 	// in-flight DoH request reserves the response read ceiling
-	// (`dohQueryReserveByteCount`) from it for the request's lifetime, and
-	// plain-dns lookups reserve a smaller unit — so the owner's in-flight
-	// resolution memory tracks the target, waiting (not failing) when it is
-	// exhausted. Each cached answer is charged its estimated bytes
-	// (dohCacheEntryByteCount) while the cache keeps it, without waiting and
+	// (`dohQueryReserveByteCount`) from it for the request's lifetime, each
+	// connection its http clients dial its charge from before the dial until
+	// the connection closes (`dohConnReserveByteCount`, pooled connections
+	// included), and plain-dns lookups reserve a smaller unit — so the
+	// owner's in-flight resolution memory tracks the target, its requests
+	// waiting (not failing) when it is exhausted. Each cached answer is
+	// charged its estimated bytes (dohCacheEntryByteCount) while the cache
+	// keeps it, or until work in flight needs its room, without waiting and
 	// never into the headroom kept for the requests
 	// (dohCacheTargetRequestByteCount), so the caches can not starve the
 	// requests: an answer the target has no room for evicts the cache's
@@ -868,6 +879,15 @@ type DohCache struct {
 	// Close emptied the cache, which keeps no answer after it. guarded by
 	// stateLock.
 	cacheClosed bool
+	// ends the cache's answers giving way to the memory target's work in
+	// flight (reclaim), at Close
+	removeReclaimer func()
+	// drops the answers that are due while no store prunes them
+	// (net_http_doh_cache_prune.go), nil until the first answer is kept, and
+	// the moment it is armed for, zero while it is stopped. guarded by
+	// stateLock.
+	pruneTimer     *time.Timer
+	pruneTimerTime time.Time
 	// in-flight resolutions keyed by query: concurrent identical queries (retry storms, the
 	// A/AAAA split, multi-client dups) coalesce onto one resolution (single-flight). guarded
 	// by stateLock.
@@ -939,6 +959,11 @@ type dohCacheLifecycle struct {
 	// admitted on the current path, and on a retired one
 	currentSlotCount   int
 	withdrawnSlotCount int
+	// the owner's dns memory target (DohSettings.MemoryTarget), which each
+	// connection the cache's http clients dial is charged to from before its
+	// dial until it closes (connDialContext, dohConnReserveByteCount). nil
+	// charges nothing.
+	memoryTarget *MemoryTarget
 }
 
 func newDohCacheLifecycle(recoverySlotCount int) *dohCacheLifecycle {
@@ -1010,6 +1035,16 @@ func (self *dohCacheLifecycle) dialContext(dialContext DialContextFunction) Dial
 // a connection of the old one. A dial that completes after its path was
 // retired, or the cache closed, has its connection closed at once. The
 // connections are not packet connections: this is for stream dials only.
+//
+// Each dial takes its charge from the owner's dns memory target
+// (dohConnReserveByteCount) before it starts, and its connection holds it
+// until it closes (dohPathConn.Close): the dial's goroutines and tls
+// handshake, and then the pooled connection, idle or not. The charge never
+// waits (MemoryTarget.Charge): a dial serves requests the target already
+// admitted, which hold their reservations while they wait for it, so a dial
+// that waited for their headroom would stall them until their timeouts.
+// MaxConnsPerHost bounds the dials, and every admission after one sees the
+// headroom it leaves.
 func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) DialContextFunction {
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
 		linkedCtx, done, generation, ok := self.admit(ctx)
@@ -1017,8 +1052,10 @@ func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) 
 			return nil, context.Canceled
 		}
 		defer done()
+		self.memoryTarget.Charge(dohConnReserveByteCount)
 		conn, err := dialContext(linkedCtx, network, address)
 		if err != nil {
+			self.memoryTarget.Release(dohConnReserveByteCount)
 			return nil, err
 		}
 		pathConn := newDohPathConn(conn, self)
@@ -1032,7 +1069,7 @@ func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) 
 			return true
 		}()
 		if !tracked {
-			conn.Close()
+			pathConn.Close()
 			if cause := context.Cause(linkedCtx); cause != nil {
 				return nil, cause
 			}
@@ -1158,7 +1195,9 @@ func (self *dohCacheLifecycle) withdrawnSlots() int {
 // A connection one of the cache's http clients dialed (connDialContext),
 // closed by the network change that retires the path it was dialed on. Its
 // owner, the http client's pool, closes it through Close when it retires it:
-// an HTTP/2 connection is no longer handed to a request by then.
+// an HTTP/2 connection is no longer handed to a request by then. It holds its
+// dial's charge to the owner's dns memory target until its first Close
+// (dohConnReserveByteCount).
 type dohPathConn struct {
 	net.Conn
 	lifecycle *dohCacheLifecycle
@@ -1185,6 +1224,7 @@ func (self *dohPathConn) Close() error {
 	}()
 	self.ownerCloseOnce.Do(func() {
 		close(self.ownerClosed)
+		self.lifecycle.memoryTarget.Release(dohConnReserveByteCount)
 	})
 	return self.Conn.Close()
 }
@@ -1472,6 +1512,7 @@ func authoritativeDnsMiss(err error) bool {
 
 func NewDohCache(settings *DohSettings) *DohCache {
 	lifecycle := newDohCacheLifecycle(settings.NetworkChangeRecoverySlots)
+	lifecycle.memoryTarget = settings.MemoryTarget
 	// whether this cache's remote path rides the egress-bound host dialer
 	// (DefaultDohSettings) or an owner-supplied dial context (the mux's
 	// in-tunnel path) — carried into the control-dial evidence lines
@@ -1599,7 +1640,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 
 	siblings := dohServerSiblings(settings.DnsResolverSettings)
 
-	return &DohCache{
+	cache := &DohCache{
 		remoteClient:          &dohClient{httpClient: httpClient, postQuantumHttpClient: postQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: remoteDialPath, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, captureRoute: settings.DialContextSettings != nil, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers, header: newDohRequestHeader()},
 		localClient:           &dohClient{httpClient: localHttpClient, postQuantumHttpClient: localPostQuantumHttpClient, postQuantumRequired: settings.PostQuantumRequired, testingBuiltInDohUrl: settings.testingBuiltInDohUrl, path: dohPathHost, log: loggerOrDefault(settings.Log), httpSem: httpSem, primarySem: primarySem, followerSem: followerSem, activeQueries: activeQueries, stats: stats, memoryTarget: settings.MemoryTarget, lifecycle: lifecycle, siblings: siblings, leadDohUrls: leadDohUrls, servers: servers, header: newDohRequestHeader()},
 		remoteResolver:        remoteResolver,
@@ -1616,6 +1657,8 @@ func NewDohCache(settings *DohSettings) *DohCache {
 		lifecycle:             lifecycle,
 		tlsNameCounts:         tlsNameCounts,
 	}
+	cache.removeReclaimer = settings.MemoryTarget.AddReclaimer(cache.reclaim)
+	return cache
 }
 
 // A dial bounded by the cap dialCap reports at its start (DohSettings.DohDialCap);
@@ -1721,6 +1764,7 @@ func (self *DohCache) networkChangedWithoutRetry() {
 // memory target (DohSettings.MemoryTarget); nothing is cached after it.
 func (self *DohCache) Close() {
 	self.lifecycle.shutdown()
+	self.removeReclaimer()
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -2001,7 +2045,7 @@ func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
 		// dohStaleServeBound) so a resolution failure during that window can fall back to it.
 		// memory stays bounded regardless: the CacheMaxEntries and CacheMaxByteCount caps below
 		// evict oldest-first over ALL entries, fresh and stale alike.
-		if !result.Valid(now, self.settings.MissExpiration) && !result.staleUsable(now) {
+		if !now.Before(result.pruneTime(self.settings.MissExpiration)) {
 			self.removeLocked(key)
 		} else {
 			byteCount += dohCacheEntryByteCount(key, result)
@@ -2071,6 +2115,7 @@ func (self *DohCache) storeLocked(q DohKey, r *DohResult, now time.Time) {
 	}
 	r.cacheChargeByteCount = byteCount
 	self.cacheChargeByteCount += byteCount
+	self.armPruneLocked(r.pruneTime(self.settings.MissExpiration))
 }
 
 // Drops the cached answer of q, if any, and gives its charge back to the
@@ -2088,6 +2133,24 @@ func (self *DohCache) removeLocked(q DohKey) {
 	}
 }
 
+// Evicts the cache's oldest answers until they gave back at least byteCount
+// of their charge to the owner's dns memory target, or none is left, and
+// returns what they gave back: the target's work in flight comes before
+// answers that can be asked for again (MemoryTarget.AddReclaimer).
+func (self *DohCache) reclaim(byteCount ByteCount) ByteCount {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	heldByteCount := self.cacheChargeByteCount
+	for heldByteCount-self.cacheChargeByteCount < byteCount {
+		oldestKey, ok := self.oldestLocked(nil)
+		if !ok {
+			break
+		}
+		self.removeLocked(oldestKey)
+	}
+	return heldByteCount - self.cacheChargeByteCount
+}
+
 // Drops every cached answer and gives their charge back to the owner's dns
 // memory target.
 func (self *DohCache) clearLocked() {
@@ -2096,6 +2159,7 @@ func (self *DohCache) clearLocked() {
 		self.settings.MemoryTarget.Release(self.cacheChargeByteCount)
 		self.cacheChargeByteCount = 0
 	}
+	self.stopPruneLocked()
 }
 
 // Query resolves a record to addresses, returning an empty slice both on an authoritative

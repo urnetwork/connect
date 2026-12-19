@@ -58,6 +58,11 @@ var (
 	borrowCountryResources fs.FS = extenderBorrowResources
 	// the decoded country lists by country code, read on first use
 	borrowCountryDomainsValues = map[string][]string{}
+	// counts the changes tests make to the lists (setBorrowDomainsForTest,
+	// setBorrowCountryResourcesForTest) and their restores, so what is built
+	// from the lists (bundledExtenderCamouflageBorrowLists) is built again
+	// after one. Never changes outside tests.
+	borrowDomainsGeneration uint64
 )
 
 // BorrowDomains is the bundled global borrow list, decoded on first use. The
@@ -90,10 +95,12 @@ func setBorrowDomainsForTest(borrowDomains []string) func() {
 	defer borrowDomainsStateLock.Unlock()
 	previousBorrowDomains := borrowDomainsValues
 	borrowDomainsValues = slices.Clone(borrowDomains)
+	borrowDomainsGeneration += 1
 	return func() {
 		borrowDomainsStateLock.Lock()
 		defer borrowDomainsStateLock.Unlock()
 		borrowDomainsValues = previousBorrowDomains
+		borrowDomainsGeneration += 1
 	}
 }
 
@@ -152,12 +159,22 @@ func setBorrowCountryResourcesForTest(resources fs.FS) func() {
 	previousBorrowDomainsValues := borrowCountryDomainsValues
 	borrowCountryResources = resources
 	borrowCountryDomainsValues = map[string][]string{}
+	borrowDomainsGeneration += 1
 	return func() {
 		borrowDomainsStateLock.Lock()
 		defer borrowDomainsStateLock.Unlock()
 		borrowCountryResources = previousResources
 		borrowCountryDomainsValues = previousBorrowDomainsValues
+		borrowDomainsGeneration += 1
 	}
+}
+
+// The generation of the lists (borrowDomainsGeneration): a list built from
+// them while it holds is current.
+func currentBorrowDomainsGeneration() uint64 {
+	borrowDomainsStateLock.Lock()
+	defer borrowDomainsStateLock.Unlock()
+	return borrowDomainsGeneration
 }
 
 // VerifyExtenderBorrowDomain reports whether a candidate borrowed name is a
