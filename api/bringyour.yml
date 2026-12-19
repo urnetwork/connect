@@ -3683,21 +3683,19 @@ paths:
 
   /compute/balance:
     get:
-      x-status: planned
       tags: [Other]
       summary: The network's compute balance
       description: |
-        The network's compute balance (DESIGN-COMPUTE §9.7, §9.9, §14.3):
-        what is available, what is held, the balance the states read, the
-        state, both auto-renew modes, whether the caller may buy and whether
-        credits are on sale, so the apps offer credit only to one who may
-        (§9.10). Ids and typed numbers alone; money in nano-USD.
+        Available and held credit, the account state, the storage retention
+        reserve, and any applicable credit expiry and storage deletion dates.
+        Money amounts use nano-USD and timestamps use Unix milliseconds.
+        The caller's purchase rights and the availability of sales determine
+        whether to offer credits. Older clients can read the legacy status
+        in `auto_renew`. Read metered usage from `GET /compute/paygo`.
 
-        Takes a sidecar's client JWT, for the sidecar its client is bound to
-        (§5.15), its rights read from the network's verified config state, or
-        the network's own credential. Answers `503` while the network's state
-        is not loaded. The handler is BAL-M12-15's; until it lands the route
-        answers `501` `not_built`.
+        Takes a client JWT bound to an admitted sidecar or the network's
+        own credential. Rights come from the verified network state.
+        The route returns 503 while that state is unavailable.
       operationId: computeBalance
       security:
         - BearerAuth: []
@@ -3728,21 +3726,20 @@ paths:
 
   /compute/checkout:
     post:
-      x-status: planned
       tags: [Other]
-      summary: Buy compute credits through Stripe Checkout
+      summary: Buy compute credits or choose a monthly compute tier
       description: |
-        A Stripe Checkout session for a pack, or the monthly plan alone, with
-        the auto-renew mode the paying person turns on in that act (§9.5,
-        §9.8, §9.11): its card is captured only once it passes the payer's
-        limits, and saved for off-session use only where its payer turns on a
-        mode here.
+        Choose one purchase. Send `credits` in steps of 5 from 5 through
+        500 for a one-time purchase at one dollar per credit. Send `tier`
+        alone for Mini (1), Pro (2) or Ultra (3). A change to an existing
+        Stripe subscription can take effect in place with proration.
+        Change a store subscription in that store. A credit purchase cannot
+        enable metered billing or authorize future top-ups.
 
-        Takes a caller who may buy (§9.10): an Owner, a Billing admin or a
-        member the policy grants `compute:buy`, from an untagged member
-        device's sidecar or the network's own credential; never an agent, a
-        tagged sidecar or an enclave. The body is a JSON object of at most
-        64 KiB, and the route takes no query. The handler is BAL-M12-08's.
+        An Owner, a Billing admin or a member granted `compute:buy` may use
+        the network credential or an untagged member device's sidecar.
+        Agents, tagged sidecars and enclaves may not buy. Send one JSON
+        object of at most 64 KiB and no query parameters.
       operationId: computeCheckout
       security:
         - BearerAuth: []
@@ -3751,11 +3748,28 @@ paths:
         content:
           application/json:
             schema:
-              description: The pack and mode (`ComputeCheckoutArgs`, sidecar/compute_client_api.go).
-              type: object
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [credits]
+                  properties:
+                    credits:
+                      type: integer
+                      minimum: 5
+                      maximum: 500
+                      multipleOf: 5
+                - type: object
+                  additionalProperties: false
+                  required: [tier]
+                  properties:
+                    tier:
+                      type: integer
+                      enum: [1, 2, 3]
       responses:
         "200":
-          description: The session's url, which the person opens in their browser, and its expiry; logged nowhere.
+          description: |
+            The hosted Checkout URL and its expiry in Unix milliseconds, or
+            `changed: true` after an in-place subscription change. Keep the URL private.
           content:
             application/json:
               schema:
@@ -3881,49 +3895,70 @@ paths:
               schema:
                 type: string
 
-  /compute/auto-renew:
+  /compute/paygo:
     get:
-      x-status: planned
       tags: [Other]
-      summary: The network's auto-renew settings
+      summary: Read the network's pay as you go status and current usage
       description: |
-        §9.8's two modes, threshold and monthly, as they stand. Takes a caller
-        who may buy, as `POST /compute/checkout` does. The handler is
-        BAL-M12-11's; until it lands the route answers `501` `not_built`.
-      operationId: computeAutoRenew
+        Any member may read the current period. The route accepts an
+        authorized network login or an eligible member device's client JWT,
+        including a sidecar token. Agents, enclaves, delegated and tagged
+        devices cannot read it. A network session also receives management
+        eligibility and limits for the web form. No payer evidence,
+        billing identifiers or saved payment details are returned.
+      operationId: computePaygo
       security:
         - BearerAuth: []
       responses:
         "200":
-          description: Both modes (`ComputeAutoRenew`, sidecar/compute_client_api.go).
+          description: Current metered state, including usage before the first block of the period.
           content:
             application/json:
               schema:
-                type: object
+                allOf:
+                  - $ref: "#/components/schemas/ComputePaygoStatus"
+                  - type: object
+                    properties:
+                      may_manage:
+                        type: boolean
+                      sales_open:
+                        type: boolean
+                      first_bill_at_max_nano_usd:
+                        type: integer
+                        format: int64
+                      threshold_max_nano_usd:
+                        type: integer
+                        format: int64
         "400":
           $ref: "#/components/responses/ComputeApiBadRequest"
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`may_not_buy` or `credential_refused`: the caller may not buy (§9.10)."
+          description: The credential cannot read this network's metered usage.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ComputeApiRefusal"
-        "501":
-          $ref: "#/components/responses/ComputeApiNotBuilt"
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
     post:
-      x-status: planned
+      x-internal: true
       tags: [Other]
-      summary: Change one auto-renew mode
+      summary: Set up pay as you go or switch it off on the web
       description: |
-        One change of one of §9.8's modes; a mode turned on names a card the
-        person turning it on saved for it (§9.5). Takes a caller who may buy,
-        and a JSON object of at most 64 KiB with no query. The handler is
-        BAL-M12-11's; until it lands the route answers `501` `not_built`.
-      operationId: computeSetAutoRenew
+        Only an Owner or Billing admin signed in on the web with the
+        network credential may change metered billing. A client JWT,
+        including a device token, is refused. The caller cannot supply
+        a payer, subscription, network or payment method.
+
+        Send `on: true` to open Stripe Checkout. The current state is
+        unchanged until setup completes. Omitted limits keep their current
+        values. Bill and cap amounts must be multiples of the block amount.
+        The cap must cover this period's usage. The first bill and the
+        threshold must respect the limits returned by the network read.
+        Send only `on: false` to turn billing off immediately. Unpaid
+        usage remains due. Duplicate keys and query parameters are refused.
+      operationId: computeSetPaygo
       security:
         - BearerAuth: []
       requestBody:
@@ -3931,29 +3966,58 @@ paths:
         content:
           application/json:
             schema:
-              description: The change (`ComputeAutoRenewChange`, sidecar/compute_client_api.go).
-              type: object
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: ["on"]
+                  properties:
+                    "on":
+                      type: boolean
+                      const: false
+                - type: object
+                  additionalProperties: false
+                  required: ["on"]
+                  properties:
+                    "on":
+                      type: boolean
+                      const: true
+                    threshold_nano_usd:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                    bill_at_nano_usd:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                    cap_nano_usd:
+                      type: integer
+                      format: int64
+                      minimum: 1
       responses:
         "200":
-          description: Both modes after the change (`ComputeAutoRenew`).
+          description: Current state, with a private Checkout URL when setup is required.
           content:
             application/json:
               schema:
-                type: object
+                allOf:
+                  - $ref: "#/components/schemas/ComputePaygoStatus"
+                  - type: object
+                    properties:
+                      checkout_url:
+                        type: string
+                        format: uri
         "400":
           $ref: "#/components/responses/ComputeApiBadRequest"
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`may_not_buy` or `credential_refused`: the caller may not buy (§9.10)."
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The unpaid invoice must be resolved before setup (`invoice_unpaid`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ComputeApiRefusal"
-        "409":
-          $ref: "#/components/responses/ComputeApiConflict"
-        "501":
-          $ref: "#/components/responses/ComputeApiNotBuilt"
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
 
@@ -16669,7 +16733,7 @@ paths:
         `/feedback/send-feedback` and reports `feedback.submitted` through
         `/client/events`.
 
-        The Team launch email's six answers are links too,
+        The Team launch email's answers are links too,
         `https://ur.io/f/<token>?job=<answer>`, and they are the exception:
         mail scanners follow every link in a message, so opening one saves
         nothing, however often. The answer carries the link's `answer`, the
@@ -16677,7 +16741,7 @@ paths:
         (`answer_saved`), and nothing else about the network. The page saves
         the answer with `POST /onboarding/answer` only when the reader
         presses its button. A launch link without `job` still answers `ok`;
-        a `job` that is none of the six, or that comes with another email's
+        a `job` outside its signed answer version, or on another outbound email's
         token, is `invalid`.
 
         No authentication: the signed token is the credential. Budgeted per
@@ -16785,7 +16849,7 @@ paths:
         No authentication: the launch email's signed token is the
         credential, and no other email's token is taken. The response says
         nothing about the network but what the link stands for. An answer
-        outside the six, or a token that is not the launch email's, is
+        outside the signed choices, or another email's token, is
         `invalid`; a launch link past its life is `expired`. Budgeted per
         caller address with `POST /onboarding/click` (60 per 10 minutes
         together) -> 429 with Retry-After.
@@ -16841,10 +16905,12 @@ paths:
       summary: Ask for a call about Team
       description: |
         Take a reader's yes to the call invite on the Team launch email's
-        answer page, when they press its second button. It needs no saved
-        answer. The yes is used only to arrange the call: support gets one
-        email that says a reader asked for a call about Team and which
-        answer they saved, and a reply to it goes to the reader.
+        answer page, when they press its separate second button. On team-2
+        links include the displayed saved answer. Under lock the campaign
+        and saved choice must match. Earlier links accept a token alone.
+        The designated inbox receives one request to arrange the call and
+        the saved answer. A reply goes to the reader. For `labs` only a
+        verified human-only mailbox may receive the request.
 
         Once a campaign: a second press answers `ok` and sends nothing more.
         With `ok` false nothing was recorded: `ended` once the campaign has
@@ -16870,7 +16936,7 @@ paths:
                   token: eyJzIjoiZmVlZGJhY2siLCJuIjouLi59.sig
       responses:
         "200":
-          description: Whether support has the reader's yes.
+          description: Whether the designated inbox has a confirmed request.
           content:
             application/json:
               schema:
@@ -17438,6 +17504,11 @@ paths:
         fall anywhere in the day, a window of W days has closed for every
         episode of the day once `matured_days` is more than W.
 
+        For the seven-choice Team launch, `answers_bill` and `answers_labs`
+        count episodes by the last saved answer. Zero means the answer was
+        measured and no episode chose it. Both counts are null when the
+        measure is unavailable, including earlier six-choice rows.
+
         Volume floor: an experiment's variant whose rows total fewer than
         `onboarding.results.min_exposures` exposures (default 10) over the
         requested days and filters is suppressed whole, as in
@@ -17521,6 +17592,8 @@ paths:
                         delivered: 0
                         landing_clicked: 0
                         reason_answers: 0
+                        answers_bill: null
+                        answers_labs: null
                         keeps: 0
                         reactivation_7d: 9
                         reactivation_30d: 21
@@ -27124,6 +27197,123 @@ paths:
               schema:
                 $ref: "#/components/schemas/SocketKeysResult"
 
+  /mail/records:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: Read the current mail records and proposed changes
+      operationId: getMailRecords
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: check
+          in: query
+          description: Request a new check when the latest result is over ten minutes old.
+          schema: {type: integer, enum: [1]}
+      responses:
+        "200":
+          description: Read the current mail records and proposed changes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailRecords"
+        "403":
+          description: The caller lacks permission.
+        "503":
+          description: Mail records are unavailable.
+
+  /mail/records/check:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Request a mail records check
+      operationId: checkMailRecords
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Request a mail records check.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailRecords"
+        "403":
+          description: The caller lacks permission.
+        "503":
+          description: Mail records are unavailable.
+
+  /mail/records/repair:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Request a repair of server-owned mail records
+      operationId: repairMailRecords
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Request a repair of server-owned mail records.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailRecords"
+        "403":
+          description: The caller lacks permission.
+        "503":
+          description: Mail records are unavailable.
+
+  /network/dns/connect:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Prepare DNS host consent or the records to copy
+      operationId: connectMailDns
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MailDnsConnectArgs"
+      responses:
+        "200":
+          description: Prepare DNS host consent or the records to copy.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailDnsChange"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Mail records are unavailable.
+
+  /network/dns/dmarc-manage:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Start or leave managed DMARC for a verified domain
+      operationId: manageMailDmarc
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MailDnsManageArgs"
+      responses:
+        "200":
+          description: Start or leave managed DMARC for a verified domain.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailDnsChange"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Mail records are unavailable.
+
   /mail/enable:
     post:
       x-internal: true
@@ -35382,6 +35572,13 @@ components:
             For a Team launch link with an answer, the follow-up the answer
             picks.
           $ref: "#/components/schemas/OnboardingFollowUp"
+        answer_version:
+          type: string
+          enum: [team-2]
+          description: The signed set of choices. Absent on earlier links.
+        locale:
+          type: string
+          description: The signed email locale on a team-2 launch link.
         answer_saved:
           type: boolean
           description: |
@@ -35397,10 +35594,10 @@ components:
     OnboardingAnswer:
       type: string
       description: |
-        An answer of the Team launch email's "What would you put on it
-        first?": `machines` (My machines), `domain` (A service on my own
-        domain), `agents` (My AI agents), `files` (Files we share),
-        `security` (Checking it for security) or `other` (Something else).
+        The team-2 launch offers `bill`, `agents`, `domain`, `machines`,
+        `security`, `labs` and `other`. Unversioned links offer `machines`,
+        `domain`, `agents`, `files`, `security` and `other`. The signed
+        version determines which values the server accepts.
       enum:
         - machines
         - domain
@@ -35408,19 +35605,22 @@ components:
         - files
         - security
         - other
+        - bill
+        - labs
 
     OnboardingFollowUp:
       type: string
       description: |
         The follow-up email an answer picks: `ops` for `machines`, `dev` for
         `domain`, `product` for `agents`, `security` for `security`, and
-        `general` for `files` and `other`.
+        `general` for `bill`, `files` and `other`. Only `labs` selects `labs`.
       enum:
         - ops
         - dev
         - product
         - general
         - security
+        - labs
 
     OnboardingAnswerArgs:
       type: object
@@ -35449,6 +35649,9 @@ components:
         follow_up:
           description: The follow-up the answer picks, when `ok`.
           $ref: "#/components/schemas/OnboardingFollowUp"
+        call_available:
+          type: boolean
+          description: Offer a separate call invitation only when true.
         error:
           type: string
           enum:
@@ -35464,6 +35667,9 @@ components:
         token:
           type: string
           description: The token in the answer link's path.
+        answer:
+          description: Required on team-2 links. Must match the displayed saved choice.
+          $ref: "#/components/schemas/OnboardingAnswer"
 
     OnboardingAnswerCallResult:
       type: object
@@ -35473,7 +35679,7 @@ components:
         ok:
           type: boolean
           description: |
-            Whether support has the reader's yes, from this press or an
+            Whether the reader's request was recorded by this press or an
             earlier one.
         error:
           type: string
@@ -35742,6 +35948,8 @@ components:
         - delivered
         - landing_clicked
         - reason_answers
+        - answers_bill
+        - answers_labs
         - keeps
         - reactivation_7d
         - reactivation_30d
@@ -35785,6 +35993,14 @@ components:
           type: integer
         reason_answers:
           type: integer
+        answers_bill:
+          type: [integer, "null"]
+          minimum: 0
+          description: Episodes whose last saved Team answer was “My AI bill”, or null when unmeasured.
+        answers_labs:
+          type: [integer, "null"]
+          minimum: 0
+          description: Episodes whose last saved Team answer was “Frontier labs taking our IP”, or null when unmeasured.
         keeps:
           type: integer
         reactivation_7d:
@@ -40975,6 +41191,32 @@ components:
           description: Balance available when the month could not be funded.
           type: integer
           format: int64
+
+    ComputePaygoStatus:
+      type: object
+      description: Amounts are in nano-USD. Usage follows the network's current billing period.
+      required: [state, threshold_nano_usd, block_nano_usd, bill_at_nano_usd, cap_nano_usd, period_blocks_nano_usd, first_paid]
+      properties:
+        state:
+          type: string
+          enum: ["on", "suspended", "off"]
+        threshold_nano_usd:
+          type: integer
+          format: int64
+        block_nano_usd:
+          type: integer
+          format: int64
+        bill_at_nano_usd:
+          type: integer
+          format: int64
+        cap_nano_usd:
+          type: integer
+          format: int64
+        period_blocks_nano_usd:
+          type: integer
+          format: int64
+        first_paid:
+          type: boolean
 
     ComputeApiRefusal:
       description: |
@@ -47288,6 +47530,94 @@ components:
           type: string
         meter:
           type: string
+    MailRecords:
+      type: object
+      required: [domains, fixes]
+      properties:
+        domains:
+          type: array
+          items:
+            $ref: "#/components/schemas/MailDomain"
+        fixes:
+          type: array
+          items:
+            type: string
+
+    MailDomain:
+      type: object
+      required: [domain, kind, prompt, device, checked, records]
+      properties:
+        domain:
+          type: string
+        kind:
+          type: string
+        prompt:
+          type: string
+        device:
+          type: string
+        checked:
+          type: integer
+          format: int64
+        records:
+          type: array
+          items:
+            $ref: "#/components/schemas/MailRecord"
+
+    MailRecord:
+      type: object
+      required: [owner, type, state, reason, want, have]
+      properties:
+        owner:
+          type: string
+        type:
+          type: string
+        state:
+          type: string
+        reason:
+          type: string
+        want:
+          type: string
+        have:
+          type: string
+        fixed_by:
+          type: string
+        fixed:
+          type: integer
+          format: int64
+
+    MailDnsConnectArgs:
+      type: object
+      required: [domain, groups]
+      properties:
+        domain:
+          type: string
+        groups:
+          type: array
+          items:
+            type: string
+
+    MailDnsManageArgs:
+      type: object
+      required: [domain, manage]
+      properties:
+        domain:
+          type: string
+        manage:
+          type: boolean
+
+    MailDnsChange:
+      type: object
+      required: [domain, records]
+      properties:
+        domain:
+          type: string
+        apply_url:
+          type: string
+        records:
+          type: array
+          items:
+            $ref: "#/components/schemas/MailRecord"
+
     MailEnableResult:
       type: object
       required: [enabled_time]
@@ -50429,10 +50759,26 @@ components:
           type: integer
           format: int64
         ticket_keys:
-          description: Every key a ticket may verify under.
+          description: |
+            Every service key a ticket's evidence signature may verify under.
+            The signature is reach evidence only and admits nothing (sidecar
+            DESIGN.md §9.6; owner decision 821, D-SOCK-23).
           type: array
           items:
             $ref: "#/components/schemas/SocketTicketKey"
+        lease_ticket_keys:
+          description: |
+            One per entry, in the page's order, as `statuses`: an ok entry's
+            lease ticket_key, 32 random bytes the service draws for its listen,
+            keeps in the lease and gives again at each heartbeat, a fresh one
+            once the lease was lost; an empty string for any other status.
+            Empty when `error` refused the page. A ticket's MAC under its
+            lease's key is what admits it (sidecar DESIGN.md §9.6; owner
+            decision 821, D-SOCK-23).
+          type: array
+          items:
+            type: string
+            format: byte
         urnetwork_edge:
           description: udid. The `urnetwork-edge` network's id, which a listener compares a ticket's dialer network to.
           type: string
@@ -50466,7 +50812,7 @@ components:
           type: integer
 
     SocketTicketKey:
-      description: A key tickets verify under. Its id fixes the algorithm, which is Ed25519.
+      description: A service key a ticket's evidence signature verifies under. Its id fixes the algorithm, which is Ed25519.
       type: object
       required:
         - key_id

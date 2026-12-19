@@ -23,6 +23,73 @@ class SpecTest(unittest.TestCase):
     def setUpClass(cls):
         cls.spec = load_spec()
 
+    def test_paygo_reads_usage_and_limits_setup_to_the_signed_in_web_page(self):
+        paths = self.spec["paths"]
+        self.assertNotIn("/compute/auto-renew", paths)
+        read = paths["/compute/paygo"]["get"]
+        change = paths["/compute/paygo"]["post"]
+        self.assertEqual("computePaygo", read["operationId"])
+        self.assertNotIn("requestBody", read)
+        self.assertFalse(read.get("x-internal", False))
+        self.assertEqual("computeSetPaygo", change["operationId"])
+        self.assertTrue(change["x-internal"])
+        for operation in (read, change):
+            self.assertEqual([{"BearerAuth": []}], operation["security"])
+            self.assertNotIn("x-status", operation)
+            response = operation["responses"]["200"]["content"]["application/json"]["schema"]
+            self.assertEqual("#/components/schemas/ComputePaygoStatus", response["allOf"][0]["$ref"])
+            fields = response["allOf"][1]["properties"]
+            if operation is read:
+                self.assertEqual(
+                    {"may_manage", "sales_open", "first_bill_at_max_nano_usd", "threshold_max_nano_usd"},
+                    set(fields),
+                )
+            else:
+                self.assertEqual({"checkout_url"}, set(fields))
+        status = self.spec["components"]["schemas"]["ComputePaygoStatus"]
+        self.assertEqual(["on", "suspended", "off"], status["properties"]["state"]["enum"])
+        self.assertEqual(
+            {"state", "threshold_nano_usd", "block_nano_usd", "bill_at_nano_usd", "cap_nano_usd",
+             "period_blocks_nano_usd", "first_paid"},
+            set(status["properties"]),
+        )
+        self.assertEqual(set(status["properties"]), set(status["required"]))
+        self.assertNotIn("$ref", read["responses"]["403"])
+        self.assertEqual("#/components/responses/ClientJwtRefused", change["responses"]["403"]["$ref"])
+        self.assertTrue(change["requestBody"]["required"])
+        off, on = change["requestBody"]["content"]["application/json"]["schema"]["oneOf"]
+        for variant in (off, on):
+            self.assertFalse(variant["additionalProperties"])
+            self.assertEqual(["on"], variant["required"])
+            self.assertIs(variant["properties"]["on"]["const"], variant is on)
+        self.assertEqual({"on"}, set(off["properties"]))
+        limits = {"threshold_nano_usd", "bill_at_nano_usd", "cap_nano_usd"}
+        self.assertEqual({"on"} | limits, set(on["properties"]))
+        for name in limits:
+            self.assertEqual(1, on["properties"][name]["minimum"])
+
+    def test_compute_checkout_separates_credits_from_tiers(self):
+        checkout = self.spec["paths"]["/compute/checkout"]["post"]
+        credits, tier = checkout["requestBody"]["content"]["application/json"]["schema"]["oneOf"]
+        for body, name in ((credits, "credits"), (tier, "tier")):
+            self.assertEqual([name], body["required"])
+            self.assertEqual({name}, set(body["properties"]))
+            self.assertFalse(body["additionalProperties"])
+        amount = credits["properties"]["credits"]
+        self.assertEqual((5, 500, 5), (amount["minimum"], amount["maximum"], amount["multipleOf"]))
+        self.assertEqual([1, 2, 3], tier["properties"]["tier"]["enum"])
+
+    def test_mail_domain_changes_refuse_a_client_token(self):
+        for path in ("/network/dns/connect", "/network/dns/dmarc-manage"):
+            with self.subTest(path=path):
+                change = self.spec["paths"][path]["post"]
+                self.assertEqual([{"BearerAuth": []}], change["security"])
+                self.assertEqual(
+                    "#/components/responses/ClientJwtRefused",
+                    change["responses"]["403"]["$ref"],
+                )
+                self.assertIn("503", change["responses"])
+
     def test_sn_top_replica_score_distinguishes_unavailable_evidence(self):
         fleet = self.spec["components"]["schemas"]["SnTopFleet"]
         self.assertIn("replica_score", fleet["required"])
@@ -261,8 +328,8 @@ class SpecTest(unittest.TestCase):
                 "inflight", "claim",
             },
             "SocketRegistrationsResult": {
-                "statuses", "set_version", "server_time", "ticket_keys", "urnetwork_edge",
-                "streams_stopped", "error",
+                "statuses", "set_version", "server_time", "ticket_keys", "lease_ticket_keys",
+                "urnetwork_edge", "streams_stopped", "error",
             },
             "SocketError": {"code", "retry_after_ms"},
             "SocketTicketKey": {"key_id", "public_key", "expire_time_millis"},
@@ -361,6 +428,32 @@ class SpecTest(unittest.TestCase):
             "#/components/schemas/EvsRefsReply",
             page["content"]["application/x-protobuf"]["schema"]["$ref"],
         )
+
+    def test_team_launch_answer_contract(self):
+        schemas = self.spec["components"]["schemas"]
+        for method, path in (
+            ("get", "/onboarding/feedback/{token}"),
+            ("post", "/onboarding/answer"),
+            ("post", "/onboarding/answer/call"),
+        ):
+            self.assertEqual([], self.spec["paths"][path][method]["security"])
+        self.assertCountEqual(
+            ["machines", "domain", "agents", "files", "security", "other", "bill", "labs"],
+            schemas["OnboardingAnswer"]["enum"],
+        )
+        self.assertCountEqual(
+            ["ops", "dev", "product", "general", "security", "labs"],
+            schemas["OnboardingFollowUp"]["enum"],
+        )
+        read = schemas["OnboardingFeedbackTokenResult"]["properties"]
+        self.assertEqual(["team-2"], read["answer_version"]["enum"])
+        self.assertEqual("string", read["locale"]["type"])
+        saved = schemas["OnboardingAnswerResult"]["properties"]
+        self.assertEqual("boolean", saved["call_available"]["type"])
+        call = schemas["OnboardingAnswerCallArgs"]
+        self.assertEqual(["token"], call["required"])
+        self.assertEqual(saved["answer"]["$ref"], call["properties"]["answer"]["$ref"])
+        self.assertIn("team-2", call["properties"]["answer"]["description"])
 
     def test_team_routes_are_served(self):
         # TEAM-M6-01 serves §7.5's team-create and member list: out of the
@@ -1287,6 +1380,26 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(
             ["welcome", "trial", "data"], schemas["UpsellOutOfDataOffer"]["enum"]
         )
+
+    def test_admin_reengagement_results_include_nullable_team_answer_counts(self):
+        operation = self.spec["paths"]["/admin/reengagement/results"]["get"]
+        self.assertTrue(operation["x-internal"])
+        self.assertEqual([{"AdminBearerAuth": []}], operation["security"])
+        content = operation["responses"]["200"]["content"]["application/json"]
+        schemas = self.spec["components"]["schemas"]
+        self.assertEqual("#/components/schemas/ReengagementResultsPage", content["schema"]["$ref"])
+        page = schemas["ReengagementResultsPage"]
+        self.assertIn("min_exposures", page["required"])
+        self.assertEqual("#/components/schemas/ReengagementResultsRow", page["properties"]["rows"]["items"]["$ref"])
+        row = schemas["ReengagementResultsRow"]
+        example = content["examples"]["page"]["value"]["rows"][0]
+        for key in ("answers_bill", "answers_labs"):
+            with self.subTest(key=key):
+                self.assertIn(key, row["required"])
+                count = row["properties"][key]
+                self.assertEqual(["integer", "null"], count["type"])
+                self.assertEqual(0, count["minimum"])
+                self.assertIsNone(example[key])
 
     def test_client_events_take_the_in_app_reengagement_events(self):
         # server model/onboarding_event_schema.go (since 2026-11-30); the
