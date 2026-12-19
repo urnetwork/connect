@@ -117,18 +117,30 @@ func memoryBoundScratchControlShareByteCount() ByteCount {
 	return ByteCount(float64(memoryBoundScratchControlIosConnectLedgerByteCount) * settings.ResponseBodyLedgerFraction)
 }
 
-// How many operations of one kind the iOS device's connect ledger admits at
-// once when each is charged as an API request is
+// How many operations of one kind the iOS device's connect ledger would hold
+// at once if each were charged as an API request is
 // (ClientStrategySettings.ApiRequestMemoryByteCount, 64 KiB) out of the API
-// share of the ledger: 8. A control operation charged at least as much holds
-// no more goroutines than this many operations hold, whatever the demand.
+// share of the ledger: 8. The bound of the contract close reports, which are
+// no API request: they hold no more goroutines than this many operations
+// hold, whatever the demand.
 func memoryBoundScratchControlInFlightBound() int {
-	return memoryBoundScratchControlAdmittedCount(DefaultClientStrategySettings().ApiRequestMemoryByteCount)
+	return max(1, int(memoryBoundScratchControlShareByteCount()/DefaultClientStrategySettings().ApiRequestMemoryByteCount))
 }
 
-// How many operations charged byteCount each the API share holds at once.
-func memoryBoundScratchControlAdmittedCount(byteCount ByteCount) int {
-	return max(1, int(memoryBoundScratchControlShareByteCount()/max(1, byteCount)))
+// How many API requests the iOS device's connect ledger lets run at once: the
+// requests' concurrency limit (ClientStrategySettings
+// ApiRequestConcurrencyLedgerMultiple), 32. A request, and a window's
+// discovery, is counted in the API share and never waits for it (owner
+// 2026-12-19: count all, limit the big), so the limit, not the share, bounds
+// them, each holding a slot.
+func memoryBoundScratchControlRequestBound() int {
+	return DefaultClientStrategySettings().apiRequestMaxCount(memoryBoundScratchControlIosConnectLedgerByteCount)
+}
+
+// How many exit setups the iOS device's connect ledger admits at once: their
+// room, the API share's size, over ExitSetupMemoryByteCount: 1.
+func memoryBoundScratchControlExitSetupBound() int {
+	return max(1, int(memoryBoundScratchControlShareByteCount()/DefaultApiMultiClientGeneratorSettings().ExitSetupMemoryByteCount))
 }
 
 // The fake platform's answers.
@@ -813,9 +825,10 @@ type memoryBoundScratchControlInFlightOperations struct {
 	path string
 	// requests an admitted operation has held at the platform
 	heldPerOperation int
-	// what each operation is charged, so how many the ledger admits at once
-	chargeByteCount ByteCount
-	// reads what the operations' ledger holds
+	// how many the device lets run at once: the requests' concurrency limit
+	// for a request or a discovery, the setups' room for an exit's setup
+	admittedCount int
+	// reads what the operations' ledger holds, admitted and counted
 	charged func() int64
 	// waits until n operations wait in admission
 	waitQueued func(n int)
@@ -858,13 +871,13 @@ func memoryBoundScratchControlParkCallerFrame(ready <-chan struct{}, depth int) 
 }
 
 // Holds at the platform every request to the operations' path, starts count
-// of them, waits until the ledger has admitted what it funds, each with its
-// requests held, and the rest wait in admission, measures, releases them and
-// joins the operations.
+// of them, waits until the device has let run what it admits at once, each
+// with its requests held, and the rest wait in admission, measures, releases
+// them and joins the operations.
 //
 // Each operation runs on a caller goroutine, which the test parks before the
-// baseline so its stack and its count are in it: an operation the ledger
-// cannot fund waits in admission holding nothing but its caller
+// baseline so its stack and its count are in it: an operation past what the
+// device lets run at once waits in admission holding nothing but its caller
 // (net_http_api_memory.go). An operation that hands its request to a
 // goroutine of the api (a contract request) has its caller end there.
 func (self *memoryBoundScratchControlRemote) measureInFlight(
@@ -872,7 +885,7 @@ func (self *memoryBoundScratchControlRemote) measureInFlight(
 	count int,
 ) memoryBoundScratchControlInFlight {
 	self.t.Helper()
-	admittedCount := min(count, memoryBoundScratchControlAdmittedCount(operations.chargeByteCount))
+	admittedCount := min(count, operations.admittedCount)
 	self.hold(operations.path)
 	ready := make(chan struct{})
 	for i := range count {
@@ -933,7 +946,7 @@ func (self *memoryBoundScratchControlRemote) checkInFlight(
 		one = again
 	}
 	many = self.measureInFlight(operations, count)
-	memoryBoundScratchControlCheckInFlight(self.t, operations.name, one, many)
+	memoryBoundScratchControlCheckInFlight(self.t, operations.name, operations.admittedCount, one, many)
 	return
 }
 
@@ -943,11 +956,11 @@ func (self *memoryBoundScratchControlRemote) checkInFlight(
 func memoryBoundScratchControlCheckInFlight(
 	t *testing.T,
 	name string,
+	bound int,
 	one memoryBoundScratchControlInFlight,
 	many memoryBoundScratchControlInFlight,
 ) {
 	t.Helper()
-	bound := memoryBoundScratchControlInFlightBound()
 	t.Logf(
 		"memory bound scratch control %s in flight: at 1 heap %d B stack %d B goroutines %d charged %d B; at %d (%d admitted) heap %d B stack %d B (%d B per admitted op) goroutines %d charged %d B; noise %d B; budget-derived bound %d ops, %d goroutines",
 		name,
@@ -965,7 +978,7 @@ func memoryBoundScratchControlCheckInFlight(
 	}
 	if limit := bound*max(1, one.goroutineCount) + 2 + memoryBoundScratchControlDialGoroutineCount; limit < many.goroutineCount {
 		t.Errorf(
-			"%d %s in flight hold %d goroutines, past the %d of the %d operations the ledger admits at once (%d each) and one connection's dial",
+			"%d %s in flight hold %d goroutines, past the %d of the %d operations the device lets run at once (%d each) and one connection's dial",
 			many.count, name, many.goroutineCount, limit-2-memoryBoundScratchControlDialGoroutineCount, bound, one.goroutineCount,
 		)
 	}
@@ -1044,17 +1057,26 @@ func newMemoryBoundScratchControlDeviceWithSettings(
 
 // Waits until n operations wait in admission to the device's connect ledger:
 // woken at each wait (ClientStrategySettings.apiMemoryWaitForTest), it reads
-// the ledger's queue.
+// the queues of the ledger, of its API share's request slots and of its exit
+// setups' room.
 func (self *memoryBoundScratchControlDevice) waitQueued(n int) {
 	self.t.Helper()
 	timeout := time.After(time.Minute)
+	share := self.strategy.responseBodyBudget.Load()
+	queues := []*TransferMemoryBudget{self.ledger, share.requestSlots, share.setupRoom}
 	for {
 		changed := self.queuedChanged.NotifyChannel()
-		queuedCount := func() int {
-			self.ledger.admissionLock.Lock()
-			defer self.ledger.admissionLock.Unlock()
-			return len(self.ledger.reserveWaiters)
-		}()
+		queuedCount := 0
+		for _, queue := range queues {
+			if queue == nil {
+				continue
+			}
+			queuedCount += func() int {
+				queue.admissionLock.Lock()
+				defer queue.admissionLock.Unlock()
+				return len(queue.reserveWaiters)
+			}()
+		}
 		if queuedCount == n {
 			return
 		}
@@ -1081,15 +1103,17 @@ func (self *memoryBoundScratchControlDevice) routeDescriptions() []string {
 	return descriptions
 }
 
-// The cumulative bytes the device's connect ledger reserved.
+// The cumulative bytes the device's connect ledger reserved and counted: what
+// it charged (TransferMemoryBudget.Counts, CountedCounts).
 func (self *memoryBoundScratchControlDevice) reservedByteCount() int64 {
 	reserved, _ := self.ledger.Counts()
-	return int64(reserved)
+	counted, _ := self.ledger.CountedCounts()
+	return int64(reserved + counted)
 }
 
-// The bytes the device's connect ledger holds now.
+// The bytes the device's connect ledger holds now, admitted and counted.
 func (self *memoryBoundScratchControlDevice) usedByteCount() int64 {
-	return int64(self.ledger.UsedByteCount())
+	return int64(self.ledger.HeldByteCount())
 }
 
 // A client of the device on the platform's api control, as the window's

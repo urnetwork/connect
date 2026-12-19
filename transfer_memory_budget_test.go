@@ -74,6 +74,12 @@ func TestTransferMemoryBudgetCountsSmallWorkBesideWhatItAdmits(t *testing.T) {
 	child.Uncount(kib(64))
 	AssertEqual(t, root.CountedByteCount(), ByteCount(0))
 	AssertEqual(t, root.HeldByteCount(), ByteCount(0))
+	// the cumulative counts, of the child and of its ancestors
+	for _, budget := range []*TransferMemoryBudget{child, root} {
+		counted, uncounted := budget.CountedCounts()
+		AssertEqual(t, counted, kib(64))
+		AssertEqual(t, uncounted, kib(64))
+	}
 	var none *TransferMemoryBudget
 	none.Count(kib(1))
 	none.Uncount(kib(1))

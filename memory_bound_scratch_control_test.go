@@ -12,10 +12,11 @@ package connect
 // else an operation allocated or kept while it waited on the platform was
 // charged nothing: the request, its JSON and protobuf encodings, the HTTP/2
 // and TLS machinery around it, the decoded answer, the goroutines and their
-// stacks. Now each request, each discovery and each exit setup holds its
-// measured cost in the ledger's API share (net_http_api_memory.go), and an
-// operation the share cannot fund waits in admission holding nothing but its
-// caller.
+// stacks. Now each request, each discovery and each exit setup counts its
+// measured cost in the ledger's API share (net_http_api_memory.go; owner
+// 2026-12-19: count all, limit the big): a request or a discovery past the
+// requests' concurrency limit, and an exit setup past its room, waits in
+// admission holding nothing but its caller.
 //
 // Operations, each through its real entry point on the iOS settings:
 //   - window discovery: ApiMultiClientGenerator.NextDestinationsContext, the
@@ -67,9 +68,14 @@ const memoryBoundScratchControlProviderCount = 16
 // Operations run one after the other for a per-operation measure.
 const memoryBoundScratchControlRunCount = 32
 
-// Operations held at once for an in-flight measure: four times the
-// budget-derived bound (memoryBoundScratchControlInFlightBound).
+// Cold peer key lookups held at once (checkMemoryBoundScratchControlColdLookups).
 const memoryBoundScratchControlInFlightCount = 32
+
+// API requests held at once for an in-flight measure: four times the
+// requests' concurrency limit (memoryBoundScratchControlRequestBound), 128.
+func memoryBoundScratchControlRequestInFlightCount() int {
+	return 4 * memoryBoundScratchControlRequestBound()
+}
 
 // Window clients set up one after the other, and at once: a tunnel start's
 // restored windows ask for about this many exits together.
@@ -123,7 +129,7 @@ func TestMemoryBoundScratchControlDiscoveryInFlight(t *testing.T) {
 		name:             "window discovery",
 		path:             "/network/find-providers2",
 		heldPerOperation: 1,
-		chargeByteCount:  DefaultApiMultiClientGeneratorSettings().discoveryMemoryByteCount(memoryBoundScratchControlProviderCount),
+		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
 		start: func(i int, ready <-chan struct{}) {
@@ -135,7 +141,7 @@ func TestMemoryBoundScratchControlDiscoveryInFlight(t *testing.T) {
 			}()
 		},
 		join: waitGroup.Wait,
-	}, memoryBoundScratchControlInFlightCount)
+	}, memoryBoundScratchControlRequestInFlightCount())
 }
 
 // The mint of a network client for one exit: the request with its idempotency
@@ -174,7 +180,7 @@ func TestMemoryBoundScratchControlMintInFlight(t *testing.T) {
 		name:             "network client mint",
 		path:             "/network/auth-client",
 		heldPerOperation: 1,
-		chargeByteCount:  DefaultClientStrategySettings().ApiRequestMemoryByteCount,
+		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
 		start: func(i int, ready <-chan struct{}) {
@@ -186,7 +192,7 @@ func TestMemoryBoundScratchControlMintInFlight(t *testing.T) {
 			}()
 		},
 		join: waitGroup.Wait,
-	}, memoryBoundScratchControlInFlightCount)
+	}, memoryBoundScratchControlRequestInFlightCount())
 }
 
 // One exit's setup, as the window's expansion makes it: the mint, the window
@@ -226,7 +232,7 @@ func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
 		name:             "exit setup",
 		path:             "/connect/control",
 		heldPerOperation: 2,
-		chargeByteCount:  DefaultApiMultiClientGeneratorSettings().ExitSetupMemoryByteCount,
+		admittedCount:    memoryBoundScratchControlExitSetupBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
 		start: func(i int, ready <-chan struct{}) {
@@ -288,7 +294,7 @@ func TestMemoryBoundScratchControlContractCreateInFlight(t *testing.T) {
 		name:             "contract create",
 		path:             "/connect/control",
 		heldPerOperation: 1,
-		chargeByteCount:  DefaultClientStrategySettings().ApiRequestMemoryByteCount,
+		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
 		// the caller hands its request to the api's goroutine, which waits
@@ -310,7 +316,7 @@ func TestMemoryBoundScratchControlContractCreateInFlight(t *testing.T) {
 			}
 			contractKeys = nil
 		},
-	}, memoryBoundScratchControlInFlightCount)
+	}, memoryBoundScratchControlRequestInFlightCount())
 }
 
 // A window client's key rotation, registered with the platform (Ed25519, its
@@ -421,7 +427,7 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 		name:             "peer key lookup",
 		path:             "/key/",
 		heldPerOperation: 1,
-		chargeByteCount:  DefaultClientStrategySettings().ApiRequestMemoryByteCount,
+		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
 		start: func(i int, ready <-chan struct{}) {
@@ -433,7 +439,7 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 			}()
 		},
 		join: waitGroup.Wait,
-	}, memoryBoundScratchControlInFlightCount)
+	}, memoryBoundScratchControlRequestInFlightCount())
 }
 
 // Peer key lookups of distinct peers on a network no route has answered on,
@@ -446,8 +452,8 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 // their dials went, up to 128. The attempts' memory past each request's own
 // is charged to no ledger; this measures what they retain and checks their
 // count, with the device's strategy on no connect ledger, so every lookup
-// races at once: with the ledger its API share admits 8 lookups at a time and
-// the rest wait their turn there, which
+// races at once: with the ledger its requests' concurrency limit lets 32
+// lookups run at a time and the rest wait their turn there, which
 // TestMemoryBoundScratchControlPeerKeyLookupInFlight measures.
 func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies(t *testing.T) {
 	checkMemoryBoundScratchControlColdLookups(t, memoryBoundScratchControlInFlightCount, 40)
@@ -669,5 +675,5 @@ func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
 		})
 		return
 	}
-	memoryBoundScratchControlCheckInFlight(t, "contract close", measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
+	memoryBoundScratchControlCheckInFlight(t, "contract close", memoryBoundScratchControlInFlightBound(), measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
 }

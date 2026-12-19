@@ -74,6 +74,10 @@ type TransferMemoryBudget struct {
 	// what they admit (Count): never refused, never waited for, and never
 	// read by an admission.
 	countedByteCount atomic.Int64
+	// cumulative counters of Count and Uncount, as reservedByteCount and
+	// releasedByteCount are of the admissions
+	countedTotalByteCount   atomic.Int64
+	uncountedTotalByteCount atomic.Int64
 
 	// State retained against this budget that gives way to its owner's work in
 	// progress (tryReserveReclaiming).
@@ -473,6 +477,7 @@ func (self *TransferMemoryBudget) Count(byteCount ByteCount) {
 	}
 	for budget := self; budget != nil; budget = budget.parent {
 		budget.countedByteCount.Add(int64(byteCount))
+		budget.countedTotalByteCount.Add(int64(byteCount))
 	}
 }
 
@@ -482,6 +487,7 @@ func (self *TransferMemoryBudget) Uncount(byteCount ByteCount) {
 		return
 	}
 	for budget := self; budget != nil; budget = budget.parent {
+		budget.uncountedTotalByteCount.Add(int64(byteCount))
 		if counted := budget.countedByteCount.Add(-int64(byteCount)); counted < 0 {
 			DefaultLogger().Errorf("[tmb]uncount below zero (%d)", counted)
 		}
@@ -793,6 +799,13 @@ func (self *TransferMemoryBudget) notifyEligibleCapacityWaiters() {
 // build/load/teardown cycle attributes a lost release.
 func (self *TransferMemoryBudget) Counts() (reservedByteCount ByteCount, releasedByteCount ByteCount) {
 	return self.reservedByteCount.Load(), self.releasedByteCount.Load()
+}
+
+// CountedCounts returns the cumulative byte counts small work counted in the
+// budget and its descendants, and gave back (Count, Uncount), as Counts
+// returns the admissions': counted-uncounted equals CountedByteCount.
+func (self *TransferMemoryBudget) CountedCounts() (countedByteCount ByteCount, uncountedByteCount ByteCount) {
+	return self.countedTotalByteCount.Load(), self.uncountedTotalByteCount.Load()
 }
 
 // TransferMemoryBudgetStats is one coherent exact-admission sample. Root
