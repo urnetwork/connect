@@ -130,8 +130,9 @@ func DefaultDohSettings() *DohSettings {
 		DohServerHedgeReserve:    4,
 		// it applies only to settings with lead servers: the control names'
 		// when a user named a server or the ingress country has presets,
-		// never the tunnel's
-		DohServerLeadReserve: 1,
+		// never the tunnel's. Two, one for each question of a dial's lookup
+		// (owner, 2026-12-19)
+		DohServerLeadReserve: 2,
 		// the warm probe that proves the new path, and one question beside
 		// it; a cache whose owner never reports a network change never opens
 		// them
@@ -361,11 +362,17 @@ type DohSettings struct {
 	// black-holes holds its slot until the query deadline, so without the
 	// reserve the defaults could hold every slot, and a lead server's request
 	// would wait for one until its lookup failed: a lookup collecting past an
-	// empty answer, for one, holds its defaults to its deadline. One slot is
-	// enough, because a lead server is the one expected to answer, which frees
-	// its slot at once. At least one slot always stays open to the other
-	// servers. Zero or negative disables the reserve; the lead servers still
-	// launch first.
+	// empty answer, for one, holds its defaults to its deadline. Two slots: a
+	// dial's lookup asks A and AAAA at once (resolveDohDialAddrs), each
+	// question with a request of its own to the lead server, and one slot let
+	// only the first of them out. The second waited for the first one's
+	// request to end, its answer a round trip later on a slow link, or its
+	// deadline where the link lost it, so a cold connect on the cellular
+	// suite's very poor link with the defaults blocked took more than 20 s in
+	// about one run of five on one seed
+	// (TestInternalDohNamedServerTakesBothQuestionsOfALookupTogether). At
+	// least one slot always stays open to the other servers. Zero or negative
+	// disables the reserve; the lead servers still launch first.
 	DohServerLeadReserve int
 	// How many requests, beyond MaxConcurrentHttpRequests, may be in flight
 	// on the current network path while requests admitted before a network

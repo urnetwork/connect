@@ -1799,6 +1799,13 @@ type ClientSettings struct {
 	// construction (MultiClientSettings.CarrierReceiveRunBreak); non-positive
 	// leaves the carrier's reads out of the exit timers.
 	carrierReceiveRunBreak time.Duration
+	// The platform's clock the client judges signed deadlines on (contract
+	// deadlines, a resident move's times; platform_clock.go), and that its
+	// create-contract answers are measured into. Clients of one process share
+	// one: an app's provider, which takes contracts but makes none until it
+	// carries traffic, judges on what its window clients measured. Nil gives
+	// the client a clock of its own.
+	PlatformClock *PlatformClock
 
 	SendBufferSize    int
 	ForwardBufferSize int
@@ -2369,6 +2376,10 @@ type Client struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 
+	// ClientSettings.PlatformClock, or the client's own. Nil in a client a
+	// test builds by hand, which judges on the device clock.
+	platformClock *PlatformClock
+
 	// Path round trip and delivery shared by every sequence to a destination
 	// (transfer_window_latency.go).
 	pathLatencyLock sync.Mutex
@@ -2659,8 +2670,13 @@ func NewClientWithTag(
 			settings = &copied
 		}
 	}
+	platformClock := settings.PlatformClock
+	if platformClock == nil {
+		platformClock = NewPlatformClock(nil)
+	}
 	client := &Client{
 		feedbackTimeBase:             time.Now(),
+		platformClock:                platformClock,
 		ctx:                          cancelCtx,
 		cancel:                       cancel,
 		clientId:                     clientId,
@@ -2864,6 +2880,14 @@ func (self *Client) ContractManager() *ContractManager {
 
 func (self *Client) ClientId() Id {
 	return self.clientId
+}
+
+// The platform's clock this client judges signed deadlines on.
+func (self *Client) PlatformClock() *PlatformClock {
+	if self == nil {
+		return nil
+	}
+	return self.platformClock
 }
 
 func (self *Client) ClientTag() string {
@@ -12629,6 +12653,7 @@ func (self *SendSequence) updateContractForMode(
 				self.log.Errorf("[s]%s->%s...%s s(%s) exit next contract malformed error = %s\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId, err)
 				return false
 			}
+			nextSendContract.platformClock = self.client.PlatformClock()
 
 			if _, ok := self.openSendContracts[nextSendContract.contractId]; ok {
 				return false
@@ -13271,6 +13296,7 @@ func (self *SendSequence) announceContractAhead() {
 		self.log.Errorf("[s]%s->%s ahead contract malformed error = %s\n", self.client.ClientTag(), self.destination, err)
 		return
 	}
+	aheadContract.platformClock = self.client.PlatformClock()
 	if _, ok := self.openSendContracts[aheadContract.contractId]; ok {
 		return
 	}
@@ -20997,6 +21023,7 @@ func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
 		})
 		return err
 	}
+	nextReceiveContract.platformClock = self.client.PlatformClock()
 	if nextReceiveContract.path.SourceId != self.source.SourceId ||
 		nextReceiveContract.path.DestinationId != self.client.ClientId() {
 		self.rejectRetransmits = true
@@ -21501,6 +21528,9 @@ type sequenceContract struct {
 	effectiveTransferByteCount ByteCount
 	provideMode                protocol.ProvideMode
 	expirationTimeUnixMilli    *int64
+	// the clock `expirationTimeUnixMilli`, a platform time, is judged on: the
+	// owning sequence's client's (platform_clock.go). Nil is the device clock.
+	platformClock *PlatformClock
 
 	minUpdateByteCount ByteCount
 

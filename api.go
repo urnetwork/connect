@@ -37,6 +37,8 @@ type BringYourApi struct {
 	// the memory of the operation whose requests the api's control requests
 	// are, nil for none (coverRequests, net_http_api_memory.go)
 	requestOperation atomic.Pointer[apiRequestMemory]
+	// the clock each control answer's Date is a sample of (SetPlatformClock)
+	platformClock atomic.Pointer[PlatformClock]
 }
 
 // func NewBringYourApi(clientStrategy *ClientStrategy, apiUrl string) *BringYourApi {
@@ -66,6 +68,14 @@ func (self *BringYourApi) idempotentHttpPostRaw() HttpPostRawFunction {
 	return NewIdempotentOperation(self.idempotentOperationSettings).HttpPostRaw(func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
 		return HttpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, requestBodyBytes, byJwt)
 	})
+}
+
+// Measures the platform's clock into `clock` from the Date of each answer to
+// this api's control calls (/connect/control), which every provider makes as
+// it registers and as it closes contracts, before it makes any contract of its
+// own (platform_clock.go). Nil measures nothing, the default.
+func (self *BringYourApi) SetPlatformClock(clock *PlatformClock) {
+	self.platformClock.Store(clock)
 }
 
 // this gets attached to api calls that need it
@@ -966,6 +976,7 @@ func (self *BringYourApi) ConnectControlWithCtx(ctx context.Context, connectCont
 func (self *BringYourApi) connectControlWithCtx(ctx context.Context, connectControl *ConnectControlArgs, callback ConnectControlCallback, probeClaimed bool) {
 	// a request of the operation that covers the api's requests
 	ctx = withApiRequestMemory(ctx, self.requestOperation.Load())
+	ctx = withPlatformClock(ctx, self.platformClock.Load())
 	go HandleError(func() {
 		HttpPostWithRawFunction(
 			ctx,

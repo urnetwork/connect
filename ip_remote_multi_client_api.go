@@ -2053,6 +2053,9 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	}
 	clientSettings.EncryptionSettings = self.windowClientEncryptionSettings(clientSettings.EncryptionSettings)
 	client := NewClient(ctx, args.ClientId, clientOob, clientSettings)
+	// the Date of the window client's control answers measures the clock its
+	// contracts are judged on
+	clientOob.SetPlatformClock(client.PlatformClock())
 	settings := self.newPlatformTransportSettings()
 	settings.TransportDelay = self.settings.TransportDelay
 	// propagate so the client-level logger covers the platform transport

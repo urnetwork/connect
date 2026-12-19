@@ -31,6 +31,15 @@ type streamForwardingGrant struct {
 	contractDigest           [sha256.Size]byte
 	expirationTimeUnixMillis int64
 	reciprocal               bool
+	// the clock the contract's deadline, a platform time, is judged on
+	// (platform_clock.go); not part of the transcript. Nil is the device clock.
+	platformClock *PlatformClock
+}
+
+// Whether the grant's signed deadline has passed at device time `now`, judged
+// on platform time.
+func (self streamForwardingGrant) expiredAt(now time.Time) bool {
+	return self.expirationTimeUnixMillis <= self.platformClock.At(now).UnixMilli()
 }
 
 // A primary contract must have an exact routed stream, endpoints, and a
@@ -50,6 +59,7 @@ func streamForwardingGrantOf(contract *sequenceContract, sequenceId, introductio
 		introductionId:           introductionId,
 		contractDigest:           sha256.Sum256(contract.contract.StoredContractBytes),
 		expirationTimeUnixMillis: *contract.expirationTimeUnixMilli,
+		platformClock:            contract.platformClock,
 	}, true
 }
 
@@ -141,7 +151,7 @@ func newStreamForwardingOffer(
 	reciprocal ...bool,
 ) *streamForwardingOffer {
 	grant, valid := streamForwardingGrantOf(contract, sequenceId, introductionId)
-	if !valid || grant.expirationTimeUnixMillis <= now.UnixMilli() {
+	if !valid || grant.expiredAt(now) {
 		return nil
 	}
 	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -184,7 +194,7 @@ func acceptStreamForwardingOffer(
 ) bool {
 	grant, valid := streamForwardingGrantOf(contract, sequenceId, introductionId)
 	if !valid || !contract.verifiedReceiveProofSet || len(contract.contract.StoredContractHmac) != sha256.Size ||
-		grant.expirationTimeUnixMillis <= now.UnixMilli() || path != grant.path.LocalMask() ||
+		grant.expiredAt(now) || path != grant.path.LocalMask() ||
 		len(offer) != streamForwardingOfferByteCount ||
 		offer[0] != streamForwardingEnrollmentVersion && offer[0] != streamForwardingReciprocalVersion ||
 		!provenance.withLiveOwner(grant.path.DestinationId, func() {}) {
@@ -227,7 +237,7 @@ func (self *streamForwardingOffer) acceptAnswer(
 	answer []byte,
 	publish func(streamForwardingKeys) bool,
 ) bool {
-	if self == nil || self.grant.expirationTimeUnixMillis <= now.UnixMilli() ||
+	if self == nil || self.grant.expiredAt(now) ||
 		path != sendTransferPath(self.grant.path.DestinationId, DestinationId(self.grant.path.SourceId)) ||
 		sequenceId != self.grant.sequenceId || len(answer) != streamForwardingAnswerByteCount ||
 		answer[0] != self.wire[0] ||
