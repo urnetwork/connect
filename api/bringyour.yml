@@ -3683,21 +3683,19 @@ paths:
 
   /compute/balance:
     get:
-      x-status: planned
       tags: [Other]
       summary: The network's compute balance
       description: |
-        The network's compute balance (DESIGN-COMPUTE §9.7, §9.9, §14.3):
-        what is available, what is held, the balance the states read, the
-        state, both auto-renew modes, whether the caller may buy and whether
-        credits are on sale, so the apps offer credit only to one who may
-        (§9.10). Ids and typed numbers alone; money in nano-USD.
+        Available and held credit, the account state, the storage retention
+        reserve, and any applicable credit expiry and storage deletion dates.
+        Money amounts use nano-USD and timestamps use Unix milliseconds.
+        The caller's purchase rights and the availability of sales determine
+        whether to offer credits. Older clients can read the legacy status
+        in `auto_renew`. Read metered usage from `GET /compute/paygo`.
 
-        Takes a sidecar's client JWT, for the sidecar its client is bound to
-        (§5.15), its rights read from the network's verified config state, or
-        the network's own credential. Answers `503` while the network's state
-        is not loaded. The handler is BAL-M12-15's; until it lands the route
-        answers `501` `not_built`.
+        Takes a client JWT bound to an admitted sidecar or the network's
+        own credential. Rights come from the verified network state.
+        The route returns 503 while that state is unavailable.
       operationId: computeBalance
       security:
         - BearerAuth: []
@@ -3728,21 +3726,20 @@ paths:
 
   /compute/checkout:
     post:
-      x-status: planned
       tags: [Other]
-      summary: Buy compute credits through Stripe Checkout
+      summary: Buy compute credits or choose a monthly compute tier
       description: |
-        A Stripe Checkout session for a pack, or the monthly plan alone, with
-        the auto-renew mode the paying person turns on in that act (§9.5,
-        §9.8, §9.11): its card is captured only once it passes the payer's
-        limits, and saved for off-session use only where its payer turns on a
-        mode here.
+        Choose one purchase. Send `credits` in steps of 5 from 5 through
+        500 for a one-time purchase at one dollar per credit. Send `tier`
+        alone for Mini (1), Pro (2) or Ultra (3). A change to an existing
+        Stripe subscription can take effect in place with proration.
+        Change a store subscription in that store. A credit purchase cannot
+        enable metered billing or authorize future top-ups.
 
-        Takes a caller who may buy (§9.10): an Owner, a Billing admin or a
-        member the policy grants `compute:buy`, from an untagged member
-        device's sidecar or the network's own credential; never an agent, a
-        tagged sidecar or an enclave. The body is a JSON object of at most
-        64 KiB, and the route takes no query. The handler is BAL-M12-08's.
+        An Owner, a Billing admin or a member granted `compute:buy` may use
+        the network credential or an untagged member device's sidecar.
+        Agents, tagged sidecars and enclaves may not buy. Send one JSON
+        object of at most 64 KiB and no query parameters.
       operationId: computeCheckout
       security:
         - BearerAuth: []
@@ -3751,11 +3748,28 @@ paths:
         content:
           application/json:
             schema:
-              description: The pack and mode (`ComputeCheckoutArgs`, sidecar/compute_client_api.go).
-              type: object
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [credits]
+                  properties:
+                    credits:
+                      type: integer
+                      minimum: 5
+                      maximum: 500
+                      multipleOf: 5
+                - type: object
+                  additionalProperties: false
+                  required: [tier]
+                  properties:
+                    tier:
+                      type: integer
+                      enum: [1, 2, 3]
       responses:
         "200":
-          description: The session's url, which the person opens in their browser, and its expiry; logged nowhere.
+          description: |
+            The hosted Checkout URL and its expiry in Unix milliseconds, or
+            `changed: true` after an in-place subscription change. Keep the URL private.
           content:
             application/json:
               schema:
@@ -3881,49 +3895,70 @@ paths:
               schema:
                 type: string
 
-  /compute/auto-renew:
+  /compute/paygo:
     get:
-      x-status: planned
       tags: [Other]
-      summary: The network's auto-renew settings
+      summary: Read the network's pay as you go status and current usage
       description: |
-        §9.8's two modes, threshold and monthly, as they stand. Takes a caller
-        who may buy, as `POST /compute/checkout` does. The handler is
-        BAL-M12-11's; until it lands the route answers `501` `not_built`.
-      operationId: computeAutoRenew
+        Any member may read the current period. The route accepts an
+        authorized network login or an eligible member device's client JWT,
+        including a sidecar token. Agents, enclaves, delegated and tagged
+        devices cannot read it. A network session also receives management
+        eligibility and limits for the web form. No payer evidence,
+        billing identifiers or saved payment details are returned.
+      operationId: computePaygo
       security:
         - BearerAuth: []
       responses:
         "200":
-          description: Both modes (`ComputeAutoRenew`, sidecar/compute_client_api.go).
+          description: Current metered state, including usage before the first block of the period.
           content:
             application/json:
               schema:
-                type: object
+                allOf:
+                  - $ref: "#/components/schemas/ComputePaygoStatus"
+                  - type: object
+                    properties:
+                      may_manage:
+                        type: boolean
+                      sales_open:
+                        type: boolean
+                      first_bill_at_max_nano_usd:
+                        type: integer
+                        format: int64
+                      threshold_max_nano_usd:
+                        type: integer
+                        format: int64
         "400":
           $ref: "#/components/responses/ComputeApiBadRequest"
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`may_not_buy` or `credential_refused`: the caller may not buy (§9.10)."
+          description: The credential cannot read this network's metered usage.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ComputeApiRefusal"
-        "501":
-          $ref: "#/components/responses/ComputeApiNotBuilt"
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
     post:
-      x-status: planned
+      x-internal: true
       tags: [Other]
-      summary: Change one auto-renew mode
+      summary: Set up pay as you go or switch it off on the web
       description: |
-        One change of one of §9.8's modes; a mode turned on names a card the
-        person turning it on saved for it (§9.5). Takes a caller who may buy,
-        and a JSON object of at most 64 KiB with no query. The handler is
-        BAL-M12-11's; until it lands the route answers `501` `not_built`.
-      operationId: computeSetAutoRenew
+        Only an Owner or Billing admin signed in on the web with the
+        network credential may change metered billing. A client JWT,
+        including a device token, is refused. The caller cannot supply
+        a payer, subscription, network or payment method.
+
+        Send `on: true` to open Stripe Checkout. The current state is
+        unchanged until setup completes. Omitted limits keep their current
+        values. Bill and cap amounts must be multiples of the block amount.
+        The cap must cover this period's usage. The first bill and the
+        threshold must respect the limits returned by the network read.
+        Send only `on: false` to turn billing off immediately. Unpaid
+        usage remains due. Duplicate keys and query parameters are refused.
+      operationId: computeSetPaygo
       security:
         - BearerAuth: []
       requestBody:
@@ -3931,29 +3966,58 @@ paths:
         content:
           application/json:
             schema:
-              description: The change (`ComputeAutoRenewChange`, sidecar/compute_client_api.go).
-              type: object
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: ["on"]
+                  properties:
+                    "on":
+                      type: boolean
+                      const: false
+                - type: object
+                  additionalProperties: false
+                  required: ["on"]
+                  properties:
+                    "on":
+                      type: boolean
+                      const: true
+                    threshold_nano_usd:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                    bill_at_nano_usd:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                    cap_nano_usd:
+                      type: integer
+                      format: int64
+                      minimum: 1
       responses:
         "200":
-          description: Both modes after the change (`ComputeAutoRenew`).
+          description: Current state, with a private Checkout URL when setup is required.
           content:
             application/json:
               schema:
-                type: object
+                allOf:
+                  - $ref: "#/components/schemas/ComputePaygoStatus"
+                  - type: object
+                    properties:
+                      checkout_url:
+                        type: string
+                        format: uri
         "400":
           $ref: "#/components/responses/ComputeApiBadRequest"
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`may_not_buy` or `credential_refused`: the caller may not buy (§9.10)."
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The unpaid invoice must be resolved before setup (`invoice_unpaid`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ComputeApiRefusal"
-        "409":
-          $ref: "#/components/responses/ComputeApiConflict"
-        "501":
-          $ref: "#/components/responses/ComputeApiNotBuilt"
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
 
@@ -41002,6 +41066,32 @@ components:
           description: Balance available when the month could not be funded.
           type: integer
           format: int64
+
+    ComputePaygoStatus:
+      type: object
+      description: Amounts are in nano-USD. Usage follows the network's current billing period.
+      required: [state, threshold_nano_usd, block_nano_usd, bill_at_nano_usd, cap_nano_usd, period_blocks_nano_usd, first_paid]
+      properties:
+        state:
+          type: string
+          enum: ["on", "suspended", "off"]
+        threshold_nano_usd:
+          type: integer
+          format: int64
+        block_nano_usd:
+          type: integer
+          format: int64
+        bill_at_nano_usd:
+          type: integer
+          format: int64
+        cap_nano_usd:
+          type: integer
+          format: int64
+        period_blocks_nano_usd:
+          type: integer
+          format: int64
+        first_paid:
+          type: boolean
 
     ComputeApiRefusal:
       description: |

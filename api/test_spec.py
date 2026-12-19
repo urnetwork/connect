@@ -23,6 +23,62 @@ class SpecTest(unittest.TestCase):
     def setUpClass(cls):
         cls.spec = load_spec()
 
+    def test_paygo_reads_usage_and_limits_setup_to_the_signed_in_web_page(self):
+        paths = self.spec["paths"]
+        self.assertNotIn("/compute/auto-renew", paths)
+        read = paths["/compute/paygo"]["get"]
+        change = paths["/compute/paygo"]["post"]
+        self.assertEqual("computePaygo", read["operationId"])
+        self.assertNotIn("requestBody", read)
+        self.assertFalse(read.get("x-internal", False))
+        self.assertEqual("computeSetPaygo", change["operationId"])
+        self.assertTrue(change["x-internal"])
+        for operation in (read, change):
+            self.assertEqual([{"BearerAuth": []}], operation["security"])
+            self.assertNotIn("x-status", operation)
+            response = operation["responses"]["200"]["content"]["application/json"]["schema"]
+            self.assertEqual("#/components/schemas/ComputePaygoStatus", response["allOf"][0]["$ref"])
+            fields = response["allOf"][1]["properties"]
+            if operation is read:
+                self.assertEqual(
+                    {"may_manage", "sales_open", "first_bill_at_max_nano_usd", "threshold_max_nano_usd"},
+                    set(fields),
+                )
+            else:
+                self.assertEqual({"checkout_url"}, set(fields))
+        status = self.spec["components"]["schemas"]["ComputePaygoStatus"]
+        self.assertEqual(["on", "suspended", "off"], status["properties"]["state"]["enum"])
+        self.assertEqual(
+            {"state", "threshold_nano_usd", "block_nano_usd", "bill_at_nano_usd", "cap_nano_usd",
+             "period_blocks_nano_usd", "first_paid"},
+            set(status["properties"]),
+        )
+        self.assertEqual(set(status["properties"]), set(status["required"]))
+        self.assertNotIn("$ref", read["responses"]["403"])
+        self.assertEqual("#/components/responses/ClientJwtRefused", change["responses"]["403"]["$ref"])
+        self.assertTrue(change["requestBody"]["required"])
+        off, on = change["requestBody"]["content"]["application/json"]["schema"]["oneOf"]
+        for variant in (off, on):
+            self.assertFalse(variant["additionalProperties"])
+            self.assertEqual(["on"], variant["required"])
+            self.assertIs(variant["properties"]["on"]["const"], variant is on)
+        self.assertEqual({"on"}, set(off["properties"]))
+        limits = {"threshold_nano_usd", "bill_at_nano_usd", "cap_nano_usd"}
+        self.assertEqual({"on"} | limits, set(on["properties"]))
+        for name in limits:
+            self.assertEqual(1, on["properties"][name]["minimum"])
+
+    def test_compute_checkout_separates_credits_from_tiers(self):
+        checkout = self.spec["paths"]["/compute/checkout"]["post"]
+        credits, tier = checkout["requestBody"]["content"]["application/json"]["schema"]["oneOf"]
+        for body, name in ((credits, "credits"), (tier, "tier")):
+            self.assertEqual([name], body["required"])
+            self.assertEqual({name}, set(body["properties"]))
+            self.assertFalse(body["additionalProperties"])
+        amount = credits["properties"]["credits"]
+        self.assertEqual((5, 500, 5), (amount["minimum"], amount["maximum"], amount["multipleOf"]))
+        self.assertEqual([1, 2, 3], tier["properties"]["tier"]["enum"])
+
     def test_mail_domain_changes_refuse_a_client_token(self):
         for path in ("/network/dns/connect", "/network/dns/dmarc-manage"):
             with self.subTest(path=path):
