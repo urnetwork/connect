@@ -455,6 +455,40 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(saved["answer"]["$ref"], call["properties"]["answer"]["$ref"])
         self.assertIn("team-2", call["properties"]["answer"]["description"])
 
+    def test_self_account_and_team_deletion_have_separate_targets(self):
+        paths = self.spec["paths"]
+        schemas = self.spec["components"]["schemas"]
+        account = paths["/auth/network-delete"]["post"]
+        self.assertNotIn("requestBody", account)
+        self.assertIn("last_team_owner", account["description"])
+        self.assertIn("deleted_network_id", account["description"])
+        result_schema = schemas["NetworkDeleteResult"]
+        self.assertNotIn("deleted_network_id", result_schema["required"])
+        self.assertEqual("uuid", result_schema["properties"]["deleted_network_id"]["format"])
+        examples = account["responses"]["200"]["content"]["application/json"]["examples"]
+        self.assertEqual({}, examples["deleted"]["value"])
+        self.assertEqual({"deleted_network_id"}, set(examples["personalNetworkDeleted"]["value"]))
+        team = paths["/network/team-delete"]["post"]
+        self.assertTrue(team["requestBody"]["required"])
+        self.assertEqual(
+            "#/components/schemas/NetworkTeamDeleteArgs",
+            team["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        )
+        args = schemas["NetworkTeamDeleteArgs"]
+        fields = {"network_id", "network_name", "member_id"}
+        self.assertEqual(fields, set(args["required"]))
+        self.assertEqual(fields, set(args["properties"]))
+        for action in (team, account):
+            result = action["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+            self.assertEqual("#/components/schemas/NetworkDeleteResult", result)
+        refusal = schemas["NetworkDeleteResult"]["properties"]["error"]["properties"]
+        self.assertEqual({"message", "code", "team_network_id", "team_network_name"}, set(refusal))
+        for path, method in (("/subscription/details", "get"), ("/stripe/customer-portal", "post")):
+            parameters = paths[path][method]["parameters"]
+            guard = next(item for item in parameters if item["name"] == "account_deletion")
+            self.assertEqual("query", guard["in"])
+            self.assertEqual("boolean", guard["schema"]["type"])
+
     def test_team_routes_are_served(self):
         # TEAM-M6-01 serves §7.5's team-create and member list: out of the
         # planned list, the network credential's (403 for a client token), the
@@ -463,7 +497,7 @@ class SpecTest(unittest.TestCase):
         # decision 46)
         paths = self.spec["paths"]
         schemas = self.spec["components"]["schemas"]
-        for path, method in (("/network/team-create", "post"), ("/network/members", "get")):
+        for path, method in (("/network/team-create", "post"), ("/network/team-delete", "post"), ("/network/members", "get")):
             with self.subTest(path=path, method=method):
                 operation = paths[path][method]
                 self.assertNotIn("x-status", operation)
