@@ -442,6 +442,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(self.icmpBufferSettings),
+				natFlowProgressByteCount(self.icmpBufferSettings.Mtu),
 			)
 			return nil
 		}

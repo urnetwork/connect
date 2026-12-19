@@ -3230,6 +3230,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(self.udpBufferSettings),
+				natFlowProgressByteCount(self.udpBufferSettings.Mtu),
 			)
 			return nil
 		}
@@ -3263,7 +3264,9 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// readers the claim may have covered
 			fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
 			if !sequence.memory.growLeaving(fallbackBytes-sequence.memory.bytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
-				self.flowCounters.flowLedgerRefused(self.udpBufferSettings.MemoryBudget, fallbackBytes)
+				self.flowCounters.flowLedgerRefused(
+					self.udpBufferSettings.MemoryBudget, fallbackBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+				)
 				// never indexed and no worker started: it ends here, as a
 				// flow whose socket did not open, giving back its claim,
 				// and its datagram is refused
@@ -5081,6 +5084,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(self.tcpBufferSettings),
+				natFlowProgressByteCount(self.tcpBufferSettings.Mtu),
 			)
 			return nil
 		}

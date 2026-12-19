@@ -132,13 +132,15 @@ func (self *natProtocolFlowCounters) unindexed() {
 	self.all.flowCount.Add(-1)
 }
 
-// The ledger refused a new flow's claim of byteCount.
-func (self *natProtocolFlowCounters) flowLedgerRefused(budget *TransferMemoryBudget, byteCount ByteCount) {
+// The ledger refused a new flow's claim of byteCount, which it admits only
+// leaving progressByteCount free after it (reserveNatFlowMemory): a refusal
+// the ledger's own room for both explains is the ledger's, not its parent's.
+func (self *natProtocolFlowCounters) flowLedgerRefused(budget *TransferMemoryBudget, byteCount ByteCount, progressByteCount ByteCount) {
 	if self == nil {
 		return
 	}
 	self.flowLedgerRefusalCount.Add(1)
-	self.all.ledgerRefused(budget, byteCount)
+	self.all.ledgerRefused(budget, byteCount+progressByteCount)
 }
 
 // A flow cap closed an open flow to make room.
