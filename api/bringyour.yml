@@ -6138,6 +6138,79 @@ paths:
         "404":
           description: x402 is not configured or not enabled on this deployment.
 
+  /x402/agent/{sku_id}:
+    post:
+      tags: [Other]
+      summary: Quote or buy one agent sku, with or without an account
+      description: |
+        One agent sku's route (`team_1month`, a data pack, `compute_credit_<N>`
+        in $5 steps to $100), so each is a resource of its own for x402
+        discovery. Without a network session it is `POST /x402/purchase`'s
+        402 before sign-in: quoted 402 with the Bazaar's discovery extension,
+        and paid, an agent-only network made once per settle transaction with
+        its `api_key` and `seedphrase` answered once. Signed in, it buys for
+        that network, within the agent key's caps. The body may be empty, or
+        name `network`; `sku_id`, when given, must match the path.
+      operationId: x402AgentPurchase
+      parameters:
+        - name: sku_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: network
+          in: query
+          required: false
+          description: the x402 v1 name of the network paid on, when the payment does not name one
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Paid. With no account, the network made and its credentials, shown once.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: An unknown sku, or one an agent without an account may not buy.
+        "402":
+          description: The sku's x402 terms (v2 in the PAYMENT-REQUIRED header, v1 in the body).
+        "409":
+          description: The payment was used already; nothing was made.
+        "429":
+          description: The paid agent sign-ups are at today's budget; nothing was charged.
+
+  /.well-known/x402:
+    get:
+      tags: [Other]
+      summary: x402 discovery of the agents' sku routes
+      description: |
+        With no sign-in: `version` 1, `resources` (the `POST /x402/agent/{sku_id}`
+        urls, the Team month first, never the Pro month) and `instructions`,
+        as x402scan reads them.
+      operationId: x402WellKnown
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - resources
+                properties:
+                  version:
+                    type: integer
+                  resources:
+                    type: array
+                    items:
+                      type: string
+                  instructions:
+                    type: string
+        "404":
+          description: x402 is off.
+
   /x402/purchase:
     post:
       tags: [Other]
@@ -6150,7 +6223,20 @@ paths:
         SAME request with the signed payment in `PAYMENT-SIGNATURE` (v2) or
         `X-PAYMENT` (v1), which is settled and granted. The receipt is the
         body and, in the payment's version, the `PAYMENT-RESPONSE` (v2) or
-        `X-PAYMENT-RESPONSE` (v1) header. Requires a network session.
+        `X-PAYMENT-RESPONSE` (v1) header.
+
+        Without a network session (owner 2026-12-18, "Yes, 402 before
+        sign-in"), the agents' skus are quoted and sold: a Team month, data
+        packs and compute credit, never `pro_1month` and no seat. With no
+        body the Team month is quoted. The v2 terms declare the Bazaar's
+        discovery extension (`extensions.bazaar`) and the service's metadata
+        with a PNG icon. A payment, within the paid agent sign-ups' daily
+        budget (429 before anything moves when it is reached), makes an
+        agent-only network bound to the paying wallet, once per settle
+        transaction, grants the sku to it, and answers its `api_key` and
+        `seedphrase` once (`created_network`); the same payment again is
+        refused 409 and makes nothing. `POST /x402/agent/{sku_id}` is the
+        same for one sku, and `GET /.well-known/x402` lists those routes.
 
         The terms' `error` states the price. The x402 SDK clients refuse any
         payment over $1 unless their per-payment cap is raised
@@ -8643,6 +8729,107 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GetApiKeysResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /account/api-key/revoke:
+    post:
+      tags: [Account]
+      summary: Account Revoke API Key
+      description: |
+        One-switch revoke of an agent key (sidecar DESIGN-MCP.md §51.5): the
+        key signs in nowhere from now on, its OAuth tokens end at the hosted
+        MCP within a minute, and every client and proxy it opened is removed
+        now. The key's row stays, revoked, so its usage keeps its name. A key
+        may revoke itself and no other.
+      operationId: accountRevokeApiKey
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeApiKeyArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeApiKeyResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /account/api-key/policy:
+    post:
+      tags: [Account]
+      summary: Account Set Agent Key Policy
+      description: |
+        An agent key's caps, set by the network signed in (never by a key):
+        spend caps in dollars and transfer caps in GiB, a day and a month,
+        allowed locations (two-letter country codes or location ids), an
+        expiry, and its x402 payment cap, at most $100 a payment (sidecar
+        DESIGN-MCP.md §51.5). A revoke already set stays set.
+      operationId: accountSetApiKeyPolicy
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetApiKeyPolicyArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetApiKeyPolicyResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /account/usage:
+    get:
+      tags: [Account]
+      summary: Account Agent Key Usage
+      description: |
+        Usage per agent key per UTC day, counts only (sidecar DESIGN-MCP.md
+        §51.12): bytes, enclave hours, model calls, compute charges, searches
+        and x402 purchases with their settlement ids. Never a site, a
+        destination, content, a DNS query or an address. A caller signed in
+        with a key, or a token minted for one, sees that key's alone; the
+        network signed in sees every key's. Rows are kept 400 days.
+      operationId: accountGetUsage
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: key
+          in: query
+          required: false
+          description: a key id; absent is every key the caller may see
+          schema:
+            type: string
+        - name: from
+          in: query
+          required: false
+          description: the first UTC day, YYYY-MM-DD; 30 days before to by default
+          schema:
+            type: string
+        - name: to
+          in: query
+          required: false
+          description: the last UTC day, YYYY-MM-DD; today by default
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetApiKeyUsageResult"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
@@ -17374,6 +17561,39 @@ components:
             type: string
         acquisition:
           $ref: "#/components/schemas/NetworkAcquisition"
+        agent:
+          description: |
+            An agent's own sign-up, with no person (sidecar DESIGN-MCP.md
+            §51.5): by `wallet_auth` or a seedphrase only. The network is
+            agent_only until a person attaches. Free sign-ups are under the
+            per-source limit, unchanged.
+          type: boolean
+        agent_payment:
+          $ref: "#/components/schemas/NetworkCreateAgentPayment"
+
+    NetworkCreateAgentPayment:
+      description: |
+        A paid agent sign-up (Q-AG-3: "free under the limit, paid skips it"):
+        an x402 payment for `sku_id`, a Team month, a data pack or compute
+        credit (never the Pro month). Without `payment` the sign-up is
+        answered 402 with the sku's terms in its body (`x402`, the v1 terms;
+        `payment_required`, the v2 terms). With it, once the sign-up's
+        credentials are proven, the payment settles in place of the
+        per-source limit, under the paid sign-ups' own daily budget (429 when
+        it is reached, before anything is charged), and the sku is granted to
+        the new network (`agent_purchase` in the result).
+      type: object
+      required:
+        - sku_id
+      properties:
+        sku_id:
+          type: string
+        payment:
+          description: base64 of the x402 PaymentPayload, as a PAYMENT-SIGNATURE or X-PAYMENT header carries it
+          type: string
+        network:
+          description: the x402 v1 name of the network paid on, when the payment does not name one
+          type: string
 
     NetworkAcquisition:
       description: |
@@ -17454,6 +17674,22 @@ components:
           type: string
         is_pro:
           type: boolean
+        agent_purchase:
+          description: a paid agent sign-up's purchase by its settle transaction; granted is false when the grant failed after the payment settled, and the reconciler grants it
+          type: object
+          required:
+            - sku_id
+            - transaction
+            - granted
+          properties:
+            sku_id:
+              type: string
+            transaction:
+              type: string
+            network:
+              type: string
+            granted:
+              type: boolean
         verification_required:
           type: object
           required:
@@ -26177,6 +26413,183 @@ components:
       properties:
         name:
           type: string
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicyArgs"
+
+    AgentKeyPolicyArgs:
+      type: object
+      description: |
+        An agent key's policy (sidecar DESIGN-MCP.md §51.5). Every field is
+        optional; an absent cap is no cap.
+      properties:
+        spend_cap_day_usd:
+          type: number
+        spend_cap_month_usd:
+          type: number
+        byte_cap_day_gib:
+          type: number
+        byte_cap_month_gib:
+          type: number
+        locations:
+          description: two-letter country codes or location ids the key's proxies may use
+          type: array
+          items:
+            type: string
+        expire_time:
+          type: string
+          format: date-time
+        payment_cap_usd:
+          description: the most one x402 payment made with the key may be, more than $0 and at most $100
+          type: number
+
+    AgentKeyPolicy:
+      type: object
+      required:
+        - api_key_id
+        - update_time
+      properties:
+        api_key_id:
+          type: string
+        spend_cap_day_nano_usd:
+          type: integer
+          format: int64
+        spend_cap_month_nano_usd:
+          type: integer
+          format: int64
+        byte_cap_day:
+          type: integer
+          format: int64
+        byte_cap_month:
+          type: integer
+          format: int64
+        locations:
+          type: array
+          items:
+            type: string
+        expire_time:
+          type: string
+          format: date-time
+        revoke_time:
+          type: string
+          format: date-time
+        payment_cap_nano_usd:
+          type: integer
+          format: int64
+        update_time:
+          type: string
+          format: date-time
+
+    RevokeApiKeyArgs:
+      type: object
+      required:
+        - id
+      properties:
+        id:
+          type: string
+
+    RevokeApiKeyResult:
+      type: object
+      required:
+        - removed_client_count
+      properties:
+        revoke_time:
+          type: string
+          format: date-time
+        removed_client_count:
+          type: integer
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+
+    SetApiKeyPolicyArgs:
+      type: object
+      required:
+        - id
+        - policy
+      properties:
+        id:
+          type: string
+        policy:
+          $ref: "#/components/schemas/AgentKeyPolicyArgs"
+
+    SetApiKeyPolicyResult:
+      type: object
+      properties:
+        policy:
+          $ref: "#/components/schemas/AgentKeyPolicy"
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+
+    GetApiKeyUsageResult:
+      type: object
+      required:
+        - days
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        days:
+          type: array
+          items:
+            type: object
+            required:
+              - key
+              - day
+            properties:
+              key:
+                type: string
+              day:
+                type: string
+              byte_count:
+                type: integer
+                format: int64
+              enclave_hours:
+                type: number
+              model_calls:
+                type: integer
+                format: int64
+              charge_usd:
+                type: number
+              searches:
+                type: integer
+                format: int64
+              purchase_count:
+                type: integer
+                format: int64
+              purchase_usd:
+                type: number
+              purchases:
+                type: array
+                items:
+                  type: object
+                  required:
+                    - transaction_id
+                    - sku_id
+                    - amount_usd
+                  properties:
+                    transaction_id:
+                      type: string
+                    sku_id:
+                      type: string
+                    amount_usd:
+                      type: number
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
 
     CreateApiKeyResult:
       type: object
@@ -26190,6 +26603,8 @@ components:
           type: string
         name:
           type: string
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicy"
         error:
           type: object
           required:
@@ -26213,6 +26628,8 @@ components:
         create_time:
           description: datetime
           type: string
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicy"
 
     GetApiKeysResult:
       type: object
