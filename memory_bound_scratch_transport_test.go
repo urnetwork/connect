@@ -118,6 +118,7 @@ func testMemoryBoundScratchTransportDialAllocation(t *testing.T, mode TransportM
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	settings := memoryBoundScratchTransportIosSettings(t)
+	memoryBoundScratchTransportOneAttempt(settings)
 	connections := observeTestingTransportConnections(settings)
 	strategies := make([]*ClientStrategy, memoryBoundScratchTransportOpCount+1)
 	checks := make([]*MonitorValue[int], len(strategies))
@@ -219,6 +220,7 @@ func testMemoryBoundScratchTransportEchDialAllocation(t *testing.T, stale bool) 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	settings := memoryBoundScratchTransportIosSettings(t)
+	memoryBoundScratchTransportOneAttempt(settings)
 	connections := observeTestingTransportConnections(settings)
 	strategies := make([]*ClientStrategy, memoryBoundScratchTransportOpCount+1)
 	checks := make([]*MonitorValue[int], len(strategies))
@@ -291,6 +293,7 @@ func testMemoryBoundScratchTransportReconnectAllocation(t *testing.T, mode Trans
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	settings := memoryBoundScratchTransportIosSettings(t)
+	memoryBoundScratchTransportOneAttempt(settings)
 	// the wait between a connection's start and its re-dial only spaces the
 	// re-dials, which the ledgers bound either way
 	settings.ReconnectTimeout = 50 * time.Millisecond
