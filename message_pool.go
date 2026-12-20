@@ -957,8 +957,9 @@ func TrimMessagePoolsToWarm() ByteCount {
 	return TrimMessagePoolsTo(mib(1))
 }
 
-// Drops every free list the packet path keeps for reuse, for an idle trim or
-// the host's memory pressure. Buffers and owners in use are untouched.
+// Drops every free list the packet path keeps for reuse, for an idle trim, the
+// host's memory pressure or a memory backstop that trips (pool_retained.go).
+// Buffers and owners in use are untouched.
 func ClearMessagePools() {
 	for _, pool := range orderedMessagePools() {
 		pool.Clear()
@@ -967,8 +968,10 @@ func ClearMessagePools() {
 	// recoverable packet-path pools. Drop them under the same host memory-
 	// pressure signal; they repopulate lazily and never affect in-flight items.
 	clearSendItemPool()
-	// The receive side's decoded Pack owners are the same kind of free list.
+	// The receive side's decoded Pack owners, and the transfer frames they are
+	// decoded in, are the same kind of free list.
 	inboundDecodedPackOwners.clear()
+	inboundDecodedTransferFrames.clear()
 }
 
 var seed = maphash.MakeSeed()

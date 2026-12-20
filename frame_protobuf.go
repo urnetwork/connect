@@ -801,11 +801,12 @@ func (pool *decodedPackOwnerPool) put(owner *decodedPackOwner) {
 	// The exact aggregate retention cap is full. Let this owner be collected.
 }
 
-// clear drops every free owner. Free owners carry no ledger charge, and after
-// the first traffic the list sits at its cap (256 KiB) through an idle
-// connection, so the idle trim and the host's memory-pressure release empty it
-// with the message pools (ClearMessagePools). Owners in use are untouched and
-// return here on release; later decodes allocate and refill up to the cap.
+// clear drops every free owner. After the first traffic the list sits at its
+// cap (256 KiB) through an idle connection, counted in GetPoolRetainedStats, so
+// the idle trim, the host's memory-pressure release and a memory backstop that
+// trips empty it with the message pools (ClearMessagePools). Owners in use are
+// untouched and return here on release; later decodes allocate and refill up
+// to the cap.
 func (pool *decodedPackOwnerPool) clear() {
 	for i := range decodedPackOwnerPoolShards {
 		shard := &pool.shards[i]
@@ -814,6 +815,18 @@ func (pool *decodedPackOwnerPool) clear() {
 		shard.free = shard.free[:0]
 		shard.mu.Unlock()
 	}
+}
+
+// The owners the list holds free, a shard at a time.
+func (pool *decodedPackOwnerPool) freeCount() int {
+	count := 0
+	for i := range decodedPackOwnerPoolShards {
+		shard := &pool.shards[i]
+		shard.mu.Lock()
+		count += len(shard.free)
+		shard.mu.Unlock()
+	}
+	return count
 }
 
 func (owner *decodedPackOwner) resetForDecode() {
@@ -971,6 +984,30 @@ func (pool *decodedTransferFramePool) put(decoded *decodedTransferFrame) {
 		}
 		shard.mu.Unlock()
 	}
+}
+
+// clear drops every free wrapper, as decodedPackOwnerPool.clear does the
+// owners.
+func (pool *decodedTransferFramePool) clear() {
+	for i := range decodedPackOwnerPoolShards {
+		shard := &pool.shards[i]
+		shard.mu.Lock()
+		clear(shard.free)
+		shard.free = shard.free[:0]
+		shard.mu.Unlock()
+	}
+}
+
+// The wrappers the list holds free, a shard at a time.
+func (pool *decodedTransferFramePool) freeCount() int {
+	count := 0
+	for i := range decodedPackOwnerPoolShards {
+		shard := &pool.shards[i]
+		shard.mu.Lock()
+		count += len(shard.free)
+		shard.mu.Unlock()
+	}
+	return count
 }
 
 func (decoded *decodedTransferFrame) release() {
