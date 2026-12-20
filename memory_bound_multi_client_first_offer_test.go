@@ -17,7 +17,10 @@ package connect
 // SYN through the native entry the device's packet tunnel uses
 // (SendNativePacketBatch), every flow to a destination address of its own on
 // 443, with every allocation in the memory profile. Each reads the bytes of
-// its own sites, a flow.
+// its own sites, a flow. Each runs in a process of its own
+// (allocationsInFreshProcess): the profile is the process's, so in the suite's
+// a multi client another test left running would allocate under the same
+// sites in the window.
 
 import (
 	"context"
@@ -146,6 +149,9 @@ func memoryBoundMultiClientFirstOfferKeyByteCount(version int) int64 {
 // statements, and its group list one key a group: one key a flow here, each
 // flow to a destination of its own on 443 (a destination group).
 func TestMemoryBoundMultiClientFirstOfferGenerationListsItsGroups(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	for _, version := range []int{4, 6} {
 		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
 		// the first flows build what any flow needs once
@@ -188,6 +194,9 @@ func TestMemoryBoundMultiClientFirstOfferGenerationListsItsGroups(t *testing.T) 
 // keys were made of them. Their builders must allocate nothing on a first
 // offer: the paths are values in arrays of the sender's stack.
 func TestMemoryBoundMultiClientFirstOfferBuildsItsAffinityKeysOnTheStack(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	builders := []string{
 		"(*RemoteUserNatMultiClient).affinityIpPathsWithLock",
 		"(*RemoteUserNatMultiClient).appendAffinityIpPathsWithLock",
@@ -239,6 +248,9 @@ func TestMemoryBoundMultiClientFirstOfferBuildsItsAffinityKeysOnTheStack(t *test
 // generation has no race, discovery or probe to use it. A first offer with no
 // exit on offer must make no context.
 func TestMemoryBoundMultiClientFirstOfferGenerationMakesNoContext(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	classify := func(frames []runtime.Frame) string {
 		inContext, inGeneration := false, false
 		for _, frame := range frames {
