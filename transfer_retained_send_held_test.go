@@ -235,3 +235,64 @@ func TestRetainedSendRewriteReserveDrainedWhileLentReleasesWithThePack(t *testin
 	item.releaseMemory()
 	assertRetainedBudgetBalance(t, budget)
 }
+
+// The rewrite reserve is the head's. Contract requests for Packs behind it,
+// under a budget with nothing free, take none of it: each such Pack would keep
+// what it borrowed until it is acknowledged, and the head's own rewrite would
+// then be refused, which ends the sequence.
+func TestRetainedSendContractRequestsBehindTheHeadLeaveItItsRewriteReserve(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	budget := NewTransferMemoryBudget(mib(1))
+	settings := DefaultSendBufferSettings()
+	settings.ResendQueueBudget = budget
+	settings.ResendQueueRetainedByteAccounting = true
+	sequence := NewSendSequence(context.Background(), &Client{log: NewNoopLogger()}, nil,
+		NewId(), MultiHopId{}, false, false, false, sequenceTlsRoleClient, false, settings)
+	defer sequence.Close()
+	contractId := NewId()
+	contract := &sequenceContract{contractId: contractId,
+		contract: &protocol.Contract{StoredContractBytes: make([]byte, 1024)}}
+	sequence.sendContract = contract
+	sequence.openSendContracts[contractId] = contract
+
+	for index := range 6 {
+		frames := []*protocol.Frame{retainedHeldTestFrame()}
+		item := takeSendItem()
+		*item = sendItem{transferItem: transferItem{messageId: NewId(), sequenceNumber: uint64(index + 1)}, contractId: &contractId, expectsAck: true}
+		if !item.reserveMemory(budget, item.retainedMemoryByteCount(
+			sequence.retainedSendFrameByteCount(MessageByteCount(frames), len(frames)), len(frames), false)) {
+			t.Fatal("a Pack's admission was refused")
+		}
+		wire, err := ProtoMarshal(&protocol.TransferFrame{Pack: &protocol.Pack{
+			MessageId: item.messageId.Bytes(), SequenceId: sequence.sequenceId.Bytes(), SequenceNumber: item.sequenceNumber, Frames: frames,
+		}})
+		MessagePoolReturn(frames[0].MessageBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item.transferFrameBytes = wire
+		sequence.settleRetainedSendItem(item, len(frames))
+		sequence.sendItems = append(sequence.sendItems, item)
+		sequence.addResendItem(item)
+	}
+	reserve := sequence.rewriteReserve.Load()
+	reserved := reserve.ReservedByteCount()
+	budget.SetTotalByteCount(budget.UsedByteCount())
+
+	for _, item := range sequence.sendItems[1:] {
+		sequence.receiveContractMissing(item.messageId, contractId)
+	}
+	if reserve.ReservedByteCount() != reserved {
+		t.Errorf("Packs behind the head borrowed %d of its %d rewrite reserve", reserved-reserve.ReservedByteCount(), reserved)
+	}
+	// the receiver lost the head's contract
+	head := sequence.sendItems[0]
+	if !sequence.receiveContractMissing(head.messageId, contractId) || !head.hasContractFrame {
+		t.Error("the head's rewrite was refused under a full budget")
+	}
+	if used := budget.UsedByteCount(); budget.TotalByteCount() < used {
+		t.Errorf("the rewrites hold %d of %d budgeted bytes", used, budget.TotalByteCount())
+	}
+	sequence.releaseRetainedSendItems(context.Canceled)
+	assertRetainedBudgetBalance(t, budget)
+}

@@ -17,11 +17,14 @@
 // A rewrite into a larger root class reserves the difference from the budget,
 // and when the budget is full the reserve lends it (reserveFrameRewrite), so a
 // full budget never fails a head rewrite, which ends the sequence, any more
-// than when each Pack kept its own. The lent bytes come back to the reserve
-// when the rewritten Pack is released (SendSequence.returnSendItem). The
-// reserve drains when the last Pack it counts is released, and at the
-// sequence's end; bytes still lent then go back to the budget with their
-// Packs.
+// than when each Pack kept its own. It lends to the sequence's head alone
+// (setHead). It covers one Pack's rewrite, and a Pack behind the head would
+// keep what it borrowed past the head's own rewrite. Our receivers ask for a
+// lost contract only for a head; a request for a Pack behind it takes what the
+// budget has free, or is refused. The lent bytes come back to the reserve when
+// the rewritten Pack is released (SendSequence.returnSendItem). The reserve
+// drains when the last Pack it counts is released, and at the sequence's end;
+// bytes still lent then go back to the budget with their Packs.
 //
 // Safe for concurrent use: the sequence's loop fills, lends and drains it, and
 // a Pack's release may return its lend on another goroutine.
@@ -47,8 +50,7 @@ type sendRewriteReserve struct {
 	targetByteCount ByteCount
 	// the settled Packs not yet released; the reserve drains when none is left
 	itemCount int
-	// the rewritten Packs holding lent bytes; one at a time, in practice, the
-	// sequence's head
+	// the rewritten Packs holding lent bytes: the sequence's head
 	lends []sendRewriteLend
 	// len(lends), for release's check without the lock
 	lendCount atomic.Int32
