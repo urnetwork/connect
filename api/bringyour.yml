@@ -3556,6 +3556,12 @@ paths:
         SOCKS sign-ins are refused, their WireGuard peers dropped and their
         OpenVPN connections refused at the next handshake; HTTP and HTTPS keep
         working.
+
+        Hosted proxies can't send email over SMTP port 25: every such
+        connection is blocked. The first attempt on a network warns it
+        (an email to the admin, and `smtp_warning` here) instead of
+        suspending it; another attempt more than a day and less than 30
+        days after the warning suspends the network.
       operationId: networkProxies
       security:
         - BearerAuth: []
@@ -19937,6 +19943,34 @@ components:
                 issued, and the credentials a proxy already holds stop
                 working at the proxy. While false, every plan uses them.
               type: boolean
+        smtp_warning:
+          description: |
+            `/network/proxies` only, and only while the network has a live
+            warning: a hosted proxy of the network tried to send email over
+            SMTP port 25. The connection was blocked, as every hosted proxy
+            connection to port 25 is, and the network was warned instead of
+            suspended. Another attempt from `repeat_ban_start_time` (a day
+            after the warning) until `repeat_ban_end_time` (30 days after
+            it) suspends the network; an attempt after that warns again.
+            The apps and ur.io show it where they list the proxies.
+          type: object
+          required:
+            - warn_time
+            - repeat_ban_start_time
+            - repeat_ban_end_time
+          properties:
+            warn_time:
+              description: When the attempt the warning is about was recorded.
+              type: string
+              format: date-time
+            repeat_ban_start_time:
+              description: From this time another attempt suspends the network.
+              type: string
+              format: date-time
+            repeat_ban_end_time:
+              description: The warning ends; an attempt from then warns again.
+              type: string
+              format: date-time
 
     NetworkPeer:
       type: object

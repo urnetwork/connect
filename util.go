@@ -630,12 +630,22 @@ func WeightedSelectFuncWithEntropy[T any](values []T, n int, weight func(T) floa
 
 // weightedSelectFuncWithEntropy contains the implementation behind
 // WeightedSelectFuncWithEntropy with an injectable random source.
+//
+// Each value's weight is read once, up front, into a slice that is swapped
+// along with the values. The scan of each pick then reads that slice instead
+// of calling weight again: callers' weight functions are map lookups, and the
+// scan visits about half the remaining pool per pick, so the repeated calls
+// were most of the selection's cost. The random calls and the sums are the
+// same as reading weight at every step, so the picks are identical.
 func weightedSelectFuncWithEntropy[T any, R weightedRandomSource](values []T, n int, weight func(T) float32, entropy float32, random R) {
 	n = min(n, len(values))
 
+	weights := make([]float32, len(values))
 	netRemaining := float32(0)
 	for j := 0; j < len(values); j += 1 {
-		netRemaining += weight(values[j])
+		w := weight(values[j])
+		weights[j] = w
+		netRemaining += w
 	}
 
 	for i := 0; i < n; i += 1 {
@@ -645,7 +655,7 @@ func weightedSelectFuncWithEntropy[T any, R weightedRandomSource](values []T, n 
 			net := entropy * netRemaining
 			j := i + (random.IntN(len(values)-i) % (len(values) - i))
 			for c := 0; c < len(values)-i; c += 1 {
-				w := weight(values[j])
+				w := weights[j]
 				net += w
 				if rnet < net {
 					netRemaining -= w
@@ -658,6 +668,7 @@ func weightedSelectFuncWithEntropy[T any, R weightedRandomSource](values []T, n 
 			return j
 		}()
 		values[i], values[j] = values[j], values[i]
+		weights[i], weights[j] = weights[j], weights[i]
 	}
 }
 

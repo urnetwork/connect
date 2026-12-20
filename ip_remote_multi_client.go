@@ -602,6 +602,11 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		DefaultReconnectScale: 1.0,
 		DefaultUlimit:         0,
 
+		// a hosted proxy's host learns of a repeated port 25 attempt within a
+		// minute of it (NeverLocalSmtpAttempt), and is called at most once a
+		// minute per client however many packets it refuses
+		NeverLocalSmtpAttemptInterval: time.Minute,
+
 		TcpCollapsePrevention:   true,
 		UdpCollapsePrevention:   false,
 		UdpTransferNoAck:        true,
@@ -1607,10 +1612,16 @@ type MultiClientSettings struct {
 	// client on the user's own device.
 	NeverRouteLocally bool
 	// NeverLocalSmtpAttempt, when set on a client with no local route, is called
-	// once per client, the first time it refuses a packet to SMTP's port 25. The
-	// call carries nothing of the packet: no address, port or content. It runs
-	// on the send path and must not block. Nil calls nothing.
+	// the first time it refuses a packet to SMTP's port 25, and again for the
+	// first one it refuses NeverLocalSmtpAttemptInterval or more after its last
+	// call, so the host also learns of an attempt that repeats on a client
+	// that lives on (a hosted proxy warns its network first and bans it on a
+	// repeat). The call carries nothing of the packet: no address, port or
+	// content. It runs on the send path and must not block. Nil calls nothing.
 	NeverLocalSmtpAttempt func()
+	// The least time between two NeverLocalSmtpAttempt calls of one client.
+	// Nonpositive calls it once per client.
+	NeverLocalSmtpAttemptInterval time.Duration
 	// TunnelNat is the device's tunnel nat (tunnel_nat.go), shared by every
 	// multi client the device builds: packets from its mapped tuns leave from
 	// their entries, and returns are restored before delivery
@@ -2376,9 +2387,14 @@ type RemoteUserNatMultiClient struct {
 	// Redundant TCP packets are deliberately refused before admission. Count
 	// packets, not send calls, so singular and grouped sends reconcile alike.
 	tcpCollapseDropCount atomic.Uint64
-	// set once this client with no local route refused port 25
-	// (MultiClientSettings.NeverLocalSmtpAttempt)
-	neverLocalSmtpAttempted atomic.Bool
+	// when this client with no local route may next call
+	// MultiClientSettings.NeverLocalSmtpAttempt, in unix nanoseconds: zero
+	// before its first call, the maximum after the only one of a nonpositive
+	// interval
+	neverLocalSmtpAttemptNext atomic.Int64
+	// the clock of the smtp attempt calls; nil is time.Now. Tests set it
+	// before the first send
+	neverLocalSmtpAttemptNowForTest func() time.Time
 	// Native ready-only offers can refuse unavailable routes or admission
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
@@ -7810,11 +7826,32 @@ func (self *RemoteUserNatMultiClient) sendSmtpLocal(
 	return success
 }
 
-// Calls MultiClientSettings.NeverLocalSmtpAttempt the first time only. The
-// call passes nothing of the refused packet.
+// Calls MultiClientSettings.NeverLocalSmtpAttempt the first time, then at
+// most once per NeverLocalSmtpAttemptInterval (never again for a nonpositive
+// one). Of packets refused at once, one sender takes the call. The call passes
+// nothing of the refused packet.
 func (self *RemoteUserNatMultiClient) neverLocalSmtpAttempt() {
 	attempt := self.settings.NeverLocalSmtpAttempt
-	if attempt == nil || !self.neverLocalSmtpAttempted.CompareAndSwap(false, true) {
+	if attempt == nil {
+		return
+	}
+	interval := self.settings.NeverLocalSmtpAttemptInterval
+	var now time.Time
+	if self.neverLocalSmtpAttemptNowForTest != nil {
+		now = self.neverLocalSmtpAttemptNowForTest()
+	} else {
+		now = time.Now()
+	}
+	next := self.neverLocalSmtpAttemptNext.Load()
+	if next != 0 && (interval <= 0 || now.UnixNano() < next) {
+		return
+	}
+	nextAfter := int64(math.MaxInt64)
+	if 0 < interval {
+		nextAfter = now.Add(interval).UnixNano()
+	}
+	if !self.neverLocalSmtpAttemptNext.CompareAndSwap(next, nextAfter) {
+		// another sender took this call
 		return
 	}
 	HandleError(attempt)
