@@ -2,11 +2,11 @@ package connect
 
 // A nat TCP flow's claim on its ledger: established and idle it holds its
 // lifetime claim (natTcpFlowMemoryByteCount) alone; while it moves data its
-// reader reserves each chunk's packets before it builds them
-// (natTcpReturnPacketChargeByteCount), each packet keeps its charge until its
-// callback returns, and an idle flow again holds its lifetime claim alone;
-// packets the ledger cannot fund hold the reader, and with it the stream,
-// without dropping a byte.
+// reader reserves each chunk's packets, with the chunk's replay copy, before
+// it builds them (natTcpReturnPacketChargeByteCount), each packet keeps its
+// charge until its callback returns, and an idle flow again holds its lifetime
+// claim alone; a chunk the ledger cannot fund holds the reader, and with it
+// the stream, without dropping a byte.
 
 import (
 	"bytes"
@@ -53,7 +53,8 @@ func TestTcpReturnReadQueueChargesEachPacketWhileItIsHeld(t *testing.T) {
 	chunk := func(count int) {
 		t.Helper()
 		before := budget.UsedByteCount()
-		chunkMemory, charged := queue.reserveChunkPackets(count)
+		plan := tcpReturnChunkPlan{packetCount: count}
+		_, chunkMemory, charged := queue.reserveChunk(plan, plan)
 		if !charged {
 			t.Fatal("the chunk's packets were refused")
 		}
@@ -77,7 +78,8 @@ func TestTcpReturnReadQueueChargesEachPacketWhileItIsHeld(t *testing.T) {
 	}
 
 	used(0, "a new queue")
-	chunkMemory, charged := queue.reserveChunkPackets(int(cold))
+	plan := tcpReturnChunkPlan{packetCount: int(cold)}
+	_, chunkMemory, charged := queue.reserveChunk(plan, plan)
 	if !charged {
 		t.Fatal("the chunk's packets were refused")
 	}
@@ -156,7 +158,8 @@ func TestTcpReturnReadQueueUnfundedChunkWaitsForTheLedger(t *testing.T) {
 		}
 		held := make(chan reserved, 1)
 		go func() {
-			memory, ok := queue.reserveChunkPackets(bounded.MemoryColdWriteBatchSize)
+			plan := tcpReturnChunkPlan{packetCount: bounded.MemoryColdWriteBatchSize}
+			_, memory, ok := queue.reserveChunk(plan, plan)
 			held <- reserved{memory: memory, ok: ok}
 		}()
 		<-waiting
@@ -256,16 +259,9 @@ func newTcpWorkingSetBridge(t *testing.T, ctx context.Context, budgetByteCount B
 	return bridge
 }
 
-// The flow's lifetime claim and what its return chunks' metadata keeps: what
-// an idle flow holds.
+// The flow's lifetime claim: what an idle flow holds.
 func (self *tcpWorkingSetBridge) idleByteCount() ByteCount {
-	idle := self.fixedByteCount + natTcpFlowMemoryByteCount(self.settings)
-	if sequence := self.sequence.Load(); sequence != nil {
-		sequence.mutex.Lock()
-		idle += sequence.returnMetadataByteCount
-		sequence.mutex.Unlock()
-	}
-	return idle
+	return self.fixedByteCount + natTcpFlowMemoryByteCount(self.settings)
 }
 
 // Waits on the ledger's releases until it holds want, or fails.

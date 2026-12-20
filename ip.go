@@ -4594,10 +4594,14 @@ type TcpBufferSettings struct {
 	// Tests count the arms of a flow's idle timer once it is established.
 	// Runs on the flow's send loop; nil is a production no-op.
 	afterIdleTimerArmForTest func()
-	// Tests hold a flow whose next packets the ledger cannot fund at once.
+	// Tests hold a flow whose next chunk the ledger cannot fund at once.
 	// Called on the flow's socket reader before it waits for the ledger;
 	// nil is a production no-op.
 	beforeChunkPacketWaitForTest func()
+	// Tests hold a flow's socket reader once its next chunk's charges are
+	// reserved, before it builds the chunk, or fail it there. Called on the
+	// reader; nil is a production no-op.
+	afterChunkReservedForTest func()
 
 	ConnectSettings
 }
@@ -6542,94 +6546,90 @@ func (self *TcpSequence) Run() {
 				stop := false
 				packetCount := 0
 				for i := 0; i < n && !stop; {
-					// The chunk's packets are charged before they are built, as
-					// many as its bytes need up to the cold batch; until the
-					// ledger funds them the bytes wait in the buffer and the
-					// socket backs up.
-					chunkPacketCount := max(1, self.tcpBufferSettings.MemoryColdWriteBatchSize)
-					if payloadByteCount := self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, 1); 0 < payloadByteCount {
-						chunkPacketCount = min(chunkPacketCount, (n-i+payloadByteCount-1)/payloadByteCount)
-					}
-					chunkMemory, charged := readPackets.reserveChunkPackets(chunkPacketCount)
-					if !charged {
-						stop = true
-						break
-					}
-					var chunkPackets [][]byte
-					var chunkPayload []byte
-					var chunkStart uint32
 					func() {
-						self.mutex.Lock()
-						defer self.mutex.Unlock()
+						// The reader waits for the source's window, then for the
+						// ledger, holding nothing on it while it waits for
+						// either, and reserves everything the chunk takes, its
+						// packets and its replay copy, before it builds it; until
+						// then the bytes wait in the buffer and the socket backs
+						// up. What the chunk did not take goes back as it ends,
+						// also when a panic ends the flow here.
+						full, least, ok := self.awaitReturnChunk(n-i, forwardIter)
+						if !ok {
+							stop = true
+							return
+						}
+						plan, chunkMemory, charged := readPackets.reserveChunk(full, least)
+						defer chunkMemory.release()
+						if !charged {
+							stop = true
+							return
+						}
+						if self.tcpBufferSettings.afterChunkReservedForTest != nil {
+							self.tcpBufferSettings.afterChunkReservedForTest()
+						}
+						var chunkPackets [][]byte
+						func() {
+							self.mutex.Lock()
+							defer self.mutex.Unlock()
 
-						for {
-							select {
-							case <-self.ctx.Done():
+							if self.ctx.Err() != nil {
 								stop = true
 								return
-							default:
 							}
-
-							windowByteCount := int(int64(self.receiveWindowSize) - int64(self.receiveSeq-self.receiveSeqAck))
-							if 0 < windowByteCount {
-								// Leave room for pool-class rounding and chunk metadata in
-								// small replay pools; a large socket read must split to fit.
-								chunkLimit := ByteCount(self.tcpBufferSettings.ReadBufferByteCount)
-								if self.tcpBufferSettings.MemoryBudget != nil {
-									// no more packets than were charged
-									chunkLimit = min(chunkLimit, ByteCount(self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, chunkPacketCount)))
-								}
-								if limit := self.tcpBufferSettings.ReturnQueueMaxByteCount; limit > 0 {
-									chunkLimit = min(chunkLimit, max(1, (limit-128)/2))
-								}
-								if budget := self.returnMemoryBudget(); budget != nil {
-									chunkLimit = min(chunkLimit, max(1, (budget.TotalByteCount()-128)/2))
-								}
-								j := min(i+windowByteCount, i+int(chunkLimit), n)
-								chunkPayload, chunkStart = buffer[i:j], self.receiveSeq
-								var err error
-								chunkPackets, err = self.DataPackets(buffer[i:j], j-i, self.tcpBufferSettings.Mtu)
-								if err != nil {
-									self.log.Infof("[f%d]tcp receive packets error = %s\n", forwardIter, err)
-									stop = true
-									return
-								}
-								self.receiveSeq += uint32(j - i)
-								ackedSendSeq = self.sendSeq
-								i = j
+							// The window still has room for the plan; a path mtu
+							// learned meanwhile can leave fewer bytes to each of
+							// the packets reserved.
+							byteCount, _ := self.returnChunkSizeWithLock(plan.byteCount, self.returnWindowByteCountWithLock(), plan.packetCount)
+							if byteCount == 0 {
+								// plans again
 								return
 							}
-
-							if self.log.V(2).Enabled() {
-								self.log.Infof("[f%d]tcp receive window wait\n", forwardIter)
+							retained := self.planReturnChunkWithLock(byteCount)
+							if plan.metadataCharge < retained.metadataCharge {
+								// acknowledgements dropped the chunk rows it
+								// planned to append to: plans again, for new ones
+								return
 							}
-							if self.receiveWindowSize == 0 && self.receiveSeqAck == self.receiveSeq &&
-								self.returnHead == len(self.returnChunks) && !self.returnPersistPending {
-								self.returnPersistPending = true
-								self.signalReturnRecoveryWithLock()
+							chunkPayload := buffer[i : i+byteCount]
+							var err error
+							chunkPackets, err = self.DataPackets(chunkPayload, byteCount, self.tcpBufferSettings.Mtu)
+							if err != nil {
+								self.log.Infof("[f%d]tcp receive packets error = %s\n", forwardIter, err)
+								stop = true
+								return
 							}
-							receiveAckCond.Wait()
+							chunkStart := self.receiveSeq
+							self.receiveSeq += uint32(byteCount)
+							ackedSendSeq = self.sendSeq
+							// no more than the plan reserved
+							chunkMemory.split(retained.retainByteCount())
+							self.retainReturnChunkWithLock(chunkPayload, chunkStart, self.receiveSeq, false, retained)
+							i += byteCount
+						}()
+						// what the chunk did not need, the offers below hold
+						// only its packets' charges
+						if spare, ok := chunkMemory.split(chunkMemory.bytes - ByteCount(len(chunkPackets))*readPackets.packetChargeByteCount); ok {
+							spare.release()
 						}
-					}()
-					if len(chunkPackets) != 0 && !self.retainReturnChunk(chunkPayload, chunkStart, false) {
-						stop = true
-					}
-					for _, packet := range chunkPackets {
-						if stop {
-							MessagePoolReturn(packet)
-						} else {
-							charge := readPackets.packetCharge(&chunkMemory)
-							if readPackets.offer(packet, charge) {
+						var packetMemory natMemoryReservation
+						defer packetMemory.release()
+						for _, packet := range chunkPackets {
+							if stop {
+								MessagePoolReturn(packet)
+								continue
+							}
+							packetMemory = readPackets.packetCharge(&chunkMemory)
+							if readPackets.offer(packet, packetMemory) {
+								packetMemory = natMemoryReservation{}
 								packetCount += 1
 							} else {
 								MessagePoolReturn(packet)
-								charge.release()
+								packetMemory.release()
 								stop = true
 							}
 						}
-					}
-					// the charges of packets the chunk did not need
-					chunkMemory.release()
+					}()
 				}
 				if stop {
 					return

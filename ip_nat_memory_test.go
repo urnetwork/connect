@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -28,6 +29,39 @@ func TestNatMemoryRefusesConstructionBeforeAllocating(t *testing.T) {
 	}
 	if settings.MemoryBudget.UsedByteCount() != 0 {
 		t.Fatal("refusal retained a claim")
+	}
+}
+
+// The room a nat ledger keeps free beside its flows' lifetime claims
+// (natFlowProgressByteCount) fits a flow's whole chunk with its replay copy
+// beside an upload packet, and three flows' chunks of one packet, at every
+// mtu: a flow whose reader waits for its chunk with nothing held
+// (TcpSequence.awaitReturnChunk) always gets it once the others' chunks and
+// uploads drain.
+func TestNatFlowProgressRoomFundsReturnChunksWithTheirReplayCopies(t *testing.T) {
+	for _, c := range []struct {
+		version int
+		mtu     int
+	}{{version: 4, mtu: 68}, {version: 4, mtu: 576}, {version: 4, mtu: DefaultTunnelMtu}, {version: 6, mtu: DefaultTunnelMtu}} {
+		natSettings := DefaultLocalUserNatSettings()
+		natSettings.MemoryBudget = NewTransferMemoryBudget(mib(4))
+		natSettings.TcpBufferSettings.Mtu = c.mtu
+		settings := boundedNatMemorySettings(natSettings).TcpBufferSettings
+		sequence := &TcpSequence{tcpBufferSettings: settings, ConnectionState: ConnectionState{ipVersion: c.version}}
+		// an unfilled window and socket read
+		chunkByteCount := func(maximumPacketCount int) ByteCount {
+			byteCount, packetCount := sequence.returnChunkSizeWithLock(settings.ReadBufferByteCount, 1024*1024, maximumPacketCount)
+			plan := sequence.planReturnChunkWithLock(byteCount)
+			return ByteCount(packetCount)*natTcpReturnPacketChargeByteCount(settings) + plan.retainByteCount()
+		}
+		room := natFlowProgressByteCount(c.mtu)
+		uploadByteCount := room/natFlowProgressWorkingSetCount - ByteCount(natMemoryBatchCount)*retainedMessageCapacity(ByteCount(c.mtu))
+		whole := chunkByteCount(settings.MemoryColdWriteBatchSize)
+		single := chunkByteCount(1)
+		if room < whole+uploadByteCount || room < 3*single {
+			t.Errorf("ipv%d at mtu %d: the room is %d bytes; a chunk of %d packets takes %d beside an upload's %d, and one of one packet %d",
+				c.version, c.mtu, room, settings.MemoryColdWriteBatchSize, whole, uploadByteCount, single)
+		}
 	}
 }
 
@@ -391,7 +425,20 @@ func TestNatMemoryReplayMetadataAndSiblingWake(t *testing.T) {
 		sequence.mutex.Lock()
 		sequence.applySendAckWithLock(&parsedTcp{ack: true, ackNumber: 5, windowSize: 100})
 		sequence.mutex.Unlock()
-		if budget.UsedByteCount() != sequence.returnMetadataByteCount || budget.UsedByteCount() == 0 {
+		// the last chunk's ACK drops the rows' backing with its charge
+		if budget.UsedByteCount() != 0 || sequence.returnMetadataByteCount != 0 || cap(sequence.returnChunks) != 0 {
+			t.Fatalf("a drained flow holds %d bytes, %d of them for %d chunk rows", budget.UsedByteCount(), sequence.returnMetadataByteCount, cap(sequence.returnChunks))
+		}
+		for i := range 3 {
+			if !sequence.retainReturnChunk([]byte{1}, uint32(5+i), false) {
+				t.Fatal("return chunk refused")
+			}
+		}
+		sequence.mutex.Lock()
+		sequence.applySendAckWithLock(&parsedTcp{ack: true, ackNumber: 6, windowSize: 100})
+		sequence.mutex.Unlock()
+		rowsByteCount := ByteCount(cap(sequence.returnChunks)) * ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
+		if rowsByteCount == 0 || sequence.returnMetadataByteCount != rowsByteCount || budget.UsedByteCount() != rowsByteCount+sequence.returnByteCount {
 			t.Fatal("ACK freed retained replay-slice backing")
 		}
 		sequence.releaseReturnChunks()
@@ -798,8 +845,12 @@ func testNatMemoryTcpAckProgressAtFullDataBudget(t *testing.T, providerProtocolV
 		if got := received.Load(); got != int64(firstChunkByteCount) {
 			t.Fatalf("source received %d bytes with every ACK held, want only the %d in flight at the fill", got, firstChunkByteCount)
 		}
-		if budget.UsedByteCount() != budget.TotalByteCount() {
-			t.Fatal("data budget released capacity before any ACK was applied")
+		// The first chunk's callback returned, so its packets' charges went
+		// back, and only those: its replay copy is held until an ACK, and the
+		// reader waits for its next chunk with nothing held.
+		returnedByteCount := ByteCount(sequence.tcpBufferSettings.MemoryColdWriteBatchSize) * natTcpReturnPacketChargeByteCount(sequence.tcpBufferSettings)
+		if free := budget.Available(); free != returnedByteCount {
+			t.Fatalf("data budget has %d bytes free before any ACK was applied, want the first chunk's packets' %d", free, returnedByteCount)
 		}
 		unblockDispatch()
 	}

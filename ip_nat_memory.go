@@ -42,11 +42,18 @@ func reserveNatMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryR
 // retransmission backoff: at the iOS ledger plus 10,000 bytes 12 of 17 finish
 // their exchange by 3.6 s and the last at 21 s; with room for two, 16 are
 // admitted and all finish by 0.6 s (owner 2026-12-19: double the room). The
-// room is shared and no claim takes it: the packets a flow returns wait for
-// it in the ledger's order, an upload batch takes as many of its packets as
-// it has room for and drops the rest for their senders to resend
-// (natSendPacketBatchAdmittableCount), and both give it back as their
-// callbacks return, so some flow always moves.
+// room is shared and no claim takes it: a flow's reader takes its next chunk's
+// packets and replay copy together, waiting for them in the ledger's order
+// with nothing held, at first for its cold batch and then for one packet's
+// chunk (TcpSequence.awaitReturnChunk, tcpReturnReadQueue.reserveChunk), an
+// upload batch takes as many of its packets as it has room for and drops the
+// rest for their senders to resend (natSendPacketBatchAdmittableCount), and
+// each gives its room back as its callback returns, its source acknowledges
+// or its upstream takes it, none of which waits for the ledger, so some flow
+// always moves. A reader that held its packets while it waited for the source's
+// window, or for its replay copy, kept the room from every other flow: two
+// flows whose apps stopped reading held it for as long as they liked, and the
+// responses of every other flow on the ledger stopped.
 func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, progressBytes ByteCount) (natMemoryReservation, bool) {
 	if budget == nil {
 		return natMemoryReservation{}, true
@@ -70,7 +77,10 @@ const natFlowProgressWorkingSetCount = 2
 // (natTcpReturnPacketChargeByteCount), and one upload packet of the mtu as
 // the nat admits a batch of one: SendPacketBatch's list (128 bytes and 24 a
 // packet), the batch's queue (256 bytes and 64 a packet,
-// reserveSendPacketsMemory) and the packet (natPacketMemoryByteCount).
+// reserveSendPacketsMemory) and the packet (natPacketMemoryByteCount). A
+// chunk's replay copy is not counted, but at any mtu the room fits a whole
+// chunk with its replay copy and an upload packet beside it, and three
+// chunks of one packet (TestNatFlowProgressRoomFundsReturnChunksWithTheirReplayCopies).
 func natFlowProgressByteCount(mtu int) ByteCount {
 	packetByteCount := retainedMessageCapacity(ByteCount(max(1, mtu)))
 	uploadByteCount := 128 + 24 + 256 + 64 + packetByteCount + natPacketMemoryByteCount(nil)
@@ -259,9 +269,10 @@ func natTcpFlowMemoryByteCount(s *TcpBufferSettings) ByteCount {
 
 // What each data packet a flow returns is charged, from before its reader
 // builds it until its callback returns: its pool root. The reader reserves a
-// chunk's packets before it builds them, as many as the chunk's bytes need up
-// to its cold batch (tcpReturnReadQueue.reserveChunkPackets), waiting for the
-// ledger on its own goroutine.
+// chunk's packets with the chunk's replay copy before it builds them, as many
+// as the chunk's bytes need up to its cold batch
+// (tcpReturnReadQueue.reserveChunk), waiting for the ledger on its own
+// goroutine with nothing held.
 func natTcpReturnPacketChargeByteCount(s *TcpBufferSettings) ByteCount {
 	return retainedMessageCapacity(ByteCount(s.Mtu))
 }
