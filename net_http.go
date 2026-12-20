@@ -5639,6 +5639,8 @@ func HttpGetWithStrategyRaw(
 	var statusError *HttpStatusError
 	for attempt := 0; attempt <= max(0, settings.GetRetryCount); attempt += 1 {
 		if 0 < attempt {
+			// the call holds nothing while it waits (net_http_api_memory.go)
+			pauseApiRequestScope(ctx)
 			// jittered pause before the retry, and no sooner than the status's
 			// Retry-After
 			retryTimeout := settings.GetRetryMinTimeout
@@ -5660,9 +5662,9 @@ func HttpGetWithStrategyRaw(
 		}
 
 		// the request's slot and its memory counted in its owner's ledger,
-		// held while it runs and given back before the pause of a retry, or
-		// held by its call until the answer is decoded
-		// (net_http_api_memory.go). Taken before the request is built, so a
+		// held while it runs, or by its call until the answer is decoded or
+		// it waits to retry (net_http_api_memory.go). Taken before the request
+		// is built, so a
 		// request waiting for its slot holds nothing of its own
 		r, err := func() (*httpResult, error) {
 			memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)

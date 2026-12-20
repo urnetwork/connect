@@ -497,6 +497,9 @@ func (self *IdempotentOperation) HttpPostRaw(httpPostRaw HttpPostRawFunction) Ht
 			if !self.now().Add(wait).Before(self.deadline) {
 				return nil, self.fail(err)
 			}
+			// the call holds none of its request's memory while it waits
+			// (net_http_api_memory.go)
+			pauseApiRequestScope(ctx)
 			select {
 			case <-ctx.Done():
 				self.finish(false)
