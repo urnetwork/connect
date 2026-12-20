@@ -831,7 +831,9 @@ type ContractManagerSettings struct {
 	// is the producer of its report, so the wait is the reports' back-pressure
 	// (CODESTYLE: senders block): while the platform does not acknowledge, a
 	// sequence that closes a contract past them waits for the platform, or
-	// for the client to close. Derived from the memory target
+	// for the client to close. A sequence that is ending waits last: it
+	// takes its place in line, releases everything it holds, then waits.
+	// Derived from the memory target
 	// (defaultContractManagerSettingsWithMemoryTarget): a thirty-second of
 	// it, at least 512 KiB, and 2 MiB at and above 64 MiB and with no target.
 	// Non-positive takes the default's.
@@ -2124,7 +2126,8 @@ func (self *ContractManager) TakeContract(
 		if 0 < len(expired) {
 			// stale queued contracts may already be force-closed server-side;
 			// close them rather than handing them to a sequence
-			self.closeContracts(expired)
+			_, waiters := self.startContractCloses(expired)
+			self.finishContractCloses(waiters, ctx.Done())
 		}
 
 		if contract == nil && contractQueue.Drained() {
@@ -2805,6 +2808,58 @@ func (self *ContractManager) CloseContractWithCheckpoint(
 	self.closeContractWithPendingReport(contractId, ackedByteCount, unackedByteCount, checkpoint, self.newContractCloseReport(contractId, checkpoint))
 }
 
+// CloseContractWithCheckpoint without its wait, for a caller that holds memory
+// it can release first. The report is made and owned by the manager on return.
+// Nil when it was also handed to its delivery; otherwise it has its place in
+// the close report ledger's line, and the caller must end it with
+// awaitContractClose or finishContractCloses.
+func (self *ContractManager) startContractClose(
+	contractId Id,
+	ackedByteCount ByteCount,
+	unackedByteCount ByteCount,
+	checkpoint bool,
+) *closeReportLedgerWaiter {
+	return self.startContractCloseWithPendingReport(contractId, ackedByteCount, unackedByteCount, checkpoint, self.newContractCloseReport(contractId, checkpoint))
+}
+
+// Waits until the close has room in the ledger, or the manager's context ends,
+// and hands its report on. False when done is closed first: the close keeps
+// its place in line, and the caller still owns it. A nil done never ends the
+// wait.
+func (self *ContractManager) awaitContractClose(waiter *closeReportLedgerWaiter, done <-chan struct{}) bool {
+	select {
+	case <-waiter.ready:
+	case <-self.ctx.Done():
+	case <-done:
+		return false
+	}
+	if !self.settleCloseReportWaiter(waiter) || self.ctx.Err() != nil || self.client.IsDone() {
+		self.sendCloseReportCleanup(waiter.delivery, nil)
+		return true
+	}
+	self.deliverCloseReport(waiter.delivery)
+	return true
+}
+
+// Ends the closes in the order they were started. When done is closed first a
+// manager worker ends the rest, so a caller whose own work has ended does not
+// wait for the platform. A nil done never ends the wait.
+func (self *ContractManager) finishContractCloses(waiters []*closeReportLedgerWaiter, done <-chan struct{}) {
+	for index, waiter := range waiters {
+		if self.awaitContractClose(waiter, done) {
+			continue
+		}
+		rest := waiters[index:]
+		if !self.startWorker("contract close", func() {
+			self.finishContractCloses(rest, nil)
+		}) {
+			// the manager is closed and its context ended: nothing waits
+			self.finishContractCloses(rest, nil)
+		}
+		return
+	}
+}
+
 // Builds and hands off a report whose accounting ownership is already published.
 func (self *ContractManager) closeContractWithPendingReport(
 	contractId Id,
@@ -2813,6 +2868,19 @@ func (self *ContractManager) closeContractWithPendingReport(
 	checkpoint bool,
 	pending *contractCloseReports,
 ) {
+	if waiter := self.startContractCloseWithPendingReport(contractId, ackedByteCount, unackedByteCount, checkpoint, pending); waiter != nil {
+		self.awaitContractClose(waiter, nil)
+	}
+}
+
+// See startContractClose.
+func (self *ContractManager) startContractCloseWithPendingReport(
+	contractId Id,
+	ackedByteCount ByteCount,
+	unackedByteCount ByteCount,
+	checkpoint bool,
+	pending *contractCloseReports,
+) *closeReportLedgerWaiter {
 	// the sequence stops updating the contract at close/checkpoint,
 	// so this is final for the stats entry either way
 	self.closeContractStats(contractId)
@@ -2875,61 +2943,64 @@ func (self *ContractManager) closeContractWithPendingReport(
 		}
 	}
 
-	if !self.chargeCloseReport(delivery) || self.ctx.Err() != nil || self.client.IsDone() {
+	waiter, charged := self.chargeCloseReport(delivery)
+	if waiter != nil {
+		return waiter
+	}
+	if !charged || self.ctx.Err() != nil || self.client.IsDone() {
 		self.sendCloseReportCleanup(delivery, nil)
-		return
+		return nil
 	}
 	self.deliverCloseReport(delivery)
+	return nil
 }
 
 // One close waiting for room in the close report ledger.
 type closeReportLedgerWaiter struct {
+	delivery  *closeReportDelivery
 	byteCount ByteCount
 	// closed once byteCount is reserved for the close
 	ready chan struct{}
 }
 
-// Charges the report to the close report ledger, on its caller: at once
-// when no close waits and its charge leaves room for every ControlSync not
-// yet registered, otherwise after every close already waiting, as earlier
-// reports retire. Returns false, with nothing charged, when the manager
-// closes or its context ends first: the report then goes to the
-// closed-client cleanup, as a report made after the close does.
-func (self *ContractManager) chargeCloseReport(delivery *closeReportDelivery) bool {
+// Charges the report to the close report ledger: at once when no close waits
+// and its charge leaves room for every ControlSync not yet registered,
+// otherwise by the waiter returned, behind every close already waiting, as
+// earlier reports retire. No waiter and false, with nothing charged, when the
+// manager is closed: the report then goes to the closed-client cleanup.
+func (self *ContractManager) chargeCloseReport(delivery *closeReportDelivery) (*closeReportLedgerWaiter, bool) {
 	byteCount := delivery.chargeByteCount(self.closeReportByteCount)
-	waiter, charged := func() (*closeReportLedgerWaiter, bool) {
-		self.mutex.Lock()
-		defer self.mutex.Unlock()
-		if self.closed {
-			return nil, false
-		}
-		// a report larger than the reports' whole share waits for an empty one
-		byteCount = min(byteCount, self.closeReportLedger.TotalByteCount()-
-			ByteCount(self.closeReportSyncMaxCount)*self.closeReportSyncByteCount)
-		if len(self.closeReportLedgerWaiters) == 0 && self.tryReserveCloseReportWithLock(byteCount) {
-			delivery.chargedByteCount = byteCount
-			return nil, true
-		}
-		waiter := &closeReportLedgerWaiter{
-			byteCount: byteCount,
-			ready:     make(chan struct{}),
-		}
-		self.closeReportLedgerWaiters = append(self.closeReportLedgerWaiters, waiter)
-		return waiter, false
-	}()
-	if waiter == nil {
-		return charged
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.closed {
+		return nil, false
 	}
-	select {
-	case <-waiter.ready:
-	case <-self.ctx.Done():
+	// a report larger than the reports' whole share waits for an empty one
+	byteCount = min(byteCount, self.closeReportLedger.TotalByteCount()-
+		ByteCount(self.closeReportSyncMaxCount)*self.closeReportSyncByteCount)
+	if len(self.closeReportLedgerWaiters) == 0 && self.tryReserveCloseReportWithLock(byteCount) {
+		delivery.chargedByteCount = byteCount
+		return nil, true
 	}
+	waiter := &closeReportLedgerWaiter{
+		delivery:  delivery,
+		byteCount: byteCount,
+		ready:     make(chan struct{}),
+	}
+	self.closeReportLedgerWaiters = append(self.closeReportLedgerWaiters, waiter)
+	return waiter, false
+}
+
+// Takes the waiter's charge, or its place out of the line when the wait ended
+// without one, as when the manager's context ends. Returns whether its report
+// is charged.
+func (self *ContractManager) settleCloseReportWaiter(waiter *closeReportLedgerWaiter) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	select {
 	case <-waiter.ready:
 		// reserved for it, even if the manager closed meanwhile
-		delivery.chargedByteCount = waiter.byteCount
+		waiter.delivery.chargedByteCount = waiter.byteCount
 		return true
 	default:
 	}
@@ -3345,6 +3416,14 @@ func (self *ContractManager) Flush(resetUsedContractIds bool) []Id {
 }
 
 func (self *ContractManager) FlushContractQueue(contractKey ContractKey, resetUsedContractIds bool) []Id {
+	contractIds, waiters := self.startFlushContractQueue(contractKey, resetUsedContractIds)
+	self.finishContractCloses(waiters, nil)
+	return contractIds
+}
+
+// FlushContractQueue without its wait: the queue is retired and every close of
+// its contracts is started (startContractCloses) on return.
+func (self *ContractManager) startFlushContractQueue(contractKey ContractKey, resetUsedContractIds bool) ([]Id, []*closeReportLedgerWaiter) {
 	// the key as requests carry it, before any legacy mapping
 	requestKey := contractKey
 	if self.settings.LegacyCreateContract {
@@ -3379,7 +3458,7 @@ func (self *ContractManager) FlushContractQueue(contractKey ContractKey, resetUs
 		contractQueue.updateMonitor.NotifyAll()
 	}
 
-	return self.closeContracts(contracts)
+	return self.startContractCloses(contracts)
 }
 
 // Flushes every contract queue to one destination, for a client removed
@@ -3441,17 +3520,28 @@ func (self *ContractManager) takeSendContracts(contractIds []Id) (
 }
 
 func (self *ContractManager) closeContracts(contracts []*protocol.Contract) []Id {
+	contractIds, waiters := self.startContractCloses(contracts)
+	self.finishContractCloses(waiters, nil)
+	return contractIds
+}
+
+// Starts a final of (0, 0) for each contract, none of which a sequence used.
+// Returns the closes that wait for room, for finishContractCloses.
+func (self *ContractManager) startContractCloses(contracts []*protocol.Contract) ([]Id, []*closeReportLedgerWaiter) {
 	contractIds := []Id{}
+	waiters := []*closeReportLedgerWaiter{}
 	for _, contract := range contracts {
 		storedContract := &protocol.StoredContract{}
 		if err := ProtoUnmarshal(contract.StoredContractBytes, storedContract); err == nil {
 			if contractId, err := IdFromBytes(storedContract.ContractId); err == nil {
 				contractIds = append(contractIds, contractId)
-				self.CloseContract(contractId, ByteCount(0), ByteCount(0))
+				if waiter := self.startContractClose(contractId, 0, 0, false); waiter != nil {
+					waiters = append(waiters, waiter)
+				}
 			}
 		}
 	}
-	return contractIds
+	return contractIds, waiters
 }
 
 func (self *ContractManager) openContractQueue(contractKey ContractKey) *contractQueue {

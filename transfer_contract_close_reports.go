@@ -87,6 +87,28 @@ func (self *ContractManager) newContractCloseReportWithLock(contractId Id, check
 	return pending
 }
 
+// Reports a contract's final, on Run's goroutine. A running sequence waits
+// while the close report ledger is full. Once the sequence has ended, before or
+// during the wait, the report keeps its place in line and Run's exit waits for
+// it, after it has released what the sequence holds.
+func (self *SendSequence) closeContract(contractId Id, ackedByteCount ByteCount, unackedByteCount ByteCount) {
+	manager := self.client.ContractManager()
+	waiter := manager.startContractClose(contractId, ackedByteCount, unackedByteCount, false)
+	if waiter != nil && (self.ctx.Err() != nil || !manager.awaitContractClose(waiter, self.ctx.Done())) {
+		self.waitingContractCloses = append(self.waitingContractCloses, waiter)
+	}
+}
+
+// Reports a contract's final or checkpoint, as SendSequence.closeContract
+// does.
+func (self *ReceiveSequence) closeContract(contractId Id, ackedByteCount ByteCount, unackedByteCount ByteCount, checkpoint bool) {
+	manager := self.client.ContractManager()
+	waiter := manager.startContractClose(contractId, ackedByteCount, unackedByteCount, checkpoint)
+	if waiter != nil && (self.ctx.Err() != nil || !manager.awaitContractClose(waiter, self.ctx.Done())) {
+		self.waitingContractCloses = append(self.waitingContractCloses, waiter)
+	}
+}
+
 // Retires existing report ownership and admits a coalesced zero final only
 // after every preceding report succeeds. An interval of checkpoints that all
 // succeeded is remembered for later close requests. Callback callers only
