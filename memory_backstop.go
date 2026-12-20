@@ -24,6 +24,10 @@ package connect
 //     into a share of the dials' ledger take the requests' turns, not the
 //     dials' (newTransferMemoryBudgetTurnShareWithParent).
 //
+// The reading that crosses the line, from at or under it to over it, also
+// empties the process's pools of the buffers they hold free, once a crossing
+// (owner 2026-12-20, "Count, trim over line"; pool_retained.go).
+//
 // Work already admitted runs on. The line is the owner's, sized from its
 // memory budget (sdk DeviceLocal: the soft limit less half its runtime
 // reserve, 25 MiB at the iOS packet tunnel's 32/32). The reading is the
@@ -66,7 +70,7 @@ type MemoryBackstopSettings struct {
 	// The reading. Nil reads the process's heap objects plus goroutine stacks
 	// (ReadProcessHeapAndStackByteCount); a host that measures its process
 	// another way, or a test, passes its own. Called at most once an
-	// interval, from the admitting goroutine. Default nil.
+	// interval, from the goroutine that asks (Over). Default nil.
 	Measure func() ByteCount
 }
 
@@ -103,6 +107,10 @@ type MemoryBackstop struct {
 	overReadCount atomic.Int64
 	refusedCount  atomic.Int64
 	waitedCount   atomic.Int64
+
+	// the crossings that emptied the process's pools, and the bytes they held
+	poolTrimCount     atomic.Int64
+	poolTrimByteCount atomic.Int64
 }
 
 // A backstop with settings, or nil, which admits everything, when the
@@ -132,7 +140,9 @@ func (self *MemoryBackstop) LineByteCount() ByteCount {
 }
 
 // Whether the process is over the line now: a reading at most
-// MeasureInterval old. False for a nil backstop.
+// MeasureInterval old. A new reading that crosses the line empties the
+// process's pools before it returns (pool_retained.go), taking only their own
+// locks, under which nothing else is locked. False for a nil backstop.
 func (self *MemoryBackstop) Over() bool {
 	if self == nil {
 		return false
@@ -150,34 +160,48 @@ func (self *MemoryBackstop) Refuse() bool {
 	return true
 }
 
-// The standing reading, read again when it is older than MeasureInterval. Its
-// age is read on the monotonic clock (base), and a reading that seems to come
-// from the future, which only a clock that stepped back could make, is read
-// again: the wall clock's UnixNano left a reading over the line standing for
-// as long as a network time sync stepped the clock back, refusing new work
-// for minutes with the process under the line.
+// The standing reading, read again when it is older than MeasureInterval. A new
+// reading that crosses the line empties the process's pools, once every lock of
+// the backstop is released. A standing reading never does, however often it is
+// asked.
 func (self *MemoryBackstop) reading() ByteCount {
+	byteCount, crossed := self.measureReading()
+	if crossed {
+		self.poolTrimByteCount.Add(int64(trimRetainedPools()))
+		self.poolTrimCount.Add(1)
+	}
+	return byteCount
+}
+
+// The standing reading, read again when it is older than MeasureInterval, and
+// whether this call read it again and it crossed the line. Its age is read on
+// the monotonic clock (base), and a reading that seems to come from the
+// future, which only a clock that stepped back could make, is read again: the
+// wall clock's UnixNano left a reading over the line standing for as long as a
+// network time sync stepped the clock back, refusing new work for minutes with
+// the process under the line.
+func (self *MemoryBackstop) measureReading() (byteCount ByteCount, crossed bool) {
 	now := int64(self.now().Sub(self.base)) + 1
 	fresh := func(measureTime int64) bool {
 		return measureTime != 0 && measureTime <= now && now-measureTime < int64(self.settings.MeasureInterval)
 	}
 	measureTime := self.measureTime.Load()
 	if fresh(measureTime) {
-		return ByteCount(self.measuredByteCount.Load())
+		return ByteCount(self.measuredByteCount.Load()), false
 	}
 	if !self.measureLock.TryLock() {
 		// another goroutine reads now; its reading is at most one interval
 		// newer than the standing one
 		if measureTime != 0 {
-			return ByteCount(self.measuredByteCount.Load())
+			return ByteCount(self.measuredByteCount.Load()), false
 		}
 		self.measureLock.Lock()
 	}
 	defer self.measureLock.Unlock()
 	if fresh(self.measureTime.Load()) {
-		return ByteCount(self.measuredByteCount.Load())
+		return ByteCount(self.measuredByteCount.Load()), false
 	}
-	byteCount := self.measure()
+	byteCount = self.measure()
 	self.measuredByteCount.Store(int64(byteCount))
 	self.measureTime.Store(now)
 	self.readCount.Add(1)
@@ -190,7 +214,8 @@ func (self *MemoryBackstop) reading() ByteCount {
 			break
 		}
 	}
-	return byteCount
+	// under measureLock, so the backstop's readings reach the trim in order
+	return byteCount, processPoolTrimLines.cross(self.settings.LineByteCount, byteCount)
 }
 
 // How often waiting work looks again.
@@ -293,6 +318,10 @@ type MemoryBackstopStats struct {
 	RefusedCount int64
 	// work that waited for its turn over the line (waitTurn)
 	WaitedCount int64
+	// this backstop's readings that crossed the line and emptied the process's
+	// pools, and the bytes the pools held then
+	PoolTrimCount     int64
+	PoolTrimByteCount ByteCount
 }
 
 func (self *MemoryBackstop) Stats() MemoryBackstopStats {
@@ -307,6 +336,8 @@ func (self *MemoryBackstop) Stats() MemoryBackstopStats {
 		OverReadCount:     self.overReadCount.Load(),
 		RefusedCount:      self.refusedCount.Load(),
 		WaitedCount:       self.waitedCount.Load(),
+		PoolTrimCount:     self.poolTrimCount.Load(),
+		PoolTrimByteCount: ByteCount(self.poolTrimByteCount.Load()),
 	}
 }
 
