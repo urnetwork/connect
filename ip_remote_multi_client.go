@@ -2577,6 +2577,7 @@ type RemoteUserNatMultiClient struct {
 	beforeFlowReaperWaitForTest             func(time.Duration, bool)
 	beforeSynRetryDispatchForTest           func(*multiClientChannelUpdate)
 	beforeServiceRefreshBindForTest         func(*multiClientChannelUpdate, *multiClientChannel)
+	beforeSendUpdateLockForTest             func()
 	// Credited capacity subscriptions share the existing reaper and parent lock.
 	synRetryReadyHead                 *tcpSynRetryReadiness
 	synRetryReadyTail                 *tcpSynRetryReadiness
@@ -6606,9 +6607,14 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 ) {
 	// a closed multi-client accepts no new flow generations: Close has
 	// already cleared the tables, and an entry created after that clear would
-	// leave a map slot outside the shared reaper's lifetime
+	// leave a map slot outside the shared reaper's lifetime, and its count in
+	// the flows' ledger for good. Checked again under the lock below, which
+	// decides: Close cancels before it clears the tables under that lock.
 	if self.ctx.Err() != nil {
 		return nil, nil, nil
+	}
+	if hook := self.beforeSendUpdateLockForTest; hook != nil {
+		hook()
 	}
 
 	// The generations the flow table's cap retires for a new one finish once
@@ -6620,6 +6626,9 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 	}()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	if self.ctx.Err() != nil {
+		return nil, nil, nil
+	}
 
 	switch ipPath.Version {
 	case 4:

@@ -14,7 +14,8 @@ import (
 //     when an affinity transition reserves its renewal, and given back when
 //     the generation leaves the flow table (removeFlowUpdateWithLock: the
 //     reaper, the flow table's cap, a quarantine's reset) or closes, whichever
-//     is first (a renewal never admitted, the multi client's Close);
+//     is first (a renewal never admitted, or admitted once the multi client's
+//     close began, at its transition's finish; the multi client's Close);
 //   - a race (FlowRaceByteCount), counted when the race starts and given back
 //     when it closes (clearRaceWithLock: its commit, its abandonment, the
 //     generation's close), with one FlowRaceExitByteCount for each candidate

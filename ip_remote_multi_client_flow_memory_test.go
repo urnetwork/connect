@@ -378,3 +378,93 @@ func TestMultiClientFlowMemoryCountsARenewalUntilItsTransitionEnds(t *testing.T)
 		budget.Release(budget.TotalByteCount())
 	})
 }
+
+// A renewal whose source admits it after the multi client's close has begun
+// (the close cancels before it takes the parent lock) is never published, so
+// no flow table holds it, and its offer can finish before the close reads the
+// transitions. The transition is then the new generation's last owner, and
+// its finish closes it, giving back the generation, its race and the race's
+// exit. Before, the finish closed only the incumbent and dropped the
+// transition, and the count stayed for good in the flows' ledger, which a
+// device shares across its multi clients.
+func TestMultiClientFlowMemoryRenewalAdmittedAfterCloseBeganGivesBackItsCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		parent, budget := flowMemoryTestParent(ctx, 4096, 1024*1024)
+		// what the multi client's close reads beside the flow table
+		parent.cancel = cancel
+		parent.config.Store(&multiClientConfig{})
+		parent.blockActionCache = newBlockActionCache(time.Minute, 16)
+		parent.blockActionIgnoreCache = newBlockActionIgnoreCache(time.Minute, 16)
+		settings := parent.settings
+		path := flowReaperTestPath(4, IpProtocolTcp, 46100)
+		incumbent, _, _ := parent.sendUpdate(path, flowPin{})
+		if incumbent == nil {
+			t.Fatal("the incumbent was refused")
+		}
+		transition := parent.reserveAffinityTransition(incumbent, path, flowPin{}, time.Now().Add(time.Minute))
+		if transition == nil {
+			t.Fatal("no renewal was reserved")
+		}
+		// the renewal's race has started, with one exit
+		func() {
+			transition.next.stateLock.Lock()
+			defer transition.next.stateLock.Unlock()
+			parent.startRaceWithLock(transition.next)
+			parent.fundRaceExitWithLock(transition.next.race)
+		}()
+		want := 2*settings.FlowGenerationByteCount + settings.FlowRaceByteCount + settings.FlowRaceExitByteCount
+		if counted := budget.CountedByteCount(); counted != want {
+			t.Fatalf("the incumbent and its racing renewal count %d bytes, want %d", counted, want)
+		}
+
+		// the close cancels; the renewal's source admits it and its offer
+		// finishes before the close takes the parent lock
+		cancel()
+		transition.admit()
+		transition.finish()
+		parent.Close()
+		synctest.Wait()
+		if counted := budget.CountedByteCount(); counted != 0 {
+			t.Fatalf("after the multi client's close the flows' ledger still counts %d bytes (a generation is %d, its race %d and an exit %d)",
+				counted, settings.FlowGenerationByteCount, settings.FlowRaceByteCount, settings.FlowRaceExitByteCount)
+		}
+		if transition.next.flowMemoryByteCount.Load() != 0 || transition.next.race != nil {
+			t.Fatal("the renewal still holds its generation or its race")
+		}
+	})
+}
+
+// A new flow whose send checks the multi client's context just before the
+// close cancels it, and takes the parent lock just after the close cleared
+// the flow table, is refused: the check that counts is made under the lock.
+// Before, the generation joined the cleared table, where no close would end
+// it, and its count stayed for good in the flows' ledger.
+func TestMultiClientFlowMemoryNewFlowAfterCloseClearedTheTableIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		parent, budget := flowMemoryTestParent(ctx, 4096, 1024*1024)
+		// what the multi client's close reads beside the flow table
+		parent.cancel = cancel
+		parent.config.Store(&multiClientConfig{})
+		parent.blockActionCache = newBlockActionCache(time.Minute, 16)
+		parent.blockActionIgnoreCache = newBlockActionIgnoreCache(time.Minute, 16)
+		// the close runs whole between the send's first check and its lock
+		parent.beforeSendUpdateLockForTest = func() {
+			parent.beforeSendUpdateLockForTest = nil
+			parent.Close()
+		}
+		update, _, _ := parent.sendUpdate(flowReaperTestPath(4, IpProtocolTcp, 46200), flowPin{})
+		synctest.Wait()
+		if update != nil {
+			t.Error("a new flow joined the closed multi client's flow table")
+		}
+		_, flowCount := flowTableCapTestHeld(parent, update)
+		if counted := budget.CountedByteCount(); counted != 0 || flowCount != 0 {
+			t.Fatalf("after the multi client's close the flows' ledger counts %d bytes and the flow table holds %d generations (a generation is %d)",
+				counted, flowCount, parent.settings.FlowGenerationByteCount)
+		}
+	})
+}
