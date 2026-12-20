@@ -51,8 +51,14 @@ type memoryBoundIosDnsPoolRound struct {
 // gained, the connections' HTTP/2 read loops. A reading of the stacks in use
 // cannot tell them from the servers', whose tls handshakes grew theirs, so
 // each is counted at memoryBoundIosDnsPoolStackByteCount. The first round
-// builds the process's lazy tls state and is not judged.
+// builds the process's lazy tls state and is not judged. Runs in a process of
+// its own (allocationsInFreshProcess): every site outside the fixture counts
+// as the device's side, and in the suite's process the goroutines other tests
+// left allocate under those sites too.
 func TestMemoryBoundIosDnsPooledConnectionsFitTheDnsLedger(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	var round memoryBoundIosDnsPoolRound
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
