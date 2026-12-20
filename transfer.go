@@ -14288,7 +14288,13 @@ func (self *SendSequence) setHead(
 		transferFrame.Frame.MessageBytes = packBytes
 	}
 
-	if !item.reserveFrameRewrite(self.rewriteReserve.Load(), ByteCount(proto.Size(&transferFrame))) {
+	// Only the head borrows the rewrite reserve: what a Pack behind it
+	// borrowed would be out until that Pack is acknowledged, after the head.
+	var reserve *sendRewriteReserve
+	if 0 < len(self.sendItems) && self.sendItems[0] == item {
+		reserve = self.rewriteReserve.Load()
+	}
+	if !item.reserveFrameRewrite(reserve, ByteCount(proto.Size(&transferFrame))) {
 		return nil, false, ErrSendPackNotAdmitted
 	}
 	transferFrameBytesWithHead, err := ProtoMarshal(&transferFrame)
