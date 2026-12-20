@@ -743,15 +743,20 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// for the server name that handshake carries, as Go's tls would verify it
 	// (net_http_doh_tls.go).
 	log := loggerOrDefault(settings.Log)
+	// The dial reads its timeouts from these and never settings, which reach
+	// the cache's owner: net/http keeps the transport, and this dial with it,
+	// after its connections end (dohHeldDial).
+	tlsTimeout := settings.TlsTimeout
+	namedTlsTimeout := settings.NamedTlsTimeout
 	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			host = address
 		}
 		handshakeCtx := ctx
-		if 0 < settings.TlsTimeout {
+		if 0 < tlsTimeout {
 			var handshakeCancel context.CancelFunc
-			handshakeCtx, handshakeCancel = context.WithTimeout(ctx, settings.TlsTimeout)
+			handshakeCtx, handshakeCancel = context.WithTimeout(ctx, tlsTimeout)
 			defer handshakeCancel()
 		}
 		// one handshake over conn under serverName, and whether the server's
@@ -798,9 +803,9 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 		}
 
 		namedCtx := handshakeCtx
-		if 0 < settings.NamedTlsTimeout && (settings.TlsTimeout <= 0 || settings.NamedTlsTimeout < settings.TlsTimeout) {
+		if 0 < namedTlsTimeout && (tlsTimeout <= 0 || namedTlsTimeout < tlsTimeout) {
 			var namedCancel context.CancelFunc
-			namedCtx, namedCancel = context.WithTimeout(handshakeCtx, settings.NamedTlsTimeout)
+			namedCtx, namedCancel = context.WithTimeout(handshakeCtx, namedTlsTimeout)
 			defer namedCancel()
 		}
 		conn, err := dialContext(ctx, network, address)
@@ -971,6 +976,42 @@ type dohCacheLifecycle struct {
 	// dial until it closes (connDialContext, dohConnReserveByteCount). nil
 	// charges nothing.
 	memoryTarget *MemoryTarget
+	// the dial paths the lifecycle's dials go through (holdDial), until
+	// shutdown lets go of them
+	heldDials []*dohHeldDial
+}
+
+// A dial path a lifecycle's dials go through until its shutdown. Their dial
+// functions outlive the cache: net/http keeps an HTTP/2 connection's
+// transport, and the transport's dial functions with it, until the
+// connection's health check timer fires (DohSettings.Http2ReadIdleTimeout),
+// up to that timeout after the connection ends. A dial path reaches the
+// cache's owner, on a device the UpgradeMux whose tun it dials and the multi
+// client behind it, so shutdown lets go of the path, and a closed cache's
+// dial functions keep none of it live.
+type dohHeldDial struct {
+	dialContext atomic.Pointer[DialContextFunction]
+}
+
+// The dial, or nil once the lifecycle shut down.
+func (self *dohHeldDial) get() DialContextFunction {
+	if dialContext := self.dialContext.Load(); dialContext != nil {
+		return *dialContext
+	}
+	return nil
+}
+
+// A hold of dialContext until shutdown. One made once shutdown began holds
+// nothing.
+func (self *dohCacheLifecycle) holdDial(dialContext DialContextFunction) *dohHeldDial {
+	held := &dohHeldDial{}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.closing {
+		held.dialContext.Store(&dialContext)
+		self.heldDials = append(self.heldDials, held)
+	}
+	return held
 }
 
 func newDohCacheLifecycle(recoverySlotCount int) *dohCacheLifecycle {
@@ -1026,12 +1067,18 @@ func (self *dohCacheLifecycle) admit(ctx context.Context) (context.Context, func
 }
 
 func (self *dohCacheLifecycle) dialContext(dialContext DialContextFunction) DialContextFunction {
+	held := self.holdDial(dialContext)
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
 		linkedCtx, done, ok := self.context(ctx)
 		if !ok {
 			return nil, context.Canceled
 		}
 		defer done()
+		// shutdown lets go of the path once the admitted dials are done
+		dialContext := held.get()
+		if dialContext == nil {
+			return nil, context.Canceled
+		}
 		return dialContext(linkedCtx, network, address)
 	}
 }
@@ -1053,12 +1100,18 @@ func (self *dohCacheLifecycle) dialContext(dialContext DialContextFunction) Dial
 // MaxConnsPerHost bounds the dials, and every admission after one sees the
 // headroom it leaves.
 func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) DialContextFunction {
+	held := self.holdDial(dialContext)
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
 		linkedCtx, done, generation, ok := self.admit(ctx)
 		if !ok {
 			return nil, context.Canceled
 		}
 		defer done()
+		// shutdown lets go of the path once the admitted dials are done
+		dialContext := held.get()
+		if dialContext == nil {
+			return nil, context.Canceled
+		}
 		self.memoryTarget.Charge(dohConnReserveByteCount)
 		conn, err := dialContext(linkedCtx, network, address)
 		if err != nil {
@@ -1141,6 +1194,17 @@ func (self *dohCacheLifecycle) shutdown() {
 		pathCancel(context.Canceled)
 	}
 	self.workers.Wait()
+	// no dial runs after the wait, and none is admitted after it
+	var heldDials []*dohHeldDial
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		heldDials = self.heldDials
+		self.heldDials = nil
+	}()
+	for _, held := range heldDials {
+		held.dialContext.Store(nil)
+	}
 }
 
 // Counts an ordinary request slot taken by a request whose context is ctx,
