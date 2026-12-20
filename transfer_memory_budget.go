@@ -530,19 +530,40 @@ func (self *TransferMemoryBudget) turnByteCountWithLock() ByteCount {
 	return max(0, ByteCount(self.usedByteCount.Load()+self.quotaByteCount.Load())-shareByteCount)
 }
 
-// As TryReserve, but only while no one holds the admission root's turn
-// (turnByteCountWithLock) and no waiter waits for it in turn: the work a
-// memory backstop over its line lets through, one at a time
-// (MemoryBackstop.waitTurn). When the turn is the caller's but the bytes do
-// not fit, what the turn shares hold takes the room, and it queues in turn
-// (tryReserveOrQueueInTurn), so later work does not pass it. Not reserved and
-// no waiter when the turn is another's: the caller looks again at the tree's
-// next release (CapacityNotify).
-func (self *TransferMemoryBudget) tryReserveTurnOrQueue(byteCount ByteCount) (bool, *transferMemoryReserveWaiter) {
+// What holds the admission root's turn now (turnByteCountWithLock).
+func (self *TransferMemoryBudget) turnByteCount() ByteCount {
 	root := self.admissionRoot()
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
-	if byteCount < 0 || 0 < root.inTurnWaiterCount || 0 < root.turnByteCountWithLock() {
+	return root.turnByteCountWithLock()
+}
+
+// As TryReserve, but only while no one else holds the admission root's turn
+// (turnByteCountWithLock) and no waiter waits for it in turn: the work a
+// memory backstop over its line lets through, one at a time, for a caller that
+// does not wait. A reservation larger than the budget's total is refused, as
+// TryReserve refuses it.
+func (self *TransferMemoryBudget) tryReserveAlone(byteCount ByteCount) bool {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	if 0 < root.inTurnWaiterCount || 0 < root.turnByteCountWithLock() {
+		return false
+	}
+	return self.tryReserveWithLock(byteCount)
+}
+
+// As tryReserveAlone, for a caller that holds besideByteCount of the turn
+// already (a dial's other attempts) and waits (MemoryBackstop.waitTurn): when
+// the turn is its own but the bytes do not fit, what the turn shares hold takes
+// the room, and it queues in turn (tryReserveOrQueueInTurn), so later work does
+// not pass it. Not reserved and no waiter when the turn is another's: the
+// caller looks again at the tree's next release (CapacityNotify).
+func (self *TransferMemoryBudget) tryReserveTurnOrQueue(byteCount ByteCount, besideByteCount ByteCount) (bool, *transferMemoryReserveWaiter) {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	if byteCount < 0 || 0 < root.inTurnWaiterCount || besideByteCount < root.turnByteCountWithLock() {
 		return false, nil
 	}
 	if self.tryReserveWithLock(byteCount) {

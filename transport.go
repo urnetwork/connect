@@ -641,7 +641,8 @@ type PlatformTransportSettings struct {
 	// The owner's measured memory backstop (memory_backstop.go), shared by
 	// every transport the owner builds: while the process is over its line,
 	// a dial waits its turn in DialMemoryBudget one at a time, going on at
-	// once when the ledger holds no other dial. Nil: no backstop. Default nil.
+	// once when the ledger holds no other dial, and so do its further attempts
+	// and a replacement's prepared dial. Nil: no backstop. Default nil.
 	MemoryBackstop *MemoryBackstop
 	// What one attempt of an h1 dial reserves from DialMemoryBudget: what one
 	// handshake attempt allocates (garbage counts until the collector runs)

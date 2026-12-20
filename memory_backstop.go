@@ -220,6 +220,18 @@ func (self *MemoryBackstop) waitTurn(
 	byteCount ByteCount,
 	wake <-chan struct{},
 ) (reserved bool, ok bool, woken bool) {
+	return self.waitTurnBeside(ctx, ledger, byteCount, nil, wake)
+}
+
+// waitTurn for work that already holds besideByteCount of the ledger's turn,
+// such as a dial's other attempts, which do not hold it back. Nil for nothing.
+func (self *MemoryBackstop) waitTurnBeside(
+	ctx context.Context,
+	ledger *TransferMemoryBudget,
+	byteCount ByteCount,
+	besideByteCount func() ByteCount,
+	wake <-chan struct{},
+) (reserved bool, ok bool, woken bool) {
 	if self == nil || ledger == nil {
 		return false, true, false
 	}
@@ -235,7 +247,11 @@ func (self *MemoryBackstop) waitTurn(
 		if !self.Over() {
 			return false, true, false
 		}
-		turn, waiter := ledger.tryReserveTurnOrQueue(byteCount)
+		beside := ByteCount(0)
+		if besideByteCount != nil {
+			beside = besideByteCount()
+		}
+		turn, waiter := ledger.tryReserveTurnOrQueue(byteCount, beside)
 		if turn {
 			return true, true, false
 		}
