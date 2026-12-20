@@ -168,6 +168,13 @@ func judgeMemoryBoundScratchTransportOp(t *testing.T, operation string, bytesPer
 		held.parked, held.retained.heapByteCount, held.retained.stackByteCount, held.retained.goroutineCount,
 		stackPerOp/1024, float64(held.retained.goroutineCount)/float64(held.parked),
 		(bytesPerOp+stackPerOp)/1024, charged, float64(charged)/1024)
+	// the race detector's shadow allocations add about a quarter to what an
+	// operation allocates (an h3 reconnect 328-336 KiB under -race against
+	// 257-270 KiB without), so the cost is judged only in a build without
+	// -race, as ip_mux_mem_test.go judges its peak
+	if raceEnabled {
+		return
+	}
 	if float64(charged) < bytesPerOp+stackPerOp {
 		t.Errorf("a %s allocates %.0f bytes and holds %.0f of goroutine stacks, past the %d it is charged",
 			operation, bytesPerOp, stackPerOp, charged)
