@@ -122,7 +122,8 @@ type memoryBoundIosDnsTunRound struct {
 // builds the process's lazy state: the flights are min(questions,
 // MaxInflightQueries), and what the round retains past its quiet start, heap
 // and goroutine stacks, must fit what the dns ledger charges and
-// memoryBoundIosDnsPathAllowanceByteCount. What the gVisor stack holds is
+// memoryBoundIosDnsPathAllowanceByteCount; under -race the heap alone is
+// judged (judgedByteCount). What the gVisor stack holds is
 // named apart: the in-use bytes allocated under a gVisor frame, its
 // goroutines, its connecting endpoints, which the connections' charges cover
 // (dohConnReserveByteCount), and the tcp buffer ranges the mux's settings give
@@ -286,10 +287,10 @@ func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testin
 			t.Errorf("%d held questions hold %d goroutines through the tun stack, past the %d the flight and request caps allow",
 				round.questionCount, round.goroutineCount, goroutineBound)
 		}
-		if bound := round.ledgerByteCount + memoryBoundIosDnsPathAllowanceByteCount; bound < round.retained.retainedByteCount() {
-			t.Errorf("%d held questions (%d flights, %d dials) retain %d bytes through the tun stack (heap %d, of it gVisor %d; stacks %d), past the %d the dns ledger charges and the %d allowance",
-				round.questionCount, round.flightCount, round.dialCount, round.retained.retainedByteCount(), round.retained.heapLiveByteCount,
-				round.gvisorByteCount, round.retained.stackByteCount, round.ledgerByteCount, memoryBoundIosDnsPathAllowanceByteCount)
+		if bound := round.ledgerByteCount + memoryBoundIosDnsPathAllowanceByteCount; bound < round.retained.judgedByteCount() {
+			t.Errorf("%d held questions (%d flights, %d dials) retain %d bytes through the tun stack (heap %d, of it gVisor %d; stacks %d%s), past the %d the dns ledger charges and the %d allowance",
+				round.questionCount, round.flightCount, round.dialCount, round.retained.judgedByteCount(), round.retained.heapLiveByteCount,
+				round.gvisorByteCount, round.retained.stackByteCount, memoryBoundIosDnsPathStacksJudged(), round.ledgerByteCount, memoryBoundIosDnsPathAllowanceByteCount)
 		}
 	}
 }
