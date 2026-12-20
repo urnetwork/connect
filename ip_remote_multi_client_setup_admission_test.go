@@ -144,3 +144,90 @@ func TestMultiClientExitSetupDeadlineStartsOnceAdmitted(t *testing.T) {
 		}
 	})
 }
+
+// On the iOS profile, whose setup room holds one exit setup, a setup that
+// ends while a control request of its window client is still in flight (the
+// client's identity key, published beside the registrations the setup waits
+// for) gives its room to the next setup at once. The request it leaves
+// behind counts its own memory until it ends, and then nothing is held.
+// Before, the ended setup held its room until that request ended, on a dark
+// route up to its request timeout, and the next setup waited as long.
+func TestMultiClientExitSetupRoomGoesBackAsTheSetupEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		route := newApiMemoryTestRoute()
+		openRoute := sync.OnceFunc(route.open)
+		defer openRoute()
+		strategy, ledger := newApiMemoryTestStrategy(t, route.answer)
+		share := strategy.responseBodyBudget.Load()
+		generatorSettings := DefaultApiMultiClientGeneratorSettings()
+		setupByteCount := generatorSettings.ExitSetupMemoryByteCount
+		if room := share.setupRoom.TotalByteCount(); room/setupByteCount != 1 {
+			t.Fatalf("the setup room of %d bytes holds %d setups of %d, want 1", room, room/setupByteCount, setupByteCount)
+		}
+		generator := &ApiMultiClientGenerator{clientStrategy: strategy, settings: generatorSettings}
+		first, err := generator.admitClientSetup(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// the window client's api control, whose requests the setup covers
+		// while it runs (NewClientContext)
+		api := NewBringYourApi(t.Context(), strategy, "https://api.example")
+		defer api.Close()
+		api.coverRequests(first.memory)
+		published := make(chan struct{})
+		api.ConnectControlWithCtx(t.Context(), &ConnectControlArgs{}, NewApiCallback(func(*ConnectControlResult, error) {
+			close(published)
+		}))
+		synctest.Wait()
+		if reached := route.reachedCount(); reached != 1 {
+			t.Fatalf("%d of the setup's requests reached the platform, want 1", reached)
+		}
+		if counted := ledger.CountedByteCount(); counted != setupByteCount {
+			t.Fatalf("the setup and its request count %d bytes, want the setup's %d", counted, setupByteCount)
+		}
+
+		// the setup ends with its request in flight
+		api.coverRequests(nil)
+		first.end()
+		if counted := ledger.CountedByteCount(); counted != strategy.settings.ApiRequestMemoryByteCount {
+			t.Errorf("after the setup its request counts %d bytes, want its own %d", counted, strategy.settings.ApiRequestMemoryByteCount)
+		}
+		// a copy of the request begun from here on counts beside it, and its
+		// answer waits in line for the share as any request's
+		releaseCopy, ok := first.memory.acquireAttempt(t.Context())
+		if counted, want := ledger.CountedByteCount(), strategy.settings.ApiRequestMemoryByteCount+strategy.settings.ApiRequestCopyMemoryByteCount; !ok || counted != want {
+			t.Errorf("after the setup its request and a copy count %d bytes (started %t), want %d", counted, ok, want)
+		}
+		releaseCopy()
+		if first.memory.admitted() {
+			t.Error("the ended setup's request still reads its answer on the setup's room")
+		}
+		nextCtx, nextCancel := context.WithCancel(t.Context())
+		defer nextCancel()
+		nextAdmitted := make(chan *clientSetupAdmission, 1)
+		go func() {
+			next, err := generator.admitClientSetup(nextCtx)
+			if err != nil {
+				return
+			}
+			nextAdmitted <- next
+		}()
+		synctest.Wait()
+		var next *clientSetupAdmission
+		select {
+		case next = <-nextAdmitted:
+		default:
+			t.Fatal("the next setup waits for the room of a setup that ended, whose request is still in flight")
+		}
+
+		openRoute()
+		<-published
+		synctest.Wait()
+		next.end()
+		if held := ledger.HeldByteCount(); held != 0 || share.setupRoom.UsedByteCount() != 0 || share.requestSlots.UsedByteCount() != 0 {
+			t.Fatalf("after the setups and the request the ledger holds %d bytes, their room %d and the slots %d, want none",
+				held, share.setupRoom.UsedByteCount(), share.requestSlots.UsedByteCount())
+		}
+	})
+}

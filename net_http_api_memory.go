@@ -50,14 +50,20 @@ package connect
 //     order within its context (one setup at a time at the iOS 512-KiB
 //     share), and counts the same in the share. The window admits a setup
 //     before its setup deadline starts (ApiMultiClientGenerator
-//     .admitClientSetup), so its turn in line never spends its deadline. The operation's count, and a
-//     setup's room, go back once it has ended and the last request it covers
-//     has ended.
+//     .admitClientSetup), so its turn in line never spends its deadline. The
+//     operation's count goes back once it has ended and the last request it
+//     covers has ended. A setup's room and count go back as it ends: the next
+//     setup waits for that room, and a request the setup leaves in flight (the
+//     window client's identity key, published beside the registrations the
+//     setup waits for) is small work, which counts its own memory from then
+//     until it ends and whose answer waits in line as any request's. It kept
+//     the room until that request ended, so on a dark route the next setup
+//     waited up to its request timeout.
 //   - The answer's body is large work, admitted against the share as it is
 //     read (net_http_body_ledger.go): a request that holds no admitted room
 //     waits in line for its first reservation holding nothing of the share;
-//     the request of an exit's setup, which holds its room, never waits in
-//     line, so a setup never waits for room it holds.
+//     the request of an exit's setup, which holds its room while it runs,
+//     never waits in line, so a setup never waits for room it holds.
 //   - A new connection of the strategy's API clients holds
 //     ApiTlsHandshakeMemoryByteCount while it dials: what the share grants at
 //     once, or else it waits for its route's handshake turn and dials past
@@ -134,12 +140,18 @@ type apiRequestMemory struct {
 	ownHeld bool
 	// closed and replaced when the own count becomes free
 	ownFree chan struct{}
-	// requests in flight with it in their context beside its owner's
-	leaseCount int
+	// requests in flight with it in their context beside its owner's, and
+	// what they would count in all on their own
+	leaseCount     int
+	leaseByteCount ByteCount
 	// the owner ended: once no attempt holds the own count and no covered
 	// request is in flight, it goes back to the share
 	ended    bool
 	released bool
+	// an exit's setup that ended with requests in flight gave back its room
+	// and its count at its end, and each of those requests counts its own
+	// memory until it ends
+	split bool
 }
 
 // The memory in ctx, nil for none.
@@ -253,12 +265,16 @@ func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Contex
 	}
 	// a request made with an operation's memory, or within another
 	// request's, is covered by it
-	if memory := apiRequestMemoryFrom(ctx); memory != nil && memory.share == share && memory.lease() {
-		return ctx, memory.endLease, nil
+	if memory := apiRequestMemoryFrom(ctx); memory != nil && memory.share == share {
+		if endLease, ok := memory.lease(self.settings.ApiRequestMemoryByteCount); ok {
+			return ctx, endLease, nil
+		}
 	}
 	scope, _ := ctx.Value(apiRequestScopeKey{}).(*apiRequestScope)
-	if memory := scope.held(share); memory != nil && memory.lease() {
-		return withApiRequestMemory(ctx, memory), memory.endLease, nil
+	if memory := scope.held(share); memory != nil {
+		if endLease, ok := memory.lease(self.settings.ApiRequestMemoryByteCount); ok {
+			return withApiRequestMemory(ctx, memory), endLease, nil
+		}
 	}
 	memory, err := self.newApiRequestMemory(ctx, share, self.settings.ApiRequestMemoryByteCount, false, true, 0)
 	if err != nil {
@@ -298,41 +314,68 @@ func (self *ClientStrategy) beginApiOperation(ctx context.Context, byteCount Byt
 	return withApiRequestMemory(ctx, memory), memory, memory.end, nil
 }
 
-// Whether the memory holds admitted room in the share (an exit's setup): the
-// answers of the requests it covers never wait in line for the share
-// (net_http_body_ledger.go), since they may wait for its own room.
+// Whether the memory holds admitted room in the share (an exit's setup, while
+// it runs): the answers of the requests it covers never wait in line for the
+// share (net_http_body_ledger.go), since they may wait for its own room.
 func (self *apiRequestMemory) admitted() bool {
-	return self != nil && 0 < self.roomByteCount
+	if self == nil || self.roomByteCount <= 0 {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return !self.split
 }
 
-// One more request in flight with the memory, which keeps its count until
-// endLease. False once its owner ended: the request takes its own.
-func (self *apiRequestMemory) lease() bool {
+// One more request, or work on the way to one, in flight with the memory,
+// which keeps its count until the returned end, called once. byteCount is
+// what the request counts on its own: what it counts from a covering setup's
+// end on, when the setup ends first. False once the owner ended: the request
+// takes its own.
+func (self *apiRequestMemory) lease(byteCount ByteCount) (endLease func(), ok bool) {
+	byteCount = max(0, byteCount)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.ended {
-		return false
+		return nil, false
 	}
 	self.leaseCount += 1
-	return true
+	self.leaseByteCount += byteCount
+	return func() {
+		self.endLease(byteCount)
+	}, true
 }
 
-func (self *apiRequestMemory) endLease() {
+func (self *apiRequestMemory) endLease(byteCount ByteCount) {
 	self.stateLock.Lock()
 	self.leaseCount -= 1
+	self.leaseByteCount -= byteCount
+	split := self.split
 	release := self.releasableWithLock()
 	self.stateLock.Unlock()
+	if split {
+		self.share.share.Uncount(byteCount)
+	}
 	if release {
 		self.release()
 	}
 }
 
 // The owner ended. The own count goes back once no attempt holds it and no
-// covered request is in flight. May be called more than once.
+// covered request is in flight. An exit's setup gives back its count and its
+// room now, with requests in flight too, and each of those counts its own
+// from here until its lease ends. May be called more than once.
 func (self *apiRequestMemory) end() {
 	self.stateLock.Lock()
 	self.ended = true
 	release := self.releasableWithLock()
+	if !self.released && 0 < self.roomByteCount {
+		// before the setup's count goes back, so the share never shows the
+		// requests uncounted
+		self.share.share.Count(self.leaseByteCount)
+		self.split = true
+		self.released = true
+		release = true
+	}
 	self.stateLock.Unlock()
 	if release {
 		self.release()
@@ -370,12 +413,25 @@ func (self *apiRequestMemory) release() {
 // races its copies as it would under the line, so a request whose attempt
 // went to a dark route is answered by its copy, not failed at its timeout
 // with every other request waiting for its slot. An operation's attempts,
-// and a nil memory's, are covered.
+// and a nil memory's, are covered; an attempt of a request that an ended
+// setup left in flight, which counts its own since, counts as a copy, at
+// once.
 // Returns the release, which the attempt calls when it returns and which may
 // be called more than once; false when ctx ended first, with nothing taken.
 func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(), ok bool) {
-	if self == nil || self.operation {
+	if self == nil {
 		return func() {}, true
+	}
+	if self.operation {
+		split := func() bool {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			return self.split
+		}()
+		if !split || self.copyByteCount <= 0 {
+			return func() {}, true
+		}
+		return self.countCopy(), true
 	}
 	for {
 		var ownFree chan struct{}
@@ -418,13 +474,19 @@ func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(
 		if self.copyByteCount <= 0 {
 			return func() {}, true
 		}
-		self.share.share.Count(self.copyByteCount)
-		var releaseOnce sync.Once
-		return func() {
-			releaseOnce.Do(func() {
-				self.share.share.Uncount(self.copyByteCount)
-			})
-		}, true
+		return self.countCopy(), true
+	}
+}
+
+// Counts one copy of a request while it runs; the release may be called more
+// than once.
+func (self *apiRequestMemory) countCopy() func() {
+	self.share.share.Count(self.copyByteCount)
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			self.share.share.Uncount(self.copyByteCount)
+		})
 	}
 }
 

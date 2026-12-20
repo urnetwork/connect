@@ -2012,12 +2012,16 @@ func clientSetupAdmissionFrom(ctx context.Context) *clientSetupAdmission {
 
 // Admits one exit setup against the API share's setup room, at
 // ExitSetupMemoryByteCount, waiting its turn within ctx and holding nothing
-// while it waits (net_http_api_memory.go). The window admits a setup this way
-// before its setup deadline starts (newMultiClientChannelClient), so a setup
-// that waited its turn has its whole deadline: at the iOS 512-KiB share one
-// setup runs at a time, and the sixth of six used to wait past its deadline
-// in line (owner 2026-12-19: one at a time, fair deadline). An error, with
-// nothing held, when ctx ended first.
+// of the share while it waits (net_http_api_memory.go). The window admits a
+// setup this way before its setup deadline starts
+// (newMultiClientChannelClient), so a setup that waited its turn has its
+// whole deadline: at the iOS 512-KiB share one setup runs at a time, and the
+// sixth of six used to wait past its deadline in line (owner 2026-12-19: one
+// at a time, fair deadline). A service refresh's args can carry an H1 socket
+// dialed ahead (prepareReplacementH1), which waits with the setup: for at
+// most the strategy's HandshakeTimeout, after which it is closed and the
+// setup dials its own, and its carrier claim leaves the H1s their room. An
+// error, with nothing held, when ctx ended first.
 func (self *ApiMultiClientGenerator) admitClientSetup(ctx context.Context) (*clientSetupAdmission, error) {
 	_, memory, end, err := self.clientStrategy.beginApiOperation(ctx, self.settings.ExitSetupMemoryByteCount, apiOperationAdmitted)
 	if err != nil {
