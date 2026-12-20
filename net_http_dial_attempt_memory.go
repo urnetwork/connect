@@ -28,7 +28,10 @@ package connect
 // in the ledger's line for its memory and the extra together, holding
 // nothing, as a waiting attempt does. Its first handshake's connection is
 // closed by then, so it holds nothing live while it waits. It holds the extra
-// until it ends.
+// until it ends. The two together are more than an API share of half the
+// ledger leaves a dial, so it waits in turn (tryReserveOrQueueInTurn): no later
+// request passes it, such as the answers the share reads, which would take
+// its room as fast as they freed it.
 //
 // An attempt holds its memory until its dial ends, connected or not: the
 // connection the dial keeps is the carrier's claim from then. A holder of
@@ -205,7 +208,7 @@ func (self *dialAttemptHold) release() {
 
 // Reserves the extra of the attempt's second handshake (retryByteCount)
 // before it starts: at once when it fits; otherwise the attempt gives back
-// what it holds and waits in the ledger's line for that and the extra
+// what it holds and waits in turn in the ledger's line for that and the extra
 // together, holding nothing, within ctx (see the file header). What it holds
 // goes back when it ends. False when ctx ended first; the attempt then holds
 // nothing. A nil hold, an attempt that has ended or a non-positive extra
@@ -235,7 +238,8 @@ func (self *dialAttemptHold) acquireRetry(ctx context.Context) bool {
 			memory.budget.Release(byteCount)
 		}
 	}
-	if memory.budget.TryReserve(extraByteCount) {
+	// not past another attempt that waits in turn
+	if memory.budget.tryReserveBehindTurn(extraByteCount) {
 		keep(extraByteCount)
 		return true
 	}
@@ -262,7 +266,7 @@ func (self *dialAttemptHold) acquireRetry(ctx context.Context) bool {
 	}
 	// as a dial larger than the whole ledger, it then runs alone
 	totalByteCount := min(heldByteCount+extraByteCount, memory.budget.TotalByteCount())
-	reserved, waiter := memory.budget.tryReserveOrQueue(totalByteCount)
+	reserved, waiter := memory.budget.tryReserveOrQueueInTurn(totalByteCount)
 	if !reserved {
 		if waiter == nil {
 			// a byte count the ledger refuses outright reserves nothing

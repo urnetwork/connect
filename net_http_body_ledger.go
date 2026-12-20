@@ -58,8 +58,12 @@ package connect
 // share, which read on or wait for the turn, and a read waiting for the turn
 // waits for its holder. So many reads at once cannot deadlock in the ledger,
 // and a dial waiting on the ledger waits only for the reads within the
-// share. The reservation is released when the read returns: the ledger
-// bounds the reads in flight, and a caller decodes the bytes and drops them.
+// share. A dial that waits in turn (net_http_dial_attempt_memory.go) holds
+// back the first reservations that come after it; it needs only what the
+// reads within the share and the other dials free, never those behind it, and
+// its wait ends with its handshake's deadline. The reservation is released
+// when the read returns: the ledger bounds the reads in flight, and a caller
+// decodes the bytes and drops them.
 //
 // Reads that share an HTTP/2 or HTTP/3 connection also share its receive
 // window, and a read that stops mid body keeps up to its stream's window of
@@ -122,7 +126,9 @@ func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) 
 	}
 	share := budget
 	if fraction < 1 {
-		share = NewTransferMemoryBudgetWithParent(ByteCount(float64(budget.TotalByteCount())*fraction), budget)
+		// its reads take the API requests' turns over a memory backstop's
+		// line, not the turn of the ledger's dials (transport_dial_memory.go)
+		share = newTransferMemoryBudgetTurnShareWithParent(ByteCount(float64(budget.TotalByteCount())*fraction), budget)
 	}
 	next := &responseBodyLedgerShare{
 		owner:        budget,

@@ -17,10 +17,12 @@ package connect
 //     senders retry, about a second later (CODESTYLE "Packet flow and durable
 //     state": no per-packet retry queue);
 //   - a carrier dial and an API request wait within their owner's context, one
-//     at a time: one whose ledger holds nothing goes on at once
-//     (waitMemoryBackstopTurn), so recovery stays runnable under pressure and
-//     the wait can never depend on work that needs the same memory (CODESTYLE
-//     "Load and recovery").
+//     at a time each: a dial goes on at once while its ledger holds no other
+//     dial, a request while no other holds a slot (waitTurn), so recovery stays
+//     runnable under pressure and the wait can never depend on work that needs
+//     the same memory (CODESTYLE "Load and recovery"). The API answers read
+//     into a share of the dials' ledger take the requests' turns, not the
+//     dials' (newTransferMemoryBudgetTurnShareWithParent).
 //
 // Work already admitted runs on. The line is the owner's, sized from its
 // memory budget (sdk DeviceLocal: the soft limit less half its runtime
@@ -203,13 +205,15 @@ func (self *MemoryBackstop) waitInterval() time.Duration {
 // ledger that waits rather than being dropped (a carrier dial, an API
 // request). Under the line it returns at once with nothing reserved, and the
 // caller reserves byteCount as it always does. Over the line it reserves
-// byteCount itself, but only once the ledger holds nothing (tryReserveAlone),
-// so over the line the ledger's work goes one at a time; it waits for that,
-// or for a reading under the line, looking again at each of the ledger's
-// releases, each WaitInterval and each close of wake. Returns reserved when it
-// reserved byteCount, which the caller then owns; ok false when ctx ended
-// first, with nothing reserved, or when wake closed (woken), which the caller
-// handles as its own wait would. A nil backstop or ledger returns at once.
+// byteCount itself, but only once no one else holds the ledger's turn
+// (TransferMemoryBudget.tryReserveTurnOrQueue), so over the line the ledger's
+// work goes one at a time; it waits for that, or for a reading under the line,
+// looking again at each of the ledger's releases, each WaitInterval and each
+// close of wake, and once the turn is its own it waits in turn for the room
+// the ledger's shares hold. Returns reserved when it reserved byteCount, which
+// the caller then owns; ok false when ctx ended first, with nothing reserved,
+// or when wake closed (woken), which the caller handles as its own wait would.
+// A nil backstop or ledger returns at once.
 func (self *MemoryBackstop) waitTurn(
 	ctx context.Context,
 	ledger *TransferMemoryBudget,
@@ -231,10 +235,24 @@ func (self *MemoryBackstop) waitTurn(
 		if !self.Over() {
 			return false, true, false
 		}
-		if ledger.tryReserveAlone(byteCount) {
+		turn, waiter := ledger.tryReserveTurnOrQueue(byteCount)
+		if turn {
 			return true, true, false
 		}
 		waited = true
+		if waiter != nil {
+			// its turn, and the ledger is full: it waits in line
+			select {
+			case <-waiter.ready:
+				return true, true, false
+			case <-ctx.Done():
+				waiter.abandon()
+				return false, false, false
+			case <-wake:
+				waiter.abandon()
+				return false, false, true
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return false, false, false

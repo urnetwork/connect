@@ -37,8 +37,11 @@ package connect
 // While the process is over the owner's measured memory backstop
 // (PlatformTransportSettings.MemoryBackstop, memory_backstop.go) the dials go
 // one at a time: a dial reserves only while the ledger holds no other dial,
-// and otherwise waits for that or for a reading under the line. The one that
-// goes on is never held back, so a carrier can always come back.
+// and otherwise waits for that or for a reading under the line. The API
+// requests whose answers the ledger's share holds (net_http_body_ledger.go)
+// take turns of their own over the line, and hold no dial back: the share
+// leaves a dial room. The one that goes on is never held back, so a carrier
+// can always come back.
 
 import (
 	"context"

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"weak"
 )
 
 // A byte budget shared by transfer queues across sequences — typically all
@@ -33,7 +34,11 @@ import (
 // reserved first and waited again ahead of the siblings it beat, so one of
 // many producers won every release. No queued waiter fits the free capacity,
 // so a request that fits it takes it at once without passing anyone it could
-// serve. CapacityNotify keeps its wake-all for owners that retry other state.
+// serve. A large waiter that must not be passed at all, by smaller work that
+// takes its room as fast as it frees, queues in turn (tryReserveOrQueueInTurn):
+// while it waits, later requests that can wait queue behind it, and a grant
+// stops at it. CapacityNotify keeps its wake-all for owners that retry other
+// state.
 //
 // A root's total is also its live limit. An owner that bounds the root's memory
 // (the sdk's memory brake, a measured reserve) lowers it below the total it was
@@ -95,6 +100,15 @@ type TransferMemoryBudget struct {
 	// Queued tryReserveOrQueue waiters of the whole tree in arrival order.
 	// Only the admission root keeps them, under its admissionLock.
 	reserveWaiters []*transferMemoryReserveWaiter
+	// How many of reserveWaiters wait in turn (tryReserveOrQueueInTurn), under
+	// the admissionLock.
+	inTurnWaiterCount int
+	// The shares carved out of the budget for work that takes turns of its own
+	// (newTransferMemoryBudgetTurnShareWithParent): their reservations do not
+	// hold the budget's turn (turnByteCountWithLock). Weak, so a share its owner
+	// dropped goes. Only the admission root keeps them, under its
+	// admissionLock.
+	turnShares []weak.Pointer[TransferMemoryBudget]
 
 	// Admission waiters are intrusive and own reusable one-item channels.
 	// Releasing one receive-window reservation wakes only the number of
@@ -127,6 +141,9 @@ type transferMemoryReserveWaiter struct {
 	byteCount ByteCount
 	ready     chan struct{}
 	quotaStop *TransferMemoryBudget
+	// later waiters and requests wait behind it, though they would fit
+	// (tryReserveOrQueueInTurn)
+	inTurn bool
 }
 
 // transferMemoryBudgetWaiter is one reusable admission subscription. The
@@ -199,6 +216,22 @@ func NewTransferMemoryBudgetWithParent(totalByteCount ByteCount, parent *Transfe
 		budget.root.admissionLock.Lock()
 		budget.root.hasChildren.Store(true)
 		budget.root.admissionLock.Unlock()
+	}
+	return budget
+}
+
+// An exact-admission child, as NewTransferMemoryBudgetWithParent makes, for
+// work that takes turns of its own in the parent's tree, such as the API share
+// of a connect ledger whose carrier dials go one at a time over a memory
+// backstop's line (MemoryBackstop.waitTurn): what it holds counts in the tree's
+// total, but does not hold the admission root's turn (turnByteCountWithLock).
+func newTransferMemoryBudgetTurnShareWithParent(totalByteCount ByteCount, parent *TransferMemoryBudget) *TransferMemoryBudget {
+	budget := NewTransferMemoryBudgetWithParent(totalByteCount, parent)
+	if parent != nil {
+		root := budget.root
+		root.admissionLock.Lock()
+		defer root.admissionLock.Unlock()
+		root.turnShares = append(root.turnShares, weak.Make(budget))
 	}
 	return budget
 }
@@ -479,18 +512,43 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 	return true
 }
 
-// As TryReserve, but only while the budget's admission root holds nothing: the
-// work a memory backstop over its line lets through, one at a time
-// (MemoryBackstop.waitTurn). A reservation larger than the budget's total is
-// refused, as TryReserve refuses it.
-func (self *TransferMemoryBudget) tryReserveAlone(byteCount ByteCount) bool {
+// What holds the admission root's turn: what the tree holds, admitted and
+// quota, less what its turn shares hold (newTransferMemoryBudgetTurnShareWithParent),
+// whose work takes turns of its own. The turn is a memory backstop's: over its
+// line the tree's work goes one at a time (MemoryBackstop.waitTurn). Called on
+// the admission root with its admissionLock held.
+func (self *TransferMemoryBudget) turnByteCountWithLock() ByteCount {
+	shareByteCount := ByteCount(0)
+	self.turnShares = slices.DeleteFunc(self.turnShares, func(share weak.Pointer[TransferMemoryBudget]) bool {
+		budget := share.Value()
+		if budget == nil {
+			return true
+		}
+		shareByteCount += ByteCount(budget.usedByteCount.Load())
+		return false
+	})
+	return max(0, ByteCount(self.usedByteCount.Load()+self.quotaByteCount.Load())-shareByteCount)
+}
+
+// As TryReserve, but only while no one holds the admission root's turn
+// (turnByteCountWithLock) and no waiter waits for it in turn: the work a
+// memory backstop over its line lets through, one at a time
+// (MemoryBackstop.waitTurn). When the turn is the caller's but the bytes do
+// not fit, what the turn shares hold takes the room, and it queues in turn
+// (tryReserveOrQueueInTurn), so later work does not pass it. Not reserved and
+// no waiter when the turn is another's: the caller looks again at the tree's
+// next release (CapacityNotify).
+func (self *TransferMemoryBudget) tryReserveTurnOrQueue(byteCount ByteCount) (bool, *transferMemoryReserveWaiter) {
 	root := self.admissionRoot()
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
-	if 0 < root.usedByteCount.Load()+root.quotaByteCount.Load() {
-		return false
+	if byteCount < 0 || 0 < root.inTurnWaiterCount || 0 < root.turnByteCountWithLock() {
+		return false, nil
 	}
-	return self.tryReserveWithLock(byteCount)
+	if self.tryReserveWithLock(byteCount) {
+		return true, nil
+	}
+	return false, self.queueWithLock(byteCount, true)
 }
 
 // Counts byteCount of memory held by small work, in this budget and each of
@@ -581,18 +639,51 @@ func (self *TransferMemoryBudget) Release(byteCount ByteCount) {
 // its behalf, or abandon it. A negative byteCount is refused with no waiter.
 // A caller that cannot wait uses TryReserve, which holds no place in line.
 func (self *TransferMemoryBudget) tryReserveOrQueue(byteCount ByteCount) (bool, *transferMemoryReserveWaiter) {
+	return self.tryReserveOrQueueTurn(byteCount, false)
+}
+
+// As tryReserveOrQueue, for a waiter that must not be passed: while it waits,
+// a later request queues behind it though it would fit, and a grant stops at
+// it, so smaller work cannot take its room each time some frees. Only the
+// connect ledger's dials wait this way (net_http_dial_attempt_memory.go,
+// tryReserveTurnOrQueue): a waiter in turn holds back the tree's every other
+// waiting request, so its wait must end at work that needs nothing of them.
+func (self *TransferMemoryBudget) tryReserveOrQueueInTurn(byteCount ByteCount) (bool, *transferMemoryReserveWaiter) {
+	return self.tryReserveOrQueueTurn(byteCount, true)
+}
+
+func (self *TransferMemoryBudget) tryReserveOrQueueTurn(byteCount ByteCount, inTurn bool) (bool, *transferMemoryReserveWaiter) {
 	root := self.admissionRoot()
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
-	if self.tryReserveWithLock(byteCount) {
-		return true, nil
-	}
 	if byteCount < 0 {
 		return false, nil
 	}
-	waiter := &transferMemoryReserveWaiter{budget: self, byteCount: byteCount, ready: make(chan struct{})}
+	// no one passes a waiter in turn
+	if root.inTurnWaiterCount == 0 && self.tryReserveWithLock(byteCount) {
+		return true, nil
+	}
+	return false, self.queueWithLock(byteCount, inTurn)
+}
+
+// Queues a waiter for byteCount behind the tree's others. Called with the
+// root's admissionLock held.
+func (self *TransferMemoryBudget) queueWithLock(byteCount ByteCount, inTurn bool) *transferMemoryReserveWaiter {
+	root := self.admissionRoot()
+	waiter := &transferMemoryReserveWaiter{budget: self, byteCount: byteCount, ready: make(chan struct{}), inTurn: inTurn}
 	root.reserveWaiters = append(root.reserveWaiters, waiter)
-	return false, waiter
+	if inTurn {
+		root.inTurnWaiterCount += 1
+	}
+	return waiter
+}
+
+// As TryReserve, but not past a waiter in turn (tryReserveOrQueueInTurn).
+func (self *TransferMemoryBudget) tryReserveBehindTurn(byteCount ByteCount) bool {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	return root.inTurnWaiterCount == 0 && self.tryReserveWithLock(byteCount)
 }
 
 // Withdraws a waiter whose caller stopped waiting. Bytes already reserved for
@@ -602,7 +693,15 @@ func (self *transferMemoryReserveWaiter) abandon() {
 	root.admissionLock.Lock()
 	if index := slices.Index(root.reserveWaiters, self); 0 <= index {
 		root.reserveWaiters = slices.Delete(root.reserveWaiters, index, index+1)
+		if self.inTurn {
+			// those behind it go on, and the turn is free
+			root.inTurnWaiterCount -= 1
+			root.grantReserveWaitersWithLock()
+		}
 		root.admissionLock.Unlock()
+		if self.inTurn {
+			self.budget.notifyCapacityChanged()
+		}
 		return
 	}
 	root.admissionLock.Unlock()
@@ -613,14 +712,20 @@ func (self *transferMemoryReserveWaiter) abandon() {
 	}
 }
 
-// Reserves for queued waiters, oldest first, each one that fits. Called on the
-// admission root, with its admissionLock held, after capacity grew.
+// Reserves for queued waiters, oldest first, each one that fits, up to a
+// waiter in turn that does not. Called on the admission root, with its
+// admissionLock held, after capacity grew.
 func (self *TransferMemoryBudget) grantReserveWaitersWithLock() {
 	if len(self.reserveWaiters) == 0 {
 		return
 	}
 	waiters := self.reserveWaiters[:0]
+	passedTurn := false
 	for _, waiter := range self.reserveWaiters {
+		if passedTurn {
+			waiters = append(waiters, waiter)
+			continue
+		}
 		reserved := false
 		if waiter.quotaStop != nil {
 			reserved = waiter.budget.tryReserveQuotaWithLock(waiter.byteCount, waiter.quotaStop)
@@ -629,8 +734,12 @@ func (self *TransferMemoryBudget) grantReserveWaitersWithLock() {
 		}
 		if reserved {
 			close(waiter.ready)
+			if waiter.inTurn {
+				self.inTurnWaiterCount -= 1
+			}
 		} else {
 			waiters = append(waiters, waiter)
+			passedTurn = waiter.inTurn
 		}
 	}
 	clear(self.reserveWaiters[len(waiters):])
