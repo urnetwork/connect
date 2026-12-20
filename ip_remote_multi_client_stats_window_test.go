@@ -384,8 +384,14 @@ func TestReceiveAckEvidenceMatchesOneRecordABucket(t *testing.T) {
 // whose records count every bucket. Measured as the live heap of a window with
 // offers beside one of the same sends without, and of that one beside an empty
 // window of as many buckets, at counts that just fill the windows' maps and at
-// one that has just doubled them, when an entry costs the most.
+// one that has just doubled them, when an entry costs the most. Runs in a
+// process of its own (allocationsInFreshProcess), so the live heap is the
+// windows' alone: in the suite's, what other tests' goroutines held between
+// its readings counted as the windows'.
 func TestMemoryBoundStatsWindowOfBusyDestinationsFitsItsCharge(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	GetMessagePoolAggregateStats()
 	type offers int
 	const (
