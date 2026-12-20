@@ -6,12 +6,17 @@ package connect
 // The tunnel is killed by jetsam at a 50-MB footprint within half a second of
 // its start, when its windows discover exits, mint a network client for each,
 // register each client's keys and provide secret, and contract with them, all
-// at once. The device's ledgers charge only bytes an owner holds on purpose:
-// of the control plane, only the API answers' bodies while they are read, in
-// the device's 1-MiB connect ledger (net_http_body_ledger.go). Everything else
-// an operation allocates or keeps while it waits on the platform is charged
-// nothing: the request, its JSON and protobuf encodings, the HTTP/2 and TLS
-// machinery around it, the decoded answer, the goroutines and their stacks.
+// at once. On main the device's ledgers charged only bytes an owner holds on
+// purpose: of the control plane, only the API answers' bodies while they were
+// read, in the device's connect ledger (net_http_body_ledger.go). Everything
+// else an operation allocated or kept while it waited on the platform was
+// charged nothing: the request, its JSON and protobuf encodings, the HTTP/2
+// and TLS machinery around it, the decoded answer, the goroutines and their
+// stacks. Now each request, each discovery and each exit setup counts its
+// measured cost in the ledger's API share (net_http_api_memory.go; owner
+// 2026-12-19: count all, limit the big): a request or a discovery past the
+// requests' concurrency limit, and an exit setup past its room, waits in
+// admission holding nothing but its caller.
 //
 // Operations, each through its real entry point on the iOS settings:
 //   - window discovery: ApiMultiClientGenerator.NextDestinationsContext, the
@@ -33,14 +38,17 @@ package connect
 //   - contract verification: ContractManager.Verify, the provider's check of
 //     each contract it receives (its failure logs "exit contract verification
 //     failed")
-//   - client key signature: ClientKeyManager.Sign and VerifyClientKeySignature
+//   - client key signature: ClientKeyManager.SignTo and VerifyClientKeySignature
 //   - key history verification: VerifyClientKeyHistory (secp256k1 recovery)
 //
 // The last three run on their caller's goroutine and start none, so they have
 // a per-operation measure only.
 //
-// Each operation that no ledger bounds on main is skipped with what it
-// measured; set URNETWORK_TEST_MEMORY_BOUND_SCRATCH_MEASURE=1 to measure.
+// Each operation that no ledger bounds yet is skipped with what it measured;
+// set URNETWORK_TEST_MEMORY_BOUND_SCRATCH_MEASURE=1 to measure. Those left:
+// the three that run on their caller's goroutine with no request, whose
+// garbage the memory backstop covers (memory_backstop.go), and the contract
+// close reports, which go in band and are no API request.
 
 import (
 	"context"
@@ -60,9 +68,14 @@ const memoryBoundScratchControlProviderCount = 16
 // Operations run one after the other for a per-operation measure.
 const memoryBoundScratchControlRunCount = 32
 
-// Operations held at once for an in-flight measure: four times the
-// budget-derived bound (memoryBoundScratchControlInFlightBound).
+// Cold peer key lookups held at once (checkMemoryBoundScratchControlColdLookups).
 const memoryBoundScratchControlInFlightCount = 32
+
+// API requests held at once for an in-flight measure: four times the
+// requests' concurrency limit (memoryBoundScratchControlRequestBound), 128.
+func memoryBoundScratchControlRequestInFlightCount() int {
+	return 4 * memoryBoundScratchControlRequestBound()
+}
 
 // Window clients set up one after the other, and at once: a tunnel start's
 // restored windows ask for about this many exits together.
@@ -79,7 +92,6 @@ const memoryBoundScratchControlCloseInFlightCount = 1024
 // its JSON, the answer read into the ledger and decoded, and the destinations
 // built from it.
 func TestMemoryBoundScratchControlDiscoveryPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "window discovery: 116-122 KB allocated per op (a 16-provider answer), 1.11-1.40 MB retained by 32 in flight (35-44 KB each) with 64-65 goroutines, charged 8811 B per op (the answer's body while read) and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{providerCount: memoryBoundScratchControlProviderCount})
 	if remote == nil {
 		return
@@ -98,7 +110,6 @@ func TestMemoryBoundScratchControlDiscoveryPerOperation(t *testing.T) {
 // Window discoveries held at the platform, as every window of a tunnel start
 // and each window's refill ask at once.
 func TestMemoryBoundScratchControlDiscoveryInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "window discovery: 116-122 KB allocated per op (a 16-provider answer), 1.11-1.40 MB retained by 32 in flight (35-44 KB each) with 64-65 goroutines, charged 8811 B per op (the answer's body while read) and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{providerCount: memoryBoundScratchControlProviderCount})
 	if remote == nil {
 		return
@@ -114,23 +125,28 @@ func TestMemoryBoundScratchControlDiscoveryInFlight(t *testing.T) {
 	// the connection the discoveries share
 	discover()
 	var waitGroup sync.WaitGroup
-	remote.checkInFlight(
-		"window discovery", "/network/find-providers2", memoryBoundScratchControlInFlightCount, 1, device.usedByteCount,
-		func(int) {
+	remote.checkInFlight(memoryBoundScratchControlInFlightOperations{
+		name:             "window discovery",
+		path:             "/network/find-providers2",
+		heldPerOperation: 1,
+		admittedCount:    memoryBoundScratchControlRequestBound(),
+		charged:          device.usedByteCount,
+		waitQueued:       device.waitQueued,
+		start: func(i int, ready <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
+				memoryBoundScratchControlParkCaller(ready)
 				discover()
 			}()
 		},
-		waitGroup.Wait,
-	)
+		join: waitGroup.Wait,
+	}, memoryBoundScratchControlRequestInFlightCount())
 }
 
 // The mint of a network client for one exit: the request with its idempotency
 // key, the answer and the credential parsed from it.
 func TestMemoryBoundScratchControlMintPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "network client mint: 51-56 KB allocated per op, 1.16-1.35 MB retained by 32 in flight (36-42 KB each) with 64 goroutines, charged 336 B per op and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -147,7 +163,6 @@ func TestMemoryBoundScratchControlMintPerOperation(t *testing.T) {
 
 // Mints held at the platform, one for each exit the windows ask for at once.
 func TestMemoryBoundScratchControlMintInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "network client mint: 51-56 KB allocated per op, 1.16-1.35 MB retained by 32 in flight (36-42 KB each) with 64 goroutines, charged 336 B per op and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -161,24 +176,29 @@ func TestMemoryBoundScratchControlMintInFlight(t *testing.T) {
 	}
 	mint()
 	var waitGroup sync.WaitGroup
-	remote.checkInFlight(
-		"network client mint", "/network/auth-client", memoryBoundScratchControlInFlightCount, 1, device.usedByteCount,
-		func(int) {
+	remote.checkInFlight(memoryBoundScratchControlInFlightOperations{
+		name:             "network client mint",
+		path:             "/network/auth-client",
+		heldPerOperation: 1,
+		admittedCount:    memoryBoundScratchControlRequestBound(),
+		charged:          device.usedByteCount,
+		waitQueued:       device.waitQueued,
+		start: func(i int, ready <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
+				memoryBoundScratchControlParkCaller(ready)
 				mint()
 			}()
 		},
-		waitGroup.Wait,
-	)
+		join: waitGroup.Wait,
+	}, memoryBoundScratchControlRequestInFlightCount())
 }
 
 // One exit's setup, as the window's expansion makes it: the mint, the window
 // client with its encryption manager and self-signed certificate, its
 // processed key registration and its provide secret registration.
 func TestMemoryBoundScratchControlExitSetupPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "exit setup: 287-294 KB allocated per exit, 3.88-4.18 MB retained by 16 in flight (243-261 KB each) with 192 goroutines, charged 446 B per exit and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -194,8 +214,11 @@ func TestMemoryBoundScratchControlExitSetupPerOperation(t *testing.T) {
 
 // The tunnel start's burst: the windows' exits set up at once, each held at
 // its key and provide registrations (two connect/control requests an exit).
+// The window mints ahead and pools the args as candidates, and the mint is a
+// request of its own (the mint tests), so each exit's caller mints before the
+// baseline and the measure is the setups' (NewClientContext,
+// ExitSetupMemoryByteCount).
 func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "exit setup: 287-294 KB allocated per exit, 3.88-4.18 MB retained by 16 in flight (243-261 KB each) with 192 goroutines, charged 446 B per exit and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -205,23 +228,31 @@ func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
 	exits := newMemoryBoundScratchControlExits(t, device.ctx, generator)
 	exits.setup()
 	var waitGroup sync.WaitGroup
-	remote.checkInFlight(
-		"exit setup", "/connect/control", memoryBoundScratchControlExitInFlightCount, 2, device.usedByteCount,
-		func(int) {
+	remote.checkInFlight(memoryBoundScratchControlInFlightOperations{
+		name:             "exit setup",
+		path:             "/connect/control",
+		heldPerOperation: 2,
+		admittedCount:    memoryBoundScratchControlExitSetupBound(),
+		charged:          device.usedByteCount,
+		waitQueued:       device.waitQueued,
+		start: func(i int, ready <-chan struct{}) {
+			args := exits.mint()
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				exits.setup()
+				memoryBoundScratchControlParkCaller(ready)
+				if args != nil {
+					exits.setupMinted(args)
+				}
 			}()
 		},
-		waitGroup.Wait,
-	)
+		join: waitGroup.Wait,
+	}, memoryBoundScratchControlExitInFlightCount)
 }
 
 // One contract, created through the client's api control and taken, as a send
 // sequence asks for its first contract to a destination.
 func TestMemoryBoundScratchControlContractCreatePerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract create: 56-59 KB allocated per op, 1.07-1.37 MB retained by 32 in flight (33-43 KB each) with 64-65 goroutines, charged 151 B per op and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -242,7 +273,6 @@ func TestMemoryBoundScratchControlContractCreatePerOperation(t *testing.T) {
 // Contract requests held at the platform, as every exit of a tunnel start asks
 // for its first contract at once.
 func TestMemoryBoundScratchControlContractCreateInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract create: 56-59 KB allocated per op, 1.07-1.37 MB retained by 32 in flight (33-43 KB each) with 64-65 goroutines, charged 151 B per op and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -259,26 +289,39 @@ func TestMemoryBoundScratchControlContractCreateInFlight(t *testing.T) {
 	manager.CreateContract(contractKey, 0, 0)
 	take(contractKey)
 	contractKeys := []ContractKey{}
-	remote.checkInFlight(
-		"contract create", "/connect/control", memoryBoundScratchControlInFlightCount, 1, device.usedByteCount,
-		func(int) {
+	var waitGroup sync.WaitGroup
+	remote.checkInFlight(memoryBoundScratchControlInFlightOperations{
+		name:             "contract create",
+		path:             "/connect/control",
+		heldPerOperation: 1,
+		admittedCount:    memoryBoundScratchControlRequestBound(),
+		charged:          device.usedByteCount,
+		waitQueued:       device.waitQueued,
+		// the caller hands its request to the api's goroutine, which waits
+		// in admission in its place
+		start: func(i int, ready <-chan struct{}) {
 			contractKey := memoryBoundContractKey()
 			contractKeys = append(contractKeys, contractKey)
-			manager.CreateContract(contractKey, 0, 0)
+			waitGroup.Add(1)
+			go func() {
+				defer waitGroup.Done()
+				memoryBoundScratchControlParkCaller(ready)
+				manager.CreateContract(contractKey, 0, 0)
+			}()
 		},
-		func() {
+		join: func() {
+			waitGroup.Wait()
 			for _, contractKey := range contractKeys {
 				take(contractKey)
 			}
 			contractKeys = nil
 		},
-	)
+	}, memoryBoundScratchControlRequestInFlightCount())
 }
 
 // A window client's key rotation, registered with the platform (Ed25519, its
 // post-quantum key left off as the generator leaves it).
 func TestMemoryBoundScratchControlKeyRegistrationPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "client key registration: 44-52 KB allocated per op, in flight in the exit setup's measure, charged 55 B per op")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -308,7 +351,6 @@ func TestMemoryBoundScratchControlKeyRegistrationPerOperation(t *testing.T) {
 // A device client's key rotation, published with its post-quantum key: the
 // ML-DSA-87 key derived from the seed and its binding signed.
 func TestMemoryBoundScratchControlPostQuantumKeyRegistrationPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "post-quantum client key registration: 305-340 KB allocated per op (209 KB of it the ML-DSA-87 key and binding), charged 55 B per op")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -337,7 +379,6 @@ func TestMemoryBoundScratchControlPostQuantumKeyRegistrationPerOperation(t *test
 // The lookup of a peer's identity key, as a required window client's
 // encryption prefilter makes for each candidate.
 func TestMemoryBoundScratchControlPeerKeyLookupPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "peer key lookup: 12.5 KB allocated per op (one attempt once a route answered; 34-37 KB with the three or four racing copies before the api race bounds), 0.94-0.98 MB retained by 32 in flight on one route (29-31 KB each) with 64 goroutines, charged 61 B per op and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -356,7 +397,6 @@ func TestMemoryBoundScratchControlPeerKeyLookupPerOperation(t *testing.T) {
 // Peer key lookups held at the platform, one for each candidate the windows
 // evaluate at once.
 func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "peer key lookup: 12.5 KB allocated per op (one attempt once a route answered; 34-37 KB with the three or four racing copies before the api race bounds), 0.94-0.98 MB retained by 32 in flight on one route (29-31 KB each) with 64 goroutines, charged 61 B per op and 0 B in flight")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -383,17 +423,23 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 	}
 	lookup()
 	var waitGroup sync.WaitGroup
-	remote.checkInFlight(
-		"peer key lookup", "/key/", memoryBoundScratchControlInFlightCount, 1, device.usedByteCount,
-		func(int) {
+	remote.checkInFlight(memoryBoundScratchControlInFlightOperations{
+		name:             "peer key lookup",
+		path:             "/key/",
+		heldPerOperation: 1,
+		admittedCount:    memoryBoundScratchControlRequestBound(),
+		charged:          device.usedByteCount,
+		waitQueued:       device.waitQueued,
+		start: func(i int, ready <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
+				memoryBoundScratchControlParkCaller(ready)
 				lookup()
 			}()
 		},
-		waitGroup.Wait,
-	)
+		join: waitGroup.Wait,
+	}, memoryBoundScratchControlRequestInFlightCount())
 }
 
 // Peer key lookups of distinct peers on a network no route has answered on,
@@ -403,8 +449,12 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 // one of the strategy's ApiRaceCopyMaxCount copy slots
 // (net_http_api_race.go): 32 lookups are 40 attempts at the platform at the
 // iOS 32 MiB. Before the bounds they were three or four attempts each as
-// their dials went, up to 128. The attempts' memory is still charged to no
-// ledger; this measures what they retain and checks their count.
+// their dials went, up to 128. The attempts' memory past each request's own
+// is charged to no ledger; this measures what they retain and checks their
+// count, with the device's strategy on no connect ledger, so every lookup
+// races at once: with the ledger its requests' concurrency limit lets 32
+// lookups run at a time and the rest wait their turn there, which
+// TestMemoryBoundScratchControlPeerKeyLookupInFlight measures.
 func TestMemoryBoundScratchControlPeerKeyLookupColdNetworkCopies(t *testing.T) {
 	checkMemoryBoundScratchControlColdLookups(t, memoryBoundScratchControlInFlightCount, 40)
 }
@@ -431,6 +481,7 @@ func checkMemoryBoundScratchControlColdLookups(t *testing.T, lookupCount int, wa
 		return
 	}
 	device := newMemoryBoundScratchControlDevice(t, remote)
+	device.strategy.SetResponseBodyBudget(nil)
 	if routes := device.routeDescriptions(); len(routes) != 5 {
 		t.Fatalf("routes %v, want the normal and the four resilient", routes)
 	}
@@ -464,10 +515,17 @@ func checkMemoryBoundScratchControlColdLookups(t *testing.T, lookupCount int, wa
 	}
 }
 
+// Operations run one after the other for the per-operation measure of the
+// three that run on their caller's goroutine, which allocate nothing: enough
+// that the runtime's own rare allocations in the window, a P's timer heap
+// growing as the scavenger sleeps (16-48 B), come to less than a byte an
+// operation.
+const memoryBoundScratchControlCallerRunCount = 1024
+
 // The provider's check of a contract it receives, on the receive sequence's
-// goroutine.
+// goroutine, with the provide mode's keyed MAC: 0 B allocated per op (was
+// 514-688 B, an HMAC keyed for each contract), charged 0 B.
 func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract verification: 514-688 B allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -499,7 +557,7 @@ func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	storedContractHmac := SignStoredContract(settings.ContractManagerSettings, secret, storedContractBytes)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
 		if !manager.Verify(storedContractHmac, storedContractBytes, protocol.ProvideMode_Network) {
 			t.Fatal("the contract did not verify")
 		}
@@ -508,9 +566,10 @@ func TestMemoryBoundScratchControlContractVerifyPerOperation(t *testing.T) {
 }
 
 // A signature by the client's identity key and its check, as each peer
-// session's identity proof makes them.
+// session's identity proof makes them. The signature is the caller's output,
+// so it goes into the caller's array (SignTo): 0 B allocated per op (was
+// 66-241 B, Sign's new 64-B slice), charged 0 B.
 func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "client key signature: 66-241 B allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -525,8 +584,10 @@ func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
 	publicKey := keyManager.PublicKey()
 	data := make([]byte, 64)
 	rand.Read(data)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
-		if !VerifyClientKeySignature(publicKey, data, keyManager.Sign(data)) {
+	var signature [ed25519.SignatureSize]byte
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
+		keyManager.SignTo(&signature, data)
+		if !VerifyClientKeySignature(publicKey, data, signature[:]) {
 			t.Fatal("the signature did not verify")
 		}
 	})
@@ -534,9 +595,10 @@ func TestMemoryBoundScratchControlClientKeySignaturePerOperation(t *testing.T) {
 }
 
 // The verification of a peer's signed key history, two generations recovered
-// from their secp256k1 signatures.
+// from their secp256k1 signatures, on the stack: 0 B allocated per op (was
+// 46.2-47.0 KB: encoding/json, the predecessor verified and encoded again,
+// math/big), charged 0 B.
 func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "key history verification: 46.2-47.0 KB allocated per op on its caller's goroutine, charged 0 B")
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
 		return
@@ -544,7 +606,7 @@ func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
 	clientId := goldenClientKeyId()
 	history := goldenClientKeyHistory()
 	policy := goldenClientKeyPolicy(t)
-	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlRunCount, func() int64 { return 0 }, func(int) {
+	measure := measureMemoryBoundScratchControlPerOperation(t, memoryBoundScratchControlCallerRunCount, func() int64 { return 0 }, func(int) {
 		if _, _, err := VerifyClientKeyHistory(clientId, history, policy); err != nil {
 			t.Fatal(err)
 		}
@@ -554,9 +616,12 @@ func TestMemoryBoundScratchControlKeyHistoryVerifyPerOperation(t *testing.T) {
 
 // The report of one contract close, until its ControlSync waits for the
 // platform's acknowledgment. The client has no carrier, so nothing
-// acknowledges it, and the bubble's quiescence is the barrier.
+// acknowledges it, and the bubble's quiescence is the barrier. The client's
+// close report ledger charges each report CloseReportByteCount from its close
+// and CloseReportSyncByteCount while its ControlSync delivers it: 16.6 KiB
+// for the 4.8-5.8 KB a report allocates. Before the ledger nothing was
+// charged for 5.0-5.2 KB.
 func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract close: 5.0-5.2 KB allocated per report, 834-929 KB retained by 1024 unacknowledged (16 goroutines: 8 delivering at once), charged 0 B")
 	if memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{}) == nil {
 		return
 	}
@@ -570,7 +635,11 @@ func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
 		if count < 1 {
 			t.Fatalf("close report bound %d", settings.ContractManagerSettings.CloseReportSyncMaxCount)
 		}
-		measure := measureMemoryBoundScratchControlPerOperation(t, count, func() int64 { return 0 }, func(int) {
+		reserved := func() int64 {
+			reservedByteCount, _ := manager.closeReportLedgerByteCounts()
+			return int64(reservedByteCount)
+		}
+		measure := measureMemoryBoundScratchControlPerOperation(t, count, reserved, func(int) {
 			manager.CloseContract(NewId(), kib(1), 0)
 			synctest.Wait()
 		})
@@ -579,9 +648,14 @@ func TestMemoryBoundScratchControlContractClosePerOperation(t *testing.T) {
 }
 
 // The reports of contracts closed while the platform does not answer, as an
-// outage or a network change closes every contract of a client at once.
+// outage or a network change closes every contract of a client at once. The
+// client's close report ledger holds what they retain: 1024 unacknowledged
+// reports, 8 of them delivering, are charged 384 KiB (256 bytes a report and
+// 16 KiB a ControlSync) and retain 220-229 KB of heap and 0-96 KiB of
+// stacks, with 16 goroutines. Before the reports waited as what their frames
+// are built from, 1024 retained 834-929 KB, and before the ledger nothing
+// was charged.
 func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
-	memoryBoundScratchControlUnbounded(t, "contract close: 5.0-5.2 KB allocated per report, 834-929 KB retained by 1024 unacknowledged (16 goroutines: 8 delivering at once), charged 0 B")
 	if memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{}) == nil {
 		return
 	}
@@ -596,9 +670,10 @@ func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
 			}
 			synctest.Wait()
 			during := readMemoryBoundScratchControlSample()
-			inFlight = newMemoryBoundScratchControlInFlight(count, first, before, during, 0)
+			_, charged := manager.closeReportLedgerByteCounts()
+			inFlight = newMemoryBoundScratchControlInFlight(count, first, before, during, int64(charged))
 		})
 		return
 	}
-	memoryBoundScratchControlCheckInFlight(t, "contract close", measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
+	memoryBoundScratchControlCheckInFlight(t, "contract close", memoryBoundScratchControlInFlightBound(), measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -650,5 +651,34 @@ func BenchmarkQuicSendFlightUpload(b *testing.B) {
 			conn.CloseWithError(0, "")
 			<-serverDone
 		})
+	}
+}
+
+// A stream that takes a write limiter, as quic-go's does, and writes all.
+type flightLimitTestStream struct {
+	flightTestStream
+}
+
+func (self *flightLimitTestStream) WriteWithLimit(b []byte, limiter func(int) int) (int, error) {
+	return len(b), nil
+}
+
+// A write through the flight's writer passes the writer's limiter, made once
+// with the writer, to the stream, and allocates nothing for it: the method
+// value it passed for each write was a closure the runtime allocated
+// (memory_bound_scratch_transport_test.go, the h3 stream message).
+func TestQuicSendFlightWriterPassesItsLimiterWithoutAllocating(t *testing.T) {
+	flight := newQuicSendFlight()
+	defer flight.close()
+	stream := &flightLimitTestStream{flightTestStream: flightTestStream{ctx: t.Context()}}
+	writer := flight.newWriter(stream)
+	chunk := make([]byte, 1024)
+	allocations := testing.AllocsPerRun(1000, func() {
+		if n, err := writer.Write(chunk); n != len(chunk) || err != nil {
+			panic(fmt.Sprintf("write n=%d err=%v", n, err))
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("a write allocated %f objects, want 0", allocations)
 	}
 }

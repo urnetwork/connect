@@ -132,7 +132,7 @@ func TestRetainedResendFanoutRetryResizeAndTeardown(t *testing.T) {
 	for _, seq := range sequences {
 		if len(seq.sendItems) > 0 {
 			item := seq.sendItems[0]
-			if !item.reserveFrameRewrite(1400, 1, false) || item.reserveFrameRewrite(6000, 1, false) {
+			if !item.reserveFrameRewrite(seq.rewriteReserve.Load(), 1400) || item.reserveFrameRewrite(seq.rewriteReserve.Load(), 6000) {
 				t.Fatal("rewrite did not preserve its pre-reserved envelope or escaped shrink")
 			}
 			seq.resendQueue.Add(item)
@@ -150,10 +150,11 @@ func TestRetainedResendFanoutRetryResizeAndTeardown(t *testing.T) {
 	// A larger rewrite acquires only growth, and that growth has one owner.
 	budget.SetTotalByteCount(kib(64))
 	item := &sendItem{}
-	if !item.reserveMemory(budget, charge) || !item.reserveFrameRewrite(6000, 1, false) {
+	if !item.reserveMemory(budget, charge) || !item.reserveFrameRewrite(nil, 6000) {
 		t.Fatal("available rewrite capacity was refused")
 	}
-	if budget.UsedByteCount() != item.retainedMemoryByteCount(6000, 1, false) {
+	// the item is charged what it holds with the larger wire
+	if budget.UsedByteCount() != retainedAllocationByteCount(retainedMessageCapacity(6000))+item.heldOwnerByteCount() {
 		t.Fatal("rewrite growth was not charged exactly")
 	}
 	item.messagePoolReturn()

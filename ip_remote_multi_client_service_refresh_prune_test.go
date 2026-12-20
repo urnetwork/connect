@@ -209,7 +209,7 @@ func masterServiceRefreshFailureCensus(t *testing.T, f *earlyIdleRefusalFixture)
 		"inbound":           f.update.receivedInbound.Load(),
 		"source_reset":      f.update.sourceReset.Load(),
 		"sequence_close":    f.update.sequenceCloseReady.Load(),
-		"canceled":          f.update.ctx.Err() != nil,
+		"canceled":          f.update.IsDone(),
 	}
 	if owner != nil && owner.references > 0 {
 		updateState["owner_refs"], updateState["owner_serial"], updateState["owner_lineage"] = owner.references, owner.serial, owner.retryLineage

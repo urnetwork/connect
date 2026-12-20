@@ -58,6 +58,9 @@ type TransferMemoryBudget struct {
 	// The total at construction, immutable. A root's live total below it is
 	// a limit its children's promises follow.
 	nominalByteCount ByteCount
+	// Whether the budget's total follows its admission root's live limit
+	// (NewTransferMemoryBudgetFollowingRootWithParent), immutable.
+	followsRootLimit bool
 	usedByteCount    atomic.Int64
 	// Encoded quota already backed by a physical owner on another branch.
 	// It limits this branch without charging its shared ancestors again.
@@ -70,6 +73,18 @@ type TransferMemoryBudget struct {
 	// a build/load/teardown cycle (the message pool counts pattern)
 	reservedByteCount atomic.Int64
 	releasedByteCount atomic.Int64
+	// The memory of small work this budget and its descendants count beside
+	// what they admit (Count): never refused, never waited for, and never
+	// read by an admission.
+	countedByteCount atomic.Int64
+	// cumulative counters of Count and Uncount, as reservedByteCount and
+	// releasedByteCount are of the admissions
+	countedTotalByteCount   atomic.Int64
+	uncountedTotalByteCount atomic.Int64
+
+	// State retained against this budget that gives way to its owner's work in
+	// progress (tryReserveReclaiming).
+	retainers memoryRetainers
 
 	notify atomic.Pointer[transferMemoryBudgetNotify]
 	// Closed by a change of any total in the tree, and only by that. Only the
@@ -188,6 +203,34 @@ func NewTransferMemoryBudgetWithParent(totalByteCount ByteCount, parent *Transfe
 	return budget
 }
 
+// NewTransferMemoryBudgetFollowingRootWithParent creates an exact-admission
+// child, as NewTransferMemoryBudgetWithParent does, whose total follows its
+// admission root's live limit: totalByteCount while the root is at or above
+// its nominal total, and totalByteCount scaled by the root's live share of its
+// nominal total while an owner that bounds the root's memory (the sdk's memory
+// brake, its measured headroom cap) has lowered it (rootShareByteCount). So the
+// budget's room shrinks in proportion as the root is cut and returns as the
+// cut lifts; the root's change wakes its waiters (SetTotalByteCount). A lower
+// total admits nothing new above it and evicts nothing: what the budget holds
+// stays held and drains as its owners release it. TotalByteCount, Available
+// and every admission read the followed total; SetTotalByteCount sets the
+// total it follows from. Without a parent it is a plain budget.
+func NewTransferMemoryBudgetFollowingRootWithParent(totalByteCount ByteCount, parent *TransferMemoryBudget) *TransferMemoryBudget {
+	budget := NewTransferMemoryBudgetWithParent(totalByteCount, parent)
+	budget.followsRootLimit = parent != nil
+	return budget
+}
+
+// The budget's total as its admissions read it: its own total, scaled by its
+// admission root's live share when it follows the root's limit.
+func (self *TransferMemoryBudget) liveTotalByteCount() ByteCount {
+	total := self.totalByteCount.Load()
+	if self.followsRootLimit {
+		return self.rootShareByteCount(total)
+	}
+	return total
+}
+
 // Parent returns the immutable admission parent, or nil for a root/legacy pool.
 func (self *TransferMemoryBudget) Parent() *TransferMemoryBudget {
 	return self.parent
@@ -200,8 +243,10 @@ func (self *TransferMemoryBudget) admissionRoot() *TransferMemoryBudget {
 	return self
 }
 
+// The budget's total: for a budget that follows its root's limit, the total
+// it follows from scaled by the root's live share (liveTotalByteCount).
 func (self *TransferMemoryBudget) TotalByteCount() ByteCount {
-	return self.totalByteCount.Load()
+	return self.liveTotalByteCount()
 }
 
 // SetTotalByteCount retunes the budget capacity live (e.g. reallocating the
@@ -299,14 +344,14 @@ func (self *TransferMemoryBudget) removeFloor(byteCount ByteCount) {
 // the path. Admission still consults Available; the ceiling does not.
 func (self *TransferMemoryBudget) LendableByteCount(ownFloorByteCount ByteCount) ByteCount {
 	otherFloors := max(0, ByteCount(self.floorByteCount.Load())-max(0, ownFloorByteCount))
-	return max(0, self.totalByteCount.Load()-otherFloors)
+	return max(0, self.liveTotalByteCount()-otherFloors)
 }
 
 // Available is the unreserved remainder of the budget
 func (self *TransferMemoryBudget) Available() ByteCount {
-	available := max(0, self.totalByteCount.Load()-self.usedByteCount.Load()-self.quotaByteCount.Load())
+	available := max(0, self.liveTotalByteCount()-self.usedByteCount.Load()-self.quotaByteCount.Load())
 	for parent := self.parent; parent != nil; parent = parent.parent {
-		available = min(available, max(0, parent.totalByteCount.Load()-parent.usedByteCount.Load()-parent.quotaByteCount.Load()))
+		available = min(available, max(0, parent.liveTotalByteCount()-parent.usedByteCount.Load()-parent.quotaByteCount.Load()))
 	}
 	return available
 }
@@ -342,6 +387,29 @@ func (self *TransferMemoryBudget) TryReserve(byteCount ByteCount) bool {
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
 	return self.tryReserveWithLock(byteCount)
+}
+
+// As TryReserve, for work in progress that retained state gives way to: what
+// the budget lacks is taken from its retainers first. The caller must hold no
+// lock a retainer takes.
+func (self *TransferMemoryBudget) tryReserveReclaiming(byteCount ByteCount) bool {
+	for !self.TryReserve(byteCount) {
+		if !self.reclaim(byteCount) {
+			return false
+		}
+	}
+	return true
+}
+
+// Makes room for byteCount of work in progress from the retained state
+// (memoryRetainers.reclaim), and reports whether the budget has it.
+func (self *TransferMemoryBudget) reclaim(byteCount ByteCount) bool {
+	if byteCount < 0 || self.liveTotalByteCount() < byteCount {
+		return false
+	}
+	return self.retainers.reclaim(func() ByteCount {
+		return byteCount - self.Available()
+	})
 }
 
 func (self *TransferMemoryBudget) tryReserveWithLock(byteCount ByteCount) bool {
@@ -380,7 +448,8 @@ func (self *TransferMemoryBudget) tryReserveHeadRecoveryWithLock(byteCount ByteC
 }
 
 // The total a head recovery reservation may fill: for the admission root, the
-// larger of its live limit and its nominal total; for any other budget, its total.
+// larger of its live limit and its nominal total; for any other budget, its
+// total, unscaled by the root's limit.
 func (self *TransferMemoryBudget) headRecoveryTotalByteCount() ByteCount {
 	total := self.totalByteCount.Load()
 	if self.parent == nil {
@@ -394,7 +463,7 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 		return false
 	}
 	for budget := self; budget != nil; budget = budget.parent {
-		total := budget.totalByteCount.Load()
+		total := budget.liveTotalByteCount()
 		if headRecovery {
 			total = budget.headRecoveryTotalByteCount()
 		}
@@ -408,6 +477,86 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 		budget.reservedByteCount.Add(byteCount)
 	}
 	return true
+}
+
+// As TryReserve, but only while the budget's admission root holds nothing: the
+// work a memory backstop over its line lets through, one at a time
+// (MemoryBackstop.waitTurn). A reservation larger than the budget's total is
+// refused, as TryReserve refuses it.
+func (self *TransferMemoryBudget) tryReserveAlone(byteCount ByteCount) bool {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	if 0 < root.usedByteCount.Load()+root.quotaByteCount.Load() {
+		return false
+	}
+	return self.tryReserveWithLock(byteCount)
+}
+
+// Counts byteCount of memory held by small work, in this budget and each of
+// its ancestors, beside what they admit (owner 2026-12-19: count all, limit
+// the big). Only large work is admitted against a budget and may wait for it
+// (TryReserve, tryReserveOrQueue); small work (a flow's state, a race, a stats
+// path, a probe, a request's encodings and stacks) is counted, never refused
+// and never waited for, and no admission reads the count: a large operation
+// never waits on room small work holds, so nothing needed to free a share
+// waits on that share, and the small work's own count caps bound it. The
+// owner's memory report shows the count with what is admitted
+// (HeldByteCount), and the measured memory backstop (memory_backstop.go)
+// stops new work when the real memory nears its line. The caller gives back
+// exactly what it counted with Uncount. Never blocks; takes no lock.
+func (self *TransferMemoryBudget) Count(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	for budget := self; budget != nil; budget = budget.parent {
+		budget.countedByteCount.Add(int64(byteCount))
+		budget.countedTotalByteCount.Add(int64(byteCount))
+	}
+}
+
+// Gives back byteCount that Count counted.
+func (self *TransferMemoryBudget) Uncount(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	for budget := self; budget != nil; budget = budget.parent {
+		budget.uncountedTotalByteCount.Add(int64(byteCount))
+		if counted := budget.countedByteCount.Add(-int64(byteCount)); counted < 0 {
+			DefaultLogger().Errorf("[tmb]uncount below zero (%d)", counted)
+		}
+	}
+}
+
+// As Count, for small work that retained state gives way to: once the budget
+// holds more than its total, counted with admitted, its retainers give back
+// what it holds past its total, or all they can spare (memoryRetainers.giveWay).
+// The caller must hold no lock a retainer takes.
+func (self *TransferMemoryBudget) countGivingWay(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	self.Count(byteCount)
+	self.retainers.giveWay(func() ByteCount {
+		return self.HeldByteCount() + ByteCount(self.quotaByteCount.Load()) - self.liveTotalByteCount()
+	})
+}
+
+// The memory small work counts in the budget and its descendants (Count).
+func (self *TransferMemoryBudget) CountedByteCount() ByteCount {
+	if self == nil {
+		return 0
+	}
+	return ByteCount(self.countedByteCount.Load())
+}
+
+// What the budget holds in all: what it admits (UsedByteCount) and what small
+// work counts in it (CountedByteCount).
+func (self *TransferMemoryBudget) HeldByteCount() ByteCount {
+	if self == nil {
+		return 0
+	}
+	return ByteCount(self.usedByteCount.Load() + self.countedByteCount.Load())
 }
 
 // Release returns bytes to the budget
@@ -518,7 +667,7 @@ func (self *TransferMemoryBudget) tryMoveReservation(target *TransferMemoryBudge
 		}
 	}
 	for budget := target; budget != nil; budget = budget.parent {
-		if !contains(self, budget) && budget.totalByteCount.Load()-budget.usedByteCount.Load()-budget.quotaByteCount.Load() < byteCount {
+		if !contains(self, budget) && budget.liveTotalByteCount()-budget.usedByteCount.Load()-budget.quotaByteCount.Load() < byteCount {
 			root.admissionLock.Unlock()
 			return false
 		}
@@ -659,7 +808,7 @@ func (self *TransferMemoryBudget) notifyEligibleCapacityWaiters() {
 		nextWaiter := waiter.nextCapacityWaiter
 		eligible := waiter.requiredByteCount <= availableByteCount
 		for budget := waiter.budget; eligible && budget != nil; budget = budget.parent {
-			eligible = waiter.requiredByteCount <= max(0, budget.totalByteCount.Load()-budget.usedByteCount.Load()-budget.quotaByteCount.Load()-granted[budget])
+			eligible = waiter.requiredByteCount <= max(0, budget.liveTotalByteCount()-budget.usedByteCount.Load()-budget.quotaByteCount.Load()-granted[budget])
 		}
 		if eligible {
 			self.removeCapacityWaiterWithLock(waiter)
@@ -686,6 +835,13 @@ func (self *TransferMemoryBudget) Counts() (reservedByteCount ByteCount, release
 	return self.reservedByteCount.Load(), self.releasedByteCount.Load()
 }
 
+// CountedCounts returns the cumulative byte counts small work counted in the
+// budget and its descendants, and gave back (Count, Uncount), as Counts
+// returns the admissions': counted-uncounted equals CountedByteCount.
+func (self *TransferMemoryBudget) CountedCounts() (countedByteCount ByteCount, uncountedByteCount ByteCount) {
+	return self.countedTotalByteCount.Load(), self.uncountedTotalByteCount.Load()
+}
+
 // TransferMemoryBudgetStats is one coherent exact-admission sample. Root
 // counters already include descendants; never sum them with child counters.
 type TransferMemoryBudgetStats struct {
@@ -695,6 +851,8 @@ type TransferMemoryBudgetStats struct {
 	UsedByteCount     ByteCount
 	ReservedByteCount ByteCount
 	ReleasedByteCount ByteCount
+	// What small work counts beside UsedByteCount (Count)
+	CountedByteCount ByteCount
 }
 
 func (self *TransferMemoryBudget) Stats() TransferMemoryBudgetStats {
@@ -727,11 +885,12 @@ func (self *TransferMemoryBudget) StatsWithDescendants(descendants ...*TransferM
 
 func (self *TransferMemoryBudget) statsWithLock() TransferMemoryBudgetStats {
 	return TransferMemoryBudgetStats{
-		TotalByteCount:    self.totalByteCount.Load(),
+		TotalByteCount:    self.liveTotalByteCount(),
 		UsedByteCount:     self.usedByteCount.Load(),
 		QuotaByteCount:    self.quotaByteCount.Load(),
 		ReservedByteCount: self.reservedByteCount.Load(),
 		ReleasedByteCount: self.releasedByteCount.Load(),
+		CountedByteCount:  ByteCount(self.countedByteCount.Load()),
 	}
 }
 

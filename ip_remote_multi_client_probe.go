@@ -521,6 +521,10 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 			return nil, false
 		}
 
+		// a probe and its questions are counted in the flows' ledger until
+		// it closes (ip_remote_multi_client_flow_memory.go)
+		flowMemoryByteCount := self.countFlowProbeWithLock(len(dnsNames))
+
 		probe := &probeFlow{
 			target:      target,
 			ipPath:      ipPath,
@@ -540,9 +544,10 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 			}
 		}
 		update := newMultiClientChannelUpdate(self.probeCtx(), ipPath)
+		update.holdFlowMemory(self.flowMemoryBudget(), flowMemoryByteCount)
 		update.probe = probe
 		if len(dnsNames) != 0 {
-			probe.resolverCtx = update.ctx
+			probe.resolverCtx = update.context()
 		}
 		update.activityTime = time.Now()
 		update.selectAffinityClient(client)

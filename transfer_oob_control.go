@@ -242,6 +242,28 @@ func NewApiOutOfBandControlWithApi(api *BringYourApi) *ApiOutOfBandControl {
 	}
 }
 
+// Counts byteCount in the API share of the control's strategy for work its
+// client does on the way to a request of the control, a post-quantum key's
+// derivation for its registration (ClientSettings.PostQuantumKeyMemoryByteCount;
+// net_http_api_memory.go): small work, never refused or held for the share.
+// The work makes no request while it holds it. Returns the release; nothing
+// is counted without a share. An error, with nothing counted, when ctx ended
+// first.
+func (self *ApiOutOfBandControl) reserveApiMemory(ctx context.Context, byteCount ByteCount) (func(), error) {
+	if byteCount <= 0 {
+		return func() {}, nil
+	}
+	// work of an operation that covers the control's requests is its own
+	if memory := self.api.requestOperation.Load(); memory != nil && memory.lease() {
+		return memory.endLease, nil
+	}
+	_, _, end, err := self.api.clientStrategy.beginApiOperation(ctx, byteCount, apiOperationCounted)
+	if err != nil {
+		return nil, err
+	}
+	return end, nil
+}
+
 // SetByJwt updates the bearer token used by future out-of-band control
 // requests. Long-lived clients call this when their renewable client JWT is
 // rotated; BringYourApi provides the synchronization for concurrent sends.

@@ -151,7 +151,7 @@ func TestRegistrableDomain(t *testing.T) {
 // records the full name.
 func TestSniSnifferEchRecordsRegistrableDomain(t *testing.T) {
 	var captured []string
-	sniffer := newSniSniffer(DefaultSniSettings, func(dstAddr netip.Addr, serverName string) {
+	sniffer := newSniSniffer(DefaultSniSettings, nil, func(dstAddr netip.Addr, serverName string) {
 		captured = append(captured, serverName)
 	})
 
@@ -172,7 +172,7 @@ func TestSniSnifferEchRecordsRegistrableDomain(t *testing.T) {
 func TestSniSnifferSingleSegment(t *testing.T) {
 	var captured []string
 	var capturedAddr netip.Addr
-	sniffer := newSniSniffer(DefaultSniSettings, func(dstAddr netip.Addr, serverName string) {
+	sniffer := newSniSniffer(DefaultSniSettings, nil, func(dstAddr netip.Addr, serverName string) {
 		capturedAddr = dstAddr
 		captured = append(captured, serverName)
 	})
@@ -194,7 +194,7 @@ func TestSniSnifferSingleSegment(t *testing.T) {
 
 func TestSniSnifferSplitSegments(t *testing.T) {
 	var captured []string
-	sniffer := newSniSniffer(DefaultSniSettings, func(dstAddr netip.Addr, serverName string) {
+	sniffer := newSniSniffer(DefaultSniSettings, nil, func(dstAddr netip.Addr, serverName string) {
 		captured = append(captured, serverName)
 	})
 
@@ -225,7 +225,7 @@ func TestSniSnifferSplitSegments(t *testing.T) {
 // routing policy needlessly fall back to the destination address.
 func TestSniSnifferReassemblesPaddedClientHello(t *testing.T) {
 	var captured []string
-	sniffer := newSniSniffer(DefaultSniSettings, func(dstAddr netip.Addr, serverName string) {
+	sniffer := newSniSniffer(DefaultSniSettings, nil, func(dstAddr netip.Addr, serverName string) {
 		captured = append(captured, serverName)
 	})
 
@@ -252,7 +252,7 @@ func TestSniSnifferReassemblesPaddedClientHello(t *testing.T) {
 
 func TestSniSnifferIgnores(t *testing.T) {
 	captured := 0
-	sniffer := newSniSniffer(DefaultSniSettings, func(netip.Addr, string) { captured++ })
+	sniffer := newSniSniffer(DefaultSniSettings, nil, func(netip.Addr, string) { captured++ })
 
 	// a bare :443 segment with no ClientHello payload (e.g. an ACK) records nothing
 	sniffer.observe(tls443Packet(t, "10.0.0.5", "1.2.3.4", 40003, nil))

@@ -78,12 +78,22 @@ func (self *RemoteUserNatMultiClient) reserveAffinityTransition(
 	if self.ctx.Err() != nil || previous == nil || previous.isProbe() ||
 		self.affinityUpdateWithLock(path) != previous || self.affinityTransitions[previous] != nil ||
 		self.affinityDeliveryActiveWithLock(path) ||
-		!time.Now().Before(deadline) || !previous.closeAffinityDelivery() {
+		!time.Now().Before(deadline) {
+		return nil
+	}
+	// the renewal's generation is counted in the flows' ledger before it is
+	// built (ip_remote_multi_client_flow_memory.go)
+	flowMemoryByteCount := self.countFlowRenewal()
+	if !previous.closeAffinityDelivery() {
+		if 0 < flowMemoryByteCount {
+			self.settings.FlowMemoryBudget.Uncount(flowMemoryByteCount)
+		}
 		return nil
 	}
 	previous.stateLock.Lock()
 	previous.affinitySources.closed = true
 	next := newMultiClientChannelUpdate(self.ctx, path)
+	next.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 	// Renewal starts an ordinary race, including previous healthy candidates.
 	// Keep first-answer SYN authority without inheriting historical source bans.
 	next.affinitySources.renewal = true
@@ -149,25 +159,27 @@ func (self *multiClientAffinityTransition) admit() {
 // A new generation joins measurement/donor indexes only after real admission.
 // It deliberately performs no inheritance: its fresh race creates its origin.
 func (self *RemoteUserNatMultiClient) joinRenewedAffinityWithLock(update *multiClientChannelUpdate) {
-	var paths []*IpPath
+	// the keys are values in an array of this stack (see sendUpdate)
+	var pathArray [4]IpPath
+	var paths []IpPath
 	if self.settings.DestinationAffinity {
-		paths = self.affinityIpPathsWithLock(update.ipPath)
+		paths = self.appendAffinityIpPathsWithLock(pathArray[:0], update.ipPath)
 	}
 	if update.pinAppId != "" {
-		paths = []*IpPath{{ServerName: appAffinityName(update.pinAppId)}}
+		paths = append(pathArray[:0], IpPath{ServerName: appAffinityName(update.pinAppId)})
 	}
 	hardAffinity := update.pinned || self.reliabilitySettings().AffinityMaxTime > 0
 	for _, path := range paths {
 		switch update.ipPath.Version {
 		case 4:
 			key := path.ToIp4Path()
-			update.affinityIp4Paths[key] = true
+			update.affinityIp4Paths.add(key)
 			if hardAffinity {
 				self.joinAffinityIp4WithLock(key, update.ipPath.ToIp4Path(), time.Now())
 			}
 		case 6:
 			key := path.ToIp6Path()
-			update.affinityIp6Paths[key] = true
+			update.affinityIp6Paths.add(key)
 			if hardAffinity {
 				self.joinAffinityIp6WithLock(key, update.ipPath.ToIp6Path(), time.Now())
 			}

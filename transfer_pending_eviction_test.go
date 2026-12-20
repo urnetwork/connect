@@ -368,10 +368,15 @@ func TestPendingEvictionLayoutIsCoveredByActualRetainedBudget(t *testing.T) {
 			charged += item.QueueByteCount()
 		}
 		f.sequence.resendQueue.stateLock.Unlock()
-		if charged == 0 || budget.UsedByteCount() != charged {
-			t.Fatalf("actual retained budget did not match live owners: used=%d charged=%d", budget.UsedByteCount(), charged)
+		// and the sequence's rewrite reserve
+		retained := charged
+		if reserve := f.sequence.rewriteReserve.Load(); reserve != nil {
+			retained += reserve.ReservedByteCount()
 		}
-		budget.SetTotalByteCount(charged)
+		if charged == 0 || budget.UsedByteCount() != retained {
+			t.Fatalf("actual retained budget did not match live owners: used=%d charged=%d retained=%d", budget.UsedByteCount(), charged, retained)
+		}
+		budget.SetTotalByteCount(retained)
 		beforeReserved, beforeReleased := budget.Counts()
 		for range 1024 {
 			duplicate := &windowRoundFrame{bytes: MessagePoolShareReadOnly(f.notice.bytes), ack: f.notice.ack}
@@ -379,7 +384,7 @@ func TestPendingEvictionLayoutIsCoveredByActualRetainedBudget(t *testing.T) {
 			f.wire.forward(duplicate, f.wire.senderIn)
 		}
 		afterReserved, afterReleased := budget.Counts()
-		if f.pendingCount() != 1 || budget.Available() != 0 || budget.UsedByteCount() != charged ||
+		if f.pendingCount() != 1 || budget.Available() != 0 || budget.UsedByteCount() != retained ||
 			beforeReserved != afterReserved || beforeReleased != afterReleased {
 			t.Fatal("duplicate notices multiplied owners or escaped/borrowed retained budget")
 		}

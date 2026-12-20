@@ -301,7 +301,11 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 			t.Fatalf("constructor profile differs from sealed arm: mtu=%d queue=%d read=%d maximum_batch=%d want_maximum_batch=%d", settings.Mtu, settings.SequenceBufferSize, settings.ReadBufferByteCount, settings.WriteBatchSize, privateTcpProfilePressureExpectedMaxBatchCount)
 		}
 		packetRoot := ByteCount(2048 + MessagePoolMetaByteCount)
-		baseClaim := kib(24) + ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + 4096 + 9*packetRoot + 16*128
+		// the flow's lifetime claim: its own state and its six goroutines'
+		// stacks (TcpBufferSettings.FlowMemoryByteCount, FlowStackByteCount),
+		// then its recovery flight, read buffer, three prepaid controls and
+		// queue slots; the packets it returns are charged as it builds them
+		baseClaim := kib(12) + kib(42) + ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + 4096 + 3*packetRoot + 16*128
 		flowClaim := baseClaim + privateTcpProfilePressureExpectedColdWorkspaceBytes + ByteCount(2*(privateTcpProfilePressureExpectedColdBatchCount-2))*packetRoot
 		if natTcpFlowMemoryByteCount(settings) != flowClaim {
 			t.Fatal("actual constructor charge differs from independently pinned queue/held-root/workspace ledger")
@@ -313,8 +317,11 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 		if fixture.budget.UsedByteCount() != fixed || fixture.root.UsedByteCount() != fixed+fixture.rootSiblingBytes {
 			t.Fatal("actual fallback/provider generation topology differs from pinned fixed claims")
 		}
-		fanout := int((fixture.budget.TotalByteCount() - fixed) / flowClaim)
-		baselineFanout := int((fixture.budget.TotalByteCount() - fixed) / baseClaim)
+		// the flows' claims leave the room flows move data in free
+		// (natFlowProgressByteCount)
+		room := natFlowProgressByteCount(settings.Mtu)
+		fanout := int((fixture.budget.TotalByteCount() - fixed - room) / flowClaim)
+		baselineFanout := int((fixture.budget.TotalByteCount() - fixed - room) / baseClaim)
 		if fanout < 2 || settings.UserLimit < fanout || settings.GlobalLimit < fanout {
 			t.Fatal("FD cap or fixture prevented a memory-bound multi-flow census")
 		}

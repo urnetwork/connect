@@ -80,12 +80,6 @@ const (
 	MaxClientKeyRegistrationBytes = 8 * 1024
 )
 
-// secp256k1 group order and its half, for the low-s (non-malleable) check.
-var (
-	clientKeyCurveOrder     = secp256k1.S256().N
-	clientKeyCurveHalfOrder = new(big.Int).Rsh(secp256k1.S256().N, 1)
-)
-
 // The secp256k1 generator, and the group order as a field element, for
 // recovery without the base point table. Immutable after init.
 var (
@@ -106,7 +100,34 @@ var (
 		order.SetBytes(&n)
 		return order
 	}()
+	// n - 2, big-endian: the exponent of the scalar inverse
+	// (invertClientKeyScalar)
+	clientKeyCurveOrderMinusTwo = func() [32]byte {
+		var exponent [32]byte
+		new(big.Int).Sub(secp256k1.Params().N, big.NewInt(2)).FillBytes(exponent[:])
+		return exponent
+	}()
 )
+
+// Sets result to the inverse of value mod the group order n, for a nonzero
+// value: value^(n-2) (Fermat, n prime), by square and multiply over the bits
+// of n-2 with the library's scalar arithmetic. The value InverseValNonConst
+// computes, without its math/big round trip (568 B a call); about 256
+// squarings and 190 multiplications, all on the stack. The exponent and the
+// values recovery inverts are public, so its variable time exposes nothing.
+func invertClientKeyScalar(result *secp256k1.ModNScalar, value *secp256k1.ModNScalar) {
+	var inverse secp256k1.ModNScalar
+	inverse.SetInt(1)
+	for _, exponentByte := range clientKeyCurveOrderMinusTwo {
+		for bit := 7; 0 <= bit; bit -= 1 {
+			inverse.Square()
+			if exponentByte>>bit&1 == 1 {
+				inverse.Mul(value)
+			}
+		}
+	}
+	result.Set(&inverse)
+}
 
 var (
 	// ErrClientKeyRegistrationInvalid is returned for any registration or
@@ -179,10 +200,13 @@ func (self ClientKeyHistoryDomain) validate() error {
 	return nil
 }
 
-// payload is the fixed-width tagged signing encoding. The JSON spellings above
+// The width of the domain's signing encoding (appendPayload).
+const clientKeyHistoryDomainPayloadSize = 8 + 32 + 2 + clientKeyAddressSize + clientKeyAddressSize + 32 + 32 + 8
+
+// Appends the fixed-width tagged signing encoding. The JSON spellings above
 // are the storage encoding and are deliberately not the signing authority.
-func (self ClientKeyHistoryDomain) payload() []byte {
-	data := binary.BigEndian.AppendUint64(nil, self.ChainID)
+func (self ClientKeyHistoryDomain) appendPayload(data []byte) []byte {
+	data = binary.BigEndian.AppendUint64(data, self.ChainID)
 	data = append(data, self.GenesisHash[:]...)
 	data = binary.BigEndian.AppendUint16(data, self.Netuid)
 	data = append(data, self.Coordinator[:]...)
@@ -198,8 +222,11 @@ func (self ClientKeyHistoryDomain) Digest() ([32]byte, error) {
 	if err := self.validate(); err != nil {
 		return [32]byte{}, err
 	}
-	data := append([]byte(clientKeyDomainTag), 0)
-	return sha256.Sum256(append(data, self.payload()...)), nil
+	// built on the stack: the tag and the payload have fixed widths
+	var buffer [len(clientKeyDomainTag) + 1 + clientKeyHistoryDomainPayloadSize]byte
+	data := append(buffer[:0], clientKeyDomainTag...)
+	data = append(data, 0)
+	return sha256.Sum256(self.appendPayload(data)), nil
 }
 
 // ClientKeyEffectiveBoundary is the finalized chain identity the operator
@@ -219,8 +246,11 @@ func (self ClientKeyEffectiveBoundary) validate() error {
 	return nil
 }
 
-func (self ClientKeyEffectiveBoundary) payload() []byte {
-	data := binary.BigEndian.AppendUint64(nil, self.Epoch)
+// The width of the boundary's signing encoding (appendPayload).
+const clientKeyEffectiveBoundaryPayloadSize = 8 + 8 + 32
+
+func (self ClientKeyEffectiveBoundary) appendPayload(data []byte) []byte {
+	data = binary.BigEndian.AppendUint64(data, self.Epoch)
 	data = binary.BigEndian.AppendUint64(data, self.Block)
 	return append(data, self.Hash[:]...)
 }
@@ -268,8 +298,12 @@ func (self ClientKeyRegistration) Digest() ([32]byte, error) {
 		(self.Generation == 1) != (self.PreviousHash == ([32]byte{})) {
 		return [32]byte{}, fmt.Errorf("%w: identity, generation or key", ErrClientKeyRegistrationInvalid)
 	}
-	data := append([]byte(self.Schema), 0)
-	data = append(data, self.Domain.payload()...)
+	// built on the stack: the schema is one of the two, and every other field
+	// has a fixed width
+	var buffer [clientKeyRegistrationDigestMaxBytes]byte
+	data := append(buffer[:0], self.Schema...)
+	data = append(data, 0)
+	data = self.Domain.appendPayload(data)
 	data = append(data, self.ClientID[:]...)
 	if !self.isV2() {
 		data = append(data, self.NetworkID[:]...)
@@ -282,10 +316,16 @@ func (self ClientKeyRegistration) Digest() ([32]byte, error) {
 	}
 	data = append(data, self.PublicKey[:]...)
 	data = append(data, self.PreviousHash[:]...)
-	data = append(data, self.EffectiveBoundary.payload()...)
+	data = self.EffectiveBoundary.appendPayload(data)
 	data = append(data, self.Signer[:]...)
 	return sha256.Sum256(data), nil
 }
+
+// The widest signing encoding of a registration (Digest): the v1 schema, the
+// longer of the two, with its network id.
+const clientKeyRegistrationDigestMaxBytes = len(clientKeyRegistrationSchema) + 1 +
+	clientKeyHistoryDomainPayloadSize + 16 + 16 + 8 + 1 + 32 + 32 +
+	clientKeyEffectiveBoundaryPayloadSize + clientKeyAddressSize
 
 // VerifySignature checks that the signature is canonical and recovers to the
 // stated signer.
@@ -311,35 +351,44 @@ func (self ClientKeyRegistration) VerifySignature() error {
 
 // recoverClientKeySigner recovers the signer address from a canonical
 // recoverable signature over digest.
+//
+// Everything it builds is on the stack: the scalars, the compact signature,
+// the recovered point, its coordinates and the Keccak state, which stays
+// there because NewLegacyKeccak256 inlines and the hash's calls devirtualize.
 func recoverClientKeySigner(digest [32]byte, signature [clientKeySignatureSize]byte) (ClientKeyAddress, error) {
-	r := new(big.Int).SetBytes(signature[:32])
-	s := new(big.Int).SetBytes(signature[32:64])
-	v := signature[64]
 	// Non-malleable form only: r and s in [1, n-1], s in the lower half, and a
 	// recovery code of 0 or 1. A high-s twin of a valid signature verifies
 	// just as well, so accepting one would let a signed record be restated
 	// with different bytes -- and the content hash is what the chain links on.
+	// An overflow is a value at or past the group order n, and s past n/2 is
+	// over the half order.
+	var r, s secp256k1.ModNScalar
+	rOverflow := r.SetByteSlice(signature[:32])
+	sOverflow := s.SetByteSlice(signature[32:64])
+	v := signature[64]
 	if 1 < v ||
-		r.Sign() <= 0 || 0 <= r.Cmp(clientKeyCurveOrder) ||
-		s.Sign() <= 0 || 0 < s.Cmp(clientKeyCurveHalfOrder) {
+		rOverflow || r.IsZero() ||
+		sOverflow || s.IsZero() || s.IsOverHalfOrder() {
 		return ClientKeyAddress{}, fmt.Errorf("%w: signature is not canonical", ErrClientKeyRegistrationInvalid)
 	}
-	compact := make([]byte, clientKeySignatureSize)
+	var compact [clientKeySignatureSize]byte
 	compact[0] = clientKeyRecoveryMagic + v
 	copy(compact[1:], signature[:64])
-	publicKey, err := recoverClientKeyCompactPublicKey(compact, digest[:])
-	if err != nil || publicKey == nil {
+	publicKey, err := recoverClientKeyCompactPublicKey(compact[:], digest[:])
+	if err != nil {
 		return ClientKeyAddress{}, fmt.Errorf("%w: signature does not recover", ErrClientKeyRegistrationInvalid)
 	}
-	uncompressed := publicKey.SerializeUncompressed()
-	if len(uncompressed) != 65 {
-		return ClientKeyAddress{}, fmt.Errorf("%w: recovered key width", ErrClientKeyRegistrationInvalid)
-	}
+	// the address is over the coordinate bytes only, without the 0x04
+	// uncompressed-point tag
+	var point secp256k1.JacobianPoint
+	publicKey.AsJacobian(&point)
+	var coordinates [64]byte
+	point.X.PutBytesUnchecked(coordinates[:32])
+	point.Y.PutBytesUnchecked(coordinates[32:])
 	keccak := sha3.NewLegacyKeccak256()
-	// drop the leading 0x04 uncompressed-point tag; the address is over the
-	// coordinate bytes only
-	keccak.Write(uncompressed[1:])
-	sum := keccak.Sum(nil)
+	keccak.Write(coordinates[:])
+	var sum [32]byte
+	keccak.Sum(sum[:0])
 	var address ClientKeyAddress
 	copy(address[:], sum[len(sum)-clientKeyAddressSize:])
 	return address, nil
@@ -349,30 +398,32 @@ func recoverClientKeySigner(digest [32]byte, signature [clientKeySignatureSize]b
 // recovery byte of 27 to 34, then R and S. It accepts, rejects and recovers
 // exactly as ecdsa.RecoverCompact does (SEC1 4.1.6, Q = u1·G + u2·R), which
 // `TestClientKeyCompactRecoveryMatchesDecred` pins, except that u1·G uses the
-// generic multiplier. RecoverCompact's base point multiply builds decred's
+// generic multiplier and 1/r is taken by invertClientKeyScalar. RecoverCompact's base point multiply builds decred's
 // precomputed table on first use, 983,040 bytes kept for the life of the
 // process plus about 1.3 MB transient, and every post-quantum window client
 // checks a key history this way. A memory-limited extension cannot carry
 // that for a few recoveries; the generic multiply costs one more variable
 // point multiplication per recovery instead. The signature, digest and key
-// are public, so variable-time arithmetic exposes nothing secret.
-func recoverClientKeyCompactPublicKey(compact []byte, hash []byte) (*secp256k1.PublicKey, error) {
+// are public, so variable-time arithmetic exposes nothing secret. The key is
+// returned by value, so a caller that keeps no pointer to it keeps it on its
+// stack.
+func recoverClientKeyCompactPublicKey(compact []byte, hash []byte) (secp256k1.PublicKey, error) {
 	if len(compact) != clientKeySignatureSize {
-		return nil, fmt.Errorf("%w: compact signature width", ErrClientKeyRegistrationInvalid)
+		return secp256k1.PublicKey{}, fmt.Errorf("%w: compact signature width", ErrClientKeyRegistrationInvalid)
 	}
 	// The recovery byte also carries a compressed-key flag (4), which does
 	// not change the key. Bit 0 is the y parity of R, and bit 1 marks an x
 	// coordinate of R at or past the group order.
 	if compact[0] < clientKeyRecoveryMagic || clientKeyRecoveryMagic+4+3 < compact[0] {
-		return nil, fmt.Errorf("%w: recovery code", ErrClientKeyRegistrationInvalid)
+		return secp256k1.PublicKey{}, fmt.Errorf("%w: recovery code", ErrClientKeyRegistrationInvalid)
 	}
 	code := (compact[0] - clientKeyRecoveryMagic) & 3
 	var r, s secp256k1.ModNScalar
 	if overflow := r.SetByteSlice(compact[1:33]); overflow || r.IsZero() {
-		return nil, fmt.Errorf("%w: r out of range", ErrClientKeyRegistrationInvalid)
+		return secp256k1.PublicKey{}, fmt.Errorf("%w: r out of range", ErrClientKeyRegistrationInvalid)
 	}
 	if overflow := s.SetByteSlice(compact[33:]); overflow || s.IsZero() {
-		return nil, fmt.Errorf("%w: s out of range", ErrClientKeyRegistrationInvalid)
+		return secp256k1.PublicKey{}, fmt.Errorf("%w: s out of range", ErrClientKeyRegistrationInvalid)
 	}
 	var rBytes [32]byte
 	r.PutBytes(&rBytes)
@@ -381,21 +432,21 @@ func recoverClientKeyCompactPublicKey(compact []byte, hash []byte) (*secp256k1.P
 	if code&2 != 0 {
 		// x = r + n must still be below the field prime.
 		if x.IsGtOrEqPrimeMinusOrder() {
-			return nil, fmt.Errorf("%w: r + n is not a field element", ErrClientKeyRegistrationInvalid)
+			return secp256k1.PublicKey{}, fmt.Errorf("%w: r + n is not a field element", ErrClientKeyRegistrationInvalid)
 		}
 		x.Add(&clientKeyCurveOrderField)
 	}
 	x.Normalize()
 	var signingPoint secp256k1.JacobianPoint
 	if !secp256k1.DecompressY(&x, code&1 != 0, &signingPoint.Y) {
-		return nil, fmt.Errorf("%w: r is not on the curve", ErrClientKeyRegistrationInvalid)
+		return secp256k1.PublicKey{}, fmt.Errorf("%w: r is not on the curve", ErrClientKeyRegistrationInvalid)
 	}
 	signingPoint.X.Set(&x)
 	signingPoint.Z.SetInt(1)
 	// e = hash mod n, w = 1/r, u1 = -e·w, u2 = s·w
 	var e, w, u1, u2 secp256k1.ModNScalar
 	e.SetByteSlice(hash)
-	w.InverseValNonConst(&r)
+	invertClientKeyScalar(&w, &r)
 	u1.Mul2(&e, &w).Negate()
 	u2.Mul2(&s, &w)
 	var u1G, u2R, q secp256k1.JacobianPoint
@@ -403,10 +454,10 @@ func recoverClientKeyCompactPublicKey(compact []byte, hash []byte) (*secp256k1.P
 	secp256k1.ScalarMultNonConst(&u2, &signingPoint, &u2R)
 	secp256k1.AddNonConst(&u1G, &u2R, &q)
 	if q.X.IsZero() && q.Y.IsZero() || q.Z.IsZero() {
-		return nil, fmt.Errorf("%w: recovers the point at infinity", ErrClientKeyRegistrationInvalid)
+		return secp256k1.PublicKey{}, fmt.Errorf("%w: recovers the point at infinity", ErrClientKeyRegistrationInvalid)
 	}
 	q.ToAffine()
-	return secp256k1.NewPublicKey(&q.X, &q.Y), nil
+	return *secp256k1.NewPublicKey(&q.X, &q.Y), nil
 }
 
 // ContentHash is the immutable byte identity a successor links to. It is taken
@@ -426,6 +477,13 @@ func (self ClientKeyRegistration) ContentHash() ([32]byte, error) {
 
 // follows reports whether self is a valid successor of prior.
 func (self ClientKeyRegistration) follows(prior *ClientKeyRegistration) error {
+	return self.followsWithHash(prior, nil)
+}
+
+// follows, given prior's content hash when the caller has it. A caller that
+// verified prior and holds its canonical bytes has it as their hash, with no
+// second recovery of prior's signer and no encoding.
+func (self ClientKeyRegistration) followsWithHash(prior *ClientKeyRegistration, priorHash *[32]byte) error {
 	if err := self.VerifySignature(); err != nil {
 		return err
 	}
@@ -438,16 +496,19 @@ func (self ClientKeyRegistration) follows(prior *ClientKeyRegistration) error {
 	if prior.isV2() && !self.isV2() {
 		return fmt.Errorf("%w: a history returns from v2 to v1", ErrClientKeyRegistrationInvalid)
 	}
-	priorHash, err := prior.ContentHash()
-	if err != nil {
-		return err
+	if priorHash == nil {
+		contentHash, err := prior.ContentHash()
+		if err != nil {
+			return err
+		}
+		priorHash = &contentHash
 	}
 	// A successor may not skip a generation, relink, move deployment or
 	// network, restate the same value as new work, or rewind the boundary.
 	// The one v1 -> v2 step is the exception: it re-states the v1 head's
 	// value exactly, and only changes the schema.
 	if self.Generation != prior.Generation+1 ||
-		self.PreviousHash != priorHash ||
+		self.PreviousHash != *priorHash ||
 		self.Domain != prior.Domain ||
 		self.ClientID != prior.ClientID {
 		return fmt.Errorf("%w: does not extend its predecessor", ErrClientKeyRegistrationInvalid)
@@ -565,11 +626,26 @@ func (self *ClientKeyRegistration) UnmarshalJSON(data []byte) error {
 // fields, trailing JSON and any non-canonical re-encoding are refused: the
 // content hash is taken over these exact bytes, so a decoder that accepted
 // variant spellings would admit two distinct byte strings for one record.
+//
+// The canonical bytes of the two schemas are read in place
+// (readCanonicalClientKeyRegistration); anything else takes encoding/json
+// (decodeClientKeyRegistrationJson) for its answer and its error.
 func decodeClientKeyRegistration(encoded []byte) (ClientKeyRegistration, error) {
 	var registration ClientKeyRegistration
 	if len(encoded) == 0 || MaxClientKeyRegistrationBytes < len(encoded) {
 		return registration, fmt.Errorf("%w: encoded width", ErrClientKeyRegistrationInvalid)
 	}
+	if readCanonicalClientKeyRegistration(encoded, &registration) {
+		return registration, nil
+	}
+	return decodeClientKeyRegistrationJson(encoded)
+}
+
+// decodeClientKeyRegistration through encoding/json, for bytes of any width
+// within the bound. Its record and decoder are on the heap, so it is a
+// function of its own: a canonical record never pays for them.
+func decodeClientKeyRegistrationJson(encoded []byte) (ClientKeyRegistration, error) {
+	var registration ClientKeyRegistration
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&registration); err != nil {
@@ -643,9 +719,16 @@ func VerifyClientKeyHistory(
 		return head, pin, fmt.Errorf("%w: history exceeds its generation bound", ErrClientKeyRegistrationInvalid)
 	}
 
-	var prior *ClientKeyRegistration
+	// Nothing here outlives an iteration but the prior record and its content
+	// hash, and the chain's facts the pin check reads (extendedBy), so a
+	// history of any length verifies on the stack. The prior's content hash is
+	// the hash of its bytes: they are canonical (decodeClientKeyRegistration),
+	// and its signature verified in its own iteration.
+	var prior ClientKeyRegistration
+	var priorHash [32]byte
+	var first ClientKeyRegistration
+	var pinned ClientKeyRegistration
 	var domainDigest [32]byte
-	chain := make([]ClientKeyRegistration, 0, len(encodedHistory))
 	for index, encoded := range encodedHistory {
 		registration, err := decodeClientKeyRegistration(encoded)
 		if err != nil {
@@ -654,7 +737,7 @@ func VerifyClientKeyHistory(
 		if index == 0 {
 			err = registration.startsServedHistory()
 		} else {
-			err = registration.follows(prior)
+			err = registration.followsWithHash(&prior, &priorHash)
 		}
 		if err != nil {
 			return ClientKeyRegistration{}, ClientKeyPin{}, err
@@ -676,12 +759,17 @@ func VerifyClientKeyHistory(
 		if err := policy.authorizeSigner(domainDigest, registration.Signer); err != nil {
 			return ClientKeyRegistration{}, ClientKeyPin{}, err
 		}
-		owned := registration
-		prior = &owned
-		chain = append(chain, registration)
+		if index == 0 {
+			first = registration
+		}
+		if policy.Pin != nil && registration.Generation == policy.Pin.Generation {
+			pinned = registration
+		}
+		prior = registration
+		priorHash = sha256.Sum256(encoded)
 	}
 
-	head = *prior
+	head = prior
 	if !head.Present {
 		// A tombstoned client has no usable identity key. This is a verified
 		// answer, not missing evidence: the peer cannot complete a handshake.
@@ -690,7 +778,7 @@ func VerifyClientKeyHistory(
 	}
 
 	if policy.Pin != nil {
-		if err := policy.Pin.extendedBy(domainDigest, chain); err != nil {
+		if err := policy.Pin.extendedBy(domainDigest, &first, &head, &pinned); err != nil {
 			return ClientKeyRegistration{}, ClientKeyPin{}, err
 		}
 	}
@@ -727,8 +815,8 @@ func (self ClientKeyHistoryPolicy) authorizeSigner(domainDigest [32]byte, signer
 // state rather than a fork or a rewind: the same domain, a head at or past
 // the pinned generation, and the pinned generation still naming the pinned
 // key. Generations run contiguously from the chain's first (see follows), so
-// the pinned one is at index Generation-first. A chain that rewrites the
-// pinned generation is a fork even when it also adds generations past it:
+// a chain holds the pinned one unless it starts past it. A chain that rewrites
+// the pinned generation is a fork even when it also adds generations past it:
 // that is two signed histories for one generation, not a rotation. A rotation
 // keeps the pinned generation and appends.
 //
@@ -737,25 +825,28 @@ func (self ClientKeyHistoryPolicy) authorizeSigner(domainDigest [32]byte, signer
 // so the step must name the pinned key. A pin older than that names a
 // generation the operator no longer serves, and the ratchet re-anchors at the
 // verified head (§11).
-func (self *ClientKeyPin) extendedBy(domainDigest [32]byte, chain []ClientKeyRegistration) error {
+//
+// The chain is given by its first record, its head, and its record at the
+// pinned generation (zero when it holds none): of a verified chain, that is
+// all the check reads.
+func (self *ClientKeyPin) extendedBy(domainDigest [32]byte, first *ClientKeyRegistration, head *ClientKeyRegistration, pinned *ClientKeyRegistration) error {
 	if self.DomainDigest != domainDigest {
 		return fmt.Errorf("%w: history changed deployment domain", ErrClientKeyRegistrationInvalid)
 	}
 	if self.Generation == 0 {
 		return fmt.Errorf("%w: pin names no generation", ErrClientKeyRegistrationInvalid)
 	}
-	first := chain[0].Generation
-	if chain[len(chain)-1].Generation < self.Generation {
+	if head.Generation < self.Generation {
 		return fmt.Errorf("%w: history rewound below the pinned generation", ErrClientKeyRegistrationInvalid)
 	}
 	switch {
-	case first <= self.Generation:
-		pinned := chain[self.Generation-first]
+	case first.Generation <= self.Generation:
+		// the chain runs from first to head, so it holds the pinned generation
 		if pinned.Generation != self.Generation || !pinned.Present || pinned.PublicKey != self.PublicKey {
 			return fmt.Errorf("%w: pinned generation now names a different key", ErrClientKeyRegistrationInvalid)
 		}
-	case first == self.Generation+1:
-		if !chain[0].Present || chain[0].PublicKey != self.PublicKey {
+	case first.Generation == self.Generation+1:
+		if !first.Present || first.PublicKey != self.PublicKey {
 			return fmt.Errorf("%w: the v2 step re-states another key than the pinned v1 head", ErrClientKeyRegistrationInvalid)
 		}
 	}

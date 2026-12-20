@@ -104,7 +104,7 @@ func extenderTcpCamouflageReadinessAt(connectSettings *ConnectSettings, countryC
 	if !extenderCamouflageFingerprintAllows(fingerprint) {
 		return ExtenderTcpCamouflageReadinessResult{Reason: ExtenderTcpCamouflageReadyFingerprintOverride}
 	}
-	borrowList := ExtenderCamouflageBorrowListForCountry(countryCode)
+	borrowList := extenderCamouflageBorrowListForCountry(countryCode)
 	if borrowList == nil || len(borrowList.SelectableNames(borrowList.Version)) == 0 {
 		return ExtenderTcpCamouflageReadinessResult{Reason: ExtenderTcpCamouflageReadyNoBorrowList}
 	}

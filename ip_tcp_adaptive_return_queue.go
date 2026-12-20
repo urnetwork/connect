@@ -6,10 +6,17 @@ import (
 	"sync"
 )
 
-// One producer and one callback consumer own a flow's read queue. Unbounded
-// and unexpanded flows keep the original channel path. An adaptive queue holds at
-// most its configured cold roots until an actual ready overflow obtains the extra
-// configured hot claim. Its small bounded metadata stays in the existing24KiB row.
+// One producer and one callback consumer own a flow's read queue. Unbudgeted
+// flows keep the original channel path. A budgeted queue holds at most its
+// configured cold roots until an actual ready overflow obtains the callback
+// workspace's claim (an adaptive queue, with a workspace). Its small bounded
+// metadata stays in the flow's lifetime claim.
+//
+// A budgeted flow's packets are its working set, charged only while it holds
+// them: the reader reserves each chunk's packets before it builds them
+// (reserveChunkPackets), each packet's charge goes with it into the queue and
+// its callback's batch, and the batch's charges go back once its callback
+// returns. An idle flow holds its lifetime claim alone.
 type tcpReturnReadQueue struct {
 	ctx          context.Context
 	ordinary     chan []byte
@@ -26,8 +33,21 @@ type tcpReturnReadQueue struct {
 	capacity     chan struct{}
 	workspace    *tcpReturnBatchWorkspace
 	memory       natMemoryReservation
+	// Each queued packet's charge, parallel to packets: a data packet's
+	// (natTcpReturnPacketChargeByteCount), none for a prepaid control.
+	// packetMemory holds the charges of the queued packets and of the
+	// callback's batch, callbackCharge the batch's part.
+	charges        []ByteCount
+	packetMemory   natMemoryReservation
+	callbackCharge ByteCount
+	// The flow's ledger and each data packet's charge.
+	packetBudget          *TransferMemoryBudget
+	packetChargeByteCount ByteCount
 	// Nil preserves production behavior; tests park the actual budget result.
 	afterFundingAttemptForTest func(bool)
+	// Nil in production. Called on the reader's goroutine when the ledger
+	// cannot fund a chunk's packets at once, before it waits.
+	beforeChunkPacketWaitForTest func()
 }
 
 // The constructor allocates descriptors, not packet roots or extra permissions.
@@ -36,14 +56,18 @@ func newTcpReturnReadQueue(ctx context.Context, settings *TcpBufferSettings, wor
 	maximumBatch := max(1, settings.WriteBatchSize)
 	maximumQueue := min(settings.SequenceBufferSize, maximumBatch)
 	queue := &tcpReturnReadQueue{ctx: ctx, maximumBatch: maximumBatch, coldBatch: settings.MemoryColdWriteBatchSize, batch: make([][]byte, 0, maximumBatch)}
-	if workspace == nil {
+	if settings.MemoryBudget == nil {
 		queue.ordinary = make(chan []byte, maximumQueue)
 		return queue
 	}
 	queue.maximumQueue = maximumQueue
 	queue.packets = make([][]byte, 0, maximumQueue)
+	queue.charges = make([]ByteCount, 0, maximumQueue)
 	queue.ready, queue.capacity = make(chan struct{}, 1), make(chan struct{}, 1)
 	queue.workspace = workspace
+	queue.packetBudget = settings.MemoryBudget
+	queue.packetChargeByteCount = natTcpReturnPacketChargeByteCount(settings)
+	queue.beforeChunkPacketWaitForTest = settings.beforeChunkPacketWaitForTest
 	return queue
 }
 
@@ -55,27 +79,64 @@ func notifyTcpReturnQueue(ch chan struct{}) {
 	}
 }
 
-// Takes a packet on success; failure leaves the caller its original root.
-// Failed extra-credit admission keeps the configured cold backpressure.
-func (self *tcpReturnReadQueue) offer(packet []byte) bool {
-	return self.offerWithContext(self.ctx, packet, true)
+// Reserves the charges of the count packets the reader builds from its next
+// chunk, before it builds them. When the ledger cannot fund them the reader
+// waits on its own goroutine, in the ledger's arrival order, with what it
+// read kept in its buffer, so its socket backs up to the upstream and no
+// stream byte is dropped. False, holding nothing, only when the flow ended
+// first. Unbudgeted, nothing is charged. Only the socket reader calls it.
+func (self *tcpReturnReadQueue) reserveChunkPackets(count int) (natMemoryReservation, bool) {
+	if self.packetBudget == nil {
+		return natMemoryReservation{}, true
+	}
+	bytes := ByteCount(max(0, count)) * self.packetChargeByteCount
+	reserved, waiter := self.packetBudget.tryReserveOrQueue(bytes)
+	if !reserved {
+		if self.beforeChunkPacketWaitForTest != nil {
+			self.beforeChunkPacketWaitForTest()
+		}
+		select {
+		case <-self.ctx.Done():
+			// abandon passes on bytes granted meanwhile
+			waiter.abandon()
+			return natMemoryReservation{}, false
+		case <-waiter.ready:
+		}
+	}
+	return natMemoryReservation{budget: self.packetBudget, bytes: bytes}, true
+}
+
+// One built packet's charge, split from its chunk's reservation; the
+// reservation keeps the rest. None unbudgeted.
+func (self *tcpReturnReadQueue) packetCharge(chunk *natMemoryReservation) natMemoryReservation {
+	charge, _ := chunk.split(min(chunk.bytes, self.packetChargeByteCount))
+	return charge
+}
+
+// Takes a packet and its charge on success; failure leaves the caller its
+// original root and its charge. A prepaid control has no charge. Failed
+// extra-credit admission keeps the configured cold backpressure.
+func (self *tcpReturnReadQueue) offer(packet []byte, charge natMemoryReservation) bool {
+	return self.offerWithContext(self.ctx, packet, charge, true)
 }
 
 // Takes an already-built final reset on success even if cancellation raced
 // its construction. The original background teardown drain remains its owner;
-// this regenerable control never promotes a cold queue.
+// this regenerable control never promotes a cold queue and is prepaid.
 func (self *tcpReturnReadQueue) offerFinal(packet []byte) bool {
-	return self.offerWithContext(context.Background(), packet, false)
+	return self.offerWithContext(context.Background(), packet, natMemoryReservation{}, false)
 }
 
 // Only final reset publication may outlive flow cancellation. Ordinary data
 // and FIN keep their existing cancellation and caller-owned failure contract.
-func (self *tcpReturnReadQueue) offerWithContext(ctx context.Context, packet []byte, allowPromotion bool) bool {
+func (self *tcpReturnReadQueue) offerWithContext(ctx context.Context, packet []byte, charge natMemoryReservation, allowPromotion bool) bool {
 	if self.ordinary != nil {
 		select {
 		case <-ctx.Done():
 			return false
 		case self.ordinary <- packet:
+			// unbudgeted, a packet has no charge
+			charge.release()
 			return true
 		}
 	}
@@ -91,6 +152,11 @@ func (self *tcpReturnReadQueue) offerWithContext(ctx context.Context, packet []b
 		}
 		if len(self.packets) < limit {
 			self.packets = append(self.packets, packet)
+			self.charges = append(self.charges, charge.bytes)
+			if charge.budget != nil {
+				self.packetMemory.budget = charge.budget
+				self.packetMemory.bytes += charge.bytes
+			}
 			notifyTcpReturnQueue(self.ready)
 			self.stateLock.Unlock()
 			return true
@@ -101,7 +167,7 @@ func (self *tcpReturnReadQueue) offerWithContext(ctx context.Context, packet []b
 		case <-self.capacity:
 		default:
 		}
-		promote := allowPromotion && self.memory.budget == nil && limit < self.maximumQueue
+		promote := allowPromotion && self.workspace != nil && self.memory.budget == nil && limit < self.maximumQueue
 		self.stateLock.Unlock()
 
 		if promote {
@@ -190,6 +256,12 @@ func (self *tcpReturnReadQueue) takeBatch(ctx context.Context, maximum int) ([][
 			copy(self.packets, self.packets[count:])
 			clear(self.packets[len(self.packets)-count:])
 			self.packets = self.packets[:len(self.packets)-count]
+			self.callbackCharge = 0
+			for _, charge := range self.charges[:count] {
+				self.callbackCharge += charge
+			}
+			copy(self.charges, self.charges[count:])
+			self.charges = self.charges[:len(self.charges)-count]
 			self.callback = true
 			notifyTcpReturnQueue(self.capacity)
 			self.stateLock.Unlock()
@@ -221,7 +293,7 @@ func (self *tcpReturnReadQueue) finishBatch() {
 		return
 	}
 	self.stateLock.Lock()
-	if !self.callback || self.workspace.inUse.Load() {
+	if !self.callback || self.workspace != nil && self.workspace.inUse.Load() {
 		self.stateLock.Unlock()
 		panic("TCP read queue ended a live or absent callback")
 	}
@@ -229,10 +301,16 @@ func (self *tcpReturnReadQueue) finishBatch() {
 	var release natMemoryReservation
 	if len(self.packets) <= self.coldBatch {
 		release, self.memory = self.memory, natMemoryReservation{}
-		self.workspace.funded.Store(false)
+		if self.workspace != nil {
+			self.workspace.funded.Store(false)
+		}
 	}
+	// the batch's packets are back in the pool: their charges go back
+	batchCharges, _ := self.packetMemory.split(self.callbackCharge)
+	self.callbackCharge = 0
 	self.stateLock.Unlock()
 	release.release()
+	batchCharges.release()
 }
 
 // Only the socket producer closes publication; queued owners still drain.
@@ -254,13 +332,18 @@ func (self *tcpReturnReadQueue) releaseAfterJoin() {
 		return
 	}
 	self.stateLock.Lock()
-	if !self.closed || len(self.packets) != 0 || self.callback || self.workspace.inUse.Load() {
+	if !self.closed || len(self.packets) != 0 || self.callback || self.workspace != nil && self.workspace.inUse.Load() {
 		self.stateLock.Unlock()
 		panic("TCP read queue still owns work after child join")
 	}
 	release := self.memory
 	self.memory = natMemoryReservation{}
-	self.workspace.funded.Store(false)
+	if self.workspace != nil {
+		self.workspace.funded.Store(false)
+	}
+	packetMemory := self.packetMemory
+	self.packetMemory = natMemoryReservation{}
 	self.stateLock.Unlock()
 	release.release()
+	packetMemory.release()
 }

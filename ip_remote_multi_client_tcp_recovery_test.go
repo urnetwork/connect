@@ -38,7 +38,7 @@ func tcpRecoveryUnitFlow(t *testing.T, initial uint32) (*RemoteUserNatMultiClien
 	t.Helper()
 	parent, update := collapseTestClient(0)
 	t.Cleanup(update.Close)
-	client := &multiClientChannel{ctx: update.ctx, settings: parent.settings}
+	client := &multiClientChannel{ctx: update.context(), settings: parent.settings}
 	update.client.Store(client)
 	syn := groupRecoveryParsed(t, groupRecoveryPacket(initial, 0, 4096, tcpFlagSyn, nil))
 	group := &parsedPacketGroup{ipPath: syn.ipPath, packets: []parsedPacket{*syn}}
@@ -199,7 +199,7 @@ func TestTcpRecoveryAuthorityRequiresCurrentSynAndProvider(t *testing.T) {
 	if !update.canUpdateSequenceForClient(&retry.packets[0], client) {
 		t.Fatal("old generation release disturbed the new generation's frontier")
 	}
-	replacement := &multiClientChannel{ctx: update.ctx, settings: parent.settings}
+	replacement := &multiClientChannel{ctx: update.context(), settings: parent.settings}
 	update.client.Store(replacement)
 	tcpRecoveryUnitAck(update, client, 2004)
 	if update.sequenceRecovery.client != client || update.sequenceRecovery.ack != 2003 {

@@ -354,6 +354,9 @@ func TestMemoryBoundIosDmcaClientFlowsFitTheUnledgeredAllowance(t *testing.T) {
 // ReverseMaxEntries), and their records (the address, the entry, the name
 // slots and each name's bytes once) must fit memoryBoundIosUnledgeredByteCount,
 // as must the cap times one address's.
+// This mux has no memory target, so the count alone bounds it; the device's dns
+// target also charges each record
+// (TestMemoryBoundIosDnsReverseIndexFitsTheDnsLedger).
 func TestMemoryBoundIosDnsReverseIndexFitsTheUnledgeredAllowance(t *testing.T) {
 	rounds := []memoryBoundIosSecurityDnsRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
@@ -665,6 +668,9 @@ func TestMemoryBoundIosDnsFlightsAnswerEveryQuestionOnRetry(t *testing.T) {
 // their buffers (cap of each, with its state and map slot) must fit
 // memoryBoundIosUnledgeredByteCount, as must that count times one partial's.
 // Past FlowTimeout, a new flow's first segment must leave none of them held.
+// This mux has no memory target, so its settings alone bound the partials; the
+// device's dns target also charges each
+// (TestMemoryBoundIosSniPartialsFitTheDnsLedger).
 func TestMemoryBoundIosSniPartialsFitTheUnledgeredAllowance(t *testing.T) {
 	const segmentByteCount = 1448
 	first := make([]byte, segmentByteCount)

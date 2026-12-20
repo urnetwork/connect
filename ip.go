@@ -435,8 +435,10 @@ func defaultUdpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		globalLimit = memoryTargetScaledCount(memoryTargetByteCount, 2048, 256)
 	}
 	return &UdpBufferSettings{
-		ReadTimeout:  300 * time.Second,
-		WriteTimeout: 15 * time.Second,
+		FlowMemoryByteCount: kib(4),
+		FlowStackByteCount:  kib(16),
+		ReadTimeout:         300 * time.Second,
+		WriteTimeout:        15 * time.Second,
 		// short idle reap, standard for udp nats: single round trip flows
 		// (dns, quic probes) dominate udp flow counts, and each idle flow
 		// pins its channels, read buffer, and goroutines until reaped
@@ -490,6 +492,8 @@ func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		returnBudget = max(kib(320), transferBudgetShareByteCountForTarget(memoryTargetByteCount))
 	}
 	tcpBufferSettings := &TcpBufferSettings{
+		FlowMemoryByteCount: kib(12),
+		FlowStackByteCount:  kib(42),
 		// ConnectTimeout:     60 * time.Second,
 		ReadTimeout:                  300 * time.Second,
 		ReturnQueueBudget:            NewTransferMemoryBudget(returnBudget),
@@ -1150,7 +1154,11 @@ func (self *LocalUserNat) SendPacketsWithTimeout(source TransferPath, provideMod
 // SendPacketBatch consumes every input packet and borrows the outer slice.
 // A protocol-only burst uses bounded local owners and returns the accepted
 // prefix count; a refused chunk and its unoffered suffix are returned here.
-// DATA and mixed batches retain their single all-or-nothing admission.
+// A DATA or mixed batch is admitted in one reservation: whole, or, when the
+// ledger has no room for all of it, its longest prefix the ledger has room
+// for (natSendPacketBatchAdmittableCount), the suffix returned here for its
+// senders to resend. So a batch of many flows' packets never shuts out the
+// packets the ledger's progress room is kept for (natFlowProgressByteCount).
 func (self *LocalUserNat) SendPacketBatch(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
@@ -1198,6 +1206,18 @@ func (self *LocalUserNat) SendPacketBatch(
 	if protocolOnly {
 		budget = nil
 	}
+	if count := natSendPacketBatchAdmittableCount(budget, packets); count < len(packets) {
+		refusedByteCount := ByteCount(0)
+		for _, packet := range packets[count:] {
+			refusedByteCount = addReceiveQueueByteCount(refusedByteCount, 24+64+natPacketMemoryByteCount(packet))
+			MessagePoolReturn(packet)
+		}
+		self.flowCounters.packetsLedgerRefused(budget, refusedByteCount, len(packets)-count)
+		if count == 0 {
+			return 0
+		}
+		packets = packets[:count]
+	}
 	metadata, admitted := reserveNatMemory(budget, ByteCount(128+24*len(packets)))
 	if !admitted {
 		self.flowCounters.packetsLedgerRefused(budget, ByteCount(128+24*len(packets)), len(packets))
@@ -1237,6 +1257,26 @@ func (self *LocalUserNat) sendTransferPacketsWithTimeout(
 	}
 	return self.sendAdmittedTransferPacketsWithTimeout(source, transferKey, provideMode,
 		packets, timeout, memory, completed...)
+}
+
+// How many of a DATA or mixed batch's packets, from its start, the ledger
+// has room for now: SendPacketBatch's list (128 bytes and 24 a packet) and
+// the batch's queue (256 bytes and 64 a packet, and each packet,
+// reserveSendPacketsMemory). All of them without a ledger. A lost race for the
+// room after this read leaves the batch's admission to refuse it, as before.
+func natSendPacketBatchAdmittableCount(budget *TransferMemoryBudget, packets [][]byte) int {
+	if budget == nil {
+		return len(packets)
+	}
+	available := budget.Available()
+	byteCount := ByteCount(128 + 256)
+	for i, packet := range packets {
+		byteCount = addReceiveQueueByteCount(byteCount, 24+64+natPacketMemoryByteCount(packet))
+		if available < byteCount {
+			return i
+		}
+	}
+	return len(packets)
 }
 
 func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryReservation, bool) {
@@ -2274,6 +2314,28 @@ type UdpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
 	MemoryBudget       *TransferMemoryBudget
+	// With a MemoryBudget, the heap of a flow's own state its claim covers
+	// (natUdpFlowMemoryByteCount): the sequence, its socket and its
+	// registration with the shared readers. A flow on the shared readers
+	// (SocketReadShardCount, SharedSocketLifecycle) holds 3.1 to 3.4 KB, and
+	// its open allocates 5.4 KB with its datagram and the echo's return,
+	// whose packets are charged on their own (sdk
+	// TestMemoryBoundScratchProviderLocalRouteUdpFlowsInFlight,
+	// TestMemoryBoundScratchProviderLocalRouteUdpFlowOpenAllocation). The
+	// shared readers' workers, buffers and tables are the nat's, in its fixed
+	// claim: 25 to 30 KB of heap and 96 KiB of stacks measured, which with the
+	// nat's own 31 to 37 KB and 32 to 64 KiB is within it. 4 KiB. A flow on
+	// the portable reader and send loop adds its read buffer, one datagram's
+	// packetization and its send queue to this, and FlowStackByteCount.
+	// Non-positive charges none.
+	FlowMemoryByteCount ByteCount
+	// With a MemoryBudget, the goroutine stacks of a flow on the portable
+	// per-flow reader and send loop, which its claim adds when the flow runs
+	// them: 11.2 to 12.2 KB measured for its two goroutines, beside 7.5 to
+	// 7.8 KB of heap with its read buffer and send queue (the sdk tests above
+	// with no readiness shards). 16 KiB, 8 KiB a goroutine. A flow on the
+	// shared readers has no goroutine of its own. Non-positive charges none.
+	FlowStackByteCount ByteCount
 	// Shadow observes the socket default; mirror applies the first datagram's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
@@ -3168,6 +3230,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(self.udpBufferSettings),
+				natFlowProgressByteCount(self.udpBufferSettings.Mtu),
 			)
 			return nil
 		}
@@ -3193,6 +3256,27 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			self.socketReadPoller != nil && self.udpBufferSettings.SharedSocketLifecycle
 		sequence.sharedLifecycleWake = self.sharedLifecycleWake
 		sequence.memoryIndexed.Store(true)
+		if sequence.sharedSocketLifecycle {
+			sequence.sharedSocketLifecycle = sequence.startSharedSocket()
+		}
+		if !sequence.sharedSocketLifecycle {
+			// the portable reader and send loop cost more than the shared
+			// readers the claim may have covered
+			fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
+			if !sequence.memory.growLeaving(fallbackBytes-sequence.memory.bytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
+				self.flowCounters.flowLedgerRefused(
+					self.udpBufferSettings.MemoryBudget, fallbackBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+				)
+				// never indexed and no worker started: it ends here, as a
+				// flow whose socket did not open, giving back its claim,
+				// and its datagram is refused
+				sequence.sharedSocketErr = ErrNatMemoryBudget
+				sequence.sharedSocketLifecycle = true
+				sequence.detachMemoryIndex()
+				sequence.Close()
+				return nil
+			}
+		}
 		self.sequences[bufferId] = sequence
 		self.flowCounters.indexed()
 		sourceSequences := self.sourceSequences[source]
@@ -3201,9 +3285,6 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			self.sourceSequences[source] = sourceSequences
 		}
 		sourceSequences[bufferId] = sequence
-		if sequence.sharedSocketLifecycle {
-			sequence.sharedSocketLifecycle = sequence.startSharedSocket()
-		}
 		if sequence.sharedSocketLifecycle {
 			self.sharedLifecycleOnce.Do(func() {
 				self.sharedLifecycleWaitGroup.Add(1)
@@ -3512,7 +3593,9 @@ func newUdpSequenceWithTransferKey(
 	destinationPort uint16,
 	udpBufferSettings *UdpBufferSettings,
 ) *UdpSequence {
-	memory, admitted := reserveNatMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings))
+	// the flow's lifetime claim, leaving the flows' progress room free
+	// (reserveNatFlowMemory)
+	memory, admitted := reserveNatFlowMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings), natFlowProgressByteCount(udpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}
@@ -4270,6 +4353,30 @@ type TcpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
 	MemoryBudget       *TransferMemoryBudget
+	// With a MemoryBudget, the heap of a flow's own state its lifetime
+	// claim covers (natTcpFlowMemoryByteCount), apart from its read buffer
+	// and its queues' slots, which the claim adds: the sequence, its maps,
+	// channels and timers, the socket, and its goroutines' descriptors.
+	// Established and idle at the iOS 32/32 profile, a local route flow
+	// holds 15.6 to 16.2 KB of heap and a provider exit flow 16.8 to 17.9 KB
+	// (16 to 48 flows a process, fresh processes), each with its 4 KiB read
+	// buffer and 2 KiB of queue slots: 9.4 to 11.8 KB of state, the
+	// provider's with 0.9 KB of the client's send items for its SYN-ACKs.
+	// Moving data leaves it 0.3 KB larger; the packets it returns are
+	// charged only while it holds them (natTcpReturnPacketChargeByteCount).
+	// 12 KiB. Non-positive charges none.
+	FlowMemoryByteCount ByteCount
+	// With a MemoryBudget, the goroutine stacks a flow's lifetime claim
+	// covers, held from its admission to its end: its six goroutines once
+	// established (its run, the socket reader, the upload writer, the return
+	// delivery, the recovery and the ack compressor). Idle at the iOS 32/32
+	// profile, a local route flow's stacks measure 27.3 to 32.8 KB and a
+	// provider exit flow's 32.8 to 38.9 KB, 36.4 KB on average (16 to 48
+	// flows a process, fresh processes; stacks are counted in 32-KiB spans,
+	// 2 KiB a flow at 16 flows); moving data grows them by at most 2.7 KB
+	// until the collector shrinks them. 42 KiB, 7 KiB a goroutine.
+	// Non-positive charges none.
+	FlowStackByteCount ByteCount
 	// Shadow observes the socket default; mirror applies the first SYN's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
@@ -4487,6 +4594,10 @@ type TcpBufferSettings struct {
 	// Tests count the arms of a flow's idle timer once it is established.
 	// Runs on the flow's send loop; nil is a production no-op.
 	afterIdleTimerArmForTest func()
+	// Tests hold a flow whose next packets the ledger cannot fund at once.
+	// Called on the flow's socket reader before it waits for the ledger;
+	// nil is a production no-op.
+	beforeChunkPacketWaitForTest func()
 
 	ConnectSettings
 }
@@ -4973,6 +5084,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(self.tcpBufferSettings),
+				natFlowProgressByteCount(self.tcpBufferSettings.Mtu),
 			)
 			return nil
 		}
@@ -5552,7 +5664,10 @@ func newTcpSequenceWithTransferKey(
 	tcpBufferSettings *TcpBufferSettings,
 ) *TcpSequence {
 	tcpBufferSettings = boundedNatTcpMemorySettings(tcpBufferSettings, tcpBufferSettings.MemoryBudget)
-	memory, admitted := reserveNatMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings))
+	// the flow's lifetime claim, leaving the flows' progress room free
+	// (reserveNatFlowMemory); the packets it returns are charged as it
+	// builds them
+	memory, admitted := reserveNatFlowMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings), natFlowProgressByteCount(tcpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}
@@ -6427,6 +6542,19 @@ func (self *TcpSequence) Run() {
 				stop := false
 				packetCount := 0
 				for i := 0; i < n && !stop; {
+					// The chunk's packets are charged before they are built, as
+					// many as its bytes need up to the cold batch; until the
+					// ledger funds them the bytes wait in the buffer and the
+					// socket backs up.
+					chunkPacketCount := max(1, self.tcpBufferSettings.MemoryColdWriteBatchSize)
+					if payloadByteCount := self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, 1); 0 < payloadByteCount {
+						chunkPacketCount = min(chunkPacketCount, (n-i+payloadByteCount-1)/payloadByteCount)
+					}
+					chunkMemory, charged := readPackets.reserveChunkPackets(chunkPacketCount)
+					if !charged {
+						stop = true
+						break
+					}
 					var chunkPackets [][]byte
 					var chunkPayload []byte
 					var chunkStart uint32
@@ -6448,7 +6576,8 @@ func (self *TcpSequence) Run() {
 								// small replay pools; a large socket read must split to fit.
 								chunkLimit := ByteCount(self.tcpBufferSettings.ReadBufferByteCount)
 								if self.tcpBufferSettings.MemoryBudget != nil {
-									chunkLimit = min(chunkLimit, ByteCount(self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, self.tcpBufferSettings.MemoryColdWriteBatchSize)))
+									// no more packets than were charged
+									chunkLimit = min(chunkLimit, ByteCount(self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, chunkPacketCount)))
 								}
 								if limit := self.tcpBufferSettings.ReturnQueueMaxByteCount; limit > 0 {
 									chunkLimit = min(chunkLimit, max(1, (limit-128)/2))
@@ -6489,14 +6618,18 @@ func (self *TcpSequence) Run() {
 						if stop {
 							MessagePoolReturn(packet)
 						} else {
-							if readPackets.offer(packet) {
+							charge := readPackets.packetCharge(&chunkMemory)
+							if readPackets.offer(packet, charge) {
 								packetCount += 1
 							} else {
 								MessagePoolReturn(packet)
+								charge.release()
 								stop = true
 							}
 						}
 					}
+					// the charges of packets the chunk did not need
+					chunkMemory.release()
 				}
 				if stop {
 					return
@@ -6533,7 +6666,8 @@ func (self *TcpSequence) Run() {
 						return
 					}
 					if finErr == nil {
-						if readPackets.offer(finPacket) {
+						// a prepaid control
+						if readPackets.offer(finPacket, natMemoryReservation{}) {
 							fin = true
 						} else {
 							MessagePoolReturn(finPacket)

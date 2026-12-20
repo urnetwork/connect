@@ -31,7 +31,7 @@ func newNativeSynAttestationFixture(t *testing.T, version int) *nativeSynAttesta
 	}
 	source := SourceId(NewId())
 	pin := flowPin{appId: "native-attestation", site: true}
-	update := &multiClientChannelUpdate{ctx: ctx, sequenceAdmissionEpoch: 7, synGenerationSeen: true, synGenerationNumber: parsed.SequenceNumber}
+	update := &multiClientChannelUpdate{parentCtx: ctx, sequenceAdmissionEpoch: 7, synGenerationSeen: true, synGenerationNumber: parsed.SequenceNumber}
 	owner := &tcpSynRetry{update: update, packet: bytes.Clone(packet), source: source, pin: pin, sequence: parsed.SequenceNumber, serial: 17, references: 1}
 	update.synRetry = owner
 	return &nativeSynAttestationFixture{
@@ -90,7 +90,7 @@ func TestNativeSynRetryAttestsOnlyExactCallerOwner(t *testing.T) {
 		{name: "different sequence", alter: func(f *nativeSynAttestationFixture) { f.owner.sequence++ }},
 		{name: "different generation", alter: func(f *nativeSynAttestationFixture) { f.update.synGenerationNumber++ }},
 		{name: "foreign owner update", alter: func(f *nativeSynAttestationFixture) {
-			f.owner.update = &multiClientChannelUpdate{ctx: context.Background()}
+			f.owner.update = &multiClientChannelUpdate{parentCtx: context.Background()}
 		}},
 		{name: "missing owner", alter: func(f *nativeSynAttestationFixture) { f.update.synRetry = nil }},
 		{name: "zero owner serial", alter: func(f *nativeSynAttestationFixture) { f.owner.serial = 0 }},
@@ -131,12 +131,12 @@ func TestNativeSynRetryAttestedNativeKeepsPendingControlFences(t *testing.T) {
 		{name: "unattested native", alter: func(f *nativeSynAttestationFixture) { f.group.synRetry.nativeOwnerSerial = 0 }},
 		{name: "foreign native serial", alter: func(f *nativeSynAttestationFixture) { f.group.synRetry.nativeOwnerSerial++ }},
 		{name: "foreign request update", alter: func(f *nativeSynAttestationFixture) {
-			f.group.synRetry.update = &multiClientChannelUpdate{ctx: context.Background()}
+			f.group.synRetry.update = &multiClientChannelUpdate{parentCtx: context.Background()}
 		}},
 		{name: "missing request", alter: func(f *nativeSynAttestationFixture) { f.group.synRetry = nil }},
 		{name: "stale epoch", alter: func(f *nativeSynAttestationFixture) { f.group.collapseAdmission.epoch-- }},
 		{name: "foreign claim update", alter: func(f *nativeSynAttestationFixture) {
-			f.group.collapseAdmission.update = &multiClientChannelUpdate{ctx: context.Background(), race: f.update.race}
+			f.group.collapseAdmission.update = &multiClientChannelUpdate{parentCtx: context.Background(), race: f.update.race}
 		}},
 		{name: "stale race stamp", alter: func(f *nativeSynAttestationFixture) { f.group.completionFlags.Add(1 << 16) }},
 		{name: "stale continuation", alter: func(f *nativeSynAttestationFixture) { f.group.synRetry.raceOrder = 8 }},

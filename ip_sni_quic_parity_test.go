@@ -626,7 +626,7 @@ func TestQuicGoClientInitialsOpen(t *testing.T) {
 		}
 
 		names := []string{}
-		sniffer := newSniSniffer(DefaultSniSettings, func(_ netip.Addr, serverName string) {
+		sniffer := newSniSniffer(DefaultSniSettings, nil, func(_ netip.Addr, serverName string) {
 			names = append(names, serverName)
 		})
 		for _, datagram := range datagrams {
@@ -670,7 +670,7 @@ func TestQuicGoClientInitialRefusesEveryChangedBit(t *testing.T) {
 		if opened == nil || opened.end != len(datagram) {
 			t.Fatal("quic-go's initial does not fill its datagram")
 		}
-		sniffer := newSniSniffer(DefaultSniSettings, func(netip.Addr, string) {})
+		sniffer := newSniSniffer(DefaultSniSettings, nil, func(netip.Addr, string) {})
 		for bitIndex := range 8 * len(datagram) {
 			changed := vettedFlipBit(datagram, bitIndex)
 			flow := &quicSniFlow{hasFirstDcid: true}

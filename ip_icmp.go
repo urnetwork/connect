@@ -442,6 +442,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(self.icmpBufferSettings),
+				natFlowProgressByteCount(self.icmpBufferSettings.Mtu),
 			)
 			return nil
 		}
@@ -658,7 +659,9 @@ func newIcmpSequenceWithTransferKey(
 	destinationIp net.IP,
 	icmpBufferSettings *IcmpBufferSettings,
 ) *IcmpSequence {
-	memory, admitted := reserveNatMemory(icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(icmpBufferSettings))
+	// the flow's lifetime claim, leaving the flows' progress room free
+	// (reserveNatFlowMemory)
+	memory, admitted := reserveNatFlowMemory(icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(icmpBufferSettings), natFlowProgressByteCount(icmpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}

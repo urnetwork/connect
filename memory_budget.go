@@ -2,6 +2,8 @@ package connect
 
 import (
 	"sync/atomic"
+
+	quic "github.com/urnetwork/quic-go"
 )
 
 // An advisory process-wide default SIZING TARGET, not an admission budget.
@@ -88,8 +90,16 @@ func NewMobilePlatformTransportBudgetForMemoryTarget(
 
 // SetMemoryBudget sets only the process-wide default sizing target. It never
 // creates or changes a shared admission budget. Zero disables scaling.
+//
+// It also sizes quic-go's process-wide free lists (packet buffers, STREAM
+// frames, sent packets, DATAGRAM buffers and frames, window update frames)
+// with the target's scale, the same rule on every platform: half their counts
+// at a 32-MiB target, their own with no target or one of 64 MiB or more
+// (quic.SetFreeListScale). GetMessagePoolAggregateStats reports what they
+// hold.
 func SetMemoryBudget(budgetByteCount ByteCount) {
 	memoryBudgetByteCount.Store(budgetByteCount)
+	quic.SetFreeListScale(memoryTargetScale(budgetByteCount))
 }
 
 func MemoryBudget() ByteCount {

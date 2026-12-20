@@ -25,12 +25,13 @@ import (
 // HttpURLConnection: retained Android logs do not prove that it sent a FIN.
 func TestNatProviderMemoryNewProbeAfterWarmupFin(t *testing.T) {
 	for _, version := range []int{1, 2} {
-		for _, headroom := range []ByteCount{7_000, 20_260} {
+		// free beside the room a flow's claim leaves (natFlowProgressByteCount)
+		for _, extraHeadroom := range []ByteCount{0, 13_260} {
 			for _, sendFin := range []bool{true, false} {
-				t.Run(fmt.Sprintf("v%d/free-%d/fin-%t", version, headroom, sendFin), func(t *testing.T) {
+				t.Run(fmt.Sprintf("v%d/free-room+%d/fin-%t", version, extraHeadroom, sendFin), func(t *testing.T) {
 					assertMessagePoolOwnership(t)
 					synctest.Test(t, func(t *testing.T) {
-						testNatProviderMemoryNewProbeAfterWarmup(t, version, headroom, sendFin)
+						testNatProviderMemoryNewProbeAfterWarmup(t, version, extraHeadroom, sendFin)
 					})
 				})
 			}
@@ -38,7 +39,7 @@ func TestNatProviderMemoryNewProbeAfterWarmupFin(t *testing.T) {
 	}
 }
 
-func testNatProviderMemoryNewProbeAfterWarmup(t *testing.T, version int, headroom ByteCount, sendFin bool) {
+func testNatProviderMemoryNewProbeAfterWarmup(t *testing.T, version int, extraHeadroom ByteCount, sendFin bool) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -185,6 +186,7 @@ func testNatProviderMemoryNewProbeAfterWarmup(t *testing.T, version int, headroo
 	if old.returned.Load() != int64(len(response)) || old.originRead.Load() != int64(len(request)) || oldClosed.Load() {
 		t.Fatal("warmup did not complete on a still-live TCP flow")
 	}
+	headroom := natFlowProgressByteCount(nat.settings.TcpBufferSettings.Mtu) + extraHeadroom
 	fill := budget.Available() - headroom
 	if fill < 0 || !budget.TryReserve(fill) {
 		t.Fatal("could not establish retained-owner pressure")

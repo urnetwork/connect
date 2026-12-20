@@ -7,13 +7,15 @@ package connect
 // it doesn't count the real memory usage).
 //
 // The device stamps its dns share on the mux (sdk DeviceLocal,
-// DnsUpgradeSettings.MemoryTarget). The only charge the path makes against
-// it is dohQueryReserveByteCount, 16 KiB, for each DoH request between its
-// admission and its release (dohClient.admitRequest), at most
-// MaxConcurrentHttpRequests (12) at a time, and 4 KiB for a plain dns lookup.
-// A query's flight, its pipeline goroutines, the resolution and fan-out
-// goroutines under it, the http client's dial, the tls handshake and every
-// per-query scratch allocation are charged nowhere.
+// DnsUpgradeSettings.MemoryTarget). The path charges it for what a query
+// holds while it waits: its flight, with the pipeline and fan-out goroutines
+// and the state under it (dnsFlightReserveByteCount), from before the flight
+// starts; each DoH request between its admission and its release
+// (dohQueryReserveByteCount, dohClient.admitRequest), at most
+// MaxConcurrentHttpRequests (12) at a time; and each connection the http
+// client dials, from before the dial until it closes
+// (dohConnReserveByteCount). A plain dns lookup is charged 4 KiB. What a
+// query allocates and drops on its way is charged nowhere.
 //
 // Each test builds the mux as NewUpgradeMux wires it (dnsFailoverMux, the
 // network stack aside: memory_bound_ios_dns_path_tun_test.go measures the
@@ -84,6 +86,32 @@ func readMemoryBoundIosDnsPathSample() memoryBoundIosDnsPathSample {
 		stackByteCount:    int64(samples[1].Value.Uint64()),
 		allocByteCount:    int64(samples[2].Value.Uint64()),
 		allocObjectCount:  int64(samples[3].Value.Uint64()),
+	}
+}
+
+// Collects until the process's stack spans stop changing, for a reading that
+// a round starts from. Each collection shrinks an idle goroutine's stack by
+// half at most, into a span that may have to be added, so the stacks that the
+// round's own setup and profile readings grew (the test's above all) would
+// otherwise still move between two readings with nothing between them, by a
+// 32-KiB span in about one run in twenty. The reading that ends a round is
+// not settled: what the round holds is measured after two collections.
+func settleMemoryBoundIosDnsPathStacks() {
+	const settledReadingCount = 4
+	const maxReadingCount = 32
+	stackByteCount := int64(-1)
+	equalReadingCount := 0
+	for range maxReadingCount {
+		n := readMemoryBoundIosDnsPathSample().stackByteCount
+		if n == stackByteCount {
+			equalReadingCount += 1
+		} else {
+			stackByteCount = n
+			equalReadingCount = 0
+		}
+		if settledReadingCount <= equalReadingCount {
+			return
+		}
 	}
 }
 
@@ -366,7 +394,6 @@ type memoryBoundIosDnsHeldRound struct {
 // The control round measures the reading's noise. Per-site retention, from
 // the memory profile, names what holds the bytes.
 func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
-	t.Skip("UNBOUNDED on main: 300 held queries (32 flights, 12 DoH requests in their tls handshakes) retain 1.28-1.39 MB (heap 0.49-0.50 MB, 114 goroutines' stacks 0.79-0.88 MB) where the dns ledger charges 192 KiB: 41-43 KB a flight against 6 KiB")
 	rounds := []memoryBoundIosDnsHeldRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
@@ -410,6 +437,7 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 					synctest.Wait()
 					creatorsBefore := memoryBoundIosDnsPathBubbleGoroutines(t)
 					profileBefore := readMemoryBoundIosDnsPathProfile(memoryBoundIosDnsPathSiteOf)
+					settleMemoryBoundIosDnsPathStacks()
 					before := readMemoryBoundIosDnsPathSample()
 					send := func(packets [][]byte) {
 						for _, packet := range packets {
@@ -600,7 +628,7 @@ type memoryBoundIosDnsChurnRound struct {
 // packet it delivers, a cache entry and a lookup record, about 4 KiB; the
 // bound doubles that. The sites past it are named.
 func TestMemoryBoundIosDnsQueryChurnFitsItsReservation(t *testing.T) {
-	t.Skip("UNBOUNDED on main: an answered query allocates 16.7-17.1 KB on the dns path, its transport aside, 2.1 times the 8 KiB it must (21.0-21.4 KB before the cache kept its server lists, dohServerLists)")
+	t.Skip("UNBOUNDED on main: an answered query allocates 10.7-10.9 KB on the dns path, its transport aside, 1.3 times the 8 KiB it must (16.9-17.0 KB before the DoH request build, fan-out, pipeline and answer fixes; 21.0-21.4 KB before the cache kept its server lists, dohServerLists). What remains, a query: its DoH requests 3.4 KB (two, an operator's v4 and v6 racing in one wave; 1.3 KB of each is net/http's own: Client.Do's copy of the request, its header clone and cookie url, and NewRequestWithContext's request and url), lifecycle admissions 0.9 KB (a context and its cancel for each request and resolution), the fan-out's contexts, channels and closures 0.8 KB, the pipeline's 0.7 KB, the flight and its responder 0.4 KB, new goroutines 0.4 KB")
 	const nameCount = 150
 	var round memoryBoundIosDnsChurnRound
 	withMemoryBoundIosProcessMemoryBudget(t, func() {

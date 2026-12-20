@@ -39,7 +39,7 @@ func TestNatFlowCountersPeakIsTheAllProtocolHighWaterMark(t *testing.T) {
 	var unowned *natProtocolFlowCounters
 	unowned.indexed()
 	unowned.unindexed()
-	unowned.flowLedgerRefused(NewTransferMemoryBudget(1), 2)
+	unowned.flowLedgerRefused(NewTransferMemoryBudget(1), 2, 0)
 	unowned.flowLimitEvicted()
 	unowned.packetLedgerRefused(NewTransferMemoryBudget(1), 2)
 }
@@ -165,6 +165,41 @@ func TestMultiClientLocalNatStatsTellAParentsRefusal(t *testing.T) {
 	}
 	if stats.FlowCount != 0 || stats.PeakFlowCount != 0 {
 		t.Fatalf("the refused flow is counted: flows %d, peak %d", stats.FlowCount, stats.PeakFlowCount)
+	}
+}
+
+// A nat ledger under a parent with room has room for a new flow's claim but
+// not for the claim and the room it must leave for one flow's progress
+// (reserveNatFlowMemory): the ledger refuses the flow itself, so the refusal
+// is not counted as its parent's.
+func TestMultiClientLocalNatStatsCountAProgressRoomRefusalAsTheLedgers(t *testing.T) {
+	root := NewTransferMemoryBudget(16 * 1024 * 1024)
+	budget := NewTransferMemoryBudgetWithParent(4*1024*1024, root)
+	client := newMultiClientLocalNatClient(t, func(settings *MultiClientSettings) {
+		settings.LocalUserNatSettings = multiClientLocalNatOwnerSettings(budget)
+	})
+	nat := client.multi.localUserNat
+	if nat == nil {
+		t.Fatal("the ledger refused the nat")
+	}
+	udpClaim := natUdpFlowMemoryByteCount(nat.settings.UdpBufferSettings)
+	progress := natFlowProgressByteCount(nat.settings.UdpBufferSettings.Mtu)
+	// the opening packet's claim and the flow's fit; the progress room after
+	// them does not
+	budget.SetTotalByteCount(budget.UsedByteCount() + udpClaim + progress/2)
+	if root.Available() < udpClaim+progress {
+		t.Fatalf("the root has room %d, less than the flow's claim and its room %d", root.Available(), udpClaim+progress)
+	}
+
+	if !client.send(IpProtocolUdp, 45100, 1211) {
+		t.Fatal("the client refused the packet")
+	}
+	client.waitProcessed(t)
+	client.requireNoDial(t)
+	stats := client.multi.LocalNatStats()
+	if stats.UdpFlowLedgerRefusalCount != 1 || stats.ParentLedgerRefusalCount != 0 || stats.PacketLedgerRefusalCount != 0 {
+		t.Fatalf("flow refusals %d, parent refusals %d, packet refusals %d; want 1, 0, 0",
+			stats.UdpFlowLedgerRefusalCount, stats.ParentLedgerRefusalCount, stats.PacketLedgerRefusalCount)
 	}
 }
 

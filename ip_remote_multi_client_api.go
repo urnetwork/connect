@@ -74,6 +74,11 @@ func DefaultApiMultiClientGeneratorSettings() *ApiMultiClientGeneratorSettings {
 
 		// the escrow a window client's contract needs
 		BalanceProbeTransferByteCount: DefaultContractManagerSettings().StandardContractTransferByteCount,
+
+		// measured on the iOS settings (see the fields)
+		DiscoveryMemoryByteCount:            64 * 1024,
+		DiscoveryDestinationMemoryByteCount: 4 * 1024,
+		ExitSetupMemoryByteCount:            320 * 1024,
 	}
 }
 
@@ -214,6 +219,55 @@ type ApiMultiClientGeneratorSettings struct {
 	// client's platform transport and P2P streams (DELAY.md, D3). Nil offers
 	// nothing.
 	TransportDelay *TransportDelaySettings
+	// What a discovery (NextDestinations and its variants) counts in the API
+	// share of the device's connect ledger while it runs, beside
+	// DiscoveryDestinationMemoryByteCount for each destination it asks for
+	// (net_http_api_memory.go): its find-providers2 requests with their
+	// hellos, which it covers, their answers decoded, and the destinations
+	// built from them; the answers' bodies are reserved as they are read.
+	// Measured on the iOS settings (memory_bound_scratch_control_test.go,
+	// 2026-12-17): see DiscoveryDestinationMemoryByteCount. Non-positive
+	// with it counts no discovery: its requests are counted as any request.
+	// A discovery is small work, counted and never refused or held for the
+	// share (owner 2026-12-19: count all, limit the big); it takes a slot of
+	// the requests' concurrency limit, as the request it is does
+	// (ClientStrategySettings.ApiRequestConcurrencyLedgerMultiple).
+	DiscoveryMemoryByteCount ByteCount
+	// What a discovery holds beside DiscoveryMemoryByteCount for each
+	// destination it asks for: a provider of the answer decoded, and its
+	// destination and location built. On the iOS settings a discovery
+	// allocated 58.5 KB for one destination, 68.4 KB for 4, 116-122 KB for 16
+	// and 287 KB for 64, of them its answer's body, 0.55 KB a provider: about
+	// 54 KB and 3.5-4 KB a destination. So 64 KiB and 4 KiB a destination:
+	// 68 KiB for one, 128 KiB for 16; and 32 held at the platform retained
+	// 35-44 KB each. Non-positive charges no destination.
+	DiscoveryDestinationMemoryByteCount ByteCount
+	// What an exit's setup (NewClientContext) holds until it ends: the window
+	// client with its encryption manager, certificate and goroutines, and its
+	// key and provide secret registrations, which it covers
+	// (net_http_api_memory.go). A setup is large work: admitted against a
+	// room of the API share's size, so at most the share over this many exits
+	// set up at once, and the rest wait their turn in arrival order within
+	// their setup deadline, holding nothing; it counts the same in the share.
+	// The exit's mint before it is a request of its own
+	// (ApiRequestMemoryByteCount). 320 KiB: on the iOS
+	// settings an exit's setup and mint allocated 285-316 KB, the mint 50-55
+	// KB of it, and a setup held at its registrations retained 194-309 KB
+	// with its 9-11 goroutines' stacks, one alone, and 241-255 KB each, 16
+	// at once (memory_bound_scratch_control_test.go, 2026-12-17). So one sets
+	// up at a time in the iOS share, 512 KiB, with room for three requests
+	// beside it. Non-positive admits every setup at once: its requests are
+	// counted as any request.
+	ExitSetupMemoryByteCount ByteCount
+}
+
+// What a discovery that asks for count destinations holds in the API share
+// (DiscoveryMemoryByteCount), 0 for none.
+func (self *ApiMultiClientGeneratorSettings) discoveryMemoryByteCount(count int) ByteCount {
+	if self.DiscoveryMemoryByteCount <= 0 && self.DiscoveryDestinationMemoryByteCount <= 0 {
+		return 0
+	}
+	return max(0, self.DiscoveryMemoryByteCount) + ByteCount(max(0, count))*max(0, self.DiscoveryDestinationMemoryByteCount)
 }
 
 type apiWindowPlatformTransport interface {
@@ -976,6 +1030,16 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 	if self.destinationHold.Load() {
 		return map[MultiHopId]DestinationStats{}, false, nil
 	}
+	// the discovery's memory, counted in the device's connect ledger, and a
+	// slot of the requests' concurrency limit; it covers its requests
+	// (net_http_api_memory.go)
+	var endMemory func()
+	var err error
+	ctx, _, endMemory, err = self.clientStrategy.beginApiOperation(ctx, self.settings.discoveryMemoryByteCount(count), apiOperationRequest)
+	if err != nil {
+		return nil, false, err
+	}
+	defer endMemory()
 	excludeClientIds := self.ExcludeClientIds()
 	excludeDestinationsIds := [][]Id{}
 	for _, excludeDestination := range excludeDestinations {
@@ -1921,6 +1985,61 @@ func (self *ApiMultiClientGenerator) ClientMayHaveConnected(client *Client) bool
 	return state.replacedMayHaveConnected || windowTransportMayHaveConnected(state.current)
 }
 
+// An exit setup admitted against the API share's setup room before it began
+// (ApiMultiClientGenerator.admitClientSetup): its memory, which covers the
+// setup's requests, and its end, which gives the room back once the setup has
+// ended.
+type clientSetupAdmission struct {
+	memory *apiRequestMemory
+	end    func()
+}
+
+type clientSetupAdmissionKey struct{}
+
+// ctx with an admitted setup, which the setup's generator takes in place of
+// admitting it again (beginClientSetup). Nil leaves ctx as it is.
+func withClientSetupAdmission(ctx context.Context, admission *clientSetupAdmission) context.Context {
+	if admission == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, clientSetupAdmissionKey{}, admission)
+}
+
+func clientSetupAdmissionFrom(ctx context.Context) *clientSetupAdmission {
+	admission, _ := ctx.Value(clientSetupAdmissionKey{}).(*clientSetupAdmission)
+	return admission
+}
+
+// Admits one exit setup against the API share's setup room, at
+// ExitSetupMemoryByteCount, waiting its turn within ctx and holding nothing
+// while it waits (net_http_api_memory.go). The window admits a setup this way
+// before its setup deadline starts (newMultiClientChannelClient), so a setup
+// that waited its turn has its whole deadline: at the iOS 512-KiB share one
+// setup runs at a time, and the sixth of six used to wait past its deadline
+// in line (owner 2026-12-19: one at a time, fair deadline). An error, with
+// nothing held, when ctx ended first.
+func (self *ApiMultiClientGenerator) admitClientSetup(ctx context.Context) (*clientSetupAdmission, error) {
+	_, memory, end, err := self.clientStrategy.beginApiOperation(ctx, self.settings.ExitSetupMemoryByteCount, apiOperationAdmitted)
+	if err != nil {
+		return nil, err
+	}
+	return &clientSetupAdmission{memory: memory, end: end}, nil
+}
+
+// The memory of a setup made within callCtx: the admission its caller made
+// when callCtx carries one, which the caller ends, or else one admitted now
+// within callCtx, which the returned end ends.
+func (self *ApiMultiClientGenerator) beginClientSetup(callCtx context.Context) (*apiRequestMemory, func(), error) {
+	if admission := clientSetupAdmissionFrom(callCtx); admission != nil {
+		return admission.memory, func() {}, nil
+	}
+	_, memory, end, err := self.clientStrategy.beginApiOperation(callCtx, self.settings.ExitSetupMemoryByteCount, apiOperationAdmitted)
+	if err != nil {
+		return nil, nil, err
+	}
+	return memory, end, nil
+}
+
 func (self *ApiMultiClientGenerator) NewClient(
 	ctx context.Context,
 	args *MultiClientGeneratorClientArgs,
@@ -1946,7 +2065,20 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 		return nil, errors.New("platform transport creation is closed")
 	}
 	defer self.transportCreation.end()
+	// The setup's memory in the device's connect ledger: admitted, its room
+	// waited for before the setup's deadline began when its caller admitted it
+	// (newMultiClientChannelClient), and held until it ends. It covers the
+	// window client's registrations below (net_http_api_memory.go).
+	setupMemory, endSetupMemory, err := self.beginClientSetup(callCtx)
+	if err != nil {
+		return nil, err
+	}
+	defer endSetupMemory()
 	clientOob := self.newClientOob(ctx, args.ClientAuth.ByJwt)
+	if setupMemory != nil {
+		clientOob.api.coverRequests(setupMemory)
+		defer clientOob.api.coverRequests(nil)
+	}
 	if 0 < len(args.clientKeySeed) {
 		// a reused identity keeps its registered key; the settings are this
 		// client's own copy

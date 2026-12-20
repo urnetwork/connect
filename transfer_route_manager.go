@@ -1717,8 +1717,11 @@ type MultiRouteSelector struct {
 	// stream; serialization preserves that order and lets blocked writes reuse
 	// one bounded timer instead of allocating two runtime timer objects per
 	// backpressured transfer frame.
-	readMutex  sync.Mutex
-	readTimer  *time.Timer
+	readMutex sync.Mutex
+	readTimer *time.Timer
+	// the copy each read shuffles the active routes into (shuffledInto),
+	// guarded by readMutex
+	readRoutes []Route
 	writeMutex sync.Mutex
 	writeTimer *time.Timer
 	closeOnce  sync.Once
@@ -1967,11 +1970,26 @@ func waitForRouteSnapshotWriters(snapshots []*routeSnapshot) {
 // it returns a freshly shuffled copy so the immutable snapshot is never
 // mutated.
 func (self *routeSnapshot) shuffled() []Route {
+	return self.shuffledInto(nil)
+}
+
+// shuffledInto is shuffled with the copy made in *buffer, grown when it is
+// too small, so a caller that owns a buffer allocates no copy. The routes
+// returned for two or more are the buffer's, valid until its next use.
+func (self *routeSnapshot) shuffledInto(buffer *[]Route) []Route {
 	n := len(self.routes)
 	if n <= 1 {
 		return self.routes
 	}
-	routes := make([]Route, n)
+	var routes []Route
+	if buffer != nil && n <= cap(*buffer) {
+		routes = (*buffer)[:n]
+	} else {
+		routes = make([]Route, n)
+		if buffer != nil {
+			*buffer = routes
+		}
+	}
 	copy(routes, self.routes)
 	if self.weight != nil {
 		// prioritize the routes (weighted shuffle)
@@ -3565,7 +3583,7 @@ func (self *MultiRouteSelector) readWithCarrier(
 		// on every packet
 		snapshot := self.activeRoutesSnapshot.Load()
 		notify := snapshot.notify
-		activeRoutes := snapshot.shuffled()
+		activeRoutes := snapshot.shuffledInto(&self.readRoutes)
 
 		if self.log.V(2).Enabled() {
 			self.log.Infof("[mrr] %s/%s<- s(%s) routes = %d\n", self.clientTag, self.destination.DestinationId, self.destination.StreamId, len(activeRoutes))

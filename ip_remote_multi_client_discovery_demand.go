@@ -274,7 +274,7 @@ func (self *multiClientWindow) discoveryDemandMembersLiveWithLock(members map[Id
 }
 
 func discoveryDemandAttemptLive(update *multiClientChannelUpdate, stamp uint64) bool {
-	return update != nil && update.discoveryAttemptStamp.Load() == stamp && update.ctx.Err() == nil &&
+	return update != nil && update.discoveryAttemptStamp.Load() == stamp && !update.IsDone() &&
 		!update.receivedInbound.Load() && !update.sourceReset.Load() && !update.sequenceCloseReady.Load()
 }
 
@@ -366,7 +366,7 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 	if generator, ok := self.generator.(*ApiMultiClientGenerator); ok {
 		refresh := self.serviceRefreshSnapshot()
 		if refresh.hasCurrentLineage() {
-			if preparation, version := generator.prepareReplacementH1ForMint(refresh.update.ctx); preparation != nil {
+			if preparation, version := generator.prepareReplacementH1ForMint(refresh.update.context()); preparation != nil {
 				if self.trackServiceRefreshH1Preparation(refresh.owner, preparation) {
 					read.h1Preparation, read.h1PreparationPolicyVersion = preparation, version
 					read.stopH1PreparationCancel = context.AfterFunc(read.ctx, func() {
@@ -520,7 +520,7 @@ type discoveryAttemptObservation struct {
 func (self *multiClientChannelUpdate) observeDiscoveryAttempt(candidates []*multiClientChannel, now time.Time, source *IpPath) (discoveryAttemptObservation, bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if len(candidates) == 0 || self.ctx.Err() != nil || self.receivedInbound.Load() || self.sequenceCloseReady.Load() ||
+	if len(candidates) == 0 || self.IsDone() || self.receivedInbound.Load() || self.sequenceCloseReady.Load() ||
 		self.sourceReset.Load() || !self.dialFailedSynSeen || self.discoveryAttemptStarted.IsZero() ||
 		(source != nil && self.dialFailedSyn != source.SequenceNumber) {
 		return discoveryAttemptObservation{}, false
@@ -602,7 +602,7 @@ func (self *multiClientWindow) requestDiscoveryDemand(update *multiClientChannel
 	if observation.serviceOwner != nil && (self.serviceRefreshOwner != observation.serviceOwner || !self.serviceRefreshLiveWithLock()) {
 		return
 	}
-	if update.discoveryAttemptStamp.Load() != observation.stamp || update.ctx.Err() != nil ||
+	if update.discoveryAttemptStamp.Load() != observation.stamp || update.IsDone() ||
 		update.receivedInbound.Load() || update.sourceReset.Load() || update.sequenceCloseReady.Load() {
 		return
 	}

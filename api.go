@@ -34,6 +34,9 @@ type BringYourApi struct {
 	mutex sync.Mutex
 	byJwt string
 
+	// the memory of the operation whose requests the api's control requests
+	// are, nil for none (coverRequests, net_http_api_memory.go)
+	requestOperation atomic.Pointer[apiRequestMemory]
 	// the clock each control answer's Date is a sample of (SetPlatformClock)
 	platformClock atomic.Pointer[PlatformClock]
 }
@@ -92,6 +95,16 @@ func (self *BringYourApi) ByJwt() string {
 
 func (self *BringYourApi) Close() {
 	self.cancel()
+}
+
+// Covers the control requests made through the api with memory, an
+// operation's memory in its strategy's API share, while the operation runs:
+// an exit's setup covers its window client's registrations
+// (ApiMultiClientGenerator.NewClientContext, net_http_api_memory.go). A
+// request made once the operation has ended reserves its own. Nil covers
+// none.
+func (self *BringYourApi) coverRequests(memory *apiRequestMemory) {
+	self.requestOperation.Store(memory)
 }
 
 type AuthLoginCallback ApiCallback[*AuthLoginResult]
@@ -961,6 +974,8 @@ func (self *BringYourApi) ConnectControlWithCtx(ctx context.Context, connectCont
 // This private upgrade is used only by explicitly marked probe OOB owners.
 // Generic API calls cannot inherit it from a shared strategy or context.
 func (self *BringYourApi) connectControlWithCtx(ctx context.Context, connectControl *ConnectControlArgs, callback ConnectControlCallback, probeClaimed bool) {
+	// a request of the operation that covers the api's requests
+	ctx = withApiRequestMemory(ctx, self.requestOperation.Load())
 	ctx = withPlatformClock(ctx, self.platformClock.Load())
 	go HandleError(func() {
 		HttpPostWithRawFunction(

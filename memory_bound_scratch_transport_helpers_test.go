@@ -74,7 +74,8 @@ const memoryBoundScratchTransportAlpn = "scratch-transport"
 // iosPacketTunnelMemoryTargetByteCount, applyIosDeviceLocalSettings).
 const memoryBoundScratchTransportIosTargetByteCount = 32 * 1024 * 1024
 
-// The iOS dial ledger (sdk applyIosDeviceLocalSettings DialMemoryByteCount).
+// The iOS dial ledger, the connect ledger of the device's split: a
+// thirty-second of the 32-MiB target (sdk deviceLocalTransferMemory.dialBudget).
 const memoryBoundScratchTransportIosDialLedgerByteCount = 1024 * 1024
 
 // The h1 ack lane of an iOS window carrier (sdk mobileH1AckPriorityBufferSize
@@ -127,10 +128,13 @@ func memoryBoundScratchTransportIosSettings(t *testing.T) *PlatformTransportSett
 	stats := settings.PlatformTransportBudget.Stats()
 	if stats.TotalByteCount != mib(8) || settings.H1BudgetByteCount != kib(256) ||
 		settings.H1MemoryReservationByteCount() != ByteCount(697592) ||
-		settings.H3BudgetByteCount != ByteCount(923532) || settings.H1DialMemoryByteCount != kib(256) ||
-		settings.H3DialMemoryByteCount != kib(320) || !settings.h1RetainedByteAccounting || !settings.h3RetainedByteAccounting {
-		t.Fatalf("the iOS carrier profile drifted: budget=%+v h1=%d h3=%d h1 dial=%d h3 dial=%d",
-			stats, settings.H1BudgetByteCount, settings.H3BudgetByteCount, settings.H1DialMemoryByteCount, settings.H3DialMemoryByteCount)
+		settings.H3BudgetByteCount != ByteCount(923532) || settings.H1DialMemoryByteCount != kib(400) ||
+		settings.H1DialRetryMemoryByteCount != kib(224) || settings.H3DialMemoryByteCount != kib(448) ||
+		settings.DialMemoryBudget.TotalByteCount() != mib(1) ||
+		!settings.h1RetainedByteAccounting || !settings.h3RetainedByteAccounting {
+		t.Fatalf("the iOS carrier profile drifted: budget=%+v h1=%d h3=%d h1 dial=%d h1 retry=%d h3 dial=%d dial ledger=%d",
+			stats, settings.H1BudgetByteCount, settings.H3BudgetByteCount, settings.H1DialMemoryByteCount,
+			settings.H1DialRetryMemoryByteCount, settings.H3DialMemoryByteCount, settings.DialMemoryBudget.TotalByteCount())
 	}
 	return settings
 }
@@ -1104,4 +1108,71 @@ func memoryBoundScratchTransportEncodedFrame(t *testing.T, payloadByteCount int)
 		t.Fatal(err)
 	}
 	return encoded
+}
+
+// Samples every allocation for the test, from its start. Restored at cleanup.
+func memoryBoundScratchTransportSampleEveryAllocation(t *testing.T) {
+	previous := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+	t.Cleanup(func() {
+		runtime.MemProfileRate = previous
+	})
+}
+
+// The bytes allocated over count calls of op under any function whose name
+// contains one of funcs, with every allocation sampled
+// (memoryBoundScratchTransportSampleEveryAllocation), and the stacks for a
+// failure's message. A collection before and after publishes the profile.
+func memoryBoundScratchTransportAllocatedUnder(count int, op func(), funcs ...string) (int64, string) {
+	read := func() map[[32]uintptr]runtime.MemProfileRecord {
+		runtime.GC()
+		n, _ := runtime.MemProfile(nil, true)
+		var records []runtime.MemProfileRecord
+		for {
+			records = make([]runtime.MemProfileRecord, n+64)
+			var ok bool
+			if n, ok = runtime.MemProfile(records, true); ok {
+				records = records[:n]
+				break
+			}
+		}
+		stacks := map[[32]uintptr]runtime.MemProfileRecord{}
+		for _, record := range records {
+			stacks[record.Stack0] = record
+		}
+		return stacks
+	}
+	before := read()
+	for range count {
+		op()
+	}
+	after := read()
+	var byteCount int64
+	var report []string
+	for stack, record := range after {
+		allocated := record.AllocBytes - before[stack].AllocBytes
+		if allocated <= 0 {
+			continue
+		}
+		frames := runtime.CallersFrames(record.Stack())
+		var names []string
+		matched := false
+		for {
+			frame, more := frames.Next()
+			names = append(names, frame.Function)
+			for _, f := range funcs {
+				if strings.Contains(frame.Function, f) {
+					matched = true
+				}
+			}
+			if !more {
+				break
+			}
+		}
+		if matched {
+			byteCount += allocated
+			report = append(report, fmt.Sprintf("%d B: %s", allocated, strings.Join(names[:min(len(names), 8)], " < ")))
+		}
+	}
+	return byteCount, strings.Join(report, "\n")
 }

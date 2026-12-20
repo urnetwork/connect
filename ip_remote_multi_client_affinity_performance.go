@@ -226,12 +226,12 @@ func affinityPerformanceDestinationSetForUpdate(
 	if addr, ok := netIPAddr(update.ipPath.DestinationIp); ok {
 		destinations.add(affinityPerformanceDestination{addr: addr.Unmap()})
 	}
-	for affinityPath := range update.affinityIp4Paths {
+	for _, affinityPath := range update.affinityIp4Paths {
 		if name := canonicalAffinityPerformanceGroupName(affinityPath.ServerName); name != "" {
 			destinations.add(affinityPerformanceDestination{name: name})
 		}
 	}
-	for affinityPath := range update.affinityIp6Paths {
+	for _, affinityPath := range update.affinityIp6Paths {
 		if name := canonicalAffinityPerformanceGroupName(affinityPath.ServerName); name != "" {
 			destinations.add(affinityPerformanceDestination{name: name})
 		}
@@ -460,12 +460,12 @@ func affinityPerformanceUpdateMatches(
 		if destination.name == "" {
 			continue
 		}
-		for path := range update.affinityIp4Paths {
+		for _, path := range update.affinityIp4Paths {
 			if path.ServerName == destination.name {
 				return true
 			}
 		}
-		for path := range update.affinityIp6Paths {
+		for _, path := range update.affinityIp6Paths {
 			if path.ServerName == destination.name {
 				return true
 			}

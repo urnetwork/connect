@@ -157,7 +157,7 @@ func memoryBoundIosDnsPathServe(conn net.Conn, certificate tls.Certificate, answ
 // few hundred bytes beside what the path must allocate. The layers' and the
 // sites' shares are named.
 func TestMemoryBoundIosDnsQueryChurnThroughTheDohTransportFitsItsReservation(t *testing.T) {
-	t.Skip("UNBOUNDED on main: an answered query allocates 19.6-19.8 KB on the dns path with the device's DoH transport (8.7-8.8 KB of it net/http, HTTP/2 and tls), 2.4 times the 8 KiB it must (23.3-24.5 KB before the cache kept its server lists, dohServerLists)")
+	t.Skip("UNBOUNDED on main: an answered query allocates 14.4-14.7 KB on the dns path with the device's DoH transport (7.5-7.7 KB of it net/http, HTTP/2 and tls), 1.8 times the 8 KiB it must (20.0-20.1 KB before the DoH request build, fan-out, pipeline and answer fixes; 23.3-24.5 KB before the cache kept its server lists, dohServerLists). The transport's share alone nearly fills the bound, and the caller can't avoid it: HTTP/2 3.8 KB (its data buffer chunks 1.3 KB, the client stream 0.7 KB, the response's header maps 0.5 KB, hpack fields 0.4 KB), net/http 3.7 KB (the HTTP/2 glue's request and response 1.2 KB, Client.Do's copy of the request 0.5 KB, header maps 0.5 KB, NewRequestWithContext 0.5 KB, url clone and parse 0.4 KB), tls 0.2 KB")
 	const nameCount = 150
 	var round memoryBoundIosDnsChurnRound
 	transportByteCount := int64(0)
