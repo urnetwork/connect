@@ -28,7 +28,21 @@ package connect
 // in the ledger's line for its memory and the extra together, holding
 // nothing, as a waiting attempt does. Its first handshake's connection is
 // closed by then, so it holds nothing live while it waits. It holds the extra
-// until it ends.
+// until it ends. The two together are more than an API share of half the
+// ledger leaves a dial, so it waits in turn (tryReserveOrQueueInTurn): no later
+// request passes it, such as the answers the share reads, which would take
+// its room as fast as they freed it.
+//
+// Over the owner's memory backstop's line (memory_backstop.go) the dials go one
+// at a time (transport_dial_memory.go), and so do a dial's attempts beside
+// another dial that started under the line: each waits for the dial's own
+// reservation, and a second handshake gives back what it holds and waits for
+// its turn, until the dial is the only one in the ledger or a reading is
+// under the line. The only dial races its attempts as it would under the
+// line, as an API request that is alone races its copies
+// (net_http_api_memory.go): one whose attempt went to a dark route is
+// answered by another, rather than holding every other dial's turn until its
+// timeout.
 //
 // An attempt holds its memory until its dial ends, connected or not: the
 // connection the dial keeps is the carrier's claim from then. A holder of
@@ -46,6 +60,8 @@ package connect
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type dialAttemptMemoryKey struct{}
@@ -60,9 +76,16 @@ type dialAttemptMemory struct {
 	byteCount ByteCount
 	// what an attempt reserves beyond byteCount before a second handshake
 	retryByteCount ByteCount
+	// the owner's memory backstop, over whose line the attempts go one at a
+	// time beside another dial; nil for none
+	backstop *MemoryBackstop
 	// Nil outside package tests. Called each time an attempt waits for the
 	// ledger, right before it waits.
 	waitForTest func()
+	// what the dial holds in the ledger, its own reservation and its
+	// attempts': raised after a reservation and lowered before a release, so
+	// it never reads more than the ledger holds for the dial
+	heldByteCount atomic.Int64
 
 	stateLock sync.Mutex
 	// an attempt holds the dial's own reservation
@@ -85,12 +108,31 @@ func newDialAttemptMemory(budget *TransferMemoryBudget, byteCount ByteCount, ret
 	if budget == nil {
 		return nil
 	}
-	return &dialAttemptMemory{
+	memory := &dialAttemptMemory{
 		budget:         budget,
 		byteCount:      byteCount,
 		retryByteCount: retryByteCount,
 		ownFree:        make(chan struct{}),
 	}
+	memory.heldByteCount.Store(int64(byteCount))
+	return memory
+}
+
+// What the dial holds in the ledger (heldByteCount).
+func (self *dialAttemptMemory) held() ByteCount {
+	return ByteCount(self.heldByteCount.Load())
+}
+
+// The dial is the only one in its ledger: no other dial, nor an API request's
+// work, which takes its own turns, holds any of it.
+func (self *dialAttemptMemory) alone() bool {
+	return self.budget.turnByteCount() <= self.held()
+}
+
+// Gives byteCount of what the dial holds back to the ledger.
+func (self *dialAttemptMemory) giveBack(byteCount ByteCount) {
+	self.heldByteCount.Add(-int64(byteCount))
+	self.budget.Release(byteCount)
 }
 
 // ctx with the dial's attempt memory, which the strategy's attempts of a dial
@@ -130,10 +172,12 @@ func dialAttemptHoldFrom(ctx context.Context) *dialAttemptHold {
 }
 
 // Takes one attempt's memory, waiting while the dial's own reservation is held
-// and the ledger is full (see the file header). Returns the attempt's context,
-// ctx with the attempt's hold, which its second handshake reserves through,
-// and the release, which the attempt calls once its dial ends and which may
-// be called more than once; false when ctx ended first, with nothing taken.
+// and the ledger is full, or while the process is over the backstop's line and
+// the dial is not the only one in the ledger (see the file header). Returns
+// the attempt's context, ctx with the attempt's hold, which its second
+// handshake reserves through, and the release, which the attempt calls once
+// its dial ends and which may be called more than once; false when ctx ended
+// first, with nothing taken.
 func (self *dialAttemptMemory) acquire(ctx context.Context) (attemptCtx context.Context, release func(), ok bool) {
 	if self == nil {
 		return ctx, func() {}, true
@@ -153,6 +197,25 @@ func (self *dialAttemptMemory) acquire(ctx context.Context) (attemptCtx context.
 		if tookOwn {
 			hold := &dialAttemptHold{memory: self, own: true}
 			return context.WithValue(ctx, dialAttemptHoldKey{}, hold), hold.release, true
+		}
+
+		if self.backstop.Over() {
+			// subscribed before the ledger is read, so a release between them
+			// wakes the wait
+			capacity := self.budget.CapacityNotify()
+			if !self.alone() {
+				if self.waitForTest != nil {
+					self.waitForTest()
+				}
+				select {
+				case <-ownFree:
+				case <-capacity:
+				case <-time.After(self.backstop.waitInterval()):
+				case <-ctx.Done():
+					return ctx, func() {}, false
+				}
+				continue
+			}
 		}
 
 		reserved, waiter := self.budget.tryReserveOrQueue(self.byteCount)
@@ -176,6 +239,7 @@ func (self *dialAttemptMemory) acquire(ctx context.Context) (attemptCtx context.
 			// a byte count the ledger refuses outright reserves nothing
 			return ctx, func() {}, true
 		}
+		self.heldByteCount.Add(int64(self.byteCount))
 		hold := &dialAttemptHold{memory: self, byteCount: self.byteCount}
 		return context.WithValue(ctx, dialAttemptHoldKey{}, hold), hold.release, true
 	}
@@ -199,14 +263,16 @@ func (self *dialAttemptHold) release() {
 		self.memory.releaseOwn()
 	}
 	if 0 < byteCount {
-		self.memory.budget.Release(byteCount)
+		self.memory.giveBack(byteCount)
 	}
 }
 
 // Reserves the extra of the attempt's second handshake (retryByteCount)
-// before it starts: at once when it fits; otherwise the attempt gives back
-// what it holds and waits in the ledger's line for that and the extra
-// together, holding nothing, within ctx (see the file header). What it holds
+// before it starts: at once when it fits, and over the backstop's line when
+// the dial is the only one in the ledger; otherwise the attempt gives back
+// what it holds and waits in turn in the ledger's line, and over the
+// backstop's line for the dial's turn, for that and the extra together, holding
+// nothing, within ctx (see the file header). What it holds
 // goes back when it ends. False when ctx ended first; the attempt then holds
 // nothing. A nil hold, an attempt that has ended or a non-positive extra
 // reserves nothing.
@@ -232,10 +298,12 @@ func (self *dialAttemptHold) acquireRetry(ctx context.Context) bool {
 			return true
 		}()
 		if !kept {
-			memory.budget.Release(byteCount)
+			memory.giveBack(byteCount)
 		}
 	}
-	if memory.budget.TryReserve(extraByteCount) {
+	// not past another attempt that waits in turn
+	if (!memory.backstop.Over() || memory.alone()) && memory.budget.tryReserveBehindTurn(extraByteCount) {
+		memory.heldByteCount.Add(int64(extraByteCount))
 		keep(extraByteCount)
 		return true
 	}
@@ -258,11 +326,23 @@ func (self *dialAttemptHold) acquireRetry(ctx context.Context) bool {
 		memory.returnOwn()
 	}
 	if 0 < byteCount {
-		memory.budget.Release(byteCount)
+		memory.giveBack(byteCount)
 	}
 	// as a dial larger than the whole ledger, it then runs alone
 	totalByteCount := min(heldByteCount+extraByteCount, memory.budget.TotalByteCount())
-	reserved, waiter := memory.budget.tryReserveOrQueue(totalByteCount)
+	if memory.backstop != nil {
+		// the dial's other attempts do not hold back its turn
+		reserved, ok, _ := memory.backstop.waitTurnBeside(ctx, memory.budget, totalByteCount, memory.held, nil)
+		if !ok {
+			return false
+		}
+		if reserved {
+			memory.heldByteCount.Add(int64(totalByteCount))
+			keep(totalByteCount)
+			return true
+		}
+	}
+	reserved, waiter := memory.budget.tryReserveOrQueueInTurn(totalByteCount)
 	if !reserved {
 		if waiter == nil {
 			// a byte count the ledger refuses outright reserves nothing
@@ -278,6 +358,7 @@ func (self *dialAttemptHold) acquireRetry(ctx context.Context) bool {
 			return false
 		}
 	}
+	memory.heldByteCount.Add(int64(totalByteCount))
 	keep(totalByteCount)
 	return true
 }
@@ -301,7 +382,7 @@ func (self *dialAttemptMemory) releaseOwn() {
 		return false
 	}()
 	if release {
-		self.budget.Release(self.byteCount)
+		self.giveBack(self.byteCount)
 	}
 }
 
@@ -320,7 +401,7 @@ func (self *dialAttemptMemory) returnOwn() {
 		return true
 	}()
 	if release {
-		self.budget.Release(self.byteCount)
+		self.giveBack(self.byteCount)
 	}
 }
 
@@ -347,6 +428,6 @@ func (self *dialAttemptMemory) endDial() {
 		return true
 	}()
 	if release {
-		self.budget.Release(self.byteCount)
+		self.giveBack(self.byteCount)
 	}
 }

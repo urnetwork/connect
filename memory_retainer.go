@@ -1,9 +1,10 @@
 package connect
 
 // State retained against a memory budget only because it may be useful again,
-// and how it gives way to work in progress: a lookup takes the room it lacks
-// from the cached dns answers (MemoryTarget), a connection from the window
-// stats of old sends (TransferMemoryBudget), before it waits or is refused.
+// and how it gives way to work in progress: a connection's counted memory
+// takes the room it needs from the window stats of old sends
+// (TransferMemoryBudget.countGivingWay). Cached dns answers give way to a
+// lookup through their own target (MemoryTarget).
 
 import (
 	"slices"
@@ -40,40 +41,6 @@ func (self *memoryRetainers) remove(retainer memoryRetainer) {
 	self.retainers = slices.DeleteFunc(self.retainers, func(r memoryRetainer) bool {
 		return r == retainer
 	})
-}
-
-// Makes the room missing reports (the bytes the budget lacks for the work; not
-// positive when it has them) from the retained state, and reports whether the
-// budget has it: the caller then reserves again, and asks again if another took
-// the room first. Each retainer gives its share of what is missing, by what it
-// holds. Nothing is given back when all of it would not be enough. The caller
-// must hold no lock a retainer takes.
-func (self *memoryRetainers) reclaim(missing func() ByteCount) bool {
-	missingByteCount := missing()
-	if missingByteCount <= 0 {
-		return true
-	}
-	retainers := func() []memoryRetainer {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		return slices.Clone(self.retainers)
-	}()
-	retainedByteCounts := make([]ByteCount, len(retainers))
-	totalByteCount := ByteCount(0)
-	for i, retainer := range retainers {
-		retainedByteCounts[i] = retainer.retainedByteCount()
-		totalByteCount += retainedByteCounts[i]
-	}
-	if totalByteCount < missingByteCount {
-		return false
-	}
-	for i, retainer := range retainers {
-		// rounded up, so that the shares make at least what is missing
-		if share := (missingByteCount*retainedByteCounts[i] + totalByteCount - 1) / totalByteCount; 0 < share {
-			retainer.releaseRetained(share)
-		}
-	}
-	return missing() <= 0
 }
 
 // Gives back what excess reports (the bytes the budget holds past its total;

@@ -27,7 +27,10 @@ package connect
 //     waiting in arrival order within its context, holding nothing: the
 //     owner's ledger times ApiRequestConcurrencyLedgerMultiple over
 //     ApiRequestMemoryByteCount, 32 requests at the iOS 1-MiB connect ledger.
-//     The retries of one call are one request.
+//     The retries of one call are one request at a time: between them the
+//     call holds nothing (apiRequestScope.pause), neither its slot nor its
+//     count, through the retry's pause and its turn after a refusal of its
+//     credential.
 //   - A copy of a request that runs at once on another route (a race on a
 //     network where no route delivered yet, a silent route's copy, a last
 //     resort, a round of hellos) is outside the limit: it counts
@@ -210,9 +213,6 @@ func (self *ClientStrategy) newApiRequestMemory(
 ) (*apiRequestMemory, error) {
 	if share == nil {
 		return nil, nil
-	}
-	if share.requestSlots == nil {
-		slot = false
 	}
 	if slot && !self.reserveApiRoom(ctx, share.requestSlots, 1) {
 		return nil, context.Cause(ctx)
@@ -428,8 +428,8 @@ func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(
 	}
 }
 
-// The request holds the only slot taken in its share's concurrency limit:
-// no other request is in flight. False for a request without a slot.
+// The request holds the only slot taken in its share: no other request is in
+// flight. False for a request without a slot (a setup's).
 func (self *apiRequestMemory) alone() bool {
 	return self.slot && self.share.requestSlots.UsedByteCount() <= 1
 }
@@ -449,10 +449,10 @@ func (self *apiRequestMemory) releaseOwn() {
 }
 
 // One API call through its decode (HttpPostWithRawFunction,
-// HttpGetWithRawFunction): the memory of the first request the call makes
-// through a strategy, which the call holds until its answer is decoded, and
-// which its later requests, the retries of an idempotent operation, take
-// again. Safe for concurrent use; a nil scope holds nothing.
+// HttpGetWithRawFunction): the memory of the request the call makes through
+// a strategy, which the call holds until its answer is decoded, and gives back
+// before it waits to send the request again (pause), whose request then takes
+// its own. Safe for concurrent use; a nil scope holds nothing.
 type apiRequestScope struct {
 	stateLock sync.Mutex
 	memory    *apiRequestMemory
@@ -492,6 +492,31 @@ func (self *apiRequestScope) hold(memory *apiRequestMemory) bool {
 	}
 	self.memory = memory
 	return true
+}
+
+// The call waits before its next request, a retry's pause or the turn after a
+// refusal of its credential (HttpRateLimitSettings): the memory it holds goes,
+// its slot too, so a pause holds nothing, and its next request takes a slot and
+// counts again, held by the call until it decodes the answer. Nothing for a
+// ctx without a scope.
+func pauseApiRequestScope(ctx context.Context) {
+	scope, _ := ctx.Value(apiRequestScopeKey{}).(*apiRequestScope)
+	if scope != nil {
+		scope.pause()
+	}
+}
+
+func (self *apiRequestScope) pause() {
+	memory := func() *apiRequestMemory {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		memory := self.memory
+		self.memory = nil
+		return memory
+	}()
+	if memory != nil {
+		memory.end()
+	}
 }
 
 // The call decoded its answer, or ended without one: the memory it held goes.
