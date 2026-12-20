@@ -214,9 +214,6 @@ func (self *ClientStrategy) newApiRequestMemory(
 	if share == nil {
 		return nil, nil
 	}
-	if share.requestSlots == nil {
-		slot = false
-	}
 	if slot && !self.reserveApiRoom(ctx, share.requestSlots, 1) {
 		return nil, context.Cause(ctx)
 	}
@@ -431,8 +428,8 @@ func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(
 	}
 }
 
-// The request holds the only slot taken in its share's concurrency limit:
-// no other request is in flight. False for a request without a slot.
+// The request holds the only slot taken in its share: no other request is in
+// flight. False for a request without a slot (a setup's).
 func (self *apiRequestMemory) alone() bool {
 	return self.slot && self.share.requestSlots.UsedByteCount() <= 1
 }

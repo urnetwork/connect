@@ -470,7 +470,8 @@ type ClientStrategySettings struct {
 	// without a ledger, and the limit bounds a storm past them at about 2 MiB
 	// of requests. The limit follows the memory budget, the same rule on every
 	// platform; a strategy without a ledger, a desktop's, has none.
-	// Non-positive sets no limit.
+	// Non-positive sets no limit; over the owner's memory backstop's line the
+	// requests then still go one at a time.
 	ApiRequestConcurrencyLedgerMultiple float64
 	// What a new connection of the strategy's API clients holds in the API
 	// share while it dials (net_http_api_memory.go): its TLS 1.3 handshake

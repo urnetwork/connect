@@ -130,9 +130,13 @@ func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) 
 		overflowTurn: make(chan struct{}, 1),
 		setupRoom:    NewTransferMemoryBudget(share.TotalByteCount()),
 	}
-	if requestMaxCount := self.settings.apiRequestMaxCount(budget.TotalByteCount()); 0 < requestMaxCount {
-		next.requestSlots = NewTransferMemoryBudget(ByteCount(requestMaxCount))
+	// without a limit the slots still tell whether a request is the only one
+	// in flight, which over a memory backstop's line goes alone
+	requestMaxCount := ByteCount(math.MaxInt64)
+	if count := self.settings.apiRequestMaxCount(budget.TotalByteCount()); 0 < count {
+		requestMaxCount = ByteCount(count)
 	}
+	next.requestSlots = NewTransferMemoryBudget(requestMaxCount)
 	self.resetHttpClientsForResponseBodyShare(self.responseBodyBudget.Swap(next), next)
 }
 
@@ -275,10 +279,11 @@ type responseBodyLedgerShare struct {
 	// the share's overflow turn: holds one token while a read of unknown
 	// length holds capacity past what the share grants
 	overflowTurn chan struct{}
-	// The API requests' concurrency slots, one a request
+	// The API requests' concurrency slots, one a request, as many as the
+	// limit (ApiRequestConcurrencyLedgerMultiple), or unlimited without one
 	// (net_http_api_memory.go), and the room of the exits' setups, the
 	// share's size: admission alone, apart from the ledger, whose share
-	// counts their memory. Nil slots set no limit.
+	// counts their memory.
 	requestSlots *TransferMemoryBudget
 	setupRoom    *TransferMemoryBudget
 }

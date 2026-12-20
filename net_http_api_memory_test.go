@@ -211,6 +211,85 @@ func TestApiRequestsGoOneAtATimeOverTheMemoryBackstopLine(t *testing.T) {
 	})
 }
 
+// With no concurrency limit (ApiRequestConcurrencyLedgerMultiple
+// non-positive) the requests run at once under the backstop's line, and over
+// it still go one at a time, the one that goes racing its copies as it would
+// under it. Before, a strategy with no limit had no slots to tell one
+// request alone by: over the line every request ran at once, and each one's
+// copies waited for its own attempt though no other request was in flight.
+func TestApiRequestsWithoutALimitGoOneAtATimeOverTheMemoryBackstopLine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		route := newApiMemoryTestRoute()
+		strategy := newBodyLedgerTestStrategy(t.Context(), func(request *http.Request) *http.Response {
+			route.answer(request)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Status:        "200 OK",
+				Header:        http.Header{},
+				ContentLength: 2,
+				Body:          io.NopCloser(bytes.NewBufferString("{}")),
+			}
+		})
+		strategy.settings.ApiRequestConcurrencyLedgerMultiple = 0
+		ledger := NewTransferMemoryBudget(1024 * 1024)
+		strategy.SetResponseBodyBudget(ledger)
+		backstop, reading := newMemoryBackstopTest(1024, 0)
+		strategy.SetMemoryBackstop(backstop)
+		get := func(done chan<- error) {
+			_, err := HttpGetWithStrategyRaw(t.Context(), strategy, "https://api.example/synthetic", "")
+			done <- err
+		}
+
+		// over the line
+		reading.byteCount.Store(1024 + 1)
+		dones := []chan error{make(chan error, 1), make(chan error, 1)}
+		for _, done := range dones {
+			go get(done)
+		}
+		synctest.Wait()
+		if got := route.reachedCount(); got != 1 {
+			t.Fatalf("over the line %d requests reached the platform with no limit, want the first alone", got)
+		}
+		memory := strategy.responseBodyBudget.Load()
+		if memory.requestSlots == nil || memory.requestSlots.UsedByteCount() != 1 {
+			t.Fatal("the request in flight holds no slot to tell it is alone by")
+		}
+		route.answerWaiting()
+		synctest.Wait()
+		if got := route.reachedCount(); got != 2 {
+			t.Fatalf("once the first ended %d requests reached the platform, want the second too", got)
+		}
+		route.answerWaiting()
+		for _, done := range dones {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// under the line: no limit
+		reading.byteCount.Store(1024)
+		requestCount := 2 * DefaultClientStrategySettings().apiRequestMaxCount(ledger.TotalByteCount())
+		underDones := make([]chan error, requestCount)
+		for i := range underDones {
+			underDones[i] = make(chan error, 1)
+			go get(underDones[i])
+		}
+		synctest.Wait()
+		if got := route.reachedCount(); got != 2+requestCount {
+			t.Fatalf("under the line %d of %d requests reached the platform, want all: there is no limit", got-2, requestCount)
+		}
+		route.open()
+		for _, done := range underDones {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := ledger.HeldByteCount(); got != 0 {
+			t.Fatalf("after the requests the ledger holds %d", got)
+		}
+	})
+}
+
 // An operation covers the requests made with it: they count nothing more and
 // take no slot, so operations whose requests pass the limit all reach the
 // platform and end. Its count goes back once it has ended and the last
