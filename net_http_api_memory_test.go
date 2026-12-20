@@ -798,3 +798,114 @@ func TestApiRequestAloneOverTheLineRacesItsCopies(t *testing.T) {
 		}
 	})
 }
+
+// A context that counts the reads of its client info. Building a request
+// reads it for the request's header (setClientInfoHeader); nothing a request
+// does before its build reads it.
+type apiRequestBuildCountingContext struct {
+	context.Context
+	clientInfoReadCount atomic.Int64
+}
+
+func (self *apiRequestBuildCountingContext) Value(key any) any {
+	if _, ok := key.(clientInfoContextKey); ok {
+		self.clientInfoReadCount.Add(1)
+	}
+	return self.Context.Value(key)
+}
+
+// A request waiting for its slot of the API requests' limit holds nothing it
+// built: a POST and a GET each take their slot and their memory first and are
+// built after (their url, headers, hello and body), so while every slot is
+// taken the waiting request has built none of it. The test takes every slot,
+// and at the request's wait in line (apiMemoryWaitForTest) reads whether the
+// request was built yet; once a slot frees, the request is built and
+// answered. Root cause (e207c4d2): httpPostWithStrategyRaw and
+// HttpGetWithStrategyRaw built the request, its headers and its hello, waited
+// for the rate limit's turn, and only then for the slot, so every request
+// waiting for the share held them (TestMemoryBoundScratchControlMintInFlight:
+// 8 to 19 KB a waiting mint, which failed 16 of 30 runs).
+func TestApiRequestWaitingForItsSlotHoldsNothingItBuilt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		strategy, ledger := newApiMemoryTestStrategy(t, func(request *http.Request) {})
+		slotCount := strategy.settings.apiRequestMaxCount(ledger.TotalByteCount())
+		ends := []func(){}
+		for range slotCount {
+			_, end, err := strategy.beginApiRequest(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ends = append(ends, end)
+		}
+
+		var stateLock sync.Mutex
+		var current *apiRequestBuildCountingContext
+		// the client info reads of the request at each of its waits
+		readsAtWaits := []int64{}
+		strategy.settings.apiMemoryWaitForTest = func() {
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			readsAtWaits = append(readsAtWaits, current.clientInfoReadCount.Load())
+		}
+
+		calls := []struct {
+			method string
+			call   func(ctx context.Context) ([]byte, error)
+		}{
+			{http.MethodPost, func(ctx context.Context) ([]byte, error) {
+				return HttpPostWithStrategyRaw(ctx, strategy, "https://api.example/synthetic", []byte(`{"synthetic":true}`), "")
+			}},
+			{http.MethodGet, func(ctx context.Context) ([]byte, error) {
+				return HttpGetWithStrategyRaw(ctx, strategy, "https://api.example/synthetic", "")
+			}},
+		}
+		for _, c := range calls {
+			ctx := &apiRequestBuildCountingContext{Context: t.Context()}
+			func() {
+				stateLock.Lock()
+				defer stateLock.Unlock()
+				current = ctx
+				readsAtWaits = readsAtWaits[:0]
+			}()
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.call(ctx)
+				done <- err
+			}()
+			synctest.Wait()
+			readsAtWait := func() []int64 {
+				stateLock.Lock()
+				defer stateLock.Unlock()
+				return append([]int64(nil), readsAtWaits...)
+			}()
+			if len(readsAtWait) != 1 {
+				t.Fatalf("%s: %d waits for a slot with all %d taken, want one", c.method, len(readsAtWait), slotCount)
+			}
+			if readsAtWait[0] != 0 {
+				t.Errorf("API_REQUEST_BUILT_BEFORE_ITS_SLOT: %s: waiting for its slot, the request had read its client info %d times for its headers, want it built only once its slot is taken", c.method, readsAtWait[0])
+			}
+
+			// a slot frees: the request takes it, is built and is answered
+			ends[0]()
+			ends = ends[1:]
+			if err := <-done; err != nil {
+				t.Fatalf("%s: %v", c.method, err)
+			}
+			if ctx.clientInfoReadCount.Load() == 0 {
+				t.Fatalf("%s: answered without reading its client info for its headers", c.method)
+			}
+			// the slot taken back, so the next request waits
+			_, end, err := strategy.beginApiRequest(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ends = append(ends, end)
+		}
+		for _, end := range ends {
+			end()
+		}
+		if got := ledger.HeldByteCount(); got != 0 {
+			t.Fatalf("after the requests the ledger holds %d", got)
+		}
+	})
+}
