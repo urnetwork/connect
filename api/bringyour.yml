@@ -50549,7 +50549,7 @@ components:
                 description: udid
                 type: string
               client_id:
-                description: ur-oauth-<id>
+                description: "`ur-oauth-<id>`"
                 type: string
               scopes:
                 type: array
@@ -50575,10 +50575,10 @@ components:
           description: udid
           type: string
         client_id:
-          description: ur-oauth-<id>
+          description: "`ur-oauth-<id>`"
           type: string
         client_secret:
-          description: ur_sk_<secret>, which this answer alone holds.
+          description: "`ur_sk_<secret>`, which this answer alone holds."
           type: string
         scopes:
           type: array
@@ -50670,7 +50670,7 @@ components:
           description: udid
           type: string
         invite_bearer:
-          description: ur-invite-<invite_id>-<secret>, which this answer alone holds.
+          description: "`ur-invite-<invite_id>-<secret>`, which this answer alone holds."
           type: string
         expire_time:
           type: string
@@ -50686,7 +50686,7 @@ components:
         - invite_bearer
       properties:
         invite_bearer:
-          description: ur-invite-<invite_id>-<secret>, never the link's fragment.
+          description: "`ur-invite-<invite_id>-<secret>`, never the link's fragment."
           type: string
     NetworkMemberInviteAcceptResult:
       type: object
