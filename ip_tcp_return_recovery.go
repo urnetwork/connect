@@ -29,7 +29,10 @@ func (self *TcpSequence) returnMemoryBudget() *TransferMemoryBudget {
 // a chunk before it reserves it and holds nothing while it waits, so the plan
 // must still hold when it builds the chunk: only the reader appends chunks and
 // consumes the source's window, whose right edge never moves back, and an
-// acknowledgement can only lower what appending the chunk needs.
+// acknowledgement lowers what appending the chunk needs, but for the one that
+// leaves the flow nothing to replay and drops its chunk rows
+// (acknowledgeReturnWithLock). The reader then plans again, once: with nothing
+// retained, no acknowledgement changes the new plan.
 type tcpReturnChunkPlan struct {
 	// The chunk's payload bytes, and the most packets it is built as; 0
 	// packets without a memory budget, where packets are not charged.
@@ -226,7 +229,8 @@ func (self *TcpSequence) retainReturnChunkWithLock(payload []byte, start uint32,
 // acknowledgements lift it. A queued reader keeps the metadata plan it queued
 // with: only this reader appends chunks, so the array it planned to grow
 // stays valid, and its per-flow limit stays met, while acknowledgements drain
-// the flow.
+// the flow. Once they drop the array with the flow's last chunk, a reader that
+// planned to append to it queues again for a first one.
 func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin bool) bool {
 	// Account for the pool root and geometric slice growth of chunk metadata.
 	// Reserve before copying: a blocked flow borrows its existing socket read
@@ -273,6 +277,13 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 				reserved, waiter = true, nil
 			default:
 			}
+		}
+		if reserved && cap(self.returnChunks) == 0 && plan.metadataCharge == 0 && self.tcpBufferSettings.MemoryBudget != nil {
+			// acknowledgements dropped the array it queued to append to:
+			// plans again, for a first one
+			self.mutex.Unlock()
+			budget.Release(plan.retainByteCount())
+			continue
 		}
 		if reserved {
 			self.retainReturnChunkWithLock(payload, start, end, fin, plan)
@@ -342,6 +353,16 @@ func (self *TcpSequence) acknowledgeReturnWithLock(ack uint32, duplicateAck bool
 			clear(self.returnChunks[count:])
 			self.returnChunks = self.returnChunks[:count]
 			self.returnHead = 0
+		}
+		if len(self.returnChunks) == 0 && self.returnMetadataByteCount != 0 {
+			// A flow with nothing to replay holds its lifetime claim alone.
+			// Kept, the rows of every flow that had ever returned data came
+			// out of the room the ledger's flows share to move data
+			// (natFlowProgressByteCount) until the flow ended, and some fifty
+			// idle flows left no other room for a chunk.
+			self.returnChunks = nil
+			self.returnMemoryBudget().Release(self.returnMetadataByteCount)
+			self.returnMetadataByteCount = 0
 		}
 		select {
 		case self.returnCapacity <- struct{}{}:

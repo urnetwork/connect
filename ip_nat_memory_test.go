@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -424,7 +425,20 @@ func TestNatMemoryReplayMetadataAndSiblingWake(t *testing.T) {
 		sequence.mutex.Lock()
 		sequence.applySendAckWithLock(&parsedTcp{ack: true, ackNumber: 5, windowSize: 100})
 		sequence.mutex.Unlock()
-		if budget.UsedByteCount() != sequence.returnMetadataByteCount || budget.UsedByteCount() == 0 {
+		// the last chunk's ACK drops the rows' backing with its charge
+		if budget.UsedByteCount() != 0 || sequence.returnMetadataByteCount != 0 || cap(sequence.returnChunks) != 0 {
+			t.Fatalf("a drained flow holds %d bytes, %d of them for %d chunk rows", budget.UsedByteCount(), sequence.returnMetadataByteCount, cap(sequence.returnChunks))
+		}
+		for i := range 3 {
+			if !sequence.retainReturnChunk([]byte{1}, uint32(5+i), false) {
+				t.Fatal("return chunk refused")
+			}
+		}
+		sequence.mutex.Lock()
+		sequence.applySendAckWithLock(&parsedTcp{ack: true, ackNumber: 6, windowSize: 100})
+		sequence.mutex.Unlock()
+		rowsByteCount := ByteCount(cap(sequence.returnChunks)) * ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
+		if rowsByteCount == 0 || sequence.returnMetadataByteCount != rowsByteCount || budget.UsedByteCount() != rowsByteCount+sequence.returnByteCount {
 			t.Fatal("ACK freed retained replay-slice backing")
 		}
 		sequence.releaseReturnChunks()

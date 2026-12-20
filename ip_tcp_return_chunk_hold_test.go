@@ -155,16 +155,9 @@ func (self *tcpReturnHoldFlow) receivedBytes() []byte {
 	return bytes.Clone(self.received)
 }
 
-// What the ledger holds beyond the flows' lifetime claims and the chunk rows
-// each keeps for its life.
+// What the ledger holds beyond the flows' lifetime claims.
 func (self *tcpReturnHoldNat) heldByteCount() ByteCount {
-	held := self.budget.UsedByteCount()
-	for _, flow := range self.flows {
-		flow.sequence.mutex.Lock()
-		held -= self.claimByteCount + flow.sequence.returnMetadataByteCount
-		flow.sequence.mutex.Unlock()
-	}
-	return held
+	return self.budget.UsedByteCount() - ByteCount(len(self.flows))*self.claimByteCount
 }
 
 // Ends every flow and checks that each returned all it took.
@@ -283,6 +276,36 @@ func TestTcpReturnReaderMovesOnOnePacketsRoom(t *testing.T) {
 		if received := flow.receivedBytes(); !bytes.Equal(received, response) {
 			t.Fatalf("the flow received %d of its %d-byte response, with %d bytes of the ledger free",
 				len(received), len(response), nat.budget.Available())
+		}
+		if held := nat.heldByteCount(); held != other.bytes {
+			t.Errorf("the idle flow and the other owner hold %d bytes beyond the flow's claim, want the other owner's %d", held, other.bytes)
+		}
+	})
+}
+
+// Flows that moved data and went idle hold their lifetime claims alone, so
+// however many there are the next one's response arrives. Each kept the rows of
+// its return chunks, 192 bytes or more, out of the room its nat's flows share:
+// with 51 of them idle the next flow had 4,344 bytes for a chunk of 4,440.
+func TestTcpIdleFlowsHoldTheirClaimsAlone(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		nat := newTcpReturnHoldNat(t, 64, nil)
+		defer nat.close(t)
+		for range 64 {
+			nat.open(t, 65535, true)
+		}
+		for index, flow := range nat.flows {
+			response := testingEgressPayload(index+1, 16*1024)
+			flow.respond(response)
+			synctest.Wait()
+			if received := flow.receivedBytes(); !bytes.Equal(received, response) {
+				t.Fatalf("beside %d idle flows a flow received %d of its %d-byte response, with %d bytes of the ledger free",
+					index, len(received), len(response), nat.budget.Available())
+			}
+			if held := nat.heldByteCount(); held != 0 {
+				t.Errorf("%d idle flows hold %d bytes beyond their lifetime claims", index+1, held)
+			}
 		}
 	})
 }

@@ -259,16 +259,9 @@ func newTcpWorkingSetBridge(t *testing.T, ctx context.Context, budgetByteCount B
 	return bridge
 }
 
-// The flow's lifetime claim and what its return chunks' metadata keeps: what
-// an idle flow holds.
+// The flow's lifetime claim: what an idle flow holds.
 func (self *tcpWorkingSetBridge) idleByteCount() ByteCount {
-	idle := self.fixedByteCount + natTcpFlowMemoryByteCount(self.settings)
-	if sequence := self.sequence.Load(); sequence != nil {
-		sequence.mutex.Lock()
-		idle += sequence.returnMetadataByteCount
-		sequence.mutex.Unlock()
-	}
-	return idle
+	return self.fixedByteCount + natTcpFlowMemoryByteCount(self.settings)
 }
 
 // Waits on the ledger's releases until it holds want, or fails.

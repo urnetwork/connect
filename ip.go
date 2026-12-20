@@ -6585,6 +6585,12 @@ func (self *TcpSequence) Run() {
 								// plans again
 								return
 							}
+							retained := self.planReturnChunkWithLock(byteCount)
+							if plan.metadataCharge < retained.metadataCharge {
+								// acknowledgements dropped the chunk rows it
+								// planned to append to: plans again, for new ones
+								return
+							}
 							chunkPayload := buffer[i : i+byteCount]
 							var err error
 							chunkPackets, err = self.DataPackets(chunkPayload, byteCount, self.tcpBufferSettings.Mtu)
@@ -6597,7 +6603,6 @@ func (self *TcpSequence) Run() {
 							self.receiveSeq += uint32(byteCount)
 							ackedSendSeq = self.sendSeq
 							// no more than the plan reserved
-							retained := self.planReturnChunkWithLock(byteCount)
 							chunkMemory.split(retained.retainByteCount())
 							self.retainReturnChunkWithLock(chunkPayload, chunkStart, self.receiveSeq, false, retained)
 							i += byteCount

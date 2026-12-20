@@ -85,7 +85,7 @@ func notifyTcpReturnQueue(ch chan struct{}) {
 
 // Reserves, in one request, all a chunk the reader planned (awaitReturnChunk)
 // takes from the flow's ledger, before it builds it: its packets' roots and
-// its replay copy with its chunk row. Takes full when the ledger funds it at
+// its replay copy with its chunk rows. Takes full when the ledger funds it at
 // once; else waits for least, one packet's chunk, on the reader's own
 // goroutine, in the ledger's arrival order, holding nothing, with what it
 // read kept in its buffer, so its socket backs up to the upstream and no
