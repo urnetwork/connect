@@ -276,8 +276,12 @@ func TestMemoryBoundIosDnsReverseIndexFitsTheDnsLedger(t *testing.T) {
 // After each, one new flow past FlowTimeout sweeps the abandoned ones, and a
 // memory shed (UpgradeMux.ShedMemory) lets the rest go. Then through
 // NewUpgradeMux: a split hello is charged while the mux runs, Close gives the
-// charge back, and a closed mux holds no partial.
+// charge back, and a closed mux holds no partial. Runs in a process of its own
+// (allocationsInFreshProcess), so the live heap a round reads is its own.
 func TestMemoryBoundIosSniPartialsFitTheDnsLedger(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	const segmentByteCount = 1448
 	first := make([]byte, segmentByteCount)
 	first[0] = tlsRecordTypeHandshake
@@ -322,6 +326,9 @@ func TestMemoryBoundIosSniPartialsFitTheDnsLedger(t *testing.T) {
 
 	rounds := []memoryBoundIosDnsMuxLedgerRound{}
 	sweptHeldCounts := []int{}
+	// the readings' own lazy state, and the threads the rounds wake
+	readMemoryBoundIosDnsPathSample()
+	startMemoryBoundIosDnsPathThreads()
 	for _, protocolName := range []string{"tcp", "quic"} {
 		dnsFailoverSynctest(t, func(t *testing.T) {
 			target := NewMemoryTarget(memoryBoundIosDnsPathShareByteCount)

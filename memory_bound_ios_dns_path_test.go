@@ -115,6 +115,32 @@ func settleMemoryBoundIosDnsPathStacks() {
 	}
 }
 
+// Starts an OS thread for each P before a test's first reading. A fresh
+// process starts its threads as work first wakes its Ps, each with its m on
+// the heap (runtime.allocm) and its g0 and signal stacks among the stacks,
+// so a round would read the runtime's start as its own. Each goroutine holds
+// a thread until all are held, then lets it go idle for the rounds to find.
+func startMemoryBoundIosDnsPathThreads() {
+	threadCount := runtime.GOMAXPROCS(0)
+	var held sync.WaitGroup
+	var done sync.WaitGroup
+	held.Add(threadCount)
+	done.Add(threadCount)
+	release := make(chan struct{})
+	for range threadCount {
+		go func() {
+			defer done.Done()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			held.Done()
+			<-release
+		}()
+	}
+	held.Wait()
+	close(release)
+	done.Wait()
+}
+
 func (self memoryBoundIosDnsPathSample) since(before memoryBoundIosDnsPathSample) memoryBoundIosDnsPathSample {
 	return memoryBoundIosDnsPathSample{
 		heapLiveByteCount: self.heapLiveByteCount - before.heapLiveByteCount,
