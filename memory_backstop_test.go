@@ -375,8 +375,14 @@ func TestMemoryBackstopOverItsLineCarrierDialsGoOneAtATime(t *testing.T) {
 }
 
 // The reading is the runtime's: at least the goroutine stacks, which every
-// running goroutine holds, and the heap objects a live allocation adds.
+// running goroutine holds, and the heap objects a live allocation adds. Runs
+// in a process of its own (allocationsInFreshProcess): in the suite's, other
+// tests' goroutines made garbage after its collection, a collection between
+// the readings freed it, and the reading moved by less than the allocation.
 func TestMemoryBackstopReadingIsTheHeapObjectsAndStacks(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	samples := []metrics.Sample{
 		{Name: "/memory/classes/heap/stacks:bytes"},
 	}

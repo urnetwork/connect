@@ -26,7 +26,9 @@ const allocationCountForeignEnv = "URNETWORK_TEST_ALLOCATION_COUNT_FOREIGN"
 // Besides the test, its only goroutines are the testing framework's, waiting
 // for the test, and glog's flush daemon, asleep on a 30 s ticker started with
 // the process. So the count is the measured code's alone, exact as
-// AllocsPerRun reports it.
+// AllocsPerRun reports it. The live heap, the goroutine stacks and the memory
+// profile are the process's too, so a test that reads them as its owners'
+// cost runs here for the same reason.
 func allocationsInFreshProcess(t *testing.T) bool {
 	t.Helper()
 	if root := os.Getenv(allocationCountRootEnv); root != "" {
