@@ -24,9 +24,197 @@ func (self *TcpSequence) returnMemoryBudget() *TransferMemoryBudget {
 	return self.tcpBufferSettings.ReturnQueueBudget
 }
 
+// What one return chunk takes from the flow's ledger (returnMemoryBudget), from
+// before it is built until its source acknowledges it. The socket reader plans
+// a chunk before it reserves it and holds nothing while it waits, so the plan
+// must still hold when it builds the chunk: only the reader appends chunks and
+// consumes the source's window, whose right edge never moves back, and an
+// acknowledgement can only lower what appending the chunk needs.
+type tcpReturnChunkPlan struct {
+	// The chunk's payload bytes, and the most packets it is built as; 0
+	// packets without a memory budget, where packets are not charged.
+	byteCount   int
+	packetCount int
+	// Its replay copy's pool root and chunk row, held until acknowledged.
+	charge ByteCount
+	// The bytes of the larger chunk array its append needs, held with the
+	// array; 0 when the array has room. Budgeted flows only.
+	metadataCharge   ByteCount
+	metadataCapacity int
+}
+
+// What retaining the chunk for replay takes from the ledger.
+func (self *tcpReturnChunkPlan) retainByteCount() ByteCount {
+	return self.charge + self.metadataCharge
+}
+
+// The charge of a chunk's replay copy of payloadByteCount bytes, 0 for a
+// FIN's: its pool root and its chunk row.
+func returnChunkChargeByteCount(payloadByteCount int) ByteCount {
+	charge := ByteCount(128)
+	if 0 < payloadByteCount {
+		charge += retainedMessageCapacity(ByteCount(payloadByteCount))
+	}
+	return charge
+}
+
+// Plans the retention of one chunk of payloadByteCount bytes, 0 for a FIN's.
+// Caller holds mutex.
+func (self *TcpSequence) planReturnChunkWithLock(payloadByteCount int) tcpReturnChunkPlan {
+	plan := tcpReturnChunkPlan{byteCount: payloadByteCount, charge: returnChunkChargeByteCount(payloadByteCount),
+		metadataCapacity: cap(self.returnChunks)}
+	if self.tcpBufferSettings.MemoryBudget != nil {
+		if cap(self.returnChunks) == 0 {
+			plan.metadataCapacity = 4
+		} else if len(self.returnChunks) == cap(self.returnChunks) && self.returnHead != len(self.returnChunks) {
+			plan.metadataCapacity = max(4, 2*cap(self.returnChunks))
+		}
+		if plan.metadataCapacity != cap(self.returnChunks) {
+			plan.metadataCharge = ByteCount(plan.metadataCapacity) * ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
+		}
+	}
+	return plan
+}
+
+// The most the flow keeps unacknowledged for replay: its own limit, or all of
+// its ledger, or, without either, its window's ceiling.
+func (self *TcpSequence) returnRetentionLimit() ByteCount {
+	if limit := self.tcpBufferSettings.ReturnQueueMaxByteCount; 0 < limit {
+		return limit
+	}
+	if budget := self.returnMemoryBudget(); budget != nil {
+		return budget.TotalByteCount()
+	}
+	return max(ByteCount(self.tcpBufferSettings.MaxWindowSize), mib(1))
+}
+
+// The bytes the source's window has room for past what the flow has issued;
+// not positive when it is closed. Caller holds mutex.
+func (self *TcpSequence) returnWindowByteCountWithLock() int {
+	return int(int64(self.receiveWindowSize) - int64(self.receiveSeq-self.receiveSeqAck))
+}
+
+// How a chunk of at most payloadByteCount bytes is cut for a source window
+// with room for windowByteCount: the bytes, as many as the window, the flow's
+// read buffer and its replay pool admit, and with a memory budget, as fit
+// maximumPacketCount packets, and the packets they are built as (0 without a
+// memory budget). Caller holds mutex.
+func (self *TcpSequence) returnChunkSizeWithLock(payloadByteCount int, windowByteCount int, maximumPacketCount int) (byteCount int, packetCount int) {
+	settings := self.tcpBufferSettings
+	byteLimit := ByteCount(settings.ReadBufferByteCount)
+	packetPayloadByteCount := 0
+	if settings.MemoryBudget != nil {
+		packetPayloadByteCount = self.natPacketizationByteLimit(settings.Mtu, 1)
+		byteLimit = min(byteLimit, ByteCount(self.natPacketizationByteLimit(settings.Mtu, maximumPacketCount)))
+	}
+	// Leave room for pool-class rounding and chunk metadata in small replay
+	// pools; a large socket read must split to fit.
+	if limit := settings.ReturnQueueMaxByteCount; 0 < limit {
+		byteLimit = min(byteLimit, max(1, (limit-128)/2))
+	}
+	if budget := self.returnMemoryBudget(); budget != nil {
+		byteLimit = min(byteLimit, max(1, (budget.TotalByteCount()-128)/2))
+	}
+	byteCount = max(0, min(windowByteCount, int(byteLimit), payloadByteCount))
+	if 0 < packetPayloadByteCount {
+		packetCount = (byteCount + packetPayloadByteCount - 1) / packetPayloadByteCount
+	}
+	return byteCount, packetCount
+}
+
+// awaitReturnChunk waits until the source's window has room and the flow's own
+// replay limit has room for the reader's next chunk, of at most payloadByteCount
+// bytes it read, and plans it: full, at the flow's cold batch, and least, one
+// packet's, which is full again when full is one packet or packets are not
+// charged. It waits on the flow's acknowledgements, holding nothing on the
+// flow's ledger: a source whose app stopped reading keeps its window shut for
+// as long as it likes, and whatever its reader held would be kept from every
+// other flow of the ledger. Only the socket reader calls it. False when the
+// flow ended, or when its replay limit can never take the chunk, which ends it.
+func (self *TcpSequence) awaitReturnChunk(payloadByteCount int, forwardIter uint64) (full tcpReturnChunkPlan, least tcpReturnChunkPlan, ok bool) {
+	budget := self.returnMemoryBudget()
+	limit := self.returnRetentionLimit()
+	coldBatch := max(1, self.tcpBufferSettings.MemoryColdWriteBatchSize)
+	receiveAckCond := self.receiveAckCondition()
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	for {
+		if self.ctx.Err() != nil {
+			return tcpReturnChunkPlan{}, tcpReturnChunkPlan{}, false
+		}
+		if windowByteCount := self.returnWindowByteCountWithLock(); 0 < windowByteCount {
+			planChunk := func(maximumPacketCount int) tcpReturnChunkPlan {
+				byteCount, packetCount := self.returnChunkSizeWithLock(payloadByteCount, windowByteCount, maximumPacketCount)
+				plan := self.planReturnChunkWithLock(byteCount)
+				plan.packetCount = packetCount
+				return plan
+			}
+			full = planChunk(coldBatch)
+			if limit < full.charge || budget != nil && budget.TotalByteCount() < full.charge {
+				self.cancel()
+				return tcpReturnChunkPlan{}, tcpReturnChunkPlan{}, false
+			}
+			if self.returnByteCount+full.charge <= limit {
+				least = full
+				if 1 < full.packetCount {
+					least = planChunk(1)
+				}
+				return full, least, true
+			}
+			// this flow's own acknowledgements make room
+		} else {
+			if self.log.V(2).Enabled() {
+				self.log.Infof("[f%d]tcp receive window wait\n", forwardIter)
+			}
+			if self.receiveWindowSize == 0 && self.receiveSeqAck == self.receiveSeq &&
+				self.returnHead == len(self.returnChunks) && !self.returnPersistPending {
+				self.returnPersistPending = true
+				self.signalReturnRecoveryWithLock()
+			}
+		}
+		receiveAckCond.Wait()
+	}
+}
+
+// Retains a chunk whose charges plan are reserved (tcpReturnReadQueue
+// .reserveChunk, retainReturnChunk): keeps an owned copy of payload, which it
+// borrows, until the source acknowledges end. Caller holds mutex.
+func (self *TcpSequence) retainReturnChunkWithLock(payload []byte, start uint32, end uint32, fin bool, plan tcpReturnChunkPlan) {
+	var owned []byte
+	if len(payload) != 0 {
+		owned = MessagePoolCopy(payload)
+	}
+	// The first retained chunk starts the resend deadline. Later chunks leave
+	// it at the oldest chunk's progress, so only the first wakes the recovery
+	// goroutine to arm it.
+	first := self.returnHead == len(self.returnChunks)
+	if first {
+		self.returnChunks = self.returnChunks[:0]
+		self.returnHead = 0
+		self.returnProgressTime = time.Now()
+	}
+	if 0 < plan.metadataCharge {
+		chunks := make([]tcpReturnChunk, len(self.returnChunks), plan.metadataCapacity)
+		copy(chunks, self.returnChunks)
+		self.returnChunks = chunks
+		// Growth temporarily retains both arrays. Admission paid for the
+		// complete new backing before allocation; only now retire the old.
+		self.returnMemoryBudget().Release(self.returnMetadataByteCount)
+		self.returnMetadataByteCount = plan.metadataCharge
+	}
+	self.returnChunks = append(self.returnChunks, tcpReturnChunk{start: start, end: end, payload: owned, charge: plan.charge, fin: fin})
+	self.returnByteCount += plan.charge
+	if first {
+		self.signalReturnRecoveryWithLock()
+	}
+}
+
 // retainReturnChunk borrows payload and keeps an owned copy. Only the socket
-// reader calls it; waiting here propagates pressure into this flow's origin.
-// ACK callbacks merely release capacity and signal the dedicated replay worker.
+// reader calls it, for the upstream's FIN, whose prepaid packet it holds;
+// waiting here propagates pressure into this flow's origin. The reader's data
+// chunks are reserved with their packets instead (awaitReturnChunk,
+// tcpReturnReadQueue.reserveChunk). ACK callbacks merely release capacity and
+// signal the dedicated replay worker.
 //
 // Every TCP flow of the NAT retains from one shared budget, and a reader that
 // finds it full waits in the budget's arrival order: bytes an acknowledgement
@@ -43,25 +231,9 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 	// Account for the pool root and geometric slice growth of chunk metadata.
 	// Reserve before copying: a blocked flow borrows its existing socket read
 	// buffer and must not allocate another uncharged replay buffer.
-	charge := ByteCount(128)
-	if len(payload) != 0 {
-		capacity := len(payload)
-		for _, pool := range orderedMessagePools() {
-			if capacity <= pool.size {
-				capacity = pool.size
-				break
-			}
-		}
-		charge += ByteCount(capacity + MessagePoolMetaByteCount)
-	}
+	charge := returnChunkChargeByteCount(len(payload))
 	budget := self.returnMemoryBudget()
-	limit := self.tcpBufferSettings.ReturnQueueMaxByteCount
-	if limit <= 0 {
-		limit = max(ByteCount(self.tcpBufferSettings.MaxWindowSize), mib(1))
-		if budget != nil {
-			limit = budget.TotalByteCount()
-		}
-	}
+	limit := self.returnRetentionLimit()
 	if charge > limit || (budget != nil && charge > budget.TotalByteCount()) {
 		self.cancel()
 		return false
@@ -76,8 +248,7 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 			waiter.abandon()
 		}
 	}()
-	metadataCharge := ByteCount(0)
-	metadataCapacity := 0
+	var plan tcpReturnChunkPlan
 	for {
 		if self.ctx.Err() != nil {
 			return false
@@ -89,19 +260,11 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 		}
 		reserved := false
 		if waiter == nil {
-			metadataCharge = 0
-			metadataCapacity = cap(self.returnChunks)
-			if self.tcpBufferSettings.MemoryBudget != nil && len(self.returnChunks) == cap(self.returnChunks) && self.returnHead != len(self.returnChunks) {
-				metadataCapacity = max(4, 2*cap(self.returnChunks))
-				metadataCharge = ByteCount(metadataCapacity) * ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
-			} else if self.tcpBufferSettings.MemoryBudget != nil && cap(self.returnChunks) == 0 {
-				metadataCapacity = 4
-				metadataCharge = ByteCount(metadataCapacity) * ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
-			}
-			if self.returnByteCount+charge <= limit {
+			plan = self.planReturnChunkWithLock(len(payload))
+			if self.returnByteCount+plan.charge <= limit {
 				reserved = budget == nil
 				if budget != nil {
-					reserved, waiter = budget.tryReserveOrQueue(charge + metadataCharge)
+					reserved, waiter = budget.tryReserveOrQueue(plan.retainByteCount())
 				}
 			}
 		} else {
@@ -112,33 +275,7 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 			}
 		}
 		if reserved {
-			var owned []byte
-			if len(payload) != 0 {
-				owned = MessagePoolCopy(payload)
-			}
-			// The first retained chunk starts the resend deadline. Later
-			// chunks leave it at the oldest chunk's progress, so only the
-			// first wakes the recovery goroutine to arm it.
-			first := self.returnHead == len(self.returnChunks)
-			if first {
-				self.returnChunks = self.returnChunks[:0]
-				self.returnHead = 0
-				self.returnProgressTime = time.Now()
-			}
-			if metadataCharge > 0 {
-				chunks := make([]tcpReturnChunk, len(self.returnChunks), metadataCapacity)
-				copy(chunks, self.returnChunks)
-				self.returnChunks = chunks
-				// Growth temporarily retains both arrays. Admission paid for the
-				// complete new backing before allocation; only now retire the old.
-				budget.Release(self.returnMetadataByteCount)
-				self.returnMetadataByteCount = metadataCharge
-			}
-			self.returnChunks = append(self.returnChunks, tcpReturnChunk{start: start, end: end, payload: owned, charge: charge, fin: fin})
-			self.returnByteCount += charge
-			if first {
-				self.signalReturnRecoveryWithLock()
-			}
+			self.retainReturnChunkWithLock(payload, start, end, fin, plan)
 			self.mutex.Unlock()
 			return true
 		}

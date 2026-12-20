@@ -13,10 +13,10 @@ import (
 // metadata stays in the flow's lifetime claim.
 //
 // A budgeted flow's packets are its working set, charged only while it holds
-// them: the reader reserves each chunk's packets before it builds them
-// (reserveChunkPackets), each packet's charge goes with it into the queue and
-// its callback's batch, and the batch's charges go back once its callback
-// returns. An idle flow holds its lifetime claim alone.
+// them: the reader reserves each chunk's packets with the chunk's replay copy
+// before it builds them (reserveChunk), each packet's charge goes with it into
+// the queue and its callback's batch, and the batch's charges go back once its
+// callback returns. An idle flow holds its lifetime claim alone.
 type tcpReturnReadQueue struct {
 	ctx          context.Context
 	ordinary     chan []byte
@@ -40,13 +40,16 @@ type tcpReturnReadQueue struct {
 	charges        []ByteCount
 	packetMemory   natMemoryReservation
 	callbackCharge ByteCount
-	// The flow's ledger and each data packet's charge.
-	packetBudget          *TransferMemoryBudget
+	// The ledger a chunk's charges come from (TcpSequence.returnMemoryBudget):
+	// the flow's memory budget, each data packet charged
+	// packetChargeByteCount, or without one the return queue budget, charged
+	// the replay copies alone.
+	chunkBudget           *TransferMemoryBudget
 	packetChargeByteCount ByteCount
 	// Nil preserves production behavior; tests park the actual budget result.
 	afterFundingAttemptForTest func(bool)
 	// Nil in production. Called on the reader's goroutine when the ledger
-	// cannot fund a chunk's packets at once, before it waits.
+	// cannot fund a chunk at once, before it waits.
 	beforeChunkPacketWaitForTest func()
 }
 
@@ -55,9 +58,11 @@ func newTcpReturnReadQueue(ctx context.Context, settings *TcpBufferSettings, wor
 	settings = boundedNatTcpMemorySettings(settings, settings.MemoryBudget)
 	maximumBatch := max(1, settings.WriteBatchSize)
 	maximumQueue := min(settings.SequenceBufferSize, maximumBatch)
-	queue := &tcpReturnReadQueue{ctx: ctx, maximumBatch: maximumBatch, coldBatch: settings.MemoryColdWriteBatchSize, batch: make([][]byte, 0, maximumBatch)}
+	queue := &tcpReturnReadQueue{ctx: ctx, maximumBatch: maximumBatch, coldBatch: settings.MemoryColdWriteBatchSize, batch: make([][]byte, 0, maximumBatch),
+		beforeChunkPacketWaitForTest: settings.beforeChunkPacketWaitForTest}
 	if settings.MemoryBudget == nil {
 		queue.ordinary = make(chan []byte, maximumQueue)
+		queue.chunkBudget = settings.ReturnQueueBudget
 		return queue
 	}
 	queue.maximumQueue = maximumQueue
@@ -65,9 +70,8 @@ func newTcpReturnReadQueue(ctx context.Context, settings *TcpBufferSettings, wor
 	queue.charges = make([]ByteCount, 0, maximumQueue)
 	queue.ready, queue.capacity = make(chan struct{}, 1), make(chan struct{}, 1)
 	queue.workspace = workspace
-	queue.packetBudget = settings.MemoryBudget
+	queue.chunkBudget = settings.MemoryBudget
 	queue.packetChargeByteCount = natTcpReturnPacketChargeByteCount(settings)
-	queue.beforeChunkPacketWaitForTest = settings.beforeChunkPacketWaitForTest
 	return queue
 }
 
@@ -79,18 +83,30 @@ func notifyTcpReturnQueue(ch chan struct{}) {
 	}
 }
 
-// Reserves the charges of the count packets the reader builds from its next
-// chunk, before it builds them. When the ledger cannot fund them the reader
-// waits on its own goroutine, in the ledger's arrival order, with what it
+// Reserves, in one request, all a chunk the reader planned (awaitReturnChunk)
+// takes from the flow's ledger, before it builds it: its packets' roots and
+// its replay copy with its chunk row. Takes full when the ledger funds it at
+// once; else waits for least, one packet's chunk, on the reader's own
+// goroutine, in the ledger's arrival order, holding nothing, with what it
 // read kept in its buffer, so its socket backs up to the upstream and no
-// stream byte is dropped. False, holding nothing, only when the flow ended
-// first. Unbudgeted, nothing is charged. Only the socket reader calls it.
-func (self *tcpReturnReadQueue) reserveChunkPackets(count int) (natMemoryReservation, bool) {
-	if self.packetBudget == nil {
-		return natMemoryReservation{}, true
+// stream byte is dropped. Reserved apart, the packets first, readers that held
+// their packets waited behind each other for their replay copies, and once the
+// flows' lifetime claims left a nat ledger only its progress room, every flow
+// on it stopped. Returns the plan it reserved, and its reservation. False,
+// holding nothing, only when the flow ended first. Only the socket reader
+// calls it.
+func (self *tcpReturnReadQueue) reserveChunk(full tcpReturnChunkPlan, least tcpReturnChunkPlan) (tcpReturnChunkPlan, natMemoryReservation, bool) {
+	if self.chunkBudget == nil {
+		return full, natMemoryReservation{}, true
 	}
-	bytes := ByteCount(max(0, count)) * self.packetChargeByteCount
-	reserved, waiter := self.packetBudget.tryReserveOrQueue(bytes)
+	chunkByteCount := func(plan *tcpReturnChunkPlan) ByteCount {
+		return ByteCount(max(0, plan.packetCount))*self.packetChargeByteCount + plan.retainByteCount()
+	}
+	if bytes := chunkByteCount(&full); self.chunkBudget.TryReserve(bytes) {
+		return full, natMemoryReservation{budget: self.chunkBudget, bytes: bytes}, true
+	}
+	bytes := chunkByteCount(&least)
+	reserved, waiter := self.chunkBudget.tryReserveOrQueue(bytes)
 	if !reserved {
 		if self.beforeChunkPacketWaitForTest != nil {
 			self.beforeChunkPacketWaitForTest()
@@ -99,11 +115,11 @@ func (self *tcpReturnReadQueue) reserveChunkPackets(count int) (natMemoryReserva
 		case <-self.ctx.Done():
 			// abandon passes on bytes granted meanwhile
 			waiter.abandon()
-			return natMemoryReservation{}, false
+			return tcpReturnChunkPlan{}, natMemoryReservation{}, false
 		case <-waiter.ready:
 		}
 	}
-	return natMemoryReservation{budget: self.packetBudget, bytes: bytes}, true
+	return least, natMemoryReservation{budget: self.chunkBudget, bytes: bytes}, true
 }
 
 // One built packet's charge, split from its chunk's reservation; the
