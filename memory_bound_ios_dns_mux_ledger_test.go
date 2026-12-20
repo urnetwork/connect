@@ -127,8 +127,13 @@ func memoryBoundIosDnsMuxLedgerAddr(index int) netip.Addr {
 // NewUpgradeMux: the records of a mux are charged while it runs, Close gives
 // the charge back and a closed mux charges nothing more, and the mux built
 // after it adopts its names (AdoptServerNames, as the sdk rebuilds a mux after
-// closing the prior one) and charges them, until it closes too.
+// closing the prior one) and charges them, until it closes too. Runs in a
+// process of its own (allocationsInFreshProcess), so the live heap a round
+// reads is its own.
 func TestMemoryBoundIosDnsReverseIndexFitsTheDnsLedger(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	type roundInput struct {
 		name         string
 		addressCount int

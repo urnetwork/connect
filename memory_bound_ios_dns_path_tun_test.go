@@ -127,8 +127,13 @@ type memoryBoundIosDnsTunRound struct {
 // goroutines, its connecting endpoints, which the connections' charges cover
 // (dohConnReserveByteCount), and the tcp buffer ranges the mux's settings give
 // it: what an open connection buffers in them no ledger charges, and they do
-// not scale with the memory budget (upgradeMuxTunSettings).
+// not scale with the memory budget (upgradeMuxTunSettings). Runs in a process
+// of its own (allocationsInFreshProcess), so the live heap, the stacks and the
+// memory profile a round reads are its own.
 func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	rounds := []memoryBoundIosDnsTunRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
