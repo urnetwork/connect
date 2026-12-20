@@ -142,6 +142,9 @@ func TestMemoryBoundIosDnsReverseIndexFitsTheDnsLedger(t *testing.T) {
 	}
 	rounds := []memoryBoundIosDnsMuxLedgerRound{}
 	lastKept := map[string]bool{}
+	// the readings' own lazy state, and the threads the rounds wake
+	readMemoryBoundIosDnsPathSample()
+	startMemoryBoundIosDnsPathThreads()
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		for _, input := range []roundInput{
 			{name: "common", addressCount: 1024, nameCount: 1},
