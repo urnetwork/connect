@@ -447,8 +447,9 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 	rounds := []memoryBoundIosDnsHeldRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
-			// the readings' own lazy state
+			// the readings' own lazy state, and the threads the rounds wake
 			readMemoryBoundIosDnsPathSample()
+			startMemoryBoundIosDnsPathThreads()
 			// the first round builds the process's lazy tls state, a first
 			// handshake's alone, and is not judged
 			for roundIndex, questionCount := range []int{2, 0, 2, 300} {

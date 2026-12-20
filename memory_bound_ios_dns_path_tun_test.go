@@ -138,7 +138,9 @@ func TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger(t *testin
 	rounds := []memoryBoundIosDnsTunRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
+			// the readings' own lazy state, and the threads the rounds wake
 			readMemoryBoundIosDnsPathSample()
+			startMemoryBoundIosDnsPathThreads()
 			for roundIndex, questionCount := range []int{2, 0, 2, 300} {
 				round := memoryBoundIosDnsTunRound{questionCount: questionCount}
 				target := NewMemoryTarget(memoryBoundIosDnsPathShareByteCount)
