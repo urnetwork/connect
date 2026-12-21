@@ -623,6 +623,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LeaderboardResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /stats/points-leaderboard:
     post:
@@ -675,6 +677,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PointsLeaderboardResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /auth/login:
     post:
@@ -888,6 +892,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RefreshTokenResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /auth/network-refresh:
     post:
@@ -2303,6 +2309,8 @@ paths:
                 $ref: "#/components/schemas/ClientDataCapResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
     post:
       tags: [Network]
       summary: Set a client's data caps
@@ -2430,6 +2438,8 @@ paths:
                 $ref: "#/components/schemas/ClientAclGroupResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
     post:
       tags: [Network]
       summary: Set a client's ACL group
@@ -2817,6 +2827,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -2907,6 +2919,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderLatencyReportResult"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/extender-release:
     post:
@@ -2955,6 +2969,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderReleaseResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/extender-block-report:
     post:
@@ -2987,6 +3003,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderBlockReportResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/extender-camouflage-report:
     post:
@@ -3031,6 +3049,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderCamouflageReportResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/ping-report:
     post:
@@ -3088,6 +3108,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderPingReportResult"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/extender-measurement-cert:
     get:
@@ -3164,6 +3186,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderMeasurementCertResult"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /v1/seed.bin:
     get:
@@ -3259,6 +3283,8 @@ paths:
           description: More reports than one post carries.
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: Too many posts from this client; retry after `Retry-After`.
 
@@ -3661,6 +3687,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClientExitResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
     post:
       tags: [Network]
       summary: Set this device's unique exit
@@ -3703,6 +3731,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClientExitResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/client-exit/rotate:
     post:
@@ -3753,6 +3783,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyRefusal"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -3783,6 +3815,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClientExitResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/proxy/wg-config:
     post:
@@ -4012,6 +4046,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkPeersResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /preferences/set-preferences:
     post:
@@ -4079,6 +4115,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PreferencesGetResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /preferences/confirm-email:
     post:
@@ -4128,6 +4166,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PreferencesEpochEarningsEmailResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /preferences/set-epoch-earnings-email:
     post:
@@ -4279,6 +4319,8 @@ paths:
                 $ref: "#/components/schemas/FeedbackSendResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -4404,6 +4446,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UploadLogFileResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/provider-locations:
     get:
@@ -4577,6 +4621,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkRankingResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/ranking-visibility:
     post:
@@ -4725,6 +4771,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GetNetworkBlockedLocationsResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/reliability:
     get:
@@ -4741,6 +4789,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GetNetworkReliabilityResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/provider-status:
     get:
@@ -4860,6 +4910,8 @@ paths:
               description: "`private, no-cache`, as for the 200."
               schema:
                 type: string
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/user:
     get:
@@ -5365,6 +5417,8 @@ paths:
                 $ref: "#/components/schemas/SubmitProviderClientVerdictResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/prober-credential:
     get:
@@ -5492,6 +5546,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/WalletValidateAddressResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /wallet/circle-init:
     post:
@@ -5613,6 +5669,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubscriptionBalanceResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /test/balance-drain:
     post:
@@ -5803,6 +5861,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubscriptionCheckBalanceCodeResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /subscription/redeem-balance-code:
     post:
@@ -5842,6 +5902,8 @@ paths:
                 $ref: "#/components/schemas/SubscriptionRedeemBalanceCodeResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -5881,6 +5943,8 @@ paths:
                 $ref: "#/components/schemas/SubscriptionCreatePaymentIdResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -5941,6 +6005,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -6004,6 +6070,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -6092,6 +6160,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -6145,9 +6215,11 @@ paths:
         discovery. Without a network session it is `POST /x402/purchase`'s
         402 before sign-in: quoted 402 with the Bazaar's discovery extension,
         and paid, an agent-only network made once per settle transaction with
-        its `api_key` and `seedphrase` answered once. Signed in, it buys for
-        that network, within the agent key's caps. The body may be empty, or
-        name `network`; `sku_id`, when given, must match the path.
+        its `api_key` and `seedphrase` answered once. Keep both: the key is an
+        agent key, which cannot administer the network, and the seedphrase
+        does (`POST /auth/login`). Signed in, it buys for that network, within
+        the agent key's caps. The body may be empty, or name `network`;
+        `sku_id`, when given, must match the path.
       operationId: x402AgentPurchase
       parameters:
         - name: sku_id
@@ -6231,9 +6303,10 @@ paths:
         budget (429 before anything moves when it is reached), makes an
         agent-only network bound to the paying wallet, once per settle
         transaction, grants the sku to it, and answers its `api_key` and
-        `seedphrase` once (`created_network`); the same payment again is
-        refused 409 and makes nothing. `POST /x402/agent/{sku_id}` is the
-        same for one sku, and `GET /.well-known/x402` lists those routes.
+        `seedphrase` once (`created_network`). Keep both: the key is an agent
+        key, which cannot administer the network, and the seedphrase does
+        (`POST /auth/login`). The same payment again is refused 409 and makes
+        nothing. `POST /x402/agent/{sku_id}` is the same for one sku, and `GET /.well-known/x402` lists those routes.
 
         The terms' `error` states the price. The x402 SDK clients refuse any
         payment over $1 unless their per-payment cap is raised
@@ -7168,6 +7241,8 @@ paths:
                 $ref: "#/components/schemas/GammaClaimChallengeResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
   /pay/gamma/claim:
     post:
       tags: [Other]
@@ -7224,6 +7299,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -7921,6 +7998,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeviceSetNameResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /connect:
     get:
@@ -8174,6 +8253,8 @@ paths:
                 $ref: "#/components/schemas/LagExtendersResult"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /lag/track:
     post:
@@ -8255,6 +8336,8 @@ paths:
                 $ref: "#/components/schemas/IdempotencyRefusal"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -8738,7 +8821,8 @@ paths:
         key signs in nowhere from now on, its OAuth tokens end at the hosted
         MCP within a minute, and every client and proxy it opened is removed
         now. The key's row stays, revoked, so its usage keeps its name. A key
-        may revoke itself and no other.
+        may revoke itself and no other. A key that expires, or is removed, ends
+        its clients and proxies too, within a minute.
       operationId: accountRevokeApiKey
       security:
         - BearerAuth: []
@@ -8931,6 +9015,8 @@ paths:
             text/plain:
               schema:
                 type: string
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /account/payments:
     get:
@@ -9147,6 +9233,8 @@ paths:
                 $ref: "#/components/schemas/AccountEpochsResult"
         "400":
           description: The limit is not an integer, or is negative.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /account/referral-code:
     get:
@@ -9164,6 +9252,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkReferralResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /referral-code/validate:
     post:
@@ -9209,6 +9299,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ReferralNetworkResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /account/unlink-referral-network:
     get:
@@ -9270,6 +9362,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TransferStatsResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /solana/payment-intent:
     post:
@@ -9311,6 +9405,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -9365,6 +9461,8 @@ paths:
                 $ref: "#/components/schemas/SolanaPaymentTransactionResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /stripe/payment-intent:
     post:
@@ -9858,6 +9956,8 @@ paths:
                     error:
                       code: asset_unavailable
                       message: Paying with this coin is temporarily unavailable.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -10211,6 +10311,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -10795,6 +10897,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyRefusal"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -10871,6 +10975,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyRefusal"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -11531,6 +11637,8 @@ paths:
                 $ref: "#/components/schemas/StripeCreateCheckoutSessionResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -12867,6 +12975,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnHeadResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /sn/head/binding:
     post:
@@ -13314,6 +13424,8 @@ paths:
             the ones given.
         "401":
           description: A bearer token was sent and does not authenticate.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "404":
           description: "`snapshot` names no snapshot."
         "410":
@@ -13345,6 +13457,8 @@ paths:
                 $ref: "#/components/schemas/SnTopMeResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /sn/pool/claim:
     get:
@@ -13375,6 +13489,8 @@ paths:
                 $ref: "#/components/schemas/SnPoolClaimResult"
         "400":
           description: "`legacy_coldkey` is not an ss58 address."
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "503":
           description: |
             The epoch's retained payout artifact cannot back a claim: its store
@@ -14220,6 +14336,8 @@ paths:
             incomplete, non-canonical or names another client.
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: Every observation slot is busy, or the account byte budget is exhausted.
         "503":
@@ -14263,6 +14381,8 @@ paths:
           description: The framing is invalid or the batch request could not be decoded.
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "405":
           description: Not a `POST`.
         "408":
@@ -14363,6 +14483,8 @@ paths:
                       message: holdout
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: |
             Too many requests from this address. The body is PLAIN TEXT, not JSON: a rate limit is
@@ -14476,6 +14598,8 @@ paths:
           description: More than 200 events in the batch, or a malformed body.
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: |
             Too many event calls from this address. The body is PLAIN TEXT, not JSON: a rate limit is
@@ -14581,6 +14705,8 @@ paths:
             body. Final: the client forgets the report.
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: |
             Too many crash report calls from this address. The body is PLAIN TEXT, not JSON: a rate limit is
@@ -14985,6 +15111,8 @@ paths:
                     error: null
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   # ----- optimization loop results (mmm/onboarding/PLAN.md, implemented by S3) -----
 
@@ -16206,6 +16334,10 @@ components:
         network's root token (a network JWT) or an API key. The route did
         nothing. The body is the plain text message "A client token cannot
         administer the network. Use the network's root token or an API key."
+
+        An agent key is refused with 403 too, on every route but
+        `GET /account/usage` and `POST /account/api-key/revoke`, with the
+        plain text message of `AgentKeyRefused`.
       content:
         text/plain:
           schema:
@@ -16223,6 +16355,10 @@ components:
         network is served. The route did nothing. The body is the plain text
         message "A client token cannot administer the network. Use the
         network's root token or an API key."
+
+        An agent key is refused with 403 too, with the plain text message of
+        `AgentKeyRefused`. So is the client JWT of a client an agent key
+        opened, on any network, with the message above.
       content:
         text/plain:
           schema:
@@ -16230,6 +16366,20 @@ components:
           example: A client token cannot administer the network. Use the network's root token or an API key.
     # The answers the record of idempotency keys gives for itself (the
     # IdempotencyKey parameter), for the routes that take a key.
+    AgentKeyRefused:
+      description: |
+        The bearer token is an agent key: an API key made with caps, or the
+        key an x402 purchase answered. An agent key uses the network within
+        its caps and never administers it (see `BearerAuth`), and this route
+        is not one it may call. The route did nothing. Sign in as the
+        network: with a network JWT, or an API key without caps. The body is
+        the plain text message "An agent key cannot call this route; sign in
+        as the network."
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: An agent key cannot call this route; sign in as the network.
     IdempotencyKeyInvalid:
       description: |
         The idempotency key is malformed: not 16 to 255 printable ASCII
@@ -16334,6 +16484,18 @@ components:
         response. Send it the same way, `Authorization: Bearer urn_...`. It
         authenticates as the network, like a network JWT, until it is removed
         with `POST /account/api-key/remove`.
+
+        Agent key: an API key with caps, for a program the network trusts only
+        that far: one made with `agent`, or given caps with
+        `POST /account/api-key/policy`, and the key an x402 purchase with no
+        account answers. It never administers the network. It may call only
+        `POST /network/auth-client`, `POST /network/remove-client` (for the
+        clients it opened), `POST /network/find-providers2`,
+        `POST /x402/purchase`, `POST /x402/agent/{sku_id}`,
+        `GET /account/usage` (its own) and `POST /account/api-key/revoke`
+        (itself). Every other route that takes this token answers it with 403
+        (`AgentKeyRefused`). When it is revoked, removed or expires, the
+        clients and proxies it opened are removed and their client JWTs stop.
     BrevoWebhookAuth:
       type: http
       scheme: basic
