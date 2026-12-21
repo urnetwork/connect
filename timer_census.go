@@ -40,7 +40,8 @@ const (
 	TimerCensusSiteReceiveHandoffTimer
 	// a receive sequence's delivery wait
 	TimerCensusSiteReceiveDeliveryTimer
-	// a receive sequence's ACK compression wait
+	// a receive sequence's ACK compression and quiet head waits: sequence
+	// deadline timers, so it counts only stops
 	TimerCensusSiteAckCompressTimer
 	// a send Pack call's admission waits (sendPackWait)
 	TimerCensusSitePackWaitTimer
