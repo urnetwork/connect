@@ -1427,9 +1427,10 @@ func residentMoveReasonRank(reason protocol.ResidentMoveReason) int {
 // server's outer tls with a fingerprint, returns uTLS's. The x509 error a
 // refused certificate wraps cannot stand in for the stack's type: on macOS
 // and iOS a verification against the system roots goes to the platform
-// verifier, which reports most refusals, a missing issuer among them, as a
-// plain error. An alert the peer sent is a *net.OpError with Op "remote error"
-// in both stacks, which keep the alert's own type unexported.
+// verifier, and Go returns its refusals as a plain error except for an
+// expired certificate, a name mismatch and an untrusted root (a missing
+// issuer is plain). An alert the peer sent is a *net.OpError with Op "remote
+// error" in both stacks, which keep the alert's own type unexported.
 func residentMoveFailureReason(err error) protocol.ResidentMoveReason {
 	if err == nil {
 		return protocol.ResidentMoveReason_ResidentMoveReasonOther
