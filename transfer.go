@@ -14301,6 +14301,8 @@ func (self *SendSequence) setHead(
 
 	// Only the head borrows the rewrite reserve: what a Pack behind it
 	// borrowed would be out until that Pack is acknowledged, after the head.
+	// Both callers rewrite only the head (receiveContractMissing ignores a
+	// Pack behind it); the check keeps the reserve the head's regardless.
 	var reserve *sendRewriteReserve
 	if 0 < len(self.sendItems) && self.sendItems[0] == item {
 		reserve = self.rewriteReserve.Load()
@@ -14317,10 +14319,20 @@ func (self *SendSequence) setHead(
 	return transferFrameBytesWithHead, pack.ContractFrame != nil, nil
 }
 
-// Rebuilds one still-pending compact head after the receiver explicitly says
+// Rebuilds the still-pending compact head after the receiver explicitly says
 // it lost the verified contract. This signal is receiver state recovery, not a
 // delivery Ack or congestion event, so it schedules an immediate full proof
 // without changing the item's timeout backoff.
+//
+// Only the head is rebuilt (owner 2026-12-21). A receiver asks only for a
+// compact head, and a compact head is the oldest unacknowledged Pack for as
+// long as it is outstanding, so a request naming a Pack behind the head is
+// ignored. Rebuilt, that Pack would be a second head holding a second
+// rewrite, and a head past the receiver's next number moves the receiver to
+// it, past any earlier Pack it has not received, which it then takes for a
+// retransmit and acknowledges without delivering. The Pack goes out under the
+// receiver's current contract through its normal resend, in order, and once
+// it is the head a request for it is answered.
 func (self *SendSequence) receiveContractMissing(
 	messageId Id,
 	missingContractId Id,
@@ -14328,6 +14340,20 @@ func (self *SendSequence) receiveContractMissing(
 	item := self.resendQueue.GetByMessageId(messageId)
 	if item == nil || item.contractId == nil ||
 		*item.contractId != missingContractId || item.hasContractFrame {
+		return false
+	}
+	if len(self.sendItems) == 0 || self.sendItems[0] != item {
+		if self.log.V(1).Enabled() {
+			self.log.Infof(
+				"[s]%s->%s...%s s(%s) ignore missing contract %s for %d behind the head\n",
+				self.client.ClientTag(),
+				self.contractIntermediaryIds(),
+				self.destination,
+				self.contractMultiRouteWriterAlias.StreamId,
+				missingContractId,
+				item.sequenceNumber,
+			)
+		}
 		return false
 	}
 	removed := self.detachResendItem(messageId)
