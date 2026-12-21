@@ -15,11 +15,16 @@ import (
 // each is admitted and leaves exactly the room. Before, each took a plain
 // reserve and was admitted with the room a byte short, so a nat, provider or
 // registration created under memory pressure took the last of the room the
-// ledger's flows need to move data.
+// ledger's flows need to move data. The room is exported
+// (NatFixedClaimProgressByteCount) for hosts that size a ledger for them.
 func TestNatFixedClaimsLeaveTheFlowsProgressRoom(t *testing.T) {
 	room := natFlowProgressByteCount(DefaultTunnelMtu)
 	providerByteCount := natProviderMemoryByteCount(natProviderSourceCount(DefaultRemoteUserNatProviderSettings()))
 	t.Logf("the progress room is %d bytes", room)
+	// the room hosts add when they size a ledger for these claims
+	if exported := NatFixedClaimProgressByteCount(); exported != room {
+		t.Fatalf("NatFixedClaimProgressByteCount reads %d, want the room the claims leave, %d", exported, room)
+	}
 	type claim struct {
 		name      string
 		byteCount ByteCount

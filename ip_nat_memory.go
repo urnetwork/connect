@@ -194,7 +194,17 @@ func natFlowProgressByteCount(mtu int) ByteCount {
 // constructor returns ErrNatMemoryBudget, and a bounded host retries on the
 // ledger's CapacityNotify.
 func reserveNatFixedMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryReservation, bool) {
-	return reserveNatFlowMemory(budget, bytes, natFlowProgressByteCount(DefaultTunnelMtu))
+	return reserveNatFlowMemory(budget, bytes, NatFixedClaimProgressByteCount())
+}
+
+// NatFixedClaimProgressByteCount is the room a nat ledger keeps free after a
+// fixed claim (reserveNatFixedMemory): a nat's, a provider's or a provider's
+// stats registration is admitted only when this many bytes stay free after
+// it. It is the flows' progress room at the largest mtu a bounded nat gives a
+// flow, the same on every platform. A host that sizes a ledger for these
+// claims adds it once.
+func NatFixedClaimProgressByteCount() ByteCount {
+	return natFlowProgressByteCount(DefaultTunnelMtu)
 }
 
 // grow adds bytes to an owner's claim on the same ledger; false, changing
