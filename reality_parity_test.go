@@ -640,7 +640,8 @@ func TestExtenderCamouflageHelloOpensAtVettedServer(t *testing.T) {
 // The vless client's hello, under every browser it imitates with an x25519
 // share, opens at the reference server, and crypto/tls answers it as the real
 // site would: the client reads the certificate from the encrypted handshake and
-// refuses it, as it is neither trusted nor the proof of the key.
+// refuses it, as it is neither trusted nor the proof of the key, with the same
+// error the platform's verifier gives for that certificate.
 func TestVlessRealityHelloOpensAtVettedServer(t *testing.T) {
 	parityRand := newVettedParityRand(t)
 	openedFingerprints := []string{}
@@ -714,9 +715,20 @@ func TestVlessRealityHelloOpensAtVettedServer(t *testing.T) {
 			t.Logf("%q: %v", fingerprint, err)
 			continue
 		}
-		var unknownAuthorityErr x509.UnknownAuthorityError
-		if serverErr != nil || !errors.As(err, &unknownAuthorityErr) {
-			t.Fatalf("%q: client %v, server %v", fingerprint, err, serverErr)
+		// the refusal is the leaf's own verification, run as the client runs
+		// it: with no roots given, x509 hands it to the platform's verifier.
+		// Only Go's own verifier types it as an x509.UnknownAuthorityError;
+		// macOS reports the missing issuer as a plain error
+		leaf, parseErr := x509.ParseCertificate(serverConfig.Certificates[0].Certificate[0])
+		if parseErr != nil {
+			t.Fatal(parseErr)
+		}
+		_, verifyErr := leaf.Verify(x509.VerifyOptions{
+			DNSName:       "cover.example",
+			Intermediates: x509.NewCertPool(),
+		})
+		if serverErr != nil || verifyErr == nil || err.Error() != verifyErr.Error() {
+			t.Fatalf("%q: client %v, server %v, the leaf's verification %v", fingerprint, err, serverErr, verifyErr)
 		}
 		openedFingerprints = append(openedFingerprints, fingerprint)
 	}
