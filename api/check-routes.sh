@@ -12,6 +12,13 @@
 # does not. A streaming route (one whose request body the server reads at the
 # client's pace) is a route like any other here.
 #
+# An operation marked `x-status: planned` documents a route a later server
+# change lands, so the spec can lead the server by one deploy. While the server
+# does not register it, it is listed as planned, not drift. Once the server
+# registers it the marker is stale, and that is drift: remove the marker. The
+# server's api/spec_conformance_test.go TestSpecRoutesImplemented holds the
+# markers to the route table the same way.
+#
 # Two groups of routes are documented elsewhere, and bringyour.yml must NOT
 # list them: a path of theirs found there is drift. Each is checked against
 # its own document instead, looked up beside the server checkout; when that
@@ -92,6 +99,33 @@ spec_paths() {
     ' "$1" | sed -e 's/{[^}]*}/*/g' | sort -u
 }
 
+# spec_planned <file> -- the "METHOD /path" operations an OpenAPI document
+# marks `x-status: planned`: the six-space key of a method, as the server's
+# spec test reads it (a quoted value or a trailing comment reads the same).
+spec_planned() {
+    awk -v quote="'" '
+        /^paths:[[:space:]]*$/ { inpaths = 1; next }
+        /^[A-Za-z]/            { inpaths = 0 }
+        !inpaths               { next }
+        /^  \/[^ ]*:[[:space:]]*$/ { path = $1; sub(/:$/, "", path); method = ""; next }
+        /^    (get|put|post|patch|delete|head|options|trace):[[:space:]]*$/ {
+            method = $1
+            sub(/:$/, "", method)
+            next
+        }
+        /^    [^ #]/           { method = ""; next }
+        method != "" && /^      x-status:/ {
+            value = $0
+            sub(/^      x-status:[[:space:]]*/, "", value)
+            sub(/[[:space:]]+#.*$/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            gsub(/"/, "", value)
+            gsub(quote, "", value)
+            if (value == "planned") print toupper(method), path
+        }
+    ' "$1" | sed -e 's/{[^}]*}/*/g' | sort -u
+}
+
 # --- the route table -------------------------------------------------------
 # Every NewRoute( and NewStreamingRoute( occurrence, not every line: some
 # source lines hold two.
@@ -114,6 +148,7 @@ spec_paths $spec > $work/spec.all
 grep -v ' /competition/' $work/spec.all | grep -Ev "$operator_owned" > $work/spec
 grep ' /competition/' $work/spec.all > $work/spec.competition
 grep -E "$operator_owned" $work/spec.all > $work/spec.operator_listed
+spec_planned $spec | grep -v ' /competition/' | grep -Ev "$operator_owned" > $work/spec.planned
 
 drifted=0
 
@@ -125,10 +160,22 @@ report() {
 
 # --- bringyour.yml ---------------------------------------------------------
 missing_from_spec=$(comm -23 $work/routes $work/spec)
-missing_from_server=$(comm -13 $work/routes $work/spec)
+comm -13 $work/routes $work/spec > $work/unregistered
+# a planned operation the server does not register yet is listed, not drift
+missing_from_server=$(comm -23 $work/unregistered $work/spec.planned)
+planned_unregistered=$(comm -12 $work/unregistered $work/spec.planned)
+# a planned operation the server registers has a stale marker
+planned_registered=$(comm -12 $work/routes $work/spec.planned)
 
 [[ -n $missing_from_spec ]] && report "registered but NOT in bringyour.yml" "$missing_from_spec"
 [[ -n $missing_from_server ]] && report "in bringyour.yml but NOT registered" "$missing_from_server"
+[[ -n $planned_registered ]] && \
+    report "marked x-status: planned but registered (remove the marker from bringyour.yml)" "$planned_registered"
+
+if [[ -n $planned_unregistered ]]; then
+    print "planned (x-status: planned), not registered yet:"
+    print -r -- "$planned_unregistered" | sed 's/^/  /'
+fi
 
 # a competition path in bringyour.yml is drift on its own: they belong to
 # sn/api/competition.yml and must not be dual-listed
@@ -144,6 +191,7 @@ listed_operator=$(cat $work/spec.operator_listed)
 # --- sn/api/competition.yml ------------------------------------------------
 route_count=$(grep -c . $work/routes)
 spec_count=$(grep -c . $work/spec)
+planned_count=$(grep -c . $work/spec.planned)
 competition_route_count=$(grep -c . $work/routes.competition)
 
 if [[ -f $competition_spec ]]; then
@@ -187,9 +235,9 @@ else
 fi
 
 if (( drifted == 0 )); then
-    print "ok: $route_count registered routes, $spec_count documented operations; $competition_summary; $operator_summary; no drift"
+    print "ok: $route_count registered routes, $spec_count documented operations ($planned_count planned); $competition_summary; $operator_summary; no drift"
 else
-    print -u2 "drift: $route_count registered routes, $spec_count documented operations; $competition_summary; $operator_summary"
+    print -u2 "drift: $route_count registered routes, $spec_count documented operations ($planned_count planned); $competition_summary; $operator_summary"
 fi
 
 exit $drifted
