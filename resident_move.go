@@ -69,6 +69,7 @@ import (
 	"sync"
 	"time"
 
+	utls "github.com/refraction-networking/utls"
 	quic "github.com/urnetwork/quic-go"
 
 	"github.com/urnetwork/connect/protocol"
@@ -1419,6 +1420,16 @@ func residentMoveReasonRank(reason protocol.ResidentMoveReason) int {
 }
 
 // Classifies one dial error.
+//
+// A tls failure is told by the tls stack's own error types, crypto/tls's and
+// uTLS's alike: the Chrome hello of a direct dial hands back crypto/tls's
+// types (net_tls_hello.go), but a dial that runs uTLS itself, such as a VLESS
+// server's outer tls with a fingerprint, returns uTLS's. The x509 error a
+// refused certificate wraps cannot stand in for the stack's type: on macOS
+// and iOS a verification against the system roots goes to the platform
+// verifier, which reports most refusals, a missing issuer among them, as a
+// plain error. An alert the peer sent is a *net.OpError with Op "remote error"
+// in both stacks, which keep the alert's own type unexported.
 func residentMoveFailureReason(err error) protocol.ResidentMoveReason {
 	if err == nil {
 		return protocol.ResidentMoveReason_ResidentMoveReasonOther
@@ -1427,17 +1438,25 @@ func residentMoveFailureReason(err error) protocol.ResidentMoveReason {
 		return protocol.ResidentMoveReason_ResidentMoveReasonAuthError
 	}
 	var certificateVerificationError *tls.CertificateVerificationError
+	var utlsCertificateVerificationError *utls.CertificateVerificationError
 	var hostnameError x509.HostnameError
 	var unknownAuthorityError x509.UnknownAuthorityError
 	var certificateInvalidError x509.CertificateInvalidError
 	var alertError tls.AlertError
+	var utlsAlertError utls.AlertError
 	var recordHeaderError tls.RecordHeaderError
+	var utlsRecordHeaderError utls.RecordHeaderError
+	var peerAlertError *net.OpError
 	if errors.As(err, &certificateVerificationError) ||
+		errors.As(err, &utlsCertificateVerificationError) ||
 		errors.As(err, &hostnameError) ||
 		errors.As(err, &unknownAuthorityError) ||
 		errors.As(err, &certificateInvalidError) ||
 		errors.As(err, &alertError) ||
-		errors.As(err, &recordHeaderError) {
+		errors.As(err, &utlsAlertError) ||
+		errors.As(err, &recordHeaderError) ||
+		errors.As(err, &utlsRecordHeaderError) ||
+		(errors.As(err, &peerAlertError) && peerAlertError.Op == "remote error") {
 		return protocol.ResidentMoveReason_ResidentMoveReasonTlsError
 	}
 	var transportError *quic.TransportError
