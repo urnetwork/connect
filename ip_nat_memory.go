@@ -183,6 +183,20 @@ func natFlowProgressByteCount(mtu int) ByteCount {
 	return max(workingSetsByteCount, natReturnChunkByteCount(mtu)+uploadByteCount+flowPacketByteCount)
 }
 
+// A fixed claim on a nat ledger, held for its owner's life: a nat's
+// (natMemoryFixedBytes), a provider's (natProviderMemoryByteCount) or a
+// provider's stats registration. Like a flow's lifetime claim
+// (reserveNatFlowMemory) it is admitted only when the ledger keeps the flows'
+// progress room free after it, the room at the largest mtu a bounded nat
+// gives a flow (boundedNatMemorySettings). So a nat, provider or registration
+// created under pressure is refused until room returns, instead of taking the
+// room the ledger's flows need to move data (owner 2026-12-21). Its
+// constructor returns ErrNatMemoryBudget, and a bounded host retries on the
+// ledger's CapacityNotify.
+func reserveNatFixedMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryReservation, bool) {
+	return reserveNatFlowMemory(budget, bytes, natFlowProgressByteCount(DefaultTunnelMtu))
+}
+
 // grow adds bytes to an owner's claim on the same ledger; false, changing
 // nothing, when the ledger refuses them. True without a ledger, or for no
 // bytes.

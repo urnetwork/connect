@@ -891,7 +891,8 @@ func NewLocalUserNat(ctx context.Context, clientTag string, settings *LocalUserN
 	return nat
 }
 
-// TryNewLocalUserNat admits the fixed graph before creating runtime owners.
+// TryNewLocalUserNat admits the fixed graph before creating runtime owners,
+// leaving the ledger's flows their progress room (reserveNatFixedMemory).
 // On refusal no socket, worker, queue, callback table or context is created.
 // Bounded hosts can wait on settings.MemoryBudget.CapacityNotify and retry.
 func TryNewLocalUserNat(ctx context.Context, clientTag string, settings *LocalUserNatSettings) (*LocalUserNat, error) {
@@ -901,11 +902,11 @@ func TryNewLocalUserNat(ctx context.Context, clientTag string, settings *LocalUs
 	if settings == nil {
 		settings = DefaultLocalUserNatSettings()
 	}
-	if settings.MemoryBudget != nil && !settings.MemoryBudget.TryReserve(natMemoryFixedBytes) {
+	memory, admitted := reserveNatFixedMemory(settings.MemoryBudget, natMemoryFixedBytes)
+	if !admitted {
 		return nil, ErrNatMemoryBudget
 	}
-	return newAdmittedLocalUserNat(ctx, clientTag, settings,
-		natMemoryReservation{budget: settings.MemoryBudget, bytes: natMemoryFixedBytes})
+	return newAdmittedLocalUserNat(ctx, clientTag, settings, memory)
 }
 
 // Split from the admission function so the cleanup closure's captured
@@ -8726,7 +8727,8 @@ func NewRemoteUserNatProvider(
 }
 
 // TryNewRemoteUserNatProvider admits the complete bounded topology before any
-// context, policy factory, callback, map, retirement owner or worker exists.
+// context, policy factory, callback, map, retirement owner or worker exists,
+// leaving the nat ledger's flows their progress room (reserveNatFixedMemory).
 // ErrNatMemoryBudget is temporary; *NatMemoryPolicyError is configuration.
 func TryNewRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat, settings *RemoteUserNatProviderSettings) (*RemoteUserNatProvider, error) {
 	provider, _, err := tryNewRemoteUserNatProvider(client, localUserNat, settings, nil)
@@ -8755,7 +8757,8 @@ func tryNewRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat, set
 	if callback != nil {
 		bytes += kib(1)
 	}
-	memory, admitted := reserveNatMemory(budget, bytes)
+	// a fixed claim, leaving the flows their progress room
+	memory, admitted := reserveNatFixedMemory(budget, bytes)
 	if !admitted {
 		return nil, nil, ErrNatMemoryBudget
 	}
@@ -9873,8 +9876,10 @@ func (self *RemoteUserNatProvider) AddPacketStatsCallback(packetStatsCallback Pa
 	return unsubscribe
 }
 
-// TryAddPacketStatsCallback exposes finite-profile registration refusal.
-// A removed registration stays charged while a captured callback is running.
+// TryAddPacketStatsCallback exposes finite-profile registration refusal: the
+// registration's charge leaves the nat ledger's flows their progress room
+// (reserveNatFixedMemory). A removed registration stays charged while a
+// captured callback is running.
 // Like AddPacketStatsCallback, callback-initiated shutdown uses RequestClose.
 func (self *RemoteUserNatProvider) TryAddPacketStatsCallback(callback PacketStatsFunction) (func(), error) {
 	self.stateLock.Lock()
@@ -9882,7 +9887,8 @@ func (self *RemoteUserNatProvider) TryAddPacketStatsCallback(callback PacketStat
 	if self.sourceLifecycleClosed {
 		return nil, context.Canceled
 	}
-	memory, admitted := reserveNatMemory(self.memoryBudget(), kib(1))
+	// a fixed claim, leaving the flows their progress room
+	memory, admitted := reserveNatFixedMemory(self.memoryBudget(), kib(1))
 	if !admitted {
 		return nil, ErrNatMemoryBudget
 	}
