@@ -213,12 +213,21 @@ func TestManySequencesSizingAgainstOneBudget(t *testing.T) {
 	// Spent: no further message fits. Admission refuses a message the
 	// unreserved remainder cannot hold, so the remainder settles below one
 	// message with its framing, under twice the payload, rather than at zero.
+	//
+	// The reading that ends the wait is the one checked. The remainder does
+	// not hold still once spent: for tens of milliseconds after the hold
+	// begins, the acknowledgements of frames that left before it, and of the
+	// frame in service, release their reservations until the offering
+	// sequences take them back, so it crosses the line both ways (up to 98,442
+	// bytes within 30 ms of a spent reading). A second reading, taken after
+	// the one that ended the wait, read 10,284 against the 8,192 line in the
+	// full -race suite.
 	const spentAvailableByteCount = ByteCount(2 * payloadByteCount)
-	for deadline := time.Now().Add(time.Minute); spentAvailableByteCount <= budget.Available() &&
-		time.Now().Before(deadline); {
+	heldAvailable := budget.Available()
+	for deadline := time.Now().Add(time.Minute); spentAvailableByteCount <= heldAvailable &&
+		time.Now().Before(deadline); heldAvailable = budget.Available() {
 		<-time.After(5 * time.Millisecond)
 	}
-	heldAvailable := budget.Available()
 	held := make([]ByteCount, 0, sequenceCount)
 	for i, l := range lanes {
 		obtainable := l.harness.sender.DestinationSendStats(l.harness.receiverId).SendWindow.Obtainable

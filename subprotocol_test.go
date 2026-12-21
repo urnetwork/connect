@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -572,52 +573,88 @@ func TestSubprotocolQueryCompletion(t *testing.T) {
 	}
 }
 
+// The counts are the measuring goroutine's own. testing.AllocsPerRun counts
+// every goroutine's mallocs and pins GOMAXPROCS to 1, so another goroutine
+// allocates inside the runs whenever the measuring one yields to it, on a GC
+// or a preemption, which a loaded host makes likely. The client has goroutines
+// of its own: its reader, its key publisher, and the send sequence the first
+// send to a destination opens, which asks the out-of-band control for a
+// contract. In the full -race suite their startup landed in the subprotocol
+// runs (4.0 against 2.0+1, with that sequence's "[contract]oob err" logged
+// inside them). So the counts are taken in a process of their own, away from
+// goroutines other tests left (allocationsInFreshProcess), and in a bubble,
+// each once every goroutine of the client is durably blocked: none is
+// runnable, and none of their timers can fire while the runs last.
 func TestSubprotocolSendAllocations(t *testing.T) {
-	client := testSubprotocolClient(t)
-	codec := &fixedCodec{}
-	m := &fixedMessage{}
-	m.set(bytes.Repeat([]byte("s"), 40))
-	packet := bytes.Repeat([]byte("p"), 40)
-	WarmMessagePools()
-
-	buildSubprotocol := testing.AllocsPerRun(200, func() {
-		frame, err := encodeSubprotocolFrame[*fixedMessage](client, codec, 2000, m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		MessagePoolReturn(frame.MessageBytes)
-	})
-	buildIp := testing.AllocsPerRun(200, func() {
-		frame, err := ipPacketToProviderFrame(packet, DefaultProtocolVersion)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = frame
-	})
-	t.Logf("build allocations: subprotocol %.1f, ip raw frame %.1f", buildSubprotocol, buildIp)
-	if buildIp < buildSubprotocol {
-		t.Fatalf("building a subprotocol frame allocates more (%.1f) than an ip raw frame (%.1f)", buildSubprotocol, buildIp)
+	if allocationsInFreshProcess(t) {
+		return
 	}
+	synctest.Test(t, func(t *testing.T) {
+		client := testSubprotocolClient(t)
+		codec := &fixedCodec{}
+		m := &fixedMessage{}
+		m.set(bytes.Repeat([]byte("s"), 40))
+		packet := bytes.Repeat([]byte("p"), 40)
+		WarmMessagePools()
+		synctest.Wait()
 
-	// the whole send path: an enqueue with no wait on a client with no route
-	destinationId := NewId()
-	sendSubprotocol := testing.AllocsPerRun(50, func() {
-		SendSubprotocolWithTimeout[*fixedMessage](client, 2000, m, destinationId, nil, 0, WithSubprotocolCodec[*fixedMessage](codec))
-	})
-	sendIp := testing.AllocsPerRun(50, func() {
-		frame, _ := ipPacketToProviderFrame(MessagePoolCopy(packet), DefaultProtocolVersion)
-		if !client.SendWithTimeout(frame, destinationId, nil, 0) {
+		buildSubprotocol := testing.AllocsPerRun(200, func() {
+			frame, err := encodeSubprotocolFrame[*fixedMessage](client, codec, 2000, m)
+			if err != nil {
+				t.Fatal(err)
+			}
 			MessagePoolReturn(frame.MessageBytes)
+		})
+		buildIp := testing.AllocsPerRun(200, func() {
+			frame, err := ipPacketToProviderFrame(packet, DefaultProtocolVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = frame
+		})
+		t.Logf("build allocations: subprotocol %.1f, ip raw frame %.1f", buildSubprotocol, buildIp)
+		if buildIp < buildSubprotocol {
+			t.Fatalf("building a subprotocol frame allocates more (%.1f) than an ip raw frame (%.1f)", buildSubprotocol, buildIp)
+		}
+
+		// The whole send path: an enqueue with no wait on a client with no
+		// route. The first send opens the destination's sequence, which has
+		// set up and asked for its contract before the runs begin.
+		destinationId := NewId()
+		sendSubprotocol := func() {
+			SendSubprotocolWithTimeout[*fixedMessage](client, 2000, m, destinationId, nil, 0, WithSubprotocolCodec[*fixedMessage](codec))
+		}
+		sendSubprotocol()
+		synctest.Wait()
+		sendSubprotocolAllocs := testing.AllocsPerRun(50, sendSubprotocol)
+		synctest.Wait()
+		sendIpAllocs := testing.AllocsPerRun(50, func() {
+			frame, _ := ipPacketToProviderFrame(MessagePoolCopy(packet), DefaultProtocolVersion)
+			if !client.SendWithTimeout(frame, destinationId, nil, 0) {
+				MessagePoolReturn(frame.MessageBytes)
+			}
+		})
+		t.Logf("send allocations: subprotocol %.1f, ip raw frame %.1f", sendSubprotocolAllocs, sendIpAllocs)
+		// the codec option adds one boxed value; everything else is the same path
+		if sendIpAllocs+1 < sendSubprotocolAllocs {
+			t.Fatalf("sending a subprotocol frame allocates more (%.1f) than an ip raw frame (%.1f)", sendSubprotocolAllocs, sendIpAllocs)
 		}
 	})
-	t.Logf("send allocations: subprotocol %.1f, ip raw frame %.1f", sendSubprotocol, sendIp)
-	// the codec option adds one boxed value; everything else is the same path
-	if sendIp+1 < sendSubprotocol {
-		t.Fatalf("sending a subprotocol frame allocates more (%.1f) than an ip raw frame (%.1f)", sendSubprotocol, sendIp)
-	}
 }
 
+// The count is the dispatch's own. The client's goroutines start with it,
+// and allocate inside AllocsPerRun's runs whenever the measuring goroutine
+// yields (see TestSubprotocolSendAllocations), so the count is taken in a
+// process of its own and in a bubble, once every one of them is durably
+// blocked.
 func TestSubprotocolReceiveAllocations(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	synctest.Test(t, subprotocolReceiveAllocations)
+}
+
+func subprotocolReceiveAllocations(t *testing.T) {
 	client := testSubprotocolClient(t)
 	codec := &fixedCodec{}
 	received := 0
@@ -632,6 +669,7 @@ func TestSubprotocolReceiveAllocations(t *testing.T) {
 	source := testSource()
 	peer := testPeer()
 	client.dispatchSubprotocolFrames(source, frames, peer)
+	synctest.Wait()
 	allocs := testing.AllocsPerRun(500, func() {
 		client.dispatchSubprotocolFrames(source, frames, peer)
 	})

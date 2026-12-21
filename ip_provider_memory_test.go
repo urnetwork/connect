@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -66,11 +67,24 @@ func waitNatProviderMemoryUsed(t *testing.T, budget *TransferMemoryBudget, want 
 	}
 }
 
+// The counts are the refusals' own. The client's and the nat's goroutines
+// start with them, and allocate inside AllocsPerRun's runs whenever the
+// measuring goroutine yields (see TestSubprotocolSendAllocations), so the
+// counts are taken in a process of their own and in a bubble, each once every
+// one of them is durably blocked.
 func TestNatProviderMemoryConstructorRefusesBeforeAllocation(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	synctest.Test(t, natProviderMemoryConstructorRefusesBeforeAllocation)
+}
+
+func natProviderMemoryConstructorRefusesBeforeAllocation(t *testing.T) {
 	budget := NewTransferMemoryBudget(natMemoryFixedBytes + natProviderMemoryByteCount(natProviderSourceLimit) - 1)
 	client := newNatProviderMemoryClient(t)
 	nat := newNatProviderMemoryNat(t, budget)
 	settings := DefaultRemoteUserNatProviderSettings()
+	synctest.Wait()
 	if allocations := testing.AllocsPerRun(100, func() {
 		provider, err := TryNewRemoteUserNatProvider(client, nat, settings)
 		if provider != nil || !errors.Is(err, ErrNatMemoryBudget) {
@@ -84,6 +98,7 @@ func TestNatProviderMemoryConstructorRefusesBeforeAllocation(t *testing.T) {
 		factoryCalls.Add(1)
 		return DisableSecurityPolicy()
 	}
+	synctest.Wait()
 	if allocations := testing.AllocsPerRun(100, func() {
 		provider, err := TryNewRemoteUserNatProvider(client, nat, settings)
 		if provider != nil || err != ErrNatMemoryPolicy {
@@ -97,6 +112,7 @@ func TestNatProviderMemoryConstructorRefusesBeforeAllocation(t *testing.T) {
 	}
 	budget.SetTotalByteCount(natMemoryFixedBytes + natProviderMemoryByteCount(natProviderSourceLimit))
 	settings.SecurityPolicyGenerator = DefaultProviderSecurityPolicyWithStats
+	synctest.Wait()
 	if allocations := testing.AllocsPerRun(100, func() {
 		provider, sub, err := TryNewRemoteUserNatProviderWithPacketStats(client, nat, settings, func(*RemoteUserNatProvider, *PacketStats) {})
 		if provider != nil || sub != nil || err != ErrNatMemoryBudget {
