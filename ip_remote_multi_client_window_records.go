@@ -57,7 +57,8 @@ import (
 //   - a Fixed IP backup's spec, 40 B in the 48 B size class, each of its
 //     ids, 16 B, and its transport hint, 24 B in the 32 B size class;
 //   - a slice's backing array, its capacity in elements and one more, for its
-//     size class's rounding: a destination (MultiHopId) is 152 B, a time 24 B.
+//     size class's rounding: a destination (MultiHopId) is 152 B, a time 24 B
+//     and a recent exit (recentExit) 320 B.
 const (
 	removedProviderMapBaseByteCount  ByteCount = 256
 	removedProviderSlotByteCount     ByteCount = 64
@@ -72,6 +73,7 @@ const (
 	transportHintByteCount           ByteCount = 32
 	multiHopIdByteCount              ByteCount = 152
 	timeByteCount                    ByteCount = 24
+	recentExitByteCount              ByteCount = 320
 )
 
 // What one of a window's records counts in the window's ledger. Guarded by
@@ -216,6 +218,7 @@ func (self *multiClientWindow) initRecordMemory() {
 	if self.failures != nil {
 		self.failures.memory.budget = budget
 	}
+	self.recentExits.memory.budget = budget
 }
 
 // Gives back all the window's records count, and ends their counts: the
@@ -230,4 +233,5 @@ func (self *multiClientWindow) endRecordMemory() {
 	self.stickyBackupHeld.endMemory()
 	self.stickyPlaceTries.endMemory()
 	self.failures.endMemory()
+	self.recentExits.endMemory()
 }

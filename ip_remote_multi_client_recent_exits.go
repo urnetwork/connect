@@ -54,7 +54,10 @@ package connect
 // MultiClientSettings.RecentExitMemoryTimeout of its loss; non-positive
 // disables the memory. It holds one entry per destination and at most what the
 // window can hold at once (recentExitMemoryMaxCount, its hard max), keeping
-// the newest.
+// the newest. What the entries hold, their list and their stats, is counted
+// in the window's ledger while they are held
+// (ip_remote_multi_client_window_records.go); a round's take hands them to
+// the round.
 //
 // Use (enumerateRecentExits). A discovery round takes every valid entry, so
 // each remembered exit is tried once. An entry whose exit is in the window
@@ -141,6 +144,32 @@ type recentExitMemory struct {
 	maxCount int
 	// advanced by every forget; see the file header
 	generation uint64
+	memory     windowRecordMemory
+}
+
+// Drops the list once it holds no entry, which gives its backing array back,
+// and counts what the entries hold in the window's ledger: their list's
+// backing array, which every change but an append keeps in place, and what
+// their stats keep.
+//
+// called with stateLock
+func (self *recentExitMemory) settleMemoryWithLock() {
+	if len(self.exits) == 0 {
+		self.exits = nil
+	}
+	byteCount := windowRecordSliceByteCount(cap(self.exits), recentExitByteCount)
+	for _, exit := range self.exits {
+		byteCount += destinationStatsByteCount(exit.stats)
+	}
+	self.memory.settleWithLock(byteCount)
+}
+
+// Gives back what the entries count in the window's ledger, for the window's
+// close; the memory counts nothing after.
+func (self *recentExitMemory) endMemory() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memory.endWithLock()
 }
 
 // Holds a lost exit, replacing any entry for the same destination, and keeps
@@ -164,7 +193,9 @@ func (self *recentExitMemory) Remember(exit recentExit, maxCount int, timeout ti
 	})
 	self.exits = append(self.exits, exit)
 	self.sortWithLock()
-	return self.evictWithLock(), expired
+	evicted = self.evictWithLock()
+	self.settleMemoryWithLock()
+	return evicted, expired
 }
 
 // Hands every valid entry to one round and clears the memory, so an exit that
@@ -182,6 +213,7 @@ func (self *recentExitMemory) Take(now time.Time, timeout time.Duration) (taken 
 		}
 	}
 	self.exits = nil
+	self.settleMemoryWithLock()
 	return taken, expired, self.generation
 }
 
@@ -205,7 +237,9 @@ func (self *recentExitMemory) Restore(exits []recentExit, generation uint64) (ev
 		}
 	}
 	self.sortWithLock()
-	return self.evictWithLock()
+	evicted = self.evictWithLock()
+	self.settleMemoryWithLock()
+	return evicted
 }
 
 // Reports whether no forget happened since the take of this generation.
@@ -223,6 +257,7 @@ func (self *recentExitMemory) Forget() int {
 	count := len(self.exits)
 	self.exits = nil
 	self.generation += 1
+	self.settleMemoryWithLock()
 	return count
 }
 
@@ -237,6 +272,7 @@ func (self *recentExitMemory) ForgetProvider(clientId Id) bool {
 		return held.destination.Tail() == clientId
 	})
 	self.generation += 1
+	self.settleMemoryWithLock()
 	return len(self.exits) < count
 }
 

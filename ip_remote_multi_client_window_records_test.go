@@ -339,3 +339,32 @@ func TestMemoryBoundWindowFailuresAreCountedUntilTheWindowCloses(t *testing.T) {
 		},
 	)
 }
+
+// The exits a window lost to an outage of ours (recentExitMemory,
+// ip_remote_multi_client_recent_exits.go): each with its discovery stats, up
+// to the window's hard max, for RecentExitMemoryTimeout. What the list and
+// the stats hold is counted in the window's ledger while they are held,
+// given back when they are forgotten, and given back when the window closes.
+func TestMemoryBoundWindowRecentExitsAreCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"recent exits",
+		[]int{1, 2, 5, 9, 16},
+		func(window *multiClientWindow, count int) {
+			for range count {
+				window.recentExits.Remember(recentExit{
+					destination: RequireMultiHopId(NewId()),
+					stats:       windowRecordTestStats(),
+					lostTime:    time.Now(),
+					reason:      recentExitTransportLoss,
+				}, 16, window.recentExitMemoryTimeout())
+			}
+		},
+		func(window *multiClientWindow) {
+			window.recentExits.Forget()
+		},
+	)
+}
