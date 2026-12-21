@@ -219,6 +219,27 @@ flood a smear.
   `/network/extender-latency` stays accepting for one release so extenders
   in the field keep working, then is removed.
 
+> **Every provider attests (B5, 2026-12-21, owner go).** A network client used
+> to hold one attestor, so a process with several providers on one client --
+> several devices in one sdk network space, or the slots of a miner -- attested
+> as one of them only, and the rest were never pinged (about 4% of the
+> providers online were pinged on 2026-12-21). The client now keeps every
+> provider in the order installed (`AddProbeAttestor`, `RemoveProbeAttestor`):
+> the first attests in the probe pass, and every other attests the pass's
+> window, its `ProbeWindowCount` closest measured extenders, through a paced
+> runner (`ExtenderProbeAttestation`), under its own key and through its own
+> reporter. A provider re-attests an extender 12 h after a co-signed
+> attestation, or 1 h after one that was not co-signed. The runner waits
+> `AttestorProbeInterval` (30 s) after every candidate probe, so a client sends
+> at most 2 attested probes per 30 s for all of its providers together. That
+> is half of an extender's per-subnet admission (A12), and enough to serve
+> 360 providers fully every 12 h. A space on an extender host (the miner's
+> slots) attests where its own path is measured: on the host's client when it
+> dials as the host does, and otherwise through a runner of its own over the
+> host's directory and its own strategy. Upper bound, if every online provider
+> attested: about 1.8 million more pings and ping rows a day, about 350 per
+> extender per day.
+
 ### 2.6 Storage
 
 A new table, since the old one's shape (target-reported, provider-only) is
@@ -599,6 +620,53 @@ distance, optionally restricted to a country. Used by §6.
   uses c in vacuum and overstates what fibre can do) and `o` = 2 ms of fixed
   handling overhead. Both are settings; §5.4 calibrates them.
 
+> **Recalibration (2026-12-21, owner go; server `geo/solve`).** Read as the
+> distance itself, the fleet's round trips placed nodes nowhere: a provider's
+> access delay (a residential, cellular or Wi-Fi first hop) is a median 140 ms
+> over the geometry, 14 000 km at `k`, and 43% of provider pings implied more
+> than half the earth. The fleet RMS residual sat at 35 000–54 000 km for 30
+> days, and the corrections were no-ops or border-town artifacts. Since then:
+>
+> - **Each ping is an upper bound** on its pair's distance — a fibre path is
+>   never shorter than the great circle, and queues, detours and access delay
+>   only lengthen a round trip. The asymmetric loss of D9 is on, with a slack
+>   weight of 0: the objective is zero wherever every bound holds, so a node
+>   moves only as far as its genesis breaks a bound, and the objective is
+>   convex in the positions (on the tangent plane).
+> - **Each source's access delay** `a_s` is taken off its round trips before
+>   the implied distance: `d̂_st = k · max(0, rtt_st − o − a_s)`, with
+>   `a_s = max(0, min_t (rtt_st − o − (d(g_s, g_t) + r_s + r_t)/k))`, the delay
+>   every one of its pairs proves with both ends anywhere within their genesis
+>   radii. Every bound is then still at least `d(g_s, g_t) + r_s + r_t`, so a
+>   genesis within its radius of the truth meets every bound, whatever the
+>   delay; a source whose pings put it nearer a peer than its genesis allows
+>   even with no delay gets none, and its raw bounds move it.
+> - **Each pair aggregates to its least round trip** (`EdgeAggregateMin`), kept
+>   exactly rather than from the reservoir: the tightest bound its samples give.
+> - **A bound past half the earth** (20 015 km) says nothing and is dropped,
+>   counted apart (`Result.DroppedFarTermCount`).
+> - **Every residual the solve reports and scores is the one the loss sees**:
+>   by default the distance by which the geometry breaks a bound, 0 while it
+>   holds. The fleet residual, the per-node publish gate (residual below
+>   genesis) and the reputation statistics read it, so access delay is no
+>   evidence against a source.
+> - **Uncertainty** (`NodeResult.UncertaintyKm`, the coarse gate of §5.4) is
+>   the room the bounds leave: the farthest the node could lie from its
+>   derived point, along 32 directions, while meeting every weighed bound and,
+>   while it is still inside it, its genesis radius.
+>
+> The symmetric model stays selectable (`Asymmetric` off, `EdgeAggregateMedian`)
+> and keeps §5.6's original acceptance tests; the root-cause tests of the
+> default are `TestAccessDelayIsNotDistance` (a continent where every source
+> has 140 ms of access delay and every genesis is the truth: on the old
+> model 11 of 24 nodes moved past their radius and 9 crossings were
+> published, now none moves) and `TestAccessDelayIsNoEvidenceAgainstASource`.
+> Expected on the fleet: the residual gauge falls from 35 000–54 000 km to
+> hundreds of km at genesis and less at the derived positions; published rows
+> fall to the nodes whose genesis breaks a bound (about 1% of provider pairs
+> broke the fibre bound at genesis on 2026-12-21); `derive-published-collapse`
+> fires once on the first run after the roll.
+
 ### 5.2 The objective
 
 Each node gets a correction `Δ_i` (a north/east offset in km on the local
@@ -913,6 +981,14 @@ derived from them.
    the lookup again. A quiet day must leave a node exactly where GeoLite2
    put it, not where yesterday's pings did.
 
+Since the 2026-12-21 recalibration these four run on the symmetric model
+they were specified on; the default upper-bound model has its own, in
+`server/geo/solve/bound_test.go`: access delay is not distance, access delay is
+no evidence against a source, the offset is the shared delay and every bound
+stays above the truth, a genesis the bounds rule out is moved back and
+published, bounds past half the earth are dropped, the minimum is exact, and
+the uncertainty is the room the bounds leave.
+
 Passing all four is the bar for turning the derive job on. Once it is on,
 `server/monitor/SIGNALS.md` §2.19c watches what the tests cannot: that the
 job runs, that co-signed pings keep arriving and are not being refused or
@@ -1000,6 +1076,40 @@ the target behind `GEOMAP_SCALE=1`.
    exactly 64 per refresh with the random slice rotating.
 6. **Reputation**: a population where every source sampled its expected
    set shows no coverage penalty at any fleet size.
+
+### 5.9 The light-speed check of where providers are listed (2026-12-21)
+
+Owner, 2026-12-21: flag and metric only. A round trip of `r` ms puts a
+provider within `c·r/2` of the extender it pinged — no path is faster than
+light in vacuum, 150 km per ms of round trip. When every city of the country a
+provider is listed in (a fresh probe's, else its lookup's) is farther than
+that from the extender, past the extender's genesis radius and 300 km of
+slack, the listed country is impossible from that extender. A provider is
+flagged when at least two independent extenders rule its country out
+(geneses at least 50 km apart) and none of them is suspect (an extender that
+rules out at least 10 providers and at least a fifth of those that pinged it
+is more likely misplaced itself). A flag moves and excludes nothing; the run
+records the counts by listed country and the country of the provider's
+closest extender (at most 20 pairs, the rest other/other), the gauge
+`urnetwork_stats_derive_light_bound_falsified{listed,closest}` shows them on
+the extenders dashboard, and the flagged providers are kept for an operator
+(`model.GetDeriveLightBoundFlags`). Acting on a flag is an owner decision.
+The 2026-12-21 read of the fleet found 21 such providers of 4 814 pingers
+(bd→us 12, ae→fr 3, …).
+
+### 5.10 Geneses of nodes their live rows no longer place (B9, 2026-12-21)
+
+Since 2026-12-10 a disconnect deletes a provider's connection and, within a
+minute, its location row, while its pings live a day; on the 2026-12-21
+02:08Z run 3 716 of 16 602 nodes (22%) had no genesis and 35 774 terms were
+dropped — mostly short-lived clients of a few fleets. A provider with neither
+a fresh probe nor a live connection now stands at the lookup its ping report
+recorded beside its pings (the ingest records the reporting provider's live
+lookup for the pings' keep span), else at the country of its reliability
+row's place (only the country: that place may be a derived one, and a
+derived place is only published in the listed country). An extender whose
+latest activation placed it nowhere stands at the country of its latest
+activation that had one, all the activation history keeps of a place.
 
 ## 6. Step 4 — mapping a node to a place
 
