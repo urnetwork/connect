@@ -643,6 +643,35 @@ func (self *persistNativeFixture) waitCapacity() bool {
 	}
 }
 
+// Waits, in the raw protocol admission's own arrival order, until the Packs
+// that held its slots have let one go, and hands that slot straight back. A
+// send loop releases a Pack's slot after the Pack's route write returns, so
+// the receiver can take and even hold the written Pack before the slot is
+// free. False when the fixture ends or the admission closes first. Only
+// fixture-owned waits call this, never a discriminating ready-only offer.
+func (self *persistNativeFixture) awaitProtocolSlotRelease(sequence *SendSequence) bool {
+	admission := sequence.protocolAdmission
+	// every NoBudget Pack takes the protocol admission under the empty key
+	key := sendSchedulingKey{}
+	acquired, closed, waiter := admission.tryAcquire(key, true)
+	if closed {
+		return false
+	}
+	if !acquired {
+		select {
+		case <-waiter.ready:
+			if !waiter.granted {
+				return false
+			}
+		case <-self.ctx.Done():
+			admission.abandon(waiter)
+			return false
+		}
+	}
+	admission.release(key)
+	return true
+}
+
 var errPersistNativeSerialReceipt = errors.New("serialized native offer retired a different source generation")
 
 // Takes the terminal of the wire an accepted offer published. previous is the
@@ -919,6 +948,13 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		if len(zeroOffer.copy) == 0 || !protocolClassPureTcpControl(zeroOffer.copy) {
 			t.Fatal("protocol pressure lacks the original native zero-window ACK bytes")
 		}
+		// The claim proves the original reached the receiver, not that its
+		// send loop has let go of the one raw protocol slot: a Pack releases
+		// its slot only after its route write returns, and the seed's ready
+		// offer is refused while the original still holds it.
+		if !f.awaitProtocolSlotRelease(wire.sequence) {
+			t.Fatal("the original zero-window ACK never released its raw protocol slot", f.ctx.Err())
+		}
 		f.protocolSeedActive.Store(true)
 		seed := f.offer(MessagePoolCopy(zeroOffer.copy), false)
 		if !seed.accepted || seed.count != 1 || seed.collapseDrops != 0 || seed.header != zero {
@@ -977,7 +1013,9 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		}
 		pooled := messagePoolCopyPacketBuffer(packet)
 		packet.DecRef()
-		if !holdZero && !f.waitCapacity() {
+		// The previous offer's Transfer ACK can come back before its send loop
+		// releases the raw slot; the control's ready offers wait for both.
+		if !holdZero && (!f.waitCapacity() || !f.awaitProtocolSlotRelease(wire.sequence)) {
 			MessagePoolReturn(pooled)
 			t.Fatal("positive native reopen had no published source capacity")
 		}
@@ -1077,6 +1115,11 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		claim.complete(true)
 		f.await(f.zeroAcked, "released zero-window ACK genuine peer feedback")
 		f.await(f.protocolSeedAcked, "queued protocol ACK actual wire/receipt drain")
+		// The seed's Transfer ACK can come back before its send loop, past
+		// the route write, releases the seed's raw slot.
+		if !f.awaitProtocolSlotRelease(wire.sequence) {
+			t.Fatal("actual protocol ACK drain did not release its raw slot", f.ctx.Err())
+		}
 		admission := wire.sequence.protocolAdmission
 		admission.mutex.Lock()
 		remaining := admission.count
