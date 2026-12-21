@@ -41,14 +41,8 @@ package connect
 //   - client key signature: ClientKeyManager.SignTo and VerifyClientKeySignature
 //   - key history verification: VerifyClientKeyHistory (secp256k1 recovery)
 //
-// The last three run on their caller's goroutine and start none, so they have
-// a per-operation measure only.
-//
-// Each operation that no ledger bounds yet is skipped with what it measured;
-// set URNETWORK_TEST_MEMORY_BOUND_SCRATCH_MEASURE=1 to measure. Those left:
-// the three that run on their caller's goroutine with no request, whose
-// garbage the memory backstop covers (memory_backstop.go), and the contract
-// close reports, which go in band and are no API request.
+// The last three run on their caller's goroutine with no request and start
+// none, so they have a per-operation measure only.
 
 import (
 	"context"
