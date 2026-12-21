@@ -267,6 +267,10 @@ type ExtenderCamouflageReporterSettings struct {
 	// The credential of the identity reporting, read at each look and each post so a
 	// refresh is picked up. Empty is no identity, and nothing is sent.
 	ByJwt func() string
+	// What the operator said of that credential (net_extender_token_refusal.go). While
+	// it is refused no report is made, and the sender looks for another one every
+	// DisabledWait. Nil keeps the sender's own.
+	TokenRefusal *ExtenderTokenRefusal
 	// The post.
 	Post HttpPostRawFunction
 	// Advances on every change of the identity. Nil for an identity that never
@@ -445,6 +449,9 @@ func NewExtenderCamouflageReporter(
 	if settings.ByJwt == nil {
 		settings.ByJwt = func() string { return "" }
 	}
+	if settings.TokenRefusal == nil {
+		settings.TokenRefusal = NewExtenderTokenRefusal()
+	}
 	log := settings.Log
 	if log == nil {
 		log = DefaultLogger()
@@ -622,6 +629,12 @@ func (self *ExtenderCamouflageReporter) next(accountGeneration uint64) (wait tim
 	if self.nextTime.After(now) {
 		return self.nextTime.Sub(now), false, true
 	}
+	if self.settings.TokenRefusal.Refused(self.settings.ByJwt(), now) {
+		// no report could be delivered: what is counted waits for another credential
+		self.dropPending()
+		self.nextTime = now.Add(self.settings.DisabledWait + self.jitterEitherWay())
+		return self.nextTime.Sub(now), false, true
+	}
 	if self.pending != nil && self.settings.MaxReportAge <= self.pending.age(now) {
 		// a retry that was due while the process slept, which could be counted twice
 		// once the operator's claim on its id has gone
@@ -714,6 +727,8 @@ func (self *ExtenderCamouflageReporter) makeReport(now time.Time) *extenderCamou
 type extenderCamouflagePostResult struct {
 	responseBytes []byte
 	err           error
+	// the operator refused the credential the post carried
+	tokenRefused bool
 }
 
 // One post of the pending report and what it came to. A change of the account or
@@ -762,6 +777,7 @@ func (self *ExtenderCamouflageReporter) post(wake chan struct{}, accountChange c
 		<-resultChannel
 		return
 	}
+	result.tokenRefused = self.settings.TokenRefusal.Observe(byJwt, result.err, self.settings.Now())
 	// an answer that lands with an account change only moves what the next look
 	// resets, so it needs no check here
 	self.settle(result)
@@ -770,6 +786,11 @@ func (self *ExtenderCamouflageReporter) post(wake chan struct{}, accountChange c
 // Reads what a post came to, and sets the next look.
 func (self *ExtenderCamouflageReporter) settle(result *extenderCamouflagePostResult) {
 	now := self.settings.Now()
+	if result.tokenRefused {
+		// posting it again would be refused alike (net_extender_token_refusal.go)
+		self.refused(now, self.settings.DisabledWait, "token_refused")
+		return
+	}
 	if result.err != nil {
 		var statusErr *HttpStatusError
 		if errors.As(result.err, &statusErr) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/urnetwork/connect"
+	"github.com/urnetwork/connect/extender"
 	"github.com/urnetwork/connect/protocol"
 )
 
@@ -98,8 +100,10 @@ func newTestExtenderCarrierRun(t *testing.T) *testExtenderCarrierRun {
 		packetConnFactory:      testLoopbackPacketConn,
 		configureNetworkClient: testHermeticNetworkClient,
 		configureActivator: func(settings *connect.ExtenderActivatorSettings) {
-			// the return's post goes at once, which is what a test here waits on
+			// the posts a return and a revocation owe go at once, which is what a
+			// test here waits on
 			settings.CarrierReturnJitter = -1
+			settings.RevokedPostJitter = -1
 		},
 		onStart: func(run *extenderRun) {
 			runs <- run
@@ -230,6 +234,40 @@ func TestExtenderCommandPostsOnceALostTcpCarrierReturns(t *testing.T) {
 	case <-carrierRun.runDone:
 		t.Fatalf("the extender exited with %v", carrierRun.runErr)
 	default:
+	}
+}
+
+// Every loop that posts with --jwt keeps one word of the operator's on it: once any of
+// them is refused, none posts with it again.
+func TestExtenderCommandLoopsStopTogetherOnARefusedJwt(t *testing.T) {
+	carrierRun := newTestExtenderCarrierRun(t)
+	carrierRun.waitFamilies(t, "at start", func(family *connect.ExtenderFamilyActivationStatus) bool {
+		return family.Activated
+	})
+	run := carrierRun.run
+	if settings := run.camouflageReporterSettings(); settings.TokenRefusal != run.tokenRefusal {
+		t.Fatal("the camouflage report keeps its own word on the token")
+	}
+	if run.measurementCert == nil {
+		t.Fatal("the extender serves no measurement API")
+	}
+	serverSettings := extender.DefaultExtenderSettings()
+	run.measurementSettings(serverSettings)
+	if serverSettings.LagLifecycle.TokenRefusal != run.tokenRefusal {
+		t.Fatal("the measurement lifecycle keeps its own word on the token")
+	}
+
+	carrierRun.drainActivations()
+	refused := &connect.HttpStatusError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}
+	if !run.tokenRefusal.Observe(run.options.jwt, refused, time.Now()) {
+		t.Fatal("the refusal was not taken")
+	}
+	run.activator.Reactivate()
+	carrierRun.waitFamilies(t, "with the jwt refused", func(family *connect.ExtenderFamilyActivationStatus) bool {
+		return !family.Activated && family.LastError != ""
+	})
+	if count := carrierRun.drainActivations(); count != 0 {
+		t.Fatalf("%d activations posted with a refused jwt", count)
 	}
 }
 

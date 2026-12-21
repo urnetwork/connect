@@ -864,6 +864,17 @@ extender's remaining active addresses is locked, so two probes losing both
 families of one extender in the same tick cannot each see the other still
 active and leave the extender active with no address and no revocation.
 
+Each pass begins by revoking the published extenders whose client is no longer
+active: removed by its network, alone or in bulk, with its network, or as an
+idle client (`model/network_extender_removed_client.go`, 2026-12-21). At most
+2,000 a pass, in batches of 100, each revoked as above with its addresses
+deactivated. A removed client does not come back, and its host's activations
+are refused 401 (G3), so nothing else would withdraw the record while the host
+keeps answering probes. The bootstrap sample, the dns answer, the release and
+the recovery probes leave such an extender out before the pass reaches it. A
+host that signs in again activates the same key under its new client, and that
+record is newer than the revocation.
+
 A pass's failures count only when the prober could have passed them
 (server 6845ebf36, 2026-11-11; `taskworker/work/extender_probe_common_mode.go`,
 `extender_probe_control.go`). Each family of a pass is judged first: it is
@@ -1569,10 +1580,12 @@ minutes ago, and the operator's record has not expired; a restart loop still
 posts every run at once. So a fleet that restarts or activates
 together posts across the hour, at the same time each day, and a first
 activation, a host that was down, a role turned on by the user and every
-trigger still post at once. The triggers: the own
-key observed revoked in the directory and a network change make every family
-due, and the hourly caller address check makes due the family whose address
-moved. A pass posts the families that are due, in ip version order, each to
+trigger but a revocation still post at once. The triggers: a network change
+makes every family due, the hourly caller address check makes due the family
+whose address moved, and the own key observed revoked in the directory makes
+every family due within 5 minutes, each after its own draw
+(`RevokedPostJitter`, 2026-12-21), since the operator revokes many keys
+together when a network removes its clients in bulk (C3). A pass posts the families that are due, in ip version order, each to
 its family api url with the client jwt through a direct-only client
 strategy, since an activation that crossed an extender would publish the
 extender's address; it applies the bootstrap records to the directory and
@@ -1592,6 +1605,16 @@ operator that predates the field gets the hold. A refusal of the key as
 another network's (C2c) holds its family until its tick and leaves its hold as
 it was, since no wait changes it, and is told to the role (`OnRefused`), which
 makes a key of the network's own when it can (2026-11-03).
+A 401 is the operator refusing the client jwt, not this host, which is what
+every post is answered once the network removes the client: no family is
+posted again, whatever trigger comes, until the host has another jwt
+(`net_extender_token_refusal.go`, 2026-12-21). The loop looks for one at each
+pass and at least every 10 minutes, and at once when the host says it changed
+(`TokenChanged`), and then posts every family held for it. The host's other
+loops that post with the jwt -- the ping reports, the camouflage report, the
+measurement certificate and its reports -- share the same word
+(`ExtenderTokenRefusal`) and stop with it. A refused jwt that never changes is
+tried once a day, so a refusal the operator got wrong heals without a restart.
 A family without a global address on the host (`FamilySupported`) is not
 posted and is looked at again every 10 minutes, without doubling, since the
 look is local; one that gains an address is posted within 10 minutes however
@@ -4914,6 +4937,7 @@ with the database.
 | `extender.ExtenderSettings` | `ErrorHandler` hears a stage's name and a class of failure, and the whole error only of the four dial stages, of which `ExtenderErrorStageNLayerHopDial` and `ExtenderErrorStageNLayerProbeDial` are added; a site's error text no longer names an address, a host or a query name (G2) |
 | `extender.ExtenderServer` | `Carriers` and `DnsPorts` read what is serving now, and nothing once it has ended; `Done` added (G2) |
 | `ExtenderActivator` | `TcpCarrierReturned`, `CarriersChanged` and `State` added, with the settings `CarrierReturnJitter`, `PreviousState` and `ReplacedPostJitter`; no post without a required carrier (G2, G3) |
+| `ExtenderActivator` | a post answered 401 is not repeated until the jwt changes; `TokenChanged` added, with the settings `TokenRefusal` (`ExtenderTokenRefusal`, also on the ping reporter, the camouflage reporter and the measurement lifecycle) and `RevokedPostJitter`, 5 minutes: a revocation of the own key no longer posts at once (G3) |
 | packet translation, server modes | a datagram that cannot be written, or on windows is too long to read, is lost, however long that goes on; a temporary read error is waited out; a closed socket or any other read error ends it; `EndError` added; no socket error it logs, keeps or returns names an address (G2) |
 | `sdk.ExtenderProvideStatus` | `Listening` is the tcp carrier serving; `ListenError` also carries what ended it, and no family reads as activated meanwhile (G2, N3) |
 | `POST /network/extender-activate` answer | a key another network holds is refused with the fixed `error` of C2c and no `retry_after_seconds`; old providers read it as any refusal (C2c) |
