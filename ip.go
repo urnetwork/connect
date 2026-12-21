@@ -8700,6 +8700,7 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 		userNatProvider.ingressControlMemory = NewTransferMemoryBudget(natProviderControlBytes)
 		userNatProvider.ingressMemory = NewTransferMemoryBudget(natProviderIngressBytes)
 		userNatProvider.smtpIngressGuard.memoryBudget = memory.budget
+		userNatProvider.smtpIngressGuard.progressByteCount = natFlowProgressByteCount(natTcpMtu(localUserNat.settings))
 		userNatProvider.ingressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 		userNatProvider.egressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 	}

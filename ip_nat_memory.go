@@ -64,6 +64,14 @@ func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, progres
 	return natMemoryReservation{budget: budget, bytes: bytes}, true
 }
 
+// The mtu of a nat's TCP flows, 0 without their settings.
+func natTcpMtu(settings *LocalUserNatSettings) int {
+	if settings == nil || settings.TcpBufferSettings == nil {
+		return 0
+	}
+	return settings.TcpBufferSettings.Mtu
+}
+
 // The room a reader's first return chunk takes when the nat ledger funds it at
 // once (tcpReturnReadQueue.reserveChunk): the packets of its cold batch
 // (natMemoryBatchCount, a TCP flow's MemoryColdWriteBatchSize by default),
