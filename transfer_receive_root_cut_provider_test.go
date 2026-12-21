@@ -181,19 +181,26 @@ func (self *receiveRootCutProviderFixture) fullCost(frame *windowRoundFrame) Byt
 	return probe.QueueByteCount()
 }
 
-// Every TCP item the held queue admitted, in order, released.
+// Every TCP item the held queue admitted, in order, released, as an upstream
+// takes each: a flow that holds an upload takes its next only beside a return
+// chunk (natFlowUploads), which the cut root does not have, so each release
+// lets the flow's next upload in. It returns once the queue stays empty.
 func (self *receiveRootCutProviderFixture) admitted() []uint32 {
-	synctest.Wait()
 	var sequenceNumbers []uint32
-	for len(self.tcp.sendItems) != 0 {
-		item := <-self.tcp.sendItems
-		if item.memory.budget != self.natBudget {
-			self.t.Error("a TCP item reached the queue without its NAT claim")
+	for {
+		synctest.Wait()
+		if len(self.tcp.sendItems) == 0 {
+			return sequenceNumbers
 		}
-		sequenceNumbers = append(sequenceNumbers, item.tcp.seq)
-		item.release()
+		for len(self.tcp.sendItems) != 0 {
+			item := <-self.tcp.sendItems
+			if item.memory.budget != self.natBudget {
+				self.t.Error("a TCP item reached the queue without its NAT claim")
+			}
+			sequenceNumbers = append(sequenceNumbers, item.tcp.seq)
+			item.release()
+		}
 	}
-	return sequenceNumbers
 }
 
 func (self *receiveRootCutProviderFixture) close() {
@@ -355,4 +362,89 @@ func TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRx(t *testing.T) {
 // prepayment grows there (receiveItem.growReceiveMemory).
 func TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRecovery(t *testing.T) {
 	testReceiveRootCutProviderTcpHead(t, "recovery-decode", []int{1240, 1240, 1240, 1240}, true)
+}
+
+// The head of the cut hold reaches the provider's flow first and its upstream
+// does not take it yet, as a stalled upstream's writer holds it. The flow then
+// holds an upload, and the cut root leaves no return chunk free, so the first
+// tail is refused (errNatUploadReturnChunk) and waits holding none of the NAT
+// ledger. Its charge, which it moved out of its receive item's prepaid
+// delivery credit, goes back to that credit: the root holds what it held, and
+// the tail takes the charge again by the same move once the upstream takes the
+// head, needing no new room. Before the fix the tail released its charge to
+// the root and then needed new room there, which the root, cut below what the
+// hold holds, refused for as long as the cut lasted: no tail reached the flow
+// after its head and the hold kept the root full.
+func TestReceiveRootCutProviderTcpTailWaitingForAReturnChunkKeepsItsPrepaidCredit(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newReceiveRootCutProviderFixture(t)
+
+		head := f.send(1, 200)
+		var tails []*windowRoundFrame
+		for number := uint64(2); number <= 4; number++ {
+			tails = append(tails, f.send(number, 1))
+		}
+		for _, tail := range tails {
+			f.forward(tail, f.receiverIn)
+		}
+		f.feedback()
+		first := f.sequence.receiveQueue.GetBySequenceNumber(tails[0].pack.SequenceNumber)
+		if first == nil || !first.committed || !first.deliveryPrepared || first.deliveryPrepaid <= 0 || len(f.admitted()) != 0 {
+			t.Fatal("premise: the first tail is not held, committed, with a prepaid delivery credit")
+		}
+		prepaid := first.deliveryPrepaid
+
+		// the brake cuts the root to half of what it holds, below the hold
+		held := f.root.UsedByteCount()
+		cut := held / 2
+		f.root.SetTotalByteCount(cut)
+
+		// the original head was lost; the sender's timer retransmits it
+		f.drop(head)
+		head = f.naturalRetry(head)
+		f.forward(head, f.receiverIn)
+		f.feedback()
+		synctest.Wait()
+		if len(f.tcp.sendItems) != 1 {
+			t.Fatalf("the flow's queue holds %d items after the head's retransmission; want the head alone", len(f.tcp.sendItems))
+		}
+		headItem := <-f.tcp.sendItems
+		if headItem.tcp.seq != 101 {
+			headItem.release()
+			t.Fatalf("the flow's queue holds TCP sequence %d; want the head, 101", headItem.tcp.seq)
+		}
+		if first.deliveryPrepaid != prepaid {
+			t.Errorf("the first tail waits for a return chunk with %d of its %d prepaid bytes in receive custody: "+
+				"it gave %d to the cut root (%d of %d used)",
+				first.deliveryPrepaid, prepaid, prepaid-first.deliveryPrepaid, f.root.UsedByteCount(), f.root.TotalByteCount())
+		}
+
+		// the upstream takes the head, then each tail as the flow admits it
+		headItem.release()
+		admitted := f.admitted()
+		if want := []uint32{301, 302, 303}; !slices.Equal(admitted, want) {
+			t.Fatalf("with the root still cut to %d (%d used), the flow admitted %v after its head; want the tails %v",
+				f.root.TotalByteCount(), f.root.UsedByteCount(), admitted, want)
+		}
+		f.feedback()
+		if f.root.TotalByteCount() != cut {
+			t.Fatalf("the root's cut changed to %d; want %d throughout", f.root.TotalByteCount(), cut)
+		}
+		if f.sequence.receiveQueue.Len() != 0 || f.sequence.nextSequenceNumber != 5 || f.ackedCount != 5 {
+			t.Fatalf("the drained hold kept custody: held=%d next=%d acked=%d",
+				f.sequence.receiveQueue.Len(), f.sequence.nextSequenceNumber, f.ackedCount)
+		}
+		for number := uint64(1); number <= 4; number++ {
+			if f.ackCounts[number] != 1 {
+				t.Fatalf("Pack %d was acknowledged %d times", number, f.ackCounts[number])
+			}
+		}
+		if f.rx.UsedByteCount() != 0 || f.recovery.UsedByteCount() != 0 || f.root.UsedByteCount() != f.natBudget.UsedByteCount() {
+			t.Fatalf("receive custody survived delivery: rx=%d recovery=%d root=%d nat=%d",
+				f.rx.UsedByteCount(), f.recovery.UsedByteCount(), f.root.UsedByteCount(), f.natBudget.UsedByteCount())
+		}
+		f.close()
+	})
 }
