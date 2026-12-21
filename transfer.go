@@ -1392,9 +1392,11 @@ type SendPack struct {
 	// peer and valid schedulingKey select one bounded hashed data lane.
 	logicalLane         uint32
 	logicalLaneExplicit bool
-	// rawPool is set only on internal v2 raw packs. The pack returns to this
+	// rawPool is set only on the Packs a Client makes for its own sends
+	// (Client.takeSendPack), which no caller sees. The pack returns to this
 	// bounded pool after its frames have been synchronously serialized (or the
-	// queue rejects it); public SendPack ownership is unchanged.
+	// queue rejects it); the ownership of a SendPack a caller built is
+	// unchanged.
 	rawPool chan *SendPack
 	// Optional NoAck observation travels independently from Ack callback/target
 	// and is consumed by the first route-write attempt only.
@@ -1503,6 +1505,14 @@ func (self *SendPack) releaseRaw() {
 		defer handoff.settle()
 	}
 	self.releaseAdmission()
+	self.returnEnvelope()
+}
+
+// Returns the envelope of a Pack whose Client made it to the client's bounded
+// pool, cleared, and nothing else: a refused send leaves its frames and
+// records with its caller. As with releaseRaw, no one reads or writes self
+// after this call.
+func (self *SendPack) returnEnvelope() {
 	if self.rawPool == nil {
 		return
 	}
@@ -2416,7 +2426,8 @@ type Client struct {
 	reliableProviderIngress atomic.Bool
 
 	loopback chan *SendPack
-	// rawSendPacks bounds reuse of the v2 per-packet asynchronous envelope.
+	// rawSendPacks bounds reuse of the per-packet asynchronous envelope of the
+	// client's sends, a raw frame's, a frame's and a group's (takeSendPack).
 	// Objects are allocated lazily, and no more than eight are retained per
 	// client after a burst.
 	rawSendPacks chan *SendPack
@@ -4131,7 +4142,8 @@ func (self *Client) SendMultiWithTimeout(
 
 	resolved := self.resolveSendOptions(opts)
 
-	sendPack := &SendPack{
+	sendPack := self.takeSendPack()
+	*sendPack = SendPack{
 		TransferOptions:              resolved.transferOptions,
 		Frames:                       frames,
 		Destination:                  destinationId,
@@ -4149,8 +4161,12 @@ func (self *Client) SendMultiWithTimeout(
 		lifecycleUpstreamRecoverable: resolved.upstreamRecoverable,
 		lifecycleHealthProbe:         resolved.healthProbe,
 		retainAfterAckTimeout:        resolved.retainAfterAckTimeout,
+		rawPool:                      self.rawSendPacks,
 	}
 	success, err := self.enqueueSendPack(sendPack, timeout)
+	if !success {
+		sendPack.returnEnvelope()
+	}
 	return success && err == nil
 }
 
@@ -4236,7 +4252,8 @@ func (self *Client) sendGroupToTargetWithTimeoutDetailed(
 		ackTarget = resolved.ackTarget
 	}
 
-	sendPack := &SendPack{
+	sendPack := self.takeSendPack()
+	*sendPack = SendPack{
 		TransferOptions:              resolved.transferOptions,
 		Frames:                       frames,
 		logicalGroup:                 true,
@@ -4257,11 +4274,30 @@ func (self *Client) sendGroupToTargetWithTimeoutDetailed(
 		lifecycleUpstreamRecoverable: resolved.upstreamRecoverable,
 		lifecycleHealthProbe:         resolved.healthProbe,
 		retainAfterAckTimeout:        resolved.retainAfterAckTimeout,
+		rawPool:                      self.rawSendPacks,
 	}
 	if resolved.expireGroupedProbe && 0 < timeout {
 		sendPack.deadline = time.Now().Add(timeout)
 	}
-	return self.enqueueSendPack(sendPack, timeout)
+	success, err := self.enqueueSendPack(sendPack, timeout)
+	if !success {
+		sendPack.returnEnvelope()
+	}
+	return success, err
+}
+
+// A Pack for one of the client's own sends, from the envelopes its earlier
+// sends returned when one is free. The caller sets every field, rawPool
+// included. The Pack's owner returns it: the sequence or the loopback that
+// took it at its terminal handoff (SendPack.releaseRaw), the send itself when
+// it was refused.
+func (self *Client) takeSendPack() *SendPack {
+	select {
+	case sendPack := <-self.rawSendPacks:
+		return sendPack
+	default:
+		return &SendPack{}
+	}
 }
 
 // Preserves the public send result while the internal path retains its refusal
@@ -4299,7 +4335,8 @@ func (self *Client) sendWithTimeoutAdmissionDetailed(
 	resolved := self.resolveSendOptions(opts)
 
 	messageByteCount := ByteCount(len(frame.MessageBytes))
-	sendPack := &SendPack{
+	sendPack := self.takeSendPack()
+	*sendPack = SendPack{
 		TransferOptions: resolved.transferOptions,
 		Frame:           frame,
 		Destination:     destinationId,
@@ -4321,6 +4358,7 @@ func (self *Client) sendWithTimeoutAdmissionDetailed(
 		lifecycleUpstreamRecoverable: resolved.upstreamRecoverable,
 		lifecycleHealthProbe:         resolved.healthProbe,
 		retainAfterAckTimeout:        resolved.retainAfterAckTimeout,
+		rawPool:                      self.rawSendPacks,
 	}
 	if 0 < timeout {
 		sendPack.deadline = time.Now().Add(timeout)
@@ -4333,11 +4371,16 @@ func (self *Client) sendWithTimeoutAdmissionDetailed(
 	if noAck && !(success && err == nil) {
 		self.sendNoAckRefusedCount.Add(1)
 	}
-	if !success && err == nil {
-		return false, nil, sendPack.admissionFailure
+	if !success {
+		admissionFailure := sendAdmissionUnknown
+		if err == nil {
+			admissionFailure = sendPack.admissionFailure
+		}
+		sendPack.returnEnvelope()
+		return false, err, admissionFailure
 	}
 	// A successful consumer may already have returned or reused the Pack.
-	return success, err, sendAdmissionUnknown
+	return true, err, sendAdmissionUnknown
 }
 
 // The fully resolved values shared by single, batch, and raw sends.
@@ -4510,12 +4553,7 @@ func (self *Client) sendRawToWithTimeoutDetailed(
 	}
 
 	resolved := self.resolveSendOptions(opts)
-	var sendPack *SendPack
-	select {
-	case sendPack = <-self.rawSendPacks:
-	default:
-		sendPack = &SendPack{}
-	}
+	sendPack := self.takeSendPack()
 	*sendPack = SendPack{
 		TransferOptions:              resolved.transferOptions,
 		Destination:                  destinationId,
