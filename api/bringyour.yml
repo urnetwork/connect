@@ -342,7 +342,6 @@ paths:
 
   /blocker/update:
     get:
-      x-status: planned
       tags: [Other]
       summary: The blocker's signed list
       description: |
@@ -1568,7 +1567,6 @@ paths:
 
   /auth/email-change:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: The account's pending email change
       description: |
@@ -1589,7 +1587,6 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
     post:
-      x-status: planned
       tags: [Authentication]
       summary: Start a verified email change
       description: |
@@ -1639,7 +1636,6 @@ paths:
 
   /auth/email-change/confirm:
     post:
-      x-status: planned
       tags: [Authentication]
       summary: Confirm a waiting email change
       description: |
@@ -1692,7 +1688,6 @@ paths:
 
   /auth/email-change/cancel:
     post:
-      x-status: planned
       tags: [Authentication]
       summary: Cancel a waiting email change
       description: |
@@ -1719,7 +1714,6 @@ paths:
 
   /auth/microsoft/start:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: Start Sign in with Microsoft in the browser
       description: |
@@ -1765,7 +1759,6 @@ paths:
 
   /auth/microsoft/callback:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: Sign in with Microsoft return
       description: |
@@ -1827,7 +1820,6 @@ paths:
 
   /auth/x/start:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: Start Sign in with X in the browser
       description: |
@@ -1870,7 +1862,6 @@ paths:
 
   /auth/x/callback:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: Sign in with X return
       description: |
@@ -12742,7 +12733,6 @@ paths:
 
   /sn/wallet/disconnect-code:
     post:
-      x-status: planned
       tags: [Other]
       summary: Send the code that confirms a payout wallet disconnect
       description: |
@@ -12793,7 +12783,6 @@ paths:
 
   /sn/wallet/disconnect:
     post:
-      x-status: planned
       tags: [Other]
       summary: Disconnect the network's payout wallet
       description: |
@@ -12912,7 +12901,6 @@ paths:
   /sn/fleet/device:
     get:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: What the server asks of a device of a claiming network
       description: |
@@ -12946,7 +12934,6 @@ paths:
   /sn/fleet/device/signature:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: A device's signature on its own binding, or why it refused
       description: |
@@ -12975,7 +12962,6 @@ paths:
   /sn/fleet/device/binding:
     get:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: A device's own newest binding on chain
       description: |
@@ -12997,7 +12983,6 @@ paths:
   /sn/fleet/device/leave:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: Leave a fleet from the next epoch
       description: |
@@ -13027,7 +13012,6 @@ paths:
   /sn/fleet/claim:
     get:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The network's Top 200 claim
       description: |
@@ -13051,7 +13035,6 @@ paths:
   /sn/fleet/authorization:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The coldkey's signed authorization of a fleet hotkey
       description: |
@@ -13081,7 +13064,6 @@ paths:
   /sn/fleet/hotkey-signatures:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The hotkey's signatures on the newest manifest's bindings
       description: |
@@ -13109,7 +13091,6 @@ paths:
   /sn/fleet/top-up:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The network's one top-up
       description: |
