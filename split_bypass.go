@@ -85,8 +85,9 @@ type SplitBypassSettings struct {
 	// Non-positive: an address keeps its name until evicted.
 	LearnedNameTtl time.Duration
 	// The most addresses that keep a name; the soonest to expire are evicted
-	// past it. Non-positive keeps none, so the held route matches only
-	// address rules.
+	// past it. Sized for the iOS packet tunnel's memory: an entry holds an
+	// address and up to four names, about 150 bytes, so 150 KB at most.
+	// Non-positive keeps none, so the held route matches only address rules.
 	LearnedNameMaxCount int
 	// The device's own resolver. Nil uses the platform's (dialResolver).
 	NativeLookup NativeLookupFunction
@@ -99,7 +100,7 @@ func DefaultSplitBypassSettings() *SplitBypassSettings {
 		MaxInflightNativeLookups: 32,
 		MaxNativeAnswerAddrs:     16,
 		LearnedNameTtl:           30 * time.Minute,
-		LearnedNameMaxCount:      4096,
+		LearnedNameMaxCount:      1024,
 	}
 }
 
