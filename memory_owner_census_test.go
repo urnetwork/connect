@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -78,7 +79,19 @@ func TestMemoryOwnerCensusCountsWorkersAfterIndexRemoval(t *testing.T) {
 	}
 }
 
+// The census count is the census's own. The client's goroutines start with
+// it, and allocate inside AllocsPerRun's runs whenever the measuring goroutine
+// yields (see TestSubprotocolSendAllocations), so the count is taken in a
+// process of its own and in a bubble, once every one of them is durably
+// blocked.
 func TestMemoryOwnerCensusCountsReceiveLifetimeAndNoAllocations(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	synctest.Test(t, memoryOwnerCensusCountsReceiveLifetimeAndNoAllocations)
+}
+
+func memoryOwnerCensusCountsReceiveLifetimeAndNoAllocations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	source, id := SourceId(NewId()), NewId()
@@ -107,6 +120,7 @@ func TestMemoryOwnerCensusCountsReceiveLifetimeAndNoAllocations(t *testing.T) {
 		before.KnownSequenceStructBytes != before.SendWorkers*int64(unsafe.Sizeof(SendSequence{}))+int64(unsafe.Sizeof(ReceiveSequence{})) {
 		t.Fatalf("receive census: %+v", before)
 	}
+	synctest.Wait()
 	if n := testing.AllocsPerRun(100, func() { _ = client.MemoryOwnerCensus() }); n != 0 {
 		t.Fatalf("census allocations=%g", n)
 	}

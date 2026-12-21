@@ -642,7 +642,19 @@ func TestSubprotocolSendAllocations(t *testing.T) {
 	})
 }
 
+// The count is the dispatch's own. The client's goroutines start with it,
+// and allocate inside AllocsPerRun's runs whenever the measuring goroutine
+// yields (see TestSubprotocolSendAllocations), so the count is taken in a
+// process of its own and in a bubble, once every one of them is durably
+// blocked.
 func TestSubprotocolReceiveAllocations(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	synctest.Test(t, subprotocolReceiveAllocations)
+}
+
+func subprotocolReceiveAllocations(t *testing.T) {
 	client := testSubprotocolClient(t)
 	codec := &fixedCodec{}
 	received := 0
@@ -657,6 +669,7 @@ func TestSubprotocolReceiveAllocations(t *testing.T) {
 	source := testSource()
 	peer := testPeer()
 	client.dispatchSubprotocolFrames(source, frames, peer)
+	synctest.Wait()
 	allocs := testing.AllocsPerRun(500, func() {
 		client.dispatchSubprotocolFrames(source, frames, peer)
 	})
