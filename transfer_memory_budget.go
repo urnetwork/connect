@@ -643,9 +643,10 @@ func (self *TransferMemoryBudget) tryReserveOrQueue(byteCount ByteCount) (bool, 
 // As tryReserveOrQueue, for a waiter that must not be passed: while it waits,
 // a later request queues behind it though it would fit, and a grant stops at
 // it, so smaller work cannot take its room each time some frees. Only the
-// connect ledger's dials wait this way (net_http_dial_attempt_memory.go,
-// tryReserveTurnOrQueue): a waiter in turn holds back the tree's every other
-// waiting request, so its wait must end at work that needs nothing of them.
+// connect ledger's dials (net_http_dial_attempt_memory.go,
+// tryReserveTurnOrQueue) and an owner's large work (memory_large_work.go)
+// wait this way: a waiter in turn holds back the tree's every other waiting
+// request, so its wait must end at work that needs nothing of them.
 func (self *TransferMemoryBudget) tryReserveOrQueueInTurn(byteCount ByteCount) (bool, *transferMemoryReserveWaiter) {
 	return self.tryReserveOrQueueTurn(byteCount, true)
 }
