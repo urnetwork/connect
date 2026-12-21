@@ -1,7 +1,8 @@
 // Provider flows install their socket deadlines lazily: a busy flow refreshes
 // a deadline only when less than half its timeout remains, and a stall still
 // ends a full timeout after the read or write that stalled began. Every event
-// runs in virtual time over an in-memory upstream.
+// runs in virtual time over an in-memory upstream, but a shared UDP flow's,
+// whose writes never wait and install no deadline, over loopback.
 package connect
 
 import (
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -149,59 +151,74 @@ func TestUdpFlowInstallsDeadlinesLazily(t *testing.T) {
 	})
 }
 
-// A UDP flow writing under its lock, with the shared lifecycle, does the same
-// for its writes.
-func TestUdpSharedSocketInstallsWriteDeadlineLazily(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		settings := DefaultUdpBufferSettingsWithBufferSize(4)
-		settings.Log = NewNoopLogger()
-		settings.SharedSocketLifecycle = true
-		sequence := NewUdpSequence(ctx, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {},
-			SourceId(NewId()), protocol.ProvideMode_Network, 4,
-			net.IPv4(192, 0, 2, 10).To4(), 40001, net.IPv4(203, 0, 113, 20).To4(), 443, settings)
-		if sequence == nil {
-			t.Fatal("could not admit a UDP flow")
-		}
-		pipe, upstream := net.Pipe()
-		local := &deadlineCountingConn{Conn: pipe}
-		sequence.sharedSocketLifecycle = true
-		sequence.sharedSocket = local
-		drained := make(chan struct{})
-		go func() {
-			defer close(drained)
-			io.Copy(io.Discard, upstream)
-		}()
-		defer func() {
-			sequence.Close()
-			upstream.Close()
-			<-drained
-		}()
+// A loopback UDP socket counting the write deadlines installed on it, with
+// its descriptor, as a shared flow's socket has.
+type deadlineCountingUdpConn struct {
+	*net.UDPConn
+	writeDeadlines atomic.Int64
+}
 
-		const datagramCount = 64
-		const datagramSpacing = 100 * time.Millisecond
-		for index := range datagramCount {
-			packet := MessagePoolGet(1)
-			packet[0] = byte(index)
-			item := &UdpSendItem{
-				source:      sequence.source,
-				provideMode: protocol.ProvideMode_Network,
-				udp:         parsedUdp{payload: packet},
-				ipPacket:    packet,
-			}
-			if accepted, err := sequence.send(item, 0); !accepted {
-				item.release()
-				t.Fatalf("the shared socket refused datagram %d: %v", index, err)
-			}
-			time.Sleep(datagramSpacing)
+func (self *deadlineCountingUdpConn) SetWriteDeadline(t time.Time) error {
+	self.writeDeadlines.Add(1)
+	return self.UDPConn.SetWriteDeadline(t)
+}
+
+// A UDP flow on the shared lifecycle writes each datagram once and never waits
+// on its socket (sendSharedSocket), so it installs no write deadline at all,
+// and its datagrams arrive in order.
+func TestUdpSharedSocketInstallsNoWriteDeadline(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	settings := DefaultUdpBufferSettingsWithBufferSize(4)
+	settings.Log = NewNoopLogger()
+	settings.SharedSocketLifecycle = true
+	sequence := NewUdpSequence(ctx, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {},
+		SourceId(NewId()), protocol.ProvideMode_Network, 4,
+		net.IPv4(192, 0, 2, 10).To4(), 40001, net.IPv4(203, 0, 113, 20).To4(), 443, settings)
+	if sequence == nil {
+		t.Fatal("could not admit a UDP flow")
+	}
+	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	conn, err := net.DialUDP("udp4", nil, upstream.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := &deadlineCountingUdpConn{UDPConn: conn}
+	sequence.sharedSocketLifecycle = true
+	sequence.sharedSocket = local
+	defer sequence.Close()
+
+	const datagramCount = 64
+	for index := range datagramCount {
+		packet := MessagePoolGet(1)
+		packet[0] = byte(index)
+		item := &UdpSendItem{
+			source:      sequence.source,
+			provideMode: protocol.ProvideMode_Network,
+			udp:         parsedUdp{payload: packet},
+			ipPacket:    packet,
 		}
-		if writes := local.writeDeadlines.Load(); 1 < writes {
-			t.Errorf("%d datagrams written in %s installed %d write deadlines, want one for a %s timeout",
-				datagramCount, datagramCount*datagramSpacing, writes, settings.WriteTimeout)
+		if accepted, err := sequence.send(item, 0); !accepted {
+			item.release()
+			t.Fatalf("the shared socket refused datagram %d: %v", index, err)
 		}
-	})
+	}
+	if writes := local.writeDeadlines.Load(); writes != 0 {
+		t.Errorf("%d datagrams written installed %d write deadlines, want none", datagramCount, writes)
+	}
+	upstream.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buffer := make([]byte, 16)
+	for index := range datagramCount {
+		n, err := upstream.Read(buffer)
+		if err != nil || n != 1 || buffer[0] != byte(index) {
+			t.Fatalf("datagram %d arrived as %v (%d bytes), %v", index, buffer[:max(0, n)], n, err)
+		}
+	}
 }
 
 // A read that began with less than the full timeout left on the installed

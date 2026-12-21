@@ -45,7 +45,10 @@ type LocalUserNatFlowStats struct {
 	// the dispatch shard hands a packet to its flow without waiting, so a flow
 	// whose upstream stopped reading never holds up other flows' packets. A
 	// TCP source resends what was dropped; a UDP datagram or echo is lost, as
-	// at any full queue.
+	// at any full queue. A provider UDP flow on the shared readers
+	// (SharedSocketLifecycle) has no send queue of its own: its queue is its
+	// socket's kernel send buffer, whose datagram the kernel cannot take now
+	// is dropped.
 	FlowQueueFullDropCount uint64
 	// open flows closed to make room for a new one under a flow cap
 	// (GlobalLimit or UserLimit)

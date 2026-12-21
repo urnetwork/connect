@@ -1775,10 +1775,13 @@ func sendShard(ipPacket []byte, shardCount int) int {
 // any loss, the way reliable ingress retries a refusal. A reset, and a pure
 // ACK on an established flow, never enter the queue (tcpSendWithOwner), and a
 // new flow's SYN is the first item in its empty queue. A dropped UDP datagram
-// or echo is lost, as at any full queue. Waiting the flow's WriteTimeout held
-// every other flow's packets, the ACKs their downloads need among them, for
-// up to 60 s behind one stalled upload (owner 2026-12-21: shared pumps never
-// block on one flow).
+// or echo is lost, as at any full queue. A provider UDP flow on the shared
+// readers has no send loop: the shard writes its datagrams without waiting on
+// the socket, dropping, as at a full queue, one its kernel send buffer cannot
+// take now (sendSharedSocket). Waiting the flow's WriteTimeout held every
+// other flow's packets, the ACKs their downloads need among them, for up to
+// 60 s behind one stalled upload (owner 2026-12-21: shared pumps never block
+// on one flow).
 func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	defer self.cancel()
 	// never wait on a flow's send queue (above)
@@ -2380,8 +2383,11 @@ type UdpBufferSettings struct {
 	SocketReadShardCount int
 	// SharedSocketLifecycle writes each provider UDP datagram directly under
 	// its flow lock and uses one buffer-level idle timer instead of retaining a
-	// send goroutine, channel, and timer per flow. It requires the readiness
-	// poller; unsupported platforms fall back to the established Run loop.
+	// send goroutine, channel, and timer per flow. The write never waits on
+	// the socket: a datagram its kernel send buffer cannot take now is dropped
+	// and counted (FlowQueueFullDropCount), so WriteTimeout does not apply. It
+	// requires the readiness poller; unsupported platforms fall back to the
+	// established Run loop.
 	SharedSocketLifecycle bool
 	// the number of open sockets per user
 	// uses an lru cleanup where new sockets over the limit close old sockets
@@ -3588,9 +3594,9 @@ type UdpSequence struct {
 	// Lazily allocated only when the bounded send queue actually blocks.
 	// sendMutex serializes Reset/Stop.
 	sendTimer *time.Timer
-	// The shared socket's write deadline, allocated by the first shared
-	// write. sendMutex serializes its use.
-	sharedWriteDeadline *ioDeadline
+	// A shared flow's socket, as its writes reach it: taken from the socket by
+	// the first write. Under sendMutex.
+	sharedRawConn syscall.RawConn
 
 	idleCondition *IdleCondition
 	transferState transferState
@@ -3720,16 +3726,16 @@ func (self *UdpSequence) send(sendItem *UdpSendItem, timeout time.Duration) (boo
 }
 
 // As send, and whether a refusal was the queue still full at the timeout (at
-// once for zero), which leaves sendItem with its caller.
+// once for zero), which leaves sendItem with its caller. A shared flow's queue
+// is its socket's kernel send buffer (sendSharedSocket), and it never waits.
 func (self *UdpSequence) sendReportingFull(sendItem *UdpSendItem, timeout time.Duration) (accepted bool, full bool, err error) {
 	if !self.startRetirementOperation() {
 		return false, false, errors.New("Done.")
 	}
 	defer self.finishRetirementOperation()
 	if self.sharedSocketLifecycle {
-		// a synchronous socket write, with no queue to be full
-		accepted, err = self.sendSharedSocket(sendItem)
-		return accepted, false, err
+		// a socket write that never waits, the kernel's buffer its queue
+		return self.sendSharedSocket(sendItem)
 	}
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
@@ -3790,52 +3796,67 @@ func (self *UdpSequence) sendReportingFull(sendItem *UdpSendItem, timeout time.D
 	}
 }
 
-func (self *UdpSequence) sendSharedSocket(sendItem *UdpSendItem) (bool, error) {
+// A shared flow's datagram, written at once and never waiting on its socket.
+// full is a datagram its kernel send buffer cannot take now, dropped, which
+// stays with its caller as at a full queue: before, the shard waited out
+// WriteTimeout inside the write, and every flow's packets behind it.
+func (self *UdpSequence) sendSharedSocket(sendItem *UdpSendItem) (accepted bool, full bool, err error) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 	select {
 	case <-self.ctx.Done():
 		if self.sharedSocketErr != nil {
-			return false, self.sharedSocketErr
+			return false, false, self.sharedSocketErr
 		}
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 	if self.sharedSocket == nil {
-		return false, errors.New("udp shared socket unavailable")
+		return false, false, errors.New("udp shared socket unavailable")
 	}
 
 	self.transferState.update(sendItem.source, sendItem.transferKey)
-	payload := sendItem.udp.payload
-	if len(payload) != 0 {
-		if self.sharedWriteDeadline == nil {
-			self.sharedWriteDeadline = newIoDeadline(self.udpBufferSettings.WriteTimeout, self.sharedSocket.SetWriteDeadline)
-		}
-		writeStart, err := self.sharedWriteDeadline.begin()
-		if err != nil {
-			self.sharedSocketErr = err
-			self.Close()
-			return false, err
-		}
-		n, err := self.sharedSocket.Write(payload)
-		for n == 0 && self.sharedWriteDeadline.retry(writeStart, err) {
-			n, err = self.sharedSocket.Write(payload)
-		}
-		if err != nil {
-			self.sharedSocketErr = err
-			self.Close()
-			return false, err
-		}
-		if n != len(payload) {
-			err = io.ErrShortWrite
-			self.sharedSocketErr = err
-			self.Close()
-			return false, err
-		}
-		self.UpdateLastActivityTime()
+	wouldBlock, err := self.writeSharedSocketLocked(sendItem.udp.payload)
+	if err != nil {
+		self.sharedSocketErr = err
+		self.Close()
+		return false, false, err
+	}
+	if wouldBlock {
+		return false, true, nil
 	}
 	sendItem.release()
-	return true, nil
+	return true, false, nil
+}
+
+// One write of a shared flow's datagram that never waits on its socket:
+// wouldBlock when the kernel send buffer cannot take the datagram now. Under
+// sendMutex.
+func (self *UdpSequence) writeSharedSocketLocked(payload []byte) (wouldBlock bool, err error) {
+	if len(payload) == 0 {
+		return false, nil
+	}
+	if self.sharedRawConn == nil {
+		// the flow keeps only a socket the readiness readers took, which
+		// has a descriptor
+		rawConn, ok := socketRawConn(self.sharedSocket)
+		if !ok {
+			return false, errors.New("udp shared socket has no descriptor")
+		}
+		self.sharedRawConn = rawConn
+	}
+	n, err := writeUdpSocketNonblocking(self.sharedRawConn, payload)
+	if err != nil {
+		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+			return true, nil
+		}
+		return false, err
+	}
+	if n != len(payload) {
+		return false, io.ErrShortWrite
+	}
+	self.UpdateLastActivityTime()
+	return false, nil
 }
 
 func (self *UdpSequence) receivePacket(packet []byte) {
