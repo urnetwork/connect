@@ -3184,6 +3184,13 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		if self.retiredSourceIds[source.SourceId] {
 			return nil
 		}
+		// An ended buffer opens no flow: its shared flows' lifecycle worker
+		// removes every flow under this lock once the context ends and then
+		// stops, so no one would remove one opened after, nor give back its
+		// claim. The send shard may still hand over a packet after the end.
+		if self.ctx.Err() != nil {
+			return nil
+		}
 
 		sequence, ok := self.sequences[bufferId]
 		if ok {
