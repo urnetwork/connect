@@ -29,8 +29,9 @@ import (
 // A provider pinger is checked for the shape of its signature only: this
 // extender holds no provider keys, and the operator verifies it. An extender
 // pinger is checked in full, since its key is its identity: the signature
-// under that key, and that the key is an active record this extender knows,
-// which the operator's root key vouched for (GEOMAP §2.4).
+// under that key, and that the operator's root key vouched for the key through
+// a record this extender knows, held or let go for room alone (GEOMAP §2.4,
+// ProbePeerVerifier).
 //
 // The nonce is fresh random bytes per probe, held on the stack for the life
 // of the stream, so there is no table to fill and nothing to replay across
@@ -231,9 +232,9 @@ func (self *ExtenderServer) judgeProbeAttestation(
 // verdict reason. The claim must echo this probe's nonce (nonce) and name this
 // extender's key (wrong extender); it must name the pinger the header named
 // and no other identity (unknown pinger). An extender pinger's signature must
-// verify under its key (bad signature), and the key must be an active record
-// this extender knows and not its own -- with no verifier, no extender is
-// known (unknown pinger). A provider's signature need only have the right
+// verify under its key (bad signature), and the key must be one the operator
+// vouched for through a record this extender knows (ProbePeerVerifier) and not
+// its own -- with no verifier, no extender is known (unknown pinger). A provider's signature need only have the right
 // size (bad signature): the operator verifies it, and this extender holds no
 // provider key to. Last, the claim must be no lower than the observed
 // interval less the tolerance (rtt below observed): a pinger cannot claim to

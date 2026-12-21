@@ -60,11 +60,13 @@ var extenderTierCountedPools = []extenderTierPool{
 	extenderTierPoolRest,
 }
 
-// Marks an identity whose record MaxActiveRecordCount never evicts: the
-// extender's own, which its peers judge its pings by, its feed serves first
-// and its pinger waits for (GEOMAP §2.1, D4). The record still leaves the
-// directory when it is revoked or expires. A key the directory holds no
-// record for is kept for when one arrives.
+// Marks an identity whose record the directory never lets go for room: the
+// extender's own, which its peers judge its pings by, its feed serves first,
+// its pinger waits for and its activation reads (GEOMAP §2.1, D4, G3).
+// MaxActiveRecordCount never evicts it, nor the address cap nor the removal
+// policy its addresses, and an identity with no address left is not pruned.
+// The record still leaves the directory when it is revoked or expires. A key
+// the directory holds no record for is kept for when one arrives.
 func (self *ExtenderDirectory) KeepPublicKey(publicKey []byte) {
 	if len(publicKey) == 0 {
 		return
@@ -303,7 +305,9 @@ func (self *ExtenderDirectory) tierSweepIfDueWithLock(now time.Time) {
 // simply holds more than the cap. An evicted record takes its addresses with
 // it; a revocation the key carried is kept, so a replayed older record cannot
 // bring the key back, and a record that arrives again later is applied as a
-// new one.
+// new one. The key of an evicted record stays vouched for until the record
+// would have expired or been revoked (vouchKeyRecordWithLock), since it left
+// for room, not for trust.
 func (self *ExtenderDirectory) enforceActiveRecordCapWithLock(now time.Time) (changed bool) {
 	if self.maxActiveRecordCount <= 0 {
 		return false
@@ -335,6 +339,7 @@ func (self *ExtenderDirectory) enforceActiveRecordCapWithLock(now time.Time) (ch
 			break
 		}
 		keyRecord := self.keyHexRecords[keyHex]
+		self.vouchKeyRecordWithLock(keyRecord, now)
 		for _, ip := range keyRecord.ips {
 			if address := self.ipAddresses[ip]; address != nil && address.publicKeyHex == keyHex {
 				// never a manual address: a record with one is kept

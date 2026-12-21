@@ -180,9 +180,11 @@ refusing extender.
 
 - **Target (B)** verifies: nonce, target key, `claim ≥ observed − tolerance`,
   signature *length*. For an **extender** pinger it additionally verifies the
-  signature under the pinger's key **and** that the key is in its own
-  directory as an active record — which the operator's root key already
-  vouched for. For a **provider** pinger it cannot verify the signature (no key
+  signature under the pinger's key **and** that the operator's root key
+  vouched for the key through a record its own directory holds as active, or
+  held and let go for room alone (the vouched keys, `IsVouchedKey`: the
+  directory's caps keep a share of the fleet, so membership alone refused
+  most peers). For a **provider** pinger it cannot verify the signature (no key
   store on an extender); the operator does, as today.
 - **Pinger (A)** verifies the co-signature under B's identity key, which it
   already holds from B's record (the same key the outer TLS leaf is checked
@@ -1756,6 +1758,36 @@ hostnames both come back clean.
   the result and the run record, its row removed) and publishes the second,
   the one node at exactly the gate. Acceptance (§5.6) unchanged to the
   digits above.
+- **Vouched keys for the peer gate (§2.4, D26, 2026-12-21, connect and
+  sdk).** From 2026-11-16, when the online extenders rose past the 512
+  records a directory keeps, a target co-signed a peer's ping only when its
+  capped directory happened to hold the peer's record: about 512 of every
+  online count, 88 % of extender pings refused as `unknown pinger` and the
+  co-signed share at 12 % with about 5.2k online. The directory now keeps,
+  while a probe gate is served (`ServeProbePeers`, which connectctl's
+  extender and the sdk's provide role use for `ProbePeerVerifier`), the key
+  of every active record that leaves it for room alone -- the active cap, or
+  a prune after the address cap, the removal policy or another key took its
+  addresses -- with the record's issue time, expiry and tier, and
+  `IsVouchedKey` admits such a key exactly as long as the record would have
+  stayed active: not past its expiry with the record skew, not reached by a
+  revocation at or after its issue time (B5), not after root keys that do not
+  cover the ones it was verified under, a reset, or, for a gated record, the
+  release being forgotten. Bounded by `MaxVouchedKeyCount` (16384, the
+  soonest expiry evicted first; about 170 bytes a key), in memory only: a
+  restart relearns them as the 12 h re-release brings every record back
+  (§2.8). The own record (`KeepPublicKey`) also no longer leaves for room:
+  the address cap and the removal policy skip its addresses and the prune
+  keeps it, where before the address cap evicted the own address first
+  (never dialed, oldest) and the pinger then waited for its own record.
+  Tests: `TestExtenderPeerPingAdmissionAboveCap` (2048 peers into a 512
+  cap: 512 admitted before, all 2048 after),
+  `TestExtenderProbeGateAdmitsPeerEvictedByCap` (the real gate: reason 4
+  before, co-signed after), the connectctl command and sdk provide-role
+  probes of an evicted peer, the refusals (a key never seen or of another
+  root, revoked after eviction, expired, a retired root key, a reset, a
+  forgotten release, the bound) and the own record under the address cap
+  and the removal policy.
 
 ## 10. Step 6 — the egress index replaces the net-type score
 

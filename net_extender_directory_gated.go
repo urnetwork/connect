@@ -583,7 +583,8 @@ func (self *ExtenderDirectory) ApplyReleaseRecord(
 // bring a key back; a manual address outlives its record as an unverified
 // manual entry; this extender's own record (KeepPublicKey) stays. An account
 // change does this (§1.1 rule 2): what the operator released to one identity
-// is not the next one's to dial.
+// is not the next one's to dial. A key a gated record vouched for after it
+// left for room is forgotten with them (unvouchGatedWithLock).
 func (self *ExtenderDirectory) ForgetGatedRecords() int {
 	now := self.settings.Now()
 
@@ -617,6 +618,9 @@ func (self *ExtenderDirectory) ForgetGatedRecords() int {
 		}
 		count += 1
 	}
+	// a gated key let go for room went with the release too, whether or not
+	// any gated record was still held
+	self.unvouchGatedWithLock()
 	if 0 < count {
 		self.gated.mode = ""
 		self.gated.lowWater = false

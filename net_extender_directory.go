@@ -220,8 +220,9 @@ type ExtenderDirectorySettings struct {
 	// family, the held, the retained expired and the bootstrap ones. Over the
 	// cap the eviction order is revoked, then expired beyond the retained ones
 	// oldest expiry first, then never succeeded oldest first, then oldest last
-	// success. Manual addresses and the addresses of the retained expired
-	// identities are never evicted. <= 0 keeps every address.
+	// success. Manual addresses, the addresses of the retained expired
+	// identities and those of this extender's own record (KeepPublicKey) are
+	// never evicted. <= 0 keeps every address.
 	//
 	// It is also what bounds the records held for failure, which the active
 	// cap does not count: each keeps its record as an active one does. So the
@@ -306,6 +307,19 @@ type ExtenderDirectorySettings struct {
 	// expired identities, the last resort, are outside it
 	// (MaxExpiredRecordCount).
 	MaxActiveRecordCount int
+	// The keys kept vouched for once their records left the directory for
+	// room alone (net_extender_directory_vouch.go), while a probe gate is
+	// served (ServeProbePeers): what lets an extender's gate admit a peer
+	// whose record the active cap evicted (GEOMAP §2.4). Past it the key
+	// whose record expires soonest goes first. A key keeps about 170 bytes
+	// (TestExtenderDirectoryHeldByteCountEstimateCoversItsVouchedKeys), so
+	// the default, a low-tier count (MemoryLowTierCount) of 16384 unscaled
+	// and 1024 at or below the low-memory tier, keeps under 3 MiB on an
+	// extender at most: three times the extenders online on 2026-12-21
+	// (about 5.2k), whose records each stay valid for a day.
+	// A directory that serves no probe gate keeps none whatever this is.
+	// <= 0 keeps none.
+	MaxVouchedKeyCount int
 	// A change is saved this long after it lands, so a burst costs one write.
 	SaveTimeout time.Duration
 	// A counter change is saved this long after it lands rather than
@@ -407,6 +421,7 @@ func DefaultExtenderDirectorySettings() *ExtenderDirectorySettings {
 		MaxExpiredRecordCount:          64,
 		MaxRevokedRecordCount:          256,
 		MaxActiveRecordCount:           MemoryLowTierCount(512, 64),
+		MaxVouchedKeyCount:             MemoryLowTierCount(16384, 1024),
 		SaveTimeout:                    1 * time.Second,
 		CounterSaveTimeout:             30 * time.Second,
 		EventWindowTimeout:             60 * time.Second,
@@ -848,13 +863,19 @@ type ExtenderDirectory struct {
 	tierPoolKeyHexes [extenderTierPoolCount][]string
 	tierSweepTime    time.Time
 	tierNearVersion  uint64
-	// the keys whose records the active cap never evicts (KeepPublicKey)
+	// the keys whose records the directory never lets go for room
+	// (KeepPublicKey)
 	keptKeyHexes map[string]bool
 	// the active cap in force: MaxActiveRecordCount, until
 	// SetMaxActiveRecordCount replaces it
 	maxActiveRecordCount int
 	// the serial the next applied record takes
 	nextApplySerial uint64
+	// the probe gates that judge peers by this directory (ServeProbePeers),
+	// and the keys of the records that left it for room alone while one did
+	// (net_extender_directory_vouch.go)
+	probePeerServeCount int
+	vouched             extenderVouchedKeys
 	// the secret the feed sample is partitioned by (Q2): the setting, or one
 	// drawn at construction
 	partitionSecret []byte
@@ -979,6 +1000,7 @@ func (self *ExtenderDirectory) SetRootKeys(keySet *ExtenderRootKeySet) {
 		if keySet.Len() == 0 {
 			return
 		}
+		self.judgeVouchedKeysWithLock(keySet)
 		for keyHex, judgement := range self.judgeWithLock(keySet) {
 			keyRecord := self.keyHexRecords[keyHex]
 			if keyRecord.record != nil && !judgement.recordVerified {
@@ -1442,6 +1464,8 @@ func (self *ExtenderDirectory) applyVerifiedRevocation(
 	}
 	keyRecord.revocationPostQuantumOutcome = postQuantumOutcome
 	keyRecord.revocationBody = body
+	// a key let go for room is revoked here as a held one is
+	self.unvouchRevokedWithLock(body)
 	self.tierUpdateWithLock(keyHex, now)
 	self.noteEventWithLock(source, now)
 	if 0 < len(self.subscriptions) {
@@ -2267,6 +2291,7 @@ func (self *ExtenderDirectory) Expire(now time.Time) (changed bool) {
 	if self.pruneKeyRecordsWithLock() {
 		changed = true
 	}
+	self.sweepVouchedKeysWithLock(now)
 	// the tick is also where the index is rebuilt from scratch, whatever it
 	// has missed, and the active cap met again
 	self.tierRebuildWithLock(now)
@@ -2977,10 +3002,17 @@ func (self *ExtenderDirectory) keyRecordExpiredWithLock(
 	if keyRecord.recordBody == nil {
 		return true
 	}
-	if keyRecord.recordBody.ExpireTimeMs == 0 {
+	return self.recordExpireTimeExpiredWithLock(keyRecord.recordBody.ExpireTimeMs, now)
+}
+
+// Whether a record with this expiry has expired, with the configured skew: a
+// record with none never does. A vouched key expires by the same rule
+// (net_extender_directory_vouch.go).
+func (self *ExtenderDirectory) recordExpireTimeExpiredWithLock(expireTimeMs uint64, now time.Time) bool {
+	if expireTimeMs == 0 {
 		return false
 	}
-	expireTime := time.UnixMilli(int64(keyRecord.recordBody.ExpireTimeMs)).Add(self.settings.RecordExpireSkew)
+	expireTime := time.UnixMilli(int64(expireTimeMs)).Add(self.settings.RecordExpireSkew)
 	return expireTime.Before(now)
 }
 
@@ -3169,12 +3201,17 @@ func (self *ExtenderDirectory) evictExpiredWithLock(now time.Time) (changed bool
 }
 
 // The removal policy of E1. A manual address is never removed by policy: it
-// was configured by hand and only a reconfiguration takes it away.
+// was configured by hand and only a reconfiguration takes it away. Nor is an
+// address of a kept key (KeepPublicKey): this extender's own record names it,
+// and a host that cannot dial itself says nothing of whether it serves.
 func (self *ExtenderDirectory) shouldRemoveWithLock(
 	address *extenderDirectoryAddress,
 	now time.Time,
 ) bool {
 	if address.source == ExtenderSourceManual {
+		return false
+	}
+	if self.keptKeyHexes[address.publicKeyHex] {
 		return false
 	}
 	if address.successCount == 0 {
@@ -3189,9 +3226,9 @@ func (self *ExtenderDirectory) shouldRemoveWithLock(
 
 // Evicts down to the address cap: revoked first, then expired beyond the
 // retained identities oldest expiry first, then never succeeded oldest first,
-// then oldest last success. Manual addresses and the addresses of the
-// retained expired identities are never evicted, so a cap smaller than those
-// simply holds more than the cap.
+// then oldest last success. Manual addresses, the addresses of the retained
+// expired identities and those of a kept key (KeepPublicKey) are never
+// evicted, so a cap smaller than those simply holds more than the cap.
 func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed bool) {
 	if self.settings.MaxAddressCount <= 0 || len(self.ipAddresses) <= self.settings.MaxAddressCount {
 		return false
@@ -3204,6 +3241,11 @@ func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed
 		}
 		if retained[address.publicKeyHex] {
 			// the last resort of a client that lost every current path
+			continue
+		}
+		if self.keptKeyHexes[address.publicKeyHex] {
+			// this extender's own record, which its peers judge its pings by
+			// and its activation reads (KeepPublicKey)
 			continue
 		}
 		evictable = append(evictable, address)
@@ -3275,9 +3317,14 @@ func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed
 
 // Drops identities that no longer describe anything: no address and no
 // revocation to enforce. A retained expired identity is kept either way; it is
-// evicted only once it falls beyond the retained count, by `Expire`.
+// evicted only once it falls beyond the retained count, by `Expire`, and a
+// kept key's (KeepPublicKey) leaves only when it is revoked or expires. An
+// active record dropped here left for room alone -- its addresses went to the
+// address cap, the removal policy or another key -- so its key stays vouched
+// (vouchKeyRecordWithLock).
 func (self *ExtenderDirectory) pruneKeyRecordsWithLock() (changed bool) {
-	retained, _ := self.retainedExpiredKeyHexesWithLock(self.settings.Now())
+	now := self.settings.Now()
+	retained, _ := self.retainedExpiredKeyHexesWithLock(now)
 	referencedKeyHexes := map[string]bool{}
 	for _, address := range self.ipAddresses {
 		if address.publicKeyHex != "" {
@@ -3285,9 +3332,10 @@ func (self *ExtenderDirectory) pruneKeyRecordsWithLock() (changed bool) {
 		}
 	}
 	for keyHex, keyRecord := range self.keyHexRecords {
-		if referencedKeyHexes[keyHex] || keyRecord.revocation != nil || retained[keyHex] {
+		if referencedKeyHexes[keyHex] || keyRecord.revocation != nil || retained[keyHex] || self.keptKeyHexes[keyHex] {
 			continue
 		}
+		self.vouchKeyRecordWithLock(keyRecord, now)
 		self.deleteKeyRecordWithLock(keyHex)
 		changed = true
 	}
@@ -3312,12 +3360,16 @@ const (
 	extenderDirectoryRevocationByteCountEstimate ByteCount = 512
 	// a known address and its local evidence (about 290)
 	extenderDirectoryAddressByteCountEstimate ByteCount = 320
+	// a vouched key, its heap entry and its index, with the room the heap's
+	// slice and the index's table grow by (about 170 measured at 2048 keys,
+	// net_extender_directory_vouch.go)
+	extenderDirectoryVouchedKeyByteCountEstimate ByteCount = 192
 )
 
 // An estimate of what the directory keeps of its identities, records,
 // revocations and addresses, for a host's memory report: no ledger charges
 // them, and the caps bound them (MaxActiveRecordCount, MaxAddressCount,
-// MaxExpiredRecordCount, MaxRevokedRecordCount). Each entry counts at its
+// MaxExpiredRecordCount, MaxRevokedRecordCount, MaxVouchedKeyCount). Each entry counts at its
 // measured size, a record by the addresses it lists, and a post-quantum proof
 // the directory keeps (ServePostQuantumProofs, KeepPostQuantumProofs) by its
 // length. It reads every entry under the state lock, so it is for a report,
@@ -3327,6 +3379,7 @@ func (self *ExtenderDirectory) HeldByteCountEstimate() ByteCount {
 	defer self.stateLock.Unlock()
 
 	byteCount := ByteCount(len(self.ipAddresses)) * extenderDirectoryAddressByteCountEstimate
+	byteCount += ByteCount(len(self.vouched.entries)) * extenderDirectoryVouchedKeyByteCountEstimate
 	for _, keyRecord := range self.keyHexRecords {
 		byteCount += extenderDirectoryIdentityByteCountEstimate
 		if keyRecord.record != nil {
@@ -3497,8 +3550,10 @@ func (self *ExtenderDirectory) UsableCount(ipVersion int) int {
 
 // Whether the directory holds an active record for this identity key: verified under the root keys, not revoked and not expired
 // (B5). Local dial evidence plays no part -- a held address is still an
-// extender the operator vouched for. It is what an extender asks of a pinger
-// that names itself by its key (GEOMAP §2.4).
+// extender the operator vouched for. A record the directory let go for room
+// alone is not held, so this is no answer to whether the operator vouched for
+// a key: an extender asks that of a pinger that names itself by its key
+// (GEOMAP §2.4), through IsVouchedKey.
 func (self *ExtenderDirectory) IsActiveKey(publicKey []byte) bool {
 	if len(publicKey) != ed25519.PublicKeySize {
 		return false
@@ -3509,6 +3564,11 @@ func (self *ExtenderDirectory) IsActiveKey(publicKey []byte) bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	return self.keyActiveWithLock(keyHex, now)
+}
+
+// IsActiveKey under the state lock, by the key's hex.
+func (self *ExtenderDirectory) keyActiveWithLock(keyHex string, now time.Time) bool {
 	keyRecord := self.keyHexRecords[keyHex]
 	if keyRecord == nil || keyRecord.recordBody == nil {
 		return false
@@ -3788,6 +3848,8 @@ func (self *ExtenderDirectory) Reset(rootKeySet *ExtenderRootKeySet) {
 		}
 		self.keyHexRecords = keyHexRecords
 		self.ipAddresses = ipAddresses
+		// a reset relearns from scratch, the vouched keys too
+		self.vouched.clear()
 		self.continentHint = ""
 		self.countryHint = ""
 		self.countryHintTime = time.Time{}
