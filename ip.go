@@ -3620,8 +3620,9 @@ type UdpSequence struct {
 	retirementOperations           *lifecycleAdmission
 	retirementDone                 chan struct{}
 	kernelReceiveDropCount         *atomic.Uint64
-	// the nat's udp flow counters, for the datagrams a shared flow's opener
-	// drops; nil counts nothing
+	// the nat's udp flow counters, for the datagrams the flow drops for want
+	// of room: in its queue while its shared socket opens, or in the kernel;
+	// nil counts nothing
 	flowCounters *natProtocolFlowCounters
 
 	// This flow's place in line for prepared return credit while its read
@@ -3926,7 +3927,7 @@ func (self *UdpSequence) writeSharedSocketLocked(payload []byte) (wouldBlock boo
 	}
 	n, err := writeUdpSocketNonblocking(self.sharedRawConn, payload)
 	if err != nil {
-		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+		if datagramWriteFoundNoRoom(err) {
 			return true, nil
 		}
 		return false, err
@@ -3936,6 +3937,24 @@ func (self *UdpSequence) writeSharedSocketLocked(payload []byte) (wouldBlock boo
 	}
 	self.UpdateLastActivityTime()
 	return false, nil
+}
+
+// Whether a datagram write failed only for want of room in the kernel now:
+// that datagram is lost, as at a full queue, and its socket is fine, so the
+// flow goes on. EAGAIN (EWOULDBLOCK) is a nonblocking socket's full send
+// buffer. ENOBUFS is a full interface output queue, which Darwin and the BSDs
+// return for a datagram even on a nonblocking socket; the Linux send(2) page
+// gives it as "The output queue for a network interface was full ... may be
+// caused by transient congestion. (Normally, this does not occur in Linux.
+// Packets are just silently dropped when a device queue overflows.)", the
+// drop this makes it on every platform. Go's net writes wait for room only on
+// EAGAIN (internal/poll FD.Write), so a net.Conn.Write returns ENOBUFS to its
+// caller. 10055 is winsock's WSAENOBUFS; no other system returns it.
+func datagramWriteFoundNoRoom(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) ||
+		errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.Errno(10055))
 }
 
 // How many datagrams a shared flow holds while its socket opens: its queue's
@@ -4414,6 +4433,13 @@ func (self *UdpSequence) runSocket(opened net.Conn) {
 					if self.log.V(2).Enabled() {
 						self.log.Infof("[f%d]udp forward %d\n", sendIter, n)
 					}
+				} else if datagramWriteFoundNoRoom(err) {
+					// lost, as at a full queue; the socket goes on
+					self.flowCounters.flowQueueFullDropped()
+					if self.log.V(1).Enabled() {
+						self.log.Infof("[f%d]udp forward %d dropped = %s", sendIter, len(payload), err)
+					}
+					err = nil
 				} else if self.log.V(1).Enabled() {
 					self.log.Infof("[f%d]udp forward %d error = %s", sendIter, n, err)
 				}

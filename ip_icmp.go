@@ -448,6 +448,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 		}
 		createdSequence = sequence
 		sequence.receiveTransferPacketsCallback = self.receiveTransferPacketsCallback
+		sequence.flowCounters = self.flowCounters
 		flowMemory := sequence.memory
 		sequence.memory = natMemoryReservation{}
 		self.sequences[bufferId] = sequence
@@ -633,6 +634,9 @@ type IcmpSequence struct {
 	sendTimer *time.Timer
 
 	idleCondition *IdleCondition
+	// the owning nat's icmp flow counters, for the echoes the kernel had no
+	// room for; nil counts nothing
+	flowCounters *natProtocolFlowCounters
 
 	source        TransferPath
 	transferState transferState
@@ -990,6 +994,13 @@ func (self *IcmpSequence) Run() {
 				if self.log.V(2).Enabled() {
 					self.log.Infof("[f%d]icmp forward %d\n", sendIter, len(sendItem.icmp.payload))
 				}
+			} else if datagramWriteFoundNoRoom(err) {
+				// lost, as at a full queue; the egress goes on
+				self.flowCounters.flowQueueFullDropped()
+				if self.log.V(1).Enabled() {
+					self.log.Infof("[f%d]icmp forward %d dropped = %s\n", sendIter, len(sendItem.icmp.payload), err)
+				}
+				err = nil
 			} else if self.log.V(1).Enabled() {
 				self.log.Infof("[f%d]icmp forward error = %s\n", sendIter, err)
 			}

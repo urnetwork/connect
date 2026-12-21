@@ -49,7 +49,10 @@ type LocalUserNatFlowStats struct {
 	// (SharedSocketLifecycle) has no send queue of its own: its queue is its
 	// socket's kernel send buffer, whose datagram the kernel cannot take now
 	// is dropped, and while its socket opens, the datagrams it holds, up to
-	// SequenceBufferSize.
+	// SequenceBufferSize. Also the UDP datagrams and echoes a socket write
+	// found no room for in the kernel (EAGAIN, or ENOBUFS, a full interface
+	// output queue on Darwin and the BSDs), which lose that one packet and
+	// keep the flow.
 	FlowQueueFullDropCount uint64
 	// open flows closed to make room for a new one under a flow cap
 	// (GlobalLimit or UserLimit)
