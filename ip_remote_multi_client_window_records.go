@@ -7,9 +7,12 @@ package connect
 // by a cap of its own: the user's removals (removedProviderListing), the
 // cool-off (destinationCooloff), Fixed IP's exits due and waited for, the
 // backup it dialed and the tries of a backup place
-// (ip_remote_multi_client_sticky_backup.go), and the recent evaluation
-// failures (windowFailureRecorder), among others. None was counted in a
-// ledger, so on the iOS network extension, which iOS kills at 50 MB, what
+// (ip_remote_multi_client_sticky_backup.go), the recent evaluation failures
+// (windowFailureRecorder), the exits lost to an outage of ours
+// (recentExitMemory), a fixed window's re-dial pacing (fixedRetries), the
+// storm breaker's verdict removals (verdictRemovalTimes) and the short
+// retries of busy registrations (registrationBusyRetry). None was counted in
+// a ledger, so on the iOS network extension, which iOS kills at 50 MB, what
 // they held grew uncounted: at their caps 3.3 KB of removals, 16.9 KB of
 // cool-off and up to 54 KB of failures a window, the measured live heap.
 //
@@ -58,7 +61,13 @@ import (
 //     ids, 16 B, and its transport hint, 24 B in the 32 B size class;
 //   - a slice's backing array, its capacity in elements and one more, for its
 //     size class's rounding: a destination (MultiHopId) is 152 B, a time 24 B
-//     and a recent exit (recentExit) 320 B.
+//     and a recent exit (recentExit) 320 B;
+//   - a fixed destination's re-dial pacing
+//     (map[MultiHopId]*fixedDestinationRetry): its key, past 128 B, kept
+//     outside its slot, 160 B by its size class, and its retry, 32 B; the
+//     slots measured 210 B for one to eight, 394 B to 14, 682 B to 28,
+//     1,258 B to 56 and 2,410 B to 112, which a base of 256 B and 48 B an
+//     entry at the map's most cover.
 const (
 	removedProviderMapBaseByteCount  ByteCount = 256
 	removedProviderSlotByteCount     ByteCount = 64
@@ -74,6 +83,9 @@ const (
 	multiHopIdByteCount              ByteCount = 152
 	timeByteCount                    ByteCount = 24
 	recentExitByteCount              ByteCount = 320
+	fixedRetryMapBaseByteCount       ByteCount = 256
+	fixedRetrySlotByteCount          ByteCount = 48
+	fixedRetryEntryByteCount         ByteCount = 192
 )
 
 // What one of a window's records counts in the window's ledger. Guarded by
@@ -219,6 +231,9 @@ func (self *multiClientWindow) initRecordMemory() {
 		self.failures.memory.budget = budget
 	}
 	self.recentExits.memory.budget = budget
+	self.verdictRemovalMemory.budget = budget
+	self.fixedRetryMemory.budget = budget
+	self.registrationBusyRetry.memory.budget = budget
 }
 
 // Gives back all the window's records count, and ends their counts: the
@@ -234,4 +249,11 @@ func (self *multiClientWindow) endRecordMemory() {
 	self.stickyPlaceTries.endMemory()
 	self.failures.endMemory()
 	self.recentExits.endMemory()
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.verdictRemovalMemory.endWithLock()
+		self.fixedRetryMemory.endWithLock()
+		self.registrationBusyRetry.memory.endWithLock()
+	}()
 }

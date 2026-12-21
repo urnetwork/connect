@@ -14860,11 +14860,19 @@ type multiClientWindow struct {
 	// verdict-driven removals, pruned to RemovalBudgetWindow on each check.
 	// Guarded by stateLock. Only removals a verdict argued for are recorded
 	// -- user action, cleanup of already-dead clients, lifetime drains, and
-	// capacity collapse never touch it. See verdictRemovalAllowed.
-	verdictRemovalTimes []time.Time
+	// capacity collapse never touch it. See verdictRemovalAllowed. Its
+	// backing array's capacity when it last grew, and what it holds, counted
+	// in the window's ledger (ip_remote_multi_client_window_records.go).
+	verdictRemovalTimes          []time.Time
+	verdictRemovalAllocatedCount int
+	verdictRemovalMemory         windowRecordMemory
 	// Re-dial pacing of a fixed window's failed destinations. Guarded by
-	// stateLock. See ip_remote_multi_client_fixed_retry.go.
-	fixedRetries map[MultiHopId]*fixedDestinationRetry
+	// stateLock. See ip_remote_multi_client_fixed_retry.go. The most
+	// destinations the map held since it was made, and what it holds,
+	// counted in the window's ledger.
+	fixedRetries        map[MultiHopId]*fixedDestinationRetry
+	fixedRetryPeakCount int
+	fixedRetryMemory    windowRecordMemory
 	// Expansion pacing of a discovery window after passes that admitted
 	// nothing. Guarded by stateLock. See
 	// ip_remote_multi_client_discovery_retry.go.
@@ -19264,7 +19272,7 @@ func (self *multiClientWindow) verdictRemovalAllowed(now time.Time) bool {
 	if budgetCount <= len(self.verdictRemovalTimes) {
 		return false
 	}
-	self.verdictRemovalTimes = append(self.verdictRemovalTimes, now)
+	self.noteVerdictRemovalWithLock(now)
 	return true
 }
 
@@ -19283,7 +19291,28 @@ func (self *multiClientWindow) noteVerdictRemoval(now time.Time) {
 	defer self.stateLock.Unlock()
 
 	self.pruneVerdictRemovalTimesWithLock(now, budgetWindow)
-	self.verdictRemovalTimes = append(self.verdictRemovalTimes, now)
+	self.noteVerdictRemovalWithLock(now)
+}
+
+// Records a verdict-driven removal at now, and counts what the record holds
+// in the window's ledger.
+//
+// called with stateLock
+func (self *multiClientWindow) noteVerdictRemovalWithLock(now time.Time) {
+	self.verdictRemovalTimes, self.verdictRemovalAllocatedCount = appendWindowRecordTime(self.verdictRemovalTimes, self.verdictRemovalAllocatedCount, now)
+	self.settleVerdictRemovalMemoryWithLock()
+}
+
+// Drops the record of verdict removals once it holds none, which gives its
+// backing array back, and counts what it holds in the window's ledger.
+//
+// called with stateLock
+func (self *multiClientWindow) settleVerdictRemovalMemoryWithLock() {
+	if len(self.verdictRemovalTimes) == 0 {
+		self.verdictRemovalTimes = nil
+		self.verdictRemovalAllocatedCount = 0
+	}
+	self.verdictRemovalMemory.settleWithLock(windowRecordSliceByteCount(self.verdictRemovalAllocatedCount, timeByteCount))
 }
 
 // Drops the verdict removals older than the budget window.
@@ -19297,6 +19326,7 @@ func (self *multiClientWindow) pruneVerdictRemovalTimesWithLock(now time.Time, b
 	if 0 < i {
 		self.verdictRemovalTimes = self.verdictRemovalTimes[i:]
 	}
+	self.settleVerdictRemovalMemoryWithLock()
 }
 
 func (self *multiClientWindow) shuffle() {

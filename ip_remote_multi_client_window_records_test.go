@@ -3,7 +3,9 @@ package connect
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -366,5 +368,83 @@ func TestMemoryBoundWindowRecentExitsAreCountedUntilTheWindowCloses(t *testing.T
 		func(window *multiClientWindow) {
 			window.recentExits.Forget()
 		},
+	)
+}
+
+// A fixed window's re-dial pacing (fixedRetries,
+// ip_remote_multi_client_fixed_retry.go): one entry for each fixed destination
+// that failed, until it is admitted. What the map holds is counted in the
+// window's ledger at every count on both sides of its doublings, given back
+// when the destinations are admitted, and given back when the window closes.
+func TestMemoryBoundWindowFixedRetriesAreCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"fixed retries",
+		[]int{1, 8, 9, 15, 29, 57},
+		func(window *multiClientWindow, count int) {
+			for range count {
+				window.noteFixedDestinationFailed(RequireMultiHopId(NewId()), false, time.Now())
+			}
+		},
+		func(window *multiClientWindow) {
+			destinations := func() []MultiHopId {
+				window.stateLock.Lock()
+				defer window.stateLock.Unlock()
+				return slices.Collect(maps.Keys(window.fixedRetries))
+			}()
+			for _, destination := range destinations {
+				window.noteFixedDestinationAdmitted(destination)
+			}
+		},
+	)
+}
+
+// The storm breaker's record of verdict removals (verdictRemovalTimes): each
+// removal's time, pruned to RemovalBudgetWindow (30 s). What it holds is
+// counted in the window's ledger, given back once the budget window has
+// passed, and given back when the window closes.
+func TestMemoryBoundWindowVerdictRemovalsAreCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"verdict removals",
+		[]int{1, 2, 3, 5, 9},
+		func(window *multiClientWindow, count int) {
+			for range count {
+				window.noteVerdictRemoval(time.Now())
+			}
+		},
+		func(window *multiClientWindow) {
+			budgetWindow := window.reliabilitySettings().RemovalBudgetWindow
+			window.stateLock.Lock()
+			defer window.stateLock.Unlock()
+			window.pruneVerdictRemovalTimesWithLock(time.Now().Add(budgetWindow+time.Nanosecond), budgetWindow)
+		},
+	)
+}
+
+// The short retries of busy registration refusals a window took
+// (registrationBusyRetry, ip_remote_multi_client_registration_busy.go): each
+// retry's time, up to WindowRegistrationBusyRetryMaxCount (5). What the list
+// holds is counted in the window's ledger until the window closes.
+func TestMemoryBoundWindowRegistrationBusyRetriesAreCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"registration busy retries",
+		[]int{1, 2, 3, 5},
+		func(window *multiClientWindow, count int) {
+			for range count {
+				window.takeRegistrationBusyRetry(time.Now())
+			}
+		},
+		nil,
 	)
 }
