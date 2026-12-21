@@ -717,8 +717,12 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	serverSettings.GossipConnHandler = run.listener.Handle
 	serverSettings.FeedConnHandler = run.feedServer.Serve
 	// a peer that pings this extender is judged against the records the
-	// operator vouched for, the same directory the feed serves (GEOMAP §2.4)
-	serverSettings.ProbePeerVerifier = run.directory.IsActiveKey
+	// operator vouched for, the same directory the feed serves (GEOMAP §2.4):
+	// those it holds, and those its caps let go for room alone, which it keeps
+	// the keys of while the gate is served
+	probePeerVerifier, releaseProbePeers := run.directory.ServeProbePeers()
+	run.closers = append(run.closers, releaseProbePeers)
+	serverSettings.ProbePeerVerifier = probePeerVerifier
 	serverSettings.ListenErrorHandler = func(carrier string, err error) {
 		Err.Printf("extender %s carrier is not listening: %s", carrier, err)
 	}

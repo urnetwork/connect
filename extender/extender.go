@@ -270,11 +270,13 @@ type ExtenderSettings struct {
 	FeedConnHandler func(conn net.Conn)
 
 	// ProbePeerVerifier reports whether an extender pinger's identity key is
-	// an active record this extender knows (GEOMAP §2.4) -- the directory's
-	// IsActiveKey, which holds only what the operator's root key vouched
-	// for. Nil admits no extender pinger: its claims are refused as an
-	// unknown pinger. A provider pinger is never asked, since the operator
-	// verifies it. It runs on the request goroutine and must not block.
+	// one the operator's root key vouched for through a record this extender
+	// knows (GEOMAP §2.4) -- the verifier of the directory's ServeProbePeers,
+	// IsVouchedKey: a record it holds active, or one its caps let go for room
+	// alone that has neither expired nor been revoked since. Nil admits no
+	// extender pinger: its claims are refused as an unknown pinger. A
+	// provider pinger is never asked, since the operator verifies it. It runs
+	// on the request goroutine and must not block.
 	ProbePeerVerifier func(publicKey []byte) bool
 	// How far a claimed rtt may fall below the interval this extender
 	// observed before the claim is refused, which is also the most a pinger
