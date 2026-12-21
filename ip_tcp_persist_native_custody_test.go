@@ -643,32 +643,45 @@ func (self *persistNativeFixture) waitCapacity() bool {
 	}
 }
 
-// Waits, in the raw protocol admission's own arrival order, until the Packs
-// that held its slots have let one go, and hands that slot straight back. A
-// send loop releases a Pack's slot after the Pack's route write returns, so
-// the receiver can take and even hold the written Pack before the slot is
-// free. False when the fixture ends or the admission closes first. Only
-// fixture-owned waits call this, never a discriminating ready-only offer.
+// Waits, in the raw protocol admission's own arrival order, until every Pack
+// that held one of its slots has let it go, and hands the slots straight
+// back. A send loop releases a Pack's slot after the Pack's route write
+// returns, so the receiver can take and even hold the written Pack before
+// the slot is free. False when the fixture ends or the admission closes
+// first. Only fixture-owned waits call this, never a discriminating
+// ready-only offer.
 func (self *persistNativeFixture) awaitProtocolSlotRelease(sequence *SendSequence) bool {
 	admission := sequence.protocolAdmission
-	// every NoBudget Pack takes the protocol admission under the empty key
+	// every NoBudget Pack takes the protocol admission under the empty key,
+	// which may hold every slot
 	key := sendSchedulingKey{}
-	acquired, closed, waiter := admission.tryAcquire(key, true)
-	if closed {
-		return false
-	}
-	if !acquired {
-		select {
-		case <-waiter.ready:
-			if !waiter.granted {
-				return false
-			}
-		case <-self.ctx.Done():
-			admission.abandon(waiter)
+	admission.mutex.Lock()
+	capacity := admission.capacity
+	admission.mutex.Unlock()
+	takenCount := 0
+	defer func() {
+		for range takenCount {
+			admission.release(key)
+		}
+	}()
+	for takenCount < capacity {
+		acquired, closed, waiter := admission.tryAcquire(key, true)
+		if closed {
 			return false
 		}
+		if !acquired {
+			select {
+			case <-waiter.ready:
+				if !waiter.granted {
+					return false
+				}
+			case <-self.ctx.Done():
+				admission.abandon(waiter)
+				return false
+			}
+		}
+		takenCount++
 	}
-	admission.release(key)
 	return true
 }
 

@@ -549,6 +549,11 @@ func checkNativeWindowUpdateCadence(t *testing.T, replayAfterOneSlot bool, super
 		tokens[i] = w.latest()
 		w.waitFor("extra real zero-window claim", func() bool { return w.extraClaimCount >= i && w.zeroWireCount >= i+1 })
 	}
+	// A claim proves an original reached the receiver, not that its send
+	// loop, past the route write, has let go of its raw slot.
+	if !f.awaitProtocolSlotRelease(wire.sequence) {
+		t.Fatal("the zero-window originals never released their raw protocol slots", f.ctx.Err())
+	}
 	for i := 3; i < len(tokens); i++ {
 		offer := f.offer(MessagePoolCopy(zeroOffer.copy), false)
 		if !offer.accepted || offer.count != 1 || offer.header != zero || offer.collapseDrops != 0 {
