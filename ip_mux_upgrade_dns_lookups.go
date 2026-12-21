@@ -55,6 +55,9 @@ const (
 	// The mux itself: the locally served resolver.arpa zone, and an empty
 	// AAAA while no exit can carry ipv6.
 	DnsLookupSourceLocal = "local"
+	// The device's own resolver, outside the tunnel, for a name a split
+	// tunnel bypass decides (UpgradeMux.SetSplitBypass).
+	DnsLookupSourceNative = "native"
 )
 
 // One client dns query and its result. A lookup is immutable once handed to a

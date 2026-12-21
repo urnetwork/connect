@@ -632,6 +632,12 @@ type UpgradeMux struct {
 	// for the same name valid.
 	ipv6Unroutable atomic.Pointer[func() bool]
 
+	// splitBypass, when set, answers the names a split tunnel bypass decides
+	// with the device's own resolver, ahead of everything else the mux does
+	// with a query (SetSplitBypass). Installed by the device outside the
+	// swappable settings, like the blocker.
+	splitBypass atomic.Pointer[SplitBypass]
+
 	// tunnelReady, when set, reports whether the tunnel is ready to carry
 	// traffic (SetTunnelReady). Installed by the device outside the swappable
 	// settings, like ipv6Unroutable. nil counts as not ready.
@@ -1263,6 +1269,19 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 		return response
 	}
 
+	// a bypassed name resolves natively, as over UDP (answerSplitBypassDns)
+	if splitBypass := self.splitBypass.Load(); splitBypass != nil && splitBypass.ResolvesNatively(domain) {
+		response, addrs, rcode := splitBypass.ResolveNatively(self.ctx, header.ID, question, domain)
+		if response == nil {
+			return serverFailure()
+		}
+		if 0 < len(addrs) {
+			self.reverse.record(addrs, domain)
+		}
+		self.recordDnsLookup(dnsNativeLookup(responder, domain, addrs, rcode))
+		return response
+	}
+
 	if blocker := self.getBlocker(); blocker != nil && blocker.BlockHost(domain) {
 		var responseTtl uint32
 		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
@@ -1742,6 +1761,50 @@ func (self *UpgradeMux) getBlocker() Blocker {
 		return *b
 	}
 	return nil
+}
+
+// SetSplitBypass installs (or, with nil, removes) the device's split tunnel
+// bypass (split_bypass.go). A query whose name a host bypass decides is
+// answered with the device's own resolver and never reaches the tunnel's
+// resolver, the blocker or the ipv6 answer: a bypass is as if URnetwork were
+// off. Its addresses go into the reverse index before the answer goes out, so
+// the multi client routes them locally by the name.
+func (self *UpgradeMux) SetSplitBypass(splitBypass *SplitBypass) {
+	self.splitBypass.Store(splitBypass)
+}
+
+// Answers a UDP query natively when a host bypass decides its name. Returns
+// whether it took the query: answered, or dropped at the lookup cap for the
+// client to retry.
+func (self *UpgradeMux) answerSplitBypassDns(responder dnsResponder, domain string) bool {
+	splitBypass := self.splitBypass.Load()
+	if splitBypass == nil || !splitBypass.ResolvesNatively(domain) {
+		return false
+	}
+	splitBypass.AnswerNatively(responder.id, responder.question, domain, func(response []byte, addrs []netip.Addr, rcode dnsmessage.RCode) {
+		if 0 < len(addrs) {
+			self.reverse.record(addrs, domain)
+		}
+		reverse := responder.reverse
+		self.mux.deliverDownstream(responder.source, responder.provideMode, reverse, ipOosPacket(reverse, response))
+		self.recordDnsLookup(dnsNativeLookup(&responder, domain, addrs, rcode))
+	})
+	return true
+}
+
+// The lookup a native answer makes (DnsLookupSourceNative).
+func dnsNativeLookup(responder *dnsResponder, domain string, addrs []netip.Addr, rcode dnsmessage.RCode) DnsLookup {
+	if rcode != dnsmessage.RCodeSuccess {
+		return DnsLookup{
+			Name:        domain,
+			Type:        responder.question.Type,
+			Answered:    true,
+			Rcode:       rcode,
+			Source:      DnsLookupSourceNative,
+			arrivalTime: responder.arrivalTime,
+		}
+	}
+	return dnsAddressLookup(responder, domain, addrs, false, dnsAnswerOrigin{source: DnsLookupSourceNative})
 }
 
 // SetIpv6Unroutable installs (or, with nil, removes) the predicate that
@@ -2424,6 +2487,14 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 		reverse := responder.reverse
 		self.mux.deliverDownstream(source, provideMode, reverse, ipOosPacket(reverse, respPayload))
 		self.recordDnsLookup(dnsAddressLookup(&responder, domain, nil, false, dnsAnswerOrigin{source: DnsLookupSourceLocal}))
+		return true
+	}
+
+	// a name a split tunnel bypass decides resolves natively, as if
+	// URnetwork were off: never through the tunnel's resolver (owner,
+	// 2026-12-21), and ahead of the blocker and the ipv6 answer, which
+	// describe the tunnel (SetSplitBypass)
+	if self.answerSplitBypassDns(responder, domain) {
 		return true
 	}
 
