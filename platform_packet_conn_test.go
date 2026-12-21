@@ -2,8 +2,11 @@ package connect
 
 import (
 	"net"
+	"runtime"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	quic "github.com/urnetwork/quic-go"
 )
@@ -136,6 +139,13 @@ func TestPlatformPacketConnPreservesUDPFastPath(t *testing.T) {
 // names its socket to quic-go (quic.NetUDPConner), which writes it directly
 // with no socket address allocated for each packet, where it wrote through the
 // cap's WriteMsgUDP (memory_bound_scratch_transport_test.go, the h3 message).
+//
+// The count is the writes' own. The first write starts the transport's
+// reader, which takes the packet buffers it reads into from quic-go's
+// process-wide free list, and the list makes them when it has none (64
+// buffers, 128 allocations, in one count of 100 writes). The reader runs
+// inside AllocsPerRun's runs whenever the measuring goroutine yields, so the
+// count begins once the reader is parked in its read.
 func TestPlatformPacketConnLetsQuicWriteWithoutAllocating(t *testing.T) {
 	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
 		udpConn, err := net.ListenUDP(testUdpNetwork(ipVersion), &net.UDPAddr{IP: net.ParseIP(testLoopbackIp(ipVersion))})
@@ -156,6 +166,7 @@ func TestPlatformPacketConnLetsQuicWriteWithoutAllocating(t *testing.T) {
 		if _, err := transport.WriteTo(packet, to); err != nil {
 			t.Fatal(err)
 		}
+		waitQuicTransportReading(t)
 		allocations := testing.AllocsPerRun(100, func() {
 			if _, err := transport.WriteTo(packet, to); err != nil {
 				panic(err)
@@ -165,4 +176,29 @@ func TestPlatformPacketConnLetsQuicWriteWithoutAllocating(t *testing.T) {
 			t.Fatalf("a packet written allocated %f objects, want 0", allocations)
 		}
 	})
+}
+
+// Waits until a quic-go transport's reader is parked in its socket read,
+// having taken the packet buffer it reads into.
+func waitQuicTransportReading(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			continue
+		}
+		for _, goroutine := range strings.Split(string(buf[:n]), "\n\n") {
+			header, _, _ := strings.Cut(goroutine, "\n")
+			if strings.Contains(header, "[IO wait") && strings.Contains(goroutine, "quic-go.(*Transport).listen(") {
+				return
+			}
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("the transport's reader never parked in its read")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
