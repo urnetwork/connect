@@ -266,6 +266,9 @@ type ContractManagerStats struct {
 	// read when the stats are.
 	CloseReportOverShareCount     int64
 	CloseReportOverShareByteCount ByteCount
+	// Contract requests not sent because the client's unretired reports held
+	// ContractManagerSettings.CloseReportHoldByteCount or more.
+	CloseReportHoldDropCount int64
 	// contract id -> byte count
 	ContractOpenByteCounts map[Id]ByteCount
 	// contract id -> contract key
@@ -284,6 +287,7 @@ func NewContractManagerStats() *ContractManagerStats {
 		OutOfBalanceDropCount:            0,
 		CloseReportOverShareCount:        0,
 		CloseReportOverShareByteCount:    0,
+		CloseReportHoldDropCount:         0,
 		ContractOpenByteCounts:           map[Id]ByteCount{},
 		ContractOpenKeys:                 map[Id]ContractKey{},
 		ContractCloseByteCount:           0,
@@ -544,6 +548,8 @@ func defaultContractManagerSettingsWithMemoryTarget(bufferSize int, memoryTarget
 		// a host's reports: 8192 at 256 bytes; a phone's target takes less
 		// below
 		CloseReportQueueByteCount: 2 * 1024 * 1024,
+		// twice the reports' share
+		CloseReportHoldByteCount: 4 * 1024 * 1024,
 
 		// a contract lives at most an hour at the platform, so an older record
 		// answers a request for a contract the expiry sweep has already closed;
@@ -587,6 +593,8 @@ func defaultContractManagerSettingsWithMemoryTarget(bufferSize int, memoryTarget
 		settings.CloseReportQueueByteCount,
 		512*1024,
 	)
+	// twice the share: 1.75 MiB, 7168 reports, at the iOS device's 28 MiB
+	settings.CloseReportHoldByteCount = 2 * settings.CloseReportQueueByteCount
 	return settings
 }
 
@@ -840,12 +848,40 @@ type ContractManagerSettings struct {
 	// up traffic). None is dropped: a report made after the client's close
 	// goes to the closed-client cleanup, as a queued one does. What reports
 	// past the share hold shows in ContractManagerStats
-	// (CloseReportOverShareCount, CloseReportOverShareByteCount). Derived
-	// from the memory target
+	// (CloseReportOverShareCount, CloseReportOverShareByteCount).
+	// CloseReportHoldByteCount bounds them. Derived from the memory target
 	// (defaultContractManagerSettingsWithMemoryTarget): a thirty-second of
 	// it, at least 512 KiB, and 2 MiB at and above 64 MiB and with no target.
 	// Non-positive takes the default's.
 	CloseReportQueueByteCount ByteCount
+	// The bytes the client's unretired reports may hold in all, in their share
+	// and past it, before the manager sends no more contract requests of its
+	// own. At and above it a request is refused as during a rate limit hold
+	// (CreateContractRateLimitBackoffMin), and the need's contract wait asks
+	// again on its own schedule; requests go out again once acknowledgements
+	// bring the reports back under it. A contract request is the large
+	// operation here: each contract it gets will close with a report. A close
+	// still never waits, and nothing that retires a report waits on a
+	// contract: reports go out on the control's sequences, which hold none.
+	//
+	// So while the platform acknowledges none of a client's reports, they
+	// grow to this bound and past it only by the reports of contracts the
+	// client already holds or is given: the final of each open and queued
+	// send contract (a sequence holds its current contract and its announced
+	// successor, and its queue what was granted before the bound was
+	// reached), a zero final for each contract the platform asks the client
+	// to close, and for each contract a peer sends on, its final and a
+	// checkpoint each time a receive sequence ends while its sender may
+	// resume it. A peer's contracts are that peer's requests, held at its own
+	// bound, and are granted only while the platform answers it. When the
+	// platform cannot be reached at all no contract is granted, so the
+	// reports stop at what the client held, on an iOS device the 100-300 an
+	// outage closes. Derived from the memory target
+	// (defaultContractManagerSettingsWithMemoryTarget): twice
+	// CloseReportQueueByteCount, 1.75 MiB (7168 reports of 256 bytes) at the
+	// iOS device's 28 MiB, 4 MiB at and above 64 MiB and with no target.
+	// Non-positive takes twice the reports' share.
+	CloseReportHoldByteCount ByteCount
 
 	// How many contracts the manager remembers as checkpointed once every
 	// report of theirs succeeded and none was a final. The platform's close
@@ -924,6 +960,12 @@ type ContractManager struct {
 	closeReportSyncMaxCount  int
 	closeReportSyncByteCount ByteCount
 	closeReportByteCount     ByteCount
+	closeReportHoldByteCount ByteCount
+	// Protected by mutex. What unretired reports hold in the ledger, in their
+	// share and past it, and whether that has reached closeReportHoldByteCount,
+	// which holds the manager's contract requests.
+	closeReportsByteCount ByteCount
+	closeReportHeld       bool
 	// Report ownership outlives sequence indexes until delivery is acknowledged.
 	pendingCloseReportKVs map[Id]*contractCloseReports
 	// Protected by mutex. Contracts whose reported checkpoints succeeded, for
@@ -1133,6 +1175,10 @@ func NewContractManager(
 		contractManager.closeReportSyncMaxCount = syncMaxCount
 		contractManager.closeReportSyncByteCount = syncByteCount
 		contractManager.closeReportByteCount = byteCount
+		contractManager.closeReportHoldByteCount = settings.CloseReportHoldByteCount
+		if contractManager.closeReportHoldByteCount <= 0 {
+			contractManager.closeReportHoldByteCount = 2 * queueByteCount
+		}
 		contractManager.closeReportLedger = NewTransferMemoryBudget(
 			queueByteCount + ByteCount(syncMaxCount)*syncByteCount,
 		)
@@ -2326,6 +2372,12 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		if contractKey.CompanionContract && self.companionContractHeldWithLock(contractKey.Destination.DestinationId, now) {
 			return false
 		}
+		if self.closeReportHeld {
+			// the reports this client cannot retire hold its new contracts
+			// (ContractManagerSettings.CloseReportHoldByteCount)
+			self.localStats.CloseReportHoldDropCount += 1
+			return false
+		}
 		if self.createContractRateLimitHeld(now) {
 			if !self.createContractRateLimitDroppedKeys[contractKey] {
 				if self.createContractRateLimitDroppedKeys == nil {
@@ -2909,6 +2961,8 @@ func (self *ContractManager) chargeCloseReport(delivery *closeReportDelivery) bo
 		delivery.countedByteCount = byteCount
 		self.localStats.CloseReportOverShareCount += 1
 	}
+	self.closeReportsByteCount += byteCount
+	self.updateCloseReportHoldWithLock()
 	return true
 }
 
@@ -2928,8 +2982,26 @@ func (self *ContractManager) releaseCloseReportChargeWithLock(delivery *closeRep
 	if 0 < delivery.countedByteCount {
 		self.closeReportLedger.Uncount(delivery.countedByteCount)
 	}
+	self.closeReportsByteCount -= delivery.chargedByteCount + delivery.countedByteCount
 	delivery.chargedByteCount = 0
 	delivery.countedByteCount = 0
+	self.updateCloseReportHoldWithLock()
+}
+
+// Holds the manager's contract requests while unretired reports hold
+// closeReportHoldByteCount or more, and lets them go once they fall under it,
+// while the caller holds mutex.
+func (self *ContractManager) updateCloseReportHoldWithLock() {
+	held := self.closeReportHoldByteCount <= self.closeReportsByteCount
+	if held == self.closeReportHeld {
+		return
+	}
+	self.closeReportHeld = held
+	if held {
+		self.client.log.Errorf("[contract]close reports the platform has not acknowledged hold %d bytes, at least %d: no new contract requests until they retire\n", self.closeReportsByteCount, self.closeReportHoldByteCount)
+	} else {
+		self.client.log.Infof("[contract]close reports hold %d bytes, under %d: contract requests resume\n", self.closeReportsByteCount, self.closeReportHoldByteCount)
+	}
 }
 
 // The close report ledger's cumulative charged bytes, in the reports' share
@@ -3258,6 +3330,7 @@ func (self *ContractManager) LocalStats() *ContractManagerStats {
 		OutOfBalanceDropCount:            self.localStats.OutOfBalanceDropCount,
 		CloseReportOverShareCount:        self.localStats.CloseReportOverShareCount,
 		CloseReportOverShareByteCount:    self.closeReportLedger.CountedByteCount(),
+		CloseReportHoldDropCount:         self.localStats.CloseReportHoldDropCount,
 		ContractOpenByteCounts:           maps.Clone(self.localStats.ContractOpenByteCounts),
 		ContractOpenKeys:                 maps.Clone(self.localStats.ContractOpenKeys),
 		// ContractOpenDestinationIds: maps.Clone(self.localStats.ContractOpenDestinationIds),
