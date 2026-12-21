@@ -4,11 +4,13 @@ package connect
 // counted in the window's ledger.
 //
 // Beside its exits, a window keeps records for its whole life, each bounded
-// by a cap of its own: the user's removals (removedProviderListing) and the
-// cool-off (destinationCooloff), among others. None was counted in a ledger,
-// so on the iOS network extension, which iOS kills at 50 MB, what they held
-// grew uncounted: up to 64 removals of 3.3 KB and 64 cool-off entries of
-// 16.9 KB a window, the measured live heap at their caps.
+// by a cap of its own: the user's removals (removedProviderListing), the
+// cool-off (destinationCooloff), and Fixed IP's exits due and waited for, the
+// backup it dialed and the tries of a backup place
+// (ip_remote_multi_client_sticky_backup.go), among others. None was counted
+// in a ledger, so on the iOS network extension, which iOS kills at 50 MB,
+// what they held grew uncounted: at their caps 3.3 KB of removals and 16.9 KB
+// of cool-off a window, the measured live heap.
 //
 // Each record now counts what it holds in the ledger the window's channels
 // count their stats windows in (MultiClientSettings.FlowMemoryBudget), as
@@ -39,13 +41,31 @@ package connect
 //     kept outside its slot, 160 B by its size class, freed when its entry
 //     leaves; the slots measured 482 B for one to eight, 1,002 B to 14,
 //     1,898 B to 28, 3,386 B to 56 and 6,634 B to 112 entries, which a base
-//     of 512 B and 120 B an entry at the map's most cover.
+//     of 512 B and 120 B an entry at the map's most cover;
+//   - what discovery stats keep outside the record that holds them, which
+//     they share with the candidate they came with and are counted in each
+//     record that holds them, since any one of them can outlive the others:
+//     a provider location, 104 B in the 112 B size class, each of its strings
+//     at its size class, under 16 B past its length, each of its ids and
+//     coordinates, 16 B, and each reputation label, its 16 B slot and its
+//     string;
+//   - a Fixed IP backup's spec, 40 B in the 48 B size class, each of its
+//     ids, 16 B, and its transport hint, 24 B in the 32 B size class;
+//   - a slice's backing array, its capacity in elements and one more, for its
+//     size class's rounding: a destination (MultiHopId) is 152 B.
 const (
-	removedProviderMapBaseByteCount ByteCount = 256
-	removedProviderSlotByteCount    ByteCount = 64
-	cooloffMapBaseByteCount         ByteCount = 512
-	cooloffSlotByteCount            ByteCount = 120
-	cooloffKeyByteCount             ByteCount = 160
+	removedProviderMapBaseByteCount  ByteCount = 256
+	removedProviderSlotByteCount     ByteCount = 64
+	cooloffMapBaseByteCount          ByteCount = 512
+	cooloffSlotByteCount             ByteCount = 120
+	cooloffKeyByteCount              ByteCount = 160
+	providerLocationByteCount        ByteCount = 112
+	windowRecordIdByteCount          ByteCount = 16
+	windowRecordStringSlackByteCount ByteCount = 16
+	windowRecordStringSlotByteCount  ByteCount = 16
+	providerSpecByteCount            ByteCount = 48
+	transportHintByteCount           ByteCount = 32
+	multiHopIdByteCount              ByteCount = 152
 )
 
 // What one of a window's records counts in the window's ledger. Guarded by
@@ -95,6 +115,70 @@ func windowRecordMapByteCount(peakCount int, count int, base ByteCount, slot Byt
 	return base + slot*ByteCount(peakCount) + item*ByteCount(count)
 }
 
+// The bytes a slice's backing array of capacity elements holds, with its size
+// class's rounding, under one element more. Nothing with no array.
+func windowRecordSliceByteCount(capacity int, element ByteCount) ByteCount {
+	if capacity <= 0 {
+		return 0
+	}
+	return ByteCount(capacity+1) * element
+}
+
+// The bytes a string holds at its size class; nothing for an empty one.
+func windowRecordStringByteCount(value string) ByteCount {
+	if value == "" {
+		return 0
+	}
+	return ByteCount(len(value)) + windowRecordStringSlackByteCount
+}
+
+// What discovery stats keep outside the record that holds them: the
+// provider's location with its strings, ids and coordinates, and the
+// reputation labels.
+func destinationStatsByteCount(stats DestinationStats) ByteCount {
+	byteCount := ByteCount(0)
+	if location := stats.Location; location != nil {
+		byteCount += providerLocationByteCount +
+			windowRecordStringByteCount(location.Country) +
+			windowRecordStringByteCount(location.CountryCode) +
+			windowRecordStringByteCount(location.Region) +
+			windowRecordStringByteCount(location.City)
+		for _, id := range [...]*Id{location.CountryLocationId, location.RegionLocationId, location.CityLocationId} {
+			if id != nil {
+				byteCount += windowRecordIdByteCount
+			}
+		}
+		for _, coordinates := range [...]*LocationCoordinates{location.RegionCoordinates, location.CityCoordinates} {
+			if coordinates != nil {
+				byteCount += windowRecordIdByteCount
+			}
+		}
+	}
+	byteCount += windowRecordSliceByteCount(cap(stats.ReputationFailures), windowRecordStringSlotByteCount)
+	for _, label := range stats.ReputationFailures {
+		byteCount += windowRecordStringByteCount(label)
+	}
+	return byteCount
+}
+
+// What a Fixed IP backup's spec keeps: the spec, its ids and its transport
+// hint. Nothing for none.
+func windowRecordProviderSpecByteCount(spec *ProviderSpec) ByteCount {
+	if spec == nil {
+		return 0
+	}
+	byteCount := providerSpecByteCount
+	for _, id := range [...]*Id{spec.LocationId, spec.LocationGroupId, spec.ClientId} {
+		if id != nil {
+			byteCount += windowRecordIdByteCount
+		}
+	}
+	if spec.TransportHint != nil {
+		byteCount += transportHintByteCount
+	}
+	return byteCount
+}
+
 // Hands each record the window's ledger. Called by the constructor, before
 // the window's goroutines start.
 func (self *multiClientWindow) initRecordMemory() {
@@ -104,6 +188,12 @@ func (self *multiClientWindow) initRecordMemory() {
 	budget := self.settings.FlowMemoryBudget
 	self.removedProviders.memory.budget = budget
 	self.cooloff.memory.budget = budget
+	for _, slot := range []*stickyRedial{&self.stickyRedial, &self.stickyBackupLoss, &self.stickyBackupSwitch} {
+		slot.memory.budget = budget
+	}
+	self.stickyPrimary.memory.budget = budget
+	self.stickyBackupHeld.memory.budget = budget
+	self.stickyPlaceTries.memory.budget = budget
 }
 
 // Gives back all the window's records count, and ends their counts: the
@@ -111,4 +201,10 @@ func (self *multiClientWindow) initRecordMemory() {
 func (self *multiClientWindow) endRecordMemory() {
 	self.removedProviders.endMemory()
 	self.cooloff.endMemory()
+	for _, slot := range []*stickyRedial{&self.stickyRedial, &self.stickyBackupLoss, &self.stickyBackupSwitch} {
+		slot.endMemory()
+	}
+	self.stickyPrimary.endMemory()
+	self.stickyBackupHeld.endMemory()
+	self.stickyPlaceTries.endMemory()
 }

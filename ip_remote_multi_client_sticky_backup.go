@@ -88,8 +88,10 @@ type MultiClientGeneratorWithSpecs interface {
 	NextDestinationsForSpecs(specs []*ProviderSpec, count int, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error)
 }
 
-// The fixed exit of a sticky window that moved off it, waited for. The zero
-// value is none. Safe for concurrent use.
+// The fixed exit of a sticky window that moved off it, waited for. What its
+// stats keep is counted in the window's ledger while it is remembered
+// (ip_remote_multi_client_window_records.go). The zero value is none. Safe
+// for concurrent use.
 type stickyPrimary struct {
 	stateLock   sync.Mutex
 	destination MultiHopId
@@ -98,6 +100,26 @@ type stickyPrimary struct {
 	// increments on every change, so a watch of an earlier primary ends
 	generation uint64
 	watching   bool
+	memory     windowRecordMemory
+}
+
+// Counts what the primary's stats keep in the window's ledger.
+//
+// called with stateLock
+func (self *stickyPrimary) settleMemoryWithLock() {
+	byteCount := ByteCount(0)
+	if self.set {
+		byteCount = destinationStatsByteCount(self.stats)
+	}
+	self.memory.settleWithLock(byteCount)
+}
+
+// Gives back what the primary counts in the window's ledger, for the window's
+// close; it counts nothing after.
+func (self *stickyPrimary) endMemory() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memory.endWithLock()
 }
 
 // Remembers the fixed exit, unless one is remembered already: the first fixed
@@ -112,6 +134,7 @@ func (self *stickyPrimary) Remember(destination MultiHopId, stats DestinationSta
 	self.stats = stats
 	self.set = true
 	self.generation += 1
+	self.settleMemoryWithLock()
 }
 
 func (self *stickyPrimary) Get() (destination MultiHopId, stats DestinationStats, generation uint64, ok bool) {
@@ -131,6 +154,7 @@ func (self *stickyPrimary) Forget() {
 	self.stats = DestinationStats{}
 	self.set = false
 	self.generation += 1
+	self.settleMemoryWithLock()
 }
 
 // Drops the primary only when it is destination.
@@ -144,6 +168,7 @@ func (self *stickyPrimary) ForgetDestination(destination MultiHopId) {
 	self.stats = DestinationStats{}
 	self.set = false
 	self.generation += 1
+	self.settleMemoryWithLock()
 }
 
 // Claims the watch of the current primary; false while one runs or with none.
@@ -164,14 +189,36 @@ func (self *stickyPrimary) endWatch() {
 }
 
 // The exit a sticky window last dialed as Fixed IP's backup, which it may hold
-// since, and the backup spec it was dialed for. The zero value is none. Safe
-// for concurrent use.
+// since, and the backup spec it was dialed for, which it keeps past a new
+// backup. What the stats and the spec keep is counted in the window's ledger
+// while they are held (ip_remote_multi_client_window_records.go). The zero
+// value is none. Safe for concurrent use.
 type stickyBackupHeld struct {
 	stateLock   sync.Mutex
 	destination MultiHopId
 	stats       DestinationStats
 	spec        *ProviderSpec
 	set         bool
+	memory      windowRecordMemory
+}
+
+// Counts what the backup's stats and spec keep in the window's ledger.
+//
+// called with stateLock
+func (self *stickyBackupHeld) settleMemoryWithLock() {
+	byteCount := ByteCount(0)
+	if self.set {
+		byteCount = destinationStatsByteCount(self.stats) + windowRecordProviderSpecByteCount(self.spec)
+	}
+	self.memory.settleWithLock(byteCount)
+}
+
+// Gives back what the backup counts in the window's ledger, for the window's
+// close; it counts nothing after.
+func (self *stickyBackupHeld) endMemory() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memory.endWithLock()
 }
 
 func (self *stickyBackupHeld) Remember(destination MultiHopId, stats DestinationStats, spec *ProviderSpec) {
@@ -181,6 +228,7 @@ func (self *stickyBackupHeld) Remember(destination MultiHopId, stats Destination
 	self.stats = stats
 	self.spec = spec
 	self.set = true
+	self.settleMemoryWithLock()
 }
 
 // The exit held and the backup spec it was dialed for.
@@ -203,11 +251,14 @@ func (self *stickyBackupHeld) Forget() {
 	self.stats = DestinationStats{}
 	self.spec = nil
 	self.set = false
+	self.settleMemoryWithLock()
 }
 
 // The tries of a place or collection that is Fixed IP's backup: the exit they
 // stand in for, under its log key, the exits never to try, and the providers
-// of the place dialed so far, in order. The zero value is none. Safe for
+// of the place dialed so far, in order. What the two lists keep is counted in
+// the window's ledger while they are held
+// (ip_remote_multi_client_window_records.go). The zero value is none. Safe for
 // concurrent use.
 type stickyPlaceTries struct {
 	stateLock  sync.Mutex
@@ -215,6 +266,26 @@ type stickyPlaceTries struct {
 	subject    MultiHopId
 	avoid      []MultiHopId
 	tried      []MultiHopId
+	memory     windowRecordMemory
+}
+
+// Counts what the lists keep in the window's ledger: their backing arrays.
+// The log key is a literal of the callers'.
+//
+// called with stateLock
+func (self *stickyPlaceTries) settleMemoryWithLock() {
+	self.memory.settleWithLock(
+		windowRecordSliceByteCount(cap(self.avoid), multiHopIdByteCount) +
+			windowRecordSliceByteCount(cap(self.tried), multiHopIdByteCount),
+	)
+}
+
+// Gives back what the tries count in the window's ledger, for the window's
+// close; they count nothing after.
+func (self *stickyPlaceTries) endMemory() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memory.endWithLock()
 }
 
 // Starts over, with no try yet.
@@ -225,6 +296,7 @@ func (self *stickyPlaceTries) Start(subjectKey string, subject MultiHopId, avoid
 	self.subject = subject
 	self.avoid = slices.Clone(avoid)
 	self.tried = []MultiHopId{}
+	self.settleMemoryWithLock()
 }
 
 func (self *stickyPlaceTries) Add(destination MultiHopId) {
@@ -233,6 +305,7 @@ func (self *stickyPlaceTries) Add(destination MultiHopId) {
 	if self.tried != nil {
 		self.tried = append(self.tried, destination)
 	}
+	self.settleMemoryWithLock()
 }
 
 // The tries so far; ok is false with none under way.
@@ -252,6 +325,7 @@ func (self *stickyPlaceTries) Forget() {
 	self.subject = MultiHopId{}
 	self.avoid = nil
 	self.tried = nil
+	self.settleMemoryWithLock()
 }
 
 // Whether a profile change is a new backup and nothing else: the user's Fixed

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -204,6 +205,109 @@ func TestMemoryBoundWindowCooloffIsCountedUntilTheWindowCloses(t *testing.T) {
 			// every entry past its cool-off, as discovery reads the exclusions
 			timeout := window.cooloffTimeout()
 			window.cooloff.addExclusions(map[MultiHopId]bool{}, time.Now().Add(timeout), timeout)
+		},
+	)
+}
+
+// Discovery stats as find-providers2 decodes them, each object its own
+// allocation, held by nothing but what the test hands them to.
+func windowRecordTestStats() DestinationStats {
+	countryLocationId := NewId()
+	cityLocationId := NewId()
+	return DestinationStats{
+		Tier: 1,
+		Location: &ProviderLocation{
+			Country:           strings.Clone("Synthetic Country"),
+			CountryCode:       strings.Clone("zz"),
+			Region:            strings.Clone("Synthetic Region"),
+			City:              strings.Clone("Synthetic City Example"),
+			CountryLocationId: &countryLocationId,
+			CityLocationId:    &cityLocationId,
+			CityCoordinates:   &LocationCoordinates{Lat: 1, Lon: 2},
+		},
+		ReputationFailures: []string{strings.Clone("synthetic-label.example")},
+		IpFamily:           IpFamilyDualstack,
+	}
+}
+
+// The backup the sticky-backup dial record keeps (stickyBackupHeld,
+// ip_remote_multi_client_sticky_backup.go): the exit it dialed with its
+// discovery stats, and the spec it dialed it for, which it keeps past a new
+// backup until it is forgotten. What they keep is counted in the window's
+// ledger while it holds them, given back when it forgets them, and given
+// back when the window closes.
+func TestMemoryBoundWindowStickyBackupDialIsCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"sticky backup dial",
+		[]int{1},
+		func(window *multiClientWindow, count int) {
+			locationId := NewId()
+			window.stickyBackupHeld.Remember(
+				RequireMultiHopId(NewId()),
+				windowRecordTestStats(),
+				&ProviderSpec{LocationId: &locationId},
+			)
+		},
+		func(window *multiClientWindow) {
+			window.stickyBackupHeld.Forget()
+		},
+	)
+}
+
+// The exits Fixed IP keeps due or waited for, one each (stickyRedial,
+// stickyBackupLoss, stickyBackupSwitch, stickyPrimary): each with its
+// discovery stats, which outlive the exit it was. What their stats keep is
+// counted in the window's ledger while they are held, given back when they
+// are forgotten, and given back when the window closes.
+func TestMemoryBoundWindowStickyExitsDueAreCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"sticky exits due",
+		[]int{1},
+		func(window *multiClientWindow, count int) {
+			for _, slot := range []*stickyRedial{&window.stickyRedial, &window.stickyBackupLoss, &window.stickyBackupSwitch} {
+				window.rememberStickyNamed(slot, RequireMultiHopId(NewId()), windowRecordTestStats())
+			}
+			window.stickyPrimary.Remember(RequireMultiHopId(NewId()), windowRecordTestStats())
+		},
+		func(window *multiClientWindow) {
+			window.stickyRedial.Forget()
+			window.stickyBackupLoss.Forget()
+			window.stickyBackupSwitch.Forget()
+			window.stickyPrimary.Forget()
+		},
+	)
+}
+
+// The tries of a place that is Fixed IP's backup (stickyPlaceTries): the
+// exit they stand in for, the exits never to try, and each provider tried,
+// StickyBackupPlaceTryCount (3) of them by default. What the lists keep is
+// counted in the window's ledger while they are held, given back when the
+// tries end, and given back when the window closes.
+func TestMemoryBoundWindowStickyPlaceTriesAreCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"sticky place tries",
+		[]int{1, 2, 3, 5, 9},
+		func(window *multiClientWindow, count int) {
+			lost := RequireMultiHopId(NewId())
+			window.stickyPlaceTries.Start("lost", lost, []MultiHopId{lost})
+			for range count {
+				window.stickyPlaceTries.Add(RequireMultiHopId(NewId()))
+			}
+		},
+		func(window *multiClientWindow) {
+			window.stickyPlaceTries.Forget()
 		},
 	)
 }
