@@ -219,6 +219,27 @@ flood a smear.
   `/network/extender-latency` stays accepting for one release so extenders
   in the field keep working, then is removed.
 
+> **Every provider attests (B5, 2026-12-21, owner go).** A network client used
+> to hold one attestor, so a process with several providers on one client --
+> several devices in one sdk network space, or the slots of a miner -- attested
+> as one of them only, and the rest were never pinged (about 4% of the
+> providers online were pinged on 2026-12-21). The client now keeps every
+> provider in the order installed (`AddProbeAttestor`, `RemoveProbeAttestor`):
+> the first attests in the probe pass, and every other attests the pass's
+> window, its `ProbeWindowCount` closest measured extenders, through a paced
+> runner (`ExtenderProbeAttestation`), under its own key and through its own
+> reporter. A provider re-attests an extender 12 h after a co-signed
+> attestation, or 1 h after one that was not co-signed. The runner waits
+> `AttestorProbeInterval` (30 s) after every candidate probe, so a client sends
+> at most 2 attested probes per 30 s for all of its providers together. That
+> is half of an extender's per-subnet admission (A12), and enough to serve
+> 360 providers fully every 12 h. A space on an extender host (the miner's
+> slots) attests where its own path is measured: on the host's client when it
+> dials as the host does, and otherwise through a runner of its own over the
+> host's directory and its own strategy. Upper bound, if every online provider
+> attested: about 1.8 million more pings and ping rows a day, about 350 per
+> extender per day.
+
 ### 2.6 Storage
 
 A new table, since the old one's shape (target-reported, provider-only) is
