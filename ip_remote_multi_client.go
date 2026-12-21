@@ -861,11 +861,14 @@ type MultiClientSettings struct {
 	// TCP control state its source's queue does not charge, their
 	// backing-class size while the flow keeps them; each provider probe
 	// FlowProbeByteCount and FlowProbeQuestionByteCount a question while it
-	// runs; and each window channel's stats window FlowWindowPathByteCount a
+	// runs; each window channel's stats window FlowWindowPathByteCount a
 	// path and FlowReceiveAckDestinationByteCount a receive-ack destination
-	// while it holds them. All of it is counted, and none of it refused or
-	// waited for (TransferMemoryBudget.Count; owner 2026-12-19, count all,
-	// limit the big): the flow table's count cap bounds the flows, and the
+	// while it holds them; and each window's records, such as the user's
+	// removals and the cool-off, what they hold until the window closes
+	// (ip_remote_multi_client_window_records.go). All of it is counted, and
+	// none of it refused or waited for (TransferMemoryBudget.Count; owner
+	// 2026-12-19, count all, limit the big): the flow table's count cap bounds
+	// the flows, the records' own caps bound the records, and the
 	// device's measured memory backstop stops new ones when the process's real
 	// memory nears its line. Once the ledger holds more than its total, the
 	// stats windows give way to the flows' work. Nil counts nothing.
@@ -15183,6 +15186,9 @@ func newMultiClientWindow(
 		enumerateZeroThrottle:        newLogThrottle(settings.EvaluationFailureLogInterval),
 	}
 	window.evalEpochCtx, window.evalEpochCancel = context.WithCancel(ctx)
+	// the records count what they hold in the window's ledger
+	// (ip_remote_multi_client_window_records.go)
+	window.initRecordMemory()
 	// a cold window builds nothing until its first resize pass sizes it, so
 	// its enumerator lists and mints nothing before that pass asks
 	// (ip_remote_multi_client_cold_hold.go)
@@ -19740,6 +19746,8 @@ func (self *multiClientWindow) Close() {
 	}
 	// a closed window re-forms nothing; a new destination builds new windows
 	self.logRecentExitsForgotten(self.recentExits.Forget(), "close")
+	// what the records hold leaves the window's ledger with the window
+	self.endRecordMemory()
 	// DELIBERATELY NOT self.removeClients(removedClients) -- but the reason is
 	// worth stating, because the bare commented-out call above invited exactly
 	// the wrong fix.

@@ -89,8 +89,10 @@ package connect
 // Bounds: one entry per provider, at most cooloffMaxCount, the oldest
 // dropped first, whether or not it spans a change; an entry past the cool-off
 // is dropped when discovery reads the exclusions. The window keeps one
-// network change time, the last. The memory has its own lock and never takes
-// the window's.
+// network change time, the last. What the entries hold is counted in the
+// window's ledger while they are held, and the map, once it empties, is
+// dropped (ip_remote_multi_client_window_records.go). The memory has its own
+// lock and never takes the window's.
 //
 // Visibility: one relEvent line per action ("cooloff", action
 // note/refuse/skip/clear, and exclude with the count whenever it changes),
@@ -145,6 +147,10 @@ type destinationCooloff struct {
 	loggedExcludedCount int
 	// when the window's last network change landed; zero before the first
 	networkChangeTime time.Time
+	// the most entries the map held since it was made, and what the entries
+	// hold, counted in the window's ledger
+	peakCount int
+	memory    windowRecordMemory
 }
 
 // Notes that destination failed at failTime, keeping at most maxCount
@@ -167,6 +173,7 @@ func (self *destinationCooloff) noteJudgment(destination MultiHopId, failTime ti
 		generation:          self.generation,
 		acrossNetworkChange: acrossNetworkChange,
 	}
+	self.peakCount = max(self.peakCount, len(self.entries))
 	for maxCount < len(self.entries) {
 		var oldest MultiHopId
 		var oldestTime time.Time
@@ -177,6 +184,29 @@ func (self *destinationCooloff) noteJudgment(destination MultiHopId, failTime ti
 		}
 		delete(self.entries, oldest)
 	}
+	self.settleMemoryWithLock()
+}
+
+// Drops the map once it holds no entry, which gives its slots back, and
+// counts what the entries hold in the window's ledger: each key, kept
+// outside its slot and freed with its entry, and the slots at the most
+// entries the map held.
+//
+// called with stateLock
+func (self *destinationCooloff) settleMemoryWithLock() {
+	if len(self.entries) == 0 {
+		self.entries = nil
+		self.peakCount = 0
+	}
+	self.memory.settleWithLock(windowRecordMapByteCount(self.peakCount, len(self.entries), cooloffMapBaseByteCount, cooloffSlotByteCount, cooloffKeyByteCount))
+}
+
+// Gives back what the entries count in the window's ledger, for the window's
+// close; the cool-off counts nothing after.
+func (self *destinationCooloff) endMemory() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memory.endWithLock()
 }
 
 // Adds each provider that failed within timeout of now to excluded, drops the
@@ -198,6 +228,7 @@ func (self *destinationCooloff) addExclusionsWithLock(excluded map[MultiHopId]bo
 			count += 1
 		}
 	}
+	self.settleMemoryWithLock()
 	return count
 }
 
@@ -208,6 +239,7 @@ func (self *destinationCooloff) expireWithLock(now time.Time, timeout time.Durat
 			delete(self.entries, destination)
 		}
 	}
+	self.settleMemoryWithLock()
 }
 
 // Whether a candidate for destination that listing drew is refused at now:
@@ -232,6 +264,7 @@ func (self *destinationCooloff) clear() int {
 	defer self.stateLock.Unlock()
 	count := len(self.entries)
 	self.entries = nil
+	self.settleMemoryWithLock()
 	self.skipNext = false
 	self.loggedExcludedCount = 0
 	return count
@@ -253,9 +286,7 @@ func (self *destinationCooloff) clearForNetworkChange(changeTime time.Time) (dro
 		}
 	}
 	kept = len(self.entries)
-	if kept == 0 {
-		self.entries = nil
-	}
+	self.settleMemoryWithLock()
 	self.skipNext = false
 	self.loggedExcludedCount = 0
 	return dropped, kept
