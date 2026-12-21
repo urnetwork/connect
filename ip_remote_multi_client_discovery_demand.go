@@ -155,12 +155,17 @@ func (self *multiClientWindow) acceptDiscoveryDemandArgs(owner *multiClientEvalu
 	if !args.deferredClientArgs && self.cooloffRefuses(args.Destination, args.cooloffListing) {
 		return false
 	}
-	// Listed before the generator excluded a hop of it: the user removed the
-	// provider (RemoveProvider), or a reliability verdict cut it. Refused the
-	// same way, so a removed provider is never dialed from a listing that
-	// predates its removal. A fixed generator's deferred destination is never
-	// excluded at runtime.
-	if exclusions, ok := self.generator.(multiClientGeneratorExclusions); ok && !args.deferredClientArgs && exclusions.excludesDestination(args.Destination) {
+	// Listed before the generator excluded a hop of it, the user removed the
+	// provider (RemoveProvider), or a reliability verdict cut it; or listed
+	// before the user removed a hop of it from this window, whatever the
+	// generator excludes (ip_remote_multi_client_removed_providers.go).
+	// Refused the same way, so a removed provider is never dialed from a
+	// listing that predates its removal. A fixed generator's deferred
+	// destination is never excluded at runtime.
+	exclusions, exclusionsOk := self.generator.(multiClientGeneratorExclusions)
+	if !args.deferredClientArgs &&
+		(exclusionsOk && exclusions.excludesDestination(args.Destination) ||
+			self.removedProviders.refuses(args.Destination, args.removedProviderListing)) {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"exclusion",
 			"window", self.windowName(),

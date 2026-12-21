@@ -517,6 +517,9 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// drawn again every round, short enough that a provider that was only
 		// briefly failing is back within minutes
 		EvaluationFailureCooloff: 5 * time.Minute,
+		// far more removals than a user makes while one round's candidates
+		// are out; past it the window only refuses more
+		RemovedProviderMaxCount: 64,
 		// half the 30 s ping budget: at a 1.5 s round trip, 15 s is ten round
 		// trips, room for the contract, the post-quantum seal (two round trips
 		// and the key history fetch), the ping, and one lost round trip's 3 s
@@ -1577,6 +1580,14 @@ type MultiClientSettings struct {
 	// verdict removed (ip_remote_multi_client_cooloff.go). Non-positive
 	// disables the cool-off: the next round may offer the same provider again.
 	EvaluationFailureCooloff time.Duration
+	// RemovedProviderMaxCount is how many of the user's removals
+	// (RemoteUserNatMultiClient.RemoveProvider) a window keeps to refuse the
+	// candidates listed before them (ip_remote_multi_client_removed_providers.go).
+	// Past it the oldest removal is dropped, and every candidate listed before
+	// the dropped removal is refused instead, so a removal is never undone.
+	// Non-positive keeps none: every candidate listed before the newest
+	// removal is refused.
+	RemovedProviderMaxCount int
 	// The share of a candidate's evaluation, its ping budget (PingTimeout) at
 	// the ping's deadline, that its own carrier must have been up, and the
 	// device's link neither silent nor rebased, before an unanswered
@@ -15069,6 +15080,12 @@ type multiClientWindow struct {
 	// The providers this window found failing, left out of its discovery
 	// until their cool-off ends. Its own lock inside.
 	cooloff destinationCooloff
+
+	// --- removed providers (see ip_remote_multi_client_removed_providers.go) ---
+
+	// The providers the user removed, refused to every candidate listed
+	// before the removal. Its own lock inside.
+	removedProviders removedProviderListing
 }
 
 func newMultiClientWindow(
@@ -16032,6 +16049,10 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		listingRetired := func() bool {
 			return self.currentProfileGeneration() != listingGeneration
 		}
+		// The user's removals this round lists under, read before its
+		// discovery request: a provider removed from here is refused to the
+		// round's candidates (ip_remote_multi_client_removed_providers.go).
+		removedProviderListing := self.removedProviders.listing()
 		// Each destination carries the count of the exits the user named that
 		// it was listed under, read before its request, or as the round took
 		// the named exit it is (enumeratedDestination.stickyNamedGeneration).
@@ -16350,6 +16371,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 						cooloffListing:                 cooloffListing,
 						profileGeneration:              listingGeneration,
 						stickyNamedGeneration:          enumerated.stickyNamedGeneration,
+						removedProviderListing:         removedProviderListing,
 					}
 					if enumerated.stickyRedial {
 						// The pass that takes a named exit evaluates it alone
@@ -17814,12 +17836,17 @@ func (self *multiClientWindow) expand(
 				self.stateLock.Lock()
 				defer self.stateLock.Unlock()
 				// a provider removed while this candidate was being evaluated
-				// (RemoveProvider excludes it, then cancels the window's clients
-				// of it under this lock): read here, under the same lock as the
-				// install, either the removal's cut finds the installed client
-				// or this read finds the exclusion. A fixed generator's deferred
-				// destination is never excluded at runtime.
-				if exclusionsOk && !args.deferredClientArgs && exclusions.excludesDestination(args.Destination) {
+				// (RemoveProvider excludes it and notes it in the window, then
+				// cancels the window's clients of it under this lock): read
+				// here, under the same lock as the install, either the
+				// removal's cut finds the installed client or this read finds
+				// the removal, whatever the generator excludes
+				// (ip_remote_multi_client_removed_providers.go). A fixed
+				// generator's deferred destination is never excluded at
+				// runtime.
+				if !args.deferredClientArgs &&
+					(exclusionsOk && exclusions.excludesDestination(args.Destination) ||
+						self.removedProviders.refuses(args.Destination, args.removedProviderListing)) {
 					excluded = true
 					return
 				}
@@ -19272,8 +19299,18 @@ func (self *multiClientWindow) shuffle() {
 
 // removeProvider cancels every client routing to this egress (destination
 // tail) client id. Cancellation wakes the resize loop, which reaps the client
-// (emitting ProviderStateRemoved) and refills the window.
+// (emitting ProviderStateRemoved) and refills the window. Unless the
+// generator is a fixed destination set, a candidate of the provider listed
+// before now is never built or installed
+// (ip_remote_multi_client_removed_providers.go): noted before the window's
+// clients are read, so either the read finds an installed candidate or its
+// install finds the removal.
 func (self *multiClientWindow) removeProvider(egressClientId Id) bool {
+	if self.generator != nil {
+		if _, fixed := self.generator.FixedDestinationSize(); !fixed {
+			self.removedProviders.remove(egressClientId, self.removedProviderMaxCount())
+		}
+	}
 	// the user removed this provider, so a loss of it is not asked for again
 	if self.recentExits.ForgetProvider(egressClientId) {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
@@ -19798,6 +19835,12 @@ type multiClientChannelArgs struct {
 	// window neither builds nor admits a candidate listed before the newest
 	// (stickyNamedRefuses). Zero in every other window.
 	stickyNamedGeneration uint64
+
+	// How many providers the user had removed from the window when the
+	// destination was listed, read before the round's discovery request. The
+	// window neither builds nor admits a candidate listed before the removal
+	// of a hop of its destination (ip_remote_multi_client_removed_providers.go).
+	removedProviderListing uint64
 
 	// contractStatus preserves the identity of the channel whose contract
 	// manager emitted a result. The public constructor callback does not carry
