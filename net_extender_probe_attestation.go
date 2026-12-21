@@ -352,6 +352,10 @@ func (self *ExtenderProbeAttestation) attestNext() (bool, time.Time, bool) {
 	now := self.settings.Now()
 
 	var pickedEntry *extenderProbeAttestationEntry
+	// the entry's attestor and reporter as picked, since Add may replace the
+	// reporter while the probe runs
+	var pickedAttestor *ExtenderProbeAttestor
+	var pickedReporter *ExtenderPingReporter
 	var pickedCandidate *ExtenderCandidate
 	pickedKey := ""
 	var nextDueTime time.Time
@@ -372,6 +376,8 @@ func (self *ExtenderProbeAttestation) attestNext() (bool, time.Time, bool) {
 				if !ok || !extenderBefore(now, dueTime) {
 					if pickedEntry == nil {
 						pickedEntry = entry
+						pickedAttestor = entry.attestor
+						pickedReporter = entry.reporter
 						pickedCandidate = window[i]
 						pickedKey = key
 						self.nextEntryIndex = (entryIndex + 1) % len(entries)
@@ -406,7 +412,7 @@ func (self *ExtenderProbeAttestation) attestNext() (bool, time.Time, bool) {
 		self.settings.ProbeCountPerExtender,
 		self.settings.ProbeTimeout,
 		func(ctx context.Context, extenderConfig *ExtenderConfig) (*ExtenderLatencyProbe, error) {
-			return probeLatency(ctx, extenderConfig, pickedEntry.attestor)
+			return probeLatency(ctx, extenderConfig, pickedAttestor)
 		},
 	)
 	outcome := ExtenderPingUnattested
@@ -414,7 +420,7 @@ func (self *ExtenderProbeAttestation) attestNext() (bool, time.Time, bool) {
 		self.log.Infof("[extender]attestation probe err = %s\n", extenderErrorText(err))
 	} else {
 		for _, probe := range candidateProbe.probes {
-			pickedEntry.reporter.Report(ExtenderPingReportFromProbe(probe))
+			pickedReporter.Report(ExtenderPingReportFromProbe(probe))
 		}
 		outcome, _ = candidateProbe.outcome()
 	}
