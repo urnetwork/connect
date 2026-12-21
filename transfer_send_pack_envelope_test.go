@@ -1,13 +1,16 @@
 package connect
 
 // The envelopes of a client's own sends (Client.takeSendPack): each goes back
-// to the client's bounded pool once its Pack is done.
+// to the client's bounded pool once its Pack is done, and what an admitted
+// Pack holds while it waits for its sequence is counted in the sequence's
+// ledger (SendPack.countQueued).
 
 import (
 	"context"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -123,6 +126,60 @@ func TestClientRefusedSendReturnsItsEnvelope(t *testing.T) {
 		}
 		if string(frame.MessageBytes) != "envelope" {
 			t.Fatal("a refused send took its frame")
+		}
+	})
+}
+
+// Root cause: a sequence whose route is stalled holds its whole admission of
+// Packs, and nothing of a no-acknowledgement one was counted: 21 of them held
+// 57 KiB of pool roots and envelopes against a charge of 0. Pinned: each
+// admitted Pack counts its envelope and its frames with their pool roots, the
+// admissions' own ledger bytes do not move, and all of it is given back once
+// the route takes the Packs.
+func TestQueuedSendPacksCountInTheSequenceLedger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget := NewTransferMemoryBudget(mib(8))
+		client, destinationId, route := newSendPackEnvelopeClient(t, 1, budget)
+		// the sequence is up and its route is full
+		if !client.SendWithTimeout(newSendPackEnvelopeFrame(), destinationId, nil, 0, NoAck()) {
+			t.Fatal("the first send was refused")
+		}
+		synctest.Wait()
+		if countedByteCount := budget.CountedByteCount(); countedByteCount != 0 {
+			t.Fatalf("a written Pack still counts %d bytes", countedByteCount)
+		}
+		usedByteCount := budget.UsedByteCount()
+
+		queuedCount := 0
+		want := ByteCount(0)
+		for range 4096 {
+			frame := newSendPackEnvelopeFrame()
+			if !client.SendWithTimeout(frame, destinationId, nil, 0, NoAck()) {
+				MessagePoolReturn(frame.MessageBytes)
+				break
+			}
+			queuedCount += 1
+			want += ByteCount(unsafe.Sizeof(SendPack{})) + ByteCount(unsafe.Sizeof(protocol.Frame{})) +
+				MessagePoolRootByteCount(frame.MessageBytes)
+			synctest.Wait()
+		}
+		if queuedCount < 2 {
+			t.Fatalf("%d Packs queued behind the stalled route", queuedCount)
+		}
+		if countedByteCount := budget.CountedByteCount(); countedByteCount != want {
+			t.Errorf("%d queued Packs count %d bytes, want %d", queuedCount, countedByteCount, want)
+		}
+		if held := budget.UsedByteCount(); held != usedByteCount {
+			t.Errorf("the queued Packs moved the admitted bytes from %d to %d", usedByteCount, held)
+		}
+
+		// queued Packs can share a wire
+		for 0 < len(route) {
+			MessagePoolReturn(<-route)
+			synctest.Wait()
+		}
+		if countedByteCount := budget.CountedByteCount(); countedByteCount != 0 {
+			t.Errorf("the written Packs still count %d bytes", countedByteCount)
 		}
 	})
 }

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	// "runtime/debug"
 	// "runtime"
@@ -1424,6 +1425,9 @@ type SendPack struct {
 	// pre-sequence slot, including while a logical group is between chunks.
 	admission    *sendPackAdmission
 	admissionKey sendSchedulingKey
+	// what the Pack counts in its admission's ledger while it holds the slot
+	// (countQueued)
+	queuedByteCount ByteCount
 }
 
 func (self *SendPack) ackRecord() sendAckRecord {
@@ -1492,7 +1496,33 @@ func (self *SendPack) releaseAdmission() {
 	self.admission = nil
 	admissionKey := self.admissionKey
 	self.admissionKey = sendSchedulingKey{}
+	admission.memoryBudget.Uncount(self.queuedByteCount)
+	self.queuedByteCount = 0
 	admission.release(admissionKey)
+}
+
+// Counts what an admitted Pack holds while it waits for its sequence, until
+// it gives up its slot (releaseAdmission): the envelope, and each frame with
+// the pool root of its message. A stalled route holds a sequence's whole
+// admission this way, and a no-acknowledgement Pack is charged for nothing
+// else. A Pack the fast path writes never waits and is not counted. The
+// caller owns the Pack: this comes before its handoff.
+func (self *SendPack) countQueued() {
+	if self.admission == nil || self.admission.memoryBudget == nil {
+		return
+	}
+	byteCount := ByteCount(unsafe.Sizeof(*self))
+	for _, frame := range self.frameList() {
+		if frame == nil {
+			continue
+		}
+		byteCount += MessagePoolRootByteCount(frame.MessageBytes)
+		if frame != &self.singleFrameValue {
+			byteCount += ByteCount(unsafe.Sizeof(*frame))
+		}
+	}
+	self.queuedByteCount = byteCount
+	self.admission.memoryBudget.Count(byteCount)
 }
 
 func (self *SendPack) releaseRaw() {
@@ -8719,12 +8749,12 @@ func newSendSequenceWithLogicalLane(
 		packs:                          packs,
 		protocolPacks:                  protocolPacks,
 		preparedHandoffWake:            make(chan struct{}, 1),
-		packAdmission:                  newSendPackAdmission(sequenceBufferSize),
+		packAdmission:                  newCountedSendPackAdmission(sequenceBufferSize, sendBufferSettings.ResendQueueBudget),
 		immediateSendLimit:             max(1, sequenceBufferSize),
 		fifoRepair:                     fifoRepairState{maxItems: max(2, sendBufferSettings.FifoRepairMaxItems)},
 		// A zero-buffer protocol handoff has one active raw owner and no
 		// queued owner; a blocked lifecycle Pack cannot grow a hidden queue.
-		protocolAdmission: newSendPackAdmission(max(1, sequenceBufferSize)),
+		protocolAdmission: newCountedSendPackAdmission(max(1, sequenceBufferSize), sendBufferSettings.ResendQueueBudget),
 		ackWindow:         newSequenceAckWindow(),
 		resendQueue:       newResendQueue(resendQueueBudget, resendQueueMinByteCount),
 		// each entry's earliest end, the short bound included
@@ -9405,6 +9435,7 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 		}
 		return false, err
 	}
+	sendPack.countQueued()
 	queued := false
 	groupAdmissionTarget, _ := sendPack.ackTarget.(sendGroupAdmissionTarget)
 	sendPack.ackRecord().preparedHandoff().bindSequence(self.preparedHandoffWake)
