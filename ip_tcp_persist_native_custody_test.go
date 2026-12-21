@@ -964,11 +964,21 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		admission.mutex.Lock()
 		protocolCount, protocolCapacity, protocolWaiters := admission.count, admission.capacity, len(admission.waiters)
 		admission.mutex.Unlock()
-		if protocolCount != 1 || protocolCapacity != 1 || protocolWaiters != 0 ||
-			wire.sequence.immediateSendLimit != 1 || f.protocolSeedWire.Load() != nil || wire.sequence.resendQueue.Len() != 1 {
-			t.Fatalf("actual protocol pressure lacks retained1/raw1 custody: count=%d cap=%d waiters=%d", protocolCount, protocolCapacity, protocolWaiters)
+		// The send loop owns the resend queue, and a due recovery detaches the
+		// held original while it rewrites it. The queue's lock covers the
+		// queue and the detached identity together (detachResendItem).
+		queue := wire.sequence.resendQueue
+		queue.stateLock.Lock()
+		retainedCount := queue.Len()
+		if wire.sequence.detachedAck.active {
+			retainedCount++
 		}
-		t.Logf("actual protocol capacity: retained=%d raw=%d/%d DATA_gate_closed=%t", wire.sequence.resendQueue.Len(), protocolCount, protocolCapacity, wire.sequence.resendCapacityUnavailable.Load())
+		queue.stateLock.Unlock()
+		if protocolCount != 1 || protocolCapacity != 1 || protocolWaiters != 0 ||
+			wire.sequence.immediateSendLimit != 1 || f.protocolSeedWire.Load() != nil || retainedCount != 1 {
+			t.Fatalf("actual protocol pressure lacks retained1/raw1 custody: retained=%d count=%d cap=%d waiters=%d", retainedCount, protocolCount, protocolCapacity, protocolWaiters)
+		}
+		t.Logf("actual protocol capacity: retained=%d raw=%d/%d DATA_gate_closed=%t", retainedCount, protocolCount, protocolCapacity, wire.sequence.resendCapacityUnavailable.Load())
 		if number, retained := wire.sequence.retainedAckSequenceNumber(wire.message); !retained || number != wire.number || f.held.Load() == nil {
 			t.Fatal("held zero-window ACK lost its exact queued/detached retry owner")
 		}
