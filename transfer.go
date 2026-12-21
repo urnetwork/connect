@@ -11003,10 +11003,19 @@ type sequenceDeadlineTimer struct {
 	wake <-chan time.Time
 	// the deadline armed and not yet taken as a wake; zero when none is
 	armedDeadline time.Time
+	// where the timer census counts the stop of a pending timer
+	censusSite TimerCensusSite
 }
 
 func newSequenceDeadlineTimer() *sequenceDeadlineTimer {
-	return &sequenceDeadlineTimer{}
+	return newCensusSequenceDeadlineTimer(TimerCensusSiteSequenceDeadlineTimer)
+}
+
+// newSequenceDeadlineTimer for an owner with a timer census site of its own.
+func newCensusSequenceDeadlineTimer(site TimerCensusSite) *sequenceDeadlineTimer {
+	return &sequenceDeadlineTimer{
+		censusSite: site,
+	}
 }
 
 // Makes the next wake come no later than deadline. Reports whether it moved
@@ -11037,7 +11046,7 @@ func (self *sequenceDeadlineTimer) armBy(deadline time.Time) bool {
 		// the stopped pending timer waits in its P's heap until its time or a
 		// walk, which the timer census counts; the Reset above meets a timer
 		// that fired, in no heap, an insert it does not count
-		censusTimerStop(TimerCensusSiteSequenceDeadlineTimer)
+		censusTimerStop(self.censusSite)
 	}
 	self.timer = time.NewTimer(time.Until(deadline))
 	self.wake = self.timer.C
@@ -11052,7 +11061,7 @@ func (self *sequenceDeadlineTimer) woke() {
 
 func (self *sequenceDeadlineTimer) stop() {
 	if self.timer != nil && self.timer.Stop() {
-		censusTimerStop(TimerCensusSiteSequenceDeadlineTimer)
+		censusTimerStop(self.censusSite)
 	}
 }
 
@@ -17264,7 +17273,9 @@ type ReceiveBufferSettings struct {
 	beforeAckWorkerStopForTest         func(receiveSequenceId)
 	afterAckWriterOpenForTest          func(receiveSequenceId, MultiRouteWriter)
 	afterAckWritesCanceledForTest      func(receiveSequenceId)
-	// Nil observer counts each arm of the ACK worker's compression timer.
+	// Nil observer counts each arm of the ACK worker's compression and quiet
+	// head timers: a timer created, one reset after its fire was taken, or a
+	// pending one replaced for an earlier deadline.
 	afterAckCompressTimerArmForTest func(receiveSequenceId)
 	// Nil observer exposes an idle check while producer admission is held.
 	afterIdleCloseForTest func(receiveSequenceId, bool)
@@ -19213,27 +19224,28 @@ func (self *ReceiveSequence) Run() {
 			return writeErr
 		}
 
-		// reusable ack-compress timer (avoids a per-iteration time.After alloc on
-		// the ack hot path). created already-fired; a wait moves it only when its
-		// deadline differs from the one armed (go1.23+ delivers no stale fire
-		// after Reset). A wait woken without a new deadline, by the quantum
-		// signal or a drained cancellation, keeps the timer it armed: a Reset
-		// of the unfired timer would modify the runtime's heap for nothing.
-		ackCompressTimer := time.NewTimer(0)
-		defer ackCompressTimer.Stop()
-		// the deadline the timer is armed for and has not delivered; zero when none
-		ackCompressTimerDeadline := time.Time{}
-		armAckCompressTimer := func(deadline time.Time) <-chan time.Time {
-			if !deadline.Equal(ackCompressTimerDeadline) {
-				timeout := time.Until(deadline)
-				ackCompressTimer.Reset(timeout)
-				censusTimerReset(TimerCensusSiteAckCompressTimer, timeout)
-				ackCompressTimerDeadline = deadline
-				if self.receiveBufferSettings.afterAckCompressTimerArmForTest != nil {
-					self.receiveBufferSettings.afterAckCompressTimerArmForTest(self.id())
-				}
+		// The waits' two lazily armed deadlines (sequenceDeadlineTimer): the
+		// compression deadline, which a retry's not-before shares, and a burst's
+		// quiet head deadline. A wait waits on the one due first. Each timer's
+		// deadlines move only later in practice, so a wait keeps a pending timer
+		// armed for an earlier deadline and takes its fire as a recheck; a
+		// timer is reset only once its fire was taken, when it is in no P's
+		// heap, and an earlier deadline would replace a pending timer. One
+		// timer for both, reset for each new deadline, moved a pending timer
+		// whenever a quiet head came due before the compression deadline or a
+		// turn ended early, and once a moved deadline came the runtime walked
+		// its P's whole timer heap (server CPUOPT21). A wait woken with its
+		// deadline unchanged, by the quantum signal or a drained cancellation,
+		// arms nothing.
+		ackCompressTimer := newCensusSequenceDeadlineTimer(TimerCensusSiteAckCompressTimer)
+		defer ackCompressTimer.stop()
+		ackQuietTimer := newCensusSequenceDeadlineTimer(TimerCensusSiteAckCompressTimer)
+		defer ackQuietTimer.stop()
+		armAckCompressTimer := func(timer *sequenceDeadlineTimer, deadline time.Time) <-chan time.Time {
+			if timer.armBy(deadline) && self.receiveBufferSettings.afterAckCompressTimerArmForTest != nil {
+				self.receiveBufferSettings.afterAckCompressTimerArmForTest(self.id())
 			}
-			return ackCompressTimer.C
+			return timer.wake
 		}
 		var ackScratch [ackResponseMaxCount]sequenceAck
 		lastAckWriteTime := time.Time{}
@@ -19373,7 +19385,7 @@ func (self *ReceiveSequence) Run() {
 
 			if !retryNotBefore.IsZero() {
 				if wait := time.Until(retryNotBefore); wait > 0 {
-					retryReached := armAckCompressTimer(retryNotBefore)
+					retryReached := armAckCompressTimer(ackCompressTimer, retryNotBefore)
 					select {
 					case <-ctxDone:
 						drainCanceledSequence()
@@ -19381,7 +19393,8 @@ func (self *ReceiveSequence) Run() {
 						drainAndStop()
 						return
 					case <-retryReached:
-						ackCompressTimerDeadline = time.Time{}
+						// an earlier deadline's fire rechecks the retry's
+						ackCompressTimer.woke()
 					}
 					continue
 				}
@@ -19462,10 +19475,12 @@ func (self *ReceiveSequence) Run() {
 						break
 					}
 					deadline := compressDeadline
+					deadlineTimer := ackCompressTimer
 					if !quietDeadline.IsZero() && quietDeadline.Before(deadline) {
 						deadline = quietDeadline
+						deadlineTimer = ackQuietTimer
 					}
-					deadlineReached := armAckCompressTimer(deadline)
+					deadlineReached := armAckCompressTimer(deadlineTimer, deadline)
 					if self.receiveBufferSettings.beforeAckCompressWaitForTest != nil {
 						self.receiveBufferSettings.beforeAckCompressWaitForTest(self.id())
 					}
@@ -19477,7 +19492,9 @@ func (self *ReceiveSequence) Run() {
 						drainAndStop()
 						return
 					case <-deadlineReached:
-						ackCompressTimerDeadline = time.Time{}
+						// the loop rechecks: an earlier deadline's fire, kept
+						// for this one, waits again
+						deadlineTimer.woke()
 					case <-self.ackWindow.HeadQuietNotify():
 					case <-self.ackWindow.GapNotify():
 						break compressWait

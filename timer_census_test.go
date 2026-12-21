@@ -339,10 +339,11 @@ func TestTimerCensusCountsTheReceiveDeliveryTimer(t *testing.T) {
 	})
 }
 
-// The ACK worker resets its compression timer once per new compression
-// deadline, and each Reset counts under the ACK compression site, for exactly
-// the time left to that deadline.
-func TestTimerCensusCountsTheAckCompressTimer(t *testing.T) {
+// The ACK worker's waits arm sequence deadline timers, which never move a
+// pending timer: a wait's arm creates a timer or resets one whose fire was
+// taken, an insert the census does not count, and the worker's end stops the
+// timer it left pending, a stop under the ACK compression site.
+func TestTimerCensusCountsOnlyTheAckCompressTimerStops(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	recorder := installTimerCensusRecorder(t, 1)
 	synctest.Test(t, func(t *testing.T) {
@@ -353,6 +354,11 @@ func TestTimerCensusCountsTheAckCompressTimer(t *testing.T) {
 			armsLock.Lock()
 			defer armsLock.Unlock()
 			return arms
+		}
+		resetsAtSite := func() []timerCensusRecord {
+			return recorder.matching(func(record timerCensusRecord) bool {
+				return record.site == TimerCensusSiteAckCompressTimer && !record.stop
+			})
 		}
 		sequence := newAckGapTestSequence(t, func(settings *ReceiveBufferSettings) {
 			settings.AckCompressTimeout = compressTimeout
@@ -366,30 +372,47 @@ func TestTimerCensusCountsTheAckCompressTimer(t *testing.T) {
 		// the idle head ack leaves at once, and starts the interval
 		sequence.prime(t)
 
-		// a selective ACK 300 ms in waits for the rest of the interval
-		const firstWait = compressTimeout - 300*time.Millisecond
+		// a selective ACK 300 ms in waits for the rest of the interval on a
+		// new timer
 		time.Sleep(300 * time.Millisecond)
 		sequence.updateSelective(2)
 		synctest.Wait()
 		if armCount() != 1 {
 			t.Fatalf("the compression wait armed its timer %d times, want 1", armCount())
 		}
-		requireTimerCensusResets(t, recorder, "the first compression wait", TimerCensusSiteAckCompressTimer, firstWait, 1)
 
 		// it leaves at the deadline, and one 450 ms into the next interval
-		// waits for that interval's rest
-		time.Sleep(firstWait)
+		// waits on the timer the first wait's fire left in no heap
+		time.Sleep(compressTimeout - 300*time.Millisecond)
 		if _, ok := sequence.readAck(t, time.Second); !ok {
 			t.Fatal("the selective ACK did not leave at its compression deadline")
 		}
-		const secondWait = compressTimeout - 450*time.Millisecond
 		time.Sleep(450 * time.Millisecond)
 		sequence.updateSelective(3)
 		synctest.Wait()
 		if armCount() != 2 {
 			t.Fatalf("the compression waits armed the timer %d times, want 2", armCount())
 		}
-		requireTimerCensusResets(t, recorder, "the second compression wait", TimerCensusSiteAckCompressTimer, secondWait, 1)
+		if resets := resetsAtSite(); len(resets) != 0 {
+			t.Fatalf("the census counted %d Resets at the ACK compression site, want none: a wait never moves a pending timer", len(resets))
+		}
+		if stops := recorder.stops(TimerCensusSiteAckCompressTimer); len(stops) != 0 {
+			t.Fatalf("the waits counted %d stops, want none", len(stops))
+		}
+
+		// the worker ends with the second wait's timer pending and stops it
+		sequence.receiveSequence.Cancel()
+		<-sequence.receiveSequence.exit
+		stops := recorder.stops(TimerCensusSiteAckCompressTimer)
+		if len(stops) != 1 {
+			t.Fatalf("the worker's end counted %d stops, want 1", len(stops))
+		}
+		if stops[0].horizon != 0 || stops[0].count != 1 {
+			t.Fatalf("the stop was recorded as %+v, want no horizon and one change", stops[0])
+		}
+		if resets := resetsAtSite(); len(resets) != 0 {
+			t.Fatalf("the census counted %d Resets at the ACK compression site, want none", len(resets))
+		}
 	})
 }
 
