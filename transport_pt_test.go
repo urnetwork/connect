@@ -573,9 +573,6 @@ func ptEncodeDecodeTest(t *testing.T, ipVersion int, clientPtMode PacketTranslat
 						return
 					}
 					readData = append(readData, buf[:m]...)
-
-					// fmt.Printf("read[%d]\n", m)
-					fmt.Printf("+")
 				}
 
 				if !bytes.Equal(data, readData) {
@@ -684,9 +681,6 @@ func ptEncodeDecodeTest(t *testing.T, ipVersion int, clientPtMode PacketTranslat
 				}
 				// AssertEqual(t, err, nil)
 				readData = append(readData, buf[:m]...)
-
-				// fmt.Printf("read[%d]\n", m)
-				fmt.Printf(".")
 			}
 
 			if !bytes.Equal(data, readData) {
@@ -715,7 +709,6 @@ func ptEncodeDecodeTest(t *testing.T, ipVersion int, clientPtMode PacketTranslat
 
 			return true
 		})
-		fmt.Printf("\n")
 		if !success {
 			t.FailNow()
 		}
@@ -789,7 +782,7 @@ func runPacketTranslationAttempts(
 		if attemptIndex+1 == attempts {
 			return false
 		}
-		fmt.Printf("\nconnection issue. retry.\n")
+		fmt.Printf("connection issue. retry.\n")
 		timer := time.NewTimer(retryDelay)
 		select {
 		case <-ctx.Done():
@@ -935,7 +928,10 @@ type packetLossSchedule struct {
 }
 
 // Deterministically impairs one of every n packets without changing buffers
-// owned by PacketConn callers. Its methods are safe for concurrent use.
+// owned by PacketConn callers. It prints nothing: its reads and writes run on
+// the QUIC transport's goroutines, which can outlive a test's last output
+// line, and an unterminated mark ran into the test's own "--- PASS" line.
+// Its methods are safe for concurrent use.
 type packetLossPacketConn struct {
 	n          int
 	packetConn net.PacketConn
@@ -1004,9 +1000,7 @@ func (self *packetLossPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err 
 			if 0 < n {
 				p[0] ^= 0xff
 			}
-			fmt.Printf("s")
 		case packetLossDrop:
-			fmt.Printf("d")
 			continue
 		}
 		return
@@ -1021,10 +1015,8 @@ func (self *packetLossPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err e
 		if 0 < len(wirePacket) {
 			wirePacket[0] ^= 0xff
 		}
-		fmt.Printf("s")
 		return self.packetConn.WriteTo(wirePacket, addr)
 	case packetLossDrop:
-		fmt.Printf("d")
 		return len(p), nil
 	}
 
