@@ -1,8 +1,8 @@
 package connect
 
 // A local user nat's flow counters: how many flows it holds, the most it has
-// held at once, and what it refused or evicted for want of room. They are
-// fixed-size atomics shared by every dispatch shard and address family, so
+// held at once, and what it refused, dropped or evicted for want of room. They
+// are fixed-size atomics shared by every dispatch shard and address family, so
 // reading them never takes a flow table's lock and they retain no flow
 // details. A flow is counted while it is in its buffer's flow index: from the
 // moment its claim is admitted and it is indexed until it is removed from the
@@ -15,7 +15,7 @@ import (
 
 // A snapshot of a local user nat's flows (LocalUserNat.FlowStats). Counts of
 // flows are the current number in the nat's flow indexes; peaks are the most
-// held at once since the nat was created; refusals and evictions are
+// held at once since the nat was created; refusals, drops and evictions are
 // cumulative.
 type LocalUserNatFlowStats struct {
 	// flows held now, by protocol and in all
@@ -41,6 +41,12 @@ type LocalUserNatFlowStats struct {
 	// had room for when the refusal read it, so a parent ledger (the
 	// owner's transfer root) refused. A racy read, for diagnosis only.
 	ParentLedgerRefusalCount uint64
+	// egress packets dropped because their open flow's send queue was full:
+	// the dispatch shard hands a packet to its flow without waiting, so a flow
+	// whose upstream stopped reading never holds up other flows' packets. A
+	// TCP source resends what was dropped; a UDP datagram or echo is lost, as
+	// at any full queue.
+	FlowQueueFullDropCount uint64
 	// open flows closed to make room for a new one under a flow cap
 	// (GlobalLimit or UserLimit)
 	UdpFlowLimitEvictionCount  uint64
@@ -60,6 +66,7 @@ type natFlowCounters struct {
 	peakFlowCount            atomic.Int64
 	packetLedgerRefusalCount atomic.Uint64
 	parentLedgerRefusalCount atomic.Uint64
+	flowQueueFullDropCount   atomic.Uint64
 
 	udp  natProtocolFlowCounters
 	tcp  natProtocolFlowCounters
@@ -160,6 +167,14 @@ func (self *natProtocolFlowCounters) packetLedgerRefused(budget *TransferMemoryB
 	self.all.packetsLedgerRefused(budget, byteCount, 1)
 }
 
+// An egress packet was dropped because its open flow's send queue was full.
+func (self *natProtocolFlowCounters) flowQueueFullDropped() {
+	if self == nil {
+		return
+	}
+	self.all.flowQueueFullDropCount.Add(1)
+}
+
 // This nat's flows, peaks, refusals and evictions, and its ledger's use. Safe
 // for concurrent use; allocates nothing.
 func (self *LocalUserNat) FlowStats() LocalUserNatFlowStats {
@@ -178,6 +193,7 @@ func (self *LocalUserNat) FlowStats() LocalUserNatFlowStats {
 		IcmpFlowLedgerRefusalCount: c.icmp.flowLedgerRefusalCount.Load(),
 		PacketLedgerRefusalCount:   c.packetLedgerRefusalCount.Load(),
 		ParentLedgerRefusalCount:   c.parentLedgerRefusalCount.Load(),
+		FlowQueueFullDropCount:     c.flowQueueFullDropCount.Load(),
 		UdpFlowLimitEvictionCount:  c.udp.flowLimitEvictionCount.Load(),
 		TcpFlowLimitEvictionCount:  c.tcp.flowLimitEvictionCount.Load(),
 		IcmpFlowLimitEvictionCount: c.icmp.flowLimitEvictionCount.Load(),

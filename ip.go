@@ -1766,8 +1766,22 @@ func sendShard(ipPacket []byte, shardCount int) int {
 	return int(hash % uint32(shardCount))
 }
 
+// One shard serves every flow pinned to it, so it never waits on one flow: it
+// hands each packet to its flow's send queue without waiting
+// (flowHandoffTimeout), and a flow whose queue is full, its upstream having
+// stopped reading, drops the packet, counted (FlowQueueFullDropCount). The
+// source's TCP resends a dropped segment, a SYN or FIN among them, as after
+// any loss, the way reliable ingress retries a refusal. A reset, and a pure
+// ACK on an established flow, never enter the queue (tcpSendWithOwner), and a
+// new flow's SYN is the first item in its empty queue. A dropped UDP datagram
+// or echo is lost, as at any full queue. Waiting the flow's WriteTimeout held
+// every other flow's packets, the ACKs their downloads need among them, for
+// up to 60 s behind one stalled upload (owner 2026-12-21: shared pumps never
+// block on one flow).
 func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	defer self.cancel()
+	// never wait on a flow's send queue (above)
+	const flowHandoffTimeout time.Duration = 0
 	ipv4Fragments := newIpv4FragmentReassembler()
 	if self.settings.MemoryBudget != nil {
 		ipv4Fragments.maxRetainedBytes = natMemoryFragmentBytes
@@ -1881,7 +1895,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&udpPacket,
-						self.settings.UdpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -1912,7 +1926,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&tcpPacket,
-						self.settings.TcpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -1958,7 +1972,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&icmpPacket,
-						self.settings.IcmpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -2005,7 +2019,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&udpPacket,
-						self.settings.UdpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -2036,7 +2050,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&tcpPacket,
-						self.settings.TcpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -2087,7 +2101,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&icmpPacket,
-						self.settings.IcmpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -3368,7 +3382,11 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	if before := self.udpBufferSettings.beforeSequenceSendForTest; before != nil {
 		before(sequence)
 	}
-	if success, err := sequence.send(sendItem, timeout); err == nil {
+	if success, full, err := sequence.sendReportingFull(sendItem, timeout); err == nil {
+		if full {
+			// dropped: the caller returns the datagram
+			self.flowCounters.flowQueueFullDropped()
+		}
 		accepted = success
 		return success, nil
 	} else if sequence == createdSequence {
@@ -3381,7 +3399,11 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			return false, nil
 		}
 		var err error
-		accepted, err = sequence.send(sendItem, timeout)
+		var full bool
+		accepted, full, err = sequence.sendReportingFull(sendItem, timeout)
+		if full {
+			self.flowCounters.flowQueueFullDropped()
+		}
 		return accepted, err
 	}
 }
@@ -3692,68 +3714,77 @@ func (self *UdpSequence) detachMemoryIndex() {
 }
 
 func (self *UdpSequence) send(sendItem *UdpSendItem, timeout time.Duration) (bool, error) {
+	accepted, _, err := self.sendReportingFull(sendItem, timeout)
+	return accepted, err
+}
+
+// As send, and whether a refusal was the queue still full at the timeout (at
+// once for zero), which leaves sendItem with its caller.
+func (self *UdpSequence) sendReportingFull(sendItem *UdpSendItem, timeout time.Duration) (accepted bool, full bool, err error) {
 	if !self.startRetirementOperation() {
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	}
 	defer self.finishRetirementOperation()
 	if self.sharedSocketLifecycle {
-		return self.sendSharedSocket(sendItem)
+		// a synchronous socket write, with no queue to be full
+		accepted, err = self.sendSharedSocket(sendItem)
+		return accepted, false, err
 	}
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 	self.transferState.update(sendItem.source, sendItem.transferKey)
 
 	if !self.idleCondition.UpdateOpen() {
-		return false, nil
+		return false, false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	// fast path without arming a timer
 	select {
 	case self.sendItems <- sendItem:
-		return true, nil
+		return true, false, nil
 	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		default:
-			return false, nil
+			return false, true, nil
 		}
 	} else {
 		timeoutChan := resetOrCreateTimer(&self.sendTimer, timeout)
 		select {
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
 			self.sendTimer.Stop()
-			return true, nil
+			return true, false, nil
 		case <-timeoutChan:
-			return false, nil
+			return false, true, nil
 		}
 	}
 }
@@ -5328,7 +5359,8 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		ipPacket:    ipPacket,
 	}
 	var err error
-	accepted, err = sequence.send(sendItem, timeout)
+	var full bool
+	accepted, full, err = sequence.sendReportingFull(sendItem, timeout)
 	if !accepted && recheckRetirement && sequence.ctx.Err() != nil {
 		// Retirement can race the lookup above. Recheck the map and source
 		// authority before applying the same missing-owner reset decision.
@@ -5345,6 +5377,11 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// attempt; retrying later could feed these bytes to the successor.
 			return false, errReliableIngressNoFlow
 		}
+	}
+	if !accepted && full && credit == nil {
+		// dropped: the caller returns the packet, and the source's TCP resends
+		// it. A prepaid caller keeps its packet and retries.
+		self.flowCounters.flowQueueFullDropped()
 	}
 	if accepted && credit != nil {
 		*credit = natMemoryReservation{}
@@ -5809,62 +5846,69 @@ func newTcpSequenceWithTransferKey(
 }
 
 func (self *TcpSequence) send(sendItem *TcpSendItem, timeout time.Duration) (bool, error) {
+	accepted, _, err := self.sendReportingFull(sendItem, timeout)
+	return accepted, err
+}
+
+// As send, and whether a refusal was the queue still full at the timeout (at
+// once for zero), which leaves sendItem with its caller.
+func (self *TcpSequence) sendReportingFull(sendItem *TcpSendItem, timeout time.Duration) (accepted bool, full bool, err error) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 	sendItem.admissionCapacity = self.admissionCapacity
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 	self.transferState.update(sendItem.source, sendItem.transferKey)
 
 	if !self.idleCondition.UpdateOpen() {
-		return false, nil
+		return false, false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	// fast path without arming a timer
 	select {
 	case self.sendItems <- sendItem:
-		return true, nil
+		return true, false, nil
 	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		default:
-			return false, nil
+			return false, true, nil
 		}
 	} else {
 		timeoutChan := resetOrCreateTimer(&self.sendTimer, timeout)
 		select {
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
 			self.sendTimer.Stop()
-			return true, nil
+			return true, false, nil
 		case <-timeoutChan:
-			return false, nil
+			return false, true, nil
 		}
 	}
 }
