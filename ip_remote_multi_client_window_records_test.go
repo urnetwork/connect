@@ -311,3 +311,31 @@ func TestMemoryBoundWindowStickyPlaceTriesAreCountedUntilTheWindowCloses(t *test
 		},
 	)
 }
+
+// The recent evaluation failures (windowFailureRecorder,
+// ip_remote_multi_client_outcome.go): each failure's time, up to
+// windowFailureMaxPerClass (256) of each class, trimmed to the last minute
+// when the stall reason is read. What the lists hold is counted in the
+// window's ledger at every count up to and past the bound, given back when
+// the minute has passed, and given back when the window closes.
+func TestMemoryBoundWindowFailuresAreCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"failures",
+		[]int{1, 9, 65, 256, 257, 600},
+		func(window *multiClientWindow, count int) {
+			for class := range windowFailureClassCount {
+				for range count {
+					window.failures.record(class, time.Now())
+				}
+			}
+		},
+		func(window *multiClientWindow) {
+			// the stall reason read once every failure is past the horizon
+			window.failures.counts(time.Now().Add(windowFailureHorizon + time.Nanosecond))
+		},
+	)
+}

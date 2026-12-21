@@ -5,12 +5,13 @@ package connect
 //
 // Beside its exits, a window keeps records for its whole life, each bounded
 // by a cap of its own: the user's removals (removedProviderListing), the
-// cool-off (destinationCooloff), and Fixed IP's exits due and waited for, the
+// cool-off (destinationCooloff), Fixed IP's exits due and waited for, the
 // backup it dialed and the tries of a backup place
-// (ip_remote_multi_client_sticky_backup.go), among others. None was counted
-// in a ledger, so on the iOS network extension, which iOS kills at 50 MB,
-// what they held grew uncounted: at their caps 3.3 KB of removals and 16.9 KB
-// of cool-off a window, the measured live heap.
+// (ip_remote_multi_client_sticky_backup.go), and the recent evaluation
+// failures (windowFailureRecorder), among others. None was counted in a
+// ledger, so on the iOS network extension, which iOS kills at 50 MB, what
+// they held grew uncounted: at their caps 3.3 KB of removals, 16.9 KB of
+// cool-off and up to 54 KB of failures a window, the measured live heap.
 //
 // Each record now counts what it holds in the ledger the window's channels
 // count their stats windows in (MultiClientSettings.FlowMemoryBudget), as
@@ -28,6 +29,10 @@ package connect
 // record counts its slots at the most entries it held since the map was
 // made, and its entries as they are held; a record that empties drops its
 // map, which gives the slots back.
+
+import (
+	"time"
+)
 
 // Estimates of Go object sizes, for the window records, measured as the live
 // heap of maps grown entry by entry to 1, 2, 7 to 9, 13 to 15, 27 to 29, 55
@@ -52,7 +57,7 @@ package connect
 //   - a Fixed IP backup's spec, 40 B in the 48 B size class, each of its
 //     ids, 16 B, and its transport hint, 24 B in the 32 B size class;
 //   - a slice's backing array, its capacity in elements and one more, for its
-//     size class's rounding: a destination (MultiHopId) is 152 B.
+//     size class's rounding: a destination (MultiHopId) is 152 B, a time 24 B.
 const (
 	removedProviderMapBaseByteCount  ByteCount = 256
 	removedProviderSlotByteCount     ByteCount = 64
@@ -66,6 +71,7 @@ const (
 	providerSpecByteCount            ByteCount = 48
 	transportHintByteCount           ByteCount = 32
 	multiHopIdByteCount              ByteCount = 152
+	timeByteCount                    ByteCount = 24
 )
 
 // What one of a window's records counts in the window's ledger. Guarded by
@@ -179,6 +185,19 @@ func windowRecordProviderSpecByteCount(spec *ProviderSpec) ByteCount {
 	return byteCount
 }
 
+// Appends value to a list trimmed at its front, and returns the list and the
+// capacity its backing array was given when it last grew: a trim at the
+// front keeps the array until an append outgrows it, so that is what the
+// list holds.
+func appendWindowRecordTime(times []time.Time, allocatedCount int, value time.Time) ([]time.Time, int) {
+	grows := len(times) == cap(times)
+	times = append(times, value)
+	if grows {
+		allocatedCount = cap(times)
+	}
+	return times, allocatedCount
+}
+
 // Hands each record the window's ledger. Called by the constructor, before
 // the window's goroutines start.
 func (self *multiClientWindow) initRecordMemory() {
@@ -194,6 +213,9 @@ func (self *multiClientWindow) initRecordMemory() {
 	self.stickyPrimary.memory.budget = budget
 	self.stickyBackupHeld.memory.budget = budget
 	self.stickyPlaceTries.memory.budget = budget
+	if self.failures != nil {
+		self.failures.memory.budget = budget
+	}
 }
 
 // Gives back all the window's records count, and ends their counts: the
@@ -207,4 +229,5 @@ func (self *multiClientWindow) endRecordMemory() {
 	self.stickyPrimary.endMemory()
 	self.stickyBackupHeld.endMemory()
 	self.stickyPlaceTries.endMemory()
+	self.failures.endMemory()
 }
