@@ -21,7 +21,7 @@ func TestDnsCarrierRequiresCompleteHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, data, _, err, other, _ := decodeDnsRequest(wire, [1024]byte{}, tlds); err == nil || data != nil || other {
+	if _, _, data, _, err, other, _ := decodeDnsRequest(wire, make([]byte, dnsCarrierCodecByteCount), tlds); err == nil || data != nil || other {
 		t.Errorf("short request header returned %d bytes, other=%v, err=%v", len(data), other, err)
 	}
 	answer := dnsmessage.Message{Header: dnsmessage.Header{Response: true}, Answers: []dnsmessage.Resource{{
@@ -32,7 +32,7 @@ func TestDnsCarrierRequiresCompleteHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, data, err := decodeDnsResponse(wire, [1024]byte{}, tlds); err == nil || data != nil {
+	if _, _, _, data, err := decodeDnsResponse(wire, make([]byte, dnsCarrierCodecByteCount), tlds); err == nil || data != nil {
 		t.Errorf("short response header returned %d bytes, err=%v", len(data), err)
 	}
 }
@@ -50,7 +50,7 @@ func TestDnsCarrierBoundsQuestionCount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err, other, _ := decodeDnsRequest(wire, [1024]byte{}, [][]byte{[]byte("carrier.example.")})
+		_, _, _, _, err, other, _ := decodeDnsRequest(wire, make([]byte, dnsCarrierCodecByteCount), [][]byte{[]byte("carrier.example.")})
 		if count == 1 && (!other || err != nil) || count == 3 && err == nil {
 			t.Errorf("%d questions returned other=%v, err=%v", count, other, err)
 		}
@@ -117,7 +117,7 @@ func TestDnsResponseCapacityAndAnswerCount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, got, err := decodeDnsResponse(wire, [1024]byte{}, [][]byte{tld})
+		_, _, _, got, err := decodeDnsResponse(wire, make([]byte, dnsCarrierCodecByteCount), [][]byte{tld})
 		if tc.valid && (err != nil || !bytes.Equal(got, body[headerBytes:])) || !tc.valid && (err == nil || got != nil) {
 			t.Errorf("size %d answers %d returned %d bytes, err %v", tc.size, tc.count, len(got), err)
 		}
@@ -146,7 +146,7 @@ func TestDnsClientServesNextResponseAfterRefusal(t *testing.T) {
 	}
 	h := dnsCarrierTestHeader(12, 1, 0)
 	body := []byte("next client response")
-	_, wire, err := encodeDnsResponse(7, h, h, body, [1024]byte{}, tld, true)
+	_, wire, err := encodeDnsResponse(7, h, h, body, make([]byte, dnsCarrierCodecByteCount), tld, true)
 	if err != nil {
 		t.Fatal(err)
 	}

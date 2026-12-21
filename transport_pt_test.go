@@ -1260,7 +1260,7 @@ func TestPacketTranslationDeliversOtherDnsQueries(t *testing.T) {
 // translation packet and be dropped, so the forwarder never saw it.
 func TestPacketTranslationDeliversTxtQueriesOutsideTheEncodingTld(t *testing.T) {
 	tlds := [][]byte{[]byte("pt.example.")}
-	var decodeBuf [1024]byte
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 
 	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x5151})
 	builder.EnableCompression()

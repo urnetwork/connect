@@ -1570,6 +1570,13 @@ func MessagePoolGetDetailedWithTag(n int, tag uint8) ([]byte, bool) {
 	return poolMessage[:n], false
 }
 
+// The size of the largest class: MessagePoolGet takes a request of at most
+// this many bytes from a pool, and allocates a longer one outside the pools.
+func messagePoolLargestClassByteCount() int {
+	orderedMessagePools := orderedMessagePools()
+	return orderedMessagePools[len(orderedMessagePools)-1].size
+}
+
 // allocations larger than every size class are never pooled. tracked so the
 // stats show whether the classes are absorbing the message traffic.
 var unpooledTakenCount atomic.Uint64

@@ -29,7 +29,10 @@ type H1MessageConn interface {
 
 // FramedMessageConn has one reader and one writer, which may run concurrently.
 // Each stream has a fixed, negotiated wire format and explicit admission cap.
-// The writer lazily owns 16 KiB scratch. Larger compact frames use Framer's
+// The writer coalesces at most 16 KiB a physical write. A write that fits the
+// largest message pool class encodes into a pooled buffer it returns before
+// WriteMessages goes on; a larger one encodes into the writer's own 16 KiB
+// scratch, made at the first such write. Larger compact frames use Framer's
 // split path; larger XL frames use a full frame-local temporary buffer that is
 // released on return. Read state never retains an application message.
 type FramedMessageConn struct {
@@ -38,10 +41,13 @@ type FramedMessageConn struct {
 	xl        *FramerXl
 	maximum   int
 	readLimit atomic.Int64
-	storage   []byte
-	body      framedMessageBody
-	stats     *H1PlusStats
-	progress  *h1PhysicalProgress
+	// the writer's 16 KiB scratch, nil until a write above the largest pool
+	// class needs it; then every write uses it, so the writer never holds a
+	// pooled buffer beside it
+	storage  []byte
+	body     framedMessageBody
+	stats    *H1PlusStats
+	progress *h1PhysicalProgress
 	// the Sec-WebSocket-Protocol the upgrade selected; carries the delay
 	// header offer (transport_delay_h1.go)
 	subprotocol string
@@ -242,6 +248,15 @@ func (c *FramedMessageConn) WriteMessage(kind int, message []byte) error {
 
 // WriteMessages validates the complete batch before output and performs one
 // payload copy into each bounded ready flush. The caller retains all inputs.
+//
+// A flush coalesces at most webSocketWriteBatchMaxByteCount (16 KiB), as the
+// WebSocket batcher does. Until the writer has its own scratch, a flush that
+// fits the largest pool class (12 KiB) is encoded into a pooled buffer of its
+// exact length, which only the framer's synchronous write reads, and which
+// goes back to the pool before the flush's result is looked at. No pool class
+// holds 16 KiB, so a larger flush makes the writer's own scratch (storage).
+// A singleton too large to coalesce gets no scratch: the framer writes it
+// from its own frame-local buffer.
 func (c *FramedMessageConn) WriteMessages(messages [][]byte) error {
 	for _, message := range messages {
 		if c.maximum < len(message) {
@@ -251,18 +266,27 @@ func (c *FramedMessageConn) WriteMessages(messages [][]byte) error {
 	if len(messages) == 0 {
 		return nil
 	}
-	if c.storage == nil {
-		c.storage = make([]byte, 16*1024)
-	}
 	frameOverhead := 4
 	if c.delayWrite != nil {
 		frameOverhead += transportDelayHeaderByteCount
 	}
 	for len(messages) != 0 {
 		count, bytes := 1, len(messages[0])+frameOverhead
-		for count < len(messages) && bytes <= len(c.storage)-frameOverhead && len(messages[count]) <= len(c.storage)-bytes-frameOverhead {
+		for count < len(messages) && bytes <= webSocketWriteBatchMaxByteCount-frameOverhead && len(messages[count]) <= webSocketWriteBatchMaxByteCount-bytes-frameOverhead {
 			bytes += len(messages[count]) + frameOverhead
 			count++
+		}
+		var storage []byte
+		pooled := false
+		switch {
+		case c.storage != nil:
+			storage = c.storage
+		case bytes <= messagePoolLargestClassByteCount():
+			storage = MessagePoolGet(bytes)
+			pooled = true
+		case bytes <= webSocketWriteBatchMaxByteCount:
+			c.storage = make([]byte, webSocketWriteBatchMaxByteCount)
+			storage = c.storage
 		}
 		var err error
 		if c.progress != nil {
@@ -274,12 +298,15 @@ func (c *FramedMessageConn) WriteMessages(messages [][]byte) error {
 		if c.delayWrite != nil {
 			// one chunk is one physical write: its frames share one stamp
 			write := c.delayWrite.beginWrite()
-			err = c.delayFramer.WriteBatchWithHeaderStorage(c, write.header[:], messages[:count], c.storage)
+			err = c.delayFramer.WriteBatchWithHeaderStorage(c, write.header[:], messages[:count], storage)
 			c.delayWrite.endWrite(write, bytes, err)
 		} else if c.framer != nil {
-			err = c.framer.WriteBatchWithStorage(c, messages[:count], c.storage)
+			err = c.framer.WriteBatchWithStorage(c, messages[:count], storage)
 		} else {
-			err = c.xl.WriteBatchWithStorage(c, messages[:count], c.storage)
+			err = c.xl.WriteBatchWithStorage(c, messages[:count], storage)
+		}
+		if pooled {
+			MessagePoolReturn(storage)
 		}
 		c.progress.endWrite(err)
 		if err != nil {

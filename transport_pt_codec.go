@@ -50,9 +50,32 @@ func encodeDnsRequestCount(packet []byte, tld []byte) int {
 	return c
 }
 
-// returns number of bytes read from packet, output buffer, error
-func encodeDnsRequest(id uint16, header [18]byte, packet []byte, buf [1024]byte, tld []byte) (n int, out []byte, err error) {
+// The scratch each codec call encodes or decodes in, which the caller owns
+// and passes in (the carrier's loops keep one pooled buffer each): a wire
+// message, or the decoded fragments of one, fits in it, and a response is
+// encoded at fixed offsets in it. A codec uses no more of the buffer than
+// this, so a pooled buffer's longer capacity is never written.
+const dnsCarrierCodecByteCount = 1024
+
+// The codec's window of the caller's scratch, or an error when it is shorter
+// than dnsCarrierCodecByteCount. The window's capacity ends with it, so an
+// append past it reallocates instead of writing the rest of the buffer.
+func dnsCarrierCodecBuffer(buf []byte) ([]byte, error) {
+	if len(buf) < dnsCarrierCodecByteCount {
+		return nil, errors.New("DNS carrier codec buffer too short")
+	}
+	return buf[:dnsCarrierCodecByteCount:dnsCarrierCodecByteCount], nil
+}
+
+// returns number of bytes read from packet, output buffer, error.
+// out is a slice of buf, valid until the caller reuses buf.
+func encodeDnsRequest(id uint16, header [18]byte, packet []byte, buf []byte, tld []byte) (n int, out []byte, err error) {
 	enc := base32.HexEncoding.WithPadding(base32.NoPadding)
+
+	buf, err = dnsCarrierCodecBuffer(buf)
+	if err != nil {
+		return
+	}
 
 	// a plain query: opcode 0 and no flags. aa is a response bit and rd stays
 	// clear so the exchange reads as an iterative query to an authoritative
@@ -144,8 +167,14 @@ func decodeDnsCarrierFragment(dst, src []byte, decodedLen func(int) int, decode 
 // edns reports whether the request carried an opt record, which marks a
 // client that expects one in the paired response. A request from before
 // the single-question shape carries none.
-func decodeDnsRequest(packet []byte, buf [1024]byte, tlds [][]byte) (id uint16, header [18]byte, out []byte, tld []byte, err error, otherData bool, edns bool) {
+// out is a slice of buf, valid until the caller reuses buf; tld is one of tlds.
+func decodeDnsRequest(packet []byte, buf []byte, tlds [][]byte) (id uint16, header [18]byte, out []byte, tld []byte, err error, otherData bool, edns bool) {
 	enc := base32.HexEncoding.WithPadding(base32.NoPadding)
+
+	buf, err = dnsCarrierCodecBuffer(buf)
+	if err != nil {
+		return
+	}
 
 	if !dnsCarrierSectionCountsValid(packet) {
 		err = errors.New("invalid DNS request section counts")
@@ -286,9 +315,15 @@ func encodeDnsResponseCount(packet []byte, tld []byte) int {
 // edns adds the opt record a request that carried one must be answered with;
 // a response to a request without one is unchanged from before, so a client
 // from before the single-question shape sees what it always saw.
-func encodeDnsResponse(id uint16, pumpHeader [18]byte, header [18]byte, packet []byte, buf [1024]byte, tld []byte, edns bool) (n int, out []byte, err error) {
+// out is a slice of buf, valid until the caller reuses buf.
+func encodeDnsResponse(id uint16, pumpHeader [18]byte, header [18]byte, packet []byte, buf []byte, tld []byte, edns bool) (n int, out []byte, err error) {
 	enc := base32.StdEncoding.WithPadding(base64.NoPadding)
 	rEnc := base64.StdEncoding.WithPadding(base64.NoPadding)
+
+	buf, err = dnsCarrierCodecBuffer(buf)
+	if err != nil {
+		return
+	}
 
 	b := dnsmessage.NewBuilder(buf[:0], dnsmessage.Header{
 		ID:            id,
@@ -373,9 +408,15 @@ func encodeDnsResponse(id uint16, pumpHeader [18]byte, header [18]byte, packet [
 // The client decoder reads the answers only, so a response with or without
 // the opt record decodes the same; a server from before the single-question
 // shape answers without one.
-func decodeDnsResponse(packet []byte, buf [1024]byte, tlds [][]byte) (id uint16, pumpHeader [18]byte, header [18]byte, out []byte, err error) {
+// out is a slice of buf, valid until the caller reuses buf.
+func decodeDnsResponse(packet []byte, buf []byte, tlds [][]byte) (id uint16, pumpHeader [18]byte, header [18]byte, out []byte, err error) {
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
 	rEnc := base64.StdEncoding.WithPadding(base64.NoPadding)
+
+	buf, err = dnsCarrierCodecBuffer(buf)
+	if err != nil {
+		return
+	}
 
 	if !dnsCarrierSectionCountsValid(packet) {
 		err = errors.New("invalid DNS response section counts")

@@ -150,7 +150,7 @@ func dnsQueryFirstLabel(t *testing.T, question dnsmessage.Question) []byte {
 // a data fragment and for a header-only pump alike, and the first label
 // still carries the pt header followed by the first packet bytes.
 func TestDnsRequestIsOneQuestionWithoutAaWithEdns(t *testing.T) {
-	var encodeBuf [1024]byte
+	encodeBuf := make([]byte, dnsCarrierCodecByteCount)
 	tld := []byte("pt.example.")
 	packet := dnsCarrierTestPacket(400, 0x21)
 
@@ -363,7 +363,7 @@ func TestPacketTranslationClientWritesOneQuestionRequests(t *testing.T) {
 		t.Fatalf("write = %d, %v", n, err)
 	}
 
-	var decodeBuf [1024]byte
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 	offset := 0
 	var firstHeader [18]byte
 	for i := range c {

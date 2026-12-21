@@ -109,12 +109,12 @@ func TestDnsListenerDecodesOldAndNewClientQueries(t *testing.T) {
 	listenerTlds := DefaultDnsListenerTlds()
 	packet := dnsCarrierTestPacket(100, 0x21)
 	header := dnsCarrierTestHeader(0x31, 1, 0)
-	var encodeBuf, decodeBuf [1024]byte
+	encodeBuf, decodeBuf := make([]byte, dnsCarrierCodecByteCount), make([]byte, dnsCarrierCodecByteCount)
 
 	encoders := []struct {
 		name   string
 		tld    string
-		encode func(uint16, [18]byte, []byte, [1024]byte, []byte) (int, []byte, error)
+		encode func(uint16, [18]byte, []byte, []byte, []byte) (int, []byte, error)
 	}{
 		{name: "old client, legacy shape", tld: LegacyDnsTld, encode: legacyEncodeDnsRequest},
 		{name: "old client", tld: LegacyDnsTld, encode: encodeDnsRequest},
