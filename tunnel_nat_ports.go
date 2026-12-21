@@ -79,7 +79,13 @@ package connect
 //
 // Cost: per TCP, UDP or echo packet, one lock, one map lookup, and a 2 byte
 // rewrite with an incremental checksum repair, with no allocation once its
-// flow is open. Per flow, 220 to 380 bytes of heap measured at the cap,
+// flow is open. A new flow at a full table makes its room under the lock in
+// one pass over the flows, which drops the expired ones and ranks the rest for
+// eviction, and grows the eviction's candidates only where a scan of its own
+// would: 67 µs a new flow at the iOS cap of 1,169 live flows and 0.98 ms at
+// the default cap, where a sweep and then a scan took 90 µs and 1.7 ms
+// (BenchmarkTunnelNatNewFlowAtAFullTableIosCap and DefaultCap, the same 3
+// allocations a flow). Per flow, 220 to 380 bytes of heap measured at the cap,
 // whatever its protocol (TestTunnelNatFlowMemory): the flow (88 bytes, in a
 // 96-byte allocation) and an entry in each of the two maps, whose share
 // depends on where the cap falls between two growths of a map, and grows
@@ -633,7 +639,8 @@ func (self *tunnelNatPorts) fullWithLock(tcp bool) (full bool, tcpFull bool) {
 	return tcpFull || self.maxFlowCount <= len(self.flows), tcpFull
 }
 
-// Drops the expired flows.
+// Drops the expired flows, at most once a sweep interval while the table has
+// room (makeRoomWithLock).
 func (self *tunnelNatPorts) sweepWithLock(now time.Time) {
 	self.sweepTime = now
 	for _, flow := range self.flows {
@@ -643,11 +650,63 @@ func (self *tunnelNatPorts) sweepWithLock(now time.Time) {
 	}
 }
 
+// Drops the expired flows of a full table and, when the table, or the TCP
+// share for a new connection (tcp), is still full, evicts the cheapest flows
+// to lose (evictWithLock), in one pass over the flows where the sweep and the
+// eviction's scan took one each. A flow's expiry and rank depend on the flow
+// and now alone, so the pass ranks each flow that does not expire as a scan
+// after the sweep would, and drops and evicts the same flows in the same
+// order: the expired as the map gives them, then the evicted, cheapest first.
+// The eviction takes the TCP connections alone when the TCP share is full
+// after the drop, and whenever the table is still full that is tcpFull, the
+// share before the drop: a drop leaves a table that held at most its cap
+// below it, so a table still full is full by its TCP share, and a drop only
+// lowers the share's count. The pass ranks within the candidates' capacity
+// alone, so it allocates nothing. When that is too small, or the table held
+// more than its cap, a scan after the pass ranks the flows as before
+// (evictWithLock), so the candidates grow only where that scan grew them.
+func (self *tunnelNatPorts) sweepEvictWithLock(now time.Time, tcp bool, tcpFull bool) {
+	self.sweepTime = now
+	candidates := self.evictionCandidates[:0]
+	var leastActiveLive *tunnelNatPortFlow
+	// every flow left is ranked
+	ranked := true
+	for _, flow := range self.flows {
+		if flow.expired(now) {
+			self.removeWithLock(flow)
+			continue
+		}
+		if !ranked || tcpFull && flow.key.protocol != ipProtocolNumberTcp {
+			continue
+		}
+		if rank := flow.evictionRank(now); rank < tunnelNatPortLiveRank {
+			if len(candidates) == cap(candidates) {
+				ranked = false
+				continue
+			}
+			candidates = append(candidates, tunnelNatPortEvictionCandidate{flow: flow, rank: rank})
+		} else if leastActiveLive == nil || flow.activeTime.Before(leastActiveLive.activeTime) {
+			leastActiveLive = flow
+		}
+	}
+	full, tcpFullAfter := self.fullWithLock(tcp)
+	if !full || !ranked || tcpFullAfter != tcpFull {
+		// keep the capacity, not the flows
+		clear(candidates)
+		if full {
+			self.evictWithLock(now, tcpFullAfter)
+		}
+		return
+	}
+	self.evictRankedWithLock(candidates, leastActiveLive)
+}
+
 // Evicts, of the TCP connections alone when tcpOnly, the cheapest flows to
 // lose by their recent activity (see the file comment): a sixteenth of the cap
 // by count of the closed, unanswered and idle flows, the least recently active
 // first within a rank, or when the table holds none of those, the least
-// recently active live flow.
+// recently active live flow. A pass of its own over the flows, for a full
+// table whose drop could not rank them (sweepEvictWithLock).
 func (self *tunnelNatPorts) evictWithLock(now time.Time, tcpOnly bool) {
 	candidates := self.evictionCandidates[:0]
 	var leastActiveLive *tunnelNatPortFlow
@@ -661,6 +720,14 @@ func (self *tunnelNatPorts) evictWithLock(now time.Time, tcpOnly bool) {
 			leastActiveLive = flow
 		}
 	}
+	self.evictRankedWithLock(candidates, leastActiveLive)
+}
+
+// Evicts the cheapest of the ranked candidates, a sixteenth of the cap, the
+// least recently active first within a rank, or when there are none
+// leastActiveLive. candidates is evictionCandidates appended to: its capacity
+// is kept for the next eviction, and none of its flows.
+func (self *tunnelNatPorts) evictRankedWithLock(candidates []tunnelNatPortEvictionCandidate, leastActiveLive *tunnelNatPortFlow) {
 	if len(candidates) == 0 {
 		// every flow is live: the one least recently active goes
 		if leastActiveLive != nil {
@@ -685,7 +752,8 @@ func (self *tunnelNatPorts) evictWithLock(now time.Time, tcpOnly bool) {
 // Makes room for a new flow, of TCP when tcp: drops the expired flows, at
 // most once a sweep interval and whenever the table or the TCP share is full,
 // and when it is still full evicts the cheapest flows to lose (see the file
-// comment). False only when it found nothing to evict.
+// comment), a full table in one pass over its flows (sweepEvictWithLock).
+// False only when it found nothing to evict.
 func (self *tunnelNatPorts) makeRoomWithLock(now time.Time, tcp bool) bool {
 	full, tcpFull := self.fullWithLock(tcp)
 	if !full {
@@ -694,11 +762,7 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time, tcp bool) bool {
 		}
 		return true
 	}
-	self.sweepWithLock(now)
-	if full, tcpFull = self.fullWithLock(tcp); !full {
-		return true
-	}
-	self.evictWithLock(now, tcpFull)
+	self.sweepEvictWithLock(now, tcp, tcpFull)
 	full, _ = self.fullWithLock(tcp)
 	return !full
 }

@@ -4,16 +4,21 @@ package connect
 // counted its own state for its life and the tables their entries at the most
 // flows they have held, the cap is what the ledger holds, a full table evicts
 // within it, a full ledger never refuses a new flow, and what a table really
-// holds is within its count.
+// holds is within its count. A new flow at a full table makes its room in one
+// pass over the flows, which drops, evicts, counts and keeps exactly what the
+// sweep and the scan it replaced did, held to a copy of them kept here, and
+// what a new flow at a full table costs at the iOS and the default cap.
 
 import (
 	"encoding/binary"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
 	"runtime/metrics"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -399,4 +404,609 @@ func tunnelNatMemoryTestIsolated(t *testing.T) bool {
 	}
 	t.Logf("isolated test:\n%s", output)
 	return true
+}
+
+// The full table's room as makeRoomWithLock made it at 89a1966b: a sweep of
+// the expired flows, then, when the table or its TCP share was still full, a
+// second pass over what was left that ranked it for eviction. The reference
+// the one pass is held to (TestTunnelNatOnePassRoomMatchesTheSweepAndScan),
+// kept in the test alone. It shares with the table the flows' expiry and rank,
+// the table's fullness and the removal of a flow, which the one pass left as
+// they were.
+func tunnelNatPortsTestReferenceMakeRoomWithLock(ports *tunnelNatPorts, now time.Time, tcp bool) bool {
+	sweep := func() {
+		ports.sweepTime = now
+		for _, flow := range ports.flows {
+			if flow.expired(now) {
+				ports.removeWithLock(flow)
+			}
+		}
+	}
+	evict := func(tcpOnly bool) {
+		candidates := ports.evictionCandidates[:0]
+		var leastActiveLive *tunnelNatPortFlow
+		for _, flow := range ports.flows {
+			if tcpOnly && flow.key.protocol != ipProtocolNumberTcp {
+				continue
+			}
+			if rank := flow.evictionRank(now); rank < tunnelNatPortLiveRank {
+				candidates = append(candidates, tunnelNatPortEvictionCandidate{flow: flow, rank: rank})
+			} else if leastActiveLive == nil || flow.activeTime.Before(leastActiveLive.activeTime) {
+				leastActiveLive = flow
+			}
+		}
+		if len(candidates) == 0 {
+			if leastActiveLive != nil {
+				ports.removeWithLock(leastActiveLive)
+			}
+			return
+		}
+		slices.SortFunc(candidates, func(a tunnelNatPortEvictionCandidate, b tunnelNatPortEvictionCandidate) int {
+			if a.rank != b.rank {
+				return a.rank - b.rank
+			}
+			return a.flow.activeTime.Compare(b.flow.activeTime)
+		})
+		for _, candidate := range candidates[:min(len(candidates), max(1, ports.maxFlowCount/16))] {
+			ports.removeWithLock(candidate.flow)
+		}
+		clear(candidates)
+		ports.evictionCandidates = candidates[:0]
+	}
+	full, tcpFull := ports.fullWithLock(tcp)
+	if !full {
+		if tunnelNatPortSweepInterval <= now.Sub(ports.sweepTime) {
+			sweep()
+		}
+		return true
+	}
+	sweep()
+	if full, tcpFull = ports.fullWithLock(tcp); !full {
+		return true
+	}
+	evict(tcpFull)
+	full, _ = ports.fullWithLock(tcp)
+	return !full
+}
+
+// A new flow at a full table drops the expired flows and ranks the rest for
+// eviction in one pass (makeRoomWithLock). Over 2,000 seeded tables at caps
+// from 16 to the iOS share's 1,169, the one pass and the reference, the sweep
+// and the scan it replaced, each given the same table, report the same room,
+// drop the same expired flows, evict the same flows, and leave the same ledger
+// count, counters and sweep time, and eviction candidates of the same
+// capacity, cleared. A seed's table holds live flows alone, answered and
+// active within the reaper, as a phone's apps keep theirs; or flows of every
+// protocol and state, idle at, a nanosecond or a second either side of, and
+// between every timeout; or more flows than its cap, its TCP share just full
+// and a few connections more that expire, so the drop frees the share and
+// leaves the table full by count, which no table reaches but which the one
+// pass still meets as the scan did.
+// Three seeds in four play their table on through 16 rooms, with activity,
+// time and a new flow between them, every flow active at a time of its own, so
+// every rank is strict and both tables must stay the same. The fourth gives
+// many flows one time, so ties fall at the eviction's cut, where either table
+// may take any of the tied flows as its map's order has it: there each room
+// starts from a new table, and the evicted flows must match by rank and time.
+// Every path is reached: a table not full, with and without its interval's
+// sweep, a sweep that makes room, a live flow evicted, candidates within and
+// past their capacity, the TCP share alone, a tie at the cut, and a table past
+// its cap whose drop frees its TCP share. A failure names its seed.
+func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
+	// the rooms of each kind the seeds made, every one of which must be some
+	var coverage struct {
+		notFull             int
+		notFullSweep        int
+		sweptRoom           int
+		evictLive           int
+		evictRanked         int
+		evictPastCapacity   int
+		evictTcpOnly        int
+		pastCapTcpShareFree int
+		tiedCut             int
+	}
+	defaults := DefaultTunnelNatSettings()
+	timeouts := []time.Duration{
+		tunnelNatPortDnsAnsweredTimeout,
+		tunnelNatPortTcpCloseTimeout,
+		tunnelNatPortTcpReapTimeout,
+		tunnelNatPortUdpIdleTimeout,
+		tunnelNatPortTcpIdleTimeout,
+	}
+	for seed := uint64(1); seed <= 2000; seed += 1 {
+		// a fixed generator, so that a seed replays its tables and activity
+		r := rand.New(rand.NewPCG(seed, 0x74756e6e656c6e61))
+		ties := seed%4 == 0
+		pastCap := seed%20 == 7
+		allLive := !pastCap && r.IntN(10) < 3
+		tcpPercent := 50
+		if r.IntN(4) == 0 {
+			tcpPercent = 95
+		}
+		var maxFlowCount int
+		switch p := r.IntN(100); {
+		case p < 5:
+			maxFlowCount = tunnelNatPortMinFlowCount
+		case p < 55:
+			maxFlowCount = 17 + r.IntN(48)
+		case p < 95:
+			maxFlowCount = 65 + r.IntN(192)
+		case p < 99:
+			maxFlowCount = 257 + r.IntN(912)
+		default:
+			maxFlowCount = 1169
+		}
+		trialCount, stepCount := 1, 16
+		if ties {
+			// which tied flow goes is the map's order, so a tie seed's
+			// tables never play on past a room
+			trialCount, stepCount = 6, 1
+		}
+		for trial := range trialCount {
+			newTable := func() *tunnelNatPorts {
+				return newTunnelNatPortsWithMemory(maxFlowCount, tunnelNatPortMemory{
+					budget:         NewTransferMemoryBudget(1024 * 1024 * 1024),
+					flowByteCount:  defaults.FlowMemoryByteCount,
+					tableByteCount: defaults.FlowTableMemoryByteCount,
+					openByteCount:  defaults.FlowOpenMemoryByteCount,
+				})
+			}
+			reference, onePass := newTable(), newTable()
+			tables := []*tunnelNatPorts{reference, onePass}
+			now := time.Unix(1_800_000_000, 0)
+			// in a strict seed, the times flows have been active at, each
+			// one flow's
+			activeTimes := map[int64]bool{}
+			// a time no flow has been active at, from at, moving by step
+			unique := func(at time.Time, step time.Duration) time.Time {
+				if ties {
+					return at
+				}
+				for activeTimes[at.UnixNano()] {
+					at = at.Add(step)
+				}
+				activeTimes[at.UnixNano()] = true
+				return at
+			}
+			// the flows the tables hold, as they were added
+			var live []*tunnelNatPortFlow
+			flowIndex := 0
+			// a flow both tables hold, the same flow: a room only removes
+			// flows, leaving each as it was, and activity reaches it in both
+			newFlow := func(tcp bool, activeTime time.Time, settled bool) *tunnelNatPortFlow {
+				flowIndex += 1
+				protocol, remotePort := ipProtocolNumberTcp, uint16(443)
+				if !tcp {
+					switch p := r.IntN(100); {
+					case p < 45:
+						protocol, remotePort = ipProtocolNumberUdp, 53
+					case p < 80:
+						protocol, remotePort = ipProtocolNumberUdp, 443
+					default:
+						protocol, remotePort = ipProtocolNumberIcmp4, 0
+					}
+				}
+				local := tunnelNatPortEndpointOf([]byte{10, 0, 0, 2}, binary.BigEndian.AppendUint16(nil, uint16(flowIndex)))
+				remote := tunnelNatPortEndpointOf([]byte{203, 0, 113, byte(1 + r.IntN(8))}, binary.BigEndian.AppendUint16(nil, remotePort))
+				flow := &tunnelNatPortFlow{
+					key:        tunnelNatPortKey{protocol: protocol, local: local, remote: remote},
+					entry:      uint8(flowIndex % tunnelNatAddressCount),
+					ipv4:       true,
+					port:       uint16(tunnelNatPortFirst + flowIndex/tunnelNatAddressCount),
+					activeTime: activeTime,
+				}
+				switch {
+				case settled && allLive:
+					flow.replied = true
+				case settled:
+					// as its packets left it
+					flow.replied = r.IntN(100) < 70
+					if tcp {
+						flow.finOut = r.IntN(100) < 15
+						flow.finIn = r.IntN(100) < 15
+						flow.reset = r.IntN(100) < 8
+					}
+				}
+				for _, ports := range tables {
+					ports.countOpenWithLock()
+					ports.addWithLock(flow)
+				}
+				live = append(live, flow)
+				return flow
+			}
+			func() {
+				for _, ports := range tables {
+					ports.stateLock.Lock()
+					defer ports.stateLock.Unlock()
+				}
+
+				// how long a flow has been idle: at a timeout or a nanosecond
+				// or a second either side of it, a few seconds, or to 20
+				// minutes; a live flow well within the reaper; and in a tie
+				// seed in whole seconds, few of them
+				idle := func() time.Duration {
+					d := time.Duration(r.Int64N(int64(10 * time.Second)))
+					switch p := r.IntN(100); {
+					case allLive && p < 10:
+						d = tunnelNatPortDnsAnsweredTimeout + time.Duration(r.IntN(3)-1)
+					case allLive && p < 50:
+						d = time.Duration(r.Int64N(int64(tunnelNatPortTcpReapTimeout / 2)))
+					case allLive:
+					case p < 40:
+						d = timeouts[r.IntN(len(timeouts))] + []time.Duration{0, -time.Nanosecond, time.Nanosecond, -time.Second, time.Second}[r.IntN(5)]
+					case p < 70:
+					default:
+						d = time.Duration(r.Int64N(int64(20 * time.Minute)))
+					}
+					if ties {
+						return d.Truncate(10 * time.Second)
+					}
+					return d
+				}
+				if pastCap {
+					// the TCP share just full of live connections, a few more
+					// reset long enough ago to expire, and unanswered flows of
+					// the other protocols past the cap by more than those: the
+					// drop frees the TCP share and leaves the table full by
+					// count, so the eviction takes the unanswered flows, of
+					// every protocol, before any live connection
+					const otherKind, liveKind, expiringKind = 0, 1, 2
+					liveCount := reference.tcpMaxFlowCount() - 1 - r.IntN(2)
+					expiringCount := reference.tcpMaxFlowCount() - liveCount + r.IntN(2)
+					kinds := make([]int, maxFlowCount+expiringCount+r.IntN(maxFlowCount/4+1))
+					for i := range liveCount + expiringCount {
+						kinds[i] = liveKind
+						if i < expiringCount {
+							kinds[i] = expiringKind
+						}
+					}
+					r.Shuffle(len(kinds), func(i int, j int) {
+						kinds[i], kinds[j] = kinds[j], kinds[i]
+					})
+					for _, kind := range kinds {
+						d := time.Duration(r.Int64N(int64(10 * time.Second)))
+						if kind == expiringKind {
+							d += tunnelNatPortTcpCloseTimeout
+						}
+						flow := newFlow(kind != otherKind, unique(now.Add(-d), -time.Nanosecond), false)
+						flow.replied = kind != otherKind
+						flow.reset = kind == expiringKind
+					}
+				} else {
+					fillCount := maxFlowCount
+					switch p := r.IntN(100); {
+					case p < 15:
+						fillCount = maxFlowCount - 1 - r.IntN(3)
+					case p < 25:
+						fillCount = r.IntN(maxFlowCount)
+					}
+					for range fillCount {
+						newFlow(r.IntN(100) < tcpPercent, unique(now.Add(-idle()), -time.Nanosecond), true)
+					}
+				}
+				// the candidates' capacity earlier evictions left
+				capacity := 0
+				switch r.IntN(4) {
+				case 1:
+					capacity = r.IntN(maxFlowCount/4 + 1)
+				case 2:
+					capacity = maxFlowCount
+				case 3:
+					capacity = 1 + r.IntN(2*maxFlowCount)
+				}
+				for _, ports := range tables {
+					if 0 < capacity {
+						ports.evictionCandidates = make([]tunnelNatPortEvictionCandidate, 0, capacity)
+					}
+				}
+				if r.IntN(2) == 0 {
+					sweepTime := now.Add(-time.Duration(r.Int64N(int64(time.Minute))))
+					reference.sweepTime, onePass.sweepTime = sweepTime, sweepTime
+				}
+
+				var step int
+				var tcp bool
+				fail := func(format string, a ...any) {
+					t.Helper()
+					t.Fatalf("seed %d trial %d room %d (cap %d, tcp %t, ties %t, live %t, past cap %t): "+format,
+						append([]any{seed, trial, step, maxFlowCount, tcp, ties, allLive, pastCap}, a...)...)
+				}
+				for step = range stepCount {
+					if 0 < step {
+						// time passes, and some flows are active
+						var d time.Duration
+						switch p := r.IntN(100); {
+						case p < 55 || allLive && p < 85:
+							d = time.Duration(r.Int64N(int64(2 * time.Second)))
+						case p < 80 || allLive:
+							d = time.Duration(r.Int64N(int64(time.Minute)))
+						case p < 93:
+							d = time.Duration(r.Int64N(int64(400 * time.Second)))
+						default:
+							d = time.Duration(r.Int64N(int64(20 * time.Minute)))
+						}
+						now = now.Add(d)
+						for range r.IntN(6) {
+							if len(live) == 0 {
+								break
+							}
+							flow := live[r.IntN(len(live))]
+							now = unique(now.Add(time.Duration(1+r.Int64N(int64(500*time.Millisecond)))), time.Nanosecond)
+							var flags byte
+							if flow.key.protocol == ipProtocolNumberTcp {
+								switch p := r.IntN(100); {
+								case allLive:
+									flags = tcpFlagAck
+								case p < 10:
+									flags = tcpFlagFin | tcpFlagAck
+								case p < 13:
+									flags = tcpFlagRst
+								default:
+									flags = tcpFlagAck
+								}
+							}
+							flow.observe(flags, r.IntN(2) == 0, now)
+						}
+						now = now.Add(time.Nanosecond)
+						// a room that falls on a flow's timeout, or a
+						// nanosecond either side of it
+						if 0 < len(live) && r.IntN(5) == 0 {
+							flow := live[r.IntN(len(live))]
+							at := flow.activeTime.Add(timeouts[r.IntN(len(timeouts))] + time.Duration(r.IntN(3)-1))
+							if now.Before(at) {
+								now = at
+							}
+						}
+					}
+					// the time the new flow is active at
+					now = unique(now, time.Nanosecond)
+					tcp = r.IntN(100) < tcpPercent || pastCap && r.IntN(100) < 95
+
+					// what the room takes, read from the table before it
+					full, tcpFull := reference.fullWithLock(tcp)
+					if !full {
+						if tunnelNatPortSweepInterval <= now.Sub(reference.sweepTime) {
+							coverage.notFullSweep += 1
+						} else {
+							coverage.notFull += 1
+						}
+					} else {
+						flowCount, tcpFlowCount := len(reference.flows), reference.tcpFlowCount
+						for _, flow := range live {
+							if flow.expired(now) {
+								flowCount -= 1
+								if flow.key.protocol == ipProtocolNumberTcp {
+									tcpFlowCount -= 1
+								}
+							}
+						}
+						tcpFullAfter := tcp && reference.tcpMaxFlowCount() <= tcpFlowCount
+						if !tcpFullAfter && flowCount < reference.maxFlowCount {
+							coverage.sweptRoom += 1
+						} else {
+							if tcpFullAfter != tcpFull {
+								coverage.pastCapTcpShareFree += 1
+							}
+							if tcpFullAfter {
+								coverage.evictTcpOnly += 1
+							}
+							// the eviction's keys, rank and time, of what is left
+							var candidateKeys []time.Time
+							var liveTimes []time.Time
+							for _, flow := range live {
+								if flow.expired(now) || tcpFullAfter && flow.key.protocol != ipProtocolNumberTcp {
+									continue
+								}
+								switch rank := flow.evictionRank(now); {
+								case rank < tunnelNatPortLiveRank:
+									// a rank's flows come before every later rank's
+									candidateKeys = append(candidateKeys, flow.activeTime.Add(time.Duration(rank)*1000*time.Hour))
+								default:
+									liveTimes = append(liveTimes, flow.activeTime)
+								}
+							}
+							switch {
+							case len(candidateKeys) == 0:
+								coverage.evictLive += 1
+							case len(candidateKeys) <= cap(reference.evictionCandidates):
+								coverage.evictRanked += 1
+							default:
+								coverage.evictPastCapacity += 1
+							}
+							if ties {
+								slices.SortFunc(candidateKeys, time.Time.Compare)
+								slices.SortFunc(liveTimes, time.Time.Compare)
+								cut := min(len(candidateKeys), max(1, reference.maxFlowCount/16))
+								if cut < len(candidateKeys) && candidateKeys[cut-1].Equal(candidateKeys[cut]) ||
+									len(candidateKeys) == 0 && 2 <= len(liveTimes) && liveTimes[0].Equal(liveTimes[1]) {
+									coverage.tiedCut += 1
+								}
+							}
+						}
+					}
+
+					// both make room, each with a new flow's open counted
+					for _, ports := range tables {
+						ports.countOpenWithLock()
+					}
+					referenceOk := tunnelNatPortsTestReferenceMakeRoomWithLock(reference, now, tcp)
+					ok := onePass.makeRoomWithLock(now, tcp)
+
+					if ok != referenceOk {
+						fail("room %t, the sweep and scan's %t", ok, referenceOk)
+					}
+					for i, ports := range tables {
+						if len(ports.flows) != len(ports.returns) {
+							fail("table %d holds %d flows and %d returns", i, len(ports.flows), len(ports.returns))
+						}
+						tcpFlowCount := 0
+						for _, flow := range ports.flows {
+							if ports.returns[flow.returnKey()] != flow {
+								fail("table %d lost the return of a flow it holds", i)
+							}
+							if flow.key.protocol == ipProtocolNumberTcp {
+								tcpFlowCount += 1
+							}
+						}
+						if tcpFlowCount != ports.tcpFlowCount {
+							fail("table %d counts %d connections and holds %d", i, ports.tcpFlowCount, tcpFlowCount)
+						}
+						if len(ports.evictionCandidates) != 0 {
+							fail("table %d keeps %d eviction candidates", i, len(ports.evictionCandidates))
+						}
+						for _, candidate := range ports.evictionCandidates[:cap(ports.evictionCandidates)] {
+							if candidate.flow != nil {
+								fail("table %d keeps a flow in its candidates' capacity", i)
+							}
+						}
+					}
+					if onePass.removedFlowCount != reference.removedFlowCount {
+						fail("%d flows ended, the sweep and scan's %d", onePass.removedFlowCount, reference.removedFlowCount)
+					}
+					if counted, referenceCounted := onePass.memory.budget.CountedByteCount(), reference.memory.budget.CountedByteCount(); counted != referenceCounted {
+						fail("the ledger counts %d, the sweep and scan's %d", counted, referenceCounted)
+					}
+					if !onePass.sweepTime.Equal(reference.sweepTime) {
+						fail("swept at %v, the sweep and scan at %v", onePass.sweepTime, reference.sweepTime)
+					}
+					if cap(onePass.evictionCandidates) != cap(reference.evictionCandidates) {
+						fail("candidates of capacity %d, the sweep and scan's %d", cap(onePass.evictionCandidates), cap(reference.evictionCandidates))
+					}
+					// the flows each dropped: every expired one alike, and by
+					// eviction the same flows, or in a tie seed the same ranks
+					// and times
+					var evictedKeys, referenceEvictedKeys []time.Time
+					sameFlows := true
+					for _, flow := range live {
+						held, referenceHeld := onePass.flows[flow.key] == flow, reference.flows[flow.key] == flow
+						if flow.expired(now) {
+							if held != referenceHeld {
+								fail("an expired flow held %t, by the sweep and scan %t", held, referenceHeld)
+							}
+							continue
+						}
+						if held != referenceHeld {
+							sameFlows = false
+						}
+						key := flow.activeTime.Add(time.Duration(flow.evictionRank(now)) * 1000 * time.Hour)
+						if !held {
+							evictedKeys = append(evictedKeys, key)
+						}
+						if !referenceHeld {
+							referenceEvictedKeys = append(referenceEvictedKeys, key)
+						}
+					}
+					if !ties && !sameFlows {
+						fail("evicted other flows than the sweep and scan")
+					}
+					slices.SortFunc(evictedKeys, time.Time.Compare)
+					slices.SortFunc(referenceEvictedKeys, time.Time.Compare)
+					if !slices.EqualFunc(evictedKeys, referenceEvictedKeys, time.Time.Equal) {
+						fail("evicted %d flows of ranks and times %v, the sweep and scan %d of %v",
+							len(evictedKeys), evictedKeys, len(referenceEvictedKeys), referenceEvictedKeys)
+					}
+
+					if !ok {
+						for _, ports := range tables {
+							ports.uncountOpenWithLock()
+						}
+					}
+					live = slices.DeleteFunc(live, func(flow *tunnelNatPortFlow) bool {
+						return reference.flows[flow.key] != flow
+					})
+					if ok && step+1 < stepCount {
+						flow := newFlow(tcp, now, false)
+						flags := byte(0)
+						if tcp {
+							flags = tcpFlagSyn
+						}
+						flow.observe(flags, true, now)
+						// its answer, in a table of live flows, and for half of
+						// the others
+						if allLive || r.IntN(2) == 0 {
+							now = unique(now.Add(time.Duration(1+r.Int64N(int64(50*time.Millisecond)))), time.Nanosecond)
+							if tcp {
+								flags = tcpFlagSyn | tcpFlagAck
+							}
+							flow.observe(flags, false, now)
+						}
+					}
+				}
+			}()
+		}
+	}
+	t.Logf("rooms: %+v", coverage)
+	if coverage.notFull == 0 || coverage.notFullSweep == 0 || coverage.sweptRoom == 0 ||
+		coverage.evictLive == 0 || coverage.evictRanked == 0 || coverage.evictPastCapacity == 0 ||
+		coverage.evictTcpOnly == 0 || coverage.pastCapTcpShareFree == 0 || coverage.tiedCut == 0 {
+		t.Fatalf("a kind of room no seed made: %+v", coverage)
+	}
+}
+
+// A new flow at a full table of live flows, each answered and active within
+// the provider's reaper, as a phone's apps keep theirs: each new flow evicts
+// the least recently active flow, and is answered in turn, so the table stays
+// full of live flows and every new flow passes over all of them. At the cap of
+// the iOS packet tunnel's share (1,169 flows at 32 MiB) and at the default cap
+// (16,384), through Egress and Return as the device's packets take them.
+func BenchmarkTunnelNatNewFlowAtAFullTableIosCap(b *testing.B) {
+	settings := DefaultTunnelNatSettings()
+	settings.MemoryBudget = NewTransferMemoryBudget(512 * 1024)
+	benchmarkTunnelNatNewFlowAtAFullTable(b, settings, 1169)
+}
+
+func BenchmarkTunnelNatNewFlowAtAFullTableDefaultCap(b *testing.B) {
+	benchmarkTunnelNatNewFlowAtAFullTable(b, DefaultTunnelNatSettings(), TunnelNatMaxFlowCount)
+}
+
+func benchmarkTunnelNatNewFlowAtAFullTable(b *testing.B, settings *TunnelNatSettings, maxFlowCount int) {
+	settings.Log = NewNoopLogger()
+	tunnelNat := NewTunnelNatWithSettings(settings)
+	local := [4]byte{10, 77, 0, 2}
+	if _, err := tunnelNat.Map([]netip.Addr{netip.AddrFrom4(local)}); err != nil {
+		b.Fatal(err)
+	}
+	if got := tunnelNat.MaxFlowCount(); got != maxFlowCount {
+		b.Fatalf("the nat holds up to %d flows, want %d", got, maxFlowCount)
+	}
+	datagram := make([]byte, Ipv4HeaderSizeWithoutExtensions+UdpHeaderSize)
+	reply := make([]byte, len(datagram))
+	// flow i's datagram, from port 10000 + i%50000 to 198.51.100.(1 +
+	// i/50000), and its reply to the entry and port it left from
+	open := func(i int) {
+		header := func(packet []byte, source []byte, sourcePort uint16, destination []byte, destinationPort uint16) {
+			clear(packet)
+			packet[0] = 0x45
+			binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+			packet[8] = 64
+			packet[9] = byte(ipProtocolNumberUdp)
+			copy(packet[12:16], source)
+			copy(packet[16:20], destination)
+			binary.BigEndian.PutUint16(packet[20:22], sourcePort)
+			binary.BigEndian.PutUint16(packet[22:24], destinationPort)
+			binary.BigEndian.PutUint16(packet[24:26], UdpHeaderSize)
+		}
+		remote := [4]byte{198, 51, 100, byte(1 + i/50000)}
+		header(datagram, local[:], uint16(10000+i%50000), remote[:], 443)
+		if !tunnelNat.Egress(datagram) {
+			b.Fatalf("flow %d was dropped", i)
+		}
+		header(reply, remote[:], 443, datagram[12:16], binary.BigEndian.Uint16(datagram[20:22]))
+		if !tunnelNat.Return(reply) {
+			b.Fatalf("flow %d's reply was dropped", i)
+		}
+	}
+	for i := range maxFlowCount {
+		open(i)
+	}
+	b.ReportAllocs()
+	// a flow's tuple comes again three caps of new flows on, long after the
+	// table evicted its flow
+	for i := 0; b.Loop(); i += 1 {
+		open(maxFlowCount + i%(3*maxFlowCount))
+	}
+	flowCount, _ := tunnelNatMemoryTestCounts(tunnelNat)
+	if flowCount != maxFlowCount || tunnelNat.MappedSourceDropCount() != 0 {
+		b.Fatalf("%d flows of a cap of %d, %d packets dropped", flowCount, maxFlowCount, tunnelNat.MappedSourceDropCount())
+	}
 }
