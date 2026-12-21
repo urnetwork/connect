@@ -33,5 +33,6 @@
 . TestTunTCPThroughput
 . TestUnorderedClientsCollectsInOneAllocation
 . TestUpgradeMuxDnsBurstMemoryPressure
+. TestWindowPathRetainedGrowthLongRoundTrip
 extender TestLagApiDownloadFlatMemory
 extender TestLagApiUploadFlatMemory
