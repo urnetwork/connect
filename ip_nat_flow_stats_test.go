@@ -207,13 +207,16 @@ func TestMultiClientLocalNatStatsCountAProgressRoomRefusalAsTheLedgers(t *testin
 // the nat's send queue: the client refuses the send, and the nat counts one
 // packet refusal and no flow.
 func TestMultiClientLocalNatStatsCountPacketRefusals(t *testing.T) {
-	budget := NewTransferMemoryBudget(natMemoryFixedBytes + 64)
+	// the nat's fixed claim leaves the flows' progress room
+	// (reserveNatFixedMemory); the ledger then shrinks to 64 bytes past it
+	budget := NewTransferMemoryBudget(natMemoryFixedBytes + natFlowProgressByteCount(DefaultTunnelMtu))
 	client := newMultiClientLocalNatClient(t, func(settings *MultiClientSettings) {
 		settings.LocalUserNatSettings = multiClientLocalNatOwnerSettings(budget)
 	})
 	if client.multi.localUserNat == nil {
 		t.Fatal("the ledger refused the nat")
 	}
+	budget.SetTotalByteCount(natMemoryFixedBytes + 64)
 	if client.send(IpProtocolUdp, 46000, 1301) {
 		t.Fatal("the client took a packet its ledger has no room for")
 	}

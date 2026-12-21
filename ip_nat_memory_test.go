@@ -226,12 +226,15 @@ func TestNatMemoryUploadBatchTakesThePacketsItHasRoomFor(t *testing.T) {
 
 func TestNatMemoryRefusesPacketBeforeAllocating(t *testing.T) {
 	settings := DefaultLocalUserNatSettings()
-	settings.MemoryBudget = NewTransferMemoryBudget(natMemoryFixedBytes)
+	// the nat's fixed claim leaves the flows' progress room
+	// (reserveNatFixedMemory); the ledger then shrinks to the claim
+	settings.MemoryBudget = NewTransferMemoryBudget(natMemoryFixedBytes + natFlowProgressByteCount(DefaultTunnelMtu))
 	nat, err := TryNewLocalUserNat(t.Context(), "full", settings)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer nat.CloseAndWait(context.Background())
+	settings.MemoryBudget.SetTotalByteCount(natMemoryFixedBytes)
 	packet := []byte{0}
 	packets := [][]byte{packet}
 	for _, batch := range []bool{false, true} {
@@ -401,7 +404,9 @@ func TestNatMemoryNearCapacitySynDoesNotCreateFlow(t *testing.T) {
 
 func TestNatMemoryProtocolAdmissionNeedsNoByteReserve(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	budget := NewTransferMemoryBudget(natMemoryFixedBytes)
+	// the nat's fixed claim leaves the flows' progress room
+	// (reserveNatFixedMemory); the ledger then shrinks to the claim
+	budget := NewTransferMemoryBudget(natMemoryFixedBytes + natFlowProgressByteCount(DefaultTunnelMtu))
 	settings := DefaultLocalUserNatSettings()
 	settings.MemoryBudget = budget
 	nat, err := TryNewLocalUserNat(t.Context(), "control", settings)
@@ -409,6 +414,7 @@ func TestNatMemoryProtocolAdmissionNeedsNoByteReserve(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer nat.CloseAndWait(context.Background())
+	budget.SetTotalByteCount(natMemoryFixedBytes)
 	if budget.Available() != 0 {
 		t.Fatal("fixture did not fill the parent")
 	}

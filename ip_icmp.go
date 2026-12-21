@@ -524,7 +524,11 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	if before := self.icmpBufferSettings.beforeSequenceSendForTest; before != nil {
 		before(sequence)
 	}
-	if success, err := sequence.send(sendItem, timeout); err == nil {
+	if success, full, err := sequence.sendReportingFull(sendItem, timeout); err == nil {
+		if full {
+			// dropped: the caller returns the echo
+			self.flowCounters.flowQueueFullDropped()
+		}
 		accepted = success
 		return success, nil
 	} else if sequence == createdSequence {
@@ -537,7 +541,11 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			return false, nil
 		}
 		var err error
-		accepted, err = sequence.send(sendItem, timeout)
+		var full bool
+		accepted, full, err = sequence.sendReportingFull(sendItem, timeout)
+		if full {
+			self.flowCounters.flowQueueFullDropped()
+		}
 		return accepted, err
 	}
 }
@@ -726,61 +734,68 @@ func (self *IcmpSequence) IpPath() *IpPath {
 }
 
 func (self *IcmpSequence) send(sendItem *IcmpSendItem, timeout time.Duration) (bool, error) {
+	accepted, _, err := self.sendReportingFull(sendItem, timeout)
+	return accepted, err
+}
+
+// As send, and whether a refusal was the queue still full at the timeout (at
+// once for zero), which leaves sendItem with its caller.
+func (self *IcmpSequence) sendReportingFull(sendItem *IcmpSendItem, timeout time.Duration) (accepted bool, full bool, err error) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	if !self.idleCondition.UpdateOpen() {
-		return false, nil
+		return false, false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 	self.transferState.update(sendItem.source, sendItem.transferKey)
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	// fast path without arming a timer
 	select {
 	case self.sendItems <- sendItem:
-		return true, nil
+		return true, false, nil
 	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		default:
-			return false, nil
+			return false, true, nil
 		}
 	} else {
 		timeoutChan := resetOrCreateTimer(&self.sendTimer, timeout)
 		select {
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
 			self.sendTimer.Stop()
-			return true, nil
+			return true, false, nil
 		case <-timeoutChan:
-			return false, nil
+			return false, true, nil
 		}
 	}
 }
