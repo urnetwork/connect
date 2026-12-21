@@ -1108,7 +1108,8 @@ recorded beside its pings (the ingest records the reporting provider's live
 lookup for the pings' keep span), else at the country of its reliability
 row's place (only the country: that place may be a derived one, and a
 derived place is only published in the listed country). An extender whose
-latest activation placed it nowhere stands at its latest activation that did.
+latest activation placed it nowhere stands at the country of its latest
+activation that had one, all the activation history keeps of a place.
 
 ## 6. Step 4 — mapping a node to a place
 
