@@ -6989,8 +6989,32 @@ type logicalLaneGateObservation struct {
 	lane            uint32
 }
 
+// Sets the version the class base advertised, and publishes the map when that
+// changes it. Every Ack of a lane-zero sequence repeats the version, so a copy
+// for each would cost the map again on every Ack. The caller holds the buffer
+// mutex.
+func (self *SendBuffer) setLogicalLaneVersionWithLock(base sendSequenceId, version uint32) {
+	if advertised, ok := self.logicalLaneVersions[base]; ok && advertised == version {
+		return
+	}
+	self.logicalLaneVersions[base] = version
+	self.publishLogicalLaneVersionsWithLock()
+}
+
+// Clears the version of the class base, and publishes the map when it held
+// one. The caller holds the buffer mutex.
+func (self *SendBuffer) clearLogicalLaneVersionWithLock(base sendSequenceId) {
+	if _, ok := self.logicalLaneVersions[base]; !ok {
+		return
+	}
+	delete(self.logicalLaneVersions, base)
+	self.publishLogicalLaneVersionsWithLock()
+}
+
 // Publishes an immutable copy of the version map for the lock-free gate.
-// Called with the buffer mutex held, from every site that changes the map.
+// Called with the buffer mutex held, by every change of the map and by
+// nothing else (setLogicalLaneVersionWithLock,
+// clearLogicalLaneVersionWithLock).
 func (self *SendBuffer) publishLogicalLaneVersionsWithLock() {
 	snapshot := make(map[sendSequenceId]uint32, len(self.logicalLaneVersions))
 	maps.Copy(snapshot, self.logicalLaneVersions)
@@ -7044,11 +7068,9 @@ func (self *SendBuffer) observeLogicalLaneVersion(
 		return
 	}
 	if transferLogicalLaneVersion <= version {
-		self.logicalLaneVersions[base] = min(version, transferLogicalLaneVersion)
-		self.publishLogicalLaneVersionsWithLock()
+		self.setLogicalLaneVersionWithLock(base, min(version, transferLogicalLaneVersion))
 	} else {
-		delete(self.logicalLaneVersions, base)
-		self.publishLogicalLaneVersionsWithLock()
+		self.clearLogicalLaneVersionWithLock(base)
 		for candidateId, candidate := range self.sendSequences {
 			if candidateId.LogicalLane != 0 &&
 				candidateId.logicalLaneBase() == base {
@@ -7132,8 +7154,7 @@ func (self *SendBuffer) createAdmittedSendSequence(
 		logicalLaneBaseSequence = self.sendSequences[id.logicalLaneBase()]
 		if logicalLaneBaseSequence == nil ||
 			!logicalLaneBaseSequence.idleCondition.UpdateOpen() {
-			delete(self.logicalLaneVersions, id.logicalLaneBase())
-			self.publishLogicalLaneVersionsWithLock()
+			self.clearLogicalLaneVersionWithLock(id.logicalLaneBase())
 			return nil
 		}
 	}
@@ -7498,8 +7519,7 @@ func (self *SendBuffer) closeSendSequence(
 	var cancelLogicalLanes []*SendSequence
 	if wasCurrent && id.LogicalLane == 0 {
 		base := id.logicalLaneBase()
-		delete(self.logicalLaneVersions, base)
-		self.publishLogicalLaneVersionsWithLock()
+		self.clearLogicalLaneVersionWithLock(base)
 		if _, ok := self.logicalLaneOpeningHolds[base]; ok {
 			delete(self.logicalLaneOpeningHolds, base)
 			self.publishLogicalLaneOpeningHoldsWithLock()
