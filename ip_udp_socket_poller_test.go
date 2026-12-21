@@ -209,6 +209,16 @@ func testProviderUdpSharedSocketLifecyclePreservesOrderAndReaps[BufferId compara
 	sourceIp, destinationIp := testUdpFlowIps(ipVersion)
 	source := SourceId(NewId())
 	const packetCount = 64
+	awaitResponse := func(i int) {
+		select {
+		case marker := <-responses:
+			if marker != byte(i) {
+				t.Fatalf("response %d marker=%d", i, marker)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("response %d timed out", i)
+		}
+	}
 	for i := range packetCount {
 		packet := MessagePoolGet(32)
 		packet[0] = 0x5a
@@ -230,17 +240,14 @@ func testProviderUdpSharedSocketLifecyclePreservesOrderAndReaps[BufferId compara
 			MessagePoolReturn(packet)
 			t.Fatalf("send %d: success=%t err=%v", i, success, sendErr)
 		}
-	}
-
-	for i := range packetCount {
-		select {
-		case marker := <-responses:
-			if marker != byte(i) {
-				t.Fatalf("response %d marker=%d", i, marker)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("response %d timed out", i)
+		if i == 0 {
+			// the flow holds at most its queue's bound while its socket
+			// opens; once open, the burst past that bound uses no queue
+			awaitResponse(0)
 		}
+	}
+	for i := 1; i < packetCount; i++ {
+		awaitResponse(i)
 	}
 
 	buffer.mutex.Lock()

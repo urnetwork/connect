@@ -1,10 +1,10 @@
 package connect
 
 // A provider UDP flow on the shared readers (SocketReadShardCount,
-// SharedSocketLifecycle) never makes the local nat's send shard wait for a
-// write its kernel send buffer cannot take. The shard is the one goroutine
-// that hands every flow its packets, so a wait in one flow held every other
-// flow's packets behind it.
+// SharedSocketLifecycle) never makes the local nat's send shard wait: not for
+// its socket's open, however slow its dialer, nor for a write its kernel send
+// buffer cannot take. The shard is the one goroutine that hands every flow its
+// packets, so a wait in one flow held every other flow's packets behind it.
 
 import (
 	"context"
@@ -60,6 +60,7 @@ func newNatUdpShardTest(t *testing.T, ctx context.Context, dialStalled func(ctx 
 	udp := settings.UdpBufferSettings
 	udp.SocketReadShardCount = 1
 	udp.SharedSocketLifecycle = true
+	// the bound of a flow's queue, its datagrams held while it opens
 	udp.SequenceBufferSize = 4
 	// a write the kernel cannot take waited this long
 	udp.WriteTimeout = time.Hour
@@ -167,4 +168,64 @@ func natUdpShardTestReceive(t *testing.T, upstream net.Conn, want ...string) {
 			t.Fatalf("the stalled flow's upstream received %q, want %q", got, payload)
 		}
 	}
+}
+
+// A flow whose dialer blocks opens off the shard: the healthy flow's
+// datagrams and echoes move while the dial waits, the datagrams that arrive
+// for the opening flow are held up to its queue's bound and the rest dropped
+// and counted, and once its socket opens the held ones go out first, in
+// order. Before, the shard dialed inline, holding the UDP buffer's lock, so
+// one dial that waited held every flow's packets.
+func TestNatUdpSlowDialNeverHoldsTheShard(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	dialing := make(chan struct{}, 1)
+	release := make(chan struct{})
+	f := newNatUdpShardTest(t, ctx, func(ctx context.Context) (net.Conn, error) {
+		select {
+		case dialing <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return (&net.Dialer{}).DialContext(ctx, "udp4", upstream.LocalAddr().String())
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	queueBound := f.nat.settings.UdpBufferSettings.SequenceBufferSize
+
+	f.roundTrip("before")
+	dropsBefore := f.nat.FlowStats().FlowQueueFullDropCount
+	stalledCount := queueBound + 2
+	for i := range stalledCount {
+		f.sendStalled(strconv.Itoa(i))
+	}
+	select {
+	case <-dialing:
+	case <-time.After(natUdpShardTestBound):
+		t.Fatal("the stalled flow did not dial")
+	}
+	f.roundTrip("during")
+	// the shard has handed on every stalled datagram, sent before the echo
+	if drops := f.nat.FlowStats().FlowQueueFullDropCount - dropsBefore; drops != uint64(stalledCount-queueBound) {
+		t.Fatalf("%d datagrams for the opening flow dropped, want the %d past its queue's bound of %d",
+			drops, stalledCount-queueBound, queueBound)
+	}
+
+	close(release)
+	held := make([]string, queueBound)
+	for i := range held {
+		held[i] = strconv.Itoa(i)
+	}
+	natUdpShardTestReceive(t, upstream, held...)
+	f.sendStalled("after")
+	natUdpShardTestReceive(t, upstream, "after")
+	f.roundTrip("end")
 }

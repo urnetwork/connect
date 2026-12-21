@@ -584,6 +584,14 @@ func natUdpFallbackFlowMemoryByteCount(s *UdpBufferSettings) ByteCount {
 		ByteCount(s.SequenceBufferSize)*16
 }
 
+// The stack of a shared flow's opener (UdpSequence.openSharedSocket), which
+// its claim holds while its socket opens: one goroutine's, of the two
+// FlowStackByteCount counts. A flow on the portable reader and send loop
+// opens its socket on its send loop, whose stack its claim already holds.
+func natUdpFlowOpenerMemoryByteCount(s *UdpBufferSettings) ByteCount {
+	return max(0, s.FlowStackByteCount/2)
+}
+
 func natIcmpFlowMemoryByteCount(s *IcmpBufferSettings) ByteCount {
 	return kib(16) + ByteCount(2+s.OutstandingLimit*2)*ByteCount(s.ReadBufferByteCount+256) +
 		ByteCount(s.SequenceBufferSize)*16 + retainedMessageCapacity(ByteCount(s.Mtu))
