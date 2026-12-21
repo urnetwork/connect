@@ -1,0 +1,37 @@
+# The tests whose assertions the race detector skips or relaxes: goroutine
+# stacks, the live heap, allocation counts, pool retention, and full-size
+# workloads that -race scales down. The race detector doubles stacks, drops a
+# quarter of sync.Pool puts and adds its own allocations, so these judge their
+# bounds only without it. test.sh runs them once more without -race, each
+# package directory in a process of its own, so every suite run judges them.
+#
+# TestRaceRelaxedTestsRunWithoutRace (race_relaxed_tests_test.go) keeps this
+# list exactly the tests that reach a declaration of a file built only with or
+# only without -race (raceEnabled, testLagRaceEnabled), and names the line to
+# add or remove.
+#
+# <package directory, relative to connect> <test>
+. TestExtenderDirectoryScaleAMillionGossipRecords
+. TestExtenderPeerPingerScaleAHundredThousandPeers
+. TestIcmpBudgetItemIsAdditive
+. TestIcmpFlowMemoryFootprint
+. TestIpAssocKeptWorkTakesNoMoreMemory
+. TestIpAssocPassSameAsReference
+. TestIpAssocPassSameAsReferenceAtBounds
+. TestIpAssocPassWithoutChangeAllocatesNothing
+. TestIpAssocSaturationMemoryPressure
+. TestIpMuxSafeReceiveNoAlloc
+. TestMemoryBoundExtenderDirectoryHoldsNoPostQuantumProofAfterItsCheck
+. TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger
+. TestMemoryBoundIosDnsHeldQueriesThroughTheTunStackFitTheDnsLedger
+. TestMemoryBoundScratchTransportH1DialAllocation
+. TestMemoryBoundScratchTransportH1EchDialAllocation
+. TestMemoryBoundScratchTransportH1EchRejectedDialAllocation
+. TestMemoryBoundScratchTransportH1ReconnectAllocation
+. TestMemoryBoundScratchTransportH3DialAllocation
+. TestMemoryBoundScratchTransportH3ReconnectAllocation
+. TestTunTCPThroughput
+. TestUnorderedClientsCollectsInOneAllocation
+. TestUpgradeMuxDnsBurstMemoryPressure
+extender TestLagApiDownloadFlatMemory
+extender TestLagApiUploadFlatMemory
