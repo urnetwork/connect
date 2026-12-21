@@ -81,7 +81,7 @@ func (self *SendSequence) tryCloseRetiredSendContract(contract *sequenceContract
 	if contract == self.noAckHeadroomContract {
 		return
 	}
-	self.closeContract(contract.contractId, contract.ackedByteCount, contract.unackedByteCount)
+	self.client.ContractManager().CloseContract(contract.contractId, contract.ackedByteCount, contract.unackedByteCount)
 	delete(self.openSendContracts, contract.contractId)
 }
 

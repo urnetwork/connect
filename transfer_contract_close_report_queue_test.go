@@ -348,13 +348,15 @@ func TestContractCloseReportQueueHandsQueuedReportsToTheCleanupAtClose(t *testin
 	})
 }
 
-// A close that finds the client's close report ledger full waits on its
-// caller, behind every close already waiting, until an earlier report
-// retires, and its report then goes out in the order made. With one
-// ControlSync and room for three reports, a fourth and a fifth close wait
-// while the platform does not answer, and go out after the first three once
-// it answers; the ledger then holds nothing.
-func TestContractCloseReportLedgerHoldsClosesWhileFull(t *testing.T) {
+// A close made while the reports' share of the client's close report ledger
+// is full never waits (owner 2026-12-21, "Never wait"; until then it waited on
+// its caller for an earlier report to retire): its report is counted past the
+// share, in the same ledger, and goes out in the order made. With one
+// ControlSync and room for three reports, a fourth and a fifth close return
+// at once while the platform does not answer, the ledger holds their bytes
+// past its share, and every report goes out in order once it answers; the
+// ledger then holds nothing.
+func TestContractCloseReportLedgerCountsClosesPastItsShare(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
 		h := newCloseSequencesHarness(t, func(settings *ClientSettings) {
@@ -373,54 +375,46 @@ func TestContractCloseReportLedgerHoldsClosesWhileFull(t *testing.T) {
 			manager.CloseContract(contractId, 11, 3)
 		}
 		synctest.Wait()
-		closed := []chan struct{}{}
-		for _, contractId := range contractIds[3:] {
+		for i, contractId := range contractIds[3:] {
 			done := make(chan struct{})
-			closed = append(closed, done)
 			go func() {
 				defer close(done)
 				manager.CloseContract(contractId, 11, 3)
 			}()
 			synctest.Wait()
-		}
-		for i, done := range closed {
 			select {
 			case <-done:
-				t.Fatalf("close %d returned while the ledger was full", 3+i)
 			default:
+				t.Fatalf("close %d waits while the reports' share is full", 3+i)
 			}
 		}
 		syncByteCount := manager.closeReportSyncByteCount
-		if _, used := manager.closeReportLedgerByteCounts(); used != 3*256+syncByteCount {
-			t.Fatalf("the ledger holds %d bytes, want three reports and one ControlSync, %d", used, 3*256+syncByteCount)
+		if _, held := manager.closeReportLedgerByteCounts(); held != 5*256+syncByteCount {
+			t.Fatalf("the ledger holds %d bytes, want five reports and one ControlSync, %d", held, 5*256+syncByteCount)
+		}
+		if used := manager.closeReportLedger.UsedByteCount(); used != 3*256+syncByteCount {
+			t.Fatalf("the reports' share and the ControlSync hold %d bytes, want three reports and one ControlSync, %d", used, 3*256+syncByteCount)
 		}
 		state := readCloseReportQueueState(manager)
-		if state.pendingCount != 5 || state.controlSyncCount != 1 || !slices.Equal(state.queuedIds, contractIds[1:3]) {
+		if state.pendingCount != 5 || state.controlSyncCount != 1 || !slices.Equal(state.queuedIds, contractIds[1:]) {
 			t.Fatalf("pending %d, ControlSyncs %d, queued %v, want 5, 1 and %v",
-				state.pendingCount, state.controlSyncCount, state.queuedIds, contractIds[1:3])
+				state.pendingCount, state.controlSyncCount, state.queuedIds, contractIds[1:])
 		}
 		if sent := sends.get(); !slices.Equal(sent, contractIds[:1]) {
 			t.Fatalf("sends %v before any acknowledgement, want only %v", sent, contractIds[:1])
 		}
 		releaseAcknowledgements()
 		synctest.Wait()
-		for i, done := range closed {
-			select {
-			case <-done:
-			default:
-				t.Fatalf("close %d still waits after every report was acknowledged", 3+i)
-			}
-		}
 		if sent := sends.get(); !slices.Equal(sent, contractIds) {
 			t.Fatalf("sends %v, want every report in the order made %v", sent, contractIds)
 		}
 		for _, contractId := range contractIds {
 			h.requireReports(contractId, closeSequencesReport{acked: 11, unacked: 3})
 		}
-		reserved, used := manager.closeReportLedgerByteCounts()
-		if used != 0 || reserved != 5*(256+syncByteCount) {
-			t.Fatalf("the ledger holds %d bytes after %d reserved, want none after five reports and five ControlSyncs, %d",
-				used, reserved, 5*(256+syncByteCount))
+		charged, held := manager.closeReportLedgerByteCounts()
+		if held != 0 || charged != 5*(256+syncByteCount) {
+			t.Fatalf("the ledger holds %d bytes after %d charged, want none after five reports and five ControlSyncs, %d",
+				held, charged, 5*(256+syncByteCount))
 		}
 		state = readCloseReportQueueState(manager)
 		if state.pendingCount != 0 || state.controlSyncCount != 0 || len(state.queuedIds) != 0 {
@@ -430,10 +424,10 @@ func TestContractCloseReportLedgerHoldsClosesWhileFull(t *testing.T) {
 	})
 }
 
-// A close waiting for room when the client closes goes to the closed-client
-// cleanup, with the reports delivering and queued then: none is dropped,
-// each goes once, and the joined manager's ledger holds nothing.
-func TestContractCloseReportLedgerHandsAWaitingCloseToTheCleanup(t *testing.T) {
+// A report counted past the reports' share when the client closes goes to the
+// closed-client cleanup, with the reports delivering and queued then: none is
+// dropped, each goes once, and the joined manager's ledger holds nothing.
+func TestContractCloseReportLedgerHandsAReportPastItsShareToTheCleanup(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
 		oob := &closeDeliveryTestOob{}
@@ -462,13 +456,12 @@ func TestContractCloseReportLedgerHandsAWaitingCloseToTheCleanup(t *testing.T) {
 		synctest.Wait()
 		select {
 		case <-done:
-			t.Fatal("the third close returned while the ledger was full")
 		default:
+			t.Fatal("the third close waits while the reports' share is full")
 		}
 		if err := client.CloseAndWait(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		<-done
 		synctest.Wait()
 		oob.stateLock.Lock()
 		bad := oob.bad
@@ -495,8 +488,8 @@ func TestContractCloseReportLedgerHandsAWaitingCloseToTheCleanup(t *testing.T) {
 				t.Fatalf("contract %s went to the cleanup %d times, want once", contractId, cleanupCounts[contractId])
 			}
 		}
-		if _, used := manager.closeReportLedgerByteCounts(); used != 0 {
-			t.Fatalf("the joined manager's ledger holds %d bytes, want none", used)
+		if _, held := manager.closeReportLedgerByteCounts(); held != 0 {
+			t.Fatalf("the joined manager's ledger holds %d bytes, want none", held)
 		}
 	})
 }

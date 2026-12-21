@@ -383,7 +383,11 @@ func (self *ReceiveSequence) applyCloseRequests() bool {
 		if receiveContract.unackedByteCount != 0 {
 			self.log.Infof("[r]%s<-%s s(%s) close contract with unacked =  %d\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, receiveContract.unackedByteCount)
 		}
-		self.closeContract(receiveContract.contractId, receiveContract.ackedByteCount, receiveContract.unackedByteCount, false)
+		self.client.ContractManager().CloseContract(
+			receiveContract.contractId,
+			receiveContract.ackedByteCount,
+			receiveContract.unackedByteCount,
+		)
 		delete(self.openReceiveContracts, contractId)
 		self.contractHolders.release(contractId, self)
 	}
