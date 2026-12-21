@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -434,28 +435,41 @@ func TestExtenderPingReporterBatchesAndFlushes(t *testing.T) {
 }
 
 // A failed post keeps the batch and retries it after the flush timeout.
+//
+// It runs in a bubble: the posts signal from inside Post, before the reporter
+// counts the post and requeues its batch, and the batch is back in pending
+// for only the flush timeout. Each check waits for the reporter to settle
+// (synctest.Wait), and the flush clock moves only once every goroutine in the
+// bubble waits, so no check can run before the reporter has counted or after
+// the retry has taken the batch, however the host schedules them.
 func TestExtenderPingReporterRetriesAFailedPost(t *testing.T) {
-	posts := newTestPingPosts()
-	posts.failCount = 1
-	reporter := newTestPingReporter(t, posts, nil)
+	synctest.Test(t, func(t *testing.T) {
+		posts := newTestPingPosts()
+		posts.failCount = 1
+		reporter := newTestPingReporter(t, posts, nil)
 
-	for i := range 3 {
-		reporter.Report(testPingReportWithRtt(t, uint32(i+1)))
-	}
-	// the failure: the batch goes back to pending once the post returns
-	posts.waitForPost(t)
-	if len(posts.batchSizes()) != 0 {
-		t.Fatal("a failed post was recorded as a batch")
-	}
-	waitForPingPendingCount(t, reporter, 3)
-	// the retry
-	posts.waitForPost(t)
-	if sizes := posts.batchSizes(); len(sizes) != 1 || sizes[0] != 3 {
-		t.Fatalf("batches = %v, expected the retried batch", sizes)
-	}
-	if reporter.PostCount() != 2 {
-		t.Fatalf("posts = %d", reporter.PostCount())
-	}
+		for i := range 3 {
+			reporter.Report(testPingReportWithRtt(t, uint32(i+1)))
+		}
+		// the failure: the batch goes back to pending once the post returns
+		posts.waitForPost(t)
+		synctest.Wait()
+		if len(posts.batchSizes()) != 0 {
+			t.Fatal("a failed post was recorded as a batch")
+		}
+		if pendingCount := reporter.PendingCount(); pendingCount != 3 {
+			t.Fatalf("pending = %d, expected 3", pendingCount)
+		}
+		// the retry
+		posts.waitForPost(t)
+		synctest.Wait()
+		if sizes := posts.batchSizes(); len(sizes) != 1 || sizes[0] != 3 {
+			t.Fatalf("batches = %v, expected the retried batch", sizes)
+		}
+		if reporter.PostCount() != 2 {
+			t.Fatalf("posts = %d", reporter.PostCount())
+		}
+	})
 }
 
 // Waits for the pending count to settle at `count`.
