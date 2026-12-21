@@ -163,7 +163,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		}
 		targetId, targetCost = scan.messageId, scan.retainedByteCount
 		beforeDebit := contract.ackedByteCount + contract.unackedByteCount
-		beforeForeign, beforeRepair, beforeRx := foreign.holdPromise, foreign.heldHeadRepair, rx.Stats()
+		beforeForeign, beforeRepair, beforeRx := foreign.holdPromise, foreign.heldHeadRepair, transferMemoryAdmissionStats(rx)
 		reserved, released := recovery.Counts()
 		MessagePoolShareReadOnly(head.bytes)
 		retry := &windowRoundFrame{bytes: head.bytes, pack: head.pack}
@@ -183,7 +183,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		}
 		if afterReserved-reserved != charge || afterReleased-released != charge || recovery.UsedByteCount() != 0 ||
 			fixture.deliveredCount != 1 || fixture.ackedCount != 1 || len(fixture.receiverOut) != 0 ||
-			contract.ackedByteCount+contract.unackedByteCount != beforeDebit || rx.Stats() != beforeRx ||
+			contract.ackedByteCount+contract.unackedByteCount != beforeDebit || transferMemoryAdmissionStats(rx) != beforeRx ||
 			foreign.receiveQueue.GetByMessageId(foreignId) != foreignOwner || foreignOwner.committed || foreignOwner.memoryBudget != rx ||
 			foreign.holdPromise != beforeForeign || foreign.heldHeadRepair != beforeRepair || foreign.ctx.Err() != nil || root.UsedByteCount() != foreignBytes {
 			t.Fatal("negative full Head delivered/ACKed/debited, stole foreign custody or leaked C")

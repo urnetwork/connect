@@ -8774,6 +8774,7 @@ func newSendSequenceWithLogicalLane(
 		peerCapabilityRecorder: client.peerCapabilityRecorder,
 		liveDiagnostics:        newSendLiveDiagnostics(sendBufferSettings.LiveDiagnostics),
 	}
+	seq.ackWindow.memoryBudget = resendQueueBudget
 	if sendBufferSettings.ResendQueueRetainedByteAccounting {
 		seq.resendQueue.setLifetimeBudget()
 	}
@@ -16097,6 +16098,9 @@ func (self *SendSequence) releaseRetainedSendItems(err error) {
 		item.acks.invoke(err)
 		self.returnSendItem(item)
 	}
+	if self.ackWindow != nil {
+		self.ackWindow.close()
+	}
 	if reserve := self.rewriteReserve.Load(); reserve != nil {
 		reserve.drain()
 	}
@@ -18490,6 +18494,7 @@ func newReceiveSequenceWithLogicalLaneBudget(
 		ackWindow:                       newSequenceAckWindowWithGapWake(receiveBufferSettings.AckGapWakeSelectiveCount),
 		exit:                            make(chan struct{}),
 	}
+	seq.ackWindow.memoryBudget = receiveQueueBudget
 	if receiveBufferSettings.ReceiveQueueRetainedByteAccounting {
 		seq.receiveQueue.setLifetimeBudget()
 	}
@@ -19056,6 +19061,7 @@ func (self *ReceiveSequence) Run() {
 			// MessagePoolReturn(item.transferFrameBytes)
 			item.messagePoolReturn()
 		}
+		self.ackWindow.close()
 		// and what the hold reserved for the predecessors it promised
 		self.releaseHoldPromise()
 

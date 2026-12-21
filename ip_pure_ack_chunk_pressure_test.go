@@ -194,7 +194,7 @@ func TestPureTcpAckDenseChunkPreservesEncryptedPressureCustody(t *testing.T) {
 			if tx.Available() != 0 || len(f.senderOut) != 0 || source.resendQueue.Len() != 0 || !source.resendCapacityUnavailable.Load() || probeAcks.Load() != 0 || admitted && probeCallbacks.Load() != 0 {
 				t.Fatalf("full TX permission did not retain unwritten DATA: admitted=%t err=%v callbacks=%d acks=%d", admitted, probeErr, probeCallbacks.Load(), probeAcks.Load())
 			}
-			txBefore, rxBefore, recoveryBefore := tx.Stats(), f.rx.Stats(), f.recovery.Stats()
+			txBefore, rxBefore, recoveryBefore := transferMemoryAdmissionStats(tx), transferMemoryAdmissionStats(f.rx), transferMemoryAdmissionStats(f.recovery)
 			before := time.Now()
 			var sourceRoots, sourceCapacity, carrierCapacity, decodedBacking, decodedMetadata ByteCount
 			var maxDecoded, claimsEnvelope ByteCount
@@ -251,7 +251,7 @@ func TestPureTcpAckDenseChunkPreservesEncryptedPressureCustody(t *testing.T) {
 				f.feedback()
 				privateProviderAssertOriginalRetired(t, f.windowRoundFixture, wire.pack)
 				privateProviderAssertImmediateCount(t, f.windowRoundFixture, wire.pack, 0)
-				if offer.callbacks != 1 || f.ackCounts[wire.pack.SequenceNumber] != 1 || tx.Stats() != txBefore || f.rx.Stats() != rxBefore || f.recovery.Stats() != recoveryBefore || !time.Now().Equal(before) {
+				if offer.callbacks != 1 || f.ackCounts[wire.pack.SequenceNumber] != 1 || transferMemoryAdmissionStats(tx) != txBefore || transferMemoryAdmissionStats(f.rx) != rxBefore || transferMemoryAdmissionStats(f.recovery) != recoveryBefore || !time.Now().Equal(before) {
 					t.Fatal("encrypted receipt closure spent DATA budgets, clock, or callback ownership")
 				}
 			}
