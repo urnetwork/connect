@@ -64,6 +64,24 @@ func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, progres
 	return natMemoryReservation{budget: budget, bytes: bytes}, true
 }
 
+// The room a reader's first return chunk takes when the nat ledger funds it at
+// once (tcpReturnReadQueue.reserveChunk): the packets of its cold batch
+// (natMemoryBatchCount, a TCP flow's MemoryColdWriteBatchSize by default),
+// each a packet root of the mtu (natTcpReturnPacketChargeByteCount), the
+// replay copy of their payload, at most the mtu less an ipv4 and a tcp header
+// a packet (returnChunkChargeByteCount, ConnectionState.natPacketizationByteLimit),
+// and its flow's first chunk rows (planReturnChunkWithLock), at either ip
+// version (TestNatReturnChunkRoomFundsAReadersWholeChunk). A reader whose flow
+// holds more chunks needs more rows, and its source's acknowledgements of
+// those chunks give back more than they take.
+func natReturnChunkByteCount(mtu int) ByteCount {
+	mtu = max(1, mtu)
+	payloadByteCount := natMemoryBatchCount * max(1, mtu-Ipv4HeaderSizeWithoutExtensions-TcpHeaderSizeWithoutExtensions)
+	return ByteCount(natMemoryBatchCount)*retainedMessageCapacity(ByteCount(mtu)) +
+		returnChunkChargeByteCount(payloadByteCount) +
+		ByteCount(tcpReturnChunkFirstRowCount)*ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
+}
+
 // How many flows' working sets the room a nat ledger keeps free beside its
 // flows' lifetime claims holds (reserveNatFlowMemory, owner 2026-12-19:
 // double the room).
@@ -78,13 +96,20 @@ const natFlowProgressWorkingSetCount = 2
 // the nat admits a batch of one: SendPacketBatch's list (128 bytes and 24 a
 // packet), the batch's queue (256 bytes and 64 a packet,
 // reserveSendPacketsMemory) and the packet (natPacketMemoryByteCount). A
-// chunk's replay copy is not counted, but at any mtu the room fits a whole
-// chunk with its replay copy and an upload packet beside it, and three
-// chunks of one packet (TestNatFlowProgressRoomFundsReturnChunksWithTheirReplayCopies).
+// working set does not count its chunk's replay copy, so the room is at least
+// a whole chunk with its replay copy (natReturnChunkByteCount) beside an
+// upload packet at its most, its batch with the packet's charge in its flow
+// (TcpBuffer.tcpSendWithOwner): at mtus of 169 to 256 bytes, whose cold
+// batch's payload takes a larger pool class than its packets, the working
+// sets fell short of them. It holds three chunks of one packet too
+// (TestNatFlowProgressRoomFundsReturnChunksWithTheirReplayCopies).
 func natFlowProgressByteCount(mtu int) ByteCount {
 	packetByteCount := retainedMessageCapacity(ByteCount(max(1, mtu)))
 	uploadByteCount := 128 + 24 + 256 + 64 + packetByteCount + natPacketMemoryByteCount(nil)
-	return natFlowProgressWorkingSetCount * (ByteCount(natMemoryBatchCount)*packetByteCount + uploadByteCount)
+	workingSetsByteCount := natFlowProgressWorkingSetCount * (ByteCount(natMemoryBatchCount)*packetByteCount + uploadByteCount)
+	// the packet's charge in its flow, taken while its batch holds it
+	flowPacketByteCount := packetByteCount + natPacketMemoryByteCount(nil)
+	return max(workingSetsByteCount, natReturnChunkByteCount(mtu)+uploadByteCount+flowPacketByteCount)
 }
 
 // grow adds bytes to an owner's claim on the same ledger; false, changing
