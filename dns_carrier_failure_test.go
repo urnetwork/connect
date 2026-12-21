@@ -454,7 +454,7 @@ func TestDnsCarrierMeetsAPathWithoutEdns(t *testing.T) {
 // packet it carries. A full response is over 512 bytes, which a path without
 // edns does not pass.
 func TestDnsCarrierDatagramsFitWhatTheyAdvertise(t *testing.T) {
-	var buf [1024]byte
+	buf := make([]byte, dnsCarrierCodecByteCount)
 	tld := []byte(DefaultExtenderDnsTld)
 	maxRequest, maxResponse := 0, 0
 	for size := range 1500 {

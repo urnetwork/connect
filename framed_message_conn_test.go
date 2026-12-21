@@ -325,8 +325,9 @@ func TestFramedMessageConnLargeXlUsesOneFrameLocalWrite(t *testing.T) {
 	if probe.frames != 1 || !probe.valid || probe.borrowed {
 		t.Fatalf("large XL must submit one contiguous header+payload temp frame: writes=%d valid=%v borrowed=%v", probe.frames, probe.valid, probe.borrowed)
 	}
-	if len(conn.storage) != 16*1024 || cap(conn.storage) != 16*1024 {
-		t.Fatalf("large XL grew retained scratch: len=%d cap=%d", len(conn.storage), cap(conn.storage))
+	// a singleton too large to coalesce needs no writer scratch at all
+	if conn.storage != nil {
+		t.Fatalf("large XL made retained scratch: len=%d cap=%d", len(conn.storage), cap(conn.storage))
 	}
 	if got := stats.Snapshot(); got.Writes != 1 || got.Flushes != 1 || got.Messages != 1 || got.Bytes != maximum {
 		t.Fatalf("large XL accounting: %+v", got)

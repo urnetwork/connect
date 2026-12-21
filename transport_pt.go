@@ -418,7 +418,10 @@ func (self *packetTranslation) newHeaderWithContentAddress(p []byte) [18]byte {
 func (self *packetTranslation) encodeDns() {
 	defer self.cancel()
 
-	var buf [1024]byte
+	// the codec's scratch for every datagram this loop encodes: each one is
+	// written (writeWire, synchronous) before the next encode reuses it
+	buf := MessagePoolGet(dnsCarrierCodecByteCount)
+	defer MessagePoolReturn(buf)
 	var id uint16
 	var mostRecentAddr net.Addr
 	var dnsPumpTimer *time.Timer
@@ -980,7 +983,10 @@ func (self *packetTranslation) decodeDns() {
 	})
 
 	packetData := make([]byte, 2048)
-	var buf [1024]byte
+	// the codec's scratch for every datagram this loop decodes: the decoded
+	// data is copied out (MessagePoolCopy) before the next decode reuses it
+	buf := MessagePoolGet(dnsCarrierCodecByteCount)
+	defer MessagePoolReturn(buf)
 	var readRetryBackoff time.Duration
 
 	for {

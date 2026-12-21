@@ -17,7 +17,7 @@ import (
 // A datagram of one fragment as the mode's peer sends it.
 func dnsCarrierTestFragment(t *testing.T, mode PacketTranslationMode, header [18]byte, data []byte, tld []byte) []byte {
 	t.Helper()
-	var buf [1024]byte
+	buf := make([]byte, dnsCarrierCodecByteCount)
 	var datagram []byte
 	var err error
 	if mode == PacketTranslationModeDecode53 {
@@ -85,7 +85,7 @@ func TestPacketTranslationDropsFragmentsOverItsLimits(t *testing.T) {
 func TestDnsCarrierDecodersTakeAnyDatagram(t *testing.T) {
 	tld := []byte("pt.example.")
 	check := func(datagram []byte) {
-		var buf [1024]byte
+		buf := make([]byte, dnsCarrierCodecByteCount)
 		if _, _, out, _, err, _, _ := decodeDnsRequest(datagram, buf, [][]byte{tld}); err == nil && len(buf)-18 < len(out) {
 			t.Fatalf("a request decoded to %d bytes", len(out))
 		}
