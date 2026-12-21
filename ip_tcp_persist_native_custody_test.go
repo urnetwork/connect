@@ -1008,8 +1008,12 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 	}
 	// Both stream edges come from actual native SYN/SYN-ACK packets, rather
 	// than assuming the provider's independently selected initial sequence.
+	// The provider's NAT hands the request to its upstream writer before it
+	// advances the ACK it stamps on return data, so the response's first
+	// segment may acknowledge less than the whole request, never more.
 	syn, synAck, firstData := f.syn.Load(), f.synAck.Load(), f.firstReturnData.Load()
-	if syn == nil || synAck == nil || firstData == nil || firstData.ack != zero.seq ||
+	if syn == nil || synAck == nil || firstData == nil || firstData.seq != synAck.seq+1 ||
+		uint32(firstData.ack-(syn.seq+1)) > uint32(len(request)) ||
 		zero.seq != syn.seq+1+uint32(len(request)) || synAck.ack != syn.seq+1 ||
 		synAck.source != zero.destination || synAck.destination != zero.source || synAck.sourcePort != zero.destinationPort || synAck.destinationPort != zero.sourcePort {
 		t.Fatal("actual SYN/SYN-ACK did not pin the exact HTTP stream edges")
