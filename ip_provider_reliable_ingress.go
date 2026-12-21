@@ -9,6 +9,10 @@ import (
 
 var errReliableIngressNoFlow = errors.New("reliable TCP ingress has no live downstream flow")
 
+// A packet whose flow holds uploads, when its nat's ledger has no return chunk
+// free beside its credit (natFlowUploads).
+var errNatUploadReturnChunk = errors.New("nat flow holds uploads and its ledger has no return chunk free")
+
 // Lazy broadcast generation: no allocation or contended exchange on an
 // ordinary dequeue when no reliable owner is waiting for capacity.
 type receiveCapacitySignal struct {
@@ -221,15 +225,8 @@ func (owner *providerReliablePacket) enterNat() receiveDeliveryAttempt {
 	nat := owner.provider.localUserNat
 	protocolOnly := protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, owner.packet)
 	if !protocolOnly && owner.memory.budget == nil && nat.settings.MemoryBudget != nil {
-		budget := nat.settings.MemoryBudget
-		bytes := ByteCount(320) + natPacketMemoryByteCount(owner.packet)
-		if budget == nil || budget.TotalByteCount() < bytes {
-			return receiveDeliveryRejected
-		}
-		var accepted bool
-		owner.memory, accepted = owner.peer.deliveryReceipt().takePacketCredit(budget, bytes)
-		if !accepted {
-			return receiveDeliveryWaiting
+		if result, taken := owner.takeNatMemory(); !taken {
+			return result
 		}
 	}
 	if !nat.beginSend() {
@@ -246,6 +243,23 @@ func (owner *providerReliablePacket) enterNat() receiveDeliveryAttempt {
 	default:
 		return receiveDeliveryWaiting
 	}
+}
+
+// Takes the packet's charge on its nat's ledger: its owner's 320 bytes and
+// the packet's own (natPacketMemoryByteCount). False, with the attempt's
+// result, when the ledger can never take it or has no room for it now.
+func (owner *providerReliablePacket) takeNatMemory() (receiveDeliveryAttempt, bool) {
+	budget := owner.provider.localUserNat.settings.MemoryBudget
+	bytes := ByteCount(320) + natPacketMemoryByteCount(owner.packet)
+	if budget == nil || budget.TotalByteCount() < bytes {
+		return receiveDeliveryRejected, false
+	}
+	var accepted bool
+	owner.memory, accepted = owner.peer.deliveryReceipt().takePacketCredit(budget, bytes)
+	if !accepted {
+		return receiveDeliveryWaiting, false
+	}
+	return receiveDeliveryInFlight, true
 }
 
 // An already-held Transfer reservation can move atomically within a shared
@@ -279,6 +293,7 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 	}
 	var tcp parsedTcp
 	var attempt func() (bool, error)
+	var holdsUploads func() bool
 	packet := owner.packet
 	if packet[0]>>4 == 4 {
 		protocol, source, destination, transport, valid := parseIpv4(packet)
@@ -290,6 +305,9 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 		attempt = func() (bool, error) {
 			return tcp4.sendTransferKeyWithOwner(owner.source, owner.peer.TransferKey, owner.peer.ProvideMode, &tcp, 0, owner.packet, &owner.credit, owner)
 		}
+		holdsUploads = func() bool {
+			return tcp4.holdsUploads(owner.source, &tcp)
+		}
 	} else {
 		protocol, source, destination, transport, valid := parseIpv6(packet)
 		if !valid || protocol != ipProtocolNumberTcp || !parseTcpPacket(source, destination, transport, &tcp) {
@@ -300,6 +318,9 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 		attempt = func() (bool, error) {
 			return tcp6.sendTransferKeyWithOwner(owner.source, owner.peer.TransferKey, owner.peer.ProvideMode, &tcp, 0, owner.packet, &owner.credit, owner)
 		}
+		holdsUploads = func() bool {
+			return tcp6.holdsUploads(owner.source, &tcp)
+		}
 	}
 	if !protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, packet) {
 		var valid bool
@@ -309,6 +330,9 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			return
 		}
 	}
+	// whether the packet gave its charge back to wait for its nat's ledger
+	// (natFlowUploads)
+	waitingForReturnChunk := false
 	finalAttempt := func() receiveDeliveryAttempt {
 		if !owner.alive() {
 			return receiveDeliveryRejected
@@ -316,10 +340,36 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 		if !owner.operation.previousDataSecured() {
 			return receiveDeliveryWaiting
 		}
+		if waitingForReturnChunk {
+			// Its flow's held uploads, or the ledger's room beside them, wake
+			// it as they go back. Taking a charge only to give it back would
+			// wake it again at once.
+			nat := owner.provider.localUserNat
+			bytes := ByteCount(320) + natPacketMemoryByteCount(owner.packet)
+			if holdsUploads() && nat.settings.MemoryBudget.Available() < bytes+natReturnChunkByteCount(natTcpMtu(nat.settings)) {
+				return receiveDeliveryWaiting
+			}
+			if result, taken := owner.takeNatMemory(); !taken {
+				return result
+			}
+			var valid bool
+			if owner.credit, valid = owner.memory.split(natPacketMemoryByteCount(owner.packet)); !valid {
+				return receiveDeliveryRejected
+			}
+			waitingForReturnChunk = false
+		}
 		accepted, err := attempt()
 		if accepted {
 			owner.packet = nil
 			return receiveDeliverySecured
+		}
+		if err == errNatUploadReturnChunk {
+			// The flow holds uploads and its ledger has no return chunk free
+			// beside this packet's: wait for the ledger holding none of it.
+			owner.credit.release()
+			owner.memory.release()
+			waitingForReturnChunk = true
+			return receiveDeliveryWaiting
 		}
 		if err == errReliableIngressObsoleteFlow {
 			// The locked TCP decision consumed this operation's superseded

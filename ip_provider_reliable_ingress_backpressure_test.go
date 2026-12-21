@@ -136,7 +136,13 @@ func newReliableTcpIngressFixtureWithPath(t *testing.T, path *IpPath, budget *Tr
 
 func (f *reliableTcpIngressFixture) deliver(payload []byte) (*ReceiveSequence, Id) {
 	f.t.Helper()
-	packet := MessagePoolCopy(ipOosTcpPacketSequence(f.path, tcpFlagAck, 101, payload))
+	return f.deliverSequence(101, payload)
+}
+
+// deliver for the flow's payload at seq.
+func (f *reliableTcpIngressFixture) deliverSequence(seq uint32, payload []byte) (*ReceiveSequence, Id) {
+	f.t.Helper()
+	packet := MessagePoolCopy(ipOosTcpPacketSequence(f.path, tcpFlagAck, seq, payload))
 	frame, err := ipPacketToProviderFrame(packet, DefaultProtocolVersion)
 	if err != nil || !frame.Raw {
 		MessagePoolReturn(packet)
