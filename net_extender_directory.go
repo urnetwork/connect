@@ -2176,6 +2176,21 @@ func (self *ExtenderDirectory) RecordLatency(ip netip.Addr, rtt time.Duration, a
 	self.counterChangedWithLock()
 }
 
+// Clears the co-signed mark of every latency sample: the provider a pass
+// attests as changed, and a mark speaks for the identity whose claim the
+// target co-signed (GEOMAP §2.3), not for the next. The samples stay -- the
+// candidate order keeps ranking by them -- and the next pass that attests
+// measures and attests them again (ProbeCandidates, probeWindowLatencies).
+// Nothing the order, the status or the store reads moves, so no change is
+// published.
+func (self *ExtenderDirectory) ClearLatencyAttestations() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, address := range self.ipAddresses {
+		address.latencyAttested = false
+	}
+}
+
 // Makes every latency sample due a refresh: the path changed, and each one
 // measured the old path (DESIGNNOTES4.md §6). A sample due a refresh stays in
 // use -- the candidate order still ranks by it and the active cap still counts
