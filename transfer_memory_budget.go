@@ -753,6 +753,20 @@ func (self *TransferMemoryBudget) grantReserveWaitersWithLock() {
 // Cross-root moves are deliberately unsupported; there is no shared atomic
 // admission boundary for them.
 func (self *TransferMemoryBudget) tryMoveReservation(target *TransferMemoryBudget, byteCount ByteCount) bool {
+	return self.tryMoveReservationUnder(target, byteCount, false)
+}
+
+// As tryMoveReservation, for bytes going back to the budget a move took them
+// from (receiveDeliveryReceipt.returnPacketCredit): the target's chain admits
+// them up to its own totals, unscaled by a cut of the root
+// (headRecoveryTotalByteCount). The move leaves the root's count as it is,
+// and the bytes were the target's before, so a cut that came after the first
+// move does not keep them from coming back.
+func (self *TransferMemoryBudget) tryRestoreReservation(target *TransferMemoryBudget, byteCount ByteCount) bool {
+	return self.tryMoveReservationUnder(target, byteCount, true)
+}
+
+func (self *TransferMemoryBudget) tryMoveReservationUnder(target *TransferMemoryBudget, byteCount ByteCount, restore bool) bool {
 	if self == nil || target == nil || byteCount < 0 || self.admissionRoot() != target.admissionRoot() {
 		return false
 	}
@@ -775,7 +789,11 @@ func (self *TransferMemoryBudget) tryMoveReservation(target *TransferMemoryBudge
 		}
 	}
 	for budget := target; budget != nil; budget = budget.parent {
-		if !contains(self, budget) && budget.liveTotalByteCount()-budget.usedByteCount.Load()-budget.quotaByteCount.Load() < byteCount {
+		total := budget.liveTotalByteCount()
+		if restore {
+			total = budget.headRecoveryTotalByteCount()
+		}
+		if !contains(self, budget) && total-budget.usedByteCount.Load()-budget.quotaByteCount.Load() < byteCount {
 			root.admissionLock.Unlock()
 			return false
 		}

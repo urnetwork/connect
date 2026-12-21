@@ -169,6 +169,9 @@ type providerReliablePacket struct {
 	memory    natMemoryReservation
 	credit    natMemoryReservation
 	operation *receiveDeliveryOperation
+	// whether memory and credit were moved out of the receive item's prepaid
+	// delivery credit (takePacketCredit)
+	prepaid bool
 	// Bind retries without retaining the retired sequence's socket/flow graph.
 	tcpGeneration <-chan struct{}
 }
@@ -255,17 +258,45 @@ func (owner *providerReliablePacket) takeNatMemory() (receiveDeliveryAttempt, bo
 		return receiveDeliveryRejected, false
 	}
 	var accepted bool
-	owner.memory, accepted = owner.peer.deliveryReceipt().takePacketCredit(budget, bytes)
+	owner.memory, owner.prepaid, accepted = owner.peer.deliveryReceipt().takePacketCredit(budget, bytes)
 	if !accepted {
 		return receiveDeliveryWaiting, false
 	}
 	return receiveDeliveryInFlight, true
 }
 
+// Gives the packet's charge on its nat's ledger back, holding none of it, while
+// it waits for a return chunk (natFlowUploads). A charge takePacketCredit moved
+// out of the receive item's prepaid delivery credit goes back to that credit,
+// and the packet takes it again by the same move, with no new room. Released
+// instead, the packet had to take new room on the ledger's root, which a cut
+// of the root below the receive hold refuses for as long as the cut lasts, and
+// the hold, this packet among it, keeps the root full
+// (TestReceiveRootCutProviderTcpTailWaitingForAReturnChunkKeepsItsPrepaidCredit).
+// Any other charge is released.
+func (owner *providerReliablePacket) giveBackNatMemory() {
+	prepaid := owner.prepaid
+	owner.prepaid = false
+	budget := owner.memory.budget
+	if budget == nil {
+		budget = owner.credit.budget
+	}
+	if prepaid && budget != nil && (owner.credit.budget == nil || owner.credit.budget == budget) {
+		charge := natMemoryReservation{budget: budget, bytes: owner.memory.bytes + owner.credit.bytes}
+		if owner.peer.deliveryReceipt().returnPacketCredit(charge) {
+			owner.memory, owner.credit = natMemoryReservation{}, natMemoryReservation{}
+			return
+		}
+	}
+	owner.credit.release()
+	owner.memory.release()
+}
+
 // An already-held Transfer reservation can move atomically within a shared
 // root; otherwise admission uses the destination's ordinary exact ceiling.
 // The retained receive metadata keeps a separate conservative allowance.
-func (r *receiveDeliveryReceipt) takePacketCredit(target *TransferMemoryBudget, bytes ByteCount) (natMemoryReservation, bool) {
+// prepaid says the charge was moved out of the item's prepaid delivery credit.
+func (r *receiveDeliveryReceipt) takePacketCredit(target *TransferMemoryBudget, bytes ByteCount) (memory natMemoryReservation, prepaid bool, accepted bool) {
 	q := r.queue
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
@@ -275,13 +306,34 @@ func (r *receiveDeliveryReceipt) takePacketCredit(target *TransferMemoryBudget, 
 	if item != nil && item.memoryBudget != nil && bytes <= item.deliveryPrepaid &&
 		item.memoryBudget.admissionRoot() == target.admissionRoot() {
 		if !item.memoryBudget.tryMoveReservation(target, bytes) {
-			return natMemoryReservation{}, false
+			return natMemoryReservation{}, false, false
 		}
 		item.deliveryPrepaid -= bytes
 		item.queueByteCount -= bytes
-		return natMemoryReservation{budget: target, bytes: bytes}, true
+		return natMemoryReservation{budget: target, bytes: bytes}, true, true
 	}
-	return reserveNatMemory(target, bytes)
+	memory, accepted = reserveNatMemory(target, bytes)
+	return memory, false, accepted
+}
+
+// The inverse of takePacketCredit's move: gives memory back to the item's
+// prepaid delivery credit, on the item's budget, up to that budget's own total
+// unscaled by a cut of the root (tryRestoreReservation). False, moving
+// nothing, when the item has gone or its budget has no room for it.
+func (r *receiveDeliveryReceipt) returnPacketCredit(memory natMemoryReservation) bool {
+	if memory.budget == nil || memory.bytes <= 0 {
+		return false
+	}
+	q := r.queue
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	item := r.item
+	if item == nil || item.memoryBudget == nil || !memory.budget.tryRestoreReservation(item.memoryBudget, memory.bytes) {
+		return false
+	}
+	item.deliveryPrepaid += memory.bytes
+	item.queueByteCount = addReceiveQueueByteCount(item.queueByteCount, memory.bytes)
+	return true
 }
 
 // Retains the original packet until queue custody or an applied terminal flow
@@ -365,9 +417,9 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 		}
 		if err == errNatUploadReturnChunk {
 			// The flow holds uploads and its ledger has no return chunk free
-			// beside this packet's: wait for the ledger holding none of it.
-			owner.credit.release()
-			owner.memory.release()
+			// beside this packet's: wait for the ledger holding none of it,
+			// a prepaid charge back in the receive item's credit.
+			owner.giveBackNatMemory()
 			waitingForReturnChunk = true
 			return receiveDeliveryWaiting
 		}
