@@ -38,7 +38,8 @@ const (
 
 // An in-process extender dns carrier: one QUIC server over the decode53
 // translation, as the extender runs on each dns socket (EXTENDER.md A1, A6),
-// answering every extender request with an empty response frame.
+// reading the header of every extender request and answering it with an empty
+// response frame (readTestExtenderHeader).
 type testExtenderDnsCarrier struct {
 	addr *net.UDPAddr
 }
@@ -72,6 +73,10 @@ func newTestExtenderDnsCarrier(t *testing.T) *testExtenderDnsCarrier {
 	}
 	h3Server := &http3.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !readTestExtenderHeader(r) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			w.Write(responseFrame)
 		}),
 		IdleTimeout: 30 * time.Second,
