@@ -136,7 +136,7 @@ type memoryBoundDohInFlight struct {
 
 func memoryBoundDohMeasureInFlight(servers *memoryBoundDohServers, memoryTarget *MemoryTarget) memoryBoundDohInFlight {
 	return memoryBoundDohInFlight{
-		requestGoroutineCount:  memoryBoundBubbleGoroutines("(*dohClient).queryResultPass.func2 in goroutine"),
+		requestGoroutineCount:  memoryBoundBubbleGoroutines("(*dohClient).queryResultPass.func1 in goroutine"),
 		launcherGoroutineCount: memoryBoundBubbleGoroutines("(*dohClient).queryResultPass in goroutine"),
 		resolutionCount:        memoryBoundBubbleGoroutines("(*DohCache).resolve("),
 		serverRequestCount:     servers.inFlight(),
@@ -338,7 +338,7 @@ func TestMemoryBoundDohDetachedDialsAcrossOriginsAndUnderlayChanges(t *testing.T
 			if dialBound < dialGoroutineCount {
 				t.Errorf("%s: %d net/http dial goroutines, past %d", label, dialGoroutineCount, dialBound)
 			}
-			if requestGoroutineCount := memoryBoundBubbleGoroutines("(*dohClient).queryResultPass.func2 in goroutine"); requestGoroutineCount != 0 {
+			if requestGoroutineCount := memoryBoundBubbleGoroutines("(*dohClient).queryResultPass.func1 in goroutine"); requestGoroutineCount != 0 {
 				t.Errorf("%s: %d request goroutines outlived their canceled queries", label, requestGoroutineCount)
 			}
 			return inFlightCount

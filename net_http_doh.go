@@ -933,9 +933,15 @@ type DohCache struct {
 // failed, and its caller may ask again on the new path.
 var errDohNetworkChanged = errors.New("doh network path changed")
 
-// The context value that names the network path generation an admission of
-// a dohCacheLifecycle belongs to.
-type dohPathGenerationKey struct{}
+// The context value that names the admission of a dohCacheLifecycle a context
+// belongs to, a dohPathAdmission.
+type dohPathAdmissionKey struct{}
+
+// One admission of lifecycle, on the network path of generation.
+type dohPathAdmission struct {
+	lifecycle  *dohCacheLifecycle
+	generation uint64
+}
 
 // The lifetime of one cache, and of its current network path within it. Every
 // request, dial and resolution is admitted on the current path, and its context
@@ -1037,8 +1043,28 @@ func (self *dohCacheLifecycle) context(ctx context.Context) (context.Context, fu
 	return linkedCtx, done, ok
 }
 
+// context for one request, which most often runs inside a resolution, forward,
+// warm or probe the lifecycle admitted. That operation's context, from which
+// ctx then derives, already ends with the network path, with the cache and
+// with the operation, so the request takes no second linked context: shutdown
+// only waits for it as well, since a request that lost its race can outlive
+// its operation. Any other request is admitted as context admits it.
+func (self *dohCacheLifecycle) requestContext(ctx context.Context) (context.Context, func(), bool) {
+	admission, ok := ctx.Value(dohPathAdmissionKey{}).(dohPathAdmission)
+	if !ok || admission.lifecycle != self {
+		return self.context(ctx)
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closing {
+		return nil, nil, false
+	}
+	self.workers.Add(1)
+	return ctx, self.workers.Done, true
+}
+
 // context, with the path generation the admission belongs to, which its
-// context also carries (dohPathGenerationKey).
+// context also carries (dohPathAdmissionKey).
 func (self *dohCacheLifecycle) admit(ctx context.Context) (context.Context, func(), uint64, bool) {
 	self.stateLock.Lock()
 	if self.closing {
@@ -1053,7 +1079,10 @@ func (self *dohCacheLifecycle) admit(ctx context.Context) (context.Context, func
 	generation := self.pathGeneration
 	self.stateLock.Unlock()
 
-	linkedCtx := context.WithValue(cancelCtx, dohPathGenerationKey{}, generation)
+	linkedCtx := context.WithValue(cancelCtx, dohPathAdmissionKey{}, dohPathAdmission{
+		lifecycle:  self,
+		generation: generation,
+	})
 	return linkedCtx, func() {
 		func() {
 			self.stateLock.Lock()
@@ -1209,14 +1238,14 @@ func (self *dohCacheLifecycle) shutdown() {
 
 // Counts an ordinary request slot taken by a request whose context is ctx,
 // and returns the path generation it counts under: ctx's
-// (dohPathGenerationKey), or the current one for a context the lifecycle did
+// (dohPathAdmissionKey), or the current one for a context the lifecycle did
 // not admit.
 func (self *dohCacheLifecycle) slotAdmitted(ctx context.Context) uint64 {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	generation, ok := ctx.Value(dohPathGenerationKey{}).(uint64)
-	if !ok {
-		generation = self.pathGeneration
+	generation := self.pathGeneration
+	if admission, ok := ctx.Value(dohPathAdmissionKey{}).(dohPathAdmission); ok && admission.lifecycle == self {
+		generation = admission.generation
 	}
 	if generation == self.pathGeneration {
 		self.currentSlotCount += 1
@@ -3839,7 +3868,6 @@ func dohServerStagger(settings *DohSettings, pathWarm bool, activeQueryCount int
 // racing expiry could otherwise park the only launcher forever.
 func waitDohLaunchStagger(
 	ctx context.Context,
-	stop <-chan struct{},
 	stagger time.Duration,
 ) bool {
 	if stagger <= 0 {
@@ -3850,8 +3878,6 @@ func waitDohLaunchStagger(
 	select {
 	case <-timer.C:
 		return true
-	case <-stop:
-		return false
 	case <-ctx.Done():
 		return false
 	}
@@ -4106,16 +4132,6 @@ func (self *dohClient) queryResultPass(
 	queryCount := len(ordered) * len(names)
 	receiveResults := make(chan *dohQueryResult, queryCount)
 
-	// launchCtx additionally ends when an early server wins (stop), so a
-	// launcher parked on the dns memory target does not outlive its query
-	launchCtx, launchCancel := context.WithCancel(queryCtx)
-	defer launchCancel()
-
-	stop := make(chan struct{})
-	var stopOnce sync.Once
-	stopLaunching := func() { stopOnce.Do(func() { close(stop); launchCancel() }) }
-	defer stopLaunching()
-
 	pathWarm := settings.DohPathWarm != nil && settings.DohPathWarm()
 	stagger := dohServerStagger(settings, pathWarm, activeQueryCount)
 	// Hedge-on-quiet: the first few concurrent resolutions race their servers;
@@ -4128,10 +4144,11 @@ func (self *dohClient) queryResultPass(
 	stalls := newDohFanOutStalls(len(ordered))
 
 	// launcher: start one server-wave per stagger interval (in launch order) until an early
-	// server wins (stop), the deadline passes, or every server has been launched.
+	// server wins, the deadline passes, or every server has been launched. queryCtx ends at
+	// both: this function returns as soon as a server wins.
 	go HandleError(func() {
 		for waveIndex, wave := range waves {
-			if 0 < waveIndex && !waitDohLaunchStagger(queryCtx, stop, stagger) {
+			if 0 < waveIndex && !waitDohLaunchStagger(queryCtx, stagger) {
 				return
 			}
 			// a warm path's first wave leaves the hedges their reserve
@@ -4140,8 +4157,7 @@ func (self *dohClient) queryResultPass(
 				// a server outside the lead tier leaves the lead servers theirs
 				follower := !self.leadDohUrls[dohUrl]
 				for _, name := range names {
-					// launchCtx ends at stop or at the deadline
-					admission, admitted := self.admitRequest(launchCtx, primary, follower)
+					admission, admitted := self.admitRequest(queryCtx, primary, follower)
 					if !admitted {
 						return
 					}
@@ -4257,7 +4273,6 @@ func (self *dohClient) queryResultPass(
 			// endpoint's policy-filtered response is neither (see dohGuardedResult), so it
 			// counts as that endpoint failing.
 			if 0 < len(mergedResult.AddrTtls) || 0 < len(mergedResult.Txts) {
-				stopLaunching()
 				return &dohQueryResult{
 					AddrTtls: mergedResult.AddrTtls,
 					Txts:     mergedResult.Txts,
@@ -4380,7 +4395,7 @@ func dohRouteForConn(conn net.Conn) *DohRoute {
 // maintenance probes on their existing signature.
 func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl string, qType dnsmessage.Type, name string) ([]byte, *DohRoute, error) {
 	if self.lifecycle != nil {
-		linkedCtx, done, ok := self.lifecycle.context(ctx)
+		linkedCtx, done, ok := self.lifecycle.requestContext(ctx)
 		if !ok {
 			return nil, nil, context.Canceled
 		}
@@ -4445,7 +4460,7 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	var withdrawnConns []*dohPathConn
 	for {
 		usedConn.Store(nil)
-		response, err = httpClient.Do(request)
+		response, err = sendDohRequest(httpClient, request)
 		if err == nil || ctx.Err() != nil {
 			break
 		}
@@ -4491,6 +4506,46 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
 	}
 	return data, route.Load(), nil
+}
+
+// The response httpClient.Do gives request, from its transport directly when
+// Do would add nothing. For a request it does not redirect, Do still copies
+// the header, records the url for a cookie jar and wraps the response's body,
+// about 1.9 KB of every lookup. Do sends the request when the client has a
+// cookie jar or no transport of its own, when the url names a user, whose
+// authorization Do writes, or when the client's timeout ends before the
+// request's context does. A redirect is asked again through Do, which follows
+// it: one more round trip, for a server that redirects its DoH path.
+func sendDohRequest(httpClient *http.Client, request *http.Request) (*http.Response, error) {
+	transport := httpClient.Transport
+	if transport == nil || httpClient.Jar != nil || request.URL.User != nil {
+		return httpClient.Do(request)
+	}
+	if 0 < httpClient.Timeout {
+		deadline, ok := request.Context().Deadline()
+		if !ok || time.Now().Add(httpClient.Timeout).Before(deadline) {
+			return httpClient.Do(request)
+		}
+	}
+	response, err := transport.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+	if response == nil {
+		return nil, errors.New("the transport returned no response")
+	}
+	if response.Body == nil {
+		response.Body = http.NoBody
+	}
+	switch response.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		if response.Header.Get("Location") != "" {
+			releaseHttpResponseBody(request.Context(), response)
+			return httpClient.Do(request)
+		}
+	}
+	return response, nil
 }
 
 // The name of a query for name, with its root dot. A name too long for one
@@ -4693,21 +4748,9 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	}
 	results := make(chan rawResult, len(ordered))
 
-	// A winner cancels both launch admission and every losing HTTP request.
-	// The buffered result channel lets a loser finish without depending on
-	// this function remaining on the receive side.
-	launchCtx, launchCancel := context.WithCancel(queryCtx)
-	defer launchCancel()
-	stop := make(chan struct{})
-	var stopOnce sync.Once
-	stopLaunching := func() {
-		stopOnce.Do(func() {
-			close(stop)
-			launchCancel()
-		})
-	}
-	defer stopLaunching()
-
+	// A winner cancels both launch admission and every losing HTTP request,
+	// with queryCtx. The buffered result channel lets a loser finish without
+	// depending on this function remaining on the receive side.
 	pathWarm := settings.DohPathWarm != nil && settings.DohPathWarm()
 	stagger := dohServerStagger(settings, pathWarm, activeQueryCount)
 
@@ -4716,14 +4759,13 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 
 	go HandleError(func() {
 		for waveIndex, wave := range waves {
-			if 0 < waveIndex && !waitDohLaunchStagger(queryCtx, stop, stagger) {
+			if 0 < waveIndex && !waitDohLaunchStagger(queryCtx, stagger) {
 				return
 			}
 			primary := pathWarm && waveIndex == 0
 			for _, dohUrl := range wave {
 				follower := !self.leadDohUrls[dohUrl]
-				// launchCtx ends at stop or at the deadline
-				admission, admitted := self.admitRequest(launchCtx, primary, follower)
+				admission, admitted := self.admitRequest(queryCtx, primary, follower)
 				if !admitted {
 					return
 				}
@@ -4763,7 +4805,6 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 		case result := <-results:
 			stalls.completed(result.server)
 			if result.usable {
-				stopLaunching()
 				queryCancel()
 				return dohForwardResult{response: result.data, usable: true, server: result.server}
 			}

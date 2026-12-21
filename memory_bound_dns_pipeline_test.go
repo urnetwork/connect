@@ -46,8 +46,8 @@ var memoryBoundDnsPipelineSignatures = []string{
 // The goroutines of DoH requests in flight: a fan-out's, a raw forward's and
 // a warm probe's. Each holds an in-flight slot (httpSem).
 var memoryBoundDnsRequestSignatures = []string{
-	"(*dohClient).queryResultPass.func2 in goroutine",
-	"(*dohClient).forwardRawPass.func2 in goroutine",
+	"(*dohClient).queryResultPass.func1 in goroutine",
+	"(*dohClient).forwardRawPass.func1 in goroutine",
 	"(*DohCache).Warm in goroutine",
 }
 
