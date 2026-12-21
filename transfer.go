@@ -8169,9 +8169,6 @@ type SendSequence struct {
 	// contracts are closed when the data are acked
 	// these contracts are waiting for acks to close
 	openSendContracts map[Id]*sequenceContract
-	// closes whose reports wait for room, which Run ends last (closeContract)
-	waitingContractCloses []*closeReportLedgerWaiter
-	closeOnce             sync.Once
 	// THROUGHPUTFIX §39.1: the successor announced ahead of its data. It is
 	// already in `openSendContracts` and at the receiver, and it becomes
 	// `sendContract` when the current contract runs out, with
@@ -8781,11 +8778,7 @@ func (self *SendSequence) adoptContractIntermediaryIds(intermediaryIds MultiHopI
 	// queue. Flush closes queued contracts, resets its used-id history, and
 	// drains the old generation so no waiter can consume it after promotion.
 	cancelPreviousContext()
-	// The caller holds packMutex, which this sequence's exit takes: the exit
-	// ends its wait.
-	contractManager := self.client.ContractManager()
-	_, waiters := contractManager.startFlushContractQueue(previousMetadata.key, true)
-	contractManager.finishContractCloses(waiters, self.ctx.Done())
+	self.client.ContractManager().FlushContractQueue(previousMetadata.key, true)
 }
 
 // id reconstructs the immutable logical lookup identity. Contract path
@@ -11116,16 +11109,13 @@ func (self *SendSequence) Run() {
 			ahead.rollbackUnwritten(0)
 		}
 
-		// Close the contracts. A report can wait for the platform
-		// (ContractManagerSettings.CloseReportQueueByteCount), so each only
-		// takes its place in line here. The waits come last, once the sequence
-		// holds nothing, and whatever its callers' callbacks below do.
-		defer func() {
-			self.client.ContractManager().finishContractCloses(self.waitingContractCloses, nil)
-			self.waitingContractCloses = nil
-		}()
+		// close contract
 		for _, sendContract := range self.openSendContracts {
-			self.closeContract(sendContract.contractId, sendContract.ackedByteCount, sendContract.unackedByteCount)
+			self.client.ContractManager().CloseContract(
+				sendContract.contractId,
+				sendContract.ackedByteCount,
+				sendContract.unackedByteCount,
+			)
 			// flush queued contracts for already sent contracts
 			// contractKey = ContractKey{
 			// 	Destination:       sendContract.path.DestinationMask(),
@@ -11136,19 +11126,20 @@ func (self *SendSequence) Run() {
 			// self.client.ContractManager().FlushContractQueue(contractKey, true)
 		}
 
-		// Lifetime pointers must disappear before send-item pool ownership moves.
-		self.ackLifetimes.clear()
-		self.releaseRetainedSendItems(errors.New("Send sequence closed."))
-
 		// flush queued contracts (used ids were closed above). Keyed by
 		// (EncryptionRole, EncryptionCompanion) so this exit-flush doesn't discard
 		// a peer-paired sequence's pending contracts — the EC carrier and normal
-		// data are separate sequences to the same destination.
-		_, waiters := self.client.ContractManager().startFlushContractQueue(
+		// data are separate sequences to the same destination. Before the
+		// Packs' callbacks: a send they make goes to this sequence's
+		// replacement, whose contracts queue under the same key.
+		self.client.ContractManager().FlushContractQueue(
 			self.contractMetadata().key,
 			true,
 		)
-		self.waitingContractCloses = append(self.waitingContractCloses, waiters...)
+
+		// Lifetime pointers must disappear before send-item pool ownership moves.
+		self.ackLifetimes.clear()
+		self.releaseRetainedSendItems(errors.New("Send sequence closed."))
 
 		self.closeContractMultiRouteWriter()
 
@@ -11158,12 +11149,6 @@ func (self *SendSequence) Run() {
 			// using it) and must not emit anything on the wire. A future
 			// initiator SendSequence resets the handshake when it resumes.
 			self.session.Release()
-		}
-
-		// The owner closes the sequence when Run returns, which fails the Packs
-		// still queued. They do not wait for the reports either.
-		if 0 < len(self.waitingContractCloses) {
-			self.Close()
 		}
 	}()
 
@@ -12680,7 +12665,7 @@ func (self *SendSequence) updateContractForMode(
 
 			if !self.h1ContractEnvelopeFits(nextSendContract.contract) {
 				contractErr = errSendPackH1Envelope
-				self.closeContract(nextSendContract.contractId, 0, 0)
+				self.client.ContractManager().CloseContract(nextSendContract.contractId, 0, 0)
 				return false
 			}
 
@@ -12716,7 +12701,7 @@ func (self *SendSequence) updateContractForMode(
 				// the contract was requested with the correct size, so this is an error somewhere
 				// just close it and let the platform time out the other side
 				self.log.Errorf("[s]%s->%s...%s s(%s) contract too small %s\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId, nextSendContract.contractId)
-				self.closeContract(nextSendContract.contractId, 0, 0)
+				self.client.ContractManager().CloseContract(nextSendContract.contractId, 0, 0)
 				return false
 			}
 		}
@@ -13320,7 +13305,7 @@ func (self *SendSequence) announceContractAhead() {
 		return
 	}
 	if !self.h1ContractEnvelopeFits(aheadContract.contract) {
-		self.closeContract(aheadContract.contractId, 0, 0)
+		self.client.ContractManager().CloseContract(aheadContract.contractId, 0, 0)
 		return
 	}
 	// The announcement's own bytes are charged to the current contract, like
@@ -13328,7 +13313,7 @@ func (self *SendSequence) announceContractAhead() {
 	// one more minimum message is already exhausted, and announcing would
 	// overdraw it.
 	if !self.sendContract.update(0) {
-		self.closeContract(aheadContract.contractId, 0, 0)
+		self.client.ContractManager().CloseContract(aheadContract.contractId, 0, 0)
 		return
 	}
 	// the successor's opening reservation: it must have room for one more
@@ -13336,7 +13321,7 @@ func (self *SendSequence) announceContractAhead() {
 	// `setAheadContract` releases it to the successor's own traffic
 	if !aheadContract.update(0) {
 		self.sendContract.rollbackUnwritten(0)
-		self.closeContract(aheadContract.contractId, 0, 0)
+		self.client.ContractManager().CloseContract(aheadContract.contractId, 0, 0)
 		return
 	}
 	aheadContract.openingReserved = true
@@ -16693,14 +16678,7 @@ func (self *SendSequence) closeContractMultiRouteWriter() {
 	}
 }
 
-// Ends the sequence and fails the Packs queued for it, once: its owner closes
-// it when Run returns, and Run does before that when its exit has to wait to
-// report its contracts.
 func (self *SendSequence) Close() {
-	self.closeOnce.Do(self.closePacks)
-}
-
-func (self *SendSequence) closePacks() {
 	self.cancel()
 	self.resendCapacityUnavailable.close()
 	self.preparedFlightUnavailable.close()
@@ -18069,10 +18047,7 @@ type ReceiveSequence struct {
 
 	receiveBufferSettings *ReceiveBufferSettings
 
-	openReceiveContracts map[Id]*sequenceContract
-	// closes whose reports wait for room, which Run ends last (closeContract)
-	waitingContractCloses     []*closeReportLedgerWaiter
-	closeOnce                 sync.Once
+	openReceiveContracts      map[Id]*sequenceContract
 	receiveContract           *sequenceContract
 	forwardingAnswer          atomic.Pointer[streamForwardingAnswer]
 	contractWriterAlias       TransferPath
@@ -18879,7 +18854,11 @@ func (self *ReceiveSequence) Run() {
 				if receiveContract.unackedByteCount != 0 {
 					self.log.Infof("[r]%s<-%s s(%s) close contract with unacked =  %d\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, receiveContract.unackedByteCount)
 				}
-				self.closeContract(receiveContract.contractId, receiveContract.ackedByteCount, receiveContract.unackedByteCount, false)
+				self.client.ContractManager().CloseContract(
+					receiveContract.contractId,
+					receiveContract.ackedByteCount,
+					receiveContract.unackedByteCount,
+				)
 			}
 		}
 		if self.receiveContract != nil && closeCurrentContract {
@@ -18888,20 +18867,28 @@ func (self *ReceiveSequence) Run() {
 			if self.receiveContract.unackedByteCount != 0 {
 				self.log.Infof("[r]%s<-%s s(%s) close contract with unacked =  %d\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, self.receiveContract.unackedByteCount)
 			}
-			self.closeContract(self.receiveContract.contractId, self.receiveContract.ackedByteCount, self.receiveContract.unackedByteCount, false)
+			self.client.ContractManager().CloseContract(
+				self.receiveContract.contractId,
+				self.receiveContract.ackedByteCount,
+				self.receiveContract.unackedByteCount,
+			)
 		} else if self.receiveContract != nil {
 			// the sender may send again with this contract (set as head)
 			// checkpoint the contract but do not close it
 			if self.receiveContract.unackedByteCount != 0 {
 				self.log.Infof("[r]%s<-%s s(%s) checkpoint contract with unacked =  %d\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, self.receiveContract.unackedByteCount)
 			}
-			self.closeContract(self.receiveContract.contractId, self.receiveContract.ackedByteCount, self.receiveContract.unackedByteCount, true)
+			self.client.ContractManager().CheckpointContract(
+				self.receiveContract.contractId,
+				self.receiveContract.ackedByteCount,
+				self.receiveContract.unackedByteCount,
+			)
 		}
-
-		// A report can wait for the platform
-		// (ContractManagerSettings.CloseReportQueueByteCount), and each above
-		// only took its place in line. Release everything the sequence holds
-		// before waiting.
+		self.finishCloseRequests()
+		// The manager now owns the counts and any final requested during exit.
+		for contractId := range self.openReceiveContracts {
+			self.contractHolders.release(contractId, self)
+		}
 
 		// drain the buffer, releasing any borrowed budget
 		for _, item := range self.receiveQueue.Clear() {
@@ -18913,24 +18900,11 @@ func (self *ReceiveSequence) Run() {
 		}
 		// and what the hold reserved for the predecessors it promised
 		self.releaseHoldPromise()
-		// The owner closes the sequence when Run returns, which releases the
-		// Packs still queued. They do not wait for the reports either.
-		if 0 < len(self.waitingContractCloses) {
-			self.Close()
-		}
 
 		self.peerAudit.Complete()
 
 		if self.session != nil {
 			self.session.Release()
-		}
-
-		self.client.ContractManager().finishContractCloses(self.waitingContractCloses, nil)
-		self.waitingContractCloses = nil
-		self.finishCloseRequests()
-		// The manager now owns the counts and any final requested during exit.
-		for contractId := range self.openReceiveContracts {
-			self.contractHolders.release(contractId, self)
 		}
 
 		close(self.exit)
@@ -21270,7 +21244,11 @@ func (self *ReceiveSequence) trimReceiveContracts() {
 		})
 		for _, receiveContract := range orderedReceiveContracts[:d] {
 			if receiveContract.localId.Cmp(self.receiveContract.localId) < 0 {
-				self.closeContract(receiveContract.contractId, receiveContract.ackedByteCount, receiveContract.unackedByteCount, false)
+				self.client.ContractManager().CloseContract(
+					receiveContract.contractId,
+					receiveContract.ackedByteCount,
+					receiveContract.unackedByteCount,
+				)
 				delete(self.openReceiveContracts, receiveContract.contractId)
 				self.contractHolders.release(receiveContract.contractId, self)
 			}
@@ -21341,14 +21319,7 @@ func (self *ReceiveSequence) updateContract(item *receiveItem) bool {
 	return false
 }
 
-// Ends the sequence and returns the Packs queued for it, once: its owner closes
-// it when Run returns, and Run does before that when its exit has to wait to
-// report its contracts.
 func (self *ReceiveSequence) Close() {
-	self.closeOnce.Do(self.closePacks)
-}
-
-func (self *ReceiveSequence) closePacks() {
 	self.cancel()
 	self.closeProtocolPacks()
 
