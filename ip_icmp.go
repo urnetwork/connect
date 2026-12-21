@@ -489,11 +489,6 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 		return false, nil
 	}
 	accepted := false
-	defer func() {
-		if !accepted {
-			memory.release()
-		}
-	}()
 	sendItem := &IcmpSendItem{
 		memory:      memory,
 		source:      source,
@@ -502,8 +497,28 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 		icmp:        *icmp,
 		ipPacket:    ipPacket,
 	}
+	defer func() {
+		if !accepted {
+			sendItem.flowUploads.release(memory.bytes)
+			memory.release()
+		}
+	}()
+	// held until the flow's socket takes it: a flow's first echo may take the
+	// ledger's last room, a later one leaves it a return chunk (natFlowUploads)
+	holdUpload := func(sequence *IcmpSequence) bool {
+		sendItem.flowUploads.release(memory.bytes)
+		sendItem.flowUploads = nil
+		if !sequence.uploads.hold(memory, self.icmpBufferSettings.Mtu) {
+			self.flowCounters.packetLedgerRefused(memory.budget, memory.bytes)
+			return false
+		}
+		if memory.budget != nil {
+			sendItem.flowUploads = &sequence.uploads
+		}
+		return true
+	}
 	sequence := initSequence(nil)
-	if sequence == nil {
+	if sequence == nil || !holdUpload(sequence) {
 		return false, nil
 	}
 	if before := self.icmpBufferSettings.beforeSequenceSendForTest; before != nil {
@@ -518,7 +533,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	} else {
 		// sequence closed
 		sequence = initSequence(sequence)
-		if sequence == nil {
+		if sequence == nil || !holdUpload(sequence) {
 			return false, nil
 		}
 		var err error
@@ -575,7 +590,9 @@ func (self *IcmpBuffer[BufferId]) setSourceRetired(
 }
 
 type IcmpSendItem struct {
-	memory      natMemoryReservation
+	memory natMemoryReservation
+	// the flow whose uploads count memory, nil when none do
+	flowUploads *natFlowUploads
 	source      TransferPath
 	transferKey TransferKey
 	provideMode protocol.ProvideMode
@@ -588,7 +605,9 @@ type IcmpSendItem struct {
 // identifier restored. transfer to this sequence is lossless and in order;
 // the backend is datagram best-effort like the network itself.
 type IcmpSequence struct {
-	memory                         natMemoryReservation
+	memory natMemoryReservation
+	// the echoes its socket has yet to take
+	uploads                        natFlowUploads
 	ctx                            context.Context
 	cancel                         context.CancelFunc
 	log                            Logger

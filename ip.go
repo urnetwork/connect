@@ -3332,11 +3332,6 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		return false, nil
 	}
 	accepted := false
-	defer func() {
-		if !accepted {
-			memory.release()
-		}
-	}()
 	sendItem := &UdpSendItem{
 		memory:      memory,
 		source:      source,
@@ -3345,8 +3340,29 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		udp:         *udp,
 		ipPacket:    ipPacket,
 	}
+	defer func() {
+		if !accepted {
+			sendItem.flowUploads.release(memory.bytes)
+			memory.release()
+		}
+	}()
+	// held until the flow's socket takes it: a flow's first datagram may take
+	// the ledger's last room, a later one leaves it a return chunk
+	// (natFlowUploads)
+	holdUpload := func(sequence *UdpSequence) bool {
+		sendItem.flowUploads.release(memory.bytes)
+		sendItem.flowUploads = nil
+		if !sequence.uploads.hold(memory, self.udpBufferSettings.Mtu) {
+			self.flowCounters.packetLedgerRefused(memory.budget, memory.bytes)
+			return false
+		}
+		if memory.budget != nil {
+			sendItem.flowUploads = &sequence.uploads
+		}
+		return true
+	}
 	sequence := initSequence(nil)
-	if sequence == nil {
+	if sequence == nil || !holdUpload(sequence) {
 		return false, nil
 	}
 	if before := self.udpBufferSettings.beforeSequenceSendForTest; before != nil {
@@ -3361,7 +3377,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	} else {
 		// sequence closed
 		sequence = initSequence(sequence)
-		if sequence == nil {
+		if sequence == nil || !holdUpload(sequence) {
 			return false, nil
 		}
 		var err error
@@ -3508,7 +3524,9 @@ func (self *UdpBuffer[BufferId]) runSharedSocketLifecycle() {
 }
 
 type UdpSequence struct {
-	memory                         natMemoryReservation
+	memory natMemoryReservation
+	// the datagrams its socket has yet to take
+	uploads                        natFlowUploads
 	memoryClosed                   atomic.Bool
 	memoryIndexed                  atomic.Bool
 	memoryReleaseOnce              sync.Once
@@ -4201,7 +4219,9 @@ func (self *UdpSequence) sourceRetirementDone() <-chan struct{} {
 }
 
 type UdpSendItem struct {
-	memory      natMemoryReservation
+	memory natMemoryReservation
+	// the flow whose uploads count memory, nil when none do
+	flowUploads *natFlowUploads
 	source      TransferPath
 	transferKey TransferKey
 	provideMode protocol.ProvideMode
@@ -4859,6 +4879,34 @@ func (self *TcpBuffer[BufferId]) allowOrphanRstWithLock() bool {
 	return true
 }
 
+// Whether the flow tcp belongs to holds uploads (natFlowUploads).
+func (self *Tcp4Buffer) holdsUploads(source TransferPath, tcp *parsedTcp) bool {
+	source = source.LocalMask()
+	return self.flowHoldsUploads(NewBufferId4(
+		source,
+		tcp.sourceIp, int(tcp.sourcePort),
+		tcp.destinationIp, int(tcp.destinationPort),
+	))
+}
+
+// Whether the flow tcp belongs to holds uploads (natFlowUploads).
+func (self *Tcp6Buffer) holdsUploads(source TransferPath, tcp *parsedTcp) bool {
+	source = source.LocalMask()
+	return self.flowHoldsUploads(NewBufferId6(
+		source,
+		tcp.sourceIp, int(tcp.sourcePort),
+		tcp.destinationIp, int(tcp.destinationPort),
+	))
+}
+
+// Whether the flow at bufferId holds uploads (natFlowUploads).
+func (self *TcpBuffer[BufferId]) flowHoldsUploads(bufferId BufferId) bool {
+	self.mutex.Lock()
+	sequence := self.sequences[bufferId]
+	self.mutex.Unlock()
+	return sequence != nil && 0 < sequence.uploads.byteCount.Load()
+}
+
 func (self *TcpBuffer[BufferId]) tcpSend(
 	bufferId BufferId, source TransferPath, transferKey TransferKey,
 	provideMode protocol.ProvideMode, ipVersion int, tcp *parsedTcp,
@@ -4906,9 +4954,14 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			return false, nil
 		}
 	}
+	// the flow's uploads once they count memory
+	var flowUploads *natFlowUploads
 	defer func() {
-		if !accepted && credit == nil {
-			memory.release()
+		if !accepted {
+			flowUploads.release(memory.bytes)
+			if credit == nil {
+				memory.release()
+			}
 		}
 	}()
 	var orphanRst []byte
@@ -5243,16 +5296,31 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return false, ErrNatMemoryBudget
 	}
 
+	// held until the upstream takes it: a flow's first upload may take the
+	// ledger's last room, a later one leaves it a return chunk (natFlowUploads)
 	if !tcp.syn && credit == nil && !protocolOnly {
 		var admitted bool
-		memory, admitted = reserveNatMemory(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
+		memory, admitted = sequence.uploads.reserve(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket), self.tcpBufferSettings.Mtu)
 		if !admitted {
 			self.flowCounters.packetLedgerRefused(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 			return false, nil
 		}
+		flowUploads = &sequence.uploads
+	} else if !protocolOnly && memory.budget != nil {
+		// a SYN's charge, taken before its flow was known, or a provider's
+		// packet credit
+		if !sequence.uploads.hold(memory, self.tcpBufferSettings.Mtu) {
+			if credit != nil {
+				return false, errNatUploadReturnChunk
+			}
+			self.flowCounters.packetLedgerRefused(memory.budget, memory.bytes)
+			return false, nil
+		}
+		flowUploads = &sequence.uploads
 	}
 	sendItem := &TcpSendItem{
 		memory:      memory,
+		flowUploads: flowUploads,
 		source:      source,
 		transferKey: transferKey,
 		provideMode: provideMode,
@@ -5521,9 +5589,11 @@ const (
 // TcpSequence owns one user-NAT TCP flow and its bounded crossover reorder state.
 type TcpSequence struct {
 	memory natMemoryReservation
-	ctx    context.Context
-	cancel context.CancelFunc
-	log    Logger
+	// the packets its upstream has yet to take
+	uploads natFlowUploads
+	ctx     context.Context
+	cancel  context.CancelFunc
+	log     Logger
 	// Closed by the owning buffer only after Run has joined child workers and
 	// drained every queued packet.
 	retirementDone chan struct{}
@@ -6289,6 +6359,8 @@ func (self *TcpSequence) Run() {
 		ipPacket         []byte
 		payloadOffset    uint16
 		payloadByteCount uint16
+		// the flow whose uploads count memory, nil when none do
+		flowUploads *natFlowUploads
 	}
 
 	writePayloads := make(chan writePayload, self.tcpBufferSettings.SequenceBufferSize)
@@ -6343,6 +6415,7 @@ func (self *TcpSequence) Run() {
 			}
 			for writePayload := range writePayloads {
 				MessagePoolReturn(writePayload.ipPacket)
+				writePayload.flowUploads.release(writePayload.memory.bytes)
 				writePayload.memory.release()
 			}
 		}()
@@ -6419,6 +6492,7 @@ func (self *TcpSequence) Run() {
 			}
 			for _, writePayload := range batch {
 				MessagePoolReturn(writePayload.ipPacket)
+				writePayload.flowUploads.release(writePayload.memory.bytes)
 				writePayload.memory.release()
 			}
 			clear(batch)
@@ -7162,7 +7236,7 @@ func (self *TcpSequence) Run() {
 				// payload in sequence space, so it remains when all payload bytes but
 				// not the FIN have already been accepted.
 				payloadTrimByteCount := min(int64(len(sendItem.tcp.payload)), -start)
-				sendItem.payloadTrimByteCount += int(payloadTrimByteCount)
+				sendItem.payloadTrimByteCount += int32(payloadTrimByteCount)
 				sendItem.tcp.payload = sendItem.tcp.payload[payloadTrimByteCount:]
 				sendItem.tcp.seq += uint32(payloadTrimByteCount)
 			}
@@ -7181,9 +7255,10 @@ func (self *TcpSequence) Run() {
 						ipHeaderByteCount +
 							TcpHeaderSizeWithoutExtensions +
 							len(sendItem.tcp.options) +
-							sendItem.payloadTrimByteCount,
+							int(sendItem.payloadTrimByteCount),
 					),
 					payloadByteCount: uint16(len(payload)),
+					flowUploads:      sendItem.flowUploads,
 				}
 				// FIXME count the number of non-blocking versus blocking channel adds
 				// FIXME every window size, check the count:
@@ -7208,6 +7283,7 @@ func (self *TcpSequence) Run() {
 				// The socket writer now owns this packet.
 				sendItem.ipPacket = nil
 				sendItem.memory = natMemoryReservation{}
+				sendItem.flowUploads = nil
 				sendItem.clearPacketViews()
 			} else {
 				returnSendItem(sendItem)
@@ -7539,10 +7615,14 @@ type TcpSendItem struct {
 	provideMode       protocol.ProvideMode
 	tcp               parsedTcp
 	ipPacket          []byte
+	// the flow whose uploads count memory, nil when none do
+	flowUploads *natFlowUploads
 	// Number of already-accepted payload bytes at the front of ipPacket. A
 	// crossover segment can overlap the current receive sequence; retaining the
 	// offset lets the socket writer forward only its new suffix without copying.
-	payloadTrimByteCount int
+	// At most a packet's payload; 32 bits keep the item's size, which every
+	// packet's ledger charge counts (natPacketMemoryByteCount).
+	payloadTrimByteCount int32
 	// An out-of-order item applies its independent return-path ACK when it first
 	// arrives. Draining it after the gap closes must not apply that update twice.
 	ackApplied bool

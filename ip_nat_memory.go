@@ -90,6 +90,69 @@ func natReturnChunkByteCount(mtu int) ByteCount {
 		ByteCount(tcpReturnChunkFirstRowCount)*ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
 }
 
+// The bytes of one flow's uploads charged to its nat's ledger, from their
+// admission until the flow's upstream or socket takes them (owner 2026-12-21:
+// keep a return chunk free, a flow's first upload exempt). A flow that holds
+// none may take the ledger's last room with its next upload, so a request at
+// the ledger's edge goes through (TestNatProviderMemoryTcpRequestProgressWithIngressHeadroom,
+// 7,000 bytes free). A flow that holds some takes more only when the ledger
+// keeps a reader's whole return chunk free after it (natReturnChunkByteCount);
+// else the upload is refused, dropped for its sender to resend or, on provider
+// reliable ingress, waiting for the ledger holding none of it, as a TCP sender
+// backs off. An upstream that stops reading keeps its flow's uploads until the
+// flow's write timeout (TcpBufferSettings.WriteTimeout, 60 s by default); when
+// they could take the ledger's last room, one such flow held 9,904 bytes of a
+// 14,136-byte progress room and no other flow got a byte back. Now it holds one
+// upload. The chunk is the ledger's, not a flow's: a reader's chunk goes back
+// as its callback returns and its source acknowledges it, none of which waits
+// for the ledger, so one chunk's room serves every flow's downloads in turn.
+// A nat's batches of packets are charged only until its send shard hands them
+// to their flows, and are not counted here.
+type natFlowUploads struct {
+	byteCount atomic.Int64
+}
+
+// Reserves an upload's bytes on budget and counts them in the flow's uploads:
+// as reserveNatMemory when the flow holds none, else only when the ledger keeps
+// a return chunk at mtu free after them.
+func (self *natFlowUploads) reserve(budget *TransferMemoryBudget, bytes ByteCount, mtu int) (natMemoryReservation, bool) {
+	if budget == nil {
+		return natMemoryReservation{}, true
+	}
+	leaveByteCount := ByteCount(0)
+	if 0 < self.byteCount.Add(bytes)-bytes {
+		leaveByteCount = natReturnChunkByteCount(mtu)
+	}
+	if !budget.tryReserveLeaving(bytes, leaveByteCount) {
+		self.byteCount.Add(-bytes)
+		return natMemoryReservation{}, false
+	}
+	return natMemoryReservation{budget: budget, bytes: bytes}, true
+}
+
+// Counts an upload the ledger already charged in the flow's uploads: a
+// charge taken before the flow was known, such as a SYN's or a datagram's, or
+// a provider's packet credit. As reserve, false, counting nothing, when the
+// flow holds uploads and the ledger has no return chunk at mtu free beside it.
+func (self *natFlowUploads) hold(memory natMemoryReservation, mtu int) bool {
+	if memory.budget == nil || memory.bytes <= 0 {
+		return true
+	}
+	if 0 < self.byteCount.Add(memory.bytes)-memory.bytes && memory.budget.Available() < natReturnChunkByteCount(mtu) {
+		self.byteCount.Add(-memory.bytes)
+		return false
+	}
+	return true
+}
+
+// Uncounts bytes of the flow's uploads whose charge is released. Nil counts
+// nothing.
+func (self *natFlowUploads) release(bytes ByteCount) {
+	if self != nil && 0 < bytes {
+		self.byteCount.Add(-bytes)
+	}
+}
+
 // How many flows' working sets the room a nat ledger keeps free beside its
 // flows' lifetime claims holds (reserveNatFlowMemory, owner 2026-12-19:
 // double the room).
@@ -506,6 +569,8 @@ func (item *UdpSendItem) release() {
 	MessagePoolReturn(item.ipPacket)
 	item.ipPacket = nil
 	item.udp = parsedUdp{}
+	item.flowUploads.release(item.memory.bytes)
+	item.flowUploads = nil
 	item.memory.release()
 }
 
@@ -521,6 +586,8 @@ func (item *TcpSendItem) release() {
 	MessagePoolReturn(item.ipPacket)
 	item.ipPacket = nil
 	item.clearPacketViews()
+	item.flowUploads.release(item.memory.bytes)
+	item.flowUploads = nil
 	item.memory.release()
 	item.admissionCapacity.notify()
 }
@@ -529,5 +596,7 @@ func (item *IcmpSendItem) release() {
 	MessagePoolReturn(item.ipPacket)
 	item.ipPacket = nil
 	item.icmp = parsedIcmp{}
+	item.flowUploads.release(item.memory.bytes)
+	item.flowUploads = nil
 	item.memory.release()
 }
