@@ -133,6 +133,42 @@ type ExtenderNetworkClientSettings struct {
 	ProbeCloseFactor float64
 	ProbeCloseFloor  time.Duration
 
+	// The attestation of the providers beyond the first (GEOMAP §2.5,
+	// ExtenderProbeAttestation): every provider installed after the first
+	// attests the pass's window under its own key, paced for the whole
+	// client. AttestorProbeInterval is the least time between two of its
+	// candidate probes, the per-device rate limit: 30 s keeps a client at
+	// ProbeCountPerExtender (2) probes per 30 s for all of its providers
+	// together, 4 a minute, half of an extender's per-subnet admission
+	// (EXTENDER.md A12, 8 actions a minute) even if every one went to the
+	// same extender, and far under the probe service's per-source bucket (1
+	// a second, burst 10). At that rate a client attests 2,880 candidates a
+	// day, which serves 360 providers at ProbeWindowCount 4 and the 12 h
+	// refresh; past that the providers share the rate in turn.
+	// Non-positive attests as no provider beyond the first.
+	AttestorProbeInterval time.Duration
+	// How long a co-signed attestation of an extender stands before that
+	// provider attests it again: the providers' 12 h cadence (GEOMAP §2.1),
+	// so each provider's pings are renewed inside the operator's one-day
+	// window (§5.7).
+	AttestorRefreshTimeout time.Duration
+	// How long a provider waits before it attests an extender again after an
+	// attestation that was not co-signed -- refused, without a verdict, or a
+	// failed dial: shorter than the refresh, so a flaky path is tried again
+	// within the day, and long enough that a refusing target costs a few
+	// probes a day.
+	AttestorRetryTimeout time.Duration
+	// The most providers the client attests as, the first included. Each
+	// costs a reporter and the due times of its window; one past this is
+	// refused and logged.
+	AttestorMaxCount int
+	// How long the runner waits to look again at a window with no extender
+	// measured yet. A network client's own pass wakes its runner as it
+	// measures; a runner over another space's directory (sdk) is woken by no
+	// pass, so this bounds how long a provider that starts before the host
+	// has measured waits to attest: 5 min.
+	AttestorWindowTimeout time.Duration
+
 	// A resume from a sleep of at least ResumeMinSleep is a path change for
 	// measurement (DESIGNNOTES4.md §6): the samples taken before the sleep
 	// stay in use, due a refresh, and the probe pass measures them again once
@@ -234,6 +270,11 @@ func DefaultExtenderNetworkClientSettings() *ExtenderNetworkClientSettings {
 		ProbeTimeout:           5 * time.Second,
 		ProbeCloseFactor:       2.0,
 		ProbeCloseFloor:        50 * time.Millisecond,
+		AttestorProbeInterval:  30 * time.Second,
+		AttestorRefreshTimeout: 12 * time.Hour,
+		AttestorRetryTimeout:   1 * time.Hour,
+		AttestorMaxCount:       1024,
+		AttestorWindowTimeout:  5 * time.Minute,
 		ResumeCheckTimeout:     defaultResumeCheckTimeout,
 		ResumeMinSleep:         defaultResumeMinSleep,
 		Now:                    time.Now,
@@ -383,12 +424,19 @@ type ExtenderNetworkClient struct {
 	// and samples under the keys hello brings, as when hello was read ahead
 	// of it
 	initialHelloDone chan struct{}
-	// the attesting provider, nil for a client that only ranks. Installed
-	// by the provider role and cleared when it stops.
-	probeAttestor *ExtenderProbeAttestor
-	// where the attesting provider's pings are reported, nil for nowhere
-	// (GEOMAP §2.5)
-	probeReporter *ExtenderPingReporter
+	// The attesting providers in the order they were installed, each with
+	// where its pings are reported (GEOMAP §2.5), empty for a client that
+	// only ranks: the first attests in the probe pass, every other through
+	// probeAttestation. Installed by the provider role and removed when it
+	// stops.
+	probeAttestors []*extenderProbeAttestorPair
+	// The runner of every attesting provider but the first, nil until there
+	// is one. Created under attestorLock, set under stateLock.
+	probeAttestation *ExtenderProbeAttestation
+	// Orders the changes to the attesting providers, which update the runner
+	// and the directory outside the state lock: taken before the state lock,
+	// never inside it.
+	attestorLock sync.Mutex
 	// set by a path change: the hint placed the address of the old path, and
 	// a failure on the old path says nothing about the new one, so the hint
 	// loop reads it again at once rather than waiting out the refresh period
@@ -607,6 +655,17 @@ func (self *ExtenderNetworkClient) Close() {
 		<-self.hintDone
 		<-self.helloDone
 		self.dnsWorkers.Wait()
+		// taken under the attestor lock, so a runner an install is creating
+		// now is either seen here or made after the cancel, when it ends on
+		// its own
+		probeAttestation := func() *ExtenderProbeAttestation {
+			self.attestorLock.Lock()
+			defer self.attestorLock.Unlock()
+			return self.probeAttestationValue()
+		}()
+		if probeAttestation != nil {
+			probeAttestation.Close()
+		}
 	})
 }
 
@@ -1740,14 +1799,22 @@ func extenderRecordContinentCode(message *protocol.ExtenderGossipMessage) string
 
 // The latency probe pass (DESIGNNOTES4.md §4).
 
-// Installs the attesting provider and the reporter its pings go to, or clears
-// both with a nil attestor. Only the provider role calls this, when it starts
-// and when it stops: a consumer client never identifies itself to an
-// extender. The pinger reports its own pings, whatever the target
-// answered (GEOMAP §2.5); with a nil reporter it attests and reports nothing.
-// An attestor that does not name exactly one identity is refused, which
-// leaves the client ranking. An install wakes the pass, so a provider that
-// just started attests without waiting for the next tick.
+// One attesting provider and where its pings are reported, nil for nowhere.
+type extenderProbeAttestorPair struct {
+	attestor *ExtenderProbeAttestor
+	reporter *ExtenderPingReporter
+}
+
+// Installs the attesting provider and the reporter its pings go to in place
+// of every provider installed before, or clears them all with a nil attestor.
+// Only the provider role calls this, when it starts and when it stops: a
+// consumer client never identifies itself to an extender. The pinger reports
+// its own pings, whatever the target answered (GEOMAP §2.5); with a nil
+// reporter it attests and reports nothing. An attestor that does not name
+// exactly one identity is refused, which leaves the client ranking. An install
+// wakes the pass, so a provider that just started attests without waiting for
+// the next tick. A process that runs several providers on this client adds
+// each with AddProbeAttestor instead, so every one of them attests.
 func (self *ExtenderNetworkClient) SetProbeAttestor(
 	attestor *ExtenderProbeAttestor,
 	reporter *ExtenderPingReporter,
@@ -1760,28 +1827,168 @@ func (self *ExtenderNetworkClient) SetProbeAttestor(
 		// nothing is attested, so there is nothing to report
 		reporter = nil
 	}
-	func() {
+	self.updateProbeAttestors(func(pairs []*extenderProbeAttestorPair) []*extenderProbeAttestorPair {
+		if attestor == nil {
+			return []*extenderProbeAttestorPair{}
+		}
+		return []*extenderProbeAttestorPair{{attestor: attestor, reporter: reporter}}
+	})
+}
+
+// Installs one more attesting provider beside those installed, or replaces
+// the reporter of one already installed (GEOMAP §2.5, B5): every provider of a
+// process that runs several on this client attests its own pings, under its
+// own key, and reports them through its own reporter. The first provider
+// installed attests in the probe pass, as SetProbeAttestor's does; every other
+// attests the pass's window through the paced runner
+// (ExtenderProbeAttestation). Refused (false), leaving the providers as they
+// were, for an attestor that does not name a provider, for a nil reporter --
+// a ping nobody reports is not worth the extender's work -- and for one past
+// AttestorMaxCount.
+func (self *ExtenderNetworkClient) AddProbeAttestor(
+	attestor *ExtenderProbeAttestor,
+	reporter *ExtenderPingReporter,
+) bool {
+	if attestor.Kind() != ExtenderPingerKindProvider || reporter == nil {
+		self.log.Infof("[extender]probe attestor is not a provider with a reporter; not installed\n")
+		return false
+	}
+	added := false
+	self.updateProbeAttestors(func(pairs []*extenderProbeAttestorPair) []*extenderProbeAttestorPair {
+		for i, pair := range pairs {
+			if pair.attestor == attestor {
+				added = true
+				pairs = slices.Clone(pairs)
+				pairs[i] = &extenderProbeAttestorPair{attestor: attestor, reporter: reporter}
+				return pairs
+			}
+		}
+		if self.settings.AttestorMaxCount <= len(pairs) {
+			return pairs
+		}
+		added = true
+		return append(slices.Clone(pairs), &extenderProbeAttestorPair{attestor: attestor, reporter: reporter})
+	})
+	if !added {
+		self.log.Infof("[extender]probe attestors are at their cap of %d; another attests nothing\n", self.settings.AttestorMaxCount)
+	}
+	return added
+}
+
+// Removes one attesting provider, leaving the others. Removing the first
+// makes the next the one the probe pass attests as.
+func (self *ExtenderNetworkClient) RemoveProbeAttestor(attestor *ExtenderProbeAttestor) {
+	if attestor == nil {
+		return
+	}
+	self.updateProbeAttestors(func(pairs []*extenderProbeAttestorPair) []*extenderProbeAttestorPair {
+		return slices.DeleteFunc(slices.Clone(pairs), func(pair *extenderProbeAttestorPair) bool {
+			return pair.attestor == attestor
+		})
+	})
+}
+
+// Replaces the attesting providers with what `update` makes of them, and
+// brings the runner and the directory along: every provider but the first is
+// the runner's, and a pass that attests as a new first provider must not take
+// the co-signed samples of the one before for its own -- a sample's co-signed
+// mark speaks for the identity that attested it, and the pass skips what is
+// marked (ProbeCandidates) -- so the marks are cleared and the new provider
+// attests the window itself. Every change wakes the pass.
+func (self *ExtenderNetworkClient) updateProbeAttestors(
+	update func(pairs []*extenderProbeAttestorPair) []*extenderProbeAttestorPair,
+) {
+	self.attestorLock.Lock()
+	defer self.attestorLock.Unlock()
+
+	previousFirst, pairs, probeAttestation := func() (*ExtenderProbeAttestor, []*extenderProbeAttestorPair, *ExtenderProbeAttestation) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		self.probeAttestor = attestor
-		self.probeReporter = reporter
+		var previousFirst *ExtenderProbeAttestor
+		if 0 < len(self.probeAttestors) {
+			previousFirst = self.probeAttestors[0].attestor
+		}
+		self.probeAttestors = update(self.probeAttestors)
+		return previousFirst, slices.Clone(self.probeAttestors), self.probeAttestation
 	}()
+	var first *ExtenderProbeAttestor
+	if 0 < len(pairs) {
+		first = pairs[0].attestor
+	}
+
+	if probeAttestation == nil && 1 < len(pairs) && self.ctx.Err() == nil {
+		connectSettings := DefaultConnectSettings()
+		if self.clientStrategy != nil {
+			connectSettings = &self.clientStrategy.settings.ConnectSettings
+		}
+		probeAttestation = NewExtenderProbeAttestation(
+			self.ctx,
+			self.directory,
+			connectSettings,
+			ExtenderProbeAttestationSettingsFor(self.settings),
+		)
+		func() {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			self.probeAttestation = probeAttestation
+		}()
+	}
+	if probeAttestation != nil {
+		others := map[*ExtenderProbeAttestor]bool{}
+		for _, pair := range pairs[min(1, len(pairs)):] {
+			others[pair.attestor] = true
+		}
+		for _, attestor := range probeAttestation.Attestors() {
+			if !others[attestor] {
+				probeAttestation.Remove(attestor)
+			}
+		}
+		for _, pair := range pairs[min(1, len(pairs)):] {
+			probeAttestation.Add(pair.attestor, pair.reporter)
+		}
+	}
+	if first != nil && first != previousFirst && self.directory != nil {
+		self.directory.ClearLatencyAttestations()
+	}
 	self.probeWake.NotifyAll()
 }
 
-// The attestor and reporter the probe pass uses now.
+// The attestor and reporter the probe pass uses now: the first installed.
 func (self *ExtenderNetworkClient) probeAttestorValue() (*ExtenderProbeAttestor, *ExtenderPingReporter) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return self.probeAttestor, self.probeReporter
+	if len(self.probeAttestors) == 0 {
+		return nil, nil
+	}
+	return self.probeAttestors[0].attestor, self.probeAttestors[0].reporter
 }
 
-// The attestor and reporter SetProbeAttestor installed, nil for a client that
-// only ranks. An embedder that installs the pair on behalf
-// of a provider reads it back through this rather than through the client's
-// fields, so what it verifies is what the probe pass uses.
+// The attestor and reporter the probe pass attests as, the first installed,
+// nil for a client that only ranks. An embedder that installs the pair on
+// behalf of a provider reads it back through this rather than through the
+// client's fields, so what it verifies is what the probe pass uses.
 func (self *ExtenderNetworkClient) ProbeAttestor() (*ExtenderProbeAttestor, *ExtenderPingReporter) {
 	return self.probeAttestorValue()
+}
+
+// Every attesting provider, in the order installed: the one the probe pass
+// attests as first, then those the runner attests as.
+func (self *ExtenderNetworkClient) ProbeAttestors() []*ExtenderProbeAttestor {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	attestors := make([]*ExtenderProbeAttestor, 0, len(self.probeAttestors))
+	for _, pair := range self.probeAttestors {
+		attestors = append(attestors, pair.attestor)
+	}
+	return attestors
+}
+
+// The runner of the providers beyond the first, nil while there has been
+// none.
+func (self *ExtenderNetworkClient) probeAttestationValue() *ExtenderProbeAttestation {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.probeAttestation
 }
 
 // The probe loop: one pass on every wake -- a bootstrap, a completed sample,
@@ -1872,6 +2079,10 @@ func (self *ExtenderNetworkClient) probePass() {
 		self.updateStatus(func(status *ExtenderNetworkClientStatus) {
 			status.LastProbeTime = probeTime
 		})
+		// the samples moved, so the other providers' window may have
+		if probeAttestation := self.probeAttestationValue(); probeAttestation != nil {
+			probeAttestation.Wake()
+		}
 	}
 }
 
