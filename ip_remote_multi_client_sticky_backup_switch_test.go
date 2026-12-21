@@ -9,7 +9,11 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Puts a live client for destination in the bare window, as expand admits
@@ -284,4 +288,238 @@ func TestStickyPrimaryReturnDropsAPendingSwitch(t *testing.T) {
 	if round := stickySwitchTestRound(t, fixture.window); round != fixture.other {
 		t.Fatal("a round after the return dialed the backup")
 	}
+}
+
+// Whether the expansion takes a candidate of the round's destination, as the
+// enumerator hands it over: false when it refuses it.
+func stickySwitchTestTakes(window *multiClientWindow, destination enumeratedDestination) bool {
+	if window.generatorMonitor == nil {
+		window.generatorMonitor = NewMonitor()
+	}
+	return window.acceptDiscoveryDemandArgs(&multiClientEvaluationOwner{}, &multiClientChannelArgs{
+		Destination:                    destination.destination,
+		DestinationStats:               destination.stats,
+		MultiClientGeneratorClientArgs: MultiClientGeneratorClientArgs{ClientId: NewId()},
+		stickyRedial:                   destination.stickyRedial,
+		stickyNamedGeneration:          destination.stickyNamedGeneration,
+	})
+}
+
+// The one destination of the next round.
+func stickySwitchTestListing(t *testing.T, window *multiClientWindow) enumeratedDestination {
+	t.Helper()
+	ordered, err := window.enumerateDestinations(nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ordered) != 1 {
+		t.Fatalf("the round is %d destinations, want one", len(ordered))
+	}
+	return ordered[0]
+}
+
+// A window whose fixed exit is offline after an outage of ours, with an exit
+// as its backup: the fixed exit, the backup and discovery's other provider.
+func newStickySwitchTestDialWindow(t *testing.T) *stickySwitchTestWindow {
+	t.Helper()
+	fixedExit := RequireMultiHopId(NewId())
+	backup := RequireMultiHopId(NewId())
+	other := RequireMultiHopId(NewId())
+	generator := &stickyBackupTestGenerator{stickyRedialTestGenerator: stickyRedialTestGenerator{
+		discoveredDestinations: map[MultiHopId]DestinationStats{other: {}},
+		onlineClientIds:        map[Id]bool{backup.Tail(): true},
+	}}
+	backupId := backup.Tail()
+	window := stickyRedialTestWindow(generator, stickyBackupTestProfile(&ProviderSpec{ClientId: &backupId}))
+	window.settings.StickyPrimaryRecheckInterval = 0
+	window.rememberStickyNamed(&window.stickyRedial, fixedExit, stickyRedialTestStats())
+	return &stickySwitchTestWindow{
+		window:    window,
+		generator: generator,
+		fixedExit: fixedExit,
+		backup:    backup,
+		other:     other,
+	}
+}
+
+// A new backup while the window is still on its way to the backup it dialed:
+// the round after the fixed exit went offline listed the backup, and the
+// window holds no exit while its candidate is built and evaluated. The switch
+// found no client of the backup and changed nothing, so the candidate went on
+// and the window stayed on the backup the user had replaced, until its next
+// loss. Now the expansion refuses the candidate and the next round dials the
+// new backup, the fixed exit still waited for.
+func TestStickyBackupChangeWhileTheBackupIsDialedSwitches(t *testing.T) {
+	fixture := newStickySwitchTestDialWindow(t)
+	listed := stickySwitchTestListing(t, fixture.window)
+	if listed.destination != fixture.backup {
+		t.Fatal("the window did not dial its backup")
+	}
+	newBackup := fixture.newBackup()
+	if stickySwitchTestTakes(fixture.window, listed) {
+		t.Fatal("the expansion takes the candidate of the backup the user replaced")
+	}
+	if round := stickySwitchTestRound(t, fixture.window); round != newBackup {
+		t.Fatal("the round after the new backup is not the new backup")
+	}
+	if primary, _, _, remembered := fixture.window.stickyPrimary.Get(); !remembered || primary != fixture.fixedExit {
+		t.Fatal("the new backup forgot the fixed exit")
+	}
+}
+
+// The candidate of the backup is still its own while the profile names it:
+// an equal backup, or a new backup that names the same exit, keeps it.
+func TestStickyBackupDialIsTakenWhileTheBackupIsUnchanged(t *testing.T) {
+	fixture := newStickySwitchTestDialWindow(t)
+	listed := stickySwitchTestListing(t, fixture.window)
+	if !stickySwitchTestTakes(fixture.window, listed) {
+		t.Fatal("the expansion refused the backup's own candidate")
+	}
+	backupId := fixture.backup.Tail()
+	fixture.window.SetPerformanceProfile(stickyBackupTestProfile(&ProviderSpec{ClientId: &backupId}))
+	if !stickySwitchTestTakes(fixture.window, listed) {
+		t.Fatal("the expansion refused the backup's candidate under an equal backup")
+	}
+	// a cleared backup keeps what the window is on its way to, as it keeps
+	// what the window holds
+	fixture.window.SetPerformanceProfile(fixedIpTestProfile(WindowTypeSpeed))
+	if !stickySwitchTestTakes(fixture.window, listed) {
+		t.Fatal("the expansion refused the backup's candidate after the backup was cleared")
+	}
+}
+
+// A new backup while the window waits to dial its backup again: the backup it
+// held was lost to an outage of ours, so the next round asks for it by name.
+// That re-dial is of the backup the user replaced: the expansion refuses it,
+// and the round after dials the new backup.
+func TestStickyBackupChangeWhileTheBackupWaitsForItsRedialSwitches(t *testing.T) {
+	fixture := newStickySwitchTestWindow(t, true)
+	// the backup's route set stays empty for the migration grace: lost to an
+	// outage of ours, and remembered for a re-dial
+	fixture.held.Cancel()
+	if !fixture.window.rememberStickyRedial(fixture.held, errTransportDownTimeout, true) {
+		t.Fatal("the window did not remember its backup for a re-dial")
+	}
+	stickySwitchTestRemoveAll(fixture.window)
+	newBackup := fixture.newBackup()
+	redial := stickySwitchTestListing(t, fixture.window)
+	if redial.destination != fixture.backup {
+		t.Fatal("the round did not dial the backup again")
+	}
+	if stickySwitchTestTakes(fixture.window, redial) {
+		t.Fatal("the expansion takes the re-dial of the backup the user replaced")
+	}
+	if round := stickySwitchTestRound(t, fixture.window); round != newBackup {
+		t.Fatal("the round after the new backup is not the new backup")
+	}
+}
+
+// The composed network, with the next window client it builds held while a
+// hold is set: announced on building, and built once released.
+type stickySwitchTestHeldBuildNetwork struct {
+	*stickyNamedTestNetwork
+	building chan struct{}
+
+	stateLock sync.Mutex
+	// closed on release; nil without a hold
+	hold chan struct{}
+}
+
+// Holds the next window client built until the returned release is called.
+func (self *stickySwitchTestHeldBuildNetwork) holdNextBuild() (release func()) {
+	released := make(chan struct{})
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.hold = released
+	return func() {
+		close(released)
+	}
+}
+
+// Builds the window client once any hold of it is released.
+func (self *stickySwitchTestHeldBuildNetwork) NewClient(ctx context.Context, args *MultiClientGeneratorClientArgs, clientSettings *ClientSettings) (*Client, error) {
+	self.stateLock.Lock()
+	hold := self.hold
+	self.hold = nil
+	self.stateLock.Unlock()
+	if hold != nil {
+		self.building <- struct{}{}
+		<-hold
+	}
+	return self.stickyNamedTestNetwork.NewClient(ctx, args, clientSettings)
+}
+
+// TestStickyBackupChangeWhileTheBackupIsDialedSwitches through a live window:
+// the new backup lands while the candidate of the backup is built, after the
+// expansion took it, so its install is what must find the new backup. The
+// window moves to the new backup and never installs the one it replaced.
+func TestStickyBackupChangeWhileTheBackupCandidateIsBuiltSwitches(t *testing.T) {
+	stickyNamedTestBubble(t, func(t *testing.T, network *stickyNamedTestNetwork) {
+		// discovery answers the fixed exit alone, and the backups by name
+		network.addProvider(true)
+		backup := network.addProvider(false)
+		newBackup := network.addProvider(false)
+		heldBuild := &stickySwitchTestHeldBuildNetwork{
+			stickyNamedTestNetwork: network,
+			building:               make(chan struct{}, 1),
+		}
+		profile := fixedIpTestProfile(WindowTypeQuality)
+		profile.FixedIpBackup = &ProviderSpec{ClientId: &backup}
+		settings := DefaultMultiClientSettings()
+		settings.Log = NewNoopLogger()
+		settings.DefaultPerformanceProfile = profile
+		multi := NewRemoteUserNatMultiClient(network.ctx, heldBuild, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {}, protocol.ProvideMode_Network, settings)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if err := multi.CloseAndWait(ctx); err != nil {
+				t.Errorf("multi client close: %v", err)
+			}
+			// the platform calls the close left behind end on their own
+			time.Sleep(time.Second)
+		})
+
+		var windowClientId Id
+		var fixedExit Id
+		waitStickyNamedTestExits(t, "the fixed exit", multi, time.Minute, func(exits map[Id]Id) bool {
+			for windowClientId, fixedExit = range exits {
+			}
+			return len(exits) == 1
+		})
+		// the fixed exit goes offline in an outage of ours; a sticky window
+		// evaluates the named exit that follows alone, so the next window
+		// client built is the backup's
+		release := heldBuild.holdNextBuild()
+		network.setListed(fixedExit, false)
+		network.cutWindowClient(windowClientId)
+		select {
+		case <-heldBuild.building:
+		case <-time.After(5 * time.Minute):
+			t.Fatal("the window never built a candidate after losing its fixed exit")
+		}
+
+		// the user picks a new backup while the backup's candidate is built
+		newProfile := fixedIpTestProfile(WindowTypeQuality)
+		newProfile.FixedIpBackup = &ProviderSpec{ClientId: &newBackup}
+		if err := multi.SetPerformanceProfile(newProfile); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		waitStickyNamedTestExits(t, "the new backup", multi, 2*time.Minute, func(exits map[Id]Id) bool {
+			for _, providerId := range exits {
+				if providerId == backup {
+					t.Fatal("the window installed the backup the user replaced")
+				}
+			}
+			_, ok := func() (Id, bool) {
+				for _, providerId := range exits {
+					if providerId == newBackup {
+						return providerId, true
+					}
+				}
+				return Id{}, false
+			}()
+			return ok && len(exits) == 1
+		})
+	})
 }

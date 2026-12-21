@@ -17829,6 +17829,7 @@ func (self *multiClientWindow) expand(
 		installed := false
 		excluded := false
 		profileRetired := false
+		backupRetired := false
 		namedRetired := false
 		exclusions, exclusionsOk := self.generator.(multiClientGeneratorExclusions)
 		if admissible || strictHandover != nil {
@@ -17857,6 +17858,14 @@ func (self *multiClientWindow) expand(
 				// finds the new generation
 				if args.profileGeneration != self.profileGeneration {
 					profileRetired = true
+					return
+				}
+				// a dial of a backup the user replaced while it was being
+				// evaluated: read under the same lock as the new backup, so
+				// either its switch finds the installed client or this read
+				// finds the new backup (ip_remote_multi_client_sticky_backup.go)
+				if self.stickyBackupRetiresWithLock(args) {
+					backupRetired = true
 					return
 				}
 				// an exit the user named became due while the candidate was
@@ -17892,10 +17901,13 @@ func (self *multiClientWindow) expand(
 				installed = true
 			}()
 		}
-		if excluded || profileRetired || namedRetired {
+		if excluded || profileRetired || backupRetired || namedRetired {
 			reason := "excluded"
 			if profileRetired {
 				reason = "profile_changed"
+			} else if backupRetired {
+				reason = "sticky_backup"
+				self.retireStickyBackupDial(args)
 			} else if namedRetired {
 				reason = "sticky_named"
 			}
