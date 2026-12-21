@@ -59,6 +59,17 @@ package connect
 // primary and stops the wait for it, and forgets a pending verdict loss or
 // switch and the backup the window holds too.
 //
+// The same holds while the window is still on its way to the backup it
+// dialed: asking for it, building or evaluating its candidate, or about to
+// dial it again after an outage of ours. The switch used to find no client of
+// the backup then and change nothing, so the candidate was installed and the
+// window stayed on the backup the user had replaced until its next loss. The
+// window keeps the backup spec it dialed each backup for (stickyBackupHeld), and
+// neither builds nor installs a named dial of it once the profile names
+// another backup (stickyBackupRetires, read at install under the stateLock the
+// new backup is installed under): the refusal retires it as the switch does,
+// and the next round asks for the new backup (retireStickyBackupDial).
+//
 // Threading: the primary, the verdict loss, the switch, the backup held and
 // the place tries each have their own small lock and never take the window
 // lock; the watch runs on its own goroutine for the window's lifetime at most,
@@ -153,20 +164,30 @@ func (self *stickyPrimary) endWatch() {
 }
 
 // The exit a sticky window last dialed as Fixed IP's backup, which it may hold
-// since. The zero value is none. Safe for concurrent use.
+// since, and the backup spec it was dialed for. The zero value is none. Safe
+// for concurrent use.
 type stickyBackupHeld struct {
 	stateLock   sync.Mutex
 	destination MultiHopId
 	stats       DestinationStats
+	spec        *ProviderSpec
 	set         bool
 }
 
-func (self *stickyBackupHeld) Remember(destination MultiHopId, stats DestinationStats) {
+func (self *stickyBackupHeld) Remember(destination MultiHopId, stats DestinationStats, spec *ProviderSpec) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.destination = destination
 	self.stats = stats
+	self.spec = spec
 	self.set = true
+}
+
+// The exit held and the backup spec it was dialed for.
+func (self *stickyBackupHeld) dialedFor() (destination MultiHopId, spec *ProviderSpec, ok bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.destination, self.spec, self.set
 }
 
 func (self *stickyBackupHeld) Get() (destination MultiHopId, stats DestinationStats, ok bool) {
@@ -180,6 +201,7 @@ func (self *stickyBackupHeld) Forget() {
 	defer self.stateLock.Unlock()
 	self.destination = MultiHopId{}
 	self.stats = DestinationStats{}
+	self.spec = nil
 	self.set = false
 }
 
@@ -250,8 +272,10 @@ func stickyBackupChange(previous *PerformanceProfile, next *PerformanceProfile) 
 // it and the next round asks for the new one in its place
 // (enumerateStickyBackupSwitch), so a fixed exit still waited for goes first. A
 // cleared backup, a new backup that names the exit the window holds, or a
-// window that holds any other exit keeps what it holds. Called with no lock
-// held.
+// window that holds any other exit keeps what it holds. A window still on its
+// way to the backup it dialed holds no client of it here: its dial is refused
+// and retired when the expansion takes or installs it (stickyBackupRetires).
+// Called with no lock held.
 func (self *multiClientWindow) switchStickyBackup() {
 	held, heldStats, ok := self.stickyBackupHeld.Get()
 	spec := self.stickyBackup()
@@ -262,15 +286,29 @@ func (self *multiClientWindow) switchStickyBackup() {
 		// already on the new backup
 		return
 	}
-	heldClients := []*multiClientChannel{}
-	for _, client := range self.unorderedClients() {
-		if !client.IsDone() && client.Destination() == held {
-			heldClients = append(heldClients, client)
-		}
-	}
+	heldClients := self.liveClientsOf(held)
 	if len(heldClients) == 0 {
 		return
 	}
+	self.retireStickyBackup(held, heldStats, heldClients)
+}
+
+// The window's clients of the destination that have not ended.
+func (self *multiClientWindow) liveClientsOf(destination MultiHopId) []*multiClientChannel {
+	clients := []*multiClientChannel{}
+	for _, client := range self.unorderedClients() {
+		if !client.IsDone() && client.Destination() == destination {
+			clients = append(clients, client)
+		}
+	}
+	return clients
+}
+
+// Retires the backup the window dialed for a backup the user replaced: it no
+// longer keeps it as its backup, cancels the clients it holds of it, and the
+// next round asks for the new backup in its place
+// (enumerateStickyBackupSwitch). Called with no lock held.
+func (self *multiClientWindow) retireStickyBackup(held MultiHopId, heldStats DestinationStats, heldClients []*multiClientChannel) {
 	self.stickyBackupHeld.Forget()
 	self.rememberStickyNamed(&self.stickyBackupSwitch, held, heldStats)
 	loggerOrDefault(self.log).Infof("%s\n", relEvent(
@@ -284,6 +322,49 @@ func (self *multiClientWindow) switchStickyBackup() {
 	if self.resizeMonitor != nil {
 		self.resizeMonitor.NotifyAll()
 	}
+}
+
+// Whether a candidate dials a backup the user replaced since it was dialed: a
+// named dial (the backup's own, or its re-dial after an outage of ours) of the
+// exit the window keeps as its backup (stickyBackupHeld), dialed for another
+// backup than the profile names now. As for a backup the window holds
+// (switchStickyBackup), a cleared backup or a new backup that names the exit
+// keeps it. Must be called with stateLock, so an install that reads the
+// profile here either precedes the new backup, which then finds the client
+// installed, or finds it.
+func (self *multiClientWindow) stickyBackupRetiresWithLock(args *multiClientChannelArgs) bool {
+	if !args.stickyRedial || args.FixedDestination || !stickyExitProfile(self.performanceProfile) {
+		return false
+	}
+	held, heldSpec, ok := self.stickyBackupHeld.dialedFor()
+	if !ok || held != args.Destination {
+		return false
+	}
+	spec := self.performanceProfile.FixedIpBackup
+	if spec == nil || providerSpecsEqual(spec, heldSpec) {
+		return false
+	}
+	return spec.ClientId == nil || RequireMultiHopId(*spec.ClientId) != held
+}
+
+// stickyBackupRetiresWithLock, for a caller with no lock held.
+func (self *multiClientWindow) stickyBackupRetires(args *multiClientChannelArgs) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.stickyBackupRetiresWithLock(args)
+}
+
+// After the expansion refused a dial of a backup the user replaced
+// (stickyBackupRetires): retired as when the window holds it
+// (switchStickyBackup), so the next round asks for the new backup, a fixed
+// exit still waited for first. A dial already retired changes nothing. Called
+// with no lock held.
+func (self *multiClientWindow) retireStickyBackupDial(args *multiClientChannelArgs) {
+	held, heldStats, ok := self.stickyBackupHeld.Get()
+	if !ok || held != args.Destination {
+		return
+	}
+	self.retireStickyBackup(held, heldStats, self.liveClientsOf(held))
 }
 
 // The round after a new backup retired the backup the window held
@@ -494,7 +575,7 @@ func (self *multiClientWindow) lookupStickyBackup(
 		}
 		backup, ok, _ = self.lookupStickyDestination(backupDestination, DestinationStats{}, excludeDestinations, rankMode)
 		if ok {
-			self.stickyBackupHeld.Remember(backup.destination, backup.stats)
+			self.stickyBackupHeld.Remember(backup.destination, backup.stats, spec)
 			self.logStickyBackup(subjectKey, subject, "dial")
 		} else {
 			self.logStickyBackup(subjectKey, subject, "unavailable")
@@ -552,7 +633,7 @@ func (self *multiClientWindow) lookupStickyPlace(
 		return a.Tail().Cmp(b.Tail())
 	})
 	self.stickyPlaceTries.Add(candidates[0])
-	self.stickyBackupHeld.Remember(candidates[0], destinations[candidates[0]])
+	self.stickyBackupHeld.Remember(candidates[0], destinations[candidates[0]], spec)
 	self.logStickyBackup(subjectKey, subject, "dial")
 	return enumeratedDestination{
 		destination:  candidates[0],
