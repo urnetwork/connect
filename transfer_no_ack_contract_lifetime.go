@@ -24,7 +24,11 @@ func (self *sequenceContract) acquireNoAckWriter() bool {
 }
 
 func (self *sequenceContract) releaseNoAckWriter() {
-	self.noAckWriterState.Add(^uint64(0))
+	self.releaseNoAckWriters(1)
+}
+
+func (self *sequenceContract) releaseNoAckWriters(writerCount uint64) {
+	self.noAckWriterState.Add(-writerCount)
 }
 
 func (self *noAckFastPathSnapshot) notifySettled() {
@@ -42,15 +46,14 @@ func (self *noAckFastPathSnapshot) notifySettled() {
 
 // Only Run mutates byte counters and finalizes closes. An accepted caller
 // retains its lease until this accounting step, not merely until Write returns.
-func (self *SendSequence) applyNoAckFastPathWrite(snapshot *noAckFastPathSnapshot, byteCount ByteCount) {
-	contract := snapshot.contract
+func (self *SendSequence) applyNoAckFastPathWrites(accounting noAckFastPathAccounting) {
+	contract := accounting.snapshot.contract
 	if contract == nil {
 		return
 	}
-	effective := snapshot.effectiveByteCount(byteCount)
-	snapshot.appliedByteCount += effective
-	contract.accountWritten(ByteCount(effective))
-	contract.releaseNoAckWriter()
+	accounting.snapshot.appliedByteCount += accounting.effectiveByteCount
+	contract.accountWritten(ByteCount(accounting.effectiveByteCount))
+	contract.releaseNoAckWriters(accounting.writeCount)
 	self.tryCloseRetiredSendContract(contract)
 }
 

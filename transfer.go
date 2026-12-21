@@ -8310,6 +8310,9 @@ type SendSequence struct {
 	// sequence's accounting. A leaf lock, like the eviction handoff.
 	noAckFastPathAccountingMutex   sync.Mutex
 	pendingNoAckFastPathAccounting []noAckFastPathAccounting
+	// The list the loop applied last, emptied, for the next writes' records.
+	// Under the same mutex.
+	freeNoAckFastPathAccounting []noAckFastPathAccounting
 	// Lazy, coalesced settlement wake. Retirement owns the small pending map;
 	// callers only signal the immutable channel published in their snapshot.
 	noAckFastPathSettled       chan struct{}
@@ -10387,10 +10390,17 @@ type noAckFastPathSnapshot struct {
 	appliedByteCount int64
 }
 
-// What a caller wrote against a snapshot's contract, for the loop to apply.
+// What callers wrote against a snapshot's contract since the loop's last pass,
+// for the loop to apply. Successive writes against one snapshot share a
+// record: no caller write wakes the loop, so a record for each would grow by
+// 16 bytes a write for as long as nothing else did. The loop publishes a new
+// snapshot only after it applied the writes against the last one, so the
+// records are one or two.
 type noAckFastPathAccounting struct {
-	snapshot  *noAckFastPathSnapshot
-	byteCount ByteCount
+	snapshot   *noAckFastPathSnapshot
+	writeCount uint64
+	// the sum of the writes' effectiveByteCount
+	effectiveByteCount int64
 }
 
 func (self *noAckFastPathSnapshot) effectiveByteCount(byteCount ByteCount) int64 {
@@ -10537,12 +10547,21 @@ func (self *SendSequence) recordNoAckFastPathWrite(
 	if snapshot.contract == nil {
 		return
 	}
-	self.noAckFastPathAccountingMutex.Lock()
-	self.pendingNoAckFastPathAccounting = append(
-		self.pendingNoAckFastPathAccounting,
-		noAckFastPathAccounting{snapshot: snapshot, byteCount: byteCount},
-	)
-	self.noAckFastPathAccountingMutex.Unlock()
+	effective := snapshot.effectiveByteCount(byteCount)
+	func() {
+		self.noAckFastPathAccountingMutex.Lock()
+		defer self.noAckFastPathAccountingMutex.Unlock()
+		if last := len(self.pendingNoAckFastPathAccounting) - 1; 0 <= last && self.pendingNoAckFastPathAccounting[last].snapshot == snapshot {
+			accounting := &self.pendingNoAckFastPathAccounting[last]
+			accounting.writeCount += 1
+			accounting.effectiveByteCount += effective
+			return
+		}
+		self.pendingNoAckFastPathAccounting = append(
+			self.pendingNoAckFastPathAccounting,
+			noAckFastPathAccounting{snapshot: snapshot, writeCount: 1, effectiveByteCount: effective},
+		)
+	}()
 	snapshot.notifySettled()
 }
 
@@ -10556,14 +10575,27 @@ func (self *SendSequence) applyNoAckFastPathAccounting() {
 
 // applyNoAckFastPathAccounting, reporting whether any write was charged.
 func (self *SendSequence) applyNoAckFastPathAccountingReporting() (applied bool) {
-	self.noAckFastPathAccountingMutex.Lock()
-	pending := self.pendingNoAckFastPathAccounting
-	self.pendingNoAckFastPathAccounting = nil
-	self.noAckFastPathAccountingMutex.Unlock()
-	for _, accounting := range pending {
-		self.applyNoAckFastPathWrite(accounting.snapshot, accounting.byteCount)
-	}
+	var pending []noAckFastPathAccounting
+	func() {
+		self.noAckFastPathAccountingMutex.Lock()
+		defer self.noAckFastPathAccountingMutex.Unlock()
+		if 0 < len(self.pendingNoAckFastPathAccounting) {
+			pending = self.pendingNoAckFastPathAccounting
+			self.pendingNoAckFastPathAccounting = self.freeNoAckFastPathAccounting
+			self.freeNoAckFastPathAccounting = nil
+		}
+	}()
 	applied = 0 < len(pending)
+	if applied {
+		for _, accounting := range pending {
+			self.applyNoAckFastPathWrites(accounting)
+		}
+		// no snapshot stays referenced by an applied record
+		clear(pending)
+		self.noAckFastPathAccountingMutex.Lock()
+		self.freeNoAckFastPathAccounting = pending[:0]
+		self.noAckFastPathAccountingMutex.Unlock()
+	}
 	// Failed physical writes have no accounting record, but their lease
 	// release still wakes the owner to finish an already-retired contract.
 	for _, contract := range self.pendingNoAckContractCloses {
