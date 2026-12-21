@@ -334,6 +334,16 @@ func memoryBoundScratchTransportImmediatePacing(settings *PlatformTransportSetti
 	}
 }
 
+// Makes every h1 dial one attempt, for the tests that measure what one
+// allocates against what one is charged. A dial whose tls and upgrade take
+// over H1DialSpareMinTimeout, one second, as they can under -race on a busy
+// host, starts a spare beside it (net_http_dial_spare.go), which reserves its
+// own charge and makes a handshake of its own. The minute is the tests' wait
+// for a connection.
+func memoryBoundScratchTransportOneAttempt(settings *PlatformTransportSettings) {
+	settings.H1DialSpareMinTimeout = time.Minute
+}
+
 // Counts the carriers that start waiting for the dial ledger.
 func memoryBoundScratchTransportCountDialWaits(settings *PlatformTransportSettings) *MonitorValue[int] {
 	waits := NewMonitorValue(0)
