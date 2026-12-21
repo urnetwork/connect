@@ -1301,22 +1301,24 @@ func TestProviderLimitsEachClientsMailConnectionsPerHour(t *testing.T) {
 		clock.advance(spacing)
 	}
 
+	// The client's first packet queued the provider's identity diagnostics, which
+	// fill the fixture's one-slot send queue. A policy reset never waits for
+	// room, so take them out before the refusal: the reset is then the next
+	// packet, and the diagnostics of the block follow it.
+	identity := waitProviderReturnTestPack(t, sequence)
+	if identity.Frame == nil || identity.Frame.MessageType != protocol.MessageType_IpIpProviderDiagnostics {
+		identity.returnFrames()
+		t.Fatal("the client's first mail connection queued no provider diagnostics")
+	}
+	identity.returnFrames()
+
 	refused := smtpTestMailSyn(limit)
 	sendSmtpProviderPacket(t, provider, SourceId(peerId), refused)
 	requireNoSmtpProviderNatPacket(t, localUserNat)
-	// the accepted connections may send other returns to the client first;
-	// the reset is the first raw packet
-	var queued *SendPack
-	for range 16 {
-		queued = waitProviderReturnTestPack(t, sequence)
-		if queued.Frame != nil && queued.Frames == nil && queued.Frame.Raw {
-			break
-		}
+	queued := waitProviderReturnTestPack(t, sequence)
+	if queued.Frame == nil || queued.Frames != nil || !queued.Frame.Raw {
 		queued.returnFrames()
-		queued = nil
-	}
-	if queued == nil {
-		t.Fatal("the provider returned no raw packet for the refused mail connection")
+		t.Fatal("the provider's next packet after the refused mail connection is not a raw packet")
 	}
 	reset := providerCallbackQueuePacketBytes(t, queued)
 	_, sourceIp, destinationIp, transport, ok := parseIpv4(reset)
