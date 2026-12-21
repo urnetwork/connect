@@ -61,6 +61,10 @@ func returnChunkChargeByteCount(payloadByteCount int) ByteCount {
 	return charge
 }
 
+// The rows of a budgeted flow's first chunk array, which then doubles as its
+// chunks queue.
+const tcpReturnChunkFirstRowCount = 4
+
 // Plans the retention of one chunk of payloadByteCount bytes, 0 for a FIN's.
 // Caller holds mutex.
 func (self *TcpSequence) planReturnChunkWithLock(payloadByteCount int) tcpReturnChunkPlan {
@@ -68,9 +72,9 @@ func (self *TcpSequence) planReturnChunkWithLock(payloadByteCount int) tcpReturn
 		metadataCapacity: cap(self.returnChunks)}
 	if self.tcpBufferSettings.MemoryBudget != nil {
 		if cap(self.returnChunks) == 0 {
-			plan.metadataCapacity = 4
+			plan.metadataCapacity = tcpReturnChunkFirstRowCount
 		} else if len(self.returnChunks) == cap(self.returnChunks) && self.returnHead != len(self.returnChunks) {
-			plan.metadataCapacity = max(4, 2*cap(self.returnChunks))
+			plan.metadataCapacity = max(tcpReturnChunkFirstRowCount, 2*cap(self.returnChunks))
 		}
 		if plan.metadataCapacity != cap(self.returnChunks) {
 			plan.metadataCharge = ByteCount(plan.metadataCapacity) * ByteCount(unsafe.Sizeof(tcpReturnChunk{}))

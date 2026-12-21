@@ -34,33 +34,61 @@ func TestNatMemoryRefusesConstructionBeforeAllocating(t *testing.T) {
 
 // The room a nat ledger keeps free beside its flows' lifetime claims
 // (natFlowProgressByteCount) fits a flow's whole chunk with its replay copy
-// beside an upload packet, and three flows' chunks of one packet, at every
-// mtu: a flow whose reader waits for its chunk with nothing held
-// (TcpSequence.awaitReturnChunk) always gets it once the others' chunks and
-// uploads drain.
+// beside an upload packet at its most, and three flows' chunks of one packet,
+// at every mtu and either ip version: a flow whose reader waits for its chunk
+// with nothing held (TcpSequence.awaitReturnChunk) always gets it once the
+// others' chunks and uploads drain.
 func TestNatFlowProgressRoomFundsReturnChunksWithTheirReplayCopies(t *testing.T) {
-	for _, c := range []struct {
-		version int
-		mtu     int
-	}{{version: 4, mtu: 68}, {version: 4, mtu: 576}, {version: 4, mtu: DefaultTunnelMtu}, {version: 6, mtu: DefaultTunnelMtu}} {
-		natSettings := DefaultLocalUserNatSettings()
-		natSettings.MemoryBudget = NewTransferMemoryBudget(mib(4))
-		natSettings.TcpBufferSettings.Mtu = c.mtu
-		settings := boundedNatMemorySettings(natSettings).TcpBufferSettings
-		sequence := &TcpSequence{tcpBufferSettings: settings, ConnectionState: ConnectionState{ipVersion: c.version}}
-		// an unfilled window and socket read
-		chunkByteCount := func(maximumPacketCount int) ByteCount {
-			byteCount, packetCount := sequence.returnChunkSizeWithLock(settings.ReadBufferByteCount, 1024*1024, maximumPacketCount)
-			plan := sequence.planReturnChunkWithLock(byteCount)
-			return ByteCount(packetCount)*natTcpReturnPacketChargeByteCount(settings) + plan.retainByteCount()
+	for _, version := range []int{4, 6} {
+		for mtu := 68; mtu <= DefaultTunnelMtu; mtu += 1 {
+			natSettings := DefaultLocalUserNatSettings()
+			natSettings.MemoryBudget = NewTransferMemoryBudget(mib(4))
+			natSettings.TcpBufferSettings.Mtu = mtu
+			settings := boundedNatMemorySettings(natSettings).TcpBufferSettings
+			sequence := &TcpSequence{tcpBufferSettings: settings, ConnectionState: ConnectionState{ipVersion: version}}
+			// an unfilled window and socket read
+			chunkByteCount := func(maximumPacketCount int) ByteCount {
+				byteCount, packetCount := sequence.returnChunkSizeWithLock(settings.ReadBufferByteCount, 1024*1024, maximumPacketCount)
+				plan := sequence.planReturnChunkWithLock(byteCount)
+				return ByteCount(packetCount)*natTcpReturnPacketChargeByteCount(settings) + plan.retainByteCount()
+			}
+			// a batch of one upload packet, its list and queue
+			// (SendPacketBatch, reserveSendPacketsMemory), and the packet's
+			// charge in its flow, taken while the batch holds it
+			// (TcpBuffer.tcpSendWithOwner)
+			packet := MessagePoolGet(mtu)
+			uploadByteCount := ByteCount(128+24) + ByteCount(256+64) + 2*natPacketMemoryByteCount(packet)
+			MessagePoolReturn(packet)
+			room := natFlowProgressByteCount(mtu)
+			whole := chunkByteCount(settings.MemoryColdWriteBatchSize)
+			single := chunkByteCount(1)
+			if room < whole+uploadByteCount || room < 3*single {
+				t.Errorf("ipv%d at mtu %d: the room is %d bytes; a chunk of %d packets takes %d beside an upload's %d, and one of one packet %d",
+					version, mtu, room, settings.MemoryColdWriteBatchSize, whole, uploadByteCount, single)
+			}
 		}
-		room := natFlowProgressByteCount(c.mtu)
-		uploadByteCount := room/natFlowProgressWorkingSetCount - ByteCount(natMemoryBatchCount)*retainedMessageCapacity(ByteCount(c.mtu))
-		whole := chunkByteCount(settings.MemoryColdWriteBatchSize)
-		single := chunkByteCount(1)
-		if room < whole+uploadByteCount || room < 3*single {
-			t.Errorf("ipv%d at mtu %d: the room is %d bytes; a chunk of %d packets takes %d beside an upload's %d, and one of one packet %d",
-				c.version, c.mtu, room, settings.MemoryColdWriteBatchSize, whole, uploadByteCount, single)
+	}
+}
+
+// The room a reader's first return chunk takes (natReturnChunkByteCount)
+// holds its chunk at its cold batch, its packets with their replay copy and
+// its chunk rows, at every mtu and either ip version.
+func TestNatReturnChunkRoomFundsAReadersWholeChunk(t *testing.T) {
+	for _, version := range []int{4, 6} {
+		for mtu := 68; mtu <= DefaultTunnelMtu; mtu += 1 {
+			natSettings := DefaultLocalUserNatSettings()
+			natSettings.MemoryBudget = NewTransferMemoryBudget(mib(4))
+			natSettings.TcpBufferSettings.Mtu = mtu
+			settings := boundedNatMemorySettings(natSettings).TcpBufferSettings
+			sequence := &TcpSequence{tcpBufferSettings: settings, ConnectionState: ConnectionState{ipVersion: version}}
+			// an unfilled window and socket read
+			byteCount, packetCount := sequence.returnChunkSizeWithLock(settings.ReadBufferByteCount, 1024*1024, settings.MemoryColdWriteBatchSize)
+			plan := sequence.planReturnChunkWithLock(byteCount)
+			whole := ByteCount(packetCount)*natTcpReturnPacketChargeByteCount(settings) + plan.retainByteCount()
+			if room := natReturnChunkByteCount(settings.Mtu); room < whole {
+				t.Errorf("ipv%d at mtu %d: the room is %d bytes, short of a reader's chunk of %d packets, %d bytes",
+					version, mtu, room, packetCount, whole)
+			}
 		}
 	}
 }
