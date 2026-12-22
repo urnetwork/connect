@@ -850,7 +850,7 @@ func TestResponseBodyWaitingForTheOverflowTurnEndsWithItsRequest(t *testing.T) {
 		if got := ledger.UsedByteCount(); got != 0 {
 			t.Fatalf("after the reads the ledger holds %d", got)
 		}
-		if got := len(strategy.responseBodyBudget.Load().overflowTurn); got != 0 {
+		if got := len(strategy.responseBodyBudget.overflowTurn); got != 0 {
 			t.Fatal("the overflow turn is still held after its holder returned")
 		}
 	})

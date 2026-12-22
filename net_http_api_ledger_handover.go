@@ -87,6 +87,12 @@ type apiLedger struct {
 	// (net_http_answer_places.go): set before the first share, and as many as
 	// the current share's reads that can stop unread
 	answerPlaces *TransferMemoryBudget
+
+	// The overflow turn of the strategy's reads: holds one token while a read
+	// of unknown length holds capacity past what the share grants. Made before
+	// the first share, and the same one in every share after it, so the bytes
+	// past the share are one answer's at most, whoever owns the ledger.
+	overflowTurn chan struct{}
 }
 
 // The strategy's current share, nil before its first owner's ledger.
@@ -110,6 +116,9 @@ func (self *apiLedger) handOver(next *responseBodyLedgerShare, answerPlaceCount 
 	previous = self.share.Load()
 	if onlyFrom != nil && (!previous.owned() || previous.owner != onlyFrom) {
 		return nil, false
+	}
+	if self.overflowTurn == nil {
+		self.overflowTurn = make(chan struct{}, 1)
 	}
 	if self.answerPlaces == nil {
 		self.answerPlaces = NewTransferMemoryBudget(ByteCount(answerPlaceCount))

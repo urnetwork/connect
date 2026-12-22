@@ -413,7 +413,7 @@ type ClientStrategySettings struct {
 	// What a read of a response body with no Content-Length reserves from the
 	// owner's body ledger before it reads (SetResponseBodyBudget,
 	// net_http_body_ledger.go); past it the read grows with reservations that
-	// do not wait, and a growth the share refuses waits for the share's
+	// do not wait, and a growth the share refuses waits for the strategy's
 	// overflow turn, which one read at a time holds to read on past the
 	// share. 64 KiB: a page of JSON, past which a read may wait for the turn.
 	// Non-positive reserves only the read's first buffer, 512 bytes.
@@ -426,7 +426,7 @@ type ClientStrategySettings struct {
 	// holders, such as the owner's carrier dials, which always keep room. A
 	// Content-Length past the share reserves the share, and the rest is
 	// counted; a body of unknown length grows within it, and past it only
-	// while it holds the share's overflow turn, one read at a time, so the
+	// while it holds the strategy's overflow turn, one read at a time, so the
 	// reads hold at most the share and one body (MaxHttpResponseBodyBytes)
 	// past it. Its size is also the room of the exits' setups
 	// (ApiMultiClientGeneratorSettings.ExitSetupMemoryByteCount), one at a

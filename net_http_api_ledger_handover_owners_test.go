@@ -458,3 +458,104 @@ func TestNextOwnerReadsItsAnswerBesideAnswersStuckBetweenOwners(t *testing.T) {
 		<-served
 	})
 }
+
+// Reads of the strategy's whose bodies stall, for the tests that open and close
+// owners around them.
+type stalledAnswersTest struct {
+	strategy *ClientStrategy
+	// closed, the stalled bodies end
+	end   chan struct{}
+	reads sync.WaitGroup
+	// the bytes the stalled reads have in their buffers
+	deliveredByteCount atomic.Int64
+}
+
+// A body that delivers byteCount and then waits for end.
+type stalledAnswersTestBody struct {
+	remainingByteCount int
+	delivered          *atomic.Int64
+	end                <-chan struct{}
+}
+
+func (self *stalledAnswersTestBody) Read(b []byte) (int, error) {
+	if self.remainingByteCount == 0 {
+		<-self.end
+		return 0, io.EOF
+	}
+	n := min(len(b), self.remainingByteCount, 16*1024)
+	self.remainingByteCount -= n
+	self.delivered.Add(int64(n))
+	return n, nil
+}
+
+// Begins a read of an answer of byteCount that stalls at its end until end, of a
+// known length or not.
+func (self *stalledAnswersTest) read(t *testing.T, byteCount int, known bool, delivered *atomic.Int64, end <-chan struct{}) {
+	response := &http.Response{
+		ContentLength: -1,
+		Body:          io.NopCloser(&stalledAnswersTestBody{remainingByteCount: byteCount, delivered: delivered, end: end}),
+	}
+	if known {
+		response.ContentLength = int64(byteCount)
+	}
+	ledger := self.strategy.responseBodyLedger()
+	self.reads.Add(1)
+	go func() {
+		defer self.reads.Done()
+		if body, err := readHttpResponseBodyReserved(response, 0, ledger); err != nil || len(body) != byteCount {
+			t.Errorf("an answer read %d bytes of %d: %v", len(body), byteCount, err)
+		}
+	}()
+	synctest.Wait()
+}
+
+// The answers past the share are one at a time for the strategy, not for each of
+// its owners: four owners come and go, and at each step an answer of unknown
+// length finds the share full, grows past it to 1536 KiB and stalls. The first
+// holds the overflow turn; the others wait for it with what the share gave them.
+//
+// Root cause: the turn was the share's, so each owner that left with a stalled
+// answer past its share left its bytes beside the next one's.
+func TestAnswersPastTheShareGoOneAtATimeAcrossOwners(t *testing.T) {
+	const kib = 1024
+	for _, betweenOwners := range []bool{false, true} {
+		var deliveredByteCount int64
+		synctest.Test(t, func(t *testing.T) {
+			strategy, first := newApiMemoryTestStrategy(t, func(request *http.Request) {})
+			strategy.ReleaseResponseBodyBudget(first)
+			answers := &stalledAnswersTest{strategy: strategy, end: make(chan struct{})}
+			step := func() {
+				// fills the share, so that the next answer grows past it, and ends
+				available := strategy.responseBodyBudget.Load().share.Available()
+				var filled atomic.Int64
+				fillerEnd := make(chan struct{})
+				if fillerByteCount := available - 64*kib; 0 < fillerByteCount {
+					answers.read(t, int(fillerByteCount), true, &filled, fillerEnd)
+				}
+				answers.read(t, 1536*kib, false, &answers.deliveredByteCount, answers.end)
+				close(fillerEnd)
+				synctest.Wait()
+			}
+			for range 4 {
+				budget := NewTransferMemoryBudget(1024 * kib)
+				strategy.SetResponseBodyBudget(budget)
+				synctest.Wait()
+				step()
+				strategy.ReleaseResponseBodyBudget(budget)
+				synctest.Wait()
+				if betweenOwners {
+					step()
+				}
+			}
+			deliveredByteCount = answers.deliveredByteCount.Load()
+			close(answers.end)
+			answers.reads.Wait()
+			if held := UnownedApiMemoryByteCount(); held != 0 {
+				t.Errorf("the unowned ledger holds %d after every answer", held)
+			}
+		})
+		if most := int64(1536*kib + 512*kib); most < deliveredByteCount {
+			t.Errorf("OVERFLOW_TURN: with answers between owners %t, the stalled answers hold %d KiB, want at most one past the share, %d KiB", betweenOwners, deliveredByteCount/kib, most/kib)
+		}
+	}
+}

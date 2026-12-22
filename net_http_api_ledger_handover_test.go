@@ -413,6 +413,9 @@ func TestApiMemoryWhileTheOwnersComeAndGo(t *testing.T) {
 	if used := ledger.answerPlaces.UsedByteCount(); used != 0 {
 		t.Errorf("after the work %d places are taken", used)
 	}
+	if used := len(ledger.overflowTurn); used != 0 {
+		t.Error("after the work the overflow turn is taken")
+	}
 	if ledger.countedByteCount != 0 || ledger.reservedByteCount != 0 || ledger.carriedByteCount != 0 {
 		t.Errorf("after the work the totals are %d counted, %d reserved and %d carried", ledger.countedByteCount, ledger.reservedByteCount, ledger.carriedByteCount)
 	}

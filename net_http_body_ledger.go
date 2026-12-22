@@ -21,7 +21,7 @@ package connect
 //     does, from a small buffer that grows by append's steps, so a small
 //     answer allocates little. Each growth is reserved before the buffer
 //     grows, only when the share grants it without waiting. A growth the
-//     share refuses waits for the share's overflow turn (owner 2026-12-16):
+//     share refuses waits for the strategy's overflow turn (owner 2026-12-16):
 //     one read at a time may hold capacity past what the share grants. The
 //     turn's holder reads on to the body's end or the body cap, reserving
 //     what the share grants as it grows, and gives the turn back when the
@@ -44,7 +44,7 @@ package connect
 // operation that holds admitted room for its life, never waits in line: a
 // wait in line could wait for room its own setup holds. It reserves as a
 // growth is reserved, what the share grants at once, and past that after the
-// share's overflow turn, and its buffer grows from the first. Every other
+// strategy's overflow turn, and its buffer grows from the first. Every other
 // request holds no admitted room (its own memory is counted, not reserved),
 // and its read is what follows.
 //
@@ -92,10 +92,13 @@ package connect
 // RequestTimeout (15 s), against 1.01 s and 3.01 s at 224 KiB (measured
 // 2026-12-16). An answer that fits one window, as most do, is not slowed.
 //
-// The turn belongs to the share: a new ledger (SetResponseBodyBudget) brings
-// a new share and its own turn, and reads still in flight on the old share
-// keep the old turn. The bytes they hold go to the new share
-// (net_http_api_ledger_handover.go). An owner that leaves with no next one
+// The turn is the strategy's, not its owner's (apiLedger): a new ledger
+// (SetResponseBodyBudget) brings a new share, to which the bytes of the reads in
+// flight go (net_http_api_ledger_handover.go), and the read that holds the turn
+// keeps it. With a turn a share, each owner that left with a stalled answer
+// past the share left up to a body cap beside the next one's. The next owner's
+// answers that grow past their room can wait for a stalled one of an earlier
+// owner, until its request ends. An owner that leaves with no next one
 // leaves the strategy a share as large, so all of this holds between owners
 // too. Only a strategy that never had an owner's ledger reads without one.
 
@@ -295,9 +298,6 @@ func (self *ClientStrategy) ResponseBodyBudget() *TransferMemoryBudget {
 type responseBodyLedgerShare struct {
 	owner *TransferMemoryBudget
 	share *TransferMemoryBudget
-	// the share's overflow turn: holds one token while a read of unknown
-	// length holds capacity past what the share grants
-	overflowTurn chan struct{}
 	// The API requests' concurrency slots, one a request, as many as the
 	// limit (ApiRequestConcurrencyLedgerMultiple), or unlimited without one
 	// (net_http_api_memory.go), and the room of the exits' setups, the
@@ -313,7 +313,6 @@ func newResponseBodyLedgerShare(owner *TransferMemoryBudget, share *TransferMemo
 	return &responseBodyLedgerShare{
 		owner:        owner,
 		share:        share,
-		overflowTurn: make(chan struct{}, 1),
 		requestSlots: NewTransferMemoryBudget(requestMaxCount),
 		setupRoom:    NewTransferMemoryBudget(share.TotalByteCount()),
 		left:         make(chan struct{}),
@@ -333,19 +332,18 @@ func (self *ClientStrategy) ResponseBodyOverflowByteCount() ByteCount {
 	return ByteCount(self.responseBodyOverflowByteCount.Load())
 }
 
-// The ledger a read reserves from, with the strategy's estimate and overflow
-// counter and its share's overflow turn; nil for a strategy that never had an
+// The ledger a read reserves from, with the strategy's estimate, overflow
+// counter and overflow turn; nil for a strategy that never had an
 // owner's ledger.
 func (self *ClientStrategy) responseBodyLedger() *responseBodyLedger {
-	current := self.responseBodyBudget.Load()
-	if current == nil {
+	if self.responseBodyBudget.Load() == nil {
 		return nil
 	}
 	return &responseBodyLedger{
 		ledger:            &self.responseBodyBudget,
 		estimateByteCount: self.settings.ResponseBodyReserveByteCount,
 		overflowByteCount: &self.responseBodyOverflowByteCount,
-		overflowTurn:      current.overflowTurn,
+		overflowTurn:      self.responseBodyBudget.overflowTurn,
 		settings:          self.settings,
 	}
 }
@@ -355,8 +353,7 @@ type responseBodyLedger struct {
 	ledger            *apiLedger
 	estimateByteCount ByteCount
 	overflowByteCount *atomic.Int64
-	// the overflow turn of the share the read began in, a channel of one
-	// token; never nil
+	// the strategy's overflow turn, a channel of one token; never nil
 	overflowTurn chan struct{}
 	// which answers are small; nil for none
 	settings *ClientStrategySettings
@@ -466,7 +463,7 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 	}()
 	// Reserves byteCount of capacity for a read of unknown length before its
 	// buffer grows to it: what the share grants at once, and past that the
-	// share's overflow turn, waited for in arrival order while the read holds
+	// strategy's overflow turn, waited for in arrival order while the read holds
 	// only its reservation. The turn's holder grows past what the share
 	// grants. A small answer's is counted, with no wait. An error only when the
 	// request ended during the wait.
