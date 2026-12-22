@@ -53,8 +53,16 @@ const webRtcExtenderDefaultReadBufferByteCount = 64 * 1024
 // How long a close waits for what was written to be acknowledged before it
 // closes the peer connection, which aborts the association and drops whatever
 // is still in flight. The tcp carrier's close is a FIN behind its data; this
-// is the carrier's equivalent, bounded so a dead peer cannot hold a close.
+// is the carrier's equivalent, bounded so a dead peer cannot hold the peer
+// connection.
 const webRtcExtenderCloseDrainTimeout = 5 * time.Second
+
+// How long a dialer's Close itself waits for that. A live peer acknowledges
+// within it, and a peer whose path went silent must not hold up the reconnect
+// that waits for the close, so the rest of the drain goes on behind it. An
+// extender's Close waits the drain out: nothing waits for it, and the extender
+// counts the connection until it returns.
+const webRtcExtenderCloseWaitTimeout = h3CloseWriteTimeout
 
 // webRtcExtenderBufferedChannel is the buffered-amount view of a detached
 // channel (datachannel.DataChannel has it), which the close drains through.
@@ -84,6 +92,9 @@ type webRtcDataChannelConn struct {
 	// the close's bound on waiting for acknowledgement
 	// (webRtcExtenderCloseDrainTimeout); tests shorten or lengthen it
 	drainTimeout time.Duration
+	// how long Close waits for the drain (webRtcExtenderCloseWaitTimeout),
+	// zero to wait it out
+	closeWaitTimeout time.Duration
 
 	closeOnce sync.Once
 	closeErr  error
@@ -105,13 +116,14 @@ func newWebRtcDataChannelConn(
 	}
 	localAddr, remoteAddr := webRtcSelectedPairAddrs(peerConnection)
 	return &webRtcDataChannelConn{
-		channel:        channel,
-		peerConnection: peerConnection,
-		cancel:         cancel,
-		localAddr:      localAddr,
-		remoteAddr:     remoteAddr,
-		readBuffer:     make([]byte, readBufferByteCount),
-		drainTimeout:   webRtcExtenderCloseDrainTimeout,
+		channel:          channel,
+		peerConnection:   peerConnection,
+		cancel:           cancel,
+		localAddr:        localAddr,
+		remoteAddr:       remoteAddr,
+		readBuffer:       make([]byte, readBufferByteCount),
+		drainTimeout:     webRtcExtenderCloseDrainTimeout,
+		closeWaitTimeout: webRtcExtenderCloseWaitTimeout,
 	}
 }
 
@@ -222,6 +234,9 @@ func (self *webRtcDataChannelConn) Write(b []byte) (int, error) {
 // which drops unacknowledged data on both sides, so the drain comes first: a
 // response the extender wrote just before closing, or a request the dialer
 // wrote, is otherwise lost behind the abort.
+//
+// It returns after closeWaitTimeout at most. A drain that takes longer goes on
+// by itself, up to its own bound, and its error is not reported.
 func (self *webRtcDataChannelConn) Close() error {
 	self.closeOnce.Do(func() {
 		// Wake calls already in the channel before taking their serialization
@@ -234,23 +249,43 @@ func (self *webRtcDataChannelConn) Close() error {
 			_ = self.channel.SetReadDeadline(time.Now())
 			_ = self.channel.SetWriteDeadline(time.Now())
 		}()
-		self.writeLock.Lock()
-		defer self.writeLock.Unlock()
-		readDone := self.drain()
-		self.closeErr = self.channel.Close()
-		if self.peerConnection != nil {
-			if err := self.peerConnection.Close(); self.closeErr == nil {
-				self.closeErr = err
-			}
+		finished := make(chan error, 1)
+		go HandleError(func() {
+			defer close(finished)
+			finished <- self.finishClose()
+		})
+		var waitEnd <-chan time.Time
+		if 0 < self.closeWaitTimeout {
+			waitTimer := time.NewTimer(self.closeWaitTimeout)
+			defer waitTimer.Stop()
+			waitEnd = waitTimer.C
 		}
-		if self.cancel != nil {
-			self.cancel()
-		}
-		if readDone != nil {
-			<-readDone
+		select {
+		case self.closeErr = <-finished:
+		case <-waitEnd:
 		}
 	})
 	return self.closeErr
+}
+
+// finishClose drains and releases everything the stream owns.
+func (self *webRtcDataChannelConn) finishClose() error {
+	self.writeLock.Lock()
+	defer self.writeLock.Unlock()
+	readDone := self.drain()
+	closeErr := self.channel.Close()
+	if self.peerConnection != nil {
+		if err := self.peerConnection.Close(); closeErr == nil {
+			closeErr = err
+		}
+	}
+	if self.cancel != nil {
+		self.cancel()
+	}
+	if readDone != nil {
+		<-readDone
+	}
+	return closeErr
 }
 
 // webRtcExtenderDeadlineError returns a deadline error as the net.Error every

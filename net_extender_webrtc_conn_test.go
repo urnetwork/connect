@@ -296,23 +296,22 @@ func TestWebRtcExtenderStreamCloseDrainsBeforeClosing(t *testing.T) {
 // aborted). Observable: a close on a channel whose read fails at once ends
 // without any acknowledgement and long before the bound.
 func TestWebRtcExtenderStreamCloseGivesUpOnADeadChannel(t *testing.T) {
-	channel := newTestBufferedMessageChannel(1544)
-	channel.readErr = errors.New("abort chunk")
-	conn := newWebRtcDataChannelConn(channel, nil, nil, 0)
-	conn.drainTimeout = time.Hour
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- conn.Close() }()
-	select {
-	case err := <-closeDone:
-		if err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		channel := newTestBufferedMessageChannel(1544)
+		channel.readErr = errors.New("abort chunk")
+		conn := newWebRtcDataChannelConn(channel, nil, nil, 0)
+		conn.drainTimeout = time.Hour
+		started := time.Now()
+		if err := conn.Close(); err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatalf("the close waited on a dead association")
-	}
-	if channel.closeCount != 1 {
-		t.Fatalf("channel closed %d times", channel.closeCount)
-	}
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("the close waited %s on a dead association", elapsed)
+		}
+		if channel.closeCount != 1 {
+			t.Fatalf("channel closed %d times", channel.closeCount)
+		}
+	})
 }
 
 // The peer's half-close is not death: the close keeps waiting for the
