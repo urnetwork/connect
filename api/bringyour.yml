@@ -31593,6 +31593,13 @@ components:
               transaction_id:
                 type: string
                 description: The store handle for support; invoice id, original transaction id, purchase token, payment reference or crypto invoice id.
+              paid_ahead:
+                type: boolean
+                description: |
+                  True for a card plan that was bought beside other paid Pro,
+                  until the end of the days it bought: they start after that
+                  Pro. Changing such a month to yearly takes nothing off the
+                  price, and the year starts after it. Left out otherwise.
               crypto_asset:
                 type: string
                 description: |
