@@ -6239,6 +6239,10 @@ func (self *TcpSequence) receiveAckCondition() *sync.Cond {
 // scheduler latency. Packets that arrive before initializeSynWithLock, carry
 // payload, or change connection state retain the ordered sendItems path.
 //
+// A keepalive is answered: RFC 9293 3.10.7.4 acknowledges a segment outside
+// the window, and the source gives up a connection whose keepalives go
+// unanswered.
+//
 // A true result transfers and returns ipPacket ownership. False leaves it with
 // the caller, which must use the ordinary sequence queue or reject it.
 func (self *TcpSequence) applyEstablishedPureAck(
@@ -6247,25 +6251,42 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	tcp *parsedTcp,
 	ipPacket []byte,
 ) bool {
+	applied, keepAliveAck := self.applyEstablishedPureAckForAnswer(source, transferKey, tcp, ipPacket)
+	if keepAliveAck != nil {
+		// The caller is the shared local-NAT shard, so the answer must not
+		// block it. One that is lost is asked for again.
+		self.receivePacket(keepAliveAck, receiveRecoveryModeRegenerableControl)
+	}
+	return applied
+}
+
+// applyEstablishedPureAck without the answer to a keepalive, which it returns
+// for the caller to send with no lock held.
+func (self *TcpSequence) applyEstablishedPureAckForAnswer(
+	source TransferPath,
+	transferKey TransferKey,
+	tcp *parsedTcp,
+	ipPacket []byte,
+) (applied bool, keepAliveAck []byte) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 
 	select {
 	case <-self.ctx.Done():
-		return false
+		return false, nil
 	default:
 	}
 
 	self.mutex.Lock()
 	if !self.established {
 		self.mutex.Unlock()
-		return false
+		return false, nil
 	}
 	self.mutex.Unlock()
 
 	self.transferState.update(source, transferKey)
 	if !self.idleCondition.UpdateOpen() {
-		return false
+		return false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 
@@ -6274,10 +6295,21 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	if self.applySendAckWithLock(tcp) {
 		self.receiveAckCondition().Broadcast()
 	}
+	if tcp.seq == self.sendSeq-1 {
+		// A keepalive repeats the last sequence number the source had
+		// acknowledged. No other empty segment is answered: a source that
+		// uploads sends acknowledgements a little behind its data all the
+		// time, and duplicates of ours would read to it as loss.
+		var err error
+		keepAliveAck, err = self.PureAck()
+		if err != nil {
+			self.log.Infof("[r]keepalive ack err = %s\n", err)
+		}
+	}
 	self.mutex.Unlock()
 
 	MessagePoolReturn(ipPacket)
-	return true
+	return true, keepAliveAck
 }
 
 // initializeSynWithLock establishes sequence and window state from the first
