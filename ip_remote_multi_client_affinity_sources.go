@@ -180,16 +180,29 @@ func (self *multiClientChannelUpdate) sendAffinityControl(client *multiClientCha
 	self.stateLock.Lock()
 	admission := tcpCollapseAdmission{update: self, epoch: self.sequenceAdmissionEpoch}
 	self.stateLock.Unlock()
-	shared := MessagePoolShareReadOnly(packet)
-	group := &parsedPacketGroup{
-		ipPath: path, byteCount: ByteCount(len(shared)), collapseAdmission: admission,
-		measurement: self.exitPinned,
-		packets:     []parsedPacket{{packet: shared, ipPath: path, payload: payload, collapseAdmission: admission}},
-	}
+	group := &parsedPacketGroup{collapseAdmission: admission, measurement: self.exitPinned}
 	if len(openings) == 1 {
 		group.nativeRaceReset = openings[0]
 	}
-	accepted, _ := client.SendGroupDetailedWithAck(group, timeout, true)
+	return client.sendTcpControl(group, packet, path, payload, timeout)
+}
+
+// Sends one generated control of a flow that has ended here, with no flow to
+// track it. Borrows packet.
+func (self *multiClientChannel) sendUntrackedControl(packet []byte, timeout time.Duration) bool {
+	path, payload, err := ParseIpPathWithPayload(packet)
+	if err != nil || path.Protocol != IpProtocolTcp {
+		return false
+	}
+	return self.sendTcpControl(&parsedPacketGroup{}, packet, path, payload, timeout)
+}
+
+// Sends the borrowed control as group, whose flow and evidence the caller set.
+func (self *multiClientChannel) sendTcpControl(group *parsedPacketGroup, packet []byte, path *IpPath, payload []byte, timeout time.Duration) bool {
+	shared := MessagePoolShareReadOnly(packet)
+	group.ipPath, group.byteCount = path, ByteCount(len(shared))
+	group.packets = []parsedPacket{{packet: shared, ipPath: path, payload: payload, collapseAdmission: group.collapseAdmission}}
+	accepted, _ := self.SendGroupDetailedWithAck(group, timeout, true)
 	if !accepted {
 		MessagePoolReturn(shared)
 	}

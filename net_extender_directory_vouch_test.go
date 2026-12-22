@@ -465,47 +465,50 @@ func TestExtenderDirectoryVouchesARecordTheRemovalPolicyPruned(t *testing.T) {
 	}
 }
 
-// The directory's estimate of what it keeps covers its vouched keys, within a
+// The directory's count of what it holds covers its vouched keys, within a
 // quarter over: 2048 keys of records the active cap evicted, in a directory
 // that holds one record.
-func TestExtenderDirectoryHeldByteCountEstimateCoversItsVouchedKeys(t *testing.T) {
+func TestExtenderDirectoryHeldByteCountCoversItsVouchedKeys(t *testing.T) {
 	if allocationsInFreshProcess(t) {
 		return
 	}
-	clock := newTestClock()
-	directory, rootPrivateKey, _ := newTestVouchDirectory(t, clock, nil)
 	const count = 2048
-	records := make([]*protocol.ExtenderRecord, 0, count+1)
-	for i := range count + 1 {
-		records = append(records, signTestRecord(
-			t, rootPrivateKey, newTestExtenderKey(t), clock.Now(), clock.Now().Add(24*time.Hour), testExtenderAddress(testCapIp(i).String()),
-		))
-	}
-	// the one record the directory holds is measured with the keys, as the
-	// estimate counts it
-	emptyByteCount := directory.HeldByteCountEstimate()
-
-	before := scratchDeviceSettledHeap()
-	for _, record := range records {
-		// not a network event, so the event ring keeps nothing (K4)
-		if _, err := directory.ApplyRecord(record, ExtenderSourceDns); err != nil {
-			t.Fatal(err)
+	var heldByteCount ByteCount
+	keptByteCount, mostKeptByteCount := testSettledByteCounts(func() ByteCount {
+		clock := newTestClock()
+		directory, rootPrivateKey, _ := newTestVouchDirectory(t, clock, nil)
+		records := make([]*protocol.ExtenderRecord, 0, count+1)
+		for i := range count + 1 {
+			records = append(records, signTestRecord(
+				t, rootPrivateKey, newTestExtenderKey(t), clock.Now(), clock.Now().Add(24*time.Hour), testExtenderAddress(testCapIp(i).String()),
+			))
 		}
-	}
-	after := scratchDeviceSettledHeap()
-	// the wire records are live on both sides of the measure
-	runtime.KeepAlive(records)
+		// the one record the directory holds is measured with the keys, as the
+		// count takes it
+		emptyByteCount := directory.HeldByteCount()
 
-	if vouchedKeyCount := directory.VouchedKeyCount(); vouchedKeyCount != count {
-		t.Fatalf("vouched key count = %d, expected %d", vouchedKeyCount, count)
+		before := scratchDeviceSettledHeap()
+		for _, record := range records {
+			// not a network event, so the event ring keeps nothing (K4)
+			if _, err := directory.ApplyRecord(record, ExtenderSourceDns); err != nil {
+				t.Fatal(err)
+			}
+		}
+		after := scratchDeviceSettledHeap()
+		// the wire records are live on both sides of the measure
+		runtime.KeepAlive(records)
+
+		if vouchedKeyCount := directory.VouchedKeyCount(); vouchedKeyCount != count {
+			t.Fatalf("vouched key count = %d, expected %d", vouchedKeyCount, count)
+		}
+		heldByteCount = directory.HeldByteCount() - emptyByteCount
+		return ByteCount(after.liveByteCount) - ByteCount(before.liveByteCount)
+	})
+	t.Logf("%d vouched keys and a record: kept %d bytes, counted %d", count, keptByteCount, heldByteCount)
+	if heldByteCount < keptByteCount {
+		t.Errorf("the count %d is under the %d bytes the directory keeps", heldByteCount, keptByteCount)
 	}
-	keptByteCount := int64(after.liveByteCount) - int64(before.liveByteCount)
-	estimateByteCount := int64(directory.HeldByteCountEstimate() - emptyByteCount)
-	t.Logf("%d vouched keys and a record: kept %d bytes, estimated %d", count, keptByteCount, estimateByteCount)
-	if estimateByteCount < keptByteCount {
-		t.Errorf("the estimate %d is under the %d bytes the directory keeps", estimateByteCount, keptByteCount)
-	}
-	if 5*keptByteCount < 4*estimateByteCount {
-		t.Errorf("the estimate %d is more than a quarter over the %d bytes the directory keeps", estimateByteCount, keptByteCount)
+	if 5*mostKeptByteCount < 4*heldByteCount {
+		t.Errorf("the count %d is more than a quarter over the %d bytes the directory keeps", heldByteCount, mostKeptByteCount)
 	}
 }

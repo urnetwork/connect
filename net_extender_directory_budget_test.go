@@ -4,7 +4,8 @@ package connect
 // (DefaultExtenderDirectorySettings, MemoryLowTierCount): at the iOS packet
 // tunnel's 32 MiB a directory keeps what a phone works from, and at or above
 // the 64-MiB reference, or with no budget, it keeps the caps every platform
-// had. No ledger charges what the directory keeps, so the caps are its bound.
+// had. What the directory keeps is counted and never refused, so the caps are
+// its bound.
 
 import (
 	"fmt"

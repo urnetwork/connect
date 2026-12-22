@@ -138,7 +138,7 @@ func TestExtenderDirectoryCounterSaveAllocatesForTheAddressesAlone(t *testing.T)
 		}
 		// the loop ends with one last save, which every record is in; the saves
 		// below are this test's alone
-		directory.Close()
+		directory.endSaveLoop()
 
 		counterSaveAllocated := testLeastAllocatedByteCount(5, func() {
 			directory.RecordSuccess(ips[0], ExtenderConnectModeTcpTls)

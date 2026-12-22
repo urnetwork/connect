@@ -229,7 +229,8 @@ func memoryBoundPqDirectoryMeasure(t *testing.T, recordCount int, signer *platfo
 // is checked once, when the record applies, and never read again, so a
 // directory no feed serves drops it at that check, stores the record without
 // it, and drops the proofs an earlier build stored as it loads them (4580c79c,
-// owner 2026-12-17). A proof is a count no ledger charges: what the proofs add
+// owner 2026-12-17). The directory's count of its records is never refused
+// (HeldByteCount), so nothing bounds the proofs but the drop: what they add
 // to the records the directory retains, and to what a start's load of the
 // stored records allocates and retains, must each fit
 // memoryBoundIosUnledgeredByteCount, at 64, 256 and 512 records, as must what

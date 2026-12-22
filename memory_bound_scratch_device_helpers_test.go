@@ -7,24 +7,9 @@ package connect
 // (sdk memory_bound_scratch_device_helpers_test.go).
 
 import (
-	"os"
 	"runtime"
 	"runtime/metrics"
-	"testing"
 )
-
-// Set to run the tests committed skipped as unbounded on main.
-const scratchDeviceUnboundedEnv = "URNETWORK_TEST_SCRATCH_DEVICE_UNBOUNDED"
-
-// Skips a test whose operation is unbounded on main, with what it measured
-// there, unless scratchDeviceUnboundedEnv is set.
-func scratchDeviceSkipUnbounded(t *testing.T, measured string) {
-	t.Helper()
-	if os.Getenv(scratchDeviceUnboundedEnv) != "" {
-		return
-	}
-	t.Skip("UNBOUNDED on main: " + measured)
-}
 
 // The runtime's heap after two full collections: the live bytes, and the
 // bytes and objects ever allocated, every cached span's included.

@@ -139,6 +139,9 @@ Two liveness clocks are deliberately **lifetime**, not windowed:
   the connect bar with nothing received at all in the window. Reserved for
   an exit that has established nothing; connect trouble on a live exit is
   handled per-flow (dial-failure re-race) and by the dial-strike warning.
+  The unanswered connects must reach `MinBlackholeDestinations` distinct
+  destinations, each unanswered for the whole bar: the clock starts at the
+  connect to the last of them, not at the first (`connectClockFreshSince`).
 
 ### Gates: inadmissible evidence (`blackholeGates`)
 

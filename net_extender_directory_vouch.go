@@ -59,6 +59,8 @@ type extenderVouchedKey struct {
 type extenderVouchedKeys struct {
 	entries    []extenderVouchedKey
 	keyIndexes map[[ed25519.PublicKeySize]byte]int
+	// the keys put in keyIndexes since it was made (putHeldEntry)
+	keyIndexPutCount int
 	// the root key set in force when the newest entry was vouched; every entry
 	// verified under it or under a set it contains
 	rootKeySet *ExtenderRootKeySet
@@ -89,7 +91,7 @@ func (self *extenderVouchedKeys) Swap(i int, j int) {
 
 func (self *extenderVouchedKeys) Push(x any) {
 	entry := x.(extenderVouchedKey)
-	self.keyIndexes[entry.publicKey] = len(self.entries)
+	putHeldEntry(&self.keyIndexes, &self.keyIndexPutCount, entry.publicKey, len(self.entries))
 	self.entries = append(self.entries, entry)
 }
 
@@ -106,6 +108,7 @@ func (self *extenderVouchedKeys) Pop() any {
 func (self *extenderVouchedKeys) clear() {
 	self.entries = nil
 	self.keyIndexes = nil
+	self.keyIndexPutCount = 0
 	self.rootKeySet = nil
 }
 
@@ -155,6 +158,7 @@ func (self *ExtenderDirectory) ServeProbePeers() (verify func(publicKey []byte) 
 		self.probePeerServeCount -= 1
 		if self.probePeerServeCount <= 0 {
 			self.vouched.clear()
+			self.settleHeldWithLock()
 		}
 	}
 }
