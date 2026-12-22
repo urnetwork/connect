@@ -66,14 +66,15 @@ func (self *loserReset) release() {
 }
 
 // What a held or taken reset keeps alive, in bytes: itself, its flow's path and
-// weak handle, and the lost opening with its connect offer.
+// weak handle, and the lost opening, with the winner's weak handle, and its
+// connect offer.
 func loserResetByteCount() ByteCount {
 	round := func(size uintptr) ByteCount {
 		return (ByteCount(size) + 63) / 64 * 64
 	}
 	return round(unsafe.Sizeof(loserReset{})) +
 		round(unsafe.Sizeof(IpPath{})+2*net.IPv6len+2*unsafe.Sizeof(uintptr(0))) +
-		round(unsafe.Sizeof(nativeRaceOpening{})) +
+		round(unsafe.Sizeof(nativeRaceOpening{})+2*unsafe.Sizeof(uintptr(0))) +
 		round(unsafe.Sizeof(connectSynOffer{}))
 }
 

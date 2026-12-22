@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 	"maps"
+	"weak"
 
 	"google.golang.org/protobuf/proto"
 
@@ -14282,7 +14283,7 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 			opening := state.connectedOpening
 			if opening != nil && !state.collapseControl.closed && !state.collapseControl.ambiguousSyn &&
 				opening.serial == self.synOpeningSerial && opening.isn == self.dialFailedSyn {
-				opening.winner = self.client.loadSelection()
+				opening.winner = weak.Make(self.client.loadSelection())
 				opening.epoch = self.sequenceAdmissionEpoch
 				abandoned.opening = opening
 			}

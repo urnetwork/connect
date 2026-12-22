@@ -11,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 	"weak"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Two exits: "winner" answers every connect once its hold lifts, and "loser"
@@ -25,6 +27,9 @@ type loserResetFixture struct {
 	// holds the loser's send source at the group it took from its queue
 	sender *reraceProviderHold
 	acks   uint32
+	// the raced connects arrive in a native batch, as a phone's do, so the race
+	// keeps each losing exit's opening
+	native bool
 }
 
 func newLoserResetFixture(t *testing.T, configure func(*MultiClientSettings)) *loserResetFixture {
@@ -69,7 +74,11 @@ func (self *loserResetFixture) raceWithLoserFull(flows ...*IpPath) {
 	self.t.Helper()
 	self.answers.set(true)
 	for _, flow := range flows {
-		self.syn(flow)
+		if self.native {
+			self.nativeSyn(flow)
+		} else {
+			self.syn(flow)
+		}
 		if len(self.exit("loser").syns(flow)) == 0 || len(self.exit("winner").syns(flow)) == 0 {
 			self.t.Fatal("the user's connect did not race both exits")
 		}
@@ -88,6 +97,17 @@ func (self *loserResetFixture) raceWithLoserFull(flows ...*IpPath) {
 			self.t.Fatal("the user's connect did not commit to the exit that answered")
 		}
 	}
+}
+
+func (self *loserResetFixture) nativeSyn(flow *IpPath) {
+	self.t.Helper()
+	packet, accepted := reraceTcpPacket(flow, tcpFlagSyn, flow.SequenceNumber, 0, nil), [1]bool{}
+	if count := self.multiClient.SendNativePacketBatchWithResults(
+		self.source, protocol.ProvideMode_Network, [][]byte{packet}, reraceSendTimeout, accepted[:],
+	); count != 1 || !accepted[0] {
+		self.t.Fatal("the multi client refused the user's connect")
+	}
+	self.settle()
 }
 
 func loserResetCount(loser *reraceExit, flow *IpPath) (count int) {
