@@ -353,8 +353,12 @@ func TestCanceledAnswersOnAConnectionThatCannotWriteReturnAtOnce(t *testing.T) {
 			api := newCanceledBodyWindowTest(t)
 			defer api.stop()
 			api.strategy.settings.ConnectSettings.ConnectTimeout = test.connectTimeout
-			if failure := api.smallAnswerFailure(ctx); failure != "" {
-				t.Fatalf("%s: before, %s", test.name, failure)
+			// A request that finds its connection dead asks again on a new one
+			// after a pause drawn from the whole of this, and the default is as
+			// long as the request's timeout.
+			api.strategy.settings.ReconnectTimeout = 100 * time.Millisecond
+			if body, err := api.get(ctx, "bytes=2048"); err != nil || len(body) != 2048 {
+				t.Fatalf("%s: before, an answer read %d bytes: %v", test.name, len(body), err)
 			}
 			share := api.strategy.responseBodyBudget.Load()
 			shareByteCount := share.share.TotalByteCount()
@@ -426,7 +430,8 @@ func TestCanceledAnswersOnAConnectionThatCannotWriteReturnAtOnce(t *testing.T) {
 				t.Errorf("%s: %d closes wait after the connection ended", test.name, count)
 			}
 			share.share.Release(shareByteCount)
-			// the next request dials
+			// The next request dials: at once, or after the write's timeout, whose
+			// connection is still pooled, once an attempt has failed on it.
 			deaf := make(chan struct{})
 			api.deaf.Store(&deaf)
 			if body, err := api.get(ctx, "bytes=2048"); err != nil || len(body) != 2048 {
