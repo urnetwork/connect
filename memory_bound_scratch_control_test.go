@@ -123,7 +123,7 @@ func TestMemoryBoundScratchControlDiscoveryInFlight(t *testing.T) {
 		name:             "window discovery",
 		path:             "/network/find-providers2",
 		heldPerOperation: 1,
-		admittedCount:    memoryBoundScratchControlRequestBound(),
+		admittedCount:    memoryBoundScratchControlDiscoveryBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
 		start: func(i int, ready <-chan struct{}) {

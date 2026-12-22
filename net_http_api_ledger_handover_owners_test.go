@@ -1,6 +1,7 @@
 // What the owners of a strategy's ledger may expect of each other across a
 // handover (net_http_api_ledger_handover.go): one's requests go on, counted,
-// under its own limit, and the next one's begin as if there were none.
+// under its own limit, and the next one's begin as if there were none, but for
+// the places of the requests with large answers, which are the strategy's.
 package connect
 
 import (
@@ -14,9 +15,9 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -106,34 +107,69 @@ func TestApiAnswerReadAfterItsOwnerLeftIsHeld(t *testing.T) {
 	}
 }
 
-// The next owner's first request goes at once beside a limit's worth of an
-// earlier owner's requests on a dark route, whether that owner left first or
-// the next one took over from it. All of them are counted in its ledger.
+// What an earlier owner's requests on a dark route, a limit's worth of them, cost
+// the next owner's first request, whether that owner left first or the next one
+// took over from it. All of them are counted in the next one's ledger.
+//
+// One with a small answer always goes at once. One with a large answer takes a
+// place (net_http_answer_places.go), and those are the strategy's, since the next
+// owner's answers can come on the connections the earlier one's are stopped on:
+// it goes at once while the dark requests leave one free, with 7 of the 8 taken,
+// and when they hold every one, as soon as one of them ends. That is at the
+// latest at its timeout, 15 s after it was asked for.
 //
 // Root cause: a request took its slot along to the next owner's limit, which
 // it filled, so the next owner's requests waited for the dark ones' timeouts.
 func TestApiRequestsOfAnOwnerThatLeftDoNotHoldBackTheNext(t *testing.T) {
-	for _, nextFirst := range []bool{false, true} {
+	for _, test := range []struct {
+		nextFirst bool
+		// the places the requests on the dark route leave free
+		freePlaceCount int
+		// what the next owner's first request asks for
+		path string
+		// it goes when the dark requests end at their timeout, not at once
+		waits bool
+	}{
+		{nextFirst: false, freePlaceCount: 1, path: "/synthetic"},
+		{nextFirst: true, freePlaceCount: 1, path: "/synthetic"},
+		{nextFirst: false, freePlaceCount: 0, path: "/key/synthetic"},
+		{nextFirst: true, freePlaceCount: 0, path: "/key/synthetic"},
+		{nextFirst: false, freePlaceCount: 0, path: "/synthetic", waits: true},
+		{nextFirst: true, freePlaceCount: 0, path: "/synthetic", waits: true},
+	} {
 		synctest.Test(t, func(t *testing.T) {
-			dark := newApiMemoryTestRoute()
+			var darkCount atomic.Int64
+			darkOpen := make(chan struct{})
 			strategy, first := newApiMemoryTestStrategy(t, func(request *http.Request) {
-				if request.URL.Path == "/dark" {
-					dark.answer(request)
+				if path.Base(request.URL.Path) == "dark" {
+					darkCount.Add(1)
+					select {
+					case <-darkOpen:
+					case <-request.Context().Done():
+					}
 				}
 			})
 			slotCount := strategy.settings.apiRequestMaxCount(first.TotalByteCount())
+			placeCount := int(responseBodyWaitingReadCount(strategy.settings, strategy.responseBodyBudget.Load()))
 			done := make(chan error, slotCount)
-			for range slotCount {
+			for i := range slotCount {
+				darkUrl := "https://api.example/key/dark"
+				if i < placeCount-test.freePlaceCount {
+					darkUrl = "https://api.example/dark"
+				}
 				go func() {
-					_, err := HttpGetWithStrategyRaw(t.Context(), strategy, "https://api.example/dark", "")
+					_, err := HttpGetWithStrategyRaw(t.Context(), strategy, darkUrl, "")
 					done <- err
 				}()
 			}
 			synctest.Wait()
-			if got := dark.reachedCount(); got != slotCount {
+			if got := darkCount.Load(); got != int64(slotCount) {
 				t.Fatalf("%d requests are on the dark route, want the limit's %d", got, slotCount)
 			}
-			if !nextFirst {
+			// how long the dark requests are out before the next owner's asks
+			const darkTime = 5 * time.Second
+			time.Sleep(darkTime)
+			if !test.nextFirst {
 				strategy.ReleaseResponseBodyBudget(first)
 			}
 			second := NewTransferMemoryBudget(first.TotalByteCount())
@@ -143,21 +179,18 @@ func TestApiRequestsOfAnOwnerThatLeftDoNotHoldBackTheNext(t *testing.T) {
 				t.Errorf("the ledgers hold %d and %d of the requests on the dark route, want 0 and %d", first.HeldByteCount(), held, want)
 			}
 
-			answered := make(chan error, 1)
-			go func() {
-				_, err := HttpGetWithStrategyRaw(t.Context(), strategy, "https://api.example/synthetic", "")
-				answered <- err
-			}()
-			synctest.Wait()
-			select {
-			case err := <-answered:
-				if err != nil {
-					t.Error(err)
-				}
-			default:
-				t.Error("NEXT_OWNER_HELD_BACK: the next owner's first request waits for an earlier owner's requests on a dark route")
+			maxWaitTime := time.Duration(0)
+			if test.waits {
+				maxWaitTime = strategy.settings.RequestTimeout - darkTime
 			}
-			dark.open()
+			startTime := time.Now()
+			if _, err := HttpGetWithStrategyRaw(t.Context(), strategy, "https://api.example"+test.path, ""); err != nil {
+				t.Errorf("the next owner's first request, %s, with %d places free: %v", test.path, test.freePlaceCount, err)
+			}
+			if waitTime := time.Since(startTime); maxWaitTime < waitTime {
+				t.Errorf("NEXT_OWNER_HELD_BACK: the next owner's first request, %s, with %d places free, took %s beside an earlier owner's requests on a dark route, want at most %s", test.path, test.freePlaceCount, waitTime, maxWaitTime)
+			}
+			close(darkOpen)
 			for range slotCount {
 				if err := <-done; err != nil {
 					t.Error(err)
@@ -173,13 +206,25 @@ func TestApiRequestsOfAnOwnerThatLeftDoNotHoldBackTheNext(t *testing.T) {
 
 // The requests that wait for a slot as their ledger's owner leaves go on
 // waiting, a limit's worth at a time and in the order they came, while the
-// strategy has no owner and once it has the next.
+// strategy has no owner and once it has the next. So do those with large
+// answers, which wait for a place (net_http_answer_places.go).
 //
 // Root cause: the waits began again in the strategy's next share, all at once
 // between owners, where there is no limit, and in the order the runtime woke
 // them.
 func TestApiRequestsWaitingAsTheirOwnerLeavesKeepTheirLimitAndOrder(t *testing.T) {
-	for _, hasNext := range []bool{false, true} {
+	for _, test := range []struct {
+		hasNext bool
+		large   bool
+		// what the requests ask for, with their number
+		path string
+	}{
+		{hasNext: false, path: "/key/%03d"},
+		{hasNext: true, path: "/key/%03d"},
+		{hasNext: false, large: true, path: "/%03d"},
+		{hasNext: true, large: true, path: "/%03d"},
+	} {
+		hasNext := test.hasNext
 		synctest.Test(t, func(t *testing.T) {
 			route := newApiMemoryTestRoute()
 			var arrivedLock sync.Mutex
@@ -188,19 +233,22 @@ func TestApiRequestsWaitingAsTheirOwnerLeavesKeepTheirLimitAndOrder(t *testing.T
 				func() {
 					arrivedLock.Lock()
 					defer arrivedLock.Unlock()
-					arrived[strings.TrimPrefix(request.URL.Path, "/")] = true
+					arrived[path.Base(request.URL.Path)] = true
 				}()
 				route.answer(request)
 			})
-			slotCount := strategy.settings.apiRequestMaxCount(first.TotalByteCount())
+			limitCount := strategy.settings.apiRequestMaxCount(first.TotalByteCount())
+			if test.large {
+				limitCount = int(responseBodyWaitingReadCount(strategy.settings, strategy.responseBodyBudget.Load()))
+			}
 			requestCount := 100
-			if requestCount <= 2*slotCount {
-				t.Fatalf("the test's %d requests do not outnumber two limits of %d", requestCount, slotCount)
+			if requestCount <= 2*limitCount {
+				t.Fatalf("the test's %d requests do not outnumber two limits of %d", requestCount, limitCount)
 			}
 			done := make(chan error, requestCount)
 			for i := range requestCount {
 				go func() {
-					_, err := HttpGetWithStrategyRaw(t.Context(), strategy, fmt.Sprintf("https://api.example/%03d", i), "")
+					_, err := HttpGetWithStrategyRaw(t.Context(), strategy, "https://api.example"+fmt.Sprintf(test.path, i), "")
 					done <- err
 				}()
 				// one after another, so the order they wait in is theirs
@@ -212,18 +260,18 @@ func TestApiRequestsWaitingAsTheirOwnerLeavesKeepTheirLimitAndOrder(t *testing.T
 				strategy.SetResponseBodyBudget(second)
 			}
 			synctest.Wait()
-			for begun := slotCount; ; begun = min(begun+slotCount, requestCount) {
+			for begun := limitCount; ; begun = min(begun+limitCount, requestCount) {
 				got := func() []string {
 					arrivedLock.Lock()
 					defer arrivedLock.Unlock()
 					return slices.Sorted(maps.Keys(arrived))
 				}()
 				if len(got) != begun {
-					t.Errorf("OWNER_LEFT_LIMIT: next owner %t: %d requests have gone, want %d of the limit's %d at a time", hasNext, len(got), begun, slotCount)
+					t.Errorf("OWNER_LEFT_LIMIT: next owner %t, large answers %t: %d requests have gone, want %d of the limit's %d at a time", hasNext, test.large, len(got), begun, limitCount)
 					break
 				}
 				if last := fmt.Sprintf("%03d", begun-1); got[len(got)-1] != last {
-					t.Errorf("OWNER_LEFT_ORDER: next owner %t: of the first %d requests to go the last to come was %s, want %s", hasNext, begun, got[len(got)-1], last)
+					t.Errorf("OWNER_LEFT_ORDER: next owner %t, large answers %t: of the first %d requests to go the last to come was %s, want %s", hasNext, test.large, begun, got[len(got)-1], last)
 				}
 				if begun == requestCount {
 					break

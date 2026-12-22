@@ -43,7 +43,11 @@ package connect
 // share they were taken in, and so do the waits for them, in their order: the
 // requests of an owner that left go on under its limit, and take no slot or
 // setup's room of the next owner's. Two limits' requests can be in flight for a
-// while, all of them counted. The answers of both share the next owner's room,
+// while, all of them counted. The places of the requests with large answers
+// (net_http_answer_places.go) are the strategy's instead, for they bound what
+// stops on connections the next owner can use too: those that wait for one go on
+// waiting, in their order and before the next owner's, as many at a time as the
+// current share allows. The answers of both share the next owner's room,
 // though, and its answers can wait for stalled ones of the owner that left
 // until those end, at the latest with their requests' timeout: the room bounds
 // what is held, whoever began it. An answer waiting for its room holds nothing
@@ -78,6 +82,11 @@ type apiLedger struct {
 	// the next had no room for, which is counted
 	reservedByteCount ByteCount
 	carriedByteCount  ByteCount
+
+	// the places of the requests whose answers may be large
+	// (net_http_answer_places.go): set before the first share, and as many as
+	// the current share's reads that can stop unread
+	answerPlaces *TransferMemoryBudget
 }
 
 // The strategy's current share, nil before its first owner's ledger.
@@ -86,19 +95,26 @@ func (self *apiLedger) Load() *responseBodyLedgerShare {
 }
 
 // Makes next the strategy's share, with everything the strategy's API work
-// holds, and returns the share it replaced. With onlyFrom, only when that is
-// the current share's owner; false otherwise, with nothing changed.
+// holds and answerPlaceCount places for the requests whose answers may be large
+// (responseBodyWaitingReadCount), and returns the share it replaced. With
+// onlyFrom, only when that is the current share's owner; false otherwise, with
+// nothing changed.
 //
 // As it returns the replaced share holds none of the work. With answers waiting
 // in it, it can still show the room of some for a few milliseconds, with no
 // memory behind it: what the handover gives back there is granted to them, and
 // each returns its grant as its goroutine runs (reserveInOrder).
-func (self *apiLedger) handOver(next *responseBodyLedgerShare, onlyFrom *TransferMemoryBudget) (previous *responseBodyLedgerShare, ok bool) {
+func (self *apiLedger) handOver(next *responseBodyLedgerShare, answerPlaceCount int64, onlyFrom *TransferMemoryBudget) (previous *responseBodyLedgerShare, ok bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	previous = self.share.Load()
 	if onlyFrom != nil && (!previous.owned() || previous.owner != onlyFrom) {
 		return nil, false
+	}
+	if self.answerPlaces == nil {
+		self.answerPlaces = NewTransferMemoryBudget(ByteCount(answerPlaceCount))
+	} else {
+		self.answerPlaces.SetTotalByteCount(ByteCount(answerPlaceCount))
 	}
 	self.share.Store(next)
 	if previous == nil {

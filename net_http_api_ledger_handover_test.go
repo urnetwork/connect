@@ -96,7 +96,7 @@ func TestApiMemoryFollowsTheStrategysLedger(t *testing.T) {
 		start func(t *testing.T, strategy *ClientStrategy) (heldByteCount ByteCount, end func())
 	}{
 		{name: "request with a copy", start: func(t *testing.T, strategy *ClientStrategy) (ByteCount, func()) {
-			ctx, endRequest, err := strategy.beginApiRequest(t.Context())
+			ctx, endRequest, err := strategy.beginApiRequest(t.Context(), smallAnswerTestTarget, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,7 +121,7 @@ func TestApiMemoryFollowsTheStrategysLedger(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, endRequest, err := strategy.beginApiRequest(ctx)
+			_, endRequest, err := strategy.beginApiRequest(ctx, smallAnswerTestTarget, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -335,7 +335,12 @@ func TestApiMemoryWhileTheOwnersComeAndGo(t *testing.T) {
 	stop := make(chan struct{})
 	var workCount atomic.Int64
 	var workers sync.WaitGroup
-	for range 40 {
+	for i := range 40 {
+		// half of them take places too, as many as the current share has
+		target := smallAnswerTestTarget
+		if i%2 == 0 {
+			target = nil
+		}
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -345,7 +350,7 @@ func TestApiMemoryWhileTheOwnersComeAndGo(t *testing.T) {
 					return
 				default:
 				}
-				requestCtx, end, err := strategy.beginApiRequest(ctx)
+				requestCtx, end, err := strategy.beginApiRequest(ctx, target, 0)
 				if err != nil {
 					t.Error(err)
 					return
@@ -404,6 +409,9 @@ func TestApiMemoryWhileTheOwnersComeAndGo(t *testing.T) {
 		if used := share.requestSlots.UsedByteCount(); used != 0 {
 			t.Errorf("after the work %d slots of owner %d are taken", used, i)
 		}
+	}
+	if used := ledger.answerPlaces.UsedByteCount(); used != 0 {
+		t.Errorf("after the work %d places are taken", used)
 	}
 	if ledger.countedByteCount != 0 || ledger.reservedByteCount != 0 || ledger.carriedByteCount != 0 {
 		t.Errorf("after the work the totals are %d counted, %d reserved and %d carried", ledger.countedByteCount, ledger.reservedByteCount, ledger.carriedByteCount)

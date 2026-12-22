@@ -79,7 +79,7 @@ func bodyLedgerTestResponse(body *bodyLedgerTestBody, contentLength int64) *http
 // one ledger.
 func bodyLedgerTestLedger(budget *TransferMemoryBudget, overflow *atomic.Int64) *responseBodyLedger {
 	ledger := &apiLedger{}
-	ledger.handOver(newResponseBodyLedgerShare(budget, budget, math.MaxInt64), nil)
+	ledger.handOver(newResponseBodyLedgerShare(budget, budget, math.MaxInt64), 1, nil)
 	return &responseBodyLedger{
 		ledger:            ledger,
 		estimateByteCount: DefaultClientStrategySettings().ResponseBodyReserveByteCount,
