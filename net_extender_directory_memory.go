@@ -12,11 +12,11 @@ package connect
 //
 // Every part is counted at the slot the heap gives it: each identity with its
 // signed messages, their decoded bodies and the store's encodings, each known
-// address, the vouched keys, the tier index, the apply times and the block
-// evidence. A map keeps the size it grew to when entries leave, until it is
-// made again (putHeldEntry), and a slice its capacity, so both are counted by
-// that. An entry that leaves gives back its own bytes; a reset and a close
-// give back the maps' too.
+// address, the vouched keys, the tier index, the feed's partitions, the apply
+// times and the block evidence. A map keeps the size it grew to when entries
+// leave, until it is made again (putHeldEntry), and a slice its capacity, so
+// both are counted by that. An entry that leaves gives back its own bytes; a
+// reset and a close give back the maps' too.
 //
 // An event settles what it moved, not the whole: an identity carries its own
 // count, which is taken again when one of its messages is replaced, dropped or
@@ -132,9 +132,11 @@ func (self *ExtenderDirectory) putAddressWithLock(address *extenderDirectoryAddr
 	putHeldEntry(&self.ipAddresses, &self.held.ipAddressPutCount, address.ip, address)
 }
 
-// Takes the count of one held identity again, after what it holds changed. The
-// change is published by the next settleHeldWithLock.
+// Takes the count of one held identity again, and its place in the feed's
+// partitions, after what it holds changed. The change is published by the next
+// settleHeldWithLock.
 func (self *ExtenderDirectory) countKeyRecordWithLock(keyRecord *extenderDirectoryRecord) {
+	self.feedPartitionUpdateWithLock(keyRecord)
 	byteCount := keyRecord.byteCount()
 	self.held.keyRecordsByteCount += byteCount - keyRecord.heldByteCount
 	keyRecord.heldByteCount = byteCount
@@ -164,6 +166,7 @@ func (self *ExtenderDirectory) settleHeldWithLock() {
 		byteCount += HeapObjectByteCount(cap(keyHexes) * int(stringByteCount))
 	}
 	byteCount += HeapObjectByteCount(cap(self.eventTimes) * int(timeByteCount))
+	byteCount += HeapObjectByteCount(cap(self.feedPartitions.openCounts) * int(unsafe.Sizeof(int(0))))
 	// a bool takes a word of its slot
 	byteCount += ByteCount(len(self.keptKeyHexes))*keyHexByteCount +
 		heldMapByteCount(len(self.keptKeyHexes), stringByteCount+pointerByteCount) +
