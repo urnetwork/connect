@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"errors"
 	"math/bits"
 	"net"
 	"slices"
@@ -25,9 +26,22 @@ import (
 // so an offer that does not wait can lose to them every time. A reset the exit
 // took needs no more: it is reliable, so Transfer resends it until the provider
 // acknowledges it or the exit ends.
+//
+// The offer waits after the worker looked, and the exit's queue holds the reset
+// after that, so the flow can race onto the exit again, or a new flow take its
+// 5-tuple there, ahead of the reset: written after that connect's SYN, the reset
+// would close the live connection. The exit's send source therefore looks again
+// when it is about to write the reset, and withdraws one that is over
+// (loserReset.withdraw). A connect that starts later on the same send sequence is
+// written later. One that starts later on another lane is not ordered with the
+// reset, which a contract wait or a loss can still hold back behind it.
+
+// Withdraws a taken reset before it is written.
+var errLoserResetOver = errors.New("loser reset withdrawn before serialization")
 
 // One losing exit's refused reset.
 type loserReset struct {
+	parent *RemoteUserNatMultiClient
 	client *multiClientChannel
 	ipPath *IpPath
 	// weak: a flow that ends first is not kept for its losers
@@ -57,6 +71,9 @@ type LoserResetCounts struct {
 	Refused uint64
 	// of those, taken by the exit at a later offer
 	Taken uint64
+	// of those taken, withdrawn before they were written: the losing
+	// connection was over by then
+	Withdrawn uint64
 	// of those, given up: the losing connection was over, or as many resets
 	// as LoserResetRetryMaxCount were held
 	Dropped uint64
@@ -145,6 +162,13 @@ func (self *loserResets) settle(taken bool) {
 	}
 }
 
+// Counts a taken reset that is withdrawn.
+func (self *loserResets) withdraw() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.counts.Withdrawn += 1
+}
+
 // LoserResetCounts is the number of losing exits' resets refused so far.
 func (self *RemoteUserNatMultiClient) LoserResetCounts() LoserResetCounts {
 	self.loserResets.stateLock.Lock()
@@ -176,6 +200,7 @@ func (self *RemoteUserNatMultiClient) holdLoserReset(update *multiClientChannelU
 		return
 	}
 	reset := &loserReset{
+		parent:      self,
 		client:      loser.client,
 		ipPath:      update.ipPath,
 		update:      weak.Make(update),
@@ -280,10 +305,25 @@ func (self *RemoteUserNatMultiClient) offerLoserReset(reset *loserReset) bool {
 	if !ok {
 		return false
 	}
+	group := &parsedPacketGroup{loserReset: reset}
 	if update := reset.update.Value(); update != nil && !update.IsDone() {
-		return update.sendAffinityControl(reset.client, rstPacket, self.settings.LoserResetOfferTimeout, reset.opening)
+		group.nativeRaceReset = reset.opening
+		return update.sendAffinityControlGroup(reset.client, group, rstPacket, self.settings.LoserResetOfferTimeout)
 	}
-	return reset.client.sendUntrackedControl(rstPacket, self.settings.LoserResetOfferTimeout)
+	return reset.client.sendControlGroup(group, rstPacket, self.settings.LoserResetOfferTimeout)
+}
+
+// Whether the exit that took the reset must not write it: nothing is left there
+// for it to close, or the 5-tuple's connection there is the live one. Called by
+// the exit's send source, with no lock held, as it takes the reset from its
+// queue: a connect it wrote before is already in the flow table, and one that is
+// not there yet follows the reset on its sequence. Counts the reset it withdraws.
+func (self *loserReset) withdraw() bool {
+	if !self.parent.loserResetOver(self, time.Now()) {
+		return false
+	}
+	self.parent.loserResets.withdraw()
+	return true
 }
 
 func (self *RemoteUserNatMultiClient) settleLoserReset(taken bool) {

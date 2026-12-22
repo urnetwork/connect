@@ -14497,6 +14497,9 @@ type parsedPacketGroup struct {
 	affinitySynReuse           bool
 	// Compacted race copies retain the original owned path allocation.
 	retainedIpPathCount uint32
+	// a losing exit's reset, offered again after a refusal: the exit's send
+	// source withdraws it when it is over (loserReset.withdraw)
+	loserReset *loserReset
 	// measurement is a group of a flow pinned to one exit, a measurement
 	// like a provider probe (ip_remote_multi_client_exit_pin.go): its sends
 	// record no outstanding, SYN, destination or receive-ACK evidence, its

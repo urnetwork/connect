@@ -51,9 +51,10 @@ func packetGroupTransferUnwritten(err error) bool {
 	if _, ok := err.(*sendGroupCapacityError); ok {
 		return true
 	}
-	// A superseded native opening has no wire ordinal when its source
-	// certifies the original Pack was still unwritten.
-	if unwritten, ok := err.(*sendPackUnwrittenError); ok && errors.Is(unwritten.cause, errNativeSynOpeningSuperseded) {
+	// A superseded native opening, or a withdrawn loser reset, has no wire
+	// ordinal when its source certifies the original Pack was still unwritten.
+	if unwritten, ok := err.(*sendPackUnwrittenError); ok &&
+		(errors.Is(unwritten.cause, errNativeSynOpeningSuperseded) || errors.Is(unwritten.cause, errLoserResetOver)) {
 		return true
 	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {

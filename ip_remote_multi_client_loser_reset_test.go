@@ -6,6 +6,7 @@ package connect
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -226,7 +227,7 @@ func TestLoserResetIsOverWhenItsExitCarriesTheFlowAgain(t *testing.T) {
 		}
 		now := time.Now()
 		reset := func(client *multiClientChannel, update *multiClientChannelUpdate) *loserReset {
-			return &loserReset{client: client, ipPath: flow, update: weak.Make(update), refusedTime: now}
+			return &loserReset{parent: f.multiClient, client: client, ipPath: flow, update: weak.Make(update), refusedTime: now}
 		}
 		timeout := f.multiClient.settings.LoserResetRetryTimeout
 		for _, test := range []struct {
@@ -255,4 +256,46 @@ func TestLoserResetIsOverWhenItsExitCarriesTheFlowAgain(t *testing.T) {
 			t.Error("the exit ended: held, want over")
 		}
 	})
+}
+
+// A reset the exit took is withdrawn from its queue once it is over, counted,
+// and books nothing against the exit; one that is not over is written.
+func TestTakenLoserResetIsWithdrawnOnceItIsOver(t *testing.T) {
+	for _, over := range []bool{false, true} {
+		t.Run(fmt.Sprintf("over=%t", over), func(t *testing.T) {
+			loserResetTest(t, func(t *testing.T) {
+				f := newLoserResetFixture(t, nil)
+				flow := reraceFlow(4, 2, 44002)
+				f.syn(flow)
+				update, loser := f.update(flow), f.channel("loser")
+				if f.boundTo(flow) != f.channel("winner") || loserResetCount(f.exit("loser"), flow) != 1 {
+					t.Fatal("premise: the losing exit was not reset")
+				}
+				if over {
+					f.answers.set(true)
+					f.multiClient.retireCompletedTcpFlow(update)
+					f.syn(flow)
+				}
+				if !f.multiClient.offerLoserReset(&loserReset{
+					parent: f.multiClient, client: loser, ipPath: flow, update: weak.Make(update), refusedTime: time.Now(),
+				}) {
+					t.Fatal("the exit did not take the reset")
+				}
+				f.sleep(5 * time.Second)
+				want, wantCounts := 2, LoserResetCounts{}
+				if over {
+					want, wantCounts = 1, LoserResetCounts{Withdrawn: 1}
+				}
+				if got := loserResetCount(f.exit("loser"), flow); got != want {
+					t.Fatalf("the losing provider got %d resets, want %d", got, want)
+				}
+				if got := f.multiClient.LoserResetCounts(); got != wantCounts {
+					t.Fatalf("counts %+v, want %+v", got, wantCounts)
+				}
+				if stats, err := loser.WindowStats(); err != nil || stats.sendNackCount != 0 {
+					t.Fatalf("the exit is left with %d outstanding sends, err=%v", stats.sendNackCount, err)
+				}
+			})
+		})
+	}
 }
