@@ -1264,10 +1264,10 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 	// default's 4096 allowed 160 MB.
 	settings.MaxPeerSequenceCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.MaxPeerSequenceCount, 40)
 	// About one history for each lane of each source a phone provider
-	// serves: tens, and 144 at its 16 sources' nine H1 lanes. Honest
-	// senders set DeliverImmediately only on a window's pure IP acks
-	// toward its exit, so a window client hears none from an honest
-	// provider. 256 retain at most 0.9 MB (3.5 KiB each with 32 receipt
+	// serves: tens, and 144 at its 16 sources' nine H1 lanes. A window
+	// client has one for each lane of its one provider, whose return
+	// stream sets DeliverImmediately on pure IP acks too, those of an
+	// upload. 256 retain at most 0.9 MB (3.5 KiB each with 32 receipt
 	// ranges, 2.2 KiB with a window's 18), where the default's 1024
 	// retained 3.6 MB.
 	settings.ImmediateHistoryMaxCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.ImmediateHistoryMaxCount, 256)
