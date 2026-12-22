@@ -1995,7 +1995,10 @@ type MultiClientSettings struct {
 	// itself already re-races onto another exit). Requiring at least 2
 	// distinct destinations makes the verdict corroborated: two unrelated
 	// destinations both silent through the same exit is evidence about the
-	// exit. 0 or 1 restores the single-destination behavior, the A/B
+	// exit. The no-receive-syn verdict counts a destination once its own
+	// connect has been unanswered for the verdict's whole time, so one offered
+	// a moment ago completes no bar on an older connect's clock. 0 or 1
+	// restores the single-destination behavior, the A/B
 	// comparison point. The no-send-ack verdict is about the provider itself
 	// (nothing is acknowledged at all) and stays as fast as it was.
 	MinBlackholeDestinations int
@@ -20069,11 +20072,13 @@ type clientWindowStats struct {
 	// The exit's silence, the no-receive-syn verdict's evidence: the start of
 	// the earliest unanswered connect offered since the exit last delivered in
 	// order, zero for none, and those connects' distinct destinations, up to
-	// three. Lifetime like firstUnansweredSendSynTime, which a delivery does
-	// not end: a connect an exit left unanswered before it delivered is not
-	// silence once the delivery has aged out of the window.
+	// three, with when each one's earliest started, oldest first. Lifetime
+	// like firstUnansweredSendSynTime, which a delivery does not end: a
+	// connect an exit left unanswered before it delivered is not silence once
+	// the delivery has aged out of the window.
 	silentConnectTime          time.Time
 	connectSynDestinationCount int
+	connectSynDestinationTimes [verdictRemovalDestinationBucketCount]time.Time
 
 	estimatedByteCountPerSecond ByteCount
 	// FIXME firstStatDuration
@@ -20446,20 +20451,21 @@ type multiClientChannel struct {
 	connectSynAnswersPending atomic.Bool
 	// The exit's silence: the unanswered connects offered since it last
 	// delivered in order (noteSilentConnectWithLock), by the start of the
-	// earliest, zero for none, and their distinct destinations, up to three:
-	// the no-receive-syn bar reads two, the removal counters three or more.
+	// earliest, zero for none, and their distinct destinations, the oldest
+	// three in start order: the no-receive-syn bar reads the second's start,
+	// the removal counters three or more.
 	// A delivery ends it and counts in connectSynDeliveryCount, which tells
 	// the offers made before it (endConnectSilenceWithLock). Guarded by
 	// stateLock.
 	silentConnectTime          time.Time
 	connectSynDeliveryCount    uint64
-	connectSynDestinations     [verdictRemovalDestinationBucketCount]uint64
+	connectSynDestinations     [verdictRemovalDestinationBucketCount]connectSynDestination
 	connectSynDestinationCount int
 	// The part of the silence folded into connectSynConfirmedTime, which no
 	// individual answer can retire; it stays when an answer or retraction
 	// rebuilds the silence above. Guarded by stateLock.
 	connectSynOpaqueSilentTime       time.Time
-	connectSynOpaqueDestinations     [verdictRemovalDestinationBucketCount]uint64
+	connectSynOpaqueDestinations     [verdictRemovalDestinationBucketCount]connectSynDestination
 	connectSynOpaqueDestinationCount int
 	// When the provider last signaled a dial failure on this exit (unix
 	// nanos), for the removal counters' signaled or silent.
@@ -23201,8 +23207,9 @@ type blackholeGates struct {
 	// Fed from MinBlackholeDestinations by detectBlackhole.
 	minReceiveAckDestinations int
 	// connectFreshSince rebases the no-receive-syn clock as receiveFreshSince
-	// does, onto the exit's silence: the connects offered since it last
-	// delivered (connectClockFreshSince). Zero = the lifetime connect clock.
+	// does, onto the exit's silence toward minConnectDestinations: each of
+	// them unanswered for the whole connectTimeout (connectClockFreshSince).
+	// Zero = the lifetime connect clock.
 	connectFreshSince time.Time
 	// minConnectDestinations is the same bar for the no-receive-syn verdict:
 	// the unanswered connects of the exit's silence must reach at least this
@@ -23258,11 +23265,27 @@ func silentConnectSince(windowStats *clientWindowStats) time.Time {
 	return unansweredConnectSince(windowStats)
 }
 
+// silentDestinationsSince is when the exit's silence reached minDestinations
+// distinct destinations, zero while it has not: the start of the connect to
+// the last of them. The destination bar is a bar on each destination's own
+// time unanswered, so one offered a moment ago cannot complete it on another's
+// clock. A bar of 0 or 1 reads the silence's start.
+func silentDestinationsSince(windowStats *clientWindowStats, minDestinations int) time.Time {
+	if minDestinations <= 1 || !windowStats.connectProgressKnown {
+		return silentConnectSince(windowStats)
+	}
+	if windowStats.connectSynDestinationCount < minDestinations {
+		return time.Time{}
+	}
+	return windowStats.connectSynDestinationTimes[minDestinations-1]
+}
+
 // connectClockFreshSince is where the no-receive-syn clock starts at the
-// earliest: at the exit's silence, and at the end of the last inadmissible
-// epoch (receiveFreshSince). With no silence the clock has not started.
-func connectClockFreshSince(now time.Time, windowStats *clientWindowStats, receiveFreshSince time.Time) time.Time {
-	silentSince := silentConnectSince(windowStats)
+// earliest: when the exit's silence reached minDestinations, and at the end of
+// the last inadmissible epoch (receiveFreshSince). Until the silence reaches
+// them the clock has not started. Both connect bars mature on it.
+func connectClockFreshSince(now time.Time, windowStats *clientWindowStats, minDestinations int, receiveFreshSince time.Time) time.Time {
+	silentSince := silentDestinationsSince(windowStats, minDestinations)
 	if silentSince.IsZero() {
 		return now
 	}
@@ -23767,13 +23790,14 @@ func (self *multiClientChannel) commitBlackholeVerdict(reason blackholeReason, s
 			self.refreshConnectSynAnswersWithLock()
 			// an exact answer since the sample can retire a later offer's
 			// destination without moving the oldest clock: fewer unanswered
-			// destinations may no longer meet the bar the pass judged
+			// destinations, or a newer one in its place, may no longer meet
+			// the bar the pass judged
 			if self.endErr != nil || self.connectSynEpoch != stats.connectSynEpoch ||
 				!self.lastReceiveAckTime.Equal(stats.connectReceiveAckTime) ||
 				self.packetStats.receiveAckCount > 0 || self.packetStats.receiveSynCount > 0 ||
 				!self.packetStats.firstUnansweredSendSynTime.Equal(stats.firstUnansweredSendSynTime) ||
 				!self.silentConnectTime.Equal(stats.silentConnectTime) ||
-				self.connectSynDestinationCount < stats.connectSynDestinationCount {
+				!self.silentDestinationsHoldWithLock(stats) {
 				return false, false
 			}
 		}
@@ -23938,7 +23962,10 @@ func (self *multiClientChannel) detectBlackhole() {
 			if receiveFreshSince.Before(transportFreshSince) {
 				receiveFreshSince = transportFreshSince
 			}
-			connectFreshSince := connectClockFreshSince(now, windowStats, receiveFreshSince)
+			// the connect bar is flat: an exit that established nothing
+			// carries no load to scale it by
+			minConnectDestinations := self.reliabilitySettings().MinBlackholeDestinations
+			connectFreshSince := connectClockFreshSince(now, windowStats, minConnectDestinations, receiveFreshSince)
 
 			// the comparative connect cut: while two OTHER exits are visibly
 			// receiving — or this exit's own sends are being acknowledged
@@ -23985,10 +24012,8 @@ func (self *multiClientChannel) detectBlackhole() {
 						flowCount,
 						self.reliabilitySettings().BlackholeLoadCorroboration,
 					),
-					connectFreshSince: connectFreshSince,
-					// the connect bar is flat: an exit that established
-					// nothing carries no load to scale it by
-					minConnectDestinations: self.reliabilitySettings().MinBlackholeDestinations,
+					connectFreshSince:      connectFreshSince,
+					minConnectDestinations: minConnectDestinations,
 				},
 			)
 			blackhole := reason != blackholeNone
@@ -25233,6 +25258,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		connectReceiveAckTime:      self.lastReceiveAckTime,
 		silentConnectTime:          self.silentConnectTime,
 		connectSynDestinationCount: self.connectSynDestinationCount,
+		connectSynDestinationTimes: self.connectSynDestinationTimesWithLock(),
 		bucketCount:                len(eventBuckets),
 	}
 	if 0 < len(eventBuckets) || !self.firstEventTime.IsZero() {

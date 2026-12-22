@@ -4,6 +4,7 @@ package connect
 
 import (
 	"errors"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -118,14 +119,14 @@ func (self *multiClientChannel) connectSynOfferSilentWithLock(offer *connectSynO
 }
 
 // Adds the offer to the exit's silence, what the no-receive-syn verdict reads:
-// its destination counts among the distinct ones, up to the most any bar or
-// counter reads, and its start may be the earliest. Must be called with
-// stateLock, when the offer becomes evidence.
+// its destination counts among the distinct ones from the offer's start, and
+// that start may be the earliest. Must be called with stateLock, when the
+// offer becomes evidence.
 func (self *multiClientChannel) noteSilentConnectWithLock(offer *connectSynOffer) {
 	if !self.connectSynOfferSilentWithLock(offer) {
 		return
 	}
-	addConnectSynDestination(&self.connectSynDestinations, &self.connectSynDestinationCount, offer.destination)
+	addConnectSynDestination(&self.connectSynDestinations, &self.connectSynDestinationCount, offer.destination, offer.started)
 	self.recordSilentConnectTimeWithLock(offer.started)
 }
 
@@ -151,19 +152,62 @@ func (self *multiClientChannel) endConnectSilenceWithLock() {
 	self.clearConnectSilenceWithLock()
 }
 
-func addConnectSynDestination(destinations *[verdictRemovalDestinationBucketCount]uint64, count *int, destination uint64) {
-	if destination == 0 {
+// A destination the exit's silence covers, since the earliest of its connects.
+type connectSynDestination struct {
+	key     uint64
+	started time.Time
+}
+
+// Counts the destination from started, or from the earlier start it already
+// has. The destinations stay in start order, and past the most any bar or
+// counter reads the oldest stay: evidence can arrive out of start order.
+func addConnectSynDestination(destinations *[verdictRemovalDestinationBucketCount]connectSynDestination, count *int, key uint64, started time.Time) {
+	if key == 0 {
 		return
 	}
-	for _, counted := range destinations[:*count] {
-		if counted == destination {
-			return
+	index := slices.IndexFunc(destinations[:*count], func(counted connectSynDestination) bool {
+		return counted.key == key
+	})
+	if index < 0 {
+		index = *count
+		if index == len(destinations) {
+			index -= 1
+			if !started.Before(destinations[index].started) {
+				return
+			}
+		} else {
+			*count += 1
+		}
+	} else if !started.Before(destinations[index].started) {
+		return
+	}
+	for ; 0 < index && started.Before(destinations[index-1].started); index -= 1 {
+		destinations[index] = destinations[index-1]
+	}
+	destinations[index] = connectSynDestination{key: key, started: started}
+}
+
+// When the earliest unanswered connect to each counted destination started,
+// oldest first. Must be called with stateLock.
+func (self *multiClientChannel) connectSynDestinationTimesWithLock() (times [verdictRemovalDestinationBucketCount]time.Time) {
+	for index, destination := range self.connectSynDestinations[:self.connectSynDestinationCount] {
+		times[index] = destination.started
+	}
+	return
+}
+
+// Whether the silence still reaches as many destinations, each for as long, as
+// when stats was sampled. Must be called with stateLock.
+func (self *multiClientChannel) silentDestinationsHoldWithLock(stats *clientWindowStats) bool {
+	if self.connectSynDestinationCount < stats.connectSynDestinationCount {
+		return false
+	}
+	for index, destination := range self.connectSynDestinations[:stats.connectSynDestinationCount] {
+		if destination.started.After(stats.connectSynDestinationTimes[index]) {
+			return false
 		}
 	}
-	if *count < len(destinations) {
-		destinations[*count] = destination
-		*count += 1
-	}
+	return true
 }
 
 // Rebuilds the exit's silence, its clock and distinct destinations, from the
@@ -220,9 +264,9 @@ func (self *multiClientChannel) trackedRaceOpeningWithLock(source <-chan struct{
 func (self *multiClientChannel) clearConnectSilenceWithLock() {
 	self.silentConnectTime = time.Time{}
 	self.connectSynOpaqueSilentTime = time.Time{}
-	self.connectSynDestinations = [len(self.connectSynDestinations)]uint64{}
+	self.connectSynDestinations = [len(self.connectSynDestinations)]connectSynDestination{}
 	self.connectSynDestinationCount = 0
-	self.connectSynOpaqueDestinations = [len(self.connectSynOpaqueDestinations)]uint64{}
+	self.connectSynOpaqueDestinations = [len(self.connectSynOpaqueDestinations)]connectSynDestination{}
 	self.connectSynOpaqueDestinationCount = 0
 }
 
@@ -315,7 +359,7 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 			}
 		}
 		if self.connectSynOfferSilentWithLock(offer) {
-			addConnectSynDestination(&self.connectSynOpaqueDestinations, &self.connectSynOpaqueDestinationCount, offer.destination)
+			addConnectSynDestination(&self.connectSynOpaqueDestinations, &self.connectSynOpaqueDestinationCount, offer.destination, offer.started)
 			self.confirmSilentConnectWithLock(offer.started)
 		}
 		self.confirmConnectSynWithLock(offer.started)
