@@ -100,6 +100,51 @@ func TestWebRtcExtenderDialSignalingOpensTheGateOnlyWithAClient(t *testing.T) {
 	}
 }
 
+// Root cause: the gate opened when a client was set, which is before its first
+// connection, and stayed open while it had none, so a device that dialed extenders to
+// get back online dialed webrtc with nothing to signal through. Observable: the gate
+// follows the connection of the client set, and no longer moves for one cleared.
+func TestWebRtcExtenderDialSignalingGateFollowsTheClientsConnection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := NewClientWithDefaults(ctx, NewId(), NewNoContractClientOob())
+	defer client.Close()
+	directory, _ := newTestWebRtcDialDirectory(t, NewId())
+	signaling := NewWebRtcExtenderDialSignaling(directory)
+	waitGate := func(what string, open bool) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); directory.WebRtcCarrierEnabled() != open; {
+			if deadline.Before(time.Now()) {
+				t.Fatalf("%s: the gate is open = %t", what, !open)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	signaling.SetClient(client.WebRtcManager(), client.ClientId())
+	if directory.WebRtcCarrierEnabled() {
+		t.Fatal("the gate opened for a client with no connection")
+	}
+	for range 2 {
+		transport := NewSendGatewayTransport()
+		client.RouteManager().UpdateTransport(transport, []Route{make(chan []byte)})
+		waitGate("connected", true)
+		client.RouteManager().RemoveTransport(transport)
+		waitGate("the connection lost", false)
+	}
+
+	signaling.ClearClient(client.WebRtcManager())
+	client.RouteManager().UpdateTransport(NewSendGatewayTransport(), []Route{make(chan []byte)})
+	if directory.WebRtcCarrierEnabled() {
+		t.Fatal("the gate opened for a client that was cleared")
+	}
+	// set while it is connected, it opens at once
+	signaling.SetClient(client.WebRtcManager(), client.ClientId())
+	if !directory.WebRtcCarrierEnabled() {
+		t.Fatal("the gate is closed for a connected client")
+	}
+}
+
 // Root cause: the dial profile carries only the identity key, so without a
 // resolver from the record's rendezvous id through the device's client the
 // carrier never reaches anyone. Observable: a key resolves only while a client

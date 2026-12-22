@@ -101,7 +101,7 @@ The candidate passed **17 exact controls in three fresh normal/race/normal proce
 
 ## Latest physical Fast.com and memory evidence
 
-Same allowlisted Pixel `3B161FDJG001KT`, Wi-Fi, hosted H1, provider disabled and API alt-service disabled. These are unpaired public routes with unknown deployed-provider provenance.
+Same allowlisted Pixel 8 Pro, Wi-Fi, hosted H1, provider disabled and API alt-service disabled. These are unpaired public routes with unknown deployed-provider provenance.
 
 | N5 profile | Real Fast.com | Observed Go-runtime peak | Quiet maximum | Result |
 | --- | --- | --- | --- | --- |
@@ -110,7 +110,7 @@ Same allowlisted Pixel `3B161FDJG001KT`, Wi-Fi, hosted H1, provider disabled and
 
 The two Android64 failures expired in display-poll at roughly 90 seconds, with display `0` and empty units. They are **not zero-Mbps results**, and no three-run median is valid. The full two-cell owner failed its workload predicate despite passing the individual memory gates. Both owners and app sessions joined; no memory breach or host-observer failure was recorded.
 
-This latest pass is Pixel/Wi-Fi evidence, not a completed two-device × Wi-Fi/cellular matrix. Galaxy `R5CX21FY6ND` remains the other allowlisted performance device. No physical iPhone footprint was measured.
+This latest pass is Pixel/Wi-Fi evidence, not a completed two-device × Wi-Fi/cellular matrix. Galaxy S24 Ultra remains the other allowlisted performance device. No physical iPhone footprint was measured.
 
 ### Receive pressure precedes the Android64 failures
 
