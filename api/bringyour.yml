@@ -9376,6 +9376,9 @@ paths:
         refusal carries its own code too: `offer_unavailable`,
         `plan_unavailable` or `start_failed`.
 
+        The plan starts where the Pro the network has already paid for ends,
+        as for /pay/crypto/intent.
+
         The client's `reference` is the intent's natural key: a request sent
         again with it makes no second intent, and is refused with
         `start_failed`.
@@ -10018,6 +10021,14 @@ paths:
         the same address and the same quote, with a new `status_token` (every
         token handed out stays valid).
 
+        A plan is sold beside any other plan of the network, whether it renews
+        or not. It starts where the Pro the network has already paid for ends
+        (a card period, an earlier year paid with a coin, a gift year), and at
+        the payment when there is none, so it adds its days after those. A
+        free trial delays nothing. `crypto_term` in GET /subscription/balance
+        shows the plan's end at once; GET /subscription/details lists it once
+        it starts.
+
         A refusal returns `error` with a 200 and a stable `error.code`
         (PurchaseError): `invalid_request` (an unknown asset, or not exactly
         one of `plan` and `item_id`), `asset_unavailable` (the asset is off or
@@ -10431,9 +10442,11 @@ paths:
           to a coin's shared deposit address whose amount is no open
           invoice's). `error.code` is `underpaid` for the first two. A UI
           shows the review copy for any value.
-        - `confirming`: at least 99.5% of `amount` arrived (or, after expiry,
-          a late payment worth the price at the rate of when it was first
-          seen), with fewer than `confirmations_required` confirmations.
+        - `confirming`: `amount` arrived, or a little less (or, after expiry,
+          a late payment worth the price, or a little less, at the rate of
+          when it was first seen), with fewer than `confirmations_required`
+          confirmations. A payment may be short by the larger of 1% of the
+          price and 5 US cents, and never by more than 5% of the price.
         - `seen`: something arrived, but less than that; `remaining` is how
           much more to send to the same address, before `expires_at`. A
           top-up to the same address counts toward the invoice.
@@ -21537,6 +21550,14 @@ components:
             Zcash, Monero, TAO, Bitcoin or ETH) whose grace has not ended;
             absent when there is none.
           $ref: "#/components/schemas/CryptoTerm"
+        crypto_other_plan:
+          description: |
+            Another Pro plan of the network that renewed when its crypto plan
+            was credited: turned off by the server, or for the customer to
+            cancel. Absent before the credit, when no other plan renewed, when
+            the customer had canceled it already, and from older servers. With
+            several plans, one that still renews is named first.
+          $ref: "#/components/schemas/CryptoOtherPlan"
 
     Subscription:
       type: object
@@ -30652,6 +30673,52 @@ components:
           items:
             $ref: "#/components/schemas/CryptoPaymentAsset"
 
+    CryptoOtherPlan:
+      type: object
+      description: |
+        A plan that renews beside a credited crypto plan. The server turns its
+        renewal off where it can (a card plan or trial, Google Play, Gamma);
+        only the customer can cancel one in the App Store.
+      required:
+        - store
+        - trial
+        - renewal_off
+        - credit_time
+        - end_time
+        - manage_url
+      properties:
+        store:
+          type: string
+          enum:
+            - stripe
+            - apple
+            - google
+            - gamma
+        trial:
+          type: boolean
+          description: The other plan is a free trial.
+        renewal_off:
+          type: boolean
+          description: |
+            `true`: the server turned the renewal off for this payment, sent
+            for 30 days after `credit_time`. `false`: the plan still renews,
+            and the customer has to cancel it at `manage_url`; sent for as long
+            as it renews.
+        credit_time:
+          type: string
+          format: date-time
+          description: |
+            When the crypto payment was credited. The same for every answer
+            about it, so a client can remember that a notice was closed.
+        end_time:
+          type: string
+          format: date-time
+          description: |
+            When the other plan's paid time or trial ends, and its next charge
+            while it renews.
+        manage_url:
+          type: string
+          description: Where the customer manages the other plan.
     CryptoTerm:
       type: object
       description: |

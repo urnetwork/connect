@@ -162,6 +162,33 @@ func TestExitTimerCountsItsShortBoundFromTheWarmRun(t *testing.T) {
 	}
 }
 
+// The short bound counts from the last moment the system had no room for the
+// client's packets, never past the full bound: an exit cannot answer what did not
+// leave the device, and one that is gone still leaves within its full bound,
+// however often a packet is refused. Without a refusal nothing moves.
+func TestExitTimerCountsItsShortBoundFromTheLastRefusal(t *testing.T) {
+	anchor := time.Unix(1700000000, 0)
+	for _, c := range []struct {
+		// zero for never
+		refusedAt time.Duration
+		want      time.Duration
+	}{
+		{want: 12 * time.Second},
+		{refusedAt: -time.Second, want: 12 * time.Second},
+		{refusedAt: 8 * time.Second, want: 20 * time.Second},
+		{refusedAt: 25 * time.Second, want: 30 * time.Second},
+	} {
+		client := linkEvidenceTestClient(t, &linkEvidence{warm: true, warmSince: anchor.Add(-time.Hour)}, true)
+		client.routeManager.carrierUpSinceNanos.Store(anchor.Add(-time.Hour).UnixNano())
+		if c.refusedAt != 0 {
+			client.routeManager.carriersRefusedNanos.Store(anchor.Add(c.refusedAt).UnixNano())
+		}
+		if got := client.exitTimerDeadline(anchor, 30*time.Second, 12*time.Second, anchor.Add(13*time.Second)); !got.Equal(anchor.Add(c.want)) {
+			t.Errorf("refused at %s: deadline %s, want %s", c.refusedAt, got.Sub(anchor), c.want)
+		}
+	}
+}
+
 // No short bound, or one at or past the full bound, leaves the full bound,
 // with the guard: what a hosted device's windows run.
 func TestExitTimerWithoutAShortBoundKeepsTheFullBound(t *testing.T) {

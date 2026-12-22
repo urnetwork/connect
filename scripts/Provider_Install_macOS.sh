@@ -557,6 +557,9 @@ cleanup ()
         load_job "$provider_label" "$(provider_plist)" > /dev/null 2>&1 &&
             warn "the update failed; the provider was started again on the version it had"
     fi
+    if [ -n "${previous_bin:-}" ]; then
+        rm -f "$previous_bin"
+    fi
     release_lock
     # a first install that failed before installing anything leaves nothing
     if [ "${created_install_path:-0}" -eq 1 ] && [ ! -e "$install_path/bin/urnetwork" ]; then
@@ -1093,6 +1096,125 @@ prepare_binary ()
     fi
 }
 
+# After an install or update, a new version has to stay up for
+# provider_check_seconds in a row as one process, else the version it replaced
+# comes back. An update skips a version that did not stay up here for
+# skip_version_seconds.
+provider_check_seconds=20
+skip_version_seconds=604800
+
+# keep_previous_bin: keeps the installed provider, which urnetwork.new is
+# about to replace, until the new one has shown that it runs
+keep_previous_bin ()
+{
+    kp_bin="$install_path/bin/urnetwork"
+    if [ ! -f "$kp_bin" ] || cmp -s "$kp_bin.new" "$kp_bin"; then
+        return 0
+    fi
+    rm -f "$kp_bin.kept"
+    if ! ln "$kp_bin" "$kp_bin.kept" 2>/dev/null && ! cp -p "$kp_bin" "$kp_bin.kept"; then
+        rm -f "$kp_bin.kept"
+        return 1
+    fi
+    previous_bin="$kp_bin.kept"
+    previous_version="$(cat "$install_path/.version" 2>/dev/null)"
+    previous_date="$(cat "$install_path/.date" 2>/dev/null)"
+}
+
+# provider_stays_up: whether the provider that runs now still runs, as the
+# same process, provider_check_seconds later
+provider_stays_up ()
+{
+    ps_pid="$(job_pid "$provider_label")"
+    ps_n=0
+    while [ -n "$ps_pid" ] && [ "$(job_pid "$provider_label")" = "$ps_pid" ]; do
+        [ "$ps_n" -ge "$provider_check_seconds" ] && return 0
+        sleep 1
+        ps_n=$((ps_n + 1))
+    done
+    return 1
+}
+
+# start_new_version: starts the provider on the version just installed, and
+# puts the version from before back when it does not stay running
+start_new_version ()
+{
+    if ! start_provider quiet; then
+        # launchd did not take the job, whatever the version
+        if ! job_loaded "$provider_label"; then
+            warn "the provider did not start again; run \`urnet-tools start'"
+            return 0
+        fi
+        roll_back
+    fi
+    [ "$dry_run" -eq 1 ] && return 0
+    say "Checking that $version stays running (about $provider_check_seconds seconds)"
+    if ! provider_stays_up; then
+        start_failed "the provider stopped"
+        roll_back
+    fi
+    if [ -n "$(get_setting skip_version "")" ]; then
+        set_setting skip_version ""
+    fi
+}
+
+# roll_back: puts the version from before the install back and starts it.
+# Always ends in exit 1: the version that was asked for is not installed.
+roll_back ()
+{
+    warn "$version does not stay running on this Mac"
+    [ -n "${previous_bin:-}" ] || die "there is no other version here to go back to; see \`urnet-tools logs'"
+    [ "${lock_held:-0}" -eq 1 ] || take_lock
+    rb_before="${previous_version:-the version from before}"
+    warn "going back to $rb_before"
+    # from here on, cleanup keeps this file
+    rb_bin="$previous_bin"
+    previous_bin=""
+    mv -f "$rb_bin" "$install_path/bin/urnetwork" || die "could not put $rb_before back; it is in $rb_bin"
+    # and starts the provider if this is interrupted
+    restart_on_exit=1
+    if [ -n "$previous_version" ]; then
+        echo "$previous_version" > "$install_path/.version"
+        echo "$previous_date" > "$install_path/.date"
+    else
+        rm -f "$install_path/.version" "$install_path/.date"
+    fi
+    unload_job "$provider_label"
+    rb_started=0
+    rb_up=0
+    if start_provider quiet; then
+        rb_started=1
+        provider_stays_up && rb_up=1
+    elif job_loaded "$provider_label"; then
+        rb_started=1
+    fi
+    restart_on_exit=0
+    if [ "$rb_started" -eq 1 ] && [ "$rb_up" -eq 0 ]; then
+        warn "$rb_before is back, but it does not stay running either, so $version may not be the cause"
+        die "$version was not installed; see \`urnet-tools logs', then run \`urnet-tools start'"
+    fi
+    set_setting skip_version "$version"
+    set_setting skip_since "$(now_epoch)"
+    if [ "$rb_up" -eq 1 ]; then
+        warn "$rb_before is back and running"
+    else
+        warn "$rb_before is back, but it was not started; run \`urnet-tools start'"
+    fi
+    warn "updates skip $version for 7 days. To try it again: urnet-tools reinstall -t $version"
+    die "$version was not installed"
+}
+
+# version_skipped VERSION: whether updates skip it, because it did not stay
+# running here in the last 7 days
+version_skipped ()
+{
+    [ "$(get_setting skip_version "")" = "$1" ] || return 1
+    vs_since="$(get_setting skip_since 0)"
+    case "$vs_since" in ''|*[!0-9]*) return 1 ;; esac
+    vs_age=$(( $(now_epoch) - vs_since ))
+    [ "$vs_age" -ge 0 ] && [ "$vs_age" -lt "$skip_version_seconds" ]
+}
+
 do_install ()
 {
     tag="latest"
@@ -1223,6 +1345,13 @@ do_install ()
         heal_registration
         exit 0
     fi
+    if [ "$operation" = "update" ] && [ "$force" -eq 0 ] && version_skipped "$version"; then
+        say "Keeping $installed_version: $version did not stay running here, so updates skip it for 7 days"
+        say "To try it again: urnet-tools reinstall -t $version"
+        [ "$dry_run" -eq 1 ] || set_setting last_check "$(now_epoch)"
+        heal_registration
+        exit 0
+    fi
 
     asset="$(printf '%s' "$release" | release_asset "$arch")"
     dl_url="${asset%% *}"
@@ -1314,6 +1443,7 @@ do_install ()
             die "could not copy the provider binary to $install_path/bin"
         fi
         stage_tools || die "could not write urnet-tools to $install_path/bin"
+        keep_previous_bin || die "could not keep a copy of the installed version in $install_path/bin; nothing was changed"
     fi
     write_provider_plist || die "could not write the provider launch agent"
     write_update_plist || die "could not write the update launch agent"
@@ -1353,20 +1483,21 @@ do_install ()
         add_to_path
     fi
 
-    release_lock
-
+    # the lock is still held here, so nothing else updates during the check
     if [ "$was_running" -eq 1 ]; then
         restart_on_exit=0
-        start_provider quiet || warn "the provider did not start again; run \`urnet-tools start'"
-    elif [ "$was_loaded" -eq 1 ] && [ "$from_installer" -eq 0 ]; then
+        start_new_version
+    elif [ "$was_loaded" -eq 1 ] && [ "$from_installer" -eq 0 ] && has_identity; then
         # it was loaded but had exited: retry, which also registers a
         # device that never registered
-        heal_was_loaded=1
-    fi
-    if [ "${heal_was_loaded:-0}" -eq 1 ] && has_identity && ! is_registered; then
-        say "This Mac is signed in but was never registered; starting the provider to register it"
+        if ! is_registered; then
+            say "This Mac is signed in but was never registered; starting the provider to register it"
+        fi
         start_provider quiet || true
     fi
+
+    release_lock
+
     say "Installed $version to $install_path"
     if [ "$tag" != "latest" ] && [ "$(get_setting auto_update 1)" = "1" ]; then
         say "Automatic updates will move you to the latest release; run \`urnet-tools auto-update off' to stay on $version"
@@ -1385,7 +1516,12 @@ do_install ()
             fi
         fi
             if [ "$start_after" -eq 1 ] && has_identity; then
-                start_provider quiet || true
+                if [ -n "${previous_bin:-}" ] && is_registered && ! job_running "$provider_label"; then
+                    # started here for the first time over an earlier version
+                    start_new_version
+                else
+                    start_provider quiet || true
+                fi
             fi
             print_next_steps
     fi
@@ -1770,7 +1906,7 @@ do_uninstall ()
     # only what the installer put there, never the folder as a whole: the
     # path may be one the user chose with -i
     run rm -f "$install_path/bin/urnetwork" "$install_path/bin/urnet-tools" \
-        "$install_path/bin/urnetwork.new" "$install_path/bin/urnet-tools.new" \
+        "$install_path/bin/urnetwork.new" "$install_path/bin/urnet-tools.new" "$install_path/bin/urnetwork.kept" \
         "$install_path/settings" "$install_path/.version" "$install_path/.date" \
         "$(provider_plist_parked)"
     run rm -rf "$install_path/.lock"

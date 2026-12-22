@@ -401,4 +401,344 @@ grep -q "unchecked this once" "$pv_dir/out" || fail "no staged warning: $(cat "$
 [ "$(tools_case update 0 yes https://dl.test/fork.sh)" = fork ] || fail "a hand-set URL was not used"
 grep -q "is not signed; using it as set" "$pv_dir/out" || fail "no hand-set warning: $(cat "$pv_dir/out")"
 
+
+# A new version has to stay running, else the one it replaced comes back: the
+# whole installer against a fake release and a fake systemd, which runs the
+# installed provider program. The fake provider either stays up or exits, and
+# every `systemctl show' is one second later (sleep returns at once).
+rb="$run_dir/rollback"
+mkdir -p "$rb/bin" "$rb/fixtures"
+
+cat > "$rb/bin/uname" <<'STUB'
+#!/bin/sh
+echo x86_64
+STUB
+cat > "$rb/bin/sleep" <<'STUB'
+#!/bin/sh
+exit 0
+STUB
+# the fake provider is a script, so the ELF header check has to see one
+cat > "$rb/bin/od" <<'STUB'
+#!/bin/sh
+cat > /dev/null
+echo 177ELF
+STUB
+cat > "$rb/bin/loginctl" <<'STUB'
+#!/bin/sh
+echo yes
+STUB
+cat > "$rb/bin/journalctl" <<'STUB'
+#!/bin/sh
+kind=system
+[ "$1" = --user ] && kind=user
+tail -n 5 "$MOCK_DIR/$kind/log" 2>/dev/null
+STUB
+cat > "$rb/bin/sudo" <<'STUB'
+#!/bin/sh
+echo "sudo $*" >> "$MOCK_DIR/calls"
+[ -e "$MOCK_DIR/no-sudo" ] && { echo "sudo: a terminal is required" >&2; exit 1; }
+exec "$@"
+STUB
+cat > "$rb/bin/curl" <<'STUB'
+#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+case "$url" in
+    https://api.test/releases/latest) src="$MOCK_DIR/../fixtures/latest.json" ;;
+    https://api.test/releases/tags/*) src="$MOCK_DIR/../fixtures/${url##*/}.json" ;;
+    https://dl.test/*) src="$MOCK_DIR/../fixtures/${url##*/}" ;;
+    *) exit 22 ;;
+esac
+[ -f "$src" ] || exit 22
+if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
+STUB
+# systemd: `state' has the provider service's state and pid, `left' how many
+# seconds the program still runs, `wait' how many until RestartSec is over
+cat > "$rb/bin/systemctl" <<'STUB'
+#!/bin/sh
+kind=system
+if [ "$1" = --user ]; then kind=user; shift; fi
+d="$MOCK_DIR/$kind"
+unit="$MOCK_DIR/etc/urnetwork.service"
+[ "$kind" = user ] && unit="$HOME/.config/systemd/user/urnetwork.service"
+mkdir -p "$d"
+echo "systemctl $kind $*" >> "$MOCK_DIR/calls"
+cmd="$1"
+shift
+
+run_provider ()
+{
+    program="$(sed -n 's/^ExecStart="\(.*\)" provide$/\1/p' "$unit" 2>/dev/null)"
+    [ -n "$program" ] || exit 5
+    rm -f "$d/left" "$d/wait"
+    output="$("$program" provide 2>/dev/null)"
+    code=$?
+    printf '%s\n' "$output" >> "$d/log"
+    pid=$(($(cat "$d/last-pid" 2>/dev/null || echo 100) + 1))
+    echo "$pid" > "$d/last-pid"
+    case "$output" in
+        *"stays up for "*) echo "active $pid" > "$d/state"; echo "${output##*stays up for }" > "$d/left" ;;
+        *"stays up"*) echo "active $pid" > "$d/state" ;;
+        *) ended "$code" ;;
+    esac
+}
+
+# Restart=on-failure, RestartSec=30
+ended ()
+{
+    if [ "$1" -eq 0 ]; then
+        echo "inactive 0" > "$d/state"
+    else
+        echo "activating 0" > "$d/state"
+        echo 30 > "$d/wait"
+    fi
+}
+
+state () { cat "$d/state" 2>/dev/null || echo "inactive 0"; }
+
+# the root path unit restarts the service some seconds after .version changed
+path_unit ()
+{
+    [ "$kind" = system ] && [ -e "$d/urnetwork-restart.path.on" ] || return 0
+    version_file="$(sed -n 's/^PathChanged=//p' "$MOCK_DIR/etc/urnetwork-restart.path")"
+    seen="$(cat "$d/path-seen" 2>/dev/null)"
+    [ "$(cat "$version_file" 2>/dev/null)" = "$seen" ] && return 0
+    late="$(cat "$d/path-late" 2>/dev/null || echo 5)"
+    if [ "$late" -gt 0 ]; then echo $((late - 1)) > "$d/path-late"; return 0; fi
+    rm -f "$d/path-late"
+    cat "$version_file" > "$d/path-seen"
+    case "$(state)" in active*) run_provider ;; esac
+}
+
+one_second ()
+{
+    if [ -e "$d/wait" ]; then
+        n=$(($(cat "$d/wait") - 1))
+        if [ "$n" -le 0 ]; then run_provider; else echo "$n" > "$d/wait"; fi
+    elif [ -e "$d/left" ]; then
+        n=$(($(cat "$d/left") - 1))
+        if [ "$n" -le 0 ]; then rm -f "$d/left"; ended 1; else echo "$n" > "$d/left"; fi
+    fi
+    path_unit
+}
+
+now=0
+name=""
+for arg in "$@"; do
+    case "$arg" in --now) now=1 ;; -*) ;; *) name="${name:-$arg}" ;; esac
+done
+
+case "$cmd" in
+    show-environment|daemon-reload|reset-failed) ;;
+    show)
+        one_second
+        now_state="$(state)"
+        echo "MainPID=${now_state##* }"
+        echo "ActiveState=${now_state%% *}"
+        ;;
+    is-active)
+        if [ "$name" = urnetwork.service ]; then
+            case "$(state)" in active*) exit 0 ;; esac
+            exit 3
+        fi
+        [ -e "$d/$name.on" ] || exit 3
+        ;;
+    is-enabled) if [ -e "$d/$name.enabled" ]; then echo enabled; else echo disabled; exit 1; fi ;;
+    enable)
+        touch "$d/$name.enabled"
+        [ "$now" -eq 1 ] && touch "$d/$name.on"
+        [ "$name" = urnetwork-restart.path ] && [ ! -e "$d/path-seen" ] &&
+            cat "$(sed -n 's/^PathChanged=//p' "$MOCK_DIR/etc/urnetwork-restart.path")" > "$d/path-seen"
+        exit 0
+        ;;
+    disable) rm -f "$d/$name.enabled" "$d/$name.on" ;;
+    start) case "$(state)" in active*) ;; *) [ "$name" != urnetwork.service ] || run_provider ;; esac ;;
+    restart) run_provider ;;
+    try-restart) case "$(state)" in active*) run_provider ;; esac ;;
+    stop) echo "inactive 0" > "$d/state"; rm -f "$d/left" "$d/wait" ;;
+esac
+STUB
+chmod +x "$rb/bin/"*
+
+# $1 tag, $2 what the provider does: `up', `up N' (stops after N seconds),
+# or `exit N' (at once)
+rb_release ()
+{
+    rb_build="$rb/build-$1"
+    mkdir -p "$rb_build/linux/amd64"
+    {
+        echo "#!/bin/sh"
+        echo "# fake provider $1"
+        echo 'case "$1" in provide) ;; *) exit 0 ;; esac'
+        echo "echo 'provider $1'"
+        echo '[ -e "$MOCK_DIR/broken-machine" ] && { echo "no network"; exit 1; }'
+        case "$2" in
+            up) echo "echo 'stays up'" ;;
+            up*) echo "echo 'stays up for ${2#up }'" ;;
+            exit*) echo "echo 'cannot start'; ${2}" ;;
+        esac
+    } > "$rb_build/linux/amd64/provider"
+    chmod 755 "$rb_build/linux/amd64/provider"
+    tar -czf "$rb/fixtures/urnetwork-provider-$1.tar.gz" -C "$rb_build" linux
+    rb_sum="$(shasum -a 256 "$rb/fixtures/urnetwork-provider-$1.tar.gz" 2>/dev/null || sha256sum "$rb/fixtures/urnetwork-provider-$1.tar.gz")"
+    cat > "$rb/fixtures/$1.json" <<JSON
+{"tag_name": "$1", "assets": [{"name": "urnetwork-provider-$1.tar.gz",
+ "browser_download_url": "https://dl.test/urnetwork-provider-$1.tar.gz", "digest": "sha256:${rb_sum%% *}"}]}
+JSON
+    cp "$rb/fixtures/$1.json" "$rb/fixtures/latest.json"
+}
+
+# a new machine: $1 names it, $2 the installer it runs
+rb_machine ()
+{
+    rb_dir="$rb/$1"
+    rb_installer="$2"
+    rb_install="$rb_dir/home/.local/share/urnetwork-provider"
+    mkdir -p "$rb_dir/home" "$rb_dir/etc" "$rb_dir/booted"
+    : > "$rb_dir/calls"
+}
+
+rb_run ()
+{
+    env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR -u URNETWORK_AUTH_CODE \
+        -u URNETWORK_INSTALL_PATH -u URNETWORK_PROVIDER_INSTALL -u URNETWORK_TOOLS_MODE \
+        HOME="$rb_dir/home" MOCK_DIR="$rb_dir" PATH="$rb/bin:$PATH" URNETWORK_API_BASE=https://api.test \
+        URNETWORK_TOOLS_URL=https://raw.test/none.sh sh "$@" > "$rb_dir/out" 2>&1 < /dev/null
+}
+rb_install_run () { rb_run "$rb_installer" -y "$@"; }
+rb_tools () { rb_run "$rb_install/bin/urnet-tools" "$@"; }
+rb_out () { cat "$rb_dir/out"; }
+rb_sign_in ()
+{
+    mkdir -p "$rb_dir/home/.urnetwork"
+    echo x > "$rb_dir/home/.urnetwork/jwt"
+    echo x > "$rb_dir/home/.urnetwork/.provider.jwt"
+}
+
+# $1 user or system, $2 version: that version is installed, runs, and nothing
+# is left over
+rb_runs ()
+{
+    [ "$(cat "$rb_install/.version")" = "$2" ] || fail "$3: .version is $(cat "$rb_install/.version"), want $2: $(rb_out)"
+    grep -aq "^# fake provider $2\$" "$rb_install/bin/urnetwork" || fail "$3: the installed program isn't $2: $(rb_out)"
+    case "$(cat "$rb_dir/$1/state")" in active*) ;; *) fail "$3: the provider isn't running: $(rb_out)" ;; esac
+    [ "$(grep '^provider ' "$rb_dir/$1/log" | tail -n1)" = "provider $2" ] || fail "$3: the provider that runs isn't $2"
+    [ -z "$(find "$rb_install/bin" -name '.urnetwork*')" ] || fail "$3: files left in bin"
+}
+
+# $1 user or system, $2 version that fails, $3 version that has to be back
+rb_goes_back ()
+{
+    if rb_tools update; then
+        fail "$1: an update to $2, which doesn't stay up, succeeded: $(rb_out)"
+    fi
+    rb_runs "$1" "$3" "$1, after $2 failed"
+    grep -q "$2 doesn't stay running" "$rb_dir/out" || fail "$1: the failed version isn't named: $(rb_out)"
+    grep -q "$3 is back and running" "$rb_dir/out" || fail "$1: the script doesn't say that $3 is back: $(rb_out)"
+    ! grep -q "Updated successfully" "$rb_dir/out" || fail "$1: a failed update says it succeeded: $(rb_out)"
+}
+
+# --- a user service
+rb_machine user "$here/Provider_Install_Linux.sh"
+rb_release v1 up
+rb_install_run || fail "install v1: $(rb_out)"
+[ ! -e "$rb_dir/user/state" ] || fail "an install without a sign-in started the provider"
+rb_sign_in
+rb_tools start || fail "start v1: $(rb_out)"
+rb_runs user v1 "start"
+
+rb_release v2 "exit 1"
+rb_goes_back user v2 v1
+grep -q "cannot start" "$rb_dir/out" || fail "the failed version's log isn't shown: $(rb_out)"
+
+# the next update leaves the running provider alone
+: > "$rb_dir/calls"
+rb_tools update || fail "an update that skips v2 failed: $(rb_out)"
+grep -q "skip it for 7 days" "$rb_dir/out" || fail "the skipped version isn't reported: $(rb_out)"
+! grep -Eq "user (stop|start|restart) urnetwork.service" "$rb_dir/calls" || fail "a skipped update touched the provider: $(cat "$rb_dir/calls")"
+rb_runs user v1 "skipped update"
+
+# asked for by its tag, it's tried again
+if rb_tools reinstall --tag v2; then fail "reinstall of v2 succeeded: $(rb_out)"; fi
+grep -q "v2 doesn't stay running" "$rb_dir/out" || fail "reinstall --tag v2 didn't try it: $(rb_out)"
+rb_runs user v1 "reinstall --tag v2"
+
+# and so it is after 7 days
+echo "v2 $(($(date +%s) - 8 * 86400))" > "$rb_install/.skip-version"
+rb_goes_back user v2 v1
+
+# a version that runs stays, and nothing is skipped any more
+rb_release v3 up
+rb_tools update || fail "update to v3: $(rb_out)"
+rb_runs user v3 "update to v3"
+[ ! -e "$rb_install/.skip-version" ] || fail "v3 runs, but a version is still skipped"
+
+# one that ends without an error, and one that ends a little later
+rb_release v4 "exit 0"
+rb_goes_back user v4 v3
+rb_release v5 "up 8"
+rb_goes_back user v5 v3
+
+# neither runs: the version from before is back, and v6 isn't blamed
+rb_release v6 up
+touch "$rb_dir/broken-machine"
+rm -f "$rb_install/.skip-version"
+if rb_tools update; then fail "update on a broken machine succeeded: $(rb_out)"; fi
+grep -q "v3 is back, but it doesn't stay running either" "$rb_dir/out" || fail "broken machine: $(rb_out)"
+[ "$(cat "$rb_install/.version")" = v3 ] || fail "broken machine: v3 isn't back"
+[ ! -e "$rb_install/.skip-version" ] || fail "broken machine: v6 is skipped although v3 fails too"
+rm -f "$rb_dir/broken-machine"
+rb_tools start || fail "start v3 again: $(rb_out)"
+
+# a stopped provider stays stopped, so there is nothing to check
+rb_tools stop || fail "stop: $(rb_out)"
+rb_release v7 "exit 1"
+rb_tools update || fail "update of a stopped provider: $(rb_out)"
+[ "$(cat "$rb_install/.version")" = v7 ] || fail "update of a stopped provider kept $(cat "$rb_install/.version")"
+case "$(cat "$rb_dir/user/state")" in inactive*) ;; *) fail "an update started a stopped provider" ;; esac
+
+# the installer starts it, over an earlier version that wasn't running
+rb_release v8 up
+rb_tools update || fail "update to v8: $(rb_out)"
+rb_release v9 "exit 1"
+if rb_install_run; then fail "install of v9 succeeded: $(rb_out)"; fi
+rb_runs user v8 "install of v9"
+
+# --- the system service: an update doesn't ask for sudo; the path unit
+# restarts the provider a little later
+sed -e "s|^system_unit_dir=.*|system_unit_dir=\"$rb/system/etc\"|" \
+    -e "s|^systemd_booted_dir=.*|systemd_booted_dir=\"$rb/system/booted\"|" \
+    "$here/Provider_Install_Linux.sh" > "$rb/system-installer.sh"
+rb_machine system "$rb/system-installer.sh"
+rb_sign_in
+rb_release v1 up
+rb_install_run --system || fail "install --system: $(rb_out)"
+rb_runs system v1 "install --system"
+
+: > "$rb_dir/calls"
+rb_release v2 up
+rb_tools update || fail "system update to v2: $(rb_out)"
+rb_runs system v2 "system update to v2"
+rb_release v3 "exit 1"
+rb_goes_back system v3 v2
+! grep -q '^sudo' "$rb_dir/calls" || fail "an update of a system service asked for sudo: $(cat "$rb_dir/calls")"
+
+# systemd doesn't start a service again that ended without an error
+rb_release v4 "exit 0"
+rb_goes_back system v4 v2
+grep -qx "sudo systemctl start urnetwork.service" "$rb_dir/calls" || fail "v2 was started without root: $(cat "$rb_dir/calls")"
+rb_release v5 "exit 0"
+touch "$rb_dir/no-sudo"
+if rb_tools update; then fail "system update to v5 succeeded: $(rb_out)"; fi
+grep -q "v2 is back, but it wasn't started; run \`urnet-tools start'" "$rb_dir/out" || fail "no sudo: $(rb_out)"
+[ "$(cat "$rb_install/.version")" = v2 ] || fail "no sudo: v2 isn't back"
+rm -f "$rb_dir/no-sudo"
+
 echo "Provider_Install_Linux: OK"

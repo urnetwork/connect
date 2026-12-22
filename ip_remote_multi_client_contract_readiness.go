@@ -147,6 +147,11 @@ func (self *multiClientWindow) candidateLinkLate(client *multiClientChannel, sta
 	if now.Sub(upSince) < minUp {
 		return "carrier registered late"
 	}
+	// what the window sent until then may not have left the device
+	// (transport_send_room.go)
+	if now.Sub(routeManager.carriersRefusedAt()) < minUp {
+		return "device had no room to send"
+	}
 	if self.linkEvidenceFunc != nil {
 		evidence := self.linkEvidenceFunc(now)
 		if evidence.silent || evidence.stale || now.Sub(evidence.freshSince) < minUp {
