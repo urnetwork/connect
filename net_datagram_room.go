@@ -19,6 +19,10 @@ import (
 // keep the carrier.
 const datagramRoomLimit = 5 * time.Second
 
+// What the first refused datagram retains beside its own bytes: its record, and
+// its timer with what the timer runs (TestDatagramRoomLimitCountCoversWhatItKeeps).
+const datagramRefusalByteCount ByteCount = 384
+
 // DatagramRoomLimit is what a carrier does about datagrams its socket had no
 // room for (datagramWriteFoundNoRoom). Each is lost, as in any full queue on its
 // path, and the carrier goes on. Once none got through for datagramRoomLimit the
@@ -31,6 +35,9 @@ const datagramRoomLimit = 5 * time.Second
 type DatagramRoomLimit struct {
 	write func(datagram []byte, destination netip.AddrPort) error
 	end   func(err error)
+	// counts the refused datagram while it is kept, nil for a socket whose
+	// owner has no ledger. Set before the first write.
+	memoryBudget *TransferMemoryBudget
 
 	stateLock sync.Mutex
 	// the first refusal since a datagram got through, nil if there is none
@@ -45,6 +52,10 @@ type datagramRefusal struct {
 	// released as the refusal clears: its function reaches the carrier, which
 	// can close first
 	timer *releasableTimer
+}
+
+func (self *datagramRefusal) retainedByteCount() ByteCount {
+	return datagramRefusalByteCount + ByteCount(cap(self.datagram))
 }
 
 // NewDatagramRoomLimit makes the limit of one socket. write writes one datagram
@@ -86,6 +97,7 @@ func (self *DatagramRoomLimit) Refused(err error, datagram []byte, destination n
 	}
 	refusal.timer = newReleasableTimer(datagramRoomLimit, func() { self.tryAgain(refusal) })
 	self.refusal = refusal
+	self.memoryBudget.Count(refusal.retainedByteCount())
 	return true
 }
 
@@ -100,6 +112,7 @@ func (self *DatagramRoomLimit) Close() {
 func (self *DatagramRoomLimit) clearLocked() {
 	if self.refusal != nil {
 		self.refusal.timer.Release()
+		self.memoryBudget.Uncount(self.refusal.retainedByteCount())
 		self.refusal = nil
 	}
 }

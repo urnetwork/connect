@@ -130,6 +130,7 @@ func newWebRtcPeerConnectionFactory(
 			settings.DatagramFastPathWriteQueueSize,
 			settings.DatagramFastPathWriteBatchSize,
 			settings.UdpSocketBufferByteCount,
+			settings.socketMemoryBudget(),
 		)
 	}
 	s.DetachDataChannels()
