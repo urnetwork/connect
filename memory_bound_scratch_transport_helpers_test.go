@@ -32,12 +32,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
@@ -1068,24 +1070,7 @@ func memoryBoundScratchTransportAllocated() (byteCount uint64, objectCount uint6
 // call sites of the ops' bytes.
 func memoryBoundScratchTransportAllocationPerOp(t *testing.T, count int, op func(i int)) (bytesPerOp float64, objectsPerOp float64) {
 	t.Helper()
-	profileDir := os.Getenv(memoryBoundScratchTransportProfileDirEnv)
-	if profileDir != "" {
-		runtime.MemProfileRate = 1
-	}
-	writeProfile := func(phase string) {
-		if profileDir == "" {
-			return
-		}
-		runtime.GC()
-		file, err := os.Create(filepath.Join(profileDir, t.Name()+"."+phase+".pprof"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer file.Close()
-		if err := pprof.Lookup("allocs").WriteTo(file, 0); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeProfile := memoryBoundScratchTransportProfileWriter(t)
 	op(-1)
 	writeProfile("before")
 	runtime.GC()
@@ -1096,6 +1081,77 @@ func memoryBoundScratchTransportAllocationPerOp(t *testing.T, count int, op func
 	afterBytes, afterObjects := memoryBoundScratchTransportAllocated()
 	writeProfile("after")
 	return float64(afterBytes-beforeBytes) / float64(count), float64(afterObjects-beforeObjects) / float64(count)
+}
+
+// Writes the process's allocation profile, every allocation sampled from here
+// on, to <test>.<phase>.pprof in URNETWORK_TEST_SCRATCH_PROFILE_DIR, when set.
+func memoryBoundScratchTransportProfileWriter(t *testing.T) func(phase string) {
+	t.Helper()
+	profileDir := os.Getenv(memoryBoundScratchTransportProfileDirEnv)
+	if profileDir == "" {
+		return func(string) {}
+	}
+	runtime.MemProfileRate = 1
+	return func(phase string) {
+		runtime.GC()
+		file, err := os.Create(filepath.Join(profileDir, t.Name()+"."+phase+".pprof"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		if err := pprof.Lookup("allocs").WriteTo(file, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Stocks the runtime with a sudog, what a goroutine parked on a channel holds,
+// for every slot of its caches: each P keeps up to 128 free ones, and a
+// collection drops the rest. As goroutines park on one P and wake on another
+// the runtime allocates until the caches are full, over thousands of messages.
+func memoryBoundScratchTransportStockSudogs() {
+	cases := make([]reflect.SelectCase, 256*runtime.GOMAXPROCS(0))
+	for i := range cases {
+		cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(make(chan struct{}))}
+	}
+	cases[0].Chan = reflect.ValueOf(time.After(time.Millisecond))
+	reflect.Select(cases)
+}
+
+// The bytes and objects one op allocates once the process has settled: the
+// least a window of count ops allocates, of up to windowCount windows one after
+// the other, stopping at the first that allocates nothing. It writes the
+// profiles memoryBoundScratchTransportAllocationPerOp does.
+//
+// What an op allocates each time is in every window, down to one object in
+// count ops. What is not in every window is not an op's: a first use (a pool the
+// collection before the first window emptied, a type switch's cache, a thread),
+// and what a connection does every few thousand packets or after a stall (a new
+// connection id, a key update, a probe timeout's probe).
+func memoryBoundScratchTransportSettledAllocationPerOp(t *testing.T, count int, windowCount int, op func()) (bytesPerOp float64, objectsPerOp float64) {
+	t.Helper()
+	writeProfile := memoryBoundScratchTransportProfileWriter(t)
+	writeProfile("before")
+	runtime.GC()
+	memoryBoundScratchTransportStockSudogs()
+	bytesPerOp = math.Inf(1)
+	for i := range windowCount {
+		beforeBytes, beforeObjects := memoryBoundScratchTransportAllocated()
+		for range count {
+			op()
+		}
+		afterBytes, afterObjects := memoryBoundScratchTransportAllocated()
+		if b := float64(afterBytes-beforeBytes) / float64(count); b < bytesPerOp {
+			bytesPerOp = b
+			objectsPerOp = float64(afterObjects-beforeObjects) / float64(count)
+		}
+		if bytesPerOp == 0 {
+			t.Logf("settled in window %d", i+1)
+			break
+		}
+	}
+	writeProfile("after")
+	return
 }
 
 // A transfer frame for the route, a pooled copy of encoded.

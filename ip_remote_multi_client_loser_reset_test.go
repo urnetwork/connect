@@ -6,10 +6,13 @@ package connect
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
 	"weak"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Two exits: "winner" answers every connect once its hold lifts, and "loser"
@@ -21,7 +24,12 @@ type loserResetFixture struct {
 	answers *reraceProviderHold
 	// holds what the device sends to the loser
 	uplink *reraceProviderHold
+	// holds the loser's send source at the group it took from its queue
+	sender *reraceProviderHold
 	acks   uint32
+	// the raced connects arrive in a native batch, as a phone's do, so the race
+	// keeps each losing exit's opening
+	native bool
 }
 
 func newLoserResetFixture(t *testing.T, configure func(*MultiClientSettings)) *loserResetFixture {
@@ -29,6 +37,7 @@ func newLoserResetFixture(t *testing.T, configure func(*MultiClientSettings)) *l
 		download: reraceFlow(4, 1, 44001),
 		answers:  newReraceProviderHold(),
 		uplink:   newReraceProviderHold(),
+		sender:   newReraceProviderHold(),
 	}
 	f.reraceHarness = newReraceHarness(t, []reraceExitSpec{
 		{name: "winner", providerHold: f.answers, answer: connectDestinationsTestSilentFor(f.download)},
@@ -39,6 +48,11 @@ func newLoserResetFixture(t *testing.T, configure func(*MultiClientSettings)) *l
 			return reraceSilent
 		}, clientSettings: func(settings *ClientSettings) {
 			settings.SendBufferSettings.SequenceBufferSize = 4
+			settings.SendBufferSettings.beforeGroupRetainForTest = func() {
+				for held, changed := f.sender.snapshot(); held; held, changed = f.sender.snapshot() {
+					<-changed
+				}
+			}
 		}},
 	}, configure)
 	if _, _, ok := f.connect(f.download); !ok {
@@ -47,23 +61,34 @@ func newLoserResetFixture(t *testing.T, configure func(*MultiClientSettings)) *l
 	return f
 }
 
+// Sends the next acknowledgement of the user's download, which the loser
+// carries. Whether its send queue took it.
+func (self *loserResetFixture) ackDownload() bool {
+	self.acks += 1
+	return self.send(reraceTcpPacket(self.download, tcpFlagAck, self.download.SequenceNumber+1, reraceServerIsn+1+self.acks*2800, nil))
+}
+
 // Races each new flow on both exits, fills the loser's send queue with the
 // download's acknowledgements, and lets the winner's answers in.
 func (self *loserResetFixture) raceWithLoserFull(flows ...*IpPath) {
 	self.t.Helper()
 	self.answers.set(true)
 	for _, flow := range flows {
-		self.syn(flow)
+		if self.native {
+			self.nativeSyn(flow)
+		} else {
+			self.syn(flow)
+		}
 		if len(self.exit("loser").syns(flow)) == 0 || len(self.exit("winner").syns(flow)) == 0 {
 			self.t.Fatal("the user's connect did not race both exits")
 		}
 	}
 	self.uplink.set(true)
 	for full := false; !full; {
-		if self.acks += 1; 64 < self.acks {
+		if 64 <= self.acks {
 			self.t.Fatal("the loser's send queue does not fill")
 		}
-		full = !self.send(reraceTcpPacket(self.download, tcpFlagAck, self.download.SequenceNumber+1, reraceServerIsn+1+self.acks*2800, nil))
+		full = !self.ackDownload()
 	}
 	self.answers.set(false)
 	self.settle()
@@ -72,6 +97,17 @@ func (self *loserResetFixture) raceWithLoserFull(flows ...*IpPath) {
 			self.t.Fatal("the user's connect did not commit to the exit that answered")
 		}
 	}
+}
+
+func (self *loserResetFixture) nativeSyn(flow *IpPath) {
+	self.t.Helper()
+	packet, accepted := reraceTcpPacket(flow, tcpFlagSyn, flow.SequenceNumber, 0, nil), [1]bool{}
+	if count := self.multiClient.SendNativePacketBatchWithResults(
+		self.source, protocol.ProvideMode_Network, [][]byte{packet}, reraceSendTimeout, accepted[:],
+	); count != 1 || !accepted[0] {
+		self.t.Fatal("the multi client refused the user's connect")
+	}
+	self.settle()
 }
 
 func loserResetCount(loser *reraceExit, flow *IpPath) (count int) {
@@ -226,7 +262,7 @@ func TestLoserResetIsOverWhenItsExitCarriesTheFlowAgain(t *testing.T) {
 		}
 		now := time.Now()
 		reset := func(client *multiClientChannel, update *multiClientChannelUpdate) *loserReset {
-			return &loserReset{client: client, ipPath: flow, update: weak.Make(update), refusedTime: now}
+			return &loserReset{parent: f.multiClient, client: client, ipPath: flow, update: weak.Make(update), refusedTime: now}
 		}
 		timeout := f.multiClient.settings.LoserResetRetryTimeout
 		for _, test := range []struct {
@@ -241,18 +277,62 @@ func TestLoserResetIsOverWhenItsExitCarriesTheFlowAgain(t *testing.T) {
 			{"bound to the exit again", reset(winner, update), now, true},
 			{"a newer flow on the 5-tuple", reset(loser, &multiClientChannelUpdate{}), now, true},
 		} {
-			if got := f.multiClient.loserResetOver(test.reset, test.now); got != test.want {
+			if _, got := f.multiClient.loserResetOver(test.reset, test.now); got != test.want {
 				t.Errorf("%s: over=%t, want %t", test.name, got, test.want)
 			}
 		}
 		held := reset(loser, update)
 		f.multiClient.retireCompletedTcpFlow(update)
-		if f.multiClient.loserResetOver(held, now) {
+		if ended, over := f.multiClient.loserResetOver(held, now); over || ended != nil {
 			t.Error("the flow ended: over, want held")
 		}
 		loser.Cancel()
-		if !f.multiClient.loserResetOver(held, now) {
+		if _, over := f.multiClient.loserResetOver(held, now); !over {
 			t.Error("the exit ended: held, want over")
 		}
 	})
+}
+
+// A reset the exit took is withdrawn from its queue once it is over, counted,
+// and books nothing against the exit; one that is not over is written.
+func TestTakenLoserResetIsWithdrawnOnceItIsOver(t *testing.T) {
+	for _, over := range []bool{false, true} {
+		t.Run(fmt.Sprintf("over=%t", over), func(t *testing.T) {
+			loserResetTest(t, func(t *testing.T) {
+				f := newLoserResetFixture(t, nil)
+				flow := reraceFlow(4, 2, 44002)
+				f.syn(flow)
+				update, loser := f.update(flow), f.channel("loser")
+				if f.boundTo(flow) != f.channel("winner") || loserResetCount(f.exit("loser"), flow) != 1 {
+					t.Fatal("premise: the losing exit was not reset")
+				}
+				reset := &loserReset{
+					parent: f.multiClient, client: loser, ipPath: flow, update: weak.Make(update), refusedTime: time.Now(),
+				}
+				if over {
+					f.answers.set(true)
+					f.multiClient.retireCompletedTcpFlow(update)
+					f.syn(flow)
+					update = nil
+				}
+				if !f.multiClient.offerLoserReset(reset, update) {
+					t.Fatal("the exit did not take the reset")
+				}
+				f.sleep(5 * time.Second)
+				want, wantCounts := 2, LoserResetCounts{}
+				if over {
+					want, wantCounts = 1, LoserResetCounts{Withdrawn: 1}
+				}
+				if got := loserResetCount(f.exit("loser"), flow); got != want {
+					t.Fatalf("the losing provider got %d resets, want %d", got, want)
+				}
+				if got := f.multiClient.LoserResetCounts(); got != wantCounts {
+					t.Fatalf("counts %+v, want %+v", got, wantCounts)
+				}
+				if stats, err := loser.WindowStats(); err != nil || stats.sendNackCount != 0 {
+					t.Fatalf("the exit is left with %d outstanding sends, err=%v", stats.sendNackCount, err)
+				}
+			})
+		})
+	}
 }
