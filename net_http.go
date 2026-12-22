@@ -2003,6 +2003,8 @@ type evalResult struct {
 	// materialize is run only for the selected HTTP response. A canceled
 	// parallel HTTP response is released by its attempt context instead.
 	materialize func() error
+	// the response's body was read to its end
+	bodyRead bool
 	// The acquired HTTP owner stays with the lazy result through response
 	// consumption or cancellation, including results from removed dialers.
 	httpPool *clientHttpPool
@@ -2083,6 +2085,7 @@ func newEvalResultFromHttpResponse(response *http.Response, err error, maxBodyBy
 			bodyBytes, readErr := readHttpResponseBody(response, maxBodyBytes)
 			if readErr == nil {
 				result.bodyBytes = bodyBytes
+				result.bodyRead = true
 			}
 			return readErr
 		}
@@ -2119,12 +2122,46 @@ func (self *evalResult) Close() {
 	}
 }
 
+// closeCanceledHttpResponseBody closes the unread body of an HTTP/2 answer
+// whose request context has ended, and returns before it is closed.
+//
+// The end of the context resets the stream, but net/http gives the bytes that
+// came and were not read back to the connection's receive window, which all
+// its requests share, only as the body is read or closed. A body dropped
+// unread kept them for the connection's life: with a window of 448 KiB, a
+// 28-MiB budget's, and the initial 64 KiB, 12 answers of 100 KiB canceled
+// while they waited for the body share, or 300 of 2 KiB that lost a race, left
+// no window, and every later answer on the connection ended at its request's
+// timeout (measured 2026-12-22).
+//
+// Close can wait (net/http of Go 1.27.5, transportResponseBody.Close): it
+// sends the window update under the connection's write mutex, which a write
+// to a socket that takes no bytes holds. So nothing waits for it here. Its
+// own wait ends with that write: once no byte moved for WriteByteTimeout
+// (nativeHttp2Config), or as the connection closes, its pool's drain
+// included, and every write after it fails at once. A request's headers take
+// the same mutex, so meanwhile no request is sent on the connection: the
+// closes that wait are at most the answers it had in flight. Each has dropped
+// its unread bytes before it waits, and holds a goroutine and net/http's
+// stream, with the request's ended context, as net/http's own goroutine does
+// for a canceled stream still open.
+func closeCanceledHttpResponseBody(body io.ReadCloser) {
+	if observed, ok := body.(*strategyDeliveryBody); ok {
+		body = observed.ReadCloser
+	}
+	go HandleError(func() {
+		body.Close()
+	})
+}
+
 // discardAfterContextCancellation releases a result after the request context
-// used to create it has already been canceled. net/http owns
-// HTTP stream/connection cancellation through that context. Calling an unread
-// HTTP/2 response Body.Close here is unsafe: it may wait indefinitely for the
-// connection write mutex. A WebSocket has escaped its handshake context once
-// DialContext returns, so it still needs an explicit close.
+// used to create it has already been canceled. net/http owns HTTP
+// stream/connection cancellation through that context, except for the
+// connection's receive window that an unread HTTP/2 answer holds: closing its
+// body gives that back, apart from the caller, since the close can wait for
+// the connection (closeCanceledHttpResponseBody). A WebSocket has escaped its
+// handshake context once DialContext returns, so it still needs an explicit
+// close.
 func (self *evalResult) discardAfterContextCancellation() {
 	defer self.releaseHttpClient()
 	self.materialize = nil
@@ -2138,7 +2175,11 @@ func (self *evalResult) discardAfterContextCancellation() {
 		wsConn.Close()
 	}
 	if self.response != nil {
+		body := self.response.Body
 		self.response.Body = nil
+		if body != nil && self.response.ProtoMajor == 2 && !self.bodyRead {
+			closeCanceledHttpResponseBody(body)
+		}
 	}
 }
 
