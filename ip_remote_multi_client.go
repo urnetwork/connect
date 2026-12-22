@@ -298,9 +298,10 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
 		MaxFlowCountLiveTimeout: 300 * time.Second,
 		// measured (see the fields); counted only with a FlowMemoryBudget
-		FlowGenerationByteCount:            3584,
+		FlowGenerationByteCount:            3712,
+		FlowAffinityGroupByteCount:         640,
 		FlowRaceByteCount:                  1536,
-		FlowRaceExitByteCount:              768,
+		FlowRaceExitByteCount:              1152,
 		FlowProbeByteCount:                 1856,
 		FlowProbeQuestionByteCount:         352,
 		FlowWindowPathByteCount:            384,
@@ -856,9 +857,10 @@ type MultiClientSettings struct {
 	// a TunnelNat the cap is lowered to the nat's MaxFlowCount (1,169 on the
 	// iOS extension at 32 MiB): every flow crosses the nat, so a generation
 	// past its cap is one the nat has dropped. 16,384, the tunnel nat's own
-	// default cap, bounds a client without one at about 100 MB, at about 6 KB
-	// a generation with its indexes. Non-positive sets no cap of its own: the
-	// tunnel nat's holds when one is set, and none otherwise.
+	// default cap, bounds a client without one at about 60 MB, at up to 3.6 KB
+	// a generation with its indexes (FlowGenerationByteCount). Non-positive
+	// sets no cap of its own: the tunnel nat's holds when one is set, and none
+	// otherwise.
 	MaxFlowCount int
 	// At the cap, a flow of any protocol answered by its last packet and active
 	// within this is live, retired only when every generation held is one, the
@@ -870,7 +872,8 @@ type MultiClientSettings struct {
 	// The ledger the remote route's flow state is counted in
 	// (ip_remote_multi_client_flow_memory.go): on a device, its flows' ledger
 	// (sdk deviceLocalTransferMemory.flowBudget). Each flow generation counts
-	// FlowGenerationByteCount while the flow table holds it; each race of a
+	// FlowGenerationByteCount, and FlowAffinityGroupByteCount for each affinity
+	// group past its first, while the flow table holds it; each race of a
 	// flow across the window's exits FlowRaceByteCount and FlowRaceExitByteCount
 	// an exit while it runs; a flow's SYN retry and its readiness, the pure
 	// TCP control state its source's queue does not charge, their
@@ -889,14 +892,33 @@ type MultiClientSettings struct {
 	// stats windows give way to the flows' work. Nil counts nothing.
 	FlowMemoryBudget *TransferMemoryBudget
 	// What one flow generation retains while the flow table holds it, in
-	// bytes: its update with its context, maps and owned path, its entries in
-	// the path index, the flow table and its activity order, and its affinity
-	// group and join log entries (sendUpdate). Measured 3.1-3.6 KB a
-	// generation (sdk TestMemoryBoundIosNewFlowsBeforeTheWindowConnectsStayInTheLedgers,
-	// heap profile of sendUpdate over rounds of 100 and 136 new flows; the
-	// upper end is a round that grew the path index's map); 3.5 KiB.
-	// Non-positive counts nothing.
+	// bytes, once an exit has taken it: its update and owned path; its entries
+	// in the path index, the flow table, its exit's flows and its first
+	// affinity group; its context, which every flow makes at its first race,
+	// with the channel and map that race leaves in it; its selection of the
+	// exit; its record of the exits it was offered to, 48 B an exit in a list
+	// that doubles; and its SYN's offer and opening. Measured by what the flows
+	// give back when they leave the table (TestMemoryBoundTakenFlowsFitTheirCount),
+	// the index maps just past a doubling, over the five exits of the iOS
+	// extension's window and the ten of Android's at 64 MiB: a tcp flow to a
+	// new destination 2,540-2,620 and 2,880-3,210 B over ipv4 and 2,770-2,860
+	// and 3,130-3,440 over ipv6, the more where it raced them all; a udp flow
+	// 2,140-2,230 B over ipv4 and 2,370-2,400 over ipv6; one an affinity
+	// transition renewed no more. The most is 3,553 B, a tcp flow over ipv6
+	// that raced ten exits, one of nine to its site, whose group has just
+	// outgrown its list, and 64 B more once it kept a refused acknowledgement
+	// (nativeAckReplayEvidence). 3,712 B. A flow no exit has taken yet retains
+	// 1.4-1.7 KB. Non-positive counts nothing.
 	FlowGenerationByteCount ByteCount
+	// What each affinity group of a generation past its first retains, in
+	// bytes: its key in the generation's list, its entry in the group, and the
+	// group itself with its index entry. A flow to an address several server
+	// names resolved to joins one group a base domain, up to four
+	// (maxServerNamesPerIp). Measured 330-490 B a group for the first flow of a
+	// site, and up to 584 over ipv6 where nine flows to it have outgrown the
+	// group's list (TestMemoryBoundTakenFlowsOfASharedAddressFitTheirCount);
+	// 640 B. Non-positive counts nothing.
+	FlowAffinityGroupByteCount ByteCount
 	// What one race of a flow retains beside its exits while it runs, in
 	// bytes: the race with its context, map and response timer, its packet
 	// group, owned path and transport attribution, and its collapse enrolment
@@ -910,8 +932,12 @@ type MultiClientSettings struct {
 	// the exit was offered, and that offer's connect SYN offer, completion,
 	// connected race opening and retained group memory. A race holds one for
 	// each candidate state it holds at once, reused when a candidate leaves.
-	// Measured 724-757 B an exit (the same profiles, 582 and 1,800 exits);
-	// 768 B. Non-positive charges nothing.
+	// Measured 1,044 B an exit of a tcp race, and 1,156 once the exit's stats
+	// window has let go of the offer's receive-ack record, which the offer
+	// still holds (TestMemoryBoundRacingFlowsFitTheirCount, heap profile of 100
+	// flows racing ten silent exits); 1,152 B. A udp race's exits retain less,
+	// about 300 B once their exit acknowledged the datagram. Non-positive
+	// charges nothing.
 	FlowRaceExitByteCount ByteCount
 	// What one provider probe retains while it runs, in bytes: its update,
 	// flow and path (registerProbeFlow). Measured 1.8 KB a probe (sdk
@@ -6724,6 +6750,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 				self.inheritDnsExitHintWithLock(update, ipPath, affinityIpPaths)
 			}
 
+			self.countFlowGroupsWithLock(update, len(affinityIpPaths))
 			followWinner, sawScatter := false, false
 			for _, affinityIpPath := range affinityIpPaths {
 				affinityIp4Path := affinityIpPath.ToIp4Path()
@@ -6849,6 +6876,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 				self.inheritDnsExitHintWithLock(update, ipPath, affinityIpPaths)
 			}
 
+			self.countFlowGroupsWithLock(update, len(affinityIpPaths))
 			followWinner, sawScatter := false, false
 			for _, affinityIpPath := range affinityIpPaths {
 				affinityIp6Path := affinityIpPath.ToIp6Path()
