@@ -13,8 +13,10 @@ package connect
 // comes and goes with the device's provider client, and resolves an extender's
 // identity key to its exchanger through the directory. It also opens the
 // directory's webrtc gate (ExtenderDirectory.SetWebRtcCarrierEnabled) exactly
-// while it holds a client: a webrtc dial with no signaling path can only fail,
-// and a failure counts against the address's other carriers (S9).
+// while it holds a client that has a connection to the platform: a webrtc dial
+// with no signaling path can only fail, and a failure counts against the
+// address's other carriers (S9). A client is set before its first connection and
+// stays set through a lost one, which is when a device dials extenders most.
 //
 // Safe for concurrent use.
 
@@ -29,6 +31,8 @@ type WebRtcExtenderDialSignaling struct {
 	stateLock sync.Mutex
 	manager   *WebRtcManager
 	clientId  Id
+	// closes when the client set is replaced or cleared, nil with none set
+	clientEnd chan struct{}
 
 	// orders the directory gate's updates, so two changes that race apply in
 	// the order their state changed. It guards no state of its own, is always
@@ -48,20 +52,60 @@ func NewWebRtcExtenderDialSignaling(directory *ExtenderDirectory) *WebRtcExtende
 }
 
 // SetClient makes manager, the manager of the client clientId, the one the
-// device's offers go out through, and opens the directory's webrtc gate. A nil
-// manager is ClearClient of whichever client was set.
+// device's offers go out through. The directory's webrtc gate then follows that
+// client's connection. A nil manager is ClearClient of whichever client was set.
 func (self *WebRtcExtenderDialSignaling) SetClient(manager *WebRtcManager, clientId Id) {
+	clientEnd := make(chan struct{})
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		self.manager = manager
-		if manager == nil {
-			self.clientId = Id{}
-		} else {
+		self.clearClientWithLock()
+		if manager != nil {
+			self.manager = manager
 			self.clientId = clientId
+			self.clientEnd = clientEnd
 		}
 	}()
+	if manager == nil {
+		self.applyGate()
+		return
+	}
+	// subscribed ahead of the read the gate makes, so no change falls between
+	_, change := manager.ExtenderCarrierSignaling()
 	self.applyGate()
+	if change != nil {
+		go self.followConnection(manager, change, clientEnd)
+	}
+}
+
+// Moves the gate with the connection of one client, until that client is replaced,
+// cleared or closed.
+func (self *WebRtcExtenderDialSignaling) followConnection(
+	manager *WebRtcManager,
+	change <-chan struct{},
+	clientEnd <-chan struct{},
+) {
+	for {
+		select {
+		case <-clientEnd:
+			return
+		case <-manager.ctx.Done():
+			return
+		case <-change:
+		}
+		_, change = manager.ExtenderCarrierSignaling()
+		self.applyGate()
+	}
+}
+
+// must be called with `stateLock`
+func (self *WebRtcExtenderDialSignaling) clearClientWithLock() {
+	if self.clientEnd != nil {
+		close(self.clientEnd)
+	}
+	self.clientEnd = nil
+	self.manager = nil
+	self.clientId = Id{}
 }
 
 // ClearClient forgets manager when it is still the one set, and closes the
@@ -75,8 +119,7 @@ func (self *WebRtcExtenderDialSignaling) ClearClient(manager *WebRtcManager) {
 		if manager == nil || self.manager != manager {
 			return false
 		}
-		self.manager = nil
-		self.clientId = Id{}
+		self.clearClientWithLock()
 		return true
 	}()
 	if cleared {
@@ -91,6 +134,20 @@ func (self *WebRtcExtenderDialSignaling) HasClient() bool {
 	return self.manager != nil
 }
 
+// Whether an offer has a way out now: a client is set and is connected.
+func (self *WebRtcExtenderDialSignaling) connected() bool {
+	manager := func() *WebRtcManager {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		return self.manager
+	}()
+	if manager == nil {
+		return false
+	}
+	connected, _ := manager.ExtenderCarrierSignaling()
+	return connected
+}
+
 // The directory's gate follows the state as it is when the update runs. An
 // update that read an older state cannot land after a newer one: each reads
 // and applies under gateLock.
@@ -100,7 +157,7 @@ func (self *WebRtcExtenderDialSignaling) applyGate() {
 	}
 	self.gateLock.Lock()
 	defer self.gateLock.Unlock()
-	self.directory.SetWebRtcCarrierEnabled(self.HasClient())
+	self.directory.SetWebRtcCarrierEnabled(self.connected())
 }
 
 // Resolve is the carrier's resolver (WebRtcExtenderExchangerResolver): the

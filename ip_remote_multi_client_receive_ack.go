@@ -168,9 +168,10 @@ func (self receiveAckSilence) offset() time.Duration {
 }
 
 // Whether the packet asks its destination for an answer. An empty TCP segment
-// does not: the app sends one for each answer it gets, and an empty keepalive
-// counts for nothing because providers do not answer them today (TcpSequence).
-// So a silent exit that is sent only those is not convicted no-receive-ack.
+// does not: the app sends one for each answer it gets, and the provider itself
+// answers a keepalive, an older one not at all
+// (ip_remote_multi_client_keepalive_answer.go). So a silent exit that is sent
+// only those is not convicted no-receive-ack.
 func receiveAckAsks(path *IpPath) bool {
 	return path.Protocol != IpProtocolTcp || path.Syn || 0 < path.TcpPayloadByteCount
 }

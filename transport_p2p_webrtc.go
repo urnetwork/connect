@@ -119,6 +119,13 @@ func NewClientSignalSender(client *Client) *ClientSignalSender {
 	}
 }
 
+// Whether the client has a route its signals can leave by, with a channel that
+// closes when that changes. Its first route is a connection to the platform: a peer
+// connection takes signaling to make.
+func (self *ClientSignalSender) signalConnection() (bool, <-chan struct{}) {
+	return self.client.RouteManager().ActiveTransportNotify()
+}
+
 // signalSendNonBlocking marks a signal send that originates on a receive
 // path (a peer's inbound signal producing a response). Per the receive
 // contract (CODESTYLE: receive callbacks must not block), such sends use
