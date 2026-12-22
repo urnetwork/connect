@@ -20589,6 +20589,11 @@ type multiClientChannel struct {
 	// nothing was asked since the exit last delivered. Guarded by stateLock.
 	receiveAckSilenceSerial uint64
 	receiveAckSilenceTime   time.Time
+	// The keepalives sent without an answer yet, and when one was last
+	// answered, which is no delivery (ip_remote_multi_client_keepalive_answer.go).
+	// Guarded by stateLock.
+	keepAlives              keepAliveSends
+	lastKeepAliveAnswerTime time.Time
 	// lastSendAckTime is when the provider last acknowledged one of this
 	// channel's sends at the transfer layer. A send ack proves the local
 	// path, the platform route, and the peer PROCESS are all alive — which is
@@ -21787,7 +21792,7 @@ func (self *multiClientChannel) probeSilentStreak() int {
 		return 0
 	}
 	self.stateLock.Lock()
-	lastReceive := self.lastReceiveAckTime
+	lastReceive := self.lastReceiveTimeWithLock()
 	self.stateLock.Unlock()
 	if !lastReceive.IsZero() && self.silentProbeTime.Load() < lastReceive.UnixNano() {
 		if self.silentProbeStreak.CompareAndSwap(streak, 0) {
@@ -22171,7 +22176,8 @@ func (self *multiClientChannel) hasRecentReceive(window time.Duration) bool {
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return !self.lastReceiveAckTime.IsZero() && time.Since(self.lastReceiveAckTime) < window
+	lastReceiveTime := self.lastReceiveTimeWithLock()
+	return !lastReceiveTime.IsZero() && time.Since(lastReceiveTime) < window
 }
 
 // receivingSiblings reads the parent's receive-side sibling count. nil func (a
@@ -22752,6 +22758,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 	}
 
 	synOffer := self.addSendGroup(sendPacketGroup)
+	self.noteKeepAliveSends(sendPacketGroup.collapseAdmission.update, sendPacketGroup.packets...)
 	sendPacketGroup.connectSynOffer = synOffer
 	synAdmitted := false
 	if synOffer != nil {
@@ -22895,6 +22902,7 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 			receiveOffer receiveAckOffer
 		}
 		synOffer, sendBucketSerial := self.addSend(packetByteCount, parsedPacket.ipPath, &completion.receiveOffer)
+		self.noteKeepAliveSends(parsedPacket.collapseAdmission.update, *parsedPacket)
 		synAdmitted := false
 		if synOffer != nil {
 			defer func() { self.resolveConnectSynAdmission(synOffer, synAdmitted) }()
@@ -25328,7 +25336,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		}
 	}
 
-	receiveProgressTime := self.lastReceiveAckTime
+	receiveProgressTime := self.lastReceiveTimeWithLock()
 	if receiveProgressTime.Before(exitArrivalTime) {
 		receiveProgressTime = exitArrivalTime
 	}
@@ -25637,7 +25645,9 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 						ipPath.receiveReliableToken = peer.reliableReceiveToken
 					}
 					if progress {
-						self.addReceiveAck(ByteCount(len(packet)), probeIngressPath(ipPath))
+						if !self.addKeepAliveAnswer(ipPath, ByteCount(len(packet))) {
+							self.addReceiveAck(ByteCount(len(packet)), probeIngressPath(ipPath))
+						}
 						if ipPath.Syn {
 							self.addReceiveSyn(1)
 						}
