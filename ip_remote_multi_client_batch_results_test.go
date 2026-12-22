@@ -299,15 +299,30 @@ func TestMultiClientBatchResultsOrderedSmtpMembers(t *testing.T) {
 }
 
 // The count-only API must not pay the opt-in per-input indexing allocation.
-// This is the previous grouping loop, using the same parser/group allocator.
+// This is the previous grouping loop, using the same parser/group allocator. It
+// appends its groups itself, as the grouping does: the compiler may then start
+// both lists on the stack, or neither, as under -race.
 func batchResultLegacyGrouping(packets [][]byte) (groups []*ipPacketGroup, rejected [][]byte) {
 	groupsByKey := map[ipPacketFlowKey]*ipPacketGroup{}
 	for _, packet := range packets {
 		var path IpPath
 		payload, err := parseIpPathWithPayloadBorrowed(packet, &path)
-		if err != nil || !appendIpPacketGroupBounded(&groups, groupsByKey, &path, payload, packet, 64, 96*1024) {
-			rejected = append(rejected, packet)
+		key, ok := ipPacketFlowKey{}, false
+		if err == nil {
+			key, ok = ipPacketFlowKeyFromPath(&path)
 		}
+		if !ok {
+			rejected = append(rejected, packet)
+			continue
+		}
+		group := groupsByKey[key]
+		if group != nil && group.hasRoom(packet, 64, 96*1024) {
+			group.add(&path, payload, packet)
+			continue
+		}
+		group = newIpPacketGroup(&path, payload, packet)
+		groupsByKey[key] = group
+		groups = append(groups, group)
 	}
 	return
 }
@@ -341,13 +356,9 @@ func TestMultiClientBatchResultsLegacyGroupingAllocations(t *testing.T) {
 	after := measure(func(packets [][]byte) ([]*ipPacketGroup, [][]byte) {
 		return groupIpPacketsBounded(packets, 64, 96*1024)
 	})
-	// Neither loop's map or index of four flows is on the heap. The prior loop
-	// appends its groups through a pointer, so its list grows there three
-	// times, to one, two and four; the grouping's own list starts on the stack
-	// and is allocated once.
-	const listGrowthCount = 2
-	if after != before-listGrowthCount {
-		t.Fatalf("count-only grouping allocations=%g, prior loop=%g, %d of them its list's growth", after, before, listGrowthCount)
+	// neither loop's map or index of four flows is on the heap
+	if after != before {
+		t.Fatalf("count-only grouping allocations=%g, prior loop=%g", after, before)
 	}
 	t.Logf("count-only grouping allocations: %g per 64-packet burst", after)
 }
