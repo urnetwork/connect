@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -21,13 +22,29 @@ type DialTlsContextFunction = func(ctx context.Context, network string, addr str
 type DialPacketContextFunction = func(ctx context.Context, network string, addr string) (net.PacketConn, error)
 
 // withConnWritePhaseDeadline bounds a synchronous connection write phase by
-// the earlier of the caller deadline and its phase budget. Context cancellation
-// alone cannot interrupt a net.Conn.Write already in progress.
+// the earlier of the caller deadline and its phase budget, and by the end of
+// the caller's context (withConnPhaseDeadline).
 func withConnWritePhaseDeadline(
 	ctx context.Context,
 	conn net.Conn,
 	phaseTimeout time.Duration,
 	write func() error,
+) error {
+	return withConnPhaseDeadline(ctx, conn.SetWriteDeadline, phaseTimeout, write)
+}
+
+// Runs phase, one synchronous exchange on a connection whose deadline
+// setDeadline sets, until the earlier of the caller deadline and phaseTimeout
+// (non-positive for none), or until ctx ends. A net.Conn's read or write in
+// progress sees no context, so the end of ctx moves the deadline into the
+// past: a dial whose owner closed would otherwise hold its connection and its
+// memory for the rest of the phase's budget on a peer that went silent. The
+// deadline is cleared before it returns.
+func withConnPhaseDeadline(
+	ctx context.Context,
+	setDeadline func(deadline time.Time) error,
+	phaseTimeout time.Duration,
+	phase func() error,
 ) (resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -40,19 +57,41 @@ func withConnWritePhaseDeadline(
 			hasDeadline = true
 		}
 	}
-	if !hasDeadline {
-		return write()
+	if hasDeadline {
+		if err := setDeadline(deadline); err != nil {
+			return err
+		}
 	}
-	if err := conn.SetWriteDeadline(deadline); err != nil {
-		return err
-	}
+	interrupted := make(chan struct{})
+	stopInterrupt := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		setDeadline(time.Unix(1, 0))
+	})
 	defer func() {
-		clearErr := conn.SetWriteDeadline(time.Time{})
+		ended := !stopInterrupt()
+		if ended {
+			<-interrupted
+			resultErr = joinCancelError(ctx, resultErr)
+		}
+		// without a deadline of the phase's own, one the caller set stays
+		if !hasDeadline && !ended {
+			return
+		}
+		clearErr := setDeadline(time.Time{})
 		if resultErr == nil {
 			resultErr = clearErr
 		}
 	}()
-	return write()
+	return phase()
+}
+
+// The error of an exchange that failed with ctx canceled: the cancel is the
+// caller's and not the peer's silence, so the error says it too.
+func joinCancelError(ctx context.Context, err error) error {
+	if err == nil || !errors.Is(ctx.Err(), context.Canceled) {
+		return err
+	}
+	return errors.Join(err, ctx.Err(), context.Cause(ctx))
 }
 
 // writeConnPhaseWithDeadline writes the entire buffer within one bounded phase,
