@@ -6,10 +6,12 @@ This directory is the unmodified source distribution of
 - the flight-state change in `association.go`, described below;
 - `reassembly_queue.go`, which clears the references to chunks it has
   delivered or dropped, so a slice's backing array doesn't keep them;
+- `ack_timer.go` and `rtx_timer.go`, whose `close` lets go of the association,
+  since the Go runtime can keep a stopped timer and all its function reaches;
 - `go.mod`'s go version;
 - the added tests `association_cwnd_limited_test.go`,
-  `association_service_window_test.go`, `reassembly_queue_retention_test.go`
-  and `toolchain_compatibility_test.go`;
+  `association_service_window_test.go`, `reassembly_queue_retention_test.go`,
+  `timer_release_test.go` and `toolchain_compatibility_test.go`;
 - the removed upstream `.github/` directory (pion's GitHub workflows and git
   hook scripts; we do not use GitHub Actions) and `AGENTS.md`.
 
