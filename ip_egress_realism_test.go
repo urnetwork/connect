@@ -49,8 +49,14 @@ func newProviderEgressTestFlow(t *testing.T, version int, ipProtocol IpProtocol,
 	var listener *net.TCPListener
 	var err error
 	if ipProtocol == IpProtocolTcp {
-		listener, err = net.ListenTCP(network, &net.TCPAddr{IP: destinationIp})
+		// Go listens with MPTCP where the kernel has it, and an MPTCP socket
+		// refuses options a plain one takes (TCP_SAVE_SYN)
+		var config net.ListenConfig
+		config.SetMultipathTCP(false)
+		var plain net.Listener
+		plain, err = config.Listen(ctx, network, net.JoinHostPort(destinationIp.String(), "0"))
 		if err == nil {
+			listener = plain.(*net.TCPListener)
 			t.Cleanup(func() { listener.Close() })
 			listener.SetDeadline(time.Now().Add(15 * time.Second))
 			f.path.DestinationPort = listener.Addr().(*net.TCPAddr).Port

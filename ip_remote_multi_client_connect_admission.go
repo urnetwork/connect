@@ -4,6 +4,7 @@ package connect
 
 import (
 	"errors"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -14,6 +15,9 @@ import (
 type connectSynOffer struct {
 	started time.Time
 	epoch   uint64
+	// The channel's connectSynDeliveryCount when the offer started: an offer
+	// made before the exit's last delivery is no part of its silence now.
+	deliveryCount uint64
 	// The connect's destination (connectSynDestinationKey), counted among the
 	// attempt's distinct destinations once the offer is evidence. 0 for none.
 	destination uint64
@@ -99,49 +103,132 @@ func connectSynDestinationKey(path *IpPath) uint64 {
 	return max(key, 1)
 }
 
-// Counts the offer's destination among the distinct destinations of the
-// current connect attempt, up to the most any bar or counter reads. Must be
-// called with stateLock, when the offer becomes evidence.
-func (self *multiClientChannel) noteConnectSynDestinationWithLock(offer *connectSynOffer) {
-	addConnectSynDestination(&self.connectSynDestinations, &self.connectSynDestinationCount, offer.destination)
+// Starts the offer's clock once, at its first proof of accepted custody. Must
+// be called with stateLock.
+func (self *multiClientChannel) startConnectSynOfferWithLock(offer *connectSynOffer) {
+	if offer.started.IsZero() {
+		offer.started = self.packetTransferNow()
+		offer.deliveryCount = self.connectSynDeliveryCount
+	}
 }
 
-func addConnectSynDestination(destinations *[verdictRemovalDestinationBucketCount]uint64, count *int, destination uint64) {
-	if destination == 0 {
+// Whether the exit has delivered nothing in order since the offer started.
+// Must be called with stateLock.
+func (self *multiClientChannel) connectSynOfferSilentWithLock(offer *connectSynOffer) bool {
+	return offer.deliveryCount == self.connectSynDeliveryCount
+}
+
+// Adds the offer to the exit's silence, what the no-receive-syn verdict reads:
+// its destination counts among the distinct ones from the offer's start, and
+// that start may be the earliest. Must be called with stateLock, when the
+// offer becomes evidence.
+func (self *multiClientChannel) noteSilentConnectWithLock(offer *connectSynOffer) {
+	if !self.connectSynOfferSilentWithLock(offer) {
 		return
 	}
-	for _, counted := range destinations[:*count] {
-		if counted == destination {
-			return
-		}
+	addConnectSynDestination(&self.connectSynDestinations, &self.connectSynDestinationCount, offer.destination, offer.started)
+	self.recordSilentConnectTimeWithLock(offer.started)
+}
+
+// Must be called with stateLock.
+func (self *multiClientChannel) recordSilentConnectTimeWithLock(started time.Time) {
+	if self.silentConnectTime.IsZero() {
+		self.wakeBlackholeWithLock()
 	}
-	if *count < len(destinations) {
-		destinations[*count] = destination
-		*count += 1
+	if self.silentConnectTime.IsZero() || started.Before(self.silentConnectTime) {
+		self.silentConnectTime = started
 	}
 }
 
-// Rebuilds the attempt's distinct destinations from the evidence that is
-// still unanswered: the opaque completed clock, which keeps every destination
-// folded into it, and each tracked offer without an ordered answer. A connect
-// the exit answered individually, or one proven unwritten, is not silence
-// through the exit, so its destination no longer holds the bar for the
-// others. Bounded by the tracked offers; runs only when evidence is answered
-// or retracted, never per packet. Must be called with stateLock.
-func (self *multiClientChannel) rebuildConnectSynDestinationsWithLock() {
+// Ends the exit's silence: it delivered in order. The connects it has not
+// answered keep their own clocks, but only one offered from now on can be
+// evidence that the exit is silent. The receive path calls it per packet; with
+// no silence to end it is one comparison. Must be called with stateLock.
+func (self *multiClientChannel) endConnectSilenceWithLock() {
+	if self.silentConnectTime.IsZero() {
+		return
+	}
+	self.connectSynDeliveryCount++
+	self.clearConnectSilenceWithLock()
+}
+
+// A destination the exit's silence covers, since the earliest of its connects.
+type connectSynDestination struct {
+	key     uint64
+	started time.Time
+}
+
+// Counts the destination from started, or from the earlier start it already
+// has. The destinations stay in start order, and past the most any bar or
+// counter reads the oldest stay: evidence can arrive out of start order.
+func addConnectSynDestination(destinations *[verdictRemovalDestinationBucketCount]connectSynDestination, count *int, key uint64, started time.Time) {
+	if key == 0 {
+		return
+	}
+	index := slices.IndexFunc(destinations[:*count], func(counted connectSynDestination) bool {
+		return counted.key == key
+	})
+	if index < 0 {
+		index = *count
+		if index == len(destinations) {
+			index -= 1
+			if !started.Before(destinations[index].started) {
+				return
+			}
+		} else {
+			*count += 1
+		}
+	} else if !started.Before(destinations[index].started) {
+		return
+	}
+	for ; 0 < index && started.Before(destinations[index-1].started); index -= 1 {
+		destinations[index] = destinations[index-1]
+	}
+	destinations[index] = connectSynDestination{key: key, started: started}
+}
+
+// When the earliest unanswered connect to each counted destination started,
+// oldest first. Must be called with stateLock.
+func (self *multiClientChannel) connectSynDestinationTimesWithLock() (times [verdictRemovalDestinationBucketCount]time.Time) {
+	for index, destination := range self.connectSynDestinations[:self.connectSynDestinationCount] {
+		times[index] = destination.started
+	}
+	return
+}
+
+// Whether the silence still reaches as many destinations, each for as long, as
+// when stats was sampled. Must be called with stateLock.
+func (self *multiClientChannel) silentDestinationsHoldWithLock(stats *clientWindowStats) bool {
+	if self.connectSynDestinationCount < stats.connectSynDestinationCount {
+		return false
+	}
+	for index, destination := range self.connectSynDestinations[:stats.connectSynDestinationCount] {
+		if destination.started.After(stats.connectSynDestinationTimes[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Rebuilds the exit's silence, its clock and distinct destinations, from the
+// evidence that is still unanswered: the opaque completed clock, which keeps
+// every destination folded into it, and each tracked offer without an ordered
+// answer. A connect the exit answered individually, or one proven unwritten,
+// is not silence through the exit, so its destination no longer holds the bar
+// for the others. Bounded by the tracked offers; runs only when evidence is
+// answered or retracted, never per packet. Must be called with stateLock.
+func (self *multiClientChannel) rebuildConnectSilenceWithLock() {
+	self.silentConnectTime = self.connectSynOpaqueSilentTime
 	self.connectSynDestinations = self.connectSynOpaqueDestinations
 	self.connectSynDestinationCount = self.connectSynOpaqueDestinationCount
 	for _, offer := range self.connectSynCompleted {
 		if offer != nil && !offer.orderedAnswer.Load() {
-			self.noteConnectSynDestinationWithLock(offer)
+			self.noteSilentConnectWithLock(offer)
 		}
 	}
 	for offer := self.connectSynPending; offer != nil; offer = offer.next {
-		if self.connectSynDestinationCount == len(self.connectSynDestinations) {
-			return
-		}
 		if !offer.orderedAnswer.Load() {
-			self.noteConnectSynDestinationWithLock(offer)
+			self.noteSilentConnectWithLock(offer)
 		}
 	}
 }
@@ -173,11 +260,13 @@ func (self *multiClientChannel) trackedRaceOpeningWithLock(source <-chan struct{
 	return nil
 }
 
-// Ends the connect attempt's destination count. Must be called with stateLock.
-func (self *multiClientChannel) clearConnectSynDestinationsWithLock() {
-	self.connectSynDestinations = [len(self.connectSynDestinations)]uint64{}
+// Forgets the exit's silence. Must be called with stateLock.
+func (self *multiClientChannel) clearConnectSilenceWithLock() {
+	self.silentConnectTime = time.Time{}
+	self.connectSynOpaqueSilentTime = time.Time{}
+	self.connectSynDestinations = [len(self.connectSynDestinations)]connectSynDestination{}
 	self.connectSynDestinationCount = 0
-	self.connectSynOpaqueDestinations = [len(self.connectSynOpaqueDestinations)]uint64{}
+	self.connectSynOpaqueDestinations = [len(self.connectSynOpaqueDestinations)]connectSynDestination{}
 	self.connectSynOpaqueDestinationCount = 0
 }
 
@@ -206,12 +295,12 @@ func (self *multiClientChannel) observeConnectSynAdmission(offer *connectSynOffe
 	if offer.finished || offer.linked || offer.orderedAnswer.Load() || offer.epoch != self.connectSynEpoch {
 		return
 	}
-	if offer.started.IsZero() {
-		offer.started = self.packetTransferNow()
-	}
+	self.startConnectSynOfferWithLock(offer)
 	// Earlier opaque completed evidence cannot be retired individually. This
 	// offer cannot move its clock, so only its existing callback needs the token.
-	if !self.connectSynConfirmedTime.IsZero() && !offer.started.Before(self.connectSynConfirmedTime) {
+	// Opaque evidence from before the exit's last delivery is no silence, so
+	// it stands in for no offer made since.
+	if !self.connectSynOpaqueSilentTime.IsZero() && !offer.started.Before(self.connectSynOpaqueSilentTime) {
 		return
 	}
 	offer.next = self.connectSynPending
@@ -221,7 +310,7 @@ func (self *multiClientChannel) observeConnectSynAdmission(offer *connectSynOffe
 	self.connectSynPending = offer
 	offer.linked = true
 	self.recordConnectSynTimeWithLock(offer.started)
-	self.noteConnectSynDestinationWithLock(offer)
+	self.noteSilentConnectWithLock(offer)
 }
 
 // Definite local refusal/expiry removes only this offer. Success, materialized
@@ -240,9 +329,9 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 	if offer.epoch != self.connectSynEpoch {
 		return
 	}
-	if retain && offer.started.IsZero() {
+	if retain {
 		// A terminal callback can prove admission before its public result.
-		offer.started = self.packetTransferNow()
+		self.startConnectSynOfferWithLock(offer)
 	}
 	wasEarliest := self.packetStats.firstUnansweredSendSynTime.Equal(offer.started)
 	// a linked offer counted its destination at admission
@@ -259,7 +348,7 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 		offer.previous, offer.next, offer.linked = nil, nil, false
 	}
 	if retain && !offer.orderedAnswer.Load() {
-		self.noteConnectSynDestinationWithLock(offer)
+		self.noteSilentConnectWithLock(offer)
 		if offer.orderedReturnEligible {
 			for index, completed := range self.connectSynCompleted {
 				if completed == nil || completed.orderedAnswer.Load() {
@@ -269,13 +358,16 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 				}
 			}
 		}
-		addConnectSynDestination(&self.connectSynOpaqueDestinations, &self.connectSynOpaqueDestinationCount, offer.destination)
+		if self.connectSynOfferSilentWithLock(offer) {
+			addConnectSynDestination(&self.connectSynOpaqueDestinations, &self.connectSynOpaqueDestinationCount, offer.destination, offer.started)
+			self.confirmSilentConnectWithLock(offer.started)
+		}
 		self.confirmConnectSynWithLock(offer.started)
 	} else if wasEarliest {
 		self.recomputeConnectSynWithLock()
 	} else if wasLinked {
 		// retracted or already answered: its destination is not silence
-		self.rebuildConnectSynDestinationsWithLock()
+		self.rebuildConnectSilenceWithLock()
 	}
 }
 
@@ -289,11 +381,17 @@ func (self *multiClientChannel) confirmConnectSynWithLock(started time.Time) {
 	self.recordConnectSynTimeWithLock(started)
 }
 
+// The same opaque clock for the offers of the exit's silence. Must be called
+// with stateLock.
+func (self *multiClientChannel) confirmSilentConnectWithLock(started time.Time) {
+	if self.connectSynOpaqueSilentTime.IsZero() || started.Before(self.connectSynOpaqueSilentTime) {
+		self.connectSynOpaqueSilentTime = started
+	}
+	self.recordSilentConnectTimeWithLock(started)
+}
+
 // Publishes the earliest evidence without changing a survivor's deadline.
 func (self *multiClientChannel) recordConnectSynTimeWithLock(started time.Time) {
-	if self.packetStats.firstUnansweredSendSynTime.IsZero() {
-		self.wakeBlackholeWithLock()
-	}
 	if self.packetStats.firstUnansweredSendSynTime.IsZero() || started.Before(self.packetStats.firstUnansweredSendSynTime) {
 		self.packetStats.firstUnansweredSendSynTime = started
 	}
@@ -312,7 +410,7 @@ func (self *multiClientChannel) clearConnectSynWithLock() {
 	self.connectSynConfirmedTime = time.Time{}
 	clear(self.connectSynCompleted[:])
 	self.packetStats.firstUnansweredSendSynTime = time.Time{}
-	self.clearConnectSynDestinationsWithLock()
+	self.clearConnectSilenceWithLock()
 }
 
 // Applies any exact answers published by flow or send-sequence owners before
@@ -348,9 +446,9 @@ func (self *multiClientChannel) recomputeConnectSynWithLock() {
 	self.packetStats.firstUnansweredSendSynTime = first
 	if first.IsZero() {
 		// no unanswered evidence is left: the attempt is over
-		self.clearConnectSynDestinationsWithLock()
+		self.clearConnectSilenceWithLock()
 	} else {
-		self.rebuildConnectSynDestinationsWithLock()
+		self.rebuildConnectSilenceWithLock()
 	}
 }
 
