@@ -1280,6 +1280,10 @@ paths:
         with connected apps and tools.
         The code is tied to the caller session,
         and will be expired with any of the caller's sessions.
+        With neither `uses` nor `duration_minutes` it redeems once and lives a
+        minute: enough for an app to open a page already signed in to its
+        account. Pass it in the page's URL fragment, never in its path or
+        query, which the browser's history and servers' logs keep.
         This is a subset of an OAuth flow. For the full OAuth 2.1 / OpenID
         Connect flow see the `/oauth` routes.
 
@@ -22200,7 +22204,9 @@ components:
             /auth/add-auth) first.
             `already_subscribed`: Stripe still bills a card plan of the
             network; nothing was charged. A canceled one, or any other plan, is
-            no reason to refuse a new one.
+            no reason to refuse a new one. A Pro checkout the network paid
+            in the last two days and that is not credited yet is credited
+            first. One whose payment is still being taken refuses nothing.
             `plan_unavailable`: the plan cannot be sold now (no price or
             product is configured for it).
             `item_unavailable`: the data pack cannot be sold now.

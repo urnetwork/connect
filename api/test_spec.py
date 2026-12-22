@@ -155,6 +155,7 @@ class SpecTest(unittest.TestCase):
                 words = " ".join(text.split())
                 self.assertNotIn("terms for a Pro month", words)
                 self.assertNotIn("can buy `pro_1month`", words)
+                self.assertNotIn("of a Pro month", words)
                 self.assertIn("Team month", words)
         self.assertIn("`pro_1month` is not sold", purchase)
         skus = " ".join(paths["/x402/skus"]["get"]["description"].split())
