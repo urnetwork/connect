@@ -13234,8 +13234,9 @@ paths:
       description: |
         Sends the network's coldkey what registering costs: the live burn plus its fee,
         once per network, only for a network the app prompts to claim. It needs a stored
-        hotkey authorization and a device that could fill the spot (`counts.checked`),
-        when it is asked for and again when it is sent. One that certainly paid nothing
+        hotkey authorization, a device that could fill the spot (`counts.checked`) and
+        registering to be open (`register_after_block`), when it is asked for and again
+        when it is sent. One that certainly paid nothing
         can be asked for again an hour later. It fails closed with no funded key, and when
         the burn has spiked. The network owner's session only.
       operationId: snFleetTopUp
@@ -28140,6 +28141,10 @@ components:
         next_epoch_start_block:
           type: integer
         register_after_block:
+          description: |
+            Registering this network's hotkey opens at this block and closes after
+            `register_before_block`. It can be more than an epoch away. Until then a claim
+            only authorizes, which is free, and a top-up is refused.
           type: integer
         register_before_block:
           type: integer
