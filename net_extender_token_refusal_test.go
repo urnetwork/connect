@@ -244,8 +244,13 @@ func TestExtenderActivatorSpreadsThePostOfARevocation(t *testing.T) {
 	}
 	fixture.pass(0)
 	for range 2 {
-		if maxJitter := <-draws; maxJitter != 5*time.Minute {
-			t.Fatalf("the spread is %s", maxJitter)
+		select {
+		case maxJitter := <-draws:
+			if maxJitter != 5*time.Minute {
+				t.Fatalf("the spread is %s", maxJitter)
+			}
+		default:
+			t.Fatal("the pass posted a family without a draw of its own")
 		}
 	}
 	fixture.pass(3*time.Minute - time.Second)
@@ -287,7 +292,11 @@ func TestExtenderPingReporterStopsWhileItsTokenIsRefused(t *testing.T) {
 	})
 	report := testPingReportWithRtt(t, 7)
 	reporter.Report(report)
-	<-posted
+	select {
+	case <-posted:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the report was not posted")
+	}
 	for range 5 {
 		reporter.Report(report)
 		deadline := time.Now().Add(30 * time.Second)
