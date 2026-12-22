@@ -4855,7 +4855,7 @@ from these passes.
 ### 2026-10-17: partial Pixel iOS32 physical collection — not qualified
 
 The fresh canonical PERF attempt `attempt-02-dm6pile763dc` collected only the
-Pixel `3B161FDJG001KT` control/Wi-Fi DIRECT and H1 observations before failing
+Pixel 8 Pro control/Wi-Fi DIRECT and H1 observations before failing
 closed. Source heads were Connect `620d2821660f8e7795f6c5d61ea74ac219a3ceed`,
 Server `ec3dbdec6205fb3f946514837854f18b101794fb` and SDK
 `c72729efe1bb6dff5e1aa557a035fda3a116b304`. The profile was
@@ -5203,7 +5203,7 @@ is retained alongside the receipts below. Provider identity changes were
 not verified, so this neither confirms nor rules out a bad-provider cause.
 Owners joined, test targets checked absent and owned forward removed.
 
-Pixel `3B161FDJG001KT`, installed app `2026.10.19` / code `1076002883`,
+Pixel 8 Pro, installed app `2026.10.19` / code `1076002883`,
 ordinary signed-in UI, United States, showed H1+ 100% immediately before
 VPN traffic. No experimental SDK budget treatment was installed.
 
@@ -6032,7 +6032,7 @@ remain open; no performance baseline is promoted.
 ## 2026-10-24: hosted H1 device measurements and accepted-SYN custody
 
 The frozen C14 physical campaign reached its first cell: Pixel
-`3B161FDJG001KT`, Wi-Fi, iOS-profile surrogate, H1, provider disabled,
+8 Pro, Wi-Fi, iOS-profile surrogate, H1, provider disabled,
 API-alt disabled, CPU4. The app used 32 MiB for its DeviceLocal target,
 Go soft limit and observed-runtime gate. This is Android evidence; it
 does not measure an iOS extension's total physical footprint.
@@ -6259,7 +6259,7 @@ These are harness preparation failures, not application regressions or memory pa
 
 Four fresh native control/candidate builds were attested against root SDK `54bc6eb37464d58c59fae0414dcd643689025c1c` and Connect `62f7c2c2f245e56ea386599fb18e83f39f2ab769`. The build source/content maps and retained code-input hashes match between arms: this is a same-source A/A collection, not an OLD-versus-NEW code comparison. The actual hosted-H1 campaign attempted 3 of 112 planned cells and stopped after the third failed before readiness; 109 cells did not run. Full device qualification remains incomplete.
 
-The first two cells used Pixel `3B161FDJG001KT`, Wi-Fi, the control arm, and provider disabled. Both final cell records have `memory_eligible=true` and `owners_joined=true`. All memory figures below are retained Go-runtime observations in MiB, not Android PSS/RSS or an iOS extension's total footprint.
+The first two cells used Pixel 8 Pro, Wi-Fi, the control arm, and provider disabled. Both final cell records have `memory_eligible=true` and `owners_joined=true`. All memory figures below are retained Go-runtime observations in MiB, not Android PSS/RSS or an iOS extension's total footprint.
 
 | Profile | Active peak MiB | All-observed peak MiB | Quiet median MiB | Quiet p95 MiB | Fast.com median Mbps | Wikipedia TTFB ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -6272,7 +6272,7 @@ The retained Android64 ready-boundary diagnostics report both `go_limit_bytes` a
 
 The final bracket-bound summaries report complete teardown and no runtime cap breaches. Retained active/quiet event counts were 39/99 (iOS surrogate) and 33/98 (Android); these include multiple observation types and are not independent continuous samples. An earlier `00078` provisional iOS teardown summary was evaluated before its live gate was attached; it must not be interpreted as the final gate. Final Go `00095` and JS `00096` both passed.
 
-The third cell was Galaxy `R5CX21FY6ND`, candidate, cellular, iOS surrogate. Authentication discovery timed out before the password screen and before traffic. A retained credential-free SDK category and the 15-second request deadline establish request expiry, but do not identify DNS, dialing, TLS, headers, or an application defect. Its missing readiness/runtime/cleanup evidence correctly prevented memory qualification and stopped collection. No timeout, cap, schema, or traffic-policy change is justified by this failure alone.
+The third cell was Galaxy S24 Ultra, candidate, cellular, iOS surrogate. Authentication discovery timed out before the password screen and before traffic. A retained credential-free SDK category and the 15-second request deadline establish request expiry, but do not identify DNS, dialing, TLS, headers, or an application defect. Its missing readiness/runtime/cleanup evidence correctly prevented memory qualification and stopped collection. No timeout, cap, schema, or traffic-policy change is justified by this failure alone.
 
 [Closed failed campaign](/private/tmp/urnetwork-c26-native-firstfailure-final.417g8w90/FINAL-CUSTODY.json), SHA-256 `7cf42391a3ea4be2be93dba48be192870fb97506d97fc7128d0273f86e709bd3`: all canonical owners and monitors joined, cache released, 530 input pins matched, and the fresh C26 source-after check matched 41,764 files and two symlinks. [Authentication analysis](/private/tmp/urnetwork-c26-cell003-auth-discovery.PREP.7c5g25yq/REPORT-FINAL.json), SHA-256 `2f8501cedfc15f4402a959f537867f0a0b4352bc783836a32171485866ae191f`. The original 100-page synthetic qualification remains separate; full correctness, full PERF and complete 32/64 MiB physical qualification are still outstanding.
 
