@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -916,6 +918,70 @@ func TestLagCertOptOut(t *testing.T) {
 	if names, tlsCertificate := installed.lifecycle.Certificate(); !slices.Equal(names, testLagCertNames) || tlsCertificate == nil ||
 		!bytes.Equal(tlsCertificate.Certificate[0], installedCertificate.Certificate[0]) {
 		t.Fatalf("served names = %v after opting back in, expected the held certificate", names)
+	}
+}
+
+// Runs once when a log line contains `line`, on the goroutine that logs it.
+type testLagLogHook struct {
+	line string
+	once sync.Once
+	run  func()
+}
+
+func (self *testLagLogHook) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), self.line) {
+		self.once.Do(self.run)
+	}
+	return len(b), nil
+}
+
+// An owner who opts out as the poll installs a certificate takes it down
+// before the poll has worked out when to read next. The poll read the time
+// from the installed certificate, which was gone, and the panic ended it: the
+// extender then served no measurement again until the role restarted. The
+// opt-out runs here at the install's log line (C4).
+func TestLagCertOptOutAsTheCertificateInstalls(t *testing.T) {
+	clock := newTestLagClock()
+	api := newTestLagApi(t)
+	certificate := newTestLagCertificate(t)
+	now := clock.Now()
+	api.setCertResult(&extenderMeasurementCertResult{
+		State: ExtenderMeasurementCertStateIssued,
+		Names: testLagCertNames,
+		ChainPem: newTestLagCa(t).issueFor(
+			t, certificate.PublicKey(), testLagCertNames, now, now.Add(90*24*time.Hour)),
+		KeySha256: certificate.keySha256,
+	})
+	previousWriter := log.Writer()
+	log.SetOutput(&testLagLogHook{
+		line: "measurement certificate installed",
+		run:  func() { certificate.SetEnabled(false) },
+	})
+	t.Cleanup(func() { log.SetOutput(previousWriter) })
+
+	lifecycle := newTestLagLifecycle(t, api, clock, certificate, nil)
+	api.waitPoll()
+	if wait := clock.nextWait(t); wait != time.Hour {
+		t.Fatalf("wait after the opt-out = %s, expected the check timeout", wait)
+	}
+	if names, tlsCertificate := lifecycle.Certificate(); names != nil || tlsCertificate != nil {
+		t.Fatalf("a certificate is presented for %v after the opt-out", names)
+	}
+
+	// on again: the poll reads soon and installs what the operator holds
+	version, _ := certificate.ChangeMonitor().Get()
+	certificate.SetEnabled(true)
+	if wait := clock.nextWait(t); wait != 15*time.Second {
+		t.Fatalf("wait after measurement is on again = %s, expected the offer poll timeout", wait)
+	}
+	clock.advance(15 * time.Second)
+	api.waitPoll()
+	clock.nextWait(t)
+	if current, _ := certificate.ChangeMonitor().Get(); current != version+2 {
+		t.Fatalf("the certificate changed %d times, expected on and installed", current-version)
+	}
+	if names, tlsCertificate := lifecycle.Certificate(); !slices.Equal(names, testLagCertNames) || tlsCertificate == nil {
+		t.Fatalf("served names = %v, expected %v", names, testLagCertNames)
 	}
 }
 
