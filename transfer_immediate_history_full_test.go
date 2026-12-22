@@ -39,6 +39,7 @@ type immediateFullFixture struct {
 
 func newImmediateFullFixture(t *testing.T) *immediateFullFixture {
 	t.Helper()
+	processCounts := GetReceiveSequenceCounts()
 	self := &immediateFullFixture{
 		windowRoundFixture: newWindowRoundFixture(t, func(send *SendBufferSettings) {
 			send.SequenceBufferSize = 256
@@ -59,6 +60,15 @@ func newImmediateFullFixture(t *testing.T) *immediateFullFixture {
 			if tcp := protocolClassTcpPacket(frame.MessageBytes); frame.MessageType == protocol.MessageType_IpIpPacketFromProvider && tcp != nil {
 				self.deliveries[int(binary.BigEndian.Uint32(tcp[4:8]))-immediateFullFirstTcpSequence]++
 			}
+		}
+	})
+	t.Cleanup(func() {
+		// other tests may count into the process's totals too
+		stats, counts := self.receiver.ReceiveStats(), GetReceiveSequenceCounts()
+		if counts.ImmediateInOrderCount-processCounts.ImmediateInOrderCount < stats.ReceiveImmediateInOrderCount ||
+			counts.GapTimeoutCount-processCounts.GapTimeoutCount < stats.ReceiveGapTimeoutCount {
+			t.Errorf("the process counted %+v since %+v, and the receiver alone %d and %d", counts, processCounts,
+				stats.ReceiveImmediateInOrderCount, stats.ReceiveGapTimeoutCount)
 		}
 	})
 	// one Pack each way establishes both sequences

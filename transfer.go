@@ -19999,7 +19999,7 @@ func (self *ReceiveSequence) Run() {
 				return
 			}
 			self.log.Errorf("[r]%s<-%s s(%s) exit gap timeout expected=%d queued=%d age=%s budget=%s\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, self.nextSequenceNumber, expiredGap.sequenceNumber, time.Since(gapHandoff.receivedAt), self.receiveBufferSettings.GapTimeout)
-			self.client.receiveGapTimeoutCount.Add(1)
+			self.client.countReceiveGapTimeout()
 			// the eviction notice: the peer's return stream on this sequence
 			// stays frozen, so its owner moves the flows instead of waiting
 			self.client.receiveGapTimedOut(self.source)

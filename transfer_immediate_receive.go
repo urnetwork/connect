@@ -444,7 +444,7 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 // order would end the stream: only its delivery frees the ranges past it, for
 // this worker and, since the history outlives the worker, for the next.
 func (self *ReceiveSequence) receiveImmediateInOrder(item *receiveItem, full string) (bool, bool) {
-	self.client.receiveImmediateInOrderCount.Add(1)
+	self.client.countReceiveImmediateInOrder()
 	if !self.immediateInOrderLogged {
 		self.immediateInOrderLogged = true
 		self.log.Infof("[r]%s<-%s s(%s) immediate delivery is full (%s): received in order from %d, next=%d\n",
