@@ -154,13 +154,16 @@ func TestQuicSendFlightDatagramAdmissionAckLossAndQueueFailure(t *testing.T) {
 	}
 }
 
-func TestQuicSendFlightPtoMetricsMoveMixedPacketOwnership(t *testing.T) {
+// A probe timeout moves the oldest packets until a probe has something to
+// send. The hook hears each: the flight releases their DATAGRAMs, and retains
+// their STREAM data, which the probes send again, until that is acknowledged.
+func TestQuicSendFlightPtoMovesMixedPacketOwnership(t *testing.T) {
 	flight := newQuicSendFlight()
 	hook := &quicSendFlightHook{flight: flight}
 	packet := func(pn int, frames ...quic.SendFlightFrame) *quic.SendFlightPacket {
 		return &quic.SendFlightPacket{PacketNumber: int64(pn), Frames: frames}
 	}
-	// Two DATAGRAM-only packets precede one STREAM+DATAGRAM packet and PING.
+	// two DATAGRAM-only packets precede one STREAM+DATAGRAM packet and PING
 	for pn := range 3 {
 		if err := flight.trySendDatagram(func([]byte) error { return nil }, make([]byte, 500)); err != nil {
 			t.Fatal(err)
@@ -172,22 +175,22 @@ func TestQuicSendFlightPtoMetricsMoveMixedPacketOwnership(t *testing.T) {
 		hook.SentPacket(packet(pn, frames...))
 	}
 	hook.SentPacket(packet(3, flightPing()))
-	// the 1-RTT probe timeout
-	hook.LossTimerUpdated(true)
-	// QueueProbePacket silently discarded packets0,1,2 to find the STREAM.
-	hook.SentPacket(packet(5, flightStream(0, 0, 400, false)))
-	hook.MetricsUpdated(2)
-	if got := flight.snapshot(); got.DatagramFrames != 0 || got.Failed {
-		t.Fatalf("PTO metrics retained silently discarded datagrams: %+v", got)
+	// the first probe drops packets 0 and 1 to find the STREAM of packet 2
+	for pn := range 3 {
+		hook.MovedPacket(int64(pn))
+		if got := flight.snapshot(); got.DatagramFrames != 2-pn || got.Frames != 1 || got.Bytes != 1000 || got.Failed {
+			t.Fatalf("packet %d moved: %+v", pn, got)
+		}
 	}
+	hook.SentPacket(packet(5, flightStream(0, 0, 400, false)))
+	// the ACK of a moved packet releases nothing: its frames are sent again
 	flightAck(flight, 0, 2)
 	if got := flight.snapshot(); got.DatagramFrames != 0 || got.Frames != 2 || got.Bytes != 1000 || got.Failed {
 		t.Fatalf("first mixed PTO transfer: %+v", got)
 	}
-	// Probe2 drops the old PING and sends the remaining STREAM root. Count
-	// remains2, so MetricsUpdated omits PacketsInFlight (zero in the event).
+	// the second drops the old PING and sends the remaining STREAM root
+	hook.MovedPacket(3)
 	hook.SentPacket(packet(6, flightStream(0, 400, 600, false)))
-	hook.MetricsUpdated(0)
 	flightAck(flight, 3, 3)
 	if got := flight.snapshot(); got.Frames != 2 || got.Bytes != 1000 || got.Failed {
 		t.Fatalf("second PTO transfer: %+v", got)
@@ -195,19 +198,6 @@ func TestQuicSendFlightPtoMetricsMoveMixedPacketOwnership(t *testing.T) {
 	flightAck(flight, 5, 6)
 	if got := flight.snapshot(); got.Frames != 0 || got.Bytes != 0 || got.Failed {
 		t.Fatalf("probe ACK cleanup: %+v", got)
-	}
-}
-
-func TestQuicSendFlightPtoUnobservablePacketFailsClosed(t *testing.T) {
-	flight := newQuicSendFlight()
-	stream := &flightTestStream{ctx: t.Context()}
-	flight.newWriter(stream)
-	hook := &quicSendFlightHook{flight: flight}
-	flightSent(flight, 1, flightStream(0, 0, 20, false))
-	hook.LossTimerUpdated(true)
-	hook.SentPacket(&quic.SendFlightPacket{PacketNumber: 3, Frames: []quic.SendFlightFrame{{Type: quic.SendFlightAckFrame}}})
-	if got := flight.snapshot(); !got.Failed || got.Bytes != 20 || stream.cancelled.Load() == 0 {
-		t.Fatalf("ambiguous PTO released credit: %+v", got)
 	}
 }
 

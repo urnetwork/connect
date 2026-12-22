@@ -9870,6 +9870,10 @@ func (self *SendSequence) processLogicalGroupChunk(
 			sendPack.disposeUnsentGroup(newUnwrittenSendPackError(errNativeSynOpeningSuperseded))
 			return true, true, false
 		}
+		if group.loserReset != nil && group.loserReset.withdraw() {
+			sendPack.disposeUnsentGroup(newUnwrittenSendPackError(errLoserResetOver))
+			return true, true, false
+		}
 		if attempt := group.nativeAckRetry; attempt != nil && attempt.replay {
 			if err := attempt.replayDisposition(self); err != nil {
 				sendPack.disposeUnsentGroup(err)
