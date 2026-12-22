@@ -869,6 +869,17 @@ func dialExtenderQuic(
 		}
 	}()
 
+	// QUIC and the dns translation keep the context they are given for as long
+	// as the carrier lives, which is up to 5 s past its close
+	// (extenderCarrierFinishTimeout). The dial's has values that reach the
+	// transport, and through it a device that can have closed. So they get one
+	// that ends with the dial's and has none of them.
+	carrierCtx, cancelCarrierDial := context.WithCancelCause(context.Background())
+	defer cancelCarrierDial(nil)
+	defer context.AfterFunc(ctx, func() {
+		cancelCarrierDial(context.Cause(ctx))
+	})()
+
 	packetConn, err := openExtenderPacketConn(ctx, connectSettings, udpAddr)
 	if err != nil {
 		// ownership transfers for every non-nil result, including a
@@ -895,7 +906,7 @@ func dialExtenderQuic(
 		// encoder alive while cancellation closes QUIC gracefully, exactly as
 		// the platform h3 dns carrier does.
 		translation, err := NewPacketTranslation(
-			context.WithoutCancel(ctx),
+			context.WithoutCancel(carrierCtx),
 			PacketTranslationModeDns,
 			packetConn,
 			ptSettings,
@@ -923,8 +934,9 @@ func dialExtenderQuic(
 	quicTlsConfig.NextProtos = []string{http3.NextProtoH3}
 	installQuicSendFlight(policy.quicConfig)
 	// a platform connection carried by the extender leaves the device on this one
-	policy.quicConfig.SendNoRoomHook = carrierSendRoomHook(ctx)
-	quicConn, err := quicTransport.Dial(ctx, udpAddr, quicTlsConfig, policy.quicConfig)
+	sendNoRoomHook, releaseSendRoom := releasableCarrierSendRoomHook(ctx)
+	policy.quicConfig.SendNoRoomHook = sendNoRoomHook
+	quicConn, err := quicTransport.Dial(carrierCtx, udpAddr, quicTlsConfig, policy.quicConfig)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1014,6 +1026,7 @@ func dialExtenderQuic(
 		reservation,
 		packetConn.LocalAddr(),
 		udpAddr,
+		releaseSendRoom,
 		closers,
 	), response, nil
 }
@@ -1235,8 +1248,11 @@ type streamConn struct {
 	reservation   *platformTransportBudgetReservation
 	localAddr     net.Addr
 	remoteAddr    net.Addr
-	closers       []func()
-	closeOnce     sync.Once
+	// ends the reports of packets the system had no room for
+	// (releasableCarrierSendRoomHook)
+	releaseSendRoom func()
+	closers         []func()
+	closeOnce       sync.Once
 
 	// held for the length of a read or a write, so that the close takes the
 	// stream over only after the call it interrupted has returned
@@ -1255,17 +1271,19 @@ func newStreamConn(
 	reservation *platformTransportBudgetReservation,
 	localAddr net.Addr,
 	remoteAddr net.Addr,
+	releaseSendRoom func(),
 	closers []func(),
 ) *streamConn {
 	return &streamConn{
-		stream:        stream,
-		writer:        writer,
-		quicTransport: quicTransport,
-		memoryPolicy:  memoryPolicy,
-		reservation:   reservation,
-		localAddr:     localAddr,
-		remoteAddr:    remoteAddr,
-		closers:       closers,
+		stream:          stream,
+		writer:          writer,
+		quicTransport:   quicTransport,
+		memoryPolicy:    memoryPolicy,
+		reservation:     reservation,
+		localAddr:       localAddr,
+		remoteAddr:      remoteAddr,
+		releaseSendRoom: releaseSendRoom,
+		closers:         closers,
 	}
 }
 
@@ -1319,6 +1337,7 @@ func (self *streamConn) Close() error {
 			self.stream.SetReadDeadline(now)
 			self.writer.SetWriteDeadline(now)
 		}()
+		self.releaseSendRoom()
 		finishCtx, finishCancel := context.WithTimeout(context.Background(), extenderCarrierFinishTimeout)
 		claim, charged := self.memoryPolicy.closing(self.reservation, finishCancel)
 		released := make(chan struct{})

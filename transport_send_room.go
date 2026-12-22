@@ -78,6 +78,28 @@ func carrierSendRoomHook(ctx context.Context) func() {
 	return nil
 }
 
+// As carrierSendRoomHook, for a connection that lives on after the platform
+// connection it carries has closed: the one to an extender
+// (extenderCarrierFinishTimeout). release, called at that close, ends the reports
+// and lets go of the send room, which reaches the client's route manager.
+func releasableCarrierSendRoomHook(ctx context.Context) (hook func(), release func()) {
+	sendRoom, _ := ctx.Value(carrierSendRoomContextKey{}).(*carrierSendRoom)
+	if sendRoom == nil {
+		return nil, func() {}
+	}
+	held := &atomic.Pointer[carrierSendRoom]{}
+	held.Store(sendRoom)
+	hook = func() {
+		if sendRoom := held.Load(); sendRoom != nil {
+			sendRoom.noteRefused()
+		}
+	}
+	release = func() {
+		held.Store(nil)
+	}
+	return hook, release
+}
+
 // Moves carriersRefusedAt on, if every registered carrier has been refused.
 // Lock-free, and safe on a nil route manager.
 func (self *RouteManager) noteCarrierRefused() {
