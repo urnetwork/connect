@@ -1156,6 +1156,17 @@ type MultiClientSettings struct {
 	startChannelPingForTest func(start func())
 	CPingTimeout            time.Duration
 	CPingRestTimeout        time.Duration
+	// CPingJitter spreads the continuous pings of the many exits one host
+	// runs. Each exit draws one offset below it when its ping loop starts and
+	// rests until that far past the wall-clock boundaries of
+	// `CPingRestTimeout`, so its ping cadence is unchanged. Zero, the default,
+	// keeps every ping on the boundary, which lets a phone's pings share radio
+	// wakeups with its other aligned timers. On a host that alignment makes
+	// bursts: on Main, 2026-12-22, the exits of all hosted devices pinged on the
+	// same boundaries, and nearly all of connect's waits of over 10 ms for a CPU
+	// came on them. A host that runs many exits, such as the proxy, sets it to
+	// CPingRestTimeout. Non-positive aligns.
+	CPingJitter time.Duration
 	// How often a sticky window on Fixed IP's backup asks whether its fixed
 	// exit is back (ip_remote_multi_client_sticky_backup.go). A minute brings
 	// the fixed exit back soon after it returns at one small request a minute.
@@ -24410,6 +24421,8 @@ func (self *multiClientChannel) ping() {
 	pingTimer := time.NewTimer(self.settings.CPingTimeout)
 	pingTimer.Stop()
 	defer pingTimer.Stop()
+	// this exit's place between the wall-clock boundaries, for the loop's life
+	pingOffset := wakeupOffset(self.settings.CPingJitter)
 	// Set once a ping has been answered. Before that a required-encryption
 	// refusal is the session still coming up, under the evaluation's budget;
 	// after it a refusal means the established session was lost.
@@ -24501,14 +24514,17 @@ func (self *multiClientChannel) ping() {
 		if restTimeout <= 0 {
 			restTimeout = self.settings.CPingTimeout
 		}
+		restOffset := pingOffset
 		// a degraded host rests longer between idle pings (radio wakeups),
 		// which delays only idle-death detection, never a conviction
 		if degradedMode := self.settings.DegradedMode; degradedMode != nil && degradedMode.Load() {
 			if scale := self.settings.DegradedLivenessScale; 1 < scale {
 				restTimeout = time.Duration(float64(restTimeout) * scale)
+				// the offsets spread over the longer rest too
+				restOffset = time.Duration(float64(restOffset) * scale)
 			}
 		}
-		resetWakeupTimer(pingTimer, restTimeout, restTimeout)
+		resetWakeupTimer(pingTimer, restTimeout, restTimeout, restOffset)
 		select {
 		case <-self.ctx.Done():
 			return
