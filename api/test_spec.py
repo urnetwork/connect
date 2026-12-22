@@ -139,10 +139,11 @@ class SpecTest(unittest.TestCase):
         self.assertIn("item_unavailable", card["description"])
 
     def test_gamma_documents_already_subscribed_and_the_deletion_refusal(self):
-        # server controller/gamma_controller.go: a Gamma plan or Gamma renewal
-        # is refused, and a plan's status is covered, with already_subscribed
-        # (the owner, 2026-11-11: never charge twice for the same period);
-        # account deletion waits for a Gamma charge in flight
+        # server controller/gamma_controller.go: a Gamma plan is sold beside
+        # another Pro plan and starts after its paid days (the owner,
+        # 2026-12-22); it is refused, and a plan's status is covered, with
+        # already_subscribed only while another Gamma plan charge pays for the
+        # same days. Account deletion waits for a Gamma charge in flight
         schemas = self.spec["components"]["schemas"]
         paths = self.spec["paths"]
         code = schemas["GammaPaymentError"]["properties"]["code"]
@@ -152,9 +153,11 @@ class SpecTest(unittest.TestCase):
         intent = paths["/pay/gamma/intent"]["post"]
         self.assertIn("already_subscribed", intent["description"])
         self.assertIn("replaces it", intent["description"])
+        self.assertIn("sold beside any other plan", " ".join(intent["description"].split()))
+        self.assertIn("`crypto_other_plan`", intent["description"])
         examples = intent["responses"]["200"]["content"]["application/json"]["examples"]
         self.assertEqual("already_subscribed", examples["renewalBeingCharged"]["value"]["error"]["code"])
-        self.assertEqual("already_subscribed", examples["otherProRenews"]["value"]["error"]["code"])
+        self.assertNotIn("otherProRenews", examples)
 
         status = paths["/pay/gamma/status"]["post"]
         self.assertIn("covered", status["description"])
@@ -164,10 +167,7 @@ class SpecTest(unittest.TestCase):
         self.assertEqual("already_subscribed", covered["error"]["code"])
 
         settings = paths["/pay/gamma/settings"]["post"]
-        self.assertIn("already_subscribed", settings["description"])
-        refused = settings["responses"]["200"]["content"]["application/json"]["examples"]["otherProRenews"]["value"]
-        self.assertEqual(False, refused["auto_renew"])
-        self.assertEqual("already_subscribed", refused["error"]["code"])
+        self.assertNotIn("already_subscribed", settings["description"])
 
         delete = paths["/auth/network-delete"]["post"]
         self.assertIn("Pay with Gamma charge in flight", delete["description"])
@@ -205,7 +205,6 @@ class SpecTest(unittest.TestCase):
         self.assertEqual("renew", charging["charging"][0]["purpose"])
         self.assertEqual("confirming", charging["charging"][0]["status"])
         self.assertIn("charged this once", charging["notice"])
-        self.assertEqual([], examples["otherProRenews"]["value"]["charging"])
         defaults = settings["get"]["responses"]["200"]["content"]["application/json"]["examples"]["defaults"]["value"]
         self.assertEqual([], defaults["charging"])
 

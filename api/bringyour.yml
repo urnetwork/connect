@@ -6719,12 +6719,12 @@ paths:
 
         A plan is never charged for days another Pro payment pays for:
 
-        - Beside another Pro subscription that renews (the App Store, Google
-          Play, or a card subscription, also one whose renewal Stripe is still
-          retrying), a plan is refused (`already_subscribed`); a prepaid
-          crypto year refuses nothing. A plan started before such a
-          subscription began waits while it pays for the days the plan would
-          buy, and is charged only if it ends before the purchase expires.
+        - A plan is sold beside any other plan, and starts when the days
+          already paid for end, or at the payment when that is later. A free
+          trial delays nothing. Once the plan is paid, the server turns the
+          renewal of the other plan off where it can (a card or Google Play
+          plan); `crypto_other_plan` in /subscription/balance names it, and
+          says when only the customer can cancel it (the App Store).
         - A plan bought while the network's Gamma renewal (or an automatic
           upgrade at the client limit) waits to be charged replaces it: the
           renewal waits while the purchase is open, is voided once the
@@ -6739,8 +6739,6 @@ paths:
           deposit can pay is charged and the other is not. Its status says so
           (`already_subscribed`).
 
-        Otherwise a plan bought while the network has a paid Gamma plan starts
-        at once, as an upgrade; the rest of the paid term is not carried over.
         A data pack is not Pro, and is sold beside any of these.
 
         A refusal returns `error` with a 200 (GammaPaymentError):
@@ -6748,8 +6746,8 @@ paths:
         is off while the deposit cannot already pay: `mint_unavailable_reason`
         says why), `plan_unavailable`, `item_unavailable`,
         `guest_sign_in_required` (plans only), `offer_unavailable`,
-        `already_subscribed` (plans only: another Pro subscription renews, or
-        a Gamma payment for the network's Pro plan is being charged),
+        `already_subscribed` (plans only: a Gamma payment for the network's
+        Pro plan is being charged),
         `invalid_email`, `deposit_coldkey_mismatch` (every hotkey of the
         account belongs to another coldkey), `rate_limited` or
         `start_failed`.
@@ -6877,12 +6875,6 @@ paths:
                     error:
                       code: already_subscribed
                       message: "A Gamma payment for your Pro plan is being charged now (its renewal, an upgrade at your client limit, or a plan you bought), so no Gamma payment was started: paying for a plan as well would charge you twice for the same days. Check again in a few minutes, once it is paid."
-                otherProRenews:
-                  summary: A plan beside another Pro subscription that renews
-                  value:
-                    error:
-                      code: already_subscribed
-                      message: "You already have a Pro subscription that renews, so no Gamma payment was started: paying with Gamma as well would charge you twice for the same days. Cancel that subscription, then pay with Gamma once it has ended."
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
@@ -6943,9 +6935,7 @@ paths:
         - covered, a plan only: `seen` (`pending` with no gamma at the hotkey
           yet) with `error.code` `already_subscribed`. Another payment pays
           for the days the plan would buy, so it is not charged now, whatever
-          the deposit holds; `error.message` says which: another Pro
-          subscription pays for or still bills those days (the plan is charged
-          only if that one ends before `expires_at`), another Gamma payment for
+          the deposit holds; `error.message` says which: another Gamma payment for
           the network's Pro plan is being charged (if that one is paid, this
           one is not), or another Gamma plan was paid after this purchase
           started (it is never charged; unspent gamma stays in the deposit).
@@ -7113,12 +7103,9 @@ paths:
         decimal amount of gamma; "0" or "" removes it). A field left out is
         unchanged. The answer is the settings as they now are; a refusal
         returns `error` and applies nothing in the request:
-        `item_unavailable`, `invalid_request`, or `already_subscribed` for
-        `auto_renew: true` while another Pro subscription of the network
-        renews (the App Store, Google Play, or a card subscription, also one
-        whose renewal Stripe is still retrying): both would bill the same
-        days. That answer carries the settings unchanged. Turning automatic
-        renewal off is always allowed. Network credential only.
+        `item_unavailable` or `invalid_request`. Automatic renewal can be
+        turned on beside another Pro subscription: it charges nothing for days
+        that one pays for (see GET). Network credential only.
 
         Turning a switch off cancels the open automatic charges it governs
         that are not yet sent to the chain: the renewal waiting at the end of
@@ -7173,21 +7160,6 @@ paths:
                         amount_gamma: "5"
                         status: confirming
                     notice: "The renewal of your plan (URnetwork Pro monthly, 5 gamma) was already being charged when you turned this off. A payment already sent to the chain can't be recalled, so it can still be charged this once, but none after it while the switch is off."
-                otherProRenews:
-                  summary: Renewal not turned on beside another renewing subscription
-                  value:
-                    auto_renew: false
-                    auto_topup: true
-                    topup_item_id: data_1tib
-                    monthly_limit_gamma: ""
-                    month_spent_gamma: "0"
-                    renew_plan: monthly
-                    deposit_hotkey: "<deposit_hotkey>"
-                    deposit_hotkeys: ["<deposit_hotkey>"]
-                    charging: []
-                    error:
-                      code: already_subscribed
-                      message: "You have another Pro subscription that renews, so Gamma renewal was not turned on: both would charge you for the same days. Cancel that subscription, then turn Gamma renewal on once it has ended."
         "401":
           description: Missing or invalid bearer token.
         "403":
@@ -7256,8 +7228,10 @@ paths:
         at the gamma price of the 1 TiB data pack, rounded down to a whole
         MiB (`data_bytes`); with `plan` (`monthly` or `yearly`) it buys that
         Pro plan at the caller's price, when the claimable amount covers it,
-        and the rest stays claimable. Credit follows within a minute: poll
-        /pay/gamma/status with `intent_id` and `status_token`.
+        and the rest stays claimable. A claimed plan starts when the days
+        already paid for end, and turns another plan's renewal off, as a
+        purchase does (/pay/gamma/intent). Credit follows within a minute:
+        poll /pay/gamma/status with `intent_id` and `status_token`.
 
         One hotkey's claims are serialized, so the same gamma is claimed
         once; a second claim answers `nothing_to_claim`. Refusals return
@@ -7265,9 +7239,8 @@ paths:
         challenge for this hotkey and service), `claim_expired`,
         `signature_invalid`, `deposit_hotkey`, `nothing_to_claim`,
         `insufficient_gamma` (the plan costs more than is claimable),
-        `plan_unavailable`, `already_subscribed` (another Pro subscription
-        renews, or a Gamma plan charge is in flight), `asset_unavailable`,
-        `rate_limited`, `start_failed`.
+        `plan_unavailable`, `already_subscribed` (a Gamma plan charge is in
+        flight), `asset_unavailable`, `rate_limited`, `start_failed`.
 
         A signed challenge claims once for each `plan`: a claim sent again
         with the same challenge and plan, with any idempotency key or none, is
@@ -21550,8 +21523,9 @@ components:
           $ref: "#/components/schemas/CryptoTerm"
         crypto_other_plan:
           description: |
-            Another Pro plan of the network that renewed when its crypto plan
-            was credited: turned off by the server, or for the customer to
+            Another Pro plan of the network that renewed when a plan it paid
+            for with a coin or with gamma was credited: turned off by the
+            server, or for the customer to
             cancel. Absent before the credit, when no other plan renewed, when
             the customer had canceled it already, and from older servers. With
             several plans, one that still renews is named first.
@@ -30674,9 +30648,10 @@ components:
     CryptoOtherPlan:
       type: object
       description: |
-        A plan that renews beside a credited crypto plan. The server turns its
-        renewal off where it can (a card plan or trial, Google Play, Gamma);
-        only the customer can cancel one in the App Store.
+        A plan that renews beside a credited crypto plan, or one paid with
+        gamma. The server turns its renewal off where it can (a card plan or
+        trial, Google Play, Gamma); only the customer can cancel one in the App
+        Store.
       required:
         - store
         - trial
@@ -35120,10 +35095,8 @@ components:
             `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
             `guest_sign_in_required`, `invalid_email`, `rate_limited`,
             `start_failed` and `quote_expired`; `already_subscribed`: a plan
-            (or Gamma renewal) refused, or a plan's status covered, because
-            another payment pays for or bills the same days (another Pro
-            subscription that renews, or another Gamma payment for the
-            network's Pro plan); and Gamma's own:
+            refused, or a plan's status covered, because another Gamma payment
+            for the network's Pro plan pays for the same days; and Gamma's own:
             `insufficient_gamma`: the deposit holds, or held when we spent,
             less gamma than the price.
             `daily_cap_exceeded`: the deposit's daily spend cap does not
