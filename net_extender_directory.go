@@ -496,6 +496,11 @@ type extenderDirectoryRecord struct {
 	// on, which is a record the client uses (net_extender_directory_gated_block.go).
 	// Per process, never stored
 	connectDrawn bool
+	// whether the record is in one of the feed's partitions, and the hash that
+	// says which, zero until it is needed
+	// (net_extender_directory_feed_partition.go)
+	feedOpen         bool
+	feedPartitionSum uint64
 
 	// the store's encoding of `record` and of `revocation`, and the message
 	// each encodes: current while that message is still the one held, so a
@@ -839,6 +844,9 @@ type ExtenderDirectory struct {
 	// test seam only, nil otherwise: runs before each stored record is judged
 	// under new root keys, on the goroutine that judges it (judgeWithLock)
 	judgeHook func()
+	// test seam only, nil otherwise: runs each time the whole open tier is
+	// read, under the state lock
+	openTierReadHook func()
 	// the live connections through each address (SetInUse), by ip whether or
 	// not the address is known: a connection outlives a reset that dropped
 	// its address, and its release must still balance its hold once the
@@ -883,8 +891,9 @@ type ExtenderDirectory struct {
 	promptVersion uint64
 	savedVersion  uint64
 	// the live subscriptions of Subscribe, which the feed server of phase 5a
-	// streams from
-	subscriptions map[*extenderDirectorySubscription]bool
+	// streams from, and what they have queued; nil with none. Replaced under
+	// the state lock and read with none (net_extender_directory_queued.go)
+	subscribers atomic.Pointer[extenderDirectorySubscribers]
 
 	// the active tier index (net_extender_directory_tier.go): the keys of
 	// each pool, the earliest time a pooled record changes pool with the
@@ -908,6 +917,9 @@ type ExtenderDirectory struct {
 	// the secret the feed sample is partitioned by (Q2): the setting, or one
 	// drawn at construction
 	partitionSecret []byte
+	// the open tier in those partitions, for the feed's streams
+	// (net_extender_directory_feed_partition.go)
+	feedPartitions extenderFeedPartitions
 	// the gated-preferred connection policy (net_extender_directory_gated.go,
 	// EXTENDER-UPDATE2 §1.1); its zero value is the policy off
 	gated extenderGatedState
@@ -955,7 +967,6 @@ func NewExtenderDirectory(
 		ipInUseCounts:        map[netip.Addr]int{},
 		keyHexRecords:        map[string]*extenderDirectoryRecord{},
 		ipAddresses:          map[netip.Addr]*extenderDirectoryAddress{},
-		subscriptions:        map[*extenderDirectorySubscription]bool{},
 		keptKeyHexes:         map[string]bool{},
 		maxActiveRecordCount: settings.MaxActiveRecordCount,
 		partitionSecret:      slices.Clone(settings.PartitionSecret),
@@ -1422,8 +1433,8 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 	// record goes to no subscriber whatever source it came from (Q1): the
 	// subscribers are the feed stream and the mesh, the open channels, and a
 	// durable record that reached them once would be enumerable from then on
-	if 0 < len(self.subscriptions) && ExtenderRecordOpen(body) {
-		self.publishWithLock(&protocol.ExtenderGossipMessage{
+	if self.subscribed() && ExtenderRecordOpen(body) {
+		self.publishWithLock(body.PublicKey, &protocol.ExtenderGossipMessage{
 			Message: &protocol.ExtenderGossipMessage_Record{Record: record},
 		})
 	}
@@ -1523,8 +1534,8 @@ func (self *ExtenderDirectory) applyVerifiedRevocation(
 	self.unvouchRevokedWithLock(body)
 	self.tierUpdateWithLock(keyHex, now)
 	self.noteEventWithLock(source, now)
-	if 0 < len(self.subscriptions) {
-		self.publishWithLock(&protocol.ExtenderGossipMessage{
+	if self.subscribed() {
+		self.publishWithLock(body.PublicKey, &protocol.ExtenderGossipMessage{
 			Message: &protocol.ExtenderGossipMessage_Revocation{Revocation: revocation},
 		})
 	}
@@ -1548,18 +1559,14 @@ func (self *ExtenderDirectory) Subscribe() (<-chan *protocol.ExtenderGossipMessa
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		self.subscriptions[subscription] = true
+		self.addSubscriptionWithLock(subscription)
 		self.settleHeldWithLock()
 	}()
 	unsubscribe := func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		delete(self.subscriptions, subscription)
+		self.removeSubscriptionWithLock(subscription)
 		self.settleHeldWithLock()
-		if !subscription.closed {
-			subscription.closed = true
-			close(subscription.messages)
-		}
 	}
 	return subscription.messages, unsubscribe
 }
@@ -1569,8 +1576,10 @@ func (self *ExtenderDirectory) Subscribe() (<-chan *protocol.ExtenderGossipMessa
 // deadlock and cannot re-enter the directory, and doing it here keeps the
 // delivery in the same critical section as the apply, so no subscriber can see
 // two applies out of order.
-func (self *ExtenderDirectory) publishWithLock(message *protocol.ExtenderGossipMessage) {
-	for subscription := range self.subscriptions {
+func (self *ExtenderDirectory) publishWithLock(publicKey []byte, message *protocol.ExtenderGossipMessage) {
+	subscribers := self.subscribers.Load()
+	subscribers.published.add(newExtenderPublishedMessage(publicKey, message))
+	for _, subscription := range subscribers.subscriptions {
 		select {
 		case subscription.messages <- message:
 		default:
@@ -1587,9 +1596,7 @@ func (self *ExtenderDirectory) publishWithLock(message *protocol.ExtenderGossipM
 					draining = false
 				}
 			}
-			subscription.closed = true
-			close(subscription.messages)
-			delete(self.subscriptions, subscription)
+			self.removeSubscriptionWithLock(subscription)
 		}
 	}
 }
@@ -1662,43 +1669,25 @@ func (self *ExtenderDirectory) SampleRecords(
 // what makes the partitions reproducible whatever order the map hands the
 // keys in.
 func (self *ExtenderDirectory) openKeyHexesWithLock(now time.Time) []string {
+	if self.openTierReadHook != nil {
+		self.openTierReadHook()
+	}
 	keyHexes := []string{}
 	for keyHex, keyRecord := range self.keyHexRecords {
-		if keyRecord.record == nil || keyRecord.recordBody == nil {
-			continue
+		if self.keyRecordOpenWithLock(keyRecord) && !self.keyRecordExpiredWithLock(keyRecord, now) {
+			keyHexes = append(keyHexes, keyHex)
 		}
-		if self.keyRecordRevokedWithLock(keyRecord) || self.keyRecordExpiredWithLock(keyRecord, now) {
-			continue
-		}
-		if !ExtenderRecordOpen(keyRecord.recordBody) {
-			continue
-		}
-		keyHexes = append(keyHexes, keyHex)
 	}
 	slices.Sort(keyHexes)
 	return keyHexes
 }
 
-// Whether the feed may stream the record of `publicKey` to a subscriber at
-// `vantage` (Q2): it is in the open tier and in the vantage's feed partition,
-// as SampleRecords would place it now. A record outside the partition is as
-// unseen on the stream as it is in the sample, so a subscriber that stays
-// connected through a whole drip rotation still learns its partition and no
-// more. A key the directory does not hold, or holds revoked, expired or
-// gated, is not streamed.
-func (self *ExtenderDirectory) OpenPartitionContains(vantage []byte, publicKey []byte) bool {
-	keyHex := hex.EncodeToString(publicKey)
-	now := self.settings.Now()
-
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-
-	keyHexes := self.openKeyHexesWithLock(now)
-	if !slices.Contains(keyHexes, keyHex) {
-		return false
-	}
-	members, _, _ := ExtenderPartitionMembers(self.partitionSecret, ExtenderChannelFeed, vantage, keyHexes)
-	return slices.Contains(members, keyHex)
+// Whether a key holds a record of the open tier that is not revoked, expired
+// or not.
+func (self *ExtenderDirectory) keyRecordOpenWithLock(keyRecord *extenderDirectoryRecord) bool {
+	return keyRecord.record != nil && keyRecord.recordBody != nil &&
+		!self.keyRecordRevokedWithLock(keyRecord) &&
+		ExtenderRecordOpen(keyRecord.recordBody)
 }
 
 // balanceRecordsByIpFamily orders records so that taking a prefix of any length
@@ -3088,11 +3077,17 @@ func (self *ExtenderDirectory) keyRecordExpiredWithLock(
 // record with none never does. A vouched key expires by the same rule
 // (net_extender_directory_vouch.go).
 func (self *ExtenderDirectory) recordExpireTimeExpiredWithLock(expireTimeMs uint64, now time.Time) bool {
+	expireTime, expires := self.recordExpireTime(expireTimeMs)
+	return expires && expireTime.Before(now)
+}
+
+// The last time a record with this expiry has not expired, with the configured
+// skew, if it has one.
+func (self *ExtenderDirectory) recordExpireTime(expireTimeMs uint64) (expireTime time.Time, expires bool) {
 	if expireTimeMs == 0 {
-		return false
+		return time.Time{}, false
 	}
-	expireTime := time.UnixMilli(int64(expireTimeMs)).Add(self.settings.RecordExpireSkew)
-	return expireTime.Before(now)
+	return time.UnixMilli(int64(expireTimeMs)).Add(self.settings.RecordExpireSkew), true
 }
 
 // Whether an identity is merely expired: a verified record, not revoked, past
@@ -3940,6 +3935,7 @@ func (self *ExtenderDirectory) clearEntriesWithLock() {
 	self.tierPoolKeyHexes = [extenderTierPoolCount][]string{}
 	self.tierSweepTime = time.Time{}
 	self.tierNearVersion += 1
+	self.feedPartitions = extenderFeedPartitions{}
 }
 
 // The coalescing save loop (E1). It waits for a change, then waits out the

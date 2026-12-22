@@ -358,6 +358,9 @@ const (
 	// its device had no user activity for the idle trim time, and the window
 	// kept another exit (ip_remote_multi_client_idle_trim.go)
 	windowRemovalIdleTrim
+	// a hole in its return stream outlived the gap timeout: a verdict to every
+	// other reader (windowRemovalCauseOf), counted apart
+	windowRemovalReceiveGap
 	windowRemovalCauseCount
 )
 
@@ -379,6 +382,8 @@ func (self windowRemovalCause) String() string {
 		return "closed"
 	case windowRemovalIdleTrim:
 		return "idle_trim"
+	case windowRemovalReceiveGap:
+		return "receive_gap"
 	default:
 		return "unknown"
 	}

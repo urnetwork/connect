@@ -290,7 +290,7 @@ func (self *RemoteUserNatMultiClient) retainNativeAckRetry(group *parsedPacketGr
 	owner.credit, owner.memoryByteCount = credit, envelope
 	owner.attempt = *attempt
 	owner.packet = MessagePoolCopy(group.packets[0].packet)
-	owner.inputSource, owner.provideMode, owner.pin = source, mode, group.pin
+	owner.inputSource, owner.provideMode, owner.pin = source, mode, group.pin()
 	owner.installation = owner.attempt.gate.watch(&owner.waiter, self.flowReaperWake)
 	self.appendNativeAckRetryWithLock(owner)
 	update.stateLock.Unlock()
@@ -387,7 +387,7 @@ func (self *RemoteUserNatMultiClient) processNativeAckRetry(owner *tcpNativeAckR
 		path, payload, err := ParseIpPathWithPayload(packet)
 		accepted := false
 		if err == nil {
-			group := &parsedPacketGroup{ipPath: path, pin: owner.pin, byteCount: ByteCount(len(packet)), nativeAckRetry: &retry,
+			group := &parsedPacketGroup{ipPath: path, pinAppId: owner.pin.appId, pinSite: owner.pin.site, byteCount: ByteCount(len(packet)), nativeAckRetry: &retry,
 				measurement: update.exitPinned,
 				packets:     []parsedPacket{{packet: packet, ipPath: path, payload: payload, pin: owner.pin}}}
 			admission := ipPacketGroupAdmission{expectedUpdate: update, expectedEpoch: retry.epoch}

@@ -108,6 +108,10 @@ type PlatformTransportBudget struct {
 	// the waits are being passed, and a pass changed the claims
 	admissionWaitsPassing bool
 	admissionWaitsChanged bool
+	// the claims of closed carriers that live on only to deliver what was
+	// written before their close, each with what ends it early (setClosing).
+	// Kept on the root, guarded by its mutex.
+	closingClaims map[*platformTransportBudgetReservation]context.CancelFunc
 
 	// the capacity its owner withholds from admission (SetWithheld): claims
 	// the owner has decided not to spend, such as a provider's family
@@ -253,6 +257,7 @@ func newPlatformTransportBudget(
 	} else {
 		budget.notify = make(chan struct{})
 		budget.admissionWaits = map[*platformTransportBudgetAdmissionWait]bool{}
+		budget.closingClaims = map[*platformTransportBudgetReservation]context.CancelFunc{}
 	}
 	return budget
 }
@@ -970,6 +975,7 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 			return true
 		}
 		self.requestPreemptionLocked(false)
+		budget.root.endClosingClaimsLocked()
 		notify := budget.root.notify
 		budget.root.mutex.Unlock()
 
@@ -1040,6 +1046,7 @@ func (self *platformTransportBudgetAdmissionWait) passLocked() {
 	if self.ctx.Err() == nil && !reservation.closed && !reservation.acquired {
 		if !reservation.canAcquireHierarchyLocked() {
 			reservation.requestPreemptionLocked(false)
+			root.endClosingClaimsLocked()
 			root.admissionWaits[self] = true
 			return
 		}
@@ -1091,6 +1098,7 @@ func (self *platformTransportBudgetReservation) tryAcquire(leaveH1Capacity bool)
 			transportCount++
 		}
 		if !claim.capacityFitsLocked(byteCount, transportCount) {
+			budget.root.endClosingClaimsLocked()
 			return false
 		}
 	}
@@ -1099,6 +1107,64 @@ func (self *platformTransportBudgetReservation) tryAcquire(leaveH1Capacity bool)
 	}
 	budget.notifyChangedLocked()
 	return true
+}
+
+// setClosing marks an acquired claim whose carrier has been closed and lives on
+// only to deliver what was written before the close. The claim stays charged,
+// since the carrier still holds its memory, but it holds nobody up: the first
+// claim refused for capacity calls finish, which must not block or call the
+// budget, and the carrier's owner then releases it. Release ends the mark.
+func (self *platformTransportBudgetReservation) setClosing(finish context.CancelFunc) {
+	if self == nil {
+		return
+	}
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	if self.closed {
+		return
+	}
+	budget.root.closingClaims[self] = finish
+	// a claim that is already waiting asks again, and ends this one
+	budget.notifyChangedLocked()
+}
+
+// Ends every closing claim. Called on the root with its mutex held, by a claim
+// refused for capacity.
+func (self *PlatformTransportBudget) endClosingClaimsLocked() {
+	for _, finish := range self.closingClaims {
+		finish()
+	}
+}
+
+// tryAcquireAfterClosing is TryAcquire, except that it waits for the closing
+// claims its refusal ends (setClosing). Those wait for nothing but this host,
+// so unlike any other capacity they cannot be waiting on the caller.
+func (self *platformTransportBudgetReservation) tryAcquireAfterClosing(ctx context.Context) bool {
+	if self == nil {
+		return true
+	}
+	root := self.budget.root
+	for {
+		// before the attempt, so that a release after it wakes this
+		notify := self.budget.CapacityNotify()
+		if self.TryAcquire() {
+			return true
+		}
+		closing := func() bool {
+			root.mutex.Lock()
+			defer root.mutex.Unlock()
+			return 0 < len(root.closingClaims) || notify != root.notify
+		}()
+		if !closing {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-notify:
+		}
+	}
 }
 
 // TryAcquireOrPreempt is one pass of Acquire that never waits: it admits the
@@ -1143,6 +1209,7 @@ func (self *platformTransportBudgetReservation) TryAcquireOrPreempt(fallback boo
 		return true, false, budget.root.notify
 	}
 	preempting = self.requestPreemptionLocked(fallback)
+	budget.root.endClosingClaimsLocked()
 	if deferred := fallback && !preempting; self.deferred != deferred {
 		for claim := self; claim != nil; claim = claim.parent {
 			claim.deferred = deferred
@@ -1320,4 +1387,5 @@ func (self *platformTransportBudgetReservation) releaseLocked() {
 	self.pending = false
 	self.acquired = false
 	delete(budget.reservations, self)
+	delete(budget.root.closingClaims, self)
 }

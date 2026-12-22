@@ -133,7 +133,7 @@ func memoryBoundMultiClientFirstOfferLeafOf(frames []runtime.Frame) string {
 	return "other"
 }
 
-// A key's bytes in its allocation class: 64 for an Ip4Path, 80 for an Ip6Path.
+// A key's bytes in its allocation class: 48 for an Ip4Path, 80 for an Ip6Path.
 func memoryBoundMultiClientFirstOfferKeyByteCount(version int) int64 {
 	size := unsafe.Sizeof(Ip4Path{})
 	if version == 6 {
@@ -282,6 +282,138 @@ func TestMemoryBoundMultiClientFirstOfferGenerationMakesNoContext(t *testing.T) 
 		if site.allocByteCount != 0 {
 			t.Errorf("v%d: the first offers of %d new flows made contexts for their generations: %d bytes in %d objects (%d a flow), %d still in use",
 				version, flowCount, site.allocByteCount, site.allocObjectCount, site.allocByteCount/flowCount, site.inUseByteCount)
+		}
+	}
+}
+
+// A new flow's first packet had its path four times, 160 bytes each: the
+// packet group's canonical path and its packet's own, the send's copy of that
+// one and the generation's of the first. The one path the group owns must
+// serve all four, and alias no packet: the generation holds it for the flow's
+// life, long after the packet's buffer is another packet's.
+func TestMultiClientFirstOfferHoldsOnePathAFlow(t *testing.T) {
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		pooled := memoryBoundMultiClientFirstOfferSyns(version, 1, 20000, 0)[0]
+		packet := append([]byte(nil), pooled...)
+		MessagePoolReturn(pooled)
+		want, err := ParseIpPath(packet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var generationPath, groupPath, packetPath *IpPath
+		multiClient.beforePacketGroupGateForTest = func(update *multiClientChannelUpdate, _ *multiClientChannel, group *parsedPacketGroup) {
+			generationPath, groupPath, packetPath = update.ipPath, group.ipPath, group.packets[0].ipPath
+		}
+		multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network, [][]byte{packet}, 0)
+		if generationPath == nil {
+			t.Fatalf("v%d: the SYN reached no generation", version)
+		}
+		if generationPath != groupPath || packetPath != groupPath {
+			t.Errorf("v%d: the generation's path %p, the group's %p and the packet's %p are copies", version, generationPath, groupPath, packetPath)
+		}
+		clear(packet)
+		if !generationPath.SourceIp.Equal(want.SourceIp) || !generationPath.DestinationIp.Equal(want.DestinationIp) ||
+			generationPath.SourcePort != want.SourcePort || generationPath.DestinationPort != want.DestinationPort {
+			t.Errorf("v%d: the generation's path is %v once its packet's buffer is written again, want %v", version, generationPath, want)
+		}
+	}
+}
+
+// A group of several packets keeps a path a packet beside its canonical one,
+// which its flow's generation holds: the native ingress clears the paths of
+// the packets it drops from a group (sendNativePacketGroupWithResults), and
+// the generation's must not be one of them.
+func TestMultiClientFirstOfferOfAPacketRunKeepsTheGenerationsPathApart(t *testing.T) {
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		syn := memoryBoundMultiClientFirstOfferSyns(version, 1, 20000, 0)[0]
+		packets := [][]byte{syn, MessagePoolCopy(syn), MessagePoolCopy(syn)}
+		var generationPath *IpPath
+		var packetPaths []*IpPath
+		multiClient.beforePacketGroupGateForTest = func(update *multiClientChannelUpdate, _ *multiClientChannel, group *parsedPacketGroup) {
+			generationPath = update.ipPath
+			for index := range group.packets {
+				packetPaths = append(packetPaths, group.packets[index].ipPath)
+			}
+		}
+		multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network, packets, 0)
+		if generationPath == nil || len(packetPaths) != len(packets) {
+			t.Fatalf("v%d: %d packets reached the generation %p, want %d in one group", version, len(packetPaths), generationPath, len(packets))
+		}
+		held := map[*IpPath]bool{generationPath: true}
+		for index, path := range packetPaths {
+			if held[path] {
+				t.Errorf("v%d: packet %d shares its path", version, index)
+			}
+			held[path] = true
+		}
+	}
+}
+
+// The flow's generation is an object of over 512 bytes with pointers, which
+// the runtime allocates with an 8-byte header, so its 1024-byte class holds
+// 1016. At 1032 bytes each generation took 1152.
+func TestMultiClientGenerationFitsItsAllocationClass(t *testing.T) {
+	const headerByteCount = 8
+	const classByteCount = 1024
+	if byteCount := unsafe.Sizeof(multiClientChannelUpdate{}) + headerByteCount; classByteCount < byteCount {
+		t.Fatalf("a generation takes %d bytes with its header, past its %d-byte class: the next class costs every flow 128 more", byteCount, classByteCount)
+	}
+}
+
+// Every packet group sent is one parsedPacketGroup, which has no header at its
+// size, so its 288-byte class holds 288. A pointer more, the held loser
+// reset's, made it 296 and each send took 320.
+func TestParsedPacketGroupFitsItsAllocationClass(t *testing.T) {
+	const classByteCount = 288
+	if byteCount := unsafe.Sizeof(parsedPacketGroup{}); classByteCount < byteCount {
+		t.Fatalf("a parsed packet group takes %d bytes, past its %d-byte class: the next class costs every send 32 more", byteCount, classByteCount)
+	}
+}
+
+// Ip4Path keys the flow and affinity tables, whose smallest table is eight
+// slots: a padded key costs each new flow and destination its padding many
+// times over.
+func TestIp4PathHasNoPadding(t *testing.T) {
+	path := Ip4Path{}
+	want := unsafe.Sizeof(path.Protocol) + unsafe.Sizeof(path.SourceIp) + unsafe.Sizeof(path.SourcePort) +
+		unsafe.Sizeof(path.DestinationIp) + unsafe.Sizeof(path.DestinationPort) + unsafe.Sizeof(path.ServerName)
+	if byteCount := unsafe.Sizeof(path); byteCount != want {
+		t.Fatalf("an Ip4Path is %d bytes for %d bytes of fields", byteCount, want)
+	}
+}
+
+// The send's callback was handed to a function value, the test hook of
+// sendClientPath, so the callback, the one it wraps and the variables it
+// writes were on the heap for every packet group, 232 bytes. A first offer
+// must allocate nothing in the statements of the functions that pass them.
+func TestMemoryBoundMultiClientFirstOfferCallsBackFromTheStack(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		if accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network,
+			memoryBoundMultiClientFirstOfferSyns(version, 8, 60000, 600), 0); accepted != 0 {
+			t.Fatalf("v%d: the multi client took %d warm-up SYNs with no exit on offer", version, accepted)
+		}
+		packets := memoryBoundMultiClientFirstOfferSyns(version, memoryBoundMultiClientFirstOfferFlowCount, 20000, 0)
+		sites := memoryBoundMultiClientFirstOfferProfile(t, multiClient, packets, memoryBoundMultiClientFirstOfferLeafOf)
+
+		flowCount := int64(memoryBoundMultiClientFirstOfferFlowCount)
+		if _, ok := sites["newMultiClientChannelUpdate"]; !ok {
+			t.Fatalf("v%d: the profile has no generation, so it did not see the offers: %v", version, sites)
+		}
+		for _, function := range []string{
+			"(*RemoteUserNatMultiClient).sendParsedPacketGroupAttempt",
+			"(*RemoteUserNatMultiClient).sendAffinityClientPath",
+			"(*RemoteUserNatMultiClient).sendClientPath",
+		} {
+			if site := sites[function]; site.allocByteCount != 0 {
+				t.Errorf("v%d: the first offers of %d new flows allocated %d bytes in %s (%d a flow)",
+					version, flowCount, site.allocByteCount, function, site.allocByteCount/flowCount)
+			}
 		}
 	}
 }
