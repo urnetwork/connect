@@ -15,7 +15,9 @@ import (
 //     the generation leaves the flow table (removeFlowUpdateWithLock: the
 //     reaper, the flow table's cap, a quarantine's reset) or closes, whichever
 //     is first (a renewal never admitted, or admitted once the multi client's
-//     close began, at its transition's finish; the multi client's Close);
+//     close began, at its transition's finish; the multi client's Close), with
+//     one FlowAffinityGroupByteCount for each affinity group it joins past its
+//     first (countFlowGroupsWithLock), given back with it;
 //   - a race (FlowRaceByteCount), counted when the race starts and given back
 //     when it closes (clearRaceWithLock: its commit, its abandonment, the
 //     generation's close), with one FlowRaceExitByteCount for each candidate
@@ -94,6 +96,15 @@ func (self *RemoteUserNatMultiClient) countFlowRenewal() ByteCount {
 	return self.settings.FlowGenerationByteCount
 }
 
+// Counts the affinity groups a generation is about to join past its first,
+// which FlowGenerationByteCount holds. The count is the generation's, given
+// back with it.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) countFlowGroupsWithLock(update *multiClientChannelUpdate, groupCount int) {
+	update.addFlowMemory(ByteCount(max(0, groupCount-1)) * max(0, self.settings.FlowAffinityGroupByteCount))
+}
+
 // Counts a probe, with questionCount DNS questions, before it is built. 0
 // when nothing is counted.
 //
@@ -140,6 +151,25 @@ func (self *multiClientChannelUpdate) holdFlowMemory(budget *TransferMemoryBudge
 	}
 	self.flowMemoryBudget = budget
 	self.flowMemoryByteCount.Store(byteCount)
+}
+
+// Counts byteCount more for a generation that holds its count; one that holds
+// none, uncounted or already given back, counts nothing more.
+func (self *multiClientChannelUpdate) addFlowMemory(byteCount ByteCount) {
+	if self.flowMemoryBudget == nil || byteCount <= 0 {
+		return
+	}
+	self.flowMemoryBudget.countGivingWay(byteCount)
+	for {
+		held := self.flowMemoryByteCount.Load()
+		if held == 0 {
+			self.flowMemoryBudget.Uncount(byteCount)
+			return
+		}
+		if self.flowMemoryByteCount.CompareAndSwap(held, held+byteCount) {
+			return
+		}
+	}
 }
 
 // Gives back the generation's count, once, whichever path ends it first.

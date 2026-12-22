@@ -299,6 +299,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		MaxFlowCountLiveTimeout: 300 * time.Second,
 		// measured (see the fields); counted only with a FlowMemoryBudget
 		FlowGenerationByteCount:            3712,
+		FlowAffinityGroupByteCount:         640,
 		FlowRaceByteCount:                  1536,
 		FlowRaceExitByteCount:              768,
 		FlowProbeByteCount:                 1856,
@@ -871,7 +872,8 @@ type MultiClientSettings struct {
 	// The ledger the remote route's flow state is counted in
 	// (ip_remote_multi_client_flow_memory.go): on a device, its flows' ledger
 	// (sdk deviceLocalTransferMemory.flowBudget). Each flow generation counts
-	// FlowGenerationByteCount while the flow table holds it; each race of a
+	// FlowGenerationByteCount, and FlowAffinityGroupByteCount for each affinity
+	// group past its first, while the flow table holds it; each race of a
 	// flow across the window's exits FlowRaceByteCount and FlowRaceExitByteCount
 	// an exit while it runs; a flow's SYN retry and its readiness, the pure
 	// TCP control state its source's queue does not charge, their
@@ -908,6 +910,15 @@ type MultiClientSettings struct {
 	// (nativeAckReplayEvidence). 3,712 B. A flow no exit has taken yet retains
 	// 1.4-1.7 KB. Non-positive counts nothing.
 	FlowGenerationByteCount ByteCount
+	// What each affinity group of a generation past its first retains, in
+	// bytes: its key in the generation's list, its entry in the group, and the
+	// group itself with its index entry. A flow to an address several server
+	// names resolved to joins one group a base domain, up to four
+	// (maxServerNamesPerIp). Measured 330-490 B a group for the first flow of a
+	// site, and up to 584 over ipv6 where nine flows to it have outgrown the
+	// group's list (TestMemoryBoundTakenFlowsOfASharedAddressFitTheirCount);
+	// 640 B. Non-positive counts nothing.
+	FlowAffinityGroupByteCount ByteCount
 	// What one race of a flow retains beside its exits while it runs, in
 	// bytes: the race with its context, map and response timer, its packet
 	// group, owned path and transport attribution, and its collapse enrolment
@@ -6724,6 +6735,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 				self.inheritDnsExitHintWithLock(update, ipPath, affinityIpPaths)
 			}
 
+			self.countFlowGroupsWithLock(update, len(affinityIpPaths))
 			followWinner, sawScatter := false, false
 			for _, affinityIpPath := range affinityIpPaths {
 				affinityIp4Path := affinityIpPath.ToIp4Path()
@@ -6849,6 +6861,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 				self.inheritDnsExitHintWithLock(update, ipPath, affinityIpPaths)
 			}
 
+			self.countFlowGroupsWithLock(update, len(affinityIpPaths))
 			followWinner, sawScatter := false, false
 			for _, affinityIpPath := range affinityIpPaths {
 				affinityIp6Path := affinityIpPath.ToIp6Path()

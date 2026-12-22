@@ -1,10 +1,11 @@
 // What a flow an exit has taken retains, against what the flows' ledger counts
 // for it (ip_remote_multi_client_flow_memory.go): its generation
-// (MultiClientSettings.FlowGenerationByteCount), and while it races its race
-// and exits. A flow holds more once an exit has taken it than while it waits
-// for one: the context its race made, what that race left in it, the exit it
-// is bound to and the exits it was offered to. A flow that outgrows its count
-// fails here: measure it again and raise the setting.
+// (MultiClientSettings.FlowGenerationByteCount), its affinity groups past the
+// first (FlowAffinityGroupByteCount), and while it races its race and exits. A
+// flow holds more once an exit has taken it than while it waits for one: the
+// context its race made, what that race left in it, the exit it is bound to
+// and the exits it was offered to. A flow that outgrows its count fails here:
+// measure it again and raise the setting.
 //
 // The flows run through a real multi client to test exits over in-memory
 // routes. What they retain is read from a full memory profile as what they
@@ -319,5 +320,20 @@ func TestMemoryBoundTakenFlowsFitTheirCount(t *testing.T) {
 		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolTcp, flowsPerAddress: affinityGroupListEntryCount + 1, namesPerAddress: 1, refusedAck: true},
 		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolUdp, flowsPerAddress: affinityGroupListEntryCount + 1, namesPerAddress: 1},
 		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolTcp, flowsPerAddress: 1, renewed: true},
+	)
+}
+
+// A flow to an address of several server names joins a group for each, and
+// each past the first fits FlowAffinityGroupByteCount. Root cause: a
+// generation counted the same whatever it joined, so a flow to an address of
+// four names, up to 5.1 KB over ipv6, counted 3.5 KiB.
+func TestMemoryBoundTakenFlowsOfASharedAddressFitTheirCount(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	assertMemoryBoundTakenFlowsFitTheirCount(t,
+		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolTcp, flowsPerAddress: affinityGroupListEntryCount + 1, namesPerAddress: 3},
+		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolTcp, flowsPerAddress: affinityGroupListEntryCount + 1, namesPerAddress: maxServerNamesPerIp},
+		memoryBoundTakenFlowShape{version: 4, protocol: IpProtocolTcp, flowsPerAddress: 1, namesPerAddress: maxServerNamesPerIp},
 	)
 }
