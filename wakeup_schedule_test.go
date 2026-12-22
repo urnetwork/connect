@@ -44,10 +44,10 @@ func TestWakeupTime(t *testing.T) {
 func TestResetWakeupTimerDoesNotAllocate(t *testing.T) {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
-	resetWakeupTimer(timer, time.Hour, time.Second)
+	resetWakeupTimer(timer, time.Hour, time.Second, 300*time.Millisecond)
 
 	allocs := testing.AllocsPerRun(1000, func() {
-		resetWakeupTimer(timer, time.Hour, time.Second)
+		resetWakeupTimer(timer, time.Hour, time.Second, 300*time.Millisecond)
 	})
 
 	AssertEqual(t, 0.0, allocs)
@@ -132,7 +132,7 @@ func TestPingPacerPingsWhereAResetPerWriteDid(t *testing.T) {
 			} else {
 				timer = time.NewTimer(0)
 				defer timer.Stop()
-				resetWakeupTimer(timer, epoch, epoch)
+				resetWakeupTimer(timer, epoch, epoch, 0)
 				armCount += 1
 			}
 			stop := time.NewTimer(time.Until(end))
@@ -146,7 +146,7 @@ func TestPingPacerPingsWhereAResetPerWriteDid(t *testing.T) {
 					if paced {
 						pacer.wrote(time.Now())
 					} else {
-						resetWakeupTimer(timer, epoch, epoch)
+						resetWakeupTimer(timer, epoch, epoch, 0)
 						armCount += 1
 					}
 				case <-timer.C:
@@ -158,7 +158,7 @@ func TestPingPacerPingsWhereAResetPerWriteDid(t *testing.T) {
 						pacer.pinged(time.Now())
 					} else {
 						pingTimes = append(pingTimes, time.Since(start))
-						resetWakeupTimer(timer, epoch, epoch)
+						resetWakeupTimer(timer, epoch, epoch, 0)
 						armCount += 1
 					}
 				}
