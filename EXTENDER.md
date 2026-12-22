@@ -4305,11 +4305,13 @@ into 16 KiB messages (the size every implementation accepts), reports a
 passed deadline as the `net.Error` timeout every `net.Conn` does (net/http
 asserts exactly that on the read it interrupts at a hijack, and cancels
 the request context -- the extender's forward -- when it is not), and on
-close waits, bounded by 5 s, for what it wrote to be acknowledged before
+close drains, bounded by 5 s, until what it wrote is acknowledged before
 it closes the peer connection, since that close aborts the association and
 drops what is in flight; a dead association, which never acknowledges and
-which nothing on the peer connection reports, ends the wait through a
-read that fails at once. Not built for js/wasm: the browser owns webrtc
+which nothing on the peer connection reports, ends the drain through a
+read that fails at once. A dialer's close returns after 250 ms at most and
+leaves the rest of the drain to run behind it; an extender's close waits it
+out (design note, the close of a carrier). Not built for js/wasm: the browser owns webrtc
 there (stub). The sdk turns it on by default on both sides (S6, S8, owner
 2026-11-11): the role answers on the provider client's manager and a device
 dials through it; connect's own defaults leave it off (the directory gate,
@@ -5569,7 +5571,7 @@ Implementation review follow-up, 2026-10-07:
   completed losing attempts close their own connections after cancellation.
 - The WebRTC stream adapter supports concurrent net.Conn calls. Read ownership,
   write chunk ordering, deadline changes, and close draining are coordinated;
-  close joins the drain reader and does not mistake an expired read deadline for
+  the drain joins its reader and does not mistake an expired read deadline for
   a dead association. Signaling answer delivery is nonblocking and atomic with
   waiter retirement. Carrier shutdown cancels and joins pending dials, and offer
   exchange receives a finite negotiation deadline.
@@ -6585,3 +6587,32 @@ keeps receipts; a request without them is answered `update_required`.
   each epoch and deleted a day after it; a release writes only count rows,
   under the country's lock. Client: the sdk keeps the receipts with the release
   schedule and sends them with each release and block report.
+
+## Design note: the close of a carrier (2026-12-22)
+
+A connection behind an extender ends with a last packet or record that its own
+close writes: H3's CONNECTION_CLOSE, a TLS close notify, the end of an H1
+stream. That write lands in the carrier, and the carrier is closed right after
+it. A carrier that drops what it has buffered loses it, and the platform then
+holds the connection, and routes into it, until its idle timeout.
+
+- **QUIC and DNS carriers** (`streamConn`). `Close` ends the reads and writes in
+  progress and returns without waiting for the network. The carrier lives on
+  behind it for `extenderCarrierFinishTimeout`, 5 s, at most: it ends its
+  stream, which delivers what was written, and is released when the extender
+  has ended its half. A carrier that runs out of time has at least sent
+  everything once. It is then released without a CONNECTION_CLOSE of its own,
+  which would make the extender drop what it has not read yet.
+- **Memory.** A carrier that lives on stays charged to the platform transport
+  budget. An H3 transport's claim covers the carrier under it and goes back
+  with the transport, so such a carrier takes a claim of its own at its close.
+  The claim holds nobody up: the first claim refused for capacity ends it. With
+  no room for one, the carrier is released before `Close` returns.
+- **A write in progress.** QUIC finishes the packet it is writing before it
+  closes, and a carrier without flow control room holds that write. The close
+  of an H3 connection behind an extender gives it 250 ms
+  (`h3CloseWriteTimeout`), so a path that went silent during an upload does not
+  hold up the reconnect.
+- **WebRTC carrier.** The drain of S1 is the same: a dialer's close waits for it
+  for 250 ms at most and leaves the rest to run behind it. An extender's close
+  waits it out, since the extender counts a connection until its close returns.

@@ -63,6 +63,8 @@ type testQuicVersionPacketConn struct {
 	writtenVersions []uint32
 	readVersions    []uint32
 	closeCount      int
+	// closes with the first close
+	closed chan struct{}
 }
 
 func newTestQuicVersionPacketConn(holdPort bool) (*testQuicVersionPacketConn, error) {
@@ -73,6 +75,7 @@ func newTestQuicVersionPacketConn(holdPort bool) (*testQuicVersionPacketConn, er
 	return &testQuicVersionPacketConn{
 		PacketConn: packetConn,
 		holdPort:   holdPort,
+		closed:     make(chan struct{}),
 	}, nil
 }
 
@@ -106,6 +109,9 @@ func (self *testQuicVersionPacketConn) Close() error {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		self.closeCount += 1
+		if self.closeCount == 1 {
+			close(self.closed)
+		}
 	}()
 	if self.holdPort {
 		return nil
@@ -523,6 +529,12 @@ func TestExtenderQuicCarrierRetryRotatesTheSourcePort(t *testing.T) {
 	}
 	if !retry.previousReleased {
 		t.Fatal("the failed dial's endpoint was still open when the retry asked for its own")
+	}
+	// a carrier's close returns before the carrier has given up its endpoint
+	select {
+	case <-retry.closed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the closed carrier kept its endpoint")
 	}
 	if failed.closes() != 1 || retry.closes() != 1 {
 		t.Fatalf("endpoint closes = %d, %d, want one each", failed.closes(), retry.closes())

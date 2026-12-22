@@ -155,6 +155,18 @@ func TestExtenderMobileMemoryLiveCompositionMatrix(t *testing.T) {
 				if err := transport.CloseAndWait(cleanup); err != nil {
 					t.Fatal(err)
 				}
+				// a closed UDP carrier lives on, charged, to deliver what was
+				// written before its close
+				for released := false; !released; {
+					notify := budget.CapacityNotify()
+					if released = budget.StatsWithRoot().Root.UsedByteCount == base.UsedByteCount; !released {
+						select {
+						case <-notify:
+						case <-time.After(30 * time.Second):
+							t.Fatal("the closed carrier was never released")
+						}
+					}
+				}
 				stats := budget.StatsWithRoot()
 				if stats.Budget.UsedByteCount != 0 || stats.Budget.UsedTransportCount != 0 || stats.Budget.ReservedByteCount != stats.Budget.ReleasedByteCount ||
 					stats.Root.UsedByteCount != base.UsedByteCount || stats.Root.UsedTransportCount != base.UsedTransportCount ||
