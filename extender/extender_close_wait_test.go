@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -179,6 +180,25 @@ func (self *testEndlessDatagramConn) Close() error {
 	return nil
 }
 
+// The same socket, which keeps what it is sent and fails at testLastDatagram.
+type testLastDatagramConn struct {
+	*testEndlessDatagramConn
+	stateLock sync.Mutex
+	datagrams []string
+}
+
+const testLastDatagram = "last"
+
+func (self *testLastDatagramConn) Write(b []byte) (int, error) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.datagrams = append(self.datagrams, string(b))
+	if string(b) == testLastDatagram {
+		return len(b), errors.New("the destination is gone")
+	}
+	return len(b), nil
+}
+
 // Waits until each relay is in a write to its client.
 func awaitWaitingWrites(t *testing.T, forwardConns ...*testEndlessDatagramConn) {
 	t.Helper()
@@ -268,6 +288,57 @@ func TestExtenderRelayCloseEndsItsWriteOverQuicCarrier(t *testing.T) {
 
 func TestExtenderRelayCloseEndsItsWriteOverDnsCarrier(t *testing.T) {
 	testExtenderRelayCloseEndsItsWrite(t, connect.ExtenderCarrierDns)
+}
+
+// A client whose stream the extender reset closes its connection on the wire, and
+// what it sent before is at its destination.
+func TestExtenderCarrierClosesAfterAReset(t *testing.T) {
+	forwardConn := &testLastDatagramConn{testEndlessDatagramConn: newTestEndlessDatagramConn()}
+	fixture := newExtenderFixture(t, "127.0.0.1", func(settings *ExtenderSettings) {
+		settings.DialPacketContext = func(context.Context, string, string) (net.Conn, error) {
+			return forwardConn, nil
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	conn, _, err := connect.DialExtender(
+		ctx,
+		fixture.connectSettings(),
+		fixture.extenderConfig(connect.ExtenderCarrierQuic),
+		&connect.ExtenderDial{DestinationHost: "dest.example", DestinationPort: 443, Datagram: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	awaitWaitingWrites(t, forwardConn.testEndlessDatagramConn)
+	datagrams := []string{"first", "second", testLastDatagram}
+	for _, datagram := range datagrams {
+		if err := connect.WriteExtenderDatagram(conn, []byte(datagram)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// the relay lets its destination go once it has reset the client's stream
+	select {
+	case <-forwardConn.closed:
+	case <-time.After(testCloseWaitTimeout):
+		t.Fatal("the relay still holds its destination")
+	}
+	startTime := time.Now()
+	conn.Close()
+	limit := fixture.settings.QuicIdleTimeout / 3
+	for fixture.server.ConnectionCount() != 0 {
+		if limit < time.Since(startTime) {
+			t.Fatalf("the extender did not hear the client's close within %s", limit)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Logf("the connection ended %s after the client's close", time.Since(startTime))
+	forwardConn.stateLock.Lock()
+	defer forwardConn.stateLock.Unlock()
+	if !slices.Equal(forwardConn.datagrams, datagrams) {
+		t.Fatalf("the destination has %q, want %q", forwardConn.datagrams, datagrams)
+	}
 }
 
 // The extender's close ends its relays beside their writes, and takes no longer
