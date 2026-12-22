@@ -9375,7 +9375,8 @@ paths:
         `error.code` `guest_sign_in_required` (PurchaseError). Every other
         refusal carries its own code too: `already_subscribed` (another Pro
         plan of the network renews, as for /pay/crypto/intent),
-        `offer_unavailable`, `plan_unavailable` or `start_failed`.
+        `offer_unavailable`, `plan_unavailable` or `start_failed` (also when
+        that plan's store can't say whether it renews).
 
         The plan starts where the Pro the network has already paid for ends,
         as for /pay/crypto/intent.
@@ -10030,9 +10031,10 @@ paths:
         starts.
 
         A plan is refused while another Pro plan of the network renews: a
-        card, App Store or Google Play subscription, or a plan paid with
-        Gamma. It is not refused beside a plan that charges nothing again: one
-        canceled for the end of its period, one whose failed renewal is being
+        card, App Store or Google Play subscription (a free trial that isn't
+        canceled renews), or a plan paid with Gamma. The message says where to
+        cancel it. It is not refused beside a plan that charges nothing again:
+        a plan or a trial canceled for the end of its period, one whose failed renewal is being
         retried, a plan paid with Gamma whose renewal is off, a plan paid with
         a coin, or a gift. A payment for an invoice made before the other plan
         began is still credited.
@@ -10046,7 +10048,8 @@ paths:
         only: another Pro plan renews), `offer_unavailable`
         (`yearly_onboarding` without a redeemable welcome offer),
         `rate_limited` (too many invoices from this network this minute) or
-        `start_failed`.
+        `start_failed` (also when the store of the running plan can't say
+        whether it renews: try again in a few minutes).
       operationId: cryptoPaymentIntent
       security:
         - BearerAuth: []
