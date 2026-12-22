@@ -548,11 +548,11 @@ func createContractResult(
 	destinationId Id,
 ) (*protocol.Frame, error) {
 	contractId := NewId()
-	contractByteCount := 8 * 1024 * 1024 * 1024
+	contractByteCount := uint64(8 * 1024 * 1024 * 1024)
 
 	storedContract := &protocol.StoredContract{
 		ContractId:        contractId.Bytes(),
-		TransferByteCount: uint64(contractByteCount),
+		TransferByteCount: contractByteCount,
 		SourceId:          sourceId.Bytes(),
 		DestinationId:     destinationId.Bytes(),
 	}
