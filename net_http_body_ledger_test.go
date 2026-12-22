@@ -78,8 +78,10 @@ func bodyLedgerTestResponse(body *bodyLedgerTestBody, contentLength int64) *http
 // One share's ledger, with its own overflow turn: the reads of one share use
 // one ledger.
 func bodyLedgerTestLedger(budget *TransferMemoryBudget, overflow *atomic.Int64) *responseBodyLedger {
+	ledger := &apiLedger{}
+	ledger.handOver(newResponseBodyLedgerShare(budget, budget, math.MaxInt64), nil)
 	return &responseBodyLedger{
-		budget:            budget,
+		ledger:            ledger,
 		estimateByteCount: DefaultClientStrategySettings().ResponseBodyReserveByteCount,
 		overflowByteCount: overflow,
 		overflowTurn:      make(chan struct{}, 1),
@@ -280,7 +282,7 @@ func TestClientStrategyResponseBodyBudgetFollowsItsOwner(t *testing.T) {
 		t.Fatal("an earlier owner leaving removed the current owner's ledger")
 	}
 	strategy.ReleaseResponseBodyBudget(second)
-	if strategy.ResponseBodyBudget() != nil || strategy.responseBodyLedger().budget.Parent() == second {
+	if strategy.ResponseBodyBudget() != nil || strategy.responseBodyBudget.Load().owned() {
 		t.Fatal("the owner left and its ledger stayed")
 	}
 }
@@ -753,7 +755,7 @@ func TestResponseBodyWaitingForTheOverflowTurnEndsWithItsRequest(t *testing.T) {
 		ledger := NewTransferMemoryBudget(1024 * kib)
 		strategy := &ClientStrategy{settings: settings}
 		strategy.SetResponseBodyBudget(ledger)
-		share := strategy.responseBodyLedger().budget
+		share := strategy.responseBodyBudget.Load().share
 		maxBytes := settings.MaxHttpResponseBodyBytes
 		estimate := settings.ResponseBodyReserveByteCount
 		// other reads hold all of the share but two estimates
@@ -865,7 +867,7 @@ func TestResponseBodyWithAContentLengthNeverWaitsForTheOverflowTurn(t *testing.T
 		ledger := NewTransferMemoryBudget(1024 * kib)
 		strategy := &ClientStrategy{settings: settings}
 		strategy.SetResponseBodyBudget(ledger)
-		share := strategy.responseBodyLedger().budget
+		share := strategy.responseBodyBudget.Load().share
 		maxBytes := settings.MaxHttpResponseBodyBytes
 		estimate := settings.ResponseBodyReserveByteCount
 		// other reads hold all of the share but one estimate

@@ -8,7 +8,9 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,7 +21,7 @@ import (
 // strategy's next owner takes it over, and the next owner's until the request
 // ends. The same when the next owner comes before the first leaves.
 //
-// Root cause: each claim of a request kept the ledger it was made in. A
+// Root cause: a request's memory stayed in the ledger it was taken in. A
 // request on a dark route held its 64 KiB, and its connection's handshake's 176
 // KiB, in a closed device's ledger until its timeout, and the device opened
 // after it counted nothing of them.
@@ -29,6 +31,7 @@ func TestApiRequestInFlightLeavesALedgerWhoseOwnerLeft(t *testing.T) {
 			route := newApiMemoryTestRoute()
 			strategy, first := newApiMemoryTestStrategy(t, route.answer)
 			byteCount := strategy.settings.ApiRequestMemoryByteCount
+			firstShare := strategy.responseBodyBudget.Load()
 			unownedByteCount := UnownedApiMemoryByteCount()
 			second := NewTransferMemoryBudget(1024 * 1024)
 
@@ -71,20 +74,21 @@ func TestApiRequestInFlightLeavesALedgerWhoseOwnerLeft(t *testing.T) {
 			if held := first.HeldByteCount() + second.HeldByteCount(); held != 0 {
 				t.Errorf("after the request the ledgers hold %d", held)
 			}
-			if used := strategy.responseBodyBudget.Load().requestSlots.UsedByteCount(); used != 0 {
+			if used := firstShare.requestSlots.UsedByteCount(); used != 0 {
 				t.Errorf("after the request %d slots are taken", used)
 			}
 		})
 	}
 }
 
-// Every kind of claim follows the strategy's ledger: a request with its copy
-// and its slot, a discovery, an exit's setup that ends with a request in
-// flight, a connection's handshake, an answer mid read, and small work counted
-// beside them (CountApiMemory). Each gives back in the ledger it moved to
-// exactly what it holds. A reservation the next ledger has no room for is
-// counted there, so nothing waits and nothing goes uncounted.
-func TestApiClaimsFollowTheStrategysLedger(t *testing.T) {
+// Every kind of API work's bytes follow the strategy's ledger: a request's with
+// its copy, a discovery's, an exit's setup's that ends with a request in
+// flight, a connection's handshake's, an answer's mid read, and small work's
+// counted beside them (CountApiMemory). Each gives back in the ledger they
+// moved to exactly what it holds, and its slot or room where it took it. A
+// reservation the next ledger has no room for is counted there, so nothing
+// waits and nothing goes uncounted.
+func TestApiMemoryFollowsTheStrategysLedger(t *testing.T) {
 	const kib = 1024
 	for _, c := range []struct {
 		name string
@@ -126,7 +130,7 @@ func TestApiClaimsFollowTheStrategysLedger(t *testing.T) {
 		}},
 		{name: "handshake", start: func(t *testing.T, strategy *ClientStrategy) (ByteCount, func()) {
 			byteCount := strategy.settings.ApiTlsHandshakeMemoryByteCount
-			release, err := strategy.responseBodyBudget.Load().reserveHandshake(t.Context(), byteCount, make(chan struct{}, 1))
+			release, err := strategy.responseBodyBudget.reserveHandshake(t.Context(), byteCount, make(chan struct{}, 1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -159,6 +163,7 @@ func TestApiClaimsFollowTheStrategysLedger(t *testing.T) {
 		for _, nextByteCount := range []ByteCount{1024 * kib, 1} {
 			synctest.Test(t, func(t *testing.T) {
 				strategy, first := newApiMemoryTestStrategy(t, func(request *http.Request) {})
+				firstShare := strategy.responseBodyBudget.Load()
 				unownedByteCount := UnownedApiMemoryByteCount()
 				heldByteCount, end := c.start(t, strategy)
 				synctest.Wait()
@@ -183,11 +188,11 @@ func TestApiClaimsFollowTheStrategysLedger(t *testing.T) {
 				end()
 				synctest.Wait()
 				for name, held := range map[string]ByteCount{
-					"first ledger":    first.HeldByteCount(),
-					"next ledger":     second.HeldByteCount(),
-					"process":         UnownedApiMemoryByteCount() - unownedByteCount,
-					"request slots":   strategy.responseBodyBudget.Load().requestSlots.UsedByteCount(),
-					"claims recorded": ByteCount(len(strategy.responseBodyBudget.Load().claims)),
+					"first ledger":   first.HeldByteCount(),
+					"next ledger":    second.HeldByteCount(),
+					"process":        UnownedApiMemoryByteCount() - unownedByteCount,
+					"first's slots":  firstShare.requestSlots.UsedByteCount(),
+					"first's setups": firstShare.setupRoom.UsedByteCount(),
 				} {
 					if held != 0 {
 						t.Errorf("%s: after the work the %s holds %d", c.name, name, held)
@@ -198,104 +203,126 @@ func TestApiClaimsFollowTheStrategysLedger(t *testing.T) {
 	}
 }
 
-// What waits in a ledger whose owner left waits on in the next one, behind
-// the requests in flight that moved there with their slots: a request for its
-// slot and an answer for its room. Between owners nothing waits.
-func TestApiWaitsGoOnInTheNextLedger(t *testing.T) {
+// An answer that waits for its room as its ledger's owner leaves waits on in
+// the next owner's, behind the read that moved there, and holds nothing in the
+// one that left. One whose wait ends with its request holds nothing.
+func TestApiAnswerWaitGoesOnInTheNextLedger(t *testing.T) {
 	const kib = 1024
 	synctest.Test(t, func(t *testing.T) {
-		route := newApiMemoryTestRoute()
-		strategy, first := newApiMemoryTestStrategy(t, route.answer)
-		slotCount := strategy.settings.apiRequestMaxCount(first.TotalByteCount())
-		requestCount := slotCount + 3
-		done := make(chan error, requestCount)
-		for range requestCount {
-			go func() {
-				_, err := HttpGetWithStrategyRaw(t.Context(), strategy, "https://api.example/synthetic", "")
-				done <- err
-			}()
-		}
-		synctest.Wait()
-		if got := route.reachedCount(); got != slotCount {
-			t.Fatalf("%d requests reached the platform, want the limit's %d", got, slotCount)
-		}
-		// a smaller next ledger: its limit is taken by those in flight
-		second := NewTransferMemoryBudget(512 * kib)
-		strategy.SetResponseBodyBudget(second)
-		synctest.Wait()
-		if got := route.reachedCount(); got != slotCount {
-			t.Errorf("as the next owner came %d requests reached the platform, want the %d in flight still", got, slotCount)
-		}
-		if held := first.HeldByteCount(); held != 0 {
-			t.Errorf("LEFT_LEDGER_HELD: the ledger whose owner left holds %d", held)
-		}
-		strategy.ReleaseResponseBodyBudget(second)
-		synctest.Wait()
-		if got := route.reachedCount(); got != requestCount {
-			t.Errorf("between owners %d requests reached the platform, want all %d", got, requestCount)
-		}
-		route.open()
-		for range requestCount {
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-		}
-	})
-	synctest.Test(t, func(t *testing.T) {
 		strategy, first := newApiMemoryTestStrategy(t, func(request *http.Request) {})
-		share := strategy.responseBodyBudget.Load().share
-		holder := strategy.responseBodyBudget.Load().newClaim()
-		if !holder.tryReserve(share.TotalByteCount()) {
+		ledger := &strategy.responseBodyBudget
+		shareByteCount := ledger.Load().share.TotalByteCount()
+		if !ledger.tryReserve(shareByteCount) {
 			t.Fatal("the share has no room for the test's read")
 		}
-		waiter := strategy.responseBodyBudget.Load().newClaim()
-		reserved := make(chan bool, 1)
-		go func() {
-			reserved <- waiter.reserveInOrder(t.Context(), 100*kib)
-		}()
-		synctest.Wait()
+		reserved := make(chan ByteCount, 1)
+		wait := func(ctx context.Context, byteCount ByteCount) {
+			go func() {
+				reservedByteCount, ok := ledger.reserveInOrder(ctx, byteCount)
+				if !ok {
+					reservedByteCount = -1
+				}
+				reserved <- reservedByteCount
+			}()
+			synctest.Wait()
+		}
+		wait(t.Context(), 100*kib)
 		second := NewTransferMemoryBudget(1024 * kib)
 		strategy.SetResponseBodyBudget(second)
 		synctest.Wait()
 		if len(reserved) != 0 {
 			t.Error("the answer passed the read that moved to the next ledger ahead of it")
 		}
-		holder.releaseReserved()
-		if !<-reserved {
-			t.Error("the answer's wait did not go on in the next ledger")
+		if first.HeldByteCount() != 0 || second.HeldByteCount() != shareByteCount {
+			t.Errorf("the ledger whose owner left holds %d and the next %d, want 0 and the read's %d", first.HeldByteCount(), second.HeldByteCount(), shareByteCount)
 		}
-		if held := first.HeldByteCount(); held != 0 || second.HeldByteCount() != 100*kib {
-			t.Errorf("the ledger whose owner left holds %d and the next %d, want 0 and %d", held, second.HeldByteCount(), 100*kib)
+		ledger.release(shareByteCount)
+		if got := <-reserved; got != 100*kib {
+			t.Errorf("in the next ledger the answer's wait reserved %d, want %d", got, 100*kib)
 		}
-		// a wait that ends with its request holds nothing
 		ctx, cancel := context.WithCancel(t.Context())
-		late := strategy.responseBodyBudget.Load().newClaim()
-		go func() {
-			reserved <- late.reserveInOrder(ctx, 512*kib)
-		}()
-		synctest.Wait()
+		wait(ctx, shareByteCount)
 		cancel()
-		if <-reserved {
-			t.Error("a wait whose request ended took its room")
+		if got := <-reserved; got != -1 {
+			t.Errorf("a wait whose request ended reserved %d", got)
 		}
-		waiter.releaseReserved()
-		if held := second.HeldByteCount(); held != 0 {
-			t.Errorf("after the answers the next ledger holds %d", held)
+		ledger.release(100 * kib)
+		if held := first.HeldByteCount() + second.HeldByteCount(); held != 0 {
+			t.Errorf("after the answers the ledgers hold %d", held)
 		}
 	})
 }
 
-// Work that starts, grows and ends while the owners come and go leaves
-// nothing behind in any ledger.
-func TestApiClaimsWhileTheOwnersComeAndGo(t *testing.T) {
+// An answer whose room is granted just as its ledger's owner leaves gives it
+// back there and reserves in the next ledger.
+func TestApiAnswerGrantedAsItsOwnerLeavesReservesInTheNextLedger(t *testing.T) {
+	const kib = 1024
+	strategy, first := newApiMemoryTestStrategy(t, func(request *http.Request) {})
+	ledger := &strategy.responseBodyBudget
+	left := ledger.Load()
+	// what a wait's grant reserves before the wait runs
+	if !left.share.TryReserve(100 * kib) {
+		t.Fatal("the share has no room")
+	}
+	second := NewTransferMemoryBudget(1024 * kib)
+	strategy.SetResponseBodyBudget(second)
+	if ledger.takeGranted(left, 100*kib) {
+		t.Error("the answer took its room in a ledger whose owner left")
+	}
+	if held := first.HeldByteCount() + second.HeldByteCount(); held != 0 {
+		t.Errorf("the ledgers hold %d of the grant given back", held)
+	}
+}
+
+// What large work gives back comes off what the next ledger had no room for
+// first, whoever's it was, so what is held past the share's admission goes as
+// soon as anything ends.
+func TestApiMemoryCarriedPastTheNextShareGoesFirst(t *testing.T) {
+	const kib = 1024
+	strategy, _ := newApiMemoryTestStrategy(t, func(request *http.Request) {})
+	ledger := &strategy.responseBodyBudget
+	if !ledger.tryReserve(300 * kib) {
+		t.Fatal("the share has no room for the test's reads")
+	}
+	// a share of 256 KiB
+	second := NewTransferMemoryBudget(512 * kib)
+	strategy.SetResponseBodyBudget(second)
+	check := func(what string, wantUsed ByteCount, wantCounted ByteCount) {
+		t.Helper()
+		if used, counted := second.UsedByteCount(), second.CountedByteCount(); used != wantUsed || counted != wantCounted {
+			t.Errorf("%s: the ledger admits %d and counts %d, want %d and %d", what, used, counted, wantUsed, wantCounted)
+		}
+	}
+	check("carried over", 0, 300*kib)
+	if !ledger.tryReserve(100 * kib) {
+		t.Error("what was carried over takes the room of the next owner's work")
+	}
+	check("beside the next owner's read", 100*kib, 300*kib)
+	ledger.release(200 * kib)
+	check("after one of the reads carried over", 100*kib, 100*kib)
+	ledger.release(100 * kib)
+	check("after the next owner's read", 100*kib, 0)
+	ledger.release(100 * kib)
+	check("after them all", 0, 0)
+}
+
+// How many owners come and go in TestApiMemoryWhileTheOwnersComeAndGo.
+const apiMemoryTestOwnerCount = 2000
+
+// Work that starts, waits, grows and ends while the owners come and go leaves
+// nothing behind in any ledger, slot or total, and none of it waits for good.
+func TestApiMemoryWhileTheOwnersComeAndGo(t *testing.T) {
 	const kib = 1024
 	strategy, first := newApiMemoryTestStrategy(t, func(request *http.Request) {})
 	unownedByteCount := UnownedApiMemoryByteCount()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
+	ledger := &strategy.responseBodyBudget
+	handshakeTurn := make(chan struct{}, 1)
 	stop := make(chan struct{})
+	var workCount atomic.Int64
 	var workers sync.WaitGroup
-	for range 8 {
+	for range 40 {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -312,26 +339,43 @@ func TestApiClaimsWhileTheOwnersComeAndGo(t *testing.T) {
 				}
 				release, _ := apiRequestMemoryFrom(requestCtx).acquireAttempt(requestCtx)
 				releaseCopy, _ := apiRequestMemoryFrom(requestCtx).acquireAttempt(requestCtx)
-				claim := strategy.responseBodyBudget.Load().newClaim()
-				if !claim.reserveInOrder(ctx, ByteCount(1+rand.IntN(200*kib))) {
+				// an answer's read, which waits in line, and grows
+				readByteCount, ok := ledger.reserveInOrder(ctx, ByteCount(1+rand.IntN(400*kib)))
+				if !ok {
 					t.Error("a read's wait ended without its room")
 				}
-				claim.tryReserve(ByteCount(rand.IntN(200 * kib)))
-				claim.releaseReserved()
+				if growth := ByteCount(rand.IntN(200 * kib)); ledger.tryReserve(growth) {
+					readByteCount += growth
+				}
+				releaseHandshake, err := ledger.reserveHandshake(ctx, ByteCount(rand.IntN(300*kib)), handshakeTurn)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				releaseHandshake()
+				ledger.release(readByteCount)
 				releaseCopy()
 				end()
 				release()
+				workCount.Add(1)
 			}
 		}()
 	}
 	ledgers := []*TransferMemoryBudget{first}
-	for i := range 2000 {
-		next := NewTransferMemoryBudget(1024 * kib)
+	shares := []*responseBodyLedgerShare{ledger.Load()}
+	for i := range apiMemoryTestOwnerCount {
+		// some work ends under each owner
+		for workCount.Load() < int64(8*i) && ctx.Err() == nil {
+			runtime.Gosched()
+		}
+		// larger and smaller than the one before, so some of it is carried
+		next := NewTransferMemoryBudget(ByteCount(1+rand.IntN(1024)) * kib)
 		if i%2 == 0 {
 			strategy.ReleaseResponseBodyBudget(ledgers[i])
 		}
 		strategy.SetResponseBodyBudget(next)
 		ledgers = append(ledgers, next)
+		shares = append(shares, ledger.Load())
 	}
 	close(stop)
 	workers.Wait()
@@ -343,7 +387,12 @@ func TestApiClaimsWhileTheOwnersComeAndGo(t *testing.T) {
 	if unowned := UnownedApiMemoryByteCount() - unownedByteCount; unowned != 0 {
 		t.Errorf("after the work the process counts %d", unowned)
 	}
-	if used := strategy.responseBodyBudget.Load().requestSlots.UsedByteCount(); used != 0 {
-		t.Errorf("after the work %d slots are taken", used)
+	for i, share := range shares {
+		if used := share.requestSlots.UsedByteCount(); used != 0 {
+			t.Errorf("after the work %d slots of owner %d are taken", used, i)
+		}
+	}
+	if ledger.countedByteCount != 0 || ledger.reservedByteCount != 0 || ledger.carriedByteCount != 0 {
+		t.Errorf("after the work the totals are %d counted, %d reserved and %d carried", ledger.countedByteCount, ledger.reservedByteCount, ledger.carriedByteCount)
 	}
 }
