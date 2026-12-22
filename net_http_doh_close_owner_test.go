@@ -31,20 +31,25 @@ type testDohCacheOwner struct {
 // Http2ReadIdleTimeout after its connection ends. A device's closed
 // UpgradeMux, and the multi client behind it, stayed live for 10 s after a
 // disconnect, and a reconnect inside that held two generations at once.
-// Pinned: once the cache is closed, its transports reach neither its settings
-// nor its dial path.
+// And the timer that drops the cache's expired answers held the cache, and the
+// runtime can keep a stopped timer until the moment it was armed for, here the
+// answer's time to live. It did in 15 runs of 100 of this test in one process.
+// Pinned: once the cache is closed, neither its transports nor its timer reach
+// its settings or its dial path.
 func TestDohCacheClosedLetsGoOfItsOwner(t *testing.T) {
-	owner := testDohCacheOwnerOfClosedCache(t)
+	owner, pruneTimer := testDohCacheOwnerOfClosedCache(t)
 	runtime.GC()
 	runtime.GC()
 	if owner.Value() != nil {
-		t.Fatal("the closed cache's transports keep its owner live")
+		t.Fatal("the closed cache's transports or its timer keep its owner live")
 	}
+	// held throughout, as the runtime may hold it
+	runtime.KeepAlive(pruneTimer)
 }
 
 // The owner of a cache that answered one lookup over an HTTP/2 connection and
-// was closed.
-func testDohCacheOwnerOfClosedCache(t *testing.T) weak.Pointer[testDohCacheOwner] {
+// was closed, and the cache's timer for its expired answers.
+func testDohCacheOwnerOfClosedCache(t *testing.T) (weak.Pointer[testDohCacheOwner], *time.Timer) {
 	const ipVersion = 4
 	answerAddr := netip.MustParseAddr("192.0.2.81")
 	server := newFamilyHttptestUnstartedServer(t, ipVersion, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +81,9 @@ func testDohCacheOwnerOfClosedCache(t *testing.T) weak.Pointer[testDohCacheOwner
 	if owner.dialedAddress.Load() == nil {
 		t.Fatal("the lookup dialed no connection")
 	}
+	if cache.pruneTimer == nil {
+		t.Fatal("the cache keeps no answer, and has no timer")
+	}
 	cache.Close()
-	return weak.Make(owner)
+	return weak.Make(owner), cache.pruneTimer
 }

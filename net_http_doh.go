@@ -896,10 +896,12 @@ type DohCache struct {
 	removeReclaimer func()
 	// drops the answers that are due while no store prunes them
 	// (net_http_doh_cache_prune.go), nil until the first answer is kept, and
-	// the moment it is armed for, zero while it is stopped. guarded by
+	// the moment it is armed for, zero while it is stopped. The timer's
+	// function reaches the cache through pruneCache, until Close. guarded by
 	// stateLock.
 	pruneTimer     *time.Timer
 	pruneTimerTime time.Time
+	pruneCache     *atomic.Pointer[DohCache]
 	// in-flight resolutions keyed by query: concurrent identical queries (retry storms, the
 	// A/AAAA split, multi-client dups) coalesce onto one resolution (single-flight). guarded
 	// by stateLock.
@@ -1883,6 +1885,7 @@ func (self *DohCache) Close() {
 		defer self.stateLock.Unlock()
 		self.cacheClosed = true
 		self.clearLocked()
+		self.closePruneLocked()
 	}()
 	self.CloseIdleConnections()
 }
