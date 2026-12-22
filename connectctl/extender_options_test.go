@@ -177,9 +177,10 @@ func newTestExtenderRun(t *testing.T, options *extenderOptions) *extenderRun {
 		t.Fatal(err)
 	}
 	return &extenderRun{
-		options:     options,
-		apiHost:     apiHost,
-		networkHost: connect.ExtenderNetworkHostName(apiHost),
+		options:      options,
+		apiHost:      apiHost,
+		networkHost:  connect.ExtenderNetworkHostName(apiHost),
+		tokenRefusal: connect.NewExtenderTokenRefusal(),
 	}
 }
 

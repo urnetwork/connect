@@ -552,6 +552,9 @@ type extenderRun struct {
 	activator      *connect.ExtenderActivator
 	pingReporter   *connect.ExtenderPingReporter
 	peerPinger     *connect.ExtenderPeerPinger
+	// what the operator said of --jwt, which every loop that posts with it reads and
+	// says (G3)
+	tokenRefusal *connect.ExtenderTokenRefusal
 	// the lag.dev measurement key and certificate (lag.dev/PLAN.md C4), nil
 	// when this extender serves no measurement API
 	measurementCert *extender.ExtenderMeasurementCert
@@ -608,6 +611,7 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 		networkHost:    connect.ExtenderNetworkHostName(apiHost),
 		serveDone:      make(chan error, 1),
 		carriersChange: make(chan struct{}, 1),
+		tokenRefusal:   connect.NewExtenderTokenRefusal(),
 	}
 	success := false
 	defer func() {
@@ -708,6 +712,7 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	reporterSettings := connect.DefaultExtenderPingReporterSettings()
 	reporterSettings.ApiUrl = options.apiUrl
 	reporterSettings.ByJwt = func() string { return options.jwt }
+	reporterSettings.TokenRefusal = run.tokenRefusal
 	reporterSettings.ClientStrategy = run.clientStrategy
 	run.pingReporter = connect.NewExtenderPingReporter(ctx, reporterSettings)
 	run.closers = append(run.closers, run.pingReporter.Close)
@@ -872,6 +877,7 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	}
 	activatorSettings.HelloUrl = options.apiUrl
 	activatorSettings.ByJwt = func() string { return options.jwt }
+	activatorSettings.TokenRefusal = run.tokenRefusal
 	activatorSettings.ClientStrategy = run.clientStrategy
 	activatorSettings.PublicKey = run.publicKey
 	activatorSettings.TcpPort = options.tcpPort
@@ -976,6 +982,7 @@ func (self *extenderRun) camouflageReporterSettings() *connect.ExtenderCamouflag
 	settings := connect.DefaultExtenderCamouflageReporterSettings()
 	settings.ApiUrl = self.options.apiUrl
 	settings.ByJwt = func() string { return self.options.jwt }
+	settings.TokenRefusal = self.tokenRefusal
 	settings.Post = func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
 		return connect.HttpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, requestBodyBytes, byJwt)
 	}
@@ -1286,6 +1293,7 @@ func (self *extenderRun) measurementSettings(serverSettings *extender.ExtenderSe
 	lagSettings.ByJwt = func() string {
 		return jwt
 	}
+	lagSettings.TokenRefusal = self.tokenRefusal
 	lagSettings.ClientStrategy = self.clientStrategy
 	if self.options.configureLagLifecycle != nil {
 		self.options.configureLagLifecycle(lagSettings)

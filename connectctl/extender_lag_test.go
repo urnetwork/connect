@@ -547,7 +547,8 @@ func TestExtenderMeasurementNeedsAKeptIdentity(t *testing.T) {
 			if !serverSettings.Measurement.Enabled || serverSettings.LagLifecycle == nil ||
 				serverSettings.LagLifecycle.Certificate != run.measurementCert ||
 				serverSettings.LagLifecycle.ApiUrl != testOptionsApiUrl ||
-				serverSettings.LagLifecycle.ByJwt() != "test-jwt" {
+				serverSettings.LagLifecycle.ByJwt() != "test-jwt" ||
+				serverSettings.LagLifecycle.TokenRefusal != run.tokenRefusal {
 				t.Errorf("case %d: measurement settings are not wired", i)
 			}
 			if rootPublicKeys := serverSettings.Measurement.RootPublicKeys(); len(rootPublicKeys) != 1 || !rootPublicKeys[0].Equal(rootPublicKey) {

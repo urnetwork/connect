@@ -264,8 +264,17 @@ func (self *extenderLagReporter) requeue(reportBatch []extenderLagPendingReport)
 
 // Posts one batch under the activation credential (A7). True when the batch is
 // done with: the operator answered it, whatever it accepted, or refused the
-// batch itself as one it would refuse again. False when it should be retried.
+// batch itself as one it would refuse again. False when it should be retried. A
+// batch due while the operator refuses the token is dropped unposted: the host may
+// never have another, and the reports would wait on it forever.
 func (self *extenderLagReporter) post(reportBatch []extenderLagPendingReport) bool {
+	byJwt := ""
+	if self.settings.ByJwt != nil {
+		byJwt = self.settings.ByJwt()
+	}
+	if self.settings.TokenRefusal.Refused(byJwt, self.settings.Now()) {
+		return true
+	}
 	args := &extenderLagReportArgs{
 		Reports: make([]string, 0, len(reportBatch)),
 	}
@@ -280,10 +289,6 @@ func (self *extenderLagReporter) post(reportBatch []extenderLagPendingReport) bo
 
 	ctx, cancel := context.WithTimeout(self.server.ctx, self.settings.RequestTimeout)
 	defer cancel()
-	byJwt := ""
-	if self.settings.ByJwt != nil {
-		byJwt = self.settings.ByJwt()
-	}
 	apiUrl := strings.TrimRight(strings.TrimSpace(self.settings.ApiUrl), "/")
 	bodyBytes, err := connect.HttpPostWithStrategyRaw(
 		ctx,
@@ -292,6 +297,10 @@ func (self *extenderLagReporter) post(reportBatch []extenderLagPendingReport) bo
 		argsBytes,
 		byJwt,
 	)
+	if self.settings.TokenRefusal.Observe(byJwt, err, self.settings.Now()) {
+		log.Printf("[extender] lag: the operator refused this host's token; nothing is reported until it changes")
+		return true
+	}
 	if err != nil {
 		var statusError *connect.HttpStatusError
 		if errors.As(err, &statusError) && slices.Contains(extenderLagReportFinalStatusCodes, statusError.StatusCode) {

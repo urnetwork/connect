@@ -703,7 +703,6 @@ func TestExtenderCamouflageReporterRetriesAnAnswerItCannotRead(t *testing.T) {
 		"no outcome":      {responseBytes: []byte(`{}`)},
 		"not json":        {responseBytes: []byte(`<html>`)},
 		"a server error":  {err: &HttpStatusError{StatusCode: http.StatusServiceUnavailable, Status: "503"}},
-		"not authorized":  {err: &HttpStatusError{StatusCode: http.StatusUnauthorized, Status: "401"}},
 		"a timeout":       {err: context.DeadlineExceeded},
 	} {
 		t.Run(name, func(t *testing.T) {

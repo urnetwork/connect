@@ -368,6 +368,11 @@ type ExtenderPingReporterSettings struct {
 	ApiUrl string
 	// The client jwt, read at each post so a refresh is picked up.
 	ByJwt func() string
+	// What the operator said of that token (net_extender_token_refusal.go). While it
+	// is refused no batch is posted: what comes due is dropped, as a batch the
+	// operator refuses is, and the first batch due under another token is posted.
+	// Nil keeps the reporter's own.
+	TokenRefusal *ExtenderTokenRefusal
 	// The strategy the post goes through. The activation's direct-only
 	// strategy serves; a report may cross an extender without harm, but it
 	// has no reason to.
@@ -441,6 +446,9 @@ func NewExtenderPingReporter(
 	}
 	if copied.RequestTimeout <= 0 {
 		copied.RequestTimeout = defaults.RequestTimeout
+	}
+	if copied.TokenRefusal == nil {
+		copied.TokenRefusal = NewExtenderTokenRefusal()
 	}
 	settings = &copied
 
@@ -581,8 +589,17 @@ func (self *ExtenderPingReporter) requeue(batch []*ExtenderPingReport, now time.
 }
 
 // Posts one batch. An operator refusal is logged and not retried: the pinger
-// cannot change what it measured, and retrying would only repeat the refusal.
+// cannot change what it measured, and retrying would only repeat the refusal. The
+// same goes for a refusal of the token, which also ends the batches after it until
+// the host has another.
 func (self *ExtenderPingReporter) post(batch []*ExtenderPingReport) error {
+	byJwt := ""
+	if self.settings.ByJwt != nil {
+		byJwt = self.settings.ByJwt()
+	}
+	if self.settings.TokenRefusal.Refused(byJwt, time.Now()) {
+		return nil
+	}
 	args := &ExtenderPingReportArgs{
 		Pings: slices.Clone(batch),
 	}
@@ -594,10 +611,6 @@ func (self *ExtenderPingReporter) post(batch []*ExtenderPingReport) error {
 	if self.settings.Post != nil {
 		result, err = self.settings.Post(ctx, args)
 	} else {
-		byJwt := ""
-		if self.settings.ByJwt != nil {
-			byJwt = self.settings.ByJwt()
-		}
 		result, err = PostExtenderPingReport(ctx, self.settings.ClientStrategy, self.settings.ApiUrl, byJwt, args)
 	}
 	func() {
@@ -605,6 +618,10 @@ func (self *ExtenderPingReporter) post(batch []*ExtenderPingReport) error {
 		defer self.stateLock.Unlock()
 		self.postCount += 1
 	}()
+	if self.settings.TokenRefusal.Observe(byJwt, err, time.Now()) {
+		self.log.Infof("[extender]ping report: the operator refused this host's token; nothing is reported until it changes\n")
+		return nil
+	}
 	if err != nil {
 		return err
 	}

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -49,6 +50,8 @@ type testActivatePost struct {
 	postTime time.Time
 	// the idempotency key the post carried, "" for none
 	idempotencyKey string
+	// the token the post was made with
+	byJwt string
 }
 
 // How the fixture operator answers an activation it does not refuse.
@@ -89,6 +92,8 @@ type testActivateOperator struct {
 
 	stateLock     sync.Mutex
 	clientAddress string
+	// a token the operator answers 401, as it does a removed client's; "" for none
+	refusedJwt string
 	// non-empty refuses every activation with this message
 	refusal string
 	// non-empty refuses every activation of that family with this message,
@@ -197,6 +202,8 @@ func (self *testActivateOperator) familyHandler(ipVersion int) http.Handler {
 		refusalCode := self.refusalCode
 		probeSteps := self.probeSteps
 		answer := self.answer
+		byJwt := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		tokenRefused := byJwt != "" && byJwt == self.refusedJwt
 		self.postCounts[ipVersion] += 1
 		if self.predatesWebRtc && refusal == "" {
 			for _, carrier := range args.Carriers {
@@ -218,8 +225,12 @@ func (self *testActivateOperator) familyHandler(ipVersion int) http.Handler {
 		}
 		self.stateLock.Unlock()
 		select {
-		case self.posts <- &testActivatePost{ipVersion: ipVersion, args: args, postTime: now, idempotencyKey: r.Header.Get(idempotencyTestKeyHeader)}:
+		case self.posts <- &testActivatePost{ipVersion: ipVersion, args: args, postTime: now, idempotencyKey: r.Header.Get(idempotencyTestKeyHeader), byJwt: byJwt}:
 		default:
+		}
+		if tokenRefused {
+			http.Error(w, "Not authorized.", http.StatusUnauthorized)
+			return
 		}
 		self.stateLock.Lock()
 		answerHold := self.answerHold
@@ -382,6 +393,13 @@ func (self *testActivateOperator) setRefusal(refusal string) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.refusal = refusal
+}
+
+// Answers 401 to every activation made with `refusedJwt`, "" for none.
+func (self *testActivateOperator) setRefusedJwt(refusedJwt string) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.refusedJwt = refusedJwt
 }
 
 func (self *testActivateOperator) setAnswer(answer testActivateAnswer) {
@@ -580,6 +598,9 @@ func newTestActivatorFixtureWithPrepare(
 	// what these tests step through; net_extender_activate_slot_test.go turns the
 	// identity's slot on
 	settings.ReactivateSpread = -1
+	// a revocation posts at once, so a test that revokes steps through what follows
+	// it; net_extender_token_refusal_test.go turns the spread on
+	settings.RevokedPostJitter = -1
 	settings.IpVersionSupported = fixture.ipVersionSupported
 	settings.AddNetworkChangeListener = func(listener func()) func() {
 		fixture.networkChanged = listener
