@@ -235,14 +235,6 @@ func IsExtenderDatagramTooLarge(err error) bool {
 	return errors.Is(err, errExtenderDatagramTooLarge)
 }
 
-// IsDatagramWriteWithoutRoom reports a datagram that a socket refused only
-// because the system had no room for it at that moment
-// (datagramWriteFoundNoRoom). The datagram is lost and the socket is fine, so
-// the extender goes on with its relay.
-func IsDatagramWriteWithoutRoom(err error) bool {
-	return datagramWriteFoundNoRoom(err)
-}
-
 // ExtenderPacketConnRemoteAddr is the peer a relayed packet connection reports,
 // or nil when the connection is not one.
 //

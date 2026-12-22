@@ -483,7 +483,7 @@ func (self *packetTranslation) encodeDns() {
 					err = self.writeWire(packetData, p.addr)
 					if err != nil {
 						// the rest of the packet is no use without this part
-						return self.dropClientWrite(err)
+						return err
 					}
 					endTime := time.Now()
 					if 0 < self.settings.WritePacketsPerSecond {
@@ -519,7 +519,7 @@ func (self *packetTranslation) encodeDns() {
 					dnsPumpTimer.Stop()
 					// each write includes one pump header
 					mostRecentAddr = p.addr
-					if err := writeOne(p); err != nil {
+					if err := writeOne(p); err != nil && !self.clientWriteFoundNoRoom(err) {
 						select {
 						case <-self.ctx.Done():
 						default:
@@ -552,7 +552,7 @@ func (self *packetTranslation) encodeDns() {
 						// fmt.Printf("PACKET WRITE TO: %v\n", string(packetData))
 
 						err = self.writeWire(packetData, mostRecentAddr)
-						if err != nil && self.dropClientWrite(err) != nil {
+						if err != nil && !self.clientWriteFoundNoRoom(err) {
 							select {
 							case <-self.ctx.Done():
 							default:
@@ -577,7 +577,7 @@ func (self *packetTranslation) encodeDns() {
 				case <-self.ctx.Done():
 					return
 				case p := <-self.out:
-					if err := writeOne(p); err != nil {
+					if err := writeOne(p); err != nil && !self.clientWriteFoundNoRoom(err) {
 						select {
 						case <-self.ctx.Done():
 						default:
@@ -772,15 +772,14 @@ func (self *packetTranslation) dropServerWrite(err error) error {
 	return nil
 }
 
-// What a client mode does with a datagram it could not write. One the system had
-// no room for at that moment is lost, as in a server mode: iOS and macOS refuse it
-// while the interface's queue is full, which an upload fills. Every other error
-// comes back and ends the translation, whose socket serves one dial.
-func (self *packetTranslation) dropClientWrite(err error) error {
-	if !datagramWriteFoundNoRoom(err) {
-		return err
-	}
-	return self.dropServerWrite(err)
+// Whether a client mode goes on after a datagram it could not write. One the
+// system had no room for at that moment is lost, as in a server mode: iOS and
+// macOS refuse it while the interface's queue is full, which an upload fills. The
+// writer gets the error all the same (WriteTo): quic-go takes it as a lost packet,
+// and ends the connection once no packet gets through for its sendNoRoomLimit.
+// Every other error ends the translation, whose socket serves one dial.
+func (self *packetTranslation) clientWriteFoundNoRoom(err error) bool {
+	return datagramWriteFoundNoRoom(err) && self.dropServerWrite(err) == nil
 }
 
 // Whether a read error of a server mode's socket is one to wait out: what

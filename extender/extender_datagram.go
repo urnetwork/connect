@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -77,6 +78,18 @@ func (self *ExtenderServer) relayDatagram(
 		idle.Reset(extenderDatagramIdleTimeout)
 	}
 
+	room := connect.NewDatagramRoomLimit(
+		func(datagram []byte, _ netip.AddrPort) error {
+			_, err := forwardConn.Write(datagram)
+			return err
+		},
+		func(err error) {
+			self.reportError("datagram relay without room to the destination", err)
+			relayCancel()
+		},
+	)
+	defer room.Close()
+
 	var relayWorkers sync.WaitGroup
 	relayWorkers.Add(2)
 
@@ -94,13 +107,14 @@ func (self *ExtenderServer) relayDatagram(
 			}
 			touch()
 			if _, err := forwardConn.Write(buffer[:n]); err != nil {
-				self.reportError("datagram relay write destination", err)
-				if connect.IsDatagramWriteWithoutRoom(err) {
+				if room.Refused(err, buffer[:n], netip.AddrPort{}) {
 					// lost, as on a full queue of the path: quic sends it again
 					continue
 				}
+				self.reportError("datagram relay write destination", err)
 				return
 			}
+			room.Passed()
 		}
 	}()
 

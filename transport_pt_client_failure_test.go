@@ -2,6 +2,7 @@ package connect
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"os"
 	"strings"
@@ -130,8 +131,9 @@ func TestPacketTranslationClientDropsADatagramTooLongToRead(t *testing.T) {
 }
 
 // A client's datagram the system has no room for is lost, and its dial goes on
-// with the next one. A part of a packet that is lost takes the rest of the packet
-// with it, so each write is tried once.
+// with the next one. The writer gets the error: quic-go counts on it to tell a
+// queue that was full for a moment from one that stays full. A part of a packet
+// that is lost takes the rest of the packet with it, so each write is tried once.
 func TestPacketTranslationClientOutlivesAFullQueue(t *testing.T) {
 	fixture := newDnsCarrierFailingFixture(t, PacketTranslationModeDns, nil)
 	const count = 8
@@ -139,8 +141,8 @@ func TestPacketTranslationClientOutlivesAFullQueue(t *testing.T) {
 		fixture.conn.failWrites(natWriteRoomTestNoRoom())
 	}
 	for i := range count {
-		if _, err := fixture.translation.WriteTo([]byte{byte(i)}, fixture.peer.addr); err != nil {
-			t.Fatalf("write %d = %v, expected a lost datagram to answer as written", i, err)
+		if _, err := fixture.translation.WriteTo([]byte{byte(i)}, fixture.peer.addr); !errors.Is(err, syscall.ENOBUFS) {
+			t.Fatalf("write %d = %v, expected ENOBUFS", i, err)
 		}
 	}
 	if attempts := fixture.conn.writeAttempts.Load(); attempts != count {

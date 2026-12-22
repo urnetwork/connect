@@ -170,6 +170,7 @@ type p2pUdpBatchConn struct {
 	writes            chan p2pUdpQueuedWrite
 	batchSize         int
 	writer            p2pUdpBatchWriter
+	writerLock        sync.Mutex
 	workerWaitGroup   sync.WaitGroup
 	closeOnce         sync.Once
 	stateLock         sync.Mutex
@@ -217,6 +218,17 @@ func (self *p2pUdpBatchConn) run() {
 		}
 	}()
 
+	room := NewDatagramRoomLimit(
+		func(datagram []byte, destination netip.AddrPort) error {
+			_, err := self.writeBatch([]p2pUdpQueuedWrite{{packet: datagram, address: destination}})
+			return err
+		},
+		func(err error) {
+			self.stop(err)
+		},
+	)
+	defer room.Close()
+
 	writes := make([]p2pUdpQueuedWrite, self.batchSize)
 	for {
 		var first p2pUdpQueuedWrite
@@ -240,7 +252,7 @@ func (self *p2pUdpBatchConn) run() {
 		}
 		self.spaceMonitor.NotifyAll()
 
-		err := self.writeAll(writes[:writeCount])
+		err := self.writeAll(writes[:writeCount], room)
 		for writeIndex := range writeCount {
 			MessagePoolReturn(writes[writeIndex].packet)
 			writes[writeIndex] = p2pUdpQueuedWrite{}
@@ -254,17 +266,21 @@ func (self *p2pUdpBatchConn) run() {
 
 // writeAll writes the batch in order. A datagram the system has no room for at
 // that moment is lost, as in any full queue on its path, and the ones after it
-// are written: macOS and iOS refuse it while the interface's queue is full
-// (datagramWriteFoundNoRoom). Every other error ends the socket.
-func (self *p2pUdpBatchConn) writeAll(writes []p2pUdpQueuedWrite) error {
+// are written: macOS and iOS refuse it while the interface's queue is full. room
+// ends the socket if it stays full. Every other error ends it here.
+func (self *p2pUdpBatchConn) writeAll(writes []p2pUdpQueuedWrite, room *DatagramRoomLimit) error {
 	for 0 < len(writes) {
-		writtenCount, err := self.writer.writeBatch(writes)
+		writtenCount, err := self.writeBatch(writes)
+		// sendmmsg counts -1 for a refused first datagram
+		writtenCount = max(0, writtenCount)
+		if 0 < writtenCount {
+			room.Passed()
+		}
 		if err != nil {
-			if !datagramWriteFoundNoRoom(err) {
+			if len(writes) <= writtenCount || !room.Refused(err, writes[writtenCount].packet, writes[writtenCount].address) {
 				return err
 			}
-			// sendmmsg counts -1 for a refused first datagram
-			writes = writes[max(0, writtenCount)+1:]
+			writes = writes[writtenCount+1:]
 			continue
 		}
 		if writtenCount != len(writes) {
@@ -273,6 +289,14 @@ func (self *p2pUdpBatchConn) writeAll(writes []p2pUdpQueuedWrite) error {
 		return nil
 	}
 	return nil
+}
+
+// writeBatch gives the writer one batch at a time: the room limit's last try
+// comes from beside the worker.
+func (self *p2pUdpBatchConn) writeBatch(writes []p2pUdpQueuedWrite) (int, error) {
+	self.writerLock.Lock()
+	defer self.writerLock.Unlock()
+	return self.writer.writeBatch(writes)
 }
 
 // stop atomically rejects future enqueues before closing the kernel socket.

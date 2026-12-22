@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect"
@@ -68,15 +69,17 @@ func newDatagramRelay(t *testing.T, ctx context.Context, destination *net.UDPAdd
 	return clientConn
 }
 
-// noRoomForwardConn refuses its first write as macOS and iOS do while the
-// interface's queue is full.
+// noRoomForwardConn refuses its first writes, as many as refuse holds, as macOS
+// and iOS do while the interface's queue is full.
 type noRoomForwardConn struct {
 	net.Conn
-	refused atomic.Bool
+	refuse atomic.Int64
+	writes atomic.Int64
 }
 
 func (self *noRoomForwardConn) Write(b []byte) (int, error) {
-	if self.refused.CompareAndSwap(false, true) {
+	self.writes.Add(1)
+	if 0 <= self.refuse.Add(-1) {
 		return 0, &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("write", syscall.ENOBUFS)}
 	}
 	return self.Conn.Write(b)
@@ -94,7 +97,9 @@ func TestDatagramRelayOutlivesAFullQueue(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &noRoomForwardConn{Conn: conn}, nil
+		forwardConn := &noRoomForwardConn{Conn: conn}
+		forwardConn.refuse.Store(1)
+		return forwardConn, nil
 	}
 	server := NewExtenderServer(ctx, nil, []string{"127.0.0.1"}, nil, &net.Dialer{}, settings)
 	defer server.Close()
@@ -118,6 +123,44 @@ func TestDatagramRelayOutlivesAFullQueue(t *testing.T) {
 	if reply := string(buffer[:n]); reply != "the next one" {
 		t.Fatalf("reply = %q", reply)
 	}
+}
+
+// A relay whose socket finds no room for any datagram for 10 s ends, although
+// the client goes on sending into it: the client's carrier ends with it, and it
+// dials again.
+func TestDatagramRelayEndsOnAQueueThatStaysFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		destinationConn, forwardEnd := net.Pipe()
+		defer destinationConn.Close()
+		forwardConn := &noRoomForwardConn{Conn: forwardEnd}
+		forwardConn.refuse.Store(1 << 40)
+		settings := DefaultExtenderSettings()
+		settings.DialPacketContext = func(context.Context, string, string) (net.Conn, error) {
+			return forwardConn, nil
+		}
+		server := NewExtenderServer(ctx, nil, []string{"127.0.0.1"}, nil, &net.Dialer{}, settings)
+		defer server.Close()
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		started := time.Now()
+		go func() {
+			for connect.WriteExtenderDatagram(clientConn, []byte("a lost one")) == nil {
+				time.Sleep(3 * time.Second)
+			}
+		}()
+		server.relayDatagram(ctx, cancel, serverConn, extenderDatagramHeader(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}))
+		if elapsed := time.Since(started); elapsed != 10*time.Second {
+			t.Fatalf("the relay ended after %s, want 10s", elapsed)
+		}
+		// at 0, 3, 6 and 9 s, and the last try
+		if writes := forwardConn.writes.Load(); writes != 5 {
+			t.Fatalf("%d writes, want 5", writes)
+		}
+		cancel()
+		clientConn.Close()
+	})
 }
 
 func TestDatagramRelayPreservesBoundariesAndOrder(t *testing.T) {

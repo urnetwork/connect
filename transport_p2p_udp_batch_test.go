@@ -14,7 +14,9 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -307,6 +309,38 @@ func TestP2pUdpBatchConnGoesOnWithoutRoom(t *testing.T) {
 		}
 		if _, err := connection.WriteToAddrPort([]byte{0x80, 10}, destination); err != nil {
 			t.Fatalf("the next write: %v", err)
+		}
+	})
+}
+
+// A socket that finds no room for any datagram for the limit closes, and gives
+// later writes the refusal's error.
+func TestP2pUdpBatchConnEndsOnAQueueThatStaysFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		writer := &p2pUdpBatchNoRoomWriter{written: make(chan byte, 8)}
+		connection := newP2pUdpBatchTestConn(t, 4, 8, 4, writer, true)
+		destination := netip.MustParseAddrPort("127.0.0.1:32127")
+		started := time.Now()
+		write := func(packetId byte) error {
+			_, err := connection.WriteToAddrPort([]byte{0x80, packetId}, destination)
+			return err
+		}
+		if err := write(1); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Second)
+		if err := write(3); err != nil {
+			t.Fatal(err)
+		}
+		<-connection.ctx.Done()
+		if elapsed := time.Since(started); elapsed != datagramRoomLimit {
+			t.Fatalf("the socket closed after %s, want %s", elapsed, datagramRoomLimit)
+		}
+		if refused := writer.refused.Load(); refused != 3 {
+			t.Fatalf("%d writes were refused, want the two and the last try", refused)
+		}
+		if err := write(5); !errors.Is(err, syscall.ENOBUFS) {
+			t.Fatalf("a later write = %v, want ENOBUFS", err)
 		}
 	})
 }
