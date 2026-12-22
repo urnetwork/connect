@@ -559,3 +559,47 @@ func TestAnswersPastTheShareGoOneAtATimeAcrossOwners(t *testing.T) {
 		}
 	}
 }
+
+// What stalled answers hold does not add up as owners with ledgers of different
+// sizes come and go: four more answers of 128 KiB are asked for at each step, and
+// those past the larger share wait.
+//
+// Root cause: when a smaller share had no room for all that was reserved it
+// reserved none of it and counted all, so it gave its whole size to new answers,
+// and the larger one after it, too small for the sum, did the same.
+func TestStalledAnswersDoNotAddUpAcrossOwnersOfDifferentSizes(t *testing.T) {
+	const kib = 1024
+	for _, betweenOwners := range []bool{false, true} {
+		var deliveredByteCount int64
+		synctest.Test(t, func(t *testing.T) {
+			strategy, first := newApiMemoryTestStrategy(t, func(request *http.Request) {})
+			strategy.ReleaseResponseBodyBudget(first)
+			answers := &stalledAnswersTest{strategy: strategy, end: make(chan struct{})}
+			step := func() {
+				for range 4 {
+					answers.read(t, 128*kib, true, &answers.deliveredByteCount, answers.end)
+				}
+			}
+			for i := range 8 {
+				budget := NewTransferMemoryBudget([]ByteCount{1024 * kib, 512 * kib}[i%2])
+				strategy.SetResponseBodyBudget(budget)
+				synctest.Wait()
+				step()
+				strategy.ReleaseResponseBodyBudget(budget)
+				synctest.Wait()
+				if betweenOwners {
+					step()
+				}
+			}
+			deliveredByteCount = answers.deliveredByteCount.Load()
+			close(answers.end)
+			answers.reads.Wait()
+			if held := UnownedApiMemoryByteCount(); held != 0 {
+				t.Errorf("the unowned ledger holds %d after every answer", held)
+			}
+		})
+		if most := int64(512 * kib); most < deliveredByteCount {
+			t.Errorf("CARRIED_ROOM: with answers between owners %t, the stalled answers hold %d KiB after 8 owners, want at most the larger share, %d KiB", betweenOwners, deliveredByteCount/kib, most/kib)
+		}
+	}
+}

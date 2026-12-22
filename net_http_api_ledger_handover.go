@@ -30,13 +30,15 @@ package connect
 // go on waiting. A close is where many can wait, and the next device takes
 // over whatever they were let to hold.
 //
-// The step never waits and never fails: what large work reserved is reserved
-// in the next share when it fits, and is otherwise counted there, carried
-// over, since the work runs already and its memory is real whether the next
-// owner has the room or not. What large work gives back then comes off the
-// carried bytes first, so the memory held past the share's admission goes as
-// soon as anything ends. The next owner pays for that: while bytes are carried
-// its own reads free no room as they end.
+// The step never waits and never fails: of what large work reserved, the next
+// share reserves what it has room for and counts the rest, carried over, since
+// the work runs already and its memory is real whether the next owner has the
+// room or not. So while bytes are carried the share is full, and owners of
+// different sizes in turn do not add to what is held. What large work gives
+// back comes off the carried bytes first, so the memory held past the share's
+// admission goes as soon as anything ends. The next owner pays for that: while
+// bytes are carried its own reads wait for room, until the earlier ones have
+// ended, at the latest with their requests' timeout.
 //
 // Only bytes move. A request's slot of the concurrency limit and an exit
 // setup's room, which bound how much runs and count no memory, stay in the
@@ -134,16 +136,13 @@ func (self *apiLedger) handOver(next *responseBodyLedgerShare, answerPlaceCount 
 	reservedByteCount, carriedByteCount := self.reservedByteCount, self.carriedByteCount
 	largeByteCount := reservedByteCount + carriedByteCount
 	next.share.Count(self.countedByteCount)
-	if next.share.TryReserve(largeByteCount) {
-		self.reservedByteCount, self.carriedByteCount = largeByteCount, 0
-	} else if next.share.TryReserve(reservedByteCount) {
-		// as it was, so a next share of the same size, an unowned one above
-		// all, has no more room than this one
-		next.share.Count(carriedByteCount)
-	} else {
-		next.share.Count(largeByteCount)
-		self.reservedByteCount, self.carriedByteCount = 0, largeByteCount
+	self.reservedByteCount = min(largeByteCount, max(0, next.share.Available()))
+	if !next.share.TryReserve(self.reservedByteCount) {
+		// other work of the next owner's ledger took the room
+		self.reservedByteCount = 0
 	}
+	self.carriedByteCount = largeByteCount - self.reservedByteCount
+	next.share.Count(self.carriedByteCount)
 	previous.share.Uncount(self.countedByteCount + carriedByteCount)
 	previous.share.Release(reservedByteCount)
 	close(previous.left)
