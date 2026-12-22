@@ -833,13 +833,18 @@ func (self *parsedPacketGroup) sendGroupDisposition(start, end int, materialized
 	if materialized && self.receiveAckOffer.use != nil && self.completionFlags.Load()&groupCompletionAck != 0 {
 		disposition := receiveAckSourceDispatched
 		offer := &self.receiveAckOffer
-		if offer.clockOffset != 0 && offer.disposition.Load()&receiveAckClockSecured == 0 {
+		const written = receiveAckClockSecured | receiveAckQuestionWritten
+		if (offer.clockOffset != 0 || offer.silence != 0) && offer.disposition.Load()&written != written {
 			// A retained reset-only prefix cannot supply the clock for a
-			// response-bearing suffix that the source later disposes.
-			for index := start; index < end; index++ {
-				if !terminalReceiveAckReset(self.packets[index].ipPath) {
+			// response-bearing suffix that the source later disposes, nor one
+			// that asks nothing the silence of a question in the suffix.
+			for index := start; index < end && disposition&written != written; index++ {
+				path := self.packets[index].ipPath
+				if !terminalReceiveAckReset(path) {
 					disposition |= receiveAckClockSecured
-					break
+				}
+				if receiveAckAsks(path) {
+					disposition |= receiveAckQuestionWritten
 				}
 			}
 		}

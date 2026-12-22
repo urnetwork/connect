@@ -36,7 +36,7 @@ func newNativeSynAttestationFixture(t *testing.T, version int) *nativeSynAttesta
 	update.synRetry = owner
 	return &nativeSynAttestationFixture{
 		parent: &RemoteUserNatMultiClient{ctx: context.Background(), flowReaperDone: make(chan struct{})}, update: update, owner: owner, source: source, cancel: cancel,
-		group: &parsedPacketGroup{ipPath: parsed, pin: pin, packets: []parsedPacket{{packet: packet, ipPath: parsed, payload: payload, pin: pin}}},
+		group: &parsedPacketGroup{ipPath: parsed, pinAppId: pin.appId, pinSite: pin.site, packets: []parsedPacket{{packet: packet, ipPath: parsed, payload: payload, pin: pin}}},
 	}
 }
 
@@ -85,8 +85,8 @@ func TestNativeSynRetryAttestsOnlyExactCallerOwner(t *testing.T) {
 		}},
 		{name: "different source", alter: func(f *nativeSynAttestationFixture) { f.source.SourceId = NewId() }},
 		{name: "different mode", alter: func(f *nativeSynAttestationFixture) { f.owner.provideMode = 1 }},
-		{name: "different app pin", alter: func(f *nativeSynAttestationFixture) { f.group.pin.appId += "-foreign" }},
-		{name: "different site pin", alter: func(f *nativeSynAttestationFixture) { f.group.pin.site = false }},
+		{name: "different app pin", alter: func(f *nativeSynAttestationFixture) { f.group.pinAppId += "-foreign" }},
+		{name: "different site pin", alter: func(f *nativeSynAttestationFixture) { f.group.pinSite = false }},
 		{name: "different sequence", alter: func(f *nativeSynAttestationFixture) { f.owner.sequence++ }},
 		{name: "different generation", alter: func(f *nativeSynAttestationFixture) { f.update.synGenerationNumber++ }},
 		{name: "foreign owner update", alter: func(f *nativeSynAttestationFixture) {
@@ -193,7 +193,7 @@ func TestNativeSynRetryRepeatedNativeAttestationUsesOnlyCurrentOwner(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &parsedPacketGroup{ipPath: path, pin: f.owner.pin, packets: []parsedPacket{{packet: packet, ipPath: path, payload: payload, pin: f.owner.pin}}}
+		return &parsedPacketGroup{ipPath: path, pinAppId: f.owner.pin.appId, pinSite: f.owner.pin.site, packets: []parsedPacket{{packet: packet, ipPath: path, payload: payload, pin: f.owner.pin}}}
 	}
 	native3 := fresh()
 	f.prepare(native3)

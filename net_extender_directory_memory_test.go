@@ -301,6 +301,10 @@ func TestExtenderDirectoryHeldByteCountIsWhatARecountFinds(t *testing.T) {
 
 	_, release := directory.ServeProbePeers()
 	directory.SetBlockEvidence(&ExtenderBlockEvidenceSettings{Enabled: true, MaxSuspectCount: 4, MaxWindow: time.Hour})
+	// a subscriber that reads nothing, so each step below also settles what its
+	// queue holds that the directory no longer does
+	_, unsubscribeSlow := directory.Subscribe()
+	defer unsubscribeSlow()
 	publicKeys := []ed25519.PublicKey{}
 	apply := func(publicKey ed25519.PublicKey, ips ...string) {
 		t.Helper()
@@ -318,7 +322,8 @@ func TestExtenderDirectoryHeldByteCountIsWhatARecountFinds(t *testing.T) {
 		apply(publicKeys[i], fmt.Sprintf("192.0.2.%d", i+1), fmt.Sprintf("2001:db8::%x", i+1))
 		check(fmt.Sprintf("record %d", i))
 	}
-	fullByteCount := directory.HeldByteCount()
+	// less what the slow subscriber has queued
+	fullByteCount := directory.HeldByteCount() - directory.queuedByteCount()
 
 	directory.save()
 	check("saved")
@@ -385,7 +390,7 @@ func TestExtenderDirectoryHeldByteCountIsWhatARecountFinds(t *testing.T) {
 	clock.advance(48 * time.Hour)
 	directory.Expire(clock.Now())
 	check("expired")
-	expiredByteCount := directory.HeldByteCount()
+	expiredByteCount := directory.HeldByteCount() - directory.queuedByteCount()
 	if fullByteCount <= expiredByteCount {
 		t.Errorf("%d bytes are counted after the records expired, and %d with them", expiredByteCount, fullByteCount)
 	}
@@ -407,7 +412,14 @@ func TestExtenderDirectoryHeldByteCountIsWhatARecountFinds(t *testing.T) {
 // The memory brake and a memory report read the count while the directory
 // verifies every record it holds under its lock, so the count takes none.
 func TestExtenderDirectoryHeldByteCountTakesNoLock(t *testing.T) {
-	directory, _ := newTestExtenderDirectory(t, newTestClock(), nil)
+	clock := newTestClock()
+	directory, rootPrivateKey := newTestExtenderDirectory(t, clock, nil)
+	_, unsubscribe := directory.Subscribe()
+	defer unsubscribe()
+	record := signTestRecord(t, rootPrivateKey, newTestExtenderKey(t), clock.Now(), clock.Now().Add(24*time.Hour), testExtenderAddress("192.0.2.1"))
+	if _, err := directory.ApplyRecord(record, ExtenderSourceFeed); err != nil {
+		t.Fatal(err)
+	}
 	directory.stateLock.Lock()
 	defer directory.stateLock.Unlock()
 	read := make(chan ByteCount, 1)

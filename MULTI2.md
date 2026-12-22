@@ -133,7 +133,18 @@ Two liveness clocks are deliberately **lifetime**, not windowed:
   `MinBlackholeDestinations` (2, load-scaled up by
   `BlackholeLoadCorroboration`: max(min, flows/8)) distinct destinations.
   One silent website through an acking exit is a dead website, not a dead
-  exit. Note the receive bar has the windowed ceiling above — a value at or
+  exit. The window convicts on its oldest unanswered send, so the verdict is
+  **withheld** until that many of the window's destinations have each left a
+  written question (a payload, a datagram or a connect: `receiveAckAsks`)
+  unanswered for the whole bar. Withholding is all it does
+  (`multiClientChannel.blackholeReason`): every pass that convicts, benches or
+  stamps shared fate would have done so on the window alone, and one held there
+  is held here (`TestNoReceiveAckIsOnlyEverWithheld`). While withheld, the exit
+  is still shared-fate evidence and stays benched if it was. The cost: a silent
+  exit goes one bar after the last destination needed was asked, and only if the
+  window still holds the others. One whose destinations were each asked once,
+  far apart, and never again is left to the resize pass or another verdict.
+  Note the receive bar has the windowed ceiling above — a value at or
   beyond ~31s silently never fires (`TestBlackholeReceiveTimeoutIsReachable`).
 - **`no-receive-syn`** (soft): the current connect attempt unanswered past
   the connect bar with nothing received at all in the window. A delivery ends

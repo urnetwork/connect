@@ -120,7 +120,7 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(source TransferPath, 
 	if tunnelNat == nil {
 		return true
 	}
-	for index, packet := range group.packets {
+	for _, packet := range group.packets {
 		switch tunnelNat.egress(packet) {
 		case tunnelNatEgressLeft:
 		case tunnelNatEgressNoConnection:
@@ -135,12 +135,16 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(source TransferPath, 
 		default:
 			return false
 		}
-		tunnelNat.egressPathInPlace(&group.ipPaths[index])
+	}
+	// The canonical path's flow is looked up by the device's own address and
+	// port, so it is mapped before any packet's port is written: a one-packet
+	// group's packet has no other path (ipPacketGroup.ownsPacketPath).
+	tunnelNat.egressPathInPlace(group.ipPath)
+	for index, packet := range group.packets {
 		if port, ok := tunnelNatPacketSourcePort(packet); ok {
 			group.ipPaths[index].SourcePort = port
 		}
 	}
-	tunnelNat.egressPathInPlace(group.ipPath)
 	return true
 }
 
