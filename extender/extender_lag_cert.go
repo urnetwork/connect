@@ -388,7 +388,8 @@ func (self *ExtenderMeasurementCert) certificateAt(now time.Time) ([]string, *tl
 // request or a certificate for, nil for none, so an activation asks again only
 // for other names; and `answeredNames`, the names its answer was about, which
 // settle the offered request when they are its names -- an issued
-// certificate, a pending request or a refusal of exactly that request.
+// certificate, a pending request or a refusal of exactly that request. A
+// withdrawal is about the certificate before it and settles none.
 func (self *ExtenderMeasurementCert) setHeld(heldNames []string, answeredNames []string) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -997,7 +998,10 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 				result.Reason,
 			)
 		}
-		self.certificate.setHeld(nil, result.Names)
+		// a request offered since is not settled by it: its post may still be in
+		// flight, and the operator stores it only once its probes have passed, so
+		// the poll reads on for it rather than wait for the hourly check
+		self.certificate.setHeld(nil, nil)
 		self.askForPass("certificate withdrawn "+result.KeySha256, "the operator withdrew the measurement certificate")
 		return self.idlePollTime(now, backoff)
 

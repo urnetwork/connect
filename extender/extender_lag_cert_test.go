@@ -1135,8 +1135,9 @@ func TestLagCertWithdrawnAsksForAPassOnce(t *testing.T) {
 	testLagExpectReactivations(t, reactivations, 1)
 
 	// the pass, and a retry of the activation after it, each carry the
-	// request and wake the poll, which reads withdrawn still and asks for
-	// nothing more
+	// request and wake the poll, which reads withdrawn still, on the backoff
+	// while the request may be in flight and then at the hourly check, and
+	// asks for nothing more
 	for _, pass := range []string{"the pass asked for", "a retry"} {
 		if csr := installed.certificate.ActivationCsr(testLagCertExtenderId); csr == "" {
 			t.Fatalf("%s carried no request", pass)
@@ -1144,18 +1145,85 @@ func TestLagCertWithdrawnAsksForAPassOnce(t *testing.T) {
 		if wait := installed.clock.nextWait(t); wait != 15*time.Second {
 			t.Fatalf("%s: offer wait = %s, expected the offer poll timeout", pass, wait)
 		}
-		installed.clock.advance(15 * time.Second)
-		installed.api.waitPoll()
-		if wait := installed.clock.nextWait(t); wait != time.Hour {
-			t.Fatalf("%s: withdrawn wait = %s, expected the check timeout", pass, wait)
+		wait := 15 * time.Second
+		for _, nextWait := range []time.Duration{
+			30 * time.Second,
+			1 * time.Minute,
+			2 * time.Minute,
+			4 * time.Minute,
+			8 * time.Minute,
+			16 * time.Minute,
+			time.Hour,
+		} {
+			installed.clock.advance(wait)
+			installed.api.waitPoll()
+			if wait = installed.clock.nextWait(t); wait != nextWait {
+				t.Fatalf("%s: withdrawn wait = %s, expected %s", pass, wait, nextWait)
+			}
+			testLagExpectReactivations(t, reactivations, 0)
 		}
-		testLagExpectReactivations(t, reactivations, 0)
 	}
 	// nor does the hourly check
 	installed.clock.advance(time.Hour)
 	installed.api.waitPoll()
 	installed.clock.nextWait(t)
 	testLagExpectReactivations(t, reactivations, 0)
+}
+
+// A withdrawal read while the post that carries the request is still in flight
+// says nothing of that request: the operator stores it only once its probes
+// have passed, which can take longer than CertOfferPollTimeout. The poll reads
+// on for it, so the certificate issued from it is installed within the backoff
+// rather than at the hourly check (C4, C9).
+func TestLagCertWithdrawnKeepsReadingForARequestInFlight(t *testing.T) {
+	installed := newTestLagInstalled(t)
+	reactivations := testLagReactivations(installed.certificate)
+	installed.api.setCertResult(&extenderMeasurementCertResult{
+		State:     ExtenderMeasurementCertStateWithdrawn,
+		Names:     testLagCertNames,
+		Reason:    "the extender is not active",
+		KeySha256: installed.certificate.keySha256,
+	})
+	installed.clock.advance(time.Hour)
+	installed.api.waitPoll()
+	installed.clock.nextWait(t)
+	testLagExpectReactivations(t, reactivations, 1)
+
+	// the pass asked for posts the request, and the operator is still probing
+	// when the poll reads
+	csr := installed.certificate.ActivationCsr(testLagCertExtenderId)
+	if csr == "" {
+		t.Fatal("the pass after the withdrawal carried no request")
+	}
+	if wait := installed.clock.nextWait(t); wait != 15*time.Second {
+		t.Fatalf("offer wait = %s, expected the offer poll timeout", wait)
+	}
+	installed.clock.advance(15 * time.Second)
+	installed.api.waitPoll()
+	if wait := installed.clock.nextWait(t); wait != 30*time.Second {
+		t.Fatalf("wait with the request in flight = %s, expected the min backoff", wait)
+	}
+
+	// the post lands, and the operator issues
+	now := installed.clock.Now()
+	installed.api.setCertResult(&extenderMeasurementCertResult{
+		State:     ExtenderMeasurementCertStateIssued,
+		Names:     testLagCertNames,
+		ChainPem:  newTestLagCa(t).issue(t, csr, now, now.Add(90*24*time.Hour)),
+		KeySha256: installed.certificate.keySha256,
+	})
+	version, _ := installed.certificate.ChangeMonitor().Get()
+	installed.clock.advance(30 * time.Second)
+	installed.api.waitPoll()
+	waitTestLagInstall(t, installed.certificate, version)
+	if names, tlsCertificate := installed.lifecycle.Certificate(); !slices.Equal(names, testLagCertNames) || tlsCertificate == nil {
+		t.Fatalf("served names = %v, expected %v", names, testLagCertNames)
+	}
+	if wait := installed.clock.nextWait(t); wait != time.Hour {
+		t.Fatalf("installed wait = %s, expected the check timeout", wait)
+	}
+	testLagExpectReactivations(t, reactivations, 0)
+	installed.api.expectQuiet()
 }
 
 // Once the operator holds this key's request or certificate again, pending or
