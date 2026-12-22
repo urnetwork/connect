@@ -260,8 +260,8 @@ func TestDetectBlackholeUsesTheReasonAndOverride(t *testing.T) {
 		t.Fatal("could not find detectBlackhole")
 	}
 
-	if !strings.Contains(body, "blackholeReasonFromStats(") {
-		t.Error("detectBlackhole does not call blackholeReasonFromStats: the decision is not reached")
+	if !strings.Contains(body, "self.blackholeReason(") {
+		t.Error("detectBlackhole does not call blackholeReason: the decision is not reached")
 	}
 	if !strings.Contains(body, "self.reliabilitySettings().BlackholeReceiveTimeout") {
 		t.Error("detectBlackhole does not read the receive bound from the runtime override, so the developer control has no effect")
