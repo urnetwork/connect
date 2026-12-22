@@ -133,7 +133,7 @@ func memoryBoundMultiClientFirstOfferLeafOf(frames []runtime.Frame) string {
 	return "other"
 }
 
-// A key's bytes in its allocation class: 64 for an Ip4Path, 80 for an Ip6Path.
+// A key's bytes in its allocation class: 48 for an Ip4Path, 80 for an Ip6Path.
 func memoryBoundMultiClientFirstOfferKeyByteCount(version int) int64 {
 	size := unsafe.Sizeof(Ip4Path{})
 	if version == 6 {
@@ -359,6 +359,18 @@ func TestMultiClientGenerationFitsItsAllocationClass(t *testing.T) {
 	const classByteCount = 1024
 	if byteCount := unsafe.Sizeof(multiClientChannelUpdate{}) + headerByteCount; classByteCount < byteCount {
 		t.Fatalf("a generation takes %d bytes with its header, past its %d-byte class: the next class costs every flow 128 more", byteCount, classByteCount)
+	}
+}
+
+// Ip4Path keys the flow and affinity tables, whose smallest table is eight
+// slots: a padded key costs each new flow and destination its padding many
+// times over.
+func TestIp4PathHasNoPadding(t *testing.T) {
+	path := Ip4Path{}
+	want := unsafe.Sizeof(path.Protocol) + unsafe.Sizeof(path.SourceIp) + unsafe.Sizeof(path.SourcePort) +
+		unsafe.Sizeof(path.DestinationIp) + unsafe.Sizeof(path.DestinationPort) + unsafe.Sizeof(path.ServerName)
+	if byteCount := unsafe.Sizeof(path); byteCount != want {
+		t.Fatalf("an Ip4Path is %d bytes for %d bytes of fields", byteCount, want)
 	}
 }
 

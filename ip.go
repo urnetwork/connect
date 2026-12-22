@@ -12822,12 +12822,14 @@ func (self *IpPath) Reverse() *IpPath {
 	return &reversed
 }
 
-// comparable
+// comparable. The two addresses are side by side, so the struct has no
+// padding: it keys the flow and affinity tables, which hold it several times a
+// flow, in tables of eight slots or more.
 type Ip4Path struct {
 	Protocol        IpProtocol
 	SourceIp        [4]byte
-	SourcePort      int
 	DestinationIp   [4]byte
+	SourcePort      int
 	DestinationPort int
 	ServerName      string
 }
