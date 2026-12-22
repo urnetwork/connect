@@ -363,7 +363,7 @@ func testMultiClientExpandLocalAdmissionIsolation(t *testing.T, mode string) {
 			default:
 			}
 		}
-		if got := window.failures.counts(time.Now())[windowFailureProvider]; got != wantFailures {
+		if got := window.failureCounts(time.Now())[windowFailureProvider]; got != wantFailures {
 			t.Fatalf("evaluation terminal failures=%d, want %d", got, wantFailures)
 		}
 		fixture.releasePing()
@@ -371,7 +371,7 @@ func testMultiClientExpandLocalAdmissionIsolation(t *testing.T, mode string) {
 		resumeBResult()
 		fixture.wait(t, "late B sender terminal owner", bFinished)
 		fixture.wait(t, "A sender terminal owner", aFinished)
-		if got := window.failures.counts(time.Now())[windowFailureProvider]; got != wantFailures {
+		if got := window.failureCounts(time.Now())[windowFailureProvider]; got != wantFailures {
 			cause = fmt.Sprintf("EVALUATION_LATE_SEND_RESULT_RECONVICTED_RETURNED_PASS: failures=%d want=%d", got, wantFailures)
 			return
 		}
@@ -409,7 +409,7 @@ func testMultiClientExpandLocalAdmissionIsolation(t *testing.T, mode string) {
 		}
 		resumeAResult()
 		fixture.wait(t, "A result after its real ACK already admitted", aFinished)
-		if fixture.clientCount() != 1 || window.failures.counts(time.Now())[windowFailureProvider] != 0 {
+		if fixture.clientCount() != 1 || window.failureCounts(time.Now())[windowFailureProvider] != 0 {
 			t.Fatal("ACK-before-send-result caused duplicate provider admission or failure")
 		}
 	}
@@ -456,7 +456,7 @@ func testMultiClientExpandLocalAdmissionIsolation(t *testing.T, mode string) {
 	expandDone = nil
 	fixture.wait(t, "B terminal send result after its timeout", bFinished)
 	fixture.wait(t, "A terminal send result", aFinished)
-	if fixture.clientCount() != 1 || window.failures.counts(time.Now())[windowFailureProvider] != 1 {
+	if fixture.clientCount() != 1 || window.failureCounts(time.Now())[windowFailureProvider] != 1 {
 		t.Fatal("B timeout changed A's admission or duplicated terminal failure")
 	}
 	var terminals uint64

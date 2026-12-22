@@ -86,8 +86,9 @@ package connect
 // evidence never spans a change. A change landing between a verdict and its
 // removal reads as a judgment made before that change.
 //
-// Bounds: one entry per provider, at most cooloffMaxCount, the oldest
-// dropped first, whether or not it spans a change; an entry past the cool-off
+// Bounds: one entry per provider, at most
+// MultiClientSettings.EvaluationFailureCooloffMaxCount, the oldest dropped
+// first, whether or not it spans a change; an entry past the cool-off
 // is dropped when discovery reads the exclusions. The window keeps one
 // network change time, the last. What the entries hold is counted in the
 // window's ledger while they are held, and the map, once it empties, is
@@ -104,11 +105,6 @@ import (
 	"sync"
 	"time"
 )
-
-// The most providers one window keeps in its cool-off. The exclusions ride
-// along on every discovery request, and the platform widens its candidate
-// read by the exclusions it is sent.
-const cooloffMaxCount = 64
 
 // Why a provider was noted: the reason value of its log line.
 const (
@@ -160,7 +156,8 @@ func (self *destinationCooloff) note(destination MultiHopId, failTime time.Time,
 }
 
 // note, for a judgment that spans a network change when acrossNetworkChange
-// is set, so later changes keep it.
+// is set, so later changes keep it. Keeps the newest maxCount entries;
+// non-positive keeps none.
 func (self *destinationCooloff) noteJudgment(destination MultiHopId, failTime time.Time, maxCount int, acrossNetworkChange bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -174,6 +171,7 @@ func (self *destinationCooloff) noteJudgment(destination MultiHopId, failTime ti
 		acrossNetworkChange: acrossNetworkChange,
 	}
 	self.peakCount = max(self.peakCount, len(self.entries))
+	maxCount = max(0, maxCount)
 	for maxCount < len(self.entries) {
 		var oldest MultiHopId
 		var oldestTime time.Time
@@ -307,6 +305,16 @@ func (self *multiClientWindow) cooloffTimeout() time.Duration {
 	return self.settings.EvaluationFailureCooloff
 }
 
+// The most providers the window keeps in its cool-off
+// (MultiClientSettings.EvaluationFailureCooloffMaxCount). A bare window with
+// no settings keeps none.
+func (self *multiClientWindow) cooloffMaxCount() int {
+	if self.settings == nil {
+		return 0
+	}
+	return self.settings.EvaluationFailureCooloffMaxCount
+}
+
 // Notes a provider this window found failing, for reason. See the file
 // comment for which failures call this.
 func (self *multiClientWindow) noteFailedDestination(destination MultiHopId, reason string) {
@@ -325,7 +333,7 @@ func (self *multiClientWindow) noteFailedJudgment(destination MultiHopId, reason
 			return
 		}
 	}
-	self.cooloff.noteJudgment(destination, time.Now(), cooloffMaxCount, acrossNetworkChange)
+	self.cooloff.noteJudgment(destination, time.Now(), self.cooloffMaxCount(), acrossNetworkChange)
 	keyValues := []any{
 		"window", self.windowName(),
 		"provider", destination.Tail(),

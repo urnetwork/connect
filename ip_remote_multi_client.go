@@ -517,6 +517,9 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// drawn again every round, short enough that a provider that was only
 		// briefly failing is back within minutes
 		EvaluationFailureCooloff: 5 * time.Minute,
+		// the exclusions ride along on every discovery request, and the
+		// platform widens its candidate read by the exclusions it is sent
+		EvaluationFailureCooloffMaxCount: 64,
 		// far more removals than a user makes while one round's candidates
 		// are out; past it the window only refuses more
 		RemovedProviderMaxCount: 64,
@@ -530,6 +533,13 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		EvaluationFailureLogInterval: 5 * time.Second,
 		// a connect server restart's transport reconnect ends well inside it
 		WindowPlatformUnreachableHold: 30 * time.Second,
+		// longer than both outcome deadlines' default (45 s), so the
+		// diagnosis at a rebuild or a failure reflects the whole empty-window
+		// period, not just its tail
+		WindowFailureHorizon: 60 * time.Second,
+		// the forensic failure rate is a few lines per 15 s timeout cycle;
+		// 256 covers minutes of the worst observed storm
+		WindowFailureClassMaxCount: 256,
 		// the outcome watch's cap (outcomeWatchPollTimeout)
 		WindowPlatformUnreachablePollTimeout: 1 * time.Second,
 		// WindowMaxScale:              4.0,
@@ -1583,6 +1593,13 @@ type MultiClientSettings struct {
 	// verdict removed (ip_remote_multi_client_cooloff.go). Non-positive
 	// disables the cool-off: the next round may offer the same provider again.
 	EvaluationFailureCooloff time.Duration
+	// EvaluationFailureCooloffMaxCount is the most providers one window keeps
+	// in its cool-off. Past it the oldest entry is dropped
+	// (ip_remote_multi_client_cooloff.go). The exclusions ride along on every
+	// discovery request, and the platform widens its candidate read by the
+	// exclusions it is sent. Default 64. Non-positive keeps none: the next
+	// round may offer the same provider again.
+	EvaluationFailureCooloffMaxCount int
 	// RemovedProviderMaxCount is how many of the user's removals
 	// (RemoteUserNatMultiClient.RemoveProvider) a window keeps to refuse the
 	// candidates listed before them (ip_remote_multi_client_removed_providers.go).
@@ -1618,6 +1635,21 @@ type MultiClientSettings struct {
 	// WindowOutcomeDeadline. Non-positive publishes the diagnosis as soon as
 	// it turns.
 	WindowPlatformUnreachableHold time.Duration
+	// WindowFailureHorizon is how far back a window's diagnosis counts its
+	// evaluation failures of each class to pick the dominant one
+	// (ip_remote_multi_client_outcome.go windowFailureRecorder). Default 60 s,
+	// longer than both outcome deadlines' default (45 s), so the reason
+	// reported at a rebuild or a failure reflects the whole empty-window
+	// period, not just its tail. Non-positive counts none: the diagnosis names
+	// no failure class.
+	WindowFailureHorizon time.Duration
+	// WindowFailureClassMaxCount is the most evaluation failures of each
+	// class a window keeps for its diagnosis. Past it the oldest are dropped,
+	// the ones the horizon (WindowFailureHorizon) would discard next anyway.
+	// Default 256: the forensic failure rate is a few lines per 15 s timeout
+	// cycle, and 256 covers minutes of the worst observed storm. Non-positive
+	// keeps none: the diagnosis names no failure class.
+	WindowFailureClassMaxCount int
 	// The device's measure of the platform's clock (platform_clock.go). While
 	// it says the device clock is wrong, a window's platform-unreachable
 	// diagnosis is published as device-clock-wrong

@@ -211,6 +211,19 @@ func TestCooloffLeavesAProviderThatFailedDuringAnIpv6ShortfallOutOfEveryRequest(
 	}
 }
 
+// A window whose settings keep no cool-off (EvaluationFailureCooloffMaxCount
+// non-positive) notes no provider that failed, so the next round may offer
+// it again.
+func TestCooloffNonPositiveMaxCountKeepsNoProvider(t *testing.T) {
+	for _, maxCount := range []int{0, -1} {
+		window := recentExitBareWindow(&recentExitTestGenerator{}, unfixedTestProfile(WindowTypeSpeed))
+		window.settings.EvaluationFailureCooloffMaxCount = maxCount
+		destination := RequireMultiHopId(NewId())
+		window.noteFailedDestination(destination, cooloffReasonEvaluation)
+		AssertEqual(t, cooloffTestNoted(window, destination), false)
+	}
+}
+
 // Whether the window's cool-off holds an entry for destination, read without
 // the refusal's log line.
 func cooloffTestNoted(window *multiClientWindow, destination MultiHopId) bool {
@@ -315,8 +328,8 @@ func TestCooloffLogsTheExclusionsWhenTheirCountChanges(t *testing.T) {
 	AssertEqual(t, len(log.linesWith("action=exclude count=2")), 1)
 	// both pass their cool-off
 	past := time.Now().Add(-window.cooloffTimeout())
-	window.cooloff.note(first, past, cooloffMaxCount)
-	window.cooloff.note(second, past, cooloffMaxCount)
+	window.cooloff.note(first, past, window.cooloffMaxCount())
+	window.cooloff.note(second, past, window.cooloffMaxCount())
 	rounds()
 	AssertEqual(t, len(log.linesWith("action=exclude count=0")), 1)
 	AssertEqual(t, len(log.linesWith("action=exclude")), 3)
@@ -419,7 +432,7 @@ func TestCooloffRefusesOnlyACandidateListedBeforeItsProviderFailed(t *testing.T)
 	// refused
 	AssertEqual(t, window.cooloffRefuses(RequireMultiHopId(NewId()), excluding), false)
 	expired := RequireMultiHopId(NewId())
-	window.cooloff.note(expired, time.Now().Add(-window.cooloffTimeout()), cooloffMaxCount)
+	window.cooloff.note(expired, time.Now().Add(-window.cooloffTimeout()), window.cooloffMaxCount())
 	AssertEqual(t, window.cooloffRefuses(expired, cooloffListing{}), false)
 
 	AssertEqual(t, len(log.linesWith("action=refuse")), 4)

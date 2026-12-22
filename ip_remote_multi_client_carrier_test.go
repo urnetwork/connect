@@ -307,7 +307,7 @@ func TestWindowCarrierEvaluationClockStartsAtCarrierAssignment(t *testing.T) {
 		if 0 < len(built()) {
 			t.Fatalf("a candidate's client was built at %s with no carrier assigned", built()[0].Sub(started))
 		}
-		if counts := fixture.window.failures.counts(time.Now()); counts != [windowFailureClassCount]int{} {
+		if counts := fixture.window.failureCounts(time.Now()); counts != [windowFailureClassCount]int{} {
 			t.Fatalf("a candidate with no carrier was counted as a failure: %v", counts)
 		}
 		excluded := map[MultiHopId]bool{}
@@ -327,7 +327,7 @@ func TestWindowCarrierEvaluationClockStartsAtCarrierAssignment(t *testing.T) {
 		if got := built(); len(got) != 1 || got[0].Before(assignedAt) {
 			t.Fatalf("candidate clients built at %v, want one at or after the carrier was assigned (%s)", got, assignedAt.Sub(started))
 		}
-		if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 0 {
+		if got := fixture.window.failureCounts(time.Now())[windowFailureProvider]; got != 0 {
 			t.Fatalf("provider failures=%d after an evaluation clocked from its carrier, want 0", got)
 		}
 		if held, _ := policy.heldSnapshot(); held[WindowTypeQuality] != 1 {
