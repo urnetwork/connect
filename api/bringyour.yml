@@ -21690,7 +21690,8 @@ components:
           description: |
             The same after a card plan was credited; its `credit_time` is that
             of the card payment. Its `store` is `stripe` when two card plans
-            were paid.
+            were paid; it is then left out while a payment of the plan that
+            goes on fails (`payment_past_due`).
           $ref: "#/components/schemas/CryptoOtherPlan"
         gamma_other_plan:
           description: |
