@@ -38,8 +38,8 @@ package connect
 //   - a reconnect after a lost connection, resumed on the strategy's ticket:
 //     ...H1ReconnectAllocation, ...H3ReconnectAllocation;
 //   - a message each way on a live carrier, h1+, the h3 stream and the h3
-//     DATAGRAM lane: ...H1FrameAllocation, ...H3StreamFrameAllocation,
-//     ...H3DatagramFrameAllocation;
+//     DATAGRAM lane: ...H1FrameAllocation, ...H1FrameOwnAllocation,
+//     ...H3StreamFrameAllocation, ...H3DatagramFrameAllocation;
 //   - the dials of a tunnel start and of a network change's kick, held in
 //     flight: ...H1DialsHeldInFlight, ...H3DialsHeldInFlight,
 //     ...H1KickRedialsHeldInFlight;
@@ -50,13 +50,13 @@ package connect
 // A dial is charged its measured worst case (H1DialMemoryByteCount,
 // H3DialMemoryByteCount, and H1DialRetryMemoryByteCount for a second
 // handshake), and a carrier past the budget's claims waits for its claim with
-// no goroutine (platformTransportBudgetReservation.whenAdmitted). The scratch
-// still charged nothing on main, the per-message frames, fails there: each of
-// those tests is skipped with its measurement
-// (memoryBoundScratchTransportSkipUnbounded), and
-// URNETWORK_TEST_SCRATCH_UNBOUNDED=1 runs it. URNETWORK_TEST_SCRATCH_PROFILE_DIR
-// writes the allocation profiles of a per-operation measure
-// (memoryBoundScratchTransportAllocationPerOp).
+// no goroutine (platformTransportBudgetReservation.whenAdmitted). A message is
+// charged nothing and allocates nothing, but for what uTLS allocates for one on
+// h1+: that test is skipped with its measurement
+// (memoryBoundScratchTransportSkipUnbounded), URNETWORK_TEST_SCRATCH_UNBOUNDED=1
+// runs it, and ...H1FrameOwnAllocation holds the rest of the path to nothing.
+// URNETWORK_TEST_SCRATCH_PROFILE_DIR writes the allocation profiles of a
+// per-operation measure (memoryBoundScratchTransportAllocationPerOp).
 
 import (
 	"context"
@@ -70,6 +70,16 @@ const memoryBoundScratchTransportOpCount = 16
 
 // The frames a per-frame measure averages over.
 const memoryBoundScratchTransportFrameCount = 256
+
+// The windows of frames a per-frame measure gives the process to settle, about
+// three times what a loaded host took (2-5).
+const memoryBoundScratchTransportFrameWindowCount = 16
+
+// What uTLS allocates for a message each way on an h1+ carrier, in two objects:
+// the reader it fills its record buffer through (Conn.readFromUntil, 24 B) and
+// the deferred call its UConn.Write makes in a loop (16 B). A fork of uTLS was
+// decided against.
+const memoryBoundScratchTransportUtlsFrameByteCount = 24 + 16
 
 // What a held measure may hold beyond the ledgers' charges: the test's own
 // state that grows with the run (the peer's report lines, the monitors, the
@@ -327,68 +337,69 @@ func testMemoryBoundScratchTransportReconnectAllocation(t *testing.T, mode Trans
 // route, framed onto the connection, echoed by the platform, read into the
 // receive route and handed to the reader. The messages are pooled; the
 // carrier's claim holds their queue slots. Charged per message: nothing, so
-// a message may allocate nothing.
+// a message may allocate nothing. uTLS allocates 40 B in 2 objects
+// (memoryBoundScratchTransportUtlsFrameByteCount), and nothing else allocates
+// (TestMemoryBoundScratchTransportH1FrameOwnAllocation).
 func TestMemoryBoundScratchTransportH1FrameAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h1+ message round trip: 42-120 B and 2 objects/message (uTLS record buffers), charged 0")
+	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h1+ message round trip: 40 B and 2 objects/message, all uTLS's (Conn.readFromUntil's reader, 24 B, and UConn.Write's deferred call, 16 B), charged 0")
+	memoryBoundScratchTransportSkipFramesUnderRace(t)
 	if allocationsInFreshProcess(t) {
 		return
 	}
-	testMemoryBoundScratchTransportFrameAllocation(t, TransportModeH1, 4096, CarrierReliabilityReliable)
+	testMemoryBoundScratchTransportFrameAllocation(t, TransportModeH1, 4096, CarrierReliabilityReliable, 0)
+}
+
+// The h1+ message round trip of TestMemoryBoundScratchTransportH1FrameAllocation
+// allocates nothing beyond what uTLS does for it: connect's framer, its write
+// batches, the socket and the routes allocate nothing.
+func TestMemoryBoundScratchTransportH1FrameOwnAllocation(t *testing.T) {
+	memoryBoundScratchTransportSkipFramesUnderRace(t)
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testMemoryBoundScratchTransportFrameAllocation(t, TransportModeH1, 4096, CarrierReliabilityReliable, memoryBoundScratchTransportUtlsFrameByteCount)
 }
 
 // One message each way on a live h3 carrier's reliable stream lane (a
 // message too large for a DATAGRAM). Charged per message: nothing.
-//
-// Measured 2026-12-18 (fix/remaining-scratch-1218-h3, 10 runs): 15-23 B and
-// 0.1-0.2 objects a round trip, where it was 2.4-2.6 KiB and 45-49: quic-go's
-// timers, packet buffers, frame slices, window updates and socket addresses
-// and the carrier's limiter, wake channel and route shuffle allocate nothing
-// for a message any more. What remains is the runtime's own: the sudogs a
-// goroutine parked in a select takes (the stream writer's, quic-go's run
-// loop's, a Write's), allocated anew while the per-P caches refill the central
-// one the measure's collection emptied; and single one-time growths (an ACK
-// frame's ranges, a retired connection id's log arguments).
 func TestMemoryBoundScratchTransportH3StreamFrameAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 stream message round trip: 15-23 B and 0.1-0.2 objects/message (was 2.4-2.6 KiB, 45-49 objects): the runtime's sudogs for goroutines parked in selects (stream writer, quic-go run loop, Write) while its caches refill after the measure's collection, and one-time growths (ACK ranges, a retired connection id's log arguments), charged 0")
+	memoryBoundScratchTransportSkipFramesUnderRace(t)
 	if allocationsInFreshProcess(t) {
 		return
 	}
-	testMemoryBoundScratchTransportFrameAllocation(t, TransportModeH3, 4096, CarrierReliabilityReliable)
+	testMemoryBoundScratchTransportFrameAllocation(t, TransportModeH3, 4096, CarrierReliabilityReliable, 0)
 }
 
 // One message each way on a live h3 carrier's DATAGRAM lane. Charged per
 // message: nothing.
-//
-// Measured 2026-12-18 (fix/remaining-scratch-1218-h3, 10 runs): 27-31 B and
-// 0.3 objects a round trip, where it was 2.9-3.2 KiB and 20-21: quic-go's three
-// payload copies, timers, frame slices and socket addresses and the carrier's
-// reassembly allocate nothing for a message any more, and the carrier gives
-// each payload back to quic-go (TestMemoryBoundScratchTransportH3DatagramPayloadsGoBack).
-// What remains: the connection's first 1-RTT key update, which quic-go starts
-// once 100 packets have gone either way and which falls in the measured
-// messages at about four packets a round trip (new AEADs and secrets, about
-// 6.6 KiB once), and the runtime's sudogs for goroutines parked in selects
-// while its caches refill after the measure's collection.
 func TestMemoryBoundScratchTransportH3DatagramFrameAllocation(t *testing.T) {
-	memoryBoundScratchTransportSkipUnbounded(t, "UNBOUNDED on main: h3 DATAGRAM message round trip: 27-31 B and 0.3 objects/message (was 2.9-3.2 KiB, 20 objects): the connection's first 1-RTT key update (quic-go's at 100 packets, about 6.6 KiB once) falls in the measured messages, and the runtime's sudogs for goroutines parked in selects while its caches refill after the measure's collection, charged 0")
+	memoryBoundScratchTransportSkipFramesUnderRace(t)
 	if allocationsInFreshProcess(t) {
 		return
 	}
-	testMemoryBoundScratchTransportFrameAllocation(t, TransportModeH3, 500, CarrierReliabilityUnreliable)
+	testMemoryBoundScratchTransportFrameAllocation(t, TransportModeH3, 500, CarrierReliabilityUnreliable, 0)
+}
+
+// Skips a per-frame measure under -race, where a sync.Pool drops items at
+// random, so what a message takes from a pool is allocated again.
+func memoryBoundScratchTransportSkipFramesUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("a sync.Pool drops items at random under -race")
+	}
 }
 
 // Measures a round trip of a message whose payload has the size on a live
-// carrier of the mode, which must take the lane of the reliability, and
-// judges it against no charge.
-func testMemoryBoundScratchTransportFrameAllocation(t *testing.T, mode TransportMode, payloadByteCount int, reliability CarrierReliability) {
+// carrier of the mode, which must take the lane of the reliability, once the
+// process has settled, and judges it against no charge, beyond the bytes uTLS
+// allocates for it.
+func testMemoryBoundScratchTransportFrameAllocation(t *testing.T, mode TransportMode, payloadByteCount int, reliability CarrierReliability, utlsByteCount int) {
 	runMemoryBoundScratchTransportFrames(t, mode, payloadByteCount, reliability, func(exchange func(), encodedByteCount int) {
-		bytesPerOp, objectsPerOp := memoryBoundScratchTransportAllocationPerOp(t, memoryBoundScratchTransportFrameCount, func(int) {
-			exchange()
-		})
-		t.Logf("%s frame of %d bytes (%v): %.0f B/message round trip, %.1f objects, charged 0",
-			mode, encodedByteCount, reliability, bytesPerOp, objectsPerOp)
-		if 0 < bytesPerOp {
-			t.Errorf("a %s message round trip allocates %.0f bytes, charged none", mode, bytesPerOp)
+		bytesPerOp, objectsPerOp := memoryBoundScratchTransportSettledAllocationPerOp(t, memoryBoundScratchTransportFrameCount, memoryBoundScratchTransportFrameWindowCount, exchange)
+		t.Logf("%s frame of %d bytes (%v): %.2f B/message round trip, %.3f objects, charged 0, %d B of uTLS's",
+			mode, encodedByteCount, reliability, bytesPerOp, objectsPerOp, utlsByteCount)
+		if float64(utlsByteCount) < bytesPerOp {
+			t.Errorf("a %s message round trip allocates %.2f bytes in %.3f objects, %d of them uTLS's, charged none", mode, bytesPerOp, objectsPerOp, utlsByteCount)
 		}
 	})
 }

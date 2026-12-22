@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 	"maps"
+	"weak"
 
 	"google.golang.org/protobuf/proto"
 
@@ -1830,10 +1831,11 @@ type MultiClientSettings struct {
 	// LoserResetRetryInterval later, slow enough to cost a phone nothing while
 	// its routes are stuck. A reset is given up after LoserResetRetryTimeout:
 	// the provider's idle timeout has closed the connection by then (300 s,
-	// DefaultTcpBufferSettings). At most LoserResetRetryMaxCount are held,
-	// about half a KiB each (loserResetByteCount), counted in
-	// FlowMemoryBudget; past that a refused reset is dropped and counted
-	// (LoserResetCounts), as every one is with a non-positive count.
+	// DefaultTcpBufferSettings). At most LoserResetRetryMaxCount are held, 704 B
+	// each (loserResetByteCount), counted in FlowMemoryBudget until they are
+	// given up or the exit that took them is done with them; past that a refused
+	// reset is dropped and counted (LoserResetCounts), as every one is with a
+	// non-positive count.
 	LoserResetOfferTimeout  time.Duration
 	LoserResetRetryInterval time.Duration
 	LoserResetRetryTimeout  time.Duration
@@ -14281,7 +14283,7 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 			opening := state.connectedOpening
 			if opening != nil && !state.collapseControl.closed && !state.collapseControl.ambiguousSyn &&
 				opening.serial == self.synOpeningSerial && opening.isn == self.dialFailedSyn {
-				opening.winner = self.client.loadSelection()
+				opening.winner = weak.Make(self.client.loadSelection())
 				opening.epoch = self.sequenceAdmissionEpoch
 				abandoned.opening = opening
 			}
@@ -14497,6 +14499,9 @@ type parsedPacketGroup struct {
 	affinitySynReuse           bool
 	// Compacted race copies retain the original owned path allocation.
 	retainedIpPathCount uint32
+	// a losing exit's reset, offered again after a refusal: the exit's send
+	// source withdraws it when it is over (loserReset.withdraw)
+	loserReset *loserReset
 	// measurement is a group of a flow pinned to one exit, a measurement
 	// like a provider probe (ip_remote_multi_client_exit_pin.go): its sends
 	// record no outstanding, SYN, destination or receive-ACK evidence, its
@@ -16631,9 +16636,8 @@ func (self *multiClientWindow) resize() {
 		weights := map[*multiClientChannel]float32{}
 		durations := map[*multiClientChannel]time.Duration{}
 
-		removeClient := func(client *multiClientChannel, cause windowRemovalCause) {
+		removeClient := func(client *multiClientChannel, cause windowRemovalCause) (removed bool) {
 			client.Close()
-			removed := false
 			func() {
 				self.stateLock.Lock()
 				defer self.stateLock.Unlock()
@@ -16654,6 +16658,7 @@ func (self *multiClientWindow) resize() {
 				windowClientStats.addRemoval(self.windowType, cause)
 				self.removeClients(client)
 			}
+			return
 		}
 		keepClient := func(client *multiClientChannel, stats *clientWindowStats) {
 			clients = append(clients, client)
@@ -16986,7 +16991,9 @@ func (self *multiClientWindow) resize() {
 					} else {
 						previousCause, causeChanged := client.setWarning(true, warnUnhealthy)
 						self.logWarnTransition(client, previousCause, causeChanged, stats)
-						removeClient(client, windowRemovalUnhealthy)
+						if removeClient(client, windowRemovalUnhealthy) {
+							client.countUnhealthyRemoval(stats)
+						}
 					}
 				} else {
 					previousCause, causeChanged := client.setWarning(false, warnNone)
@@ -22725,6 +22732,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 		synAdmitted = true
 		sendPacketGroup.receiveAckOffer.observeDisposition(receiveAckClockSecured)
 		self.admitReceiveAckOffer(&sendPacketGroup.receiveAckOffer)
+		sendPacketGroup.releaseLoserReset()
 		return true, nil
 	}
 
@@ -23841,9 +23849,40 @@ func (self *multiClientChannel) countVerdictRemoval(reason blackholeReason, stat
 		// no clock: the stats window is the evidence
 		since = time.Now().Add(-stats.windowDuration)
 	}
+	self.metrics().verdictRemoval(removalReason, destinations, self.dialFailureSignaledSince(since))
+}
+
+// Counts the exit's removal by the resize pass as unhealthy
+// (VerdictRemovalCounts): the destinations it is silent to, and whether the
+// provider signaled a dial failure on it since it turned unhealthy. An exit a
+// verdict ended after the pass read its stats is that verdict's removal.
+func (self *multiClientChannel) countUnhealthyRemoval(stats *clientWindowStats) {
+	endErr := func() error {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		return self.endErr
+	}()
+	if endErr != nil && blackholeVerdictErr(endErr) {
+		return
+	}
+	signaled := self.dialFailureSignaledSince(time.Now().Add(-stats.unhealthyDuration))
+	self.metrics().verdictRemoval(VerdictRemovalUnhealthy, unhealthySilentDestinationCount(stats), signaled)
+}
+
+// The distinct destinations an unhealthy exit is silent to: those of the
+// connects unanswered since it last delivered, and those of the stats window's
+// sends when nothing came back in it. The two overlap, so the larger.
+func unhealthySilentDestinationCount(stats *clientWindowStats) int {
+	if 0 < stats.receiveAckCount {
+		return stats.connectSynDestinationCount
+	}
+	return max(stats.connectSynDestinationCount, stats.receiveAckDestinationCount)
+}
+
+// Whether the provider signaled a dial failure on this exit at since or later.
+func (self *multiClientChannel) dialFailureSignaledSince(since time.Time) bool {
 	signalTime := self.dialFailureSignalTime.Load()
-	signaled := signalTime != 0 && !time.Unix(0, signalTime).Before(since)
-	self.metrics().verdictRemoval(removalReason, destinations, signaled)
+	return signalTime != 0 && !time.Unix(0, signalTime).Before(since)
 }
 
 // Notes a provider's dial-failure signal on this exit, for the removal
