@@ -242,6 +242,56 @@ func TestMemoryBoundMultiClientFirstOfferBuildsItsAffinityKeysOnTheStack(t *test
 	}
 }
 
+// An affinity group had a map, whose first entry allocates a table of eight
+// slots (640 bytes for Ip4Path keys), and a join log with its first array: four
+// objects for a new destination's first flow. A new group must be one object,
+// its entry in it, and the next flow to the destination must not pay for the
+// map instead: one object, the list grown by one. Each flow here has a
+// destination of its own on 443, so it joins one group; what the index itself
+// grows by is a few objects for the whole burst.
+func TestMemoryBoundMultiClientFirstOfferAffinityGroupIsOneObject(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	for _, version := range []int{4, 6} {
+		join := fmt.Sprintf("connect.(*RemoteUserNatMultiClient).joinAffinityIp%dWithLock", version)
+		classify := func(frames []runtime.Frame) string {
+			for _, frame := range frames {
+				if strings.HasSuffix(frame.Function, join) {
+					return "join"
+				}
+			}
+			return "other"
+		}
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		// a flow joins its own destination's group in both bursts: the ip
+		// association may cluster the first burst's destinations before the
+		// second, whose flows would then share the cluster's group
+		override := ReliabilitySettingsFrom(multiClient.settings)
+		override.ClusterAffinityFallback = false
+		multiClient.SetReliabilitySettings(override)
+		if accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network,
+			memoryBoundMultiClientFirstOfferSyns(version, 8, 60000, 600), 0); accepted != 0 {
+			t.Fatalf("v%d: the multi client took %d warm-up SYNs with no exit on offer", version, accepted)
+		}
+		for i, destinations := range []string{"new", "known"} {
+			packets := memoryBoundMultiClientFirstOfferSyns(version, memoryBoundMultiClientFirstOfferFlowCount, 20000+1000*i, 0)
+			site := memoryBoundMultiClientFirstOfferProfile(t, multiClient, packets, classify)["join"]
+
+			flowCount := int64(memoryBoundMultiClientFirstOfferFlowCount)
+			t.Logf("[memory-bound-multi-client] v%d first offer of %d flows to %s destinations: joining their groups allocated %d bytes in %d objects (%d a flow), %d in use",
+				version, flowCount, destinations, site.allocByteCount, site.allocObjectCount, site.allocByteCount/flowCount, site.inUseByteCount)
+			if site.allocObjectCount < flowCount {
+				t.Fatalf("v%d: the profile has %d objects of the joins of %d flows, so it did not see them", version, site.allocObjectCount, flowCount)
+			}
+			if 2*flowCount <= site.allocObjectCount {
+				t.Errorf("v%d: the first offers of %d flows, each to a %s destination of its own, allocated %d objects (%d bytes a flow) joining their groups, want one a flow",
+					version, flowCount, destinations, site.allocObjectCount, site.allocByteCount/flowCount)
+			}
+		}
+	}
+}
+
 // Each generation made its own context, a child of the multi client's
 // (context.WithCancel in newMultiClientChannelUpdate), whose allocations and
 // entry in the parent's children it kept for its life, though a held flow's
@@ -352,11 +402,12 @@ func TestMultiClientFirstOfferOfAPacketRunKeepsTheGenerationsPathApart(t *testin
 }
 
 // The flow's generation is an object of over 512 bytes with pointers, which
-// the runtime allocates with an 8-byte header, so its 1024-byte class holds
-// 1016. At 1032 bytes each generation took 1152.
+// the runtime allocates with an 8-byte header, so its 896-byte class holds
+// 888. Its eight times as time.Time are 24 bytes each: at 1016 bytes each
+// generation took 1024.
 func TestMultiClientGenerationFitsItsAllocationClass(t *testing.T) {
 	const headerByteCount = 8
-	const classByteCount = 1024
+	const classByteCount = 896
 	if byteCount := unsafe.Sizeof(multiClientChannelUpdate{}) + headerByteCount; classByteCount < byteCount {
 		t.Fatalf("a generation takes %d bytes with its header, past its %d-byte class: the next class costs every flow 128 more", byteCount, classByteCount)
 	}

@@ -150,7 +150,7 @@ func TestMemoryOwnerCensusFlowGenerationAndBoundedTopology(t *testing.T) {
 	for i := range 400 {
 		path := flowReaperTestPath(4, IpProtocolTcp, 10000+i)
 		flow := newMultiClientChannelUpdate(t.Context(), path)
-		flow.activityTime = now
+		flow.activityTime = monotonicTimeOf(now)
 		parent.flowUpdates[flow] = true
 		parent.ip4PathUpdates[path.ToIp4Path()] = flow
 		if i != 0 {

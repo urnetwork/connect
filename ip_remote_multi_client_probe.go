@@ -549,7 +549,7 @@ func (self *RemoteUserNatMultiClient) registerProbeFlow(
 		if len(dnsNames) != 0 {
 			probe.resolverCtx = update.context()
 		}
-		update.activityTime = time.Now()
+		update.activityTime = monotonicTimeOf(time.Now())
 		update.selectAffinityClient(client)
 
 		switch version {

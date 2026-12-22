@@ -140,7 +140,7 @@ func TestSilenceInferenceRetransmitAdmitsFreshCandidates(t *testing.T) {
 				update := harness.update(path)
 				selection := update.client.loadSelection()
 				update.stateLock.Lock()
-				firstClient, firstClock, firstCount := update.synWaitClient, update.synWaitStart, update.synWaitSendCount
+				firstClient, firstClock, firstCount := update.synWaitClient, update.synWaitStart.time(), update.synWaitSendCount
 				update.stateLock.Unlock()
 				if firstClient != a || firstClock.IsZero() || firstCount != 1 || len(harness.exit("a").syns(path)) != 1 {
 					t.Fatal("first real SYN did not start A's silence clock exactly once")
@@ -150,7 +150,7 @@ func TestSilenceInferenceRetransmitAdmitsFreshCandidates(t *testing.T) {
 				requireSilenceInferenceAffinity(t, harness, path)
 				harness.syn(path)
 				update.stateLock.Lock()
-				waitClient, waitClock, waitCount := update.synWaitClient, update.synWaitStart, update.synWaitSendCount
+				waitClient, waitClock, waitCount := update.synWaitClient, update.synWaitStart.time(), update.synWaitSendCount
 				update.stateLock.Unlock()
 				if harness.update(path) != update || update.client.loadSelection() != selection ||
 					waitClient != a || !waitClock.Equal(firstClock) || waitCount != 2 || harness.metrics().FlowsReraced != 0 {

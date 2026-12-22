@@ -454,27 +454,25 @@ func TestMultiClientFlowTableCapRetirementLeavesNoIndexEntry(t *testing.T) {
 					}
 				}
 			}
-			for group, paths := range multiClient.affinityIp4Paths {
-				for path := range paths {
+			for group, entries := range multiClient.affinityIp4Paths {
+				for path := range entries.entries() {
 					affinityEntryCount += 1
 					if update := multiClient.ip4PathUpdates[path]; update == nil || !multiClient.flowUpdates[update] || !update.affinityIp4Paths.has(group) {
 						t.Errorf("an affinity entry of %v names a tuple with no held generation in its group", path)
 					}
 				}
-				if joinLog := multiClient.affinityIp4JoinLogs[group]; joinLog == nil || joinLog.entryCount != len(paths) {
+				if entries.size() == 0 {
+					t.Errorf("an affinity group outlived its entries")
+				}
+				if entries.paths != nil && (entries.joinLog == nil || entries.joinLog.entryCount != len(entries.paths)) {
 					t.Errorf("an affinity group's join log does not count its entries")
 				}
 			}
 			for group, stalePaths := range multiClient.staleAffinityIp4Paths {
 				for path := range stalePaths {
-					if _, ok := multiClient.affinityIp4Paths[group][path]; !ok {
+					if !multiClient.affinityIp4Paths[group].has(path) {
 						t.Errorf("a stale affinity mark of %v outlived its entry", path)
 					}
-				}
-			}
-			for group := range multiClient.affinityIp4JoinLogs {
-				if _, ok := multiClient.affinityIp4Paths[group]; !ok {
-					t.Errorf("an affinity join log outlived its group")
 				}
 			}
 		}()

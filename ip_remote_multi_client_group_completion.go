@@ -453,8 +453,8 @@ func (self *parsedPacketGroup) observeCollapseAdmissionWithLock(sourceOrdered bo
 			update.sequenceAdmissionStateSeen = true
 		}
 	}
-	if admittedAt := self.admissionTime; update.sequenceTime.Before(admittedAt) {
-		update.sequenceTime = admittedAt
+	if admittedAt := self.admissionTime; update.sequenceTime.time().Before(admittedAt) {
+		update.sequenceTime = monotonicTimeOf(admittedAt)
 	}
 }
 
@@ -1108,8 +1108,8 @@ func (self *multiClientChannelUpdate) commitCollapseClaimsWithLock(client *multi
 		self.sequenceAdmissionAck, self.sequenceAdmissionWindow, self.sequenceAdmissionStateSeen = state.ackNumber, state.window, true
 		self.ackPerformance = state.performance
 	}
-	if self.sequenceTime.Before(state.admittedAt) {
-		self.sequenceTime = state.admittedAt
+	if self.sequenceTime.time().Before(state.admittedAt) {
+		self.sequenceTime = monotonicTimeOf(state.admittedAt)
 	}
 	self.egressFinSeen, self.egressFinSequence = state.finSeen, state.finSequence
 	self.egressAckSeen, self.egressAckSequence = state.ackSeen, state.ackSequence
@@ -1119,7 +1119,7 @@ func (self *multiClientChannelUpdate) commitCollapseClaimsWithLock(client *multi
 // A source-dequeued but wholly unwritten reset has no retained descriptor.
 // Reconcile its numeric semantic boundary without fabricating a range or SYN bit.
 func (self *multiClientChannelUpdate) resetCandidateControlWithLock(client *multiClientChannel, state *tcpCandidateControlState, syn bool) {
-	admittedAt := self.sequenceTime
+	admittedAt := self.sequenceTime.time()
 	if admittedAt.Before(state.admittedAt) {
 		admittedAt = state.admittedAt
 	}
@@ -1134,7 +1134,7 @@ func (self *multiClientChannelUpdate) resetCandidateControlWithLock(client *mult
 	if syn {
 		self.restartSynWaitWithLock(client, self.client.loadSelection(), &path, state.admittedAt)
 	}
-	self.sequenceTime = admittedAt
+	self.sequenceTime = monotonicTimeOf(admittedAt)
 	self.sequenceSynSeen = false
 	self.sequenceClient, self.sequenceSourceId, self.sequenceControlOrder = client, state.sourceId, order
 	self.sequenceResetSourceId, self.sequenceResetOrder = state.sourceId, order

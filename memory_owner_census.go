@@ -269,17 +269,13 @@ func (self *RemoteUserNatMultiClient) MemoryOwnerCensus() MultiClientOwnerCensus
 	}
 	out.PathEntries = int64(len(self.ip4PathUpdates) + len(self.ip6PathUpdates))
 	out.AffinityGroups = int64(len(self.affinityIp4Paths) + len(self.affinityIp6Paths))
-	for _, paths := range self.affinityIp4Paths {
-		out.AffinityPaths += int64(len(paths))
+	for _, group := range self.affinityIp4Paths {
+		out.AffinityPaths += int64(group.size())
+		out.AffinityJoins += int64(group.recordCount())
 	}
-	for _, paths := range self.affinityIp6Paths {
-		out.AffinityPaths += int64(len(paths))
-	}
-	for _, joinLog := range self.affinityIp4JoinLogs {
-		out.AffinityJoins += int64(joinLog.recordCount())
-	}
-	for _, joinLog := range self.affinityIp6JoinLogs {
-		out.AffinityJoins += int64(joinLog.recordCount())
+	for _, group := range self.affinityIp6Paths {
+		out.AffinityPaths += int64(group.size())
+		out.AffinityJoins += int64(group.recordCount())
 	}
 	out.DnsHints = int64(len(self.dnsExitHints) + len(self.dnsAddressExitHints))
 	out.QualificationEntries = int64(len(self.qualification))
