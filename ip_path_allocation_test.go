@@ -4,8 +4,6 @@ import (
 	"context"
 	"net"
 	"testing"
-
-	"github.com/urnetwork/connect/protocol"
 )
 
 var ipPathAllocationSink *IpPath
