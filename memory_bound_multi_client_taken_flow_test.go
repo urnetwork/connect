@@ -307,10 +307,9 @@ func assertMemoryBoundTakenFlowsFitTheirCount(t *testing.T, shapes ...memoryBoun
 	}
 }
 
-// A flow of one affinity group fits FlowGenerationByteCount: the usual flow to
-// a new destination, the most, one of nine flows to a site, one past what a
-// group's list holds, and one an affinity transition renewed, whose old
-// generation is gone.
+// A tcp flow of one affinity group fits FlowGenerationByteCount: the usual flow
+// to a new destination, and the most, one of nine flows to a site, one past what
+// a group's list holds.
 func TestMemoryBoundTakenFlowsFitTheirCount(t *testing.T) {
 	if allocationsInFreshProcess(t) {
 		return
@@ -318,6 +317,17 @@ func TestMemoryBoundTakenFlowsFitTheirCount(t *testing.T) {
 	assertMemoryBoundTakenFlowsFitTheirCount(t,
 		memoryBoundTakenFlowShape{version: 4, protocol: IpProtocolTcp, flowsPerAddress: 1},
 		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolTcp, flowsPerAddress: affinityGroupListEntryCount + 1, namesPerAddress: 1, refusedAck: true},
+	)
+}
+
+// So does a udp flow, and one an affinity transition renewed, whose old
+// generation is gone. A test of its own: the four in one child took 43 s of its
+// 60 on a loaded machine under the race detector.
+func TestMemoryBoundTakenUdpAndRenewedFlowsFitTheirCount(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	assertMemoryBoundTakenFlowsFitTheirCount(t,
 		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolUdp, flowsPerAddress: affinityGroupListEntryCount + 1, namesPerAddress: 1},
 		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolTcp, flowsPerAddress: 1, renewed: true},
 	)
