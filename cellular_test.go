@@ -32,11 +32,13 @@ package connect
 //     (TestCellularRefusedDialWaitsItsRetryAfter);
 //   - a steady slow link raises no "Poor signal", and a real deep queue does
 //     (TestCellularSteadySlowDownloadRaisesNoPoorSignal,
-//     TestCellularDeepRadioQueueRaisesPoorSignal).
+//     TestCellularDeepRadioQueueRaisesPoorSignal);
+//   - an upload's return stream moves past every loss, however many
+//     acknowledgements passed the hole (TestCellularUploadReturnMovesPastEveryLoss).
 //
 // The window cases are here, the platform transport's in
-// cellular_transport_test.go and the delay signal's in
-// cellular_delay_test.go.
+// cellular_transport_test.go, the delay signal's in cellular_delay_test.go and
+// the upload's in cellular_upload_test.go.
 //
 // A change to a client timeout, fallback or stall rule must pass this suite
 // (CODESTYLE.md, Tests). A case for a rule still in flight is added with its

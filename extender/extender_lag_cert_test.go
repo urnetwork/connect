@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -241,6 +243,9 @@ type testLagApi struct {
 	// (lag.dev/DRIFTTEST.md K6), whose answers never say it issues for them;
 	// otherwise every answer says so
 	plainNameOnly bool
+	// called as each read of the certificate route is answered, with the answer
+	// made and before it is sent
+	beforeCertAnswer func()
 	// the identity key the last read of the certificate route named
 	certPublicKeyHexValue string
 	reportStatus          int
@@ -314,8 +319,12 @@ func (self *testLagApi) serve(w http.ResponseWriter, r *http.Request) {
 		self.stateLock.Lock()
 		certResult := self.certResult
 		plainNameOnly := self.plainNameOnly
+		beforeCertAnswer := self.beforeCertAnswer
 		self.certPublicKeyHexValue = r.URL.Query().Get("public_key_hex")
 		self.stateLock.Unlock()
+		if beforeCertAnswer != nil {
+			beforeCertAnswer()
+		}
 		if certResult == nil {
 			w.WriteHeader(http.StatusNotFound)
 		} else {
@@ -356,6 +365,19 @@ func (self *testLagApi) setCertResult(certResult *extenderMeasurementCertResult)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.certResult = certResult
+}
+
+// Runs `beforeCertAnswer` once, as the next read of the certificate route is on
+// its way back: the answer is made, and the lifecycle has not seen it.
+func (self *testLagApi) setBeforeNextCertAnswer(beforeCertAnswer func()) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.beforeCertAnswer = func() {
+		self.stateLock.Lock()
+		self.beforeCertAnswer = nil
+		self.stateLock.Unlock()
+		beforeCertAnswer()
+	}
 }
 
 // Makes the operator one from before the family-pinned names, or one since.
@@ -919,6 +941,243 @@ func TestLagCertOptOut(t *testing.T) {
 	}
 }
 
+// Runs once when a log line contains `line`, on the goroutine that logs it.
+type testLagLogHook struct {
+	line string
+	once sync.Once
+	run  func()
+}
+
+func (self *testLagLogHook) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), self.line) {
+		self.once.Do(self.run)
+	}
+	return len(b), nil
+}
+
+// An owner who opts out as the poll installs a certificate takes it down
+// before the poll has worked out when to read next. The poll read the time
+// from the installed certificate, which was gone, and the panic ended it: the
+// extender then served no measurement again until the role restarted. The
+// opt-out runs here at the install's log line (C4).
+func TestLagCertOptOutAsTheCertificateInstalls(t *testing.T) {
+	clock := newTestLagClock()
+	api := newTestLagApi(t)
+	certificate := newTestLagCertificate(t)
+	now := clock.Now()
+	api.setCertResult(&extenderMeasurementCertResult{
+		State: ExtenderMeasurementCertStateIssued,
+		Names: testLagCertNames,
+		ChainPem: newTestLagCa(t).issueFor(
+			t, certificate.PublicKey(), testLagCertNames, now, now.Add(90*24*time.Hour)),
+		KeySha256: certificate.keySha256,
+	})
+	previousWriter := log.Writer()
+	log.SetOutput(&testLagLogHook{
+		line: "measurement certificate installed",
+		run:  func() { certificate.SetEnabled(false) },
+	})
+	t.Cleanup(func() { log.SetOutput(previousWriter) })
+
+	lifecycle := newTestLagLifecycle(t, api, clock, certificate, nil)
+	api.waitPoll()
+	if wait := clock.nextWait(t); wait != time.Hour {
+		t.Fatalf("wait after the opt-out = %s, expected the check timeout", wait)
+	}
+	if names, tlsCertificate := lifecycle.Certificate(); names != nil || tlsCertificate != nil {
+		t.Fatalf("a certificate is presented for %v after the opt-out", names)
+	}
+
+	// on again: the poll reads soon and installs what the operator holds
+	version, _ := certificate.ChangeMonitor().Get()
+	certificate.SetEnabled(true)
+	if wait := clock.nextWait(t); wait != 15*time.Second {
+		t.Fatalf("wait after measurement is on again = %s, expected the offer poll timeout", wait)
+	}
+	clock.advance(15 * time.Second)
+	api.waitPoll()
+	clock.nextWait(t)
+	if current, _ := certificate.ChangeMonitor().Get(); current != version+2 {
+		t.Fatalf("the certificate changed %d times, expected on and installed", current-version)
+	}
+	if names, tlsCertificate := lifecycle.Certificate(); !slices.Equal(names, testLagCertNames) || tlsCertificate == nil {
+		t.Fatalf("served names = %v, expected %v", names, testLagCertNames)
+	}
+}
+
+// An owner who opts out while a read is on its way back is not left with what
+// it brings: the certificate it carries was asked for before the opt-out. Kept,
+// it was served as soon as measurement was on again, for a name the operator
+// had withdrawn by then, until the next read said so (C4, C9).
+func TestLagCertOptOutWhileTheCertificateIsRead(t *testing.T) {
+	installed := newTestLagInstalled(t)
+	version, _ := installed.certificate.ChangeMonitor().Get()
+	withdrawn := &extenderMeasurementCertResult{
+		State:     ExtenderMeasurementCertStateWithdrawn,
+		Names:     testLagCertNames,
+		Reason:    "measurement_disabled",
+		KeySha256: installed.certificate.keySha256,
+	}
+	installed.api.setBeforeNextCertAnswer(func() {
+		installed.certificate.SetEnabled(false)
+		// told of the opt-out, the operator withdraws the name
+		installed.api.setCertResult(withdrawn)
+	})
+	installed.clock.advance(time.Hour)
+	installed.api.waitPoll()
+	if wait := installed.clock.nextWait(t); wait != time.Hour {
+		t.Fatalf("wait after the opt-out = %s, expected the check timeout", wait)
+	}
+	if current, _ := installed.certificate.ChangeMonitor().Get(); current != version+1 {
+		t.Errorf("the certificate changed %d times, expected the opt-out alone", current-version)
+	}
+
+	// on again: nothing is served until the operator has answered under this
+	// opt-in
+	installed.certificate.SetEnabled(true)
+	if names, tlsCertificate := installed.lifecycle.Certificate(); names != nil || tlsCertificate != nil {
+		t.Errorf("the certificate from before the opt-out is served for %v", names)
+	}
+	if wait := installed.clock.nextWait(t); wait != 15*time.Second {
+		t.Fatalf("wait with measurement on again = %s, expected the offer poll timeout", wait)
+	}
+	installed.api.setCertResult(installed.issued)
+	installed.clock.advance(15 * time.Second)
+	installed.api.waitPoll()
+	installed.clock.nextWait(t)
+	if names, tlsCertificate := installed.lifecycle.Certificate(); !slices.Equal(names, testLagCertNames) || tlsCertificate == nil {
+		t.Errorf("served names = %v once the operator issued again, expected %v", names, testLagCertNames)
+	}
+}
+
+// An owner who opts out and in again while a read is on its way back is under
+// another opt-in than the read was made for. What it brings is neither served
+// nor held: held, it left the next activation asking for nothing.
+func TestLagCertOptOutAndInWhileTheCertificateIsRead(t *testing.T) {
+	installed := newTestLagInstalled(t)
+	installed.api.setBeforeNextCertAnswer(func() {
+		installed.certificate.SetEnabled(false)
+		installed.api.setCertResult(&extenderMeasurementCertResult{
+			State:     ExtenderMeasurementCertStateWithdrawn,
+			Names:     testLagCertNames,
+			Reason:    "measurement_disabled",
+			KeySha256: installed.certificate.keySha256,
+		})
+		installed.certificate.SetEnabled(true)
+	})
+	installed.clock.advance(time.Hour)
+	installed.api.waitPoll()
+	// the read under this opt-in comes soon, once the one before is over
+	installed.clock.waitFor(t, 15*time.Second)
+	if names, tlsCertificate := installed.lifecycle.Certificate(); names != nil || tlsCertificate != nil {
+		t.Errorf("the certificate from before the opt-out is served for %v", names)
+	}
+	if csr := installed.certificate.ActivationCsr(testLagCertExtenderId); csr == "" {
+		t.Error("no request was asked for with measurement on again")
+	}
+}
+
+// What a read brings is taken in one step at a time, and an opt-out may come
+// between any two: each step of a read made under the opt-in before changes
+// nothing under the one that stands.
+func TestLagCertAReadChangesOnlyTheOptInItWasMadeUnder(t *testing.T) {
+	clock := newTestLagClock()
+	certificate := newTestLagCertificate(t)
+	now := clock.Now()
+	ca := newTestLagCa(t)
+	parse := func() *extenderMeasurementInstalled {
+		installed, err := certificate.parseChain(ca.issueFor(
+			t, certificate.PublicKey(), testLagCertNames, now, now.Add(90*24*time.Hour)), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return installed
+	}
+	before, _ := certificate.optIn()
+	certificate.SetEnabled(false)
+	certificate.SetEnabled(true)
+	standing, _ := certificate.optIn()
+
+	if certificate.install(before, parse()) || certificate.installedCertificate() != nil {
+		t.Error("a certificate was installed for an opt-in that was over")
+	}
+	certificate.setHeld(before, testLagCertNames, nil)
+	if csr := certificate.ActivationCsr(testLagCertExtenderId); csr == "" {
+		t.Error("names were held for an opt-in that was over")
+	}
+	certificate.setHeld(before, nil, testLagCertNames)
+	certificate.dropOffer(before)
+	if !certificate.offered() {
+		t.Error("the request of this opt-in was settled by a read from the one before")
+	}
+	current := parse()
+	if !certificate.install(standing, current) {
+		t.Error("the certificate of this opt-in was not installed")
+	}
+	if dropped := certificate.drop(before); dropped != nil || certificate.installedCertificate() != current {
+		t.Error("the certificate of this opt-in was dropped by a read from the one before")
+	}
+	if dropped := certificate.drop(standing); dropped != current || certificate.installedCertificate() != nil {
+		t.Error("the certificate of this opt-in was not dropped by a read made under it")
+	}
+}
+
+// A request signed as the owner opts out is not carried by the activation it
+// was signed for, and is no offer the poll reads for (C4).
+func TestLagCertOptOutAsTheRequestIsSigned(t *testing.T) {
+	certificate := newTestLagCertificate(t)
+	csr, err := newExtenderMeasurementCsr(certificate.key, testLagCertNames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate.SetEnabled(false)
+	if offered := certificate.offer(testLagCertNames, csr); offered != "" {
+		t.Error("the activation carries a request with measurement off")
+	}
+	if certificate.offered() {
+		t.Error("a request is offered with measurement off")
+	}
+
+	certificate.SetEnabled(true)
+	if offered := certificate.offer(testLagCertNames, csr); offered != csr || !certificate.offered() {
+		t.Error("the request is not offered with measurement on")
+	}
+}
+
+// The pass a withdrawal asked for before an opt-out carries nothing when it
+// runs with measurement off. With measurement on again the withdrawal still
+// stands, and is asked about anew rather than left to the 24 hour tick.
+func TestLagCertWithdrawnAsksAgainAfterAnOptOut(t *testing.T) {
+	installed := newTestLagInstalled(t)
+	reactivations := testLagReactivations(installed.certificate)
+	installed.api.setCertResult(&extenderMeasurementCertResult{
+		State:     ExtenderMeasurementCertStateWithdrawn,
+		Names:     testLagCertNames,
+		Reason:    "deactivated",
+		KeySha256: installed.certificate.keySha256,
+	})
+	installed.clock.advance(time.Hour)
+	installed.api.waitPoll()
+	installed.clock.nextWait(t)
+	testLagExpectReactivations(t, reactivations, 1)
+
+	installed.certificate.SetEnabled(false)
+	if csr := installed.certificate.ActivationCsr(testLagCertExtenderId); csr != "" {
+		t.Fatal("the pass carried a request with measurement off")
+	}
+	installed.certificate.SetEnabled(true)
+	if wait := installed.clock.nextWait(t); wait != 15*time.Second {
+		t.Fatalf("wait with measurement on again = %s, expected the offer poll timeout", wait)
+	}
+	for range 2 {
+		installed.clock.advance(time.Hour)
+		installed.api.waitPoll()
+		installed.clock.nextWait(t)
+	}
+	// once under this opt-in, however often it is read
+	testLagExpectReactivations(t, reactivations, 1)
+}
+
 // The lifecycle polls until the operator issues, installs the chain without a
 // restart, polls again at two thirds of its life and swaps in the renewal, and
 // stops presenting a certificate once it expires (C4, C6, A8).
@@ -1135,8 +1394,9 @@ func TestLagCertWithdrawnAsksForAPassOnce(t *testing.T) {
 	testLagExpectReactivations(t, reactivations, 1)
 
 	// the pass, and a retry of the activation after it, each carry the
-	// request and wake the poll, which reads withdrawn still and asks for
-	// nothing more
+	// request and wake the poll, which reads withdrawn still, on the backoff
+	// while the request may be in flight and then at the hourly check, and
+	// asks for nothing more
 	for _, pass := range []string{"the pass asked for", "a retry"} {
 		if csr := installed.certificate.ActivationCsr(testLagCertExtenderId); csr == "" {
 			t.Fatalf("%s carried no request", pass)
@@ -1144,18 +1404,85 @@ func TestLagCertWithdrawnAsksForAPassOnce(t *testing.T) {
 		if wait := installed.clock.nextWait(t); wait != 15*time.Second {
 			t.Fatalf("%s: offer wait = %s, expected the offer poll timeout", pass, wait)
 		}
-		installed.clock.advance(15 * time.Second)
-		installed.api.waitPoll()
-		if wait := installed.clock.nextWait(t); wait != time.Hour {
-			t.Fatalf("%s: withdrawn wait = %s, expected the check timeout", pass, wait)
+		wait := 15 * time.Second
+		for _, nextWait := range []time.Duration{
+			30 * time.Second,
+			1 * time.Minute,
+			2 * time.Minute,
+			4 * time.Minute,
+			8 * time.Minute,
+			16 * time.Minute,
+			time.Hour,
+		} {
+			installed.clock.advance(wait)
+			installed.api.waitPoll()
+			if wait = installed.clock.nextWait(t); wait != nextWait {
+				t.Fatalf("%s: withdrawn wait = %s, expected %s", pass, wait, nextWait)
+			}
+			testLagExpectReactivations(t, reactivations, 0)
 		}
-		testLagExpectReactivations(t, reactivations, 0)
 	}
 	// nor does the hourly check
 	installed.clock.advance(time.Hour)
 	installed.api.waitPoll()
 	installed.clock.nextWait(t)
 	testLagExpectReactivations(t, reactivations, 0)
+}
+
+// A withdrawal read while the post that carries the request is still in flight
+// says nothing of that request: the operator stores it only once its probes
+// have passed, which can take longer than CertOfferPollTimeout. The poll reads
+// on for it, so the certificate issued from it is installed within the backoff
+// rather than at the hourly check (C4, C9).
+func TestLagCertWithdrawnKeepsReadingForARequestInFlight(t *testing.T) {
+	installed := newTestLagInstalled(t)
+	reactivations := testLagReactivations(installed.certificate)
+	installed.api.setCertResult(&extenderMeasurementCertResult{
+		State:     ExtenderMeasurementCertStateWithdrawn,
+		Names:     testLagCertNames,
+		Reason:    "the extender is not active",
+		KeySha256: installed.certificate.keySha256,
+	})
+	installed.clock.advance(time.Hour)
+	installed.api.waitPoll()
+	installed.clock.nextWait(t)
+	testLagExpectReactivations(t, reactivations, 1)
+
+	// the pass asked for posts the request, and the operator is still probing
+	// when the poll reads
+	csr := installed.certificate.ActivationCsr(testLagCertExtenderId)
+	if csr == "" {
+		t.Fatal("the pass after the withdrawal carried no request")
+	}
+	if wait := installed.clock.nextWait(t); wait != 15*time.Second {
+		t.Fatalf("offer wait = %s, expected the offer poll timeout", wait)
+	}
+	installed.clock.advance(15 * time.Second)
+	installed.api.waitPoll()
+	if wait := installed.clock.nextWait(t); wait != 30*time.Second {
+		t.Fatalf("wait with the request in flight = %s, expected the min backoff", wait)
+	}
+
+	// the post lands, and the operator issues
+	now := installed.clock.Now()
+	installed.api.setCertResult(&extenderMeasurementCertResult{
+		State:     ExtenderMeasurementCertStateIssued,
+		Names:     testLagCertNames,
+		ChainPem:  newTestLagCa(t).issue(t, csr, now, now.Add(90*24*time.Hour)),
+		KeySha256: installed.certificate.keySha256,
+	})
+	version, _ := installed.certificate.ChangeMonitor().Get()
+	installed.clock.advance(30 * time.Second)
+	installed.api.waitPoll()
+	waitTestLagInstall(t, installed.certificate, version)
+	if names, tlsCertificate := installed.lifecycle.Certificate(); !slices.Equal(names, testLagCertNames) || tlsCertificate == nil {
+		t.Fatalf("served names = %v, expected %v", names, testLagCertNames)
+	}
+	if wait := installed.clock.nextWait(t); wait != time.Hour {
+		t.Fatalf("installed wait = %s, expected the check timeout", wait)
+	}
+	testLagExpectReactivations(t, reactivations, 0)
+	installed.api.expectQuiet()
 }
 
 // Once the operator holds this key's request or certificate again, pending or

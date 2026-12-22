@@ -100,7 +100,7 @@ type ExtenderMeasurementCert struct {
 	keySha256 string
 
 	// whether the owner opted out of measurement (SetEnabled); while it stands
-	// no certificate is served and no request is asked for
+	// no certificate is served and no request is asked for. Set with stateLock
 	disabled atomic.Bool
 	// whether the operator's last answer said it issues for the measurement
 	// name alone (lag.dev/DRIFTTEST.md K6): an operator from before the
@@ -117,12 +117,17 @@ type ExtenderMeasurementCert struct {
 	// key's request or certificate already (amendment 24)
 	passMonitor *connect.Monitor
 	// the installed certificate, swapped whole so a handshake never sees half
-	// of one (M1)
+	// of one (M1). Swapped with stateLock
 	installed atomic.Pointer[extenderMeasurementInstalled]
 	// counts every install and removal (ChangeMonitor)
 	installMonitor *connect.MonitorValue[uint64]
 
 	stateLock sync.Mutex
+	// counts every change of `disabled`, so it names one opt-in. A read of the
+	// operator's state may take as long as a request may; what it brings is for
+	// the opt-in it was made under, and is dropped once the owner has opted out
+	// since, in again or not
+	optInSerial uint64
 	// the names the operator holds a request or a certificate for under this
 	// key -- its names and its key both -- from the last poll. Nil while it
 	// holds none, or one for another key, or before a poll has answered.
@@ -193,33 +198,39 @@ func extenderMeasurementKeySha256(publicKey any) (string, error) {
 // operator withdraws the name (C9). On again asks for the request at the next
 // activation: an operator that withdrew the name issues it again, as a renewal
 // of the same name, and one that never heard of the opt-out holds the request
-// already. Neither waits for a restart.
+// already. Neither waits for a restart. A read of the operator's state that is
+// under way as the setting changes was made under the opt-in before, and
+// neither installs nor holds anything (optInSerial).
 func (self *ExtenderMeasurementCert) SetEnabled(enabled bool) {
-	if self.disabled.Swap(!enabled) == !enabled {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.Enabled() == enabled {
 		return
 	}
+	self.disabled.Store(!enabled)
+	self.optInSerial += 1
 	// what the operator held may be withdrawn by now: ask again once on
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		self.heldNames = nil
-		self.offeredNames = nil
-	}()
+	self.heldNames = nil
+	self.offeredNames = nil
+	self.swapInstalledWithLock(nil)
 	if enabled {
 		// read the operator's state soon, in case it never withdrew
 		self.offerMonitor.NotifyAll()
-	} else {
-		self.drop()
 	}
-	self.installMonitor.Update(func(version uint64) uint64 {
-		return version + 1
-	})
 }
 
 // Whether this extender serves the measurement API: true until the owner opts
 // out (SetEnabled).
 func (self *ExtenderMeasurementCert) Enabled() bool {
 	return !self.disabled.Load()
+}
+
+// The opt-in that stands, and whether it is one: false while the owner has
+// opted out.
+func (self *ExtenderMeasurementCert) optIn() (optInSerial uint64, enabled bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.optInSerial, self.Enabled()
 }
 
 // Sets what asks the activation for a pass at once (C4): the role's
@@ -311,17 +322,25 @@ func (self *ExtenderMeasurementCert) ActivationCsr(extenderId connect.Id) string
 			return ""
 		}
 	}
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		self.csrNames = names
-		self.csr = csr
-		if !sameExtenderMeasurementNames(self.offeredNames, names) {
-			// a new offer; the poll is already reading for one outstanding
-			self.offeredNames = names
-			self.offerMonitor.NotifyAll()
-		}
-	}()
+	return self.offer(names, csr)
+}
+
+// Keeps the request an activation is about to carry, and returns it. A new one
+// wakes the poll. "" when the owner opted out as the request was signed: the
+// activation then carries none.
+func (self *ExtenderMeasurementCert) offer(names []string, csr string) string {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.csrNames = names
+	self.csr = csr
+	if !self.Enabled() {
+		return ""
+	}
+	if !sameExtenderMeasurementNames(self.offeredNames, names) {
+		// a new offer; the poll is already reading for one outstanding
+		self.offeredNames = names
+		self.offerMonitor.NotifyAll()
+	}
 	return csr
 }
 
@@ -384,14 +403,19 @@ func (self *ExtenderMeasurementCert) certificateAt(now time.Time) ([]string, *tl
 	return slices.Clone(installed.names), installed.certificate
 }
 
-// What the operator answered for this key: `heldNames`, the names it holds a
+// What the operator answered for this key in a read made under `optInSerial`,
+// which counts only while that opt-in stands: `heldNames`, the names it holds a
 // request or a certificate for, nil for none, so an activation asks again only
 // for other names; and `answeredNames`, the names its answer was about, which
 // settle the offered request when they are its names -- an issued
-// certificate, a pending request or a refusal of exactly that request.
-func (self *ExtenderMeasurementCert) setHeld(heldNames []string, answeredNames []string) {
+// certificate, a pending request or a refusal of exactly that request. A
+// withdrawal is about the certificate before it and settles none.
+func (self *ExtenderMeasurementCert) setHeld(optInSerial uint64, heldNames []string, answeredNames []string) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	if self.optInSerial != optInSerial {
+		return
+	}
 	self.heldNames = slices.Clone(heldNames)
 	if 0 < len(answeredNames) && sameExtenderMeasurementNames(self.offeredNames, answeredNames) {
 		self.offeredNames = nil
@@ -405,27 +429,42 @@ func (self *ExtenderMeasurementCert) offered() bool {
 	return 0 < len(self.offeredNames)
 }
 
-// Forgets the offer after the poll has waited for it as long as it will: the
-// post that carried it may never have landed, and the next activation offers
-// again.
-func (self *ExtenderMeasurementCert) dropOffer() {
+// Forgets the offer after the poll has waited for it, under `optInSerial`, as
+// long as it will: the post that carried it may never have landed, and the next
+// activation offers again.
+func (self *ExtenderMeasurementCert) dropOffer(optInSerial uint64) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.offeredNames = nil
+	if self.optInSerial == optInSerial {
+		self.offeredNames = nil
+	}
 }
 
-// Installs a checked certificate, replacing the one installed (C4, C6).
-// Reports whether it was new.
-func (self *ExtenderMeasurementCert) install(installed *extenderMeasurementInstalled) bool {
+// Installs a checked certificate that a read made under `optInSerial` brought,
+// replacing the one installed (C4, C6), while that opt-in stands. Reports
+// whether it was installed and new.
+func (self *ExtenderMeasurementCert) install(optInSerial uint64, installed *extenderMeasurementInstalled) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.optInSerial != optInSerial {
+		return false
+	}
 	current := self.installed.Load()
 	if current != nil && slices.Equal(current.certificate.Certificate[0], installed.certificate.Certificate[0]) {
 		return false
 	}
-	self.installed.Store(installed)
+	self.swapInstalledWithLock(installed)
+	return true
+}
+
+// Swaps the installed certificate, nil for none, and tells who watches it.
+// Returns the one before.
+func (self *ExtenderMeasurementCert) swapInstalledWithLock(installed *extenderMeasurementInstalled) *extenderMeasurementInstalled {
+	previous := self.installed.Swap(installed)
 	self.installMonitor.Update(func(version uint64) uint64 {
 		return version + 1
 	})
-	return true
+	return previous
 }
 
 // The installed certificate, nil when none is.
@@ -436,27 +475,25 @@ func (self *ExtenderMeasurementCert) installedCertificate() *extenderMeasurement
 // Removes the installed certificate once it has expired, so its schedule is
 // read no more.
 func (self *ExtenderMeasurementCert) dropExpired(now time.Time) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
 	installed := self.installed.Load()
 	if installed == nil || now.Before(installed.notAfter) {
 		return
 	}
-	if self.installed.CompareAndSwap(installed, nil) {
-		self.installMonitor.Update(func(version uint64) uint64 {
-			return version + 1
-		})
-	}
+	self.swapInstalledWithLock(nil)
 }
 
 // Removes the installed certificate at once, so the next handshake for its
-// name is no longer the API's (C9), and returns it; nil when none was.
-func (self *ExtenderMeasurementCert) drop() *extenderMeasurementInstalled {
-	installed := self.installed.Swap(nil)
-	if installed != nil {
-		self.installMonitor.Update(func(version uint64) uint64 {
-			return version + 1
-		})
+// name is no longer the API's (C9), while the opt-in `optInSerial` of the read
+// that says so stands. Returns it; nil when none was.
+func (self *ExtenderMeasurementCert) drop(optInSerial uint64) *extenderMeasurementInstalled {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.optInSerial != optInSerial || self.installed.Load() == nil {
+		return nil
 	}
-	return installed
+	return self.swapInstalledWithLock(nil)
 }
 
 // Checks a chain the operator issued (A8) for this key and zone: PEM
@@ -727,9 +764,12 @@ type extenderLagLifecycle struct {
 	// the answer the last activation pass was asked for (askForPass), a key
 	// mismatch or a withdrawal, so an answer that stands asks once. Cleared
 	// once the operator holds this key's request or certificate, after which
-	// the next such answer asks again. Read and written by the poll loop
-	// alone.
+	// the next such answer asks again, and with a new opt-in: a pass that ran
+	// with measurement off carried no request. Read and written by the poll
+	// loop alone.
 	passAskedFor string
+	// the opt-in passAskedFor was asked under
+	passAskedOptInSerial uint64
 }
 
 // Builds the lifecycle of a server (lag.dev/PLAN.md M10), the lifecycle side's
@@ -890,15 +930,22 @@ func (self *extenderLagLifecycle) run() {
 // One read of the operator's state and what follows from it: when to read
 // again, and the backoff after that. An answer that leaves nothing held for
 // this key -- another key's request or certificate, or a withdrawal -- also
-// asks for an activation pass now, once while it stands (askForPass).
+// asks for an activation pass now, once while it stands (askForPass). An answer
+// that comes once the owner has opted out, in again or not, was asked for under
+// an opt-in that no longer stands, and nothing follows from it.
 func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (time.Time, time.Duration) {
 	settings := self.settings
 	nextBackoff := min(2*backoff, settings.CertPollMaxBackoff)
 	self.certificate.dropExpired(now)
-	if !self.certificate.Enabled() {
+	optInSerial, enabled := self.certificate.optIn()
+	if !enabled {
 		// opted out: nothing is served or asked for, so there is nothing to
 		// read until the owner turns measurement back on, which wakes this
 		return now.Add(settings.CertCheckTimeout), settings.CertPollMinBackoff
+	}
+	if self.passAskedOptInSerial != optInSerial {
+		self.passAskedOptInSerial = optInSerial
+		self.passAskedFor = ""
 	}
 
 	byJwt := ""
@@ -922,6 +969,11 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 		}
 		return now.Add(backoff), nextBackoff
 	}
+	if currentOptInSerial, _ := self.certificate.optIn(); currentOptInSerial != optInSerial {
+		// opted out as the read was under way. With measurement on again by
+		// now, that woke this to read under the opt-in that stands
+		return now.Add(settings.CertCheckTimeout), settings.CertPollMinBackoff
+	}
 	// an operator since K6 says in every answer that it issues for the
 	// family-pinned names; one from before says nothing of them, and refuses
 	// a request that asks for them, so the next asks for the measurement name
@@ -934,12 +986,12 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 			// a request for another key -- one this extender made before its key
 			// was replaced -- holds nothing for this key, whose request goes
 			// out with a pass now
-			self.certificate.setHeld(nil, nil)
+			self.certificate.setHeld(optInSerial, nil, nil)
 			self.askForKey("request pending", result.KeySha256)
 			return now.Add(backoff), nextBackoff
 		}
 		self.passAskedFor = ""
-		self.certificate.setHeld(result.Names, result.Names)
+		self.certificate.setHeld(optInSerial, result.Names, result.Names)
 		return now.Add(backoff), nextBackoff
 
 	case ExtenderMeasurementCertStateIssued:
@@ -949,22 +1001,24 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 			// request for this key, which a chain for another key asks for
 			// with a pass now
 			log.Printf("[extender] lag: measurement certificate not installed = %s", err)
-			self.certificate.setHeld(nil, nil)
+			self.certificate.setHeld(optInSerial, nil, nil)
 			if errors.Is(err, errExtenderMeasurementKeyMismatch) {
 				self.askForKey("certificate issued", result.KeySha256)
 			}
-			return self.idlePollTime(now, backoff)
+			return self.idlePollTime(optInSerial, now, backoff)
 		}
 		self.passAskedFor = ""
-		self.certificate.setHeld(installed.names, installed.names)
-		if self.certificate.install(installed) {
+		self.certificate.setHeld(optInSerial, installed.names, installed.names)
+		if self.certificate.install(optInSerial, installed) {
 			log.Printf(
 				"[extender] lag: measurement certificate installed for %s until %s",
 				strings.Join(installed.names, ","),
 				installed.notAfter.Format(time.RFC3339),
 			)
 		}
-		nextPollTime := self.installedPollTime(self.certificate.installedCertificate(), now)
+		// by the chain just read: the owner may have opted out since, which
+		// takes the installed one down (SetEnabled)
+		nextPollTime := self.installedPollTime(installed, now)
 		if self.certificate.offered() {
 			// a request for other names is out: keep reading for it, serving
 			// this certificate meanwhile
@@ -990,16 +1044,19 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 		// while nothing is held; a request the operator refuses, of an
 		// extender it moved to the gated tier or a canary, goes out again at
 		// the tick, as after any refusal.
-		if dropped := self.certificate.drop(); dropped != nil {
+		if dropped := self.certificate.drop(optInSerial); dropped != nil {
 			log.Printf(
 				"[extender] lag: measurement certificate for %s withdrawn by the operator = %s",
 				strings.Join(dropped.names, ","),
 				result.Reason,
 			)
 		}
-		self.certificate.setHeld(nil, result.Names)
+		// a request offered since is not settled by it: its post may still be in
+		// flight, and the operator stores it only once its probes have passed, so
+		// the poll reads on for it rather than wait for the hourly check
+		self.certificate.setHeld(optInSerial, nil, nil)
 		self.askForPass("certificate withdrawn "+result.KeySha256, "the operator withdrew the measurement certificate")
-		return self.idlePollTime(now, backoff)
+		return self.idlePollTime(optInSerial, now, backoff)
 
 	case ExtenderMeasurementCertStateNone, ExtenderMeasurementCertStateRefused:
 		answeredNames := []string(nil)
@@ -1022,7 +1079,7 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 		}
 		// the installed certificate, if any, is served until it expires or is
 		// withdrawn: a transient answer must not take a valid one down (C4)
-		self.certificate.setHeld(nil, answeredNames)
+		self.certificate.setHeld(optInSerial, nil, answeredNames)
 		if otherNames {
 			// the request for the names asked for now goes out with a pass now,
 			// once while the refusal stands, as for another key's
@@ -1031,7 +1088,7 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 				"the operator refused a measurement request for other names than it issues for",
 			)
 		}
-		return self.idlePollTime(now, backoff)
+		return self.idlePollTime(optInSerial, now, backoff)
 
 	default:
 		log.Printf("[extender] lag: measurement certificate state %q is not known", result.State)
@@ -1051,9 +1108,9 @@ func (self *extenderLagLifecycle) askForKey(what string, keySha256 string) {
 // holding nothing for this key (C4, C9): another key's request or
 // certificate, or a withdrawal. The pass carries this key's request
 // (ActivationCsr) instead of waiting for the 24 hour tick. `asked` names the
-// answer, so one that stands asks once however often it is read, until the
-// operator holds this key's request or certificate (passAskedFor); `why` is
-// what the log says.
+// answer, so one that stands asks once under an opt-in however often it is
+// read, until the operator holds this key's request or certificate
+// (passAskedFor); `why` is what the log says.
 func (self *extenderLagLifecycle) askForPass(asked string, why string) {
 	if asked == self.passAskedFor {
 		return
@@ -1066,7 +1123,7 @@ func (self *extenderLagLifecycle) askForPass(asked string, why string) {
 // When to read again with nothing pending: on the backoff while an offered
 // request has not been answered for, until the backoff reaches its max, and
 // then at the check timeout, or ahead of the installed certificate's renewal.
-func (self *extenderLagLifecycle) idlePollTime(now time.Time, backoff time.Duration) (time.Time, time.Duration) {
+func (self *extenderLagLifecycle) idlePollTime(optInSerial uint64, now time.Time, backoff time.Duration) (time.Time, time.Duration) {
 	settings := self.settings
 	if self.certificate.offered() {
 		if backoff < settings.CertPollMaxBackoff {
@@ -1074,7 +1131,7 @@ func (self *extenderLagLifecycle) idlePollTime(now time.Time, backoff time.Durat
 		}
 		// the post that carried it may never have landed; the next
 		// activation offers again
-		self.certificate.dropOffer()
+		self.certificate.dropOffer(optInSerial)
 	}
 	nextPollTime := now.Add(settings.CertCheckTimeout)
 	if installed := self.certificate.installedCertificate(); installed != nil {

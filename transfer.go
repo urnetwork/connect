@@ -1264,10 +1264,10 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 	// default's 4096 allowed 160 MB.
 	settings.MaxPeerSequenceCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.MaxPeerSequenceCount, 40)
 	// About one history for each lane of each source a phone provider
-	// serves: tens, and 144 at its 16 sources' nine H1 lanes. Honest
-	// senders set DeliverImmediately only on a window's pure IP acks
-	// toward its exit, so a window client hears none from an honest
-	// provider. 256 retain at most 0.9 MB (3.5 KiB each with 32 receipt
+	// serves: tens, and 144 at its 16 sources' nine H1 lanes. A window
+	// client has one for each lane of its one provider, whose return
+	// stream sets DeliverImmediately on pure IP acks too, those of an
+	// upload. 256 retain at most 0.9 MB (3.5 KiB each with 32 receipt
 	// ranges, 2.2 KiB with a window's 18), where the default's 1024
 	// retained 3.6 MB.
 	settings.ImmediateHistoryMaxCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.ImmediateHistoryMaxCount, 256)
@@ -2118,6 +2118,11 @@ type ClientReceiveStatsSnapshot struct {
 	// evictions the notice could not carry, which are the ones that still cost
 	// a sixty second lease
 	ReceiveQueueEvictionNoticeOverflow uint64
+	// Packs sent for immediate delivery that found no room for it, their
+	// sequence's receipt ranges full most often, and were received in order
+	ReceiveImmediateInOrderCount uint64
+	// receive sequences a hole older than its gap timeout ended
+	ReceiveGapTimeoutCount uint64
 	// items a sender resent because the receiver told it they were evicted
 	SendEvictionResendCount    uint64
 	AckHandoffDropCount        uint64
@@ -2509,6 +2514,8 @@ type Client struct {
 	sendPackDeadlineDropCount           atomic.Uint64
 	resendQueueUnackedItemCount         atomic.Uint64
 	receiveQueueEvictionNoticeOverflow  atomic.Uint64
+	receiveImmediateInOrderCount        atomic.Uint64
+	receiveGapTimeoutCount              atomic.Uint64
 	sendEvictionResendCount             atomic.Uint64
 	receiveAckHandoffDropCount          atomic.Uint64
 	receiveAckHandoffQueueFullCount     atomic.Uint64
@@ -2973,6 +2980,8 @@ func (self *Client) ReceiveStats() ClientReceiveStatsSnapshot {
 		ResendQueueUnackedItemCount:            self.resendQueueUnackedItemCount.Load(),
 		ReceiveQueueEvictionByteCount:          self.receiveQueueEvictionByteCount.Load(),
 		ReceiveQueueEvictionNoticeOverflow:     self.receiveQueueEvictionNoticeOverflow.Load(),
+		ReceiveImmediateInOrderCount:           self.receiveImmediateInOrderCount.Load(),
+		ReceiveGapTimeoutCount:                 self.receiveGapTimeoutCount.Load(),
 		SendEvictionResendCount:                self.sendEvictionResendCount.Load(),
 		AckHandoffDropCount:                    self.receiveAckHandoffDropCount.Load(),
 		AckHandoffQueueFullCount:               self.receiveAckHandoffQueueFullCount.Load(),
@@ -9870,6 +9879,10 @@ func (self *SendSequence) processLogicalGroupChunk(
 			sendPack.disposeUnsentGroup(newUnwrittenSendPackError(errNativeSynOpeningSuperseded))
 			return true, true, false
 		}
+		if group.loserReset != nil && group.loserReset.withdraw() {
+			sendPack.disposeUnsentGroup(newUnwrittenSendPackError(errLoserResetOver))
+			return true, true, false
+		}
 		if attempt := group.nativeAckRetry; attempt != nil && attempt.replay {
 			if err := attempt.replayDisposition(self); err != nil {
 				sendPack.disposeUnsentGroup(err)
@@ -10463,9 +10476,10 @@ type noAckFastPathSnapshot struct {
 // What callers wrote against a snapshot's contract since the loop's last pass,
 // for the loop to apply. Successive writes against one snapshot share a
 // record: no caller write wakes the loop, so a record for each would grow by
-// 16 bytes a write for as long as nothing else did. The loop publishes a new
-// snapshot only after it applied the writes against the last one, so the
-// records are one or two.
+// 16 bytes a write for as long as nothing else did. There are usually one or
+// two records. Each further snapshot published within a pass (a contract
+// switch, its acknowledgement, a new writer) can add one, and so can a late
+// write against an older snapshot.
 type noAckFastPathAccounting struct {
 	snapshot   *noAckFastPathSnapshot
 	writeCount uint64
@@ -18161,6 +18175,8 @@ type ReceiveSequence struct {
 	// input until it publishes an item to the hold or delivery batch.
 	workerPack *ReceivePack
 	workerItem *receiveItem
+	// Logged once, by the receive worker (receiveImmediateInOrder).
+	immediateInOrderLogged bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -19686,6 +19702,7 @@ func (self *ReceiveSequence) Run() {
 	// queue. Reconcile only the prefix present at first expiry, never replenish
 	// it for newer traffic or duplicate arrivals that keep the same hole open.
 	var immediateGapItem receiveItem
+	startTime := time.Now()
 	var gapHandoff struct {
 		active            bool
 		next              uint64
@@ -19762,7 +19779,15 @@ func (self *ReceiveSequence) Run() {
 					if gapHandoff.active && gapHandoff.next != self.nextSequenceNumber {
 						gapHandoff.active = false
 					}
-					itemGapDeadline := self.gapTimeoutDeadline(item.receiveTime, time.Now())
+					gapTime := item.receiveTime
+					if item == &immediateGapItem && gapTime.Before(startTime) {
+						// The history outlives a worker. A hole it brings here
+						// gets a whole timeout of this one, or the worker could
+						// exit before it reads the Pack that opened it, the
+						// missing one included, and so would every one after it.
+						gapTime = startTime
+					}
+					itemGapDeadline := self.gapTimeoutDeadline(gapTime, time.Now())
 					itemGapTimeout := time.Until(itemGapDeadline)
 					if itemGapTimeout <= 0 || gapHandoff.active {
 						if !gapHandoff.active {
@@ -19979,6 +20004,7 @@ func (self *ReceiveSequence) Run() {
 				return
 			}
 			self.log.Errorf("[r]%s<-%s s(%s) exit gap timeout expected=%d queued=%d age=%s budget=%s\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, self.nextSequenceNumber, expiredGap.sequenceNumber, time.Since(gapHandoff.receivedAt), self.receiveBufferSettings.GapTimeout)
+			self.client.countReceiveGapTimeout()
 			// the eviction notice: the peer's return stream on this sequence
 			// stays frozen, so its owner moves the flows instead of waiting
 			self.client.receiveGapTimedOut(self.source)
@@ -20644,14 +20670,14 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		self.settleHoldPromise(false, 0, 0)
 		return
 	}
-	if newest := self.receiveQueue.PeekLast(); newest != nil {
+	if newest := self.receiveQueue.PeekLast(); newest != nil && !self.heldStaysTentative(newest) {
 		missing := self.heldDataMissingBelow(newest.sequenceNumber, heldCount-1)
 		required := ByteCount(missing) * retainedByteCount
 		if self.holdPromiseFits(heldTotal, missing, frameByteCount) && self.reserveHoldPromise(required) {
 			self.heldScratch = self.receiveQueue.UnorderedItems(self.heldScratch)
 			complete := true
 			for _, held := range self.heldScratch {
-				if !held.committed {
+				if !held.committed && !self.heldStaysTentative(held) {
 					if _, ok := self.receiveHeldHeadRepairLimit(held); !ok {
 						complete = false
 						break
@@ -20660,7 +20686,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 			}
 			if complete {
 				for _, held := range self.heldScratch {
-					if !held.committed && !self.commitHeldItem(held) {
+					if !held.committed && !self.heldStaysTentative(held) && !self.commitHeldItem(held) {
 						complete = false
 						break
 					}
@@ -20691,7 +20717,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		held := heldItems[i]
 		heldByteCount += held.MessageByteCount()
 		missing := self.heldDataMissingBelow(held.sequenceNumber, i)
-		if committing && !held.committed {
+		if committing && !held.committed && !self.heldStaysTentative(held) {
 			required := ByteCount(missing) * retainedByteCount
 			commit := func() bool {
 				return self.reserveHoldPromiseFrom(required, &credit) && self.commitHeldItemFrom(held, &credit)
@@ -20709,6 +20735,17 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		}
 	}
 	self.settleHoldPromise(boundarySet, boundary, ByteCount(boundaryMissing)*retainedByteCount)
+}
+
+// heldStaysTentative reports whether a held item is only acknowledged at its
+// turn. An exact budget acknowledges what paid for its custody, and a protocol
+// item pays nothing. DATA pressure never evicts one either (lastDataHeldItem),
+// so it is present, not missing, for the items behind it: commitHeldPrefix
+// passes over it, or one held control would leave all DATA behind it
+// unacknowledged until the hole below it closes.
+func (self *ReceiveSequence) heldStaysTentative(held *receiveItem) bool {
+	return held.noBudget && !held.committed && held.ack && !held.head &&
+		self.receiveQueue.lifetimeBudget && self.receiveQueue.budget != nil
 }
 
 // Acknowledges one held item as it crosses the boundary.

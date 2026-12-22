@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
+	"math/bits"
 	mathrand "math/rand/v2"
 	"net"
 	"os"
@@ -265,8 +267,11 @@ func ipPacketFlowKeyFromPath(ipPath *IpPath) (ipPacketFlowKey, bool) {
 // addresses do not alias packet storage. The packet buffers remain with the
 // caller until that caller transfers or returns them.
 type ipPacketGroup struct {
-	ipPath    *IpPath
-	packets   [][]byte
+	ipPath  *IpPath
+	packets [][]byte
+	// The packets' paths. A one-packet group's is its canonical path, not a
+	// copy of it (ownsPacketPath); a second packet moves them to an array of
+	// their own, where the later ones' addresses alias their packets.
 	ipPaths   []IpPath
 	payloads  [][]byte
 	byteCount ByteCount
@@ -274,30 +279,29 @@ type ipPacketGroup struct {
 	batchAdmission *ipPacketGroupAdmission
 }
 
-// Returns a comparable flow key and a path with owned canonical addresses.
-func ownIpPacketFlow(ipPath *IpPath) (ipPacketFlowKey, *IpPath, bool) {
-	key, ok := ipPacketFlowKeyFromPath(ipPath)
-	if !ok {
-		return ipPacketFlowKey{}, nil, false
-	}
+// Whether the group's canonical path is its one packet's own path, so the
+// packet needs no path beside it.
+func (self *ipPacketGroup) ownsPacketPath() bool {
+	return len(self.ipPaths) == 1 && self.ipPath == &self.ipPaths[0]
+}
 
-	var ipByteCount int
-	switch ipPath.Version {
-	case 4:
-		ipByteCount = net.IPv4len
-	case 6:
+// Returns the path, which has a flow key (ipPacketFlowKeyFromPath), with owned
+// canonical addresses, as a slice of that one path.
+func ownIpPacketPath(ipPath *IpPath) []IpPath {
+	ipByteCount := net.IPv4len
+	if ipPath.Version == 6 {
 		ipByteCount = net.IPv6len
 	}
 	sourceIp := ipPath.SourceIp[len(ipPath.SourceIp)-ipByteCount:]
 	destinationIp := ipPath.DestinationIp[len(ipPath.DestinationIp)-ipByteCount:]
 
-	ownedIpPath := *ipPath
+	ownedIpPaths := []IpPath{*ipPath}
 	ipBacking := make(net.IP, 2*ipByteCount)
 	copy(ipBacking[:ipByteCount], sourceIp)
 	copy(ipBacking[ipByteCount:], destinationIp)
-	ownedIpPath.SourceIp = ipBacking[:ipByteCount:ipByteCount]
-	ownedIpPath.DestinationIp = ipBacking[ipByteCount:]
-	return key, &ownedIpPath, true
+	ownedIpPaths[0].SourceIp = ipBacking[:ipByteCount:ipByteCount]
+	ownedIpPaths[0].DestinationIp = ipBacking[ipByteCount:]
+	return ownedIpPaths
 }
 
 // Adds a parsed packet while retaining the first-seen group and in-flow
@@ -334,34 +338,69 @@ func appendIpPacketGroupBounded(
 		return false
 	}
 	group := groupsByKey[key]
-	if group != nil &&
-		((0 < maxPacketCount && maxPacketCount <= len(group.packets)) ||
-			(0 < maxByteCount && 0 < group.byteCount &&
-				maxByteCount < group.byteCount+ByteCount(len(packet)))) {
-		group = nil
-	}
-	if group == nil {
-		// An existing group already owns its canonical addresses. Copy them
-		// only at a new group boundary, not once for every appended packet.
-		_, ownedIpPath, ok := ownIpPacketFlow(ipPath)
-		if !ok {
-			return false
-		}
-		group = &ipPacketGroup{
-			ipPath:   ownedIpPath,
-			packets:  [][]byte{packet},
-			ipPaths:  []IpPath{*ipPath},
-			payloads: [][]byte{payload},
-		}
+	if group == nil || !group.hasRoom(packet, maxPacketCount, maxByteCount) {
+		group = newIpPacketGroup(ipPath, payload, packet)
 		groupsByKey[key] = group
 		*groups = append(*groups, group)
-	} else {
-		group.packets = append(group.packets, packet)
-		group.ipPaths = append(group.ipPaths, *ipPath)
-		group.payloads = append(group.payloads, payload)
+		return true
 	}
-	group.byteCount += ByteCount(len(packet))
+	group.add(ipPath, payload, packet)
 	return true
+}
+
+// A group of one packet, whose path has a flow key (ipPacketFlowKeyFromPath).
+func newIpPacketGroup(ipPath *IpPath, payload []byte, packet []byte) *ipPacketGroup {
+	ownedIpPaths := ownIpPacketPath(ipPath)
+	return &ipPacketGroup{
+		ipPath:    &ownedIpPaths[0],
+		packets:   [][]byte{packet},
+		ipPaths:   ownedIpPaths,
+		payloads:  [][]byte{payload},
+		byteCount: ByteCount(len(packet)),
+	}
+}
+
+// Whether packet fits the group's bounds; non-positive bounds do not apply.
+func (self *ipPacketGroup) hasRoom(packet []byte, maxPacketCount int, maxByteCount ByteCount) bool {
+	return !((0 < maxPacketCount && maxPacketCount <= len(self.packets)) ||
+		(0 < maxByteCount && 0 < self.byteCount &&
+			maxByteCount < self.byteCount+ByteCount(len(packet))))
+}
+
+// Adds a later packet of the group's flow. The group already owns its
+// canonical addresses: they are copied only at a new group, not once for
+// every packet.
+func (self *ipPacketGroup) add(ipPath *IpPath, payload []byte, packet []byte) {
+	self.packets = append(self.packets, packet)
+	self.ipPaths = append(self.ipPaths, *ipPath)
+	self.payloads = append(self.payloads, payload)
+	self.byteCount += ByteCount(len(packet))
+}
+
+// The newest group of each flow of one batch, by flow key: open addressed
+// positions in the batch's groups, plus one, 0 where free. The slots are a
+// power of two and at least twice the batch's packets, so a free one ends
+// every probe. A map of the keys and groups took 240 bytes a flow of a burst
+// of new flows, one packet each, for as long as the grouping ran.
+type ipPacketGroupIndex []uint32
+
+// The slots a batch of up to 64 packets needs, which fit its caller's stack.
+const ipPacketGroupIndexStackSlotCount = 128
+
+var ipPacketGroupIndexSeed = maphash.MakeSeed()
+
+// The slot of the flow's newest group, or the free slot for its first.
+func (self ipPacketGroupIndex) slot(groups []*ipPacketGroup, key ipPacketFlowKey) *uint32 {
+	mask := uint64(len(self) - 1)
+	for i := maphash.Comparable(ipPacketGroupIndexSeed, key) & mask; ; i = (i + 1) & mask {
+		slot := &self[i]
+		if *slot == 0 {
+			return slot
+		}
+		if groupKey, _ := ipPacketFlowKeyFromPath(groups[*slot-1].ipPath); groupKey == key {
+			return slot
+		}
+	}
 }
 
 // Groups parseable packets by exact directional five-tuple. Groups retain
@@ -385,24 +424,33 @@ func groupIpPacketsBoundedIndexed(
 	maxByteCount ByteCount,
 	packetIndexes map[*ipPacketGroup][]int,
 ) (groups []*ipPacketGroup, rejected [][]byte) {
-	groupsByKey := map[ipPacketFlowKey]*ipPacketGroup{}
+	var slots [ipPacketGroupIndexStackSlotCount]uint32
+	index := ipPacketGroupIndex(slots[:])
+	if len(index) < 2*len(packets) {
+		index = make(ipPacketGroupIndex, 1<<bits.Len(uint(2*len(packets)-1)))
+	}
 	for packetIndex, packet := range packets {
 		var ipPath IpPath
 		payload, err := parseIpPathWithPayloadBorrowed(packet, &ipPath)
-		if err != nil ||
-			!appendIpPacketGroupBounded(
-				&groups,
-				groupsByKey,
-				&ipPath,
-				payload,
-				packet,
-				maxPacketCount,
-				maxByteCount,
-			) {
+		key, ok := ipPacketFlowKey{}, false
+		if err == nil {
+			key, ok = ipPacketFlowKeyFromPath(&ipPath)
+		}
+		if !ok {
 			rejected = append(rejected, packet)
-		} else if packetIndexes != nil {
-			key, _ := ipPacketFlowKeyFromPath(&ipPath)
-			group := groupsByKey[key]
+			continue
+		}
+		slot := index.slot(groups, key)
+		var group *ipPacketGroup
+		if *slot != 0 && groups[*slot-1].hasRoom(packet, maxPacketCount, maxByteCount) {
+			group = groups[*slot-1]
+			group.add(&ipPath, payload, packet)
+		} else {
+			group = newIpPacketGroup(&ipPath, payload, packet)
+			groups = append(groups, group)
+			*slot = uint32(len(groups))
+		}
+		if packetIndexes != nil {
 			packetIndexes[group] = append(packetIndexes[group], packetIndex)
 		}
 	}
@@ -6239,6 +6287,10 @@ func (self *TcpSequence) receiveAckCondition() *sync.Cond {
 // scheduler latency. Packets that arrive before initializeSynWithLock, carry
 // payload, or change connection state retain the ordered sendItems path.
 //
+// A keepalive is answered: RFC 9293 3.10.7.4 acknowledges a segment outside
+// the window, and the source gives up a connection whose keepalives go
+// unanswered.
+//
 // A true result transfers and returns ipPacket ownership. False leaves it with
 // the caller, which must use the ordinary sequence queue or reject it.
 func (self *TcpSequence) applyEstablishedPureAck(
@@ -6247,25 +6299,42 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	tcp *parsedTcp,
 	ipPacket []byte,
 ) bool {
+	applied, keepAliveAck := self.applyEstablishedPureAckForAnswer(source, transferKey, tcp, ipPacket)
+	if keepAliveAck != nil {
+		// The caller is the shared local-NAT shard, so the answer must not
+		// block it. One that is lost is asked for again.
+		self.receivePacket(keepAliveAck, receiveRecoveryModeRegenerableControl)
+	}
+	return applied
+}
+
+// applyEstablishedPureAck without the answer to a keepalive, which it returns
+// for the caller to send with no lock held.
+func (self *TcpSequence) applyEstablishedPureAckForAnswer(
+	source TransferPath,
+	transferKey TransferKey,
+	tcp *parsedTcp,
+	ipPacket []byte,
+) (applied bool, keepAliveAck []byte) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 
 	select {
 	case <-self.ctx.Done():
-		return false
+		return false, nil
 	default:
 	}
 
 	self.mutex.Lock()
 	if !self.established {
 		self.mutex.Unlock()
-		return false
+		return false, nil
 	}
 	self.mutex.Unlock()
 
 	self.transferState.update(source, transferKey)
 	if !self.idleCondition.UpdateOpen() {
-		return false
+		return false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 
@@ -6274,10 +6343,21 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	if self.applySendAckWithLock(tcp) {
 		self.receiveAckCondition().Broadcast()
 	}
+	if tcp.seq == self.sendSeq-1 {
+		// A keepalive repeats the last sequence number the source had
+		// acknowledged. No other empty segment is answered: a source that
+		// uploads sends acknowledgements a little behind its data all the
+		// time, and duplicates of ours would read to it as loss.
+		var err error
+		keepAliveAck, err = self.PureAck()
+		if err != nil {
+			self.log.Infof("[r]keepalive ack err = %s\n", err)
+		}
+	}
 	self.mutex.Unlock()
 
 	MessagePoolReturn(ipPacket)
-	return true
+	return true, keepAliveAck
 }
 
 // initializeSynWithLock establishes sequence and window state from the first
@@ -12401,6 +12481,11 @@ type IpPath struct {
 	// Receive-local stream provenance; never serialized or part of a flow key.
 	// The parent preserves it in TCP control receipts across ordinary dispatch.
 	receiveAheadOfGap bool
+	// The path and its addresses are never written again and alias no packet,
+	// so a flow's generation holds the path itself, not a copy
+	// (newMultiClientChannelUpdate). Set on a packet group's canonical path
+	// once the tunnel nat has mapped it (sendPacketGroup).
+	immutable bool
 	// Private, positive reliable source supplied by the receive worker.
 	// NoAck and mixed dispatches have no such sequence receipt.
 	receiveReliableToken *byte
@@ -12769,12 +12854,14 @@ func (self *IpPath) Reverse() *IpPath {
 	return &reversed
 }
 
-// comparable
+// comparable. The two addresses are side by side, so the struct has no
+// padding: it keys the flow and affinity tables, which hold it several times a
+// flow, in tables of eight slots or more.
 type Ip4Path struct {
 	Protocol        IpProtocol
 	SourceIp        [4]byte
-	SourcePort      int
 	DestinationIp   [4]byte
+	SourcePort      int
 	DestinationPort int
 	ServerName      string
 }

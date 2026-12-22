@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"slices"
 	"sync"
@@ -593,91 +594,128 @@ func TestMultiClientMonitorProviderEventCarriesDetails(t *testing.T) {
 // End-to-end guard for the original failure: park the merged monitor observer
 // while providers repeatedly go dark. The underlying window state must still
 // replace client ids, proving resize/evaluation no longer runs through that
-// observer.
+// observer. A peer counts as replaced once it was in a window as its provider
+// went dark, has left, and a peer created later is in. A window that only
+// grows proves nothing.
 func TestMultiClientPeerReplacementContinuesWhileMonitorObserverStalls(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	settings := DefaultMultiClientSettings()
-	settings.WindowSizes[WindowTypeQuality] = WindowSizeSettings{
-		WindowSizeMin:     1,
-		WindowSizeMax:     1,
-		WindowSizeHardMax: 2,
-		FixedWindowSize:   1,
-	}
-	settings.WindowSizes[WindowTypeSpeed] = WindowSizeSettings{
-		WindowSizeMin:     1,
-		WindowSizeMax:     1,
-		WindowSizeHardMax: 2,
-		FixedWindowSize:   1,
-	}
-	settings.PingWriteTimeout = 200 * time.Millisecond
-	settings.PingTimeout = 500 * time.Millisecond
-	settings.WindowResizeTimeout = 100 * time.Millisecond
-	settings.WindowExpandTimeout = 500 * time.Millisecond
-	// a pass that admits nothing is paced on the same compressed clock
-	settings.DiscoveryExpandRetryMin = 100 * time.Millisecond
-	settings.DiscoveryExpandRetryMax = 100 * time.Millisecond
-	settings.WindowEnumerateErrorTimeout = 25 * time.Millisecond
-	settings.StatsWindowMaxUnhealthyDuration = 500 * time.Millisecond
-	settings.StatsWindowWarnUnhealthyDuration = 250 * time.Millisecond
-	settings.StatsWindowKeepUnhealthyDuration = time.Second
-	settings.StatsWindowGraceperiod = 500 * time.Millisecond
-	settings.AckTimeout = 500 * time.Millisecond
-	settings.BlackholeTimeout = 500 * time.Millisecond
-	settings.BlackholeConnectTimeout = time.Second
-	settings.CPingWriteTimeout = 100 * time.Millisecond
-	settings.CPingTimeout = 250 * time.Millisecond
-	settings.CPingRestTimeout = 100 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		settings := DefaultMultiClientSettings()
+		settings.WindowSizes[WindowTypeQuality] = WindowSizeSettings{
+			WindowSizeMin:     1,
+			WindowSizeMax:     1,
+			WindowSizeHardMax: 2,
+			FixedWindowSize:   1,
+		}
+		settings.WindowSizes[WindowTypeSpeed] = WindowSizeSettings{
+			WindowSizeMin:     1,
+			WindowSizeMax:     1,
+			WindowSizeHardMax: 2,
+			FixedWindowSize:   1,
+		}
+		settings.PingWriteTimeout = 200 * time.Millisecond
+		settings.PingTimeout = 500 * time.Millisecond
+		settings.WindowResizeTimeout = 100 * time.Millisecond
+		settings.WindowExpandTimeout = 500 * time.Millisecond
+		// a pass that admits nothing is paced on the same compressed clock
+		settings.DiscoveryExpandRetryMin = 100 * time.Millisecond
+		settings.DiscoveryExpandRetryMax = 100 * time.Millisecond
+		settings.WindowEnumerateErrorTimeout = 25 * time.Millisecond
+		settings.StatsWindowMaxUnhealthyDuration = 500 * time.Millisecond
+		settings.StatsWindowWarnUnhealthyDuration = 250 * time.Millisecond
+		settings.StatsWindowKeepUnhealthyDuration = time.Second
+		settings.StatsWindowGraceperiod = 500 * time.Millisecond
+		settings.AckTimeout = 500 * time.Millisecond
+		settings.BlackholeTimeout = 500 * time.Millisecond
+		settings.BlackholeConnectTimeout = time.Second
+		settings.CPingWriteTimeout = 100 * time.Millisecond
+		settings.CPingTimeout = 250 * time.Millisecond
+		settings.CPingRestTimeout = 100 * time.Millisecond
 
-	generator := newFlappingProviderGenerator(ctx)
-	defer generator.close()
-	multi := NewRemoteUserNatMultiClient(
-		ctx,
-		generator,
-		func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {},
-		protocol.ProvideMode_Public,
-		settings,
-	)
-	defer multi.Close()
+		generator := newFlappingProviderGenerator(ctx)
+		defer generator.close()
+		var stateLock sync.Mutex
+		// every client created, with what closes as its provider goes dark
+		darks := map[Id]<-chan struct{}{}
+		generator.observeRoutesForTest = func(client *Client, _ []flappingProviderTestRoute, dark <-chan struct{}) {
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			darks[client.ClientId()] = dark
+		}
+		createdClients := func() map[Id]<-chan struct{} {
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			return maps.Clone(darks)
+		}
+		multi := NewRemoteUserNatMultiClient(
+			ctx,
+			generator,
+			func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {},
+			protocol.ProvideMode_Public,
+			settings,
+		)
+		defer multi.Close()
 
-	gate := newStallGate()
-	unsub := multi.Monitor().AddMonitorEventCallback(func(
-		*WindowExpandEvent,
-		map[Id]*ProviderEvent,
-		bool,
-	) {
-		gate.Wait()
+		activeIds := func() map[Id]bool {
+			_, events := multi.Monitor().Events()
+			ids := map[Id]bool{}
+			for id, event := range events {
+				if event != nil && event.State == ProviderStateAdded {
+					ids[id] = true
+				}
+			}
+			return ids
+		}
+		waitForTestCondition(t, 3*time.Second, func() bool {
+			return 0 < len(activeIds())
+		}, "window never formed its initial peers")
+		// the windows are full, so the observer's first event is a removal's
+		synctest.Wait()
+
+		gate := newStallGate()
+		unsub := multi.Monitor().AddMonitorEventCallback(func(
+			*WindowExpandEvent,
+			map[Id]*ProviderEvent,
+			bool,
+		) {
+			gate.Wait()
+		})
+		defer func() {
+			gate.Release()
+			unsub()
+		}()
+
+		// the observer parks in the first round and stays parked in the second
+		for range 2 {
+			peers := activeIds()
+			for id := range peers {
+				<-createdClients()[id]
+			}
+			created := createdClients()
+			for id := range peers {
+				if !activeIds()[id] {
+					t.Fatal("a peer left its window before its provider went dark")
+				}
+			}
+			waitForTestCondition(t, 8*time.Second, func() bool {
+				active := activeIds()
+				for id := range peers {
+					if active[id] {
+						return false
+					}
+				}
+				for id := range active {
+					if _, ok := created[id]; !ok {
+						return true
+					}
+				}
+				return false
+			}, "peer replacement stopped while monitor observer was stalled")
+			waitForStallStart(t, gate)
+			synctest.Wait()
+		}
 	})
-	defer func() {
-		gate.Release()
-		unsub()
-	}()
-	waitForStallStart(t, gate)
-
-	activeIds := func() map[Id]bool {
-		_, events := multi.Monitor().Events()
-		ids := map[Id]bool{}
-		for id, event := range events {
-			if event != nil && event.State == ProviderStateAdded {
-				ids[id] = true
-			}
-		}
-		return ids
-	}
-	var initial map[Id]bool
-	waitForTestCondition(t, 3*time.Second, func() bool {
-		initial = activeIds()
-		return 0 < len(initial)
-	}, "window never formed its initial peers")
-
-	waitForTestCondition(t, 8*time.Second, func() bool {
-		for id := range activeIds() {
-			if !initial[id] {
-				return true
-			}
-		}
-		return false
-	}, "peer replacement stopped while monitor observer was stalled")
 }
 
 // Removal-generated TCP resets are advisory. If the downstream packet/TUN

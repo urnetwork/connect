@@ -130,10 +130,6 @@ type quicSendFlight struct {
 	datagramBytes int64
 	datagramOrder uint64
 	mtu           int
-	ptoProbes     int
-	ptoPending    bool
-	ptoBefore     int
-	ptoPacket     int64
 	latestStream  quic.StreamID
 	ackedFin      quic.StreamID
 	closed        bool
@@ -357,6 +353,32 @@ func (self *quicSendFlight) waitIdle(ctx context.Context) error {
 	return self.wait(ctx, true, nil)
 }
 
+// waitSent waits until every root that writers have buffered has been sent, once
+// at least, whether or not it was acknowledged.
+func (self *quicSendFlight) waitSent(ctx context.Context) error {
+	for {
+		self.mutex.Lock()
+		done := self.pending == 0
+		err := self.err
+		if self.closed && err == nil {
+			err = net.ErrClosed
+		}
+		self.mutex.Unlock()
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-self.notify:
+		case <-self.failed:
+		}
+	}
+}
+
 func (self *quicSendFlight) requestStreamID() quic.StreamID {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
@@ -443,8 +465,8 @@ func (self *quicSendFlight) sentResetLocked(packet int64, stream quic.StreamID, 
 	self.stoppedLocked(stream)
 	if writer := self.writerLocked(stream); writer != nil {
 		if writer.resetPacket >= 0 && writer.resetPacket != packet {
-			// PTO transfers the entire packet, including any sibling roots,
-			// even when the hook hears no LostPacket for that transfer.
+			// a RESET sent again has left its old packet, and any sibling roots
+			// with it, even if the hook heard no loss or move of that packet
 			self.lostLocked(writer.resetPacket)
 		}
 		writer.reset = true
@@ -595,9 +617,9 @@ func (self *quicSendFlight) sentFrameLocked(packet int64, frame *quic.SendFlight
 			continue
 		}
 		// Retransmissions are an entire frame or its prefix. A prefix split
-		// allocates a second pooled root, which admission left free. PTO
-		// moves an entire old packet, even though the hook hears no
-		// LostPacket for that move.
+		// allocates a second pooled root, which admission left free. A frame
+		// sent again has left its old packet, with all that packet owned, even
+		// if the hook heard no loss or move of that packet.
 		if old.abandoned || start != old.start || old.end < end {
 			self.failLocked()
 			return
@@ -633,11 +655,6 @@ func (self *quicSendFlight) sent(packet *quic.SendFlightPacket) {
 		self.mutex.Unlock()
 		return
 	}
-	if self.ptoProbes > 0 {
-		self.ptoPending = true
-		self.ptoBefore = self.packetCountLocked()
-		self.ptoPacket = packet.PacketNumber
-	}
 	ackEliciting := false
 	for i := range packet.Frames {
 		frame := &packet.Frames[i]
@@ -663,9 +680,6 @@ func (self *quicSendFlight) sent(packet *quic.SendFlightPacket) {
 		ackEliciting = false
 	}
 	if ackEliciting {
-		if self.ptoProbes > 0 {
-			self.ptoProbes--
-		}
 		added := false
 		for i := range self.packets {
 			if !self.packets[i].used {
@@ -677,12 +691,6 @@ func (self *quicSendFlight) sent(packet *quic.SendFlightPacket) {
 		if !added {
 			self.failLocked()
 		}
-	} else if self.ptoPending {
-		// An ACK-only probe has no metrics update of its sending. Its
-		// silently discarded roots cannot be correlated from the hook's calls.
-		// Retain their charges and end this generation instead of guessing.
-		self.ptoPending = false
-		self.failLocked()
 	}
 	self.signalLocked()
 	self.mutex.Unlock()
@@ -732,66 +740,11 @@ func (self *quicSendFlight) received(packet *quic.SendFlightPacket) {
 	self.signalLocked()
 }
 
-// A 1-RTT packet lost.
+// A 1-RTT packet lost, or moved: a probe timeout took its frames.
 func (self *quicSendFlight) lost(packetNumber int64) {
 	self.mutex.Lock()
 	self.lostLocked(packetNumber)
 	self.mutex.Unlock()
-}
-
-// The 1-RTT probe timeout expired: quic-go sends two probes.
-func (self *quicSendFlight) pto() {
-	self.mutex.Lock()
-	self.ptoProbes = 2
-	self.mutex.Unlock()
-}
-
-func (self *quicSendFlight) packetCountLocked() int {
-	count := 0
-	for _, p := range self.packets {
-		if p.used {
-			count++
-		}
-	}
-	return count
-}
-
-// QueueProbePacket does not report its ownership moves. After each probe,
-// quic-go's SentPacket updates its metrics, and the hook hears the
-// outstanding-packet count when it changed (MetricsUpdated). That count
-// identifies exactly how many oldest packets were moved, including
-// DATAGRAM-only packets discarded while searching for a retransmittable frame.
-// An omitted / zero count is unchanged here: the just-sent probe means the
-// actual outstanding count cannot be zero. Any subsequent call finalizes
-// this unchanged case; on receive, PTOCountUpdated(0) precedes ACK metrics.
-func (self *quicSendFlight) finishPto(packetsInFlight int) {
-	self.mutex.Lock()
-	defer self.mutex.Unlock()
-	if !self.ptoPending {
-		return
-	}
-	self.ptoPending = false
-	count := self.ptoBefore
-	if packetsInFlight > 0 {
-		count = packetsInFlight
-	}
-	if self.packetCountLocked() < count {
-		self.failLocked()
-		return
-	}
-	for self.packetCountLocked() > count {
-		first := int64(-1)
-		for _, p := range self.packets {
-			if p.used && p.packet != self.ptoPacket && (first < 0 || p.packet < first) {
-				first = p.packet
-			}
-		}
-		if first < 0 {
-			self.failLocked()
-			return
-		}
-		self.lostLocked(first)
-	}
 }
 
 type quicSendFlightWriter struct {
@@ -875,9 +828,8 @@ func (self *quicSendFlightWriter) admit(maxBytes int) int {
 	return maxBytes
 }
 
-// The flight's quic.SendFlightHook. Each call first finalizes a pending probe
-// timeout (finishPto), as any later call does, then applies its own, then
-// cancels the writers of a failed flight.
+// The flight's quic.SendFlightHook. Each call applies its own, then cancels
+// the writers of a failed flight.
 type quicSendFlightHook struct {
 	flight *quicSendFlight
 }
@@ -886,54 +838,30 @@ var _ quic.SendFlightHook = (*quicSendFlightHook)(nil)
 
 // quic.SendFlightHook
 func (self *quicSendFlightHook) SentPacket(packet *quic.SendFlightPacket) {
-	self.flight.finishPto(0)
 	self.flight.sent(packet)
 	self.flight.cancelFailedWriters()
 }
 
 // quic.SendFlightHook
 func (self *quicSendFlightHook) ReceivedPacket(packet *quic.SendFlightPacket) {
-	self.flight.finishPto(0)
 	self.flight.received(packet)
 	self.flight.cancelFailedWriters()
 }
 
 // quic.SendFlightHook
 func (self *quicSendFlightHook) LostPacket(packetNumber int64) {
-	self.flight.finishPto(0)
 	self.flight.lost(packetNumber)
 	self.flight.cancelFailedWriters()
 }
 
 // quic.SendFlightHook
-func (self *quicSendFlightHook) LossTimerUpdated(ptoExpired bool) {
-	self.flight.finishPto(0)
-	if ptoExpired {
-		self.flight.pto()
-	}
-	self.flight.cancelFailedWriters()
-}
-
-// quic.SendFlightHook
-func (self *quicSendFlightHook) PTOCountUpdated(ptoCount uint32) {
-	self.flight.finishPto(0)
-	if ptoCount == 0 {
-		self.flight.mutex.Lock()
-		self.flight.ptoProbes = 0
-		self.flight.mutex.Unlock()
-	}
-	self.flight.cancelFailedWriters()
-}
-
-// quic.SendFlightHook
-func (self *quicSendFlightHook) MetricsUpdated(packetsInFlight int) {
-	self.flight.finishPto(packetsInFlight)
+func (self *quicSendFlightHook) MovedPacket(packetNumber int64) {
+	self.flight.lost(packetNumber)
 	self.flight.cancelFailedWriters()
 }
 
 // quic.SendFlightHook
 func (self *quicSendFlightHook) MTUUpdated(mtu int) {
-	self.flight.finishPto(0)
 	self.flight.mutex.Lock()
 	self.flight.mtu = mtu
 	self.flight.mutex.Unlock()
@@ -942,7 +870,6 @@ func (self *quicSendFlightHook) MTUUpdated(mtu int) {
 
 // quic.SendFlightHook
 func (self *quicSendFlightHook) Closed() {
-	self.flight.finishPto(0)
 	self.flight.close()
 	self.flight.cancelFailedWriters()
 }

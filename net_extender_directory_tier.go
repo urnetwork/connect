@@ -82,6 +82,7 @@ func (self *ExtenderDirectory) KeepPublicKey(publicKey []byte) {
 	}
 	self.keptKeyHexes[keyHex] = true
 	self.tierUpdateWithLock(keyHex, now)
+	self.settleHeldWithLock()
 }
 
 // Replaces MaxActiveRecordCount for the life of the directory, and evicts
@@ -226,7 +227,7 @@ func (self *ExtenderDirectory) tierUpdateWithLock(keyHex string, now time.Time) 
 		if pool != extenderTierPoolNone {
 			keyRecord.tierPool = pool
 			keyRecord.tierIndex = len(self.tierPoolKeyHexes[pool])
-			self.tierPoolKeyHexes[pool] = append(self.tierPoolKeyHexes[pool], keyHex)
+			self.tierPoolKeyHexes[pool] = append(self.tierPoolKeyHexes[pool], keyRecord.keyHex)
 			if pool == extenderTierPoolNear {
 				self.tierNearVersion += 1
 			}
@@ -295,6 +296,7 @@ func (self *ExtenderDirectory) tierRebuildWithLock(now time.Time) {
 func (self *ExtenderDirectory) tierSweepIfDueWithLock(now time.Time) {
 	if !self.tierSweepTime.IsZero() && !extenderBefore(now, self.tierSweepTime) {
 		self.tierRebuildWithLock(now)
+		self.settleHeldWithLock()
 	}
 }
 
@@ -354,19 +356,23 @@ func (self *ExtenderDirectory) enforceActiveRecordCapWithLock(now time.Time) (ch
 			keyRecord.record = nil
 			keyRecord.recordBody = nil
 			keyRecord.ips = nil
+			self.countKeyRecordWithLock(keyRecord)
 		} else {
-			delete(self.keyHexRecords, keyHex)
+			self.deleteKeyRecordWithLock(keyHex)
 		}
 		changed = true
 	}
 	return changed
 }
 
-// Drops one identity from the directory, taking it out of the index first so
-// no pool keeps a key the map no longer holds.
+// Drops one identity from the directory with what it counts, taking it out of
+// the index first so no pool keeps a key the map no longer holds.
 func (self *ExtenderDirectory) deleteKeyRecordWithLock(keyHex string) {
 	if keyRecord := self.keyHexRecords[keyHex]; keyRecord != nil {
 		self.tierRemoveWithLock(keyHex, keyRecord)
+		self.feedPartitionRemoveWithLock(keyRecord)
+		self.held.keyRecordsByteCount -= keyRecord.heldByteCount
+		keyRecord.heldByteCount = 0
 	}
 	delete(self.keyHexRecords, keyHex)
 }
