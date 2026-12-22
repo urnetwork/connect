@@ -138,6 +138,25 @@ class SpecTest(unittest.TestCase):
         self.assertIn(pack, card["description"])
         self.assertIn("item_unavailable", card["description"])
 
+    def test_guest_pays_first_and_adds_a_sign_in_after(self):
+        # server controller/purchase_guest.go: no route refuses a guest's
+        # purchase. A client learns from the balance that it can pay, and that
+        # what it paid for has no sign-in yet
+        for path, route in self.spec["paths"].items():
+            for method, operation in route.items():
+                if isinstance(operation, dict):
+                    with self.subTest(path=path, method=method):
+                        self.assertNotIn("guest_sign_in_required", operation.get("description", ""))
+        schemas = self.spec["components"]["schemas"]
+        balance = schemas["SubscriptionBalanceResult"]
+        for field in ("guest_can_pay", "paid_without_sign_in"):
+            with self.subTest(field=field):
+                self.assertEqual("boolean", balance["properties"][field]["type"])
+                self.assertNotIn(field, balance.get("required", []))
+        # a sign-in of another account leaves both accounts as they are
+        add_auth_error = schemas["AddAuthResult"]["properties"]["error"]
+        self.assertIn("`sign_in_in_use`", add_auth_error["properties"]["code"]["description"])
+
     def test_plan_change_names_what_a_confirmation_sends_back(self):
         # server controller/subscription_stripe_plan_change.go: the change
         # charges exactly the amount the preview showed, or nothing

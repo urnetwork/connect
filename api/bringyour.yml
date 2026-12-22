@@ -1525,7 +1525,9 @@ paths:
         Refusals come back in the result `error` as a 200. A well-formed
         wallet signature that does not verify for `wallet_address` over the
         challenge (in practice the wallet signed with another account than
-        the address entered) has `error.code` `signature_mismatch`.
+        the address entered) has `error.code` `signature_mismatch`. A sign-in
+        that belongs to another account has `sign_in_in_use`: neither account
+        changes, and the caller keeps its network with everything paid on it.
       operationId: authAddAuth
       security:
         - BearerAuth: []
@@ -6859,8 +6861,7 @@ paths:
         A refusal returns `error` with a 200 (GammaPaymentError):
         `invalid_request`, `asset_unavailable` (purchases are off, or minting
         is off while the deposit cannot already pay: `mint_unavailable_reason`
-        says why), `plan_unavailable`, `item_unavailable`,
-        `guest_sign_in_required` (plans only), `offer_unavailable`,
+        says why), `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
         `already_subscribed` (plans only: a Gamma payment for the network's
         Pro plan is being charged),
         `invalid_email`, `deposit_coldkey_mismatch` (every hotkey of the
@@ -9459,9 +9460,9 @@ paths:
       summary: Create a Solana Pay intent for Pro
       description: |
         When paying for a subscription with Solana, we track the order through this intent.
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too: `offer_unavailable`,
+        A legacy guest network (no sign-in method) can pay, as with every other
+        way to pay (`guest_can_pay` in /subscription/balance). A refusal carries
+        its own `error.code` (PurchaseError): `offer_unavailable`,
         `plan_unavailable` or `start_failed`.
 
         The plan starts where the Pro the network has already paid for ends,
@@ -9565,9 +9566,8 @@ paths:
         ephemeral key is the network's Stripe customer's, so an Embed
         network's client JWT is refused (403); a network JWT, an API key and
         a client JWT of any other network are served.
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError); a payment that
-        could not be started with `start_failed`.
+        A payment that could not be started is refused with `error.code`
+        `start_failed` (PurchaseError).
       operationId: stripePaymentIntent
       security:
         - BearerAuth: []
@@ -10122,8 +10122,8 @@ paths:
         one of `plan` and `item_id`), `asset_unavailable` (the asset is off or
         not configured, or cannot be quoted right now), `plan_unavailable` (a
         plan the asset does not sell, `monthly` included), `item_unavailable`,
-        `guest_sign_in_required` (plans only), `offer_unavailable`
-        (`yearly_onboarding` without a redeemable welcome offer),
+        `offer_unavailable` (`yearly_onboarding` without a redeemable welcome
+        offer),
         `rate_limited` (too many invoices from this network this minute) or
         `start_failed`.
       operationId: cryptoPaymentIntent
@@ -11094,8 +11094,7 @@ paths:
         its total, paid from the signed-in account's SN25 gamma deposit,
         exactly as /pay/gamma/intent sells a plan or a data pack. It takes
         the same bearer (a network JWT or an API key; an Embed network's
-        client JWT is refused with 403, as there), and a guest account
-        may buy, since the codes are the delivery. The request is that of
+        client JWT is refused with 403, as there). The request is that of
         /pay/gift/crypto-intent without `asset`: the order's fields, and
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
         cards and the friend emails; plus `coldkey`, as /pay/gamma/intent
@@ -11719,10 +11718,8 @@ paths:
         /subscription/balance names it, and says when only the customer can
         cancel it (the App Store).
 
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too, for example `already_subscribed`,
-        `plan_unavailable` or `start_failed`.
+        A refusal carries its own `error.code` (PurchaseError), for example
+        `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripeCreateCheckoutSession
       security:
         - BearerAuth: []
@@ -15086,10 +15083,8 @@ paths:
         and next charge after the ones already paid for, as in
         /stripe/create-checkout-session.
 
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too, for example `already_subscribed`,
-        `plan_unavailable` or `start_failed`.
+        A refusal carries its own `error.code` (PurchaseError), for example
+        `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripePaymentSheet
       security:
         - BearerAuth: []
@@ -21590,10 +21585,28 @@ components:
             seedphrase sign-in): a legacy guest network. Read from the live
             auth methods on every call, so it stays true after a token refresh
             (which signs every jwt without the `guest_mode` claim) and turns
-            false as soon as a login method is added with /auth/add-auth. A
-            client must not sell a plan to a guest network: nothing can sign
-            back in to it. Absent from older
-            servers, where a client falls back to the jwt `guest_mode` claim.
+            false as soon as a login method is added with /auth/add-auth.
+            Absent from older servers, where a client falls back to the jwt
+            `guest_mode` claim.
+        guest_can_pay:
+          type: boolean
+          description: |
+            True with `guest`: every purchase takes this network's payment, and
+            the client asks for a sign-in after it (`paid_without_sign_in`).
+            Absent otherwise. A server that does not send it beside `guest`
+            refuses the purchase with `guest_sign_in_required`, so the client
+            adds the sign-in first there.
+        paid_without_sign_in:
+          type: boolean
+          description: |
+            True while the network has something paid (a plan of any store, a
+            card's free trial included, or paid data) and nothing signs back in
+            to it: no wallet, seedphrase or SSO sign-in, and no email or phone
+            whose code was entered. What was paid for is then lost with the
+            device. The client asks for a sign-in right after the payment and
+            at every start, and warns before it signs out. An email or phone
+            added with /auth/add-auth counts once its code is entered, so
+            `guest` can be false while this is still true. Absent when false.
         price_tier:
           $ref: "#/components/schemas/PriceTier"
         onboarding_offer:
@@ -22085,11 +22098,10 @@ components:
           description: |
             A stable code for the refusal, so a client can pick a localized
             message or flow. One of:
-            `guest_sign_in_required`: the network is a legacy guest network
-            with no sign-in method, so nothing could sign back in to a plan
-            bought on it. Add a sign-in method (POST /auth/add-auth) first;
-            the apps open their add-sign-in sheet. Store-verified purchases
-            and webhooks are never refused this way.
+            `guest_sign_in_required`: only from a server that does not send
+            `guest_can_pay` in /subscription/balance. The network is a legacy
+            guest network with no sign-in method. Add one (POST
+            /auth/add-auth) first.
             `already_subscribed`: Stripe still bills a card plan of the
             network; nothing was charged. A canceled one, or any other plan, is
             no reason to refuse a new one.
@@ -25061,7 +25073,12 @@ components:
                 practice the wallet signed with another account than the
                 address entered, or signed other text. Sign the issued
                 challenge with the entered address. The challenge is not used
-                up. Absent from older servers and for every other refusal;
+                up.
+                `sign_in_in_use`: the sign-in belongs to another account.
+                Neither account changes. Offer another sign-in, and never sign
+                in to the other account by itself: a guest's paid network is
+                lost with this device's session.
+                Absent from older servers and for every other refusal;
                 clients fall back to `message` for an absent or unknown code.
               type: string
             message:
