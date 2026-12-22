@@ -8,6 +8,8 @@ This directory is the unmodified source distribution of
   delivered or dropped, so a slice's backing array doesn't keep them;
 - `ack_timer.go` and `rtx_timer.go`, whose `close` lets go of the association,
   since the Go runtime can keep a stopped timer and all its function reaches;
+- `association_test.go`, whose wait for a protocol violation's ABORT looks for
+  its reason first when both are ready;
 - `go.mod`'s go version;
 - the added tests `association_cwnd_limited_test.go`,
   `association_service_window_test.go`, `reassembly_queue_retention_test.go`,
