@@ -1594,7 +1594,17 @@ budget, 60 s, and not the strategy's 15 s, which bound every request until
 2026-11-27 (support inbox 8791): the operator answers only once its probe has
 run, and for a host whose tcp carrier it does not reach the webrtc test ends
 up to 15 s after the judging began, before the store (S8). Every other request
-of the strategy keeps its 15 s. A success moves the family to its tick. A failure holds
+of the strategy keeps its 15 s. A post offers the webrtc carrier only while the
+host's client has a connection to the platform (`WebRtcSignaling`,
+net_extender_activate_signaling.go, 2026-12-22), since the operator's webrtc
+test reaches the host through it (S8). On a host that serves tcp too, a post
+that comes due before the connection waits for it at most 30 s, then goes
+without webrtc; if that post is refused, the family is due again as soon as the
+client connects, whatever its hold, unless the operator named a wait or refused
+the key. A host with webrtc alone posts nothing until then, and its status says
+so. A refusal that says the client was not connected is held on the backoff,
+never for the day: until 2026-12-22 a host behind nat that posted ahead of its
+own connection waited a day for its next post. A success moves the family to its tick. A failure holds
 that family alone, 10 minutes doubling to 6 hours, and a success resets its
 hold, so a family the operator keeps refusing never re-posts one that works.
 A refusal that carries `retry_after_seconds` (C2: a spent activation budget,
@@ -4344,6 +4354,9 @@ carrier (`ExtenderDirectorySettings.WebRtcCarrierEnabled`, off by default,
 `SetWebRtcCarrierEnabled` at run time) and the record carries the
 rendezvous id, since a webrtc dial with no signaling path can only fail
 and a failure counts against the address's other carriers.
+A device enables it while the client its dials signal through has a connection
+to the platform, not merely while that client exists
+(`WebRtcExtenderDialSignaling`, 2026-12-22).
 `ExtenderDirectory.WebRtcClientId(publicKey)` is the lookup a device's
 resolver signals by. With the carrier enabled the strategy expands a
 webrtc dialer per candidate that lists it through the mode dispatch it
