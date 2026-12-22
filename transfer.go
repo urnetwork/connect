@@ -2118,6 +2118,11 @@ type ClientReceiveStatsSnapshot struct {
 	// evictions the notice could not carry, which are the ones that still cost
 	// a sixty second lease
 	ReceiveQueueEvictionNoticeOverflow uint64
+	// Packs sent for immediate delivery that found no room for it, their
+	// sequence's receipt ranges full most often, and were received in order
+	ReceiveImmediateInOrderCount uint64
+	// receive sequences a hole older than its gap timeout ended
+	ReceiveGapTimeoutCount uint64
 	// items a sender resent because the receiver told it they were evicted
 	SendEvictionResendCount    uint64
 	AckHandoffDropCount        uint64
@@ -2509,6 +2514,8 @@ type Client struct {
 	sendPackDeadlineDropCount           atomic.Uint64
 	resendQueueUnackedItemCount         atomic.Uint64
 	receiveQueueEvictionNoticeOverflow  atomic.Uint64
+	receiveImmediateInOrderCount        atomic.Uint64
+	receiveGapTimeoutCount              atomic.Uint64
 	sendEvictionResendCount             atomic.Uint64
 	receiveAckHandoffDropCount          atomic.Uint64
 	receiveAckHandoffQueueFullCount     atomic.Uint64
@@ -2973,6 +2980,8 @@ func (self *Client) ReceiveStats() ClientReceiveStatsSnapshot {
 		ResendQueueUnackedItemCount:            self.resendQueueUnackedItemCount.Load(),
 		ReceiveQueueEvictionByteCount:          self.receiveQueueEvictionByteCount.Load(),
 		ReceiveQueueEvictionNoticeOverflow:     self.receiveQueueEvictionNoticeOverflow.Load(),
+		ReceiveImmediateInOrderCount:           self.receiveImmediateInOrderCount.Load(),
+		ReceiveGapTimeoutCount:                 self.receiveGapTimeoutCount.Load(),
 		SendEvictionResendCount:                self.sendEvictionResendCount.Load(),
 		AckHandoffDropCount:                    self.receiveAckHandoffDropCount.Load(),
 		AckHandoffQueueFullCount:               self.receiveAckHandoffQueueFullCount.Load(),
@@ -18161,6 +18170,8 @@ type ReceiveSequence struct {
 	// input until it publishes an item to the hold or delivery batch.
 	workerPack *ReceivePack
 	workerItem *receiveItem
+	// Logged once, by the receive worker (receiveImmediateInOrder).
+	immediateInOrderLogged bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -19686,6 +19697,7 @@ func (self *ReceiveSequence) Run() {
 	// queue. Reconcile only the prefix present at first expiry, never replenish
 	// it for newer traffic or duplicate arrivals that keep the same hole open.
 	var immediateGapItem receiveItem
+	startTime := time.Now()
 	var gapHandoff struct {
 		active            bool
 		next              uint64
@@ -19762,7 +19774,15 @@ func (self *ReceiveSequence) Run() {
 					if gapHandoff.active && gapHandoff.next != self.nextSequenceNumber {
 						gapHandoff.active = false
 					}
-					itemGapDeadline := self.gapTimeoutDeadline(item.receiveTime, time.Now())
+					gapTime := item.receiveTime
+					if item == &immediateGapItem && gapTime.Before(startTime) {
+						// The history outlives a worker. A hole it brings here
+						// gets a whole timeout of this one, or the worker could
+						// exit before it reads the Pack that opened it, the
+						// missing one included, and so would every one after it.
+						gapTime = startTime
+					}
+					itemGapDeadline := self.gapTimeoutDeadline(gapTime, time.Now())
 					itemGapTimeout := time.Until(itemGapDeadline)
 					if itemGapTimeout <= 0 || gapHandoff.active {
 						if !gapHandoff.active {
@@ -19979,6 +19999,7 @@ func (self *ReceiveSequence) Run() {
 				return
 			}
 			self.log.Errorf("[r]%s<-%s s(%s) exit gap timeout expected=%d queued=%d age=%s budget=%s\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, self.nextSequenceNumber, expiredGap.sequenceNumber, time.Since(gapHandoff.receivedAt), self.receiveBufferSettings.GapTimeout)
+			self.client.receiveGapTimeoutCount.Add(1)
 			// the eviction notice: the peer's return stream on this sequence
 			// stays frozen, so its owner moves the flows instead of waiting
 			self.client.receiveGapTimedOut(self.source)

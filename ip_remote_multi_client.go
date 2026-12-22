@@ -16529,6 +16529,9 @@ func (self *windowErrorRemoval) begin() {
 
 // The cause the removal counts under.
 func (self *windowErrorRemoval) cause() windowRemovalCause {
+	if receiveGapTimeoutErr(self.err) {
+		return windowRemovalReceiveGap
+	}
 	return windowRemovalCauseOf(self.err)
 }
 

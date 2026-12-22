@@ -1,0 +1,326 @@
+// Early delivery is bounded by what its receipts take: 32 ranges a sequence, a
+// limit on histories, a small delivery queue. These tests fill each bound and
+// check that the stream still moves: the next Pack in order is always taken,
+// and a Pack that finds no room is held in order instead of leaving a hole.
+package connect
+
+import (
+	"encoding/binary"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/urnetwork/connect/protocol"
+)
+
+const immediateFullFirstTcpSequence = 500000
+
+// Keeps informational entries too, and errors as before.
+type immediateFullTestLogger struct {
+	receiveGapTestLogger
+}
+
+func (self *immediateFullTestLogger) Infof(format string, values ...any) {
+	self.Errorf(format, values...)
+}
+
+// Two clients whose wire the test carries by hand. Controls are pure TCP
+// acknowledgements, sent for immediate delivery; data is ordered.
+type immediateFullFixture struct {
+	*windowRoundFixture
+	log *immediateFullTestLogger
+	// deliveries of each control, and its completions without an error, by index
+	deliveries  map[int]int
+	completions map[int]int
+	failures    map[int]error
+	controls    int
+}
+
+func newImmediateFullFixture(t *testing.T) *immediateFullFixture {
+	t.Helper()
+	self := &immediateFullFixture{
+		windowRoundFixture: newWindowRoundFixture(t, func(send *SendBufferSettings) {
+			send.SequenceBufferSize = 256
+			// a provider's return stream keeps what a socket gave it this long
+			send.AckTimeout = send.RetainedAckTimeout
+		}, func(receive *ReceiveBufferSettings) {
+			receive.SequenceBufferSize = 256
+		}, TransportTypeH1),
+		log:         &immediateFullTestLogger{receiveGapTestLogger{Logger: NewNoopLogger()}},
+		deliveries:  map[int]int{},
+		completions: map[int]int{},
+		failures:    map[int]error{},
+	}
+	synctest.Wait()
+	self.receiver.log = self.log
+	self.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+		for _, frame := range frames {
+			if tcp := protocolClassTcpPacket(frame.MessageBytes); frame.MessageType == protocol.MessageType_IpIpPacketFromProvider && tcp != nil {
+				self.deliveries[int(binary.BigEndian.Uint32(tcp[4:8]))-immediateFullFirstTcpSequence]++
+			}
+		}
+	})
+	// one Pack each way establishes both sequences
+	self.forward(self.write(16), self.receiverIn)
+	self.acknowledge()
+	synctest.Wait()
+	return self
+}
+
+// Sends one control and returns its wire copy, not yet carried.
+func (self *immediateFullFixture) control() *windowRoundFrame {
+	self.t.Helper()
+	index := self.controls
+	self.controls++
+	packet := MessagePoolCopy(ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck, uint32(immediateFullFirstTcpSequence+index), nil))
+	frame, err := ipPacketFromProviderFrame(packet, 2)
+	if err != nil {
+		self.t.Fatal(err)
+	}
+	accepted, err := self.sender.SendWithTimeoutDetailed(frame, self.receiver.ClientId(), func(err error) {
+		if err == nil {
+			self.completions[index]++
+		} else {
+			self.failures[index] = err
+		}
+	}, time.Second, NoBudget(), DeliverImmediately())
+	if !accepted || err != nil {
+		MessagePoolReturn(packet)
+		self.t.Fatalf("control %d was not accepted: %v", index, err)
+	}
+	wire := self.takePack(self.nextNumber)
+	self.nextNumber++
+	if !wire.pack.DeliverImmediately {
+		self.t.Fatalf("control %d is not for immediate delivery", index)
+	}
+	return wire
+}
+
+// Carries another copy of a Pack, as the sender's resend does.
+func (self *immediateFullFixture) forwardCopy(wire *windowRoundFrame) {
+	self.t.Helper()
+	again := &windowRoundFrame{bytes: MessagePoolCopy(wire.bytes)}
+	self.heldFrames = append(self.heldFrames, again)
+	self.forward(again, self.receiverIn)
+}
+
+// Carries every waiting acknowledgement to the sender.
+func (self *immediateFullFixture) forwardAcks() {
+	self.t.Helper()
+	synctest.Wait()
+	for {
+		select {
+		case ack := <-self.receiverOut:
+			self.senderIn <- ack
+			synctest.Wait()
+		default:
+			return
+		}
+	}
+}
+
+// Loses one control, then delivers count more early, each behind a held data
+// Pack so that its receipt is a range of its own.
+func (self *immediateFullFixture) loseOneBehind(count int) *windowRoundFrame {
+	self.t.Helper()
+	lost := self.control()
+	for range count {
+		self.forward(self.write(100), self.receiverIn)
+		self.forward(self.control(), self.receiverIn)
+		self.forwardAcks()
+	}
+	return lost
+}
+
+// How many times the receiver logged that early delivery is full.
+func (self *immediateFullFixture) fullLogCount() int {
+	count := 0
+	for _, message := range self.log.messages() {
+		if strings.Contains(message, "immediate delivery is full") {
+			count++
+		}
+	}
+	return count
+}
+
+func (self *immediateFullFixture) assertAllOnce() {
+	self.t.Helper()
+	for index := range self.controls {
+		if self.deliveries[index] != 1 || self.completions[index] != 1 {
+			self.t.Errorf("control %d: delivered %d times and completed %d times, want once each: %v", index, self.deliveries[index], self.completions[index], self.failures[index])
+		}
+	}
+	if sequence := self.sequence(); sequence.resendQueue.Len() != 0 {
+		self.t.Errorf("the sender still holds %d Packs", sequence.resendQueue.Len())
+	}
+}
+
+// One copy of the missing control moves the stream past everything that
+// arrived behind it, however many separate early receipts there are.
+func TestImmediateHistoryFullTakesTheNextPack(t *testing.T) {
+	for _, c := range []struct{ early, inOrder int }{
+		{early: receiveImmediateRangeCapacity - 1, inOrder: 0},
+		// the ranges are full when the missing control arrives
+		{early: receiveImmediateRangeCapacity, inOrder: 1},
+		// and these find them full before it
+		{early: receiveImmediateRangeCapacity + 8, inOrder: 9},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			fixture := newImmediateFullFixture(t)
+			lost := fixture.loseOneBehind(c.early)
+			receiver := fixture.receiveSequence()
+			if next := lost.pack.SequenceNumber; receiver.nextSequenceNumber != next {
+				t.Fatalf("early=%d: next is %d, want the hole at %d", c.early, receiver.nextSequenceNumber, next)
+			}
+			fixture.forwardCopy(lost)
+			fixture.forwardAcks()
+			if receiver.nextSequenceNumber != fixture.nextNumber {
+				t.Errorf("early=%d: next is %d after the missing Pack, want %d", c.early, receiver.nextSequenceNumber, fixture.nextNumber)
+			}
+			fixture.assertAllOnce()
+			// the refusal of early delivery is counted, and logged once
+			if count := fixture.receiver.ReceiveStats().ReceiveImmediateInOrderCount; count != uint64(c.inOrder) {
+				t.Errorf("early=%d: %d Packs counted as received in order, want %d", c.early, count, c.inOrder)
+			}
+			if count := fixture.fullLogCount(); count != min(1, c.inOrder) {
+				t.Errorf("early=%d: logged %d times, want %d", c.early, count, min(1, c.inOrder))
+			}
+		})
+	}
+}
+
+// A control held in order can arrive again before its turn. It is delivered
+// once, and so is every other.
+func TestImmediateHistoryFullDeliversACopyOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newImmediateFullFixture(t)
+		lost := fixture.loseOneBehind(receiveImmediateRangeCapacity)
+		fixture.forward(fixture.write(100), fixture.receiverIn)
+		held := fixture.control()
+		for range 3 {
+			fixture.forwardCopy(held)
+		}
+		fixture.forwardCopy(lost)
+		fixture.forwardCopy(held)
+		fixture.forwardCopy(lost)
+		fixture.forwardAcks()
+		if receiver := fixture.receiveSequence(); receiver.nextSequenceNumber != fixture.nextNumber {
+			t.Errorf("next is %d, want %d", receiver.nextSequenceNumber, fixture.nextNumber)
+		}
+		fixture.assertAllOnce()
+	})
+}
+
+// A client at its limit of histories takes a control in order.
+func TestImmediateHistoryLimitTakesTheNextPack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newImmediateFullFixture(t)
+		buffer := fixture.receiver.receiveBuffer
+		func() {
+			buffer.mutex.Lock()
+			defer buffer.mutex.Unlock()
+			buffer.receiveBufferSettings.ImmediateHistoryMaxCount = 1
+			// another peer's, live
+			buffer.immediateHistories = map[receiveSequenceHeadKey]*receiveImmediateHistory{
+				{Source: SourceId(NewId())}: {
+					sequenceId: NewId(), maxRanges: receiveImmediateRangeCapacity, everSecured: true, noExpiry: true,
+				},
+			}
+		}()
+		fixture.forward(fixture.control(), fixture.receiverIn)
+		fixture.forwardAcks()
+		if receiver := fixture.receiveSequence(); receiver.nextSequenceNumber != fixture.nextNumber || receiver.immediateHistory != nil {
+			t.Errorf("next is %d with history=%t, want %d without one", receiver.nextSequenceNumber, receiver.immediateHistory != nil, fixture.nextNumber)
+		}
+		fixture.assertAllOnce()
+	})
+}
+
+// The history outlives a worker that times out on the hole, full as it was. The
+// missing control still ends the hole when it reaches the next worker.
+func TestImmediateHistoryFullTakesTheNextPackAfterAGapTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newImmediateFullFixture(t)
+		lost := fixture.loseOneBehind(receiveImmediateRangeCapacity)
+		first := fixture.receiveSequence()
+		// every resend is lost until the worker gives up
+		lose := func() {
+			for {
+				select {
+				case frame := <-fixture.senderOut:
+					MessagePoolReturn(frame)
+				default:
+					return
+				}
+			}
+		}
+		for exited := false; !exited; {
+			select {
+			case <-first.exit:
+				exited = true
+			case <-time.After(time.Second):
+				lose()
+			}
+		}
+		synctest.Wait()
+		lose()
+		if count := fixture.receiver.ReceiveStats().ReceiveGapTimeoutCount; count != 1 {
+			t.Fatalf("%d gap timeouts counted, want the worker's one", count)
+		}
+		next := lost.pack.SequenceNumber
+		fixture.forwardCopy(lost)
+		fixture.forwardAcks()
+		if receiver := fixture.receiveSequence(); receiver == first || receiver.nextSequenceNumber <= next {
+			t.Errorf("next is %d, want past %d, by another worker=%t", receiver.nextSequenceNumber, next, receiver != first)
+		}
+		if fixture.deliveries[0] != 1 || fixture.completions[0] != 1 {
+			t.Errorf("the missing control was delivered %d times and completed %d times, want once each: %v", fixture.deliveries[0], fixture.completions[0], fixture.failures[0])
+		}
+	})
+}
+
+// A worker that brings a hole from the history, older than the gap timeout, runs
+// before the Pack that opened it is in its mailbox. It waits a whole timeout of
+// its own: long enough to read that Pack, and no longer.
+func TestReceiveSequenceGapFromHistoryWaitsForItsOwnTimeout(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, arrives := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			sequence, log := receiveGapSequenceTest(t)
+			t.Cleanup(sequence.Close)
+			gapTimeout := sequence.receiveBufferSettings.GapTimeout
+			since := time.Now().Add(-10 * gapTimeout)
+			history := &receiveImmediateHistory{sequenceId: sequence.sequenceId, maxRanges: receiveImmediateRangeCapacity}
+			span, token := history.reserve(2, Id{}, time.Time{}, since, false)
+			if !history.complete(span, token, true) {
+				t.Fatal("the history did not take the receipt")
+			}
+			history.noteCumulative(sequenceAck{sequenceNumber: 0, messageId: NewId()})
+			sequence.immediateHistory = history
+			sequence.nextSequenceNumber = 1
+
+			startTime := time.Now()
+			go sequence.Run()
+			synctest.Wait()
+			if !arrives {
+				<-sequence.exit
+				if elapsed := time.Since(startTime); elapsed != gapTimeout || len(log.messages()) != 1 {
+					t.Errorf("the hole ended the worker after %s with %d messages, want %s and 1", elapsed, len(log.messages()), gapTimeout)
+				}
+				return
+			}
+			// its owner still reads the hole's whole age
+			if oldest := sequence.client.receiveGaps.oldest(); !oldest.Equal(since) {
+				t.Errorf("the hole began at %s, want %s", oldest, since)
+			}
+			admitReceiveGapHandoffPackTest(t, sequence, receiveGapHandoffPackTest(sequence, 1))
+			synctest.Wait()
+			if sequence.nextSequenceNumber != 3 || len(log.messages()) != 0 {
+				t.Errorf("next is %d after the missing Pack, want 3; messages %v", sequence.nextSequenceNumber, log.messages())
+			}
+			sequence.Cancel()
+			<-sequence.exit
+		})
+	}
+}
