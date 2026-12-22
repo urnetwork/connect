@@ -381,7 +381,7 @@ func TestMemoryBoundScratchTransportH3DatagramFrameAllocation(t *testing.T) {
 // carrier of the mode, which must take the lane of the reliability, and
 // judges it against no charge.
 func testMemoryBoundScratchTransportFrameAllocation(t *testing.T, mode TransportMode, payloadByteCount int, reliability CarrierReliability) {
-	runMemoryBoundScratchTransportFrames(t, mode, payloadByteCount, reliability, func(exchange func(), encodedByteCount int) {
+	runMemoryBoundScratchTransportFrames(t, mode, payloadByteCount, reliability, func(exchange func(), encodedByteCount int, _ func() int) {
 		bytesPerOp, objectsPerOp := memoryBoundScratchTransportAllocationPerOp(t, memoryBoundScratchTransportFrameCount, func(int) {
 			exchange()
 		})
@@ -403,15 +403,16 @@ func TestMemoryBoundScratchTransportH3DatagramPayloadsGoBack(t *testing.T) {
 		return
 	}
 	memoryBoundScratchTransportSampleEveryAllocation(t)
-	runMemoryBoundScratchTransportFrames(t, TransportModeH3, 500, CarrierReliabilityUnreliable, func(exchange func(), _ int) {
+	runMemoryBoundScratchTransportFrames(t, TransportModeH3, 500, CarrierReliabilityUnreliable, func(exchange func(), _ int, connectedCount func() int) {
+		startConnectedCount := connectedCount()
 		byteCount, report := memoryBoundScratchTransportAllocatedUnder(
 			memoryBoundScratchTransportFrameCount,
 			exchange,
 			"quic-go.(*datagramQueue).HandleDatagramFrame",
 		)
 		if byteCount != 0 {
-			t.Fatalf("%d DATAGRAM round trips allocated %d bytes for received payloads:\n%s",
-				memoryBoundScratchTransportFrameCount, byteCount, report)
+			t.Fatalf("%d DATAGRAM round trips allocated %d bytes for received payloads, over %d carriers before them and %d at the end:\n%s",
+				memoryBoundScratchTransportFrameCount, byteCount, startConnectedCount, connectedCount(), report)
 		}
 	})
 }
@@ -419,13 +420,13 @@ func TestMemoryBoundScratchTransportH3DatagramPayloadsGoBack(t *testing.T) {
 // Runs a carrier of the mode, live, and calls measure with a round trip of a
 // message whose payload has the size, which must take the lane of the
 // reliability, once the first round trips grew the pools and the
-// connection's buffers.
+// connection's buffers, and with the count of carriers connected so far.
 func runMemoryBoundScratchTransportFrames(
 	t *testing.T,
 	mode TransportMode,
 	payloadByteCount int,
 	reliability CarrierReliability,
-	measure func(exchange func(), encodedByteCount int),
+	measure func(exchange func(), encodedByteCount int, connectedCount func() int),
 ) {
 	memoryBoundScratchTransportIosProcess(t)
 	peer := startMemoryBoundScratchTransportPeer(t, false)
@@ -433,6 +434,7 @@ func runMemoryBoundScratchTransportFrames(
 	defer cancel()
 	settings := memoryBoundScratchTransportIosSettings(t)
 	sendRoutes := memoryBoundScratchTransportObserveRoutes(settings, 1)
+	connections := observeTestingTransportConnections(settings)
 	strategy, checks := memoryBoundScratchTransportStrategy(t, ctx, peer)
 	defer strategy.Close()
 	routes := NewRouteManagerWithLogger(ctx, "scratch-frame", NewNoopLogger())
@@ -471,7 +473,10 @@ func runMemoryBoundScratchTransportFrames(
 	for range 16 {
 		exchange()
 	}
-	measure(exchange, len(encoded))
+	measure(exchange, len(encoded), func() int {
+		counts, _ := connections.Get()
+		return counts.connected
+	})
 }
 
 // What a measure held in flight saw at its barrier.

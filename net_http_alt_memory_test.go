@@ -69,7 +69,7 @@ func newAltMemoryFixtureOptions(t *testing.T, handler http.Handler, bounded bool
 	if !bounded {
 		transport := &http3.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, MaxResponseHeaderBytes: altMaxHeaderBytes}
 		transport.Dial = func(ctx context.Context, _ string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
-			return quic.DialAddr(ctx, listener.Addr().String(), tlsConfig, config)
+			return dialLoopbackQuic(ctx, listener.Addr().String(), tlsConfig, config)
 		}
 		t.Cleanup(func() { transport.Close() })
 		return &http.Client{Transport: transport}, hellos
