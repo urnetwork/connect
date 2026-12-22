@@ -145,7 +145,9 @@ func TestDatagramRelayEndsOnAQueueThatStaysFull(t *testing.T) {
 		clientConn, serverConn := net.Pipe()
 		defer clientConn.Close()
 		started := time.Now()
+		clientDone := make(chan struct{})
 		go func() {
+			defer close(clientDone)
 			for connect.WriteExtenderDatagram(clientConn, []byte("a lost one")) == nil {
 				time.Sleep(3 * time.Second)
 			}
@@ -158,8 +160,8 @@ func TestDatagramRelayEndsOnAQueueThatStaysFull(t *testing.T) {
 		if writes := forwardConn.writes.Load(); writes != 5 {
 			t.Fatalf("%d writes, want 5", writes)
 		}
-		cancel()
-		clientConn.Close()
+		// the client's next write fails: its carrier ended with the relay
+		<-clientDone
 	})
 }
 
