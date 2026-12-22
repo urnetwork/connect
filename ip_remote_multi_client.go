@@ -14517,14 +14517,16 @@ type parsedPacketGroup struct {
 	affinitySourceRegistration uint64
 	affinitySourceState        uint8
 	affinitySynReuse           bool
-	// Compacted race copies retain the original owned path allocation.
-	retainedIpPathCount uint32
 	// measurement is a group of a flow pinned to one exit, a measurement
 	// like a provider probe (ip_remote_multi_client_exit_pin.go): its sends
 	// record no outstanding, SYN, destination or receive-ACK evidence, its
 	// failures record nothing, and a peer acknowledgement of it counts as
 	// delivery. Copied from the flow's exitPinned, which never changes.
-	measurement             bool
+	// Packed beside the flags above, which keeps the group in its 288-byte
+	// allocation class: one byte more costs every send 32.
+	measurement bool
+	// Compacted race copies retain the original owned path allocation.
+	retainedIpPathCount     uint32
 	synRetry                *tcpSynRetryRequest
 	nativeAckRetry          *tcpNativeAckRetryAttempt
 	nativeAckRetrySelection *multiClientAffinitySelection
