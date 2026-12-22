@@ -10,6 +10,7 @@ import (
 	"context"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 )
@@ -57,4 +58,29 @@ func TestClosedClientGoesBesideItsStreamAuthorizationTimer(t *testing.T) {
 	if !collectedBesideTimer(client, expiryTimer) {
 		t.Fatal("CLOSED_CLIENT_HELD: the timer for the end of a stream's lease keeps the closed client live")
 	}
+}
+
+// The age-out timer of an identity that was parked when its generator closed
+// does not hold the generator.
+func TestClosedGeneratorGoesBesideItsParkedIdentityTimer(t *testing.T) {
+	// the process-wide message pool worker must not start inside the bubble
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		generator, ageOutTimer := func() (weak.Pointer[ApiMultiClientGenerator], *time.Timer) {
+			fixture := newDiscoveryIdentityReuseFixture(t, t.Context(), nil)
+			fixture.failDiscoveryArgsAttempt(t, false)
+			parked := fixture.generator.identityState.discoveryParked
+			if len(parked) != 1 {
+				t.Fatalf("the generator parked %d identities, want 1", len(parked))
+			}
+			ageOutTimer := parked[0].ageOut.timer
+			if err := fixture.generator.CloseAndWait(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			return weak.Make(fixture.generator), ageOutTimer
+		}()
+		if !collectedBesideTimer(generator, ageOutTimer) {
+			t.Fatal("CLOSED_GENERATOR_HELD: a parked identity's timer keeps the closed generator live")
+		}
+	})
 }
