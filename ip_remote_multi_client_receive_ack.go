@@ -110,7 +110,10 @@ func (self *receiveAckDestinationUse) retract(bucketSerial uint64) {
 // immutable, and the sources and admissions publish the least offset
 // atomically. An offer keeps it alive after expiry, but not the bucket.
 type receiveAckClock struct {
-	startTime          time.Time
+	startTime time.Time
+	// the bucket's serial, here and not in each offer: an offer is part of the
+	// parsedPacketGroup of every send
+	bucketSerial       uint64
 	firstSecuredOffset atomic.Uint64
 }
 
@@ -120,10 +123,9 @@ type receiveAckClock struct {
 // so zero needs no observation. Disposition bits join source events with the
 // public return.
 type receiveAckOffer struct {
-	use          *receiveAckDestinationUse
-	clock        *receiveAckClock
-	bucketSerial uint64
-	clockOffset  uint64
+	use         *receiveAckDestinationUse
+	clock       *receiveAckClock
+	clockOffset uint64
 	// what its write publishes for the destination, as if written when the
 	// clock started; zero when it asks nothing new
 	silence     receiveAckSilence
@@ -212,7 +214,7 @@ func (self *receiveAckOffer) observeDisposition(flags uint32) {
 	}
 	// after the clock: a later offer that sees its destination secured in the
 	// bucket needs no clock of its own
-	publishGreatest(&self.use.securedBucketSerial, self.bucketSerial)
+	publishGreatest(&self.use.securedBucketSerial, self.clock.bucketSerial)
 }
 
 // A selected carrier accepted the original. A later missing peer ACK cannot
@@ -284,11 +286,10 @@ func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(channel *mult
 		return
 	}
 	if self.receiveAckClock == nil {
-		self.receiveAckClock = &receiveAckClock{startTime: self.eventTime}
+		self.receiveAckClock = &receiveAckClock{startTime: self.eventTime, bucketSerial: bucketSerial}
 	}
 	offer.use = use
 	offer.clock = self.receiveAckClock
-	offer.bucketSerial = bucketSerial
 	if !secured {
 		offer.clockOffset = uint64(self.eventTime.Sub(self.receiveAckClock.startTime)) + 1
 	}
@@ -316,14 +317,14 @@ func (self *multiClientChannel) admitReceiveAckOffer(offer *receiveAckOffer) {
 		return
 	}
 	offer.observeDisposition(receiveAckClockAdmitted)
-	if offer.bucketSerial <= use.retainedBucketSerial {
+	if offer.clock.bucketSerial <= use.retainedBucketSerial {
 		return
 	}
 	if offer.finished {
-		use.retain(offer.bucketSerial)
+		use.retain(offer.clock.bucketSerial)
 	} else {
 		offer.admitted = true
-		self.addReceiveAckPendingWithLock(use, offer.bucketSerial)
+		self.addReceiveAckPendingWithLock(use, offer.clock.bucketSerial)
 	}
 }
 
@@ -341,7 +342,7 @@ func (self *multiClientChannel) finishReceiveAckOffer(offer *receiveAckOffer, no
 	unwritten := offer.disposition.Load()&receiveAckSourceDispatched == 0 && receiveAckTransferUnwritten(err, noAck)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if !self.receiveAckOfferInWindowWithLock(offer) || offer.bucketSerial <= use.retainedBucketSerial {
+	if !self.receiveAckOfferInWindowWithLock(offer) || offer.clock.bucketSerial <= use.retainedBucketSerial {
 		return
 	}
 	if !offer.admitted {
@@ -349,16 +350,16 @@ func (self *multiClientChannel) finishReceiveAckOffer(offer *receiveAckOffer, no
 		return
 	}
 	if unwritten {
-		use.retract(offer.bucketSerial)
+		use.retract(offer.clock.bucketSerial)
 	} else {
-		use.retain(offer.bucketSerial)
+		use.retain(offer.clock.bucketSerial)
 	}
 }
 
 // Whether the offer can still be evidence: the window holds its bucket and its
 // destination's record.
 func (self *multiClientChannel) receiveAckOfferInWindowWithLock(offer *receiveAckOffer) bool {
-	return !offer.use.retired && self.oldestEventBucketSerialWithLock() <= offer.bucketSerial
+	return !offer.use.retired && self.oldestEventBucketSerialWithLock() <= offer.clock.bucketSerial
 }
 
 // Counts one more unresolved offer of the destination in the bucket. Buckets

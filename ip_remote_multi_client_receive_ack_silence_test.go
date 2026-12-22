@@ -282,7 +282,7 @@ func TestNoReceiveAckIsOnlyEverWithheld(t *testing.T) {
 						channel.finishConnectSynOffer(send.synOffer, true)
 						write(send)
 					case action < 15 && !send.written:
-						channel.addSendAbandoned(64, send.offer.bucketSerial)
+						channel.addSendAbandoned(64, bucketSerialOf(send.offer))
 						channel.finishReceiveAckOffer(send.offer, false, errSendPackExpiredUnwritten)
 						channel.finishConnectSynOffer(send.synOffer, false)
 					default:
@@ -378,6 +378,14 @@ func TestNoReceiveAckIsOnlyEverWithheld(t *testing.T) {
 			t.Errorf("the walk has %d passes %s, too few to show anything", counts[what], what)
 		}
 	}
+}
+
+// The serial of the bucket the offer was taken in, zero for one that took none.
+func bucketSerialOf(offer *receiveAckOffer) uint64 {
+	if offer.clock == nil {
+		return 0
+	}
+	return offer.clock.bucketSerial
 }
 
 // The window's record of the path's destination, nil for none.
