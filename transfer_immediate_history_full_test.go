@@ -35,9 +35,14 @@ type immediateFullFixture struct {
 	completions map[int]int
 	failures    map[int]error
 	controls    int
+	// controls go toward a provider, whose callback can keep a delivery open
+	toProvider bool
+	// the controls whose deliveries stay open, by index, and their claims
+	keepOpen map[int]bool
+	claims   []*receiveDeliveryClaim
 }
 
-func newImmediateFullFixture(t *testing.T) *immediateFullFixture {
+func newImmediateFullFixture(t *testing.T, configureReceive ...func(*ReceiveBufferSettings)) *immediateFullFixture {
 	t.Helper()
 	processCounts := GetReceiveSequenceCounts()
 	self := &immediateFullFixture{
@@ -47,18 +52,28 @@ func newImmediateFullFixture(t *testing.T) *immediateFullFixture {
 			send.AckTimeout = send.RetainedAckTimeout
 		}, func(receive *ReceiveBufferSettings) {
 			receive.SequenceBufferSize = 256
+			for _, configure := range configureReceive {
+				configure(receive)
+			}
 		}, TransportTypeH1),
 		log:         &immediateFullTestLogger{receiveGapTestLogger{Logger: NewNoopLogger()}},
 		deliveries:  map[int]int{},
 		completions: map[int]int{},
 		failures:    map[int]error{},
+		keepOpen:    map[int]bool{},
 	}
 	synctest.Wait()
 	self.receiver.log = self.log
-	self.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+	self.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, peer Peer) {
 		for _, frame := range frames {
-			if tcp := protocolClassTcpPacket(frame.MessageBytes); frame.MessageType == protocol.MessageType_IpIpPacketFromProvider && tcp != nil {
-				self.deliveries[int(binary.BigEndian.Uint32(tcp[4:8]))-immediateFullFirstTcpSequence]++
+			if frame.MessageType != protocol.MessageType_IpIpPacketFromProvider &&
+				frame.MessageType != protocol.MessageType_IpIpPacketToProvider {
+				continue
+			}
+			index := int(binary.BigEndian.Uint32(protocolClassTcpPacket(frame.MessageBytes)[4:8])) - immediateFullFirstTcpSequence
+			self.deliveries[index]++
+			if self.keepOpen[index] {
+				self.claims = append(self.claims, peer.deliveryReceipt().hold())
 			}
 		}
 	})
@@ -84,7 +99,11 @@ func (self *immediateFullFixture) control() *windowRoundFrame {
 	index := self.controls
 	self.controls++
 	packet := MessagePoolCopy(ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck, uint32(immediateFullFirstTcpSequence+index), nil))
-	frame, err := ipPacketFromProviderFrame(packet, 2)
+	newFrame := ipPacketFromProviderFrame
+	if self.toProvider {
+		newFrame = ipPacketToProviderFrame
+	}
+	frame, err := newFrame(packet, 2)
 	if err != nil {
 		self.t.Fatal(err)
 	}
@@ -141,6 +160,25 @@ func (self *immediateFullFixture) loseOneBehind(count int) *windowRoundFrame {
 		self.forwardAcks()
 	}
 	return lost
+}
+
+// Holds a control in order, because the ranges behind the first hole are full,
+// ahead of a second hole. Closing the first then leaves the ranges free.
+func (self *immediateFullFixture) holdBetweenHoles() (second *windowRoundFrame, held *windowRoundFrame) {
+	self.t.Helper()
+	first := self.loseOneBehind(receiveImmediateRangeCapacity)
+	second = self.control()
+	held = self.control()
+	self.forwardCopy(held)
+	if count := self.receiver.ReceiveStats().ReceiveImmediateInOrderCount; count != 1 {
+		self.t.Fatalf("%d Packs received in order, want the held one", count)
+	}
+	self.forwardCopy(first)
+	self.forwardAcks()
+	if next := self.receiveSequence().nextSequenceNumber; next != second.pack.SequenceNumber {
+		self.t.Fatalf("next is %d, want the second hole at %d", next, second.pack.SequenceNumber)
+	}
+	return second, held
 }
 
 // How many times the receiver logged that early delivery is full.
@@ -217,6 +255,78 @@ func TestImmediateHistoryFullDeliversACopyOnce(t *testing.T) {
 		fixture.forwardAcks()
 		if receiver := fixture.receiveSequence(); receiver.nextSequenceNumber != fixture.nextNumber {
 			t.Errorf("next is %d, want %d", receiver.nextSequenceNumber, fixture.nextNumber)
+		}
+		fixture.assertAllOnce()
+	})
+}
+
+// A control held in order can arrive again when the ranges have room. The held
+// copy stays the only one: were this one delivered early beside it, and the
+// application not done with it when the hole closed, the control would be
+// delivered again from the hold.
+func TestImmediateHistoryFullDeliversACopyThatFindsRoomOnce(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newImmediateFullFixture(t)
+		fixture.toProvider = true
+		second, held := fixture.holdBetweenHoles()
+		fixture.keepOpen[fixture.controls-1] = true
+		fixture.forwardCopy(held)
+		fixture.forwardCopy(second)
+		if next := fixture.receiveSequence().nextSequenceNumber; next != fixture.nextNumber {
+			t.Errorf("next is %d, want %d", next, fixture.nextNumber)
+		}
+		if len(fixture.claims) != 1 {
+			t.Errorf("the held control has %d open deliveries, want 1", len(fixture.claims))
+		}
+		for _, claim := range fixture.claims {
+			claim.complete(true)
+		}
+		fixture.forwardAcks()
+		fixture.assertAllOnce()
+	})
+}
+
+// The hold reserves room for each Pack still missing below what it acknowledged.
+// A control that is held, and whose copy finds the ranges with room, is one
+// arrival: counted as two, it would stand for a missing Pack too, which then
+// finds no memory when it comes.
+func TestImmediateHistoryFullHoldPromisesEveryMissingPack(t *testing.T) {
+	// start the message pool's worker outside the isolated clock
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		budget := NewTransferMemoryBudget(1024 * 1024)
+		t.Cleanup(func() {
+			assertRetainedBudgetBalance(t, budget)
+		})
+		fixture := newImmediateFullFixture(t, func(receive *ReceiveBufferSettings) {
+			receive.ReceiveQueueMaxByteCount = 4 * 1024 * 1024
+			receive.ReceiveQueueBudget = budget
+			receive.ReceiveQueueRetainedByteAccounting = true
+			receive.ReceiveQueueMinByteCount = 0
+			receive.ReceiveHoldPolicy = ReceiveHoldCommittedPrefix
+		})
+		second, held := fixture.holdBetweenHoles()
+		fixture.forwardCopy(held)
+		third := fixture.control()
+		// larger than every Pack before it, so that it is the measure of a
+		// missing one
+		data := fixture.write(1240)
+		fixture.forward(data, fixture.receiverIn)
+		receiver := fixture.receiveSequence()
+		item := receiver.receiveQueue.GetBySequenceNumber(data.pack.SequenceNumber)
+		if item == nil || !item.committed {
+			t.Fatal("the data Pack was not held and acknowledged")
+		}
+		if promise := receiver.holdPromise.reservedByteCount; promise != 2*item.queueByteCount {
+			t.Errorf("%d bytes are reserved, want %d for each of the two missing Packs", promise, item.queueByteCount)
+		}
+		fixture.forwardCopy(second)
+		fixture.forwardCopy(third)
+		fixture.forwardAcks()
+		if receiver.nextSequenceNumber != fixture.nextNumber || budget.UsedByteCount() != 0 {
+			t.Errorf("next is %d with %d bytes in use, want %d and none", receiver.nextSequenceNumber, budget.UsedByteCount(), fixture.nextNumber)
 		}
 		fixture.assertAllOnce()
 	})

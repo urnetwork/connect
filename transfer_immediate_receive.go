@@ -368,6 +368,15 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 			return true, false
 		}
 	}
+	if self.receiveQueue.GetBySequenceNumber(item.sequenceNumber) != nil {
+		// An earlier copy found no room or no contract and is held for its
+		// turn. This one is its duplicate, even when it finds both: delivered
+		// early beside the held copy, the Pack could reach the application
+		// again at its turn, and the hold would count its number twice and
+		// reserve too little for the Packs still missing.
+		item.deliverImmediately = false
+		return false, false
+	}
 	if item.head && item.sequenceNumber > self.nextSequenceNumber {
 		return false, false
 	}

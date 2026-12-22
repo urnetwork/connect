@@ -3,6 +3,7 @@
 package connect
 
 import (
+	"encoding/binary"
 	"slices"
 	"strings"
 	"testing"
@@ -142,6 +143,76 @@ func TestImmediateHoldsAPackAheadOfItsContract(t *testing.T) {
 		admit(first)
 		if h.sequence.nextSequenceNumber != 3 || h.sequence.receiveQueue.Len() != 0 || len(log.messages()) != 0 {
 			t.Errorf("next is %d with %d held, want 3 and none; messages %v", h.sequence.nextSequenceNumber, h.sequence.receiveQueue.Len(), log.messages())
+		}
+		h.sequence.Cancel()
+		<-h.sequence.exit
+		h.sequence.Close()
+	})
+}
+
+// A Pack held ahead of its contract can arrive again once the contract is known,
+// while another hole still precedes it. The held copy stays the only one: were
+// this one delivered early beside it, and the application not done with it when
+// the hole closed, the Pack would be delivered, and charged, again from the hold.
+func TestImmediateHeldAheadOfItsContractIsDeliveredOnce(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		h, log := newImmediateContractHarness(t)
+		h.closed = true
+		deliveries := map[uint32]int{}
+		claims := []*receiveDeliveryClaim{}
+		h.client.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, peer Peer) {
+			for _, frame := range frames {
+				if frame.MessageType != protocol.MessageType_IpIpPacketToProvider {
+					continue
+				}
+				number := binary.BigEndian.Uint32(protocolClassTcpPacket(frame.MessageBytes)[4:8])
+				deliveries[number]++
+				if number == 3 {
+					// the application keeps it until the test is done
+					claims = append(claims, peer.deliveryReceipt().hold())
+				}
+			}
+		})
+		frame := h.newFrame()
+		go h.sequence.Run()
+		synctest.Wait()
+		admit := func(number uint64, early bool, contractFrame *protocol.Frame) {
+			pack := immediateContractPack(t, h, number, early)
+			// toward a provider, whose callback can keep a delivery open
+			pack.Pack.Frames[0].MessageType = protocol.MessageType_IpIpPacketToProvider
+			pack.Pack.ContractId = h.ids[1].Bytes()
+			pack.Pack.ContractFrame = contractFrame
+			if accepted, err := h.sequence.Pack(pack, 0); !accepted || err != nil {
+				t.Fatalf("Pack %d was not admitted: %v", number, err)
+			}
+			synctest.Wait()
+		}
+		admit(3, true, nil)
+		admit(1, false, frame)
+		if held := h.sequence.receiveQueue.Len(); held != 1 || h.sequence.nextSequenceNumber != 2 {
+			t.Fatalf("%d Packs held at %d, want the early one at 2", held, h.sequence.nextSequenceNumber)
+		}
+		admit(3, true, nil)
+		admit(2, false, nil)
+		if h.sequence.nextSequenceNumber != 4 || h.sequence.receiveQueue.Len() != 0 {
+			t.Errorf("next is %d with %d held, want 4 and none", h.sequence.nextSequenceNumber, h.sequence.receiveQueue.Len())
+		}
+		for number := uint32(1); number <= 3; number++ {
+			if deliveries[number] != 1 {
+				t.Errorf("Pack %d was delivered %d times, want once", number, deliveries[number])
+			}
+		}
+		contract := h.sequence.openReceiveContracts[h.ids[1]]
+		if charged := contract.ackedByteCount + contract.unackedByteCount; charged != 3*16 {
+			t.Errorf("the contract was charged %d bytes, want %d for three Packs", charged, 3*16)
+		}
+		for _, claim := range claims {
+			claim.complete(true)
+		}
+		synctest.Wait()
+		if messages := log.messages(); len(messages) != 0 {
+			t.Errorf("unexpected messages: %v", messages)
 		}
 		h.sequence.Cancel()
 		<-h.sequence.exit
