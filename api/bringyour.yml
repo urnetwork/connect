@@ -6848,13 +6848,18 @@ paths:
           purchase is paid, and goes ahead if the purchase expires unpaid.
         - While a Gamma payment for the network's Pro plan is being charged
           (its renewal, an upgrade at the client limit, or another plan), a
-          plan is refused (`already_subscribed`): that spend may still land,
-          so it cannot be voided. Asking again for the purchase being charged
-          returns it. Check again in a few minutes.
-        - A plan purchase made before another Gamma plan of the network was
-          paid is never charged: of two plans opened together, the first the
-          deposit can pay is charged and the other is not. Its status says so
-          (`already_subscribed`).
+          plan is sold as a second purchase. It is charged right after that
+          one, and starts when that one's paid time ends; if that one fails,
+          it is charged alone. If that one takes longer than 5 minutes, this
+          one expires and nothing is taken for it (`payment_in_progress` in
+          its status). The plan being charged is asked for again, and
+          returned, by a request without an idempotency key, with its own
+          key, or with a `coldkey`; a request with a key of its own is a
+          second purchase. The welcome offer is sold once.
+        - A plan purchase made before the charge of another Gamma plan of the
+          network began is never charged once that one is paid: of two plans
+          opened together, the first the deposit can pay is charged and the
+          other is not. Its status says so (`already_subscribed`).
 
         A data pack is not Pro, and is sold beside any of these.
 
@@ -6862,8 +6867,6 @@ paths:
         `invalid_request`, `asset_unavailable` (purchases are off, or minting
         is off while the deposit cannot already pay: `mint_unavailable_reason`
         says why), `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
-        `already_subscribed` (plans only: a Gamma payment for the network's
-        Pro plan is being charged),
         `invalid_email`, `deposit_coldkey_mismatch` (every hotkey of the
         account belongs to another coldkey), `rate_limited` or
         `start_failed`.
@@ -6985,12 +6988,6 @@ paths:
                     error:
                       code: asset_unavailable
                       message: "Minting gamma is paused: the chain's TAO/USD price is more than 300 blocks old. Try again later, or pay with TAO or x402."
-                renewalBeingCharged:
-                  summary: A plan while the Gamma renewal is being charged
-                  value:
-                    error:
-                      code: already_subscribed
-                      message: "A Gamma payment for your Pro plan is being charged now (its renewal, an upgrade at your client limit, or a plan you bought), so no Gamma payment was started: paying for a plan as well would charge you twice for the same days. Check again in a few minutes, once it is paid."
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
@@ -7045,9 +7042,13 @@ paths:
           `credit_failed`: the spend landed and the credit keeps failing).
         - `confirming`: our spend is pending or landed and the credit is
           being written, or the deposit covers the price and the next biller
-          run spends it.
+          run spends it. Also a second purchase that is charged right after
+          the one being charged now.
         - `expired`: past `expires_at` with nothing spent (`quote_expired`).
-          Unspent gamma stays in the deposit for the next purchase.
+          Unspent gamma stays in the deposit for the next purchase. A second
+          purchase that waited 5 minutes for the one being charged expires
+          early, with `error.code` `payment_in_progress`: try again in a few
+          minutes, or pay another way.
         - covered, a plan only: `seen` (`pending` with no gamma at the hotkey
           yet) with `error.code` `already_subscribed`. Another payment pays
           for the days the plan would buy, so it is not charged now, whatever
@@ -7141,6 +7142,17 @@ paths:
                     error:
                       code: already_subscribed
                       message: "Another Gamma payment for your Pro plan was paid after this one was started, so this one is not charged: both would pay for the same days."
+                waitEnded:
+                  summary: A second purchase that waited too long for the first
+                  value:
+                    intent_id: 0b6f2f7e-4f1c-4a8e-9d1a-1f6a2b3c4d5e
+                    status: expired
+                    plan: yearly
+                    amount_gamma: "40"
+                    remaining_gamma: "0"
+                    error:
+                      code: payment_in_progress
+                      message: "Your last payment with Gamma is taking longer than usual, so this one was canceled. Nothing was taken for it. Try again in a few minutes, or pay another way."
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -7355,8 +7367,8 @@ paths:
         challenge for this hotkey and service), `claim_expired`,
         `signature_invalid`, `deposit_hotkey`, `nothing_to_claim`,
         `insufficient_gamma` (the plan costs more than is claimable),
-        `plan_unavailable`, `already_subscribed` (a Gamma plan charge is in
-        flight), `asset_unavailable`, `rate_limited`, `start_failed`.
+        `plan_unavailable`, `asset_unavailable`, `rate_limited`,
+        `start_failed`.
 
         A signed challenge claims once for each `plan`: a claim sent again
         with the same challenge and plan, with any idempotency key or none, is
@@ -11130,8 +11142,13 @@ paths:
         A voided purchase reads `review` with `review_reason` `voided` on
         /pay/gamma/status, and its order stays `pending` and no longer
         counts toward the daily friend emails. While an earlier gift's spend
-        is in flight (sent to the chain, or landed and being credited), a new
-        gift purchase is refused with `payment_in_progress`.
+        is in flight (sent to the chain, or landed and being credited), it is
+        not voided: a gift with an idempotency key of its own is a second
+        purchase, charged right after that one, or in its place if it fails.
+        If that one takes longer than 5 minutes, the new one expires and
+        nothing is taken for it (`payment_in_progress` in its status). A
+        request without a key, or with a `coldkey`, may be the same gift
+        asked for again, and is refused with `payment_in_progress`.
         /pay/gift/gamma-cancel voids an order's purchase, for paying another
         way.
 
@@ -11165,9 +11182,9 @@ paths:
         `deposit_coldkey_mismatch` (every hotkey of the account belongs to
         another coldkey; ask again with `coldkey`), `rate_limited` (too many
         attempts from this address or this account, or too many open Gamma
-        purchases), `payment_in_progress` (an earlier gift's Gamma payment is
-        still being processed; try again in a few minutes) or
-        `start_failed`.
+        purchases), `payment_in_progress` (without an idempotency key, or with
+        a `coldkey`: an earlier gift's Gamma payment is still being processed;
+        try again in a few minutes) or `start_failed`.
 
         Its answer commits with the order's purchase, as /pay/gamma/intent's
         does. A repeat of a key whose request made the order gets the order,
@@ -11442,12 +11459,12 @@ paths:
 
         - An order whose purchase can still be charged: neither paid nor
           voided, before its `expires_at` (`purchase.status.status` `pending`
-          or `seen`). An account has one at a time, since a new gift purchase
-          voids it.
+          or `seen`, or `confirming` once the deposit covers it). An account
+          has one at a time, since a new gift purchase voids it.
         - An order whose purchase is being charged: its spend sent to the
           chain, or landed and being credited (`confirming`, or `review` with
-          `review_reason` `credit_failed`), also past its `expires_at`. A new
-          gift purchase is refused with `payment_in_progress` meanwhile.
+          `review_reason` `credit_failed`), also past its `expires_at`. A
+          gift bought meanwhile is charged right after it.
         - An order paid in the last day (`status` `paid`): giving again would
           be a second order, charged too when the deposit covers it.
 
@@ -22179,9 +22196,10 @@ components:
             purchase was voided is not counted.
             `payment_in_progress`: an earlier gift's Gamma payment is still
             being processed (sent to the chain, or landed and being
-            credited), so a new gift purchase with Gamma
-            (/pay/gift/gamma-intent), or the cancel of that purchase
-            (/pay/gift/gamma-cancel), must wait; try again in a few minutes.
+            credited), so the same gift asked for again without an
+            idempotency key (/pay/gift/gamma-intent), or the cancel of that
+            purchase (/pay/gift/gamma-cancel), must wait; try again in a few
+            minutes.
             `incorrect_cvc`: a Stripe trial's card failed its CVC check when
             it was attached, so the trial did not start, no Pro was credited,
             and the card is never charged. Only the purchase report
@@ -35433,9 +35451,9 @@ components:
             The PurchaseError codes `invalid_request`, `asset_unavailable`,
             `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
             `guest_sign_in_required`, `invalid_email`, `rate_limited`,
-            `start_failed` and `quote_expired`; `already_subscribed`: a plan
-            refused, or a plan's status covered, because another Gamma payment
-            for the network's Pro plan pays for the same days; and Gamma's own:
+            `start_failed` and `quote_expired`; `already_subscribed`: a plan's
+            status covered, because another Gamma payment for the network's Pro
+            plan pays for the same days; and Gamma's own:
             `insufficient_gamma`: the deposit holds, or held when we spent,
             less gamma than the price.
             `daily_cap_exceeded`: the deposit's daily spend cap does not
@@ -35464,12 +35482,14 @@ components:
             to `mint_liquidity_exceeded`, `SlippageTooHigh` (less than the
             mint's minimum) to `mint_slippage`, `TaoUsdPriceUnavailable` and
             `GammaDisabled` to `asset_unavailable`.
+            /pay/gamma/status, and /pay/gift/gamma-intent for a gift asked for
+            again: `payment_in_progress`, an earlier Gamma payment of the
+            account is still being processed. In a status, this purchase
+            waited 5 minutes for it and expired; nothing was taken for it.
             /pay/gift/gamma-intent only, a gift order refused, as PurchaseError
             describes each: `gift_sales_closed`, `invalid_quantity`,
             `invalid_recipients`, `invalid_send_on`, `message_too_long`,
-            `gift_note_has_link`, `gift_daily_limit`, and
-            `payment_in_progress` (an earlier gift's Gamma payment is still
-            being processed).
+            `gift_note_has_link` and `gift_daily_limit`.
           enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress]
         message:
           type: string

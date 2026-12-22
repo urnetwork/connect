@@ -200,12 +200,14 @@ class SpecTest(unittest.TestCase):
                 description = " ".join(self.spec["paths"][path]["post"]["description"].split())
                 self.assertIn("sold beside any plan that is not a card plan", description)
 
-    def test_gamma_documents_already_subscribed_and_the_deletion_refusal(self):
+    def test_gamma_documents_the_second_purchase_and_the_deletion_refusal(self):
         # server controller/gamma_controller.go: a Gamma plan is sold beside
         # another Pro plan and starts after its paid days (the owner,
-        # 2026-12-22); it is refused, and a plan's status is covered, with
-        # already_subscribed only while another Gamma plan charge pays for the
-        # same days. Account deletion waits for a Gamma charge in flight
+        # 2026-12-22), and is never refused for a Gamma charge being made: it
+        # waits for that one, and expires with payment_in_progress when it
+        # takes too long. A plan's status is covered, with already_subscribed,
+        # only while another Gamma plan charge pays for the same days. Account
+        # deletion waits for a Gamma charge in flight
         schemas = self.spec["components"]["schemas"]
         paths = self.spec["paths"]
         code = schemas["GammaPaymentError"]["properties"]["code"]
@@ -213,12 +215,14 @@ class SpecTest(unittest.TestCase):
         self.assertIn("already_subscribed", code["description"])
 
         intent = paths["/pay/gamma/intent"]["post"]
-        self.assertIn("already_subscribed", intent["description"])
         self.assertIn("replaces it", intent["description"])
-        self.assertIn("sold beside any other plan", " ".join(intent["description"].split()))
+        intent_text = " ".join(intent["description"].split())
+        self.assertIn("sold beside any other plan", intent_text)
+        self.assertIn("plan is sold as a second purchase", intent_text)
+        self.assertIn("a request with a key of its own is a second purchase", intent_text)
         self.assertIn("`gamma_other_plan`", intent["description"])
         examples = intent["responses"]["200"]["content"]["application/json"]["examples"]
-        self.assertEqual("already_subscribed", examples["renewalBeingCharged"]["value"]["error"]["code"])
+        self.assertNotIn("renewalBeingCharged", examples)
         self.assertNotIn("otherProRenews", examples)
 
         status = paths["/pay/gamma/status"]["post"]
@@ -227,6 +231,10 @@ class SpecTest(unittest.TestCase):
         covered = status["responses"]["200"]["content"]["application/json"]["examples"]["covered"]["value"]
         self.assertEqual("seen", covered["status"])
         self.assertEqual("already_subscribed", covered["error"]["code"])
+        ended = status["responses"]["200"]["content"]["application/json"]["examples"]["waitEnded"]["value"]
+        self.assertEqual("expired", ended["status"])
+        self.assertEqual("payment_in_progress", ended["error"]["code"])
+        self.assertIn(ended["error"]["code"], code["enum"])
 
         settings = paths["/pay/gamma/settings"]["post"]
         self.assertNotIn("already_subscribed", settings["description"])
