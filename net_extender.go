@@ -829,9 +829,9 @@ func extenderStreamRequest(
 // carrier's ports are raced over it by dialExtenderDns, and the dns carrier's
 // translation reports what QUIC reads to the receive clock the context
 // carries. The handshake is bounded by its idle timeout (ConnectTimeout,
-// TlsTimeout and HandshakeTimeout, and twice that in all) and ends at once on
-// a cancel; the request after it is bounded by ConnectTimeout, which a cancel
-// does not cut short. The context's deadline bounds both.
+// TlsTimeout and HandshakeTimeout, and twice that in all), and the request
+// after it by ConnectTimeout. A cancel ends either at once, and the context's
+// deadline bounds both.
 func dialExtenderQuic(
 	ctx context.Context,
 	connectSettings *ConnectSettings,
@@ -839,7 +839,7 @@ func dialExtenderQuic(
 	extenderTlsConfig *tls.Config,
 	headerBytes []byte,
 	roundTrip *ExtenderRoundTrip,
-) (net.Conn, *protocol.ExtenderResponse, error) {
+) (resultConn net.Conn, resultResponse *protocol.ExtenderResponse, resultErr error) {
 	if !extenderConfig.Ip.IsValid() {
 		return nil, nil, fmt.Errorf("extender address is not valid")
 	}
@@ -929,6 +929,15 @@ func dialExtenderQuic(
 	closers = append(closers, func() { quicConn.CloseWithError(0, "") })
 	flight := quicSendFlightForConn(quicConn)
 	flight.bind(quicConn)
+	// the request below waits on its stream's deadlines alone, so a cancel
+	// ends it through the connection
+	stopCancelClose := context.AfterFunc(ctx, func() {
+		quicConn.CloseWithError(0, "")
+	})
+	defer func() {
+		stopCancelClose()
+		resultErr = joinCancelError(ctx, resultErr)
+	}()
 
 	h3Transport := &http3.Transport{MaxResponseHeaderBytes: ExtenderMaxHeaderByteCount}
 	clientConn := h3Transport.NewClientConn(quicConn)
@@ -988,6 +997,10 @@ func dialExtenderQuic(
 	}
 	if err := writer.SetWriteDeadline(time.Time{}); err != nil {
 		return nil, nil, err
+	}
+
+	if !stopCancelClose() {
+		return nil, nil, ctx.Err()
 	}
 
 	success = true
@@ -1157,37 +1170,15 @@ func ReadExtenderResponseFrame(reader io.Reader) (*protocol.ExtenderResponse, er
 }
 
 // Bounds a synchronous connection read phase by the earlier of the caller
-// deadline and its phase budget, mirroring the write phase helper.
+// deadline and its phase budget, and by the end of the caller's context,
+// mirroring the write phase helper (net.go).
 func withConnReadPhaseDeadline(
 	ctx context.Context,
 	conn net.Conn,
 	phaseTimeout time.Duration,
 	read func() error,
-) (resultErr error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	deadline, hasDeadline := ctx.Deadline()
-	if 0 < phaseTimeout {
-		phaseDeadline := time.Now().Add(phaseTimeout)
-		if !hasDeadline || phaseDeadline.Before(deadline) {
-			deadline = phaseDeadline
-			hasDeadline = true
-		}
-	}
-	if !hasDeadline {
-		return read()
-	}
-	if err := conn.SetReadDeadline(deadline); err != nil {
-		return err
-	}
-	defer func() {
-		clearErr := conn.SetReadDeadline(time.Time{})
-		if resultErr == nil {
-			resultErr = clearErr
-		}
-	}()
-	return read()
+) error {
+	return withConnPhaseDeadline(ctx, conn.SetReadDeadline, phaseTimeout, read)
 }
 
 // bufferedConn drains what a buffered reader already took from the connection

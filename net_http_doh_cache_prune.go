@@ -9,8 +9,14 @@ package connect
 // first moment one is due (DohResult.pruneTime), and stopped when the cache is
 // emptied or closed. A timer rather than a goroutine, so a cache that waits
 // holds no stack, and one with no answer never wakes.
+//
+// The runtime can keep a stopped timer until the moment it was armed for, and
+// all that its function reaches with it: for a closed cache its owner, on a
+// device the UpgradeMux and the multi client behind it, for the time to live of
+// an answer. So the timer reaches the cache through a pointer that Close clears.
 
 import (
+	"sync/atomic"
 	"time"
 )
 
@@ -25,7 +31,14 @@ func (self *DohCache) armPruneLocked(pruneTime time.Time) {
 	// a moment already past fires at once
 	timeout := time.Until(pruneTime)
 	if self.pruneTimer == nil {
-		self.pruneTimer = time.AfterFunc(timeout, self.pruneExpired)
+		pruneCache := &atomic.Pointer[DohCache]{}
+		pruneCache.Store(self)
+		self.pruneCache = pruneCache
+		self.pruneTimer = time.AfterFunc(timeout, func() {
+			if cache := pruneCache.Load(); cache != nil {
+				cache.pruneExpired()
+			}
+		})
 	} else {
 		self.pruneTimer.Reset(timeout)
 	}
@@ -37,6 +50,15 @@ func (self *DohCache) stopPruneLocked() {
 		self.pruneTimer.Stop()
 	}
 	self.pruneTimerTime = time.Time{}
+}
+
+// Stops the timer of a cache that keeps no answer any more, and has it let go of
+// the cache.
+func (self *DohCache) closePruneLocked() {
+	self.stopPruneLocked()
+	if self.pruneCache != nil {
+		self.pruneCache.Store(nil)
+	}
 }
 
 // Drops the answers that are due and arms pruneTimer for the first of the
