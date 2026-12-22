@@ -3496,6 +3496,10 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// (the strategy observes delivery through it), so it ends with this
 		// iteration.
 		dialCtx, cancelDial := context.WithCancel(ctx)
+		// the packets the system had no room for, on a dial that rides an
+		// extender's QUIC connection (transport_send_room.go)
+		sendRoom := newCarrierSendRoom(self.routeManager)
+		dialCtx = withCarrierSendRoom(dialCtx, sendRoom)
 		stopDialKickWatch := self.cancelOnKick(kickGeneration, cancelDial)
 		moveAttempt = self.moveDialAttempt(moveTargetAttempted)
 		if prepared != nil {
@@ -3801,6 +3805,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			self.routeManager.UpdateTransportWithProperties(sendTransport, []Route{exportedSend}, TransferCarrierProperties{
 				MaxMessageByteCount: int(self.h1MaxMessageByteCount()),
 				h1SendRetained:      sendLane, h1PriorityRetained: priorityLane,
+				sendRoom: sendRoom,
 			})
 			if self.settings.SendRouteObserver != nil {
 				self.settings.SendRouteObserver(sendTransport, exportedSend, true)
@@ -3814,6 +3819,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					h1ReceiveRetained:  receiveLane,
 					h1ReceiveDone:      receiveDone,
 					platformReceive:    platformOwner.provenance(platformReceiveH1),
+					sendRoom:           sendRoom,
 				},
 			)
 			// the extender carrying this connection is published for exactly
@@ -4816,6 +4822,9 @@ func (self *PlatformTransport) runH3(
 		// wait after a dial it refused entirely reads
 		quicRefusals := &quicDialRefusals{}
 		dialCtx = context.WithValue(dialCtx, quicDialRefusalsContextKey{}, quicRefusals)
+		// the packets the system had no room for (transport_send_room.go)
+		sendRoom := newCarrierSendRoom(self.routeManager)
+		dialCtx = withCarrierSendRoom(dialCtx, sendRoom)
 		stopDialKickWatch := self.cancelOnKick(kickGeneration, cancelDial)
 		moveAttempt = nil
 		if ptMode == TransportModeH3 {
@@ -5129,7 +5138,7 @@ func (self *PlatformTransport) runH3(
 				receiveTransport = NewReceiveGatewayTransportWithType(transportType)
 			}
 
-			sendCarrierProperties := TransferCarrierProperties{}
+			sendCarrierProperties := TransferCarrierProperties{sendRoom: sendRoom}
 			if connStream.useH3Datagrams {
 				sendCarrierProperties.Unreliable = true
 				sendCarrierProperties.UnreliableFlowIsolation = true
@@ -5158,6 +5167,7 @@ func (self *PlatformTransport) runH3(
 				TransferCarrierProperties{
 					ReceiveReliability: CarrierReliabilityReliable,
 					platformReceive:    platformOwner.provenance(platformReceiveH3Stream),
+					sendRoom:           sendRoom,
 				},
 			)
 			var unreliableReceiveTransport Transport
@@ -5169,6 +5179,7 @@ func (self *PlatformTransport) runH3(
 					TransferCarrierProperties{
 						ReceiveReliability: CarrierReliabilityUnreliable,
 						platformReceive:    platformOwner.provenance(platformReceiveH3Datagram),
+						sendRoom:           sendRoom,
 					},
 				)
 			}

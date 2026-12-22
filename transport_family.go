@@ -2472,6 +2472,7 @@ func (self *PlatformTransport) dialH3(
 		handshakeAttempt.clock = clock
 		attemptQuicConfig.Tracer = self.settings.H3QuicPacketStats.tracerForAttempt(handshakeAttempt)
 	}
+	attemptQuicConfig.SendNoRoomHook = carrierSendRoomHook(ctx)
 	if self.settings.h3RetainedByteAccounting {
 		installQuicSendFlightWithLimits(attemptQuicConfig, self.settings.h3SendFlightLimits())
 	}

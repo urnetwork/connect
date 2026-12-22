@@ -922,6 +922,8 @@ func dialExtenderQuic(
 	quicTlsConfig := extenderTlsConfig.Clone()
 	quicTlsConfig.NextProtos = []string{http3.NextProtoH3}
 	installQuicSendFlight(policy.quicConfig)
+	// a platform connection carried by the extender leaves the device on this one
+	policy.quicConfig.SendNoRoomHook = carrierSendRoomHook(ctx)
 	quicConn, err := quicTransport.Dial(ctx, udpAddr, quicTlsConfig, policy.quicConfig)
 	if err != nil {
 		return nil, nil, err

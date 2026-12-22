@@ -12,9 +12,12 @@ import (
 // with the reasons given there: a slow link's full queue moves, and lets one of
 // many datagrams through in this time. One that lets none through stands still,
 // and the carrier's own silence would show it much later, since the peer goes on
-// sending. As there, small datagrams that get through beside refused large ones
+// sending. It must end before the client gives up on what it carries: an exit
+// leaves 12 s after its last acknowledgement while its carrier is up
+// (MultiClientSettings.WarmAckTimeout), and a carrier that has ended stops that
+// clock. As there, small datagrams that get through beside refused large ones
 // keep the carrier.
-const datagramRoomLimit = 10 * time.Second
+const datagramRoomLimit = 5 * time.Second
 
 // DatagramRoomLimit is what a carrier does about datagrams its socket had no
 // room for (datagramWriteFoundNoRoom). Each is lost, as in any full queue on its

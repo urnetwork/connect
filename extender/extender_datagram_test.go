@@ -125,7 +125,7 @@ func TestDatagramRelayOutlivesAFullQueue(t *testing.T) {
 	}
 }
 
-// A relay whose socket finds no room for any datagram for 10 s ends, although
+// A relay whose socket finds no room for any datagram for 5 s ends, although
 // the client goes on sending into it: the client's carrier ends with it, and it
 // dials again.
 func TestDatagramRelayEndsOnAQueueThatStaysFull(t *testing.T) {
@@ -153,12 +153,12 @@ func TestDatagramRelayEndsOnAQueueThatStaysFull(t *testing.T) {
 			}
 		}()
 		server.relayDatagram(ctx, cancel, serverConn, extenderDatagramHeader(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}))
-		if elapsed := time.Since(started); elapsed != 10*time.Second {
-			t.Fatalf("the relay ended after %s, want 10s", elapsed)
+		if elapsed := time.Since(started); elapsed != 5*time.Second {
+			t.Fatalf("the relay ended after %s, want 5s", elapsed)
 		}
-		// at 0, 3, 6 and 9 s, and the last try
-		if writes := forwardConn.writes.Load(); writes != 5 {
-			t.Fatalf("%d writes, want 5", writes)
+		// at 0 and 3 s, and the last try
+		if writes := forwardConn.writes.Load(); writes != 3 {
+			t.Fatalf("%d writes, want 3", writes)
 		}
 		// the client's next write fails: its carrier ended with the relay
 		<-clientDone
