@@ -24,7 +24,7 @@ default_script_url="https://raw.githubusercontent.com/urnetwork/connect/refs/hea
 script_url="${URNETWORK_TOOLS_URL:-${URNETWORK_TOOLS_SCRIPT_URL:-$default_script_url}}"
 # raise with every change to this script: `update' never installs a urnet-tools
 # with a lower number, so a revert or an old mirror can't downgrade installs
-tools_version=3
+tools_version=4
 api_base="${URNETWORK_API_BASE:-https://api.github.com/repos/urfoundation/sn}"
 default_interval="6h"
 # the service runs without URNETWORK_STATE_DIR, so the miner this script runs
@@ -1217,6 +1217,271 @@ EOF
 workdir=""
 service_stopped=0
 
+# After an install or update that replaced a running provider, the new version
+# has to stay up for provider_check_seconds in a row, else the version it
+# replaced comes back. provider_check_limit bounds the whole check: a system
+# service restarts through its path unit, after the old provider stopped
+# (up to 90 seconds).
+provider_check_seconds=20
+provider_check_limit=120
+# systemd starts a provider that failed again after RestartSec (30 seconds)
+provider_restart_seconds=45
+# an update skips a version that didn't stay up here for this long
+skip_version_seconds=604800
+
+provider_was_running=0
+provider_started=0
+old_provider_pid=0
+previous_bin=""
+previous_version=""
+
+# prints "<state> <pid>" of the provider service, either kind; the state is
+# "unknown" when systemd doesn't answer
+service_sample ()
+{
+    if system_unit_ours; then
+        sample="$(systemctl show urnetwork.service -p ActiveState -p MainPID 2>/dev/null)"
+    else
+        sample="$(systemctl --user show urnetwork.service -p ActiveState -p MainPID 2>/dev/null)"
+    fi
+
+    sample_state="$(printf '%s\n' "$sample" | sed -n 's/^ActiveState=//p' | head -n1)"
+    sample_pid="$(printf '%s\n' "$sample" | sed -n 's/^MainPID=//p' | head -n1)"
+    echo "${sample_state:-unknown} ${sample_pid:-0}"
+}
+
+# provider_stays_up OLD_PID WAIT: whether the provider runs for
+# provider_check_seconds in a row as one process that isn't OLD_PID (0: any).
+# WAIT is how many seconds systemd may take to start it again.
+# Returns 0 it does, 1 it doesn't, 2 can't tell: it never left OLD_PID, or
+# systemd doesn't answer.
+provider_stays_up ()
+{
+    up_pid=0
+    up_seconds=0
+    down_seconds=0
+    seen=0
+    second=0
+
+    while [ "$second" -lt "$provider_check_limit" ]; do
+        now="$(service_sample)"
+        now_pid="${now##* }"
+
+        case "${now%% *}" in
+            active)
+                down_seconds=0
+
+                if [ "$now_pid" = "$1" ] && [ "$1" != 0 ]; then
+                    up_seconds=0
+                elif [ "$now_pid" = "$up_pid" ]; then
+                    seen=1
+                    up_seconds=$((up_seconds + 1))
+                else
+                    seen=1
+                    up_pid="$now_pid"
+                    up_seconds=0
+                fi
+
+                if [ "$up_seconds" -ge "$provider_check_seconds" ]; then
+                    return 0
+                fi
+                ;;
+
+            # stopping, or no answer
+            deactivating|unknown)
+                up_seconds=0
+                ;;
+
+            # waiting for systemd's next try
+            activating)
+                seen=1
+                up_seconds=0
+                down_seconds=$((down_seconds + 1))
+
+                if [ "$down_seconds" -ge "$2" ]; then
+                    return 1
+                fi
+                ;;
+
+            # not running, and systemd won't start it; a restart passes
+            # through here for a moment
+            *)
+                seen=1
+                up_seconds=0
+                down_seconds=$((down_seconds + 1))
+
+                if [ "$down_seconds" -ge 3 ]; then
+                    return 1
+                fi
+                ;;
+        esac
+
+        second=$((second + 1))
+        sleep 1
+    done
+
+    if [ "$seen" -eq 1 ]; then
+        return 1
+    fi
+
+    return 2
+}
+
+# Keeps the installed provider, which the new one is about to replace, beside
+# it until the new one has shown that it runs.
+keep_previous_bin ()
+{
+    if [ ! -f "$install_path/bin/urnetwork" ] || cmp -s "$1" "$install_path/bin/urnetwork" 2>/dev/null; then
+        return 0
+    fi
+
+    kept_bin="$install_path/bin/.urnetwork.kept"
+    rm -f "$kept_bin"
+
+    if ! ln "$install_path/bin/urnetwork" "$kept_bin" 2>/dev/null &&
+        ! cp -p "$install_path/bin/urnetwork" "$kept_bin"; then
+        rm -f "$kept_bin"
+        return 1
+    fi
+
+    previous_bin="$kept_bin"
+    previous_version="$(installed_version)"
+}
+
+# the provider's last log lines, for the person who has to find out why
+show_last_log ()
+{
+    if system_unit_ours; then
+        last_log="$(journalctl -u urnetwork.service -n 5 --no-pager -o cat 2>/dev/null)"
+    else
+        last_log="$(journalctl --user -u urnetwork.service -n 5 --no-pager -o cat 2>/dev/null)"
+    fi
+
+    if [ -n "$last_log" ]; then
+        pr_err "Its last log lines:"
+        printf '%s\n' "$last_log" | sed 's/^/    /' >&2
+    fi
+}
+
+# starts the provider that roll_back put back; $1: the state the service was
+# in. This user may not restart a system service: the path unit restarts one
+# that runs, and systemd itself starts one that failed, but one that ended
+# without an error stays down until root starts it.
+restart_previous ()
+{
+    if ! system_unit_ours; then
+        systemctl --user restart urnetwork.service
+    elif [ "$(id -u)" -eq 0 ]; then
+        systemctl restart urnetwork.service
+    elif [ "$1" = inactive ] || [ "$1" = failed ]; then
+        pr_err "Starting the system service again needs sudo"
+        as_root systemctl start urnetwork.service
+    fi
+}
+
+# Puts the version from before the install back and starts it. Always ends in
+# exit 1: the version that was asked for isn't installed.
+roll_back ()
+{
+    pr_err "URnetwork %s doesn't stay running on this machine" "$version_to_install"
+    show_last_log
+
+    if [ -z "$previous_bin" ]; then
+        pr_err "There is no other version here to go back to. See: %s" "$(service_log_hint)"
+        exit 1
+    fi
+
+    before="${previous_version:-the version from before}"
+    pr_err "Going back to %s" "$before"
+    failed_state="$(service_sample)"
+    kept_bin="$previous_bin"
+    # from here on, cleanup keeps this file, and starts the provider if this
+    # is interrupted
+    previous_bin=""
+    service_stopped=1
+
+    if ! mv -f "$kept_bin" "$install_path/bin/urnetwork"; then
+        pr_err "Could not put %s back; it is in %s" "$before" "$kept_bin"
+        exit 1
+    fi
+
+    # also restarts a system service that runs, through its path unit
+    if [ -n "$previous_version" ]; then
+        echo "$previous_version" > "$install_path/.version"
+    else
+        rm -f "$install_path/.version"
+    fi
+
+    # 2: can't tell whether it runs
+    stays_status=2
+
+    if restart_previous "${failed_state%% *}"; then
+        stays_status=0
+        provider_stays_up "${failed_state##* }" "$provider_restart_seconds" || stays_status=$?
+    fi
+
+    service_stopped=0
+
+    if [ "$stays_status" -eq 1 ]; then
+        pr_err "%s is back, but it doesn't stay running either, so %s may not be the cause" "$before" "$version_to_install"
+        pr_err "See: %s   Then run: urnet-tools start" "$(service_log_hint)"
+        exit 1
+    fi
+
+    echo "$version_to_install $(date +%s)" > "$install_path/.skip-version"
+
+    if [ "$stays_status" -eq 0 ]; then
+        pr_err "%s is back and running; %s was not installed" "$before" "$version_to_install"
+    else
+        pr_err "%s is back, but it wasn't started; run \`urnet-tools start'. %s was not installed" "$before" "$version_to_install"
+    fi
+
+    pr_err "Updates skip %s for 7 days. To try it again: urnet-tools reinstall --tag %s" "$version_to_install" "$version_to_install"
+    exit 1
+}
+
+# $1: the pid the provider had before the install, 0 when it was started since
+check_new_version ()
+{
+    pr_info "Checking that %s stays running (about %s seconds)" "$version_to_install" "$provider_check_seconds"
+    stays_status=0
+    provider_stays_up "$1" 3 || stays_status=$?
+
+    case "$stays_status" in
+        0)
+            rm -f "$install_path/.skip-version"
+            ;;
+
+        1)
+            roll_back
+            ;;
+
+        2)
+            pr_err "warning: The provider didn't restart on %s yet; run \`urnet-tools restart'" "$version_to_install"
+            ;;
+    esac
+}
+
+# whether updates skip version $1, which didn't stay up here in the last 7 days
+version_skipped ()
+{
+    skip_version=""
+    skip_since=""
+
+    if [ -f "$install_path/.skip-version" ]; then
+        read -r skip_version skip_since < "$install_path/.skip-version"
+    fi
+
+    case "$skip_since" in
+        ""|*[!0-9]*)
+            return 1
+            ;;
+    esac
+
+    skip_age=$(($(date +%s) - skip_since))
+    [ "$skip_version" = "$1" ] && [ "$skip_age" -ge 0 ] && [ "$skip_age" -lt "$skip_version_seconds" ]
+}
+
 # one install/update at a time (the timer, a person, or the miner's own
 # `provider update' can all start one)
 take_lock ()
@@ -1254,6 +1519,10 @@ cleanup ()
 {
     if [ -n "$workdir" ] && [ -d "$workdir" ]; then
         rm -rf "$workdir"
+    fi
+
+    if [ -n "$previous_bin" ]; then
+        rm -f "$previous_bin"
     fi
 
     # a failed update must not leave the miner stopped
@@ -1579,6 +1848,7 @@ start_provider ()
         return 1
     fi
 
+    provider_started=1
     sleep 2
 
     if ! service_active; then
@@ -1713,9 +1983,13 @@ do_install ()
     if [ "$operation" = "update" ]; then
         current="$(installed_version)"
 
-        if [ "$current" = "$version_to_install" ] || version_newer "$current" "$version_to_install"; then
+        if [ "$current" = "$version_to_install" ] || version_newer "$current" "$version_to_install" ||
+            version_skipped "$version_to_install"; then
             if [ "$current" = "$version_to_install" ]; then
                 pr_info "Installed version %s is up-to-date" "$current"
+            elif version_skipped "$version_to_install"; then
+                pr_info "Keeping %s: %s didn't stay running here, so updates skip it for 7 days" "$current" "$version_to_install"
+                pr_info "To try it again: urnet-tools reinstall --tag %s" "$version_to_install"
             else
                 pr_info "Installed version %s is newer than the latest release %s; keeping it" "$current" "$version_to_install"
             fi
@@ -1923,6 +2197,21 @@ EOF
         exit 1
     fi
 
+    if ! keep_previous_bin "$bin_program"; then
+        pr_err "Could not keep a copy of the installed version in %s; nothing was changed" "$install_path/bin"
+        exit 1
+    fi
+
+    if { [ "$has_systemd" -eq 1 ] || system_unit_ours; } && service_active; then
+        provider_was_running=1
+
+        # the path unit restarts a system service, some time after this ends
+        if system_unit_ours; then
+            old_provider_pid="$(service_sample)"
+            old_provider_pid="${old_provider_pid##* }"
+        fi
+    fi
+
     if [ "$has_systemd" -eq 1 ] && unit_active urnetwork.service; then
         pr_info "Stopping urnetwork.service for the update; it starts again afterwards"
         systemctl --user stop urnetwork.service
@@ -1958,7 +2247,9 @@ EOF
     if [ "$service_stopped" -eq 1 ]; then
         service_stopped=0
 
+        # systemd or sudo refused, whatever the version
         if ! service_ctl start urnetwork.service; then
+            provider_was_running=0
             pr_err "warning: Unable to restart urnetwork.service after the update; run \`urnet-tools start'"
         fi
     fi
@@ -1976,6 +2267,10 @@ EOF
     fi
 
     enable_lingering
+
+    if [ "$provider_was_running" -eq 1 ]; then
+        check_new_version "$old_provider_pid"
+    fi
 
     case "$operation" in
         install)
@@ -1997,6 +2292,12 @@ install_summary ()
     running=0
 
     if [ "$no_start" -eq 0 ] && sign_in && { [ "$has_systemd" -eq 1 ] || system_unit_ours; } && start_provider; then
+        running=1
+    fi
+
+    # started here for the first time over an earlier version
+    if [ "$provider_started" -eq 1 ] && [ -n "$previous_bin" ]; then
+        check_new_version 0
         running=1
     fi
 
