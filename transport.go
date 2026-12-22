@@ -3388,6 +3388,13 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					self.settings.AuthFrameObserver(authBytes)
 				}
 
+				// the exchange below sees only its deadlines, and a transport
+				// that closes would hold the carrier for the rest of them
+				stopCancelClose := context.AfterFunc(dialCtx, func() {
+					ws.Close()
+				})
+				defer stopCancelClose()
+
 				if err := ws.SetWriteDeadline(time.Now().Add(self.settings.AuthTimeout)); err != nil {
 					return nil, err
 				}
