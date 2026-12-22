@@ -485,7 +485,7 @@ func TestPrivateProviderEncryptedAckRecoveryRetiresSustainedChunks(t *testing.T)
 			f.assertCompletedOriginals(originals)
 			if f.ackedCount != 1+(round+1)*11 || f.deliveredCount != 1+(round+1)*12 ||
 				f.sequence.receiveQueue.Len() != 0 ||
-				f.rx.Stats() != pressure.before || f.recovery.Stats() != childBefore || len(f.tcp.sendItems) != 1 ||
+				transferMemoryAdmissionStats(f.rx) != pressure.before || f.recovery.Stats() != childBefore || len(f.tcp.sendItems) != 1 ||
 				f.root.TotalByteCount() != rootTotal || f.parent.TotalByteCount() != parentTotal ||
 				f.receiver.ReceiveStats().ReceiveDecodePressureDropCount != before.ReceiveDecodePressureDropCount ||
 				f.receiver.ReceiveStats().ReceiveQueueEvictionCount != before.ReceiveQueueEvictionCount ||

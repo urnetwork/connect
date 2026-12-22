@@ -49,6 +49,9 @@ type sendPackAdmission struct {
 	byKey    map[sendSchedulingKey]int
 	waiters  []*sendPackAdmissionWaiter
 	closed   bool
+	// The ledger the admitted Packs count in while they wait for the sequence
+	// (SendPack.countQueued). nil counts nothing.
+	memoryBudget *TransferMemoryBudget
 	// Created only after a retained protocol SYN actually refuses. The same
 	// mutex publishes count vacancy after ordinary waiters receive their slots.
 	protocolReadiness *resendCapacityGate
@@ -70,6 +73,15 @@ func newSendPackAdmission(capacity int) *sendPackAdmission {
 		capacity: capacity,
 		byKey:    map[sendSchedulingKey]int{},
 	}
+}
+
+// newSendPackAdmission, whose admitted Packs count in memoryBudget.
+func newCountedSendPackAdmission(capacity int, memoryBudget *TransferMemoryBudget) *sendPackAdmission {
+	admission := newSendPackAdmission(capacity)
+	if admission != nil {
+		admission.memoryBudget = memoryBudget
+	}
+	return admission
 }
 
 // Takes a slot for key when one fits it.

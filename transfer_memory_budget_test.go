@@ -2120,3 +2120,12 @@ func TestReceiveSequenceH1HandoffNegativeWaitCancellationReturnsToCaller(t *test
 	sequence.releasePackQueue(dequeued)
 	dequeued.messagePoolReturn()
 }
+
+// What the budget admits, without what small work counts beside it: a sequence
+// counts its queue index and the acknowledgements it keeps, which spends no
+// permission.
+func transferMemoryAdmissionStats(budget *TransferMemoryBudget) TransferMemoryBudgetStats {
+	stats := budget.Stats()
+	stats.CountedByteCount = 0
+	return stats
+}

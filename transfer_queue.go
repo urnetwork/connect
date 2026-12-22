@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"slices"
 	"sync"
+	"unsafe"
 )
 
 type transferQueueItem interface {
@@ -104,6 +105,10 @@ type transferQueue[T transferQueueItem] struct {
 	borrowedByteCount ByteCount
 	floorRegistered   bool
 	lifetimeBudget    bool
+	// The most items the index has held, and what it counts for them in the
+	// budget (countIndexWithLock).
+	indexItemCount int
+	indexByteCount ByteCount
 
 	// Optional retained controls share this queue's existing local window.
 	// Their detached ledger never holds a queue or source back-reference.
@@ -315,6 +320,9 @@ func (self *transferQueue[T]) Clear() []T {
 	clear(self.messageIdItems)
 	clear(self.sequenceNumberItems)
 	self.updateByteCountWithLock(-self.byteCount, -self.queueByteCount)
+	self.budget.Uncount(self.indexByteCount)
+	self.indexItemCount = 0
+	self.indexByteCount = 0
 	// Outstanding control leases release independently after teardown.
 	self.retainedControlClosed = true
 	// Teardown drops the queue wholesale, so its guaranteed floor is no longer
@@ -360,6 +368,41 @@ func (self *transferQueue[T]) add(item T) {
 	heap.Push(self, item)
 	heap.Push(self.maxHeap, item)
 	self.updateByteCountWithLock(item.MessageByteCount(), item.QueueByteCount())
+	if self.indexItemCount < len(self.orderedItems) {
+		self.countIndexWithLock()
+	}
+}
+
+// Counts what the queue's two maps and two heaps hold in its budget: an item
+// is charged for what it retains, and its place in the queue is charged by
+// nothing else. It is small work, counted and never refused
+// (TransferMemoryBudget.Count). None of the four gives memory back as items
+// leave, so the count follows the most items the queue held, until Clear.
+func (self *transferQueue[T]) countIndexWithLock() {
+	self.indexItemCount = len(self.orderedItems)
+	if self.budget == nil {
+		return
+	}
+	itemByteCount := ByteCount(unsafe.Sizeof(*new(T)))
+	byteCount := mapByteCount(self.indexItemCount, ByteCount(unsafe.Sizeof(Id{}))+itemByteCount) +
+		mapByteCount(self.indexItemCount, 8+itemByteCount) +
+		ByteCount(cap(self.orderedItems)+cap(self.maxHeap.orderedItems))*itemByteCount
+	self.budget.Count(byteCount - self.indexByteCount)
+	self.indexByteCount = byteCount
+}
+
+// What a map that has held entryCount entries of entryByteCount each, key and
+// value, retains: its slots come in groups of 8 with 8 control bytes, double
+// once more than 7 in 8 are taken, and are kept when entries leave.
+func mapByteCount(entryCount int, entryByteCount ByteCount) ByteCount {
+	if entryCount == 0 {
+		return 0
+	}
+	slotCount := 8
+	for 8 < entryCount && slotCount/8*7 < entryCount {
+		slotCount *= 2
+	}
+	return ByteCount(slotCount/8) * (8 + 8*entryByteCount)
 }
 
 func (self *transferQueue[T]) ContainsMessageId(messageId Id) (sequenceNumber uint64, ok bool) {

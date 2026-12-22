@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 type sequenceAckWindowSnapshot struct {
@@ -46,6 +47,13 @@ type sequenceAckWindow struct {
 	// Recovery requests never acknowledge delivery and therefore remain
 	// separate from both cumulative and selective acknowledgement windows.
 	contractMissingAcks map[Id]sequenceAck
+	// The ledger that counts what the two maps hold (countAcksWithLock): nil
+	// for a window without one, and once the sequence is done with it. The
+	// other three are the most entries each map has held, and what is counted.
+	memoryBudget            *TransferMemoryBudget
+	maxSelectiveAckCount    int
+	maxContractMissingCount int
+	countedByteCount        ByteCount
 	// A gap is proved once per cumulative head, independently of snapshots.
 	// Retain a bounded set of distinct evidence across compression intervals;
 	// repeating the same proof must not disable compression under sustained loss.
@@ -80,6 +88,33 @@ func newSequenceAckWindowWithGapWake(gapWakeSelectiveCount int) *sequenceAckWind
 		gapNotify:             make(chan struct{}, 1),
 		gapWakeSelectiveCount: min(gapWakeSelectiveCount, ackResponseMaxCount),
 	}
+}
+
+// Counts the acknowledgements the window keeps in the sequence's ledger, as
+// small work is (TransferMemoryBudget.Count). A map keeps its slots when its
+// entries are sent, so the count follows the most each has held, until close.
+func (self *sequenceAckWindow) countAcksWithLock() {
+	if self.memoryBudget == nil || len(self.selectiveAcks) <= self.maxSelectiveAckCount &&
+		len(self.contractMissingAcks) <= self.maxContractMissingCount {
+		return
+	}
+	self.maxSelectiveAckCount = max(self.maxSelectiveAckCount, len(self.selectiveAcks))
+	self.maxContractMissingCount = max(self.maxContractMissingCount, len(self.contractMissingAcks))
+	entryByteCount := ByteCount(unsafe.Sizeof(Id{}) + unsafe.Sizeof(sequenceAck{}))
+	byteCount := mapByteCount(self.maxSelectiveAckCount, entryByteCount) +
+		mapByteCount(self.maxContractMissingCount, entryByteCount)
+	self.memoryBudget.Count(byteCount - self.countedByteCount)
+	self.countedByteCount = byteCount
+}
+
+// Gives back what the window counts: its sequence is done with it. A late
+// update still lands, and counts nothing.
+func (self *sequenceAckWindow) close() {
+	self.ackLock.Lock()
+	defer self.ackLock.Unlock()
+	self.memoryBudget.Uncount(self.countedByteCount)
+	self.countedByteCount = 0
+	self.memoryBudget = nil
 }
 
 // Notify is the stable coalesced edge consumed by the one sequence worker.
@@ -167,6 +202,7 @@ func (self *sequenceAckWindow) updateContractMissingWithLock(ack sequenceAck) {
 		}
 	}
 	self.contractMissingAcks[ack.messageId] = ack
+	self.countAcksWithLock()
 	select {
 	case self.ackNotify <- struct{}{}:
 	default:
@@ -294,6 +330,7 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 				}
 			}
 			self.selectiveAcks[ack.messageId] = ack
+			self.countAcksWithLock()
 			if self.gapSelectiveMax < ack.sequenceNumber {
 				self.gapSelectiveMax = ack.sequenceNumber
 			}

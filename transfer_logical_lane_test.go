@@ -954,3 +954,58 @@ func assertLogicalLaneClassAdmission(t *testing.T, sequence *SendSequence, capac
 		}
 	}
 }
+
+// Root cause: every Ack of a lane-zero sequence carries the peer's lane
+// version, and each one published the version map again, a copy an Ack.
+// Pinned: only a version that changes the map publishes it.
+func TestLogicalLaneVersionRepeatedKeepsItsSnapshot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	settings := DefaultClientSettings()
+	settings.Log = NewNoopLogger()
+	settings.SendBufferSettings.LogicalDataLaneCount = 8
+	applyTestEncryptionSettings(settings, encryptionModeOff)
+	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+	defer client.Cancel()
+	sendBuffer := client.sendBuffer
+	laneZero := NewSendSequence(
+		ctx,
+		client,
+		sendBuffer,
+		NewId(),
+		MultiHopId{},
+		false,
+		false,
+		false,
+		sequenceTlsRoleClient,
+		false,
+		settings.SendBufferSettings,
+	)
+	base := laneZero.id()
+	sendBuffer.mutex.Lock()
+	sendBuffer.sendSequences[base] = laneZero
+	sendBuffer.mutex.Unlock()
+	defer func() {
+		sendBuffer.mutex.Lock()
+		defer sendBuffer.mutex.Unlock()
+		delete(sendBuffer.sendSequences, base)
+	}()
+
+	for _, version := range []uint32{transferLogicalLaneVersion, 0, transferLogicalLaneVersion} {
+		before := sendBuffer.logicalLaneVersionSnapshot.Load()
+		sendBuffer.observeLogicalLaneVersion(laneZero, version)
+		published := sendBuffer.logicalLaneVersionSnapshot.Load()
+		if published == nil || published == before {
+			t.Fatalf("version %d changed the map and published nothing", version)
+		}
+		if got := (*published)[base]; got != version {
+			t.Fatalf("published version %d, want %d", got, version)
+		}
+		for range 3 {
+			sendBuffer.observeLogicalLaneVersion(laneZero, version)
+		}
+		if sendBuffer.logicalLaneVersionSnapshot.Load() != published {
+			t.Fatalf("version %d repeated published the map again", version)
+		}
+	}
+}

@@ -81,7 +81,7 @@ func newPrivateProviderProtocolDataPressure(t *testing.T, rx *TransferMemoryBudg
 	if rx.UsedByteCount() != scan.retainedByteCount || rx.Available() != 0 {
 		t.Fatal("actual borrowed DATA root did not fill the independently configured RX leaf")
 	}
-	pressure.before = rx.Stats()
+	pressure.before = transferMemoryAdmissionStats(rx)
 	refused := pressure.wire.write(2048)
 	before := pressure.wire.receiver.ReceiveStats()
 	pressure.wire.forward(refused, pressure.wire.receiverIn)
@@ -89,8 +89,8 @@ func newPrivateProviderProtocolDataPressure(t *testing.T, rx *TransferMemoryBudg
 	pressure.wire.t.Logf("[provider-data-pressure-cut] workspace_drop=%d->%d pack_drop=%d->%d rx_before=%+v rx_after=%+v delivered=%d want1 acked=%d want0 callback_active=%t head_budget_present=%t", before.ReceiveDecodePressureDropCount, after.ReceiveDecodePressureDropCount, before.PackHandoffDropCount, after.PackHandoffDropCount, pressure.before, rx.Stats(), pressure.wire.deliveredCount, pressure.wire.ackedCount, pressure.callbackActive.Load(), pressure.wire.receiver.settings.ReceiveBufferSettings.receiveHeadRecoveryBudget() != nil)
 	if after.PackHandoffDropCount != before.PackHandoffDropCount+1 ||
 		after.ReceiveDecodePressureDropCount != before.ReceiveDecodePressureDropCount ||
-		rx.Stats() != pressure.before || pressure.wire.deliveredCount != 1 || pressure.wire.ackedCount != 0 {
-		t.Fatalf("full actual DATA leaf guard: workspace_unchanged=%t pack_drop_delta=%d rx_equal=%t delivered_match=%t acked_match=%t", after.ReceiveDecodePressureDropCount == before.ReceiveDecodePressureDropCount, after.PackHandoffDropCount-before.PackHandoffDropCount, rx.Stats() == pressure.before, pressure.wire.deliveredCount == 1, pressure.wire.ackedCount == 0)
+		transferMemoryAdmissionStats(rx) != pressure.before || pressure.wire.deliveredCount != 1 || pressure.wire.ackedCount != 0 {
+		t.Fatalf("full actual DATA leaf guard: workspace_unchanged=%t pack_drop_delta=%d rx_equal=%t delivered_match=%t acked_match=%t", after.ReceiveDecodePressureDropCount == before.ReceiveDecodePressureDropCount, after.PackHandoffDropCount-before.PackHandoffDropCount, transferMemoryAdmissionStats(rx) == pressure.before, pressure.wire.deliveredCount == 1, pressure.wire.ackedCount == 0)
 	}
 	for len(pressure.wire.receiverOut) != 0 {
 		ack := pressure.wire.take(pressure.wire.receiverOut)
@@ -107,7 +107,7 @@ func newPrivateProviderProtocolDataPressure(t *testing.T, rx *TransferMemoryBudg
 func (self *privateProviderProtocolDataPressure) check(t *testing.T) {
 	t.Helper()
 	synctest.Wait()
-	if self.closed || self.rx.Stats() != self.before || self.rx.Available() != 0 || self.wire.ackedCount != 0 {
+	if self.closed || transferMemoryAdmissionStats(self.rx) != self.before || self.rx.Available() != 0 || self.wire.ackedCount != 0 {
 		t.Fatalf("actual DATA custody changed: closed=%t rx=%+v expected=%+v available=%d acked=%d want0 callback_active=%t joined=%t", self.closed, self.rx.Stats(), self.before, self.rx.Available(), self.wire.ackedCount, self.callbackActive.Load(), self.joined)
 	}
 }
