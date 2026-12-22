@@ -321,8 +321,10 @@ func (self *ReceiveSequence) sendImmediateDeliveryAck(ack sequenceAck) {
 }
 
 // Called after ordinary identity decoding, and before reorder/Head mutation.
-// A future unknown contract is refused, not registered or retained for early
-// dispatch. Its reliable sender keeps the original until ordered authority exists.
+// A future unknown contract is not registered here: its Pack is received in
+// order, once ordered authority exists. So is one that finds no room for early
+// delivery (receiveImmediateInOrder), one its contract cannot pay for, and a
+// copy of one that is held.
 func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool) {
 	if !item.deliverImmediately || !item.ack {
 		return false, false
@@ -367,19 +369,32 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 			return true, false
 		}
 	}
+	if self.receiveQueue.GetBySequenceNumber(item.sequenceNumber) != nil {
+		// An earlier copy found no room or no contract and is held for its
+		// turn. This one is its duplicate, even when it finds both: delivered
+		// early beside the held copy, the Pack could reach the application
+		// again at its turn, and the hold would count its number twice and
+		// reserve too little for the Packs still missing.
+		item.deliverImmediately = false
+		return false, false
+	}
 	if item.head && item.sequenceNumber > self.nextSequenceNumber {
 		return false, false
 	}
 	contract, valid := self.immediateContract(item)
 	if !valid {
-		if item.sequenceNumber == self.nextSequenceNumber {
-			return false, false
+		if item.sequenceNumber != self.nextSequenceNumber {
+			// Held like any later Pack until its turn, when the Pack that
+			// brings its contract has been taken. Refused, a Pack that passed
+			// that one on a faster route would leave a hole where it had
+			// arrived, at every change of contract.
+			item.deliverImmediately = false
 		}
-		return true, false
+		return false, false
 	}
 	history = self.ensureImmediateHistory()
 	if history == nil {
-		return true, false
+		return self.receiveImmediateInOrder(item, "histories")
 	}
 	if item.contractId != nil {
 		contractId = *item.contractId
@@ -392,7 +407,7 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	}
 	span, token := history.reserve(item.sequenceNumber, contractId, expires, item.receiveTime, item.unwrapped)
 	if span == nil {
-		return true, false
+		return self.receiveImmediateInOrder(item, "receipt ranges")
 	}
 	if self.immediateDeliveryQueue == nil {
 		self.immediateDeliveryQueue = newReceiveDeliveryQueue(self,
@@ -406,7 +421,7 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	q := self.immediateDeliveryQueue
 	if !q.admit(item) {
 		history.complete(span, token, false)
-		return true, false
+		return self.receiveImmediateInOrder(item, "delivery queue")
 	}
 	q.mutex.Lock()
 	receipt := q.admitted[len(q.admitted)-1]
@@ -414,9 +429,15 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	item.immediateReceipt = receipt
 	q.mutex.Unlock()
 	if !self.updateContract(item) {
+		// An ordinary Pack's outcome, by the same code: the next in order ends
+		// the sequence for want of a contract, and a later one is held and
+		// charged at its turn. Every resend names the same contract, so a
+		// refusal here would stop the stream until the gap timeout.
 		q.discardAdmission(item)
 		history.complete(span, token, false)
-		return true, false
+		item.immediateReceipt = nil
+		item.deliverImmediately = false
+		return false, false
 	}
 	self.adoptReceiveMemoryOwner(item)
 	self.flushDeliver()
@@ -424,6 +445,23 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	self.receiveHead(item)
 	self.flushDeliver()
 	return true, true
+}
+
+// Receives item as an ordinary reliable Pack: delivered now when it is next in
+// order, else held and acknowledged until it is. Early delivery is a favor, and
+// what bounds it (full names which) says nothing against the Pack. Refusing it
+// would leave a hole where the Pack had arrived, and refusing the next Pack in
+// order would end the stream: only its delivery frees the ranges past it, for
+// this worker and, since the history outlives the worker, for the next.
+func (self *ReceiveSequence) receiveImmediateInOrder(item *receiveItem, full string) (bool, bool) {
+	self.client.countReceiveImmediateInOrder()
+	if !self.immediateInOrderLogged {
+		self.immediateInOrderLogged = true
+		self.log.Infof("[r]%s<-%s s(%s) immediate delivery is full (%s): received in order from %d, next=%d\n",
+			self.client.ClientTag(), self.source.SourceId, self.source.StreamId, full, item.sequenceNumber, self.nextSequenceNumber)
+	}
+	item.deliverImmediately = false
+	return false, false
 }
 
 // Reports whether an ordinal below number is still undelivered: at or above

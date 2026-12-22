@@ -415,22 +415,70 @@ func TestWebRtcExtenderCloseSerializesDeadlineUpdates(t *testing.T) {
 	})
 }
 
-// A live but unresponsive peer can consume only the configured close bound;
-// the reader still joins after the channel aborts at that bound.
+// A peer whose path went silent holds a close, and the reconnect that waits for
+// it, only for the close's own wait. The drain goes on to its bound, and the
+// reader joins after the channel aborts there.
 func TestWebRtcExtenderCloseBoundsTheDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		channel := &testWebRtcObservedReadChannel{testBufferedMessageChannel: newTestBufferedMessageChannel(300)}
-		conn := newWebRtcDataChannelConn(channel, nil, nil, 16)
+		released := make(chan struct{})
+		conn := newWebRtcDataChannelConn(channel, nil, func() { close(released) }, 16)
 		conn.drainTimeout = time.Minute
 		started := time.Now()
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
 		}
+		if elapsed := time.Since(started); elapsed != webRtcExtenderCloseWaitTimeout {
+			t.Fatalf("the close waited %s for a silent peer, want %s", elapsed, webRtcExtenderCloseWaitTimeout)
+		}
+		<-released
+		synctest.Wait()
 		if elapsed := time.Since(started); elapsed != time.Minute {
 			t.Fatalf("drain elapsed = %s, want one minute", elapsed)
 		}
 		if channel.closedWhile != 300 || channel.active.Load() != 0 {
 			t.Fatalf("bounded close: buffered = %d, active readers = %d", channel.closedWhile, channel.active.Load())
+		}
+	})
+}
+
+// An extender counts a connection until its close returns, so that close waits
+// until the connection is gone.
+func TestWebRtcExtenderAnsweredCloseWaitsTheDrainOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		channel := newTestBufferedMessageChannel(300)
+		conn := newWebRtcDataChannelConn(channel, nil, nil, 0)
+		conn.closeWaitTimeout = 0
+		started := time.Now()
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(started); elapsed != webRtcExtenderCloseDrainTimeout || channel.closeCount != 1 {
+			t.Fatalf("the close returned after %s with the channel closed %d times, want %s and once", elapsed, channel.closeCount, webRtcExtenderCloseDrainTimeout)
+		}
+	})
+}
+
+// A peer on a slow link acknowledges after the close has returned. What was
+// written before the close still reaches it: the channel stays open until then.
+func TestWebRtcExtenderCloseDeliversAfterItReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		channel := newTestBufferedMessageChannel(300)
+		released := make(chan struct{})
+		conn := newWebRtcDataChannelConn(channel, nil, func() { close(released) }, 0)
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		select {
+		case <-released:
+			t.Fatal("the drain ended with bytes unacknowledged and its bound not reached")
+		default:
+		}
+		channel.acknowledge()
+		<-released
+		if channel.closedWhile != 0 || channel.closeCount != 1 {
+			t.Fatalf("the channel was closed %d times, with %d bytes unacknowledged", channel.closeCount, channel.closedWhile)
 		}
 	})
 }

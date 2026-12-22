@@ -1299,10 +1299,31 @@ type h3DialAttempt struct {
 	// an extender relays the attempt's datagrams and resolves its destination
 	// name itself
 	relayed bool
+	// the first close sets the write deadline (closeConn)
+	closeWriteOnce sync.Once
 	// API alt dials own a separate carrier claim. Ordinary platform attempts
 	// use their long-lived transport's claim instead.
 	budgetReservation      *platformTransportBudgetReservation
 	translationReservation *platformTransportBudgetReservation
+}
+
+// h3CloseWriteTimeout bounds how long the close of a connection behind an
+// extender waits for the write it finds in progress.
+const h3CloseWriteTimeout = 250 * time.Millisecond
+
+// closeConn closes the attempt's QUIC connection, and returns once it is
+// closed. QUIC finishes the packet write in progress before it closes. A host
+// socket never holds one up, but an extender's carrier does while its flow
+// control has no room, and on a path that went silent under an upload it gets
+// none until the carrier's idle timeout, with the reconnect waiting behind it.
+// So the write gets a deadline first.
+func (self *h3DialAttempt) closeConn(reason string) {
+	if self.relayed && self.packetConn != nil {
+		self.closeWriteOnce.Do(func() {
+			self.packetConn.SetWriteDeadline(time.Now().Add(h3CloseWriteTimeout))
+		})
+	}
+	self.conn.CloseWithError(0, reason)
 }
 
 func (self *h3DialAttempt) close() {
@@ -1310,7 +1331,7 @@ func (self *h3DialAttempt) close() {
 		return
 	}
 	if self.conn != nil {
-		self.conn.CloseWithError(0, "")
+		self.closeConn("")
 	}
 	if self.quicTransport != nil {
 		self.quicTransport.Close()
