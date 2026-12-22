@@ -550,11 +550,15 @@ func (self *ExtenderDirectory) ApplyReleaseRecord(
 	record *protocol.ExtenderRecord,
 	generation uint64,
 ) (changed bool, err error) {
+	applying := self.countApplying(record)
+	defer applying.finish()
+
 	keySet, _ := self.rootKeysAndResetVersion()
 	body, err := keySet.VerifyRecord(record)
 	if err != nil {
 		return false, err
 	}
+	applying.add(extenderRecordBodyByteCount(body))
 	if !ExtenderNetworkHostAllowed(body.NetworkHost, self.settings.NetworkHosts...) {
 		return false, fmt.Errorf("extender record is for network host %q", body.NetworkHost)
 	}
@@ -605,6 +609,8 @@ func (self *ExtenderDirectory) ForgetGatedRecords() int {
 		self.tierRemoveWithLock(keyHex, keyRecord)
 		if keyRecord.revocation == nil {
 			self.deleteKeyRecordWithLock(keyHex)
+		} else {
+			self.countKeyRecordWithLock(keyRecord)
 		}
 		for ip, address := range self.ipAddresses {
 			if address.publicKeyHex != keyHex {
@@ -652,6 +658,7 @@ func (self *ExtenderDirectory) gatedJudgeWithLock(ipVersions []int, now time.Tim
 		state.mode = ExtenderGatedModeOff
 		return
 	}
+	defer self.settleHeldWithLock()
 	if state.resetVersion != self.resetVersion {
 		// a reset (E7) cleared what the policy judged; it starts over
 		state.resetVersion = self.resetVersion
