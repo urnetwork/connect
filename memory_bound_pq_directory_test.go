@@ -185,6 +185,10 @@ func memoryBoundPqDirectoryMeasure(t *testing.T, recordCount int, signer *platfo
 		loadSettings.Now = clock.Now
 		loadSettings.NetworkHosts = []string{testExtenderNetworkHost}
 		loadSettings.Store = store
+		// no cap, as the applying directory has none, so the start loads
+		// every stored record
+		loadSettings.MaxActiveRecordCount = 0
+		loadSettings.MaxAddressCount = 0
 		loadSettings.SaveTimeout = time.Hour
 		heapBefore = memoryBoundPqHeapByteCount()
 		var loaded *ExtenderDirectory
@@ -218,25 +222,21 @@ func memoryBoundPqDirectoryMeasure(t *testing.T, recordCount int, signer *platfo
 	return r
 }
 
-// The directory keeps each record it applies whole, the directory signer's
-// proof included (4,662 bytes a record, G8), persists it and reads it back at
-// every start. A PQ-on client's feed brings a proof with every record; the
-// iOS client is a feed client with its stream held open (the sdk's feed
-// role), and its directory kept up to MaxActiveRecordCount (512, 64 now at
-// its budget) records. In
-// log mode the proof is checked once, when the record applies, and never read
-// again. So the proofs are a count no ledger charges, and what they add to
-// the records the directory retains, and to what a start's load of the stored
-// records allocates and retains, must each fit memoryBoundIosUnledgeredByteCount,
-// at 64, 256 and 512 records, as must what a save of them allocates for the
-// proofs. The load runs whatever the post quantum setting:
-// the stored records keep the proofs a PQ-on feed brought until newer records
-// replace them.
+// A PQ-on client's feed brings the directory signer's proof with every record
+// (4,662 bytes a record, G8); the iOS client is a feed client with its stream
+// held open (the sdk's feed role), and its directory keeps up to
+// MaxActiveRecordCount (512, 64 at its budget) records. In log mode the proof
+// is checked once, when the record applies, and never read again, so a
+// directory no feed serves drops it at that check, stores the record without
+// it, and drops the proofs an earlier build stored as it loads them (4580c79c,
+// owner 2026-12-17). A proof is a count no ledger charges: what the proofs add
+// to the records the directory retains, and to what a start's load of the
+// stored records allocates and retains, must each fit
+// memoryBoundIosUnledgeredByteCount, at 64, 256 and 512 records, as must what
+// a save of them allocates for the proofs. Before the drop, at 512 records the
+// proofs retained 2.49 MB applied and 2.51 MB loaded, a start's load allocated
+// 5.70 MB more for them, and a save up to 22.6 MB more.
 func TestMemoryBoundPqExtenderDirectoryProofsFitTheUnledgeredAllowance(t *testing.T) {
-	t.Skip("UNBOUNDED on main: the extender directory keeps, stores and reads back each record's post-quantum proof " +
-		"(4,662 bytes, G8), and nothing charges it: at 512 records the proofs retain 2.49 MB applied and 2.51 MB loaded, " +
-		"and a start's load allocates 5.70 MB more for them (7.68 MB in all); at the 12-16 pins a load allocates 8.19 MB more " +
-		"(10.2 MB) and each save 22.6 MB more (24.3 MB)")
 	if allocationsInFreshProcess(t) {
 		return
 	}

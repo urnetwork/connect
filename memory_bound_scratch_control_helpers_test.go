@@ -88,10 +88,6 @@ const memoryBoundScratchControlAllowanceByteCount int64 = 128 * 1024
 // a strategy's second connection, in either measure.
 const memoryBoundScratchControlDialGoroutineCount = 3
 
-// Set to run the measures of an operation that is unbounded on main
-// (memoryBoundScratchControlUnbounded) instead of skipping it.
-const memoryBoundScratchControlMeasureEnv = "URNETWORK_TEST_MEMORY_BOUND_SCRATCH_MEASURE"
-
 // The platform's address and the root of its certificate, for the child.
 const memoryBoundScratchControlApiUrlEnv = "URNETWORK_TEST_MEMORY_BOUND_SCRATCH_CONTROL_API_URL"
 const memoryBoundScratchControlRootPemEnv = "URNETWORK_TEST_MEMORY_BOUND_SCRATCH_CONTROL_ROOT_PEM"
@@ -100,15 +96,6 @@ const memoryBoundScratchControlRootPemEnv = "URNETWORK_TEST_MEMORY_BOUND_SCRATCH
 // come in on the first, the child's commands go out on the second.
 const memoryBoundScratchControlReplyFd = 3
 const memoryBoundScratchControlCommandFd = 4
-
-// Skips an operation that no ledger bounds on main, with what it measured,
-// unless memoryBoundScratchControlMeasureEnv is set.
-func memoryBoundScratchControlUnbounded(t *testing.T, message string) {
-	t.Helper()
-	if os.Getenv(memoryBoundScratchControlMeasureEnv) == "" {
-		t.Skip("UNBOUNDED on main: " + message)
-	}
-}
 
 // The API share of the iOS device's connect ledger
 // (ResponseBodyLedgerFraction, half): 512 KiB.
