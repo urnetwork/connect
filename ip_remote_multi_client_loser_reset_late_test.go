@@ -28,14 +28,18 @@ func TestLateLoserResetSparesANewerConnection(t *testing.T) {
 			defer f.multiClient.loserResets.stateLock.Unlock()
 			return f.multiClient.loserResets.held.first
 		}()
-		if reset == nil || f.multiClient.loserResetOver(reset, time.Now()) {
+		if reset == nil {
 			t.Fatal("premise: the losing exit's refused reset is not held")
 		}
 
-		// the worker has looked and offers the reset; before the exit takes it,
-		// the app closes the connection and opens another on the same 5-tuple,
-		// which races onto both exits
+		// the app closes the connection, and the worker looks and offers the
+		// reset; before the exit takes it, the app opens another connection on
+		// the same 5-tuple, which races onto both exits
 		f.multiClient.retireCompletedTcpFlow(f.update(flow))
+		update, over := f.multiClient.loserResetOver(reset, time.Now())
+		if over || update != nil {
+			t.Fatal("premise: the look did not find the reset due and its flow gone")
+		}
 		f.uplink.set(false)
 		f.answers.set(true)
 		f.settle()
@@ -46,7 +50,7 @@ func TestLateLoserResetSparesANewerConnection(t *testing.T) {
 		if last := received[len(received)-1]; !last.path.Syn || last.path.SequenceNumber != newer.SequenceNumber {
 			t.Fatal("premise: the newer connect did not race the losing exit")
 		}
-		if !f.multiClient.offerLoserReset(reset) {
+		if !f.multiClient.offerLoserReset(reset, update) {
 			t.Fatal("premise: the exit did not take the reset")
 		}
 		f.sleep(5 * time.Second)

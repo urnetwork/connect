@@ -268,12 +268,12 @@ func (self *RemoteUserNatMultiClient) offerLoserResets(first *loserReset) (progr
 		next := reset.next
 		// the exit that takes the reset keeps none of those behind it
 		reset.next = nil
-		if self.loserResetOver(reset, time.Now()) {
+		if update, over := self.loserResetOver(reset, time.Now()); over {
 			self.settleLoserReset(reset, false)
 			progress = true
 		} else if slices.Contains(fullClients, reset.client) {
 			waiting.add(reset)
-		} else if self.offerLoserReset(reset) {
+		} else if self.offerLoserReset(reset, update) {
 			self.settleLoserReset(reset, true)
 			progress = true
 		} else {
@@ -291,10 +291,10 @@ func (self *RemoteUserNatMultiClient) offerLoserResets(first *loserReset) (progr
 // or the multi client ended, the provider's idle timeout has passed, or the
 // exit carries the flow's 5-tuple again, whose connection there is the live
 // one. A newer flow on the tuple can choose the exit at any moment, so it ends
-// the reset too.
-func (self *RemoteUserNatMultiClient) loserResetOver(reset *loserReset, now time.Time) bool {
+// the reset too. update is the reset's flow, nil once it is gone.
+func (self *RemoteUserNatMultiClient) loserResetOver(reset *loserReset, now time.Time) (update *multiClientChannelUpdate, over bool) {
 	if self.ctx.Err() != nil || reset.client.IsDone() || self.settings.LoserResetRetryTimeout <= now.Sub(reset.refusedTime) {
-		return true
+		return nil, true
 	}
 	current := func() *multiClientChannelUpdate {
 		self.stateLock.Lock()
@@ -302,26 +302,27 @@ func (self *RemoteUserNatMultiClient) loserResetOver(reset *loserReset, now time
 		return self.affinityUpdateWithLock(reset.ipPath)
 	}()
 	if current == nil || current.IsDone() {
-		return false
+		return nil, false
 	}
 	if current != reset.update.Value() {
-		return true
+		return nil, true
 	}
 	current.stateLock.Lock()
 	defer current.stateLock.Unlock()
-	return current.client.Load() == reset.client ||
+	return current, current.client.Load() == reset.client ||
 		current.race != nil && current.race.clientStates[reset.client] != nil
 }
 
-// Offers the reset through its flow while that lives, as the race's commit did,
-// and on its own once the flow is gone.
-func (self *RemoteUserNatMultiClient) offerLoserReset(reset *loserReset) bool {
+// Offers the reset through update, its flow as loserResetOver found it, as the
+// race's commit did, and on its own with none. A flow that ended since refuses
+// the offer, and the next look finds none.
+func (self *RemoteUserNatMultiClient) offerLoserReset(reset *loserReset, update *multiClientChannelUpdate) bool {
 	rstPacket, ok := ipOosRst(reset.ipPath)
 	if !ok {
 		return false
 	}
 	group := &parsedPacketGroup{loserReset: reset}
-	if update := reset.update.Value(); update != nil && !update.IsDone() {
+	if update != nil {
 		group.nativeRaceReset = reset.opening
 		return update.sendAffinityControlGroup(reset.client, group, rstPacket, self.settings.LoserResetOfferTimeout)
 	}
@@ -334,7 +335,7 @@ func (self *RemoteUserNatMultiClient) offerLoserReset(reset *loserReset) bool {
 // queue: a connect it wrote before is already in the flow table, and one that is
 // not there yet follows the reset on its sequence. Counts the reset it withdraws.
 func (self *loserReset) withdraw() bool {
-	if !self.parent.loserResetOver(self, time.Now()) {
+	if _, over := self.parent.loserResetOver(self, time.Now()); !over {
 		return false
 	}
 	self.parent.loserResets.withdraw()

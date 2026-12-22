@@ -277,17 +277,17 @@ func TestLoserResetIsOverWhenItsExitCarriesTheFlowAgain(t *testing.T) {
 			{"bound to the exit again", reset(winner, update), now, true},
 			{"a newer flow on the 5-tuple", reset(loser, &multiClientChannelUpdate{}), now, true},
 		} {
-			if got := f.multiClient.loserResetOver(test.reset, test.now); got != test.want {
+			if _, got := f.multiClient.loserResetOver(test.reset, test.now); got != test.want {
 				t.Errorf("%s: over=%t, want %t", test.name, got, test.want)
 			}
 		}
 		held := reset(loser, update)
 		f.multiClient.retireCompletedTcpFlow(update)
-		if f.multiClient.loserResetOver(held, now) {
+		if ended, over := f.multiClient.loserResetOver(held, now); over || ended != nil {
 			t.Error("the flow ended: over, want held")
 		}
 		loser.Cancel()
-		if !f.multiClient.loserResetOver(held, now) {
+		if _, over := f.multiClient.loserResetOver(held, now); !over {
 			t.Error("the exit ended: held, want over")
 		}
 	})
@@ -306,14 +306,16 @@ func TestTakenLoserResetIsWithdrawnOnceItIsOver(t *testing.T) {
 				if f.boundTo(flow) != f.channel("winner") || loserResetCount(f.exit("loser"), flow) != 1 {
 					t.Fatal("premise: the losing exit was not reset")
 				}
+				reset := &loserReset{
+					parent: f.multiClient, client: loser, ipPath: flow, update: weak.Make(update), refusedTime: time.Now(),
+				}
 				if over {
 					f.answers.set(true)
 					f.multiClient.retireCompletedTcpFlow(update)
 					f.syn(flow)
+					update = nil
 				}
-				if !f.multiClient.offerLoserReset(&loserReset{
-					parent: f.multiClient, client: loser, ipPath: flow, update: weak.Make(update), refusedTime: time.Now(),
-				}) {
+				if !f.multiClient.offerLoserReset(reset, update) {
 					t.Fatal("the exit did not take the reset")
 				}
 				f.sleep(5 * time.Second)
