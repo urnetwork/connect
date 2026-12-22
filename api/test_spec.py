@@ -193,6 +193,8 @@ class SpecTest(unittest.TestCase):
                 self.assertNotIn(field, balance["required"])
         self.assertEqual("date-time", balance["properties"]["paid_time_end"]["format"])
         self.assertNotIn("paid_time_end", balance["required"])
+        self.assertEqual("boolean", balance["properties"]["store_overlap_added"]["type"])
+        self.assertNotIn("store_overlap_added", balance["required"])
         for path in ("/stripe/create-checkout-session", "/subscription/stripe/payment-sheet"):
             with self.subTest(path=path):
                 description = " ".join(self.spec["paths"][path]["post"]["description"].split())

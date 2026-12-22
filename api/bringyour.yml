@@ -21695,6 +21695,16 @@ components:
             Absent when nothing does (no plan, or only a free trial, a free
             grant or a grace period), and from older servers. A store purchase
             starts when it is made.
+        store_overlap_added:
+          type: boolean
+          description: |
+            True from a server that adds the days of an App Store or Google
+            Play plan that were paid for already to the end of the paid time:
+            the store charges for its plan from the day it is bought, and every
+            charged period adds its own overlap once, a free trial none. A
+            refund takes its days back. Offer a store's plan to a network with
+            Pro only while this is true; older servers leave it out, and there
+            the overlapping days are lost.
 
     Subscription:
       type: object
