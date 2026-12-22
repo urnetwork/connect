@@ -238,7 +238,9 @@ func TestApiRequestsWaitingAsTheirOwnerLeavesKeepTheirLimitAndOrder(t *testing.T
 
 // A next owner whose ledger is as large takes over with the API's pooled
 // connections kept: the receive windows they were made with are the ones its
-// share gives. One of another size, whose windows differ, drops them.
+// share gives. The same for those made between it and the owner before. One of
+// another size, whose windows differ, drops them, and so does an owner that
+// leaves with no next one.
 //
 // Root cause: the windows were compared after the handover had made the
 // replaced share's total 0, so every handover dropped the connections.
@@ -253,6 +255,15 @@ func TestNextOwnerOfTheSameSizeKeepsTheApiConnections(t *testing.T) {
 	strategy.SetResponseBodyBudget(NewTransferMemoryBudget(1024 * kib))
 	if dialer.HttpClient() != pooled {
 		t.Error("API_CONNECTIONS_DROPPED: a next owner with a ledger of the same size dropped the pooled client")
+	}
+	strategy.ReleaseResponseBodyBudget(strategy.ResponseBodyBudget())
+	if dialer.HttpClient() == pooled {
+		t.Error("an owner that left with no next one left the pooled client")
+	}
+	pooled = dialer.HttpClient()
+	strategy.SetResponseBodyBudget(NewTransferMemoryBudget(1024 * kib))
+	if dialer.HttpClient() != pooled {
+		t.Error("API_CONNECTIONS_DROPPED: a next owner with a ledger of the size of the one that left dropped the client pooled between them")
 	}
 	strategy.SetResponseBodyBudget(NewTransferMemoryBudget(256 * kib))
 	if dialer.HttpClient() == pooled {

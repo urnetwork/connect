@@ -20,26 +20,35 @@ package connect
 // totals, all of them in the strategy's current share, while each piece of the
 // work remembers only how much of them is its own. As an owner leaves, or
 // another takes over, the totals move to the next share in one step. With no
-// next owner that is the process's unowned ledger (UnownedApiMemoryByteCount),
-// where what the strategy begins meanwhile is counted too, and from which the
-// next owner takes it. So a byte is always counted in one ledger, and not in
-// one whose owner left.
+// next owner that is a share of the process's unowned ledger
+// (UnownedApiMemoryByteCount), where what the strategy begins meanwhile is
+// counted too, and from which the next owner takes it. So a byte is always
+// counted in one ledger, and not in one whose owner left.
+//
+// The unowned share is as large as the one it follows, so the answers go on
+// within the room they had: those that wait, for their first bytes or to grow,
+// go on waiting. A close is where many can wait, and the next device takes
+// over whatever they were let to hold.
 //
 // The step never waits and never fails: what large work reserved is reserved
-// in the next share when all of it fits, and is otherwise counted there,
-// carried over, since the work runs already and its memory is real whether the
-// next owner has the room or not. What large work gives back then comes off
-// the carried bytes first, so the memory held past the share's admission goes
-// as soon as anything ends.
+// in the next share when it fits, and is otherwise counted there, carried
+// over, since the work runs already and its memory is real whether the next
+// owner has the room or not. What large work gives back then comes off the
+// carried bytes first, so the memory held past the share's admission goes as
+// soon as anything ends. The next owner pays for that: while bytes are carried
+// its own reads free no room as they end.
 //
 // Only bytes move. A request's slot of the concurrency limit and an exit
 // setup's room, which bound how much runs and count no memory, stay in the
 // share they were taken in, and so do the waits for them, in their order: the
-// requests of an owner that left go on under its limit, and hold back none of
-// the next owner's. Two limits' requests can be in flight for a while, all of
-// them counted. An answer waiting for its room holds nothing yet, and would
-// wait in a ledger that is not its strategy's any more: it asks again in the
-// next share.
+// requests of an owner that left go on under its limit, and take no slot or
+// setup's room of the next owner's. Two limits' requests can be in flight for a
+// while, all of them counted. The answers of both share the next owner's room,
+// though, and its answers can wait for stalled ones of the owner that left
+// until those end, at the latest with their requests' timeout: the room bounds
+// what is held, whoever began it. An answer waiting for its room holds nothing
+// yet, and would wait in a ledger that is not its strategy's any more: it asks
+// again in the next share.
 //
 // A strategy that never had an owner's ledger counts nothing.
 
@@ -80,9 +89,10 @@ func (self *apiLedger) Load() *responseBodyLedgerShare {
 // holds, and returns the share it replaced. With onlyFrom, only when that is
 // the current share's owner; false otherwise, with nothing changed.
 //
-// As it returns the replaced share holds none of the work, but for an answer
-// that was granted its room there at that moment and has yet to run: it gives
-// the room back as it does (reserveInOrder).
+// As it returns the replaced share holds none of the work. With answers waiting
+// in it, it can still show the room of some for a few milliseconds, with no
+// memory behind it: what the handover gives back there is granted to them, and
+// each returns its grant as its goroutine runs (reserveInOrder).
 func (self *apiLedger) handOver(next *responseBodyLedgerShare, onlyFrom *TransferMemoryBudget) (previous *responseBodyLedgerShare, ok bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -101,6 +111,10 @@ func (self *apiLedger) handOver(next *responseBodyLedgerShare, onlyFrom *Transfe
 	next.share.Count(self.countedByteCount)
 	if next.share.TryReserve(largeByteCount) {
 		self.reservedByteCount, self.carriedByteCount = largeByteCount, 0
+	} else if next.share.TryReserve(reservedByteCount) {
+		// as it was, so a next share of the same size, an unowned one above
+		// all, has no more room than this one
+		next.share.Count(carriedByteCount)
 	} else {
 		next.share.Count(largeByteCount)
 		self.reservedByteCount, self.carriedByteCount = 0, largeByteCount
@@ -232,7 +246,8 @@ func (self *apiLedger) release(byteCount ByteCount) {
 }
 
 // The API work of the process's strategies that had an owner's ledger and
-// have none now. Admits everything: it only counts.
+// have none now. Admits everything: it only counts, and each strategy's share
+// of it bounds that strategy's (newUnownedResponseBodyLedgerShare).
 var processUnownedApiLedger = NewTransferMemoryBudget(math.MaxInt64)
 
 // UnownedApiMemoryByteCount is what the API work in flight on the process's
@@ -244,10 +259,15 @@ func UnownedApiMemoryByteCount() ByteCount {
 	return processUnownedApiLedger.HeldByteCount()
 }
 
-// The share of a strategy whose ledger's owner left, until the next one.
-// Nothing waits in it.
-func newUnownedResponseBodyLedgerShare() *responseBodyLedgerShare {
-	return newResponseBodyLedgerShare(nil, processUnownedApiLedger, math.MaxInt64)
+// The share of a strategy whose ledger's owner left, until the next one: of
+// totalByteCount, the left one's, for the answers. The requests that begin in
+// it have no concurrency limit and the exits' setups no room to wait for, as a
+// strategy without an owner's ledger has none.
+func newUnownedResponseBodyLedgerShare(totalByteCount ByteCount) *responseBodyLedgerShare {
+	share := NewTransferMemoryBudgetWithParent(totalByteCount, processUnownedApiLedger)
+	next := newResponseBodyLedgerShare(nil, share, math.MaxInt64)
+	next.setupRoom = NewTransferMemoryBudget(math.MaxInt64)
+	return next
 }
 
 // CountApiMemory counts byteCount of API work that runs beside the strategy's

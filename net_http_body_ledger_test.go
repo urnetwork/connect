@@ -1082,8 +1082,10 @@ func bodyLedgerTestCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
 // request's 5-s deadline and RequestTimeout. Before the bound the seven
 // stopped streams held the whole connection window and the holder stalled
 // until its request ended.
+// The same once the ledger's owner left, when the reads still wait for their
+// turn in a share of the same size.
 func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	check := func(t *testing.T, ownerLeft bool) {
 		const kib = 1024
 		const readCount = 8
 		settings := DefaultClientStrategySettings()
@@ -1129,7 +1131,11 @@ func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *
 		}()
 
 		strategy := &ClientStrategy{settings: settings}
-		strategy.SetResponseBodyBudget(NewTransferMemoryBudget(1024 * kib))
+		ledger := NewTransferMemoryBudget(1024 * kib)
+		strategy.SetResponseBodyBudget(ledger)
+		if ownerLeft {
+			strategy.ReleaseResponseBodyBudget(ledger)
+		}
 		var dialCount atomic.Int64
 		dialer := &clientDialer{
 			description:   "answering",
@@ -1236,10 +1242,15 @@ func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *
 		if got, want := httpClient.Transport.(*http.Transport).HTTP2.MaxReceiveBufferPerStream, 448*kib/(readCount+1); got != want {
 			t.Fatalf("the api client opens a stream window of %d, want the connection's over the share's %d waiting reads and one more, %d", got, readCount, want)
 		}
-		if got := strategy.ResponseBodyBudget().UsedByteCount(); got != 0 {
+		if got := strategy.responseBodyBudget.Load().share.UsedByteCount(); got != 0 {
 			t.Fatalf("after the reads the ledger holds %d", got)
 		}
-	})
+	}
+	for _, ownerLeft := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			check(t, ownerLeft)
+		})
+	}
 }
 
 // Each api transport of a strategy follows its body share. Every dialer the
@@ -1249,7 +1260,8 @@ func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *
 // over the share's waiting reads and one more (448 KiB over 9 on iOS). The
 // alt HTTP/3 client bounds quic-go's initial and max stream windows by its
 // initial connection window the same way (768 KiB over 9). The owner leaving
-// gives the settings' windows back.
+// drops the clients, and those built after it open the same windows, since the
+// answers still wait in a share as large.
 func TestClientStrategyApiTransportsBoundTheirStreamWindowsByTheBodyShare(t *testing.T) {
 	const kib = 1024
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1296,16 +1308,25 @@ func TestClientStrategyApiTransportsBoundTheirStreamWindowsByTheBodyShare(t *tes
 	if got, want := streamWindow(), 448*kib/9; got != want {
 		t.Fatalf("with the iOS body share the api client opens a stream window of %d, want %d", got, want)
 	}
-	quicConfig := alt.HttpClient().Transport.(*altQuicBoundedTransport).transport.QUICConfig
-	if quicConfig.InitialConnectionReceiveWindow != 768*kib || quicConfig.InitialStreamReceiveWindow != 768*kib/9 || quicConfig.MaxStreamReceiveWindow != 768*kib/9 {
-		t.Fatalf(
-			"the alt client opens a connection window of %d and stream windows of %d growing to %d, want %d and %d",
-			quicConfig.InitialConnectionReceiveWindow, quicConfig.InitialStreamReceiveWindow, quicConfig.MaxStreamReceiveWindow, 768*kib, 768*kib/9,
-		)
+	checkQuicWindows := func() {
+		t.Helper()
+		quicConfig := alt.HttpClient().Transport.(*altQuicBoundedTransport).transport.QUICConfig
+		if quicConfig.InitialConnectionReceiveWindow != 768*kib || quicConfig.InitialStreamReceiveWindow != 768*kib/9 || quicConfig.MaxStreamReceiveWindow != 768*kib/9 {
+			t.Fatalf(
+				"the alt client opens a connection window of %d and stream windows of %d growing to %d, want %d and %d",
+				quicConfig.InitialConnectionReceiveWindow, quicConfig.InitialStreamReceiveWindow, quicConfig.MaxStreamReceiveWindow, 768*kib, 768*kib/9,
+			)
+		}
 	}
+	checkQuicWindows()
 
+	bounded := normal.HttpClient()
 	strategy.ReleaseResponseBodyBudget(ledger)
-	if got := streamWindow(); got != 224*kib {
-		t.Fatalf("after the owner left the api client opens a stream window of %d, want the settings' %d", got, 224*kib)
+	if normal.HttpClient() == bounded {
+		t.Fatal("the owner left and its api client was kept")
 	}
+	if got, want := streamWindow(), 448*kib/9; got != want {
+		t.Fatalf("after the owner left the api client opens a stream window of %d, want its share's %d", got, want)
+	}
+	checkQuicWindows()
 }

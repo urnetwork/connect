@@ -276,7 +276,8 @@ func TestApiAnswerGrantedAsItsOwnerLeavesReservesInTheNextLedger(t *testing.T) {
 
 // What large work gives back comes off what the next ledger had no room for
 // first, whoever's it was, so what is held past the share's admission goes as
-// soon as anything ends.
+// soon as anything ends. As that ledger's owner leaves too, the share after it
+// has no more room than it had.
 func TestApiMemoryCarriedPastTheNextShareGoesFirst(t *testing.T) {
 	const kib = 1024
 	strategy, _ := newApiMemoryTestStrategy(t, func(request *http.Request) {})
@@ -289,8 +290,9 @@ func TestApiMemoryCarriedPastTheNextShareGoesFirst(t *testing.T) {
 	strategy.SetResponseBodyBudget(second)
 	check := func(what string, wantUsed ByteCount, wantCounted ByteCount) {
 		t.Helper()
-		if used, counted := second.UsedByteCount(), second.CountedByteCount(); used != wantUsed || counted != wantCounted {
-			t.Errorf("%s: the ledger admits %d and counts %d, want %d and %d", what, used, counted, wantUsed, wantCounted)
+		share := ledger.Load().share
+		if used, counted := share.UsedByteCount(), share.CountedByteCount(); used != wantUsed || counted != wantCounted {
+			t.Errorf("%s: the share admits %d and counts %d, want %d and %d", what, used, counted, wantUsed, wantCounted)
 		}
 	}
 	check("carried over", 0, 300*kib)
@@ -298,6 +300,17 @@ func TestApiMemoryCarriedPastTheNextShareGoesFirst(t *testing.T) {
 		t.Error("what was carried over takes the room of the next owner's work")
 	}
 	check("beside the next owner's read", 100*kib, 300*kib)
+	strategy.ReleaseResponseBodyBudget(second)
+	check("after the next owner left", 100*kib, 300*kib)
+	if ledger.tryReserve(200 * kib) {
+		t.Error("the share after an owner that left has more room than its share had")
+	}
+	third := NewTransferMemoryBudget(512 * kib)
+	strategy.SetResponseBodyBudget(third)
+	check("with an owner of the same size", 100*kib, 300*kib)
+	if held := second.HeldByteCount(); held != 0 {
+		t.Errorf("the ledger whose owner left holds %d", held)
+	}
 	ledger.release(200 * kib)
 	check("after one of the reads carried over", 100*kib, 100*kib)
 	ledger.release(100 * kib)

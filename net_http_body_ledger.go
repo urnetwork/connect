@@ -91,7 +91,9 @@ package connect
 // The turn belongs to the share: a new ledger (SetResponseBodyBudget) brings
 // a new share and its own turn, and reads still in flight on the old share
 // keep the old turn. The bytes they hold go to the new share
-// (net_http_api_ledger_handover.go).
+// (net_http_api_ledger_handover.go). An owner that leaves with no next one
+// leaves the strategy a share as large, so all of this holds between owners
+// too. Only a strategy that never had an owner's ledger reads without one.
 
 import (
 	"context"
@@ -111,11 +113,11 @@ import (
 // response bodies it reads (net_http_body_ledger.go) and the rest of its API
 // work (net_http_api_memory.go). They are held in a share of it
 // (ClientStrategySettings.ResponseBodyLedgerFraction), made now from the
-// ledger's total. Nil removes it: the work is then bounded by nothing. The
-// last owner to set it wins; an owner that leaves gives its ledger back with
-// ReleaseResponseBodyBudget. The bytes of the work in flight go to the new
-// ledger (net_http_api_ledger_handover.go). The share bounds the stream
-// receive windows of the strategy's API transports
+// ledger's total. Nil takes the current owner's away
+// (ReleaseResponseBodyBudget). The last owner to set it wins; an owner that
+// leaves gives its ledger back with ReleaseResponseBodyBudget. The bytes of the
+// work in flight go to the new ledger (net_http_api_ledger_handover.go). The
+// share bounds the stream receive windows of the strategy's API transports
 // (responseBodyWaitingReadCount), so a change that moves them drops the
 // dialers' pooled clients, which rebuild with the new windows.
 func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) {
@@ -148,12 +150,14 @@ func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) 
 // the strategy's ledger. The API requests in flight go on, and what they hold
 // leaves budget for the process's unowned ledger, until the strategy's next
 // owner takes it over (UnownedApiMemoryByteCount,
-// net_http_api_ledger_handover.go).
+// net_http_api_ledger_handover.go). The answers stay within a share as large
+// as the one they had of budget.
 func (self *ClientStrategy) ReleaseResponseBodyBudget(budget *TransferMemoryBudget) {
-	if budget == nil {
+	current := self.responseBodyBudget.Load()
+	if !current.owned() || current.owner != budget {
 		return
 	}
-	next := newUnownedResponseBodyLedgerShare()
+	next := newUnownedResponseBodyLedgerShare(current.share.TotalByteCount())
 	if previous, ok := self.responseBodyBudget.handOver(next, budget); ok {
 		self.resetHttpClientsForResponseBodyShare(previous, next)
 	}
@@ -164,9 +168,10 @@ func (self *ClientStrategy) ReleaseResponseBodyBudget(budget *TransferMemoryBudg
 // windows when it is built, so a change of the share that changes them drops
 // every dialer's pooled client, as a network change does: requests in flight
 // finish on their own connections, and the clients rebuild on next use with
-// the new windows.
+// the new windows. An owner that leaves with no next one drops them with the
+// windows unchanged, since the connections it leaves idle are memory too.
 func (self *ClientStrategy) resetHttpClientsForResponseBodyShare(previous *responseBodyLedgerShare, next *responseBodyLedgerShare) {
-	if previous.owned() == next.owned() && responseBodyWaitingReadCount(self.settings, previous) == responseBodyWaitingReadCount(self.settings, next) {
+	if previous != nil && next.owned() && responseBodyWaitingReadCount(self.settings, previous) == responseBodyWaitingReadCount(self.settings, next) {
 		return
 	}
 	dialers := func() []*clientDialer {
@@ -208,7 +213,7 @@ const (
 // leave the turn's holder at least a stream window of the connection, and it
 // always reads on. Owner 2026-12-16.
 func responseBodyWaitingReadCount(settings *ClientStrategySettings, share *responseBodyLedgerShare) int64 {
-	if !share.owned() {
+	if share == nil {
 		return 0
 	}
 	maxBytes := settings.MaxHttpResponseBodyBytes
@@ -235,7 +240,7 @@ func (self *clientDialer) responseBodyHttp2StreamWindowByteCount() (ByteCount, b
 		return 0, false
 	}
 	share := self.responseBodyShare.Load()
-	if !share.owned() {
+	if share == nil {
 		return 0, false
 	}
 	connectionWindowByteCount := ByteCount(self.settings.Http2MaxReceiveBufferPerConnection)
@@ -257,7 +262,7 @@ func (self *clientDialer) responseBodyHttp2StreamWindowByteCount() (ByteCount, b
 // by it.
 func (self *ClientStrategy) boundResponseBodyQuicStreamWindows(config *quic.Config) {
 	share := self.responseBodyBudget.Load()
-	if !share.owned() {
+	if share == nil {
 		return
 	}
 	waitingReadCount := responseBodyWaitingReadCount(self.settings, share)
@@ -277,7 +282,7 @@ func (self *ClientStrategy) ResponseBodyBudget() *TransferMemoryBudget {
 
 // The owner's ledger, and the share of it the strategy's API work holds
 // together: a child of the ledger, or the ledger itself when the share is all
-// of it. Between owners it has no owner, and its share is the process's
+// of it. Between owners it has no owner, and its share is one of the process's
 // unowned ledger (net_http_api_ledger_handover.go).
 type responseBodyLedgerShare struct {
 	owner *TransferMemoryBudget
@@ -307,8 +312,7 @@ func newResponseBodyLedgerShare(owner *TransferMemoryBudget, share *TransferMemo
 	}
 }
 
-// Whether the share is an owner's, whose ledger bounds what the strategy's API
-// work holds; false for none, and between owners.
+// Whether the share is of an owner's ledger; false for none, and between owners.
 func (self *responseBodyLedgerShare) owned() bool {
 	return self != nil && self.owner != nil
 }
