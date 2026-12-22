@@ -42,7 +42,9 @@ type datagramRefusal struct {
 	err         error
 	datagram    []byte
 	destination netip.AddrPort
-	timer       *time.Timer
+	// released as the refusal clears: its function reaches the carrier, which
+	// can close first
+	timer *releasableTimer
 }
 
 // NewDatagramRoomLimit makes the limit of one socket. write writes one datagram
@@ -82,7 +84,7 @@ func (self *DatagramRoomLimit) Refused(err error, datagram []byte, destination n
 		datagram:    bytes.Clone(datagram),
 		destination: destination,
 	}
-	refusal.timer = time.AfterFunc(datagramRoomLimit, func() { self.tryAgain(refusal) })
+	refusal.timer = newReleasableTimer(datagramRoomLimit, func() { self.tryAgain(refusal) })
 	self.refusal = refusal
 	return true
 }
@@ -97,7 +99,7 @@ func (self *DatagramRoomLimit) Close() {
 
 func (self *DatagramRoomLimit) clearLocked() {
 	if self.refusal != nil {
-		self.refusal.timer.Stop()
+		self.refusal.timer.Release()
 		self.refusal = nil
 	}
 }

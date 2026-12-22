@@ -86,6 +86,22 @@ func TestClosedGeneratorGoesBesideItsParkedIdentityTimer(t *testing.T) {
 	})
 }
 
+// The timer of a socket's room limit, set as a datagram found no room, does not
+// hold the carrier that closed since.
+func TestClosedCarrierGoesBesideItsDatagramRoomTimer(t *testing.T) {
+	carrier, roomTimer := func() (weak.Pointer[datagramRoomTestSocket], *time.Timer) {
+		carrier := &datagramRoomTestSocket{full: true}
+		carrier.room = NewDatagramRoomLimit(carrier.write, func(error) { carrier.setFull(false) })
+		carrier.send(t, "refused")
+		roomTimer := carrier.room.refusal.timer.timer
+		carrier.room.Close()
+		return weak.Make(carrier), roomTimer
+	}()
+	if !collectedBesideTimer(carrier, roomTimer) {
+		t.Fatal("CLOSED_CARRIER_HELD: the timer of its datagram room keeps the closed carrier live")
+	}
+}
+
 // The watchdog of a peer connection's teardown does not hold the peer.
 func TestClosedPeerConnGoesBesideItsTeardownWatchdog(t *testing.T) {
 	peer, watchdogTimer := func() (weak.Pointer[peerConn], *time.Timer) {
