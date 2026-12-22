@@ -194,15 +194,17 @@ func testExtenderIosMemoryLive(t *testing.T, inner connect.TransportMode, outer 
 				want += 144 * 1024
 			}
 		}
+		var outerWant connect.ByteCount
 		if outer == connect.ExtenderCarrierTcp {
-			want += settings.H1BudgetByteCount
+			outerWant = settings.H1BudgetByteCount
 		} else {
 			// Outer receive window, QUIC control, retained send, and raw socket buffers.
-			want += (256 + 512 + 256 + 32 + 16) * 1024
+			outerWant = (256 + 512 + 256 + 32 + 16) * 1024
 			if outer == connect.ExtenderCarrierDns {
-				want += 144 * 1024
+				outerWant += 144 * 1024
 			}
 		}
+		want += outerWant
 		assertClaim := func() {
 			t.Helper()
 			stats := budget.StatsWithRoot()
@@ -214,8 +216,21 @@ func testExtenderIosMemoryLive(t *testing.T, inner connect.TransportMode, outer 
 			}
 		}
 		var tcpOpened, udpOpened, live atomic.Int32
+		// A closed UDP carrier lives on to deliver what was written before its
+		// close, beyond its transport. It is charged for as long as it lives:
+		// by itself, and for a moment beside the transport's claim.
+		assertClosingClaim := func() {
+			t.Helper()
+			if stats := budget.StatsWithRoot(); stats.Budget.UsedByteCount < outerWant || want+outerWant < stats.Budget.UsedByteCount {
+				t.Errorf("%s/%s cancel=%t: a closing carrier of %d bytes is charged %+v", inner, outer, cancelParent, outerWant, stats)
+			}
+		}
 		onClose := func() {
-			assertClaim()
+			if outer == connect.ExtenderCarrierTcp {
+				assertClaim()
+			} else {
+				assertClosingClaim()
+			}
 			live.Add(-1)
 		}
 		strategySettings.ConnectSettings.DialContextSettings = &connect.DialContextSettings{
@@ -332,6 +347,25 @@ func testExtenderIosMemoryLive(t *testing.T, inner connect.TransportMode, outer 
 		}
 		if err := transport.CloseAndWait(cleanup); err != nil {
 			t.Fatal(err)
+		}
+		if outer != connect.ExtenderCarrierTcp {
+			for {
+				notify := budget.CapacityNotify()
+				// the claim is read first: a socket that is open after it was
+				// open before it
+				usedByteCount := budget.StatsWithRoot().Budget.UsedByteCount
+				if live.Load() != 0 && usedByteCount < outerWant {
+					t.Fatalf("%s/%s cancel=%t: a carrier lives on with %d bytes charged, want %d", inner, outer, cancelParent, usedByteCount, outerWant)
+				}
+				if usedByteCount == 0 {
+					break
+				}
+				select {
+				case <-notify:
+				case <-time.After(30 * time.Second):
+					t.Fatalf("%s/%s cancel=%t: the closed carrier was never released", inner, outer, cancelParent)
+				}
+			}
 		}
 		stats := budget.StatsWithRoot()
 		if live.Load() != 0 || stats.Budget.UsedByteCount != 0 || stats.Budget.UsedTransportCount != 0 ||

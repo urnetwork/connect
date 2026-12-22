@@ -995,6 +995,7 @@ func dialExtenderQuic(
 		stream,
 		writer,
 		quicTransport,
+		policy,
 		reservation,
 		packetConn.LocalAddr(),
 		udpAddr,
@@ -1237,6 +1238,7 @@ type streamConn struct {
 	stream        *http3.RequestStream
 	writer        *quicSendFlightWriter
 	quicTransport *quic.Transport
+	memoryPolicy  extenderQuicMemoryPolicy
 	reservation   *platformTransportBudgetReservation
 	localAddr     net.Addr
 	remoteAddr    net.Addr
@@ -1256,6 +1258,7 @@ func newStreamConn(
 	stream *http3.RequestStream,
 	writer *quicSendFlightWriter,
 	quicTransport *quic.Transport,
+	memoryPolicy extenderQuicMemoryPolicy,
 	reservation *platformTransportBudgetReservation,
 	localAddr net.Addr,
 	remoteAddr net.Addr,
@@ -1265,6 +1268,7 @@ func newStreamConn(
 		stream:        stream,
 		writer:        writer,
 		quicTransport: quicTransport,
+		memoryPolicy:  memoryPolicy,
 		reservation:   reservation,
 		localAddr:     localAddr,
 		remoteAddr:    remoteAddr,
@@ -1308,7 +1312,9 @@ func (self *streamConn) Write(b []byte) (int, error) {
 
 // Close ends the reads and writes in progress and returns without waiting for
 // the network. The carrier is released once its close has finished, at most
-// extenderCarrierFinishTimeout later.
+// extenderCarrierFinishTimeout later, and stays charged until then. Only with
+// no memory to charge it to is it released before Close returns, after
+// extenderCarrierSendTimeout at most.
 func (self *streamConn) Close() error {
 	self.closeOnce.Do(func() {
 		func() {
@@ -1321,8 +1327,11 @@ func (self *streamConn) Close() error {
 			self.writer.SetWriteDeadline(now)
 		}()
 		finishCtx, finishCancel := context.WithTimeout(context.Background(), extenderCarrierFinishTimeout)
-		self.reservation.setClosing(finishCancel)
+		claim, charged := self.memoryPolicy.closing(self.reservation, finishCancel)
+		released := make(chan struct{})
 		go HandleError(func() {
+			defer close(released)
+			defer claim.Release()
 			defer func() {
 				finishCancel()
 				for i := len(self.closers) - 1; 0 <= i; i -= 1 {
@@ -1336,6 +1345,9 @@ func (self *streamConn) Close() error {
 				self.quicTransport.Close()
 			}
 		})
+		if !charged {
+			<-released
+		}
 	})
 	return nil
 }

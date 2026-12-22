@@ -103,7 +103,12 @@ func (self *extenderBudgetConn) Close() error {
 }
 
 type extenderQuicMemoryPolicy struct {
-	budget               *PlatformTransportBudget
+	// where the carrier's claim is made: the caller's budget, or the nested
+	// budget of an h3 transport, whose own claim covers the carrier
+	budget *PlatformTransportBudget
+	// the caller's budget, which a closed carrier is charged to (closing); nil
+	// is budget
+	ownerBudget          *PlatformTransportBudget
 	byteCount            ByteCount
 	usesSlot             bool
 	readBufferByteCount  ByteCount
@@ -158,6 +163,7 @@ func newExtenderQuicMemoryPolicy(ctx context.Context, connectSettings *ConnectSe
 	if budget == nil {
 		budget = DefaultPlatformTransportBudget()
 	}
+	ownerBudget := budget
 	if nested, _ := ctx.Value(platformTransportNestedBudgetContextKey{}).(*PlatformTransportBudget); nested != nil {
 		budget = nested
 	}
@@ -171,8 +177,9 @@ func newExtenderQuicMemoryPolicy(ctx context.Context, connectSettings *ConnectSe
 		byteCount += transport.h1BaseBudgetByteCount()
 	}
 	return extenderQuicMemoryPolicy{
-		budget:    budget,
-		byteCount: byteCount,
+		budget:      budget,
+		ownerBudget: ownerBudget,
+		byteCount:   byteCount,
 		// A platform caller already counts its physical carrier slot. A
 		// standalone API/feed/probe dial must also acquire its own slot.
 		usesSlot:             !owned,
@@ -226,6 +233,39 @@ func (self extenderQuicMemoryPolicy) acquire(ctx context.Context) (*platformTran
 		return nil, errExtenderMemoryBudget
 	}
 	return reservation, nil
+}
+
+// closing marks the claim of a carrier that has been closed and lives on to
+// deliver what was written before (setClosing), and returns the claim the
+// carrier holds from then on.
+//
+// An h3 transport's own claim covers the carrier under it only until the
+// transport ends, which does not wait for the carrier. So a nested carrier gets
+// a claim of its own on the caller's budget, and leaves the nested one to the
+// transport's next dial. With no room for it, charged is false and finish has
+// been called: the caller must release the carrier before it returns, while the
+// transport's claim still covers it.
+func (self extenderQuicMemoryPolicy) closing(
+	reservation *platformTransportBudgetReservation,
+	finish context.CancelFunc,
+) (claim *platformTransportBudgetReservation, charged bool) {
+	if reservation == nil {
+		return nil, true
+	}
+	if self.ownerBudget == nil || self.ownerBudget == self.budget {
+		reservation.setClosing(finish)
+		return reservation, true
+	}
+	claim = self.ownerBudget.register(platformTransportBudgetExtender, self.byteCount, false)
+	// before the admission, so that no other claim is refused beside it
+	claim.setClosing(finish)
+	if !claim.TryAcquire() {
+		claim.Release()
+		finish()
+		return reservation, false
+	}
+	reservation.Release()
+	return claim, true
 }
 
 // Acquires the claim once the budget admits it, within the timeout, for a dial
