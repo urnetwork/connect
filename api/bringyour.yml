@@ -14945,16 +14945,17 @@ paths:
         Android flavors, Windows and Linux; never the play flavor or
         iOS/macOS). The server creates or reuses the Stripe customer
         (metadata `network_id`) and the subscription at the caller's
-        regional tier price: the yearly plan with the 14-day trial and, when
+        regional tier price: the yearly plan with the 14-day trial (none beside
+        Pro the network already paid for: it is charged at once) and, when
         the caller's welcome offer is redeemable, the 25% coupon applied
         server-side; the monthly plan without a trial and, when the caller
         holds an active Stripe win-back offer (`winback_offer` on
         /subscription/balance), its discount on the first month, applied
         server-side (`winback_offer_applied`). The sheet confirms
-        the returned intent: a SetupIntent for the yearly plan
+        the returned intent: a SetupIntent for a purchase with a trial
         (`intent_type: setup`, `setup_intent_client_secret`) or the first
-        invoice's PaymentIntent for the monthly plan (`intent_type: payment`,
-        `payment_intent_client_secret`). Configure the sheet with
+        invoice's PaymentIntent for one without (`intent_type: payment`,
+        `payment_intent_client_secret`; also a yearly plan with no trial). Configure the sheet with
         `customer_id`, `ephemeral_key_secret` and `publishable_key`; pass the
         Stripe API version the mobile SDK requires as `stripe_version`. The
         ephemeral key is the network's Stripe customer's, so an Embed
@@ -15074,7 +15075,10 @@ paths:
         the publishable key, the welcome-offer coupon id when the caller's
         offer is redeemable, and `yearly_trial_days`: the free trial the
         yearly plan's subscription starts with, the number Checkout and the
-        payment sheet start it with (0 for none; the monthly plan has none).
+        payment sheet start it with. It is 0 for none: the purchase is then
+        charged at once. The monthly plan has none, and nor has a network with
+        Pro it already paid for (`paid_time_end` in the balance), whose year
+        starts where that ends.
         For clients that build their own Stripe flow and for the plan cards
         of every Stripe-billed app, which promise that trial.
       operationId: stripePrices
@@ -23469,6 +23473,7 @@ components:
           type: number
         trial_days:
           type: integer
+          description: the free trial this purchase starts with, in days; 0 is none, and the card is charged when the sheet is confirmed
         trial_end_at:
           type: string
           format: date-time
@@ -23516,8 +23521,10 @@ components:
           type: integer
           description: |
             the free trial the yearly plan's subscription starts with, in
-            days, as Checkout and the payment sheet start it; 0 is no trial.
-            The monthly plan has none.
+            days, as Checkout and the payment sheet start it for this
+            network; 0 is no trial, and the purchase is charged at once.
+            While `paid_time_end` is set in the balance it is 0. The monthly
+            plan has none.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
