@@ -2119,10 +2119,12 @@ type ClientReceiveStatsSnapshot struct {
 	// a sixty second lease
 	ReceiveQueueEvictionNoticeOverflow uint64
 	// Packs sent for immediate delivery that found no room for it, their
-	// sequence's receipt ranges full most often, and were received in order
-	ReceiveImmediateInOrderCount uint64
+	// sequence's receipt ranges full most often, and were received in order.
+	// The JSON key of this and the next is short for the sdk's diagnostic row,
+	// which must fit a log line.
+	ReceiveImmediateInOrderCount uint64 `json:"ImmediateInOrder"`
 	// receive sequences a hole older than its gap timeout ended
-	ReceiveGapTimeoutCount uint64
+	ReceiveGapTimeoutCount uint64 `json:"GapTimeouts"`
 	// items a sender resent because the receiver told it they were evicted
 	SendEvictionResendCount    uint64
 	AckHandoffDropCount        uint64

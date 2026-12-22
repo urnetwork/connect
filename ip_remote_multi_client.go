@@ -1156,6 +1156,17 @@ type MultiClientSettings struct {
 	startChannelPingForTest func(start func())
 	CPingTimeout            time.Duration
 	CPingRestTimeout        time.Duration
+	// CPingJitter spreads the continuous pings of the many exits one host
+	// runs. Each exit draws one offset below it when its ping loop starts and
+	// rests until that far past the wall-clock boundaries of
+	// `CPingRestTimeout`, so its ping cadence is unchanged. Zero, the default,
+	// keeps every ping on the boundary, which lets a phone's pings share radio
+	// wakeups with its other aligned timers. On a host that alignment makes
+	// bursts: on Main, 2026-12-22, the exits of all hosted devices pinged on the
+	// same boundaries, and nearly all of connect's waits of over 10 ms for a CPU
+	// came on them. A host that runs many exits, such as the proxy, sets it to
+	// CPingRestTimeout. Non-positive aligns.
+	CPingJitter time.Duration
 	// How often a sticky window on Fixed IP's backup asks whether its fixed
 	// exit is back (ip_remote_multi_client_sticky_backup.go). A minute brings
 	// the fixed exit back soon after it returns at one small request a minute.
@@ -20510,6 +20521,11 @@ type multiClientChannel struct {
 	// nothing was asked since the exit last delivered. Guarded by stateLock.
 	receiveAckSilenceSerial uint64
 	receiveAckSilenceTime   time.Time
+	// The keepalives sent without an answer yet, and when one was last
+	// answered, which is no delivery (ip_remote_multi_client_keepalive_answer.go).
+	// Guarded by stateLock.
+	keepAlives              keepAliveSends
+	lastKeepAliveAnswerTime time.Time
 	// lastSendAckTime is when the provider last acknowledged one of this
 	// channel's sends at the transfer layer. A send ack proves the local
 	// path, the platform route, and the peer PROCESS are all alive — which is
@@ -21708,7 +21724,7 @@ func (self *multiClientChannel) probeSilentStreak() int {
 		return 0
 	}
 	self.stateLock.Lock()
-	lastReceive := self.lastReceiveAckTime
+	lastReceive := self.lastReceiveTimeWithLock()
 	self.stateLock.Unlock()
 	if !lastReceive.IsZero() && self.silentProbeTime.Load() < lastReceive.UnixNano() {
 		if self.silentProbeStreak.CompareAndSwap(streak, 0) {
@@ -22092,7 +22108,8 @@ func (self *multiClientChannel) hasRecentReceive(window time.Duration) bool {
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return !self.lastReceiveAckTime.IsZero() && time.Since(self.lastReceiveAckTime) < window
+	lastReceiveTime := self.lastReceiveTimeWithLock()
+	return !lastReceiveTime.IsZero() && time.Since(lastReceiveTime) < window
 }
 
 // receivingSiblings reads the parent's receive-side sibling count. nil func (a
@@ -22673,6 +22690,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 	}
 
 	synOffer := self.addSendGroup(sendPacketGroup)
+	self.noteKeepAliveSends(sendPacketGroup.collapseAdmission.update, sendPacketGroup.packets...)
 	sendPacketGroup.connectSynOffer = synOffer
 	synAdmitted := false
 	if synOffer != nil {
@@ -22816,6 +22834,7 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 			receiveOffer receiveAckOffer
 		}
 		synOffer, sendBucketSerial := self.addSend(packetByteCount, parsedPacket.ipPath, &completion.receiveOffer)
+		self.noteKeepAliveSends(parsedPacket.collapseAdmission.update, *parsedPacket)
 		synAdmitted := false
 		if synOffer != nil {
 			defer func() { self.resolveConnectSynAdmission(synOffer, synAdmitted) }()
@@ -24377,6 +24396,8 @@ func (self *multiClientChannel) ping() {
 	pingTimer := time.NewTimer(self.settings.CPingTimeout)
 	pingTimer.Stop()
 	defer pingTimer.Stop()
+	// this exit's place between the wall-clock boundaries, for the loop's life
+	pingOffset := wakeupOffset(self.settings.CPingJitter)
 	// Set once a ping has been answered. Before that a required-encryption
 	// refusal is the session still coming up, under the evaluation's budget;
 	// after it a refusal means the established session was lost.
@@ -24468,14 +24489,17 @@ func (self *multiClientChannel) ping() {
 		if restTimeout <= 0 {
 			restTimeout = self.settings.CPingTimeout
 		}
+		restOffset := pingOffset
 		// a degraded host rests longer between idle pings (radio wakeups),
 		// which delays only idle-death detection, never a conviction
 		if degradedMode := self.settings.DegradedMode; degradedMode != nil && degradedMode.Load() {
 			if scale := self.settings.DegradedLivenessScale; 1 < scale {
 				restTimeout = time.Duration(float64(restTimeout) * scale)
+				// the offsets spread over the longer rest too
+				restOffset = time.Duration(float64(restOffset) * scale)
 			}
 		}
-		resetWakeupTimer(pingTimer, restTimeout, restTimeout)
+		resetWakeupTimer(pingTimer, restTimeout, restTimeout, restOffset)
 		select {
 		case <-self.ctx.Done():
 			return
@@ -25244,7 +25268,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		}
 	}
 
-	receiveProgressTime := self.lastReceiveAckTime
+	receiveProgressTime := self.lastReceiveTimeWithLock()
 	if receiveProgressTime.Before(exitArrivalTime) {
 		receiveProgressTime = exitArrivalTime
 	}
@@ -25553,7 +25577,9 @@ func (self *multiClientChannel) clientReceive(source TransferPath, frames []*pro
 						ipPath.receiveReliableToken = peer.reliableReceiveToken
 					}
 					if progress {
-						self.addReceiveAck(ByteCount(len(packet)), probeIngressPath(ipPath))
+						if !self.addKeepAliveAnswer(ipPath, ByteCount(len(packet))) {
+							self.addReceiveAck(ByteCount(len(packet)), probeIngressPath(ipPath))
+						}
 						if ipPath.Syn {
 							self.addReceiveSyn(1)
 						}

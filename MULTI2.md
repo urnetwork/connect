@@ -156,6 +156,14 @@ Two liveness clocks are deliberately **lifetime**, not windowed:
   destinations, each unanswered for the whole bar: the clock starts at the
   connect to the last of them, not at the first (`connectClockFreshSince`).
 
+A **delivery** is any packet from the exit but the answer to a tcp keepalive
+(`addKeepAliveAnswer`). The provider answers a keepalive itself, whether it
+reaches the destination or not, so the answer proves the exit there and says
+nothing of its internet. It counts for `hasRecentReceive` and the
+`no-send-ack` clock, not for the two receive verdicts. The acknowledgement of
+data does count, though the provider sends that itself too: a long upload gets
+nothing else for minutes.
+
 ### Gates: inadmissible evidence (`blackholeGates`)
 
 - `transportDown`: this channel's own transport set is empty — its silence

@@ -258,7 +258,7 @@ Counterfactuals: a finite burst with a draining consumer should benefit; sustain
 
 ## Device evidence and next discriminators
 
-Only Pixel `3B161FDJG001KT` and Galaxy `R5CX21FY6ND` are authorized measurement devices. Sol is the sole executor. Current four-build receipts are build attestations, not install or performance results. A focused Android test cannot establish native iOS behavior or replace the full 32/64-profile WiFi/cellular/P2P qualification matrix.
+Only Pixel 8 Pro and Galaxy S24 Ultra are authorized measurement devices. Sol is the sole executor. Current four-build receipts are build attestations, not install or performance results. A focused Android test cannot establish native iOS behavior or replace the full 32/64-profile WiFi/cellular/P2P qualification matrix.
 
 The ordinary public physical arm starts after `connected` and `tunnelStarted` and runs direct/H1/auto/H3. Its fixed workload performs five page navigations, three speed probes and two video probes. The existing browser script can capture per-request DNS, TCP connection, TLS and first-header timings, but the ordinary recipe does not enable `--waterfall` or guarantee `--fresh-context`. Browser TCP timing is not packet-level SYN/SYN-ACK telemetry. The current setup also does not isolate pre-connected route/admission delay. Root released a fresh canonical full PERF-only campaign with four builds and the declared 168 cells/560 observations, but its physical phase failed collection after only two control observations; that is not a completed qualification matrix.
 

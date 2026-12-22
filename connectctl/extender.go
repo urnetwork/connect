@@ -887,6 +887,11 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	// record lists (L2)
 	activatorSettings.DnsPorts = run.server.DnsPorts
 	activatorSettings.Carriers = run.server.Carriers
+	if run.webRtcManager != nil {
+		// the operator tests the webrtc carrier through the client's connection,
+		// so a post that offers it waits for that to be up (G3)
+		activatorSettings.WebRtcSignaling = run.webRtcManager.ExtenderCarrierSignaling
+	}
 	activatorSettings.Directory = run.directory
 	activatorSettings.OnActivated = run.activated
 	if keyFile := run.identityKeyFile(); keyFile != "" {
