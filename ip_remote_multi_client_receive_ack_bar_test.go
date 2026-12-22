@@ -375,9 +375,10 @@ func TestAWithheldNoReceiveAckIsSharedFateEvidence(t *testing.T) {
 	})
 }
 
-// Root cause: every segment counted as a question. Providers answer no empty
-// keepalive today, so an exit that carried two idle connections, each with a
-// keepalive every 10 s, was convicted for what no provider sends.
+// Root cause: every segment counted as a question. An older provider answers
+// no empty keepalive, so an exit that carried two idle connections, each with
+// a keepalive every 10 s, was convicted for what such a provider never sends.
+// TestIdleConnectionsWithKeepAlivesKeepTheirExit has the ones that answer.
 func TestNoReceiveAckDoesNotCountEmptyKeepalives(t *testing.T) {
 	receiveAckBarTest(t, func(t *testing.T) {
 		f := &receiveAckBarFixture{}

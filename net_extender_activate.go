@@ -461,6 +461,17 @@ type ExtenderActivatorSettings struct {
 	// accept an activation on (C2a): a post then could only be refused
 	// (TcpCarrierReturned).
 	Carriers func() []string
+	// WebRtcSignaling, when set, reports whether the webrtc carrier can be reached
+	// now, which is whether the client its offers arrive on has a connection to the
+	// platform, with a channel that closes when that changes
+	// (WebRtcManager.ExtenderCarrierSignaling). A post offers webrtc only while it
+	// can be (net_extender_activate_signaling.go). It runs on the loop goroutine and
+	// must not block. Nil is a carrier that can always be reached.
+	WebRtcSignaling func() (connected bool, change <-chan struct{})
+	// The longest a post waits for WebRtcSignaling on a host that serves tcp too,
+	// after which it goes without webrtc. Zero takes the default; a negative value
+	// waits for nothing.
+	WebRtcSignalingTimeout time.Duration
 
 	// The dns ports that are listening right now (L2), which is what the
 	// operator probes and the record lists. Nil offers DnsPort alone.
@@ -654,6 +665,7 @@ func DefaultExtenderActivatorSettings() *ExtenderActivatorSettings {
 		MinBackoff:                 10 * time.Minute,
 		MaxBackoff:                 6 * time.Hour,
 		MinRetryAfter:              1 * time.Minute,
+		WebRtcSignalingTimeout:     30 * time.Second,
 		CarrierReturnJitter:        5 * time.Minute,
 		RevokedPostJitter:          5 * time.Minute,
 		ReplacedPostJitter:         1 * time.Hour,
@@ -727,6 +739,9 @@ type ExtenderActivator struct {
 	// it probes anything (EXTENDER.md S8): every later post leaves the carrier
 	// off, so the socket carriers still activate there
 	webRtcUnknown atomic.Bool
+	// whether the webrtc carrier can be offered in this pass
+	// (readWebRtcSignaling). Read and written by the loop goroutine alone.
+	webRtcSignaling bool
 
 	stateLock sync.Mutex
 	version   uint64
@@ -855,6 +870,8 @@ func (self *ExtenderActivator) continueFrom(previous *ExtenderActivatorState) {
 		// it owes a post anyway
 		schedule.carrierPostTime = time.Time{}
 		schedule.carrierTickTime = time.Time{}
+		// the wait for the old role's client says nothing of the new one's
+		schedule.signalingWaitTime = time.Time{}
 		if schedule.carrierHeld || !schedule.nextActivateTime.After(now) {
 			schedule.nextActivateTime = now.Add(uniformJitter(self.settings.CarrierReturnJitter, self.settings.postJitterForTest))
 		} else if self.scheduleActivated(key) {
@@ -906,6 +923,11 @@ type extenderActivateSchedule struct {
 	// whether the family waits for a token the operator has not refused
 	// (scheduleTokenHeldFamilies)
 	tokenHeld bool
+	// whether the family is due as soon as the webrtc carrier's signaling connects,
+	// and since when its post waits for that, zero for not
+	// (net_extender_activate_signaling.go)
+	signalingHeld     bool
+	signalingWaitTime time.Time
 	// what the post that activated the family offered, nil unless its last post
 	// did. A carrier serving that is not in these is off its record
 	// (CarriersChanged).
@@ -1025,6 +1047,9 @@ func newExtenderActivator(
 	}
 	if copied.CarrierReturnJitter == 0 {
 		copied.CarrierReturnJitter = DefaultExtenderActivatorSettings().CarrierReturnJitter
+	}
+	if copied.WebRtcSignalingTimeout == 0 {
+		copied.WebRtcSignalingTimeout = DefaultExtenderActivatorSettings().WebRtcSignalingTimeout
 	}
 	if copied.RevokedPostJitter == 0 {
 		copied.RevokedPostJitter = DefaultExtenderActivatorSettings().RevokedPostJitter
@@ -1275,6 +1300,7 @@ func (self *ExtenderActivator) run() {
 		if self.settings.Directory != nil {
 			_, directoryChange = self.settings.Directory.ChangeMonitor().Get()
 		}
+		signalingChange := self.readWebRtcSignaling()
 		now := self.settings.Now()
 
 		// a revocation and a network change leave every record of this host in
@@ -1293,6 +1319,7 @@ func (self *ExtenderActivator) run() {
 		}
 
 		self.scheduleTokenHeldFamilies(now)
+		self.scheduleSignalingHeldFamilies()
 
 		if self.settings.HelloUrl != "" && !now.Before(self.nextAddressCheckTime) && self.tokenRefused(now) {
 			// a moved address could not be posted, and the first post with another
@@ -1318,7 +1345,7 @@ func (self *ExtenderActivator) run() {
 		}
 
 		self.skipCarrierPostsNotOwed(now)
-		if due := self.dueScheduleKeys(now); 0 < len(due) {
+		if due := self.holdForSignaling(now, self.dueScheduleKeys(now)); 0 < len(due) {
 			self.activate(now, due)
 		}
 		self.saveActivations(now, false)
@@ -1350,6 +1377,8 @@ func (self *ExtenderActivator) run() {
 				waiting = false
 			case <-directoryChange:
 				waiting = false
+			case <-signalingChange:
+				waiting = false
 			case <-dueAfter:
 				waiting = false
 			case <-checkAfter:
@@ -1366,6 +1395,7 @@ func (self *ExtenderActivator) run() {
 					schedule.nextActivateTime = pullForward(schedule.nextActivateTime)
 					schedule.carrierPostTime = pullForward(schedule.carrierPostTime)
 					schedule.carrierTickTime = pullForward(schedule.carrierTickTime)
+					schedule.signalingWaitTime = pullForward(schedule.signalingWaitTime)
 				}
 				self.nextAddressCheckTime = pullForward(self.nextAddressCheckTime)
 				self.log.Infof("[extender]activate resumed after %s asleep\n", sleep.Round(time.Second))
@@ -1680,14 +1710,14 @@ func (self *ExtenderActivator) byJwt() string {
 	return self.settings.ByJwt()
 }
 
-// The carriers that are listening right now (G2), none when the caller offers
+// The carriers that can be offered right now (G2), none when the caller offers
 // none.
 func (self *ExtenderActivator) carriers() []string {
 	if self.settings.Carriers == nil {
 		return []string{}
 	}
 	carriers := self.settings.Carriers()
-	if self.webRtcUnknown.Load() {
+	if self.webRtcUnknown.Load() || !self.webRtcSignaling {
 		carriers = extenderActivateWithoutWebRtc(carriers)
 	}
 	return carriers
@@ -1803,6 +1833,9 @@ type extenderActivateAnswer struct {
 	// on a refusal, whether the operator's required test found no answer from
 	// this host on the tcp carrier (C2a, RequiredTestUnreachable)
 	unreachable bool
+	// on a refusal, whether the operator could not relay an offer to this
+	// extender's client (net_extender_activate_signaling.go)
+	signalingNotConnected bool
 }
 
 // Posts the families in `due`, in key order, and moves each one's schedule by
@@ -1852,6 +1885,7 @@ type extenderActivateAnswer struct {
 // pass are held with it.
 func (self *ExtenderActivator) activate(now time.Time, due []int) {
 	carriers := self.carriers()
+	webRtcHeldBack := self.webRtcHeldBack()
 	// the dns ports each family's post offered, which a router's mapping may
 	// make differ by family (FamilyDnsPorts)
 	keyDnsPorts := map[int][]int{}
@@ -1884,6 +1918,8 @@ func (self *ExtenderActivator) activate(now time.Time, due []int) {
 		}
 		schedule.carrierHeld = false
 		schedule.tokenHeld = false
+		schedule.signalingHeld = webRtcHeldBack && extenderActivateOwedForSignaling(answer)
+		schedule.signalingWaitTime = time.Time{}
 		schedule.postedCarriers = nil
 		schedule.postedDnsPorts = nil
 		schedule.carrierPostTime = time.Time{}
@@ -1896,6 +1932,11 @@ func (self *ExtenderActivator) activate(now time.Time, due []int) {
 		case outcome == extenderActivateActivated:
 			schedule.tick(self.tickTime(now), self.settings)
 			schedule.postedCarriers = carriers
+			if webRtcHeldBack {
+				// accepted on tcp, beside which webrtc is not tested, so no later
+				// post would add it to the record
+				schedule.postedCarriers = append(slices.Clone(carriers), ExtenderCarrierWebRtc)
+			}
 			schedule.postedDnsPorts = keyDnsPorts[key]
 			activated = append(activated, key)
 		case outcome == extenderActivateSkipped:
@@ -1910,6 +1951,11 @@ func (self *ExtenderActivator) activate(now time.Time, due []int) {
 				max(answer.retryAfter, self.settings.MinRetryAfter),
 				self.settings.MaxBackoff,
 			))
+		case outcome == extenderActivateRefused && answer.signalingNotConnected:
+			// the operator could not reach this extender's client, which was
+			// connected or about to be: the family's test never ran, so it says
+			// nothing of a nat
+			schedule.hold(now, self.settings)
 		case outcome == extenderActivateRefused && answer.keyOtherNetwork:
 			// another network holds the key (C2c), which no wait changes: the
 			// family waits for its tick, and its hold stays as it was
@@ -1963,7 +2009,7 @@ func (self *ExtenderActivator) activateFamily(
 		// back, so it is skipped rather than refused (G3)
 		return extenderActivateAnswer{outcome: extenderActivateSkipped}
 	}
-	if message := extenderActivateCarrierFailure(carriers); message != "" {
+	if message := self.carrierFailure(carriers); message != "" {
 		self.recordCarrierHeld(ipVersion, now, message)
 		return extenderActivateAnswer{outcome: extenderActivateCarrierHeld}
 	}
@@ -2008,7 +2054,9 @@ const extenderActivateTokenRefusedMessage = "the operator refused this extender'
 
 // Whether a family's last error is the carrier's, rather than an answer of the operator.
 func extenderActivateCarrierFailureMessage(message string) bool {
-	return message == extenderActivateNoCarrierMessage || message == extenderActivateNoTcpCarrierMessage
+	return message == extenderActivateNoCarrierMessage ||
+		message == extenderActivateNoTcpCarrierMessage ||
+		message == extenderActivateNoSignalingMessage
 }
 
 // The measurement request a post carries (lag.dev/PLAN.md C4): what the
@@ -2087,7 +2135,7 @@ func (self *ExtenderActivator) activateFallback(carriers []string, dnsPorts []in
 	if !self.ipVersionSupported(4) && !self.ipVersionSupported(6) {
 		return extenderActivateAnswer{outcome: extenderActivateSkipped}
 	}
-	if message := extenderActivateCarrierFailure(carriers); message != "" {
+	if message := self.carrierFailure(carriers); message != "" {
 		self.recordCarrierHeld(0, now, message)
 		return extenderActivateAnswer{outcome: extenderActivateCarrierHeld}
 	}
@@ -2222,6 +2270,8 @@ func (self *ExtenderActivator) activateUrl(
 			retryAfter:      retryAfter,
 			keyOtherNetwork: result.KeyHeldByAnotherNetwork(),
 			unreachable:     result.RequiredTestUnreachable(),
+
+			signalingNotConnected: result.signalingNotConnected(),
 		}
 	}
 
@@ -2454,7 +2504,11 @@ func (self *ExtenderActivator) recordCarrierHeld(ipVersion int, now time.Time, m
 		return
 	}
 	for _, family := range families {
-		family.LastActivationTime = now
+		if message != extenderActivateNoSignalingMessage {
+			// a host whose client is still connecting has not tried yet, which is
+			// setting up and not a failure
+			family.LastActivationTime = now
+		}
 		family.LastError = message
 		family.LastRefused = false
 	}

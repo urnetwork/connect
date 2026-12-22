@@ -735,7 +735,7 @@ type ClientStrategy struct {
 	// the owner's ledger of the API response bodies being read with the
 	// strategy's share of it, and the body capacity reads held past it
 	// (net_http_body_ledger.go)
-	responseBodyBudget            atomic.Pointer[responseBodyLedgerShare]
+	responseBodyBudget            apiLedger
 	responseBodyOverflowByteCount atomic.Int64
 	// the owner's measured memory backstop, nil for none
 	// (SetMemoryBackstop, memory_backstop.go)
@@ -4844,7 +4844,7 @@ type clientDialer struct {
 	// window of the api client this dialer builds
 	// (responseBodyHttp2StreamWindowByteCount); nil outside a strategy. Set
 	// before the dialer joins the strategy and never changed.
-	responseBodyShare *atomic.Pointer[responseBodyLedgerShare]
+	responseBodyShare *apiLedger
 	// Retired dialers can still be held by an evaluation snapshot. They may
 	// finish an acquired request, but must never construct another HTTP pool.
 	retired bool

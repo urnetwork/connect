@@ -20,9 +20,10 @@ func WakeupAfter(d time.Duration, epoch time.Duration) <-chan time.Time {
 // resetWakeupTimer resets a reusable timer onto the regular wakeup schedule.
 // It is for hot selects where another arm often wins; constructing WakeupAfter
 // there would abandon one newly allocated timer per message.
-func resetWakeupTimer(timer *time.Timer, d time.Duration, epoch time.Duration) {
+// offset shifts the schedule; zero is the wall-clock one.
+func resetWakeupTimer(timer *time.Timer, d time.Duration, epoch time.Duration, offset time.Duration) {
 	now := time.Now()
-	timer.Reset(WakeupTime(now.Add(d), epoch).Sub(now))
+	timer.Reset(wakeupTimeWithOffset(now.Add(d), epoch, offset).Sub(now))
 }
 
 func WakeupTime(t time.Time, epoch time.Duration) time.Time {
