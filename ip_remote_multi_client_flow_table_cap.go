@@ -167,7 +167,7 @@ func (self *RemoteUserNatMultiClient) removeFlowUpdateWithLock(update *multiClie
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) touchFlowUpdateWithLock(update *multiClientChannelUpdate, now time.Time) {
-	update.activityTime = now
+	update.activityTime = monotonicTimeOf(now)
 	order := update.flowOrder
 	if order == nil {
 		return
@@ -202,7 +202,7 @@ func flowTableCapRank(update *multiClientChannelUpdate, class int, now time.Time
 		return 1
 	case !update.receivedInbound.Load():
 		return 1
-	case 0 < liveTimeout && liveTimeout <= now.Sub(update.activityTime):
+	case 0 < liveTimeout && liveTimeout <= now.Sub(update.activityTime.time()):
 		return 1
 	default:
 		return 2
@@ -231,7 +231,7 @@ func (self *RemoteUserNatMultiClient) flowTableCapVictimWithLock(now time.Time) 
 			continue
 		}
 		rank := flowTableCapRank(update, class, now, liveTimeout)
-		if victim == nil || rank < victimRank || rank == victimRank && update.activityTime.Before(victim.activityTime) {
+		if victim == nil || rank < victimRank || rank == victimRank && update.activityTime.time().Before(victim.activityTime.time()) {
 			victim, victimRank = update, rank
 		}
 	}

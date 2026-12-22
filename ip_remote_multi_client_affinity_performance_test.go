@@ -102,12 +102,12 @@ func recordAffinityPerformanceTestSample(
 	}
 	path := affinityPerformanceTestPath(sourcePort)
 	update := newMultiClientChannelUpdate(context.Background(), path)
-	update.openTime = time.Now().Add(-activeDuration)
-	update.activityTime = time.Now()
+	update.openTime = monotonicTimeOf(time.Now().Add(-activeDuration))
+	update.activityTime = monotonicTimeOf(time.Now())
 	update.receivedInbound.Store(true)
 	update.affinityIp4Paths.add((&IpPath{ServerName: "bloomberg.com"}).ToIp4Path())
 
-	start := update.openTime
+	start := update.openTime.time()
 	update.ackPerformance.observe(start, true, 1_000_000)
 	if 0 < ackedBytes {
 		update.ackPerformance.observe(start.Add(time.Millisecond), true, 1_000_000+ackedBytes)
@@ -125,14 +125,14 @@ func attachLiveAffinityPerformanceTestSample(
 ) *multiClientChannelUpdate {
 	path := affinityPerformanceTestPath(sourcePort)
 	update := newMultiClientChannelUpdate(context.Background(), path)
-	update.openTime = time.Now().Add(-activeDuration)
-	update.activityTime = time.Now()
+	update.openTime = monotonicTimeOf(time.Now().Add(-activeDuration))
+	update.activityTime = monotonicTimeOf(time.Now())
 	update.receivedInbound.Store(true)
 	update.selectAffinityClient(client)
 	update.affinityIp4Paths.add((&IpPath{ServerName: "bloomberg.com"}).ToIp4Path())
-	update.ackPerformance.observe(update.openTime, true, 1_000_000)
+	update.ackPerformance.observe(update.openTime.time(), true, 1_000_000)
 	if 0 < ackedBytes {
-		update.ackPerformance.observe(update.openTime.Add(time.Millisecond), true, 1_000_000+ackedBytes)
+		update.ackPerformance.observe(update.openTime.time().Add(time.Millisecond), true, 1_000_000+ackedBytes)
 	}
 	if parent.clientUpdates == nil {
 		parent.clientUpdates = map[*multiClientChannel]map[*multiClientChannelUpdate]bool{}
@@ -517,11 +517,11 @@ func TestPerformanceAwareAffinityChecksLiveDonorBeforeInheriting(t *testing.T) {
 	donorPath := affinityPerformanceTestPath(44335)
 	donorUpdate := newMultiClientChannelUpdate(context.Background(), donorPath)
 	defer donorUpdate.Close()
-	donorUpdate.openTime = time.Now().Add(-time.Second)
+	donorUpdate.openTime = monotonicTimeOf(time.Now().Add(-time.Second))
 	donorUpdate.receivedInbound.Store(true)
 	donorUpdate.selectAffinityClient(donor)
-	donorUpdate.ackPerformance.observe(donorUpdate.openTime, true, 1_000_000)
-	donorUpdate.ackPerformance.observe(donorUpdate.openTime.Add(time.Millisecond), true, 1_025_000)
+	donorUpdate.ackPerformance.observe(donorUpdate.openTime.time(), true, 1_000_000)
+	donorUpdate.ackPerformance.observe(donorUpdate.openTime.time().Add(time.Millisecond), true, 1_025_000)
 	parent.ip4PathUpdates[donorPath.ToIp4Path()] = donorUpdate
 
 	fresh := newMultiClientChannelUpdate(context.Background(), affinityPerformanceTestPath(44336))
@@ -581,11 +581,11 @@ func TestAffinityPerformanceTableIsBoundedAndExpires(t *testing.T) {
 	}
 	for i := 0; i < affinityPerformanceMaxEntries+10; i++ {
 		update := newMultiClientChannelUpdate(context.Background(), affinityPerformanceTestPath(45000+i))
-		update.openTime = time.Now().Add(-time.Second)
-		update.activityTime = time.Now()
+		update.openTime = monotonicTimeOf(time.Now().Add(-time.Second))
+		update.activityTime = monotonicTimeOf(time.Now())
 		update.receivedInbound.Store(true)
 		update.affinityIp4Paths.add((&IpPath{ServerName: "video" + strconv.Itoa(i) + ".example"}).ToIp4Path())
-		update.ackPerformance.observe(update.openTime, true, 1000)
+		update.ackPerformance.observe(update.openTime.time(), true, 1000)
 		parent.recordAffinityPerformance(update, client)
 		update.Close()
 	}

@@ -187,7 +187,7 @@ func TestAffinityMaxTimeDelayedSelectionKeepsCreationBoundary(t *testing.T) {
 		for _, version := range []int{4, 6} {
 			parent := affinityTimeTestParent(t)
 			old, _, _ := parent.sendUpdate(affinityTimeTestPath(version, 44000), flowPin{})
-			created := old.openTime
+			created := old.openTime.time()
 			time.Sleep(30 * time.Second)
 			donor := &multiClientChannel{
 				ctx: parent.ctx, settings: parent.settings, healthy: true,
@@ -664,7 +664,7 @@ func TestAffinityMaxTimeFlowRetainedBeforeFiveMinutes(t *testing.T) {
 		udpPath.Protocol, udpPath.Syn = IpProtocolUdp, false
 		udp, _, _ := parent.sendUpdate(udpPath, flowPin{})
 		tcp, _, _ := parent.sendUpdate(affinityTimeTestPath(version, 44002), flowPin{})
-		udp.activityTime, tcp.activityTime = now, now
+		udp.activityTime, tcp.activityTime = monotonicTimeOf(now), monotonicTimeOf(now)
 		retired, delay, live := parent.detachIdleFlows(now.Add(299 * time.Second))
 		if len(retired) != 0 || !live || delay != time.Second || udp.IsDone() || tcp.IsDone() {
 			t.Fatal("default flow retired before the five-minute boundary")

@@ -4721,9 +4721,9 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 		if update == nil || update.IsDone() || (!includeOrdinary && !update.pinned) {
 			continue
 		}
-		createTime := update.activityTime
+		createTime := update.activityTime.time()
 		if createTime.IsZero() {
-			createTime = update.openTime
+			createTime = update.openTime.time()
 		}
 		for _, affinityPath := range update.affinityIp4Paths {
 			paths := ip4[affinityPath]
@@ -4739,9 +4739,9 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 		if update == nil || update.IsDone() || (!includeOrdinary && !update.pinned) {
 			continue
 		}
-		createTime := update.activityTime
+		createTime := update.activityTime.time()
 		if createTime.IsZero() {
-			createTime = update.openTime
+			createTime = update.openTime.time()
 		}
 		for _, affinityPath := range update.affinityIp6Paths {
 			paths := ip6[affinityPath]
@@ -6417,12 +6417,12 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 				candidates = append(candidates, update)
 			}
 			slices.SortFunc(candidates, func(a, b *multiClientChannelUpdate) int {
-				return a.activityTime.Compare(b.activityTime)
+				return a.activityTime.time().Compare(b.activityTime.time())
 			})
 			trimCount := min(excess, len(candidates))
 			for _, update := range candidates[:trimCount] {
-				if now.Sub(update.activityTime) < stickyIdle {
-					rememberDeadline(candidates[trimCount-1].activityTime.Add(stickyIdle))
+				if now.Sub(update.activityTime.time()) < stickyIdle {
+					rememberDeadline(candidates[trimCount-1].activityTime.time().Add(stickyIdle))
 					break
 				}
 				stickyTrim[update] = true
@@ -6442,7 +6442,7 @@ func (self *RemoteUserNatMultiClient) detachIdleFlows(now time.Time) (
 			rememberDeadline(deadline)
 			continue
 		}
-		deadline := update.activityTime.Add(sequenceIdleTimeoutWithSettings(update.ipPath, reliabilitySettings))
+		deadline := update.activityTime.time().Add(sequenceIdleTimeoutWithSettings(update.ipPath, reliabilitySettings))
 		if !stickyTrim[update] && !update.IsDone() && now.Before(deadline) {
 			rememberDeadline(deadline)
 			continue
@@ -13148,7 +13148,7 @@ type multiClientChannelUpdate struct {
 	// the affinity-performance learner; no timer or goroutine is retained per
 	// flow. Construction initializes it, and a same-tuple fresh SYN resets it
 	// under stateLock with the other generation state.
-	openTime time.Time
+	openTime monotonicTime
 
 	// client is the channel this flow is committed to. it is read on the
 	// per-packet hot path (egress send target, ingress steady-state match) and
@@ -13224,7 +13224,7 @@ type multiClientChannelUpdate struct {
 	// attempt or generation from lending silence to a later local offer.
 	// All guarded by stateLock.
 	// synWaitSynNumber is below, packed beside the dial failure flags.
-	synWaitStart     time.Time
+	synWaitStart     monotonicTime
 	synWaitClient    *multiClientChannel
 	synWaitSelection *multiClientAffinitySelection
 	// synWaitSendCount counts probe observations after accepted custody armed
@@ -13250,17 +13250,18 @@ type multiClientChannelUpdate struct {
 	// Whether this attempt claimed its service refresh
 	// (ip_remote_multi_client_service_refresh.go); packed beside the flag
 	// above, with the SYN number of the dial wait's clock (synWaitStart),
-	// which keeps the generation in its 1024-byte allocation class: 1016
+	// which keeps the generation in its 896-byte allocation class: 888
 	// bytes, since the runtime adds an 8-byte header to an object of its
-	// size. One byte more costs every flow 128.
+	// size. One byte more costs every flow 128. The generation's times are
+	// monotonicTime for the same reason.
 	serviceRefreshRequested bool
 	synWaitSynNumber        uint32
 	// Source-observed attempt time/version, independent of collapse replay.
-	discoveryAttemptStarted time.Time
+	discoveryAttemptStarted monotonicTime
 	discoveryAttemptStamp   atomic.Uint64
 	// The source's latest native SYN, a same-ISN retransmission included, and
 	// never a paid replay. Publication reads its silence. Guarded by stateLock.
-	nativeSynOfferTime time.Time
+	nativeSynOfferTime monotonicTime
 	// Exact optional acquisition lineage survives metadata successors and
 	// receive-cache release; a new native attempt invalidates it.
 	serviceRefreshLineage        atomic.Uint64
@@ -13283,7 +13284,7 @@ type multiClientChannelUpdate struct {
 
 	// activityTime is guarded by the parent stateLock (written during the path
 	// map lookup in send/receiveUpdate).
-	activityTime time.Time
+	activityTime monotonicTime
 	// The parent's activity order this generation is linked in while
 	// flowUpdates holds it, and its neighbours there
 	// (ip_remote_multi_client_flow_table_cap.go). Guarded by the parent
@@ -13301,7 +13302,7 @@ type multiClientChannelUpdate struct {
 	// sequenceTime is the last successful admission time. It bounds duplicate
 	// suppression only with an explicit positive TcpCollapseMaxHold override;
 	// the default lifetime hold does not expire. Guarded by stateLock.
-	sequenceTime      time.Time
+	sequenceTime      monotonicTime
 	ackSequenceNumber uint32 // guarded by stateLock
 	// tcpWindowSize is the last successfully committed raw advertised receive
 	// window. A pure ACK can keep both sequence numbers unchanged while
@@ -13411,7 +13412,7 @@ func newMultiClientChannelUpdate(ctx context.Context, ipPath *IpPath) *multiClie
 	}
 	update := &multiClientChannelUpdate{
 		parentCtx: ctx,
-		openTime:  createTime,
+		openTime:  monotonicTimeOf(createTime),
 		client:    multiClientAffinityBinding{originTime: createTime},
 		ipPath:    ipPath,
 	}
@@ -13551,7 +13552,7 @@ func (self *multiClientChannelUpdate) startSynWaitWithLock(client *multiClientCh
 		self.synWaitClient = client
 		self.synWaitSelection = selection
 		self.synWaitSynNumber = ipPath.SequenceNumber
-		self.synWaitStart = admittedAt
+		self.synWaitStart = monotonicTimeOf(admittedAt)
 		self.synWaitSendCount = 1
 	}
 }
@@ -13566,7 +13567,7 @@ func (self *multiClientChannelUpdate) restartSynWaitWithLock(client *multiClient
 	self.synWaitClient = client
 	self.synWaitSelection = selection
 	self.synWaitSynNumber = ipPath.SequenceNumber
-	self.synWaitStart = admittedAt
+	self.synWaitStart = monotonicTimeOf(admittedAt)
 	self.synWaitSendCount = 1
 }
 
@@ -13593,8 +13594,8 @@ func (self *multiClientChannelUpdate) synWaitExceeded(client *multiClientChannel
 	if !dialProbeAwaitsResponse(ipPath, self.synWaitSendCount) {
 		return false
 	}
-	if timeout <= now.Sub(self.synWaitStart) {
-		self.synWaitStart = now
+	if timeout <= now.Sub(self.synWaitStart.time()) {
+		self.synWaitStart = monotonicTimeOf(now)
 		return true
 	}
 	return false
@@ -13647,7 +13648,7 @@ func (self *multiClientChannelUpdate) resetSequenceWithLock(sendPacket *parsedPa
 	self.sequenceNumber = ipPath.SequenceNumber
 	self.tcpWindowSize = ipPath.TcpWindowSize
 	self.sequencePacketCount = 0
-	self.sequenceTime = time.Now()
+	self.sequenceTime = monotonicTimeOf(time.Now())
 }
 
 // A real new source cohort clears both close directions. Candidate promotion
@@ -13662,7 +13663,7 @@ func (self *multiClientChannelUpdate) resetSynGenerationWithLock(sequence uint32
 	self.egressAckSequence, self.ingressAckSequence = 0, 0
 	self.egressFinSeen, self.ingressFinSeen = false, false
 	self.egressAckSeen, self.ingressAckSeen = false, false
-	self.openTime = time.Now()
+	self.openTime = monotonicTimeOf(time.Now())
 	self.ackPerformance.reset()
 	if self.synGenerationSeen || self.sequencePacketCount != 0 {
 		self.receivedInbound.Store(false)
@@ -13757,7 +13758,7 @@ func (self *multiClientChannelUpdate) updateSequenceWithLock(sendPacket *parsedP
 	if now.IsZero() {
 		now = time.Now()
 	}
-	self.sequenceTime = now
+	self.sequenceTime = monotonicTimeOf(now)
 	self.updateMaterializedSequenceWithLock(sendPacket)
 }
 
@@ -13947,7 +13948,7 @@ func (self *multiClientChannelUpdate) releaseSequenceHoldWithLock(maxHold time.D
 	}
 
 	now := time.Now()
-	if now.Sub(self.sequenceTime) < maxHold {
+	if now.Sub(self.sequenceTime.time()) < maxHold {
 		return false
 	}
 	return true
@@ -14122,7 +14123,7 @@ func (self *multiClientChannelUpdate) noteConnectAttempt(ipPath *IpPath) {
 	if !ipPath.Syn || ipPath.Ack {
 		return
 	}
-	self.nativeSynOfferTime = time.Now()
+	self.nativeSynOfferTime = monotonicTimeOf(time.Now())
 	end := tcpPacketNextSequenceNumberWithPayloadByteCount(ipPath, ipPath.TcpPayloadByteCount)
 	if self.dialFailedSynSeen && self.dialFailedSyn == ipPath.SequenceNumber {
 		if 0 < int32(end-self.dialFailedSynEnd) {
@@ -14132,7 +14133,7 @@ func (self *multiClientChannelUpdate) noteConnectAttempt(ipPath *IpPath) {
 	}
 	self.serviceRefreshRequested = false
 	self.serviceRefreshLineage.Store(0)
-	self.discoveryAttemptStarted = time.Now()
+	self.discoveryAttemptStarted = monotonicTimeOf(time.Now())
 	self.discoveryAttemptStamp.Add(1)
 	self.dialFailedSynSeen, self.dialFailedSyn, self.dialFailedSynEnd = true, ipPath.SequenceNumber, end
 	self.dialFailedClients = nil

@@ -37,8 +37,8 @@ func TestFlowReaperUDPPreviousPeerGenerationKeepsOriginalPort(t *testing.T) {
 	defer fresh.Close()
 	// Advance only the explicit reaper clock; never wait for a wall timer.
 	started := time.Unix(1234567890, 0)
-	old.activityTime = started
-	fresh.activityTime = started.Add(119 * time.Second)
+	old.activityTime = monotonicTimeOf(started)
+	fresh.activityTime = monotonicTimeOf(started.Add(119 * time.Second))
 	deadline := started.Add(settings.SequenceIdleTimeout)
 	retired, delay, live := parent.detachIdleFlows(deadline.Add(-time.Nanosecond))
 	if len(retired) != 0 || !live || delay != time.Nanosecond {
@@ -124,7 +124,7 @@ func TestDetachIdleFlowsCleansRoutingAndPreservesNextDeadline(t *testing.T) {
 
 	expiredPath := flowReaperTestPath(4, IpProtocolUdp, 41001)
 	expired := newMultiClientChannelUpdate(ctx, expiredPath)
-	expired.activityTime = now.Add(-2 * time.Minute)
+	expired.activityTime = monotonicTimeOf(now.Add(-2 * time.Minute))
 	expiredKey := expiredPath.ToIp4Path()
 	affinityKey := (&IpPath{Version: 4, DestinationIp: expiredPath.DestinationIp}).ToIp4Path()
 	expired.affinityIp4Paths.add(affinityKey)
@@ -137,7 +137,7 @@ func TestDetachIdleFlowsCleansRoutingAndPreservesNextDeadline(t *testing.T) {
 
 	livePath := flowReaperTestPath(6, IpProtocolTcp, 41002)
 	live := newMultiClientChannelUpdate(ctx, livePath)
-	live.activityTime = now
+	live.activityTime = monotonicTimeOf(now)
 	liveKey := livePath.ToIp6Path()
 	parent.ip6PathUpdates[liveKey] = live
 	parent.flowUpdates[live] = true
@@ -180,7 +180,7 @@ func TestFlowReaperExpiresFlowsWithoutPerFlowWaiters(t *testing.T) {
 	parent := flowReaperTestParent(ctx, settings)
 	path := flowReaperTestPath(4, IpProtocolUdp, 42001)
 	update := newMultiClientChannelUpdate(ctx, path)
-	update.activityTime = time.Now()
+	update.activityTime = monotonicTimeOf(time.Now())
 	key := path.ToIp4Path()
 	parent.ip4PathUpdates[key] = update
 	parent.flowUpdates[update] = true
@@ -237,7 +237,7 @@ func TestFlowReaperBoundsStickyExitWithOldestIdleFlows(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		path := flowReaperTestPath(4, IpProtocolTcp, 45000+i)
 		update := newMultiClientChannelUpdate(ctx, path)
-		update.activityTime = now.Add(-time.Duration(40-i*15) * time.Second)
+		update.activityTime = monotonicTimeOf(now.Add(-time.Duration(40-i*15) * time.Second))
 		update.client.Store(client)
 		parent.ip4PathUpdates[path.ToIp4Path()] = update
 		parent.flowUpdates[update] = true

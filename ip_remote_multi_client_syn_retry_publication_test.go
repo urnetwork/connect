@@ -222,7 +222,7 @@ func newSynPublicationPacketFixture(t *testing.T, version int, partial bool, con
 	if partial {
 		f.update.stateLock.Lock()
 		partialRace = f.update.race
-		observedAt = f.update.discoveryAttemptStarted.Add(inferredDialFailureTimeout)
+		observedAt = f.update.discoveryAttemptStarted.time().Add(inferredDialFailureTimeout)
 		f.update.stateLock.Unlock()
 		before := observedAt.Add(-time.Nanosecond)
 		f.h.sleep(before.Sub(time.Now()))

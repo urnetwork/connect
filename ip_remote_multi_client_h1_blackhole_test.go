@@ -35,7 +35,7 @@ func bindH1MediaFlow(
 	update := newMultiClientChannelUpdate(parent.ctx, path)
 	update.selectAffinityClient(client)
 	update.receivedInbound.Store(true)
-	update.activityTime = now
+	update.activityTime = monotonicTimeOf(now)
 	pathKey := path.ToIp4Path()
 	update.affinityIp4Paths.add(affinityKey)
 	parent.ip4PathUpdates[pathKey] = update

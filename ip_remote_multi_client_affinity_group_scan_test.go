@@ -397,7 +397,7 @@ func BenchmarkAffinityGroupScan(b *testing.B) {
 				// an old member: its origin and its entry are both minutes old
 				joinTime = old.Add(time.Duration(i) * time.Millisecond)
 				update.client.originTime = joinTime
-				update.openTime = joinTime
+				update.openTime = monotonicTimeOf(joinTime)
 			}
 			update.selectAffinityClient(exit)
 			parent.setIp4PathUpdateWithLock(path.ToIp4Path(), update)
@@ -465,7 +465,7 @@ func BenchmarkFlowReaperPass(b *testing.B) {
 		parent.reliabilityMetrics = newReliabilityMetrics()
 		for i := range memberCount {
 			update := newMultiClientChannelUpdate(ctx, affinityTimeTestPath(4, 10000+i))
-			update.activityTime = time.Now()
+			update.activityTime = monotonicTimeOf(time.Now())
 			parent.flowUpdates[update] = true
 		}
 		b.Run(fmt.Sprintf("flows%d", memberCount), func(b *testing.B) {
