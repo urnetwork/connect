@@ -323,7 +323,8 @@ func (self *ReceiveSequence) sendImmediateDeliveryAck(ack sequenceAck) {
 // Called after ordinary identity decoding, and before reorder/Head mutation.
 // A future unknown contract is not registered here: its Pack is received in
 // order, once ordered authority exists. So is one that finds no room for early
-// delivery (receiveImmediateInOrder) or whose contract cannot pay for it.
+// delivery (receiveImmediateInOrder), one its contract cannot pay for, and a
+// copy of one that is held.
 func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool) {
 	if !item.deliverImmediately || !item.ack {
 		return false, false
