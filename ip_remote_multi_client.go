@@ -13218,10 +13218,10 @@ type multiClientChannelUpdate struct {
 	// The exact selection receipt and TCP SYN number prevent an old provider
 	// attempt or generation from lending silence to a later local offer.
 	// All guarded by stateLock.
+	// synWaitSynNumber is below, packed beside the dial failure flags.
 	synWaitStart     time.Time
 	synWaitClient    *multiClientChannel
 	synWaitSelection *multiClientAffinitySelection
-	synWaitSynNumber uint32
 	// synWaitSendCount counts probe observations after accepted custody armed
 	// the clock. Past dialProbeMaxSends the existing UDP ambiguity budget
 	// treats the flow as a one-way stream. It is not a delivery counter.
@@ -13244,8 +13244,12 @@ type multiClientChannelUpdate struct {
 	dialFailedSynSeen bool
 	// Whether this attempt claimed its service refresh
 	// (ip_remote_multi_client_service_refresh.go); packed beside the flag
-	// above, which keeps the generation in its 1024-byte allocation class.
+	// above, with the SYN number of the dial wait's clock (synWaitStart),
+	// which keeps the generation in its 1024-byte allocation class: 1016
+	// bytes, since the runtime adds an 8-byte header to an object of its
+	// size. One byte more costs every flow 128.
 	serviceRefreshRequested bool
+	synWaitSynNumber        uint32
 	// Source-observed attempt time/version, independent of collapse replay.
 	discoveryAttemptStarted time.Time
 	discoveryAttemptStamp   atomic.Uint64
@@ -13324,7 +13328,6 @@ type multiClientChannelUpdate struct {
 	sequenceClaims         *parsedPacketGroup
 	sequenceClaimsTail     *parsedPacketGroup
 	sequenceReleasedClaims atomic.Pointer[parsedPacketGroup]
-	sequenceCloseReady     atomic.Bool
 	sequenceParent         *RemoteUserNatMultiClient
 	// Only a scalar close barrier spans a SYN offer; no packet or descriptor
 	// is linked before admission. The existing public-send defer releases it.
@@ -13362,6 +13365,9 @@ type multiClientChannelUpdate struct {
 	ingressFinSeen     bool   // guarded by stateLock
 	egressAckSeen      bool   // guarded by stateLock
 	ingressAckSeen     bool   // guarded by stateLock
+	// The connection closed; the generation ends once no pending claim or SYN
+	// offer holds it (releaseCollapseClaims). Packed beside the flags above.
+	sequenceCloseReady atomic.Bool
 
 	// The affinity groups the generation joined (affinityGroupSet). Guarded
 	// by the parent stateLock (creation only).

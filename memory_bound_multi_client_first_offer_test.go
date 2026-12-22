@@ -351,6 +351,17 @@ func TestMultiClientFirstOfferOfAPacketRunKeepsTheGenerationsPathApart(t *testin
 	}
 }
 
+// The flow's generation is an object of over 512 bytes with pointers, which
+// the runtime allocates with an 8-byte header, so its 1024-byte class holds
+// 1016. At 1032 bytes each generation took 1152.
+func TestMultiClientGenerationFitsItsAllocationClass(t *testing.T) {
+	const headerByteCount = 8
+	const classByteCount = 1024
+	if byteCount := unsafe.Sizeof(multiClientChannelUpdate{}) + headerByteCount; classByteCount < byteCount {
+		t.Fatalf("a generation takes %d bytes with its header, past its %d-byte class: the next class costs every flow 128 more", byteCount, classByteCount)
+	}
+}
+
 // The send's callback was handed to a function value, the test hook of
 // sendClientPath, so the callback, the one it wraps and the variables it
 // writes were on the heap for every packet group, 232 bytes. A first offer
