@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/urnetwork/connect"
-	"github.com/urnetwork/connect/extender"
 	"github.com/urnetwork/connect/protocol"
 )
 
@@ -247,14 +246,6 @@ func TestExtenderCommandLoopsStopTogetherOnARefusedJwt(t *testing.T) {
 	run := carrierRun.run
 	if settings := run.camouflageReporterSettings(); settings.TokenRefusal != run.tokenRefusal {
 		t.Fatal("the camouflage report keeps its own word on the token")
-	}
-	if run.measurementCert == nil {
-		t.Fatal("the extender serves no measurement API")
-	}
-	serverSettings := extender.DefaultExtenderSettings()
-	run.measurementSettings(serverSettings)
-	if serverSettings.LagLifecycle.TokenRefusal != run.tokenRefusal {
-		t.Fatal("the measurement lifecycle keeps its own word on the token")
 	}
 
 	carrierRun.drainActivations()

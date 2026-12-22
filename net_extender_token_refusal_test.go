@@ -351,7 +351,7 @@ func TestExtenderCamouflageReporterStopsWhileItsTokenIsRefused(t *testing.T) {
 	if post.byJwt != testSignedInJwt {
 		t.Fatalf("posted with %q", post.byJwt)
 	}
-	if client := post.args(t).Client; client == nil || client.RefusedCount != 3 {
+	if client := post.args(t).Client; client == nil || client.Refused != 3 {
 		t.Fatalf("client counts = %+v, expected the three counted meanwhile", client)
 	}
 	post.answer(ExtenderCamouflageReportAccepted)
