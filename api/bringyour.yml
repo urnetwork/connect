@@ -21548,6 +21548,14 @@ components:
             Zcash, Monero, TAO, Bitcoin or ETH) whose grace has not ended;
             absent when there is none.
           $ref: "#/components/schemas/CryptoTerm"
+        crypto_other_plan:
+          description: |
+            Another Pro plan of the network that renewed when its crypto plan
+            was credited: turned off by the server, or for the customer to
+            cancel. Absent before the credit, when no other plan renewed, when
+            the customer had canceled it already, and from older servers. With
+            several plans, one that still renews is named first.
+          $ref: "#/components/schemas/CryptoOtherPlan"
 
     Subscription:
       type: object
@@ -30663,6 +30671,52 @@ components:
           items:
             $ref: "#/components/schemas/CryptoPaymentAsset"
 
+    CryptoOtherPlan:
+      type: object
+      description: |
+        A plan that renews beside a credited crypto plan. The server turns its
+        renewal off where it can (a card plan or trial, Google Play, Gamma);
+        only the customer can cancel one in the App Store.
+      required:
+        - store
+        - trial
+        - renewal_off
+        - credit_time
+        - end_time
+        - manage_url
+      properties:
+        store:
+          type: string
+          enum:
+            - stripe
+            - apple
+            - google
+            - gamma
+        trial:
+          type: boolean
+          description: The other plan is a free trial.
+        renewal_off:
+          type: boolean
+          description: |
+            `true`: the server turned the renewal off for this payment, sent
+            for 30 days after `credit_time`. `false`: the plan still renews,
+            and the customer has to cancel it at `manage_url`; sent for as long
+            as it renews.
+        credit_time:
+          type: string
+          format: date-time
+          description: |
+            When the crypto payment was credited. The same for every answer
+            about it, so a client can remember that a notice was closed.
+        end_time:
+          type: string
+          format: date-time
+          description: |
+            When the other plan's paid time or trial ends, and its next charge
+            while it renews.
+        manage_url:
+          type: string
+          description: Where the customer manages the other plan.
     CryptoTerm:
       type: object
       description: |
