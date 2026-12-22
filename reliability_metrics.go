@@ -200,8 +200,8 @@ type reliabilityMetrics struct {
 	groupsFollowed  atomic.Uint64
 	groupsScattered atomic.Uint64
 
-	// the blackhole verdicts that removed an exit, by reason, by the distinct
-	// destinations of their evidence, and by whether the provider signaled a
+	// the removals of an exit on its evidence, by reason, by the distinct
+	// destinations of that evidence, and by whether the provider signaled a
 	// dial failure on the exit while the evidence built up or said nothing
 	// (VerdictRemovalCounts). Written once per removal, never per packet.
 	verdictRemovals [verdictRemovalReasonCount][verdictRemovalDestinationBucketCount][2]atomic.Uint64
@@ -210,7 +210,9 @@ type reliabilityMetrics struct {
 	pending     map[recoveryKey]pendingRecovery
 }
 
-// A blackhole verdict reason, as the removal counters break removals down.
+// Why an exit was removed on its evidence, as the removal counters break
+// removals down: a blackhole verdict, or the window's resize pass. The values
+// are read across builds (the sdk's, by position), so a new one goes last.
 type VerdictRemovalReason int
 
 const (
@@ -221,6 +223,9 @@ const (
 	// connects go unanswered and the exit has established nothing
 	// (no-receive-syn)
 	VerdictRemovalNoReceiveSyn
+	// no verdict: the resize pass found the exit unhealthy, sent to and
+	// returning nothing or the reverse, for its whole bound
+	VerdictRemovalUnhealthy
 	verdictRemovalReasonCount
 )
 
@@ -228,13 +233,16 @@ const (
 // three or more distinct destinations.
 const verdictRemovalDestinationBucketCount = 3
 
-// VerdictRemovalCounts are the blackhole verdicts that removed an exit:
-// [reason][destinations][signaled]. destinations is the bucket of the distinct
-// destinations of the evidence (0: one or none, 1: two, 2: three or more): of
-// the unanswered connect attempt for no-receive-syn, of the stats window's
-// unanswered receive offers for no-receive-ack and of its sends for
-// no-send-ack. signaled is 1 when the provider signaled a dial failure on the
-// exit while the evidence built up, 0 when it said nothing.
+// VerdictRemovalCounts are the removals of an exit on its evidence, by a
+// blackhole verdict or as unhealthy: [reason][destinations][signaled].
+// destinations is the bucket of the distinct destinations of the evidence (0:
+// one or none, 1: two, 2: three or more): of the unanswered connect attempt for
+// no-receive-syn, of the stats window's unanswered receive offers for
+// no-receive-ack, of its sends for no-send-ack, and those the exit is silent to
+// for unhealthy (unhealthySilentDestinationCount), whose bucket 0 is what a bar
+// of two destinations would have kept. signaled is 1 when the provider signaled
+// a dial failure on the exit while the evidence built up, 0 when it said
+// nothing.
 type VerdictRemovalCounts [verdictRemovalReasonCount][verdictRemovalDestinationBucketCount][2]uint64
 
 // The removal count of the reason, destination bucket and signal.
@@ -349,7 +357,7 @@ func (self *reliabilityMetrics) removalDeferred() {
 	self.removalsDeferred.Add(1)
 }
 
-// verdictRemoval counts one exit removed by a blackhole verdict
+// verdictRemoval counts one exit removed on its evidence
 // (VerdictRemovalCounts).
 func (self *reliabilityMetrics) verdictRemoval(reason VerdictRemovalReason, destinations int, signaled bool) {
 	if self == nil || reason < 0 || verdictRemovalReasonCount <= reason {
@@ -761,9 +769,10 @@ type ReliabilityMetricsSnapshot struct {
 	GroupsFollowed  uint64
 	GroupsScattered uint64
 
-	// VerdictRemovals are the blackhole verdicts that removed an exit, by
-	// reason, by the distinct destinations of their evidence and by whether
-	// the provider signaled a dial failure on the exit (VerdictRemovalCounts).
+	// VerdictRemovals are the exits removed on their evidence, by a blackhole
+	// verdict or as unhealthy: by reason, by the distinct destinations of that
+	// evidence and by whether the provider signaled a dial failure on the exit
+	// (VerdictRemovalCounts).
 	VerdictRemovals VerdictRemovalCounts
 }
 
