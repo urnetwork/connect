@@ -4658,7 +4658,7 @@ func (self *PlatformTransport) runH3(
 			// the auth exchange below waits on its stream's deadlines alone, so
 			// a close, a kick or a hold ends it through the connection
 			stopCancelClose := context.AfterFunc(attemptCtx, func() {
-				conn.CloseWithError(0, "")
+				attempt.closeConn("")
 			})
 			defer stopCancelClose()
 
@@ -5031,7 +5031,7 @@ func (self *PlatformTransport) runH3(
 						closedByHold.Store(true)
 					}
 					handleCancel()
-					conn.CloseWithError(0, reason)
+					connStream.attempt.closeConn(reason)
 				})
 			})
 
@@ -5212,8 +5212,8 @@ func (self *PlatformTransport) runH3(
 				handleCancel()
 				// Like the websocket path, break blocked socket I/O before
 				// joining every owned connection worker.
-				conn.CloseWithError(0, "transport teardown")
-				// CloseWithError returns once the connection is closed, and
+				connStream.attempt.closeConn("transport teardown")
+				// closeConn returns once the connection is closed, and
 				// the first close wins its cause: the platform's client limit
 				// close reads here whichever worker saw it first
 				self.noteConnectionAuthorizationClose(ptMode, auth.ByJwt, authorizationCloseCause(context.Cause(conn.Context())))

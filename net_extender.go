@@ -1007,6 +1007,9 @@ func dialExtenderQuic(
 	return newStreamConn(
 		stream,
 		writer,
+		quicTransport,
+		policy,
+		reservation,
 		packetConn.LocalAddr(),
 		udpAddr,
 		closers,
@@ -1197,52 +1200,177 @@ func (self *bufferedConn) Read(b []byte) (int, error) {
 	return self.reader.Read(b)
 }
 
+// extenderCarrierFinishTimeout bounds how long a closed udp carrier lives on to
+// deliver what was written before its close, as long as the webrtc carrier's
+// drain (webRtcExtenderCloseDrainTimeout). It covers more than one lost packet
+// on a slow link. Nothing waits for it: Close returns at once, and a dial that
+// needs the carrier's memory ends it early (setClosing).
+const extenderCarrierFinishTimeout = 5 * time.Second
+
+// extenderCarrierSendTimeout bounds the wait for quic to send what it has
+// buffered when a finishing carrier is ended early. Only a full congestion
+// window makes it wait at all.
+const extenderCarrierSendTimeout = 50 * time.Millisecond
+
 // streamConn adapts one http3 request stream to a connection. It owns the
 // QUIC connection, transport and socket underneath, which are released in
-// reverse order on Close, so a caller that holds only the stream still frees
-// the whole carrier.
+// reverse order once the close has finished, so a caller that holds only the
+// stream still frees the whole carrier.
+//
+// Close delivers what was written before it, as closing a tcp connection does.
+// The QUIC connection's own close does not: it drops the stream data it has not
+// sent, never repeats what was lost, and makes the extender drop what it
+// received and has not read. What is written last is often the inner
+// connection's close, and a platform that never hears it keeps routing to a
+// connection that is gone until its idle timeout. So the close ends the stream,
+// and closes the QUIC connection once the extender has ended its half, which it
+// does after it has relayed everything that came before.
 type streamConn struct {
-	stream     *http3.RequestStream
-	writer     *quicSendFlightWriter
-	localAddr  net.Addr
-	remoteAddr net.Addr
-	closers    []func()
-	closeOnce  sync.Once
+	stream        *http3.RequestStream
+	writer        *quicSendFlightWriter
+	quicTransport *quic.Transport
+	memoryPolicy  extenderQuicMemoryPolicy
+	reservation   *platformTransportBudgetReservation
+	localAddr     net.Addr
+	remoteAddr    net.Addr
+	closers       []func()
+	closeOnce     sync.Once
+
+	// held for the length of a read or a write, so that the close takes the
+	// stream over only after the call it interrupted has returned
+	readLock  sync.Mutex
+	writeLock sync.Mutex
+
+	stateLock sync.Mutex
+	closed    bool
 }
 
 func newStreamConn(
 	stream *http3.RequestStream,
 	writer *quicSendFlightWriter,
+	quicTransport *quic.Transport,
+	memoryPolicy extenderQuicMemoryPolicy,
+	reservation *platformTransportBudgetReservation,
 	localAddr net.Addr,
 	remoteAddr net.Addr,
 	closers []func(),
 ) *streamConn {
 	return &streamConn{
-		stream:     stream,
-		writer:     writer,
-		localAddr:  localAddr,
-		remoteAddr: remoteAddr,
-		closers:    closers,
+		stream:        stream,
+		writer:        writer,
+		quicTransport: quicTransport,
+		memoryPolicy:  memoryPolicy,
+		reservation:   reservation,
+		localAddr:     localAddr,
+		remoteAddr:    remoteAddr,
+		closers:       closers,
 	}
 }
 
+func (self *streamConn) isClosed() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.closed
+}
+
 func (self *streamConn) Read(b []byte) (int, error) {
-	return self.stream.Read(b)
+	self.readLock.Lock()
+	defer self.readLock.Unlock()
+	if self.isClosed() {
+		return 0, net.ErrClosed
+	}
+	n, err := self.stream.Read(b)
+	if err != nil && self.isClosed() {
+		// the close interrupts a read with a deadline, which must not be taken
+		// for a path that went silent
+		err = net.ErrClosed
+	}
+	return n, err
 }
 
 func (self *streamConn) Write(b []byte) (int, error) {
-	return self.writer.Write(b)
+	self.writeLock.Lock()
+	defer self.writeLock.Unlock()
+	if self.isClosed() {
+		return 0, net.ErrClosed
+	}
+	n, err := self.writer.Write(b)
+	if err != nil && self.isClosed() {
+		err = net.ErrClosed
+	}
+	return n, err
 }
 
+// Close ends the reads and writes in progress and returns without waiting for
+// the network. The carrier is released once its close has finished, at most
+// extenderCarrierFinishTimeout later, and stays charged until then. Only with
+// no memory to charge it to is it released before Close returns, after
+// extenderCarrierSendTimeout at most.
 func (self *streamConn) Close() error {
 	self.closeOnce.Do(func() {
-		self.stream.Close()
-		self.stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
-		for i := len(self.closers) - 1; 0 <= i; i -= 1 {
-			self.closers[i]()
+		func() {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			// under the lock, so no deadline set later undoes the interruption
+			self.closed = true
+			now := time.Now()
+			self.stream.SetReadDeadline(now)
+			self.writer.SetWriteDeadline(now)
+		}()
+		finishCtx, finishCancel := context.WithTimeout(context.Background(), extenderCarrierFinishTimeout)
+		claim, charged := self.memoryPolicy.closing(self.reservation, finishCancel)
+		released := make(chan struct{})
+		go HandleError(func() {
+			defer close(released)
+			defer claim.Release()
+			defer func() {
+				finishCancel()
+				for i := len(self.closers) - 1; 0 <= i; i -= 1 {
+					self.closers[i]()
+				}
+			}()
+			if !self.finish(finishCtx) {
+				// Without a close on the wire: one would make the extender drop
+				// what it received and has not read. The extender ends the relay
+				// on the end of the stream, and the idle connection by itself.
+				self.quicTransport.Close()
+			}
+		})
+		if !charged {
+			<-released
 		}
 	})
 	return nil
+}
+
+// finish ends the stream and waits for the extender to end its half. It returns
+// false when ctx ends or the connection fails first.
+func (self *streamConn) finish(ctx context.Context) bool {
+	func() {
+		self.writeLock.Lock()
+		defer self.writeLock.Unlock()
+		self.stream.Close()
+	}()
+
+	self.readLock.Lock()
+	defer self.readLock.Unlock()
+	self.stream.SetReadDeadline(time.Time{})
+	stop := context.AfterFunc(ctx, func() {
+		self.stream.SetReadDeadline(time.Now())
+	})
+	defer stop()
+	discard := make([]byte, 4096)
+	for {
+		if _, err := self.stream.Read(discard); err == io.EOF {
+			return true
+		} else if err != nil {
+			break
+		}
+	}
+	sendCtx, sendCancel := context.WithTimeout(context.Background(), extenderCarrierSendTimeout)
+	defer sendCancel()
+	self.writer.flight.waitSent(sendCtx)
+	return false
 }
 
 func (self *streamConn) LocalAddr() net.Addr {
@@ -1254,6 +1382,11 @@ func (self *streamConn) RemoteAddr() net.Addr {
 }
 
 func (self *streamConn) SetDeadline(t time.Time) error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return net.ErrClosed
+	}
 	if err := self.writer.SetWriteDeadline(t); err != nil {
 		return err
 	}
@@ -1261,10 +1394,20 @@ func (self *streamConn) SetDeadline(t time.Time) error {
 }
 
 func (self *streamConn) SetReadDeadline(t time.Time) error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return net.ErrClosed
+	}
 	return self.stream.SetReadDeadline(t)
 }
 
 func (self *streamConn) SetWriteDeadline(t time.Time) error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return net.ErrClosed
+	}
 	return self.writer.SetWriteDeadline(t)
 }
 
