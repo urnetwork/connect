@@ -1,10 +1,13 @@
-// A Pack sent for early delivery whose contract is not known yet has the outcome
-// of an ordinary Pack.
+// A Pack sent for early delivery whose contract is not known yet, or cannot pay
+// for it, has the outcome of an ordinary Pack, whichever path it takes.
 package connect
 
 import (
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -28,6 +31,15 @@ func newImmediateContractHarness(t *testing.T) (*receiveContractBoundHarness, *r
 	return h, log
 }
 
+// The same, with no byte left in the contract.
+func newImmediateContractFullHarness(t *testing.T) (*receiveContractBoundHarness, *receiveGapTestLogger) {
+	t.Helper()
+	h, log := newImmediateContractHarness(t)
+	contract := h.sequence.receiveContract
+	h.debit(contract, false, contract.effectiveTransferByteCount, 0)
+	return h, log
+}
+
 // One pure TCP acknowledgement on the sequence's contract.
 func immediateContractPack(t *testing.T, h *receiveContractBoundHarness, number uint64, early bool) *ReceivePack {
 	t.Helper()
@@ -47,6 +59,58 @@ func immediateContractPack(t *testing.T, h *receiveContractBoundHarness, number 
 		MessageByteCount:   16,
 		TransferFrameBytes: MessagePoolGet(16),
 		ReceiveCallback:    h.client.receiveCallback,
+	}
+}
+
+func TestImmediateContractFullHasAnOrdinaryPacksOutcome(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	type outcome struct {
+		received bool
+		err      string
+		next     uint64
+		held     int
+		errors   []string
+	}
+	for _, number := range []uint64{1, 3} {
+		outcomes := map[bool]outcome{}
+		for _, early := range []bool{false, true} {
+			h, log := newImmediateContractFullHarness(t)
+			pack := immediateContractPack(t, h, number, early)
+			received, err := h.sequence.receive(pack)
+			if !received {
+				// as the worker does
+				pack.messagePoolReturn()
+			}
+			message := ""
+			if err != nil {
+				message = err.Error()
+			}
+			errors := log.messages()
+			for i := range errors {
+				// so that the two runs' lines compare
+				errors[i] = strings.ReplaceAll(errors[i], h.source.String(), "source")
+			}
+			outcomes[early] = outcome{
+				received: received, err: message, next: h.sequence.nextSequenceNumber,
+				held: h.sequence.receiveQueue.Len(), errors: errors,
+			}
+			if history := h.sequence.immediateHistory; history != nil && (history.pendingCount != 0 || history.everSecured) {
+				t.Errorf("number=%d: the Pack left a receipt in the history", number)
+			}
+			h.finishSequence()
+		}
+		ordinary, early := outcomes[false], outcomes[true]
+		if early.received != ordinary.received || early.err != ordinary.err || early.next != ordinary.next ||
+			early.held != ordinary.held || !slices.Equal(early.errors, ordinary.errors) {
+			t.Errorf("number=%d: early delivery ended as %+v, an ordinary Pack as %+v", number, early, ordinary)
+		}
+		// and that outcome is not silence
+		if number == 1 && (ordinary.err != "No contract" || len(ordinary.errors) != 1) {
+			t.Errorf("the next Pack in order ended as %+v, want No contract and one line", ordinary)
+		}
+		if number != 1 && (!ordinary.received || ordinary.held != 1) {
+			t.Errorf("a later Pack ended as %+v, want it held", ordinary)
+		}
 	}
 }
 
@@ -81,6 +145,34 @@ func TestImmediateHoldsAPackAheadOfItsContract(t *testing.T) {
 		}
 		h.sequence.Cancel()
 		<-h.sequence.exit
+		h.sequence.Close()
+	})
+}
+
+// The next Pack in order ends the sequence at once, so that the sender's resend
+// opens the next one instead of being refused until the gap timeout.
+func TestImmediateContractFullEndsTheSequenceAtOnce(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := newImmediateContractFullHarness(t)
+		h.closed = true
+		startTime := time.Now()
+		go h.sequence.Run()
+		synctest.Wait()
+		if accepted, err := h.sequence.Pack(immediateContractPack(t, h, 1, true), 0); !accepted || err != nil {
+			t.Fatalf("the Pack was not admitted: %v", err)
+		}
+		synctest.Wait()
+		select {
+		case <-h.sequence.exit:
+		default:
+			t.Error("the sequence still runs")
+			h.sequence.Cancel()
+			<-h.sequence.exit
+		}
+		if elapsed := time.Since(startTime); elapsed != 0 {
+			t.Errorf("the sequence ended after %s, want at once", elapsed)
+		}
 		h.sequence.Close()
 	})
 }

@@ -323,7 +323,7 @@ func (self *ReceiveSequence) sendImmediateDeliveryAck(ack sequenceAck) {
 // Called after ordinary identity decoding, and before reorder/Head mutation.
 // A future unknown contract is not registered here: its Pack is received in
 // order, once ordered authority exists. So is one that finds no room for early
-// delivery (receiveImmediateInOrder).
+// delivery (receiveImmediateInOrder) or whose contract cannot pay for it.
 func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool) {
 	if !item.deliverImmediately || !item.ack {
 		return false, false
@@ -419,9 +419,15 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	item.immediateReceipt = receipt
 	q.mutex.Unlock()
 	if !self.updateContract(item) {
+		// An ordinary Pack's outcome, by the same code: the next in order ends
+		// the sequence for want of a contract, and a later one is held and
+		// charged at its turn. Every resend names the same contract, so a
+		// refusal here would stop the stream until the gap timeout.
 		q.discardAdmission(item)
 		history.complete(span, token, false)
-		return true, false
+		item.immediateReceipt = nil
+		item.deliverImmediately = false
+		return false, false
 	}
 	self.adoptReceiveMemoryOwner(item)
 	self.flushDeliver()
