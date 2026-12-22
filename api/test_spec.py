@@ -138,6 +138,30 @@ class SpecTest(unittest.TestCase):
         self.assertIn(pack, card["description"])
         self.assertIn("item_unavailable", card["description"])
 
+    def test_plan_change_names_what_a_confirmation_sends_back(self):
+        # server controller/subscription_stripe_plan_change.go: the change
+        # charges exactly the amount the preview showed, or nothing
+        paths = self.spec["paths"]
+        schemas = self.spec["components"]["schemas"]
+        preview = schemas["StripePlanChangePreviewResult"]["properties"]
+        args = schemas["StripePlanChangeArgs"]
+        self.assertEqual({"plan", "proration_time", "amount_due"}, set(args["required"]))
+        for field in ("proration_time", "amount_due"):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    {k: v for k, v in preview[field].items() if k != "description"},
+                    {k: v for k, v in args["properties"][field].items() if k != "description"},
+                )
+        example = paths["/subscription/stripe/plan-change/preview"]["post"]["responses"]["200"]
+        shown = example["content"]["application/json"]["examples"]["tenDaysUsed"]["value"]
+        self.assertEqual(
+            shown["price"]["amount_micros"] - shown["credit"]["amount_micros"],
+            shown["amount_due"]["amount_micros"],
+        )
+        sent = paths["/subscription/stripe/plan-change"]["post"]["requestBody"]["content"]["application/json"]["example"]
+        self.assertEqual(shown["amount_due"], sent["amount_due"])
+        self.assertEqual(shown["proration_time"], sent["proration_time"])
+
     def test_card_plan_is_sold_beside_another_plan(self):
         # server controller/subscription_stripe_paid_ahead.go: a card plan is
         # refused only beside a card plan, and starts after the days already

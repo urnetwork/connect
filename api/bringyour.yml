@@ -5778,6 +5778,121 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /subscription/stripe/plan-change/preview:
+    post:
+      tags: [Subscription]
+      summary: Preview the change to yearly
+      description: |
+        What it costs now to change the network's monthly card plan to the
+        yearly one: the year's price less the unused days of the month already
+        paid for. Changes nothing. Show the customer these amounts, and send
+        `proration_time` and `amount_due` back unchanged to
+        /subscription/stripe/plan-change within 30 minutes.
+
+        The year costs what it costs in the price tier the plan was bought at.
+        It starts now, or when other Pro the network has already paid for ends,
+        and `end_time` is its end. A month that was itself paid ahead (it was
+        bought beside another plan) has no unused days to take off: `credit` is
+        absent, and the year starts after the month.
+
+        A refusal returns `error` with a 200 (StripePlanChangeError).
+      operationId: stripePlanChangePreview
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripePlanChangePreviewArgs"
+            example:
+              plan: yearly
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripePlanChangePreviewResult"
+              examples:
+                tenDaysUsed:
+                  summary: 20 days of a $5 month are left
+                  value:
+                    amount_due: {amount_micros: 36670000, currency: USD}
+                    price: {amount_micros: 40000000, currency: USD}
+                    credit: {amount_micros: 3330000, currency: USD}
+                    credit_end_time: "2027-01-11T18:00:00Z"
+                    end_time: "2027-12-22T18:00:00Z"
+                    renew_price: {amount_micros: 40000000, currency: USD}
+                    proration_time: "2026-12-22T18:00:00Z"
+                noCardPlan:
+                  summary: Nothing to change; open the usual checkout
+                  value:
+                    error:
+                      code: plan_change_unavailable
+                      reason: no_card_plan
+                      message: There is no monthly card plan to change.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /subscription/stripe/plan-change:
+    post:
+      tags: [Subscription]
+      summary: Change to yearly
+      description: |
+        Charge the plan's card the amount the customer confirmed, and change the
+        monthly card plan to the yearly one. The subscription stays the same
+        one: one plan, one renewal.
+
+        `status` is `changed` once it is paid. It is `confirm` when the bank
+        wants to confirm the payment: open `confirm_url`, Stripe's page for this
+        invoice, and poll /subscription/balance. The plan stays monthly until
+        then, and for good when it isn't confirmed within 23 hours.
+
+        Exactly `amount_due` is charged. When the change no longer costs that,
+        or `proration_time` is more than 30 minutes old, nothing is charged
+        (`quote_expired`): preview it again and ask the customer again. A
+        declined card charges nothing and leaves the monthly plan as it is
+        (`card_declined`).
+
+        Sending the same `proration_time` and `amount_due` again charges
+        nothing more and gives the same answer, also after a lost answer.
+      operationId: stripePlanChange
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripePlanChangeArgs"
+            example:
+              plan: yearly
+              proration_time: "2026-12-22T18:00:00Z"
+              amount_due: {amount_micros: 36670000, currency: USD}
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripePlanChangeResult"
+              examples:
+                changed:
+                  value:
+                    status: changed
+                confirm:
+                  value:
+                    status: confirm
+                    confirm_url: https://invoice.stripe.com/i/synthetic
+                declined:
+                  value:
+                    error:
+                      code: card_declined
+                      message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
   /subscription/cancel:
     post:
       tags: [Subscription]
@@ -30679,6 +30794,143 @@ components:
           items:
             $ref: "#/components/schemas/CryptoPaymentAsset"
 
+    SubscriptionPrice:
+      type: object
+      description: An amount of money, exactly.
+      required:
+        - amount_micros
+        - currency
+      properties:
+        amount_micros:
+          type: integer
+          format: int64
+          description: |
+            The amount in millionths of the currency's unit: 39.99 is 39990000.
+        currency:
+          type: string
+          description: ISO 4217, upper case.
+    StripePlanChangePreviewArgs:
+      type: object
+      required:
+        - plan
+      properties:
+        plan:
+          type: string
+          description: The plan to change to.
+          enum:
+            - yearly
+    StripePlanChangePreviewResult:
+      type: object
+      description: The cost of the change, or `error`.
+      properties:
+        amount_due:
+          description: |
+            What the card is charged when the change is confirmed. Send it back
+            unchanged.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        price:
+          description: The year's price, with a discount the plan carries.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        credit:
+          description: |
+            What was taken off for the unused days of the month. Absent when
+            there are none.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        credit_end_time:
+          type: string
+          format: date-time
+          description: When that month would have ended. Absent without `credit`.
+        end_time:
+          type: string
+          format: date-time
+          description: When the year ends and the plan renews.
+        renew_price:
+          description: What the plan renews at, a year.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        proration_time:
+          type: string
+          format: date-time
+          description: |
+            The second the amount was worked out for. Send it back unchanged.
+        error:
+          $ref: "#/components/schemas/StripePlanChangeError"
+    StripePlanChangeArgs:
+      type: object
+      required:
+        - plan
+        - proration_time
+        - amount_due
+      properties:
+        plan:
+          type: string
+          description: The plan to change to.
+          enum:
+            - yearly
+        proration_time:
+          type: string
+          format: date-time
+          description: As the preview answered it.
+        amount_due:
+          description: As the preview answered it, and the customer confirmed it.
+          $ref: "#/components/schemas/SubscriptionPrice"
+    StripePlanChangeResult:
+      type: object
+      description: What became of the change, or `error`.
+      properties:
+        status:
+          type: string
+          description: |
+            `changed`: it is paid, and the plan is yearly. `confirm`: the bank
+            wants to confirm the payment at `confirm_url`.
+          enum:
+            - changed
+            - confirm
+        confirm_url:
+          type: string
+          description: Stripe's page for the change's invoice, with `confirm`.
+        error:
+          $ref: "#/components/schemas/StripePlanChangeError"
+    StripePlanChangeError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          description: |
+            `plan_change_unavailable`: there is no card plan to change (`reason`
+            `no_card_plan`); a new plan is sold by the usual checkout.
+            `already_subscribed`: the plan is yearly already, or its last
+            payment failed and is still open (`reason`); nothing was charged.
+            `quote_expired`: the amount is no longer the one shown; nothing was
+            charged. `card_declined`: nothing was charged, and the plan stays
+            monthly. `payment_unknown`: a payment was started, and Stripe has
+            not said how it ended; read the plan again before another attempt.
+            `plan_unavailable`: the yearly plan has no price now.
+            `start_failed`: Stripe could not be asked; nothing was charged, and
+            a retry may work. `invalid_request`: a field is missing or another
+            plan is named.
+          enum:
+            - plan_change_unavailable
+            - already_subscribed
+            - quote_expired
+            - card_declined
+            - payment_unknown
+            - plan_unavailable
+            - start_failed
+            - invalid_request
+        message:
+          type: string
+        reason:
+          type: string
+          description: |
+            Why, with `plan_change_unavailable` and `already_subscribed`; absent
+            otherwise.
+          enum:
+            - no_card_plan
+            - already_yearly
+            - past_due
     CryptoOtherPlan:
       type: object
       description: |
