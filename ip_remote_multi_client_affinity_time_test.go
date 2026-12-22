@@ -696,8 +696,8 @@ func TestAffinityMaxTimePublicFreshFlowRaceBoundary(t *testing.T) {
 		f.parent.sendClientPathForTest = nil
 		f.parent.ip4PathUpdates = map[Ip4Path]*multiClientChannelUpdate{}
 		f.parent.ip6PathUpdates = map[Ip6Path]*multiClientChannelUpdate{}
-		f.parent.affinityIp4Paths = map[Ip4Path]map[Ip4Path]time.Time{}
-		f.parent.affinityIp6Paths = map[Ip6Path]map[Ip6Path]time.Time{}
+		f.parent.affinityIp4Paths = affinityIndex[Ip4Path]{}
+		f.parent.affinityIp6Paths = affinityIndex[Ip6Path]{}
 		f.parent.flowUpdates = map[*multiClientChannelUpdate]bool{}
 		f.selected.healthy = true
 		t.Cleanup(func() {

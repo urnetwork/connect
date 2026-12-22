@@ -2698,8 +2698,8 @@ type RemoteUserNatMultiClient struct {
 	// recently active first, for the cap
 	// (ip_remote_multi_client_flow_table_cap.go).
 	flowOrders       [multiClientFlowOrderCount]multiClientFlowOrder
-	affinityIp4Paths map[Ip4Path]map[Ip4Path]time.Time
-	affinityIp6Paths map[Ip6Path]map[Ip6Path]time.Time
+	affinityIp4Paths affinityIndex[Ip4Path]
+	affinityIp6Paths affinityIndex[Ip6Path]
 	// The affinity index entries that no longer name their tuple's current
 	// generation, by group: the entry's writer was replaced or removed, so the
 	// generation the donor scan resolves it to may be newer than the entry
@@ -2709,12 +2709,7 @@ type RemoteUserNatMultiClient struct {
 	// (detachFlowWithLock).
 	staleAffinityIp4Paths map[Ip4Path]map[Ip4Path]bool
 	staleAffinityIp6Paths map[Ip6Path]map[Ip6Path]bool
-	// Each group's entry writes in join time order, for the donor scan
-	// (ip_remote_multi_client_affinity_join_log.go). Written with the entries;
-	// nil until an entry is written.
-	affinityIp4JoinLogs map[Ip4Path]*affinityJoinLog[Ip4Path]
-	affinityIp6JoinLogs map[Ip6Path]*affinityJoinLog[Ip6Path]
-	clientUpdates       map[*multiClientChannel]map[*multiClientChannelUpdate]bool
+	clientUpdates         map[*multiClientChannel]map[*multiClientChannelUpdate]bool
 	// At most one live source-offer reservation per exact incumbent tuple.
 	// The synchronous sender owns its finite deadline and always joins it.
 	affinityTransitions map[*multiClientChannelUpdate]*multiClientAffinityTransition
@@ -3751,8 +3746,8 @@ func NewRemoteUserNatMultiClient(
 		ip4PathUpdates:               map[Ip4Path]*multiClientChannelUpdate{},
 		ip6PathUpdates:               map[Ip6Path]*multiClientChannelUpdate{},
 		flowUpdates:                  map[*multiClientChannelUpdate]bool{},
-		affinityIp4Paths:             map[Ip4Path]map[Ip4Path]time.Time{},
-		affinityIp6Paths:             map[Ip6Path]map[Ip6Path]time.Time{},
+		affinityIp4Paths:             affinityIndex[Ip4Path]{},
+		affinityIp6Paths:             affinityIndex[Ip6Path]{},
 		clientUpdates:                map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
 		qualification:                map[MultiHopId]*providerQualification{},
 		destinationServiceFailures:   map[destinationServiceFailureKey]destinationServiceFailure{},
@@ -4752,13 +4747,11 @@ func (self *RemoteUserNatMultiClient) rebuildAffinityDonorIndexesWithLock(includ
 			paths[path] = createTime
 		}
 	}
-	self.affinityIp4Paths = ip4
-	self.affinityIp6Paths = ip6
+	self.affinityIp4Paths = affinityIndexOf(ip4)
+	self.affinityIp6Paths = affinityIndexOf(ip6)
 	// every rebuilt entry names its tuple's current generation
 	self.staleAffinityIp4Paths = nil
 	self.staleAffinityIp6Paths = nil
-	self.affinityIp4JoinLogs = affinityJoinLogsOf(ip4)
-	self.affinityIp6JoinLogs = affinityJoinLogsOf(ip6)
 }
 
 // The one writer of a tuple's current generation (ip4PathUpdates). Replacing a
@@ -4792,7 +4785,7 @@ func (self *RemoteUserNatMultiClient) deleteIp4PathUpdateWithLock(path Ip4Path) 
 // called with stateLock
 func (self *RemoteUserNatMultiClient) markStaleAffinityIp4WithLock(path Ip4Path, previous *multiClientChannelUpdate) {
 	for _, group := range previous.affinityIp4Paths {
-		if _, ok := self.affinityIp4Paths[group][path]; !ok {
+		if !self.affinityIp4Paths[group].has(path) {
 			continue
 		}
 		if self.staleAffinityIp4Paths == nil {
@@ -4808,50 +4801,22 @@ func (self *RemoteUserNatMultiClient) markStaleAffinityIp4WithLock(path Ip4Path,
 }
 
 // An index entry written by the tuple's current generation, and its record in
-// the group's join log.
+// the group's join log (affinityIndex.join).
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) joinAffinityIp4WithLock(group Ip4Path, path Ip4Path, joinTime time.Time) {
 	if self.affinityIp4Paths == nil {
-		self.affinityIp4Paths = map[Ip4Path]map[Ip4Path]time.Time{}
+		self.affinityIp4Paths = affinityIndex[Ip4Path]{}
 	}
-	paths := self.affinityIp4Paths[group]
-	if paths == nil {
-		paths = map[Ip4Path]time.Time{}
-		self.affinityIp4Paths[group] = paths
-	}
-	_, joined := paths[path]
-	paths[path] = joinTime
+	self.affinityIp4Paths.join(group, path, joinTime, self.reliabilitySettings().AffinityMaxTime)
 	self.unmarkStaleAffinityIp4WithLock(group, path)
-	if self.affinityIp4JoinLogs == nil {
-		self.affinityIp4JoinLogs = map[Ip4Path]*affinityJoinLog[Ip4Path]{}
-	}
-	joinLog := self.affinityIp4JoinLogs[group]
-	if joinLog == nil {
-		joinLog = &affinityJoinLog[Ip4Path]{}
-		self.affinityIp4JoinLogs[group] = joinLog
-	}
-	joinLog.record(path, joinTime, !joined, self.reliabilitySettings().AffinityMaxTime)
 }
 
 // Removes an index entry, and the group with its join log once it is empty.
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) leaveAffinityIp4WithLock(group Ip4Path, path Ip4Path) {
-	paths, ok := self.affinityIp4Paths[group]
-	if !ok {
-		return
-	}
-	if _, joined := paths[path]; joined {
-		delete(paths, path)
-		if joinLog := self.affinityIp4JoinLogs[group]; joinLog != nil {
-			joinLog.entryCount -= 1
-		}
-	}
-	if len(paths) == 0 {
-		delete(self.affinityIp4Paths, group)
-		delete(self.affinityIp4JoinLogs, group)
-	}
+	self.affinityIp4Paths.leave(group, path)
 	self.unmarkStaleAffinityIp4WithLock(group, path)
 }
 
@@ -4890,7 +4855,7 @@ func (self *RemoteUserNatMultiClient) deleteIp6PathUpdateWithLock(path Ip6Path) 
 // called with stateLock
 func (self *RemoteUserNatMultiClient) markStaleAffinityIp6WithLock(path Ip6Path, previous *multiClientChannelUpdate) {
 	for _, group := range previous.affinityIp6Paths {
-		if _, ok := self.affinityIp6Paths[group][path]; !ok {
+		if !self.affinityIp6Paths[group].has(path) {
 			continue
 		}
 		if self.staleAffinityIp6Paths == nil {
@@ -4910,45 +4875,17 @@ func (self *RemoteUserNatMultiClient) markStaleAffinityIp6WithLock(path Ip6Path,
 // called with stateLock
 func (self *RemoteUserNatMultiClient) joinAffinityIp6WithLock(group Ip6Path, path Ip6Path, joinTime time.Time) {
 	if self.affinityIp6Paths == nil {
-		self.affinityIp6Paths = map[Ip6Path]map[Ip6Path]time.Time{}
+		self.affinityIp6Paths = affinityIndex[Ip6Path]{}
 	}
-	paths := self.affinityIp6Paths[group]
-	if paths == nil {
-		paths = map[Ip6Path]time.Time{}
-		self.affinityIp6Paths[group] = paths
-	}
-	_, joined := paths[path]
-	paths[path] = joinTime
+	self.affinityIp6Paths.join(group, path, joinTime, self.reliabilitySettings().AffinityMaxTime)
 	self.unmarkStaleAffinityIp6WithLock(group, path)
-	if self.affinityIp6JoinLogs == nil {
-		self.affinityIp6JoinLogs = map[Ip6Path]*affinityJoinLog[Ip6Path]{}
-	}
-	joinLog := self.affinityIp6JoinLogs[group]
-	if joinLog == nil {
-		joinLog = &affinityJoinLog[Ip6Path]{}
-		self.affinityIp6JoinLogs[group] = joinLog
-	}
-	joinLog.record(path, joinTime, !joined, self.reliabilitySettings().AffinityMaxTime)
 }
 
 // The v6 twin of leaveAffinityIp4WithLock.
 //
 // called with stateLock
 func (self *RemoteUserNatMultiClient) leaveAffinityIp6WithLock(group Ip6Path, path Ip6Path) {
-	paths, ok := self.affinityIp6Paths[group]
-	if !ok {
-		return
-	}
-	if _, joined := paths[path]; joined {
-		delete(paths, path)
-		if joinLog := self.affinityIp6JoinLogs[group]; joinLog != nil {
-			joinLog.entryCount -= 1
-		}
-	}
-	if len(paths) == 0 {
-		delete(self.affinityIp6Paths, group)
-		delete(self.affinityIp6JoinLogs, group)
-	}
+	self.affinityIp6Paths.leave(group, path)
 	self.unmarkStaleAffinityIp6WithLock(group, path)
 }
 
@@ -5850,11 +5787,11 @@ func betterAffinityDonor(
 // placed WITH its group, not scattered (review finding, 2026-08-03). The
 // caller aggregates across all its calls and books one event per flow.
 //
-// The members are read in full: paths need not be an index group.
+// The members are read in full: group need not be one of the index.
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) inheritAffinityClient4WithLock(update *multiClientChannelUpdate, paths map[Ip4Path]time.Time) (donorVerdict, bool) {
-	return self.inheritAffinityClient4FromWithLock(update, paths, nil, nil, false)
+func (self *RemoteUserNatMultiClient) inheritAffinityClient4WithLock(update *multiClientChannelUpdate, group *affinityGroup[Ip4Path]) (donorVerdict, bool) {
+	return self.inheritAffinityClient4FromWithLock(update, group, nil, false)
 }
 
 // The donor scan of one group of the affinity index, with the same result as
@@ -5875,7 +5812,6 @@ func (self *RemoteUserNatMultiClient) inheritAffinityGroupClient4WithLock(update
 		update,
 		self.affinityIp4Paths[group],
 		self.staleAffinityIp4Paths[group],
-		self.affinityIp4JoinLogs[group],
 		true,
 	)
 }
@@ -5883,9 +5819,8 @@ func (self *RemoteUserNatMultiClient) inheritAffinityGroupClient4WithLock(update
 // called with stateLock
 func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 	update *multiClientChannelUpdate,
-	paths map[Ip4Path]time.Time,
+	group *affinityGroup[Ip4Path],
 	stalePaths map[Ip4Path]bool,
-	joinLog *affinityJoinLog[Ip4Path],
 	indexed bool,
 ) (donorVerdict, bool) {
 	// with AffinityStickyPastCap a donor at the flow cap still donates: the
@@ -5918,7 +5853,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 	// see inheritAffinityGroupClient4WithLock; the early return above leaves
 	// AffinityMaxTime positive for an unpinned placement
 	passExpired := indexed && !update.pinned
-	members := affinityDonorMembers(paths, stalePaths, joinLog, !passExpired, now, reliabilitySettings.AffinityMaxTime)
+	members := affinityDonorMembers(group, stalePaths, !passExpired, now, reliabilitySettings.AffinityMaxTime)
 	for copyIp4Path, createTime := range members {
 		copyUpdate, ok := self.ip4PathUpdates[copyIp4Path]
 		if !ok {
@@ -5991,8 +5926,8 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 // inheritAffinityClient6WithLock is the v6 twin of inheritAffinityClient4WithLock
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) inheritAffinityClient6WithLock(update *multiClientChannelUpdate, paths map[Ip6Path]time.Time) (donorVerdict, bool) {
-	return self.inheritAffinityClient6FromWithLock(update, paths, nil, nil, false)
+func (self *RemoteUserNatMultiClient) inheritAffinityClient6WithLock(update *multiClientChannelUpdate, group *affinityGroup[Ip6Path]) (donorVerdict, bool) {
+	return self.inheritAffinityClient6FromWithLock(update, group, nil, false)
 }
 
 // The v6 twin of inheritAffinityGroupClient4WithLock.
@@ -6003,7 +5938,6 @@ func (self *RemoteUserNatMultiClient) inheritAffinityGroupClient6WithLock(update
 		update,
 		self.affinityIp6Paths[group],
 		self.staleAffinityIp6Paths[group],
-		self.affinityIp6JoinLogs[group],
 		true,
 	)
 }
@@ -6011,9 +5945,8 @@ func (self *RemoteUserNatMultiClient) inheritAffinityGroupClient6WithLock(update
 // called with stateLock
 func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 	update *multiClientChannelUpdate,
-	paths map[Ip6Path]time.Time,
+	group *affinityGroup[Ip6Path],
 	stalePaths map[Ip6Path]bool,
-	joinLog *affinityJoinLog[Ip6Path],
 	indexed bool,
 ) (donorVerdict, bool) {
 	// see inheritAffinityClient4WithLock for the sticky, follow, pin, and
@@ -6038,7 +5971,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 	var winnerSelection *multiClientAffinitySelection
 	winnerVerdict, scattered := donorRefused, false
 	passExpired := indexed && !update.pinned
-	members := affinityDonorMembers(paths, stalePaths, joinLog, !passExpired, now, reliabilitySettings.AffinityMaxTime)
+	members := affinityDonorMembers(group, stalePaths, !passExpired, now, reliabilitySettings.AffinityMaxTime)
 	for copyIp6Path, createTime := range members {
 		copyUpdate, ok := self.ip6PathUpdates[copyIp6Path]
 		if !ok {
@@ -7396,7 +7329,7 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 				case 4:
 					path := update.ipPath.ToIp4Path()
 					for _, affinityPath := range update.affinityIp4Paths {
-						if _, found := self.affinityIp4Paths[affinityPath][path]; found {
+						if self.affinityIp4Paths[affinityPath].has(path) {
 							affinityInvalidations += 1
 						}
 						self.leaveAffinityIp4WithLock(affinityPath, path)
@@ -7405,7 +7338,7 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 				case 6:
 					path := update.ipPath.ToIp6Path()
 					for _, affinityPath := range update.affinityIp6Paths {
-						if _, found := self.affinityIp6Paths[affinityPath][path]; found {
+						if self.affinityIp6Paths[affinityPath].has(path) {
 							affinityInvalidations += 1
 						}
 						self.leaveAffinityIp6WithLock(affinityPath, path)
@@ -12991,8 +12924,6 @@ func (self *RemoteUserNatMultiClient) Close() {
 		clear(self.affinityIp6Paths)
 		clear(self.staleAffinityIp4Paths)
 		clear(self.staleAffinityIp6Paths)
-		clear(self.affinityIp4JoinLogs)
-		clear(self.affinityIp6JoinLogs)
 		clear(self.destinationServiceFailures)
 		clear(self.dnsExitHints)
 		clear(self.dnsAddressExitHints)

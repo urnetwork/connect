@@ -53,8 +53,8 @@ func affinityGroupScanTestCheckIndex(t *testing.T, parent *RemoteUserNatMultiCli
 	t.Helper()
 	parent.stateLock.Lock()
 	defer parent.stateLock.Unlock()
-	for group, paths := range parent.affinityIp4Paths {
-		for path, joinTime := range paths {
+	for group, entries := range parent.affinityIp4Paths {
+		for path, joinTime := range entries.entries() {
 			if parent.staleAffinityIp4Paths[group][path] {
 				continue
 			}
@@ -67,13 +67,13 @@ func affinityGroupScanTestCheckIndex(t *testing.T, parent *RemoteUserNatMultiCli
 	}
 	for group, stalePaths := range parent.staleAffinityIp4Paths {
 		for path := range stalePaths {
-			if _, ok := parent.affinityIp4Paths[group][path]; !ok {
+			if !parent.affinityIp4Paths[group].has(path) {
 				t.Fatalf("step %d: a stale v4 mark has no entry", step)
 			}
 		}
 	}
-	for group, paths := range parent.affinityIp6Paths {
-		for path, joinTime := range paths {
+	for group, entries := range parent.affinityIp6Paths {
+		for path, joinTime := range entries.entries() {
 			if parent.staleAffinityIp6Paths[group][path] {
 				continue
 			}
@@ -86,37 +86,40 @@ func affinityGroupScanTestCheckIndex(t *testing.T, parent *RemoteUserNatMultiCli
 	}
 	for group, stalePaths := range parent.staleAffinityIp6Paths {
 		for path := range stalePaths {
-			if _, ok := parent.affinityIp6Paths[group][path]; !ok {
+			if !parent.affinityIp6Paths[group].has(path) {
 				t.Fatalf("step %d: a stale v6 mark has no entry", step)
 			}
 		}
 	}
 	now := time.Now()
 	maxTime := parent.reliabilitySettings().AffinityMaxTime
-	affinityJoinLogTestCheckGroups(t, fmt.Sprintf("step %d v4", step), parent.affinityIp4Paths, parent.affinityIp4JoinLogs, now, maxTime)
-	affinityJoinLogTestCheckGroups(t, fmt.Sprintf("step %d v6", step), parent.affinityIp6Paths, parent.affinityIp6JoinLogs, now, maxTime)
+	affinityJoinLogTestCheckGroups(t, fmt.Sprintf("step %d v4", step), parent.affinityIp4Paths, now, maxTime)
+	affinityJoinLogTestCheckGroups(t, fmt.Sprintf("step %d v6", step), parent.affinityIp6Paths, now, maxTime)
 }
 
-// Each group written through the production writers has a log that covers it
-// at now: its records are in join time order, and every entry younger than
-// maxTime has exactly one record of its tuple and join time. No log outlives
-// its group.
+// Each group written through the production writers has an entry, and keeps a
+// few in its list, or has a log that covers it at now: its records are in join
+// time order, and every entry younger than maxTime has exactly one record of
+// its tuple and join time.
 func affinityJoinLogTestCheckGroups[P comparable](
 	t *testing.T,
 	at string,
-	groupPaths map[P]map[P]time.Time,
-	joinLogs map[P]*affinityJoinLog[P],
+	index affinityIndex[P],
 	now time.Time,
 	maxTime time.Duration,
 ) {
 	t.Helper()
-	for group := range joinLogs {
-		if _, ok := groupPaths[group]; !ok {
-			t.Fatalf("%s: a join log outlives its group", at)
+	for _, group := range index {
+		if group.size() == 0 {
+			t.Fatalf("%s: a group outlives its entries", at)
 		}
-	}
-	for group, paths := range groupPaths {
-		joinLog := joinLogs[group]
+		paths, joinLog := group.paths, group.joinLog
+		if paths == nil {
+			if joinLog != nil || affinityGroupListEntryCount < len(group.list) {
+				t.Fatalf("%s: a group with a list of %d entries has log %p", at, len(group.list), joinLog)
+			}
+			continue
+		}
 		if joinLog == nil {
 			t.Fatalf("%s: a group has no join log", at)
 		}
@@ -314,7 +317,7 @@ func TestAffinityGroupScanReadsStaleEntries(t *testing.T) {
 		retired, _, _ := parent.detachIdleFlows(time.Now())
 		parent.finishRetiredFlows(retired)
 		parent.stateLock.Lock()
-		_, entry := parent.affinityIp4Paths[portGroup][path.ToIp4Path()]
+		entry := parent.affinityIp4Paths[portGroup].has(path.ToIp4Path())
 		_, mark := parent.staleAffinityIp4Paths[portGroup][path.ToIp4Path()]
 		parent.rebuildAffinityDonorIndexesWithLock(true)
 		marks := len(parent.staleAffinityIp4Paths)
@@ -409,6 +412,7 @@ func BenchmarkAffinityGroupScan(b *testing.B) {
 			b.Run(fmt.Sprintf("members%d/%s", memberCount, scan), func(b *testing.B) {
 				parent.stateLock.Lock()
 				defer parent.stateLock.Unlock()
+				withoutLog := &affinityGroup[Ip4Path]{paths: parent.affinityIp4Paths[group].paths}
 				for b.Loop() {
 					fresh.client.Store(nil)
 					var verdict donorVerdict
@@ -416,7 +420,7 @@ func BenchmarkAffinityGroupScan(b *testing.B) {
 					case "full":
 						verdict, _ = parent.inheritAffinityClient4WithLock(fresh, parent.affinityIp4Paths[group])
 					case "group":
-						verdict, _ = parent.inheritAffinityClient4FromWithLock(fresh, parent.affinityIp4Paths[group], parent.staleAffinityIp4Paths[group], nil, true)
+						verdict, _ = parent.inheritAffinityClient4FromWithLock(fresh, withoutLog, parent.staleAffinityIp4Paths[group], true)
 					default:
 						verdict, _ = parent.inheritAffinityGroupClient4WithLock(fresh, group)
 					}

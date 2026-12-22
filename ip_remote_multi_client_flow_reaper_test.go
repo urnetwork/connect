@@ -87,8 +87,8 @@ func flowReaperTestParent(ctx context.Context, settings *MultiClientSettings) *R
 		ip4PathUpdates:      map[Ip4Path]*multiClientChannelUpdate{},
 		ip6PathUpdates:      map[Ip6Path]*multiClientChannelUpdate{},
 		flowUpdates:         map[*multiClientChannelUpdate]bool{},
-		affinityIp4Paths:    map[Ip4Path]map[Ip4Path]time.Time{},
-		affinityIp6Paths:    map[Ip6Path]map[Ip6Path]time.Time{},
+		affinityIp4Paths:    affinityIndex[Ip4Path]{},
+		affinityIp6Paths:    affinityIndex[Ip6Path]{},
 		clientUpdates:       map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
 		flowReaperWake:      make(chan struct{}, 1),
 		removalReceiveQueue: make(chan receivePacket, 1),
@@ -132,7 +132,7 @@ func TestDetachIdleFlowsCleansRoutingAndPreservesNextDeadline(t *testing.T) {
 	expired.client.Store(client)
 	parent.ip4PathUpdates[expiredKey] = expired
 	parent.flowUpdates[expired] = true
-	parent.affinityIp4Paths[affinityKey] = map[Ip4Path]time.Time{expiredKey: now}
+	parent.affinityIp4Paths.join(affinityKey, expiredKey, now, time.Minute)
 	parent.clientUpdates[client] = map[*multiClientChannelUpdate]bool{expired: true}
 
 	livePath := flowReaperTestPath(6, IpProtocolTcp, 41002)

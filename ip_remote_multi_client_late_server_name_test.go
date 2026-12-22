@@ -31,8 +31,8 @@ func lateNameClient(ctx context.Context, lookup ServerNameLookup, bridge bool) *
 		},
 		ip4PathUpdates:   map[Ip4Path]*multiClientChannelUpdate{},
 		ip6PathUpdates:   map[Ip6Path]*multiClientChannelUpdate{},
-		affinityIp4Paths: map[Ip4Path]map[Ip4Path]time.Time{},
-		affinityIp6Paths: map[Ip6Path]map[Ip6Path]time.Time{},
+		affinityIp4Paths: affinityIndex[Ip4Path]{},
+		affinityIp6Paths: affinityIndex[Ip6Path]{},
 		clientUpdates:    map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
 	}
 	mc.config.Store(&multiClientConfig{serverNameLookup: lookup})
@@ -96,13 +96,13 @@ func TestAffinityBridgeDoesNotJoinTheDestinationGroup(t *testing.T) {
 		DestinationIp:   net.ParseIP("93.184.216.34"),
 		DestinationPort: 443,
 	}).ToIp4Path()
-	AssertEqual(t, len(mc.affinityIp4Paths[destinationKey]), 1)
+	AssertEqual(t, mc.affinityIp4Paths[destinationKey].size(), 1)
 
 	lookup.learn("93.184.216.34", "foo.com")
 	mc.sendUpdate(lateNamePath(40001), flowPin{})
 
 	// still just flow 1 -- the bridge consulted this group without joining it
-	AssertEqual(t, len(mc.affinityIp4Paths[destinationKey]), 1)
+	AssertEqual(t, mc.affinityIp4Paths[destinationKey].size(), 1)
 }
 
 // off must reproduce the previous behavior: the late-named flow finds no donor

@@ -528,7 +528,7 @@ func TestPerformanceAwareAffinityChecksLiveDonorBeforeInheriting(t *testing.T) {
 	defer fresh.Close()
 	verdict, _ := parent.inheritAffinityClient4WithLock(
 		fresh,
-		map[Ip4Path]time.Time{donorPath.ToIp4Path(): time.Now()},
+		affinityGroupTestOf(map[Ip4Path]time.Time{donorPath.ToIp4Path(): time.Now()}),
 	)
 	if verdict != donorRefused || fresh.client.Load() != nil {
 		t.Fatal("fresh video flow blindly inherited a live low-ACK affinity donor")
@@ -564,7 +564,7 @@ func TestPerformanceAwareAffinityExplicitPinStillWins(t *testing.T) {
 	fresh.pinned = true
 	verdict, _ := parent.inheritAffinityClient4WithLock(
 		fresh,
-		map[Ip4Path]time.Time{donorPath.ToIp4Path(): time.Now()},
+		affinityGroupTestOf(map[Ip4Path]time.Time{donorPath.ToIp4Path(): time.Now()}),
 	)
 	if verdict == donorRefused || fresh.client.Load() != donor {
 		t.Fatal("performance anti-bias overrode an explicit app pin")
