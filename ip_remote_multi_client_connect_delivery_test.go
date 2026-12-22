@@ -111,11 +111,11 @@ func TestNoReceiveSynRemovesAnExitThatStopsAnsweringAfterItDelivered(t *testing.
 		}
 		start := time.Now()
 		offer(first)
+		offer(second)
 		h.sleep(5 * time.Second)
 		if convicted() {
 			t.Fatal("CONNECT_JUDGED_ON_AN_EARLIER_CLOCK: a new connect was judged on the clock of one made before the exit delivered")
 		}
-		offer(second)
 
 		settings := channel.settings
 		for !convicted() && time.Since(start) < settings.BlackholeConnectTimeout+settings.BlackholePollInterval {
