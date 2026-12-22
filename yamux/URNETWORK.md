@@ -8,7 +8,8 @@ recorded for v5.1.0, except for:
 - the changes to `incomingStream` and `OpenStream` in `session.go`, described
   below, with `refuseIncomingStream` beside them;
 - the added test `refusal_test.go`;
-- `go.mod`'s go version;
+- `go.mod`'s go version, and its testify, the tests' only dependency, raised
+  from v1.7.0 to the v1.12.1 connect selects, which drops `gopkg.in/yaml.v3`;
 - the removed upstream `.github/` directory (libp2p's GitHub workflows).
 
 The upstream MPL-2.0 (`LICENSE`) and BSD (`LICENSE-BSD`) licenses and
