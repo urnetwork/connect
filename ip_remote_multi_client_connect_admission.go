@@ -51,9 +51,10 @@ func packetGroupTransferUnwritten(err error) bool {
 	if _, ok := err.(*sendGroupCapacityError); ok {
 		return true
 	}
-	// A superseded native opening has no wire ordinal when its source
-	// certifies the original Pack was still unwritten.
-	if unwritten, ok := err.(*sendPackUnwrittenError); ok && errors.Is(unwritten.cause, errNativeSynOpeningSuperseded) {
+	// A superseded native opening, or a withdrawn loser reset, has no wire
+	// ordinal when its source certifies the original Pack was still unwritten.
+	if unwritten, ok := err.(*sendPackUnwrittenError); ok &&
+		(errors.Is(unwritten.cause, errNativeSynOpeningSuperseded) || errors.Is(unwritten.cause, errLoserResetOver)) {
 		return true
 	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
@@ -350,12 +351,10 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 	if retain && !offer.orderedAnswer.Load() {
 		self.noteSilentConnectWithLock(offer)
 		if offer.orderedReturnEligible {
-			for index, completed := range self.connectSynCompleted {
-				if completed == nil || completed.orderedAnswer.Load() {
-					self.connectSynCompleted[index] = offer
-					self.recordConnectSynTimeWithLock(offer.started)
-					return
-				}
+			if index := self.takeConnectSynSlotWithLock(); 0 <= index {
+				self.connectSynCompleted[index] = offer
+				self.recordConnectSynTimeWithLock(offer.started)
+				return
 			}
 		}
 		if self.connectSynOfferSilentWithLock(offer) {
@@ -369,6 +368,28 @@ func (self *multiClientChannel) finishConnectSynOffer(offer *connectSynOffer, re
 		// retracted or already answered: its destination is not silence
 		self.rebuildConnectSilenceWithLock()
 	}
+}
+
+// A slot for a completed offer, -1 for none: one that is free or answered, else
+// the oldest one offered before the exit last delivered. That offer is no
+// silence, so all it holds is the lifetime connect clock, which keeps its start:
+// an offer of the silence must not lose its own answer to it. Must be called
+// with stateLock.
+func (self *multiClientChannel) takeConnectSynSlotWithLock() int {
+	slot := -1
+	for index, completed := range self.connectSynCompleted {
+		if completed == nil || completed.orderedAnswer.Load() {
+			return index
+		}
+		if !self.connectSynOfferSilentWithLock(completed) &&
+			(slot < 0 || completed.started.Before(self.connectSynCompleted[slot].started)) {
+			slot = index
+		}
+	}
+	if 0 <= slot {
+		self.confirmConnectSynWithLock(self.connectSynCompleted[slot].started)
+	}
+	return slot
 }
 
 // Completed opens without an individually tracked return retain their

@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 	"maps"
+	"weak"
 
 	"google.golang.org/protobuf/proto"
 
@@ -1830,10 +1831,11 @@ type MultiClientSettings struct {
 	// LoserResetRetryInterval later, slow enough to cost a phone nothing while
 	// its routes are stuck. A reset is given up after LoserResetRetryTimeout:
 	// the provider's idle timeout has closed the connection by then (300 s,
-	// DefaultTcpBufferSettings). At most LoserResetRetryMaxCount are held,
-	// about half a KiB each (loserResetByteCount), counted in
-	// FlowMemoryBudget; past that a refused reset is dropped and counted
-	// (LoserResetCounts), as every one is with a non-positive count.
+	// DefaultTcpBufferSettings). At most LoserResetRetryMaxCount are held, 704 B
+	// each (loserResetByteCount), counted in FlowMemoryBudget until they are
+	// given up or the exit that took them is done with them; past that a refused
+	// reset is dropped and counted (LoserResetCounts), as every one is with a
+	// non-positive count.
 	LoserResetOfferTimeout  time.Duration
 	LoserResetRetryInterval time.Duration
 	LoserResetRetryTimeout  time.Duration
@@ -14303,7 +14305,7 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 			opening := state.connectedOpening
 			if opening != nil && !state.collapseControl.closed && !state.collapseControl.ambiguousSyn &&
 				opening.serial == self.synOpeningSerial && opening.isn == self.dialFailedSyn {
-				opening.winner = self.client.loadSelection()
+				opening.winner = weak.Make(self.client.loadSelection())
 				opening.epoch = self.sequenceAdmissionEpoch
 				abandoned.opening = opening
 			}
@@ -14526,7 +14528,10 @@ type parsedPacketGroup struct {
 	// allocation class: one byte more costs every send 32.
 	measurement bool
 	// Compacted race copies retain the original owned path allocation.
-	retainedIpPathCount     uint32
+	retainedIpPathCount uint32
+	// a losing exit's reset, offered again after a refusal: the exit's send
+	// source withdraws it when it is over (loserReset.withdraw)
+	loserReset              *loserReset
 	synRetry                *tcpSynRetryRequest
 	nativeAckRetry          *tcpNativeAckRetryAttempt
 	nativeAckRetrySelection *multiClientAffinitySelection
@@ -22746,6 +22751,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 		synAdmitted = true
 		sendPacketGroup.receiveAckOffer.observeDisposition(receiveAckClockSecured)
 		self.admitReceiveAckOffer(&sendPacketGroup.receiveAckOffer)
+		sendPacketGroup.releaseLoserReset()
 		return true, nil
 	}
 

@@ -184,3 +184,40 @@ func TestConnectSilenceStartsOverAtADelivery(t *testing.T) {
 		require("a connect answered in order", time.Time{}, 0, time.Time{})
 	})
 }
+
+// Root cause: the connects an exit had left unanswered before it last delivered
+// kept every slot of an individually answered connect, so the connects after it
+// fell into the opaque clock, which no answer retires, and an exit that answered
+// each of them was removed for its silence toward them.
+func TestAnsweredConnectsAreNotSilencePastOlderUnansweredOnes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newConnectDestinationEvidenceFixture(t)
+		older := []*connectSynOffer{}
+		for index := range len(f.channel.connectSynCompleted) {
+			offer := f.admit(index, true)
+			f.complete(offer)
+			older = append(older, offer)
+			time.Sleep(time.Millisecond)
+		}
+		f.channel.addReceiveAck(1)
+		time.Sleep(time.Millisecond)
+		newer := []*connectSynOffer{}
+		for index := range len(f.channel.connectSynCompleted) {
+			offer := f.admit(20+index, true)
+			f.complete(offer)
+			newer = append(newer, offer)
+			time.Sleep(time.Millisecond)
+		}
+		for index, offer := range newer {
+			f.answer(offer, uint64(3+index), uint64(20+index))
+		}
+		stats, reason := f.judge()
+		if reason != blackholeNone || stats.connectSynDestinationCount != 0 || !silentConnectSince(stats).IsZero() {
+			t.Fatalf("ANSWERED_CONNECT_IS_SILENCE: verdict %q on %d destinations silent since %v, want none: the exit answered every connect since it delivered",
+				reason, stats.connectSynDestinationCount, silentConnectSince(stats))
+		}
+		if got := unansweredConnectSince(stats); !got.Equal(older[0].started) {
+			t.Fatalf("the first unanswered connect is at %v, want %v", got, older[0].started)
+		}
+	})
+}

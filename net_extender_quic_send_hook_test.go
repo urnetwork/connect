@@ -27,9 +27,9 @@ import (
 )
 
 // The qlog path: a flight fed by a qlog trace of its connection, as
-// installQuicSendFlightWithLimits fed it before the hook. Each event of a
-// kind the flight read first finalized a pending probe timeout, then applied
-// its own; every event then canceled the writers of a failed flight.
+// installQuicSendFlightWithLimits fed it before the hook. Every event then
+// canceled the writers of a failed flight. qlog doesn't record the packets a
+// probe timeout moved, so the hook tells this flight of them too.
 type quicSendFlightQlogTrace struct {
 	flight *quicSendFlight
 	// told of each event the hook mirrors, before the flight applies it
@@ -96,15 +96,8 @@ func (self *quicSendFlightQlogTrace) RecordEvent(event qlogwriter.Event) {
 		if e.Header.PacketType == qlog.PacketType1RTT {
 			self.before()
 		}
-	case qlog.LossTimerUpdated, qlog.PTOCountUpdated, qlog.MetricsUpdated, qlog.MTUUpdated, qlog.ConnectionClosed:
+	case qlog.MTUUpdated, qlog.ConnectionClosed:
 		self.before()
-	}
-	switch e := event.(type) {
-	case qlog.MetricsUpdated:
-		self.flight.finishPto(e.PacketsInFlight)
-	case qlog.PacketSent, qlog.PacketReceived, qlog.PacketLost, qlog.LossTimerUpdated,
-		qlog.PTOCountUpdated, qlog.ConnectionClosed, qlog.MTUUpdated:
-		self.flight.finishPto(0)
 	}
 	switch e := event.(type) {
 	case qlog.PacketSent:
@@ -118,17 +111,6 @@ func (self *quicSendFlightQlogTrace) RecordEvent(event qlogwriter.Event) {
 	case qlog.PacketLost:
 		if e.Header.PacketType == qlog.PacketType1RTT {
 			self.flight.lost(int64(e.Header.PacketNumber))
-		}
-	case qlog.LossTimerUpdated:
-		if e.Type == qlog.LossTimerUpdateTypeExpired && e.TimerType == qlog.TimerTypePTO &&
-			qlog.EncryptionLevelToPacketType(e.EncLevel) == qlog.PacketType1RTT {
-			self.flight.pto()
-		}
-	case qlog.PTOCountUpdated:
-		if e.PTOCount == 0 {
-			self.flight.mutex.Lock()
-			self.flight.ptoProbes = 0
-			self.flight.mutex.Unlock()
 		}
 	case qlog.MTUUpdated:
 		self.flight.mutex.Lock()
@@ -146,10 +128,9 @@ func (self *quicSendFlight) equivalenceState() string {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	var b strings.Builder
-	fmt.Fprintf(&b, "frames=%d/%d bytes=%d/%d pending=%d datagrams=%d/%d order=%d mtu=%d pto=%d/%t/%d/%d latest=%d fin=%d closed=%t failed=%t",
+	fmt.Fprintf(&b, "frames=%d/%d bytes=%d/%d pending=%d datagrams=%d/%d order=%d mtu=%d latest=%d fin=%d closed=%t failed=%t",
 		self.frameCount, self.peakFrames, self.byteCount, self.peakBytes, self.pending,
 		self.datagrams, self.datagramBytes, self.datagramOrder, self.mtu,
-		self.ptoProbes, self.ptoPending, self.ptoBefore, self.ptoPacket,
 		self.latestStream, self.ackedFin, self.closed, self.err != nil)
 	for i, frame := range self.frames {
 		if frame.used {
@@ -195,8 +176,6 @@ type quicSendFlightEquivalence struct {
 	// the hook's calls, and the bytes each kind of call released
 	calls    map[string]int
 	released map[string]int64
-	// the bytes released by the calls that finalized a probe timeout
-	ptoReleased int64
 }
 
 // Before an event the hook mirrors reaches the qlog path; on the run loop.
@@ -220,20 +199,12 @@ func (self *quicSendFlightEquivalence) hookCall(kind string, apply func()) {
 		self.held = false
 		self.stateLock.Unlock()
 	}()
-	self.hookFlight.mutex.Lock()
-	ptoPending := self.hookFlight.ptoPending
-	self.hookFlight.mutex.Unlock()
 	before := self.hookFlight.retainedByteCount()
 	apply()
 	after := self.hookFlight.retainedByteCount()
 	self.calls[kind]++
 	if after < before {
 		self.released[kind] += before - after
-		self.hookFlight.mutex.Lock()
-		if ptoPending && !self.hookFlight.ptoPending {
-			self.ptoReleased += before - after
-		}
-		self.hookFlight.mutex.Unlock()
 	}
 	self.comparisons++
 	hookState := self.hookFlight.equivalenceState()
@@ -262,20 +233,10 @@ func (self *quicSendFlightEquivalenceHook) LostPacket(packetNumber int64) {
 	self.equivalence.hookCall("lost", func() { self.hook.LostPacket(packetNumber) })
 }
 
-func (self *quicSendFlightEquivalenceHook) LossTimerUpdated(ptoExpired bool) {
-	kind := "timer"
-	if ptoExpired {
-		kind = "pto"
-	}
-	self.equivalence.hookCall(kind, func() { self.hook.LossTimerUpdated(ptoExpired) })
-}
-
-func (self *quicSendFlightEquivalenceHook) PTOCountUpdated(ptoCount uint32) {
-	self.equivalence.hookCall("pto count", func() { self.hook.PTOCountUpdated(ptoCount) })
-}
-
-func (self *quicSendFlightEquivalenceHook) MetricsUpdated(packetsInFlight int) {
-	self.equivalence.hookCall("metrics", func() { self.hook.MetricsUpdated(packetsInFlight) })
+func (self *quicSendFlightEquivalenceHook) MovedPacket(packetNumber int64) {
+	self.equivalence.beforeQlog()
+	self.equivalence.qlogFlight.lost(packetNumber)
+	self.equivalence.hookCall("moved", func() { self.hook.MovedPacket(packetNumber) })
 }
 
 func (self *quicSendFlightEquivalenceHook) MTUUpdated(mtu int) {
@@ -551,18 +512,146 @@ func TestQuicSendFlightHookReleasesWhatTheQlogPathReleases(t *testing.T) {
 
 		equivalence.stateLock.Lock()
 		defer equivalence.stateLock.Unlock()
-		t.Logf("%d comparisons; calls %v; bytes released by kind %v, by finalized probe timeouts %d",
-			equivalence.comparisons, equivalence.calls, equivalence.released, equivalence.ptoReleased)
+		t.Logf("%d comparisons; calls %v; bytes released by kind %v",
+			equivalence.comparisons, equivalence.calls, equivalence.released)
 		for _, mismatch := range equivalence.mismatches {
 			t.Error(mismatch)
 		}
-		for _, kind := range []string{"sent", "received", "lost", "pto", "pto count", "metrics", "closed"} {
+		for _, kind := range []string{"sent", "received", "lost", "moved", "closed"} {
 			if equivalence.calls[kind] == 0 {
 				t.Errorf("the connection made no %s call", kind)
 			}
 		}
-		if equivalence.released["received"] == 0 || equivalence.released["lost"] == 0 || equivalence.ptoReleased == 0 {
-			t.Errorf("the run did not release retained bytes on an ACK, a loss and a probe timeout: %v, %d", equivalence.released, equivalence.ptoReleased)
+		if equivalence.released["received"] == 0 || equivalence.released["lost"] == 0 || equivalence.released["moved"] == 0 {
+			t.Errorf("the run did not release retained bytes on an ACK, a loss and a probe timeout: %v", equivalence.released)
 		}
+	})
+}
+
+// A connection's hook that stalls the run loop once, as a process that gets
+// no CPU does, at the next packet the connection receives.
+type quicSendFlightStallHook struct {
+	quic.SendFlightHook
+	stall atomic.Int64
+}
+
+func (self *quicSendFlightStallHook) ReceivedPacket(packet *quic.SendFlightPacket) {
+	self.SendFlightHook.ReceivedPacket(packet)
+	time.Sleep(time.Duration(self.stall.Swap(0)))
+}
+
+// A phone's carrier sends a DATAGRAM, which the path loses, receives one, and
+// stalls until both its probe timeout and the ACK it owes are due. The probe
+// timeout drops the lost DATAGRAM, all that was outstanding, so its first probe
+// holds only the ACK. The connection lives on, the flight retains nothing of
+// the DATAGRAM, and the next one goes each way. The flight could not tell what
+// such a probe had moved, and closed the connection, with what the carrier was
+// sending.
+func TestQuicSendFlightOutlivesAProbeThatHoldsOnlyAnAck(t *testing.T) {
+	limits := memoryBoundScratchTransportIosSettings(t).h3SendFlightLimits()
+	synctest.Test(t, func(t *testing.T) {
+		config := &quic.Config{EnableDatagrams: true, MaxIdleTimeout: time.Minute, DisablePathMTUDiscovery: true}
+		installQuicSendFlightWithLimits(config, limits)
+		installHook := config.SendFlightHook
+		var flight *quicSendFlight
+		var stallHook *quicSendFlightStallHook
+		config.SendFlightHook = func(ctx context.Context, isClient bool, id quic.ConnectionID) quic.SendFlightHook {
+			hook := installHook(ctx, isClient, id).(*quicSendFlightHook)
+			flight = hook.flight
+			stallHook = &quicSendFlightStallHook{SendFlightHook: hook}
+			return stallHook
+		}
+
+		clientAddr := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 9001}
+		router := &quicSendFlightEquivalenceRouter{client: clientAddr}
+		network := &simnet.Simnet{Router: router}
+		linkSettings := simnet.NodeBiDiLinkSettings{Latency: 10 * time.Millisecond}
+		clientPacketConn := network.NewEndpoint(clientAddr, linkSettings)
+		serverPacketConn := network.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("192.0.2.2"), Port: 9002}, linkSettings)
+		if err := network.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			clientPacketConn.Close()
+			serverPacketConn.Close()
+			network.Close()
+		}()
+
+		// the certificate is made in the bubble, valid at its clock
+		certPem, keyPem, err := selfSign([]string{"192.0.2.2"}, "send-flight-probe", time.Hour, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := tls.X509KeyPair(certPem, keyPem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const alpn = "send-flight-probe"
+		listener, err := quic.Listen(serverPacketConn, &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{alpn}}, &quic.Config{EnableDatagrams: true, MaxIdleTimeout: time.Minute, DisablePathMTUDiscovery: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		conn, err := quic.Dial(ctx, clientPacketConn, serverPacketConn.LocalAddr(), &tls.Config{
+			InsecureSkipVerify: true, // only this simulated network's fixture
+			NextProtos:         []string{alpn},
+		}, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flight.bind(conn)
+		serverConn, err := listener.Accept(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			conn.CloseWithError(0, "")
+			<-serverConn.Context().Done()
+		}()
+		// the handshake's packets are acknowledged
+		time.Sleep(time.Second)
+
+		sendDatagram := func() {
+			t.Helper()
+			if err := flight.trySendDatagram(conn.SendDatagram, make([]byte, 500)); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			synctest.Wait()
+		}
+		receiveDatagram := func() {
+			t.Helper()
+			if err := serverConn.SendDatagram(make([]byte, 500)); err != nil {
+				t.Fatalf("the server's send: %v", err)
+			}
+			if _, err := conn.ReceiveDatagram(ctx); err != nil {
+				t.Fatalf("receive: %v", err)
+			}
+		}
+		requireRetainsNothing := func() {
+			t.Helper()
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if err := context.Cause(conn.Context()); err != nil {
+				t.Fatalf("the connection closed: %v", err)
+			}
+			if got := flight.snapshot(); got.Failed || got.Closed || got.DatagramFrames != 0 || got.DatagramBytes != 0 {
+				t.Fatalf("the flight is %+v, want it to retain nothing", got)
+			}
+		}
+
+		router.setPhase(quicSendFlightEquivalenceDropDatagram)
+		sendDatagram()
+		stallHook.stall.Store(int64(500 * time.Millisecond))
+		receiveDatagram()
+		requireRetainsNothing()
+
+		sendDatagram()
+		if _, err := serverConn.ReceiveDatagram(ctx); err != nil {
+			t.Fatalf("the server's receive: %v", err)
+		}
+		receiveDatagram()
+		requireRetainsNothing()
 	})
 }
