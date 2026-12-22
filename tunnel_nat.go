@@ -241,7 +241,7 @@ type TunnelNatSettings struct {
 	// to 3,300, a cap's worth of flows offered past a full table, up to 382
 	// (TestTunnelNatFlowMemory). 352 bytes, 448 with the flow's own. Go's maps
 	// keep their size once grown, so this is held until the tables are
-	// remade. Non-positive counts none.
+	// remade or the nat is closed (Close). Non-positive counts none.
 	FlowTableMemoryByteCount ByteCount
 	// The heap a new flow's open allocates: the flow, its map entries and
 	// their share of each map's growth, and the draws of its address, port
@@ -410,6 +410,22 @@ func (self *TunnelNat) release(locals []netip.Addr) {
 		self.ports.forget(local)
 	}
 	self.publishWithLock()
+}
+
+// Ends every flow, whoever mapped its source, and gives back the flows'
+// tables, with all the nat counts in its ledger. For the nat's owner, once
+// its multi clients have closed: the tables keep their size while the nat
+// lives, and a tun may never unmap, so a nat no one sends through would hold
+// both for as long as anything references its owner. A packet that comes after
+// it, a send already past its multi client's close, is dropped: it opens no
+// flow, and Egress counts it as one from a held source with no room. Map and
+// unmap still work, and hold nothing but the addresses. Idempotent, and safe
+// for concurrent use as the rest is.
+func (self *TunnelNat) Close() {
+	if self == nil {
+		return
+	}
+	self.ports.close()
 }
 
 // Holds reports whether the nat holds a local address, for tests and logs.

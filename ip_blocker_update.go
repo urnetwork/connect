@@ -470,9 +470,25 @@ func (self *BlockerUpdater) Done() <-chan struct{} {
 	return self.done
 }
 
+// Puts the blocker back to its embedded data set once the updater has
+// stopped, so that a blocker no one reads any more holds no downloaded file.
+// For an owner that closes for good: Close alone leaves the blocker the data
+// set it holds, which it would keep for as long as anything references the
+// owner. The blocker's enabled state and the cached file stay. Waits for Done,
+// so it is called after Close or the end of ctx, and by one caller.
+func (self *BlockerUpdater) ReleaseUpdate() {
+	if self == nil {
+		return
+	}
+	<-self.done
+	// the run goroutine, which owned this state, has ended
+	self.release()
+}
+
 // The heap bytes of the data set the blocker holds: an applied update's file,
 // or 0 while the blocker holds its embedded data set, which is read-only data
-// of the binary. It is 0 again once a disable releases the update.
+// of the binary. It is 0 again once a disable or ReleaseUpdate releases the
+// update.
 func (self *BlockerUpdater) HeldByteCount() ByteCount {
 	if self == nil {
 		return 0
@@ -529,8 +545,9 @@ func (self *BlockerUpdater) run() {
 	}
 }
 
-// Drops an applied update when the blocker is disabled, so a disabled blocker
-// holds no downloaded data. The cache stays for the next enable.
+// Drops an applied update when the blocker is disabled, or no one reads it any
+// more (ReleaseUpdate), so it holds no downloaded data. The cache stays for the
+// next enable.
 func (self *BlockerUpdater) release() {
 	if self.applied {
 		self.blocker.tables.Store(self.baseTables)
