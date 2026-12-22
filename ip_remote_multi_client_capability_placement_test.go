@@ -458,7 +458,7 @@ func TestEveryPlacementSiteReadsTheFlowLabels(t *testing.T) {
 		"self.crossTierRaceField(window, need)",
 		"self.lastResortRaceField(window, need)",
 		"case <-limitedOfferChanged:",
-		"self.flowUnroutable(flowNeedOf(ipPath), self.selectWindowTypes(firstPacket, sendPacketGroup.pin.appId))",
+		"self.flowUnroutable(flowNeedOf(ipPath), self.selectWindowTypes(firstPacket, sendPacketGroup.pinAppId))",
 	} {
 		if !strings.Contains(body, contains) {
 			t.Errorf("the send path is missing %q", contains)
