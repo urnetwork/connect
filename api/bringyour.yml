@@ -5805,10 +5805,10 @@ paths:
       tags: [Subscription]
       summary: Answer the question after a refused trial
       description: |
-        A card gets one free trial. When a trial doesn't start for that reason,
-        /subscription/verify-stripe-checkout answers `invalid` with
-        `trial_question`: nothing was charged, and the customer is asked whether
-        to subscribe now. This takes the answer.
+        Each card and each account gets one free trial. When a trial doesn't
+        start for that reason, /subscription/verify-stripe-checkout answers
+        `invalid` with `trial_question`: nothing was charged, and the customer
+        is asked whether to subscribe now. This takes the answer.
 
         `subscribe` true charges the saved card exactly `amount_due` and starts
         the plan, without the card being entered again. Send it only after the
@@ -6338,10 +6338,10 @@ paths:
         the check, or whose bank returns no CVC result, start the trial as
         before.
 
-        A card gets one free trial. When it had one before, the trial does not
-        start, nothing is charged, and the report answers `invalid` with
-        `error.code` `trial_used` and `trial_question`. Ask the customer, and
-        send the answer to /subscription/stripe/trial-answer. Once the customer
+        Each card and each account gets one free trial. When either had one
+        before, the trial does not start, nothing is charged, and the report
+        answers `invalid` with `error.code` `trial_used` and `trial_question`.
+        Ask the customer, and send the answer to /subscription/stripe/trial-answer. Once the customer
         said yes, a report of the same trial answers for the paid plan.
 
         Shares the per-account budget of the Play and Apple endpoints; every
@@ -15344,7 +15344,8 @@ paths:
         payment sheet start it with. It is 0 for none: the purchase is then
         charged at once. The monthly plan has none, and nor has a network with
         Pro it already paid for (`paid_time_end` in the balance), whose year
-        starts where that ends.
+        starts where that ends. Each account gets one free trial, at any store:
+        after it, `yearly_trial_used` is true and the number is 0.
         For clients that build their own Stripe flow and for the plan cards
         of every Stripe-billed app, which promise that trial.
       operationId: stripePrices
@@ -22347,10 +22348,10 @@ components:
             (/subscription/verify-stripe-checkout) answers it, with status
             `invalid`. The buyer checks the card details and tries again with
             a new payment sheet or checkout session.
-            `trial_used`: the trial did not start because its card already had
-            one; nothing was charged. Only the purchase report answers it, with
-            status `invalid`, and with `trial_question` while the customer can
-            still say yes.
+            `trial_used`: the trial did not start because its card or its
+            account already had one; nothing was charged. Only the purchase
+            report answers it, with status `invalid`, and with `trial_question`
+            while the customer can still say yes.
             Absent from older servers; clients fall back to `message` for an
             absent or unknown code.
           type: string
@@ -23837,6 +23838,11 @@ components:
             network; 0 is no trial, and the purchase is charged at once.
             While `paid_time_end` is set in the balance it is 0. The monthly
             plan has none.
+        yearly_trial_used:
+          type: boolean
+          description: |
+            true once the account had its free trial, at any store. Say so on
+            the plan card in place of the trial. Absent from older servers.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
@@ -31096,7 +31102,12 @@ components:
           description: Send it back with the answer.
         reason:
           type: string
-          description: "`card`: the card already had a free trial."
+          description: |
+            `card`: the card already had a free trial. `account`: the account
+            already had one.
+          enum:
+            - card
+            - account
         plan:
           type: string
           description: The plan the customer chose.
@@ -33124,10 +33135,10 @@ components:
             /subscription/verify-stripe-checkout sets it: `incorrect_cvc`, a
             Stripe trial whose card failed its CVC check when it was
             attached; show `message` and offer a new payment sheet or
-            checkout. `trial_used`, a Stripe trial whose card already had one;
-            ask `trial_question`, or show `message` when there is none. Absent
-            otherwise, and from older servers; a client that does not read it
-            stops at `invalid`.
+            checkout. `trial_used`, a Stripe trial whose card or account already
+            had one; ask `trial_question`, or show `message` when there is
+            none. Absent otherwise, and from older servers; a client that does
+            not read it stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
         trial_question:
           description: |
