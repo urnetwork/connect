@@ -2041,14 +2041,24 @@ paths:
 
         An agent that pays over x402 may ask for the terms instead of the
         error: with the request header `X-UR-X402: 1`, a refusal with
-        `error.upgrade_required` answers HTTP 402 with the terms for a Pro
-        month when x402 inline payments are enabled and a price can be
-        quoted, so the agent can pay and retry the same request with
+        `error.upgrade_required` answers HTTP 402 with the terms for a Team
+        month (`team_1month`) when x402 sells it (`/x402/skus` lists it), so
+        the agent can pay and retry the same request with
         `PAYMENT-SIGNATURE` (x402 v2) or `X-PAYMENT` (x402 v1) (see `/x402`).
+        Agents are not sold UR Pro. Where no Team month is sold the answer is
+        the 200 with the error: data packs and compute credit do not lift a
+        plan limit, so they are not quoted for one.
         x402 has no header a client sends before it is quoted, so without
         `X-UR-X402: 1` every refusal is the 200 with the error, which the
         apps, the browser extension and ur.io prompt on. A request that
         carries a payment is never quoted again.
+
+        An agent's `error.message` offers no UR Pro. To a caller that sends
+        `X-UR-X402: 1` or a payment, that signs in with an API key, or whose
+        network is an agent's own sign-up, it states the same limit, what
+        x402 sells an agent now, and that a person can add a plan at
+        https://ur.io. The messages quoted below are the ones people's
+        clients get.
 
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
@@ -2074,11 +2084,12 @@ paths:
           may create again, 1 to 60.
         For a free network both refusals also set `error.upgrade_required`,
         so they answer the way the plan limit above does: 200 with the
-        error, or HTTP 402 with the terms for a Pro month to a caller that
-        asks for them with `X-UR-X402: 1`. Only a new proxy is refused: the
-        network's existing proxies keep working, those over a lowered cap
-        too, and the network can create again once it holds fewer than its
-        cap. A re-auth of an existing client counts toward neither limit.
+        error, or HTTP 402 with the terms for a Team month, once sold, to a
+        caller that asks for them with `X-UR-X402: 1`. Only a new proxy is
+        refused: the network's existing proxies keep working, those over a
+        lowered cap too, and the network can create again once it holds
+        fewer than its cap. A re-auth of an existing client counts toward
+        neither limit.
 
         A network on an Embed plan has a per-network client allowance that
         sets both client limits and its active proxy cap.
@@ -2119,9 +2130,9 @@ paths:
         toward the create rate, like a create:
         - the network is not on UR Pro: `error.upgrade_required` with the
           message "Unique exit IPs are a UR Pro feature. Upgrade to UR Pro to
-          create unique-exit proxies." (HTTP 402 with the terms for a Pro
-          month to a caller that asks with `X-UR-X402: 1`, like the plan
-          limit above)
+          create unique-exit proxies." (HTTP 402 with the terms for a Team
+          month, once sold, to a caller that asks with `X-UR-X402: 1`, like
+          the plan limit above)
         - the location names one provider (`connect_location_id.client_id`):
           "A unique exit picks its own provider: use a country, region, city,
           group or best available location."
@@ -2184,10 +2195,10 @@ paths:
         "402":
           description: |
             The caller asked for x402 terms (`X-UR-X402: 1`), a plan limit
-            that UR Pro lifts refused the request (`error.upgrade_required`),
-            and x402 inline payments are enabled: the terms for a Pro month,
-            in x402 v2 in the `PAYMENT-REQUIRED` header and in x402 v1 as the
-            body. Their `error` is the refusal's message, then the price and,
+            that a plan lifts refused the request (`error.upgrade_required`),
+            and x402 sells a Team month: its terms, in x402 v2 in the
+            `PAYMENT-REQUIRED` header and in x402 v1 as the body. Their
+            `error` is the refusal's message for an agent, then the price and,
             since x402 clients refuse a payment over $1 by default, the cap to
             allow. Pay, then retry the same request with `PAYMENT-SIGNATURE`
             (v2) or `X-PAYMENT` (v1) (see `/x402/purchase`). A payment that
@@ -4576,8 +4587,10 @@ paths:
         an API key or a client token. No other request reads a credential.
         Without one, or for a network that is not on UR Pro, the answer is
         200 with `error.upgrade_required`, the message "Residential-only
-        exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.",
-        and no providers. A credential that does not verify is a 401, and an
+        exits are a UR Pro feature. Upgrade to UR Pro to use exit_class."
+        (an agent's names no plan to buy, and says that a person can add one
+        at https://ur.io), and no providers. A credential that does not
+        verify is a 401, and an
         `exit_class` other than `residential` is a 400 that says so.
 
         A request with `carrier` keeps only discovered providers whose exit
@@ -6307,12 +6320,16 @@ paths:
         the asset, from which an agent sets its client's per-payment cap:
         x402 clients refuse a payment over $1 by default.
 
-        The skus are `pro_1month`, `data_1tib`, `data_10tib` and
-        `data_256gib`. `data_256gib` is 256 GiB of data for $0.75 (`amount`
+        The skus are the data packs (`data_1tib`, `data_10tib` and
+        `data_256gib`) and, once sold, the Team month (`team_1month`), a
+        further seat (`team_seat_1month`) and compute credit
+        (`compute_credit_<N>`). UR Pro is not sold to agents and is not
+        listed: a person can add a plan at https://ur.io.
+        `data_256gib` is 256 GiB of data for $0.75 (`amount`
         "750000"): the pack for clients with a $1 per-payment cap, such as
         Cloudflare Agents' `withX402Client`, which cannot raise it. It is
         sold only over x402 and with Gamma, and it adds data only: it does
-        not lift a limit that UR Pro lifts.
+        not lift a limit that a plan lifts.
       operationId: x402Skus
       security: []
       responses:
@@ -6361,7 +6378,7 @@ paths:
               schema:
                 type: object
         "400":
-          description: An unknown sku, or one an agent without an account may not buy.
+          description: An unknown sku, UR Pro (`pro_1month`), or one an agent without an account may not buy.
         "402":
           description: The sku's x402 terms (v2 in the PAYMENT-REQUIRED header, v1 in the body).
         "409":
@@ -6417,7 +6434,8 @@ paths:
         Without a network session (owner 2026-12-18, "Yes, 402 before
         sign-in"), the agents' skus are quoted and sold: a Team month, data
         packs and compute credit, never `pro_1month` and no seat. With no
-        body the Team month is quoted. The v2 terms declare the Bazaar's
+        body the Team month is quoted, or a data pack until it is sold. The
+        v2 terms declare the Bazaar's
         discovery extension (`extensions.bazaar`) and the service's metadata
         with a PNG icon. A payment, within the paid agent sign-ups' daily
         budget (429 before anything moves when it is reached), makes an
@@ -6448,7 +6466,12 @@ paths:
         `POST /network/auth-client`, where an agent meets the plan's limits,
         for an agent that asks for terms with `X-UR-X402: 1`. An agent that
         did not ask reads `error.upgrade_required` there and can buy
-        `pro_1month` here, then retry, or pay on its auth-client retry.
+        `team_1month` here once it is sold, then retry.
+
+        `pro_1month` is not sold: a request for its terms is answered 400
+        with what is. A payment for its terms that an earlier version quoted
+        is settled and granted in full until 2027-01-31; after that it is
+        answered 400 and nothing is charged.
 
         With an idempotency key: a 402 is not kept, so the paid retry may
         carry the key of the request that asked for the terms; the payment
@@ -6590,7 +6613,7 @@ paths:
                   value:
                     version: 1
                     name: URnetwork
-                    description: A decentralized VPN and proxy network. UR Pro plans and data, paid from an SN25 gamma deposit or over x402, entirely by API.
+                    description: A decentralized VPN and proxy network. A person pays for a plan or data from an SN25 gamma deposit; an agent buys what the x402 catalog lists. Both work entirely by API.
                     publishers:
                       - netuid: 25
                         hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
@@ -32965,9 +32988,10 @@ components:
       properties:
         sku_id:
           description: |
-            `pro_1month`, `data_1tib`, `data_10tib` or `data_256gib` (256 GiB
+            `data_1tib`, `data_10tib` or `data_256gib` (256 GiB
             for $0.75, the pack for clients with a $1 per-payment cap, sold
-            only over x402 and with Gamma).
+            only over x402 and with Gamma), and once sold `team_1month`,
+            `team_seat_1month` or `compute_credit_<N>`. Never `pro_1month`.
           type: string
         description:
           type: string
@@ -32979,7 +33003,7 @@ components:
             it (USDC has 6 decimals: "5000000" is $5.00).
           type: string
         pro:
-          description: True for the Pro-month sku, which grants the Pro entitlement. The data skus never do.
+          description: Always false in the catalog, which does not sell UR Pro.
           type: boolean
         byte_count:
           type: integer

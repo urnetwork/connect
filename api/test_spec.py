@@ -138,6 +138,36 @@ class SpecTest(unittest.TestCase):
         self.assertIn(pack, card["description"])
         self.assertIn("item_unavailable", card["description"])
 
+    def test_agents_are_not_sold_ur_pro(self):
+        # the owner, 2026-12-18: "agents don't buy UR pro. They buy teams with
+        # x402". The server lists and quotes no Pro month (server
+        # controller/x402_agent_refusal.go)
+        schemas = self.spec["components"]["schemas"]
+        paths = self.spec["paths"]
+        create = paths["/network/auth-client"]["post"]
+        purchase = paths["/x402/purchase"]["post"]["description"]
+        for name, text in (
+            ("auth-client", create["description"]),
+            ("auth-client 402", create["responses"]["402"]["description"]),
+            ("purchase", purchase),
+        ):
+            with self.subTest(text=name):
+                words = " ".join(text.split())
+                self.assertNotIn("terms for a Pro month", words)
+                self.assertNotIn("can buy `pro_1month`", words)
+                self.assertIn("Team month", words)
+        self.assertIn("`pro_1month` is not sold", purchase)
+        skus = " ".join(paths["/x402/skus"]["get"]["description"].split())
+        self.assertNotIn("pro_1month", skus)
+        self.assertIn("a person can add a plan at https://ur.io", skus)
+        self.assertIn(
+            "Never `pro_1month`",
+            schemas["X402Sku"]["properties"]["sku_id"]["description"],
+        )
+        services = paths["/pay/gamma/services.json"]["get"]["responses"]["200"]
+        document = services["content"]["application/json"]["examples"]["document"]
+        self.assertNotIn("UR Pro", document["value"]["description"])
+
     def test_guest_pays_first_and_adds_a_sign_in_after(self):
         # server controller/purchase_guest.go: no route refuses a guest's
         # purchase. A client learns from the balance that it can pay, and that
