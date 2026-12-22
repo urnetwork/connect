@@ -151,7 +151,7 @@ func (self *multiClientAffinityTransition) admit() {
 		// A renewal replaces the generation it cancels below, so it takes no
 		// room under the flow table's cap
 		// (ip_remote_multi_client_flow_table_cap.go).
-		self.next.activityTime = time.Now()
+		self.next.activityTime = monotonicTimeOf(time.Now())
 		parent.addFlowUpdateWithLock(self.next)
 		parent.joinRenewedAffinityWithLock(self.next)
 		parent.reliabilityMetrics.flowOpened()

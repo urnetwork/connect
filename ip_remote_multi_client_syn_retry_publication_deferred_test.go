@@ -367,7 +367,7 @@ func TestSynPublicationDeferredTimerPreservesEarlierFlowExpiry(t *testing.T) {
 		parent.synPublicationDeferredHead, parent.synPublicationDeferredTail = deferred, deferred
 		path := flowReaperTestPath(4, IpProtocolUdp, 53362)
 		update := newMultiClientChannelUpdate(ctx, path)
-		update.activityTime = time.Now()
+		update.activityTime = monotonicTimeOf(time.Now())
 		parent.ip4PathUpdates[path.ToIp4Path()], parent.flowUpdates[update] = update, true
 		armed := make(chan time.Duration, 1)
 		var once sync.Once

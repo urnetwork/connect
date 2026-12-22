@@ -186,7 +186,7 @@ func TestUdpFlowNeverInheritsATcpDonor(t *testing.T) {
 			update := newMultiClientChannelUpdate(context.Background(), path)
 			defer update.Close()
 			parent.stateLock.Lock()
-			parent.inheritAffinityClient4WithLock(update, donorPaths)
+			parent.inheritAffinityClient4WithLock(update, affinityGroupTestOf(donorPaths))
 			parent.stateLock.Unlock()
 			return update.client.Load()
 		}

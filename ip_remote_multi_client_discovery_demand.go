@@ -552,7 +552,7 @@ func (self *multiClientChannelUpdate) observeDiscoveryAttempt(candidates []*mult
 			break
 		}
 	}
-	if !exhausted && now.Sub(self.discoveryAttemptStarted) < inferredDialFailureTimeout {
+	if !exhausted && now.Sub(self.discoveryAttemptStarted.time()) < inferredDialFailureTimeout {
 		return discoveryAttemptObservation{}, false
 	}
 	return discoveryAttemptObservation{stamp: self.discoveryAttemptStamp.Load()}, true

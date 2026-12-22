@@ -207,7 +207,7 @@ func TestNativeSynAdmissionClockAcceptedSilentStillReraces(t *testing.T) {
 			t.Fatal("positive control unexpectedly received an inner response")
 		}
 		update.stateLock.Lock()
-		acceptedClock, acceptedClient := update.synWaitStart, update.synWaitClient
+		acceptedClock, acceptedClient := update.synWaitStart.time(), update.synWaitClient
 		update.stateLock.Unlock()
 		if acceptedClock.IsZero() || acceptedClient != harness.channel("a") {
 			t.Fatal("actual accepted SYN did not arm its provider-specific silence clock")
@@ -218,7 +218,7 @@ func TestNativeSynAdmissionClockAcceptedSilentStillReraces(t *testing.T) {
 			t.Fatal("covered native retransmission escaped its admitted original's collapse ownership")
 		}
 		update.stateLock.Lock()
-		preservedClock := update.synWaitStart.Equal(acceptedClock) && update.synWaitClient == acceptedClient
+		preservedClock := update.synWaitStart.time().Equal(acceptedClock) && update.synWaitClient == acceptedClient
 		update.stateLock.Unlock()
 		if !preservedClock || harness.metrics().FlowsReraced != 0 || harness.channel("a").dialFailureCount() != 0 {
 			t.Fatal("locally refused retransmission cleared or renewed a previously accepted SYN's valid clock")
@@ -261,7 +261,7 @@ func TestNativeSynAdmissionClockCapacityOpenAdmitsOriginal(t *testing.T) {
 		}
 		f.credit.finishPackets(f.syn)
 		f.update.stateLock.Lock()
-		clock := f.update.synWaitStart
+		clock := f.update.synWaitStart.time()
 		admitted := f.update.synGenerationSeen && f.update.synGenerationNumber == f.path.SequenceNumber &&
 			f.update.synWaitClient == f.credit.base.selected && !f.update.receivedInbound.Load()
 		f.update.stateLock.Unlock()
@@ -387,7 +387,7 @@ func TestNativeSynAdmissionClockPureControlPassesClosedDataCredit(t *testing.T) 
 		syn := tokens[2]
 		requireFates(originalFate{token: seed, last: SendPackLifecyclePhaseFirstRouteWrite}, originalFate{token: refusedBefore, last: SendPackLifecyclePhaseTerminal, refused: true}, originalFate{token: syn, last: SendPackLifecyclePhaseStarted})
 		f.update.stateLock.Lock()
-		acceptedClock, acceptedClient := f.update.synWaitStart, f.update.synWaitClient
+		acceptedClock, acceptedClient := f.update.synWaitStart.time(), f.update.synWaitClient
 		f.update.stateLock.Unlock()
 		if acceptedClock.IsZero() || acceptedClock.Before(acceptedAt) || acceptedClient != f.credit.base.selected {
 			t.Fatal("successful pure SYN did not arm its own provider-specific admission clock")
@@ -417,7 +417,7 @@ func TestNativeSynAdmissionClockPureControlPassesClosedDataCredit(t *testing.T) 
 		requireFates(originalFate{token: seed, last: SendPackLifecyclePhaseTerminal}, originalFate{token: refusedBefore, last: SendPackLifecyclePhaseTerminal, refused: true}, originalFate{token: syn, last: SendPackLifecyclePhaseTerminal}, originalFate{token: refusedAfter, last: SendPackLifecyclePhaseTerminal, refused: true})
 		f.update.stateLock.Lock()
 		preserved := f.update.synGenerationSeen && f.update.synGenerationNumber == f.path.SequenceNumber &&
-			f.update.synWaitStart.Equal(acceptedClock) && f.update.synWaitClient == acceptedClient && !f.update.receivedInbound.Load()
+			f.update.synWaitStart.time().Equal(acceptedClock) && f.update.synWaitClient == acceptedClient && !f.update.receivedInbound.Load()
 		f.update.stateLock.Unlock()
 		count, size := f.credit.source.resendQueue.QueueSize()
 		serviceFailures, strikes, reraces, intercepted := f.failureState(t)

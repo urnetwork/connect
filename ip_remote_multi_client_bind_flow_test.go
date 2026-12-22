@@ -226,7 +226,7 @@ func TestAffinityInheritanceIsStickyPastTheFlowCap(t *testing.T) {
 	}
 	newFlow := newMultiClientChannelUpdate(context.Background(), nil)
 	defer newFlow.Close()
-	parent.inheritAffinityClient4WithLock(newFlow, donorPaths)
+	parent.inheritAffinityClient4WithLock(newFlow, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if newFlow.client.Load() != donor {
 		t.Error("a donor at cap did not donate: the site's next flow changes egress ip")
@@ -237,7 +237,7 @@ func TestAffinityInheritanceIsStickyPastTheFlowCap(t *testing.T) {
 	vetoed := newMultiClientChannelUpdate(context.Background(), nil)
 	defer vetoed.Close()
 	parent.stateLock.Lock()
-	parent.inheritAffinityClient4WithLock(vetoed, donorPaths)
+	parent.inheritAffinityClient4WithLock(vetoed, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if vetoed.client.Load() != nil {
 		t.Error("with the veto restored, a donor at cap still donated")
@@ -270,7 +270,7 @@ func TestAffinityMaxTimeDisablesOrdinaryButKeepsPins(t *testing.T) {
 	fresh := newMultiClientChannelUpdate(context.Background(), affinityPerformanceTestPath(43991))
 	defer fresh.Close()
 	parent.stateLock.Lock()
-	verdict, scattered := parent.inheritAffinityClient4WithLock(fresh, donorPaths)
+	verdict, scattered := parent.inheritAffinityClient4WithLock(fresh, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if verdict != donorRefused || scattered || fresh.client.Load() != nil {
 		t.Fatal("ordinary fresh flow inherited a site/IP donor instead of reaching the provider race")
@@ -283,7 +283,7 @@ func TestAffinityMaxTimeDisablesOrdinaryButKeepsPins(t *testing.T) {
 	defer pinned.Close()
 	pinned.pinned = true
 	parent.stateLock.Lock()
-	verdict, _ = parent.inheritAffinityClient4WithLock(pinned, donorPaths)
+	verdict, _ = parent.inheritAffinityClient4WithLock(pinned, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if verdict == donorRefused || pinned.client.Load() != donor {
 		t.Fatal("explicit pin did not opt back into stable-exit inheritance")
@@ -460,7 +460,7 @@ func TestQuarantinedDonorLosesItsSite(t *testing.T) {
 
 	newFlow := &multiClientChannelUpdate{}
 	parent.stateLock.Lock()
-	verdict, scattered := parent.inheritAffinityClient4WithLock(newFlow, donorPaths)
+	verdict, scattered := parent.inheritAffinityClient4WithLock(newFlow, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if newFlow.client.Load() != nil {
 		t.Error("a freshly benched donor kept its site")
@@ -479,7 +479,7 @@ func TestQuarantinedDonorLosesItsSite(t *testing.T) {
 	parent.settings.QuarantineGroupFollow = false
 	scatteredFlow := &multiClientChannelUpdate{}
 	parent.stateLock.Lock()
-	verdict, scattered = parent.inheritAffinityClient4WithLock(scatteredFlow, donorPaths)
+	verdict, scattered = parent.inheritAffinityClient4WithLock(scatteredFlow, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if scatteredFlow.client.Load() != nil {
 		t.Error("with follow off, a benched donor still donated")
@@ -530,7 +530,7 @@ func TestPinnedFlowCannotFollowBench(t *testing.T) {
 
 	unpinned := &multiClientChannelUpdate{}
 	parent.stateLock.Lock()
-	verdict, _ := parent.inheritAffinityClient4WithLock(unpinned, donorPaths)
+	verdict, _ := parent.inheritAffinityClient4WithLock(unpinned, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if unpinned.client.Load() != nil || verdict == donorQuarantineFollowed {
 		t.Error("an unpinned flow followed an aged bench: the window no longer governs")
@@ -538,7 +538,7 @@ func TestPinnedFlowCannotFollowBench(t *testing.T) {
 
 	pinnedFlow := &multiClientChannelUpdate{pinned: true}
 	parent.stateLock.Lock()
-	verdict, _ = parent.inheritAffinityClient4WithLock(pinnedFlow, donorPaths)
+	verdict, _ = parent.inheritAffinityClient4WithLock(pinnedFlow, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if pinnedFlow.client.Load() != nil || verdict == donorQuarantineFollowed {
 		t.Error("a pinned flow followed an aged quarantined donor")
@@ -551,7 +551,7 @@ func TestPinnedFlowCannotFollowBench(t *testing.T) {
 	donor.stateLock.Unlock()
 	longBenched := &multiClientChannelUpdate{pinned: true}
 	parent.stateLock.Lock()
-	verdict, _ = parent.inheritAffinityClient4WithLock(longBenched, donorPaths)
+	verdict, _ = parent.inheritAffinityClient4WithLock(longBenched, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if longBenched.client.Load() != nil {
 		t.Error("a pinned flow followed a bench past even the pinned window: the exit can never drain")
@@ -567,7 +567,7 @@ func TestPinnedFlowCannotFollowBench(t *testing.T) {
 	donor.setWarning(true, warnUnhealthy)
 	refused := &multiClientChannelUpdate{pinned: true}
 	parent.stateLock.Lock()
-	verdict, _ = parent.inheritAffinityClient4WithLock(refused, donorPaths)
+	verdict, _ = parent.inheritAffinityClient4WithLock(refused, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if refused.client.Load() != nil {
 		t.Error("a pinned flow boarded a warned donor")

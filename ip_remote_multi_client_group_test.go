@@ -257,7 +257,7 @@ func TestMultiClientPacketGroupOneCandidateCommitsControlSequenceAfterSend(t *te
 	update.ackSequenceNumber = 91
 	update.sequenceNumber = 92
 	update.sequencePacketCount = 93
-	update.sequenceTime = time.Time{}
+	update.sequenceTime = 0
 
 	tcpPath := udpTestPath(4)
 	tcpPath.Protocol = IpProtocolTcp
@@ -288,7 +288,7 @@ func TestMultiClientPacketGroupOneCandidateCommitsControlSequenceAfterSend(t *te
 				ackSequenceNumber: update.ackSequenceNumber,
 				sequenceNumber:    update.sequenceNumber,
 				packetCount:       update.sequencePacketCount,
-				sequenceTime:      update.sequenceTime,
+				sequenceTime:      update.sequenceTime.time(),
 			}
 			update.stateLock.Unlock()
 			for packetIndex := range group.packets {
@@ -873,7 +873,7 @@ func TestMultiClientOneCandidateTCPHandshakeStartsSilenceClock(t *testing.T) {
 	}
 	update.stateLock.Lock()
 	waitClient := update.synWaitClient
-	waitStart := update.synWaitStart
+	waitStart := update.synWaitStart.time()
 	waitSendCount := update.synWaitSendCount
 	update.stateLock.Unlock()
 	if waitClient != client || waitStart.IsZero() || waitSendCount != 1 {

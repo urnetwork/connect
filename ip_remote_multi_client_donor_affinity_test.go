@@ -53,12 +53,7 @@ func registerDonorFlow(mc *RemoteUserNatMultiClient, ipPath *IpPath, exit *multi
 	for _, affinityIpPath := range mc.affinityIpPathsWithLock(ipPath) {
 		affinityIp4Path := affinityIpPath.ToIp4Path()
 		update.affinityIp4Paths.add(affinityIp4Path)
-		paths, ok := mc.affinityIp4Paths[affinityIp4Path]
-		if !ok {
-			paths = map[Ip4Path]time.Time{}
-			mc.affinityIp4Paths[affinityIp4Path] = paths
-		}
-		paths[ip4Path] = time.Now()
+		mc.affinityIp4Paths.join(affinityIp4Path, ip4Path, time.Now(), time.Minute)
 	}
 	if updates, ok := mc.clientUpdates[exit]; ok {
 		updates[update] = true
@@ -79,8 +74,8 @@ func donorAffinityClient(ctx context.Context) *RemoteUserNatMultiClient {
 		},
 		ip4PathUpdates:   map[Ip4Path]*multiClientChannelUpdate{},
 		ip6PathUpdates:   map[Ip6Path]*multiClientChannelUpdate{},
-		affinityIp4Paths: map[Ip4Path]map[Ip4Path]time.Time{},
-		affinityIp6Paths: map[Ip6Path]map[Ip6Path]time.Time{},
+		affinityIp4Paths: affinityIndex[Ip4Path]{},
+		affinityIp6Paths: affinityIndex[Ip6Path]{},
 		clientUpdates:    map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
 	}
 	mc.config.Store(&multiClientConfig{})
@@ -142,7 +137,7 @@ func TestDonorAffinityDisabledFreshFlowReachesRace(t *testing.T) {
 	}
 
 	for _, key := range update2.affinityIp4Paths {
-		if _, retained := mc.affinityIp4Paths[key][update2.ipPath.ToIp4Path()]; retained {
+		if mc.affinityIp4Paths[key].has(update2.ipPath.ToIp4Path()) {
 			t.Fatal("disabled affinity retained a reverse donor-index entry")
 		}
 	}
@@ -174,11 +169,11 @@ func TestAffinityMaxTimeRuntimeToggleRebuildsOnlyNeededDonorIndexes(t *testing.T
 	mc.SetReliabilitySettings(override)
 	foundOrdinary := false
 	foundPinned := false
-	for _, paths := range mc.affinityIp4Paths {
-		if _, ok := paths[ordinary.ipPath.ToIp4Path()]; ok {
+	for _, group := range mc.affinityIp4Paths {
+		if group.has(ordinary.ipPath.ToIp4Path()) {
 			foundOrdinary = true
 		}
-		if _, ok := paths[pinned.ipPath.ToIp4Path()]; !ok {
+		if !group.has(pinned.ipPath.ToIp4Path()) {
 			continue
 		}
 		foundPinned = true
@@ -194,8 +189,8 @@ func TestAffinityMaxTimeRuntimeToggleRebuildsOnlyNeededDonorIndexes(t *testing.T
 	// immediately rebuilds current ordinary donors.
 	mc.SetReliabilitySettings(nil)
 	foundOrdinary = false
-	for _, paths := range mc.affinityIp4Paths {
-		if _, ok := paths[ordinary.ipPath.ToIp4Path()]; ok {
+	for _, group := range mc.affinityIp4Paths {
+		if group.has(ordinary.ipPath.ToIp4Path()) {
 			foundOrdinary = true
 		}
 	}

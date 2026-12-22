@@ -7,12 +7,12 @@ import (
 	"time"
 )
 
-// Beside each group of the affinity index (affinityIp4Paths, and the v6
-// twin) the multi-client keeps a log of the group's entry writes in join time
-// order, so the donor scan of a group reads the members young enough to donate
-// from the log's newest end instead of iterating the whole group. A busy group
-// holds every flow within its idle timeout, minutes of them, while only the
-// last AffinityMaxTime of them can donate (inheritAffinityGroupClient4WithLock).
+// Each group of the affinity index too large for a list (affinityGroup) keeps a
+// log of its entry writes in join time order, so the donor scan of the group
+// reads the members young enough to donate from the log's newest end instead of
+// iterating the whole group. A busy group holds every flow within its idle
+// timeout, minutes of them, while only the last AffinityMaxTime of them can
+// donate (inheritAffinityGroupClient4WithLock).
 //
 // A record is an entry's tuple and join time, written by the same canonical
 // writers as the entry (joinAffinityIp4WithLock), and dropped by a trim once it
@@ -117,41 +117,51 @@ func (self *affinityJoinLog[P]) recordCount() int {
 	return len(self.joins) - self.headIndex
 }
 
-// A log of each group of an index built whole (the rebuild), holding every
-// entry in join time order.
-func affinityJoinLogsOf[P comparable](groupPaths map[P]map[P]time.Time) map[P]*affinityJoinLog[P] {
-	joinLogs := make(map[P]*affinityJoinLog[P], len(groupPaths))
-	for group, paths := range groupPaths {
-		joins := make([]affinityJoin[P], 0, len(paths))
-		for path, joinTime := range paths {
-			joins = append(joins, affinityJoin[P]{path: path, joinTime: joinTime})
-		}
-		slices.SortFunc(joins, func(a affinityJoin[P], b affinityJoin[P]) int {
-			return a.joinTime.Compare(b.joinTime)
-		})
-		joinLogs[group] = &affinityJoinLog[P]{joins: joins, entryCount: len(paths)}
+// A log of a group built whole (affinityIndexOf), holding every entry in join
+// time order.
+func newAffinityJoinLogOf[P comparable](paths map[P]time.Time) *affinityJoinLog[P] {
+	joins := make([]affinityJoin[P], 0, len(paths))
+	for path, joinTime := range paths {
+		joins = append(joins, affinityJoin[P]{path: path, joinTime: joinTime})
 	}
-	return joinLogs
+	slices.SortFunc(joins, func(a affinityJoin[P], b affinityJoin[P]) int {
+		return a.joinTime.Compare(b.joinTime)
+	})
+	return &affinityJoinLog[P]{joins: joins, entryCount: len(paths)}
 }
 
 // The members of one group that a donor scan reads, each with its entry's
-// join time. readAll reads every member (a pinned placement, or a member map
-// that is not an index group). Otherwise the scan reads every member younger
-// than maxTime at now and every stale member, whose entry no longer names its
-// tuple's current generation: from the newest end of the group's log when it
-// covers the group, the young members newest first and then the old stale
-// ones; else from the whole group.
+// join time. readAll reads every member (a pinned placement, or a group that
+// is not one of the index). Otherwise the scan reads every member younger than
+// maxTime at now and every stale member, whose entry no longer names its
+// tuple's current generation: from the newest end of a large group's log when
+// it covers the group, the young members newest first and then the old stale
+// ones; else from the whole group, its list or its map.
 //
 // The scan must not write the index while it reads.
 func affinityDonorMembers[P comparable](
-	paths map[P]time.Time,
+	group *affinityGroup[P],
 	stalePaths map[P]bool,
-	joinLog *affinityJoinLog[P],
 	readAll bool,
 	now time.Time,
 	maxTime time.Duration,
 ) iter.Seq2[P, time.Time] {
 	return func(yield func(P, time.Time) bool) {
+		if group == nil {
+			return
+		}
+		if group.paths == nil {
+			for path, joinTime := range group.entries() {
+				if !readAll && maxTime <= now.Sub(joinTime) && !stalePaths[path] {
+					continue
+				}
+				if !yield(path, joinTime) {
+					return
+				}
+			}
+			return
+		}
+		paths, joinLog := group.paths, group.joinLog
 		switch {
 		case readAll:
 			for path, joinTime := range paths {

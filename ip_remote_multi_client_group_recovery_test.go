@@ -375,7 +375,7 @@ func TestTcpGroupRecoveryAdmissionMetricsAndHoldPrecedeRetention(t *testing.T) {
 			t.Fatal("two-ACK group refused")
 		}
 		f.requireParked()
-		if f.update.ackPerformance.totalBytes != 100 || !f.update.sequenceTime.Equal(at) ||
+		if f.update.ackPerformance.totalBytes != 100 || !f.update.sequenceTime.time().Equal(at) ||
 			f.update.sourceRstSequence() != 600 || f.update.sequenceCovered {
 			t.Fatal("accepted metrics/ACK clock waited for serialization")
 		}
@@ -387,7 +387,7 @@ func TestTcpGroupRecoveryAdmissionMetricsAndHoldPrecedeRetention(t *testing.T) {
 		}
 		f.unpark()
 		f.acknowledgeAll(first, second)
-		if f.update.ackPerformance.totalBytes != 100 || !f.update.sequenceTime.Equal(at) ||
+		if f.update.ackPerformance.totalBytes != 100 || !f.update.sequenceTime.time().Equal(at) ||
 			!f.parent.canSendPacket(groupRecoveryParsed(t, second), f.update, f.selected) {
 			t.Fatal("retention changed admission accounting or renewed the hold")
 		}
