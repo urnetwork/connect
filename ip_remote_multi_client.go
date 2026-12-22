@@ -6242,7 +6242,17 @@ func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPath
 
 func (self *RemoteUserNatMultiClient) sendClientPath(ipPath *IpPath, pin flowPin, callback func(*multiClientChannelUpdate, *multiClientChannel)) {
 	if self.sendClientPathForTest != nil {
-		self.sendClientPathForTest(ipPath, pin, callback)
+		// The hook gets a callback of its own, which keeps what it is given:
+		// one handed to a function value escapes, and with it every packet's
+		// callback and what that captures, 230 bytes a send.
+		var hookUpdate *multiClientChannelUpdate
+		var hookClient *multiClientChannel
+		self.sendClientPathForTest(ipPath, pin, func(update *multiClientChannelUpdate, client *multiClientChannel) {
+			hookUpdate, hookClient = update, client
+		})
+		if hookUpdate != nil {
+			callback(hookUpdate, hookClient)
+		}
 		return
 	}
 	update, previousClient, currentClient := self.sendUpdate(ipPath, pin)

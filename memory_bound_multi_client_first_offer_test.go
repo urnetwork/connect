@@ -350,3 +350,37 @@ func TestMultiClientFirstOfferOfAPacketRunKeepsTheGenerationsPathApart(t *testin
 		}
 	}
 }
+
+// The send's callback was handed to a function value, the test hook of
+// sendClientPath, so the callback, the one it wraps and the variables it
+// writes were on the heap for every packet group, 232 bytes. A first offer
+// must allocate nothing in the statements of the functions that pass them.
+func TestMemoryBoundMultiClientFirstOfferCallsBackFromTheStack(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		if accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network,
+			memoryBoundMultiClientFirstOfferSyns(version, 8, 60000, 600), 0); accepted != 0 {
+			t.Fatalf("v%d: the multi client took %d warm-up SYNs with no exit on offer", version, accepted)
+		}
+		packets := memoryBoundMultiClientFirstOfferSyns(version, memoryBoundMultiClientFirstOfferFlowCount, 20000, 0)
+		sites := memoryBoundMultiClientFirstOfferProfile(t, multiClient, packets, memoryBoundMultiClientFirstOfferLeafOf)
+
+		flowCount := int64(memoryBoundMultiClientFirstOfferFlowCount)
+		if _, ok := sites["newMultiClientChannelUpdate"]; !ok {
+			t.Fatalf("v%d: the profile has no generation, so it did not see the offers: %v", version, sites)
+		}
+		for _, function := range []string{
+			"(*RemoteUserNatMultiClient).sendParsedPacketGroupAttempt",
+			"(*RemoteUserNatMultiClient).sendAffinityClientPath",
+			"(*RemoteUserNatMultiClient).sendClientPath",
+		} {
+			if site := sites[function]; site.allocByteCount != 0 {
+				t.Errorf("v%d: the first offers of %d new flows allocated %d bytes in %s (%d a flow)",
+					version, flowCount, site.allocByteCount, function, site.allocByteCount/flowCount)
+			}
+		}
+	}
+}
