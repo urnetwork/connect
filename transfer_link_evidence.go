@@ -36,7 +36,9 @@ package connect
 //     counts that bound from no earlier than the start of the warm run: the
 //     link delivers, from other exits or the platform's heartbeats, so this
 //     exit's silence is its own, and a provider that is gone still leaves
-//     fast;
+//     fast. Nor does it count the time before the system last had no room for
+//     the client's packets, which were lost on the device while its heartbeats
+//     went on arriving (transport_send_room.go);
 //   - otherwise gives the exit its full timeout, which outlasts a blackout no
 //     signal reports, at a 1.5 s round trip and an 8 s resend cap.
 //
@@ -134,6 +136,9 @@ func (self *Client) exitTimerDeadline(
 		warmAnchor := anchor
 		if warmAnchor.Before(evidence.warmSince) {
 			warmAnchor = evidence.warmSince
+		}
+		if refusedAt := self.routeManager.carriersRefusedAt(); warmAnchor.Before(refusedAt) {
+			warmAnchor = refusedAt
 		}
 		if warmDeadline := warmAnchor.Add(shortTimeout); warmDeadline.Before(deadline) {
 			deadline = warmDeadline

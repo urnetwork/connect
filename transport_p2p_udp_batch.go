@@ -120,9 +120,26 @@ type p2pUdpQueuedWrite struct {
 	address netip.AddrPort
 }
 
-// p2pUdpBatchWriter hides the platform-specific sendmmsg implementation.
+// p2pUdpBatchWriter hides the platform-specific sendmmsg implementation. It
+// returns how many writes went out before the one the error is about.
 type p2pUdpBatchWriter interface {
 	writeBatch(writes []p2pUdpQueuedWrite) (int, error)
+}
+
+// writeP2pUdpBatch writes a batch of writeCount datagrams with as many sendmmsg
+// calls as it takes. send makes one, from the datagram at writtenCount on, and
+// gives the count of the call. That is -1 with the error for a call whose first
+// datagram is refused, whatever the calls before it wrote.
+func writeP2pUdpBatch(writeCount int, send func(writtenCount int) (int, error)) (int, error) {
+	writtenCount := 0
+	for writtenCount < writeCount {
+		count, err := send(writtenCount)
+		writtenCount += max(0, count)
+		if err != nil || count <= 0 {
+			return writtenCount, err
+		}
+	}
+	return writtenCount, nil
 }
 
 // p2pUdpBatchWriterFallback is used when a platform has no sendmmsg or a
@@ -170,6 +187,7 @@ type p2pUdpBatchConn struct {
 	writes            chan p2pUdpQueuedWrite
 	batchSize         int
 	writer            p2pUdpBatchWriter
+	writerLock        sync.Mutex
 	workerWaitGroup   sync.WaitGroup
 	closeOnce         sync.Once
 	stateLock         sync.Mutex
@@ -217,6 +235,17 @@ func (self *p2pUdpBatchConn) run() {
 		}
 	}()
 
+	room := NewDatagramRoomLimit(
+		func(datagram []byte, destination netip.AddrPort) error {
+			_, err := self.writeBatch([]p2pUdpQueuedWrite{{packet: datagram, address: destination}})
+			return err
+		},
+		func(err error) {
+			self.stop(err)
+		},
+	)
+	defer room.Close()
+
 	writes := make([]p2pUdpQueuedWrite, self.batchSize)
 	for {
 		var first p2pUdpQueuedWrite
@@ -240,19 +269,49 @@ func (self *p2pUdpBatchConn) run() {
 		}
 		self.spaceMonitor.NotifyAll()
 
-		writtenCount, err := self.writer.writeBatch(writes[:writeCount])
+		err := self.writeAll(writes[:writeCount], room)
 		for writeIndex := range writeCount {
 			MessagePoolReturn(writes[writeIndex].packet)
 			writes[writeIndex] = p2pUdpQueuedWrite{}
-		}
-		if err == nil && writtenCount != writeCount {
-			err = errors.New("p2p UDP batch made partial progress")
 		}
 		if err != nil {
 			self.stop(err)
 			return
 		}
 	}
+}
+
+// writeAll writes the batch in order. A datagram the system has no room for at
+// that moment is lost, as in any full queue on its path, and the ones after it
+// are written: macOS and iOS refuse it while the interface's queue is full. room
+// ends the socket if it stays full. Every other error ends it here.
+func (self *p2pUdpBatchConn) writeAll(writes []p2pUdpQueuedWrite, room *DatagramRoomLimit) error {
+	for 0 < len(writes) {
+		writtenCount, err := self.writeBatch(writes)
+		if 0 < writtenCount {
+			room.Passed()
+		}
+		if err != nil {
+			if len(writes) <= writtenCount || !room.Refused(err, writes[writtenCount].packet, writes[writtenCount].address) {
+				return err
+			}
+			writes = writes[writtenCount+1:]
+			continue
+		}
+		if writtenCount != len(writes) {
+			return errors.New("p2p UDP batch made partial progress")
+		}
+		return nil
+	}
+	return nil
+}
+
+// writeBatch gives the writer one batch at a time: the room limit's last try
+// comes from beside the worker.
+func (self *p2pUdpBatchConn) writeBatch(writes []p2pUdpQueuedWrite) (int, error) {
+	self.writerLock.Lock()
+	defer self.writerLock.Unlock()
+	return self.writer.writeBatch(writes)
 }
 
 // stop atomically rejects future enqueues before closing the kernel socket.

@@ -23421,6 +23421,19 @@ func comparativeConnectTimeout(
 	return connectTimeout
 }
 
+// The short bar comparativeConnectTimeout may use at now, zero for none:
+// comparativeTimeout, unless the system had no room for this client's packets
+// within it (transport_send_room.go). The short bar reads an unanswered syn as
+// the exit's own trouble because its siblings receive, but a syn that never left
+// the device says nothing about the exit, and the siblings receive all the same.
+// The full bar stands.
+func (self *multiClientChannel) connectComparativeTimeout(now time.Time, comparativeTimeout time.Duration) time.Duration {
+	if self.client != nil && now.Sub(self.client.RouteManager().carriersRefusedAt()) < comparativeTimeout {
+		return 0
+	}
+	return comparativeTimeout
+}
+
 // loadScaledMinDestinations is the G-6 corroboration scaling: the effective
 // distinct-destination requirement for the soft no-receive-ack verdict is
 // max(configuredMin, flowCount/perFlows). A loaded exit has more in-flight
@@ -24017,7 +24030,7 @@ func (self *multiClientChannel) detectBlackhole() {
 				now,
 				windowStats,
 				self.settings.BlackholeConnectTimeout,
-				self.reliabilitySettings().BlackholeConnectComparativeTimeout,
+				self.connectComparativeTimeout(now, self.reliabilitySettings().BlackholeConnectComparativeTimeout),
 				connectFreshSince,
 				self.receivingSiblings,
 				func() bool {

@@ -162,6 +162,10 @@ type TransferCarrierProperties struct {
 	forwardingReceive    *streamForwardingReceiveLane
 	forwardingSend       *streamForwardingBinding
 	forwardingInnerLimit int
+	// The packets the system refused this transport's connection
+	// (transport_send_room.go), shared by the transports of one connection. Nil
+	// for a carrier that does not say, which counts as one with room.
+	sendRoom *carrierSendRoom
 	// The queue behind the transport's one route. Nil is a channel route.
 	RouteQueue RouteQueue
 }
@@ -540,6 +544,12 @@ type RouteManager struct {
 	// A gap between reads longer than this ends a carrier's run of reads
 	// (ClientSettings.carrierReceiveRunBreak). Set at construction.
 	carrierReceiveRunBreak time.Duration
+	// The send rooms of the registered carriers, nil when one of them keeps
+	// none, written in the same critical section as activeTransport; and the
+	// last moment none of them had room, in unix nanos, zero for none
+	// (transport_send_room.go).
+	carrierSendRooms     atomic.Pointer[[]*carrierSendRoom]
+	carriersRefusedNanos atomic.Int64
 
 	// Only snapshots with admitted writers enter these indexes. Physical route
 	// teardown joins by transport, while writer close joins by selector; an
@@ -1300,6 +1310,7 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	} else if self.carrierUpSinceNanos.Load() == 0 {
 		self.carrierUpSinceNanos.Store(time.Now().UnixNano())
 	}
+	self.carrierSendRooms.Store(self.carrierSendRoomsWithLock())
 	self.mutex.Unlock()
 	self.transportUpdateLock.Unlock()
 

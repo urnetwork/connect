@@ -42,6 +42,12 @@ type reraceDeviceLink struct {
 	// none, as bursty loss takes every copy of one send. Set before the first
 	// client is built; called from the link's goroutines.
 	uplinkLoss func(frame []byte) bool
+	// The device's write of each frame to its carrier's connection, in place of
+	// uplinkLoss, nil for none: whether the frame is lost there. With it each
+	// carrier keeps a send room, a new one at each re-dial, as a platform
+	// connection does (carrierSendRoom). Set before the first client is built;
+	// called from the link's goroutines.
+	uplinkWrite func(carrier *reraceLinkCarrier, frame []byte) bool
 	// How often the platform's heartbeats reach each window client's carrier
 	// while the link is lit and the carrier up, zero for none. With
 	// heartbeats on, a carrier records every read, a heartbeat or a frame, as
@@ -77,6 +83,7 @@ type reraceLinkCarrier struct {
 	// the carrier both ways, heartbeats included, until it is re-dialed.
 	sendTransport    Transport
 	receiveTransport Transport
+	sendRoom         *carrierSendRoom
 	dead             bool
 }
 
@@ -119,6 +126,10 @@ func (self *reraceDeviceLink) addCarrier(
 		sendRoute:        sendRoute,
 		receiveTransport: receiveTransport,
 		receiveRoute:     receiveRoute,
+	}
+	if self.uplinkWrite != nil {
+		carrier.sendRoom = newCarrierSendRoom(client.RouteManager())
+		carrier.setUp(true)
 	}
 	down := func() bool {
 		self.stateLock.Lock()
@@ -175,6 +186,9 @@ func (self *reraceDeviceLink) redial(carrier *reraceLinkCarrier) {
 					carrier.dead = false
 					carrier.sendTransport = NewSendGatewayTransport()
 					carrier.receiveTransport = NewReceiveGatewayTransport()
+					if carrier.sendRoom != nil {
+						carrier.sendRoom = newCarrierSendRoom(carrier.client.RouteManager())
+					}
 					self.notifyWithLock()
 				}
 				return lit, self.changed
@@ -242,15 +256,15 @@ func (self *reraceDeviceLink) setRoutesDown(down bool) {
 }
 
 func (self *reraceLinkCarrier) setUp(up bool) {
-	sendTransport, receiveTransport := func() (Transport, Transport) {
+	sendTransport, receiveTransport, properties := func() (Transport, Transport, TransferCarrierProperties) {
 		self.link.stateLock.Lock()
 		defer self.link.stateLock.Unlock()
-		return self.sendTransport, self.receiveTransport
+		return self.sendTransport, self.receiveTransport, TransferCarrierProperties{sendRoom: self.sendRoom}
 	}()
 	routeManager := self.client.RouteManager()
 	if up {
-		routeManager.UpdateTransport(sendTransport, []Route{self.sendRoute})
-		routeManager.UpdateTransport(receiveTransport, []Route{self.receiveRoute})
+		routeManager.UpdateTransportWithProperties(sendTransport, []Route{self.sendRoute}, properties)
+		routeManager.UpdateTransportWithProperties(receiveTransport, []Route{self.receiveRoute}, properties)
 	} else {
 		routeManager.RemoveTransport(sendTransport)
 		routeManager.RemoveTransport(receiveTransport)
