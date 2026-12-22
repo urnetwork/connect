@@ -1830,10 +1830,11 @@ type MultiClientSettings struct {
 	// LoserResetRetryInterval later, slow enough to cost a phone nothing while
 	// its routes are stuck. A reset is given up after LoserResetRetryTimeout:
 	// the provider's idle timeout has closed the connection by then (300 s,
-	// DefaultTcpBufferSettings). At most LoserResetRetryMaxCount are held,
-	// about half a KiB each (loserResetByteCount), counted in
-	// FlowMemoryBudget; past that a refused reset is dropped and counted
-	// (LoserResetCounts), as every one is with a non-positive count.
+	// DefaultTcpBufferSettings). At most LoserResetRetryMaxCount are held, 704 B
+	// each (loserResetByteCount), counted in FlowMemoryBudget until they are
+	// given up or the exit that took them is done with them; past that a refused
+	// reset is dropped and counted (LoserResetCounts), as every one is with a
+	// non-positive count.
 	LoserResetOfferTimeout  time.Duration
 	LoserResetRetryInterval time.Duration
 	LoserResetRetryTimeout  time.Duration
@@ -22725,6 +22726,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 		synAdmitted = true
 		sendPacketGroup.receiveAckOffer.observeDisposition(receiveAckClockSecured)
 		self.admitReceiveAckOffer(&sendPacketGroup.receiveAckOffer)
+		sendPacketGroup.releaseLoserReset()
 		return true, nil
 	}
 

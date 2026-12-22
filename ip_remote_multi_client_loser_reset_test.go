@@ -22,6 +22,8 @@ type loserResetFixture struct {
 	answers *reraceProviderHold
 	// holds what the device sends to the loser
 	uplink *reraceProviderHold
+	// holds the loser's send source at the group it took from its queue
+	sender *reraceProviderHold
 	acks   uint32
 }
 
@@ -30,6 +32,7 @@ func newLoserResetFixture(t *testing.T, configure func(*MultiClientSettings)) *l
 		download: reraceFlow(4, 1, 44001),
 		answers:  newReraceProviderHold(),
 		uplink:   newReraceProviderHold(),
+		sender:   newReraceProviderHold(),
 	}
 	f.reraceHarness = newReraceHarness(t, []reraceExitSpec{
 		{name: "winner", providerHold: f.answers, answer: connectDestinationsTestSilentFor(f.download)},
@@ -40,12 +43,24 @@ func newLoserResetFixture(t *testing.T, configure func(*MultiClientSettings)) *l
 			return reraceSilent
 		}, clientSettings: func(settings *ClientSettings) {
 			settings.SendBufferSettings.SequenceBufferSize = 4
+			settings.SendBufferSettings.beforeGroupRetainForTest = func() {
+				for held, changed := f.sender.snapshot(); held; held, changed = f.sender.snapshot() {
+					<-changed
+				}
+			}
 		}},
 	}, configure)
 	if _, _, ok := f.connect(f.download); !ok {
 		t.Fatal("the user's download did not connect")
 	}
 	return f
+}
+
+// Sends the next acknowledgement of the user's download, which the loser
+// carries. Whether its send queue took it.
+func (self *loserResetFixture) ackDownload() bool {
+	self.acks += 1
+	return self.send(reraceTcpPacket(self.download, tcpFlagAck, self.download.SequenceNumber+1, reraceServerIsn+1+self.acks*2800, nil))
 }
 
 // Races each new flow on both exits, fills the loser's send queue with the
@@ -61,10 +76,10 @@ func (self *loserResetFixture) raceWithLoserFull(flows ...*IpPath) {
 	}
 	self.uplink.set(true)
 	for full := false; !full; {
-		if self.acks += 1; 64 < self.acks {
+		if 64 <= self.acks {
 			self.t.Fatal("the loser's send queue does not fill")
 		}
-		full = !self.send(reraceTcpPacket(self.download, tcpFlagAck, self.download.SequenceNumber+1, reraceServerIsn+1+self.acks*2800, nil))
+		full = !self.ackDownload()
 	}
 	self.answers.set(false)
 	self.settle()

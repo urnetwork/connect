@@ -1,10 +1,11 @@
 // A losing exit's reset that is offered again waits for the exit's send queue,
-// and the flow's 5-tuple can be raced onto the exit again meanwhile. The test
-// runs a real multi client over in-process providers (newReraceHarness) in a
-// synctest bubble.
+// and stays in it once taken: the flow's 5-tuple can be raced onto the exit
+// again meanwhile, and the reset is still memory. The tests run a real multi
+// client over in-process providers (newReraceHarness) in a synctest bubble.
 package connect
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -56,4 +57,95 @@ func TestLateLoserResetSparesANewerConnection(t *testing.T) {
 			t.Fatal("the withdrawn reset ended the exit")
 		}
 	})
+}
+
+// Root cause: a taken reset left the ledger when the exit took it, while the
+// group in the exit's queue still held it and, through its link, the resets
+// behind it. It is counted until the exit is done with the group, however that
+// ends, and the ledger is then even.
+func TestTakenLoserResetIsCountedUntilItsExitIsDoneWithIt(t *testing.T) {
+	for _, end := range []string{"written", "withdrawn", "exit ended", "swallowed by a stall"} {
+		t.Run(end, func(t *testing.T) {
+			loserResetTest(t, func(t *testing.T) {
+				budget := NewTransferMemoryBudget(mib(4))
+				f := newLoserResetFixture(t, func(settings *MultiClientSettings) {
+					settings.FlowMemoryBudget = budget
+					// the test makes the worker's next pass
+					settings.LoserResetRetryInterval = time.Hour
+					settings.LoserResetRetryTimeout = 5 * time.Second
+				})
+				defer f.sender.set(false)
+				flows := []*IpPath{reraceFlow(4, 2, 44002), reraceFlow(4, 3, 44003)}
+				f.raceWithLoserFull(flows...)
+				f.sleep(time.Second)
+				f.uplink.set(false)
+				f.sleep(time.Second)
+				loser := f.channel("loser")
+				if end == "swallowed by a stall" {
+					loser.stalled.Store(true)
+				} else {
+					// the exit's send source stops at the download's next packet,
+					// and what the exit takes stays in its queue behind it
+					f.sender.set(true)
+					if !f.ackDownload() {
+						t.Fatal("premise: the exit's send queue is still full")
+					}
+					f.settle()
+				}
+
+				charge := 2 * loserResetByteCount()
+				counted := budget.CountedByteCount()
+				first := f.multiClient.loserResets.take()
+				f.multiClient.offerLoserResets(first)
+				if got, want := f.multiClient.LoserResetCounts(), (LoserResetCounts{Refused: 2, Taken: 2}); got != want {
+					t.Fatalf("premise: counts %+v, want %+v", got, want)
+				}
+				if first.next != nil {
+					t.Error("TAKEN_RESET_LINKED: a taken reset keeps the one behind it")
+				}
+				queued := counted
+				if end == "swallowed by a stall" {
+					queued -= charge
+				}
+				if got := budget.CountedByteCount(); got != queued {
+					t.Errorf("TAKEN_RESET_UNCOUNTED: the ledger counts %d bytes once the exit took two resets of %d, want %d", got, charge/2, queued)
+				}
+
+				switch end {
+				case "written", "withdrawn":
+					if end == "withdrawn" {
+						f.sleep(4 * time.Second)
+						queued = budget.CountedByteCount()
+					}
+					f.sender.set(false)
+					f.sleep(100 * time.Millisecond)
+					want := 1
+					if end == "withdrawn" {
+						want = 0
+					}
+					for _, flow := range flows {
+						if got := loserResetCount(f.exit("loser"), flow); got != want {
+							t.Fatalf("the losing provider got %d resets, want %d", got, want)
+						}
+					}
+					if got := budget.CountedByteCount(); got != queued-charge {
+						t.Errorf("the ledger counts %d bytes once the exit is done with the resets, want %d", got, queued-charge)
+					}
+				case "exit ended":
+					loser.Cancel()
+					f.sender.set(false)
+					f.sleep(3 * time.Second)
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if err := f.multiClient.CloseAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if got := budget.HeldByteCount(); got != 0 {
+					t.Fatalf("the closed multi client left %d bytes in the ledger", got)
+				}
+			})
+		})
+	}
 }

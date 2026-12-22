@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 	"weak"
@@ -50,11 +51,22 @@ type loserReset struct {
 	// from the exit's connect evidence
 	opening     *nativeRaceOpening
 	refusedTime time.Time
-	next        *loserReset
+	// the next held reset; a taken one links to none
+	next *loserReset
+	// counted in FlowMemoryBudget (release)
+	counted atomic.Bool
 }
 
-// What a held reset keeps alive, in bytes: itself, its flow's path and weak
-// handle, and the lost opening with its connect offer.
+// Ends the reset's charge, once: the worker gave it up, or the exit that took
+// it is done with the group that carries it.
+func (self *loserReset) release() {
+	if self.counted.Swap(false) {
+		self.parent.flowMemoryBudget().Uncount(loserResetByteCount())
+	}
+}
+
+// What a held or taken reset keeps alive, in bytes: itself, its flow's path and
+// weak handle, and the lost opening with its connect offer.
 func loserResetByteCount() ByteCount {
 	round := func(size uintptr) ByteCount {
 		return (ByteCount(size) + 63) / 64 * 64
@@ -207,11 +219,11 @@ func (self *RemoteUserNatMultiClient) holdLoserReset(update *multiClientChannelU
 		opening:     loser.opening,
 		refusedTime: time.Now(),
 	}
-	budget := self.flowMemoryBudget()
-	budget.countGivingWay(loserResetByteCount())
+	self.flowMemoryBudget().countGivingWay(loserResetByteCount())
+	reset.counted.Store(true)
 	held, started, counts := self.loserResets.hold(reset, self.settings.LoserResetRetryMaxCount, self.loserResetWorkers.start)
 	if !held {
-		budget.Uncount(loserResetByteCount())
+		reset.release()
 	}
 	if started {
 		go HandleError(self.runLoserResets)
@@ -253,13 +265,15 @@ func (self *RemoteUserNatMultiClient) offerLoserResets(first *loserReset) (progr
 	var waiting, refused loserResetList
 	for reset := first; reset != nil; {
 		next := reset.next
+		// the exit that takes the reset keeps none of those behind it
+		reset.next = nil
 		if self.loserResetOver(reset, time.Now()) {
-			self.settleLoserReset(false)
+			self.settleLoserReset(reset, false)
 			progress = true
 		} else if slices.Contains(fullClients, reset.client) {
 			waiting.add(reset)
 		} else if self.offerLoserReset(reset) {
-			self.settleLoserReset(true)
+			self.settleLoserReset(reset, true)
 			progress = true
 		} else {
 			fullClients = append(fullClients, reset.client)
@@ -326,7 +340,19 @@ func (self *loserReset) withdraw() bool {
 	return true
 }
 
-func (self *RemoteUserNatMultiClient) settleLoserReset(taken bool) {
+// Ends the worker's hold on the reset. One the exit took stays counted until
+// its group ends (parsedPacketGroup.releaseLoserReset), which can be first.
+func (self *RemoteUserNatMultiClient) settleLoserReset(reset *loserReset, taken bool) {
 	self.loserResets.settle(taken)
-	self.flowMemoryBudget().Uncount(loserResetByteCount())
+	if !taken {
+		reset.release()
+	}
+}
+
+// The group is done with the reset it carries, and lets go of it.
+func (self *parsedPacketGroup) releaseLoserReset() {
+	if reset := self.loserReset; reset != nil {
+		self.loserReset = nil
+		reset.release()
+	}
 }
