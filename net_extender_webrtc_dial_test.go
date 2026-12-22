@@ -100,6 +100,45 @@ func TestWebRtcExtenderDialSignalingOpensTheGateOnlyWithAClient(t *testing.T) {
 	}
 }
 
+// The signaling of a client's manager is connected while the client has a route,
+// and one that is no client's always is.
+func TestWebRtcManagerExtenderCarrierSignalingFollowsTheClientsRoutes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := NewClientWithDefaults(ctx, NewId(), NewNoContractClientOob())
+	defer client.Close()
+
+	connected, change := client.WebRtcManager().ExtenderCarrierSignaling()
+	if connected || change == nil {
+		t.Fatalf("connected = %t with no route", connected)
+	}
+	transport := NewSendGatewayTransport()
+	client.RouteManager().UpdateTransport(transport, []Route{make(chan []byte)})
+	select {
+	case <-change:
+	default:
+		t.Fatal("the first route did not close the channel")
+	}
+	connected, change = client.WebRtcManager().ExtenderCarrierSignaling()
+	if !connected {
+		t.Fatal("not connected with a route")
+	}
+	client.RouteManager().RemoveTransport(transport)
+	select {
+	case <-change:
+	default:
+		t.Fatal("the last route's end did not close the channel")
+	}
+	if connected, _ := client.WebRtcManager().ExtenderCarrierSignaling(); connected {
+		t.Fatal("connected after the last route's end")
+	}
+
+	manager, _ := newTestSignalBridge().newManager(t, ctx, nil)
+	if connected, change := manager.ExtenderCarrierSignaling(); !connected || change != nil {
+		t.Fatalf("a manager of no client is connected = %t", connected)
+	}
+}
+
 // Root cause: the gate opened when a client was set, which is before its first
 // connection, and stayed open while it had none, so a device that dialed extenders to
 // get back online dialed webrtc with nothing to signal through. Observable: the gate
