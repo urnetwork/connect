@@ -301,7 +301,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		FlowGenerationByteCount:            3712,
 		FlowAffinityGroupByteCount:         640,
 		FlowRaceByteCount:                  1536,
-		FlowRaceExitByteCount:              768,
+		FlowRaceExitByteCount:              1152,
 		FlowProbeByteCount:                 1856,
 		FlowProbeQuestionByteCount:         352,
 		FlowWindowPathByteCount:            384,
@@ -932,8 +932,12 @@ type MultiClientSettings struct {
 	// the exit was offered, and that offer's connect SYN offer, completion,
 	// connected race opening and retained group memory. A race holds one for
 	// each candidate state it holds at once, reused when a candidate leaves.
-	// Measured 724-757 B an exit (the same profiles, 582 and 1,800 exits);
-	// 768 B. Non-positive charges nothing.
+	// Measured 1,044 B an exit of a tcp race, and 1,156 once the exit's stats
+	// window has let go of the offer's receive-ack record, which the offer
+	// still holds (TestMemoryBoundRacingFlowsFitTheirCount, heap profile of 100
+	// flows racing ten silent exits); 1,152 B. A udp race's exits retain less,
+	// about 300 B once their exit acknowledged the datagram. Non-positive
+	// charges nothing.
 	FlowRaceExitByteCount ByteCount
 	// What one provider probe retains while it runs, in bytes: its update,
 	// flow and path (registerProbeFlow). Measured 1.8 KB a probe (sdk

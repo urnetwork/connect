@@ -337,3 +337,19 @@ func TestMemoryBoundTakenFlowsOfASharedAddressFitTheirCount(t *testing.T) {
 		memoryBoundTakenFlowShape{version: 4, protocol: IpProtocolTcp, flowsPerAddress: 1, namesPerAddress: maxServerNamesPerIp},
 	)
 }
+
+// A flow racing every exit fits its generation's count with its race's
+// (FlowRaceByteCount), one FlowRaceExitByteCount an exit and its SYN retry's.
+// Root cause: an exit counted 768 B and a tcp race's held 1,044-1,156, so a
+// flow racing the ten exits of Android's window held about 1 KB more than was
+// counted.
+func TestMemoryBoundRacingFlowsFitTheirCount(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	assertMemoryBoundTakenFlowsFitTheirCount(t,
+		memoryBoundTakenFlowShape{version: 4, protocol: IpProtocolTcp, flowsPerAddress: 1, racing: true},
+		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolTcp, flowsPerAddress: 1, racing: true},
+		memoryBoundTakenFlowShape{version: 6, protocol: IpProtocolUdp, flowsPerAddress: 1, racing: true},
+	)
+}
