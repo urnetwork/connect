@@ -939,7 +939,7 @@ type MultiClientSettings struct {
 	// buckets (receiveAckDestinationUse), one record whatever number of buckets
 	// it sends in, until the last of them leaves the window. A record with
 	// unresolved offers in more buckets is charged its longer slice beside it,
-	// 16 B a bucket. Measured 207-213 B a record, and 257 B in a window of 512,
+	// 16 B a bucket. Measured 194-200 B a record, and 242 B in a window of 512,
 	// whose map has just doubled
 	// (TestMemoryBoundStatsWindowOfBusyDestinationsFitsItsCharge, live heap of
 	// 112 to 512 destinations sending in all 31 buckets); 272 B. Non-positive
@@ -1997,12 +1997,12 @@ type MultiClientSettings struct {
 	// itself already re-races onto another exit). Requiring at least 2
 	// distinct destinations makes the verdict corroborated: two unrelated
 	// destinations both silent through the same exit is evidence about the
-	// exit. The no-receive-syn verdict counts a destination once its own
-	// connect has been unanswered for the verdict's whole time, so one offered
-	// a moment ago completes no bar on an older connect's clock. 0 or 1
-	// restores the single-destination behavior, the A/B
-	// comparison point. The no-send-ack verdict is about the provider itself
-	// (nothing is acknowledged at all) and stays as fast as it was.
+	// exit. Both verdicts count a destination once its own send has been
+	// unanswered for the verdict's whole time, so one asked a moment ago
+	// completes no bar on an older one's clock. 0 or 1 restores the
+	// single-destination behavior, the A/B comparison point. The no-send-ack
+	// verdict is about the provider itself (nothing is acknowledged at all) and
+	// stays as fast as it was.
 	MinBlackholeDestinations int
 
 	// BlackholeLoadCorroboration widens that corroboration with load: the
@@ -20534,6 +20534,11 @@ type multiClientChannel struct {
 	// hasRecentReceive for the parent's receive-side sibling count (the
 	// comparative connect cut's evidence). Guarded by stateLock.
 	lastReceiveAckTime time.Time
+	// The exit's silence toward the destinations it is asked for an answer
+	// (receiveAckSilence): its serial, and when it began, which is zero while
+	// nothing was asked since the exit last delivered. Guarded by stateLock.
+	receiveAckSilenceSerial uint64
+	receiveAckSilenceTime   time.Time
 	// lastSendAckTime is when the provider last acknowledged one of this
 	// channel's sends at the transfer layer. A send ack proves the local
 	// path, the platform route, and the peer PROCESS are all alive — which is
@@ -22725,7 +22730,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 		// It cannot later prove an unwritten local expiry.
 		self.finishConnectSynOffer(synOffer, true)
 		synAdmitted = true
-		sendPacketGroup.receiveAckOffer.observeDisposition(receiveAckClockSecured)
+		sendPacketGroup.receiveAckOffer.observeDisposition(receiveAckClockSecured | receiveAckQuestionWritten)
 		self.admitReceiveAckOffer(&sendPacketGroup.receiveAckOffer)
 		sendPacketGroup.releaseLoserReset()
 		return true, nil
@@ -22870,7 +22875,7 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 			MessagePoolReturn(parsedPacket.packet)
 			self.finishConnectSynOffer(synOffer, true)
 			synAdmitted = true
-			completion.receiveOffer.observeDisposition(receiveAckClockSecured)
+			completion.receiveOffer.observeDisposition(receiveAckClockSecured | receiveAckQuestionWritten)
 			self.admitReceiveAckOffer(&completion.receiveOffer)
 			return true, nil
 		}
@@ -22886,7 +22891,7 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 		}
 
 		opts := []any{scheduleIpFlow(parsedPacket.ipPath)}
-		if completion.receiveOffer.clockOffset != 0 {
+		if completion.receiveOffer.clockOffset != 0 || completion.receiveOffer.silence != 0 {
 			opts = append(opts, observeTransportWrite(completion.receiveOffer.observeCarrierWrite))
 		}
 		opts = multiClientProtocolTransferOpts(opts, []*protocol.Frame{frame})
@@ -23212,6 +23217,10 @@ type blackholeGates struct {
 	// insufficient, not inadmissible, exactly like a disabled receiveTimeout.
 	// Fed from MinBlackholeDestinations by detectBlackhole.
 	minReceiveAckDestinations int
+	// noReceiveAckWithheld: that many destinations have not each been silent
+	// for the whole receiveTimeout, so the verdict does not fire
+	// (multiClientChannel.blackholeReason).
+	noReceiveAckWithheld bool
 	// connectFreshSince rebases the no-receive-syn clock as receiveFreshSince
 	// does, onto the exit's silence toward minConnectDestinations: each of
 	// them unanswered for the whole connectTimeout (connectClockFreshSince).
@@ -23497,7 +23506,8 @@ func blackholeReasonFromStats(
 	}
 	if since := receiveAckOfferSince(windowStats); !since.IsZero() {
 		receiveNackAge := now.Sub(receiveClockStart(since))
-		if 0 < receiveTimeout && receiveTimeout <= receiveNackAge && windowStats.receiveAckCount <= 0 &&
+		if !gates.noReceiveAckWithheld &&
+			0 < receiveTimeout && receiveTimeout <= receiveNackAge && windowStats.receiveAckCount <= 0 &&
 			// This is the ACKing-provider/no-destination-response branch.
 			// Without a true peer ACK it must not become an earlier substitute
 			// for the read-aligned no-send-ACK deadline. NoAck write completion
@@ -23998,7 +24008,7 @@ func (self *multiClientChannel) detectBlackhole() {
 			// one pass judges one consistent count
 			flowCount := self.flowCount()
 
-			reason, held := blackholeReasonFromStats(
+			reason, windowReason, held := self.blackholeReason(
 				now,
 				windowStats,
 				self.noSendAckTimeout(),
@@ -24026,11 +24036,12 @@ func (self *multiClientChannel) detectBlackhole() {
 
 			// admissible receive-silence is CURRENT evidence for the
 			// shared-fate window, recorded before any gate so concurrent
-			// sufferers see each other
+			// sufferers see each other. So is one that is withheld
+			// (blackholeReason): the window shows it all the same
 			sharedFateMinExits := self.reliabilitySettings().SharedFateMinExits
 			sharedFateWindow := self.reliabilitySettings().SharedFateWindow
 			sharedFateOn := 0 < sharedFateMinExits && 0 < sharedFateWindow
-			if blackhole && sharedFateOn {
+			if windowReason != blackholeNone && sharedFateOn {
 				self.metrics().recordSharedFate(self.ClientId(), now)
 			}
 
@@ -24235,9 +24246,10 @@ func (self *multiClientChannel) detectBlackhole() {
 				// and nothing is held across either read -- same discipline as
 				// the verdict branch above. The cheap channel-local reads run
 				// first so the parent lock is only touched for an actually
-				// quarantined channel.
+				// quarantined channel. A withheld verdict is still the exit's
+				// case.
 				if self.isQuarantined() &&
-					quarantineVacated(true, reason, held, self.flowCount()) {
+					quarantineVacated(true, windowReason, held, self.flowCount()) {
 					self.clearQuarantine()
 					self.log.Infof("%s\n", relEvent(
 						"quarantine_clear",
@@ -24513,7 +24525,7 @@ func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPat
 	if len(receiveOffers) != 0 {
 		receiveOffer = receiveOffers[0]
 	}
-	eventBucket.prepareReceiveAckOfferWithLock(self, ipPath, receiveOffer, terminalReceiveAckReset(ipPath))
+	eventBucket.prepareReceiveAckOfferWithLock(self, ipPath, receiveOffer, terminalReceiveAckReset(ipPath), receiveAckAsks(ipPath))
 	return synOffer, self.eventBucketSerial
 }
 
@@ -24551,8 +24563,10 @@ func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup)
 
 	synCount := 0
 	resetOnly := 0 < packetCount
+	asks := false
 	for packetIndex := range sendPacketGroup.packets {
 		path := sendPacketGroup.packets[packetIndex].ipPath
+		asks = asks || receiveAckAsks(path)
 		if path.Rst && terminalReceiveAckReset(path) {
 			eventBucket.terminalResetOffered = true
 		} else {
@@ -24575,7 +24589,7 @@ func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup)
 	// Only the caller owns a descriptor reused after a public refusal.
 	sendPacketGroup.receiveAckOffer = receiveAckOffer{}
 	if packetCount != 0 {
-		eventBucket.prepareReceiveAckOfferWithLock(self, sendPacketGroup.ipPath, &sendPacketGroup.receiveAckOffer, resetOnly)
+		eventBucket.prepareReceiveAckOfferWithLock(self, sendPacketGroup.ipPath, &sendPacketGroup.receiveAckOffer, resetOnly, asks)
 	}
 	return synOffer
 }
@@ -24783,6 +24797,7 @@ func (self *multiClientChannel) addReceiveAck(ackByteCount ByteCount, probeRecei
 		// costs one store on the receive path and no new contention.
 		self.lastReceiveAckTime = time.Now()
 		self.endConnectSilenceWithLock()
+		self.receiveAckSilenceTime = time.Time{}
 
 		// receive progress is exactly the evidence the quarantining verdicts said
 		// was missing, so it acquits: lift the quarantine here, where the count

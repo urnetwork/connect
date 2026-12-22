@@ -3,23 +3,25 @@
 package connect
 
 import (
+	"math"
 	"slices"
 	"sync/atomic"
 	"time"
 	"unsafe"
 )
 
-// Matches the destination projection of the raw IPv4 and IPv6 path maps.
+// Matches the destination projection of the raw IPv4 and IPv6 path maps. The
+// stats window holds it twice a record, so it is packed.
 type receiveAckDestination struct {
 	ip       [16]byte
-	port     int
+	port     uint16
+	version  uint8
 	protocol IpProtocol
-	version  int
 }
 
 // The key is independent of the source address and any borrowed packet bytes.
 func receiveAckDestinationOf(path *IpPath) receiveAckDestination {
-	destination := receiveAckDestination{port: path.DestinationPort, protocol: path.Protocol, version: path.Version}
+	destination := receiveAckDestination{port: uint16(path.DestinationPort), version: uint8(path.Version), protocol: path.Protocol}
 	if path.Version == 4 {
 		copy(destination.ip[:], path.DestinationIp.To4())
 	} else {
@@ -37,7 +39,7 @@ func receiveAckDestinationOf(path *IpPath) receiveAckDestination {
 // the newest such bucket stands for them all; only newer buckets' unresolved
 // offers are counted apart. An offer may keep the record alive after it left
 // the window, but no map and no other record. Channel stateLock guards all
-// but securedBucketSerial, which the sources publish.
+// but the atomics, which the sources publish.
 type receiveAckDestinationUse struct {
 	// the newest bucket in which one of its offers started the receive clock
 	securedBucketSerial atomic.Uint64
@@ -45,6 +47,9 @@ type receiveAckDestinationUse struct {
 	retainedBucketSerial uint64
 	// the newer buckets with admitted offers still unresolved, oldest first
 	pendingBuckets []receiveAckPendingBucket
+	// the exit's newest silence that left the destination without an answer
+	// (receiveAckSilence)
+	silence atomic.Uint64
 	// the record left the window: its offers are evidence no more
 	retired bool
 }
@@ -119,23 +124,68 @@ type receiveAckOffer struct {
 	clock        *receiveAckClock
 	bucketSerial uint64
 	clockOffset  uint64
-	disposition  atomic.Uint32
-	admitted     bool
-	finished     bool
-	unwritten    bool
+	// what its write publishes for the destination, as if written when the
+	// clock started; zero when it asks nothing new
+	silence     receiveAckSilence
+	disposition atomic.Uint32
+	admitted    bool
+	finished    bool
+	unwritten   bool
 }
 
 const (
 	receiveAckSourceDispatched uint32 = 1 << iota
 	receiveAckClockAdmitted
 	receiveAckClockSecured
+	// a packet that asks (receiveAckAsks) was written
+	receiveAckQuestionWritten
 )
+
+// The exit's silence toward one destination, in one word for the sources to
+// publish: the serial of the exit's silence (receiveAckSilenceSerial) over how
+// long before 2^32 ms into it the destination's first question was written. So
+// the greater word is the later silence, or the earlier question of one.
+type receiveAckSilence uint64
+
+func newReceiveAckSilence(serial uint64, offset time.Duration) receiveAckSilence {
+	return receiveAckSilence(serial<<32 | math.MaxUint32).after(offset)
+}
+
+// The same silence with its question written later by duration, rounded up.
+func (self receiveAckSilence) after(duration time.Duration) receiveAckSilence {
+	return self - min(receiveAckSilence(duration/time.Millisecond+1), self&math.MaxUint32)
+}
+
+func (self receiveAckSilence) serial() uint64 {
+	return uint64(self >> 32)
+}
+
+// When the question was written, from the start of the exit's silence.
+func (self receiveAckSilence) offset() time.Duration {
+	return time.Duration(math.MaxUint32-uint32(self)) * time.Millisecond
+}
+
+// Whether the packet asks its destination for an answer. An empty TCP segment
+// does not: the app sends one for each answer it gets, and an empty keepalive
+// counts for nothing because providers do not answer them today (TcpSequence).
+// So a silent exit that is sent only those is not convicted no-receive-ack.
+func receiveAckAsks(path *IpPath) bool {
+	return path.Protocol != IpProtocolTcp || path.Syn || 0 < path.TcpPayloadByteCount
+}
+
+func publishGreatest(greatest *atomic.Uint64, value uint64) {
+	for current := greatest.Load(); current < value; current = greatest.Load() {
+		if greatest.CompareAndSwap(current, value) {
+			return
+		}
+	}
+}
 
 // Only an admitted original with irreversible source evidence can start a
 // mixed bucket's receive clock. Source callbacks may precede public return.
 // The atomic minimum retains one offset per bucket and no packet or bucket.
 func (self *receiveAckOffer) observeDisposition(flags uint32) {
-	if self.clockOffset == 0 {
+	if self.clockOffset == 0 && self.silence == 0 {
 		if flags&receiveAckSourceDispatched != 0 {
 			self.disposition.Store(receiveAckSourceDispatched)
 		}
@@ -145,8 +195,13 @@ func (self *receiveAckOffer) observeDisposition(flags uint32) {
 		return
 	}
 	previous := self.disposition.Or(flags)
-	const ready = receiveAckClockAdmitted | receiveAckClockSecured
-	if previous&ready == ready || (previous|flags)&ready != ready {
+	completes := func(ready uint32) bool {
+		return previous&ready != ready && (previous|flags)&ready == ready
+	}
+	if self.silence != 0 && completes(receiveAckClockAdmitted|receiveAckQuestionWritten) {
+		publishGreatest(&self.use.silence, uint64(self.silence.after(time.Since(self.clock.startTime))))
+	}
+	if self.clockOffset == 0 || !completes(receiveAckClockAdmitted|receiveAckClockSecured) {
 		return
 	}
 	earliest := &self.clock.firstSecuredOffset
@@ -157,18 +212,13 @@ func (self *receiveAckOffer) observeDisposition(flags uint32) {
 	}
 	// after the clock: a later offer that sees its destination secured in the
 	// bucket needs no clock of its own
-	newest := &self.use.securedBucketSerial
-	for current := newest.Load(); current < self.bucketSerial; current = newest.Load() {
-		if newest.CompareAndSwap(current, self.bucketSerial) {
-			break
-		}
-	}
+	publishGreatest(&self.use.securedBucketSerial, self.bucketSerial)
 }
 
 // A selected carrier accepted the original. A later missing peer ACK cannot
 // retract that evidence or restart its clock.
 func (self *receiveAckOffer) observeCarrierWrite(TransportType) {
-	self.observeDisposition(receiveAckSourceDispatched | receiveAckClockSecured)
+	self.observeDisposition(receiveAckSourceDispatched | receiveAckClockSecured | receiveAckQuestionWritten)
 }
 
 // The provider consumes an empty reset as a terminal action on either a live
@@ -208,8 +258,8 @@ func (self *multiClientEventBucket) receiveAckOfferSinceWithLock() time.Time {
 // (MultiClientSettings.FlowReceiveAckDestinationByteCount) until the last
 // bucket it sent in leaves; one the ledger refuses takes no offer, as one
 // counted past the stats window's cap takes no path. The bucket is the
-// channel's newest.
-func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(channel *multiClientChannel, path *IpPath, offer *receiveAckOffer, resetOnly bool) {
+// channel's newest. asks is whether a packet of the offer asks for an answer.
+func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(channel *multiClientChannel, path *IpPath, offer *receiveAckOffer, resetOnly bool, asks bool) {
 	if resetOnly {
 		self.terminalResetOffered = true
 		return
@@ -224,8 +274,13 @@ func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(channel *mult
 		return
 	}
 	use := &entry.value
+	// The window convicts nothing while it holds a delivery, so a question in a
+	// delivery's bucket can wait for the next: a flow that is being answered
+	// takes no offer a packet.
+	asks = asks && self.receiveAckCount <= 0 && (channel.receiveAckSilenceTime.IsZero() ||
+		receiveAckSilence(use.silence.Load()).serial() != channel.receiveAckSilenceSerial)
 	secured := bucketSerial <= use.securedBucketSerial.Load()
-	if secured && bucketSerial <= use.retainedBucketSerial {
+	if secured && bucketSerial <= use.retainedBucketSerial && !asks {
 		return
 	}
 	if self.receiveAckClock == nil {
@@ -236,6 +291,14 @@ func (self *multiClientEventBucket) prepareReceiveAckOfferWithLock(channel *mult
 	offer.bucketSerial = bucketSerial
 	if !secured {
 		offer.clockOffset = uint64(self.eventTime.Sub(self.receiveAckClock.startTime)) + 1
+	}
+	if asks {
+		if channel.receiveAckSilenceTime.IsZero() {
+			channel.receiveAckSilenceSerial += 1
+			channel.receiveAckSilenceTime = self.receiveAckClock.startTime
+		}
+		offer.silence = newReceiveAckSilence(channel.receiveAckSilenceSerial,
+			self.receiveAckClock.startTime.Sub(channel.receiveAckSilenceTime))
 	}
 }
 
@@ -273,7 +336,7 @@ func (self *multiClientChannel) finishReceiveAckOffer(offer *receiveAckOffer, no
 		return
 	}
 	if err == nil {
-		offer.observeDisposition(receiveAckClockSecured)
+		offer.observeDisposition(receiveAckClockSecured | receiveAckQuestionWritten)
 	}
 	unwritten := offer.disposition.Load()&receiveAckSourceDispatched == 0 && receiveAckTransferUnwritten(err, noAck)
 	self.stateLock.Lock()
@@ -359,6 +422,62 @@ func (self *multiClientChannel) receiveAckDestinationCountWithLock() int {
 		}
 	}
 	return count
+}
+
+// How many of the window's destinations the exit has left without an answer for
+// the whole of duration: a question to each was written that long ago
+// (receiveAckAsks), and the exit has delivered nothing since.
+func (self *multiClientChannel) receiveAckSilentDestinationCount(now time.Time, duration time.Duration) int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.receiveAckSilenceTime.IsZero() {
+		return 0
+	}
+	oldestBucketSerial := self.oldestEventBucketSerialWithLock()
+	count := 0
+	for entry := self.receiveAckDestinations.newest; entry != nil; entry = entry.older {
+		silence := receiveAckSilence(entry.value.silence.Load())
+		if silence.serial() == self.receiveAckSilenceSerial && entry.value.evident(oldestBucketSerial) &&
+			duration <= now.Sub(self.receiveAckSilenceTime)-silence.offset() {
+			count += 1
+		}
+	}
+	return count
+}
+
+// Judges one pass. The stats window alone convicts no-receive-ack once its
+// oldest unanswered send is as old as receiveTimeout and it holds sends to as
+// many destinations as the bar needs, so a destination asked a moment ago can
+// complete the bar on another's clock. The verdict is therefore withheld until
+// that many of the window's destinations have each been silent for the whole of
+// receiveTimeout.
+//
+// Withholding is all this adds. windowReason is the window's own verdict: the
+// pass is evidence of shared fate by it, and a benched exit stays benched by
+// it. So a pass that convicts, benches or stamps would have done so on the
+// window alone, and one that is held there is held here. The other verdicts
+// are untouched, and judge the exit by themselves while this one is withheld.
+//
+// The cost: an exit silent to everything is convicted one receiveTimeout after
+// the last destination the bar needs was asked, and only if the window still
+// holds the others. If each was asked once, far apart, and never again, this
+// verdict does not remove it: the resize pass or another verdict has to.
+func (self *multiClientChannel) blackholeReason(
+	now time.Time,
+	windowStats *clientWindowStats,
+	blackholeTimeout time.Duration,
+	receiveTimeout time.Duration,
+	connectTimeout time.Duration,
+	gates blackholeGates,
+) (reason blackholeReason, windowReason blackholeReason, held blackholeReason) {
+	windowReason, held = blackholeReasonFromStats(now, windowStats, blackholeTimeout, receiveTimeout, connectTimeout, gates)
+	reason = windowReason
+	if windowReason == blackholeNoReceiveAck && 1 < gates.minReceiveAckDestinations &&
+		self.receiveAckSilentDestinationCount(now, receiveTimeout) < gates.minReceiveAckDestinations {
+		gates.noReceiveAckWithheld = true
+		reason, _ = blackholeReasonFromStats(now, windowStats, blackholeTimeout, receiveTimeout, connectTimeout, gates)
+	}
+	return
 }
 
 // Physical carrier acceptance precedes completion, including per-chunk
