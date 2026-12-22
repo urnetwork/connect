@@ -321,10 +321,9 @@ func (self *ReceiveSequence) sendImmediateDeliveryAck(ack sequenceAck) {
 }
 
 // Called after ordinary identity decoding, and before reorder/Head mutation.
-// A future unknown contract is refused, not registered or retained for early
-// dispatch. Its reliable sender keeps the original until ordered authority exists.
-// A Pack that only finds no room for early delivery is not refused but received
-// in order (receiveImmediateInOrder).
+// A future unknown contract is not registered here: its Pack is received in
+// order, once ordered authority exists. So is one that finds no room for early
+// delivery (receiveImmediateInOrder).
 func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool) {
 	if !item.deliverImmediately || !item.ack {
 		return false, false
@@ -374,10 +373,14 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	}
 	contract, valid := self.immediateContract(item)
 	if !valid {
-		if item.sequenceNumber == self.nextSequenceNumber {
-			return false, false
+		if item.sequenceNumber != self.nextSequenceNumber {
+			// Held like any later Pack until its turn, when the Pack that
+			// brings its contract has been taken. Refused, a Pack that passed
+			// that one on a faster route would leave a hole where it had
+			// arrived, at every change of contract.
+			item.deliverImmediately = false
 		}
-		return true, false
+		return false, false
 	}
 	history = self.ensureImmediateHistory()
 	if history == nil {
