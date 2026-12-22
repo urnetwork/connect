@@ -39,6 +39,7 @@ func TestZZZNoExtenderLifecycleResidue(t *testing.T) {
 	signatures := []string{
 		"(*extenderDnsForwarder).run(",
 		"(*ExtenderServer).relay(",
+		"(*ExtenderServer).relayDatagram(",
 		"(*ExtenderServer).serveQuicCarrier(",
 		"(*ExtenderServer).serveNLayer(",
 		"(*ExtenderServer).dialNLayerHop(",
