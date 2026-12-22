@@ -5800,6 +5800,80 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /subscription/stripe/trial-answer:
+    post:
+      tags: [Subscription]
+      summary: Answer the question after a refused trial
+      description: |
+        A card gets one free trial. When a trial doesn't start for that reason,
+        /subscription/verify-stripe-checkout answers `invalid` with
+        `trial_question`: nothing was charged, and the customer is asked whether
+        to subscribe now. This takes the answer.
+
+        `subscribe` true charges the saved card exactly `amount_due` and starts
+        the plan, without the card being entered again. Send it only after the
+        customer said yes to that amount. `status` is `subscribed` once it is
+        paid. It is `confirm` when the bank wants to confirm the payment: open
+        `confirm_url`, Stripe's page for this invoice, and report the same
+        `subscription_id` to /subscription/verify-stripe-checkout again, which
+        then answers for the paid plan. A declined card charges nothing
+        (`card_declined`); the customer can try again or pay another way.
+
+        `subscribe` false charges nothing and removes the saved card. `status`
+        is `closed`, and the network stays on its plan.
+
+        Sending an answer again charges nothing more, also after a lost answer.
+        The question can be answered until `answer_before`; after that, start a
+        new purchase.
+
+        A refusal returns `error` with a 200 (PurchaseError).
+      operationId: stripeTrialAnswer
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripeTrialAnswerArgs"
+            examples:
+              yes:
+                value:
+                  subscription_id: sub_synthetic
+                  subscribe: true
+                  amount_due: {amount_micros: 40000000, currency: USD}
+              no:
+                value:
+                  subscription_id: sub_synthetic
+                  subscribe: false
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripeTrialAnswerResult"
+              examples:
+                subscribed:
+                  value:
+                    status: subscribed
+                confirm:
+                  value:
+                    status: confirm
+                    confirm_url: https://invoice.stripe.com/i/synthetic
+                closed:
+                  value:
+                    status: closed
+                declined:
+                  value:
+                    error:
+                      code: card_declined
+                      message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
+
   /subscription/stripe/plan-change/preview:
     post:
       tags: [Subscription]
@@ -6263,6 +6337,12 @@ paths:
         refused trial's subscription is already canceled). Cards that pass
         the check, or whose bank returns no CVC result, start the trial as
         before.
+
+        A card gets one free trial. When it had one before, the trial does not
+        start, nothing is charged, and the report answers `invalid` with
+        `error.code` `trial_used` and `trial_question`. Ask the customer, and
+        send the answer to /subscription/stripe/trial-answer. Once the customer
+        said yes, a report of the same trial answers for the paid plan.
 
         Shares the per-account budget of the Play and Apple endpoints; every
         attempt counts, including failures.
@@ -22184,6 +22264,8 @@ components:
         /solana/payment-intent, /pay/data/checkout, /pay/data/solana-intent,
         /pay/crypto/quote, /pay/crypto/intent, /pay/data/crypto-intent,
         /pay/crypto/requote, /pay/gift/checkout and /pay/gift/crypto-intent),
+        or why the answer to a trial question did not start a plan
+        (/subscription/stripe/trial-answer),
         or why a crypto invoice's status needs attention (/pay/crypto/status),
         or why /pay/gift/gamma-cancel did not cancel, or why a reported card
         purchase will never credit (/subscription/verify-stripe-checkout).
@@ -22265,6 +22347,10 @@ components:
             (/subscription/verify-stripe-checkout) answers it, with status
             `invalid`. The buyer checks the card details and tries again with
             a new payment sheet or checkout session.
+            `trial_used`: the trial did not start because its card already had
+            one; nothing was charged. Only the purchase report answers it, with
+            status `invalid`, and with `trial_question` while the customer can
+            still say yes.
             Absent from older servers; clients fall back to `message` for an
             absent or unknown code.
           type: string
@@ -30992,6 +31078,79 @@ components:
             The second the amount was worked out for. Send it back unchanged.
         error:
           $ref: "#/components/schemas/StripePlanChangeError"
+    StripeTrialQuestion:
+      type: object
+      description: |
+        What to ask the customer after a trial that didn't start: subscribe now,
+        for `amount_due`? The answer goes to /subscription/stripe/trial-answer.
+      required:
+        - subscription_id
+        - reason
+        - plan
+        - amount_due
+        - renew_price
+        - answer_before
+      properties:
+        subscription_id:
+          type: string
+          description: Send it back with the answer.
+        reason:
+          type: string
+          description: "`card`: the card already had a free trial."
+        plan:
+          type: string
+          description: The plan the customer chose.
+        amount_due:
+          description: |
+            What a yes charges now, with the welcome offer if the trial had it.
+            Send it back unchanged.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        renew_price:
+          description: What each later period costs.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        answer_before:
+          type: string
+          format: date-time
+          description: Until when the question can be answered.
+    StripeTrialAnswerArgs:
+      type: object
+      required:
+        - subscription_id
+        - subscribe
+      properties:
+        subscription_id:
+          type: string
+          description: As the question named it.
+        subscribe:
+          type: boolean
+          description: "true: the customer said yes to `amount_due`."
+        amount_due:
+          description: As the question named it. Required to subscribe.
+          $ref: "#/components/schemas/SubscriptionPrice"
+    StripeTrialAnswerResult:
+      type: object
+      description: What became of the answer, or `error`.
+      properties:
+        status:
+          type: string
+          description: |
+            `subscribed`: it is paid, and the plan runs. `confirm`: the bank
+            wants to confirm the payment at `confirm_url`. `closed`: no plan,
+            and nothing was charged.
+          enum:
+            - subscribed
+            - confirm
+            - closed
+        confirm_url:
+          type: string
+          description: Stripe's page for the plan's invoice, with `confirm`.
+        error:
+          description: |
+            Nothing was charged, except with `payment_unknown`: a payment was
+            started, and Stripe has not said how it ended; read the plan again
+            before another attempt. `quote_expired`: the amount is no longer the
+            one shown; report the purchase again for the new one.
+          $ref: "#/components/schemas/PurchaseError"
     StripePlanChangeArgs:
       type: object
       required:
@@ -32965,9 +33124,16 @@ components:
             /subscription/verify-stripe-checkout sets it: `incorrect_cvc`, a
             Stripe trial whose card failed its CVC check when it was
             attached; show `message` and offer a new payment sheet or
-            checkout. Absent otherwise, and from older servers; a client that
-            does not read it stops at `invalid`.
+            checkout. `trial_used`, a Stripe trial whose card already had one;
+            ask `trial_question`, or show `message` when there is none. Absent
+            otherwise, and from older servers; a client that does not read it
+            stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
+        trial_question:
+          description: |
+            Beside `error.code` `trial_used`: what to ask the customer. Absent
+            when it can no longer be answered.
+          $ref: "#/components/schemas/StripeTrialQuestion"
         invoice_id:
           description: |
             The invoice a card purchase stands on, on a
