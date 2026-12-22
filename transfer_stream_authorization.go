@@ -78,9 +78,10 @@ func (self *streamAuthorizationExpiries) Pop() any {
 type streamAuthorizationState struct {
 	sync.Mutex
 	records map[Id]*streamAuthorizationRecord
-	// the live records' deadlines, and the one timer armed for the earliest
+	// the live records' deadlines, and the one timer armed for the earliest,
+	// released at the close: its function reaches the manager and its client
 	expiries    streamAuthorizationExpiries
-	expiryTimer *time.Timer
+	expiryTimer *releasableTimer
 	// the deadline expiryTimer is armed for; zero while it is not armed
 	expiryArmedDeadline time.Time
 	// the record and pending caps (StreamManagerSettings)
@@ -173,7 +174,7 @@ func (self *StreamManager) closeAuthorizations() {
 	clear(state.expiries)
 	state.expiries = nil
 	if state.expiryTimer != nil {
-		state.expiryTimer.Stop()
+		state.expiryTimer.Release()
 	}
 	state.expiryArmedDeadline = time.Time{}
 	state.pending = map[Id]*protocol.StreamOpen{}
@@ -319,7 +320,7 @@ func (self *StreamManager) armStreamAuthorizationExpiryWithLock(now time.Time) {
 	}
 	state.expiryArmedDeadline = deadline
 	if state.expiryTimer == nil {
-		state.expiryTimer = time.AfterFunc(deadline.Sub(now), self.expireDueStreamAuthorizations)
+		state.expiryTimer = newReleasableTimer(deadline.Sub(now), self.expireDueStreamAuthorizations)
 	} else {
 		state.expiryTimer.Reset(deadline.Sub(now))
 	}

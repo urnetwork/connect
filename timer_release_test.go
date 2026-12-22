@@ -1,0 +1,60 @@
+package connect
+
+// What a closed owner leaves in the runtime's timer heap reaches nothing of it.
+// The runtime can keep a stopped timer for the whole of the time it was armed
+// for (releasableTimer), so each test holds the closed owner's timer itself,
+// and the owner must go nevertheless. Root cause: each timer's function had
+// the owner, as its receiver or in its closure.
+
+import (
+	"context"
+	"runtime"
+	"testing"
+	"time"
+	"weak"
+)
+
+// Whether the owner is collected while its timer is held. The workers of a
+// closed owner can take a moment to return, so it asks for up to 10 s.
+func collectedBesideTimer[T any](owner weak.Pointer[T], held *time.Timer) bool {
+	defer runtime.KeepAlive(held)
+	for endTime := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		runtime.GC()
+		if owner.Value() == nil {
+			return true
+		}
+		if endTime.Before(time.Now()) {
+			return false
+		}
+	}
+}
+
+// A closed client's stream authorization timer, armed for the end of a lease,
+// holds neither its stream manager nor the client.
+func TestClosedClientGoesBesideItsStreamAuthorizationTimer(t *testing.T) {
+	client, expiryTimer := func() (weak.Pointer[Client], *time.Timer) {
+		settings := DefaultClientSettings()
+		settings.Log = NewNoopLogger()
+		settings.ControlPingTimeout = 0
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+		state := client.streamManager.authorization
+		func() {
+			state.Lock()
+			defer state.Unlock()
+			startTime := time.Now()
+			state.clockLocal, state.clockServer = startTime, startTime.UnixMilli()
+		}()
+		if _, admitted := authorizeStreamAuthorizationExpiryTestLease(t, client.streamManager, MaxStreamAuthorizationLease); !admitted {
+			t.Fatal("the lease was not admitted")
+		}
+		if err := client.CloseAndWait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return weak.Make(client), state.expiryTimer.timer
+	}()
+	if !collectedBesideTimer(client, expiryTimer) {
+		t.Fatal("CLOSED_CLIENT_HELD: the timer for the end of a stream's lease keeps the closed client live")
+	}
+}
