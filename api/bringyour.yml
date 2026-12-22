@@ -5805,22 +5805,24 @@ paths:
       tags: [Subscription]
       summary: Answer the question after a refused trial
       description: |
-        Each card and each account gets one free trial. When a trial doesn't
-        start for that reason, /subscription/verify-stripe-checkout answers
-        `invalid` with `trial_question`: nothing was charged, and the customer
-        is asked whether to subscribe now. This takes the answer.
+        Each card and each account gets one free trial, and a free trial needs a
+        card. When a trial doesn't start for one of these reasons,
+        /subscription/verify-stripe-checkout answers `invalid` with
+        `trial_question`: nothing was charged, and the customer is asked whether
+        to subscribe now. This takes the answer.
 
-        `subscribe` true charges the saved card exactly `amount_due` and starts
-        the plan, without the card being entered again. Send it only after the
-        customer said yes to that amount. `status` is `subscribed` once it is
-        paid. It is `confirm` when the bank wants to confirm the payment: open
-        `confirm_url`, Stripe's page for this invoice, and report the same
-        `subscription_id` to /subscription/verify-stripe-checkout again, which
-        then answers for the paid plan. A declined card charges nothing
-        (`card_declined`); the customer can try again or pay another way.
+        `subscribe` true charges the payment method the customer chose exactly
+        `amount_due` and starts the plan, without its details being entered
+        again. Send it only after the customer said yes to that amount. `status`
+        is `subscribed` once it is paid. It is `confirm` when the bank wants to
+        confirm the payment: open `confirm_url`, Stripe's page for this invoice,
+        and report the same `subscription_id` to
+        /subscription/verify-stripe-checkout again, which then answers for the
+        paid plan. A declined payment charges nothing (`card_declined`); the
+        customer can try again or pay another way.
 
-        `subscribe` false charges nothing and removes the saved card. `status`
-        is `closed`, and the network stays on its plan.
+        `subscribe` false charges nothing and removes the payment method.
+        `status` is `closed`, and the network stays on its plan.
 
         Sending an answer again charges nothing more, also after a lost answer.
         The question can be answered until `answer_before`; after that, start a
@@ -6341,8 +6343,10 @@ paths:
         Each card and each account gets one free trial. When either had one
         before, the trial does not start, nothing is charged, and the report
         answers `invalid` with `error.code` `trial_used` and `trial_question`.
-        Ask the customer, and send the answer to /subscription/stripe/trial-answer. Once the customer
-        said yes, a report of the same trial answers for the paid plan.
+        A free trial needs a card: another payment method, Link as its own kind
+        or Amazon Pay, gets `trial_needs_card` the same way. Ask the customer,
+        and send the answer to /subscription/stripe/trial-answer. Once the
+        customer said yes, a report of the same trial answers for the paid plan.
 
         Shares the per-account budget of the Play and Apple endpoints; every
         attempt counts, including failures.
@@ -22352,6 +22356,9 @@ components:
             account already had one; nothing was charged. Only the purchase
             report answers it, with status `invalid`, and with `trial_question`
             while the customer can still say yes.
+            `trial_needs_card`: the trial did not start because the payment
+            method is not a card; the same otherwise. With a card the trial still
+            starts.
             Absent from older servers; clients fall back to `message` for an
             absent or unknown code.
           type: string
@@ -31104,10 +31111,11 @@ components:
           type: string
           description: |
             `card`: the card already had a free trial. `account`: the account
-            already had one.
+            already had one. `no_card`: the payment method is not a card.
           enum:
             - card
             - account
+            - no_card
         plan:
           type: string
           description: The plan the customer chose.
@@ -33136,14 +33144,15 @@ components:
             Stripe trial whose card failed its CVC check when it was
             attached; show `message` and offer a new payment sheet or
             checkout. `trial_used`, a Stripe trial whose card or account already
-            had one; ask `trial_question`, or show `message` when there is
-            none. Absent otherwise, and from older servers; a client that does
+            had one, and `trial_needs_card`, one whose payment method is not a
+            card; ask `trial_question`, or show `message` when there is none.
+            Absent otherwise, and from older servers; a client that does
             not read it stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
         trial_question:
           description: |
-            Beside `error.code` `trial_used`: what to ask the customer. Absent
-            when it can no longer be answered.
+            Beside `error.code` `trial_used` or `trial_needs_card`: what to ask
+            the customer. Absent when it can no longer be answered.
           $ref: "#/components/schemas/StripeTrialQuestion"
         invoice_id:
           description: |
