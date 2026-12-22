@@ -965,7 +965,9 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 				installed.notAfter.Format(time.RFC3339),
 			)
 		}
-		nextPollTime := self.installedPollTime(self.certificate.installedCertificate(), now)
+		// by the chain just read: the owner may have opted out since, which
+		// takes the installed one down (SetEnabled)
+		nextPollTime := self.installedPollTime(installed, now)
 		if self.certificate.offered() {
 			// a request for other names is out: keep reading for it, serving
 			// this certificate meanwhile
