@@ -122,6 +122,8 @@ type cellularUploadResult struct {
 	gapTimeouts uint64
 	// how long the longest hole held the ordered stream
 	longestHole time.Duration
+	// from the send to the first arrival, of each acknowledgement that arrived
+	took []time.Duration
 	// the Packs of the return stream that did not arrive exactly once
 	missing    int
 	duplicated int
@@ -148,12 +150,21 @@ func cellularUpload(t *testing.T, link *cellularLink, replyByteCount int, durati
 	// arrivals of each Pack, by its place in the return stream
 	var stateLock sync.Mutex
 	arrivals := []int{}
+	type packTimes struct {
+		sent, arrived   time.Time
+		acknowledgement bool
+	}
+	times := []packTimes{}
 	fixture.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
 		stateLock.Lock()
 		defer stateLock.Unlock()
 		for _, frame := range frames {
 			if frame.MessageType == protocol.MessageType_IpIpPacketFromProvider {
-				arrivals[binary.BigEndian.Uint32(protocolClassTcpPacket(frame.MessageBytes)[4:8])] += 1
+				index := binary.BigEndian.Uint32(protocolClassTcpPacket(frame.MessageBytes)[4:8])
+				if arrivals[index] == 0 {
+					times[index].arrived = time.Now()
+				}
+				arrivals[index] += 1
 			}
 		}
 	})
@@ -167,6 +178,7 @@ func cellularUpload(t *testing.T, link *cellularLink, replyByteCount int, durati
 			stateLock.Lock()
 			defer stateLock.Unlock()
 			arrivals = append(arrivals, 0)
+			times = append(times, packTimes{sent: time.Now(), acknowledgement: len(payload) == 0})
 			return len(arrivals) - 1
 		}()
 		packet := MessagePoolCopy(ipOosTcpPacketSequence(path, tcpFlagAck, uint32(index), payload))
@@ -223,11 +235,16 @@ func cellularUpload(t *testing.T, link *cellularLink, replyByteCount int, durati
 	result.gapTimeouts = stats.ReceiveGapTimeoutCount
 	stateLock.Lock()
 	defer stateLock.Unlock()
-	for _, count := range arrivals {
+	for index, count := range arrivals {
 		if count == 0 {
 			result.missing += 1
-		} else if 1 < count {
+			continue
+		}
+		if 1 < count {
 			result.duplicated += 1
+		}
+		if times[index].acknowledgement {
+			result.took = append(result.took, times[index].arrived.Sub(times[index].sent))
 		}
 	}
 	return result
@@ -236,6 +253,14 @@ func cellularUpload(t *testing.T, link *cellularLink, replyByteCount int, durati
 // The return stream of an upload moves past every loss, with replies between
 // its acknowledgements and without: everything arrives once, and no missing
 // Pack lasts until the receiver gives up on the stream.
+//
+// The wait for the last arrivals is the receiver's whole gap timeout, 60 s. On
+// the very poor link without replies nothing but the sender's timed resends
+// repairs a loss, and an acknowledgement lost several times in a row is slow:
+// over 10,000 draws of the link the slowest of a run took 16 s at the median,
+// 31 s at the 99th percentile and 45 s at most. It was the same before a full
+// early delivery was received in order. The acknowledgements behind a missing
+// one pass it, so the upload itself does not wait.
 func TestCellularUploadReturnMovesPastEveryLoss(t *testing.T) {
 	// start the message pool's worker outside the isolated clock
 	GetMessagePoolAggregateStats()
@@ -245,11 +270,11 @@ func TestCellularUploadReturnMovesPastEveryLoss(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					assertMessagePoolOwnership(t)
 					link := newCellularLink(t.Context(), profile, seed)
-					result := cellularUpload(t, link, replyByteCount, 30*time.Second, linkOutageTestWarmGapTimeout)
+					result := cellularUpload(t, link, replyByteCount, 30*time.Second, linkOutageTestGapTimeout)
 					if result.gapTimeouts != 0 || result.missing != 0 || result.duplicated != 0 {
 						t.Errorf("%s, replies of %d bytes, seed %d: %d streams ended at a hole, %d Packs did not arrive and %d arrived again", profile.name, replyByteCount, seed, result.gapTimeouts, result.missing, result.duplicated)
 					}
-					t.Logf("%s, replies of %d bytes, seed %d: %d acknowledgements, at most %d of %d ranges in use, %d received in order, the longest hole %s", profile.name, replyByteCount, seed, result.acknowledgements, result.mostRanges, receiveImmediateRangeCapacity, result.inOrder, result.longestHole)
+					t.Logf("%s, replies of %d bytes, seed %d: %d acknowledgements, at most %d of %d ranges in use, %d received in order, the longest hole %s, the slowest took %s", profile.name, replyByteCount, seed, result.acknowledgements, result.mostRanges, receiveImmediateRangeCapacity, result.inOrder, result.longestHole, slices.Max(result.took))
 				})
 			}
 		}
