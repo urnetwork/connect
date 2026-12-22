@@ -21975,9 +21975,9 @@ components:
             bought on it. Add a sign-in method (POST /auth/add-auth) first;
             the apps open their add-sign-in sheet. Store-verified purchases
             and webhooks are never refused this way.
-            `already_subscribed`: the network already has a card plan, or
-            Stripe still bills one; nothing was charged. Any other plan is no
-            reason to refuse one.
+            `already_subscribed`: Stripe still bills a card plan of the
+            network; nothing was charged. A canceled one, or any other plan, is
+            no reason to refuse a new one.
             `plan_unavailable`: the plan cannot be sold now (no price or
             product is configured for it).
             `item_unavailable`: the data pack cannot be sold now.
