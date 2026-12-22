@@ -2070,7 +2070,8 @@ paths:
           `error.client_limit_exceeded` and the message "Your plan allows 5
           new proxies a minute. Try again in a minute, or upgrade to UR Pro
           for more." A Pro network's message stops after "Try again in a
-          minute".
+          minute". `error.retry_after_seconds` is the time until the network
+          may create again, 1 to 60.
         For a free network both refusals also set `error.upgrade_required`,
         so they answer the way the plan limit above does: 200 with the
         error, or HTTP 402 with the terms for a Pro month to a caller that
@@ -2113,8 +2114,9 @@ paths:
         whose exit IP no other unique-exit proxy of the network shares (an
         exact IPv4 address, or an IPv6 /64). It counts toward the active
         proxy cap and the create rate like any hosted proxy. Its create is
-        refused before anything is created, and without spending the cap or
-        the rate, when:
+        refused before anything is created, and without spending the cap,
+        when one of these is true. Only the last, without an exit, counts
+        toward the create rate, like a create:
         - the network is not on UR Pro: `error.upgrade_required` with the
           message "Unique exit IPs are a UR Pro feature. Upgrade to UR Pro to
           create unique-exit proxies." (HTTP 402 with the terms for a Pro
@@ -2133,7 +2135,8 @@ paths:
 
         `proxy_config.exit_class` and `exit_location_ids` are refused in
         the same way, before anything is created and without spending the
-        cap or the rate, when:
+        cap, when one of these is true. Only a residential exit that is not
+        available counts toward the create rate:
         - `exit_class` is not `residential`: 'exit_class must be
           "residential".'
         - the network is not on UR Pro: `error.upgrade_required` with the
@@ -16949,10 +16952,11 @@ components:
             failed and the proxy waits for a new one (the replacement caps,
             or `manual` and `strict` replace modes until
             `/network/proxy/rotate-exit`). `no_supply`: the exit failed and
-            no other unique exit is available in the location yet; the
-            proxy is retried automatically in `auto` mode. `pending`, for a
-            `strict` proxy only: its new exit, after a create or a rotate,
-            is not confirmed yet. The new exit carries nothing until it is;
+            no other unique exit is available in the location yet; an
+            `auto` proxy is retried automatically, and goes back to its own
+            exit, with the same `exit_id`, if that answers again first.
+            `pending`, for a `strict` proxy only: its new exit, after a
+            create or a rotate, is not confirmed yet. The new exit carries nothing until it is;
             after a rotate the old exit can still carry traffic for up to
             about 20 seconds first.
 
@@ -18637,16 +18641,17 @@ components:
               description: |
                 A unique-exit create (`proxy_config.unique_exit`) found no
                 exit in the location that the network does not already hold.
-                Nothing was created, and neither the proxy cap nor the create
-                rate was spent: try another location, or best available.
+                Nothing was created and the proxy cap was not spent, but the
+                attempt counts toward the create rate: try another location,
+                or best available.
               type: boolean
             no_residential_supply:
               description: |
                 A residential-locked create (`proxy_config.exit_class`)
                 without `unique_exit` found no residential exit where the
-                proxy draws. Nothing was created, and neither the proxy cap
-                nor the create rate was spent: try another location, or
-                later.
+                proxy draws. Nothing was created and the proxy cap was not
+                spent, but the attempt counts toward the create rate: try
+                another location, or later.
               type: boolean
             wg_preshared_key_unavailable:
               description: |
@@ -18662,6 +18667,12 @@ components:
                 neither the proxy cap nor the create rate was spent: try again
                 in a few minutes.
               type: boolean
+            retry_after_seconds:
+              description: |
+                Set when the hosted proxy create rate refused: the seconds
+                until the network may create again, 1 to 60. Absent for the
+                active proxy cap, which time does not free.
+              type: integer
             message:
               type: string
 
