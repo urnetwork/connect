@@ -11718,6 +11718,12 @@ paths:
         /subscription/balance names it, and says when only the customer can
         cancel it (the App Store).
 
+        A card plan refuses another one once it is paid. While its first
+        payment is still being taken, or its checkout is still open, a new one
+        is sold. If both are paid, both are credited, one after the other; the
+        one credited last goes on, and the other's renewal is turned off and
+        named in `card_other_plan`.
+
         A refusal carries its own `error.code` (PurchaseError), for example
         `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripeCreateCheckoutSession
@@ -21683,7 +21689,8 @@ components:
         card_other_plan:
           description: |
             The same after a card plan was credited; its `credit_time` is that
-            of the card payment.
+            of the card payment. Its `store` is `stripe` when two card plans
+            were paid.
           $ref: "#/components/schemas/CryptoOtherPlan"
         gamma_other_plan:
           description: |
