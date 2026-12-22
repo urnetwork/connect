@@ -304,13 +304,14 @@ func recentExitMemoryMaxCount(windowSize WindowSizeSettings) int {
 
 // The earliest clock a blackhole verdict's evidence can run on: the
 // outstanding unacknowledged sends, the first unacknowledged send in the
-// stats window, and the current unanswered connect. Zero when none runs.
+// stats window, and the first unanswered connect since the exit last
+// delivered. Zero when none runs.
 func blackholeEvidenceSince(stats *clientWindowStats) time.Time {
 	evidenceSince := time.Time{}
 	for _, since := range []time.Time{
 		unacknowledgedSendSince(stats),
 		receiveAckOfferSince(stats),
-		unansweredConnectSince(stats),
+		silentConnectSince(stats),
 	} {
 		if !since.IsZero() && (evidenceSince.IsZero() || since.Before(evidenceSince)) {
 			evidenceSince = since
