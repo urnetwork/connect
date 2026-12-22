@@ -8388,7 +8388,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 	if nativeIngress {
 		success = self.sendNativeParsedPacketGroup(source, provideMode, &parsedPacketGroup{
 			packets: []parsedPacket{*parsed}, ipPath: parsed.ipPath,
-			pin: parsed.pin, byteCount: ByteCount(len(packet)),
+			pinAppId: parsed.pin.appId, pinSite: parsed.pin.site, byteCount: ByteCount(len(packet)),
 			transportAttribution: parsed.transportAttribution,
 		})
 	} else {
@@ -8516,7 +8516,8 @@ func (self *RemoteUserNatMultiClient) sendReassembledUdpFragmentsWithPolicy(
 	parsedGroup := &parsedPacketGroup{
 		packets:   parsedPackets,
 		ipPath:    ipPath,
-		pin:       pin,
+		pinAppId:  pin.appId,
+		pinSite:   pin.site,
 		byteCount: byteCount,
 		transportAttribution: newTransportPacketAttribution(
 			self.packetStatsCounters,
@@ -8864,7 +8865,8 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 	parsedGroup := &parsedPacketGroup{
 		packets:   parsedPackets,
 		ipPath:    ipPath,
-		pin:       pin,
+		pinAppId:  pin.appId,
+		pinSite:   pin.site,
 		byteCount: group.byteCount,
 		transportAttribution: newTransportPacketAttribution(
 			self.packetStatsCounters,
@@ -9287,7 +9289,8 @@ func (self *RemoteUserNatMultiClient) sendPacket(
 		&parsedPacketGroup{
 			packets:              []parsedPacket{*sendPacket},
 			ipPath:               sendPacket.ipPath,
-			pin:                  sendPacket.pin,
+			pinAppId:             sendPacket.pin.appId,
+			pinSite:              sendPacket.pin.site,
 			byteCount:            ByteCount(len(sendPacket.packet)),
 			transportAttribution: sendPacket.transportAttribution,
 		},
@@ -10074,11 +10077,11 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			// Data, UDP, pinned and already-established traffic retain their
 			// original field without another health walk.
 			preferHealthyWindows := ipPath.Protocol == IpProtocolTcp && ipPath.Syn && !ipPath.Ack &&
-				!sendPacketGroup.pin.pinned() && !update.receivedInbound.Load()
+				!sendPacketGroup.pin().pinned() && !update.receivedInbound.Load()
 			need := flowNeedOf(ipPath)
 			synRetry := sendPacketGroup.isSynRetry()
 			var failedFallback, benchedFallback []*multiClientChannel
-			for _, windowType := range self.selectWindowTypes(firstPacket, sendPacketGroup.pin.appId) {
+			for _, windowType := range self.selectWindowTypes(firstPacket, sendPacketGroup.pinAppId) {
 				if window, ok := self.windows[windowType]; ok {
 					var offerChanged *<-chan struct{}
 					switch windowType {
@@ -10108,7 +10111,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						}
 						if synRetry {
 							orderedClients = sendPacketGroup.excludeRefusedSynRetryRemotes(update, orderedClients)
-							if refusedField && sendPacketGroup.pin.pinned() && len(orderedClients) == 0 {
+							if refusedField && sendPacketGroup.pin().pinned() && len(orderedClients) == 0 {
 								return nil
 							}
 						}
@@ -10137,14 +10140,14 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						orderedClients = self.preferFastSameNetworkCandidates(
 							orderedClients,
 							ipPath,
-							sendPacketGroup.pin.appId,
+							sendPacketGroup.pinAppId,
 						)
 					}
 					if scoredPlacementEnabled(self.reliabilitySettings()) {
 						// guarded scored-placement path (Phase 1): re-orders the
 						// already health-filtered field above, never widens or
 						// narrows it. See scoredPlacementReorder.
-						orderedClients = self.scoredPlacementReorder(orderedClients, ipPath, sendPacketGroup.pin.appId)
+						orderedClients = self.scoredPlacementReorder(orderedClients, ipPath, sendPacketGroup.pinAppId)
 					}
 					if sendPacketGroup.isSynRetry() && sendPacketGroup.synRetry.raceOrder != 0 {
 						hadOffer := len(orderedClients) != 0
@@ -10152,7 +10155,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						orderedClients = self.freshSynRetryCandidatesWithLock(sendPacketGroup, update, orderedClients)
 						update.stateLock.Unlock()
 						if len(orderedClients) == 0 {
-							if hadOffer && sendPacketGroup.pin.pinned() {
+							if hadOffer && sendPacketGroup.pin().pinned() {
 								return nil
 							}
 							continue
@@ -10161,7 +10164,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					if sendPacketGroup.isSynRetry() && (benchedField || self.destinationServiceFailuresExhausted(orderedClients, ipPath)) {
 						// A pin keeps the first nonempty field even when its only
 						// offers have failed. Leave that fallback to a source retry.
-						if sendPacketGroup.pin.pinned() && 0 < len(orderedClients) {
+						if sendPacketGroup.pin().pinned() && 0 < len(orderedClients) {
 							return nil
 						}
 						continue
@@ -10170,7 +10173,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						// Prefer ordinary healthy offers across permitted windows.
 						// Retain healthy service-failed and benched fields only
 						// when no unfailed healthy offer exists.
-						if !preferHealthyWindows || sendPacketGroup.pin.pinned() || update.receivedInbound.Load() {
+						if !preferHealthyWindows || sendPacketGroup.pin().pinned() || update.receivedInbound.Load() {
 							return orderedClients
 						}
 						if benchedField {
@@ -10233,11 +10236,11 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				// falls back to tcp at once instead of waiting out its
 				// handshake timeout.
 				if ipPath.Protocol == IpProtocolUdp &&
-					self.flowUnroutable(flowNeedOf(ipPath), self.selectWindowTypes(firstPacket, sendPacketGroup.pin.appId)) {
+					self.flowUnroutable(flowNeedOf(ipPath), self.selectWindowTypes(firstPacket, sendPacketGroup.pinAppId)) {
 					// the first of the flow's windows that asks for any
 					// protocol looks for an exit that carries udp (the udp
 					// swap, ip_remote_multi_client_udp_swap.go)
-					self.noteUdpDemand(self.selectWindowTypes(firstPacket, sendPacketGroup.pin.appId))
+					self.noteUdpDemand(self.selectWindowTypes(firstPacket, sendPacketGroup.pinAppId))
 					self.replyUdpNoRoute(ipPath)
 					return
 				}
@@ -14501,7 +14504,7 @@ type parsedPacket struct {
 type parsedPacketGroup struct {
 	packets                    []parsedPacket
 	ipPath                     *IpPath
-	pin                        flowPin
+	pinAppId                   string
 	byteCount                  ByteCount
 	transportAttribution       *transportPacketAttribution
 	admissionObservations      *sendPackAdmissionObservations
@@ -14524,9 +14527,11 @@ type parsedPacketGroup struct {
 	// record no outstanding, SYN, destination or receive-ACK evidence, its
 	// failures record nothing, and a peer acknowledgement of it counts as
 	// delivery. Copied from the flow's exitPinned, which never changes.
-	// Packed beside the flags above, which keeps the group in its 288-byte
-	// allocation class: one byte more costs every send 32.
 	measurement bool
+	// pinSite and pinAppId are the flow's pin (flowPin, pin), in two fields so
+	// the bool packs with the flags above: that keeps the group at 288 bytes,
+	// its allocation class, and one byte more costs every send 32.
+	pinSite bool
 	// Compacted race copies retain the original owned path allocation.
 	retainedIpPathCount uint32
 	// a losing exit's reset, offered again after a refusal: the exit's send
@@ -14551,6 +14556,11 @@ type flowPin struct {
 
 func (self flowPin) pinned() bool {
 	return self.site || self.appId != ""
+}
+
+// The pin of the group's flow.
+func (self *parsedPacketGroup) pin() flowPin {
+	return flowPin{appId: self.pinAppId, site: self.pinSite}
 }
 
 func newParsedPacket(packet []byte) (*parsedPacket, error) {
@@ -22611,7 +22621,8 @@ func sendMultiClientGroupRaceAttempt(
 		packets:               make([]parsedPacket, len(sendPacketGroup.packets)),
 		retainedIpPathCount:   sendPacketGroup.retainedIpPathCount,
 		ipPath:                sendPacketGroup.ipPath,
-		pin:                   sendPacketGroup.pin,
+		pinAppId:              sendPacketGroup.pinAppId,
+		pinSite:               sendPacketGroup.pinSite,
 		byteCount:             sendPacketGroup.byteCount,
 		transportAttribution:  sendPacketGroup.transportAttribution,
 		admissionObservations: sendPacketGroup.admissionObservations,

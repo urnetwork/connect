@@ -362,6 +362,16 @@ func TestMultiClientGenerationFitsItsAllocationClass(t *testing.T) {
 	}
 }
 
+// Every packet group sent is one parsedPacketGroup, which has no header at its
+// size, so its 288-byte class holds 288. A pointer more, the held loser
+// reset's, made it 296 and each send took 320.
+func TestParsedPacketGroupFitsItsAllocationClass(t *testing.T) {
+	const classByteCount = 288
+	if byteCount := unsafe.Sizeof(parsedPacketGroup{}); classByteCount < byteCount {
+		t.Fatalf("a parsed packet group takes %d bytes, past its %d-byte class: the next class costs every send 32 more", byteCount, classByteCount)
+	}
+}
+
 // Ip4Path keys the flow and affinity tables, whose smallest table is eight
 // slots: a padded key costs each new flow and destination its padding many
 // times over.
