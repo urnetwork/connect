@@ -641,6 +641,10 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// small queue takes: the 2026-12-16 Pixel trace tore down 23 and 59
 		// flows of single exits into the mobile policy's 16 slots
 		RemovalTeardownBacklogSize: 256,
+		LoserResetOfferTimeout:     200 * time.Millisecond,
+		LoserResetRetryInterval:    1 * time.Second,
+		LoserResetRetryTimeout:     300 * time.Second,
+		LoserResetRetryMaxCount:    256,
 		// One native bridge batch is at most 64 packets / 96 KiB. Keep the
 		// default ownership transaction no larger than that; mobile profiles can
 		// select smaller chunks without changing bridge acceptance.
@@ -1818,6 +1822,22 @@ type MultiClientSettings struct {
 	// holds nothing once it drains. Non-positive turns it off: a full queue
 	// drops.
 	RemovalTeardownBacklogSize int
+	// When a race commits, each losing exit is offered a reset so that its
+	// provider closes the connection it dialed. One the exit refuses, its send
+	// queue being full, is held and offered again, waiting for the exit's
+	// queue up to LoserResetOfferTimeout each time, a few round trips of a
+	// queue that moves. When no exit takes one the next pass comes
+	// LoserResetRetryInterval later, slow enough to cost a phone nothing while
+	// its routes are stuck. A reset is given up after LoserResetRetryTimeout:
+	// the provider's idle timeout has closed the connection by then (300 s,
+	// DefaultTcpBufferSettings). At most LoserResetRetryMaxCount are held,
+	// about half a KiB each (loserResetByteCount), counted in
+	// FlowMemoryBudget; past that a refused reset is dropped and counted
+	// (LoserResetCounts), as every one is with a non-positive count.
+	LoserResetOfferTimeout  time.Duration
+	LoserResetRetryInterval time.Duration
+	LoserResetRetryTimeout  time.Duration
+	LoserResetRetryMaxCount int
 	// beforeRaceCommitDeliveryForTest observes the race-commit burst before it
 	// is handed to the removal receive worker.
 	beforeRaceCommitDeliveryForTest func(client *multiClientChannel, packetCount int)
@@ -2578,9 +2598,14 @@ type RemoteUserNatMultiClient struct {
 	raceCompletionHead, raceCompletionTail *multiClientChannelUpdateRace
 	raceCompletionTimer                    *time.Timer
 	raceCompletionDone                     chan struct{}
-	raceDeliveryHead, raceDeliveryTail     *multiClientRaceDelivery
-	raceDeliveryClosed                     bool
-	raceDeliveryWake                       chan struct{}
+	// The resets losing exits refused, and the admission of the worker that
+	// offers them again (ip_remote_multi_client_loser_reset.go). A nil
+	// admission, a bare fixture's, holds none.
+	loserResets                        loserResets
+	loserResetWorkers                  *lifecycleAdmission
+	raceDeliveryHead, raceDeliveryTail *multiClientRaceDelivery
+	raceDeliveryClosed                 bool
+	raceDeliveryWake                   chan struct{}
 	// The parent lock tracks flows claimed by Close until their pooled replies
 	// are returned. A pending affinity reservation can still name these flows.
 	closingFlowUpdates  map[*multiClientChannelUpdate]bool
@@ -3742,6 +3767,7 @@ func NewRemoteUserNatMultiClient(
 		raceCompletions:              newLifecycleAdmission(),
 		raceCompletionTimer:          time.NewTimer(settings.MultiRaceSetOnResponseTimeout),
 		raceCompletionDone:           make(chan struct{}),
+		loserResetWorkers:            newLifecycleAdmission(),
 		raceDeliveryWake:             make(chan struct{}, 1),
 		removalReceiveDone:           make(chan struct{}),
 		removalTeardownWake:          make(chan struct{}, 1),
@@ -9758,13 +9784,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					self.logSmtpProviderOutcome(update.ipPath, client, "connected")
 				}
 				self.bindClientFlow(update, client)
-				if 0 < len(abandonedClients) {
-					if rstPacket, ok := ipOosRst(update.ipPath); ok {
-						for _, abandonedClient := range abandonedClients {
-							update.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
-						}
-					}
-				}
+				self.resetRaceLosers(update, abandonedClients)
 				if self.deliverRaceCommitPackets(update, client, receivePackets) {
 					self.retireCompletedTcpFlow(update)
 				}
@@ -9978,13 +9998,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					// returns. Starting it at registration can expire the race
 					// while a bounded send is still waiting for queue capacity.
 					scheduleRace()
-					if 0 < len(abandonedClients) {
-						if rstPacket, ok := ipOosRst(update.ipPath); ok {
-							for _, abandonedClient := range abandonedClients {
-								update.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
-							}
-						}
-					}
+					self.resetRaceLosers(update, abandonedClients)
 				}
 
 				// if 0 < timeout {
@@ -11856,13 +11870,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(
 	// recorded for it. outside every lock held above, per bindClientFlow.
 	self.bindClientFlow(boundUpdate, sourceClient)
 	if success {
-		if 0 < len(abandonedClients) {
-			if rstPacket, ok := ipOosRst(ipPath); ok {
-				for _, abandonedClient := range abandonedClients {
-					resolvedUpdate.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
-				}
-			}
-		}
+		self.resetRaceLosers(resolvedUpdate, abandonedClients)
 		completed := false
 		for _, p := range receivePackets {
 			if self.deliverAffinityReceivePacket(p) && resolvedUpdate != nil &&
@@ -12503,13 +12511,7 @@ func (self *RemoteUserNatMultiClient) completeRace(
 	// the race completion commits the flow with no send-path transition to
 	// notice it, so this is the only place its bookkeeping can be recorded
 	self.bindClientFlow(boundUpdate, boundClient)
-	if 0 < len(abandonedClients) {
-		if rstPacket, ok := ipOosRst(ipPath); ok {
-			for _, abandonedClient := range abandonedClients {
-				boundUpdate.sendAffinityControl(abandonedClient.client, rstPacket, 0, abandonedClient.opening)
-			}
-		}
-	}
+	self.resetRaceLosers(boundUpdate, abandonedClients)
 	if len(delivery.receivePackets) == 0 {
 		return
 	}
@@ -12917,6 +12919,9 @@ func (self *RemoteUserNatMultiClient) Close() {
 	if self.raceCompletions != nil {
 		self.raceCompletions.close()
 	}
+	if self.loserResetWorkers != nil {
+		self.loserResetWorkers.close()
+	}
 	self.probePasses().close()
 	self.blockActionCache.close()
 	self.cancel()
@@ -13017,8 +13022,8 @@ func (self *RemoteUserNatMultiClient) Close() {
 }
 
 // Joins detached flow drains, the local packet dispatcher, the flow reaper,
-// asynchronous race reply owners and the probe passes. The generator owns its
-// network clients.
+// asynchronous race reply owners, the loser reset worker and the probe passes.
+// The generator owns its network clients.
 // An owned receive callback must use nonjoining Close and let a separate
 // owner wait, otherwise it could wait for itself.
 func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
@@ -13045,6 +13050,11 @@ func (self *RemoteUserNatMultiClient) CloseAndWait(ctx context.Context) error {
 	}
 	if self.raceCompletionDone != nil {
 		if err := waitForLifecycleDone(ctx, self.raceCompletionDone, "multi-client race completion loop"); err != nil {
+			return err
+		}
+	}
+	if self.loserResetWorkers != nil {
+		if err := waitForLifecycleDone(ctx, self.loserResetWorkers.Done(), "multi-client loser resets"); err != nil {
 			return err
 		}
 	}
