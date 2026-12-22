@@ -152,7 +152,7 @@ function Invoke-Uninstall {
     if ($Found -and (Test-Path -LiteralPath $Folder)) {
         Write-Host "Removing URnetwork from $Folder"
         $Files = @("urnetwork.exe", "urnet-tools.ps1", "urnet-tools.cmd", "urnetwork-updater.ps1", "version", "date",
-            "scripts-url", "auto-update-off", "auto-update-interval", "last-update-check", "updater.log",
+            "scripts-url", "auto-update-off", "auto-update-interval", "last-update-check", "skip-version", "updater.log",
             "urnetwork-updater.pid", "provider.log", "provider.log.1", "provider.log.err")
         foreach ($File in $Files) {
             Remove-Item -LiteralPath (Join-Path $Folder -ChildPath $File) -Force -ErrorAction SilentlyContinue
