@@ -20666,14 +20666,14 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		self.settleHoldPromise(false, 0, 0)
 		return
 	}
-	if newest := self.receiveQueue.PeekLast(); newest != nil {
+	if newest := self.receiveQueue.PeekLast(); newest != nil && !self.heldStaysTentative(newest) {
 		missing := self.heldDataMissingBelow(newest.sequenceNumber, heldCount-1)
 		required := ByteCount(missing) * retainedByteCount
 		if self.holdPromiseFits(heldTotal, missing, frameByteCount) && self.reserveHoldPromise(required) {
 			self.heldScratch = self.receiveQueue.UnorderedItems(self.heldScratch)
 			complete := true
 			for _, held := range self.heldScratch {
-				if !held.committed {
+				if !held.committed && !self.heldStaysTentative(held) {
 					if _, ok := self.receiveHeldHeadRepairLimit(held); !ok {
 						complete = false
 						break
@@ -20682,7 +20682,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 			}
 			if complete {
 				for _, held := range self.heldScratch {
-					if !held.committed && !self.commitHeldItem(held) {
+					if !held.committed && !self.heldStaysTentative(held) && !self.commitHeldItem(held) {
 						complete = false
 						break
 					}
@@ -20713,7 +20713,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		held := heldItems[i]
 		heldByteCount += held.MessageByteCount()
 		missing := self.heldDataMissingBelow(held.sequenceNumber, i)
-		if committing && !held.committed {
+		if committing && !held.committed && !self.heldStaysTentative(held) {
 			required := ByteCount(missing) * retainedByteCount
 			commit := func() bool {
 				return self.reserveHoldPromiseFrom(required, &credit) && self.commitHeldItemFrom(held, &credit)
@@ -20731,6 +20731,17 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		}
 	}
 	self.settleHoldPromise(boundarySet, boundary, ByteCount(boundaryMissing)*retainedByteCount)
+}
+
+// heldStaysTentative reports whether a held item is only acknowledged at its
+// turn. An exact budget acknowledges what paid for its custody, and a protocol
+// item pays nothing. DATA pressure never evicts one either (lastDataHeldItem),
+// so it is present, not missing, for the items behind it: commitHeldPrefix
+// passes over it, or one held control would leave all DATA behind it
+// unacknowledged until the hole below it closes.
+func (self *ReceiveSequence) heldStaysTentative(held *receiveItem) bool {
+	return held.noBudget && !held.committed && held.ack && !held.head &&
+		self.receiveQueue.lifetimeBudget && self.receiveQueue.budget != nil
 }
 
 // Acknowledges one held item as it crosses the boundary.

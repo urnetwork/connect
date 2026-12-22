@@ -5,6 +5,7 @@
 package connect
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -91,6 +92,17 @@ func newImmediateFullFixture(t *testing.T, configureReceive ...func(*ReceiveBuff
 	self.acknowledge()
 	synctest.Wait()
 	return self
+}
+
+// Charges what the receiver holds to an exact budget, as a device does.
+func immediateFullExactBudget(budget *TransferMemoryBudget) func(*ReceiveBufferSettings) {
+	return func(receive *ReceiveBufferSettings) {
+		receive.ReceiveQueueMaxByteCount = 4 * 1024 * 1024
+		receive.ReceiveQueueBudget = budget
+		receive.ReceiveQueueRetainedByteAccounting = true
+		receive.ReceiveQueueMinByteCount = 0
+		receive.ReceiveHoldPolicy = ReceiveHoldCommittedPrefix
+	}
 }
 
 // Sends one control and returns its wire copy, not yet carried.
@@ -300,13 +312,7 @@ func TestImmediateHistoryFullHoldPromisesEveryMissingPack(t *testing.T) {
 		t.Cleanup(func() {
 			assertRetainedBudgetBalance(t, budget)
 		})
-		fixture := newImmediateFullFixture(t, func(receive *ReceiveBufferSettings) {
-			receive.ReceiveQueueMaxByteCount = 4 * 1024 * 1024
-			receive.ReceiveQueueBudget = budget
-			receive.ReceiveQueueRetainedByteAccounting = true
-			receive.ReceiveQueueMinByteCount = 0
-			receive.ReceiveHoldPolicy = ReceiveHoldCommittedPrefix
-		})
+		fixture := newImmediateFullFixture(t, immediateFullExactBudget(budget))
 		second, held := fixture.holdBetweenHoles()
 		fixture.forwardCopy(held)
 		third := fixture.control()
@@ -327,6 +333,123 @@ func TestImmediateHistoryFullHoldPromisesEveryMissingPack(t *testing.T) {
 		fixture.forwardAcks()
 		if receiver.nextSequenceNumber != fixture.nextNumber || budget.UsedByteCount() != 0 {
 			t.Errorf("next is %d with %d bytes in use, want %d and none", receiver.nextSequenceNumber, budget.UsedByteCount(), fixture.nextNumber)
+		}
+		fixture.assertAllOnce()
+	})
+}
+
+// A control that waits in order must not withhold the acknowledgement of what
+// arrives behind it. A device charges what it holds to an exact budget. A
+// control pays nothing there and is acknowledged only at its turn, and all the
+// data behind it had to wait with it, as if it were lost.
+func TestImmediateHistoryFullAcknowledgesDataBehindAHeldControl(t *testing.T) {
+	// start the message pool's worker outside the isolated clock
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		budget := NewTransferMemoryBudget(1024 * 1024)
+		t.Cleanup(func() {
+			assertRetainedBudgetBalance(t, budget)
+		})
+		fixture := newImmediateFullFixture(t, immediateFullExactBudget(budget))
+		missing := fixture.loseOneBehind(receiveImmediateRangeCapacity)
+		fixture.forwardCopy(fixture.control())
+		data := fixture.write(100)
+		fixture.forward(data, fixture.receiverIn)
+		receiver := fixture.receiveSequence()
+		if item := receiver.receiveQueue.GetBySequenceNumber(data.pack.SequenceNumber - 1); item == nil || !item.noBudget {
+			t.Fatal("the control is not held in order")
+		}
+		acknowledged := false
+		for _, ack := range fixture.takeAcknowledgements() {
+			acknowledged = acknowledged || ack.ack.Selective && bytes.Equal(ack.ack.MessageId, data.pack.MessageId)
+			fixture.forward(ack, fixture.senderIn)
+		}
+		if !acknowledged {
+			t.Error("the data behind the held control was not acknowledged")
+		}
+		fixture.forwardCopy(missing)
+		fixture.forwardAcks()
+		if receiver.nextSequenceNumber != fixture.nextNumber || budget.UsedByteCount() != 0 {
+			t.Errorf("next is %d with %d bytes in use, want %d and none", receiver.nextSequenceNumber, budget.UsedByteCount(), fixture.nextNumber)
+		}
+		fixture.assertAllOnce()
+	})
+}
+
+// The same at the limit of the budget. What is acknowledged behind the held
+// control has paid for itself and for the Packs still missing, so the budget is
+// never exceeded, a missing Pack is taken although the budget is spent, and
+// nothing acknowledged is given up.
+func TestImmediateHistoryFullHeldControlKeepsTheBudgetExact(t *testing.T) {
+	// start the message pool's worker outside the isolated clock
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		budget := NewTransferMemoryBudget(192 * 1024)
+		t.Cleanup(func() {
+			assertRetainedBudgetBalance(t, budget)
+		})
+		fixture := newImmediateFullFixture(t, immediateFullExactBudget(budget))
+		assertWithin := func(step string) {
+			t.Helper()
+			if used, total := budget.UsedByteCount(), budget.TotalByteCount(); total < used {
+				t.Errorf("%s: %d bytes in use, over the budget's %d", step, used, total)
+			}
+		}
+		missing := fixture.write(1240)
+		lost := fixture.loseOneBehind(receiveImmediateRangeCapacity)
+		fixture.forwardCopy(fixture.control())
+		receiver := fixture.receiveSequence()
+		if item := receiver.receiveQueue.GetBySequenceNumber(fixture.nextNumber - 1); item == nil || !item.noBudget {
+			t.Fatal("the control is not held in order")
+		}
+		refusedCount := receiveHoldPromiseRefusedCount(fixture.windowRoundFixture)
+		behind := []*windowRoundFrame{}
+		for len(behind) < 200 && receiveHoldPromiseRefusedCount(fixture.windowRoundFixture) == refusedCount {
+			data := fixture.write(1240)
+			behind = append(behind, data)
+			fixture.forwardCopy(data)
+			fixture.forwardAcks()
+			assertWithin("filling")
+		}
+		if receiveHoldPromiseRefusedCount(fixture.windowRoundFixture) == refusedCount {
+			t.Fatalf("%d Packs did not fill the budget: %d of %d bytes in use", len(behind), budget.UsedByteCount(), budget.TotalByteCount())
+		}
+		acknowledgedCount := 0
+		lastAcknowledged := uint64(0)
+		for _, data := range behind {
+			if item := receiver.receiveQueue.GetBySequenceNumber(data.pack.SequenceNumber); item != nil && item.committed {
+				acknowledgedCount++
+				lastAcknowledged = data.pack.SequenceNumber
+			}
+		}
+		if acknowledgedCount == 0 {
+			t.Errorf("none of %d data Packs behind the held control was acknowledged", len(behind))
+		}
+		t.Logf("%d of %d data Packs acknowledged behind the held control, %d of %d bytes in use", acknowledgedCount, len(behind), budget.UsedByteCount(), budget.TotalByteCount())
+
+		fixture.forward(missing, fixture.receiverIn)
+		assertWithin("the missing Pack")
+		if next := fixture.receiveSequence().nextSequenceNumber; next != lost.pack.SequenceNumber {
+			t.Errorf("next is %d after the missing Pack, want %d", next, lost.pack.SequenceNumber)
+		}
+		fixture.forwardCopy(lost)
+		assertWithin("the lost control")
+		if next := fixture.receiveSequence().nextSequenceNumber; next <= lastAcknowledged {
+			t.Errorf("next is %d, want past the last acknowledged Pack %d", next, lastAcknowledged)
+		}
+		if stats := fixture.receiver.ReceiveStats(); stats.ReceiveQueueEvictionCount != 0 || stats.ReceiveQueueCommitShortfallCount != 0 {
+			t.Errorf("%d acknowledged Packs were given up, %d were short of their reservation", stats.ReceiveQueueEvictionCount, stats.ReceiveQueueCommitShortfallCount)
+		}
+		// the refused ones come again
+		for _, data := range behind {
+			fixture.forwardCopy(data)
+			fixture.forwardAcks()
+			assertWithin("the resend")
+		}
+		if next := fixture.receiveSequence().nextSequenceNumber; next != fixture.nextNumber || budget.UsedByteCount() != 0 {
+			t.Errorf("next is %d with %d bytes in use, want %d and none", next, budget.UsedByteCount(), fixture.nextNumber)
 		}
 		fixture.assertAllOnce()
 	})
