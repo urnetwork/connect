@@ -120,9 +120,26 @@ type p2pUdpQueuedWrite struct {
 	address netip.AddrPort
 }
 
-// p2pUdpBatchWriter hides the platform-specific sendmmsg implementation.
+// p2pUdpBatchWriter hides the platform-specific sendmmsg implementation. It
+// returns how many writes went out before the one the error is about.
 type p2pUdpBatchWriter interface {
 	writeBatch(writes []p2pUdpQueuedWrite) (int, error)
+}
+
+// writeP2pUdpBatch writes a batch of writeCount datagrams with as many sendmmsg
+// calls as it takes. send makes one, from the datagram at writtenCount on, and
+// gives the count of the call. That is -1 with the error for a call whose first
+// datagram is refused, whatever the calls before it wrote.
+func writeP2pUdpBatch(writeCount int, send func(writtenCount int) (int, error)) (int, error) {
+	writtenCount := 0
+	for writtenCount < writeCount {
+		count, err := send(writtenCount)
+		writtenCount += max(0, count)
+		if err != nil || count <= 0 {
+			return writtenCount, err
+		}
+	}
+	return writtenCount, nil
 }
 
 // p2pUdpBatchWriterFallback is used when a platform has no sendmmsg or a
@@ -271,8 +288,6 @@ func (self *p2pUdpBatchConn) run() {
 func (self *p2pUdpBatchConn) writeAll(writes []p2pUdpQueuedWrite, room *DatagramRoomLimit) error {
 	for 0 < len(writes) {
 		writtenCount, err := self.writeBatch(writes)
-		// sendmmsg counts -1 for a refused first datagram
-		writtenCount = max(0, writtenCount)
 		if 0 < writtenCount {
 			room.Passed()
 		}

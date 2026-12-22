@@ -267,10 +267,6 @@ func (self *p2pUdpBatchNoRoomWriter) writeBatch(writes []p2pUdpQueuedWrite) (int
 	for writeIndex, write := range writes {
 		if write.packet[1]%2 == 1 {
 			self.refused.Add(1)
-			if writeIndex == 0 {
-				// as sendmmsg counts it
-				return -1, natWriteRoomTestNoRoom()
-			}
 			return writeIndex, natWriteRoomTestNoRoom()
 		}
 		self.written <- write.packet[1]
@@ -343,4 +339,28 @@ func TestP2pUdpBatchConnEndsOnAQueueThatStaysFull(t *testing.T) {
 			t.Fatalf("a later write = %v, want ENOBUFS", err)
 		}
 	})
+}
+
+// A batch that a refusal cuts short counts every datagram that went out before
+// it, also when they went out in earlier calls: the first datagram of a call
+// refused counts -1 for that call. Before, that took one off the calls before it,
+// and a batch of one written and one refused passed for one that wrote nothing.
+func TestWriteP2pUdpBatchCountsWhatWentOutBeforeARefusal(t *testing.T) {
+	noRoomErr := natWriteRoomTestNoRoom()
+	for _, writtenCount := range []int{0, 1, 3} {
+		calls := []int{}
+		count, err := writeP2pUdpBatch(5, func(callCount int) (int, error) {
+			calls = append(calls, callCount)
+			if callCount < writtenCount {
+				return writtenCount - callCount, nil
+			}
+			return -1, noRoomErr
+		})
+		if count != writtenCount || err != noRoomErr {
+			t.Fatalf("%d written before the refusal: writeP2pUdpBatch = %d, %v", writtenCount, count, err)
+		}
+		if last := calls[len(calls)-1]; last != writtenCount {
+			t.Fatalf("the last call began at %d, want %d", last, writtenCount)
+		}
+	}
 }

@@ -12,7 +12,8 @@ import (
 // with the reasons given there: a slow link's full queue moves, and lets one of
 // many datagrams through in this time. One that lets none through stands still,
 // and the carrier's own silence would show it much later, since the peer goes on
-// sending.
+// sending. As there, small datagrams that get through beside refused large ones
+// keep the carrier.
 const datagramRoomLimit = 10 * time.Second
 
 // DatagramRoomLimit is what a carrier does about datagrams its socket had no

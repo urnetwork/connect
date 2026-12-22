@@ -79,25 +79,16 @@ func (self *p2pUdpBatchWriterLinux) writeBatch(
 		}
 	}()
 
-	writtenCount := 0
-	for writtenCount < len(writes) {
-		var count int
-		var err error
+	return writeP2pUdpBatch(len(writes), func(writtenCount int) (int, error) {
 		if self.connection6 != nil {
-			count, err = self.connection6.WriteBatch(
+			return self.connection6.WriteBatch(
 				self.messages6[writtenCount:len(writes)],
 				0,
 			)
-		} else {
-			count, err = self.connection4.WriteBatch(
-				self.messages4[writtenCount:len(writes)],
-				0,
-			)
 		}
-		writtenCount += count
-		if err != nil || count == 0 {
-			return writtenCount, err
-		}
-	}
-	return writtenCount, nil
+		return self.connection4.WriteBatch(
+			self.messages4[writtenCount:len(writes)],
+			0,
+		)
+	})
 }
