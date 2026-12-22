@@ -834,6 +834,54 @@ func TestBlockerUpdaterFollowsEnabled(t *testing.T) {
 	}
 }
 
+// A stopped updater leaves the blocker the update it applied, and ReleaseUpdate
+// gives it back: the blocker, still enabled, reads its embedded data set and
+// holds no downloaded byte, and the cached file stays for the next updater.
+// Root cause: nothing gave an update back but a disable, so a closed device's
+// blocker held the file, up to 2 MiB, for as long as anything referenced the
+// device.
+func TestBlockerUpdaterReleaseUpdateGivesBackTheAppliedFile(t *testing.T) {
+	publicKey, privateKey := blockerUpdateTestKey(1)
+	blocker := blockerUpdateTestBlocker(t, 100, []string{"embedded.example"}, nil)
+	file := blockerUpdateTestFile(t, privateKey, 200, []string{"network.example"}, nil)
+	updater, _ := blockerUpdateTestUpdater(t, blocker, publicKey, blockerUpdateTestServe(&file))
+	checks := make(chan error, 8)
+	updater.checked = func(err error) {
+		checks <- err
+	}
+	go updater.run()
+	select {
+	case err := <-checks:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no check")
+	}
+	updater.Close()
+	<-updater.Done()
+	AssertEqual(t, true, blocker.BlockHost("network.example"))
+	if held := updater.HeldByteCount(); held < ByteCount(len(file)) {
+		t.Fatalf("the applied %d-byte file is counted as %d bytes", len(file), held)
+	}
+
+	updater.ReleaseUpdate()
+	if held := updater.HeldByteCount(); held != 0 {
+		t.Errorf("STOPPED_BLOCKER_UPDATE_HELD: the blocker holds %d bytes of the update, want none", held)
+	}
+	AssertEqual(t, true, blocker.tables.Load() == updater.baseTables)
+	AssertEqual(t, true, blocker.Enabled())
+	AssertEqual(t, true, blocker.BlockHost("embedded.example"))
+	AssertEqual(t, false, blocker.BlockHost("network.example"))
+	if _, err := os.Stat(blockerUpdateTestCachePath(updater)); err != nil {
+		t.Errorf("the cached file went with the update: %v", err)
+	}
+
+	// a device that runs no updater
+	var none *BlockerUpdater
+	none.ReleaseUpdate()
+}
+
 // With no trusted key (the state until the production key is committed), no
 // storage directory, disabled checks, no fetch or a blocker of another kind,
 // no updater is built, so nothing is fetched or read.
