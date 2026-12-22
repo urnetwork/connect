@@ -9373,10 +9373,8 @@ paths:
         When paying for a subscription with Solana, we track the order through this intent.
         A legacy guest network (no sign-in method) is refused with
         `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too: `already_subscribed` (another Pro
-        plan of the network renews, as for /pay/crypto/intent),
-        `offer_unavailable`, `plan_unavailable` or `start_failed` (also when
-        that plan's store can't say whether it renews).
+        refusal carries its own code too: `offer_unavailable`,
+        `plan_unavailable` or `start_failed`.
 
         The plan starts where the Pro the network has already paid for ends,
         as for /pay/crypto/intent.
@@ -10023,33 +10021,23 @@ paths:
         the same address and the same quote, with a new `status_token` (every
         token handed out stays valid).
 
-        A plan starts where the Pro the network has already paid for ends (a
-        card period, an earlier year paid with a coin, a gift year), and at
-        the payment when there is none, so no day is paid for twice. A free
-        trial delays nothing. `crypto_term` in GET /subscription/balance shows
-        the plan's end at once; GET /subscription/details lists it once it
-        starts.
-
-        A plan is refused while another paid Pro plan of the network renews: a
-        card, App Store or Google Play subscription, or a plan paid with Gamma.
-        The message says to cancel that plan first. It is not refused beside a
-        free trial, or beside a plan that charges nothing again: one canceled
-        for the end of its period, one whose failed renewal is being retried, a
-        plan paid with Gamma whose renewal is off, a plan paid with a coin, or
-        a gift. A payment for an invoice made before the other plan began is
-        still credited.
+        A plan is sold beside any other plan of the network, whether it renews
+        or not. It starts where the Pro the network has already paid for ends
+        (a card period, an earlier year paid with a coin, a gift year), and at
+        the payment when there is none, so it adds its days after those. A
+        free trial delays nothing. `crypto_term` in GET /subscription/balance
+        shows the plan's end at once; GET /subscription/details lists it once
+        it starts.
 
         A refusal returns `error` with a 200 and a stable `error.code`
         (PurchaseError): `invalid_request` (an unknown asset, or not exactly
         one of `plan` and `item_id`), `asset_unavailable` (the asset is off or
         not configured, or cannot be quoted right now), `plan_unavailable` (a
         plan the asset does not sell, `monthly` included), `item_unavailable`,
-        `guest_sign_in_required` (plans only), `already_subscribed` (plans
-        only: another Pro plan renews), `offer_unavailable`
+        `guest_sign_in_required` (plans only), `offer_unavailable`
         (`yearly_onboarding` without a redeemable welcome offer),
         `rate_limited` (too many invoices from this network this minute) or
-        `start_failed` (also when the store of the running plan can't say
-        whether it renews: try again in a few minutes).
+        `start_failed`.
       operationId: cryptoPaymentIntent
       security:
         - BearerAuth: []
@@ -10725,9 +10713,7 @@ paths:
         `status_token`; send `shows_refund_code` as the invoice was made.
 
         Refused with `invalid_request` once something was received, or for an
-        unknown invoice or token or a closed one, with `already_subscribed`
-        for a plan while another Pro plan of the network renews (a payment of
-        the amount already given is still credited), and with
+        unknown invoice or token or a closed one, and with
         `asset_unavailable` when the asset is off or cannot be quoted right
         now. Unauthenticated, per-ip rate limited (`rate_limited`).
       operationId: cryptoPaymentRequote
