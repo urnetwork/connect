@@ -1223,16 +1223,28 @@ func (self *dohCacheLifecycle) shutdown() {
 		pathCancel(context.Canceled)
 	}
 	self.workers.Wait()
-	// no dial runs after the wait, and none is admitted after it
+	// No dial runs after the wait, and none is admitted after it. No request
+	// does either, so what is still connected serves nobody. The pool's own
+	// sweep of its idle connections is not enough: an HTTP/2 connection whose
+	// request was just canceled is not idle until its stream has cleaned up,
+	// which nothing waits for, and one the sweep passed over stays connected,
+	// with its charge, for the pool's IdleConnTimeout.
 	var heldDials []*dohHeldDial
+	var pathConns map[*dohPathConn]bool
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		heldDials = self.heldDials
 		self.heldDials = nil
+		pathConns = self.pathConns
+		self.pathConns = map[*dohPathConn]bool{}
 	}()
 	for _, held := range heldDials {
 		held.dialContext.Store(nil)
+	}
+	// under the pool, which then closes its own end and gives back the charge
+	for pathConn := range pathConns {
+		pathConn.Conn.Close()
 	}
 }
 
@@ -1858,10 +1870,11 @@ func (self *DohCache) networkChangedWithoutRetry() {
 }
 
 // Close permanently retires the cache. It cancels and joins both HTTP
-// requests and transport dials before closing the idle pools, including dials
-// net/http detached from their initiating request for possible reuse. The
-// cached answers are dropped and their charge given back to the owner's dns
-// memory target (DohSettings.MemoryTarget); nothing is cached after it.
+// requests and transport dials, including dials net/http detached from their
+// initiating request for possible reuse, before closing every connection, idle
+// or not. The cached answers are dropped and their charge given back to the
+// owner's dns memory target (DohSettings.MemoryTarget); nothing is cached after
+// it.
 func (self *DohCache) Close() {
 	self.lifecycle.shutdown()
 	self.removeReclaimer()
