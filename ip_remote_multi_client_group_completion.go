@@ -914,6 +914,7 @@ func (self *parsedPacketGroup) sendAckResult(_ ByteCount, err error) {
 	defer func() {
 		self.completionFlags.Or(groupCompletionTerminal)
 		self.releaseCollapseMemory()
+		self.releaseLoserReset()
 	}()
 	if self.completionFlags.Load()&groupCompletionTracked != 0 {
 		update := self.collapseAdmission.update
