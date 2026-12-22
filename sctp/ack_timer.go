@@ -83,7 +83,8 @@ func (t *ackTimer) stop() {
 }
 
 // closes the timer. this is similar to stop() but subsequent start() call
-// will fail (the timer is no longer usable).
+// will fail (the timer is no longer usable). It lets go of the observer, since
+// the runtime can keep a stopped timer, and all its function reaches.
 func (t *ackTimer) close() {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
@@ -92,4 +93,5 @@ func (t *ackTimer) close() {
 		t.pending--
 	}
 	t.state = ackTimerClosed
+	t.observer = nil
 }

@@ -28,7 +28,7 @@ func TestRenewedStreamKeepsAuthorizationOwner(t *testing.T) {
 	opens := 0
 	admit := func() error { opens++; return nil }
 	var first *streamAuthorizationRecord
-	var firstTimer *time.Timer
+	var firstTimer *releasableTimer
 	for elapsed := time.Duration(0); elapsed <= 8*time.Hour+3*time.Minute; elapsed += 30 * time.Second {
 		state.Lock()
 		now = start.Add(elapsed)
