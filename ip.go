@@ -265,8 +265,11 @@ func ipPacketFlowKeyFromPath(ipPath *IpPath) (ipPacketFlowKey, bool) {
 // addresses do not alias packet storage. The packet buffers remain with the
 // caller until that caller transfers or returns them.
 type ipPacketGroup struct {
-	ipPath    *IpPath
-	packets   [][]byte
+	ipPath  *IpPath
+	packets [][]byte
+	// The packets' paths. A one-packet group's is its canonical path, not a
+	// copy of it (ownsPacketPath); a second packet moves them to an array of
+	// their own, where the later ones' addresses alias their packets.
 	ipPaths   []IpPath
 	payloads  [][]byte
 	byteCount ByteCount
@@ -274,8 +277,15 @@ type ipPacketGroup struct {
 	batchAdmission *ipPacketGroupAdmission
 }
 
-// Returns a comparable flow key and a path with owned canonical addresses.
-func ownIpPacketFlow(ipPath *IpPath) (ipPacketFlowKey, *IpPath, bool) {
+// Whether the group's canonical path is its one packet's own path, so the
+// packet needs no path beside it.
+func (self *ipPacketGroup) ownsPacketPath() bool {
+	return len(self.ipPaths) == 1 && self.ipPath == &self.ipPaths[0]
+}
+
+// Returns a comparable flow key and a path with owned canonical addresses, as
+// a slice of that one path.
+func ownIpPacketFlow(ipPath *IpPath) (ipPacketFlowKey, []IpPath, bool) {
 	key, ok := ipPacketFlowKeyFromPath(ipPath)
 	if !ok {
 		return ipPacketFlowKey{}, nil, false
@@ -291,13 +301,13 @@ func ownIpPacketFlow(ipPath *IpPath) (ipPacketFlowKey, *IpPath, bool) {
 	sourceIp := ipPath.SourceIp[len(ipPath.SourceIp)-ipByteCount:]
 	destinationIp := ipPath.DestinationIp[len(ipPath.DestinationIp)-ipByteCount:]
 
-	ownedIpPath := *ipPath
+	ownedIpPaths := []IpPath{*ipPath}
 	ipBacking := make(net.IP, 2*ipByteCount)
 	copy(ipBacking[:ipByteCount], sourceIp)
 	copy(ipBacking[ipByteCount:], destinationIp)
-	ownedIpPath.SourceIp = ipBacking[:ipByteCount:ipByteCount]
-	ownedIpPath.DestinationIp = ipBacking[ipByteCount:]
-	return key, &ownedIpPath, true
+	ownedIpPaths[0].SourceIp = ipBacking[:ipByteCount:ipByteCount]
+	ownedIpPaths[0].DestinationIp = ipBacking[ipByteCount:]
+	return key, ownedIpPaths, true
 }
 
 // Adds a parsed packet while retaining the first-seen group and in-flow
@@ -343,14 +353,14 @@ func appendIpPacketGroupBounded(
 	if group == nil {
 		// An existing group already owns its canonical addresses. Copy them
 		// only at a new group boundary, not once for every appended packet.
-		_, ownedIpPath, ok := ownIpPacketFlow(ipPath)
+		_, ownedIpPaths, ok := ownIpPacketFlow(ipPath)
 		if !ok {
 			return false
 		}
 		group = &ipPacketGroup{
-			ipPath:   ownedIpPath,
+			ipPath:   &ownedIpPaths[0],
 			packets:  [][]byte{packet},
-			ipPaths:  []IpPath{*ipPath},
+			ipPaths:  ownedIpPaths,
 			payloads: [][]byte{payload},
 		}
 		groupsByKey[key] = group
@@ -12401,6 +12411,11 @@ type IpPath struct {
 	// Receive-local stream provenance; never serialized or part of a flow key.
 	// The parent preserves it in TCP control receipts across ordinary dispatch.
 	receiveAheadOfGap bool
+	// The path and its addresses are never written again and alias no packet,
+	// so a flow's generation holds the path itself, not a copy
+	// (newMultiClientChannelUpdate). Set on a packet group's canonical path
+	// once the tunnel nat has mapped it (sendPacketGroup).
+	immutable bool
 	// Private, positive reliable source supplied by the receive worker.
 	// NoAck and mixed dispatches have no such sequence receipt.
 	receiveReliableToken *byte

@@ -13,7 +13,7 @@ func packetGroupAllocationFixture() (*[]*ipPacketGroup, map[ipPacketFlowKey]*ipP
 	packet := testingUdp4Packet("10.0.0.1", "203.0.113.7", 443, []byte("payload"))
 	ipPath, _, _ := ParseIpPathWithPayload(packet)
 	key, owned, _ := ownIpPacketFlow(ipPath)
-	group := &ipPacketGroup{ipPath: owned, packets: make([][]byte, 0, 4), ipPaths: make([]IpPath, 0, 4), payloads: make([][]byte, 0, 4)}
+	group := &ipPacketGroup{ipPath: &owned[0], packets: make([][]byte, 0, 4), ipPaths: make([]IpPath, 0, 4), payloads: make([][]byte, 0, 4)}
 	groups := []*ipPacketGroup{group}
 	return &groups, map[ipPacketFlowKey]*ipPacketGroup{key: group}, ipPath, packet, group
 }

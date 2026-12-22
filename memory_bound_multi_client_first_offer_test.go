@@ -285,3 +285,68 @@ func TestMemoryBoundMultiClientFirstOfferGenerationMakesNoContext(t *testing.T) 
 		}
 	}
 }
+
+// A new flow's first packet had its path four times, 160 bytes each: the
+// packet group's canonical path and its packet's own, the send's copy of that
+// one and the generation's of the first. The one path the group owns must
+// serve all four, and alias no packet: the generation holds it for the flow's
+// life, long after the packet's buffer is another packet's.
+func TestMultiClientFirstOfferHoldsOnePathAFlow(t *testing.T) {
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		pooled := memoryBoundMultiClientFirstOfferSyns(version, 1, 20000, 0)[0]
+		packet := append([]byte(nil), pooled...)
+		MessagePoolReturn(pooled)
+		want, err := ParseIpPath(packet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var generationPath, groupPath, packetPath *IpPath
+		multiClient.beforePacketGroupGateForTest = func(update *multiClientChannelUpdate, _ *multiClientChannel, group *parsedPacketGroup) {
+			generationPath, groupPath, packetPath = update.ipPath, group.ipPath, group.packets[0].ipPath
+		}
+		multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network, [][]byte{packet}, 0)
+		if generationPath == nil {
+			t.Fatalf("v%d: the SYN reached no generation", version)
+		}
+		if generationPath != groupPath || packetPath != groupPath {
+			t.Errorf("v%d: the generation's path %p, the group's %p and the packet's %p are copies", version, generationPath, groupPath, packetPath)
+		}
+		clear(packet)
+		if !generationPath.SourceIp.Equal(want.SourceIp) || !generationPath.DestinationIp.Equal(want.DestinationIp) ||
+			generationPath.SourcePort != want.SourcePort || generationPath.DestinationPort != want.DestinationPort {
+			t.Errorf("v%d: the generation's path is %v once its packet's buffer is written again, want %v", version, generationPath, want)
+		}
+	}
+}
+
+// A group of several packets keeps a path a packet beside its canonical one,
+// which its flow's generation holds: the native ingress clears the paths of
+// the packets it drops from a group (sendNativePacketGroupWithResults), and
+// the generation's must not be one of them.
+func TestMultiClientFirstOfferOfAPacketRunKeepsTheGenerationsPathApart(t *testing.T) {
+	for _, version := range []int{4, 6} {
+		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
+		syn := memoryBoundMultiClientFirstOfferSyns(version, 1, 20000, 0)[0]
+		packets := [][]byte{syn, MessagePoolCopy(syn), MessagePoolCopy(syn)}
+		var generationPath *IpPath
+		var packetPaths []*IpPath
+		multiClient.beforePacketGroupGateForTest = func(update *multiClientChannelUpdate, _ *multiClientChannel, group *parsedPacketGroup) {
+			generationPath = update.ipPath
+			for index := range group.packets {
+				packetPaths = append(packetPaths, group.packets[index].ipPath)
+			}
+		}
+		multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network, packets, 0)
+		if generationPath == nil || len(packetPaths) != len(packets) {
+			t.Fatalf("v%d: %d packets reached the generation %p, want %d in one group", version, len(packetPaths), generationPath, len(packets))
+		}
+		held := map[*IpPath]bool{generationPath: true}
+		for index, path := range packetPaths {
+			if held[path] {
+				t.Errorf("v%d: packet %d shares its path", version, index)
+			}
+			held[path] = true
+		}
+	}
+}

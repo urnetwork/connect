@@ -8749,6 +8749,8 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 	}
 
 	ipPath := group.ipPath
+	// the tunnel nat has mapped it, and nothing else writes it
+	ipPath.immutable = true
 	if ipPath.Protocol == IpProtocolIcmp && !self.settings.EnableIcmp {
 		self.logSparseSendDrop("icmp disabled", &self.sendIcmpDisabledDropCount, errIcmpDisabled)
 		return false
@@ -8774,19 +8776,22 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 	}
 
 	parsedPackets := make([]parsedPacket, len(group.packets))
-	memberIpPaths := make([]IpPath, len(group.packets))
-	for packetIndex, packet := range group.packets {
-		memberIpPaths[packetIndex] = group.ipPaths[packetIndex]
-		memberIpPath := &memberIpPaths[packetIndex]
+	memberIpPaths := group.ipPaths
+	if !group.ownsPacketPath() {
 		// groupIpPackets already proved a homogeneous exact tuple. Retained path
 		// values use its canonical owned addresses rather than packet aliases.
-		memberIpPath.SourceIp = ipPath.SourceIp
-		memberIpPath.DestinationIp = ipPath.DestinationIp
-		payload := group.payloads[packetIndex]
+		memberIpPaths = make([]IpPath, len(group.packets))
+		for packetIndex := range memberIpPaths {
+			memberIpPaths[packetIndex] = group.ipPaths[packetIndex]
+			memberIpPaths[packetIndex].SourceIp = ipPath.SourceIp
+			memberIpPaths[packetIndex].DestinationIp = ipPath.DestinationIp
+		}
+	}
+	for packetIndex, packet := range group.packets {
 		parsedPackets[packetIndex] = parsedPacket{
 			packet:  packet,
-			ipPath:  memberIpPath,
-			payload: payload,
+			ipPath:  &memberIpPaths[packetIndex],
+			payload: group.payloads[packetIndex],
 		}
 	}
 	result, securityDecision, err := inspectAndRefreshEgressGroupDetailedBorrowed(
@@ -13375,8 +13380,9 @@ type multiClientChannelUpdate struct {
 func newMultiClientChannelUpdate(ctx context.Context, ipPath *IpPath) *multiClientChannelUpdate {
 	createTime := time.Now()
 	// own the flow path: a caller's path may borrow (alias) packet storage
-	// (parseIpPathWithPayloadBorrowed), and the update outlives the packet
-	if ipPath != nil {
+	// (parseIpPathWithPayloadBorrowed), and the update outlives the packet.
+	// An immutable path borrows none, so the update shares it.
+	if ipPath != nil && !ipPath.immutable {
 		owned := *ipPath
 		owned.SourceIp = append(net.IP(nil), ipPath.SourceIp...)
 		owned.DestinationIp = append(net.IP(nil), ipPath.DestinationIp...)
