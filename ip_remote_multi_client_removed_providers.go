@@ -33,7 +33,9 @@ package connect
 // Bounds: MultiClientSettings.RemovedProviderMaxCount removals per window, the
 // oldest dropped first. Every candidate listed before a dropped removal is
 // refused, so a removal is never undone by a candidate older than it; such a
-// candidate is listed again by a later round.
+// candidate is listed again by a later round. What the removals hold is
+// counted in the window's ledger until the window closes
+// (ip_remote_multi_client_window_records.go).
 //
 // Threading: its own lock, taken under the window stateLock and never the
 // reverse.
@@ -51,6 +53,11 @@ type removedProviderListing struct {
 	// the newest removal the bound dropped: every candidate listed before it
 	// is refused
 	droppedCount uint64
+	// the most removals the map held, the one past the bound before it drops
+	// the oldest included, and what the removals hold, counted in the
+	// window's ledger
+	peakCount int
+	memory    windowRecordMemory
 }
 
 // Notes the user's removal of the provider, keeping at most maxCount removals,
@@ -64,6 +71,7 @@ func (self *removedProviderListing) remove(clientId Id, maxCount int) {
 	}
 	self.count += 1
 	self.clientIdCounts[clientId] = self.count
+	self.peakCount = max(self.peakCount, len(self.clientIdCounts))
 	for max(0, maxCount) < len(self.clientIdCounts) {
 		var oldestClientId Id
 		oldestCount := uint64(0)
@@ -75,6 +83,22 @@ func (self *removedProviderListing) remove(clientId Id, maxCount int) {
 		delete(self.clientIdCounts, oldestClientId)
 		self.droppedCount = max(self.droppedCount, oldestCount)
 	}
+	self.settleMemoryWithLock()
+}
+
+// Counts what the removals hold in the window's ledger.
+//
+// called with stateLock
+func (self *removedProviderListing) settleMemoryWithLock() {
+	self.memory.settleWithLock(windowRecordMapByteCount(self.peakCount, len(self.clientIdCounts), removedProviderMapBaseByteCount, removedProviderSlotByteCount, 0))
+}
+
+// Gives back what the removals count in the window's ledger, for the
+// window's close; the removals count nothing after.
+func (self *removedProviderListing) endMemory() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memory.endWithLock()
 }
 
 // The count of removals a round lists under, read before its discovery

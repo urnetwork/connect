@@ -159,11 +159,17 @@ const windowFailureHorizon = 60 * time.Second
 // dropped — exactly the ones the horizon trim would discard next anyway.
 const windowFailureMaxPerClass = 256
 
-// windowFailureRecorder counts recent evaluation failures per class. Its own
-// small lock, never held while logging or dispatching.
+// windowFailureRecorder counts recent evaluation failures per class. What
+// the lists hold is counted in the window's ledger until the window closes
+// (ip_remote_multi_client_window_records.go). Its own small lock, never held
+// while logging or dispatching.
 type windowFailureRecorder struct {
 	lock  sync.Mutex
 	times [windowFailureClassCount][]time.Time
+	// the capacity each class's list was given when it last grew: a trim at
+	// its front keeps the backing array until an append outgrows it
+	allocatedCounts [windowFailureClassCount]int
+	memory          windowRecordMemory
 }
 
 func (self *windowFailureRecorder) record(class windowFailureClass, now time.Time) {
@@ -173,11 +179,40 @@ func (self *windowFailureRecorder) record(class windowFailureClass, now time.Tim
 	}
 	self.lock.Lock()
 	defer self.lock.Unlock()
-	times := append(self.times[class], now)
+	times := self.times[class]
+	times, self.allocatedCounts[class] = appendWindowRecordTime(times, self.allocatedCounts[class], now)
 	if windowFailureMaxPerClass < len(times) {
 		times = times[len(times)-windowFailureMaxPerClass:]
 	}
 	self.times[class] = times
+	self.settleMemoryWithLock()
+}
+
+// Drops a class's list once it holds no failure, which gives its backing
+// array back, and counts what the lists hold in the window's ledger.
+//
+// called with lock
+func (self *windowFailureRecorder) settleMemoryWithLock() {
+	byteCount := ByteCount(0)
+	for class := range self.times {
+		if len(self.times[class]) == 0 {
+			self.times[class] = nil
+			self.allocatedCounts[class] = 0
+		}
+		byteCount += windowRecordSliceByteCount(self.allocatedCounts[class], timeByteCount)
+	}
+	self.memory.settleWithLock(byteCount)
+}
+
+// Gives back what the lists count in the window's ledger, for the window's
+// close; the recorder counts nothing after.
+func (self *windowFailureRecorder) endMemory() {
+	if self == nil {
+		return
+	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	self.memory.endWithLock()
 }
 
 func (self *windowFailureRecorder) counts(now time.Time) [windowFailureClassCount]int {
@@ -199,6 +234,7 @@ func (self *windowFailureRecorder) counts(now time.Time) [windowFailureClassCoun
 		}
 		counts[class] = len(times)
 	}
+	self.settleMemoryWithLock()
 	return counts
 }
 
@@ -215,6 +251,7 @@ func (self *windowFailureRecorder) clear(class windowFailureClass) bool {
 	defer self.lock.Unlock()
 	cleared := 0 < len(self.times[class])
 	self.times[class] = nil
+	self.settleMemoryWithLock()
 	return cleared
 }
 

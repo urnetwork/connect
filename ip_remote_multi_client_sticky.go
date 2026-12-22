@@ -80,13 +80,34 @@ func lifetimeDrainDue(stats *clientWindowStats, now time.Time, stickyExit bool) 
 // (stickyBackupLoss, ip_remote_multi_client_sticky_backup.go), else by
 // discovery as before.
 //
-// One pending exit at most. The zero value is ready, so bare test windows
-// need no setup.
+// One pending exit at most. What its stats keep is counted in the window's
+// ledger while it is held (ip_remote_multi_client_window_records.go). The
+// zero value is ready, so bare test windows need no setup.
 type stickyRedial struct {
 	stateLock   sync.Mutex
 	destination MultiHopId
 	stats       DestinationStats
 	pending     bool
+	memory      windowRecordMemory
+}
+
+// Counts what the held exit's stats keep in the window's ledger.
+//
+// called with stateLock
+func (self *stickyRedial) settleMemoryWithLock() {
+	byteCount := ByteCount(0)
+	if self.pending {
+		byteCount = destinationStatsByteCount(self.stats)
+	}
+	self.memory.settleWithLock(byteCount)
+}
+
+// Gives back what the slot counts in the window's ledger, for the window's
+// close; the slot counts nothing after.
+func (self *stickyRedial) endMemory() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memory.endWithLock()
 }
 
 // Holds a lost exit for the next discovery round, replacing any exit already
@@ -97,6 +118,7 @@ func (self *stickyRedial) Remember(destination MultiHopId, stats DestinationStat
 	self.destination = destination
 	self.stats = stats
 	self.pending = true
+	self.settleMemoryWithLock()
 }
 
 // Holds an exit a round took but could not ask for, for the enumerator's
@@ -111,6 +133,7 @@ func (self *stickyRedial) Restore(destination MultiHopId, stats DestinationStats
 	self.destination = destination
 	self.stats = stats
 	self.pending = true
+	self.settleMemoryWithLock()
 }
 
 // Whether an exit is held.
@@ -132,6 +155,7 @@ func (self *stickyRedial) Take() (destination MultiHopId, stats DestinationStats
 	self.destination = MultiHopId{}
 	self.stats = DestinationStats{}
 	self.pending = false
+	self.settleMemoryWithLock()
 	return
 }
 
@@ -143,6 +167,7 @@ func (self *stickyRedial) Forget() {
 	self.destination = MultiHopId{}
 	self.stats = DestinationStats{}
 	self.pending = false
+	self.settleMemoryWithLock()
 }
 
 // Reports whether a window client was lost to an outage of ours rather than
