@@ -107,7 +107,8 @@ package connect
 // 2026-12-19: count all, limit the big). The cap, a plain count, is the
 // ledger's total, less one open, over a flow's own and table counts, so a
 // full table's flows count what the share was sized for. A live flow's
-// packets count nothing.
+// packets count nothing. A closed table (TunnelNat.Close) holds no flow and
+// opens none, and its tables and their count go with its flows.
 
 import (
 	cryptorand "crypto/rand"
@@ -439,7 +440,9 @@ type tunnelNatPorts struct {
 	evictionCandidates []tunnelNatPortEvictionCandidate
 	// the TCP connections the table holds, at most tcpMaxFlowCount
 	tcpFlowCount int
-	sweepTime    time.Time
+	// the table opens no flow from here on (close)
+	closed    bool
+	sweepTime time.Time
 	// the source of every draw: crypto/rand, which a test may replace
 	random io.Reader
 }
@@ -564,6 +567,12 @@ func (self *tunnelNatPorts) remakeTablesWithLock() {
 	if self.removedFlowCount < self.maxFlowCount {
 		return
 	}
+	self.makeTablesWithLock()
+}
+
+// Makes the tables anew for the flows they hold, and gives back the old
+// tables' charge for more.
+func (self *tunnelNatPorts) makeTablesWithLock() {
 	self.removedFlowCount = 0
 	flows := make(map[tunnelNatPortKey]*tunnelNatPortFlow, len(self.flows))
 	for key, flow := range self.flows {
@@ -774,11 +783,14 @@ func (self *tunnelNatPorts) makeRoomWithLock(now time.Time, tcp bool) bool {
 // IPv4 datagram without DF. Returns what the packet takes from the flow. False
 // drops the packet: a TCP segment other than an opening SYN with no flow,
 // which reports noConnection unless it is a reset, or a new flow with no room
-// or no pair free.
+// or no pair free. A closed table drops every packet and reports nothing.
 func (self *tunnelNatPorts) egressFlow(key tunnelNatPortKey, ipv4 bool, flags byte, seq uint32, needIpv4Id bool, now time.Time) (leave tunnelNatPortLeave, ok bool, noConnection bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	if self.closed {
+		return tunnelNatPortLeave{}, false, false
+	}
 	tcp := key.protocol == ipProtocolNumberTcp
 	opening := tcp && flags&(tcpFlagSyn|tcpFlagAck) == tcpFlagSyn
 	flow := self.flows[key]
@@ -876,6 +888,21 @@ func (self *tunnelNatPorts) forget(local netip.Addr) {
 			self.removeWithLock(flow)
 		}
 	}
+}
+
+// Ends every flow and gives back the tables, with everything counted for
+// both; egressFlow opens none from here on.
+func (self *tunnelNatPorts) close() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.closed = true
+	for _, flow := range self.flows {
+		self.removeWithLock(flow)
+	}
+	self.makeTablesWithLock()
 }
 
 // Where a TCP, UDP, ICMP or ICMPv6 header keeps its checksum.

@@ -3,8 +3,8 @@ package connect
 // The tunnel nat's ledger (tunnel_nat_ports.go, "Memory"): each flow is
 // counted its own state for its life and the tables their entries at the most
 // flows they have held, the cap is what the ledger holds, a full table evicts
-// within it, a full ledger never refuses a new flow, and what a table really
-// holds is within its count. A new flow at a full table makes its room in one
+// within it, a full ledger never refuses a new flow, a closed nat counts and
+// holds nothing, and what a table really holds is within its count. A new flow at a full table makes its room in one
 // pass over the flows, which drops, evicts, counts and keeps exactly what the
 // sweep and the scan it replaced did, held to a copy of them kept here, and
 // what a new flow at a full table costs at the iOS and the default cap.
@@ -183,6 +183,76 @@ func TestTunnelNatRemakesItsTablesOnceACapOfFlowsHasEnded(t *testing.T) {
 			t.Fatal("the live connection's reply was refused after the remake")
 		}
 	})
+}
+
+// A closed nat holds nothing for its flows: the flows of a tun that never
+// unmapped end, and the tables go with their count, which an ended flow alone
+// leaves (TestTunnelNatCountsEachFlowItsMeasuredCost), so its ledger and the
+// root over it count nothing. A send that comes after the close opens no flow
+// and counts nothing, a new flow's or a live one's, and is owed no reset; a
+// late unmap gives nothing back twice. Root cause: a nat had no end, so a
+// closed device's kept its flows' tables, 352 bytes for each flow they had
+// held, and its own tun's flows, for as long as anything referenced the
+// device.
+func TestTunnelNatCloseGivesBackItsFlowsAndTheirTables(t *testing.T) {
+	defaults := DefaultTunnelNatSettings()
+	root := NewTransferMemoryBudget(1024 * 1024)
+	budget := NewTransferMemoryBudgetWithParent(64*1024, root)
+	local, remote, _ := tunnelNatPortsTestAddrs(false)
+	tunnelNat, _ := tunnelNatMemoryTestNat(t, budget, local)
+	hostLocal := netip.AddrFrom4([4]byte{198, 51, 100, 77})
+	unmapHost, err := tunnelNat.Map([]netip.Addr{hostLocal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	datagram := func(source netip.Addr, port uint16) bool {
+		t.Helper()
+		return tunnelNat.Egress(tunnelNatTestPacketWithPorts(t, "udp", source, port, remote, 443, nil))
+	}
+	for i := range 10 {
+		if !datagram(local, uint16(40000+i)) || !datagram(hostLocal, uint16(40000+i)) {
+			t.Fatalf("flow %d was refused", i)
+		}
+	}
+	syn := tunnelNatPortsTestSegment(t, local, 1024, remote, 443, tcpFlagSyn, 1)
+	if !tunnelNat.Egress(syn) {
+		t.Fatal("a connection was refused")
+	}
+	if counted, want := budget.CountedByteCount(), 21*(defaults.FlowMemoryByteCount+defaults.FlowTableMemoryByteCount); counted != want || root.CountedByteCount() != want {
+		t.Fatalf("the ledger counts %d and its root %d for 21 flows, want %d", counted, root.CountedByteCount(), want)
+	}
+
+	check := func(what string) {
+		t.Helper()
+		if budget.CountedByteCount() != 0 || root.CountedByteCount() != 0 {
+			t.Errorf("CLOSED_TUNNEL_NAT_COUNTED: %s: the ledger counts %d and its root %d, want none", what, budget.CountedByteCount(), root.CountedByteCount())
+		}
+		if flowCount, tableChargedFlowCount := tunnelNatMemoryTestCounts(tunnelNat); flowCount != 0 || tableChargedFlowCount != 0 {
+			t.Errorf("CLOSED_TUNNEL_NAT_COUNTED: %s: %d flows in tables that have held %d, want none", what, flowCount, tableChargedFlowCount)
+		}
+	}
+	tunnelNat.Close()
+	check("the close")
+
+	// a send already past its multi client's close
+	drops := tunnelNat.MappedSourceDropCount()
+	if datagram(local, 41000) || datagram(hostLocal, 40000) {
+		t.Error("a closed nat let a datagram leave")
+	}
+	if result := tunnelNat.egress(tunnelNatPortsTestSegment(t, local, 1024, remote, 443, tcpFlagAck, 2)); result != tunnelNatEgressDropped {
+		t.Errorf("a closed nat made %d of a connection's segment, want it dropped with no reset owed", result)
+	}
+	if got := tunnelNat.MappedSourceDropCount() - drops; got != 3 {
+		t.Errorf("a closed nat counted %d drops of 3 packets", got)
+	}
+	check("the late sends")
+	unmapHost()
+	tunnelNat.Close()
+	check("the late unmap and a second close")
+
+	// a device built without one
+	var none *TunnelNat
+	none.Close()
 }
 
 // A full table evicts a sixteenth of its cap as one without a ledger does,
