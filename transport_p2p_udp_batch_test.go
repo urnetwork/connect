@@ -18,6 +18,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/pion/transport/v5/stdnet"
 )
 
 // p2pUdpBatchTestWriter copies each observed batch before releasing the
@@ -337,6 +339,53 @@ func TestP2pUdpBatchConnEndsOnAQueueThatStaysFull(t *testing.T) {
 		}
 		if err := write(5); !errors.Is(err, syscall.ENOBUFS) {
 			t.Fatalf("a later write = %v, want ENOBUFS", err)
+		}
+	})
+}
+
+// A peer socket counts the refused datagram it keeps in the ledger its network
+// was made with, until one gets through or the socket closes: the reservation of
+// its peer connection is the SCTP receive window alone.
+func TestP2pUdpBatchConnCountsTheRefusedDatagramItKeeps(t *testing.T) {
+	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
+		publicBudget, networkBudget := NewTransferMemoryBudget(1), NewTransferMemoryBudget(1)
+		if (&WebRtcSettings{MemoryBudget: publicBudget, NetworkPeerMemoryBudget: networkBudget}).socketMemoryBudget() != publicBudget ||
+			(&WebRtcSettings{NetworkPeerMemoryBudget: networkBudget}).socketMemoryBudget() != networkBudget {
+			t.Fatal("a peer socket counts in neither of its manager's ledgers")
+		}
+		standardNet, err := stdnet.NewNet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		udpConnection, err := newP2pUdpBatchNet(standardNet, 8, 4, 0, publicBudget).ListenUDP(testUdpNetwork(ipVersion), testLoopbackUdpAddr(ipVersion))
+		if err != nil {
+			t.Fatal(err)
+		}
+		listened := udpConnection.(*p2pUdpBatchConn)
+		defer listened.Close()
+
+		writer := &p2pUdpBatchNoRoomWriter{written: make(chan byte, 8)}
+		connection := newP2pUdpBatchTestConn(t, ipVersion, 8, 4, writer, false)
+		connection.memoryBudget = listened.memoryBudget
+		startP2pUdpBatchTestConn(connection)
+		destination := netip.MustParseAddrPort(testLoopbackHostPort(ipVersion, 32127))
+		send := func(packetId byte, want bool) {
+			t.Helper()
+			if _, err := connection.WriteToAddrPort([]byte{0x80, packetId}, destination); err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); (datagramRefusalByteCount <= publicBudget.CountedByteCount()) != want; time.Sleep(time.Millisecond) {
+				if deadline.Before(time.Now()) {
+					t.Fatalf("REFUSED_DATAGRAM_NOT_COUNTED: after packet %d the ledger counts %d bytes, want a kept datagram's: %t", packetId, publicBudget.CountedByteCount(), want)
+				}
+			}
+		}
+		send(1, true)
+		send(2, false)
+		send(3, true)
+		connection.Close()
+		if counted := publicBudget.CountedByteCount(); counted != 0 {
+			t.Fatalf("the closed socket left %d bytes counted", counted)
 		}
 	})
 }
