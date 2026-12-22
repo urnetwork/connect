@@ -19,7 +19,8 @@ import (
 // holds convicted on the old path, as many lost to outages of ours, and as
 // many more whose failures began on the old path and were evicted after the
 // change with no receiving sibling, which later changes keep. The cool-off
-// never holds more than cooloffMaxCount providers and the recent-exit memory
+// never holds more than EvaluationFailureCooloffMaxCount providers and the
+// recent-exit memory
 // never more than its cap; the window holds none of the removed exits, and
 // keeps one network change time. Past the cool-off and the memory timeout
 // everything expires. The teardown of every removal, with nothing draining
@@ -31,6 +32,7 @@ func TestMemoryBoundMultiClientExitStateAcrossNetworkChanges(t *testing.T) {
 		window, _ := exitReadmitTestWindow(&receiving, &lastIngress)
 		windowSize := recentExitTestWindowSize()
 		recentExitMaxCount := recentExitMemoryMaxCount(windowSize)
+		cooloffMaxCount := window.cooloffMaxCount()
 		verdicts := exitReadmitTestVerdicts()
 
 		ctx, cancel := context.WithCancel(context.Background())

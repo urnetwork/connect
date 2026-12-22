@@ -157,8 +157,8 @@ func TestDiscoveryRoundNamesEachEarlierAnswerAsTheWindows(t *testing.T) {
 }
 
 // The window list is the exits the window holds, whatever else the round
-// excludes: with the cool-off full (cooloffMaxCount providers, read in map
-// order) every request names exactly the held exits, in id order, and still
+// excludes: with the cool-off full (EvaluationFailureCooloffMaxCount
+// providers, read in map order) every request names exactly the held exits, in id order, and still
 // excludes all of them. Before, the platform could only count the exclusions
 // as the window, so a cooling-off exit withheld its party's other exits, and
 // past its read bound a held exit went uncounted.
@@ -176,6 +176,7 @@ func TestDiscoveryNamesOnlyTheHeldExitsAsTheWindows(t *testing.T) {
 		window.clients[client.ClientId()] = client
 		held = append(held, client.Destination())
 	}
+	cooloffMaxCount := window.cooloffMaxCount()
 	cooling := map[MultiHopId]bool{}
 	for range cooloffMaxCount {
 		destination := RequireMultiHopId(NewId())

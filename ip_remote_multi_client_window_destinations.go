@@ -14,9 +14,10 @@ package connect
 //
 // The window list is sent on its own because a round's exclusions are not
 // the window: they also carry the providers cooling off (up to
-// cooloffMaxCount of them, in no order), a service refresh's refusals, the
-// remembered exits and a sticky window's tried ones, and an exit counted that
-// the window does not hold withholds its party's other exits. The window list
+// MultiClientSettings.EvaluationFailureCooloffMaxCount of them, in no order),
+// a service refresh's refusals, the remembered exits and a sticky window's
+// tried ones, and an exit counted that the window does not hold withholds its
+// party's other exits. The window list
 // holds every client of the window in id order, a warned one included, since
 // a warned exit still carries the flows it has, and then, in id order, every
 // candidate the window has handed to its expansion and not yet admitted or

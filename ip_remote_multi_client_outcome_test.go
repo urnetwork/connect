@@ -68,22 +68,44 @@ func TestDeriveStallReason(t *testing.T) {
 }
 
 func TestWindowFailureRecorderHorizon(t *testing.T) {
+	settings := DefaultMultiClientSettings()
+	horizon := settings.WindowFailureHorizon
+	maxCount := settings.WindowFailureClassMaxCount
 	recorder := &windowFailureRecorder{}
 	now := time.Now()
 
-	recorder.record(windowFailureProvider, now.Add(-2*windowFailureHorizon))
-	recorder.record(windowFailureProvider, now.Add(-time.Second))
-	recorder.record(windowFailurePlatform, now)
+	recorder.record(windowFailureProvider, now.Add(-2*horizon), maxCount)
+	recorder.record(windowFailureProvider, now.Add(-time.Second), maxCount)
+	recorder.record(windowFailurePlatform, now, maxCount)
 
-	counts := recorder.counts(now)
+	counts := recorder.counts(now, horizon)
 	// the entry past the horizon is trimmed
 	AssertEqual(t, counts[windowFailureProvider], 1)
 	AssertEqual(t, counts[windowFailurePlatform], 1)
 
 	// nil recorder (a bare fixture window) is safe on both paths
 	var bare *windowFailureRecorder
-	bare.record(windowFailureProvider, now)
-	AssertEqual(t, bare.counts(now), [windowFailureClassCount]int{})
+	bare.record(windowFailureProvider, now, maxCount)
+	AssertEqual(t, bare.counts(now, horizon), [windowFailureClassCount]int{})
+}
+
+// A non-positive WindowFailureClassMaxCount keeps no failure, and a
+// non-positive WindowFailureHorizon counts none and drops what was kept, so
+// the diagnosis names no failure class.
+func TestWindowFailureRecorderNonPositiveSettingsKeepNoFailure(t *testing.T) {
+	settings := DefaultMultiClientSettings()
+	now := time.Now()
+	for _, maxCount := range []int{0, -1} {
+		recorder := &windowFailureRecorder{}
+		recorder.record(windowFailureProvider, now, maxCount)
+		AssertEqual(t, recorder.counts(now, settings.WindowFailureHorizon), [windowFailureClassCount]int{})
+	}
+	for _, horizon := range []time.Duration{0, -time.Second} {
+		recorder := &windowFailureRecorder{}
+		recorder.record(windowFailureProvider, now, settings.WindowFailureClassMaxCount)
+		AssertEqual(t, recorder.counts(now, horizon), [windowFailureClassCount]int{})
+		AssertEqual(t, recorder.counts(now, settings.WindowFailureHorizon), [windowFailureClassCount]int{})
+	}
 }
 
 // --- the monitor stall status ----------------------------------------------
@@ -538,7 +560,7 @@ func TestWindowEnumerationCancellationIsNotPlatformFailure(t *testing.T) {
 	<-done
 	generator.results <- nil
 
-	counts := window.failures.counts(time.Now())
+	counts := window.failureCounts(time.Now())
 	if counts != [windowFailureClassCount]int{} {
 		t.Fatalf("teardown recorded window failures: %v", counts)
 	}
@@ -575,7 +597,7 @@ func TestWindowClientArgsCancellationIsNotPlatformFailure(t *testing.T) {
 	<-done
 	generator.results <- nil
 
-	counts := window.failures.counts(time.Now())
+	counts := window.failureCounts(time.Now())
 	if counts != [windowFailureClassCount]int{} {
 		t.Fatalf("teardown recorded window failures: %v", counts)
 	}
@@ -613,7 +635,7 @@ func TestLiveWindowEnumerationErrorIsPlatformFailure(t *testing.T) {
 	<-done
 	generator.results <- nil
 
-	counts := window.failures.counts(time.Now())
+	counts := window.failureCounts(time.Now())
 	if got := counts[windowFailurePlatform]; got != 1 {
 		t.Fatalf("platform failure count=%d, want 1", got)
 	}
@@ -658,7 +680,7 @@ func TestLiveWindowClientArgsErrorIsPlatformFailure(t *testing.T) {
 	<-done
 	generator.results <- nil
 
-	counts := window.failures.counts(time.Now())
+	counts := window.failureCounts(time.Now())
 	if got := counts[windowFailurePlatform]; got != 1 {
 		t.Fatalf("platform failure count=%d, want 1", got)
 	}

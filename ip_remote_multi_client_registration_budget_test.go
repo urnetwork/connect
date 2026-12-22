@@ -69,7 +69,7 @@ func TestMultiClientExpandRegistrationRetainsFreshPingBudget(t *testing.T) {
 		if got := fixture.result(t, expandDone); got != 1 {
 			t.Fatalf("valid ping after processed registration admitted %d providers, want 1", got)
 		}
-		if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 0 {
+		if got := fixture.window.failureCounts(time.Now())[windowFailureProvider]; got != 0 {
 			t.Fatalf("slow control registration produced %d provider failures", got)
 		}
 		fixture.assertNoDirectArgsRemoval(t)
@@ -226,7 +226,7 @@ func TestMultiClientSetupDeadlineIsPlatformFailure(t *testing.T) {
 		if window.recordChannelCreationFailure(ctx, args, err) {
 			t.Fatal("setup deadline became a terminal provider failure")
 		}
-		counts := window.failures.counts(time.Now())
+		counts := window.failureCounts(time.Now())
 		if counts[windowFailurePlatform] != 1 || counts[windowFailureProvider] != 0 {
 			t.Fatalf("setup deadline classification: platform=%d provider=%d", counts[windowFailurePlatform], counts[windowFailureProvider])
 		}
@@ -276,7 +276,7 @@ func TestMultiClientSetupLateClientKeepsCleanupOwnership(t *testing.T) {
 		if got := fixture.clientCount(); got != 0 {
 			t.Fatalf("late setup installed %d clients", got)
 		}
-		counts := fixture.window.failures.counts(time.Now())
+		counts := fixture.window.failureCounts(time.Now())
 		if counts[windowFailurePlatform] != 1 || counts[windowFailureProvider] != 0 {
 			t.Fatalf("late setup classification: platform=%d provider=%d", counts[windowFailurePlatform], counts[windowFailureProvider])
 		}
