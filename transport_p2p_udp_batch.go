@@ -240,19 +240,39 @@ func (self *p2pUdpBatchConn) run() {
 		}
 		self.spaceMonitor.NotifyAll()
 
-		writtenCount, err := self.writer.writeBatch(writes[:writeCount])
+		err := self.writeAll(writes[:writeCount])
 		for writeIndex := range writeCount {
 			MessagePoolReturn(writes[writeIndex].packet)
 			writes[writeIndex] = p2pUdpQueuedWrite{}
-		}
-		if err == nil && writtenCount != writeCount {
-			err = errors.New("p2p UDP batch made partial progress")
 		}
 		if err != nil {
 			self.stop(err)
 			return
 		}
 	}
+}
+
+// writeAll writes the batch in order. A datagram the system has no room for at
+// that moment is lost, as in any full queue on its path, and the ones after it
+// are written: macOS and iOS refuse it while the interface's queue is full
+// (datagramWriteFoundNoRoom). Every other error ends the socket.
+func (self *p2pUdpBatchConn) writeAll(writes []p2pUdpQueuedWrite) error {
+	for 0 < len(writes) {
+		writtenCount, err := self.writer.writeBatch(writes)
+		if err != nil {
+			if !datagramWriteFoundNoRoom(err) {
+				return err
+			}
+			// sendmmsg counts -1 for a refused first datagram
+			writes = writes[max(0, writtenCount)+1:]
+			continue
+		}
+		if writtenCount != len(writes) {
+			return errors.New("p2p UDP batch made partial progress")
+		}
+		return nil
+	}
+	return nil
 }
 
 // stop atomically rejects future enqueues before closing the kernel socket.

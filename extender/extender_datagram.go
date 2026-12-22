@@ -95,6 +95,10 @@ func (self *ExtenderServer) relayDatagram(
 			touch()
 			if _, err := forwardConn.Write(buffer[:n]); err != nil {
 				self.reportError("datagram relay write destination", err)
+				if connect.IsDatagramWriteWithoutRoom(err) {
+					// lost, as on a full queue of the path: quic sends it again
+					continue
+				}
 				return
 			}
 		}

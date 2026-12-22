@@ -5,7 +5,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -63,6 +66,58 @@ func newDatagramRelay(t *testing.T, ctx context.Context, destination *net.UDPAdd
 	}()
 	t.Cleanup(func() { clientConn.Close() })
 	return clientConn
+}
+
+// noRoomForwardConn refuses its first write as macOS and iOS do while the
+// interface's queue is full.
+type noRoomForwardConn struct {
+	net.Conn
+	refused atomic.Bool
+}
+
+func (self *noRoomForwardConn) Write(b []byte) (int, error) {
+	if self.refused.CompareAndSwap(false, true) {
+		return 0, &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("write", syscall.ENOBUFS)}
+	}
+	return self.Conn.Write(b)
+}
+
+// A datagram the system has no room for is lost, and the relay goes on with the
+// next one. Before, it ended the relay and with it the client's connection.
+func TestDatagramRelayOutlivesAFullQueue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	destination := echoUdp(t, ctx, func(b []byte) []byte { return b })
+	settings := DefaultExtenderSettings()
+	settings.DialPacketContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &noRoomForwardConn{Conn: conn}, nil
+	}
+	server := NewExtenderServer(ctx, nil, []string{"127.0.0.1"}, nil, &net.Dialer{}, settings)
+	defer server.Close()
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	go func() {
+		defer serverConn.Close()
+		server.relayDatagram(ctx, cancel, serverConn, extenderDatagramHeader(destination))
+	}()
+	clientConn.SetDeadline(time.Now().Add(20 * time.Second))
+	for _, payload := range []string{"the lost one", "the next one"} {
+		if err := connect.WriteExtenderDatagram(clientConn, []byte(payload)); err != nil {
+			t.Fatalf("write %q: %v", payload, err)
+		}
+	}
+	buffer := make([]byte, 4096)
+	n, err := connect.ReadExtenderDatagram(clientConn, buffer)
+	if err != nil {
+		t.Fatalf("the relay ended: %v", err)
+	}
+	if reply := string(buffer[:n]); reply != "the next one" {
+		t.Fatalf("reply = %q", reply)
+	}
 }
 
 func TestDatagramRelayPreservesBoundariesAndOrder(t *testing.T) {

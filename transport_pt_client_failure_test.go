@@ -128,3 +128,30 @@ func TestPacketTranslationClientDropsADatagramTooLongToRead(t *testing.T) {
 		t.Errorf("%d lines of the long ones, want one a minute", count)
 	}
 }
+
+// A client's datagram the system has no room for is lost, and its dial goes on
+// with the next one. A part of a packet that is lost takes the rest of the packet
+// with it, so each write is tried once.
+func TestPacketTranslationClientOutlivesAFullQueue(t *testing.T) {
+	fixture := newDnsCarrierFailingFixture(t, PacketTranslationModeDns, nil)
+	const count = 8
+	for range count {
+		fixture.conn.failWrites(natWriteRoomTestNoRoom())
+	}
+	for i := range count {
+		if _, err := fixture.translation.WriteTo([]byte{byte(i)}, fixture.peer.addr); err != nil {
+			t.Fatalf("write %d = %v, expected a lost datagram to answer as written", i, err)
+		}
+	}
+	if attempts := fixture.conn.writeAttempts.Load(); attempts != count {
+		t.Fatalf("write attempts = %d, want one for each datagram", attempts)
+	}
+	fixture.expectAlive(t, "after the full queue")
+	if _, err := fixture.translation.WriteTo([]byte("the next one"), fixture.peer.addr); err != nil {
+		t.Fatalf("next write = %v", err)
+	}
+	if attempts := fixture.conn.writeAttempts.Load(); attempts <= count {
+		t.Fatal("the next datagram was not written")
+	}
+	fixture.expectAlive(t, "after the next write")
+}
