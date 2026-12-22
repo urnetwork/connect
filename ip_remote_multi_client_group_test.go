@@ -80,6 +80,10 @@ func groupTestParent(
 		reliabilityMetrics:   newReliabilityMetrics(),
 		windows:              map[WindowType]*multiClientWindow{},
 		clientUpdates:        map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
+		// A race's width must not depend on the dials an earlier test of this
+		// process saw fail (isBackendDegraded). A test of a degraded backend
+		// sets its own.
+		backendDegradedForTest: func() bool { return false },
 	}
 	parent.config.Store(&multiClientConfig{})
 	parent.blockActionState.Store(&blockActionState{})
