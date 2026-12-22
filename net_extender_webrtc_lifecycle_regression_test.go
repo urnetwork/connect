@@ -442,6 +442,23 @@ func TestWebRtcExtenderCloseBoundsTheDrain(t *testing.T) {
 	})
 }
 
+// An extender counts a connection until its close returns, so that close waits
+// until the connection is gone.
+func TestWebRtcExtenderAnsweredCloseWaitsTheDrainOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		channel := newTestBufferedMessageChannel(300)
+		conn := newWebRtcDataChannelConn(channel, nil, nil, 0)
+		conn.closeWaitTimeout = 0
+		started := time.Now()
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(started); elapsed != webRtcExtenderCloseDrainTimeout || channel.closeCount != 1 {
+			t.Fatalf("the close returned after %s with the channel closed %d times, want %s and once", elapsed, channel.closeCount, webRtcExtenderCloseDrainTimeout)
+		}
+	})
+}
+
 // A peer on a slow link acknowledges after the close has returned. What was
 // written before the close still reaches it: the channel stays open until then.
 func TestWebRtcExtenderCloseDeliversAfterItReturns(t *testing.T) {

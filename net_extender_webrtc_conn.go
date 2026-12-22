@@ -57,9 +57,11 @@ const webRtcExtenderDefaultReadBufferByteCount = 64 * 1024
 // connection.
 const webRtcExtenderCloseDrainTimeout = 5 * time.Second
 
-// How long Close itself waits for that. A live peer acknowledges within it,
-// and a peer whose path went silent must not hold up the reconnect that waits
-// for the close, so the rest of the drain goes on behind it.
+// How long a dialer's Close itself waits for that. A live peer acknowledges
+// within it, and a peer whose path went silent must not hold up the reconnect
+// that waits for the close, so the rest of the drain goes on behind it. An
+// extender's Close waits the drain out: nothing waits for it, and the extender
+// counts the connection until it returns.
 const webRtcExtenderCloseWaitTimeout = h3CloseWriteTimeout
 
 // webRtcExtenderBufferedChannel is the buffered-amount view of a detached
@@ -90,6 +92,9 @@ type webRtcDataChannelConn struct {
 	// the close's bound on waiting for acknowledgement
 	// (webRtcExtenderCloseDrainTimeout); tests shorten or lengthen it
 	drainTimeout time.Duration
+	// how long Close waits for the drain (webRtcExtenderCloseWaitTimeout),
+	// zero to wait it out
+	closeWaitTimeout time.Duration
 
 	closeOnce sync.Once
 	closeErr  error
@@ -111,13 +116,14 @@ func newWebRtcDataChannelConn(
 	}
 	localAddr, remoteAddr := webRtcSelectedPairAddrs(peerConnection)
 	return &webRtcDataChannelConn{
-		channel:        channel,
-		peerConnection: peerConnection,
-		cancel:         cancel,
-		localAddr:      localAddr,
-		remoteAddr:     remoteAddr,
-		readBuffer:     make([]byte, readBufferByteCount),
-		drainTimeout:   webRtcExtenderCloseDrainTimeout,
+		channel:          channel,
+		peerConnection:   peerConnection,
+		cancel:           cancel,
+		localAddr:        localAddr,
+		remoteAddr:       remoteAddr,
+		readBuffer:       make([]byte, readBufferByteCount),
+		drainTimeout:     webRtcExtenderCloseDrainTimeout,
+		closeWaitTimeout: webRtcExtenderCloseWaitTimeout,
 	}
 }
 
@@ -229,8 +235,8 @@ func (self *webRtcDataChannelConn) Write(b []byte) (int, error) {
 // response the extender wrote just before closing, or a request the dialer
 // wrote, is otherwise lost behind the abort.
 //
-// It returns after webRtcExtenderCloseWaitTimeout at most. A drain that takes
-// longer goes on by itself, up to its own bound, and its error is not reported.
+// It returns after closeWaitTimeout at most. A drain that takes longer goes on
+// by itself, up to its own bound, and its error is not reported.
 func (self *webRtcDataChannelConn) Close() error {
 	self.closeOnce.Do(func() {
 		// Wake calls already in the channel before taking their serialization
@@ -245,13 +251,18 @@ func (self *webRtcDataChannelConn) Close() error {
 		}()
 		finished := make(chan error, 1)
 		go HandleError(func() {
+			defer close(finished)
 			finished <- self.finishClose()
 		})
-		waitTimer := time.NewTimer(webRtcExtenderCloseWaitTimeout)
-		defer waitTimer.Stop()
+		var waitEnd <-chan time.Time
+		if 0 < self.closeWaitTimeout {
+			waitTimer := time.NewTimer(self.closeWaitTimeout)
+			defer waitTimer.Stop()
+			waitEnd = waitTimer.C
+		}
 		select {
 		case self.closeErr = <-finished:
-		case <-waitTimer.C:
+		case <-waitEnd:
 		}
 	})
 	return self.closeErr

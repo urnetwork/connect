@@ -515,6 +515,7 @@ func (self *WebRtcExtenderCarrier) Answer(
 		select {
 		case detached := <-openCh:
 			conn := newWebRtcDataChannelConn(detached, peerConnection, cancelResolve, int(self.settings.MaxMessageSize))
+			conn.closeWaitTimeout = 0
 			released = true
 			defer conn.Close()
 			handler.HandleWebRtcExtenderStream(ctx, conn)
