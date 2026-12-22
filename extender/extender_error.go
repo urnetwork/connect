@@ -36,7 +36,7 @@ import (
 // installs ErrorHandler, and reportError is the one way to it.
 
 // The stages that keep their whole error. An embedder that logs dial failures matches
-// on these; the other stage names are diagnostics that may change.
+// on these; the stage names with no constant are diagnostics that may change.
 //
 // The two forward stages dial the destination a client asked for, which the whitelist
 // confines to the operator's hosts (A5, A7), so the error names an operator host, under
@@ -54,6 +54,15 @@ const (
 	ExtenderErrorStageDatagramForwardDial = "datagram forward dial"
 	ExtenderErrorStageNLayerHopDial       = "nlayer hop dial"
 	ExtenderErrorStageNLayerProbeDial     = "nlayer probe dial"
+)
+
+// The stages of a refusal by a limit, each of which is also counted: the first two
+// in AdmissionStats, the last in ConnectionStats. An embedder that logs the counts
+// leaves these out of what it logs of the errors.
+const (
+	ExtenderErrorStageAdmissionSubnets = "admission subnets"
+	ExtenderErrorStageAdmissionSource  = "admission source"
+	ExtenderErrorStageProxyLimit       = "proxy limit"
 )
 
 // Every stage reportError leaves whole, which is a list to read before adding to.

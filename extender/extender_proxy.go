@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/urnetwork/connect"
@@ -148,21 +149,37 @@ func hostMatchesPattern(host string, pattern string) bool {
 	return false
 }
 
-// Reserves one proxied slot for a source address (A5).
+// Reserves one proxied slot for a source address (A5). A refusal is counted
+// (ConnectionStats).
 func (self *extenderProxy) beginConnection(source string) bool {
 	settings := self.server.settings
+	refusals := &self.server.connectionRefusals
+	refusedCount := func() *atomic.Int64 {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if 0 < settings.ProxyMaxConnectionCount && settings.ProxyMaxConnectionCount <= self.connectionCount {
+			return &refusals.proxyByTotalCount
+		}
+		if 0 < settings.ProxyMaxConnectionCountPerSource &&
+			settings.ProxyMaxConnectionCountPerSource <= self.sourceConnectionCounts[source] {
+			return &refusals.proxyBySourceCount
+		}
+		self.connectionCount += 1
+		self.sourceConnectionCounts[source] += 1
+		return nil
+	}()
+	if refusedCount != nil {
+		self.server.connectionRefused(refusedCount)
+		return false
+	}
+	return true
+}
+
+// The proxied slots held right now.
+func (self *extenderProxy) openCount() int {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if 0 < settings.ProxyMaxConnectionCount && settings.ProxyMaxConnectionCount <= self.connectionCount {
-		return false
-	}
-	if 0 < settings.ProxyMaxConnectionCountPerSource &&
-		settings.ProxyMaxConnectionCountPerSource <= self.sourceConnectionCounts[source] {
-		return false
-	}
-	self.connectionCount += 1
-	self.sourceConnectionCounts[source] += 1
-	return true
+	return self.connectionCount
 }
 
 // Releases one proxied slot.
@@ -258,7 +275,7 @@ func (self *extenderProxy) serve(w http.ResponseWriter, req *http.Request) {
 			w,
 			req,
 			http.StatusServiceUnavailable,
-			"proxy limit",
+			ExtenderErrorStageProxyLimit,
 			extenderFixedError("the source is over the proxied connection bound"),
 		)
 		return

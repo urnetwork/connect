@@ -254,7 +254,13 @@ callback until its consumer releases the connection.
 A9. Limits. Relay read and write timeouts 30 s as today. Header read
 deadline 10 s, which also bounds the outer handshake and, as the HTTP
 server's read timeout, the request body. Forward dial 5 s (A7). Per-source concurrent connections 64, total 4096, both
-settings. Idle QUIC connections close after 30 s.
+settings. Idle QUIC connections close after 30 s. A connection over a limit is
+closed without a response, and counted by the limit that refused it, beside the
+number open (`ConnectionStats`); so are one closed at accept (A12), a request
+over the proxy's limits (A5), and a measurement connection over its subnet's
+share. `connectctl extender` logs the counts at the first refusal and then once
+a minute while there are more, and the server's other failures by their stage
+at the same rate. No line or count says who was refused.
 
 A10. Spoof list and dial. `SpoofDomains()` in connect root returns the
 bundled list, loaded from an embedded xor-masked gzip resource decoded on
@@ -4926,6 +4932,8 @@ with the database.
 | extender carriers | 429 with no body and a `Retry-After` for an action over an admission limit; a subnet past its refusals is closed at accept, before TLS (A12) |
 | `extender.ExtenderSettings` | `AdmissionSubnetsPerMinute`, `AdmissionActionsPerSubnetPerMinute`, `AdmissionRefusalsPerSubnetPerMinute`, `AdmissionRetryAfterMin`, `AdmissionRetryAfterMax`, `AdmissionIpv4PrefixBitCount`, `AdmissionIpv6PrefixBitCount`, `AdmissionMinSubnetCount`, `AdmissionUnlimitedSources`, `NLayerLimitedBackoff`, and the test seam `AdmissionNow` added (A12) |
 | `extender.ExtenderServer` | `AdmissionStats()` and `ExtenderAdmissionStats` (A12) |
+| `extender.ExtenderServer` | `ConnectionStats()` and `ExtenderConnectionStats` (A9) |
+| `extender.ExtenderSettings` | `ConnectionRefusedHandler` added (A9) |
 | `extender.ExtenderNLayerHopStats` | `LimitedCount`, `LimitedUntil` added (A12) |
 | `connect.ExtenderLimitedError` | new, for a 429, with the `RetryAfter` it carried; `connect.JitterExtenderLimitedBackoff` (A12) |
 | `connect.ExtenderDirectorySettings` | `ExtenderLimitedBackoff` added (A12) |

@@ -98,9 +98,9 @@ const (
 func extenderAdmissionStage(limit extenderAdmissionLimit) string {
 	switch limit {
 	case extenderLimitedBySubnets:
-		return "admission subnets"
+		return ExtenderErrorStageAdmissionSubnets
 	default:
-		return "admission source"
+		return ExtenderErrorStageAdmissionSource
 	}
 }
 
@@ -194,7 +194,8 @@ func (self *extenderAdmission) unlimitedSource(address string) bool {
 }
 
 // What the admission limits of one extender have refused (A12), by the limit that refused it, cumulative for the life of the
-// server. A connection closed at accept is not counted: it was refused before.
+// server. A connection closed at accept is not counted here: it was refused
+// before, and is in ConnectionStats.
 type ExtenderAdmissionStats struct {
 	// refused by the per-instance limit, AdmissionSubnetsPerMinute
 	LimitedBySubnetsCount int64
@@ -313,7 +314,8 @@ func (self *ExtenderServer) admitAction(remoteAddress string, exempt bool) (exte
 }
 
 // Whether a new connection from this source is closed at accept, before its
-// handshake: its subnet has spent every refusal of the window (A12).
+// handshake: its subnet has spent every refusal of the window (A12). One that is
+// is counted (ConnectionStats).
 func (self *ExtenderServer) closedAtAccept(remoteAddr net.Addr) bool {
 	refusalRate, refusalBurst := extenderAdmissionRate(self.settings.AdmissionRefusalsPerSubnetPerMinute)
 	if refusalRate <= 0 {
@@ -329,14 +331,20 @@ func (self *ExtenderServer) closedAtAccept(remoteAddr net.Addr) bool {
 	}
 	now := self.admissionNow()
 
-	self.admission.stateLock.Lock()
-	defer self.admission.stateLock.Unlock()
-	entry := self.admission.subnetEntries[subnetHash]
-	if entry == nil || entry.refusalBucket.updateTime.IsZero() {
-		// never refused
-		return false
+	closed := func() bool {
+		self.admission.stateLock.Lock()
+		defer self.admission.stateLock.Unlock()
+		entry := self.admission.subnetEntries[subnetHash]
+		if entry == nil || entry.refusalBucket.updateTime.IsZero() {
+			// never refused
+			return false
+		}
+		return !entry.refusalBucket.refill(now, refusalRate, refusalBurst)
+	}()
+	if closed {
+		self.connectionRefused(&self.connectionRefusals.atAcceptCount)
 	}
-	return !entry.refusalBucket.refill(now, refusalRate, refusalBurst)
+	return closed
 }
 
 // Drops every subnet that is indistinguishable from one never seen: its
