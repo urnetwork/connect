@@ -14748,10 +14748,14 @@ paths:
         /network/auth-client`); any credential is accepted.
 
         A report the server refuses (a `report_id` that is not 32 lower case
-        hex digits, an unknown `platform`, `source` or `kind`, or a report
-        larger than 256 KiB as stored) refuses the whole call with a 400, and
-        the refusal is final: the client forgets the report and does not send
-        it again. Budgeted per caller address (30 calls an hour): over budget
+        hex digits, an unknown `platform`, `source` or `kind`, a report that
+        does not say what happened, or one larger than 256 KiB as stored)
+        refuses the whole call with a 400, and the refusal is final: the client
+        forgets the report and does not send it again. A report says what
+        happened with at least one of an exception type, code, name or class, a
+        signal, a termination reason, a hang duration, or a frame with its
+        `binary_name` or `binary_uuid`; the app, os and device alone do not.
+        Budgeted per caller address (30 calls an hour): over budget
         the response is 429 with a Retry-After header. On a 429, a 503 or no
         answer the client tries the report three times, 15 s apart, and then
         again at its next start, without asking the user again.
