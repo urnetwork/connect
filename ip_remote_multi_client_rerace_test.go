@@ -546,10 +546,14 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 		}()
 		linkCarrier = self.link.addCarrier(ctx, client, transportSend, routeSend, transportReceive, routeReceive)
 		providerReceive = make(chan []byte)
+		uplinkLoss := self.link.uplinkLoss
+		if uplinkWrite := self.link.uplinkWrite; uplinkWrite != nil {
+			uplinkLoss = func(frame []byte) bool { return uplinkWrite(linkCarrier, frame) }
+		}
 		go self.link.relay(ctx, routeSend, providerReceive, reraceLinkDirection{
 			stream:  stream,
 			up:      true,
-			loss:    self.link.uplinkLoss,
+			loss:    uplinkLoss,
 			carrier: linkCarrier,
 		})
 		towardClient = make(chan []byte)

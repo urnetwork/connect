@@ -3585,6 +3585,19 @@ func (self *peerConn) Run() {
 	}
 }
 
+// Logs a teardown that takes peerConnectionSlowTeardownTimeout, with the stage
+// it is at. The runtime can keep the timer that long after a teardown that took
+// a moment, so its function has the log and the key and not the peer, whose
+// closed Pion stack it would hold.
+func (self *peerConn) startSlowTeardownWatchdog(stage *atomic.Int32) *peerConnectionTeardownWatchdog {
+	log := loggerOrDefault(self.log)
+	key := self.key
+	return startPeerConnectionTeardownWatchdog(peerConnectionSlowTeardownTimeout, stage, func(stage peerConnectionTeardownStage) {
+		log.Infof("[peerconn]teardown stalled for %s at %s %s\n", peerConnectionSlowTeardownTimeout, stage, key)
+		logPeerConnectionTeardownStacks(log, stage, key)
+	})
+}
+
 // teardown releases resources owned by the peer generation. It deliberately
 // does not wait for Run: SignalSender is synchronous intentional backpressure,
 // so a canceled generation can still be returning from that callback. Closing
@@ -3597,23 +3610,7 @@ func (self *peerConn) teardown() {
 		}
 		var teardownStage atomic.Int32
 		teardownStage.Store(int32(peerConnectionTeardownStarting))
-		slowTeardownTimer := startPeerConnectionTeardownWatchdog(
-			peerConnectionSlowTeardownTimeout,
-			&teardownStage,
-			func(stage peerConnectionTeardownStage) {
-				loggerOrDefault(self.log).Infof(
-					"[peerconn]teardown stalled for %s at %s %s\n",
-					peerConnectionSlowTeardownTimeout,
-					stage,
-					self.key,
-				)
-				logPeerConnectionTeardownStacks(
-					loggerOrDefault(self.log),
-					stage,
-					self.key,
-				)
-			},
-		)
+		slowTeardownTimer := self.startSlowTeardownWatchdog(&teardownStage)
 		defer slowTeardownTimer.StopAndWait()
 		self.cancel()
 		// Direct peer owners and the manager lifecycle worker share teardown.

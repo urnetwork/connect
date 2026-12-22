@@ -66,8 +66,10 @@ type parkedWindowIdentity struct {
 type parkedDiscoveryIdentity struct {
 	identity      *WindowClientIdentity
 	clientKeySeed []byte
-	// retires the identity at the park age unless a candidate takes it first
-	ageOut *time.Timer
+	// retires the identity at the park age unless a candidate takes it first,
+	// and is released when it leaves the park: its function reaches the
+	// generator, which can close long before
+	ageOut *releasableTimer
 }
 
 // Parks the current generation of a live identity for the next dial of its
@@ -140,7 +142,7 @@ func (self *windowIdentityState) ParkDiscovery(
 		clientKeySeed: bytes.Clone(clientKeySeed),
 	}
 	// armed under the lock, so a take always finds the timer to stop
-	parked.ageOut = time.AfterFunc(maxAge, func() {
+	parked.ageOut = newReleasableTimer(maxAge, func() {
 		ageOut(parked)
 	})
 	self.discoveryParked = append(self.discoveryParked, parked)
@@ -156,7 +158,7 @@ func (self *windowIdentityState) TakeDiscoveryParked() (*WindowClientIdentity, [
 	}
 	parked := self.discoveryParked[0]
 	self.discoveryParked = slices.Delete(self.discoveryParked, 0, 1)
-	parked.ageOut.Stop()
+	parked.ageOut.Release()
 	return parked.identity, parked.clientKeySeed
 }
 
@@ -184,7 +186,7 @@ func (self *windowIdentityState) CloseParking() []*WindowClientIdentity {
 		identities = append(identities, parked.identity)
 	}
 	for _, parked := range self.discoveryParked {
-		parked.ageOut.Stop()
+		parked.ageOut.Release()
 		identities = append(identities, parked.identity)
 	}
 	self.parked = nil

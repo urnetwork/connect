@@ -85,5 +85,5 @@ func testDohCacheOwnerOfClosedCache(t *testing.T) (weak.Pointer[testDohCacheOwne
 		t.Fatal("the cache keeps no answer, and has no timer")
 	}
 	cache.Close()
-	return weak.Make(owner), cache.pruneTimer
+	return weak.Make(owner), cache.pruneTimer.timer
 }
