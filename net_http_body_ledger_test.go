@@ -280,7 +280,7 @@ func TestClientStrategyResponseBodyBudgetFollowsItsOwner(t *testing.T) {
 		t.Fatal("an earlier owner leaving removed the current owner's ledger")
 	}
 	strategy.ReleaseResponseBodyBudget(second)
-	if strategy.responseBodyLedger() != nil {
+	if strategy.ResponseBodyBudget() != nil || strategy.responseBodyLedger().budget.Parent() == second {
 		t.Fatal("the owner left and its ledger stayed")
 	}
 }

@@ -90,7 +90,8 @@ package connect
 //
 // The turn belongs to the share: a new ledger (SetResponseBodyBudget) brings
 // a new share and its own turn, and reads still in flight on the old share
-// keep the old turn.
+// keep the old turn. What they hold moves to the new share
+// (net_http_api_ledger_handover.go).
 
 import (
 	"context"
@@ -101,40 +102,79 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	quic "github.com/urnetwork/quic-go"
 )
 
 // SetResponseBodyBudget gives the strategy its owner's ledger for the API
-// response bodies it reads (net_http_body_ledger.go). The reads hold their
-// bodies in a share of it (ClientStrategySettings.ResponseBodyLedgerFraction),
-// made now from the ledger's total. Nil removes it: reads then hold nothing,
-// as before. The last owner to set it wins; an owner that leaves gives its
-// ledger back with ReleaseResponseBodyBudget. The share bounds the stream
-// receive windows of the strategy's API transports
+// response bodies it reads (net_http_body_ledger.go) and the rest of its API
+// work (net_http_api_memory.go). They are held in a share of it
+// (ClientStrategySettings.ResponseBodyLedgerFraction), made now from the
+// ledger's total. Nil removes it: the strategy's API work is then bounded by
+// nothing. The last owner to set it wins; an owner that leaves gives its
+// ledger back with ReleaseResponseBodyBudget. What the work in flight holds
+// moves to the new ledger before the call returns, so the ledger it replaces
+// holds none of it (net_http_api_ledger_handover.go). The share bounds the
+// stream receive windows of the strategy's API transports
 // (responseBodyWaitingReadCount), so a change that moves them drops the
 // dialers' pooled clients, which rebuild with the new windows.
 func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) {
 	if budget == nil {
-		self.resetHttpClientsForResponseBodyShare(self.responseBodyBudget.Swap(nil), nil)
+		if current := self.responseBodyBudget.Load(); current.owned() {
+			self.ReleaseResponseBodyBudget(current.owner)
+		}
 		return
 	}
+	self.replaceResponseBodyShare(self.newOwnedResponseBodyLedgerShare(budget))
+}
+
+// ReleaseResponseBodyBudget removes budget from the strategy, if it is still
+// the strategy's ledger. As it returns budget holds nothing of the strategy's
+// API work, also with requests in flight: they go on, and what they hold is
+// the process's until the strategy's next owner takes it over
+// (UnownedApiMemoryByteCount).
+func (self *ClientStrategy) ReleaseResponseBodyBudget(budget *TransferMemoryBudget) {
+	for {
+		current := self.responseBodyBudget.Load()
+		if !current.owned() || current.owner != budget {
+			return
+		}
+		next := newUnownedResponseBodyLedgerShare()
+		if self.responseBodyBudget.CompareAndSwap(current, next) {
+			current.handOver(next)
+			self.resetHttpClientsForResponseBodyShare(current, next)
+			return
+		}
+	}
+}
+
+// Makes next the strategy's share, which takes over what the strategy's API
+// work holds in the one before it.
+func (self *ClientStrategy) replaceResponseBodyShare(next *responseBodyLedgerShare) {
+	previous := self.responseBodyBudget.Swap(next)
+	if previous != nil {
+		previous.handOver(next)
+	}
+	self.resetHttpClientsForResponseBodyShare(previous, next)
+}
+
+// The strategy's share of its owner's ledger.
+func (self *ClientStrategy) newOwnedResponseBodyLedgerShare(budget *TransferMemoryBudget) *responseBodyLedgerShare {
 	fraction := self.settings.ResponseBodyLedgerFraction
 	if fraction <= 0 {
 		fraction = DefaultClientStrategySettings().ResponseBodyLedgerFraction
 	}
-	share := budget
+	var share *TransferMemoryBudget
 	if fraction < 1 {
 		// its reads take the API requests' turns over a memory backstop's
 		// line, not the turn of the ledger's dials (transport_dial_memory.go)
 		share = newTransferMemoryBudgetTurnShareWithParent(ByteCount(float64(budget.TotalByteCount())*fraction), budget)
-	}
-	next := &responseBodyLedgerShare{
-		owner:        budget,
-		share:        share,
-		overflowTurn: make(chan struct{}, 1),
-		setupRoom:    NewTransferMemoryBudget(share.TotalByteCount()),
+	} else {
+		// all of the ledger, and still the strategy's own: the share admits
+		// nothing once it has handed over, and the ledger goes on
+		share = NewTransferMemoryBudgetWithParent(budget.TotalByteCount(), budget)
 	}
 	// without a limit the slots still tell whether a request is the only one
 	// in flight, which over a memory backstop's line goes alone
@@ -142,23 +182,7 @@ func (self *ClientStrategy) SetResponseBodyBudget(budget *TransferMemoryBudget) 
 	if count := self.settings.apiRequestMaxCount(budget.TotalByteCount()); 0 < count {
 		requestMaxCount = ByteCount(count)
 	}
-	next.requestSlots = NewTransferMemoryBudget(requestMaxCount)
-	self.resetHttpClientsForResponseBodyShare(self.responseBodyBudget.Swap(next), next)
-}
-
-// ReleaseResponseBodyBudget removes budget from the strategy, if it is still
-// the strategy's ledger.
-func (self *ClientStrategy) ReleaseResponseBodyBudget(budget *TransferMemoryBudget) {
-	for {
-		current := self.responseBodyBudget.Load()
-		if current == nil || current.owner != budget {
-			return
-		}
-		if self.responseBodyBudget.CompareAndSwap(current, nil) {
-			self.resetHttpClientsForResponseBodyShare(current, nil)
-			return
-		}
-	}
+	return newResponseBodyLedgerShare(budget, share, requestMaxCount)
 }
 
 // The stream receive windows of the strategy's API transports follow its
@@ -168,7 +192,7 @@ func (self *ClientStrategy) ReleaseResponseBodyBudget(budget *TransferMemoryBudg
 // finish on their own connections, and the clients rebuild on next use with
 // the new windows.
 func (self *ClientStrategy) resetHttpClientsForResponseBodyShare(previous *responseBodyLedgerShare, next *responseBodyLedgerShare) {
-	if (previous == nil) == (next == nil) && responseBodyWaitingReadCount(self.settings, previous) == responseBodyWaitingReadCount(self.settings, next) {
+	if previous.owned() == next.owned() && responseBodyWaitingReadCount(self.settings, previous) == responseBodyWaitingReadCount(self.settings, next) {
 		return
 	}
 	dialers := func() []*clientDialer {
@@ -210,7 +234,7 @@ const (
 // leave the turn's holder at least a stream window of the connection, and it
 // always reads on. Owner 2026-12-16.
 func responseBodyWaitingReadCount(settings *ClientStrategySettings, share *responseBodyLedgerShare) int64 {
-	if share == nil {
+	if !share.owned() {
 		return 0
 	}
 	maxBytes := settings.MaxHttpResponseBodyBytes
@@ -237,7 +261,7 @@ func (self *clientDialer) responseBodyHttp2StreamWindowByteCount() (ByteCount, b
 		return 0, false
 	}
 	share := self.responseBodyShare.Load()
-	if share == nil {
+	if !share.owned() {
 		return 0, false
 	}
 	connectionWindowByteCount := ByteCount(self.settings.Http2MaxReceiveBufferPerConnection)
@@ -259,7 +283,7 @@ func (self *clientDialer) responseBodyHttp2StreamWindowByteCount() (ByteCount, b
 // by it.
 func (self *ClientStrategy) boundResponseBodyQuicStreamWindows(config *quic.Config) {
 	share := self.responseBodyBudget.Load()
-	if share == nil {
+	if !share.owned() {
 		return
 	}
 	waitingReadCount := responseBodyWaitingReadCount(self.settings, share)
@@ -277,8 +301,9 @@ func (self *ClientStrategy) ResponseBodyBudget() *TransferMemoryBudget {
 	return nil
 }
 
-// The owner's ledger, and the share of it the strategy's reads hold together:
-// a child of the ledger, or the ledger itself when the share is all of it.
+// The owner's ledger, and the share of it the strategy's API work holds
+// together: a child of the ledger. Between owners it has no owner, and the
+// share only counts (net_http_api_ledger_handover.go).
 type responseBodyLedgerShare struct {
 	owner *TransferMemoryBudget
 	share *TransferMemoryBudget
@@ -292,6 +317,26 @@ type responseBodyLedgerShare struct {
 	// counts their memory.
 	requestSlots *TransferMemoryBudget
 	setupRoom    *TransferMemoryBudget
+
+	// closed once the share has handed over: nothing waits in it any more
+	left chan struct{}
+
+	claimLock sync.Mutex
+	// the claims that hold something in the share
+	claims map[*apiLedgerClaim]bool
+	// the strategy's share that took over from this one
+	next *responseBodyLedgerShare
+}
+
+func newResponseBodyLedgerShare(owner *TransferMemoryBudget, share *TransferMemoryBudget, requestMaxCount ByteCount) *responseBodyLedgerShare {
+	return &responseBodyLedgerShare{
+		owner:        owner,
+		share:        share,
+		overflowTurn: make(chan struct{}, 1),
+		requestSlots: NewTransferMemoryBudget(requestMaxCount),
+		setupRoom:    NewTransferMemoryBudget(share.TotalByteCount()),
+		left:         make(chan struct{}),
+	}
 }
 
 // ResponseBodyOverflowByteCount is the body capacity the strategy's reads have
@@ -302,14 +347,16 @@ func (self *ClientStrategy) ResponseBodyOverflowByteCount() ByteCount {
 	return ByteCount(self.responseBodyOverflowByteCount.Load())
 }
 
-// The share of the owner's ledger a read reserves from, with the strategy's
-// estimate and overflow counter; nil without a ledger.
+// The strategy's share a read reserves from, with the strategy's estimate and
+// overflow counter; nil for a strategy that never had an owner's ledger.
 func (self *ClientStrategy) responseBodyLedger() *responseBodyLedger {
 	current := self.responseBodyBudget.Load()
 	if current == nil {
 		return nil
 	}
 	return &responseBodyLedger{
+		strategy:          self,
+		share:             current,
 		budget:            current.share,
 		estimateByteCount: self.settings.ResponseBodyReserveByteCount,
 		overflowByteCount: &self.responseBodyOverflowByteCount,
@@ -319,12 +366,25 @@ func (self *ClientStrategy) responseBodyLedger() *responseBodyLedger {
 
 // One read's view of the strategy's body ledger.
 type responseBodyLedger struct {
+	// the strategy and its share, whose ledger the read's reservation
+	// follows; nil for a ledger of its own
+	strategy *ClientStrategy
+	share    *responseBodyLedgerShare
+
 	budget            *TransferMemoryBudget
 	estimateByteCount ByteCount
 	overflowByteCount *atomic.Int64
 	// the share's overflow turn, a channel of one token; never nil with a
 	// budget
 	overflowTurn chan struct{}
+}
+
+// A claim for one read's reservation.
+func (self *responseBodyLedger) newClaim() *apiLedgerClaim {
+	if self.share != nil {
+		return self.share.newClaim()
+	}
+	return newResponseBodyLedgerShare(self.budget, self.budget, math.MaxInt64).newClaim()
 }
 
 // Reserves byteCount in budget, waiting in arrival order while it is full,
@@ -387,22 +447,28 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 	// reserves as a growth (reserveCapacity), and its buffer grows from the
 	// first.
 	memory := apiRequestMemoryFrom(ctx)
-	if memory != nil && (memory.share.share != ledger.budget || !memory.admitted()) {
+	if memory != nil && (memory.strategy != ledger.strategy || !memory.admitted()) {
 		memory = nil
 	}
-	if memory == nil && !reserveTransferMemoryInOrder(ctx, ledger.budget, reserveByteCount) {
+	claim := ledger.newClaim()
+	if memory == nil && !claim.reserveInOrder(ctx, reserveByteCount) {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("http response body could not be reserved")
 	}
-	reservedByteCount := ByteCount(0)
-	if memory == nil {
-		reservedByteCount = reserveByteCount
+	reservedByteCount := claim.largeByteCount()
+	// Reserves byteCount more when the share grants it at once.
+	tryReserve := func(byteCount ByteCount) bool {
+		if !claim.tryReserve(byteCount) {
+			return false
+		}
+		reservedByteCount += byteCount
+		return true
 	}
 	holdsOverflowTurn := false
 	defer func() {
-		ledger.budget.Release(reservedByteCount)
+		claim.releaseReserved()
 		// after the reservation, so the next holder finds it free
 		if holdsOverflowTurn {
 			<-ledger.overflowTurn
@@ -418,11 +484,7 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 		if growth <= 0 {
 			return nil
 		}
-		if ledger.budget.TryReserve(growth) {
-			reservedByteCount += growth
-			return nil
-		}
-		if holdsOverflowTurn {
+		if tryReserve(growth) || holdsOverflowTurn {
 			return nil
 		}
 		select {
@@ -436,9 +498,7 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 		}
 		holdsOverflowTurn = true
 		// the share may have room again after the wait
-		if ledger.budget.TryReserve(growth) {
-			reservedByteCount += growth
-		}
+		tryReserve(growth)
 		return nil
 	}
 	if memory != nil {
@@ -448,8 +508,8 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 		// what the share grants at once, as a read of a request that holds
 		// no admitted room reserves up to the share's total; then the rest
 		// past the overflow turn
-		if part := min(reserveByteCount-reservedByteCount, ledger.budget.Available()); 0 < part && ledger.budget.TryReserve(part) {
-			reservedByteCount += part
+		if part := min(reserveByteCount-reservedByteCount, claim.available()); 0 < part {
+			tryReserve(part)
 		}
 		if err := reserveCapacity(reserveByteCount); err != nil {
 			return nil, err
@@ -488,8 +548,8 @@ func readHttpResponseBodyReserved(response *http.Response, maxBytes int64, ledge
 			if 0 < n && known {
 				// grows as append grows it
 				body = append(body, next[0])
-				if growth := ByteCount(cap(body)) - reservedByteCount; 0 < growth && ledger.budget.TryReserve(growth) {
-					reservedByteCount += growth
+				if growth := ByteCount(cap(body)) - reservedByteCount; 0 < growth {
+					tryReserve(growth)
 				}
 			} else if 0 < n {
 				// append's step past 256 bytes, without its size class

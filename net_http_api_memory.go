@@ -79,6 +79,10 @@ package connect
 // of the backstop (MemoryBackstopSettings.WaitInterval), so work that waited
 // out a moment over the line goes on as soon as a reading is under it.
 //
+// What the work in flight holds moves to the strategy's next ledger when its
+// owner leaves (net_http_api_ledger_handover.go): a request can outlive the
+// device that was open as it began.
+//
 // No wait holds what another wait needs, and nothing needed to free a share
 // waits on that share: a request waits for its slot holding nothing; a copy
 // never waits under the line; a setup waits for its room holding nothing,
@@ -118,14 +122,16 @@ const (
 // concurrency slot, which its attempts hold in turn; its copies count beyond
 // it. Safe for concurrent use.
 type apiRequestMemory struct {
-	share *responseBodyLedgerShare
-	// the own count in the share
+	strategy *ClientStrategy
+	// what the memory holds in the strategy's share: the own count and the
+	// copies' or the split requests' counts, and the request's concurrency
+	// slot, held until the own count goes back
+	claim *apiLedgerClaim
+	// the own count
 	byteCount ByteCount
-	// an exit setup's room, reserved in share.setupRoom (0 for none)
+	// an exit setup's room (0 for none), and where it is reserved
 	roomByteCount ByteCount
-	// the request's concurrency slot in share.requestSlots, held until the
-	// own count goes back
-	slot bool
+	room          *TransferMemoryBudget
 	// what each copy of a request counts
 	copyByteCount ByteCount
 	// an operation covers the requests made with it and their copies
@@ -169,7 +175,7 @@ func withApiRequestMemory(ctx context.Context, memory *apiRequestMemory) context
 	return context.WithValue(ctx, apiRequestMemoryKey{}, memory)
 }
 
-// The strategy's API share, nil without its owner's ledger or with
+// The strategy's API share, nil when it never had an owner's ledger or with
 // ApiRequestMemoryByteCount off.
 func (self *ClientStrategy) apiMemoryShare() *responseBodyLedgerShare {
 	if self == nil || self.settings == nil || self.settings.ApiRequestMemoryByteCount <= 0 {
@@ -180,34 +186,54 @@ func (self *ClientStrategy) apiMemoryShare() *responseBodyLedgerShare {
 
 // Reserves byteCount of room, a request's slot or a setup's room: over the
 // backstop's line only while room holds nothing else (waitTurn), and
-// otherwise in arrival order, holding nothing while it waits. False when ctx
-// ended first, with nothing reserved.
-func (self *ClientStrategy) reserveApiRoom(ctx context.Context, room *TransferMemoryBudget, byteCount ByteCount) bool {
+// otherwise in arrival order, holding nothing while it waits. Not ok, with
+// nothing reserved, when ctx ended first, or when left closed (moved): the
+// room's share handed over, and the caller waits in the next one's.
+func (self *ClientStrategy) reserveApiRoom(ctx context.Context, room *TransferMemoryBudget, byteCount ByteCount, left <-chan struct{}) (ok bool, moved bool) {
 	if backstop := self.MemoryBackstop(); backstop != nil {
-		reserved, ok, _ := backstop.waitTurn(ctx, room, byteCount, nil)
+		reserved, ok, moved := backstop.waitTurn(ctx, room, byteCount, left)
 		if reserved {
-			return true
+			return true, false
 		}
 		if !ok {
-			return false
+			return false, moved
 		}
 	}
 	reserved, waiter := room.tryReserveOrQueue(byteCount)
 	if reserved {
-		return true
+		return true, false
 	}
 	if waiter == nil {
-		return false
+		return false, false
 	}
 	if self.settings.apiMemoryWaitForTest != nil {
 		self.settings.apiMemoryWaitForTest()
 	}
 	select {
 	case <-waiter.ready:
-		return true
+		return true, false
+	case <-left:
+		waiter.abandon()
+		return false, true
 	case <-ctx.Done():
 		waiter.abandon()
-		return false
+		return false, false
+	}
+}
+
+// Takes one slot of the requests' concurrency limit into claim, in the
+// strategy's current share (reserveApiRoom). False when ctx ended first.
+func (self *ClientStrategy) reserveApiSlot(ctx context.Context, claim *apiLedgerClaim) bool {
+	for {
+		share := claim.currentShare()
+		ok, moved := self.reserveApiRoom(ctx, share.requestSlots, 1, share.left)
+		if ok {
+			claim.takeSlot(share)
+			return true
+		}
+		if !moved {
+			return false
+		}
 	}
 }
 
@@ -226,23 +252,26 @@ func (self *ClientStrategy) newApiRequestMemory(
 	if share == nil {
 		return nil, nil
 	}
-	if slot && !self.reserveApiRoom(ctx, share.requestSlots, 1) {
+	claim := share.newClaim()
+	if slot && !self.reserveApiSlot(ctx, claim) {
 		return nil, context.Cause(ctx)
 	}
-	roomByteCount = min(max(0, roomByteCount), max(0, share.setupRoom.TotalByteCount()))
-	if 0 < roomByteCount && !self.reserveApiRoom(ctx, share.setupRoom, roomByteCount) {
-		if slot {
-			share.requestSlots.Release(1)
+	room := share.setupRoom
+	roomByteCount = min(max(0, roomByteCount), max(0, room.TotalByteCount()))
+	if 0 < roomByteCount {
+		if ok, _ := self.reserveApiRoom(ctx, room, roomByteCount, nil); !ok {
+			claim.releaseSlot()
+			return nil, context.Cause(ctx)
 		}
-		return nil, context.Cause(ctx)
 	}
 	byteCount = max(0, byteCount)
-	share.share.Count(byteCount)
+	claim.count(byteCount)
 	return &apiRequestMemory{
-		share:           share,
+		strategy:        self,
+		claim:           claim,
 		byteCount:       byteCount,
 		roomByteCount:   roomByteCount,
-		slot:            slot,
+		room:            room,
 		copyByteCount:   max(0, self.settings.ApiRequestCopyMemoryByteCount),
 		operation:       operation,
 		backstop:        self.MemoryBackstop(),
@@ -265,13 +294,13 @@ func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Contex
 	}
 	// a request made with an operation's memory, or within another
 	// request's, is covered by it
-	if memory := apiRequestMemoryFrom(ctx); memory != nil && memory.share == share {
+	if memory := apiRequestMemoryFrom(ctx); memory != nil && memory.strategy == self {
 		if endLease, ok := memory.lease(self.settings.ApiRequestMemoryByteCount); ok {
 			return ctx, endLease, nil
 		}
 	}
 	scope, _ := ctx.Value(apiRequestScopeKey{}).(*apiRequestScope)
-	if memory := scope.held(share); memory != nil {
+	if memory := scope.held(self); memory != nil {
 		if endLease, ok := memory.lease(self.settings.ApiRequestMemoryByteCount); ok {
 			return withApiRequestMemory(ctx, memory), endLease, nil
 		}
@@ -353,7 +382,7 @@ func (self *apiRequestMemory) endLease(byteCount ByteCount) {
 	release := self.releasableWithLock()
 	self.stateLock.Unlock()
 	if split {
-		self.share.share.Uncount(byteCount)
+		self.claim.uncount(byteCount)
 	}
 	if release {
 		self.release()
@@ -371,7 +400,7 @@ func (self *apiRequestMemory) end() {
 	if !self.released && 0 < self.roomByteCount {
 		// before the setup's count goes back, so the share never shows the
 		// requests uncounted
-		self.share.share.Count(self.leaseByteCount)
+		self.claim.count(self.leaseByteCount)
 		self.split = true
 		self.released = true
 		release = true
@@ -394,13 +423,11 @@ func (self *apiRequestMemory) releasableWithLock() bool {
 
 // Gives back the own count, the setup's room and the request's slot, once.
 func (self *apiRequestMemory) release() {
-	self.share.share.Uncount(self.byteCount)
+	self.claim.uncount(self.byteCount)
 	if 0 < self.roomByteCount {
-		self.share.setupRoom.Release(self.roomByteCount)
+		self.room.Release(self.roomByteCount)
 	}
-	if self.slot {
-		self.share.requestSlots.Release(1)
-	}
+	self.claim.releaseSlot()
 }
 
 // Takes one attempt's memory of the request: its own count when no other
@@ -481,11 +508,11 @@ func (self *apiRequestMemory) acquireAttempt(ctx context.Context) (release func(
 // Counts one copy of a request while it runs; the release may be called more
 // than once.
 func (self *apiRequestMemory) countCopy() func() {
-	self.share.share.Count(self.copyByteCount)
+	self.claim.count(self.copyByteCount)
 	var releaseOnce sync.Once
 	return func() {
 		releaseOnce.Do(func() {
-			self.share.share.Uncount(self.copyByteCount)
+			self.claim.uncount(self.copyByteCount)
 		})
 	}
 }
@@ -493,7 +520,7 @@ func (self *apiRequestMemory) countCopy() func() {
 // The request holds the only slot taken in its share: no other request is in
 // flight. False for a request without a slot (a setup's).
 func (self *apiRequestMemory) alone() bool {
-	return self.slot && self.share.requestSlots.UsedByteCount() <= 1
+	return self.claim.aloneInSlots()
 }
 
 // Gives the own count back to the request's next attempt, or to the share
@@ -528,14 +555,14 @@ func withApiRequestScope(ctx context.Context) (context.Context, *apiRequestScope
 	return context.WithValue(ctx, apiRequestScopeKey{}, scope), scope
 }
 
-// The memory the call holds in share, nil for none.
-func (self *apiRequestScope) held(share *responseBodyLedgerShare) *apiRequestMemory {
+// The memory the call holds of strategy, nil for none.
+func (self *apiRequestScope) held(strategy *ClientStrategy) *apiRequestMemory {
 	if self == nil {
 		return nil
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if self.memory == nil || self.memory.share != share {
+	if self.memory == nil || self.memory.strategy != strategy {
 		return nil
 	}
 	return self.memory
@@ -602,11 +629,14 @@ func (self *apiRequestScope) end() {
 // on past the share, one at a time on its route. Returns the release, which
 // gives back the reservation and then the turn; an error when ctx ended first.
 func (self *responseBodyLedgerShare) reserveHandshake(ctx context.Context, byteCount ByteCount, turn chan struct{}) (func(), error) {
-	byteCount = min(max(0, byteCount), max(0, self.share.TotalByteCount()))
-	if self.share.TryReserve(byteCount) {
-		return func() {
-			self.share.Release(byteCount)
-		}, nil
+	claim := self.newClaim()
+	tryReserve := func() bool {
+		return claim.tryReserveOf(func(budget *TransferMemoryBudget) ByteCount {
+			return min(max(0, byteCount), max(0, budget.TotalByteCount()))
+		})
+	}
+	if tryReserve() {
+		return claim.releaseReserved, nil
 	}
 	select {
 	case turn <- struct{}{}:
@@ -614,12 +644,9 @@ func (self *responseBodyLedgerShare) reserveHandshake(ctx context.Context, byteC
 		return nil, context.Cause(ctx)
 	}
 	// the share may have room again after the wait
-	reservedByteCount := ByteCount(0)
-	if self.share.TryReserve(byteCount) {
-		reservedByteCount = byteCount
-	}
+	tryReserve()
 	return func() {
-		self.share.Release(reservedByteCount)
+		claim.releaseReserved()
 		// after the reservation, so the next holder finds it free
 		<-turn
 	}, nil
