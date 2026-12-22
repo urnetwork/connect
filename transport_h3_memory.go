@@ -87,18 +87,23 @@ func (self *PlatformTransport) h3NestedMemoryByteCount() ByteCount {
 	}
 	if self.clientStrategy != nil && self.settings.H3PacketConnFactory == nil {
 		if extender := self.clientStrategy.H3ExtenderConfig(); extender != nil {
-			if extender.Profile.ConnectMode == ExtenderConnectModeTcpTls {
-				byteCount += self.h1BaseBudgetByteCount()
-			} else {
-				policy := newExtenderQuicMemoryPolicy(self.dialContext(context.Background()), self.clientStrategy.ConnectSettings())
-				if extender.Profile.ConnectMode == ExtenderConnectModeDns {
-					policy.packetTranslationSettings()
-				}
-				byteCount += policy.byteCount
-			}
+			byteCount += self.extenderCarrierByteCount(extender)
 		}
 	}
 	return byteCount
+}
+
+// The claim of a carrier to this extender under the transport's own
+// (acquireExtenderTcpMemory, newExtenderQuicMemoryPolicy).
+func (self *PlatformTransport) extenderCarrierByteCount(extender *ExtenderConfig) ByteCount {
+	if extender.Profile.ConnectMode == ExtenderConnectModeTcpTls {
+		return self.h1BaseBudgetByteCount()
+	}
+	policy := newExtenderQuicMemoryPolicy(self.dialContext(context.Background()), self.clientStrategy.ConnectSettings())
+	if extender.Profile.ConnectMode == ExtenderConnectModeDns {
+		policy.packetTranslationSettings()
+	}
+	return policy.byteCount
 }
 
 // platformH3Ledger is one H3 graph's fixed retained ownership, row by row,

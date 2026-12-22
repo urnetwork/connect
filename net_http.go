@@ -3178,6 +3178,11 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			retirementRefreshed = true
 			continue
 		}
+		if 0 < h1ExtenderDialFrom(ctx).refused() {
+			// the transport gets the memory of its extender carrier before it
+			// dials again (transport_h1_carrier_claim.go)
+			return nil
+		}
 		// a round with every extender tried, or none to try, and no winner
 		self.noteExtenderRoundFailed()
 
