@@ -883,8 +883,9 @@ type ExtenderDirectory struct {
 	promptVersion uint64
 	savedVersion  uint64
 	// the live subscriptions of Subscribe, which the feed server of phase 5a
-	// streams from
-	subscriptions map[*extenderDirectorySubscription]bool
+	// streams from, and what they have queued; nil with none. Replaced under
+	// the state lock and read with none (net_extender_directory_queued.go)
+	subscribers atomic.Pointer[extenderDirectorySubscribers]
 
 	// the active tier index (net_extender_directory_tier.go): the keys of
 	// each pool, the earliest time a pooled record changes pool with the
@@ -955,7 +956,6 @@ func NewExtenderDirectory(
 		ipInUseCounts:        map[netip.Addr]int{},
 		keyHexRecords:        map[string]*extenderDirectoryRecord{},
 		ipAddresses:          map[netip.Addr]*extenderDirectoryAddress{},
-		subscriptions:        map[*extenderDirectorySubscription]bool{},
 		keptKeyHexes:         map[string]bool{},
 		maxActiveRecordCount: settings.MaxActiveRecordCount,
 		partitionSecret:      slices.Clone(settings.PartitionSecret),
@@ -1422,8 +1422,8 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 	// record goes to no subscriber whatever source it came from (Q1): the
 	// subscribers are the feed stream and the mesh, the open channels, and a
 	// durable record that reached them once would be enumerable from then on
-	if 0 < len(self.subscriptions) && ExtenderRecordOpen(body) {
-		self.publishWithLock(&protocol.ExtenderGossipMessage{
+	if self.subscribed() && ExtenderRecordOpen(body) {
+		self.publishWithLock(body.PublicKey, &protocol.ExtenderGossipMessage{
 			Message: &protocol.ExtenderGossipMessage_Record{Record: record},
 		})
 	}
@@ -1523,8 +1523,8 @@ func (self *ExtenderDirectory) applyVerifiedRevocation(
 	self.unvouchRevokedWithLock(body)
 	self.tierUpdateWithLock(keyHex, now)
 	self.noteEventWithLock(source, now)
-	if 0 < len(self.subscriptions) {
-		self.publishWithLock(&protocol.ExtenderGossipMessage{
+	if self.subscribed() {
+		self.publishWithLock(body.PublicKey, &protocol.ExtenderGossipMessage{
 			Message: &protocol.ExtenderGossipMessage_Revocation{Revocation: revocation},
 		})
 	}
@@ -1548,18 +1548,14 @@ func (self *ExtenderDirectory) Subscribe() (<-chan *protocol.ExtenderGossipMessa
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		self.subscriptions[subscription] = true
+		self.addSubscriptionWithLock(subscription)
 		self.settleHeldWithLock()
 	}()
 	unsubscribe := func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		delete(self.subscriptions, subscription)
+		self.removeSubscriptionWithLock(subscription)
 		self.settleHeldWithLock()
-		if !subscription.closed {
-			subscription.closed = true
-			close(subscription.messages)
-		}
 	}
 	return subscription.messages, unsubscribe
 }
@@ -1569,8 +1565,10 @@ func (self *ExtenderDirectory) Subscribe() (<-chan *protocol.ExtenderGossipMessa
 // deadlock and cannot re-enter the directory, and doing it here keeps the
 // delivery in the same critical section as the apply, so no subscriber can see
 // two applies out of order.
-func (self *ExtenderDirectory) publishWithLock(message *protocol.ExtenderGossipMessage) {
-	for subscription := range self.subscriptions {
+func (self *ExtenderDirectory) publishWithLock(publicKey []byte, message *protocol.ExtenderGossipMessage) {
+	subscribers := self.subscribers.Load()
+	subscribers.published.add(newExtenderPublishedMessage(publicKey, message))
+	for _, subscription := range subscribers.subscriptions {
 		select {
 		case subscription.messages <- message:
 		default:
@@ -1587,9 +1585,7 @@ func (self *ExtenderDirectory) publishWithLock(message *protocol.ExtenderGossipM
 					draining = false
 				}
 			}
-			subscription.closed = true
-			close(subscription.messages)
-			delete(self.subscriptions, subscription)
+			self.removeSubscriptionWithLock(subscription)
 		}
 	}
 }

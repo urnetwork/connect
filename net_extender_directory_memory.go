@@ -25,8 +25,11 @@ package connect
 // reader takes no lock, which the memory brake must not wait on: a root key
 // change verifies every record under the state lock.
 //
-// Not counted: the messages queued for a subscriber (the feed server's stream),
-// and for the length of a load or a save the copies it reads and writes.
+// What the subscribers have queued is counted beside it, less what the directory
+// holds itself (net_extender_directory_queued.go).
+//
+// Not counted: for the length of a load or a save, the copies it reads and
+// writes.
 
 import (
 	"crypto/ed25519"
@@ -92,10 +95,11 @@ func heldMapByteCount(putCount int, entryByteCount ByteCount) ByteCount {
 	return byteCount / maxTableByteCount * HeapObjectByteCount(int(maxTableByteCount))
 }
 
-// What the directory holds, and what the messages it is applying take. It
-// takes no lock and allocates nothing.
+// What the directory holds, what the messages it is applying take, and what its
+// subscribers have queued that it does not hold. It takes no lock and
+// allocates nothing.
 func (self *ExtenderDirectory) HeldByteCount() ByteCount {
-	return self.held.byteCount.Load() + self.held.applyingByteCount.Load()
+	return self.held.byteCount.Load() + self.held.applyingByteCount.Load() + self.queuedByteCount()
 }
 
 // What an empty directory holds beside its structure and its settings: its
@@ -168,8 +172,10 @@ func (self *ExtenderDirectory) settleHeldWithLock() {
 	byteCount += ByteCount(len(self.keptKeyHexes))*keyHexByteCount +
 		heldMapByteCount(len(self.keptKeyHexes), stringByteCount+pointerByteCount) +
 		heldMapByteCount(len(self.gated.fallbackSeenKeyHexes), stringByteCount+pointerByteCount)
-	byteCount += ByteCount(len(self.subscriptions)) * (heapSlotByteCount[extenderDirectorySubscription]() +
-		HeapObjectByteCount(ExtenderDirectorySubscribeBufferCount*int(pointerByteCount)))
+	if subscribers := self.subscribers.Load(); subscribers != nil {
+		byteCount += subscribers.byteCount()
+		self.settleQueuedWithLock(subscribers)
+	}
 	// a quiet key can outlive its record, and then holds its hex alone
 	byteCount += ByteCount(len(self.blockEvidence.suspects))*heapSlotByteCount[extenderBlockSuspect]() +
 		heldMapByteCount(self.blockEvidence.suspectPutCount, stringByteCount+pointerByteCount) +
