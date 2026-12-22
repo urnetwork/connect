@@ -341,8 +341,13 @@ func TestMultiClientBatchResultsLegacyGroupingAllocations(t *testing.T) {
 	after := measure(func(packets [][]byte) ([]*ipPacketGroup, [][]byte) {
 		return groupIpPacketsBounded(packets, 64, 96*1024)
 	})
-	if after != before {
-		t.Fatalf("count-only grouping allocations=%g, prior loop=%g", after, before)
+	// Neither loop's map or index of four flows is on the heap. The prior loop
+	// appends its groups through a pointer, so its list grows there three
+	// times, to one, two and four; the grouping's own list starts on the stack
+	// and is allocated once.
+	const listGrowthCount = 2
+	if after != before-listGrowthCount {
+		t.Fatalf("count-only grouping allocations=%g, prior loop=%g, %d of them its list's growth", after, before, listGrowthCount)
 	}
-	t.Logf("count-only grouping allocations unchanged: %g per 64-packet burst", after)
+	t.Logf("count-only grouping allocations: %g per 64-packet burst", after)
 }

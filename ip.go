@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
+	"math/bits"
 	mathrand "math/rand/v2"
 	"net"
 	"os"
@@ -283,19 +285,11 @@ func (self *ipPacketGroup) ownsPacketPath() bool {
 	return len(self.ipPaths) == 1 && self.ipPath == &self.ipPaths[0]
 }
 
-// Returns a comparable flow key and a path with owned canonical addresses, as
-// a slice of that one path.
-func ownIpPacketFlow(ipPath *IpPath) (ipPacketFlowKey, []IpPath, bool) {
-	key, ok := ipPacketFlowKeyFromPath(ipPath)
-	if !ok {
-		return ipPacketFlowKey{}, nil, false
-	}
-
-	var ipByteCount int
-	switch ipPath.Version {
-	case 4:
-		ipByteCount = net.IPv4len
-	case 6:
+// Returns the path, which has a flow key (ipPacketFlowKeyFromPath), with owned
+// canonical addresses, as a slice of that one path.
+func ownIpPacketPath(ipPath *IpPath) []IpPath {
+	ipByteCount := net.IPv4len
+	if ipPath.Version == 6 {
 		ipByteCount = net.IPv6len
 	}
 	sourceIp := ipPath.SourceIp[len(ipPath.SourceIp)-ipByteCount:]
@@ -307,7 +301,7 @@ func ownIpPacketFlow(ipPath *IpPath) (ipPacketFlowKey, []IpPath, bool) {
 	copy(ipBacking[ipByteCount:], destinationIp)
 	ownedIpPaths[0].SourceIp = ipBacking[:ipByteCount:ipByteCount]
 	ownedIpPaths[0].DestinationIp = ipBacking[ipByteCount:]
-	return key, ownedIpPaths, true
+	return ownedIpPaths
 }
 
 // Adds a parsed packet while retaining the first-seen group and in-flow
@@ -344,34 +338,69 @@ func appendIpPacketGroupBounded(
 		return false
 	}
 	group := groupsByKey[key]
-	if group != nil &&
-		((0 < maxPacketCount && maxPacketCount <= len(group.packets)) ||
-			(0 < maxByteCount && 0 < group.byteCount &&
-				maxByteCount < group.byteCount+ByteCount(len(packet)))) {
-		group = nil
-	}
-	if group == nil {
-		// An existing group already owns its canonical addresses. Copy them
-		// only at a new group boundary, not once for every appended packet.
-		_, ownedIpPaths, ok := ownIpPacketFlow(ipPath)
-		if !ok {
-			return false
-		}
-		group = &ipPacketGroup{
-			ipPath:   &ownedIpPaths[0],
-			packets:  [][]byte{packet},
-			ipPaths:  ownedIpPaths,
-			payloads: [][]byte{payload},
-		}
+	if group == nil || !group.hasRoom(packet, maxPacketCount, maxByteCount) {
+		group = newIpPacketGroup(ipPath, payload, packet)
 		groupsByKey[key] = group
 		*groups = append(*groups, group)
-	} else {
-		group.packets = append(group.packets, packet)
-		group.ipPaths = append(group.ipPaths, *ipPath)
-		group.payloads = append(group.payloads, payload)
+		return true
 	}
-	group.byteCount += ByteCount(len(packet))
+	group.add(ipPath, payload, packet)
 	return true
+}
+
+// A group of one packet, whose path has a flow key (ipPacketFlowKeyFromPath).
+func newIpPacketGroup(ipPath *IpPath, payload []byte, packet []byte) *ipPacketGroup {
+	ownedIpPaths := ownIpPacketPath(ipPath)
+	return &ipPacketGroup{
+		ipPath:    &ownedIpPaths[0],
+		packets:   [][]byte{packet},
+		ipPaths:   ownedIpPaths,
+		payloads:  [][]byte{payload},
+		byteCount: ByteCount(len(packet)),
+	}
+}
+
+// Whether packet fits the group's bounds; non-positive bounds do not apply.
+func (self *ipPacketGroup) hasRoom(packet []byte, maxPacketCount int, maxByteCount ByteCount) bool {
+	return !((0 < maxPacketCount && maxPacketCount <= len(self.packets)) ||
+		(0 < maxByteCount && 0 < self.byteCount &&
+			maxByteCount < self.byteCount+ByteCount(len(packet))))
+}
+
+// Adds a later packet of the group's flow. The group already owns its
+// canonical addresses: they are copied only at a new group, not once for
+// every packet.
+func (self *ipPacketGroup) add(ipPath *IpPath, payload []byte, packet []byte) {
+	self.packets = append(self.packets, packet)
+	self.ipPaths = append(self.ipPaths, *ipPath)
+	self.payloads = append(self.payloads, payload)
+	self.byteCount += ByteCount(len(packet))
+}
+
+// The newest group of each flow of one batch, by flow key: open addressed
+// positions in the batch's groups, plus one, 0 where free. The slots are a
+// power of two and at least twice the batch's packets, so a free one ends
+// every probe. A map of the keys and groups took 240 bytes a flow of a burst
+// of new flows, one packet each, for as long as the grouping ran.
+type ipPacketGroupIndex []uint32
+
+// The slots a batch of up to 64 packets needs, which fit its caller's stack.
+const ipPacketGroupIndexStackSlotCount = 128
+
+var ipPacketGroupIndexSeed = maphash.MakeSeed()
+
+// The slot of the flow's newest group, or the free slot for its first.
+func (self ipPacketGroupIndex) slot(groups []*ipPacketGroup, key ipPacketFlowKey) *uint32 {
+	mask := uint64(len(self) - 1)
+	for i := maphash.Comparable(ipPacketGroupIndexSeed, key) & mask; ; i = (i + 1) & mask {
+		slot := &self[i]
+		if *slot == 0 {
+			return slot
+		}
+		if groupKey, _ := ipPacketFlowKeyFromPath(groups[*slot-1].ipPath); groupKey == key {
+			return slot
+		}
+	}
 }
 
 // Groups parseable packets by exact directional five-tuple. Groups retain
@@ -395,24 +424,33 @@ func groupIpPacketsBoundedIndexed(
 	maxByteCount ByteCount,
 	packetIndexes map[*ipPacketGroup][]int,
 ) (groups []*ipPacketGroup, rejected [][]byte) {
-	groupsByKey := map[ipPacketFlowKey]*ipPacketGroup{}
+	var slots [ipPacketGroupIndexStackSlotCount]uint32
+	index := ipPacketGroupIndex(slots[:])
+	if len(index) < 2*len(packets) {
+		index = make(ipPacketGroupIndex, 1<<bits.Len(uint(2*len(packets)-1)))
+	}
 	for packetIndex, packet := range packets {
 		var ipPath IpPath
 		payload, err := parseIpPathWithPayloadBorrowed(packet, &ipPath)
-		if err != nil ||
-			!appendIpPacketGroupBounded(
-				&groups,
-				groupsByKey,
-				&ipPath,
-				payload,
-				packet,
-				maxPacketCount,
-				maxByteCount,
-			) {
+		key, ok := ipPacketFlowKey{}, false
+		if err == nil {
+			key, ok = ipPacketFlowKeyFromPath(&ipPath)
+		}
+		if !ok {
 			rejected = append(rejected, packet)
-		} else if packetIndexes != nil {
-			key, _ := ipPacketFlowKeyFromPath(&ipPath)
-			group := groupsByKey[key]
+			continue
+		}
+		slot := index.slot(groups, key)
+		var group *ipPacketGroup
+		if *slot != 0 && groups[*slot-1].hasRoom(packet, maxPacketCount, maxByteCount) {
+			group = groups[*slot-1]
+			group.add(&ipPath, payload, packet)
+		} else {
+			group = newIpPacketGroup(&ipPath, payload, packet)
+			groups = append(groups, group)
+			*slot = uint32(len(groups))
+		}
+		if packetIndexes != nil {
 			packetIndexes[group] = append(packetIndexes[group], packetIndex)
 		}
 	}
