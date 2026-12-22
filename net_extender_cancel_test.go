@@ -133,3 +133,39 @@ func TestExtenderDialToASilentExtenderEndsWithItsContext(t *testing.T) {
 		})
 	}
 }
+
+// A phase without a deadline of its own leaves the connection's as the caller
+// set it, also when its context ends.
+//
+// Root cause: the cancel's end of the phase cleared the deadline it had moved,
+// though no phase deadline was set and the connection's was the caller's.
+func TestConnPhaseWithoutADeadlineLeavesTheCallersAlone(t *testing.T) {
+	setCount := 0
+	setDeadline := func(deadline time.Time) error {
+		setCount += 1
+		if deadline.IsZero() {
+			t.Error("CALLER_DEADLINE_CLEARED: the phase cleared a deadline it did not set")
+		}
+		return nil
+	}
+	if err := withConnPhaseDeadline(context.Background(), setDeadline, 0, func() error { return nil }); err != nil || setCount != 0 {
+		t.Errorf("the phase set the deadline %d times: %v", setCount, err)
+	}
+	for _, phaseErr := range []error{io.ErrUnexpectedEOF, nil} {
+		ctx, cancel := context.WithCancel(context.Background())
+		interrupted := make(chan struct{})
+		err := withConnPhaseDeadline(ctx, func(deadline time.Time) error {
+			if !deadline.IsZero() {
+				close(interrupted)
+			}
+			return setDeadline(deadline)
+		}, 0, func() error {
+			cancel()
+			<-interrupted
+			return phaseErr
+		})
+		if !errors.Is(err, context.Canceled) || phaseErr != nil && !errors.Is(err, phaseErr) {
+			t.Errorf("the interrupted phase's error is %v, want its own, %v, and the cancel", err, phaseErr)
+		}
+	}
+}

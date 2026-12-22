@@ -39,7 +39,8 @@ func withConnWritePhaseDeadline(
 // progress sees no context, so the end of ctx moves the deadline into the
 // past: a dial whose owner closed would otherwise hold its connection and its
 // memory for the rest of the phase's budget on a peer that went silent. The
-// deadline is cleared before it returns.
+// phase's own deadline is cleared before it returns. Without one the caller's
+// stays, and once ctx ended the past one, which an error then says.
 func withConnPhaseDeadline(
 	ctx context.Context,
 	setDeadline func(deadline time.Time) error,
@@ -68,13 +69,14 @@ func withConnPhaseDeadline(
 		setDeadline(time.Unix(1, 0))
 	})
 	defer func() {
-		ended := !stopInterrupt()
-		if ended {
+		if !stopInterrupt() {
 			<-interrupted
 			resultErr = joinCancelError(ctx, resultErr)
+			if resultErr == nil && !hasDeadline {
+				resultErr = context.Cause(ctx)
+			}
 		}
-		// without a deadline of the phase's own, one the caller set stays
-		if !hasDeadline && !ended {
+		if !hasDeadline {
 			return
 		}
 		clearErr := setDeadline(time.Time{})
