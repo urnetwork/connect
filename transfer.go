@@ -10463,9 +10463,10 @@ type noAckFastPathSnapshot struct {
 // What callers wrote against a snapshot's contract since the loop's last pass,
 // for the loop to apply. Successive writes against one snapshot share a
 // record: no caller write wakes the loop, so a record for each would grow by
-// 16 bytes a write for as long as nothing else did. The loop publishes a new
-// snapshot only after it applied the writes against the last one, so the
-// records are one or two.
+// 16 bytes a write for as long as nothing else did. There are usually one or
+// two records. Each further snapshot published within a pass (a contract
+// switch, its acknowledgement, a new writer) can add one, and so can a late
+// write against an older snapshot.
 type noAckFastPathAccounting struct {
 	snapshot   *noAckFastPathSnapshot
 	writeCount uint64
