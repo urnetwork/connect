@@ -357,6 +357,32 @@ func (self *quicSendFlight) waitIdle(ctx context.Context) error {
 	return self.wait(ctx, true, nil)
 }
 
+// waitSent waits until every root that writers have buffered has been sent, once
+// at least, whether or not it was acknowledged.
+func (self *quicSendFlight) waitSent(ctx context.Context) error {
+	for {
+		self.mutex.Lock()
+		done := self.pending == 0
+		err := self.err
+		if self.closed && err == nil {
+			err = net.ErrClosed
+		}
+		self.mutex.Unlock()
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-self.notify:
+		case <-self.failed:
+		}
+	}
+}
+
 func (self *quicSendFlight) requestStreamID() quic.StreamID {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()

@@ -218,8 +218,11 @@ func (self extenderQuicMemoryPolicy) acquire(ctx context.Context) (*platformTran
 		return nil, nil
 	}
 	reservation := self.budget.register(platformTransportBudgetExtender, self.byteCount, self.usesSlot)
-	if !reservation.TryAcquire() {
+	if !reservation.tryAcquireAfterClosing(ctx) {
 		reservation.Release()
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(errExtenderMemoryBudget, err)
+		}
 		return nil, errExtenderMemoryBudget
 	}
 	return reservation, nil
