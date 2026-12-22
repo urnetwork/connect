@@ -175,7 +175,7 @@ func testServiceRefreshSourceEligibility(t *testing.T, refused, cancelAtIndex, c
 		recorded := live && slices.Contains(owner.refusedRemoteIds, f.victim.Destination().Tail())
 		gated := f.update.synRetryHasRemoteRefusalWithLock()
 		f.stamp = f.update.discoveryAttemptStamp.Load()
-		f.attemptStarted = f.update.discoveryAttemptStarted
+		f.attemptStarted = f.update.discoveryAttemptStarted.time()
 		if owner != nil {
 			f.serial = owner.serial
 		}

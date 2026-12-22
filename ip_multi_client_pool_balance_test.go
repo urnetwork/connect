@@ -409,8 +409,8 @@ func TestMultiClientRejectedProductionRaceRetainsOriginalPacket(t *testing.T) {
 		windows:            map[WindowType]*multiClientWindow{WindowTypeQuality: window},
 		ip4PathUpdates:     map[Ip4Path]*multiClientChannelUpdate{},
 		ip6PathUpdates:     map[Ip6Path]*multiClientChannelUpdate{},
-		affinityIp4Paths:   map[Ip4Path]map[Ip4Path]time.Time{},
-		affinityIp6Paths:   map[Ip6Path]map[Ip6Path]time.Time{},
+		affinityIp4Paths:   affinityIndex[Ip4Path]{},
+		affinityIp6Paths:   affinityIndex[Ip6Path]{},
 		clientUpdates:      map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
 		reliabilityMetrics: newReliabilityMetrics(),
 	}

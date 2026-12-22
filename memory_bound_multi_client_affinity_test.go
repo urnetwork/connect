@@ -1,6 +1,6 @@
 // Memory bound of the remote multi client's affinity index
 // (ip_remote_multi_client.go affinityIp4Paths and affinityIp6Paths, with their
-// stale marks and join logs). A flow generation writes one entry, its tuple,
+// stale marks and join records). A flow generation writes one entry, its tuple,
 // in each affinity group it joins (sendUpdate, joinRenewedAffinityWithLock),
 // and the shared reaper removes the entries when it retires the generation
 // (detachFlowWithLock). A generation can be replaced at its tuple before the
@@ -12,7 +12,7 @@
 // between (a name the upgrade mux learned from DNS or a TLS ClientHello), the
 // old generation's entries in the groups it alone joined stay marked stale.
 // The reaper used to leave every entry of a replaced generation to its
-// replacement, so those stayed in the index, with their groups and join logs,
+// replacement, so those stayed in the index, with their groups and join records,
 // after both generations were gone, and every donor scan of such a group read
 // them in full; only Close and the index rebuild, which only turning hard
 // affinity off or on (AffinityMaxTime) makes, removed them. The reaper now
@@ -42,10 +42,10 @@ func TestMemoryBoundMultiClientAffinityEntriesFollowTheirGenerations(t *testing.
 	const replacementCount = 32
 	checkpoints := map[int]bool{8: true, replacementCount: true}
 	// The index against the live generations: its entries and stale marks,
-	// its groups and join logs, the groups the live generations joined, and
+	// its groups and join records, the groups the live generations joined, and
 	// the entries that name no live generation in its own group.
 	type indexCount struct {
-		entries, staleMarks, groups, joinLogs     int
+		entries, staleMarks, groups, records      int
 		liveGenerations, liveMemberships, orphans int
 	}
 	// reported after every case has run: a failure inside a bubble ends the
@@ -90,11 +90,11 @@ func TestMemoryBoundMultiClientAffinityEntriesFollowTheirGenerations(t *testing.
 					switch version {
 					case 4:
 						update := multiClient.ip4PathUpdates[path.ToIp4Path()]
-						_, joined := multiClient.affinityIp4Paths[group.ToIp4Path()][path.ToIp4Path()]
+						joined := multiClient.affinityIp4Paths[group.ToIp4Path()].has(path.ToIp4Path())
 						return update, update != nil && multiClient.flowUpdates[update], joined
 					default:
 						update := multiClient.ip6PathUpdates[path.ToIp6Path()]
-						_, joined := multiClient.affinityIp6Paths[group.ToIp6Path()][path.ToIp6Path()]
+						joined := multiClient.affinityIp6Paths[group.ToIp6Path()].has(path.ToIp6Path())
 						return update, update != nil && multiClient.flowUpdates[update], joined
 					}
 				}
@@ -120,9 +120,10 @@ func TestMemoryBoundMultiClientAffinityEntriesFollowTheirGenerations(t *testing.
 					}
 					switch version {
 					case 4:
-						c.groups, c.joinLogs = len(multiClient.affinityIp4Paths), len(multiClient.affinityIp4JoinLogs)
-						for group, paths := range multiClient.affinityIp4Paths {
-							for path := range paths {
+						c.groups = len(multiClient.affinityIp4Paths)
+						for group, entries := range multiClient.affinityIp4Paths {
+							c.records += entries.recordCount()
+							for path := range entries.entries() {
 								c.entries += 1
 								if update := multiClient.ip4PathUpdates[path]; !live(update) || !update.affinityIp4Paths.has(group) {
 									c.orphans += 1
@@ -133,9 +134,10 @@ func TestMemoryBoundMultiClientAffinityEntriesFollowTheirGenerations(t *testing.
 							c.staleMarks += len(stalePaths)
 						}
 					default:
-						c.groups, c.joinLogs = len(multiClient.affinityIp6Paths), len(multiClient.affinityIp6JoinLogs)
-						for group, paths := range multiClient.affinityIp6Paths {
-							for path := range paths {
+						c.groups = len(multiClient.affinityIp6Paths)
+						for group, entries := range multiClient.affinityIp6Paths {
+							c.records += entries.recordCount()
+							for path := range entries.entries() {
 								c.entries += 1
 								if update := multiClient.ip6PathUpdates[path]; !live(update) || !update.affinityIp6Paths.has(group) {
 									c.orphans += 1
@@ -217,12 +219,12 @@ func TestMemoryBoundMultiClientAffinityEntriesFollowTheirGenerations(t *testing.
 						continue
 					}
 					c := count()
-					t.Logf("v%d %s: after %d replacements the index holds %d entries (%d stale) in %d groups with %d join logs, for %d live generations in %d groups; %d entries name no live generation of their group",
-						version, replacement, round, c.entries, c.staleMarks, c.groups, c.joinLogs, c.liveGenerations, c.liveMemberships, c.orphans)
+					t.Logf("v%d %s: after %d replacements the index holds %d entries (%d stale) in %d groups with %d join records, for %d live generations in %d groups; %d entries name no live generation of their group",
+						version, replacement, round, c.entries, c.staleMarks, c.groups, c.records, c.liveGenerations, c.liveMemberships, c.orphans)
 					if c.liveGenerations != 1 {
 						t.Fatalf("v%d %s: after %d replacements %d live generations, want the tuple's one", version, replacement, round, c.liveGenerations)
 					}
-					if 0 < c.orphans || c.liveMemberships < c.entries || c.entries < c.staleMarks || c.liveMemberships < c.groups || c.groups != c.joinLogs {
+					if 0 < c.orphans || c.liveMemberships < c.entries || c.entries < c.staleMarks || c.liveMemberships < c.groups || c.entries != c.records {
 						overBound = append(overBound, fmt.Sprintf("v%d %s: after %d replacements the index holds %d entries (%d stale) in %d groups for %d live generations in %d groups: %d name no live generation of their group",
 							version, replacement, round, c.entries, c.staleMarks, c.groups, c.liveGenerations, c.liveMemberships, c.orphans))
 					}

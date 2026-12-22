@@ -41,7 +41,7 @@ func newDnsRaceTest(t *testing.T) *dnsRaceTest {
 	}
 	parent.ip4PathUpdates = map[Ip4Path]*multiClientChannelUpdate{path.ToIp4Path(): update}
 	parent.flowUpdates = map[*multiClientChannelUpdate]bool{update: true}
-	update.activityTime = time.Now()
+	update.activityTime = monotonicTimeOf(time.Now())
 	question := dnsmessage.Question{
 		Name: dnsmessage.MustNewName("race-delay.example."),
 		Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,

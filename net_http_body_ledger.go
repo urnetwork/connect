@@ -535,6 +535,7 @@ func newEvalResultFromHttpResponseWithLedger(response *http.Response, err error,
 			bodyBytes, readErr := readHttpResponseBodyReserved(response, maxBodyBytes, ledger)
 			if readErr == nil {
 				result.bodyBytes = bodyBytes
+				result.bodyRead = true
 			}
 			return readErr
 		}
