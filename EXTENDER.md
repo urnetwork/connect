@@ -4135,7 +4135,10 @@ pipe, is a vantage of its own. `SampleRecords(count, own, vantage)` serves the
 extender's own record first when it is open, then the epoch's order of the
 vantage's partition interleaved by family (`balanceRecordsByIpFamily`, which
 keeps the order it is given); the stream forwards an applied open record only
-when `OpenPartitionContains(vantage, key)`, and every revocation. The sample
+when `OpenPartitionContains(vantage, key)`, and every revocation. The directory
+keeps that deal as its open records change
+(`net_extender_directory_feed_partition.go`), so the question, asked for each
+subscriber and each applied record, reads no other record. The sample
 and stream partition the same complete open pool, including the server's own
 record; placing that record first happens after partitioning and never changes
 the partition count. The sample

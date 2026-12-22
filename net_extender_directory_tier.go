@@ -370,6 +370,7 @@ func (self *ExtenderDirectory) enforceActiveRecordCapWithLock(now time.Time) (ch
 func (self *ExtenderDirectory) deleteKeyRecordWithLock(keyHex string) {
 	if keyRecord := self.keyHexRecords[keyHex]; keyRecord != nil {
 		self.tierRemoveWithLock(keyHex, keyRecord)
+		self.feedPartitionRemoveWithLock(keyRecord)
 		self.held.keyRecordsByteCount -= keyRecord.heldByteCount
 		keyRecord.heldByteCount = 0
 	}
