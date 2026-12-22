@@ -10415,9 +10415,11 @@ paths:
           to a coin's shared deposit address whose amount is no open
           invoice's). `error.code` is `underpaid` for the first two. A UI
           shows the review copy for any value.
-        - `confirming`: at least 99.5% of `amount` arrived (or, after expiry,
-          a late payment worth the price at the rate of when it was first
-          seen), with fewer than `confirmations_required` confirmations.
+        - `confirming`: `amount` arrived, or a little less (or, after expiry,
+          a late payment worth the price, or a little less, at the rate of
+          when it was first seen), with fewer than `confirmations_required`
+          confirmations. A payment may be short by the larger of 1% of the
+          price and 5 US cents, and never by more than 5% of the price.
         - `seen`: something arrived, but less than that; `remaining` is how
           much more to send to the same address, before `expires_at`. A
           top-up to the same address counts toward the invoice.
