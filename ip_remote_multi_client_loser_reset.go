@@ -116,8 +116,8 @@ func (self *loserResetList) add(reset *loserReset) {
 	self.append(loserResetList{first: reset, last: reset})
 }
 
-// The refused resets, oldest first. Safe for concurrent use; its lock is a
-// leaf, held across no send.
+// The refused resets, oldest first. Safe for concurrent use; its lock is held
+// across no send, and only the worker's admission (hold) is taken under it.
 type loserResets struct {
 	stateLock sync.Mutex
 	held      loserResetList

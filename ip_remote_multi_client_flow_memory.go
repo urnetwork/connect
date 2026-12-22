@@ -25,6 +25,9 @@ import (
 //     source's queue does not charge, counted at their computed backing-class
 //     size when the retry is kept and given back with its credit
 //     (reserveFlowControlMemory);
+//   - a losing exit's reset that the exit refused (loserResetByteCount), counted
+//     when it is held and given back when it is given up, or when the group of
+//     the exit that took it ends (loserReset.release);
 //   - a provider probe (FlowProbeByteCount, and FlowProbeQuestionByteCount a
 //     DNS question it asks), counted when the probe registers and given back
 //     when its update closes;
