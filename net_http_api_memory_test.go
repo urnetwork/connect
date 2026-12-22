@@ -102,7 +102,7 @@ func TestApiRequestCountsItsMemoryAndWaitsForASlot(t *testing.T) {
 			go func() {
 				defer wait.Done()
 				var result map[string]any
-				if _, err := HttpGetWithStrategy(t.Context(), strategy, "https://api.example/synthetic", "", &result, NewNoopApiCallback[*map[string]any]()); err != nil {
+				if _, err := HttpGetWithStrategy(t.Context(), strategy, "https://api.example/key/synthetic", "", &result, NewNoopApiCallback[*map[string]any]()); err != nil {
 					failed.Add(1)
 				}
 			}()
@@ -236,7 +236,7 @@ func TestApiRequestsWithoutALimitGoOneAtATimeOverTheMemoryBackstopLine(t *testin
 		backstop, reading := newMemoryBackstopTest(1024, 0)
 		strategy.SetMemoryBackstop(backstop)
 		get := func(done chan<- error) {
-			_, err := HttpGetWithStrategyRaw(t.Context(), strategy, "https://api.example/synthetic", "")
+			_, err := HttpGetWithStrategyRaw(t.Context(), strategy, "https://api.example/key/synthetic", "")
 			done <- err
 		}
 
@@ -462,7 +462,7 @@ func TestApiRequestCountsNeverHoldBackTheirAnswers(t *testing.T) {
 		ctxs := make([]context.Context, requestCount)
 		ends := make([]func(), requestCount)
 		for i := range requestCount {
-			ctx, end, err := strategy.beginApiRequest(t.Context())
+			ctx, end, err := strategy.beginApiRequest(t.Context(), smallAnswerTestTarget, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -597,7 +597,7 @@ func TestApiRequestCopyCountsItsOwnMemoryAndStartsAtOnce(t *testing.T) {
 		copyByteCount := strategy.settings.ApiRequestCopyMemoryByteCount
 		share := strategy.responseBodyBudget.Load()
 
-		ctx, end, err := strategy.beginApiRequest(t.Context())
+		ctx, end, err := strategy.beginApiRequest(t.Context(), smallAnswerTestTarget, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -653,7 +653,7 @@ func TestApiRequestCopyStartsOnceTheBackstopReadsUnderItsLine(t *testing.T) {
 		strategy.SetMemoryBackstop(backstop)
 
 		// another request in flight
-		_, endOther, err := strategy.beginApiRequest(t.Context())
+		_, endOther, err := strategy.beginApiRequest(t.Context(), smallAnswerTestTarget, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -662,7 +662,7 @@ func TestApiRequestCopyStartsOnceTheBackstopReadsUnderItsLine(t *testing.T) {
 		timeout := 15 * time.Second
 		ctx, cancel := context.WithTimeout(t.Context(), timeout)
 		defer cancel()
-		ctx, end, err := strategy.beginApiRequest(ctx)
+		ctx, end, err := strategy.beginApiRequest(ctx, smallAnswerTestTarget, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -739,7 +739,7 @@ func TestApiRequestsOnADarkRouteStartTheirCopiesWithTheShareFull(t *testing.T) {
 			requests.Go(func() {
 				ctx, cancel := context.WithTimeout(t.Context(), timeout)
 				defer cancel()
-				ctx, end, err := strategy.beginApiRequest(ctx)
+				ctx, end, err := strategy.beginApiRequest(ctx, smallAnswerTestTarget, 0)
 				if err != nil {
 					failedCount.Add(1)
 					return
@@ -791,7 +791,7 @@ func TestApiDiscoveryTakesASlotOfTheRequestsLimit(t *testing.T) {
 		slotCount := strategy.settings.apiRequestMaxCount(ledger.TotalByteCount())
 		ends := []func(){}
 		for range slotCount {
-			_, end, err := strategy.beginApiRequest(t.Context())
+			_, end, err := strategy.beginApiRequest(t.Context(), smallAnswerTestTarget, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -910,7 +910,7 @@ func TestApiRequestWaitingForItsSlotHoldsNothingItBuilt(t *testing.T) {
 		slotCount := strategy.settings.apiRequestMaxCount(ledger.TotalByteCount())
 		ends := []func(){}
 		for range slotCount {
-			_, end, err := strategy.beginApiRequest(t.Context())
+			_, end, err := strategy.beginApiRequest(t.Context(), smallAnswerTestTarget, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -974,7 +974,7 @@ func TestApiRequestWaitingForItsSlotHoldsNothingItBuilt(t *testing.T) {
 				t.Fatalf("%s: answered without reading its client info for its headers", c.method)
 			}
 			// the slot taken back, so the next request waits
-			_, end, err := strategy.beginApiRequest(t.Context())
+			_, end, err := strategy.beginApiRequest(t.Context(), smallAnswerTestTarget, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

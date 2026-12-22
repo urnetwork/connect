@@ -87,6 +87,7 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ApiTlsHandshakeMemoryByteCount: 176 * 1024,
 		// 32 requests at the iOS 1-MiB connect ledger (see the field)
 		ApiRequestConcurrencyLedgerMultiple: 2,
+		SmallApiAnswerByteCount:             8 * 1024,
 
 		GetRetryCount:               1,
 		GetRetryStatusCodes:         []int{http.StatusBadGateway, http.StatusServiceUnavailable},
@@ -412,7 +413,7 @@ type ClientStrategySettings struct {
 	// What a read of a response body with no Content-Length reserves from the
 	// owner's body ledger before it reads (SetResponseBodyBudget,
 	// net_http_body_ledger.go); past it the read grows with reservations that
-	// do not wait, and a growth the share refuses waits for the share's
+	// do not wait, and a growth the share refuses waits for the strategy's
 	// overflow turn, which one read at a time holds to read on past the
 	// share. 64 KiB: a page of JSON, past which a read may wait for the turn.
 	// Non-positive reserves only the read's first buffer, 512 bytes.
@@ -425,7 +426,7 @@ type ClientStrategySettings struct {
 	// holders, such as the owner's carrier dials, which always keep room. A
 	// Content-Length past the share reserves the share, and the rest is
 	// counted; a body of unknown length grows within it, and past it only
-	// while it holds the share's overflow turn, one read at a time, so the
+	// while it holds the strategy's overflow turn, one read at a time, so the
 	// reads hold at most the share and one body (MaxHttpResponseBodyBytes)
 	// past it. Its size is also the room of the exits' setups
 	// (ApiMultiClientGeneratorSettings.ExitSetupMemoryByteCount), one at a
@@ -473,6 +474,14 @@ type ClientStrategySettings struct {
 	// Non-positive sets no limit; over the owner's memory backstop's line the
 	// requests then still go one at a time.
 	ApiRequestConcurrencyLedgerMultiple float64
+	// What the answer to a request known to have a small one, a contract's, a
+	// window client's, a client key's or a hello's, is counted up to and read
+	// without waiting for room (net_http_answer_places.go), so that it never
+	// holds its connection's receive window; past it, it waits as the others.
+	// The other requests go a few at a time, as many as the API share holds
+	// reads, and their answers wait. 8 KiB: a contract's answer is 3 to 5 KiB, a
+	// mint's about 2. Non-positive makes every answer a large one.
+	SmallApiAnswerByteCount ByteCount
 	// What a new connection of the strategy's API clients holds in the API
 	// share while it dials (net_http_api_memory.go): its TLS 1.3 handshake
 	// with the hybrid key share and its HTTP/2 setup. 176 KiB: on the iOS
@@ -2361,7 +2370,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 	// first. Every other race, a POST's hello race included, reads delivery
 	// alone: an answer never stands in for a POST's hello.
 
-	handleCtx, handleCancel := context.WithTimeout(ctx, self.settings.RequestTimeout)
+	handleCtx, handleCancel := context.WithTimeout(ctx, apiRequestTimeout(ctx, self.settings.RequestTimeout))
 	bounds := newApiRaceBounds(self, webSocketOnly)
 	// Every parallel attempt remains owned by this call until its eval stack
 	// returns. Cancellation only asks a dial to stop; it is not completion.
@@ -3209,8 +3218,9 @@ func (self *ClientStrategy) serialEval(ctx context.Context, eval func(ctx contex
 // HTTP can distinguish a stalled route from a request already written;
 // other evaluators retain their complete-attempt timeout semantics.
 // `requestTimeout` bounds the whole evaluation: the strategy's RequestTimeout,
-// or the longer budget of a request's own (httpSerial). The hellos it races
-// keep the strategy's.
+// or the longer budget of a request's own (httpSerial), less what the request
+// waited for its place (apiRequestTimeout). The hellos it races keep the
+// strategy's.
 //
 // A round of attempts that gets no answer is followed by a parallel hello and
 // another round, the first at once and each later one paced from the start of
@@ -3231,7 +3241,7 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 	tryVerifiedOrigin func(context.Context) *evalResult,
 	hedge bool,
 ) (selected *evalResult) {
-	handleCtx, handleCancel := context.WithTimeout(ctx, requestTimeout)
+	handleCtx, handleCancel := context.WithTimeout(ctx, apiRequestTimeout(ctx, requestTimeout))
 	// merge handleCtx with self.ctx. A registration on self.ctx rather than a
 	// goroutine parked for the call: the callback starts only if the strategy
 	// is canceled first. The bridge is function-owned; join a started callback
@@ -5467,7 +5477,7 @@ func httpPostWithStrategyRaw(
 	// from here until it returns, or until its call decodes the answer
 	// (net_http_api_memory.go). Taken before the request is built, so a
 	// request waiting for its slot holds nothing of its own
-	memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
+	memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx, parsedUrl, requestTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -5709,7 +5719,7 @@ func HttpGetWithStrategyRaw(
 		// is built, so a
 		// request waiting for its slot holds nothing of its own
 		r, err := func() (*httpResult, error) {
-			memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx)
+			memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx, parsedUrl, 0)
 			if err != nil {
 				return nil, err
 			}
