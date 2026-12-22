@@ -138,6 +138,23 @@ class SpecTest(unittest.TestCase):
         self.assertIn(pack, card["description"])
         self.assertIn("item_unavailable", card["description"])
 
+    def test_card_plan_is_sold_beside_another_plan(self):
+        # server controller/subscription_stripe_paid_ahead.go: a card plan is
+        # refused only beside a card plan, and starts after the days already
+        # paid for. What was paid has a field of its own in the balance, since
+        # clients name the payment
+        balance = self.spec["components"]["schemas"]["SubscriptionBalanceResult"]
+        for field in ("crypto_other_plan", "card_other_plan", "gamma_other_plan"):
+            with self.subTest(field=field):
+                self.assertEqual("#/components/schemas/CryptoOtherPlan", balance["properties"][field]["$ref"])
+                self.assertNotIn(field, balance["required"])
+        self.assertEqual("date-time", balance["properties"]["paid_time_end"]["format"])
+        self.assertNotIn("paid_time_end", balance["required"])
+        for path in ("/stripe/create-checkout-session", "/subscription/stripe/payment-sheet"):
+            with self.subTest(path=path):
+                description = " ".join(self.spec["paths"][path]["post"]["description"].split())
+                self.assertIn("sold beside any plan that is not a card plan", description)
+
     def test_gamma_documents_already_subscribed_and_the_deletion_refusal(self):
         # server controller/gamma_controller.go: a Gamma plan is sold beside
         # another Pro plan and starts after its paid days (the owner,
@@ -154,7 +171,7 @@ class SpecTest(unittest.TestCase):
         self.assertIn("already_subscribed", intent["description"])
         self.assertIn("replaces it", intent["description"])
         self.assertIn("sold beside any other plan", " ".join(intent["description"].split()))
-        self.assertIn("`crypto_other_plan`", intent["description"])
+        self.assertIn("`gamma_other_plan`", intent["description"])
         examples = intent["responses"]["200"]["content"]["application/json"]["examples"]
         self.assertEqual("already_subscribed", examples["renewalBeingCharged"]["value"]["error"]["code"])
         self.assertNotIn("otherProRenews", examples)

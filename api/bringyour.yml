@@ -6723,7 +6723,7 @@ paths:
           already paid for end, or at the payment when that is later. A free
           trial delays nothing. Once the plan is paid, the server turns the
           renewal of the other plan off where it can (a card or Google Play
-          plan); `crypto_other_plan` in /subscription/balance names it, and
+          plan); `gamma_other_plan` in /subscription/balance names it, and
           says when only the customer can cancel it (the App Store).
         - A plan bought while the network's Gamma renewal (or an automatic
           upgrade at the client limit) waits to be charged replaces it: the
@@ -11595,6 +11595,15 @@ paths:
         The subscription is granted by the `invoice.paid` webhook, never by the
         client; the client only polls /subscription/balance afterwards.
 
+        A plan is sold beside any plan that is not a card plan, and refused
+        beside one (`already_subscribed`). Its first period starts when the
+        days the network has already paid for end, or at the payment when that
+        is later, and Stripe's next charge moves to the end of that period. A
+        free trial delays nothing. The server then turns the renewal of the
+        other plan off where it can (Google Play, Gamma); `card_other_plan` in
+        /subscription/balance names it, and says when only the customer can
+        cancel it (the App Store).
+
         A legacy guest network (no sign-in method) is refused with
         `error.code` `guest_sign_in_required` (PurchaseError). Every other
         refusal carries its own code too, for example `already_subscribed`,
@@ -14957,6 +14966,10 @@ paths:
         The charged tier is finalized from the card's billing country before
         the trial ends and the tier is recorded on the subscription.
         Calling again replaces a pending, unfinished sheet.
+
+        A plan is sold beside any plan that is not a card plan, with its days
+        and next charge after the ones already paid for, as in
+        /stripe/create-checkout-session.
 
         A legacy guest network (no sign-in method) is refused with
         `error.code` `guest_sign_in_required` (PurchaseError). Every other
@@ -21526,12 +21539,30 @@ components:
         crypto_other_plan:
           description: |
             Another Pro plan of the network that renewed when a plan it paid
-            for with a coin or with gamma was credited: turned off by the
-            server, or for the customer to
-            cancel. Absent before the credit, when no other plan renewed, when
-            the customer had canceled it already, and from older servers. With
-            several plans, one that still renews is named first.
+            for with a coin was credited: turned off by the server, or for the
+            customer to cancel. Absent before the credit, when no other plan
+            renewed, when the customer had canceled it already, and from older
+            servers. With several plans, one that still renews is named first.
           $ref: "#/components/schemas/CryptoOtherPlan"
+        card_other_plan:
+          description: |
+            The same after a card plan was credited; its `credit_time` is that
+            of the card payment.
+          $ref: "#/components/schemas/CryptoOtherPlan"
+        gamma_other_plan:
+          description: |
+            The same after a plan paid with gamma was credited; its
+            `credit_time` is that of the gamma payment.
+          $ref: "#/components/schemas/CryptoOtherPlan"
+        paid_time_end:
+          type: string
+          format: date-time
+          description: |
+            When a plan bought now by card, with a coin or with gamma would
+            start, while Pro the network has already paid for pushes it back.
+            Absent when nothing does (no plan, or only a free trial, a free
+            grant or a grace period), and from older servers. A store purchase
+            starts when it is made.
 
     Subscription:
       type: object
@@ -21944,8 +21975,9 @@ components:
             bought on it. Add a sign-in method (POST /auth/add-auth) first;
             the apps open their add-sign-in sheet. Store-verified purchases
             and webhooks are never refused this way.
-            `already_subscribed`: the network already has an active Pro
-            subscription; nothing was charged.
+            `already_subscribed`: the network already has a card plan, or
+            Stripe still bills one; nothing was charged. Any other plan is no
+            reason to refuse one.
             `plan_unavailable`: the plan cannot be sold now (no price or
             product is configured for it).
             `item_unavailable`: the data pack cannot be sold now.
@@ -30650,8 +30682,8 @@ components:
     CryptoOtherPlan:
       type: object
       description: |
-        A plan that renews beside a credited crypto plan, or one paid with
-        gamma. The server turns its renewal off where it can (a card plan or
+        A plan that renews beside another one that was just credited. The
+        server turns its renewal off where it can (a card plan or
         trial, Google Play, Gamma); only the customer can cancel one in the App
         Store.
       required:
@@ -30683,7 +30715,7 @@ components:
           type: string
           format: date-time
           description: |
-            When the crypto payment was credited. The same for every answer
+            When the new plan's payment was credited. The same for every answer
             about it, so a client can remember that a notice was closed.
         end_time:
           type: string
