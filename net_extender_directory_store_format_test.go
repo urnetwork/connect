@@ -185,7 +185,7 @@ func newTestFormatDirectory(
 	directory.RecordFailure(manualIp, ExtenderConnectModeQuic)
 	directory.SetInUse(feedIp, 1)
 	directory.SetLocationHint("de", testPathPoint(52.5, 13.4), testPathPoint(37.5, -122))
-	directory.Close()
+	directory.endSaveLoop()
 	// the root keys go, so a directory that loads the store is judged alike
 	func() {
 		directory.stateLock.Lock()
@@ -604,7 +604,7 @@ func TestExtenderDirectorySaveEncodesAReplacedMessageAgain(t *testing.T) {
 		settings.MaxExpiredRecordCount = 0
 	})
 	// the saves below are this test's alone
-	directory.Close()
+	directory.endSaveLoop()
 	publicKey := newTestExtenderKey(t)
 	keyHex := hex.EncodeToString(publicKey)
 	ip := testExtenderAddress("192.0.2.40")

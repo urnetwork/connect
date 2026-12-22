@@ -170,26 +170,36 @@ func (self *multiClientChannelUpdate) affinitySourceFenced(client *multiClientCh
 // group contract as native application sends; a stale producer is refused by
 // closed enrollment before Transfer custody, without revoking accepted owners.
 func (self *multiClientChannelUpdate) sendAffinityControl(client *multiClientChannel, packet []byte, timeout time.Duration, openings ...*nativeRaceOpening) bool {
+	group := &parsedPacketGroup{}
+	if len(openings) == 1 {
+		group.nativeRaceReset = openings[0]
+	}
+	return self.sendAffinityControlGroup(client, group, packet, timeout)
+}
+
+// As sendAffinityControl, as group, whose evidence the caller set.
+func (self *multiClientChannelUpdate) sendAffinityControlGroup(client *multiClientChannel, group *parsedPacketGroup, packet []byte, timeout time.Duration) bool {
 	if self == nil || client == nil || client.client == nil {
 		return false
 	}
+	self.stateLock.Lock()
+	group.collapseAdmission = tcpCollapseAdmission{update: self, epoch: self.sequenceAdmissionEpoch}
+	self.stateLock.Unlock()
+	group.measurement = self.exitPinned
+	return client.sendControlGroup(group, packet, timeout)
+}
+
+// Sends the borrowed control as group, whose flow and evidence the caller set.
+// A control of a flow that has ended here has no flow to track it.
+func (self *multiClientChannel) sendControlGroup(group *parsedPacketGroup, packet []byte, timeout time.Duration) bool {
 	path, payload, err := ParseIpPathWithPayload(packet)
 	if err != nil || path.Protocol != IpProtocolTcp {
 		return false
 	}
-	self.stateLock.Lock()
-	admission := tcpCollapseAdmission{update: self, epoch: self.sequenceAdmissionEpoch}
-	self.stateLock.Unlock()
 	shared := MessagePoolShareReadOnly(packet)
-	group := &parsedPacketGroup{
-		ipPath: path, byteCount: ByteCount(len(shared)), collapseAdmission: admission,
-		measurement: self.exitPinned,
-		packets:     []parsedPacket{{packet: shared, ipPath: path, payload: payload, collapseAdmission: admission}},
-	}
-	if len(openings) == 1 {
-		group.nativeRaceReset = openings[0]
-	}
-	accepted, _ := client.SendGroupDetailedWithAck(group, timeout, true)
+	group.ipPath, group.byteCount = path, ByteCount(len(shared))
+	group.packets = []parsedPacket{{packet: shared, ipPath: path, payload: payload, collapseAdmission: group.collapseAdmission}}
+	accepted, _ := self.SendGroupDetailedWithAck(group, timeout, true)
 	if !accepted {
 		MessagePoolReturn(shared)
 	}

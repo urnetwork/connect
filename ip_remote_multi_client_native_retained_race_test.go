@@ -438,7 +438,7 @@ func testNativeRetainedRaceReset(t *testing.T, independent bool, orphan bool, co
 			t.Fatal("the generated loser reset did not retain its original source sequence and later ordinal")
 		}
 		opening := resetPack.group.nativeRaceReset
-		if opening == nil || opening.resetOrdinal != resetPack.ordinal || opening.winner != nil {
+		if opening == nil || opening.resetOrdinal != resetPack.ordinal || opening.winner.Value() != nil {
 			t.Fatal("the exact retained reset did not release its committed winner selection")
 		}
 		received := slowExit.received(path)

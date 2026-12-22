@@ -136,9 +136,14 @@ Two liveness clocks are deliberately **lifetime**, not windowed:
   exit. Note the receive bar has the windowed ceiling above — a value at or
   beyond ~31s silently never fires (`TestBlackholeReceiveTimeoutIsReachable`).
 - **`no-receive-syn`** (soft): the current connect attempt unanswered past
-  the connect bar with nothing received at all in the window. Reserved for
-  an exit that has established nothing; connect trouble on a live exit is
-  handled per-flow (dial-failure re-race) and by the dial-strike warning.
+  the connect bar with nothing received at all in the window. A delivery ends
+  the silence: only connects offered since the exit last delivered count, and
+  their clock starts over (`endConnectSilenceWithLock`), so an exit that
+  delivered once and then answers nothing is still convicted. Connect trouble
+  on a live exit is handled per-flow (dial-failure re-race) and by the
+  dial-strike warning. The unanswered connects must reach `MinBlackholeDestinations` distinct
+  destinations, each unanswered for the whole bar: the clock starts at the
+  connect to the last of them, not at the first (`connectClockFreshSince`).
 
 ### Gates: inadmissible evidence (`blackholeGates`)
 
