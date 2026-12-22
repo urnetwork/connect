@@ -8,8 +8,12 @@
 # TRY-IT steps in the pull request.
 #
 # Run: pwsh -NoProfile -File scripts/Provider_Install_Win32.test.ps1
+# On Windows also with the PowerShell 5.1 that comes with it:
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\Provider_Install_Win32.test.ps1
 $ErrorActionPreference = "Stop"
 $Failures = 0
+# 5.1 has no $IsWindows.
+$OnWindows = ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows)
 
 function Fail([string]$Message) {
     Write-Host "FAIL: $Message"
@@ -152,7 +156,7 @@ Check "bad digest" (Get-AssetSha256 ([pscustomobject]@{ digest = "sha512:00" }))
 
 # The installed provider checks both signatures ("provider check-release").
 # An older provider that exits 0 for any command is not a checker.
-if (-not $IsWindows) {
+if (-not $OnWindows) {
     . (Get-ScriptFunction "Provider_Install_Win32.ps1" @("Test-IsWindows", "Get-CheckingProvider", "Invoke-ProviderCheck", "Test-SignedFile", "Get-ReleaseSigKey", "Get-SumsSha256", "Get-SigOpenSsl", "Test-ReleaseSignature", "Test-FileSha256"))
     $Dir = Join-Path ([IO.Path]::GetTempPath()) -ChildPath "urnetwork-checker-$PID"
     $null = New-Item -ItemType Directory -Path $Dir -Force
@@ -520,4 +524,4 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_foreve
 Invoke-EndToEnd
 
 if ($Failures -gt 0) { Write-Host "Provider_Install_Win32: $Failures failure(s)"; exit 1 }
-Write-Host "Provider_Install_Win32: OK"
+Write-Host "Provider_Install_Win32: OK (PowerShell $($PSVersionTable.PSVersion))"
