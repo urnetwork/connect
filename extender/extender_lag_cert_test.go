@@ -247,6 +247,8 @@ type testLagApi struct {
 	reportResult          *extenderLagReportResult
 	// called as each post of the report route comes, before it is answered
 	beforeReportAnswer func()
+	// the requests made with another token than the operator takes
+	unauthorizedCount int
 }
 
 func newTestLagApi(t *testing.T) *testLagApi {
@@ -271,6 +273,9 @@ func (self *testLagApi) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	// every route of the lifecycle is under the activation credential
 	if r.Header.Get("Authorization") != "Bearer "+testLagJwt {
+		self.stateLock.Lock()
+		self.unauthorizedCount += 1
+		self.stateLock.Unlock()
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}

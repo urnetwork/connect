@@ -648,6 +648,10 @@ type ExtenderLagLifecycleSettings struct {
 	// The activation credential: the client jwt the activation posts with,
 	// read at each request so a refresh is picked up.
 	ByJwt func() string
+	// What the operator said of that token (connect.ExtenderTokenRefusal). While it is
+	// refused the certificate state is not read and no report is posted. Nil keeps the
+	// lifecycle's own.
+	TokenRefusal *connect.ExtenderTokenRefusal
 	// The strategy every request goes through, the activation's direct-only
 	// one. Nil does no request.
 	ClientStrategy *connect.ClientStrategy
@@ -786,6 +790,9 @@ func newExtenderLagLifecycle(server *ExtenderServer, settings *ExtenderLagLifecy
 	if copied.After == nil {
 		copied.After = time.After
 	}
+	if copied.TokenRefusal == nil {
+		copied.TokenRefusal = connect.NewExtenderTokenRefusal()
+	}
 	self.settings = &copied
 
 	if strings.TrimSpace(copied.ApiUrl) == "" || copied.ClientStrategy == nil {
@@ -894,7 +901,20 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 		return now.Add(settings.CertCheckTimeout), settings.CertPollMinBackoff
 	}
 
-	result, err := self.getCertificate()
+	byJwt := ""
+	if settings.ByJwt != nil {
+		byJwt = settings.ByJwt()
+	}
+	if settings.TokenRefusal.Refused(byJwt, now) {
+		// the look for another token is local. The first activation under one asks
+		// for a pass or carries a request, either of which has this read soon after
+		return now.Add(settings.CertCheckTimeout), settings.CertPollMinBackoff
+	}
+	result, err := self.getCertificate(byJwt)
+	if settings.TokenRefusal.Observe(byJwt, err, now) {
+		log.Printf("[extender] lag: the operator refused this host's token; the measurement certificate is not read until it changes")
+		return now.Add(settings.CertCheckTimeout), settings.CertPollMinBackoff
+	}
 	if err != nil {
 		// a read the close interrupted is no failure worth a line
 		if self.server.ctx.Err() == nil {
@@ -1084,13 +1104,9 @@ func (self *extenderLagLifecycle) installedPollTime(installed *extenderMeasureme
 
 // Reads the certificate state of this extender under the activation
 // credential (A8).
-func (self *extenderLagLifecycle) getCertificate() (*extenderMeasurementCertResult, error) {
+func (self *extenderLagLifecycle) getCertificate(byJwt string) (*extenderMeasurementCertResult, error) {
 	ctx, cancel := context.WithTimeout(self.server.ctx, self.settings.RequestTimeout)
 	defer cancel()
-	byJwt := ""
-	if self.settings.ByJwt != nil {
-		byJwt = self.settings.ByJwt()
-	}
 	certUrl := strings.TrimRight(strings.TrimSpace(self.settings.ApiUrl), "/") + ExtenderMeasurementCertPath
 	if publicKey := self.server.PublicKey(); 0 < len(publicKey) {
 		// a client may have activated more than one extender; the identity key
