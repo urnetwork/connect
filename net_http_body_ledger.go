@@ -168,10 +168,12 @@ func (self *ClientStrategy) ReleaseResponseBodyBudget(budget *TransferMemoryBudg
 // windows when it is built, so a change of the share that changes them drops
 // every dialer's pooled client, as a network change does: requests in flight
 // finish on their own connections, and the clients rebuild on next use with
-// the new windows. An owner that leaves with no next one drops them with the
-// windows unchanged, since the connections it leaves idle are memory too.
+// the new windows. So does an owner that leaves with no next one, though its
+// windows stay, since the connections it leaves idle are memory too, and one
+// that comes after such a time: answers from then that wait for room can have
+// filled a connection's receive window, and its own would not arrive on it.
 func (self *ClientStrategy) resetHttpClientsForResponseBodyShare(previous *responseBodyLedgerShare, next *responseBodyLedgerShare) {
-	if previous != nil && next.owned() && responseBodyWaitingReadCount(self.settings, previous) == responseBodyWaitingReadCount(self.settings, next) {
+	if previous.owned() && next.owned() && responseBodyWaitingReadCount(self.settings, previous) == responseBodyWaitingReadCount(self.settings, next) {
 		return
 	}
 	dialers := func() []*clientDialer {
