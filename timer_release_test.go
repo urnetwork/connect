@@ -9,6 +9,7 @@ package connect
 import (
 	"context"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -83,4 +84,18 @@ func TestClosedGeneratorGoesBesideItsParkedIdentityTimer(t *testing.T) {
 			t.Fatal("CLOSED_GENERATOR_HELD: a parked identity's timer keeps the closed generator live")
 		}
 	})
+}
+
+// The watchdog of a peer connection's teardown does not hold the peer.
+func TestClosedPeerConnGoesBesideItsTeardownWatchdog(t *testing.T) {
+	peer, watchdogTimer := func() (weak.Pointer[peerConn], *time.Timer) {
+		peer := &peerConn{log: NewNoopLogger(), key: peerConnKey{PeerId: NewId(), StreamId: NewId()}}
+		var stage atomic.Int32
+		watchdog := peer.startSlowTeardownWatchdog(&stage)
+		watchdog.StopAndWait()
+		return weak.Make(peer), watchdog.timer
+	}()
+	if !collectedBesideTimer(peer, watchdogTimer) {
+		t.Fatal("CLOSED_PEER_HELD: the teardown's watchdog keeps the closed peer live")
+	}
 }
