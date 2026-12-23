@@ -60,10 +60,8 @@ func (self *DohResult) addrEnd() time.Time {
 // itself. previous is the answer it replaces, which had its resolution ahead of
 // its end. With none of them left the site answers with other addresses each
 // time, and a resolution ahead of this answer's end would only move it sooner,
-// so it gets none. A later answer that shares an address gets one again.
-//
-// An address in use that no longer connects is still tried first until the site
-// drops it, which costs each dial one fallback delay.
+// so it gets none: such a site moves early once, not each time. A later answer
+// that shares an address gets one again.
 func (self *DohResult) follow(previous *DohResult) {
 	if len(previous.AddrExpirations) == 0 || len(self.AddrExpirations) == 0 {
 		return
@@ -72,14 +70,55 @@ func (self *DohResult) follow(previous *DohResult) {
 	if len(used) == 0 {
 		used = previous.Addrs()
 	}
-	kept := slices.DeleteFunc(slices.Clone(used), func(addr netip.Addr) bool {
+	gone := func(addr netip.Addr) bool {
 		_, ok := self.AddrExpirations[addr]
 		return !ok
-	})
+	}
+	self.failed = slices.DeleteFunc(slices.Clone(previous.failed), gone)
+	kept := slices.DeleteFunc(slices.Clone(used), gone)
 	if len(kept) == 0 {
 		self.refreshTaken = true
 	} else if len(kept) < len(self.AddrExpirations) {
 		self.kept = kept
+	}
+}
+
+// The addresses a dial tries before the answer's others: the kept ones but those
+// whose last connect failed, which take their drawn place among the others
+// until one connects again. Read under the cache's stateLock.
+func (self *DohResult) firstAddrs() []netip.Addr {
+	if len(self.kept) == 0 || len(self.failed) == 0 {
+		return self.kept
+	}
+	return slices.DeleteFunc(slices.Clone(self.kept), func(addr netip.Addr) bool {
+		return slices.Contains(self.failed, addr)
+	})
+}
+
+// dialed notes how the last connect of host to addr went (DohResult.failed).
+func (self *DohCache) dialed(host string, addr netip.Addr, connected bool) {
+	if self.settings.RefreshAheadFraction <= 0 {
+		return
+	}
+	recordType := "A"
+	if addr.Is6() {
+		recordType = "AAAA"
+	}
+	q := NewDohKey(recordType, host)
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	r := self.queryResultExpiration[q]
+	if r == nil {
+		return
+	}
+	if _, ok := r.AddrExpirations[addr]; !ok {
+		return
+	}
+	index := slices.Index(r.failed, addr)
+	if connected && 0 <= index {
+		r.failed = slices.Delete(r.failed, index, index+1)
+	} else if !connected && index < 0 {
+		r.failed = append(r.failed, addr)
 	}
 }
 

@@ -1421,8 +1421,8 @@ func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 // evidence the mux needs for its resolver health and block count.
 type dohLookupResult struct {
 	addrs []netip.Addr
-	// the ones of addrs a dial tries first (DohResult.kept), nil for no such
-	// order
+	// the ones of addrs a dial tries first (DohResult.firstAddrs), none for no
+	// such order
 	kept []netip.Addr
 	// records, or an authoritative no-record answer (NXDOMAIN, NODATA)
 	authoritative bool
@@ -2157,14 +2157,14 @@ func dohCacheEntryByteCount(key DohKey, result *DohResult) ByteCount {
 	return dohCacheEntryBaseByteCount +
 		ByteCount(len(key.RecordType)+len(key.Domain)) +
 		dohCacheAddressByteCount*ByteCount(len(result.AddrExpirations)) +
-		dohCacheKeptByteCount*ByteCount(len(result.kept)) +
+		dohCacheKeptByteCount*ByteCount(len(result.kept)+len(result.failed)) +
 		ByteCount(cap(result.Response))
 }
 
 // Estimates of Go object sizes, for dohCacheEntryByteCount: a DohResult with
 // its address map header and the cache map's slot for it, one address map
 // entry (a netip.Addr, a time.Time and the map's per-entry slack), and one
-// address of DohResult.kept.
+// address of DohResult.kept or DohResult.failed.
 const (
 	dohCacheEntryBaseByteCount ByteCount = 256
 	dohCacheAddressByteCount   ByteCount = 64
@@ -2605,7 +2605,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				hit = true
 				// a cached entry (records or an authoritative miss) is itself
 				// authoritative, and no network resolution produced it now
-				hitResult = dohLookupResult{addrs: r.Addrs(), kept: r.kept, authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				hitResult = dohLookupResult{addrs: r.Addrs(), kept: r.firstAddrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
 				refresh = self.takeRefreshLocked(q, r, now)
 				if refresh != nil {
 					refreshEnd = r.addrEnd()
@@ -3046,7 +3046,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 					return
 				}
 				r.follow(previous)
-				kept = r.kept
+				kept = r.firstAddrs()
 			}
 			// the answer is the newest, so the caps evict older ones first
 			self.storeLocked(q, r, now)
@@ -5738,9 +5738,14 @@ type DohResult struct {
 	// (DohCache.takeRefreshLocked), or gets none (follow). Guarded by the
 	// cache's stateLock.
 	refreshTaken bool
-	// The addresses a dial tries before the answer's others (follow). Set
-	// before the answer is cached and not changed after.
+	// The addresses that were in use before this answer (follow), which a dial
+	// tries before the others (firstAddrs). Set before the answer is cached and
+	// not changed after.
 	kept []netip.Addr
+	// The addresses whose last connect failed, or was overtaken by one that
+	// began later (DohCache.dialed). Noted only with a RefreshAheadFraction.
+	// Guarded by the cache's stateLock.
+	failed []netip.Addr
 	// A raw response entry (DohCache.storeForward): the response wire as it
 	// arrived at Time. nil for an address entry. A raw miss (NXDOMAIN, or
 	// NODATA with no answer record) keeps its response and is Valid as an

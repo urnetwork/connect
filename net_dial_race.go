@@ -409,6 +409,9 @@ func dialDohAddrsRace(
 		pending:       len(recordTypes),
 		host:          host,
 		firstIpFamily: firstIpFamily,
+		dialed: func(addr netip.Addr, connected bool) {
+			cache.dialed(host, addr, connected)
+		},
 	})
 }
 
@@ -420,10 +423,15 @@ type dialAddrResolution struct {
 	// 4 or 6 is attempted first; anything else starts the first usable
 	// answer at once.
 	firstIpFamily int
+	// Hears how the connect to an address went, nil for no one: that it
+	// connected, or that it failed or had no answer yet when one that began
+	// later connected. Any other attempt the race ends says nothing.
+	dialed func(addr netip.Addr, connected bool)
 }
 
 // dialRaceResult is one attempt's outcome inside dialAddrsRace.
 type dialRaceResult struct {
+	addr netip.Addr
 	conn net.Conn
 	err  error
 }
@@ -485,6 +493,9 @@ func dialAddrsRaceWithResolution(
 	authoritativeCount := 0
 	launched := 0
 	completed := 0
+	// the addresses of the attempts under way, in the order of their launch,
+	// for resolution.dialed
+	var waitingAddrs []netip.Addr
 	errs := make([]error, 0, len(addrs))
 	preferIpv6 := true
 	launchReady := true
@@ -529,12 +540,15 @@ func dialAddrsRaceWithResolution(
 		pendingAddrs = append(pendingAddrs[:index], pendingAddrs[index+1:]...)
 		preferIpv6 = !addr.Is6()
 		launched++
+		if resolution != nil && resolution.dialed != nil {
+			waitingAddrs = append(waitingAddrs, addr)
+		}
 		dialWorkers.Add(1)
 		go HandleError(func() {
 			defer dialWorkers.Done()
 			conn, err := dial(raceCtx, addr)
 			select {
-			case results <- dialRaceResult{conn: conn, err: err}:
+			case results <- dialRaceResult{addr: addr, conn: conn, err: err}:
 			case <-raceCtx.Done():
 				if conn != nil {
 					conn.Close()
@@ -595,7 +609,18 @@ func dialAddrsRaceWithResolution(
 			}
 		case result := <-results:
 			completed++
-			if result.err == nil && result.conn != nil {
+			connected := result.err == nil && result.conn != nil
+			// a dial that its caller ended says nothing of the address
+			if index := slices.Index(waitingAddrs, result.addr); 0 <= index && (connected || ctx.Err() == nil) {
+				if connected {
+					for _, addr := range waitingAddrs[:index] {
+						resolution.dialed(addr, false)
+					}
+				}
+				resolution.dialed(result.addr, connected)
+				waitingAddrs = slices.Delete(waitingAddrs, index, index+1)
+			}
+			if connected {
 				return result.conn, nil
 			}
 			if result.conn != nil {
