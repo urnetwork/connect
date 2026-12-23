@@ -4007,11 +4007,12 @@ paths:
       tags: [Other]
       summary: Ask the network's billing administrators for a compute plan
       description: |
-        Only an untagged member device can request a plan. Send the
-        action kind once. Do not include the work, an identity, a
-        recipient or a plan. The server chooses a suggestion for the
-        current network. Requests expire after seven days and are
-        cleared when covered. Sending a request cannot authorize a charge.
+        An untagged member device, or a member signed in on ur.io, can
+        request a plan. An API key cannot. Send the action kind once. Do
+        not include the work, an identity, a recipient or a plan. The
+        server chooses a suggestion for the current network. Requests
+        expire after seven days and are cleared when covered. Sending a
+        request cannot authorize a charge.
       operationId: computeRequest
       security:
         - BearerAuth: []
@@ -41857,6 +41858,27 @@ components:
             end_ms:
               type: integer
               format: int64
+        other_plan:
+          type: object
+          description: |
+            A compute plan that another store still bills. Its paid days
+            were added to this network's plan.
+          required: [tier, market, renewal, end_ms]
+          properties:
+            tier:
+              type: string
+            market:
+              type: string
+            renewal:
+              description: |
+                Whether it renews: `off`, `stopping` while its store is
+                asked, or `on` where only its holder can turn it off.
+              type: string
+              enum: [on, stopping, off]
+            end_ms:
+              description: When its paid time ends, or it renews.
+              type: integer
+              format: int64
         requests:
           type: array
           description: Outstanding requests visible only to an Owner or Billing admin.
@@ -42400,6 +42422,13 @@ components:
         retry_after_ms:
           description: Milliseconds before the same request goes again; 0 for none.
           type: integer
+          minimum: 0
+        max_nano_usd:
+          description: |
+            For an amount past a limit, the most that can be bought now, in
+            billionths of a US dollar; 0 for none.
+          type: integer
+          format: int64
           minimum: 0
 
     ComputeRefusal:
