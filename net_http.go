@@ -2014,6 +2014,9 @@ type evalResult struct {
 	materialize func() error
 	// the response's body was read to its end
 	bodyRead bool
+	// the pooled connection a GET's attempt was given, when the attempt failed
+	// because it was dead (httpAttemptConn.died), else nil
+	deadConn *clientHttpPoolConn
 	// The acquired HTTP owner stays with the lazy result through response
 	// consumption or cancellation, including results from removed dialers.
 	httpPool *clientHttpPool
@@ -2764,9 +2767,18 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			result.discardAfterContextCancellation()
 		}
 	}
+	// whether the request went again at once after a dead connection, and until
+	// that attempt's launch its route and the connection
+	redialed := false
+	var redialDialer *clientDialer
+	var deadConn *clientHttpPoolConn
 	// Launches the route's attempt in baseCtx, holding a copy slot already
 	// taken when withCopy, its place in the pacing taken now.
 	launchWithContext := func(baseCtx context.Context, route *apiRaceRoute, withCopy bool) {
+		if deadConn != nil && route.dialer == redialDialer {
+			baseCtx = withDeadConn(baseCtx, deadConn)
+			deadConn = nil
+		}
 		ticket := spare.ticket()
 		attemptCtx, attempt := bounds.newAttempt(baseCtx, route, withCopy)
 		p += 1
@@ -2779,6 +2791,18 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		launchWithContext(handleCtx, route, withCopy)
 	}
 	retirementRefreshed := false
+	// Whether the route of the attempt that ended in result goes back among the
+	// untried, first in line: a GET's whose pooled connection was dead, once a
+	// request (net_http_dead_connection.go).
+	redial := func(result *evalResult) bool {
+		if redialed || result == nil || result.deadConn == nil {
+			return false
+		}
+		redialed = true
+		redialDialer = result.dialer
+		deadConn = result.deadConn
+		return true
+	}
 
 	// keep trying as long as there is time left
 	for {
@@ -2857,6 +2881,9 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 						self.log.Infof("[net][p]select: %s = %s\n", result.dialer.String(), result.err)
 					}
 					result.releaseAfterUse(handleCtx)
+				}
+				if !gavePlace && redial(result) {
+					waitingRoutes = slices.Insert(waitingRoutes, 0, &apiRaceRoute{dialer: result.dialer})
 				}
 				if gavePlace {
 					if !retired {
@@ -3085,6 +3112,9 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 						}
 						if result == nil || result.dialer == preferred {
 							preferredPending = false
+							if redial(result) {
+								parallelDialers = slices.Insert(parallelDialers, 0, preferred)
+							}
 						} else if result.dialer == copyDialer && preferredPending {
 							// the copy failed beside the preferred attempt: the
 							// next route takes its place
@@ -3128,6 +3158,9 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 						self.log.Infof("[net][p]select: %s = %s\n", dialer.String(), result.err)
 					}
 					result.releaseAfterUse(attemptCtx)
+					if redial(result) {
+						parallelDialers = slices.Insert(parallelDialers, 0, dialer)
+					}
 				}
 				attemptErr := attemptCtx.Err()
 				attemptCancel()
@@ -3186,6 +3219,11 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		if !retirementRefreshed && retiredSnapshot && self.canRefreshRetiredSnapshot(dialerGeneration, webSocketOnly) {
 			retirementRefreshed = true
 			continue
+		}
+		if 0 < h1ExtenderDialFrom(ctx).refused() {
+			// the transport gets the memory of its extender carrier before it
+			// dials again (transport_h1_carrier_claim.go)
+			return nil
 		}
 		// a round with every extender tried, or none to try, and no winner
 		self.noteExtenderRoundFailed()
@@ -3769,8 +3807,16 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		}
 		// a PQ-on client asks the platform to prove itself (platform_auth.go)
 		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
+		attemptConn := &httpAttemptConn{}
+		if request.Method == http.MethodGet {
+			attemptRequest = attemptRequest.WithContext(attemptConn.trace(attemptRequest.Context()))
+		}
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
+		deadConn := attemptConn.died(err)
+		if handleCtx.Err() != nil {
+			deadConn = nil
+		}
 		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
@@ -3788,6 +3834,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
 		result.httpPool = httpPool
+		result.deadConn = deadConn
 		return causes.track(result)
 	}
 
@@ -5008,7 +5055,7 @@ func (self *clientDialer) newHttpClientWithLock(
 	transport := &http.Transport{
 		// a new connection holds its handshake in the strategy's API share
 		// while it dials (net_http_api_memory.go)
-		DialTLSContext:        httpPool.dialContext(self.apiTlsHandshakeDialWithLock(dialTlsContext), true),
+		DialTLSContext:        httpPool.dialContext(redialDeadConn(self.apiTlsHandshakeDialWithLock(dialTlsContext)), true),
 		IdleConnTimeout:       self.settings.ConnectSettings.IdleConnTimeout,
 		TLSHandshakeTimeout:   self.settings.ConnectSettings.TlsTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,

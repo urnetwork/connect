@@ -87,6 +87,7 @@ func TestClosingLaneZeroRetiresEveryNegotiatedLane(t *testing.T) {
 		sequenceTlsRoleClient,
 		false,
 		wantLane,
+		false,
 		settings.SendBufferSettings,
 		NewTransferMemoryBudget(settings.SendBufferSettings.ResendQueueMaxByteCount),
 	)

@@ -115,6 +115,7 @@ func TestLogicalLaneCapabilityRequiresLiveLaneZero(t *testing.T) {
 		sequenceTlsRoleClient,
 		false,
 		wantLane,
+		false,
 		settings.SendBufferSettings,
 		NewTransferMemoryBudget(settings.SendBufferSettings.ResendQueueMaxByteCount),
 	)
@@ -370,6 +371,7 @@ func TestLogicalLaneBuffersShareFixedLazyBudgets(t *testing.T) {
 			sequenceTlsRoleClient,
 			false,
 			lane,
+			false,
 			settings.SendBufferSettings,
 			resendBudget,
 		)

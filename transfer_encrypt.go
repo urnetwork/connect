@@ -4157,6 +4157,7 @@ func (self *EncryptionSessionManager) AcquireForSend(
 		forceStream,
 		networkPeer,
 		0,
+		false,
 	)
 }
 
@@ -4164,7 +4165,10 @@ func (self *EncryptionSessionManager) AcquireForSend(
 // bounded data lanes. Capability is learned only from a successful lane-zero
 // delivery, so a nonzero lane never needs to start another handshake epoch;
 // doing so for each newly active flow would turn lane isolation into rekey
-// traffic on the constrained uplink.
+// traffic on the constrained uplink. Nor does a sequence that joinsHandshake,
+// opened to carry the identity proof of a handshake its session already has. A
+// session that has none, new because the proof's own has ended, still starts
+// one, so what follows the proof onto the sequence never lacks it.
 func (self *EncryptionSessionManager) acquireForLogicalLaneSend(
 	peerId Id,
 	role sequenceTlsRole,
@@ -4172,6 +4176,7 @@ func (self *EncryptionSessionManager) acquireForLogicalLaneSend(
 	forceStream bool,
 	networkPeer bool,
 	logicalLane uint32,
+	joinsHandshake bool,
 ) *peerEncryptionSession {
 	session := self.acquireSession(peerId, role, companion)
 	if session == nil {
@@ -4179,7 +4184,8 @@ func (self *EncryptionSessionManager) acquireForLogicalLaneSend(
 	}
 	session.carrierForceStream.Store(forceStream)
 	session.carrierNetworkPeer.Store(networkPeer)
-	if role == sequenceTlsRoleClient && logicalLane == 0 {
+	if role == sequenceTlsRoleClient && logicalLane == 0 &&
+		(!joinsHandshake || session.currentEpoch() == nil) {
 		session.restartHandshake()
 	}
 	return session

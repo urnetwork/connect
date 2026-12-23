@@ -16243,6 +16243,10 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 			self.mintStarve.Store(mintStarveOther)
 		}
 
+		// no second candidate of a provider the window has while the answer
+		// lists another (ip_remote_multi_client_window_destinations.go)
+		destinations = self.withoutWindowRepeats(destinations)
+
 		// the probe found the candidate it asked for: the resize pass may now
 		// give an exit up for it. The candidate stays "ready" for as long as
 		// the push below is waiting to be consumed.
