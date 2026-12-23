@@ -47,6 +47,10 @@ type RttWindow struct {
 	windowCount     int
 	nextSequence    uint64
 	netRtt          time.Duration
+	// The client's feedback clock. Samples carry its stamps, and readers bring
+	// a plain time.Now, so both are put on it here. Zero keeps them as given.
+	timeBase time.Time
+
 	// Legacy samples may apply late; new paired timing must never rewind.
 	latestObservedNanos int64
 	qualityAfterNanos   int64
@@ -121,7 +125,7 @@ func (self *RttWindow) removeOldestWithLock() {
 
 // Removes expired samples while stateLock is held.
 func (self *RttWindow) coalesceWithLock(windowTime time.Time) {
-	windowStartUnixNano := windowTime.Add(-self.windowTimeout).UnixNano()
+	windowStartUnixNano := feedbackClockTime(self.timeBase, windowTime).Add(-self.windowTimeout).UnixNano()
 	for self.windowCount != 0 {
 		item := self.window[self.windowTailIndex]
 		if item.receiveUnixNano >= windowStartUnixNano {
@@ -183,12 +187,14 @@ func (self *RttWindow) observeReceiverRoundTrip(roundTrip, receiverDelay time.Du
 
 // Both forms share the same bounded sample capacity and expiration policy.
 func (self *RttWindow) observeRoundTrip(roundTrip time.Duration, receiverAdjustedNanos int64, compressionMicros uint32, receiveTime time.Time, chronological bool) {
+	receiveTime = feedbackClockTime(self.timeBase, receiveTime)
 	self.observeRoundTripForWrite(roundTrip, receiverAdjustedNanos, compressionMicros, receiveTime, chronological, receiveTime.Add(-roundTrip).UnixNano())
 }
 
 // The sample's measurement clock and its first-write generation are separate
 // facts for legacy tags; exact receiver timing carries both on the local clock.
 func (self *RttWindow) observeRoundTripForWrite(roundTrip time.Duration, receiverAdjustedNanos int64, compressionMicros uint32, receiveTime time.Time, chronological bool, firstSentAtNanos int64) {
+	receiveTime = feedbackClockTime(self.timeBase, receiveTime)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.qualityAfterNanos != 0 {
@@ -315,6 +321,7 @@ func (self *RttWindow) Estimate() RttEstimate {
 }
 
 func (self *RttWindow) estimate(sampleTime time.Time) RttEstimate {
+	sampleTime = feedbackClockTime(self.timeBase, sampleTime)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.coalesceWithLock(sampleTime)
@@ -444,6 +451,7 @@ func (self *RttWindow) probeRtt(probeTime time.Time) time.Duration {
 // Reads paired receiver timing without retiring or repricing any sample.
 // Each historical maximum compression remains attached to its exact ACK.
 func (self *RttWindow) receiverWindowEstimate(at time.Time) (time.Duration, time.Duration, bool) {
+	at = feedbackClockTime(self.timeBase, at)
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	cutoff := at.Add(-self.windowTimeout).UnixNano()

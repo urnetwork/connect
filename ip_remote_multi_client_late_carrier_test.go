@@ -107,7 +107,10 @@ func TestCandidateLinkLateReasons(t *testing.T) {
 		mayHaveConnected bool
 		// how long before the deadline the system last had no room for the
 		// candidate's packets, zero for never
-		refused  time.Duration
+		refused time.Duration
+		// how long before the deadline the device last had no memory to open
+		// an answer of the provider, zero for never
+		unopened time.Duration
 		evidence *linkEvidence
 		share    float64
 		want     string
@@ -122,6 +125,8 @@ func TestCandidateLinkLateReasons(t *testing.T) {
 		{name: "a network change 20 s before", carrierUp: 20 * time.Second, evidence: &linkEvidence{freshSince: deadline.Add(-20 * time.Second)}, share: 0.5, want: ""},
 		{name: "a packet refused 10 s before", carrierUp: 20 * time.Second, refused: 10 * time.Second, share: 0.5, want: "device had no room to send"},
 		{name: "a packet refused 20 s before", carrierUp: 25 * time.Second, refused: 20 * time.Second, share: 0.5, want: ""},
+		{name: "an answer unopened 10 s before", carrierUp: 25 * time.Second, unopened: 10 * time.Second, share: 0.5, want: "device had no memory to receive"},
+		{name: "an answer unopened 20 s before", carrierUp: 25 * time.Second, unopened: 20 * time.Second, share: 0.5, want: ""},
 		{name: "no share", carrierUp: time.Second, share: 0, want: ""},
 	} {
 		settings := DefaultMultiClientSettings()
@@ -139,12 +144,17 @@ func TestCandidateLinkLateReasons(t *testing.T) {
 		}
 		routeManager := NewRouteManager(t.Context(), "late-carrier-test")
 		if 0 <= c.carrierUp {
-			routeManager.carrierUpSinceNanos.Store(deadline.Add(-c.carrierUp).UnixNano())
+			routeManager.carrierUpSinceTime.Store(deadline.Add(-c.carrierUp))
 		}
 		if 0 < c.refused {
-			routeManager.carriersRefusedNanos.Store(deadline.Add(-c.refused).UnixNano())
+			routeManager.carriersRefusedTime.Store(int64(monotonicTimeOf(deadline.Add(-c.refused))))
 		}
-		channel := &multiClientChannel{client: &Client{routeManager: routeManager}}
+		channel := &multiClientChannel{client: &Client{routeManager: routeManager}, args: &multiClientChannelArgs{
+			providerEvaluation: &providerEvaluationAttempt{},
+		}}
+		if 0 < c.unopened {
+			channel.args.providerEvaluation.receiveRefusedNanos.Store(deadline.Add(-c.unopened).UnixNano())
+		}
 		if got := window.candidateLinkLate(channel, deadline.Add(-settings.PingTimeout), deadline); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}

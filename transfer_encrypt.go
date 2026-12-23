@@ -3588,6 +3588,20 @@ func (self *peerEncryptionSession) handshakeInFlightLocked() bool {
 	return e.handshakeErr == nil && !e.identityFailed
 }
 
+// handshakeEnd returns the channels one of which closes when the handshake in
+// flight ends or is replaced, and nil without one.
+func (self *peerEncryptionSession) handshakeEnd() (established <-chan struct{}, canceled <-chan struct{}) {
+	if self == nil {
+		return nil, nil
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.handshakeInFlightLocked() || self.epoch.ctx.Err() != nil {
+		return nil, nil
+	}
+	return self.epoch.establishmentDone, self.epoch.ctx.Done()
+}
+
 // CancelIfIdle reaps the session if it has no references, no in-flight
 // handshake, and has been idle (unreferenced) for at least
 // EncryptionSettings.IdleTimeout. Called periodically from Run, mirroring the

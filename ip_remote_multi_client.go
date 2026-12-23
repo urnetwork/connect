@@ -1655,9 +1655,10 @@ type MultiClientSettings struct {
 	// device's link neither silent nor rebased, before an unanswered
 	// evaluation ping counts against the provider (candidateLinkLate). A carrier that came up late, on a phone whose
 	// carrier budget was full or a slow link, sent the provider too little to
-	// be answered in time; the failure is local and cools nothing off.
-	// Non-positive judges every candidate whose carrier registered at all;
-	// above 1 is 1.
+	// be answered in time; the failure is local and cools nothing off. The
+	// same share must have passed since the device last dropped an answer of
+	// the provider for want of memory. Non-positive judges every candidate
+	// whose carrier registered at all; above 1 is 1.
 	EvaluationMinCarrierShare float64
 	// EvaluationFailureLogInterval is the per-line-shape emission floor for a
 	// window's unconditional evaluation-failure lines: client create, ping,
@@ -2965,19 +2966,19 @@ type RemoteUserNatMultiClient struct {
 	probePassScheduleOnce sync.Once
 	probePassSchedule     *probePassSchedule
 
-	// uplinkLastIngressNanos is the unix-nano time the local uplink last
+	// uplinkLastIngressTime is when the local uplink last
 	// proved it delivers: the last provider-originated packet to arrive, or
 	// the last intercepted dial-failure icmp (not a receive-ack, but it did
 	// arrive). Stamped on the packet hot path, so an atomic, and coarsened to
 	// uplinkStampCoarseness so a download does not rewrite it per packet. See
 	// stampUplinkIngress and uplinkGate.
-	uplinkLastIngressNanos atomic.Int64
-	// The unix-nano time the current run of ingress began: the first stamp
+	uplinkLastIngressTime atomicHostTime
+	// When the current run of ingress began: the first stamp
 	// after a break longer than the uplink freshness bar. The exit timers
 	// count their short bound from it (linkEvidence), so an exit that just
 	// came through a silence of ours is not judged on traffic that resumed a
-	// moment ago. Written beside uplinkLastIngressNanos.
-	uplinkWarmSinceNanos atomic.Int64
+	// moment ago. Written beside uplinkLastIngressTime.
+	uplinkWarmSinceTime atomicHostTime
 	// The unix-nano time the device last handed the tunnel a user packet,
 	// coarsened to UserSendStampCoarseness. A window whose balance came back
 	// reads it to tell an idle device from one a user is waiting on
@@ -10300,17 +10301,20 @@ const (
 // wherever a provider-originated packet is known to have arrived; see the
 // uplinkStampCoarseness comment for why most calls store nothing. A stamp
 // after a break longer than the freshness bar starts a new run of ingress
-// (uplinkWarmSinceNanos); the same benign race applies to it.
+// (uplinkWarmSinceTime); the same benign race applies to it.
 func (self *RemoteUserNatMultiClient) stampUplinkIngress() {
-	nowNanos := time.Now().UnixNano()
-	lastNanos := self.uplinkLastIngressNanos.Load()
-	if nowNanos-lastNanos < int64(uplinkStampCoarseness) {
+	self.stampUplinkIngressAt(time.Now())
+}
+
+func (self *RemoteUserNatMultiClient) stampUplinkIngressAt(now time.Time) {
+	lastIngress := self.uplinkLastIngressTime.Load()
+	if !lastIngress.IsZero() && hostElapsed(lastIngress, now) < uplinkStampCoarseness {
 		return
 	}
-	if lastNanos == 0 || int64(uplinkFreshnessBar(self.reliabilitySettings())) <= nowNanos-lastNanos {
-		self.uplinkWarmSinceNanos.Store(nowNanos)
+	if lastIngress.IsZero() || uplinkFreshnessBar(self.reliabilitySettings()) <= hostElapsed(lastIngress, now) {
+		self.uplinkWarmSinceTime.Store(now)
 	}
-	self.uplinkLastIngressNanos.Store(nowNanos)
+	self.uplinkLastIngressTime.Store(now)
 }
 
 // Records that the device handed the tunnel a user packet, and ends the wait of
@@ -10382,11 +10386,7 @@ func (self *RemoteUserNatMultiClient) userSentSince(since time.Time) bool {
 // the truth. Zero when nothing has arrived yet. A lock-free read, safe from any
 // goroutine; the windows read it through uplinkLastIngressFunc.
 func (self *RemoteUserNatMultiClient) uplinkLastIngress() time.Time {
-	lastNanos := self.uplinkLastIngressNanos.Load()
-	if lastNanos == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, lastNanos)
+	return self.uplinkLastIngressTime.Load()
 }
 
 // sendingChannelCount reports how many channels across all windows currently
@@ -10495,12 +10495,12 @@ func (self *RemoteUserNatMultiClient) uplinkGate(now time.Time) (stale bool, fre
 
 	timeStale := false
 	if 0 < gate {
-		lastIngressNanos := self.uplinkLastIngressNanos.Load()
+		lastIngress := self.uplinkLastIngressTime.Load()
 		// no stamp yet means no baseline: the uplink never proved it delivers,
 		// so there is nothing for it to have stopped doing. a dead-on-arrival
 		// window is left to the ordinary verdicts rather than held for the cap
 		// first.
-		timeStale = lastIngressNanos != 0 && gate < now.Sub(time.Unix(0, lastIngressNanos))
+		timeStale = !lastIngress.IsZero() && gate < hostElapsed(lastIngress, now)
 
 		// the degenerate-case guard. checked only once the clock already says
 		// stale, so the channel sweep runs at most once per verdict pass.
@@ -10593,7 +10593,7 @@ func schedulerPauseDetected(elapsed time.Duration, expected time.Duration, toler
 // back adds nothing; one set forward past the tolerance reads as a pause, and
 // costs one recovery hold or one refreshed probe budget.
 func schedulerPauseElapsed(start time.Time, now time.Time) time.Duration {
-	return now.Sub(start) + max(0, hostSlept(now, start))
+	return hostElapsed(start, now)
 }
 
 // One pause timer serves a private client or all clients of a host. Every
@@ -15118,7 +15118,8 @@ type multiClientWindow struct {
 	// on to discovery, while it was offline: asked for until it is back
 	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
 	stickyPrimary stickyPrimary
-	// The exit a sticky window lost to a verdict, for the next discovery
+	// The exit a sticky window lost to a verdict, or that it asked for again
+	// and that stayed silent (noteStickyExitFailed), for the next discovery
 	// round to replace with Fixed IP's backup and never ask for
 	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
 	stickyBackupLoss stickyRedial
@@ -15137,6 +15138,9 @@ type multiClientWindow struct {
 	// stateLock and before the slots' own locks.
 	stickyNamedLock  sync.Mutex
 	stickyNamedCount uint64
+	// how many times the window gave up asking for a lost exit by name, with no
+	// backup to ask for, so that a search comes next (noteStickyExitFailed)
+	stickyRequestsEndedCount atomic.Uint64
 
 	// --- recent exits (see ip_remote_multi_client_recent_exits.go) ---
 
@@ -16468,6 +16472,8 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 						MultiClientGeneratorClientArgs: *clientArgs,
 						FixedDestination:               fixedDestination,
 						stickyRedial:                   enumerated.stickyRedial,
+						stickyLostExit:                 enumerated.stickyLostExit,
+						stickyBackExit:                 enumerated.stickyBackExit,
 						recentExit:                     enumerated.recentExit,
 						cooloffListing:                 cooloffListing,
 						profileGeneration:              listingGeneration,
@@ -17547,6 +17553,7 @@ func (self *multiClientWindow) resize() {
 			}
 			passProfileGeneration := self.currentProfileGeneration()
 			passNamedGeneration, _ := self.stickyNamedGeneration()
+			passRequestsEndedCount := self.stickyRequestsEndedCount.Load()
 			passCandidateCount := self.expandCandidateCount.Load()
 			passCarrierRefusedCount := self.expandCarrierRefusedCount.Load()
 			addedCount = self.expand(
@@ -17571,11 +17578,13 @@ func (self *multiClientWindow) resize() {
 			// does a pass whose mints were all refused, nor one that built no
 			// candidate because no carrier was free for it
 			// (ip_remote_multi_client_carrier.go), nor one during which an exit
-			// the user named became due (stickyNamedGeneration)
+			// the user named became due (stickyNamedGeneration), nor the last one
+			// that asked for the lost exit by name, which searched for no other
 			carrierStarved := self.expandCandidateCount.Load() == passCandidateCount &&
 				self.expandCarrierRefusedCount.Load() != passCarrierRefusedCount
 			namedGeneration, _ := self.stickyNamedGeneration()
-			if !fixedDestination && self.currentProfileGeneration() == passProfileGeneration && namedGeneration == passNamedGeneration {
+			if !fixedDestination && self.currentProfileGeneration() == passProfileGeneration && namedGeneration == passNamedGeneration &&
+				self.stickyRequestsEndedCount.Load() == passRequestsEndedCount {
 				if 0 < addedCount && (refresh.owner == nil || refresh.update.receivedInbound.Load()) {
 					self.noteDiscoveryExpandAdmitted()
 				} else if !carrierStarved && !self.expandPassOnlyRefusedMints(passCandidateCount) {
@@ -18659,6 +18668,7 @@ requestCandidates:
 				} else if setupFailed && evaluationCtx.Err() == nil {
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateNotAdded, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 				}
+				self.noteStickyExitFailed(args, providerFailure)
 				self.noteRecentExitDropped(args, recentExitEvaluationReason(providerFailure))
 				setupOutcome := windowCandidateFailedSetup
 				if evaluationCtx.Err() != nil {
@@ -18737,6 +18747,7 @@ requestCandidates:
 						self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
 						providerFailed += 1
 					}
+					self.noteStickyExitFailed(args, providerFailure)
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, state, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 					if providerFailure && 0 < ipv6Shortfall && args.IpFamily.SupportsIpv6() {
 						self.noteIpv6CandidateFailed()
@@ -18982,7 +18993,7 @@ requestCandidates:
 								}
 								pingCancel()
 							} else {
-								providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, err)
+								providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, pingStartedAt, err)
 								fail(providerFailure, initialPingError)
 							}
 						},
@@ -19000,7 +19011,7 @@ requestCandidates:
 						return
 					}
 					if err != nil {
-						providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, err)
+						providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, pingStartedAt, err)
 						fail(providerFailure, initialPingError)
 					} else if !success {
 						fail(!args.providerEvaluation.localContractUnavailable() &&
@@ -19012,8 +19023,9 @@ requestCandidates:
 				// a sticky window's lost exit is evaluated alone: a second
 				// candidate in the pool would be admitted whenever it answers
 				// first, and the re-dial exists to keep the egress ip. A failed
-				// evaluation ends this pass empty, and the next pass discovers
-				// as usual (the enumerator took the re-dial).
+				// evaluation ends this pass empty. The next pass asks for the
+				// same exit again, a few times at most, then for Fixed IP's backup
+				// (noteStickyExitFailed), or, with none, it discovers as usual.
 				break requestCandidates
 			}
 		case <-requestExpired:
@@ -19137,13 +19149,18 @@ func isEvaluationContextCancellation(evaluationCtx context.Context, err error) b
 
 // recordEvaluationPingFailure keeps the provider-failure reason free of
 // cancellations caused by rebuildWindow replacing the evaluation epoch, and of
-// local waits: a contract still being acquired, or a carrier that never
-// registered (candidateCarrierNeverRegistered). The caller still performs
-// ordinary candidate cleanup on both branches.
+// local waits: a contract still being acquired, a carrier that never
+// registered (candidateCarrierNeverRegistered), or a required session that did
+// not come up while the device itself was the reason
+// (candidateDeadlineLocalReason): that wait ends with the ping's time, so its
+// error is the deadline, not an answer. startedAt is when the evaluation
+// began. The caller still performs ordinary candidate cleanup on both
+// branches.
 func (self *multiClientWindow) recordEvaluationPingFailure(
 	evaluationCtx context.Context,
 	args *multiClientChannelArgs,
 	client *multiClientChannel,
+	startedAt time.Time,
 	err error,
 ) bool {
 	if isEvaluationContextCancellation(evaluationCtx, err) {
@@ -19156,6 +19173,12 @@ func (self *multiClientWindow) recordEvaluationPingFailure(
 	if evaluationCtx.Err() == nil && self.candidateCarrierNeverRegistered(client) {
 		self.recordLocalCarrierFailure(args, "carrier never registered")
 		return false
+	}
+	if evaluationCtx.Err() == nil && errors.Is(err, ErrEncryptionRequiredNotEstablished) {
+		if reason := self.candidateDeadlineLocalReason(client, startedAt, time.Now()); reason != "" {
+			self.recordLocalCarrierFailure(args, reason)
+			return false
+		}
 	}
 	// unconditional (V0), was V(1): a ping-ack error is an
 	// evaluation-failure transition, and those were invisible in the field.
@@ -20005,6 +20028,14 @@ type multiClientChannelArgs struct {
 	// candidate cannot take the slot and change the egress ip the re-dial
 	// exists to keep.
 	stickyRedial bool
+
+	// Marks, of those, the exit the window lost itself, not one asked for in
+	// its place nor a fixed exit that is back (noteStickyExitFailed).
+	stickyLostExit bool
+
+	// Marks, of those, a fixed exit that is back, which the window waited for on
+	// its backup (noteStickyExitFailed).
+	stickyBackExit bool
 
 	// Marks an exit the window lost to an outage of ours, asked for again by
 	// name (enumerateRecentExits). It is evaluated and admitted like any other

@@ -32,9 +32,10 @@ package connect
 //     change.
 //
 // Never noted: a candidate the pass or the window canceled, a local contract
-// failure, a platform setup failure, a transport loss, a close or a user
-// action, the user's Fixed IP exit, and fixed destination sets, which their
-// own retry backoff governs (FixedDestinationRetryMin).
+// failure, an evaluation that the device's own link or memory cut short
+// (candidateLinkLate), a platform setup failure, a transport loss, a close or
+// a user action, the user's Fixed IP exit, and fixed destination sets, which
+// their own retry backoff governs (FixedDestinationRetryMin).
 //
 // Every note leaves the provider out of every discovery request. The
 // evaluation is a control-plane ping to the provider and its construction a
@@ -327,7 +328,7 @@ func (self *multiClientWindow) noteFailedDestination(destination MultiHopId, rea
 // acrossNetworkChange is set (verdictSpansNetworkChange), so later changes
 // keep the entry.
 func (self *multiClientWindow) noteFailedJudgment(destination MultiHopId, reason string, acrossNetworkChange bool) {
-	if self.cooloffTimeout() <= 0 || destination.Len() == 0 {
+	if destination.Len() == 0 {
 		return
 	}
 	if self.generator != nil {
@@ -335,8 +336,13 @@ func (self *multiClientWindow) noteFailedJudgment(destination MultiHopId, reason
 			return
 		}
 	}
+	// with no cool-off nothing is ordered, but the user's own exits count their
+	// failures, which bounds how often a window asks for one by name
+	self.failedProviders.note(destination.Tail(), self.failedProviderMaxCount())
+	if self.cooloffTimeout() <= 0 {
+		return
+	}
 	self.cooloff.noteJudgment(destination, time.Now(), self.cooloffMaxCount(), acrossNetworkChange)
-	self.failedProviders.note(destination.Tail(), self.cooloffMaxCount())
 	keyValues := []any{
 		"window", self.windowName(),
 		"provider", destination.Tail(),

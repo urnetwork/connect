@@ -532,24 +532,24 @@ type RouteManager struct {
 	// critical section that changes the transport set, so a consumer can wait
 	// for its carrier to change instead of polling it.
 	activeTransport *MonitorValue[bool]
-	// The unix nanos at which the transport set last turned non-empty, zero
-	// while it is empty (CarrierUpSince). Written in the same critical section
-	// as activeTransport; an atomic so the exit timers read it lock-free.
-	carrierUpSinceNanos atomic.Int64
+	// When the transport set last turned non-empty, zero while it is empty
+	// (CarrierUpSince). Written in the same critical section as
+	// activeTransport; an atomic so the exit timers read it lock-free.
+	carrierUpSinceTime atomicHostTime
 	// When a carrier last read anything from the platform, its heartbeats
-	// included, and when its current run of reads began, in unix nanos
+	// included, and when its current run of reads began
 	// (transfer_route_carrier_receive.go). Zero until a carrier reads.
-	carrierReceivedNanos       atomic.Int64
-	carrierReceivingSinceNanos atomic.Int64
+	carrierReceivedTime       atomicHostTime
+	carrierReceivingSinceTime atomicHostTime
 	// A gap between reads longer than this ends a carrier's run of reads
 	// (ClientSettings.carrierReceiveRunBreak). Set at construction.
 	carrierReceiveRunBreak time.Duration
 	// The send rooms of the registered carriers, nil when one of them keeps
 	// none, written in the same critical section as activeTransport; and the
-	// last moment none of them had room, in unix nanos, zero for none
+	// last moment none of them had room, a monotonicTime, zero for none
 	// (transport_send_room.go).
-	carrierSendRooms     atomic.Pointer[[]*carrierSendRoom]
-	carriersRefusedNanos atomic.Int64
+	carrierSendRooms    atomic.Pointer[[]*carrierSendRoom]
+	carriersRefusedTime atomic.Int64
 
 	// Only snapshots with admitted writers enter these indexes. Physical route
 	// teardown joins by transport, while writer close joins by selector; an
@@ -1306,9 +1306,9 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	active := self.hasActiveTransportWithLock()
 	self.activeTransport.Set(active)
 	if !active {
-		self.carrierUpSinceNanos.Store(0)
-	} else if self.carrierUpSinceNanos.Load() == 0 {
-		self.carrierUpSinceNanos.Store(time.Now().UnixNano())
+		self.carrierUpSinceTime.Clear()
+	} else if self.carrierUpSinceTime.Load().IsZero() {
+		self.carrierUpSinceTime.Store(time.Now())
 	}
 	self.carrierSendRooms.Store(self.carrierSendRoomsWithLock())
 	self.mutex.Unlock()
@@ -1352,13 +1352,10 @@ func (self *RouteManager) ActiveTransportNotify() (bool, <-chan struct{}) {
 // When the transport set last turned non-empty: since when this client has had
 // a carrier without a break. Zero while it has none. A swap of carriers that
 // overlap keeps the time; one that empties the set for a moment, as a dropped
-// connection and its re-dial do, starts it again. Lock-free.
+// connection and its re-dial do, starts it again. A time.Now reading, which a
+// step of the wall clock does not move against another. Lock-free.
 func (self *RouteManager) CarrierUpSince() time.Time {
-	nanos := self.carrierUpSinceNanos.Load()
-	if nanos == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, nanos)
+	return self.carrierUpSinceTime.Load()
 }
 
 // HasActiveUnreliableSendTransport reports whether an active writer carrier

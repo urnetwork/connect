@@ -22,6 +22,14 @@ package connect
 // silent and count from the end of the silence, and the multi client re-dials
 // it (MultiClientSettings.CarrierSilenceTimeout), so the dead connection is
 // replaced before any exit is judged on it.
+//
+// How long a carrier has read nothing counts the host's sleep (hostElapsed): a
+// connection the host slept on may be gone, so it is silent at the wake until it
+// reads again. It does not follow the wall clock back: a carrier that died
+// before the clock was set back goes silent on time. The times returned for the
+// exit timers to count from are time.Now readings as those timers' own are, so
+// they compare in the order they were taken, and no sleep counts against an
+// exit.
 
 import (
 	"time"
@@ -35,15 +43,18 @@ func (self *RouteManager) noteCarrierReceive() {
 	if self == nil {
 		return
 	}
-	nowNanos := time.Now().UnixNano()
-	lastNanos := self.carrierReceivedNanos.Load()
-	if 0 < lastNanos && nowNanos-lastNanos < int64(uplinkStampCoarseness) {
+	self.noteCarrierReceiveAt(time.Now())
+}
+
+func (self *RouteManager) noteCarrierReceiveAt(now time.Time) {
+	receivedAt := self.carrierReceivedTime.Load()
+	if !receivedAt.IsZero() && hostElapsed(receivedAt, now) < uplinkStampCoarseness {
 		return
 	}
-	if lastNanos == 0 || int64(self.carrierReceiveRunBreak) < nowNanos-lastNanos {
-		self.carrierReceivingSinceNanos.Store(nowNanos)
+	if receivedAt.IsZero() || self.carrierReceiveRunBreak < hostElapsed(receivedAt, now) {
+		self.carrierReceivingSinceTime.Store(now)
 	}
-	self.carrierReceivedNanos.Store(nowNanos)
+	self.carrierReceivedTime.Store(now)
 }
 
 // The carrier's reads at now: whether it reads within carrierReceiveRunBreak,
@@ -56,15 +67,14 @@ func (self *RouteManager) carrierReceiving(now time.Time) (receiving bool, recei
 		return false, time.Time{}
 	}
 	carrierUpSince := self.CarrierUpSince()
-	receivedNanos := self.carrierReceivedNanos.Load()
-	if carrierUpSince.IsZero() || receivedNanos == 0 {
+	receivedAt := self.carrierReceivedTime.Load()
+	if carrierUpSince.IsZero() || receivedAt.IsZero() {
 		return false, time.Time{}
 	}
-	receivedAt := time.Unix(0, receivedNanos)
-	if receivedAt.Before(carrierUpSince) || self.carrierReceiveRunBreak < now.Sub(receivedAt) {
+	if receivedAt.Before(carrierUpSince) || self.carrierReceiveRunBreak < hostElapsed(receivedAt, now) {
 		return false, time.Time{}
 	}
-	receivingSince = time.Unix(0, self.carrierReceivingSinceNanos.Load())
+	receivingSince = self.carrierReceivingSinceTime.Load()
 	if receivingSince.Before(carrierUpSince) {
 		receivingSince = carrierUpSince
 	}
@@ -82,15 +92,14 @@ func (self *RouteManager) carrierSilent(now time.Time) (silent bool, silentSince
 		return false, time.Time{}
 	}
 	carrierUpSince := self.CarrierUpSince()
-	receivedNanos := self.carrierReceivedNanos.Load()
-	if carrierUpSince.IsZero() || receivedNanos == 0 {
+	silentSince = self.carrierReceivedTime.Load()
+	if carrierUpSince.IsZero() || silentSince.IsZero() {
 		return false, time.Time{}
 	}
-	silentSince = time.Unix(0, receivedNanos)
 	if silentSince.Before(carrierUpSince) {
 		silentSince = carrierUpSince
 	}
-	if now.Sub(silentSince) <= self.carrierReceiveRunBreak {
+	if hostElapsed(silentSince, now) <= self.carrierReceiveRunBreak {
 		return false, time.Time{}
 	}
 	return true, silentSince

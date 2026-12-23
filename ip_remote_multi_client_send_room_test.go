@@ -610,7 +610,7 @@ func TestExtenderQuicDialNotesARefusedPacket(t *testing.T) {
 				conn.Close()
 			}
 		}()
-		noted := waitForCondition(10*time.Second, func() bool { return sendRoom.refusedNanos.Load() != 0 })
+		noted := waitForCondition(10*time.Second, func() bool { return sendRoom.refusedTime.Load() != 0 })
 		cancel()
 		<-dialDone
 		if !noted {

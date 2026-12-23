@@ -2437,7 +2437,7 @@ type Client struct {
 	// (transfer_window_latency.go).
 	pathLatencyLock sync.Mutex
 	pathLatencies   map[Id]*pathLatencyState
-	// When a frame from each peer last arrived, in unix nanos (an
+	// When a frame from each peer last arrived, a monotonicTime (an
 	// *atomic.Int64 by peer Id), for a client that follows peer progress
 	// (transfer_peer_progress.go). Written by the receive pump.
 	peerArrivals sync.Map
@@ -5240,6 +5240,7 @@ func (self *Client) run() {
 			// copied decode. Unknown carriers acquire only observed capacity.
 			if !self.prepareReceiveDecodeMemory(transferFrameBytes, receiveWireLimit) {
 				self.receiveDecodePressureDropCount.Add(1)
+				self.noteReceiveDecodeRefused(path.SourceId, transferFrameBytes)
 				MessagePoolReturn(transferFrameBytes)
 				continue
 			}
@@ -5783,7 +5784,9 @@ type SequenceQueueStats struct {
 	LogicalLane       uint32
 	ItemCount         int
 	ByteCount         ByteCount
-	MessageTypes      []protocol.MessageType
+	// of each queued frame; a Pack with a contract and no messages counts as
+	// one TransferContract
+	MessageTypes []protocol.MessageType
 }
 
 // The resend queue of every live send sequence to the destination: each
@@ -6949,6 +6952,12 @@ type SendBuffer struct {
 	// the same locked scope as its look for the sequence, and the last one to
 	// leave drops the entry.
 	sequenceOpenedNotify map[sendSequenceId]*sendSequenceOpened
+	// The waiting senders that found no idle sequence to ask, less the
+	// sequences retiring for them. The next counted sequence that goes idle
+	// retires for one of them (retireForWaiter), so none is woken before there
+	// is a place. Written under mutex; zero once the waiters are notified, who
+	// then look again.
+	sequenceIdleWantedCount atomic.Int64
 
 	// Nil test barriers expose exact sequence lifecycle boundaries without
 	// changing production behavior or relying on scheduler timing in regressions.
@@ -7336,6 +7345,7 @@ func (self *SendBuffer) createAdmittedSendSequence(
 		service := self.windowPacingServices[base]
 		if service == nil {
 			service = newWindowPacingService(self.sendBufferSettings)
+			service.timeBase = self.client.feedbackTimeBase
 			self.windowPacingServices[base] = service
 		}
 		service.references++
@@ -7393,6 +7403,7 @@ func (self *SendBuffer) notifySequenceAdmissionWithLock() {
 	if self.sequenceAdmissionNotify != nil {
 		close(self.sequenceAdmissionNotify)
 		self.sequenceAdmissionNotify = nil
+		self.sequenceIdleWantedCount.Store(0)
 	}
 }
 
@@ -7421,6 +7432,18 @@ func (self *SendBuffer) leaveSequenceOpenedWithLock(id sendSequenceId, opened *s
 	if opened.waiterCount == 0 && self.sequenceOpenedNotify[id] == opened {
 		delete(self.sequenceOpenedNotify, id)
 	}
+}
+
+// Closes a counted sequence that went idle, if a sender waits for one.
+// closeIdle reports whether the sequence was still idle and closed.
+func (self *SendBuffer) retireForWaiter(closeIdle func(checkpointId uint64) bool, checkpointId uint64) bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.sequenceIdleWantedCount.Load() <= 0 || !closeIdle(checkpointId) {
+		return false
+	}
+	self.sequenceIdleWantedCount.Add(-1)
+	return true
 }
 
 // openSendSequence finds or creates the sequence for id on Pack's slow path,
@@ -7492,10 +7515,14 @@ func (self *SendBuffer) openSendSequence(
 	// (its idle condition's modification id moves), so a waiter never asks the
 	// same idle condition held open over and over. A sequence already asked
 	// keeps the request and is the one chosen again until it retires or
-	// declines.
-	reclaimIdle := func() {
+	// declines. With none to ask, the caller waits for the next sequence that
+	// goes idle, and reclaimIdle reports true.
+	reclaimIdle := func(notify <-chan struct{}) bool {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
+		// counted before the look: a sequence that goes idle meanwhile is seen
+		// here, or sees the count
+		self.sequenceIdleWantedCount.Add(1)
 		var candidate *SendSequence
 		candidateIdleSince := int64(0)
 		for sendSequence := range self.activeSendSequences {
@@ -7513,12 +7540,18 @@ func (self *SendBuffer) openSendSequence(
 			candidate = sendSequence
 			candidateIdleSince = idleSince
 		}
+		if candidate == nil && self.sequenceAdmissionNotify == notify {
+			return true
+		}
+		// asked one, or already notified
+		self.sequenceIdleWantedCount.Add(-1)
 		if candidate != nil {
 			select {
 			case candidate.idleReclaim <- struct{}{}:
 			default:
 			}
 		}
+		return false
 	}
 	// A claim whose envelope waits in the budget's line holds its count slot
 	// and share until the grant, so concurrent senders cannot pass them.
@@ -7650,7 +7683,7 @@ func (self *SendBuffer) openSendSequence(
 		if deadline == nil && 0 < timeout {
 			deadline = time.After(timeout)
 		}
-		reclaimIdle()
+		idleWanted := reclaimIdle(notify)
 		var ready <-chan struct{}
 		if waiter != nil {
 			ready = waiter.ready
@@ -7663,6 +7696,17 @@ func (self *SendBuffer) openSendSequence(
 			wait = false
 		case <-sendPack.Ctx.Done():
 		case <-self.ctx.Done():
+		}
+		if idleWanted {
+			func() {
+				self.mutex.Lock()
+				defer self.mutex.Unlock()
+				// not notified: no longer waits. A sequence may already be
+				// retiring for it.
+				if self.sequenceAdmissionNotify == notify && 0 < self.sequenceIdleWantedCount.Load() {
+					self.sequenceIdleWantedCount.Add(-1)
+				}
+			}()
 		}
 	}
 }
@@ -8858,6 +8902,7 @@ func newSendSequenceWithLogicalLane(
 		sendBufferSettings.RttMinResendInterval,
 		sendBufferSettings.MaxResendInterval,
 	)
+	rttWindow.timeBase = client.feedbackTimeBase
 
 	var deliveredBytes []deliveredBytesSample
 	if sendBufferSettings.ReliableAdmissionBoundedByDelivery ||
@@ -9044,6 +9089,9 @@ func (self *SendSequence) ResendQueueSizeAndMessageTypes() (int, ByteCount, Id, 
 		if err == nil && transferFrame.Pack != nil {
 			for _, frame := range transferFrame.Pack.Frames {
 				messageTypes = append(messageTypes, frame.MessageType)
+			}
+			if len(messageTypes) == 0 && transferFrame.Pack.ContractFrame != nil {
+				messageTypes = append(messageTypes, transferFrame.Pack.ContractFrame.MessageType)
 			}
 		}
 		return messageTypes
@@ -9982,7 +10030,7 @@ func (self *SendSequence) coalesceReceivedAck(
 	}
 	receiverTiming := self.observeReceiverAckRtt(ack)
 	if service := self.windowPacer.service; service != nil {
-		at := time.Now()
+		at := self.client.feedbackTime(time.Now())
 		if ack.receivedAtNanos != 0 {
 			at = time.Unix(0, ack.receivedAtNanos)
 		}
@@ -11492,6 +11540,9 @@ func (self *SendSequence) Run() {
 	// A counted sequence's idle reclaim (SendBuffer.openSendSequence)
 	// and the idle start it last published for it.
 	idleReclaim := self.idleReclaim
+	// Set while this idle sequence waits for its handshake to end before it is
+	// offered to a waiting sender.
+	var handshakeEstablished, handshakeCanceled <-chan struct{}
 	publishedIdleSince := int64(0)
 
 	scheduler := newSendPackScheduler()
@@ -11562,6 +11613,20 @@ func (self *SendSequence) Run() {
 		}
 		self.recordSendSequenceExit(reason, nil, time.Time{}, nil)
 	}()
+	// Closes this counted sequence for a sender waiting for its place, as its
+	// idle timeout would and on the same conditions. Packs already handed over
+	// and not yet taken hold it too: a close now would fail them unsent.
+	closeIdle := func(checkpointId uint64) bool {
+		return self.resendQueue.Len() == 0 && scheduler.Len() == 0 && len(self.packs) == 0 &&
+			(self.protocolPacks == nil || len(self.protocolPacks) == 0) &&
+			self.idleCondition.Close(checkpointId)
+	}
+	reclaimed := func() {
+		self.recordSendSequenceExit("idle_reclaim", nil, time.Time{}, nil)
+		if self.log.V(1).Enabled() {
+			self.log.Infof("[s]%s->%s...%s s(%s) exit idle reclaim\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
+		}
+	}
 	drainPacks := func() {
 		for !packsClosed {
 			select {
@@ -12555,9 +12620,21 @@ sendSequenceLoop:
 			if self.resendQueue.Len() == 0 && scheduler.Len() == 0 {
 				reclaimIdleSince = idleSince.UnixNano()
 			}
+			offer := reclaimIdleSince != publishedIdleSince || handshakeCanceled != nil
+			handshakeEstablished, handshakeCanceled = nil, nil
 			if reclaimIdleSince != publishedIdleSince {
 				self.reclaimIdleSince.Store(reclaimIdleSince)
 				publishedIdleSince = reclaimIdleSince
+			}
+			// A sender may wait for the next idle sequence. One between the
+			// messages of its handshake is offered when that ends: closed now,
+			// the rest would open another sequence, with another handshake.
+			if offer && reclaimIdleSince != 0 && 0 < self.sendBuffer.sequenceIdleWantedCount.Load() {
+				handshakeEstablished, handshakeCanceled = self.session.handshakeEnd()
+				if handshakeCanceled == nil && self.sendBuffer.retireForWaiter(closeIdle, checkpointId) {
+					reclaimed()
+					return
+				}
 			}
 		}
 		select {
@@ -12576,17 +12653,9 @@ sendSequenceLoop:
 			// its idle timeout would, on the same conditions; the request is
 			// not traffic and cannot renew idle life.
 			timerWake = true
-			// Packs already handed over and not yet taken hold it too: a close
-			// now would fail them unsent.
-			if self.resendQueue.Len() == 0 && scheduler.Len() == 0 && len(self.packs) == 0 &&
-				(self.protocolPacks == nil || len(self.protocolPacks) == 0) {
-				if self.idleCondition.Close(checkpointId) {
-					self.recordSendSequenceExit("idle_reclaim", nil, time.Time{}, nil)
-					if self.log.V(1).Enabled() {
-						self.log.Infof("[s]%s->%s...%s s(%s) exit idle reclaim\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
-					}
-					return
-				}
+			if closeIdle(checkpointId) {
+				reclaimed()
+				return
 			}
 			// Declined; the waiter asks the next one. A Pack since this pass,
 			// which the NoAck fast path makes without waking this loop, is
@@ -12606,6 +12675,10 @@ sendSequenceLoop:
 				defer self.sendBuffer.mutex.Unlock()
 				self.sendBuffer.notifySequenceAdmissionWithLock()
 			}()
+		case <-handshakeEstablished:
+			timerWake = true
+		case <-handshakeCanceled:
+			timerWake = true
 		case <-self.noAckFastPathSettled:
 		case <-self.preparedHandoffWake:
 			drainPreparedCancellation = true
@@ -14890,7 +14963,7 @@ func (self *SendSequence) observeAckedBytesForWrite(cumulative, serviced ByteCou
 // to read a rate across a short round trip; the reliable-admission bound reads
 // a sum over a horizon and keeps the pacing-floor quarter it was built with.
 func (self *SendSequence) deliveredBytesSampleInterval() time.Duration {
-	return self.deliveredBytesSampleIntervalAt(time.Now())
+	return self.deliveredBytesSampleIntervalAt(self.client.feedbackTime(time.Now()))
 }
 
 // Timestamped callers keep feedback and its paired residence on one clock.
@@ -15050,7 +15123,7 @@ func (self *SendSequence) observeReceiveWindowAdvertisement(ack receiveAckMessag
 		return
 	}
 	if !self.receiveWindowSet.Load() || self.receiveWindowByteCount.Load() < uint64(ack.receiveWindowByteCount) {
-		self.receiveWindowSetAtNanos.Store(time.Now().UnixNano())
+		self.receiveWindowSetAtNanos.Store(self.client.feedbackArrivalNanos(time.Now()))
 		// the first advertisement or an increase, the only acknowledgements
 		// that can raise the peer's largest advertised value; the recorder
 		// marks the acknowledgement itself observed in the same step
@@ -15176,7 +15249,7 @@ func (self *SendSequence) deliveredBytesOver(d time.Duration, now time.Time) Byt
 	if self.deliveredBytesCount == 0 {
 		return 0
 	}
-	horizon := now.Add(-d).UnixNano()
+	horizon := self.client.feedbackTime(now).Add(-d).UnixNano()
 	base := ByteCount(0)
 	found := false
 	for offset := range self.deliveredBytesCount {
@@ -15278,19 +15351,25 @@ type SendWindowEstimate struct {
 // minimum and exact unloaded probes avoid treating the sender's own queue as
 // propagation; the mean raw RTT also contains that queue. Without a memory
 // budget the configured constant is retained within known byte limits.
+//
+// All its evidence is stamped on the client's feedback clock, so the estimate
+// is taken on it too.
 func (self *SendSequence) sendWindowEstimate(now time.Time) SendWindowEstimate {
+	now = self.client.feedbackTime(now)
 	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, false), now))
 }
 
 // Report current evidence without allowing a statistics consumer to change
 // which service rate a later physical drain probe will preserve.
 func (self *SendSequence) sendWindowSnapshot(now time.Time) SendWindowEstimate {
+	now = self.client.feedbackTime(now)
 	return self.reasonResendBudgetBound(self.boundWindowByLatencyWithObservation(self.estimateSendWindow(now, false, false), now, false))
 }
 
 // A generation-bound H1-only write uses physical pacing evidence even when
 // the aggregate route set must retain mixed-carrier window and group bounds.
 func (self *SendSequence) sendWindowPacingEstimate(now time.Time) SendWindowEstimate {
+	now = self.client.feedbackTime(now)
 	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, true), now))
 }
 
@@ -15931,7 +16010,7 @@ func (self *SendSequence) receiveAck(
 	tag sequenceTag,
 	compactContractRecoverySupported bool,
 ) {
-	self.receiveAckAt(messageId, selective, tag, compactContractRecoverySupported, time.Now().UnixNano())
+	self.receiveAckAt(messageId, selective, tag, compactContractRecoverySupported, self.client.feedbackArrivalNanos(time.Now()))
 }
 
 // Apply cumulative bytes using the ACK's local arrival timestamp. Control
@@ -15957,7 +16036,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	receiverTiming bool,
 	immediateBoundary ...sequenceAck,
 ) {
-	deliveryTime := time.Now()
+	deliveryTime := self.client.feedbackTime(time.Now())
 	if receivedAtNanos != 0 {
 		deliveryTime = time.Unix(0, receivedAtNanos)
 	}
@@ -16475,7 +16554,7 @@ func (self *SendSequence) writeMaybeWrappedBytes(
 			if !timingStarted {
 				self.beginReceiverRttWrite(item, resend)
 				if timingWithdrawn && paced {
-					self.windowPacer.waiter.sentAt = time.Now()
+					self.windowPacer.waiter.sentAt = self.windowPacer.service.now()
 				}
 				timingStarted = true
 			}
@@ -18907,6 +18986,9 @@ func (self *ReceiveSequence) ReceiveQueueSizeAndMessageTypes() (int, ByteCount, 
 		if err == nil && transferFrame.Pack != nil {
 			for _, frame := range transferFrame.Pack.Frames {
 				messageTypes = append(messageTypes, frame.MessageType)
+			}
+			if len(messageTypes) == 0 && transferFrame.Pack.ContractFrame != nil {
+				messageTypes = append(messageTypes, transferFrame.Pack.ContractFrame.MessageType)
 			}
 		}
 		return messageTypes

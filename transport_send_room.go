@@ -46,8 +46,10 @@ import (
 // transports (TransferCarrierProperties.sendRoom). Safe for concurrent use.
 type carrierSendRoom struct {
 	routeManager *RouteManager
-	// when the last packet was refused, in unix nanos, zero for none
-	refusedNanos atomic.Int64
+	// when the last packet was refused, a monotonicTime, zero for none. A
+	// queue that stays full refuses packet after packet: a stamp must not
+	// allocate, and the short clocks only count from it, awake time alone.
+	refusedTime atomic.Int64
 }
 
 func newCarrierSendRoom(routeManager *RouteManager) *carrierSendRoom {
@@ -59,8 +61,12 @@ func newCarrierSendRoom(routeManager *RouteManager) *carrierSendRoom {
 // Notes a refused packet. Runs on the goroutine that writes the connection's
 // packets: it takes no lock.
 func (self *carrierSendRoom) noteRefused() {
-	self.refusedNanos.Store(time.Now().UnixNano())
-	self.routeManager.noteCarrierRefused()
+	self.noteRefusedAt(time.Now())
+}
+
+func (self *carrierSendRoom) noteRefusedAt(now time.Time) {
+	self.refusedTime.Store(int64(monotonicTimeOf(now)))
+	self.routeManager.noteCarrierRefusedAt(now)
 }
 
 type carrierSendRoomContextKey struct{}
@@ -102,7 +108,7 @@ func releasableCarrierSendRoomHook(ctx context.Context) (hook func(), release fu
 
 // Moves carriersRefusedAt on, if every registered carrier has been refused.
 // Lock-free, and safe on a nil route manager.
-func (self *RouteManager) noteCarrierRefused() {
+func (self *RouteManager) noteCarrierRefusedAt(now time.Time) {
 	if self == nil {
 		return
 	}
@@ -110,14 +116,19 @@ func (self *RouteManager) noteCarrierRefused() {
 	if sendRooms == nil {
 		return
 	}
-	refusedNanos := time.Now().UnixNano()
+	refusedTime := int64(monotonicTimeOf(now))
 	for _, sendRoom := range *sendRooms {
-		// zero for a carrier that has not been refused, which moves nothing
-		refusedNanos = min(refusedNanos, sendRoom.refusedNanos.Load())
+		sendRoomRefusedTime := sendRoom.refusedTime.Load()
+		if sendRoomRefusedTime == 0 {
+			// a carrier that has not been refused moves nothing
+			return
+		}
+		refusedTime = min(refusedTime, sendRoomRefusedTime)
 	}
 	for {
-		lastNanos := self.carriersRefusedNanos.Load()
-		if refusedNanos <= lastNanos || self.carriersRefusedNanos.CompareAndSwap(lastNanos, refusedNanos) {
+		// a time before the process's epoch, a test clock's, is below zero
+		lastTime := self.carriersRefusedTime.Load()
+		if lastTime != 0 && refusedTime <= lastTime || self.carriersRefusedTime.CompareAndSwap(lastTime, refusedTime) {
 			return
 		}
 	}
@@ -130,11 +141,7 @@ func (self *RouteManager) carriersRefusedAt() time.Time {
 	if self == nil {
 		return time.Time{}
 	}
-	nanos := self.carriersRefusedNanos.Load()
-	if nanos == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, nanos)
+	return monotonicTime(self.carriersRefusedTime.Load()).time()
 }
 
 // The send rooms of the registered carriers, nil if there is none or one of them
