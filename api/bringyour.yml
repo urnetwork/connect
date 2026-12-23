@@ -20697,9 +20697,11 @@ paths:
 
         The binding must name the bearer's client and network. A sidecar's first
         binding is generation 1 and creates its identity; each later one is the
-        newest plus one under the same identity key. A client binds exactly
-        once: posting the same bytes again answers the stored generation and
-        writes nothing, and any other bytes for a bound client are refused.
+        newest plus one under the same identity key, on a client of the same
+        member as the one bound now, or, where that one is tagged, on a tagged
+        client. A client binds exactly once: posting the same bytes again
+        answers the stored generation and writes nothing, and any other bytes
+        for a bound client are refused.
 
         Both answer the generation alone. The token exchange names the bound
         sidecar as a service token's `ur_sidecar_id`, which is where sockets
@@ -20707,8 +20709,9 @@ paths:
 
         A refusal answers `{"error", "code"}`: 400 `binding_invalid` (a bad
         signature, a malformed body, or another client or network than the
-        token's), 403 `sidecar_revoked`, 409 `generation_conflict` and 409
-        `client_bound`.
+        token's), 403 `sidecar_revoked`, 403 `other_member` (a client of
+        another member of the network than the bound one's), 409
+        `generation_conflict` and 409 `client_bound`.
       operationId: sidecarBind
       security:
         - BearerAuth: []
@@ -28710,7 +28713,8 @@ components:
     SidecarIdentityRefused:
       description: |
         A refusal of a sidecar identity route, with its code: `binding_invalid`,
-        `sidecar_revoked`, `generation_conflict` or `client_bound`.
+        `sidecar_revoked`, `other_member`, `generation_conflict` or
+        `client_bound`.
       content:
         application/json:
           schema:
